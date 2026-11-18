@@ -6,11 +6,11 @@ import { fixtureId, fixtureQueue } from '../../test-fixtures/reconciliation/scen
 export async function installDecisionDesk(page: Page, initialCard = fixtureId(1)) {
   let held: string | null = null, invalidated = false
   const fixture = preparedDecisionFixture(), queue = fixtureQueue()
-  const packet = (card: string) => ({ id: '00000000-0000-4000-8000-000000000001', version: 1, content_hash: 'browser-fixture', prepared_by: 'Browser fixture', published_at: new Date().toISOString(), expires_at: new Date(Date.now() + 3600_000).toISOString(),
-    validation: { valid: !invalidated, valid_until: new Date(Date.now() + 3600_000).toISOString(), reasons: [] }, ready: false, reasons: [],
+  const packet = (card: string) => ({ id: '00000000-0000-4000-8000-000000000001', version: 1, content_hash: 'browser-fixture', prepared_by: 'Browser fixture', published_at: new Date().toISOString(), expires_at: null,
+    validation: { valid: !invalidated, valid_until: null, reasons: [] }, ready: false, reasons: [],
     packet: { ...fixture.packet, title: queue.items.find(item => item.cardIds.includes(card))?.title ?? 'Prepared source fixture', binding: { ...fixture.packet.binding, card_id: card, request_key: queue.items.find(item => item.cardIds.includes(card))?.id ?? `card:${card}` } } })
   const claimed = () => ({ outcome: 'held', packet: packet(held!), lease_token: 'opaque-browser-fixture-lease', lease: { card_id: held, generation: 1, holder: 'Browser fixture review', expires_at: new Date(Date.now() + 3600_000).toISOString() } })
-  let policy = { scope: 'isolated-browser-fixture', version: 0, values: { target_ready: 10, max_preparers: 3, automatic_replenishment: true } }
+  let policy = { scope: 'isolated-browser-fixture', version: 0, values: { low_water: 10, batch: 10, automatic_replenishment: true } }
   await page.route('**/api/reconciliation/decision-desk/**', async route => {
     const path = new URL(route.request().url()).pathname.split('/').pop(), input = route.request().postDataJSON()
     let data: unknown

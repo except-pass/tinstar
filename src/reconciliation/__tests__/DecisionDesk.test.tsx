@@ -11,7 +11,7 @@ const workspace = vi.hoisted(() => ({ value: {} as Record<string, unknown>, cons
 vi.mock('../../ask/DeskWorkspace', () => ({ useDeskWorkspace: () => ({ ...workspace.value, decisionTarget: (workspace.value.decisionTarget as { id: string } | undefined)?.id === workspace.consumed ? undefined : workspace.value.decisionTarget, consumeDecisionTarget: (target: string) => { workspace.consumed = target } }) }))
 
 let leaseToken: string, claimCode: string | undefined
-let packet: DeskPacket, outcome: string, submits: DeskSubmit[], policy: { version: number; values: { target_ready: number; max_preparers: number; automatic_replenishment: boolean } }
+let packet: DeskPacket, outcome: string, submits: DeskSubmit[], policy: { version: number; values: { low_water: number; batch: number; automatic_replenishment: boolean } }
 beforeEach(() => {
   workspace.consumed = null
   workspace.value = {}
@@ -20,8 +20,8 @@ beforeEach(() => {
   HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
   HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
   const fixture = preparedDecisionFixture()
-  packet = { id: '00000000-0000-4000-8000-000000000001', version: 1, content_hash: 'fixture', prepared_by: 'Test preparer', published_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(), packet: fixture.packet, validation: { valid: true, reasons: [], valid_until: new Date(Date.now() + 60_000).toISOString() }, ready: false, reasons: [] }
-  policy = { version: 0, values: { target_ready: 10, max_preparers: 3, automatic_replenishment: false } }
+  packet = { id: '00000000-0000-4000-8000-000000000001', version: 1, content_hash: 'fixture', prepared_by: 'Test preparer', published_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(), packet: fixture.packet, validation: { valid: true, reasons: [], valid_until: null }, ready: false, reasons: [] }
+  policy = { version: 0, values: { low_water: 10, batch: 10, automatic_replenishment: false } }
   vi.stubGlobal('fetch', vi.fn(async (url, init) => {
     const path = String(url).split('/').pop()!, body = init?.body ? JSON.parse(String(init.body)) : null
     let data: unknown
@@ -93,12 +93,12 @@ it('blocks invalidated packet submission and renders Markdown without executable
 it('shows unavailable metrics honestly and persists effective policy through the backend', async () => {
   await ready(); expect(screen.getByText('— / unavailable')).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: 'Preparation' }))
-  fireEvent.change(screen.getByRole('slider', { name: 'Target ready depth' }), { target: { value: '16' } })
+  fireEvent.change(screen.getByRole('slider', { name: 'Ready low-water mark' }), { target: { value: '16' } })
   await act(async () => { fireEvent.focus(window) })
-  expect(screen.getByRole('slider', { name: 'Target ready depth' })).toHaveValue('16')
+  expect(screen.getByRole('slider', { name: 'Ready low-water mark' })).toHaveValue('16')
   fireEvent.click(screen.getByRole('switch'))
   await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save queue policy' })))
-  expect(policy.values).toEqual({ target_ready: 16, max_preparers: 3, automatic_replenishment: true })
+  expect(policy.values).toEqual({ low_water: 16, batch: 10, automatic_replenishment: true })
   await screen.findByText('Queue policy saved. The preparer webhook is not configured.')
 })
 

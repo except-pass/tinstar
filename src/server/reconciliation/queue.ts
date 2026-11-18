@@ -18,6 +18,8 @@ import { parseWaitLine } from '../../shared/waitingForPolicy'
 import { requestText, isCoordinationRequest, displayRequestText } from '../../shared/requestText'
 
 export type QueueReadiness = 'ready-now' | 'needs-readiness-verification' | 'future-or-conditional'
+export const ownerActionNeedsVerification = 'A Will action tag/owner alone does not establish a concrete owner-only next action'
+export const ownerActionClearedReason = 'The card has no active Will action or Will ownership.'
 export interface QueueSource {
   question?: string
   generation?: string | null
@@ -63,6 +65,11 @@ export interface QueueItem {
 type Card = NonNullable<SourceSnapshot['intentions']['data']>['cards'][number]
 const prop = (card: Card, name: string) => card.properties[name]?.value
 const word = (card: Card, name: string) => text(prop(card, name))?.trim() || null
+export function ownerActionTags(card: Card) {
+  const values = prop(card, 'Will action')
+  return (Array.isArray(values) ? values : [values]).filter((tag): tag is string =>
+    typeof tag === 'string' && !!tag.trim() && !/^(none|no|false|n\/a|answered|resolved)$/i.test(tag.trim()))
+}
 const date = (card: Card, name: string) => text(record(prop(card, name)).start)
 const normalize = (value: string) => value.trim().replace(/\s+/g, ' ').toLowerCase()
 const complete = (value: unknown) => ['done', 'archived', 'completed', 'answered', 'resolved', 'merged'].includes(normalize(String(value)))
@@ -300,8 +307,7 @@ export function buildQueue(input: SourceSnapshot, pullStates: ReadonlyMap<string
 
   for (const card of cards.values()) {
     if (fresh(intentions) && (card.archived || card.in_trash || complete(word(card, 'Status')))) continue
-    const actions = prop(card, 'Will action')
-    let tags = (Array.isArray(actions) ? actions : [actions]).filter((a): a is string => typeof a === 'string' && !!a.trim() && !/^(none|no|false|n\/a|answered|resolved)$/i.test(a.trim()))
+    let tags = ownerActionTags(card)
     const owner = normalize(word(card, 'Owner') ?? '')
     // A mention in a title is not an owner request. Tags only create candidates.
     const waitingForWill = /\bWill\b/.test(word(card, 'Waiting For') ?? '')
@@ -330,7 +336,7 @@ export function buildQueue(input: SourceSnapshot, pullStates: ReadonlyMap<string
     if (ownerDecisions.has(card.id)) tagOnlyCandidates.add(item)
     if (!ownerDecisions.has(card.id) && (owner !== 'will' || !action)) {
       if (item.readiness === 'ready-now') tagOnlyCandidates.add(item)
-      lower(item, 'needs-readiness-verification', 'A Will action tag/owner alone does not establish a concrete owner-only next action')
+      lower(item, 'needs-readiness-verification', ownerActionNeedsVerification)
     }
     if (!merge && !strictlyNeedsWill(card) && tags.some(tag => !['decision'].includes(normalize(tag)))) {
       tagOnlyCandidates.delete(item)

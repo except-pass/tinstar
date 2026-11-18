@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
-import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, readFile, writeFile, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { CardContextReader } from '../cardContext'
@@ -14,6 +14,7 @@ import { preparationHistoryFixture } from '../../../../test-fixtures/reconciliat
 import { mainWaitCandidates } from '../waitingOnMain'
 import { validateDecisionPacket } from '../../../shared/decisionPacket'
 import { decisionMarker, receiptMarker } from '../workflowContent'
+import { buildQueue, ownerActionClearedReason, ownerActionNeedsVerification } from '../queue'
 
 const roots: string[] = [], servers: Server[] = []
 afterEach(async () => {
@@ -114,7 +115,7 @@ it.each(['Todo', 'Backlog', 'Archived', 'Done'])('defers open requests on %s car
     expect(queue.needsWill?.some(item => item.cardIds.includes(f.cardId))).toBe(false)
     expect(mainWaitCandidates(paused).items).not.toContainEqual(expect.objectContaining({ key: f.cardId }))
     expect(await prepare()).toMatchObject({ outcome: 'ineligible' })
-    await f.sources.decisionPackets.updatePolicy('f'.repeat(32), { expected_version: 0, values: { target_ready: 20, max_preparers: 4, automatic_replenishment: true } }, 'fixture-owner')
+    await f.sources.decisionPackets.updatePolicy('f'.repeat(32), { expected_version: 0, values: { low_water: 20, batch: 4, automatic_replenishment: true } }, 'fixture-owner')
     await f.sources.preparation.replenish()
     expect(f.posts).toHaveLength(1)
     expect(await f.sources.preparation.priorityCards()).not.toContain(f.cardId)
@@ -209,12 +210,90 @@ it('loads cold history for automatic admission only after replenishment is turne
   const before = reads.length
   await sources.preparation.replenish()
   expect(reads).toHaveLength(before); expect(posts).toEqual([])
-  await sources.decisionPackets.updatePolicy('f'.repeat(32), { expected_version: 0, values: { target_ready: 10, max_preparers: 3, automatic_replenishment: true } }, 'fixture-owner')
+  await sources.decisionPackets.updatePolicy('f'.repeat(32), { expected_version: 0, values: { low_water: 10, batch: 3, automatic_replenishment: true } }, 'fixture-owner')
   await sources.preparation.replenish()
   await loadedSnapshot(sources)
   await vi.waitFor(() => expect(posts).toHaveLength(1))
   expect(posts).toHaveLength(1)
   expect(reconcile).not.toHaveBeenCalled()
+}, 20_000)
+
+it('pushes the exact body decision behind a Will action tag once its future start clears', async () => {
+  let future = true
+  const f = await setup({ historySurface: 'body', wrapFetch: transport => async (input, init) => {
+    const response = await transport(input, init)
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/query') || path.includes('/v1/pages/')) {
+      const body = await response.json()
+      for (const page of body.results ?? [body]) {
+        page.properties['Next action'].rich_text = []
+        page.properties['First Mate tasks'].rich_text = []
+        page.properties['Start Date'] = { id: 'Start Date', type: 'date', date: future ? { start: '2099-01-01' } : null }
+      }
+      return Response.json(body)
+    }
+    if (!path.includes('/v1/blocks/')) return response
+    const body = await response.json()
+    const paragraph = body.results[0].paragraph.rich_text[0]
+    paragraph.plain_text = paragraph.plain_text.replace(/"source_request":\{[^}]+\},"source_question":"[^"]+","source_spawn_gen":"[^"]+",/, '')
+    return Response.json(body)
+  } })
+  // An unrelated or unavailable fleet source must not prevent a card-native
+  // request from being verified and posted using that card's own evidence.
+  await Promise.all(f.config.fleet.map(async home => {
+    if (home.home !== f.sourceRequest.home) return unlink(home.snapshotFile!)
+    const wire = JSON.parse(await readFile(home.snapshotFile!, 'utf8'))
+    await writeFile(home.snapshotFile!, JSON.stringify({ ...wire, tasks: [], backlog: { present: true, records: [] } }))
+  }))
+  const heldSnapshot = await f.sources.snapshot(true)
+  expect(buildQueue(heldSnapshot).items.find(item => item.cardIds.includes(f.cardId))).toMatchObject({ readiness: 'future-or-conditional' })
+  await f.sources.decisionPackets.updatePolicy('f'.repeat(32), { expected_version: 0, values: { low_water: 10, batch: 10, automatic_replenishment: true } }, 'fixture-owner')
+  await loadedSnapshot(f.sources)
+  await f.sources.preparation.replenish()
+  expect(f.posts).toEqual([])
+
+  future = false
+  const eligibleSnapshot = await f.sources.snapshot(true)
+  expect(buildQueue(eligibleSnapshot).items.find(item => item.cardIds.includes(f.cardId))).toMatchObject({
+    readiness: 'needs-readiness-verification', reasons: [ownerActionNeedsVerification],
+  })
+  await f.sources.preparation.replenish()
+  expect(f.posts).toMatchObject([{
+    card_url: `https://www.notion.so/${f.cardId}`,
+    source_question: f.sources.preparationEvidence(f.cardId).requests[0]!.question,
+    publish: { tool: 'publish_prepared_packet', job_id: expect.any(String) },
+  }])
+  const work = await f.sources.getWork({ card_id: f.cardId, details: true, refresh: false })
+  expect(work).toMatchObject({ context: { blocks: expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining(`"id":"${f.requestId}"`) })]) } })
+  expect(f.reconcile).not.toHaveBeenCalled()
+}, 20_000)
+
+it('stops preparing a retained request after both Will ownership and the action tag clear', async () => {
+  let completed = false
+  const f = await setup({ wrapFetch: transport => async (input, init) => {
+    const response = await transport(input, init)
+    const path = new URL(String(input)).pathname
+    if (!completed || (!path.endsWith('/query') && !path.includes('/v1/pages/'))) return response
+    const body = await response.json()
+    for (const page of body.results ?? [body]) {
+      page.properties.Owner.select.name = 'Firstmate'
+      page.properties['Will action'].multi_select = []
+    }
+    return Response.json(body)
+  } })
+  const input = { card_id: f.cardId, request_id: f.requestId, reason: 'Prepare existing request' }
+  const existing = await f.sources.preparation.prepareNow('fixture-owner', input)
+  expect(existing.outcome).toBe('dispatched')
+
+  completed = true
+  await f.sources.snapshot(true)
+  await f.sources.decisionPackets.updatePolicy('f'.repeat(32), { expected_version: 0, values: { low_water: 10, batch: 10, automatic_replenishment: true } }, 'fixture-owner')
+  await f.sources.preparation.replenish()
+  expect(f.sources.preparationEvidence(f.cardId)).toMatchObject({ owner_action_cleared: true, requests: [{ answered: false }] })
+  expect(await f.sources.preparation.prepareNow('fixture-owner', input)).toMatchObject({ outcome: 'ineligible', explanation: ownerActionClearedReason })
+  await f.sources.preparation.revalidate(f.cardId)
+  expect((await f.sources.preparation.status()).jobs).toEqual([expect.objectContaining({ id: existing.job_id, state: 'cancelled' })])
+  expect(f.posts).toHaveLength(1)
 }, 20_000)
 
 it('claims through MCP while cold history remains blocked and preserves Desk preparation requirements', async () => {
@@ -381,7 +460,7 @@ it('returns a 64-card snapshot under two seconds while shared capped history rea
     await sources.preparedReviews.snapshot()
     await sources.preparedReviews.snapshot()
     expect(details).toHaveBeenCalledTimes(2)
-    await sources.decisionPackets.updatePolicy('f'.repeat(32), { expected_version: 0, values: { target_ready: 10, max_preparers: 3, automatic_replenishment: true } }, 'fixture-owner')
+    await sources.decisionPackets.updatePolicy('f'.repeat(32), { expected_version: 0, values: { low_water: 10, batch: 3, automatic_replenishment: true } }, 'fixture-owner')
     await sources.preparation.replenish()
     expect(details).toHaveBeenCalledTimes(2)
     expect(posts).toEqual([])
@@ -521,7 +600,7 @@ it('keeps one published packet Ready through fresh property/history cycles witho
   packet.dependencies = request.dependencies.map(({ kind, key, revision }) => ({ kind, key, revision: revision! }))
   const published = await sources.preparation.publish({ job_id: job.job_id, operation_id: 'refresh-cycle-packet', packet })
   expect(published.ready).toBe(true)
-  await sources.decisionPackets.updatePolicy('f'.repeat(32), { expected_version: 0, values: { target_ready: 20, max_preparers: 4, automatic_replenishment: true } }, 'fixture-owner')
+  await sources.decisionPackets.updatePolicy('f'.repeat(32), { expected_version: 0, values: { low_water: 20, batch: 4, automatic_replenishment: true } }, 'fixture-owner')
   const initialPropertyReads = reads.filter(read => read.path === `/v1/pages/${cardId}`).length
   for (let cycle = 0; cycle < 5; cycle++) {
     time += 16_000
@@ -537,6 +616,7 @@ it('keeps one published packet Ready through fresh property/history cycles witho
   vi.setSystemTime(time)
   await sources.preparation.replenish()
   await loadedSnapshot(sources)
+  await sources.preparation.replenish()
   expect((await sources.preparedReviews.snapshot()).ready).toEqual([])
   expect((await sources.decisionPackets.read(published.packet_id, sources.preparationEvidence(cardId)))!.reasons.join(' ')).toContain('Dependency changed')
   expect((await sources.preparation.status()).jobs.find(row => row.id === job.job_id)).toMatchObject({ state: 'superseded', published_at: expect.any(String), readiness: { ready: false } })
@@ -544,7 +624,7 @@ it('keeps one published packet Ready through fresh property/history cycles witho
   vi.useRealTimers()
 }, 60_000)
 
-it.each(['properties', 'comments', 'body'] as const)('retains Ready through transient %s renewal failures, then blocks past the bound with the source reason', async failure => {
+it.each(['properties', 'comments', 'body'] as const)('keeps Ready through slow %s renewals and reports the source failure', async failure => {
   let unavailable = false
   let time = Date.now()
   vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(time)
@@ -568,10 +648,10 @@ it.each(['properties', 'comments', 'body'] as const)('retains Ready through tran
     await loadedSnapshot(sources)
   }
   const snapshot = await sources.preparedReviews.snapshot()
-  expect(snapshot.ready).toEqual([])
+  expect(snapshot.ready).toEqual([expect.objectContaining({ id: published.packet_id })])
   expect(snapshot.source_failures).toContainEqual({ card_id: cardId, reasons: expect.arrayContaining([expect.stringContaining('HTTP 503')]) })
   expect(snapshot.history).toContainEqual(expect.objectContaining({ card_id: cardId, state: 'unavailable', message: expect.any(String) }))
-  expect((await sources.preparation.status()).jobs[0]).toMatchObject({ state: 'published', published_at: expect.any(String), readiness: { ready: false } })
+  expect((await sources.preparation.status()).jobs[0]).toMatchObject({ state: 'published', published_at: expect.any(String), readiness: { ready: true } })
   expect(posts).toHaveLength(1)
   unavailable = false
   await sources.preparation.prepareNow('fixture-owner', { card_id: cardId, request_id: requestId, reason: 'Explicit recovery after outage' })
@@ -600,7 +680,7 @@ it.each(['with receipt', 'without receipt'] as const)('registers a later structu
   const snapshot = await loadedSnapshot(sources)
   expect(sources.preparationEvidence(cardId).requests[0]!.answered).toBe(true)
   expect(snapshot).toMatchObject({ counts: { requests: 0, ready: 0, to_prepare: 0 }, ready: [], pending: [] })
-  await sources.decisionPackets.updatePolicy('f'.repeat(32), { expected_version: 0, values: { target_ready: 20, max_preparers: 4, automatic_replenishment: true } }, 'fixture-owner')
+  await sources.decisionPackets.updatePolicy('f'.repeat(32), { expected_version: 0, values: { low_water: 20, batch: 4, automatic_replenishment: true } }, 'fixture-owner')
   await sources.preparation.replenish()
   expect(await sources.preparation.prepareNow('fixture-owner', { card_id: cardId, request_id: requestId, reason: 'Do not repeat this answer' })).toMatchObject({ outcome: 'ineligible' })
   const session = await sources.preparedReviews.create('fixture-owner', { operation_id: 'answered-review-session', label: 'Answered source proof' })
@@ -704,7 +784,7 @@ it.each(['answer', 'card'] as const)('drops Ready for a positively observed %s c
   expect(f.posts).toHaveLength(1)
 }, 20_000)
 
-it('bounds retention while a renewal is still in flight', async () => {
+it('keeps a packet leasable while a renewal arrives after the old deadline', async () => {
   let time = Date.now(), delayed = false, release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
   vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(time)
@@ -721,10 +801,14 @@ it('bounds retention while a renewal is still in flight', async () => {
     expect((await f.sources.preparedReviews.snapshot()).ready).toHaveLength(1)
     time += 180_000; vi.setSystemTime(time)
     const snapshot = await f.sources.preparedReviews.snapshot()
-    expect(snapshot.ready).toEqual([])
-    expect(snapshot.source_failures).toContainEqual({ card_id: f.cardId, reasons: expect.arrayContaining(['Source renewal exceeded the last-good evidence deadline.']) })
+    expect(snapshot.ready).toHaveLength(1)
+    expect(snapshot.history).toContainEqual(expect.objectContaining({ card_id: f.cardId, state: 'loading' }))
+    const claim = await f.sources.preparedReviews.claim('fixture-owner', 'Fixture owner', { operation_id: 'claim-past-renewal-deadline' })
+    expect(claim).toMatchObject({ outcome: 'claimed', lease: { card_id: f.cardId } })
+    await f.sources.preparedReviews.release('fixture-owner', 'Fixture owner', { operation_id: 'release-past-renewal-deadline', lease_token: claim.lease_token })
   } finally {
     delayed = false; release()
-    await loadedSnapshot(f.sources)
   }
+  expect((await loadedSnapshot(f.sources)).ready).toHaveLength(1)
+  expect(f.posts).toHaveLength(1)
 }, 20_000)

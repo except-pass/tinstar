@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import { bindingMeaning, decisionMeaning, decisionPacketSchema, decisionPacketReady, defaultDecisionPolicy, decisionPolicyUpdateSchema, dependencyIdentity, validateDecisionPacket,
+import { bindingMeaning, decisionMeaning, decisionPacketSchema, decisionPacketReady, decisionPacketSourceChanges, defaultDecisionPolicy, decisionPolicyUpdateSchema, dependencyIdentity, validateDecisionPacket,
   decisionPolicyValuesSchema, type DecisionPacket, type DecisionEvidence, type DecisionPacketValidation, type DecisionDependency } from '../../shared/decisionPacket'
 import { requestAnchor } from '../../shared/deskSource'
 import { CardLeases } from './cardLeases'
@@ -54,16 +54,21 @@ export class DecisionPackets {
   }
   private attest(db: DatabaseSync, id: string, packet: DecisionPacket, evidence: DecisionEvidence, actor: string, hasJob = true) {
     const validation = validateDecisionPacket(packet, evidence, this.now())
-    if (!hasJob) validation.reasons.push(commentJobRequired)
+    const changes = decisionPacketSourceChanges(packet, evidence)
+    if (!hasJob) changes.push(commentJobRequired)
     // A cache read predating a known semantic change cannot resurrect the old
     // packet. Expired evidence may be re-observed with unchanged meaning.
     for (const dependency of packet.dependencies) {
       const known = db.prepare('SELECT revision,invalidated_at FROM decision_dependency_changes WHERE kind = ? AND dependency_key = ?').get(dependency.kind, dependency.key) as { revision: string | null; invalidated_at: string } | undefined
-      if (known?.revision && known.revision !== dependency.revision) validation.reasons.push(`A newer dependency revision is known: ${dependencyIdentity(dependency)}`)
+      if (known?.revision && known.revision !== dependency.revision) changes.push(`A newer dependency revision is known: ${dependencyIdentity(dependency)}`)
       const current = evidence.requests.flatMap(request => request.dependencies).find(current => dependencyIdentity(current) === dependencyIdentity(dependency))
-      if (known && !known.revision && (!current?.observed_at || Date.parse(current.observed_at) <= Date.parse(known.invalidated_at))) validation.reasons.push(`Dependency needs re-observation after invalidation: ${dependencyIdentity(dependency)}`)
+      if (known && !known.revision && (!current?.observed_at || Date.parse(current.observed_at) <= Date.parse(known.invalidated_at))) changes.push(`Dependency needs re-observation after invalidation: ${dependencyIdentity(dependency)}`)
     }
+    validation.reasons = [...new Set([...validation.reasons, ...changes])]
     if (validation.reasons.length) { validation.valid = false; validation.valid_until = null }
+    // A failed renewal or submit-time source read never overwrites the
+    // successful attestation unless it actually saw a change.
+    if (!validation.valid && !changes.length && this.latestValidation(db, id)?.valid) return validation
     const sequence = this.event(db, id, 'validation', actor, { valid: validation.valid, reasons: validation.reasons, valid_until: validation.valid_until })
     const coverage = evidence.requests.flatMap(request => request.dependencies).map(({ kind, key, status, coverage, observed_at, expires_at, renewal_until }) => ({ kind, key, status, coverage, observed_at, expires_at, renewal_until }))
     db.prepare('INSERT INTO decision_packet_validations VALUES(?,?,?,?,?,?)').run(sequence, id, Number(validation.valid), validation.valid_until, JSON.stringify(validation.reasons), JSON.stringify(coverage))
@@ -112,7 +117,7 @@ export class DecisionPackets {
   }
   /** A changed dependency only invalidates packets that actually relied on its
    * old meaning. Timestamps/collector ordering are not change triggers. */
-  async invalidate(dependency: Pick<DecisionDependency, 'kind' | 'key'>, revision: string | null, cause: 'changed-request' | 'source-closure' | 'conflicting-answer' | 'pr-head' | 'critical-worker-state' | 'expired-evidence', actor: string) {
+  async invalidate(dependency: Pick<DecisionDependency, 'kind' | 'key'>, revision: string | null, cause: 'changed-request' | 'source-closure' | 'conflicting-answer' | 'pr-head' | 'critical-worker-state', actor: string) {
     await this.initialize()
     return this.leases.writeStorage(db => {
       db.prepare('INSERT OR REPLACE INTO decision_dependency_changes VALUES(?,?,?,?)').run(dependency.kind, dependency.key, revision, new Date(this.now()).toISOString())
@@ -122,9 +127,9 @@ export class DecisionPackets {
       return ids
     })
   }
-  async read(id: string, evidence?: DecisionEvidence) {
+  async read(id: string, evidence?: DecisionEvidence, mode: 'retained' | 'fresh' = 'retained') {
     await this.initialize()
-    return this.leases.readStorage(db => this.readInStorage(db, id, evidence))
+    return this.leases.readStorage(db => this.readInStorage(db, id, evidence, mode))
   }
   hasPublicationJob(db: DatabaseSync, stored: Pick<StoredDecisionPacket, 'id' | 'prepared_by' | 'packet'>): boolean {
     if (stored.prepared_by !== commentPacketActor) return true
@@ -134,7 +139,7 @@ export class DecisionPackets {
     return !!db.prepare('SELECT 1 FROM decision_prep_jobs WHERE id = ? AND card_id = ? AND request_id = ? AND source_revision = ?')
       .get(event.job, binding.card_id, binding.request_id, binding.source_revision)
   }
-  readInStorage(db: DatabaseSync, id: string, evidence?: DecisionEvidence) {
+  readInStorage(db: DatabaseSync, id: string, evidence?: DecisionEvidence, mode: 'retained' | 'fresh' = 'retained') {
       const row = db.prepare('SELECT * FROM decision_packets WHERE id = ?').get(id) as PacketRow | undefined
       if (!row) return null
       const stored = unpack(row), attestation = this.latestValidation(db, id)
@@ -142,20 +147,24 @@ export class DecisionPackets {
       // same request back in the ready buffer.
       const latest = db.prepare('SELECT id FROM decision_packets WHERE source_key = (SELECT source_key FROM decision_packets WHERE id = ?) ORDER BY version DESC LIMIT 1').get(id) as { id: string }
       const lease = db.prepare('SELECT caller,expires FROM leases WHERE card = ?').get(stored.packet.binding.card_id) as { caller: string | null; expires: number } | undefined
-      const current = evidence ? validateDecisionPacket(stored.packet, evidence, this.now()) : { valid: false, reasons: ['Current source evidence not supplied'], valid_until: null }
+      const current = evidence && mode === 'fresh' ? validateDecisionPacket(stored.packet, evidence, this.now()) : null
+      const changes = evidence ? decisionPacketSourceChanges(stored.packet, evidence) : ['Current source evidence not supplied']
       const withdrawn = !!db.prepare("SELECT 1 FROM decision_packet_events WHERE packet_id = ? AND type IN ('research-requested','answer-confirmed') LIMIT 1").get(id)
       const hasJob = this.hasPublicationJob(db, stored)
-      const validation: DecisionPacketValidation = { valid: hasJob && !!attestation?.valid && current.valid && latest.id === id && !withdrawn,
-        reasons: [...(attestation?.reasons ?? ['Packet has not been validated']), ...current.reasons, ...(hasJob ? [] : [commentJobRequired]), ...(latest.id !== id ? ['Packet is superseded'] : []), ...(withdrawn ? ['Packet withdrawn for research or durably answered'] : [])],
-        // Attestation fixes packet meaning; current observations own freshness.
-        // Its old deadline must not expire an unchanged, renewed dependency.
-        valid_until: attestation?.valid ? current.valid_until : null }
+      const reasons = [...new Set([...(attestation?.reasons ?? ['Packet has not been validated']), ...changes, ...current?.reasons ?? [],
+        ...(hasJob ? [] : [commentJobRequired]), ...(latest.id !== id ? ['Packet is superseded'] : []), ...(withdrawn ? ['Packet withdrawn for research or durably answered'] : [])])]
+      const validation: DecisionPacketValidation = { valid: hasJob && !!attestation?.valid && !reasons.length,
+        reasons, valid_until: current?.valid_until ?? null }
       const pending = this.pendingAnswerInStorage(db, id)
-      return { ...stored, validation, ...decisionPacketReady(validation, (!!lease?.caller && lease.expires > this.now()) || this.leases.reviewReservedInStorage(db, stored.packet.binding.card_id) || pending, this.now()) }
+      return { ...stored, validation, ...decisionPacketReady(validation, (!!lease?.caller && lease.expires > this.now()) || this.leases.reviewReservedInStorage(db, stored.packet.binding.card_id) || pending) }
   }
   pendingAnswerInStorage(db: DatabaseSync, id: string) {
     const event = db.prepare("SELECT detail FROM decision_packet_events WHERE packet_id = ? AND type = 'answer-attempt' ORDER BY sequence DESC LIMIT 1").get(id) as { detail: string } | undefined
     return event ? ['saving', 'save-unconfirmed', 'blocked-recovery'].includes(JSON.parse(event.detail).state) : false
+  }
+  recordedAnswerInStorage(db: DatabaseSync, scope: string, card: string, requestId: string) {
+    return !!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'decision_desk_confirmed_answers'").get() &&
+      !!db.prepare('SELECT 1 FROM decision_desk_confirmed_answers WHERE scope = ? AND card = ? AND request_id = ? LIMIT 1').get(scope, card, requestId)
   }
   async ids(limit = 50) {
     await this.initialize()
@@ -169,7 +178,12 @@ export class DecisionPackets {
     db.prepare('INSERT OR IGNORE INTO decision_desk_policy VALUES(?,0,?,NULL,NULL)').run(scope, JSON.stringify(defaultDecisionPolicy))
     const row = db.prepare('SELECT * FROM decision_desk_policy WHERE scope = ?').get(scope) as { scope: string; version: number; body: string; updated_by: string | null; updated_at: string | null }
     const { body, ...metadata } = row
-    let values = decisionPolicyValuesSchema.parse(JSON.parse(body))
+    const stored = JSON.parse(body)
+    // The old target and concurrency cap represented a different refill policy.
+    // Existing boards start at the new defaults and keep their saved on/off choice.
+    let values = decisionPolicyValuesSchema.parse('target_ready' in stored
+      ? { ...defaultDecisionPolicy, automatic_replenishment: stored.automatic_replenishment }
+      : stored)
     // P1 inserted replenishment ON. That row must not dispatch after this step
     // ships. One audit marks the cutover; only a later explicit save turns it on.
     const shipped = (db.prepare("SELECT detail FROM decision_packet_events WHERE type = 'policy'").all() as Array<{ detail: string }>).some(event => {

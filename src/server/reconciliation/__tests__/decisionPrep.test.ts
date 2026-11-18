@@ -54,7 +54,7 @@ async function harness(options: { configured?: boolean; coverage?: 'complete' | 
   const leases = new CardLeases(root, () => now)
   const packets = new DecisionPackets(leases, () => now)
   const prep = new DecisionPreparation(packets, 'board', { candidates: () => rows, coverage: () => coverage }, card => card === secondId ? { ...fixture.evidence, card_id: secondId, requests: fixture.evidence.requests.map(request => ({ ...request, binding: request.binding ? { ...second.binding } : null })) } : fixture.evidence, async name => name === prepSecretName ? bundle : null, () => now)
-  return { root, fixture, second, secondId, rows, posts, key, packets, leases, prep, setCoverage: (value: 'complete' | 'unknown') => { coverage = value }, turnOn: (target = 10, workers = 3) => packets.updatePolicy('board', { expected_version: 0, values: { target_ready: target, max_preparers: workers, automatic_replenishment: true } }, 'Will') }
+  return { root, fixture, second, secondId, rows, posts, key, packets, leases, prep, setCoverage: (value: 'complete' | 'unknown') => { coverage = value }, turnOn: (low_water = 10, batch = 10) => packets.updatePolicy('board', { expected_version: 0, values: { low_water, batch, automatic_replenishment: true } }, 'Will') }
 }
 
 async function connectPreparer(root: string, leases: CardLeases, prep: DecisionPreparation) {
@@ -133,25 +133,86 @@ it('posts one job per eligible decision, dedupes the revision, and skips leased,
   expect(posts).toHaveLength(1)
 })
 
-it('fills only below the ready target and stops at the preparer cap', async () => {
-  const { prep, posts, packets, fixture, secondId, turnOn } = await harness()
-  await packets.publish(fixture.packet, fixture.evidence, 'fixture', 'already-ready')
-  await turnOn(1, 3)
-  await prep.replenish()
-  expect(posts).toEqual([])
-  await packets.updatePolicy('board', { expected_version: 1, values: { target_ready: 2, max_preparers: 1, automatic_replenishment: true } }, 'Will')
+it('pushes full batches at 9 leasable cards, skips at 10, and does not count jobs as Ready', async () => {
+  const { fixture, packets, leases, turnOn } = await harness()
+  const sources = Array.from({ length: 32 }, (_, index) => {
+    const cardId = (index + 1).toString(16).padStart(32, '0')
+    const requestId = `request-${index}`
+    return JSON.parse(JSON.stringify({ packet: fixture.packet, evidence: fixture.evidence })
+      .replaceAll(fixture.cardId, cardId).replaceAll(fixture.packet.binding.request_id, requestId)) as Pick<typeof fixture, 'packet' | 'evidence'>
+  })
+  const rows = sources.map(({ packet }, rank) => candidate(packet, { rank }))
+  const posts: Array<{ card_url: string; publish: { job_id: string } }> = []
+  const prep = new DecisionPreparation(packets, 'board', { candidates: () => rows, coverage: () => 'complete' },
+    id => sources.find(source => source.evidence.card_id === id)!.evidence,
+    async () => JSON.stringify({ url: 'https://prep.example/job', key: 'test' }), () => now,
+    async (_url, init) => { posts.push(JSON.parse(init!.body as string)); return new Response(null, { status: 202 }) })
+  for (const [index, { packet, evidence }] of sources.slice(0, 10).entries()) {
+    await packets.publish(packet, evidence, 'fixture', `seed-${index}`)
+  }
+  await turnOn()
+  const { card_id, request_id } = rows.at(-1)!
+  await prep.prepareNow('Will', { card_id, request_id, reason: 'Independent manual job' })
   await prep.replenish()
   expect(posts).toHaveLength(1)
-  expect(posts[0]!.body).toMatchObject({ card_url: `https://www.notion.so/${secondId}` })
+  expect((await prep.status()).refill_pass).toMatchObject({ ready: 10, inflight: 1, outcome: 'depth-met' })
+
+  await leases.claim([rows[0]!.card_id], 'reviewer', 'Reviewer', 'lease-one-ready-card')
+  await Promise.all([prep.replenish(), prep.replenish(), prep.replenish()])
+  expect(posts.slice(1).map(post => post.card_url)).toEqual(rows.slice(10, 20).map(row => row.card_url))
+  expect((await prep.status()).refill_pass).toMatchObject({ ready: 9, inflight: 11, outcome: 'batch-in-flight' })
+  for (const [index, post] of posts.slice(1).entries()) {
+    expect(await prep.publish({ job_id: post.publish.job_id, operation_id: `batch-${index}`, packet: sources[index + 10]!.packet })).toMatchObject({ ready: true })
+  }
+  await prep.replenish()
+  expect((await prep.status()).refill_pass).toMatchObject({ ready: 19, outcome: 'depth-met' })
+
+  for (const { evidence } of sources.slice(1, 10)) evidence.requests[0]!.answered = true
+  await prep.replenish()
+  expect(posts).toHaveLength(11)
+  sources[10]!.evidence.requests[0]!.answered = true
+  await prep.replenish()
+  expect(posts.slice(11).map(post => post.card_url)).toEqual(rows.slice(20, 30).map(row => row.card_url))
+})
+
+it('suppresses a recorded answer even with stale candidate flags and a new source revision', async () => {
+  const { prep, rows, posts, fixture, packets, leases, turnOn } = await harness()
+  rows.splice(1)
+  await packets.initialize()
+  await leases.writeStorage(db => {
+    db.exec('CREATE TABLE decision_desk_confirmed_answers (scope TEXT, card TEXT, request_id TEXT, source_revision TEXT)')
+    db.prepare('INSERT INTO decision_desk_confirmed_answers VALUES (?,?,?,?)').run('board', fixture.cardId, rows[0]!.request_id, 'previous-revision')
+  })
+  await turnOn()
+  await prep.replenish()
+  expect(await prep.prepareNow('Will', { card_id: fixture.cardId, request_id: rows[0]!.request_id, reason: 'Answer is already saved' }))
+    .toMatchObject({ outcome: 'ineligible', explanation: 'This source request already has an answer.' })
+  expect(posts).toEqual([])
+})
+
+it('does not replace completed jobs in the same batch while Ready is still below the floor', async () => {
+  const { prep, rows, posts, fixture, turnOn } = await harness()
+  const available = rows.pop()!
+  await turnOn(3, 2)
+  await prep.replenish()
+  expect(posts).toHaveLength(1)
+  rows.push(available, { ...available, card_id: 'c'.repeat(32), request_id: 'next-refill', rank: 2 })
+  await prep.replenish()
+  expect(posts).toHaveLength(2)
+  const first = (await prep.status()).jobs.find(job => job.card_id === fixture.cardId)!
+  expect(await prep.publish({ job_id: first.id, operation_id: 'first-of-two', packet: fixture.packet })).toMatchObject({ ready: true })
+  await prep.replenish()
+  expect((await prep.status()).refill_pass).toMatchObject({ ready: 1, inflight: 1, outcome: 'batch-in-flight' })
+  expect(posts).toHaveLength(2)
 })
 
 it('prepare now dispatches one audited job while automatic replenishment is off', async () => {
   const { prep, posts, packets, fixture, setCoverage } = await harness()
   setCoverage('unknown')
-  await packets.updatePolicy('board', { expected_version: 0, values: { target_ready: 10, max_preparers: 3, automatic_replenishment: true } }, 'Will')
+  await packets.updatePolicy('board', { expected_version: 0, values: { low_water: 10, batch: 3, automatic_replenishment: true } }, 'Will')
   await prep.replenish()
   expect(posts).toEqual([])
-  await packets.updatePolicy('board', { expected_version: 1, values: { target_ready: 10, max_preparers: 3, automatic_replenishment: false } }, 'Will')
+  await packets.updatePolicy('board', { expected_version: 1, values: { low_water: 10, batch: 3, automatic_replenishment: false } }, 'Will')
   const prepared = await prep.prepareNow('Will', { card_id: fixture.cardId, request_id: fixture.packet.binding.request_id, reason: 'Exercise one decision' })
   expect(prepared).toMatchObject({ outcome: 'dispatched', state: 'dispatched' })
   expect(posts).toHaveLength(1)
@@ -393,7 +454,7 @@ it('does not dispatch an unchanged successful packet again just because its atte
   expect(await packets.read(stored.packet_id, fixture.evidence)).toMatchObject({ ready: true })
 })
 
-it('reports coverage, exact-source exhaustion, leases, eligibility and capacity with actual counts', async () => {
+it('reports coverage, exact-source exhaustion, leases, eligibility and outstanding refill batches', async () => {
   const { prep, rows, turnOn, setCoverage, leases, fixture } = await harness()
   await turnOn(20, 1)
   setCoverage('unknown')
@@ -403,15 +464,15 @@ it('reports coverage, exact-source exhaustion, leases, eligibility and capacity 
   await leases.claim([fixture.cardId], 'reviewer', 'Reviewer', 'refill-lease')
   rows[1]!.card_status = 'Todo'
   await prep.replenish()
-  expect((await prep.status()).refill_pass).toMatchObject({ outcome: 'no-admissible-work', candidates: 2, cards: 2, free_slots: 1,
+  expect((await prep.status()).refill_pass).toMatchObject({ outcome: 'no-admissible-work', candidates: 2, cards: 2, batch: 1,
     rejections: expect.arrayContaining([expect.objectContaining({ outcome: 'ineligible', count: 1, explanation: expect.stringContaining('reviewer') }), expect.objectContaining({ outcome: 'ineligible', count: 1, explanation: expect.stringContaining('Todo') })]) })
   rows[0]!.leased = false
   rows[1]!.card_status = 'Waiting For'
   await prep.replenish()
-  expect((await prep.status()).refill_pass).toMatchObject({ outcome: 'dispatched', admitted: 1, inflight: 1, free_slots: 0 })
+  expect((await prep.status()).refill_pass).toMatchObject({ outcome: 'dispatched', admitted: 1, inflight: 1 })
   rows[0]!.card_id = 'c'.repeat(32)
   await prep.replenish()
-  expect((await prep.status()).refill_pass?.rejections).toContainEqual(expect.objectContaining({ outcome: 'at-capacity', count: 1 }))
+  expect((await prep.status()).refill_pass).toMatchObject({ outcome: 'batch-in-flight', admitted: 0, inflight: 1 })
 })
 
 it('separates source failures and unknown demand from webhook failures and proven exhaustion', async () => {
@@ -445,7 +506,7 @@ it('recovers a legacy published job mislabeled failed from its actual successful
   })
   now += 11 * 60_000
   const restarted = new DecisionPreparation(packets, 'board', { candidates: () => [], coverage: () => 'complete' }, () => fixture.evidence, async () => null, () => now)
-  expect((await restarted.status()).jobs[0]).toMatchObject({ state: 'published', published_at: publishedAt, readiness: { ready: false } })
+  expect((await restarted.status()).jobs[0]).toMatchObject({ state: 'published', published_at: publishedAt, readiness: { ready: true } })
 })
 
 it.each(['failed', 'blocked', 'published', 'withdrawn', 'imported-withdrawn'] as const)('retries only unsuccessful or withdrawn %s research after restart', async state => {
@@ -466,7 +527,7 @@ it.each(['failed', 'blocked', 'published', 'withdrawn', 'imported-withdrawn'] as
   const restarted = new DecisionPreparation(packets, 'board', { candidates: () => rows.slice(0, 1), coverage: () => 'complete' }, () => fixture.evidence,
     async () => JSON.stringify({ url: 'http://127.0.0.1/unused', key: 'test' }), () => now, async () => { dispatches++; return new Response('', { status: 202 }) })
   const result = await restarted.prepareNow('Will', request)
-  expect(result.outcome).toBe(state === 'published' ? 'already-prepared' : 'dispatched')
+  expect(result.outcome).toBe(state === 'published' ? 'already-ready' : 'dispatched')
   expect(dispatches).toBe(state === 'published' ? 0 : 1)
   if (state !== 'published') {
     expect(result.job_id).not.toBe(first.job_id)
@@ -530,5 +591,5 @@ it.each(['changed', 'added', 'removed', 'reordered'].flatMap(change => [false, t
     const packet = { ...fixture.packet, dependencies: dependencies.map(({ kind, key, revision }) => ({ kind, key, revision: revision! })) }
     expect(await prep.publish({ job_id: second.id, operation_id: 'dependency-replacement', packet })).toMatchObject({ ready: true })
   }
-  expect((await packets.readPolicy('board')).values.max_preparers).toBe(4)
+  expect((await packets.readPolicy('board')).values.batch).toBe(4)
 })

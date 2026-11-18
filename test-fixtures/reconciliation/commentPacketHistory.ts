@@ -44,7 +44,7 @@ export async function commentPacketHistoryFixture(root: string, options: { answe
   }
   if (options.prepare !== false && !options.answered && !options.jobIds) {
     if (fixture.cardIds.length > 3) await sources.decisionPackets.updatePolicy('f'.repeat(32), {
-      expected_version: 0, values: { target_ready: 10, max_preparers: 8, automatic_replenishment: false },
+      expected_version: 0, values: { low_water: 10, batch: 10, automatic_replenishment: false },
     }, 'fixture-owner')
     for (const id of fixture.cardIds) {
       const job = await prepare(id)

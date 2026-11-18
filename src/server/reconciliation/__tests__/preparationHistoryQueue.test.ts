@@ -130,5 +130,5 @@ it.each(['body', 'comments'] as const)('retains positive %s records across alter
   expect(queue.renewalUntil('card')).toBe(new Date(start + 210_000).toISOString())
   vi.setSystemTime(start + 210_000)
   expect(queue.renewalUntil('card')).toBeNull()
-  expect(queue.evidenceHistory('card')).toEqual(reader.cachedDecisionHistory('card'))
+  expect(queue.evidenceHistory('card')).toEqual(retained)
 })

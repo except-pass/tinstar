@@ -1,8 +1,8 @@
 import { decisionHistoryDeadlineMs, type CardContextReader } from './cardContext'
 import type { CachedDecisionHistory } from './decisionEvidence'
 
-// Three minutes beyond the last complete horizon bridges slow reads and the
-// 30s/60s retry backoff, without leaving Ready alive through a source outage.
+// Three minutes beyond the last complete horizon bridges paced source reads
+// for strict validation. Retained review eligibility does not use this limit.
 export const decisionRenewalGraceMs = 180_000
 
 /** One shared queue for display and admission. Two card reads at a time also
@@ -60,7 +60,8 @@ export class PreparationHistory {
    * but merge positive new records so an observed answer/change still wins. */
   evidenceHistory(id: string) {
     const current = this.reader.cachedDecisionHistory(id), previous = this.complete.get(id)
-    if (!current || !previous || !this.renewalUntil(id) || current.context.outcome === 'available' && current.context.commentsOutcome === 'available') return current
+    if (!current) return previous
+    if (!previous || current.context.outcome === 'available' && current.context.commentsOutcome === 'available') return current
     const blocks = new Map(previous.context.blocks.map(block => [block.id, block]))
     for (const block of current.context.blocks) blocks.set(block.id, block)
     const retained = { ...previous, context: { ...previous.context, blocks: [...blocks.values()] } }
@@ -73,7 +74,7 @@ export class PreparationHistory {
     const fresh = history && Date.parse(history.expires_at) > Date.now()
     const available = !failure && fresh && history.context.outcome === 'available' && history.context.commentsOutcome === 'available'
     return { card_id: id, state: this.pending.has(id) ? 'loading' as const : available ? 'available' as const : 'unavailable' as const,
-      message: failure?.message ?? (this.pending.has(id) && this.complete.has(id) && !this.renewalUntil(id) ? 'Source renewal exceeded the last-good evidence deadline.' : null),
+      message: failure?.message ?? null,
       retry_at: available || !failure ? null : new Date(failure.retryAt).toISOString(),
       observed_at: history?.observed_at ?? null, expires_at: history?.expires_at ?? null }
   }
@@ -102,6 +103,11 @@ export class PreparationHistory {
       })
       await Promise.race([deadline, Promise.all([this.readProperties(id, attempt.signal), this.reader.decisionDetails(id, true, attempt.signal)])])
       const history = this.reader.cachedDecisionHistory(id)
+      if (history?.context.outcome !== 'available' || history.context.commentsOutcome !== 'available') {
+        // Persist any positive answer or card change before the next read.
+        this.evidenceHistory(id)
+        await this.onRead(id)
+      }
       if (history?.context.commentsOutcome !== 'available') throw new Error(`Decision comment history is incomplete. ${history?.context.omissions ?? ''}`.trim())
       if (history.context.outcome !== 'available') throw new Error(`Decision body history is incomplete. ${history.context.omissions ?? ''}`.trim())
       // A paced complete read can outlive its ordinary horizon. Preserve its

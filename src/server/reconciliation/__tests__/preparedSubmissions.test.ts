@@ -65,17 +65,18 @@ it('rejects invented request/option ids, wrong packet versions and unauthorized 
   expect(f.fixture.writes).toHaveLength(0)
 })
 
-it.each(['request', 'worker', 'source-unavailable'] as const)('blocks changed %s evidence at submit, preserves selection and lease', async kind => {
+it.each(['request', 'worker', 'source-unavailable', 'late-renewal'] as const)('blocks changed or stale %s evidence at submit, preserves selection and lease', async kind => {
   const f = await setup()
   const source = { ...f.backend.source, evidence: async (...args: Parameters<typeof f.backend.source.evidence>) => {
     const e = await f.backend.source.evidence(...args)
     if (kind === 'request') e.requests[0]!.binding!.source_revision = 'new-source-revision'
     else if (kind === 'source-unavailable') e.reasons.push('Source incomplete')
+    else if (kind === 'late-renewal') e.requests[0]!.dependencies[0]!.expires_at = new Date(0).toISOString()
     else e.requests[0]!.dependencies.find(dep => dep.kind === 'worker')!.revision = 'new-material-state'
     return e
   } }
   const result = await new PreparedSubmissions(f.backend.reviews, source).submit('owner', 'Reviewer', 'owner-actor', f.input)
-  expect(result).toMatchObject({ outcome: kind === 'source-unavailable' ? 'source-unavailable' : 'packet-invalidated', selection: { option_id: 'preview' } })
+  expect(result).toMatchObject({ outcome: kind === 'source-unavailable' || kind === 'late-renewal' ? 'source-unavailable' : 'packet-invalidated', selection: { option_id: 'preview' } })
   expect(f.backend.leases.status(f.claim.lease!.card_id)).toBeTruthy()
   expect(f.fixture.writes).toHaveLength(0)
 })

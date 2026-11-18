@@ -51,7 +51,8 @@ it('reports cached source/history gaps as unavailable totals and precise failure
   root = await mkdtemp(join(tmpdir(), 'desk-snapshot-'))
   const fixture = decisionSubmitFixture(1), backend = await fixture.build(root)
   fixture.fixtures[0]!.evidence.reasons = ['Complete cached decision history is unavailable']
+  fixture.fixtures[0]!.evidence.history_complete = false
   fixture.fixtures[0]!.evidence.requests = []
-  expect(await backend.reviews.snapshot()).toMatchObject({ coverage: 'unknown', counts: { ready: null, leased: null, preparing: 0, to_prepare: null, requests: null }, source_failures: [{ card_id: fixture.fixtures[0]!.cardId, reasons: ['Complete cached decision history is unavailable'] }] })
+  expect(await backend.reviews.snapshot()).toMatchObject({ coverage: 'unknown', counts: { ready: 1, leased: null, preparing: 0, to_prepare: null, requests: null }, source_failures: [{ card_id: fixture.fixtures[0]!.cardId, reasons: ['Complete cached decision history is unavailable'] }] })
   expect(fixture.writes).toEqual([])
 })

@@ -44,11 +44,11 @@ export const decisionPacketSchema = z.object({
   if (new Set(keys).size !== keys.length) ctx.addIssue({ code: 'custom', path: ['dependencies'], message: 'Dependency identities must be unique' })
 })
 export type DecisionPacket = z.infer<typeof decisionPacketSchema>
-export const decisionPolicyValuesSchema = z.object({ target_ready: z.number().int().min(1).max(30), max_preparers: z.number().int().min(1).max(8), automatic_replenishment: z.boolean() }).strict()
+export const decisionPolicyValuesSchema = z.object({ low_water: z.number().int().min(1).max(30), batch: z.number().int().min(1).max(30), automatic_replenishment: z.boolean() }).strict()
 export const decisionPolicyUpdateSchema = z.object({ expected_version: z.number().int().nonnegative(), values: decisionPolicyValuesSchema }).strict()
 /** Replenishment stays off until Preparation saves it on. That visible control is
  * the only switch, so a deploy does not post jobs before the owner turns it on. */
-export const defaultDecisionPolicy = { target_ready: 10, max_preparers: 3, automatic_replenishment: false } as const
+export const defaultDecisionPolicy = { low_water: 10, batch: 10, automatic_replenishment: false } as const
 
 /** Canonicalize object/set ordering and line endings, not timestamps or text
  * meaning. Call sites explicitly choose which fields are semantic. */
@@ -67,13 +67,55 @@ export const bindingMeaning = (binding: DecisionPacketBinding) => decisionMeanin
 export interface DecisionRequestEvidence {
   binding: DecisionPacketBinding | null; question: string | null
   dependencies: DecisionDependencyObservation[]; reasons: string[]; answered: boolean
+  source_changes?: string[]
 }
 export interface DecisionEvidence {
   deferred?: boolean
+  answered_request_ids?: string[]
+  owner_action_cleared?: boolean
+  card_missing?: boolean
+  card_dependency?: DecisionDependencyObservation
+  history_complete?: boolean
   card_id: string; requests: DecisionRequestEvidence[]; reasons: string[]
   omissions: string[]; observed_at: string | null
 }
 export interface DecisionPacketValidation { valid: boolean; reasons: string[]; valid_until: string | null }
+
+/** A previously validated packet only loses its readiness on a positive
+ * observation of changed meaning. Missing or slow reads do not prove change. */
+export function decisionPacketSourceChanges(packet: DecisionPacket, evidence: DecisionEvidence): string[] {
+  const { card_id, request_id } = packet.binding
+  if (evidence.card_id !== card_id) return ['Canonical card differs from the packet']
+  if (evidence.deferred || evidence.card_missing) return ['Source card is deferred, closed or removed']
+  if (evidence.owner_action_cleared) return ['The card has no active Will action or Will ownership.']
+  const candidates = evidence.requests.filter(request => request.binding?.request_id === request_id ||
+    request.dependencies.some(dependency => dependency.kind === 'answer' && dependency.key === request_id))
+  const source = candidates.length === 1 ? candidates[0] : undefined
+  if (evidence.answered_request_ids?.includes(request_id) || source?.answered) return ['This source request already has an answer']
+  const reasons = [...(source?.source_changes ?? [])]
+  const complete = evidence.history_complete !== false
+  const observedBinding = source?.binding && (!packet.binding.source_request ||
+    source.dependencies.some(dependency => dependency.kind === 'request' && dependency.coverage === 'complete')) ? source.binding : null
+  if (complete && candidates.length !== 1) reasons.push('Exact source request was removed or is ambiguous')
+  if (source?.question && source.question !== packet.question) reasons.push('Packet question differs from the exact source question')
+  if (complete && observedBinding && bindingMeaning(observedBinding) !== bindingMeaning(packet.binding)) reasons.push('Source request, revision or exact options changed')
+  const observed = [...(source?.dependencies ?? []), ...(evidence.card_dependency ? [evidence.card_dependency] : [])]
+  const revisions = new Map(observed.map(dependency => [dependencyIdentity(dependency), dependency.revision]))
+  const declared = new Set(packet.dependencies.map(dependencyIdentity))
+  if (complete && observedBinding) {
+    for (const dependency of observed) {
+      const key = dependencyIdentity(dependency)
+      if (dependency.revision && !declared.has(key)) reasons.push(`Dependency added: ${key}`)
+    }
+  }
+  for (const dependency of packet.dependencies) {
+    if ((dependency.kind === 'request' && (!complete || !observedBinding)) || (dependency.kind === 'answer' && !complete)) continue
+    const key = dependencyIdentity(dependency), revision = revisions.get(key)
+    if (revision && revision !== dependency.revision) reasons.push(`Dependency changed: ${key}`)
+    if (complete && observedBinding && !revisions.has(key)) reasons.push(`Dependency removed: ${key}`)
+  }
+  return [...new Set(reasons)]
+}
 
 /** A pure admission check, shared by publication and later claim/submit work.
  * Missing evidence must not authorize a different option or stale request. */
@@ -104,12 +146,10 @@ export function validateDecisionPacket(packet: DecisionPacket, evidence: Decisio
   return { valid: unique.length === 0, reasons: unique, valid_until: unique.length || !Number.isFinite(validUntil) ? null : new Date(validUntil).toISOString() }
 }
 
-/** Current source evidence and leases determine readiness. Packet age does not
- * expire unchanged research; an old validation alone cannot authorize review. */
-export function decisionPacketReady(validation: DecisionPacketValidation | null, leased: boolean, now: number) {
+/** Retained source meaning and the canonical lease determine review readiness. */
+export function decisionPacketReady(validation: DecisionPacketValidation | null, leased: boolean) {
   const reasons = [...(validation?.reasons ?? ['Packet has not been validated'])]
   if (!validation?.valid && !reasons.length) reasons.push('Packet validation failed')
-  if (!validation?.valid_until || Date.parse(validation.valid_until) <= now || !Number.isFinite(Date.parse(validation.valid_until))) reasons.push('Evidence validation expired or unavailable')
   if (leased) reasons.push('Canonical card is leased to a reviewer')
   return { ready: reasons.length === 0, reasons: [...new Set(reasons)] }
 }

@@ -93,7 +93,11 @@ export class ReconciliationSources {
     this.decisionPackets = new DecisionPackets(this.leases)
     const decisionScope = config.notion?.dataSourceId.replace(/-/g, '').toLowerCase() ?? 'configured-board'
     this.preparedReviews = new PreparedReviews(this.decisionPackets, decisionScope, id => this.preparationEvidence(id), () => this.decisionQueue())
-    this.preparation = new DecisionPreparation(this.decisionPackets, decisionScope, { candidates: cardId => this.preparationCandidates(cardId), renew: () => this.renewPreparedSources(), coverage: () => this.decisionQueue().coverage, diagnostics: () => this.preparationDiagnostics() }, id => this.preparationEvidence(id), preparationSecret)
+    this.preparation = new DecisionPreparation(this.decisionPackets, decisionScope, {
+      candidates: cardId => this.preparationCandidates(cardId), cards: () => this.decisionQueue().card_ids,
+      renew: () => this.renewPreparedSources(), coverage: () => this.decisionQueue().boardCoverage,
+      diagnostics: () => this.preparationDiagnostics(),
+    }, id => this.preparationEvidence(id), preparationSecret)
     this.preparedReviews.reportPreparation = () => this.preparation.status(true)
     this.preparedReviews.refreshEvidence = () => this.warmPreparationHistory()
     this.notionApi = api ?? new NotionApi(fetcher)
@@ -181,7 +185,8 @@ export class ReconciliationSources {
   /** Cached queue used by prepared review and preparation admission. No source writes. */
   private decisionQueue() {
     const snapshot = this.knownSnapshot(), queue = buildQueue(snapshot)
-    const complete = queue.coverage.intentions.status === 'fresh' && queue.coverage.intentions.coverage === 'complete' && queue.coverage.fleet.length > 0 && queue.coverage.fleet.every(home => home.status === 'fresh' && home.coverage === 'complete')
+    const boardComplete = queue.coverage.intentions.status === 'fresh' && queue.coverage.intentions.coverage === 'complete'
+    const complete = boardComplete && queue.coverage.fleet.length > 0 && queue.coverage.fleet.every(home => home.status === 'fresh' && home.coverage === 'complete')
     const cards = snapshot.intentions.data?.cards.filter(card => !deferredDecisionCard(card)) ?? []
     // Property coverage alone cannot prove there are no body/comment asks.
     // Absence is certified only when all active card histories are cached and
@@ -197,6 +202,9 @@ export class ReconciliationSources {
     const card_ids = [...new Set(items.flatMap(item => item.cardIds).filter(id => activeIds.has(id)))]
     return { card_ids, history: card_ids.map(id => ({ ...this.preparationHistory.state(id),
       title: String(cards.find(card => card.id === id)?.properties.Name?.value ?? 'Decision card') })),
+    // Card-native requests depend on their own history and the board. Fleet-
+    // bound requests verify their particular home in preparationEvidence.
+    boardCoverage: boardComplete ? 'complete' as const : 'unknown' as const,
     coverage: complete ? 'complete' as const : 'unknown' as const, requests: complete && (requestCount > 0 || historiesComplete) ? requestCount : null }
   }
 

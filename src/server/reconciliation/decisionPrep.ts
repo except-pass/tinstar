@@ -9,6 +9,7 @@ import { DecisionDeskConflict, packetContentHash, type DecisionPackets } from '.
 import { commentPacketActor, commentPacketSource, newestCommentPackets } from './commentPacket'
 import type { CardContextRead } from './cardContext'
 import { deferredDecisionStatus } from './claimPolicy'
+import { ownerActionClearedReason } from './queue'
 
 const exec = promisify(execFile)
 const attemptMs = 10 * 60 * 1000
@@ -17,6 +18,7 @@ export const prepSecretName = 'grok/tinstar-decision-prep'
 export const preparerName = 'Tinstar Decision Prep'
 export const webhookMissing = 'The preparer webhook is not configured.'
 const sourceChanged = 'source changed; job superseded'
+const answeredRequest = 'This source request already has an answer.'
 
 export interface PrepCandidate {
   card_id: string; request_id: string; source_revision: string; card_url: string
@@ -30,7 +32,7 @@ export interface PreparationJob {
 export interface RefillPass {
   at: string; outcome: string; explanation: string; coverage: 'complete' | 'unknown'
   requests: number | null; candidates: number; cards: number; ready: number; inflight: number
-  target: number; free_slots: number; admitted: number; bot_failures: number; bot_errors: string[]
+  low_water: number; batch: number; admitted: number; bot_failures: number; bot_errors: string[]
   source_failures: Array<{ card_id: string; reasons: string[] }>
   rejections: Array<{ outcome: string; explanation: string; count: number }>
 }
@@ -98,7 +100,7 @@ export class DecisionPreparation {
   private replenishAgain = false
   private automatic = false
   private lastPass?: RefillPass
-  constructor(readonly packets: DecisionPackets, readonly scope: string, private source: { candidates(cardId?: string): PrepCandidate[] | Promise<PrepCandidate[]>; renew?(): Promise<void>; coverage(): 'complete' | 'unknown'; diagnostics?(): { requests: number | null; source_failures: RefillPass['source_failures'] } },
+  constructor(readonly packets: DecisionPackets, readonly scope: string, private source: { candidates(cardId?: string): PrepCandidate[] | Promise<PrepCandidate[]>; cards?(): string[]; renew?(): Promise<void>; coverage(): 'complete' | 'unknown'; diagnostics?(): { requests: number | null; source_failures: RefillPass['source_failures'] } },
     private evidence: (cardId: string) => DecisionEvidence, private readSecret: (name: string) => Promise<string | null> = readClavisValue,
     private now = Date.now, private fetchImpl: typeof fetch = fetch) {}
 
@@ -116,6 +118,7 @@ export class DecisionPreparation {
       const columns = db.prepare('PRAGMA table_info(decision_prep_jobs)').all() as Array<{ name: string }>
       if (!columns.some(column => column.name === 'published_at')) db.exec('ALTER TABLE decision_prep_jobs ADD COLUMN published_at TEXT')
       if (!columns.some(column => column.name === 'dependency_revision')) db.exec('ALTER TABLE decision_prep_jobs ADD COLUMN dependency_revision TEXT')
+      if (!columns.some(column => column.name === 'refill_id')) db.exec('ALTER TABLE decision_prep_jobs ADD COLUMN refill_id TEXT')
       // Recover successful legacy jobs even if later evidence/lease changes made
       // their state blocked or failed. Validation events retain the real time.
       db.exec(`UPDATE decision_prep_jobs SET published_at = (
@@ -147,24 +150,25 @@ export class DecisionPreparation {
     return Number((db.prepare("SELECT count(*) AS n FROM decision_prep_jobs WHERE scope = ? AND state IN ('admitted','dispatched')").get(this.scope) as { n: number }).n)
   }
 
-  private readyCount(db: DatabaseSync) {
-    const rows = db.prepare('SELECT id FROM decision_packets p WHERE version = (SELECT max(version) FROM decision_packets WHERE source_key = p.source_key)').all() as Array<{ id: string }>
-    let ready = 0
-    for (const row of rows) {
-      const preview = this.packets.readInStorage(db, row.id)
-      if (!preview) continue
-      if (this.packets.readInStorage(db, row.id, this.evidence(preview.packet.binding.card_id))?.ready) ready += 1
+  private readyCount(db: DatabaseSync, cards: Set<string>) {
+    const rows = db.prepare(`SELECT id, json_extract(body,'$.binding.card_id') AS card_id, json_extract(body,'$.binding.request_id') AS request_id
+      FROM decision_packets p WHERE version = (SELECT max(version) FROM decision_packets WHERE source_key = p.source_key)`)
+      .all() as Array<{ id: string; card_id: string; request_id: string }>
+    const ready = new Set<string>()
+    for (const { id, card_id, request_id } of rows) {
+      if (!cards.has(card_id) || ready.has(card_id) || this.packets.recordedAnswerInStorage(db, this.scope, card_id, request_id)) continue
+      if (this.packets.readInStorage(db, id, this.evidence(card_id))?.ready) ready.add(card_id)
     }
-    return ready
+    return ready.size
   }
 
   private readyRevision(db: DatabaseSync, candidate: PrepCandidate) {
-    const rows = db.prepare('SELECT id FROM decision_packets p WHERE version = (SELECT max(version) FROM decision_packets WHERE source_key = p.source_key)').all() as Array<{ id: string }>
-    return rows.some(row => {
-      const preview = this.packets.readInStorage(db, row.id)
-      if (!preview || preview.packet.binding.card_id !== candidate.card_id || preview.packet.binding.request_id !== candidate.request_id || preview.packet.binding.source_revision !== candidate.source_revision) return false
-      return !!this.packets.readInStorage(db, row.id, this.evidence(candidate.card_id))?.ready
-    })
+    const rows = db.prepare(`SELECT id FROM decision_packets p WHERE json_extract(body,'$.binding.card_id') = ?
+      AND json_extract(body,'$.binding.request_id') = ? AND json_extract(body,'$.binding.source_revision') = ?
+      AND version = (SELECT max(version) FROM decision_packets WHERE source_key = p.source_key)`)
+      .all(candidate.card_id, candidate.request_id, candidate.source_revision) as Array<{ id: string }>
+    const evidence = this.evidence(candidate.card_id)
+    return rows.some(({ id }) => this.packets.readInStorage(db, id, evidence)?.ready)
   }
 
   private expire(db: DatabaseSync) {
@@ -178,7 +182,7 @@ export class DecisionPreparation {
   }
 
   private refusal(candidate: PrepCandidate): string | null {
-    if (candidate.answered) return 'This source request already has an answer.'
+    if (candidate.answered) return answeredRequest
     if (candidate.leased) return 'A reviewer holds this card. Preparation does not claim or replace that lease.'
     if (deferredDecisionStatus(candidate.card_status)) return `Preparation is deferred while the source card is ${candidate.card_status}.`
     if (!candidate.request_id || !candidate.source_revision) return 'This decision has no exact source request to prepare.'
@@ -186,9 +190,8 @@ export class DecisionPreparation {
     return null
   }
 
-  private admit(db: DatabaseSync, candidate: PrepCandidate, mode: 'automatic' | 'prepare-now', actor: string, reason: string): PrepareResult & { job?: Row } {
-    this.expire(db)
-    const blocked = this.refusal(candidate)
+  private admit(db: DatabaseSync, candidate: PrepCandidate, mode: 'automatic' | 'prepare-now', actor: string, reason: string, refillId: string | null = null): PrepareResult & { job?: Row } {
+    const blocked = this.refusal(candidate) ?? this.sourceRefusal(db, candidate)
     if (blocked) return { outcome: 'ineligible', explanation: blocked }
     if (this.held(db, candidate.card_id)) return { outcome: 'ineligible', explanation: 'A reviewer holds this card. Preparation does not claim or replace that lease.' }
     if (this.readyRevision(db, candidate)) return { outcome: 'already-ready', explanation: 'This decision revision is already ready for review.' }
@@ -214,16 +217,12 @@ export class DecisionPreparation {
         !!dependency.revision && current.get(dependencyIdentity(dependency)) === dependency.revision)
     })
     if (unchanged) return { outcome: 'already-prepared', explanation: 'This unchanged revision has a published packet; refresh source evidence to revalidate it.' }
-    const policy = this.packets.policyInStorage(db, this.scope)
-    const inflight = this.inflight(db)
-    if (inflight >= policy.values.max_preparers) return { outcome: 'at-capacity', explanation: 'All preparer slots are in use. Wait for a job to finish or raise the maximum parallel preparers.' }
-    if (mode === 'automatic' && (policy.values.automatic_replenishment !== true || this.readyCount(db) + inflight >= policy.values.target_ready)) return { outcome: 'depth-met', explanation: 'Ready decisions and in-flight jobs already fill the target depth.' }
     const id = randomUUID(), at = new Date(this.now()).toISOString()
     const job: Row = { id, scope: this.scope, dependency_revision: null, card_id: candidate.card_id, request_id: candidate.request_id, source_revision: candidate.source_revision, card_url: candidate.card_url,
       state: 'admitted', reason: 'Admitted for preparation.', actor, mode, attempt: (prior?.attempt ?? 0) + 1, packet_id: null, created_at: at, updated_at: at, dispatched_at: null }
     db.prepare("UPDATE decision_prep_jobs SET state = 'superseded', reason = 'Replaced by a newer preparation attempt.', updated_at = ? WHERE scope = ? AND card_id = ? AND request_id = ? AND source_revision = ?")
       .run(at, this.scope, candidate.card_id, candidate.request_id, candidate.source_revision)
-    db.prepare('INSERT INTO decision_prep_jobs (id,scope,card_id,request_id,source_revision,card_url,state,reason,actor,mode,operation_id,attempt,created_at,updated_at,dispatched_at,packet_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, this.scope, candidate.card_id, candidate.request_id, candidate.source_revision, candidate.card_url, 'admitted', job.reason, actor, mode, `prep-${id}`, job.attempt, at, at, null, null)
+    db.prepare('INSERT INTO decision_prep_jobs (id,scope,card_id,request_id,source_revision,card_url,state,reason,actor,mode,operation_id,attempt,created_at,updated_at,refill_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, this.scope, candidate.card_id, candidate.request_id, candidate.source_revision, candidate.card_url, 'admitted', job.reason, actor, mode, `prep-${id}`, job.attempt, at, at, refillId)
     db.prepare('INSERT INTO decision_packet_events(packet_id,type,actor,at,detail) VALUES(?,?,?,?,?)').run(null, mode === 'prepare-now' ? 'prepare-now' : 'prep-admit', actor, at, JSON.stringify({ job_id: id, card_id: candidate.card_id, request_id: candidate.request_id, reason }))
     return { outcome: 'admitted', explanation: job.reason, job_id: id, state: 'admitted', job }
   }
@@ -234,14 +233,25 @@ export class DecisionPreparation {
       dispatched_at = CASE WHEN ? = 'dispatched' THEN ? ELSE dispatched_at END WHERE id = ? AND (state = 'admitted' OR (state = 'dispatched' AND ? != 'dispatched'))`).run(state, reason, new Date(this.now()).toISOString(), state, new Date(this.now()).toISOString(), id, state))
   }
 
+  private sourceRefusal(db: DatabaseSync, source: Pick<PrepCandidate, 'card_id' | 'request_id'>) {
+    const evidence = this.evidence(source.card_id)
+    if (evidence.answered_request_ids?.includes(source.request_id) ||
+      evidence.requests.some(request => request.answered && request.binding?.request_id === source.request_id) ||
+      this.packets.recordedAnswerInStorage(db, this.scope, source.card_id, source.request_id)) return answeredRequest
+    if (evidence.owner_action_cleared) return ownerActionClearedReason
+    if (evidence.deferred) return 'Preparation is deferred while the source card is inactive.'
+    return null
+  }
+
   private async dispatch(job: Row) {
     const secret = this.secret
     if (!secret) { await this.mark(job.id, 'failed', webhookMissing); return }
-    const evidence = this.evidence(job.card_id)
-    if (evidence.deferred) {
-      await this.mark(job.id, 'cancelled', 'Preparation is deferred while the source card is inactive.')
+    const blocked = this.packets.leases.readStorage(db => this.sourceRefusal(db, job))
+    if (blocked) {
+      await this.mark(job.id, 'cancelled', blocked)
       return
     }
+    const evidence = this.evidence(job.card_id)
     const match = jobSource(job, evidence)
     if (!match) { await this.mark(job.id, 'superseded', sourceChanged); return }
     const revision = dependencyRevision(match.source)
@@ -249,6 +259,8 @@ export class DecisionPreparation {
       "UPDATE decision_prep_jobs SET dependency_revision = ? WHERE id = ? AND state = 'admitted' AND dependency_revision IS NULL",
     ).run(revision, job.id).changes)
     if (!pinned) return
+    const changed = this.packets.leases.readStorage(db => this.sourceRefusal(db, job))
+    if (changed) { await this.mark(job.id, 'cancelled', changed); return }
     const payload = { card_url: job.card_url, source_question: match.question,
       source_revision: createHash('sha256').update(job.source_revision).digest('hex'),
       options: match.binding.options.map(({ id, label }) => ({ id, label })), publish: { tool: 'publish_prepared_packet', job_id: job.id } }
@@ -308,14 +320,15 @@ export class DecisionPreparation {
 
   private async replenishOnce() {
     const pass: RefillPass = { at: new Date(this.now()).toISOString(), outcome: 'source-failure', explanation: 'Source observation could not be read; the next pass will retry.',
-      coverage: 'unknown', requests: null, candidates: 0, cards: 0, ready: 0, inflight: 0, target: 0, free_slots: 0, admitted: 0, bot_failures: 0, bot_errors: [], source_failures: [], rejections: [] }
+      coverage: 'unknown', requests: null, candidates: 0, cards: 0, ready: 0, inflight: 0, low_water: 0, batch: 0, admitted: 0, bot_failures: 0, bot_errors: [], source_failures: [], rejections: [] }
     try {
       await this.ensureConfig()
       await this.initialize()
       const policy = await this.packets.readPolicy(this.scope)
       this.automatic = policy.values.automatic_replenishment
       await this.packets.leases.writeStorage(db => this.expire(db))
-      pass.target = policy.values.target_ready
+      pass.low_water = policy.values.low_water
+      pass.batch = policy.values.batch
       await this.source.renew?.()
       pass.coverage = this.source.coverage()
       // Warm exact evidence even when collection coverage is temporarily unknown.
@@ -327,38 +340,68 @@ export class DecisionPreparation {
       pass.source_failures = diagnostics?.source_failures ?? []
       pass.candidates = candidates.length
       pass.cards = new Set(candidates.map(candidate => candidate.card_id)).size
-      const admitted: Row[] = []
+      const cards = new Set(this.source.cards?.() ?? candidates.map(candidate => candidate.card_id))
       if (!this.secret) { pass.outcome = 'not-configured'; pass.explanation = webhookMissing }
       else if (!this.automatic) { pass.outcome = 'off'; pass.explanation = 'Automatic replenishment is off.' }
       else if (pass.coverage !== 'complete') { pass.outcome = 'coverage-unknown'; pass.explanation = 'Source coverage is incomplete; demand is unknown.' }
       else {
-        for (const candidate of [...candidates].sort((a, b) => a.rank - b.rank)) {
-          const result = await this.packets.leases.writeStorage(db => this.admit(db, candidate, 'automatic', 'decision-desk', 'Automatic replenishment'))
-          if (result.job && result.outcome === 'admitted') admitted.push(result.job)
-          else {
-            const prior = pass.rejections.find(row => row.outcome === result.outcome && row.explanation === result.explanation)
-            if (prior) prior.count++
-            else pass.rejections.push({ outcome: result.outcome, explanation: result.explanation, count: 1 })
+        const admitted = await this.packets.leases.writeStorage(db => {
+          const { automatic_replenishment, low_water, batch } = this.packets.policyInStorage(db, this.scope).values
+          pass.low_water = low_water
+          pass.batch = batch
+          pass.ready = this.readyCount(db, cards)
+          if (!automatic_replenishment) {
+            pass.outcome = 'off'; pass.explanation = 'Automatic replenishment is off.'
+            return null
           }
+          const active = db.prepare(`SELECT refill_id FROM decision_prep_jobs WHERE scope = ? AND refill_id IS NOT NULL
+            AND state IN ('admitted','dispatched') ORDER BY created_at DESC LIMIT 1`).get(this.scope) as { refill_id: string } | undefined
+          if (!active && pass.ready >= low_water) {
+            pass.outcome = 'depth-met'; pass.explanation = 'The number of leasable Ready cards is at or above the low-water mark.'
+            return null
+          }
+          // Keep the size of an outstanding refill fixed even as individual
+          // jobs finish. Cold histories can join a partially admitted batch.
+          const refillId = active?.refill_id ?? randomUUID()
+          const used = active ? Number(db.prepare('SELECT count(*) AS n FROM decision_prep_jobs WHERE scope = ? AND refill_id = ?').get(this.scope, refillId)!.n) : 0
+          const remaining = batch - used
+          if (remaining <= 0) {
+            pass.outcome = 'batch-in-flight'; pass.explanation = 'The automatic refill batch is still preparing.'
+            return null
+          }
+          const jobs: Row[] = []
+          for (const candidate of [...candidates].sort((a, b) => a.rank - b.rank)) {
+            const result = this.admit(db, candidate, 'automatic', 'decision-desk', 'Automatic replenishment', refillId)
+            if (result.job && result.outcome === 'admitted') jobs.push(result.job)
+            else {
+              const prior = pass.rejections.find(row => row.outcome === result.outcome && row.explanation === result.explanation)
+              if (prior) prior.count++
+              else pass.rejections.push({ outcome: result.outcome, explanation: result.explanation, count: 1 })
+            }
+            if (jobs.length === remaining) break
+          }
+          return jobs
+        })
+        if (admitted) {
+          await Promise.all(admitted.map(job => this.dispatch(job)))
+          pass.admitted = admitted.length
+          const ids = new Set(admitted.map(job => job.id))
+          const failures = this.packets.leases.readStorage(db => this.rows(db).filter(job => ids.has(job.id) && job.state === 'failed'))
+          pass.bot_failures = failures.length
+          pass.bot_errors = [...new Set(failures.map(job => job.reason))]
+          pass.outcome = pass.bot_failures ? 'bot-failure' : admitted.length ? 'dispatched' : 'no-admissible-work'
+          pass.explanation = `${admitted.length} admitted from ${pass.candidates} source requests on ${pass.cards} cards. `
+            + (pass.requests === null ? 'Total demand is unknown. ' : '')
+            + pass.rejections.map(row => `${row.count}: ${row.explanation}`).join(' ')
+            + (pass.source_failures.length ? ` Source evidence unavailable for ${pass.source_failures.length} cards.` : '')
+            + (pass.bot_failures ? ` ${pass.bot_failures} webhook failures: ${pass.bot_errors.join(' ')}` : '')
+            + (!candidates.length && pass.requests !== null && !pass.source_failures.length ? ' Exact sources are exhausted.' : '')
         }
-        for (const job of admitted) await this.dispatch(job)
-        pass.admitted = admitted.length
-        const failures = this.packets.leases.readStorage(db => this.rows(db).filter(job => admitted.some(row => row.id === job.id) && job.state === 'failed'))
-        pass.bot_failures = failures.length
-        pass.bot_errors = [...new Set(failures.map(job => job.reason))]
-        pass.outcome = pass.bot_failures ? 'bot-failure' : admitted.length ? 'dispatched' : 'no-admissible-work'
-        pass.explanation = `${admitted.length} admitted from ${pass.candidates} exact source requests on ${pass.cards} cards. `
-          + (pass.requests === null ? 'Total demand is unknown. ' : '')
-          + pass.rejections.map(row => `${row.count}: ${row.explanation}`).join(' ')
-          + (pass.source_failures.length ? ` Source evidence unavailable for ${pass.source_failures.length} cards.` : '')
-          + (pass.bot_failures ? ` ${pass.bot_failures} webhook failures: ${pass.bot_errors.join(' ')}` : '')
-          + (!candidates.length && pass.requests !== null && !pass.source_failures.length ? ' Exact sources are exhausted.' : '')
       }
       this.packets.leases.readStorage(db => {
-        pass.ready = this.readyCount(db); pass.inflight = this.inflight(db)
-        pass.free_slots = Math.max(0, policy.values.max_preparers - pass.inflight)
+        pass.ready = this.readyCount(db, cards); pass.inflight = this.inflight(db)
       })
-      pass.explanation += ` Ready ${pass.ready}, in flight ${pass.inflight}, free slots ${pass.free_slots}, target ${pass.target}.`
+      pass.explanation += ` Ready ${pass.ready}, in flight ${pass.inflight}, low-water mark ${pass.low_water}, batch size ${pass.batch}.`
     } catch {
       pass.explanation = 'Source observation could not be read; the next pass will retry.'
       // Source failures are distinct from a bot rejecting an admitted dispatch.
@@ -371,12 +414,14 @@ export class DecisionPreparation {
   async revalidate(cardId: string) {
     await this.initialize()
     const evidence = this.evidence(cardId)
-    const answered = evidence.requests.filter(request => request.answered && request.binding)
-    if (answered.length) await this.packets.leases.writeStorage(db => {
-      for (const request of answered) {
-        db.prepare(`UPDATE decision_prep_jobs SET state = 'cancelled', reason = 'Source request answered; preparation suppressed.', updated_at = ?
-          WHERE scope = ? AND card_id = ? AND request_id = ? AND source_revision = ? AND published_at IS NULL AND state IN ('admitted','dispatched','blocked')`)
-          .run(new Date(this.now()).toISOString(), this.scope, cardId, request.binding!.request_id, request.binding!.source_revision)
+    const answered = new Set([...(evidence.answered_request_ids ?? []), ...evidence.requests.flatMap(request => request.answered && request.binding ? [request.binding.request_id] : [])])
+    const suppressed = evidence.owner_action_cleared ? [null] : [...answered]
+    if (suppressed.length) await this.packets.leases.writeStorage(db => {
+      for (const requestId of suppressed) {
+        db.prepare(`UPDATE decision_prep_jobs SET state = 'cancelled', reason = ?, updated_at = ?
+          WHERE scope = ? AND card_id = ? AND (? IS NULL OR request_id = ?) AND published_at IS NULL AND state IN ('admitted','dispatched','blocked')`)
+          .run(requestId === null ? ownerActionClearedReason : 'Source request answered; preparation suppressed.',
+            new Date(this.now()).toISOString(), this.scope, cardId, requestId, requestId)
       }
     })
     const ids = this.packets.leases.readStorage(db => (db.prepare(`SELECT id FROM decision_packets p
@@ -406,7 +451,7 @@ export class DecisionPreparation {
         const evidence = this.evidence(card)
         return !evidence.deferred && (!evidence.requests.length || evidence.requests.some(request => !request.answered))
       })
-      return [...new Set([...jobs, ...reviewable])].slice(0, policy.values.target_ready + policy.values.max_preparers)
+      return [...new Set([...jobs, ...reviewable])].slice(0, policy.values.low_water + policy.values.batch)
     })
   }
 
@@ -424,7 +469,10 @@ export class DecisionPreparation {
       await this.packets.recordEvent(actor, 'prepare-now', { outcome: 'ineligible', card_id: request.card_id, request_id: request.request_id, reason: request.reason })
       return { outcome: 'ineligible', explanation: 'That decision is not in the current source observation.' }
     }
-    const admitted = await this.packets.leases.writeStorage(db => this.admit(db, candidate, 'prepare-now', actor, request.reason))
+    const admitted = await this.packets.leases.writeStorage(db => {
+      this.expire(db)
+      return this.admit(db, candidate, 'prepare-now', actor, request.reason)
+    })
     if (!admitted.job || admitted.outcome !== 'admitted') {
       if (admitted.outcome !== 'already-preparing') await this.packets.recordEvent(actor, 'prepare-now', { outcome: admitted.outcome, card_id: request.card_id, request_id: request.request_id, reason: request.reason, explanation: admitted.explanation })
       return { outcome: admitted.outcome, explanation: admitted.explanation, job_id: admitted.job_id, state: admitted.state }

@@ -96,16 +96,14 @@ export class PreparedReviews {
         const reasons = [...evidence.reasons, ...evidence.requests.flatMap(request => request.reasons)]
         return reasons.length ? [{ card_id, reasons: [...new Set(reasons)] }] : []
       })
-      const answers = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'decision_desk_confirmed_answers'").get()
-        ? db.prepare('SELECT 1 FROM decision_desk_confirmed_answers WHERE scope = ? AND card = ? AND request_id = ? AND source_revision = ?') : null
-      const recorded = (binding: DecisionPacketBinding) => !!answers?.get(this.scope, binding.card_id, binding.request_id, binding.source_revision)
+      const recorded = (binding: DecisionPacketBinding) => this.packets.recordedAnswerInStorage(db, this.scope, binding.card_id, binding.request_id)
       const rows = db.prepare(`SELECT id FROM decision_packets p WHERE version =
         (SELECT max(version) FROM decision_packets WHERE source_key = p.source_key)`).all() as Array<{ id: string }>
       const current = rows.map(row => {
         const stored = this.packets.readInStorage(db, row.id)!
         return this.packets.readInStorage(db, row.id, evidenceByCard.get(stored.packet.binding.card_id) ?? this.evidence(stored.packet.binding.card_id))!
       }).filter(stored => queue.card_ids.includes(stored.packet.binding.card_id) && !recorded(stored.packet.binding))
-      const needsResearch = (packet: (typeof current)[number]) => !packet.validation.valid || !packet.validation.valid_until || Date.parse(packet.validation.valid_until) <= now
+      const needsResearch = (packet: (typeof current)[number]) => !packet.validation.valid
       const held = new Set(queue.card_ids.filter(card => this.leases.activeInStorage(this.leases.rowInStorage(db, card))))
       const ready = current.filter(stored => stored.ready)
       const pending = queue.card_ids.flatMap(card => {
@@ -127,7 +125,7 @@ export class PreparedReviews {
       }
       const verified = queue.coverage === 'complete' && !sourceFailures.length
       return { scope: this.scope, observed_at: new Date(now).toISOString(), coverage: verified ? 'complete' : 'unknown',
-        counts: { ready: verified ? new Set(ready.map(packet => packet.packet.binding.card_id)).size : null,
+        counts: { ready: verified || ready.length ? new Set(ready.map(packet => packet.packet.binding.card_id)).size : null,
           leased: verified ? held.size : null, preparing: prep.preparing,
           needs_repreparation: verified ? current.filter(packet => !this.packets.pendingAnswerInStorage(db, packet.id) && needsResearch(packet)).length : null,
           to_prepare: verified && queue.requests !== null ? pending.filter(row => row.state === 'Queued').length : null,
@@ -156,9 +154,9 @@ export class PreparedReviews {
     if (!current) { if (this.leases.reviewReservedInStorage(db, binding.card)) throw new SourceWritePending(); return null }
     const token = this.leases.capability(session.caller, binding.claim_operation)
     const stored = this.packets.readInStorage(db, binding.packet_id, this.evidence(binding.card))
-    // Ready normally excludes leases; held validation instead ignores only this
-    // context's canonical lease, never source freshness or a pending workflow write.
-    const blocked = !stored?.validation.valid || !stored.validation.valid_until || Date.parse(stored.validation.valid_until) <= this.now() || this.leases.reviewReservedInStorage(db, binding.card)
+    // Held review ignores this context's canonical lease. Source changes and
+    // pending workflow writes still block it, and submission checks fresh evidence.
+    const blocked = !stored?.validation.valid || this.leases.reviewReservedInStorage(db, binding.card)
     return { outcome: blocked ? 'packet-invalidated' : 'held', lease: publicLease(row), lease_token: token, packet: stored ? {
       ...workReadback(stored), packet: {
         ...workReadback(stored.packet), recommended_option_id: stored.packet.recommended_option_id,
@@ -236,6 +234,10 @@ export class PreparedReviews {
         if (!packet?.ready) {
           invalid = true
           this.leases.auditInStorage(db, card, 'prepared-claim-blocked', { packet_id: row.id, reasons: packet?.reasons ?? ['Packet unavailable'] })
+          continue
+        }
+        if (this.packets.recordedAnswerInStorage(db, this.scope, card, packet.packet.binding.request_id)) {
+          invalid = true
           continue
         }
         session ??= this.open(db, caller, { operation_id: input.operation_id, label: holder, device: 'other' }, true).session

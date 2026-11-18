@@ -35,12 +35,12 @@ it('serves isolated evidence/storage APIs through existing owner authentication 
   expect((await fetch(`${base}/policy`, { headers: { ...headers, 'Tailscale-User-Login': 'intruder' } })).status).toBe(403)
   expect((await fetch(`${base}/policy`, { headers: { ...headers, Origin: 'https://evil.test' } })).status).toBe(403)
   expect((await fetch(`${base}/policy`, { headers: { 'Tailscale-User-Login': 'preview-owner@example.test' } })).status).toBe(403)
-  expect((await (await fetch(`${base}/policy`, { headers })).json()).data).toMatchObject({ version: 0, values: { target_ready: 10, max_preparers: 3, automatic_replenishment: false } })
-  const update = { expected_version: 0, values: { target_ready: 8, max_preparers: 2, automatic_replenishment: true } }
+  expect((await (await fetch(`${base}/policy`, { headers })).json()).data).toMatchObject({ version: 0, values: { low_water: 10, batch: 10, automatic_replenishment: false } })
+  const update = { expected_version: 0, values: { low_water: 8, batch: 2, automatic_replenishment: true } }
   const saved = await fetch(`${base}/policy`, { method: 'PUT', headers, body: JSON.stringify(update) })
   expect(saved.status).toBe(200); expect((await saved.json()).data).toMatchObject({ version: 1, values: update.values, updated_by: 'preview-owner@example.test' })
   expect((await fetch(`${base}/policy`, { method: 'PUT', headers, body: JSON.stringify(update) })).status).toBe(409)
-  expect((await fetch(`${base}/policy`, { method: 'PUT', headers, body: JSON.stringify({ ...update, expected_version: 1, values: { ...update.values, max_preparers: 9 } }) })).status).toBe(400)
+  expect((await fetch(`${base}/policy`, { method: 'PUT', headers, body: JSON.stringify({ ...update, expected_version: 1, values: { ...update.values, batch: 31 } }) })).status).toBe(400)
   expect((await (await fetch(`${base}/policy`, { headers })).json()).data.version).toBe(1)
   expect((await fetch(`${base}/evidence?card_id=invalid`, { headers })).status).toBe(400)
   expect((await (await fetch(`${base}/evidence?card_id=${fixture.cardId}&refresh=1`, { headers })).json()).data).toEqual(fixture.evidence)

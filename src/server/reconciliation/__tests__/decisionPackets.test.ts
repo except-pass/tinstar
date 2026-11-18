@@ -83,7 +83,7 @@ it('publishes immutable versions with idempotent operation identity and survives
   expect(leases.readStorage(db => db.prepare('SELECT count(*) AS n FROM decision_packets').get()!.n)).toBe(2)
 })
 
-it('withdraws eligibility on evidence expiry or review lease without mutating the packet', async () => {
+it('withholds a leased packet and keeps its review eligibility when evidence ages', async () => {
   let clock = now
   const { packet, evidence } = preparedDecisionFixture(now), { packets, leases } = await store(() => clock)
   const first = await packets.publish(packet, evidence, 'fixture-preparer', 'one')
@@ -93,7 +93,9 @@ it('withdraws eligibility on evidence expiry or review lease without mutating th
   await leases.release('fixture-caller', claim.lease_token, 'test release')
   expect(await packets.read(first.id, evidence)).toMatchObject({ ready: true })
   clock += 60_000
-  expect(await packets.read(first.id, evidence)).toMatchObject({ ready: false })
+  expect(await packets.read(first.id, evidence, 'fresh')).toMatchObject({ ready: false })
+  expect(await packets.validate(first.id, evidence, 'slow-renewal')).toMatchObject({ valid: false })
+  expect(await packets.read(first.id, evidence)).toMatchObject({ ready: true, validation: { valid_until: null } })
   expect(await packets.read(first.id)).toMatchObject({ ready: false, reasons: expect.arrayContaining(['Current source evidence not supplied']) })
 })
 
@@ -120,25 +122,33 @@ it('appends coverage attestations for unchanged revalidation and targets invalid
 
 it('persists validated default policy, serializes competing saves, and refuses invalid settings', async () => {
   const { packets, root } = await store()
-  expect(await packets.readPolicy('board')).toMatchObject({ version: 0, values: { target_ready: 10, max_preparers: 3, automatic_replenishment: false } })
+  expect(await packets.readPolicy('board')).toMatchObject({ version: 0, values: { low_water: 10, batch: 10, automatic_replenishment: false } })
   const rival = new DecisionPackets(new CardLeases(root, () => now), () => now)
-  const update = { expected_version: 0, values: { target_ready: 15, max_preparers: 2, automatic_replenishment: false } }
+  const update = { expected_version: 0, values: { low_water: 15, batch: 2, automatic_replenishment: false } }
   const results = await Promise.allSettled([packets.updatePolicy('board', update, 'owner-a'), rival.updatePolicy('board', update, 'owner-b')])
   expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1)
   expect(results.filter(result => result.status === 'rejected')).toHaveLength(1)
   expect(await new DecisionPackets(new CardLeases(root), () => now).readPolicy('board')).toMatchObject({ version: 1, values: update.values })
-  for (const values of [{ ...update.values, target_ready: 31 }, { ...update.values, max_preparers: 0 }, { ...update.values, automatic_replenishment: 'yes' }]) await expect(packets.updatePolicy('board', { expected_version: 1, values }, 'owner')).rejects.toThrow()
+  for (const values of [{ ...update.values, low_water: 31 }, { ...update.values, batch: 0 }, { ...update.values, automatic_replenishment: 'yes' }]) await expect(packets.updatePolicy('board', { expected_version: 1, values }, 'owner')).rejects.toThrow()
   expect(await packets.readPolicy('board')).toMatchObject({ version: 1 })
 })
 
 it('ships a pre-existing replenishment-on row off until a later explicit save', async () => {
   const { packets, leases } = await store()
   await packets.ids()
-  await leases.writeStorage(db => db.prepare('INSERT INTO decision_desk_policy VALUES(?,?,?,?,?)').run('board', 0, JSON.stringify({ target_ready: 10, max_preparers: 3, automatic_replenishment: true }), 'Will', '2026-11-01T00:00:00.000Z'))
-  expect(await packets.readPolicy('board')).toMatchObject({ version: 0, updated_by: 'Will', values: { automatic_replenishment: false } })
+  await leases.writeStorage(db => db.prepare('INSERT INTO decision_desk_policy VALUES(?,?,?,?,?)').run('board', 0, JSON.stringify({ target_ready: 20, max_preparers: 4, automatic_replenishment: true }), 'Will', '2026-11-01T00:00:00.000Z'))
+  expect(await packets.readPolicy('board')).toMatchObject({ version: 0, updated_by: 'Will', values: { low_water: 10, batch: 10, automatic_replenishment: false } })
   expect((await packets.events()).some(event => event.type === 'policy' && JSON.parse(String(event.detail)).migration === 'replenishment-off')).toBe(true)
-  expect((await packets.updatePolicy('board', { expected_version: 0, values: { target_ready: 10, max_preparers: 3, automatic_replenishment: true } }, 'Will')).values.automatic_replenishment).toBe(true)
+  expect((await packets.updatePolicy('board', { expected_version: 0, values: { low_water: 10, batch: 3, automatic_replenishment: true } }, 'Will')).values.automatic_replenishment).toBe(true)
   expect((await packets.readPolicy('board')).values.automatic_replenishment).toBe(true)
+})
+
+it('uses the new default refill sizes without disabling an already enabled board', async () => {
+  const { packets, leases } = await store()
+  await packets.readPolicy('board')
+  await leases.writeStorage(db => db.prepare('UPDATE decision_desk_policy SET version = ?, body = ? WHERE scope = ?')
+    .run(1, JSON.stringify({ target_ready: 20, max_preparers: 4, automatic_replenishment: true }), 'board'))
+  expect(await packets.readPolicy('board')).toMatchObject({ version: 1, values: { low_water: 10, batch: 10, automatic_replenishment: true } })
 })
 
 it('keeps evidence projection pure and reports unavailable histories and changed worker/source', async () => {
@@ -241,8 +251,9 @@ it('restores unchanged research only after fresh evidence is observed after with
   const { packet, evidence } = preparedDecisionFixture(now), { packets } = await store(() => clock)
   const published = await packets.publish(packet, evidence, 'fixture', 'one')
   clock += 61_000
+  expect(await packets.read(published.id, evidence)).toMatchObject({ ready: true })
+  await packets.invalidate(packet.dependencies[0]!, null, 'source-closure', 'fixture')
   expect(await packets.read(published.id, evidence)).toMatchObject({ ready: false })
-  await packets.invalidate(packet.dependencies[0]!, null, 'expired-evidence', 'fixture')
   expect(await packets.validate(published.id, evidence, 'fixture')).toMatchObject({ valid: false })
   clock += 1
   for (const observation of evidence.requests[0]!.dependencies) {
@@ -259,8 +270,8 @@ it('indexes all material invalidation causes without touching unrelated dependen
     evidence.requests[0]!.dependencies.push({ kind, key: `fixture-${kind}`, revision: 'first', status: 'fresh', coverage: 'complete', observed_at: new Date(now).toISOString(), expires_at: new Date(now + 60_000).toISOString() })
   }
   const first = await packets.publish(packet, evidence, 'fixture', 'one')
-  const causes = ['changed-request', 'source-closure', 'conflicting-answer', 'pr-head', 'critical-worker-state', 'expired-evidence'] as const
-  const kinds = ['request', 'card', 'answer', 'pr-head', 'worker', 'evidence'] as const
+  const causes = ['changed-request', 'source-closure', 'conflicting-answer', 'pr-head', 'critical-worker-state'] as const
+  const kinds = ['request', 'card', 'answer', 'pr-head', 'worker'] as const
   for (const [index, kind] of kinds.entries()) {
     const dependency = packet.dependencies.find(dependency => dependency.kind === kind)!
     expect(await packets.invalidate({ ...dependency, key: 'unrelated' }, 'new', causes[index]!, 'fixture')).toEqual([])
@@ -308,16 +319,15 @@ it.each(['body-partial', 'comments-partial', 'comments-unknown', 'expired', 'unk
   expect(validateDecisionPacket(fixture.packet, evidence, now).valid).toBe(false)
 })
 
-it('keeps unchanged research Ready beyond its former review deadline only with newly read source evidence', async () => {
+it('keeps unchanged research Ready beyond its former review deadline and still observes later changes', async () => {
   let clock = now
   const { packet, evidence } = preparedDecisionFixture(clock), { packets } = await store(() => clock)
   const first = await packets.publish(packet, evidence, 'fixture-preparer', 'age-independent')
   clock += 2 * 3600_000
-  expect(await packets.read(first.id, evidence)).toMatchObject({ ready: false })
+  expect(await packets.read(first.id, evidence)).toMatchObject({ ready: true })
   for (const dependency of evidence.requests[0]!.dependencies) {
     dependency.observed_at = new Date(clock).toISOString(); dependency.expires_at = new Date(clock + 30_000).toISOString()
   }
-  await packets.validate(first.id, evidence, 'fresh-revision-check')
   expect(await packets.read(first.id, evidence)).toMatchObject({ ready: true, expires_at: null, published_at: first.published_at })
   expect(await packets.ids()).toEqual([first.id])
   evidence.requests[0]!.dependencies.find(dependency => dependency.kind === 'card')!.revision = 'changed-card-inputs'

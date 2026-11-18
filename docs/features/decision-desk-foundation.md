@@ -37,7 +37,7 @@ I/O belongs inside packet transactions.
   service records for publication, validation/freshness/coverage, invalidation
   causes and policy changes. They are operational records, never a source answer.
   Known dependency changes prevent an older cached revalidation from restoring
-  readiness. A withdrawn/expired dependency needs a later observation before
+  readiness. A withdrawn dependency needs a later observation before
   unchanged-source revalidation can restore eligibility.
 - `decision_desk_policy` persists versioned effective settings per configured
   board. Authorized owners share that board's policy. Failed/stale saves are
@@ -60,17 +60,17 @@ hashed packet meaning. A changed request, option, risk, recommendation or bound
 dependency revision changes meaning. Evidence attestations can be appended to
 the same immutable packet when source meaning is unchanged.
 
-`validateDecisionPacket` is pure. It requires exact source/card/option/question
-membership, complete current material evidence under the
-[P4 renewal contract](#p4--preparation-jobs), and an unanswered source.
-Declared material unknowns also block eligibility; ordinary advisory uncertainty
-remains visible. Missing, partial, stale, ambiguous or mismatched evidence supplies reasons rather
-than permission. `DecisionPackets.read(id, evidence)` additionally requires a
-successful persisted validation, the latest packet version and **no active canonical review lease or workflow source-write reservation**.
-[P3 submission and recovery](#p3-durable-source-bound-submit-and-recovery) defines
-additional answer/research exclusions. It evaluates leases and evidence expiry at read time; there is no permanent Ready flag. Reading without current
-source evidence never asserts readiness. No counts of pending preparations or
-leases are presented as Ready.
+Fresh validation requires the exact source, question and options, complete
+current material evidence, and an unanswered source. The first validation and
+every answer submission use this rule. Declared material unknowns block
+validation. Ordinary advisory uncertainty remains visible.
+
+Once validated, the latest packet stays eligible through slow or failed
+renewals until a source change, a recorded answer, or an explicit withdrawal.
+A canonical review lease or workflow source-write reservation makes the
+packet unavailable for a new claim. Reading without an evidence projection
+never asserts readiness.
+
 
 ## Read-only preparer evidence
 
@@ -92,11 +92,8 @@ failures include a reason and retry time, with backoff from 30 seconds to five
 minutes. Prepare now can explicitly retry one failed card. Secret lookup also refreshes in the background
 for snapshots. Generic MCP claim reads and admission follow the
 [session-scoped card lease contract](reconciliation-mcp.md#session-scoped-card-leases).
-The [P4 renewal contract](#p4--preparation-jobs) owns priority-source retention
-and readiness deadlines. Other source readers can also populate caches;
-looking at this projection never renews their timestamps.
-Missing, partial or expired history outside that renewal window blocks
-readiness rather than establishing that a request is unanswered. Legacy paragraph
+The [P4 renewal contract](#p4--preparation-jobs) describes priority source reads.
+Missing, partial or overdue history leaves fresh validation unconfirmed. Legacy paragraph
 answers and conflicting body publications remain part of that history. Complete,
 fresh history with no decision request reports that absence as a source failure.
 
@@ -127,7 +124,7 @@ returned only by the [review operations below](#p2-registered-review-sessions-an
 | Method and path under `/api/reconciliation/decision-desk` | Result |
 |---|---|
 | `GET /policy` | Persisted/default effective board policy and version |
-| `PUT /policy` | Save `{expected_version, values:{target_ready,max_preparers,automatic_replenishment}}`; 409 on version conflict, 400 on invalid values, 503 on unconfirmed storage |
+| `PUT /policy` | Save `{expected_version, values:{low_water,batch,automatic_replenishment}}`; 409 on version conflict, 400 on invalid values, 503 on unconfirmed storage |
 | `GET /evidence?card_id=...` | Pure cached source projection with exact bindings, dependencies, reasons and omissions |
 | `GET /packets` | Bounded publication inventory (at most 50), explicitly **not** a Ready counter |
 | `GET /packet?id=...` | Immutable body/metadata plus current evidence and lease/expiry eligibility |
@@ -230,11 +227,11 @@ identical operation. Credential rotation does not inherit old capabilities.
 Tokens belong only in tool arguments. No context token is returned by listing.
 
 Claim evaluates the current cache-only source projection, latest immutable packet
-version, durable invalidations, freshness, exact request/options and canonical
+version, durable invalidations, observed request and option changes, and canonical
 lease/reservation in **one short lease-database transaction**. The projection
 never refreshes upstream, researches, reconciles receipts, writes a source, or
-launches a worker. Missing or expired evidence blocks claim. This uses P1's bounded
-observations, not a claim of instantaneous upstream change detection. Current
+launches a worker. A successful attestation remains eligible during a renewal
+delay. Current
 source order comes from the existing pure queue comparator. Multiple packets for
 a card still share one canonical card fence. A repeated context claim returns its
 held version; an invalidated held packet is returned blocked. A different exact
@@ -468,10 +465,12 @@ first-pass screenshots and mobile/desktop visual state proof belong to P5/P6.
 ## P4 — preparation jobs
 
 The preparer is the Tinstar Decision Prep bot. Tin Star posts one job per eligible
-decision to the bot's webhook and does not run a Codex preparer. Each JSON body
+decision to the bot's webhook. Each JSON body
 carries `card_url` (the source card URL), `source_question`, an opaque SHA-256
 `source_revision` token, `options` (each with an `id` and `label`), and
 `publish.tool` / `publish.job_id` for the MCP callback.
+The preparer uses the card URL or the existing `get_work` read to inspect the
+card body while preparing the request.
 The sender key is sent only as `Authorization: Bearer`. It is never logged,
 returned, or stored in the job row.
 
@@ -482,13 +481,24 @@ is not configured. The rest of Decision Desk keeps working. A row that already
 had replenishment on is set off once, with a policy audit, so deploying this
 step does not start posting. A later save from Preparation is the switch-on.
 
-Automatic admission requires ready unleased packets plus in-flight jobs to be
-below the saved target depth and source coverage to be complete. Both automatic
-admission and Prepare now require in-flight jobs below the preparer cap, fresh
-eligible source evidence, an unanswered request, no review lease or workflow
-source-write reservation, a [non-deferred card](workflow.md#deferred-decision-cards),
-and no job in flight or Ready packet for that source revision. Prepare now
-bypasses the target depth. Each exact request/revision
+Automatic admission starts a refill below the saved low-water mark. The default
+is ten leasable Ready cards and ten new jobs per refill, so a drop from ten to
+nine can bring the buffer to nineteen. Newly verified requests can join an
+outstanding batch up to the configured size. The floor counts each leasable card
+once. Settings saved under the former target and preparer cap start at 10/10 with their saved
+automatic replenishment choice.
+
+Both automatic admission and Prepare now require fresh eligible source evidence,
+an unanswered request, an available card lease, a [non-deferred card](workflow.md#deferred-decision-cards),
+and an available source revision. A Will action tag can bring a card's recorded
+request into preparation even while its next action needs verification. Future
+and conditional requests wait for their published dependencies to clear.
+An answer on the source or a confirmed Desk answer suppresses preparation.
+An open request also stops dispatching once its card has neither Will ownership
+nor a Will action tag.
+Automatic admission requires complete board coverage and checks the relevant
+home for each First Mate request. The existing Prepare now operation sends one
+audited job independently of the automatic policy and batch. Each exact request/revision
 has at most one active job. Failed or rejected attempts and explicitly withdrawn
 packets can be prepared again, as can packets whose material dependency revisions
 have changed even when the request revision is unchanged. Successful research
@@ -544,7 +554,7 @@ Re-reading a comment can renew source evidence after restart or source
 recovery, but never rebinds it
 to a changed request revision. Unchanged packet research has no age expiry:
 `expires_at` is null on the wire, and `review_within_ms` is retained only as a
-legacy input hint. Fresh source evidence is still required at review/submit.
+legacy input hint. Submit still verifies fresh source evidence.
 Existing imports with a matching job that are blocked by the former prose-question
 or undo-mapping defects receive one audited corrected version, retaining their
 original binding and dependencies.
@@ -573,39 +583,27 @@ attempts, are reported failed after ten minutes from dispatch (or admission if
 not dispatched); a late valid publication can still complete an unreplaced job.
 Automatic replenishment checks at startup and every five seconds. Each pass
 records its current coverage, known/unknown demand, exact candidates, rejection
-reasons/counts, Ready/in-flight depth, free slots and dispatch failures. Source
+reasons/counts, Ready/in-flight depth, batch policy and dispatch failures. Source
 read failures are reported separately from webhook failures in `runner.refill_pass`.
 The runner explanation includes the most recent pass, including exhausted sources.
 
 Current packet cards and in-flight jobs take priority over queued board history
-reads, bounded by the saved target plus maximum preparers. Their canonical card
+reads, bounded by the saved low-water mark plus batch size. Their canonical card
 properties and complete body/comment history are re-read when either has less
 than fifteen seconds of evidence remaining. The five-second runner renews these
 sources even with automatic admission off and the Desk closed. Other queued cards refresh expired
 properties as well as history, including explicit retries outside the priority
-set. Two readers remain the concurrency bound. During renewal or transient
-failures, a previously complete observation can keep the same packet Ready for
-at most three minutes beyond its original thirty-second horizon. Observed and
-expiry timestamps remain unchanged; dependencies disclose `renewal_until`.
-This covers paced reads and the 30/60-second failure retry backoff. Continued
-failure past that bound blocks Ready with the actual source reason and a retry
-time; Prepare now can retry immediately. Explicit recorded source changes clear
-retained history. A successful renewal replaces the old observation, and a
-changed request, card, option or answer blocks the old packet immediately.
-Positive records from successive partial renewals, including legacy answer
-paragraphs read before a later body page fails, accumulate in retained history.
-An observed answer still blocks review when another history surface fails;
-these partial observations never extend the original completeness deadline.
-Fleet, PR and release evidence keep their independent freshness protections.
-Revalidation uses the same stored packet and semantic dependencies. An older
-attestation confirms packet meaning; current dependency horizons determine
-freshness. Submit still forces exact current source reads before writing an
-answer. Packet age itself is not an expiry
-condition, and preparation never recomputes an unchanged revision merely to renew
-source evidence. Changed sources still invalidate it.
+set. Two readers remain the concurrency bound. Review eligibility has no
+renewal deadline. The Desk retains the last validated packet while its source
+reads catch up and reports delayed or failed reads in the history view.
+Positive records from partial renewals still apply immediately, including an
+answer read before another history surface fails. A complete renewal replaces
+the prior observation. Changed card context, request options and substantive
+comments invalidate the old packet. Preparation and submit still require
+current evidence. Submit forces exact source reads before recording the answer.
 
 Preparation jobs retain the first successful `published_at` and `published` outcome
-across later leases, evidence expiry and restarts, unless the attempt is retired
+across later leases, source refreshes and restarts, unless the attempt is retired
 as `superseded` by a replacement. Their current `readiness` and
 blocked reasons are projected separately. Only attempts without a successful
 publication can expire as failed. Legacy publication timestamps are recovered
