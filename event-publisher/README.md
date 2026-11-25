@@ -90,7 +90,8 @@ Replay notices go to stderr so the JSON payloads stay identical.
 The optional [JetStream journal relay](jetstream.md) publishes selected
 facts to Tin Star's engineering broker and reports transport progress in
 `events sources`. [JetStream subscribers](subscribers.md) use the same CLI
-for local Mate and webhook delivery status.
+for local Mate and webhook delivery status. [Jira work waits](work-waits.md)
+deliver a durable Mate inbox wake when an observed state satisfies a card's blocker.
 
 ## Observe cmsandbox production tags
 

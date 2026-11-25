@@ -39,7 +39,18 @@ const jiraWorkSchema = z.object({
   token: z.string().min(1),
 })
 export type JiraWorkConfig = z.infer<typeof jiraWorkSchema>
-export interface ReconciliationConfig { fleet: FleetSource[]; notion?: z.infer<typeof notionSchema>; jira?: JiraConfig; jiraWork?: JiraWorkConfig; warnings: string[] }
+const workWaitSchema = z.object({
+  server: z.string().refine(value => {
+    const url = URL.parse(value)
+    return !!url && ['nats:', 'tls:'].includes(url.protocol) && !!url.hostname &&
+      !url.username && !url.password && !url.search && !url.hash && (!url.pathname || url.pathname === '/')
+  }, 'expected a credential-free NATS server URL'),
+  routes: z.array(z.object({ mate: z.string().regex(/^[a-zA-Z0-9_-]+$/), home: absolutePath })).min(1)
+    .refine(routes => new Set(routes.map(route => route.home)).size === routes.length &&
+      new Set(routes.map(route => route.mate)).size === routes.length, 'configure each mate and home once'),
+})
+export type WorkWaitConfig = z.infer<typeof workWaitSchema>
+export interface ReconciliationConfig { fleet: FleetSource[]; notion?: z.infer<typeof notionSchema>; jira?: JiraConfig; jiraWork?: JiraWorkConfig; workWaits?: WorkWaitConfig; warnings: string[] }
 
 export function loadReconciliationConfig(root = getConfigRoot()): ReconciliationConfig {
   try {
@@ -62,10 +73,12 @@ export function loadReconciliationConfig(root = getConfigRoot()): Reconciliation
     const credentials = jira ? { ...jira, email: process.env.TINSTAR_JIRA_EMAIL ?? jira.email, token: process.env.TINSTAR_JIRA_TOKEN ?? jira.token } : undefined
     const parsedJira = jiraSchema.optional().safeParse(workMode ? undefined : credentials)
     const parsedWork = jiraWorkSchema.optional().safeParse(workMode ? credentials : undefined)
+    const parsedWaits = workWaitSchema.optional().safeParse(raw.reconciliation?.workWaits)
     if (!parsedJira.success) warnings.push('Invalid Jira pilot settings; configure the authorized TSSPIKE site/project and credentials')
     if (!parsedWork.success) warnings.push('Invalid Jira work settings; check cloud/project, native field and issue type IDs, and the service token')
+    if (!parsedWaits.success) warnings.push('Invalid work wait settings; check the broker and exact mate routes')
     return { fleet, notion: parsedNotion.success ? parsedNotion.data : undefined, jira: parsedJira.success ? parsedJira.data : undefined,
-      jiraWork: parsedWork.success ? parsedWork.data : undefined, warnings }
+      jiraWork: parsedWork.success ? parsedWork.data : undefined, workWaits: parsedWaits.success ? parsedWaits.data : undefined, warnings }
   } catch (error) {
     return { fleet: [], warnings: [(error as NodeJS.ErrnoException).code === 'ENOENT'
       ? 'Tin Star config.json is absent; sources are not configured' : 'Tin Star config.json could not be read'] }

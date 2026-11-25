@@ -75,6 +75,50 @@ const response = (value: unknown, status = 200) => value === undefined
   ? new Response(null, { status })
   : new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
 
+it('reads one Jira Event wait and keeps its revision across unrelated and cosmetic edits', async () => {
+  const id = '81001', card = `jira:sample.atlassian.net:${config.projectId}:${id}`
+  const topic = 'tinstar.state.guardian.fixture'
+  const previous = 'tinstar-wait-v1 {"field":"online","equals":true}\nOriginal context'
+  const current = 'tinstar-wait-v1 { "equals": true, "field": "online" }\nUpdated context'
+  const { owner, blockerType, blockerTarget, blockerCondition } = config.fields
+  const fields = { project: { id: config.projectId }, issuetype: { id: config.issueTypes.Task }, summary: 'Wait fixture',
+    status: { name: 'Waiting For' }, updated: jiraNow(), duedate: null,
+    [owner]: { value: 'Hilda' }, [blockerType]: { value: 'Event' }, [blockerTarget]: topic, [blockerCondition]: current }
+  const history = [
+    { id: '27', items: [{ fieldId: 'status', fromString: 'In Progress', toString: 'Waiting For' }] },
+    { id: '28', items: [{ fieldId: 'summary', fromString: 'Earlier title', toString: 'Wait fixture' }] },
+    { id: '29', items: [{ fieldId: blockerCondition, fromString: previous, toString: current }] },
+  ]
+  let unavailable = false
+  const fetcher = async (raw: string, init?: RequestInit) => {
+    const url = new URL(raw)
+    const path = url.pathname.split('/rest/api/3/')[1]
+    if (path === 'search/jql') {
+      expect(init?.method).toBe('POST')
+      expect(JSON.parse(String(init?.body)).jql).toBe('project = 10001 AND status = "Waiting For" AND cf[11003] = "Event" ORDER BY id')
+      return response({ isLast: true, issues: [{ id, fields: { project: fields.project } }] })
+    }
+    expect(init?.method).toBe('GET')
+    if (path === `issue/${id}`) return unavailable ? response({}, 404) : response({ id, key: 'TSW-81', fields })
+    expect(path).toBe(`issue/${id}/changelog`)
+    const startAt = Number(url.searchParams.get('startAt'))
+    return response({ startAt, total: history.length, values: history.slice(startAt, startAt + 1) })
+  }
+  const jira = new JiraWork(config, '/unused-for-read-only-test', fetcher)
+  await expect(jira.eventWaitCards()).resolves.toEqual([card])
+  await expect(jira.eventWait(card)).resolves.toEqual({ cardId: card, issueId: id, key: 'TSW-81', generation: '27', owner: 'Hilda',
+    condition: { field: 'online', equals: true, topic, reason: 'Updated context' } })
+
+  const changed = 'tinstar-wait-v1 {"field":"online","equals":false}'
+  fields[blockerCondition] = changed
+  history.push({ id: '30', items: [{ fieldId: blockerCondition, fromString: current, toString: changed }] })
+  await expect(jira.eventWait(card)).resolves.toMatchObject({ generation: '30', condition: { equals: false } })
+  fields.status.name = 'Canceled'
+  await expect(jira.eventWait(card)).resolves.toBeNull()
+  unavailable = true
+  await expect(jira.eventWait(card)).rejects.toThrow('Jira HTTP 404')
+})
+
 async function fixture(projectId = config.projectId, withNotion = false) {
   const root = await mkdtemp(join(tmpdir(), 'jira-work-mcp-'))
   roots.push(root)

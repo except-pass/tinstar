@@ -16,6 +16,7 @@ import { CreationReceipts } from './workflowReceipts'
 import { tswKey, tswProjectId } from './tswSnapshot'
 import { scopeMatches, type WorkCard, type WorkData } from './workReader'
 import type { WorkScope } from './notion'
+import { parseWaitCondition, sameWaitComparison, type JiraEventWait } from './waitProtocol'
 
 const createProperty = 'tinstar.work.create'
 const digest = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -35,7 +36,7 @@ type OwnerIssue = {
   readComments?: Set<string>
   warning?: string
 }
-type ReviewChange = { fieldId?: string; field?: string; fromString?: string; toString?: string }
+type ReviewChange = { fieldId?: string; field?: string; fromString?: string; toString?: string; from?: string; to?: string }
 
 function text(value: unknown, unsupported: true | 'omit' = true) {
   if (typeof value === 'string') return value
@@ -464,6 +465,81 @@ export class JiraWork extends JiraClient {
 
   async readTswCard(key: string) {
     return this.view(await this.readTswIssue(key))
+  }
+
+  async eventWaitCards() {
+    const ids = new Set<string>()
+    const cursors = new Set<string>()
+    const blocker = this.config.fields.blockerType.slice('customfield_'.length)
+    const jql = `project = ${this.config.projectId} AND status = "Waiting For" AND cf[${blocker}] = "Event" ORDER BY id`
+    const signal = AbortSignal.timeout(20_000)
+    let nextPageToken: string | undefined
+    // Match the existing Jira work census budget during source outages.
+    for (let page = 0; page < 20; page++) {
+      const result = await this.request('search/jql', 'POST', {
+        jql, fields: ['project'], maxResults: 100, ...(nextPageToken ? { nextPageToken } : {}),
+      }, signal)
+      if (!Array.isArray(result.issues)) throw new Error('Incomplete Jira wait census')
+      for (const row of result.issues) {
+        if (!nativeId(row.id) || row.fields?.project?.id !== this.config.projectId) throw new Error('Unexpected issue in the Jira wait census')
+        ids.add(this.qualified(row.id))
+      }
+      if (result.isLast === true) return [...ids]
+      const cursor = result.nextPageToken
+      if (typeof cursor !== 'string' || !cursor || cursors.has(cursor)) throw new Error('Incomplete Jira wait census cursor')
+      cursors.add(cursor)
+      nextPageToken = cursor
+    }
+    throw new Error('Jira wait census exceeds the read budget')
+  }
+
+  async eventWait(cardId: string): Promise<JiraEventWait | null> {
+    const id = this.id(cardId)
+    const signal = AbortSignal.timeout(20_000)
+    const path = `issue/${id}?fields=${this.boardFields().join(',')}`
+    const readIssue = async () => {
+      const raw = await this.request(path, 'GET', undefined, signal)
+      if (raw.id !== id) throw new Error('Jira wait issue identity changed')
+      if (raw.fields?.project?.id !== this.config.projectId ||
+          !Object.values(this.config.issueTypes).includes(raw.fields?.issuetype?.id)) return null
+      return this.boardFieldsFrom(raw)
+    }
+    const issue = await readIssue()
+    if (issue?.status !== 'Waiting For') return null
+    const blocker = issue.externalBlocker
+    const condition = parseWaitCondition(blocker.type, blocker.target, blocker.unblocks_when)
+    if (!condition) return null
+    const generation = await this.eventWaitGeneration(id, signal)
+    const confirmed = await readIssue()
+    if (!confirmed || confirmed.updated_at !== issue.updated_at) throw new Error('Jira wait changed during its history read')
+    return { cardId, issueId: id, key: issue.key, generation, owner: issue.owner, condition }
+  }
+
+  private async eventWaitGeneration(id: string, signal: AbortSignal) {
+    const { owner, blockerType, blockerTarget, blockerCondition } = this.config.fields
+    const revisionFields = new Set(['status', owner, blockerType, blockerTarget, blockerCondition])
+    let offset = 0
+    let generation: string | undefined
+    for (let page = 0; page < 20; page++) {
+      const history = await this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=100`, 'GET', undefined, signal)
+      if (history.startAt !== offset || !Number.isSafeInteger(history.total) || !Array.isArray(history.values)) {
+        throw new Error('Incomplete Jira wait history')
+      }
+      for (const entry of history.values) {
+        if (!nativeId(entry.id) || !Array.isArray(entry.items)) throw new Error('Incomplete Jira wait revision')
+        if (entry.items.some((item: ReviewChange) => {
+          const field = item.fieldId ?? item.field ?? ''
+          if (!revisionFields.has(field)) return false
+          if (item.fromString === item.toString) return item.from !== item.to
+          if (typeof item.fromString !== 'string' || typeof item.toString !== 'string') return true
+          return field !== blockerCondition || !sameWaitComparison(item.fromString, item.toString)
+        })) generation = entry.id
+      }
+      offset += history.values.length
+      if (offset >= history.total && generation) return generation
+      if (!history.values.length || offset >= history.total) break
+    }
+    throw new Error('Jira wait has no verified change revision')
   }
 
   readTswTargets(keys: readonly string[]) {
