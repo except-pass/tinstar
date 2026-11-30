@@ -390,27 +390,10 @@ be initialized by explicit apply.
 Changed generation and duplicate attempts require investigation, never an
 automatic anchor refresh. Existing confirmed links need no write.
 
-The Notion adapter defaults to report-only, using the shared Notion source reads
-without opening the write-token file.
-For Jira invocations and write scope, see [First Mate status sync](features/jira-work.md#first-mate-status-sync).
-
-```sh
-npm run --silent worker-links:adapter -- --config-home /example/tinstar-config --audit-file /example/worker-links.jsonl
-```
-
-Review the `plannedWrites` property replacements and source coverage, then run
-one coordinator invocation per board at a time:
-
-```sh
-npm run --silent worker-links:adapter -- --config-home /example/tinstar-config --audit-file /example/worker-links.jsonl --apply --max-cards 1 --card 40f50ce6d42281b08375d793820e2e40 --write-token-file /example/coordinator-notion-token
-```
-
-The write token comes only from the named file; never pass its value in argv or
-an environment variable. `--apply` requires an explicit integer `--max-cards`
-between 1 and 5. Repeated `--card` filters are supported. Apply adds at most ten
-worker references per invocation, preserves all existing siblings, and reports
-queued cards as `batch-limit`. The source configuration still supplies the read
-credential and board scope. A Notion-only invocation skips Jira target reads.
+The Notion coordinator CLI path is retired. The current `worker-links:adapter`
+command only reconciles Jira work. See [First Mate status sync](features/jira-work.md#first-mate-status-sync)
+for current invocations. The write and readback protocol below documents the
+former Notion implementation.
 
 Each card is reread with its entire paginated property before merging. The
 adapter writes only `First Mate tasks`, then reads the full record back and
