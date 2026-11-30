@@ -144,6 +144,7 @@ test('tag publication and authoritative runtime identity are independent exact s
   let now = baseTime
   const tag = 'v3.2.1', sha = 'a'.repeat(40)
   let currentSha = sha
+  let higherTag = []
   const body = [
     '<!-- native-production-release:start -->',
     `Tag [${tag}](https://github.com/${tagRepository}/tree/${tag}) · selected commit [${sha}](https://github.com/${tagRepository}/commit/${sha})`,
@@ -153,7 +154,7 @@ test('tag publication and authoritative runtime identity are independent exact s
   let releaseBody = body
   now += 119_000
   const observe = releaseTagObserver({ publishState: true, now: () => new Date(now),
-    reader: { sample: async () => ({ value: [[tag, currentSha]] }) }, fetchEndpoint: async () => Response.json({ ok: true, data: {
+    reader: { sample: async () => ({ value: [[tag, currentSha], ...higherTag] }) }, fetchEndpoint: async () => Response.json({ ok: true, data: {
       releaseSource: { status: 'fresh', observedAt: iso(baseTime) }, releases: [{ repository: tagRepository, version: tag, sourceSha: currentSha, kind: 'production',
         github: { record: 'available', body: releaseBody, publishedAt: iso(baseTime), url: 'https://example.test/release' } }],
     } }) })
@@ -189,6 +190,18 @@ test('tag publication and authoritative runtime identity are independent exact s
   currentSha = sha
   await observe(journal)
   deepEqual(stateEvents(journal).at(-1).stateObservation.state, { tag, revision: sha, status: 'tagged' })
+  releaseBody = body
+  now += 100
+  higherTag = [['v3.3.0', 'c'.repeat(40)]]
+  await observe(journal)
+  equal(stateEvents(journal).at(-1).stateObservation.state.tag, 'v3.3.0')
+  now += 100
+  higherTag = []
+  await observe(journal)
+  equal(stateEvents(journal).at(-1).stateObservation.state, null)
+  now += 100
+  await observe(journal)
+  equal(stateEvents(journal).at(-1).stateObservation.state.publishedRevision, sha)
   now = baseTime + 120_000
   releaseBody = body
   await observe(journal)

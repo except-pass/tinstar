@@ -459,6 +459,14 @@ export class Journal {
     }
   }
 
+  latestReleaseTag() {
+    return this.db.prepare(`
+      SELECT fields FROM entities
+      WHERE source_id = ? AND json_extract(fields, '$.missing') < 2
+    `).all(tagSource.source_id).map(row => JSON.parse(row.fields))
+      .sort((a, b) => b.tag.localeCompare(a.tag, 'en', { numeric: true }))[0]
+  }
+
   nextReleaseTagEvidence(now) {
     return this.db.prepare(`
       SELECT entity_id AS subject, json_extract(fields, '$.tag') AS tag,

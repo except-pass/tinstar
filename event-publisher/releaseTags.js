@@ -146,8 +146,8 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     const accepted = journal.recordReleaseTags({ startedAt, observedAt: now().toISOString(), tags, reason })
     const target = journal.nextReleaseTagEvidence(now().toISOString())
     if (publishState) {
-      const latestTag = accepted && tags && [...tags.keys()].sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))[0]
-      const latest = latestTag ? { tag: latestTag, sha: tags.get(latestTag) } : null
+      const candidate = accepted ? journal.latestReleaseTag() : null
+      const latest = candidate?.missing === 0 ? candidate : null
       const data = latest ? await readRelease(latest.tag, signal) : null
       if (signal?.aborted) return
       const release = latest ? exactRelease(data, latest) : null
@@ -158,7 +158,7 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
         ...(published ? { publishedRevision: published } : {}) }
       recordStatePoll(journal, releaseStateSource, { startedAt, observedAt,
         maxAgeMs: published ? publicationMaxAgeMs : 3 * tagInterval * 1000,
-        reason: !latest ? reason ?? 'no current release version could be verified'
+        reason: !latest ? reason ?? (candidate ? 'highest version tag is unconfirmed missing' : 'no current release version could be verified')
           : published ? null : 'exact release publication revision is unverified',
         samples: [{ id: `release:${tagRepository}:prod`, topic: 'tinstar.state.release.cmsandbox.prod', state,
           measuredAt: published ? catalogAt : undefined,
