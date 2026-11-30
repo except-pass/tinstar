@@ -140,7 +140,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
-  const controls = { supersedeOwnerEdit: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
+  const controls = { reassignDuringCommentRead: false, supersedeOwnerEdit: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   const issues = new Map<string, { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }>()
   const links = new Map<string, { type: typeof types[number]; inwardIssue: string; outwardIssue: string }>()
   const attachments = new Map<string, unknown>()
@@ -300,6 +300,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       if (commentId) {
         const comment = issue.comments.find(comment => comment.id === commentId)
         return comment ? response({ ...comment, ...controls.directCommentOverrides }) : response({}, 404)
+      }
+      if (controls.reassignDuringCommentRead) {
+        controls.reassignDuringCommentRead = false
+        issue.fields.assignee = { accountId: 'fixture-manual', displayName: 'Fixture Manual Reviewer' }
       }
       const startAt = Number(url.searchParams.get('startAt'))
       return response({ startAt, total: issue.comments.length, comments: issue.comments.slice(startAt, startAt + 50) })
@@ -1756,6 +1760,56 @@ it.each([false, true])('preserves an explicit Owner clear after a dispatched edi
   expect(await f.run(true, 1)).toMatchObject({ stopped: false, plans: [] })
   expect(await f.jira().readTswCard(key)).toMatchObject({ owner: null, status: 'Backlog' })
   expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+})
+
+it('rechecks the reviewer after reading the note for a staged Submit', async () => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('reviewer changed during note verification')
+  await f.publish([tswTask(key)])
+  await f.run(true)
+  await f.publish([tswTask(key, 'checks green: PR ready for review')])
+  expect((await f.run(true, 1, true)).stopped).toBe(true)
+  f.controls.reassignDuringCommentRead = true
+  const writes = f.requests.filter(request => request.method !== 'GET').length
+  await f.run(true, 1)
+  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'In Progress', assignee_id: 'fixture-manual' })
+  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+})
+
+it('holds review for the same worker after a confirmed Start Owner is cleared', async () => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('cleared Owner before review')
+  await f.publish([tswTask(key)])
+  await f.run(true)
+  const issue = f.issues.get('60001')!
+  issue.fields[config.fields.owner] = null
+  f.appendHistory(issue.id, [{ fieldId: config.fields.owner, fromString: 'Firstmate fleet', toString: null }], 'owner-account')
+  await f.publish([tswTask(key, 'checks green: PR ready for review')])
+  const writes = f.requests.filter(request => request.method !== 'GET').length
+  for (let pass = 0; pass < 2; pass++) {
+    expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'preserve-current-owner' }))
+  }
+  expect(await f.jira().readTswCard(key)).toMatchObject({ owner: null, status: 'In Progress', assignee_id: null })
+  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+})
+
+it('retires an undispatched Submit with a deleted note so another card can use the next slot', async () => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('deleted review note')
+  const { card: { key: other } } = await f.create('other live worker')
+  await f.publish([tswTask(key)])
+  await f.run(true, 1)
+  const review = tswTask(key, 'checks green: PR ready for review')
+  await f.publish([review])
+  expect((await f.run(true, 1, true)).stopped).toBe(true)
+  const issue = f.issues.get('60001')!
+  issue.comments = issue.comments.filter(comment => !adfText(comment.body).startsWith('Will: merge'))
+  await f.publish([review, tswTask(other)])
+  for (let pass = 0; pass < 2; pass++) {
+    expect((await f.run(true, 1)).audits).toContainEqual(expect.objectContaining({ result: 'review-note-needs-attention' }))
+  }
+  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
+  expect((await f.jira().readTswCard(other)).status).toBe('In Progress')
 })
 
 it('keeps retained completion and an exact-head publication without a current review disposition in progress', async () => {

@@ -26,6 +26,7 @@ export type StatusEvent = EventDetails & {
   owner: string
   expiresAt: string | null
   spawnedAt?: number
+  startIds?: string[]
   id: string
   evidence: string
 }
@@ -125,6 +126,7 @@ export function collectTswEvents(fleet: SourceSnapshot['fleet'], now: number) {
           ...signal.details, ...authority(label), key, home, task: id, expiresAt: observation.expiresAt,
           id: eventId([home, id, generation, signal.details.target, signal.witness]),
           evidence: signal.evidence,
+          ...(signal.details.target === 'Ready for Review' && { startIds: [eventId([home, id, generation, 'In Progress', 'spawned'])] }),
           ...(spawnSeconds && { spawnedAt: Number(spawnSeconds) * 1000 }),
         })
       }
@@ -146,7 +148,7 @@ export function arbitrateTswEvents(key: string, subjects: StatusEvent[][], confl
     const actors = [...new Set(ordered.map(candidate => candidate.actor))].sort()
     const expiresAt = ordered.flatMap(candidate => candidate.expiresAt ?? []).sort()[0] ?? null
     return { events: [{ ...first, owner: ordered[0]!.owner, pull: pull.url,
-      actor: actors.join(', '), expiresAt, id: eventId([key, pull.url, head]) }], competing: [] }
+      actor: actors.join(', '), expiresAt, startIds: ordered.flatMap(candidate => candidate.startIds ?? []), id: eventId([key, pull.url, head]) }], competing: [] }
   }
   return others.length ? { events: [], competing: candidates } : { events: subjects.find(subject => subject.length)!, competing: [] }
 }

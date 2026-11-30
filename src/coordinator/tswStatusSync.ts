@@ -12,7 +12,7 @@ type Step = JiraTransition | JiraEdit
 type CardState = Pick<JiraWorkCard, 'status' | 'assignee_id' | 'owner'>
 type Pending = { eventId: string; target?: StatusEvent['target']; input: Step; actor: string; before: CardState; unconfirmed?: number; retry?: boolean; rejectedAttempts?: number }
 type NoteRepair = { input: JiraTransition; actor: string; attempts: number; queuedAt?: number }
-type Checkpoint = { cardId: string; cursor: JiraHistoryCursor; eventId: string; target?: Pending['target']; completed: string[]; pending?: Pending; noteRepairs?: NoteRepair[]; statusVersion?: string; ownerStatusAt?: number | null; preserveAssignee?: boolean; rejectedSteps?: Record<string, number>; handledEvents?: string[]; appliedEvents?: string[]; reviewNotes?: string[] }
+type Checkpoint = { cardId: string; cursor: JiraHistoryCursor; eventId: string; target?: Pending['target']; completed: string[]; pending?: Pending; noteRepairs?: NoteRepair[]; statusVersion?: string; ownerStatusAt?: number | null; clearedOwnerEvents?: string[]; preserveAssignee?: boolean; rejectedSteps?: Record<string, number>; handledEvents?: string[]; appliedEvents?: string[]; reviewNotes?: string[] }
 type StatusAudit = { provider: 'jira'; time: string; cardId: string | null; result: string; home?: string; task?: string; eventId?: string; operationId?: string; detail?: string; from?: string; target?: StatusEvent['target']; transitions?: JiraTransition['verb'][] }
 type Options = {
   jira?: Pick<JiraWork, 'readTswCard' | 'statusHistory' | 'tswReviewNote' | 'edit' | 'transition' | 'findAssignableAccount' | 'repairTransitionAudit' | 'writeDispatched'>
@@ -241,6 +241,11 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
             return checkpoint.eventId
           }
         }
+        const recordOwnerClear = (id: string) => [...new Set([
+          ...checkpoint.clearedOwnerEvents ?? [], ...(candidates.find(candidate => candidate.id === id)?.startIds ?? [id]),
+        ])]
+        const preservesClearedOwner = (candidate: StatusEvent, current: JiraWorkCard) => current.owner === null &&
+          (candidate.startIds ?? [candidate.id]).some(id => checkpoint.clearedOwnerEvents?.includes(id))
         const pendingAtStart = checkpoint.pending
         const clearedEvent = await clearedOwnerEvent(pendingAtStart)
         history = { ...history, changes: history.changes.filter(change => change.field !== 'owner') }
@@ -263,7 +268,8 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           }
           checkpoint = { ...prior, cursor: history.cursor, statusVersion: statusVersion(history.changes, prior.statusVersion),
             ownerStatusAt, preserveAssignee: prior.preserveAssignee || history.changes.some(change => change.field === 'assignee'),
-            handledEvents: [...handledEvents] }
+            handledEvents: [...handledEvents],
+            clearedOwnerEvents: clearedEvent ? recordOwnerClear(clearedEvent) : prior.clearedOwnerEvents }
           history = { ...history, changes: [] }
           if (apply) await save(key, checkpoint)
         }
@@ -328,7 +334,12 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               ['Done', 'Canceled'].includes(current.status) || !cardIsCurrent(current)) {
               throw new JiraWorkInputError('TSW source or Jira ticket changed before the planned write')
             }
-            if (submitting && (!reviewerId || current.assignee_id !== reviewerId || current.assignee !== reviewer)) {
+            if (preservesClearedOwner(event, current)) {
+              missingEvidence = 'preserve-current-owner'
+              throw new JiraWorkInputError('The Jira Owner was cleared for this worker attempt')
+            }
+            const hasReviewer = (latest: JiraWorkCard) => !!reviewerId && latest.assignee_id === reviewerId && latest.assignee === reviewer
+            if (submitting && !hasReviewer(current)) {
               reviewerBlocked = true
               throw new JiraWorkInputError('TSW review requires the exact reviewer assignment')
             }
@@ -337,6 +348,12 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               missingEvidence = 'review-note-needs-attention'
               throw new JiraWorkInputError('The current exact-head coordinator note needs attention')
             }
+            if (submitting) {
+              const latest = await jira.readTswCard(key)
+              if (!sourceIsCurrent() || !cardIsCurrent(latest) || !hasReviewer(latest)) {
+                throw new JiraWorkInputError('TSW source or Jira ticket changed during review note verification')
+              }
+            }
           }
           await log('write-planned', input.operation_id, 'evidence' in input ? input.evidence : undefined)
           const result = isEdit(input) ? await jira.edit(input, actor, guard) : await jira.transition(input, actor, guard, true)
@@ -344,7 +361,8 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           history = await jira.statusHistory(card.id, checkpoint.cursor)
           const clearedEvent = await clearedOwnerEvent(pending)
           if (clearedEvent) {
-            checkpoint = { ...checkpoint, handledEvents: [...new Set([...checkpoint.handledEvents ?? [], clearedEvent])] }
+            checkpoint = { ...checkpoint, handledEvents: [...new Set([...checkpoint.handledEvents ?? [], clearedEvent])],
+              clearedOwnerEvents: recordOwnerClear(clearedEvent) }
             await dropPending()
             await log('preserve-current-owner', operation_id)
             return 'replan'
@@ -360,8 +378,12 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           }
           if (missingEvidence) {
             const replanOwner = missingEvidence === 'preserve-current-owner'
-            const undispatched = (startStep || replanOwner) && !await jira.writeDispatched(actor, operation_id)
-            if (undispatched) await dropPending()
+            const noteHold = submitting && missingEvidence === 'review-note-needs-attention'
+            const undispatched = (startStep || replanOwner || noteHold && !pending.retry) && !await jira.writeDispatched(actor, operation_id)
+            if (undispatched) {
+              if (noteHold) checkpoint = { ...checkpoint, reviewNotes: [...new Set([...checkpoint.reviewNotes ?? [], pending.eventId])] }
+              await dropPending()
+            }
             await log(missingEvidence, input.operation_id)
             stopped = true
             return false
@@ -460,6 +482,10 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           eventId = candidate.id
           if (handled(eventId)) {
             await log('event-already-applied')
+            continue
+          }
+          if (preservesClearedOwner(event, card)) {
+            await log('preserve-current-owner')
             continue
           }
           const existing = event.target === 'Ready for Review' && event.head
