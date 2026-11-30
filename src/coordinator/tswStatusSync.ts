@@ -324,12 +324,12 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           if (candidate.target !== releaseStatus || current.blocker !== null ||
               [...protectedReleaseStatuses, releaseStatus, 'Done', 'Canceled'].includes(current.status)) return
           // A DEV handoff from before a status override cannot authorize a new move.
-          const changedAt = checkpoint.statusVersion?.split(':', 1)[0]
-          const after = changedAt === undefined ? -Infinity : changedAt ? Number(changedAt) : Infinity
+          const after = checkpoint.ownerStatusAt === null ? Infinity : checkpoint.ownerStatusAt ?? -Infinity
           return jira.tswReleaseNote(current.id, candidate.pull, after, current.owner, recheck)
         }
 
         let resumed = false
+        const heldReleases = new Map<string, string>()
         // A resumed operation may confirm its original write. If a newer source
         // event arrived, it may not issue the older operation's mutation.
         const execute = async (pending: Pending): Promise<boolean> => {
@@ -383,7 +383,8 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               throw new JiraWorkInputError('The current exact-head coordinator note needs attention')
             }
             if (isReleaseStep(input)) {
-              const evidence = await releaseEvidence(event, current, true).catch(error => {
+              missingEvidence = heldReleases.get(event.id)
+              const evidence = missingEvidence ? null : await releaseEvidence(event, current, true).catch(error => {
                 missingEvidence = error instanceof JiraCommentBudgetExceeded ? 'release-comment-budget-exhausted' : 'release-evidence-missing'
                 return null
               })
@@ -410,8 +411,16 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           history = await jira.statusHistory(card.id, checkpoint.cursor)
           const outcome = result as { outcome: string; code?: string; message?: string; card_id?: string }
           if (missingEvidence) {
-            if ((starting || isReleaseStep(input)) && !await jira.writeDispatched(actor, operation_id)) await dropPending()
+            const release = isReleaseStep(input)
+            const undispatched = (starting || release) && !await jira.writeDispatched(actor, operation_id)
+            const canReselect = release && undispatched && !pending.retry && missingEvidence !== 'release-card-or-source-changed' &&
+              card.id === checkpoint.cardId && !history.changes.length && isDeepStrictEqual(cardState(card), pending.before) && sourceIsCurrent()
+            if (undispatched && (!release || !pending.retry)) await dropPending()
             await log(missingEvidence, input.operation_id)
+            if (canReselect) {
+              heldReleases.set(pending.eventId, missingEvidence)
+              return true
+            }
             stopped = true
             return false
           }
@@ -501,7 +510,9 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           const transition = steps.find((step): step is JiraTransition => !isEdit(step))
           if (transition && !await jira.offersTransition(transition)) return 'side-state-transition-unavailable'
         }
+        const releaseNotes = new Map<string, ReleaseNote>()
         const select = async () => {
+          releaseNotes.clear()
           const eligible: StatusEvent[][] = []
           for (const subject of subjects) {
             const choices: StatusEvent[] = []
@@ -510,6 +521,16 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               let operationId: string | undefined
               if (handled(candidate.id) || supersededStart(candidate, checkpoint.ownerStatusAt)) {
                 reason = 'event-already-applied'
+              } else if (candidate.target === releaseStatus) {
+                if (heldReleases.has(candidate.id)) continue
+                try {
+                  const note = await releaseEvidence(candidate, card)
+                  const proposed = plan(candidate, card, undefined, false, undefined, note ?? undefined)
+                  if (typeof proposed === 'string') reason = proposed
+                  else if (note) releaseNotes.set(candidate.id, note)
+                } catch (error) {
+                  reason = error instanceof JiraCommentBudgetExceeded ? 'release-comment-budget-exhausted' : 'release-evidence-missing'
+                }
               } else if (isSideState(candidate.target)) {
                 const proposed = plan(candidate, card, undefined, false, stagedQuestions[candidate.id])
                 if (typeof proposed === 'string') {
@@ -522,6 +543,9 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
                 }
               }
               if (reason) {
+                if (candidate.target === releaseStatus && (reason === 'release-evidence-missing' || reason === 'release-comment-budget-exhausted')) {
+                  heldReleases.set(candidate.id, reason)
+                }
                 await audit(key, reason, { home: candidate.home, task: candidate.task, eventId: candidate.id, operationId })
               } else {
                 choices.push(candidate)
@@ -532,7 +556,8 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           return arbitrate(key, eligible)
         }
         let selected = await select()
-        event = selected.find(candidate => candidate.id === checkpoint.pending?.eventId) ?? selected[0]
+        event = selected.find(candidate => candidate.id === checkpoint.pending?.eventId) ??
+          candidates.find(candidate => candidate.id === checkpoint.pending?.eventId && heldReleases.has(candidate.id)) ?? selected[0]
         eventId = event?.id ?? checkpoint.pending?.eventId ?? ''
 
         if (checkpoint.pending) {
@@ -542,7 +567,8 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           if (!await execute(checkpoint.pending)) continue
           selected = await select()
         }
-        for (const candidate of selected) {
+        candidatesLoop: for (let index = 0; index < selected.length; index++) {
+          const candidate = selected[index]!
           event = candidate
           eventId = candidate.id
           if (handled(eventId)) {
@@ -559,15 +585,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           const recorded = checkpoint.reviewNotes?.includes(eventId) ||
             checkpoint.eventId === eventId && checkpoint.completed.some(operation => operation.endsWith('-edit-review'))
           const stagedId = stagedQuestions[eventId]
-          let releaseNote: ReleaseNote | undefined
-          try {
-            const evidence = await releaseEvidence(event, card)
-            if (evidence === null) { await log('release-evidence-missing'); continue }
-            releaseNote = evidence
-          } catch (error) {
-            await log(error instanceof JiraCommentBudgetExceeded ? 'release-comment-budget-exhausted' : 'release-evidence-missing')
-            continue
-          }
+          const releaseNote = releaseNotes.get(eventId)
           const proposed = plan(event, card, existing, !!recorded, stagedId, releaseNote)
           if (typeof proposed === 'string') {
             await log(proposed)
@@ -595,6 +613,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
             break
           }
           if (!resumed) processed++
+          resumed = true
           for (const step of steps) {
             const input = identify(step, event, card.status, checkpoint.statusVersion)
             const rejectedAttempts = checkpoint.rejectedSteps?.[input.operation_id] ?? 0
@@ -608,6 +627,11 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
             history = { ...history, changes: [] }
             await save(key, checkpoint)
             if (!await execute(pending)) break
+            if (heldReleases.has(eventId)) {
+              selected = await select()
+              index = -1
+              continue candidatesLoop
+            }
           }
           break
         }

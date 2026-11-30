@@ -1969,6 +1969,59 @@ it.each(['absent', 'failed', 'unavailable'])('submits a completed worker for ord
     evidence: 'The owner verified the completed work.' })).toMatchObject({ outcome: 'saved', card: { status: 'Done' } })
 })
 
+it('coalesces exact-head reviews after excluding a failed release before arbitration', async () => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('joint review after release hold')
+  await f.publish([tswTask(key)])
+  await f.run(true)
+  const task = tswTask(key, 'checks green: PR ready for review')
+  await f.publish([task], [{ id: task.id, body_lines: [`card: ${key}`], completion: { verb: 'done' }, pr_url: fixturePull }])
+  await f.publishBackup([task])
+  f.recordReleaseProof(key, fixtureReleaseProof.replace('PASSED', 'FAILED'))
+  expect(await f.run(true)).toMatchObject({ stopped: false, plans: [{
+    event: { target: 'Ready for Review', actor: 'Firstmate backup, Firstmate fleet' },
+  }] })
+  expect((await f.jira().readTswCard(key)).status).toBe('Ready for Review')
+})
+
+it.each([false, true])('reviews after release evidence is revoked at dispatch (resumed: %s)', async resumed => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('review after dispatch hold')
+  await f.publish([tswTask(key)])
+  await f.run(true)
+  const task = tswTask(key, 'checks green: PR ready for review')
+  await f.publish([task], [{ id: task.id, body_lines: [`card: ${key}`], completion: { verb: 'done' }, pr_url: fixturePull }])
+  f.recordReleaseProof(key)
+  if (resumed) expect((await f.run(true, 1, '-waiting-for-prod-release')).stopped).toBe(true)
+  let reads = 0
+  f.github.onRead = () => {
+    if (++reads === 2) f.recordReleaseProof(key, fixtureReleaseProof.replace('PASSED', 'FAILED'))
+  }
+  const result = await f.run(true)
+  expect(result).toMatchObject({ stopped: false, audits: expect.arrayContaining([
+    expect.objectContaining({ result: 'release-evidence-missing' }),
+    expect.objectContaining({ result: 'verified', operationId: expect.stringMatching(/-ready-for-review$/) }),
+  ]) })
+  expect((await f.jira().readTswCard(key)).status).toBe('Ready for Review')
+})
+
+it('keeps a handoff across Submit for Review when GitHub recovers', async () => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('review before release verification recovers')
+  await f.publish([tswTask(key)])
+  await f.run(true)
+  const task = tswTask(key, 'checks green: PR ready for review')
+  await f.publish([task], [{ id: task.id, body_lines: [`card: ${key}`], completion: { verb: 'done' }, pr_url: fixturePull }])
+  f.recordReleaseProof(key)
+  f.issues.get('60001')!.comments.at(-1)!.created = new Date(Date.now() - 10_000).toISOString()
+  f.github.onRead = () => { throw new Error('GitHub unavailable') }
+  await f.run(true)
+  expect((await f.jira().readTswCard(key)).status).toBe('Ready for Review')
+  f.github.onRead = () => {}
+  expect(await f.run(true)).toMatchObject({ stopped: false, plans: [{ steps: [{ verb: 'Accept Review' }] }] })
+  expect((await f.jira().readTswCard(key)).status).toBe('Waiting for Prod Release')
+})
+
 it.each(['owner change', 'source expiry'])('holds release dispatch on %s during GitHub verification', async change => {
   const f = await tswFixture()
   const { card: { key } } = await f.create('slow release verification')
