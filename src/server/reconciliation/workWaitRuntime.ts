@@ -2,7 +2,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { connect, nkeyAuthenticator, type Msg } from '@nats-io/transport-node'
 import { jetstream, jetstreamManager } from '@nats-io/jetstream'
 import type { ReconciliationSources } from './index'
-import { WorkWaits, type WakeDecision } from './workWaits'
+import { WorkWaits } from './workWaits'
+import type { WorkWakeAttempt } from './waitProtocol'
 import { log } from '../logger'
 
 const stateStream = 'TINSTAR_STATES'
@@ -11,6 +12,7 @@ const inboxStream = 'TINSTAR_INBOX'
 const verification = 'tinstar.wait.verify'
 const wakeId = /^event:wait-[0-9a-f]{64}$/
 const routeKey = /^[0-9a-f]{64}$/
+const attemptEpoch = /^[0-9a-f-]{36}$/
 
 export function startWorkWaits(sources: ReconciliationSources) {
   const settings = sources.workWaitSettings
@@ -85,17 +87,20 @@ export function startWorkWaits(sources: ReconciliationSources) {
             .finally(() => { pass = undefined })
         }
         const verify = async (message: Msg) => {
-          let status: WakeDecision = 'retry'
+          let result: Awaited<ReturnType<WorkWaits['verify']>> = { status: 'retry' }
           try {
             const mate = message.subject.slice(verification.length + 1)
-            const request = message.json<{ id?: string; route?: string; attempt?: boolean }>()
-            if (!request?.id || !wakeId.test(request.id) || !request.route || !routeKey.test(request.route) ||
-                !settings.routes.some(route => route.mate === mate)) status = 'obsolete'
-            else if (typeof request.attempt === 'boolean' && await ready()) {
-              status = await waits.verify(request.id, mate, request.route, request.attempt)
+            const request = message.json<{ id?: string; route?: string; reserve?: boolean; attempt?: WorkWakeAttempt }>()
+            const attempt = request?.attempt
+            if (!request?.id || !wakeId.test(request.id) || !request.route || !routeKey.test(request.route)) {
+              result = { status: 'obsolete' }
+            } else if (typeof request.reserve === 'boolean' && attempt && typeof attempt.epoch === 'string' &&
+                attemptEpoch.test(attempt.epoch) && Number.isSafeInteger(attempt.sequence) && attempt.sequence > 0 &&
+                (attempt.started === 0 || attempt.started === 1) && await ready()) {
+              result = await waits.verify(request.id, mate, request.route, request.reserve, attempt)
             }
           } catch { warn('Jira wait verification unavailable; mate delivery will retry') }
-          message.respond(Buffer.from(JSON.stringify({ status })))
+          message.respond(Buffer.from(JSON.stringify(result)))
         }
         nc.subscribe(`${verification}.*`, { callback: (error, message) => { if (!error) void verify(message) } })
         timer = setInterval(sweep, 60_000)

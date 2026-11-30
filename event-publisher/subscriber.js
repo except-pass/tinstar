@@ -84,17 +84,26 @@ export async function deliverMessage(journal, config, message, token, verifyWork
   let receiptId = null
   let obsolete = false
   try {
-    const event = readMessage(message, config.topics)
+    let event = readMessage(message, config.topics)
     requestId = deliveryRequestId(event)
     receiptId = journal.subscriberReceipt(config.name, requestId)
     if (!receiptId) {
       if (config.flavor === 'mate' && event.kind === 'work_wait') {
+        if (typeof event.route_key !== 'string' || !/^[0-9a-f]{64}$/.test(event.route_key)) {
+          throw new DeliveryError('Jira work wake requires an exact route key')
+        }
         message.working()
-        const verified = await verifyWorkWait?.(event, false)
-        if (verified !== 'verified' && verified !== 'obsolete') throw new DeliveryError('Jira work wait verification is pending')
-        const decision = verified === 'verified' ? await verifyWorkWait(event, true) : verified
-        if (decision !== 'current' && decision !== 'obsolete') throw new DeliveryError('Jira work wait verification is pending')
-        obsolete = decision === 'obsolete'
+        const attempt = journal.subscriberWaitAttempt(config.name, requestId, event.route_key)
+        const verified = await verifyWorkWait?.(event, false, attempt)
+        const decision = verified?.status === 'verified' ? await verifyWorkWait(event, true, attempt) : verified
+        obsolete = decision?.status === 'obsolete'
+        if (!obsolete) {
+          if (decision?.status !== 'current' || typeof decision.body !== 'string' ||
+              !journal.startSubscriberWaitAttempt(config.name, requestId, event.route_key, attempt)) {
+            throw new DeliveryError('Jira work wait verification is pending')
+          }
+          event = { ...event, body: decision.body }
+        }
       }
       if (!obsolete) {
         receiptId = await flavors[config.flavor].deliver(config.destination, event, requestId, token)
@@ -126,14 +135,14 @@ export async function runSubscriber(journal, config, seed, token, signal) {
     try {
       const prefix = `_INBOX.tinstar_subscriber.${config.name}`
       nc = await connectBroker(config.server, config.name, prefix, seed)
-      const verifyWorkWait = async (event, attempt) => {
+      const verifyWorkWait = async (event, reserve, attempt) => {
         const mate = event.topic.slice('inbox.mate.'.length)
         try {
-          const request = Buffer.from(JSON.stringify({ id: event.event_id, route: event.route_key, attempt }))
+          const request = Buffer.from(JSON.stringify({ id: event.event_id, route: event.route_key, reserve, attempt }))
           const reply = await nc.request(`tinstar.wait.verify.${mate}`, request, { timeout: 30_000 })
-          return reply.json()?.status
+          return reply.json()
         } catch {
-          return 'retry'
+          return { status: 'retry' }
         }
       }
       const consumer = await jetstream(nc, { timeout: 5000, checkAPI: false }).consumers.get(config.stream, config.name)

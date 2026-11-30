@@ -110,16 +110,20 @@ resolve uniquely through the configured fleet labels using the
 that configured home must be fresh and complete and contain one matching
 in-flight task with canonical card linkage.
 
-The `approved` column records the handoff: 0 means unverified, 2 means verified
-without an inbox attempt reserved, and 1 means an inbox attempt may have happened
-(including approvals from the original protocol). A route can move before an
-attempt is reserved, including after a lost verification reply. The replacement
-binding has a fresh broker message ID even when it returns to a previous route.
-The logical wake ID stays the same. The old bridge acknowledges its obsolete
-message without writing to the inbox.
+The `approved` column records the handoff: 0 means unverified, 2 means verified,
+and 1 means reserved for inbox delivery. The bridge saves its own attempt
+before calling the inbox. If the reservation reply was lost, a newer attempt
+in that same bridge journal can replace the unstarted reservation. The
+coordinator can then move the wake. The replacement binding has a fresh
+broker message ID, even when it returns to a previous route. The logical wake
+ID stays the same. The old bridge acknowledges the obsolete message without
+writing to the inbox.
 
-After an attempt is reserved, a lost reply or interrupted inbox call leaves the
-outcome uncertain. Recover that home's journal and inbox first. Preserve the
-durable and receipt database so a retry on that binding uses the same request ID.
-If the route moved and the receipt is unavailable, the coordinator reports the
-unresolved delivery. A worker can still act on the card through the normal workflow.
+The reservation reply supplies the note with the evidence and worker
+generation verified just before delivery. A confirmed durable broker ack can
+retire an attempted wake while the fleet read is stale. If an inbox call may
+have started or the reservation predates bridge attempt records, recover the
+original home's journal and inbox first. Preserve the durable and receipt
+database so a retry on that binding uses the same request ID. If the route
+moved and the receipt is unavailable, the coordinator reports the unresolved
+delivery while the worker can still act through the normal card workflow.

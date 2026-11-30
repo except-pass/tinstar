@@ -46,6 +46,14 @@ function exactRelease(data, { tag, sha }) {
     record.repository === tagRepository && record.version === tag && record.sourceSha === sha && record.kind === 'production')
 }
 
+function conflictsWithInventory(data, latest) {
+  return ['fresh', 'partial'].includes(data?.releaseSource?.status) && Array.isArray(data.releases) &&
+    data.releases.some(record => record?.repository === tagRepository && typeof record.version === 'string' &&
+      tagPattern.test(record.version) && isSha(record.sourceSha) &&
+      (compareReleaseVersions(record.version, latest.tag) > 0 ||
+        record.version === latest.tag && record.sourceSha !== latest.sha))
+}
+
 const publicationMaxAgeMs = 120_000
 
 function publishedRevision(release, { tag, sha }, catalogAt, observedAt) {
@@ -132,11 +140,12 @@ function recordReleaseState(journal, { startedAt, observedAt, latest, data, reas
 
 export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fetch, now = () => new Date(), publishState = false } = {}) {
   let pages = []
-  async function readRelease(tag, signal, awaitCatalog = false) {
+  async function readRelease(tag, signal, awaitCatalog = false, refreshCatalog = false) {
     try {
       const url = new URL(releasesEndpoint)
       url.searchParams.set('tag', tag)
       if (awaitCatalog) url.searchParams.set('awaitCatalog', '1')
+      if (refreshCatalog) url.searchParams.set('refreshCatalog', '1')
       const timeout = AbortSignal.timeout(awaitCatalog ? machineCatalogTimeoutMs : releaseReadTimeoutMs)
       const response = await fetchEndpoint(url, {
         redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -183,14 +192,19 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     const target = journal.nextReleaseTagEvidence(now().toISOString())
     let healthy = accepted && !publishState
     if (latest) {
-      const data = await readRelease(latest.tag, signal, true)
+      let data = await readRelease(latest.tag, signal, true)
+      let catalogConflict = conflictsWithInventory(data, latest)
+      if (catalogConflict && Date.parse(data.releaseSource.observedAt) < Date.parse(inventoryAt)) {
+        const refreshed = await readRelease(latest.tag, signal, true, true)
+        // Until the refreshed catalog confirms the restored tag, retain the
+        // unresolved conflict rather than accepting an unavailable response.
+        if (exactRelease(refreshed, latest)) {
+          data = refreshed
+          catalogConflict = conflictsWithInventory(data, latest)
+        }
+      }
       if (signal?.aborted) return
       const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()
-      const catalogConflict = ['fresh', 'partial'].includes(data?.releaseSource?.status) && Array.isArray(data.releases) &&
-        data.releases.some(record => record?.repository === tagRepository && typeof record.version === 'string' &&
-          tagPattern.test(record.version) && isSha(record.sourceSha) &&
-          (compareReleaseVersions(record.version, latest.tag) > 0 ||
-            record.version === latest.tag && record.sourceSha !== latest.sha))
       healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest: catalogConflict ? null : latest, data,
         reason: catalogConflict ? 'release catalog conflicts with the latest tag inventory' : null })
     }

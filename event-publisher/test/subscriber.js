@@ -156,6 +156,15 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"fixture-note","save
     await deliverMessage(journal, config, misrouted)
     equal(misrouted.acks, 0)
     equal(await readFile(join(home, 'calls'), 'utf8'), `${requestId}\n${requestId}\n`)
+
+    await rm(join(home, 'note'))
+    const wake = { ...event, event_id: 'event:delayed-wake', route_key: 'b'.repeat(64), kind: 'work_wait' }
+    const delayed = delivery(wake, { seq: 9 })
+    const verifiedBody = 'Current generation and evidence'
+    await deliverMessage(journal, config, delayed, undefined,
+      async (_event, reserve) => reserve ? { status: 'current', body: verifiedBody } : { status: 'verified' })
+    equal(delayed.acks, 0)
+    equal(await readFile(join(home, 'note'), 'utf8'), verifiedBody)
   } finally {
     journal.close()
   }
@@ -166,30 +175,38 @@ test('the Mate bridge retries an unverified work wake and acks an obsolete wake 
   const config = { name: 'verification-test', flavor: 'mate', stream: 'TINSTAR_INBOX',
     topics: ['inbox.mate.test'], destination: { home } }
   const event = { schema: 'tinstar.inbox.v1', event_id: 'event:work-wait-test', topic: 'inbox.mate.test',
-    kind: 'work_wait', body: 'Fixture wake' }
+    kind: 'work_wait', body: 'Fixture wake', route_key: 'a'.repeat(64) }
   const journal = new Journal(join(home, 'receipts.sqlite'))
   try {
     journal.registerSubscriber(config)
     const pending = delivery(event)
     await deliverMessage(journal, config, pending, undefined, async seen => {
       equal(seen, event)
-      return 'retry'
+      return { status: 'retry' }
     })
     deepEqual(pending.retries, [2000])
     equal(pending.acks, 0)
     match(journal.subscriberStatus()[0].reason, /verification is pending/)
     const unreserved = delivery(event)
     const phases = []
-    await deliverMessage(journal, config, unreserved, undefined, async (_seen, attempt) => {
-      phases.push(attempt)
-      return attempt ? 'retry' : 'verified'
+    let reservedAttempt
+    await deliverMessage(journal, config, unreserved, undefined, async (_seen, reserve, attempt) => {
+      phases.push(reserve)
+      equal(attempt.started, 0)
+      reservedAttempt = attempt
+      return { status: reserve ? 'retry' : 'verified' }
     })
     deepEqual(phases, [false, true])
     equal(unreserved.acks, 0)
     equal(journal.subscriberReceipt(config.name, deliveryRequestId(event)), undefined)
 
     const stale = delivery(event)
-    await deliverMessage(journal, config, stale, undefined, async () => 'obsolete')
+    await deliverMessage(journal, config, stale, undefined, async (_seen, _reserve, attempt) => {
+      equal(attempt.epoch, reservedAttempt.epoch)
+      equal(attempt.sequence, reservedAttempt.sequence + 1)
+      equal(attempt.started, 0)
+      return { status: 'obsolete' }
+    })
     equal(stale.acks, 1)
     equal(journal.subscriberStatus()[0].health, 'obsolete')
     equal(journal.subscriberReceipt(config.name, deliveryRequestId(event)), undefined)

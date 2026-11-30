@@ -42,7 +42,7 @@ export function productionObserver({ snapshotFile, components }, { readSnapshot 
     } catch { /* source health records the unavailable read */ }
     if (signal?.aborted) return
     const observedAt = now().toISOString()
-    const revision = snapshot && Date.parse(snapshot.captured_at)
+    const revision = typeof snapshot?.captured_at === 'string' ? Date.parse(snapshot.captured_at) : NaN
     const captured = Number.isFinite(revision) && revision <= Date.parse(observedAt)
     return recordStatePoll(journal, productionSource, { startedAt, observedAt, maxAgeMs: freshnessMs,
       reason: captured ? null : 'live production snapshot unavailable',

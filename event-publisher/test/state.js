@@ -181,13 +181,23 @@ test('tag publication and authoritative runtime identity are independent exact s
   ].join('\n')
   let releaseBody = body
   let catalogUnavailable = false
+  let refreshes = 0
+  let restoredCatalog = false
   const releaseHealth = () => journal.sources().find(source => source.source_id === releaseStateSource.source_id).health
   now += 119_000
   const observe = releaseTagObserver({ publishState: true, now: () => new Date(now),
-    reader: { sample: async () => ({ value: [[tag, currentSha], ...higherTag] }) }, fetchEndpoint: async () => catalogUnavailable ? new Response(null, { status: 503 }) : Response.json({ ok: true, data: {
-      releaseSource: { status: 'fresh', observedAt: iso(baseTime) }, releases: [{ repository: tagRepository, version: tag, sourceSha: catalogSha ?? currentSha, kind: 'production',
-        github: { record: 'available', body: releaseBody, publishedAt: iso(baseTime), url: 'https://example.test/release' } }, ...catalogHigher],
-    } }) })
+    reader: { sample: async () => ({ value: [[tag, currentSha], ...higherTag] }) },
+    fetchEndpoint: async url => {
+      if (catalogUnavailable) return new Response(null, { status: 503 })
+      const forced = url.searchParams.get('refreshCatalog') === '1'
+      if (forced) refreshes++
+      return Response.json({ ok: true, data: {
+        releaseSource: { status: 'fresh', observedAt: iso(baseTime) },
+        releases: [{ repository: tagRepository, version: tag, sourceSha: catalogSha ?? currentSha, kind: 'production',
+          github: { record: 'available', body: releaseBody, publishedAt: iso(baseTime), url: 'https://example.test/release' } },
+        ...(forced && restoredCatalog ? [] : catalogHigher)],
+      } })
+    } })
   equal(await observe(journal), true)
   equal(releaseHealth(), 'ok')
   const report = { schema: 'cmsandbox.release.prod-snapshot', schema_version: 1, mode: 'live', captured_at: iso(now), components: {
@@ -226,6 +236,14 @@ test('tag publication and authoritative runtime identity are independent exact s
   equal(releaseHealth(), 'unavailable')
   equal(stateEvents(journal).at(-1).stateObservation.state, null)
   catalogSha = undefined
+  now += 100
+  catalogHigher = [{ repository: tagRepository, version: 'v3.10.0', sourceSha: 'c'.repeat(40), kind: 'production' }]
+  restoredCatalog = true
+  const beforeRefresh = refreshes
+  equal(await observe(journal), true)
+  equal(refreshes, beforeRefresh + 1)
+  equal(stateEvents(journal).at(-1).stateObservation.state.publishedRevision, sha)
+  catalogHigher = []
   now += 100
   currentSha = 'b'.repeat(40)
   catalogUnavailable = true
@@ -293,6 +311,11 @@ test('runtime state and replay evidence carry only validated scalar identities',
       equal(evidence.source_reference.task_definition, expected)
     }
   }
+  report.captured_at = [iso(baseTime)]
+  equal(await observe(journal), false)
+  equal(journal.sources()[0].health, 'unavailable')
+  ok(stateEvents(journal).slice(events.length).every(event => event.stateObservation.state === null &&
+    event.evidence.source_reference.captured_at === undefined))
 })
 
 test('First Mate journals exact linked generations and routes one durable invalid-link notice to both homes', async t => {
@@ -378,16 +401,18 @@ test('First Mate journals exact linked generations and routes one durable invali
   await observe(journal)
   now += 3000
   await snapshot([], [task('build', 'in_flight', true)], now - 6000)
-  const beforeStale = journal.events({ after: 0, limit: 100 }).length
+  const beforeStale = journal.tail()
   await observe(journal)
-  equal(journal.events({ after: 0, limit: 100 }).length, beforeStale)
+  const stalePoll = journal.events({ after: beforeStale, limit: 100 })
+  ok(stalePoll.some(event => event.stateObservation?.state?.state === 'finished'))
+  ok(stalePoll.every(event => event.subject.type !== 'task'))
   const events = journal.events({ after: 0, limit: 100 })
   const facts = events.filter(row => !row.stateObservation)
   ok(events.every(event => !['other', 'second-mate', 'receipt-only'].includes(event.evidence.source_reference.task_id)))
   ok(facts.some(event => event.event_type === 'worker.coverage.gap' && event.evidence.source_reference.task_id === 'edited'))
   const finishedStates = stateEvents(journal).filter(event => event.stateObservation.state?.state === 'finished' &&
     event.evidence.source_reference.spawn_gen === first)
-  equal(finishedStates.length, 3)
+  equal(finishedStates.length, 4)
   ok(finishedStates.every(event => event.stateObservation.revision > baseTime &&
     event.evidence.source_reference.outcome_at === iso(receiptAt)))
   ok(Date.parse(finishedStates.at(-1).stateObservation.fresh_until) > Date.parse(finishedStates[0].stateObservation.fresh_until))
@@ -406,4 +431,72 @@ test('First Mate journals exact linked generations and routes one durable invali
   ok(facts.some(row => row.event_type === 'worker.coverage.gap' && row.evidence.source_reference.task_id === 'unknown' &&
     row.evidence.source_reference.spawn_gen === missed && row.related.length === 0))
   equal(facts.some(row => row.subject.type === 'ticket'), false)
+})
+
+test('First Mate keeps independent terminal evidence when Jira arrives late and the fleet export regresses', async t => {
+  const { root, path } = await store(t)
+  const outcomesDirectory = join(root, 'terminal')
+  const home = { id: 'proof', mate: 'proof', path: '/fixture/home', snapshotFile: join(root, 'fleet.json'),
+    recordExport: root, outcomesDirectory }
+  const spawn = `s${Math.floor(baseTime / 1000) - 10}.1.2`
+  const receivedAt = baseTime - 1000
+  const valid = join(root, 'archive', 'candidate', spawn)
+  const broken = join(root, 'archive', 'broken', spawn)
+  await Promise.all([mkdir(valid, { recursive: true }), mkdir(broken, { recursive: true }), mkdir(outcomesDirectory)])
+  await Promise.all([
+    writeFile(join(root, '.firstmate-record-export-root.v1.json'), JSON.stringify({ schema: 'firstmate-record-export-root.v1', home: home.path })),
+    writeFile(join(valid, 'manifest.v1.json'), JSON.stringify({ schema: 'firstmate-record-export-archive.v1',
+      task: 'candidate', spawn_gen: spawn, complete: true, captured_at: iso(baseTime), files: [{ archive: 'brief' }] })),
+    writeFile(join(valid, 'meta'), `spawn_gen=${spawn}\n`),
+    writeFile(join(valid, 'brief'), 'card: DEMO-8\n'),
+    writeFile(join(broken, 'manifest.v1.json'), 'invalid'),
+  ])
+  const receipt = async (fingerprint, state, at) =>
+    writeFile(join(outcomesDirectory, `${fingerprint}.reported`), `schema=fm-terminal-outcome.v1\nfingerprint=${fingerprint}\ntask_id=candidate\nincarnation=${spawn}\nstate=${state}\ncreated_epoch=${Math.floor(at / 1000)}\n`)
+  const snapshot = generated => writeFile(home.snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home.path,
+    generated: iso(generated), main_inventory: { valid: true }, backlog: { present: true, records: [] }, tasks: [] }))
+  let now = baseTime
+  let issue = { kind: 'transient' }
+  const observe = lifecycleObserver(home, 'main', proofJira, 'fixture-read-token', {
+    now: () => new Date(now), readIssue: async () => issue,
+  })
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources(lifecycleSources(home))
+  await snapshot(now)
+  await receipt('a'.repeat(32), 'done', receivedAt)
+  await observe(journal)
+  equal(stateEvents(journal).at(-1).stateObservation.state.state, 'finished')
+  equal(stateEvents(journal).at(-1).stateObservation.state.jiraIssue, undefined)
+  equal(journal.events().some(event => event.event_type === 'worker.finished'), false)
+  await snapshot(now - 1000)
+  now += 20_000
+  issue = { kind: 'tsw', id: '30108' }
+  await observe(journal)
+  now += 20_000
+  await rm(join(root, 'archive'), { recursive: true })
+  await rm(join(outcomesDirectory, `${'a'.repeat(32)}.reported`))
+  await receipt('b'.repeat(64), 'failed', now)
+  await observe(journal)
+  const states = stateEvents(journal).map(event => event.stateObservation)
+  const identity = `jira:ticket:${proofJira.source.cloud_id}:30108`
+  deepEqual(states.slice(1).map(state => state.state), Array(2).fill({ state: 'finished', jiraIssue: identity }))
+  equal(new Set(states.map(state => state.revision)).size, 1)
+  ok(states[2].fresh_until > states[1].fresh_until)
+  const facts = journal.events().filter(event => ['worker.finished', 'worker.failed'].includes(event.event_type))
+  deepEqual(facts.map(event => [event.event_type, event.occurred_at, event.related[0].subject.id]), [['worker.finished', iso(receivedAt), identity]])
+
+  const foreignJira = { source: { ...proofJira.source, cloud_id: 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb' } }
+  let revalidated = 0
+  const foreign = lifecycleObserver(home, 'main', foreignJira, 'fixture-read-token', {
+    now: () => new Date(now), readIssue: async () => { revalidated++; return issue },
+  })
+  now += 20_000
+  await foreign(journal)
+  equal(revalidated, 1)
+  equal(stateEvents(journal).at(-1).stateObservation.state, null)
+  now += 20_000
+  await observe(journal)
+  deepEqual(stateEvents(journal).at(-1).stateObservation.state, { state: 'finished', jiraIssue: identity })
+  equal(journal.events().filter(event => event.event_type === 'worker.finished').length, 1)
 })

@@ -151,9 +151,12 @@ records establish Waiting facts. Fleet Waiting is current state. A
 `worker.coverage.gap` identifies a generation whose Jira link or successful
 worker's backlog closure could not be verified. A native terminal receipt or
 a committed cancellation status record establishes the worker outcome.
-The fleet backlog supplies current task state. Readable native terminal
-evidence reaffirms terminal worker state on each
-poll. The available backlog closure record has no generation identity, so
+The fleet backlog supplies current task state. A valid archive generation and
+native terminal receipt remain usable while the fleet snapshot is stale or
+another archive generation is unreadable. The observer preserves the retained
+terminal outcome and time and can add the Jira identity after an authenticated
+read of the generation's declared card. Retained bindings include the Jira
+cloud and project. The available backlog closure record has no generation identity, so
 `task.completed` coverage remains unverified. Jira status comes from Jira.
 
 ## Relay and inspect
