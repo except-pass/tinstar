@@ -1616,7 +1616,12 @@ it('keeps idle, long-running and externally waiting work in place without a live
   expect(cards.map(card => card.status)).toEqual(['Backlog', 'In Progress', 'Waiting For'])
 })
 
-it('drops a staged legacy Start backed only by the exited worker’s review event', async () => {
+it.each([
+  ['Queued', { verb: 'Start', evidence: fixturePull }],
+  ['Backlog', { verb: 'Fast-track', evidence: fixturePull }],
+  ['To Do', { verb: 'Queue', evidence: fixturePull }],
+  ['Backlog', { kind: 'jira_edit', owner: 'Firstmate fleet' }],
+] as const)('drops legacy Start preparation in %s backed only by the exited worker’s review event (%j)', async (status, input) => {
   const f = await tswFixture()
   const { card: { id: cardId, key } } = await f.create('legacy staged Start')
   const issue = f.issues.get('60001')!
@@ -1627,19 +1632,46 @@ it('drops a staged legacy Start backed only by the exited worker’s review even
   const report = await f.run(false)
   expect(report.plans[0]?.event.target).toBe('Ready for Review')
   const eventId = report.plans[0]!.event.id
-  issue.fields.status = { name: 'Queued' }
+  issue.fields.status = { name: status }
   const file = join(f.root, 'status-checkpoints.json')
   await writeFile(file, JSON.stringify({ [key]: {
     cardId, eventId, target: 'Ready for Review', cursor: { total: 0, last: null }, completed: [],
     pending: { eventId, target: 'Ready for Review', actor: 'Firstmate fleet',
-      before: { status: 'Queued', assignee_id: null, owner: null },
-      input: { card_id: cardId, operation_id: 'legacy-start', verb: 'Start', evidence: fixturePull } },
+      before: { status, assignee_id: null, owner: null },
+      input: { card_id: cardId, operation_id: 'legacy-start', ...input } },
   } }))
   const writes = f.requests.filter(request => request.method !== 'GET').length
   expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'start-worker-evidence-missing' }))
   expect(JSON.parse(await readFile(file, 'utf8'))[key].pending).toBeUndefined()
   expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
-  expect((await f.jira().readTswCard(key)).status).toBe('Queued')
+  expect((await f.jira().readTswCard(key)).status).toBe(status)
+})
+
+it.each(['Backlog', 'In Progress'])('preserves a manual Owner assignment after staging an edit in %s', async status => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('manual owner override')
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: status }
+  await f.publish([tswTask(key, status === 'In Progress' ? 'checks green: PR ready for review' : '')])
+  expect((await f.run(true, 1, '-edit-owner')).stopped).toBe(true)
+  issue.fields[config.fields.owner] = { value: 'Fixture Manual Owner' }
+  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'preserve-current-owner' }))
+  expect(await f.jira().readTswCard(key)).toMatchObject({
+    owner: 'Fixture Manual Owner', status: status === 'Backlog' ? 'In Progress' : 'Ready for Review',
+  })
+})
+
+it('keeps retained completion and an exact-head publication without a current review disposition in progress', async () => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('stale review disposition')
+  await f.publish([tswTask(key)])
+  await f.run(true)
+  const task = tswTask(key, 'checks green: PR ready for review', 'off', {
+    current_state: { state: 'done', detail: 'PR merged', freshness: 'fresh' },
+  })
+  await f.publish([task], [{ id: task.id, body_lines: [`card: ${key}`], completion: { verb: 'done' } }])
+  expect(await f.run(true)).toMatchObject({ stopped: false, plans: [] })
+  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
 })
 
 it.each([['Done', 'Complete Directly'], ['Waiting for Prod Release', 'Release Ready']])('drops an obsolete coordinator checkpoint targeting %s', async (target, verb) => {

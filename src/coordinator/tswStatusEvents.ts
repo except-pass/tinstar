@@ -63,7 +63,7 @@ function* classify(id: string, task: Task | undefined, row: Backlog | undefined,
     /^(?:merged\b|landed\b|PR https:\/\/github\.com\/\S+\/pull\/\d+ merged\b)/i.test(summary ?? '')
   const completed = terminal || mergedState || mergedEvent
   const publication = task && workerReviewPublication(task)
-  if ((isPublishedReviewDetail(detail) || completed && publication) && attempt?.yolo !== 'on') {
+  if (isPublishedReviewDetail(detail) && attempt?.yolo !== 'on') {
     if (!pull) yield 'review-without-pull-evidence'
     else if (attempt?.yolo === 'off') {
       const head = publication && publication.id === releasePull(pull)?.id ? publication.head : null

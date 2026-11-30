@@ -264,7 +264,11 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           const alreadyChanged = history.changes.length > 0 &&
             !(pending.retry && isEdit(input) && confirms(pending, card, history.changes))
           const expected = { ...cardState(card), updated_at: card.updated_at, id: card.id, key: card.key }
-          const starting = !isEdit(input) && input.verb === 'Start'
+          const editingOwner = isEdit(input) && input.owner !== undefined
+          const startStep = isEdit(input)
+            ? editingOwner && (pending.target === 'In Progress' || pending.before.status !== 'In Progress')
+            : input.verb === 'Start' || input.verb === 'Fast-track' || input.verb === 'Queue'
+          const ownerChanged = (current: JiraWorkCard) => editingOwner && current.owner !== pending.before.owner
           const submitting = !isEdit(input) && input.verb === 'Submit for Review'
           const reviewerId = submitting && !alreadyChanged && event?.id === pending.eventId
             ? await jira.findAssignableAccount(card.id, reviewer) : null
@@ -285,15 +289,21 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
             await log('obsolete-coordinator-step', operation_id)
             return true
           }
-          if (starting && !liveStart() && !await jira.writeDispatched(actor, operation_id)) {
+          const replayBlocked = ownerChanged(card) ? 'preserve-current-owner'
+            : startStep && !liveStart() ? 'start-worker-evidence-missing' : undefined
+          if (replayBlocked && !await jira.writeDispatched(actor, operation_id)) {
             await dropPending()
-            await log('start-worker-evidence-missing', operation_id)
+            await log(replayBlocked, operation_id)
             return true
           }
           const cardIsCurrent = (current: JiraWorkCard) => isDeepStrictEqual(expected,
             { ...cardState(current), updated_at: current.updated_at, id: current.id, key: current.key })
           const guard = async (current: JiraWorkCard) => {
-            if (starting && !liveStart()) {
+            if (ownerChanged(current)) {
+              missingEvidence = 'preserve-current-owner'
+              throw new JiraWorkInputError('The Jira Owner changed since the edit was planned')
+            }
+            if (startStep && !liveStart()) {
               missingEvidence = 'start-worker-evidence-missing'
               throw new JiraWorkInputError('Start requires current activity for the linked worker')
             }
@@ -317,7 +327,9 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           history = await jira.statusHistory(card.id, checkpoint.cursor)
           const outcome = result as { outcome: string; code?: string; message?: string; card_id?: string }
           if (missingEvidence) {
-            if (starting && !await jira.writeDispatched(actor, operation_id)) await dropPending()
+            const replanOwner = missingEvidence === 'preserve-current-owner'
+            const undispatched = (startStep || replanOwner) && !await jira.writeDispatched(actor, operation_id)
+            if (undispatched) await dropPending()
             await log(missingEvidence, input.operation_id)
             stopped = true
             return false
