@@ -27,11 +27,12 @@ for the Jira subject token, encoded as base64url. For a deployment wait, use
 `revision` for the reported runtime revision (the ECS task definition ARN or the
 static deployment digest) and `artifactDigest` for artifact digest equality.
 Both fields come from the named component's [state publisher](state-publishers.md).
-An exact-release wait matches only while the
-release is the latest observed version tag and its publication is verified at
-the requested SHA. Once the publisher observes a higher version tag, a newly
-registered wait for the older release will stay pending, even if the higher tag
-has yet to be published.
+The publisher reports `publishedRevision` only when publication of the latest
+observed version tag is verified at its exact SHA. If the publisher observes a
+higher tag, a moved tag, or an unconfirmed omission of the latest tag, a newly
+registered wait for the superseded release can still match until the coordinator
+receives the invalidating observation or its cached release state expires,
+whichever comes first.
 
 The coordinator keeps the latest observation for each subject. Publishers send
 periodic `tinstar.state.v1` messages with `kind: "state"`, exact `topic`, stable
