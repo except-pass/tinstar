@@ -1045,7 +1045,6 @@ export class JiraWork extends JiraClient {
 
   async editAsMate(input: Pick<JiraEdit, 'kind' | 'card_id' | 'operation_id' | 'add_questions' | 'note'> & { blocker?: JiraExternalBlocker }, actor: string) {
     const { blocker, card_id, operation_id, add_questions, note } = input
-    const attribution = `\nRecorded via Tin Star (${actor})`
     const operation = `mate-${digest(operation_id)}`
     const requireOwner = (current: JiraWorkCard) => {
       if (!current.owner) {
@@ -1068,8 +1067,7 @@ export class JiraWork extends JiraClient {
         if (current.blocker !== null) throw new JiraWorkInputError('The card already has a blocker or its blocker could not be verified')
       }
     }
-    const edit = await this.edit({ kind: 'jira_edit', card_id, operation_id: `${operation}-edit`, note, add_questions,
-      blocker: blocker ? { ...blocker, unblocks_when: blocker.unblocks_when + attribution } : undefined,
+    const edit = await this.edit({ kind: 'jira_edit', card_id, operation_id: `${operation}-edit`, note, add_questions, blocker,
     }, actor, blocker !== undefined || add_questions ? authorize : undefined, true)
     if (edit.outcome !== 'saved') return { ...edit, operation_id }
     if (!add_questions) return edit

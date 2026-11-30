@@ -433,10 +433,10 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
     }
     expect((await call('transition_work', { ...card, verb: 'Cancel' })).isError).toBe(true)
     expect(f.requests).toHaveLength(before)
-    const blocker = { ...update.blocker, unblocks_when: `${update.blocker.unblocks_when}\nRecorded via Tin Star (Mate Hulk)` }
+    const { blocker } = update
     expect(await data('update_work', update)).toMatchObject({ outcome: 'saved', card: { status: 'Decision', blocker,
       decision_questions: update.add_questions } })
-    expect(await data('update_work', update)).toMatchObject({ outcome: 'saved', code: 'already-saved' })
+    expect(await data('update_work', update)).toMatchObject({ outcome: 'saved', code: 'already-saved', card: { blocker } })
     expect(f.history.get(issue.id)?.flatMap(entry => entry.items)).toEqual([
       expect.objectContaining({ fieldId: 'status', fromString: 'Backlog', toString: 'To Do' }),
       expect.objectContaining({ fieldId: 'status', fromString: 'To Do', toString: 'Decision' }),
