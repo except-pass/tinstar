@@ -326,6 +326,13 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           card = await jira.readTswCard(key)
           history = await jira.statusHistory(card.id, checkpoint.cursor)
           const outcome = result as { outcome: string; code?: string; message?: string; card_id?: string }
+          if (isEdit(input) && input.owner !== undefined && card.owner !== null &&
+              card.owner !== pending.before.owner && card.owner !== input.owner &&
+              card.id === checkpoint.cardId && !history.changes.length && await jira.writeDispatched(actor, operation_id)) {
+            await dropPending()
+            await log('preserve-current-owner', operation_id)
+            return true
+          }
           if (missingEvidence) {
             const replanOwner = missingEvidence === 'preserve-current-owner'
             const undispatched = (startStep || replanOwner) && !await jira.writeDispatched(actor, operation_id)

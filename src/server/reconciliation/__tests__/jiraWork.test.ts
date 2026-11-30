@@ -1661,6 +1661,30 @@ it.each(['Backlog', 'In Progress'])('preserves a manual Owner assignment after s
   })
 })
 
+it.each(['Backlog', 'In Progress'])('recovers a dispatched Owner edit superseded by a manual assignment in %s', async status => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('superseded dispatched owner edit')
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: status }
+  await f.publish([tswTask(key, status === 'In Progress' ? 'checks green: PR ready for review' : '')])
+  f.controls.loseEdit = true
+  expect((await f.run(true, 1)).stopped).toBe(true)
+  expect((await f.jira().readTswCard(key)).owner).toBe('Firstmate fleet')
+
+  issue.fields[config.fields.owner] = { value: 'Fixture Manual Owner' }
+  expect(await f.run(true, 1)).toMatchObject({ stopped: false, audits: expect.arrayContaining([
+    expect.objectContaining({ result: 'preserve-current-owner' }),
+  ]) })
+  expect(await f.jira().readTswCard(key)).toMatchObject({
+    owner: 'Fixture Manual Owner', status: status === 'Backlog' ? 'In Progress' : 'Ready for Review',
+  })
+  const ownerWrites = f.requests.filter(request => request.method === 'PUT' && request.path === 'issue/60001')
+  expect(ownerWrites).toHaveLength(status === 'Backlog' ? 1 : 2)
+  const writes = f.requests.filter(request => request.method !== 'GET').length
+  expect(await f.run(true, 1)).toMatchObject({ stopped: false, plans: [] })
+  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+})
+
 it('keeps retained completion and an exact-head publication without a current review disposition in progress', async () => {
   const f = await tswFixture()
   const { card: { key } } = await f.create('stale review disposition')
