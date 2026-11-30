@@ -140,7 +140,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
-  const controls = { loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
+  const controls = { supersedeOwnerEdit: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   const issues = new Map<string, { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }>()
   const links = new Map<string, { type: typeof types[number]; inwardIssue: string; outwardIssue: string }>()
   const attachments = new Map<string, unknown>()
@@ -362,6 +362,13 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       if (controls.loseStagingRead && !part && body.fields.duedate) {
         controls.loseStagingRead = false
         controls.beforeWrite = `GET issue/${issue.id}`
+      }
+      if (controls.supersedeOwnerEdit && Object.hasOwn(body.fields ?? {}, config.fields.owner)) {
+        controls.supersedeOwnerEdit = false
+        issue.fields[config.fields.owner] = { value: 'Fixture Manual Owner' }
+        issue.fields[config.fields.blockerType] = { value: typedWait.blocker.type }
+        issue.fields[config.fields.blockerTarget] = typedWait.blocker.target
+        issue.fields[config.fields.blockerCondition] = typedWait.blocker.unblocks_when
       }
       if (controls.loseEdit) { controls.loseEdit = false; throw new Error('Dropped issue write response') }
       return response(undefined, 204)
@@ -1683,6 +1690,27 @@ it.each(['Backlog', 'In Progress'])('recovers a dispatched Owner edit superseded
   const writes = f.requests.filter(request => request.method !== 'GET').length
   expect(await f.run(true, 1)).toMatchObject({ stopped: false, plans: [] })
   expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+})
+
+it('discards the fresh review plan when a superseded Owner edit reveals a blocker', async () => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('review blocked during owner readback')
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: 'In Progress' }
+  await f.publish([tswTask(key, 'checks green: PR ready for review')])
+  f.controls.supersedeOwnerEdit = true
+  const writes = f.requests.length
+  expect((await f.run(true, 1)).audits).toContainEqual(expect.objectContaining({ result: 'preserve-current-owner' }))
+  expect(await f.jira().readTswCard(key)).toMatchObject({
+    owner: 'Fixture Manual Owner', blocker: typedWait.blocker, assignee_id: null, status: 'In Progress',
+  })
+  expect(issue.comments).toEqual([])
+  expect(f.requests.slice(writes).filter(request => request.method !== 'GET')).toMatchObject([
+    { method: 'PUT', path: 'issue/60001' },
+  ])
+  expect(await f.run(true, 1)).toMatchObject({ stopped: false, plans: [], audits: expect.arrayContaining([
+    expect.objectContaining({ result: 'preserve-current-blocker' }),
+  ]) })
 })
 
 it('keeps retained completion and an exact-head publication without a current review disposition in progress', async () => {

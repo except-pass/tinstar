@@ -254,7 +254,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
         let resumed = false
         // A resumed operation may confirm its original write. If a newer source
         // event arrived, it may not issue the older operation's mutation.
-        const execute = async (pending: Pending): Promise<boolean> => {
+        const execute = async (pending: Pending): Promise<boolean | 'replan'> => {
           const { input: original, actor } = pending
           const operation_id = attemptId(pending)
           const reference = `\nOperation: ${operation_id}`
@@ -331,7 +331,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               card.id === checkpoint.cardId && !history.changes.length && await jira.writeDispatched(actor, operation_id)) {
             await dropPending()
             await log('preserve-current-owner', operation_id)
-            return true
+            return 'replan'
           }
           if (missingEvidence) {
             const replanOwner = missingEvidence === 'preserve-current-owner'
@@ -423,7 +423,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           if (!apply) { await log('pending-write-needs-confirmation', attemptId(checkpoint.pending)); continue }
           if (!resumed) processed++
           resumed = true
-          if (!await execute(checkpoint.pending)) continue
+          if (await execute(checkpoint.pending) === false) continue
           selected = await select()
         }
         for (const candidate of selected) {
@@ -481,7 +481,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
             checkpoint = { ...checkpoint, cursor: history.cursor, pending }
             history = { ...history, changes: [] }
             await save(key, checkpoint)
-            if (!await execute(pending)) break
+            if (await execute(pending) !== true) break
           }
           break
         }
