@@ -28,6 +28,7 @@ import type { WorkerLinkReport } from './workerLinkReport'
 import { registerDomainReadTools, type DomainReadTools } from './domainReads'
 import { createToolCatalog } from './toolCatalog'
 import { SessionProbe } from './sessionProbe'
+import { mateJiraCaller } from './mateJiraGrant'
 
 export function installToken(root = getConfigRoot()) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
@@ -84,6 +85,9 @@ export interface PresentationReaders {
 }
 type CardInput<T> = T extends unknown ? Omit<T, 'lease_token'> : never
 const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] })
+const mateJiraRead = getWorkSchema.pick({ details: true }).extend({ card_id: jiraWorkIdSchema }).strict()
+const mateJiraEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, blocker: true, add_questions: true, note: true })
+  .required({ note: true })
 const renderedSchema = renderedObservationSchema
 const ackSchema = z.object({ command_id: z.string().max(128), scene_id: z.string().uuid(), outcome: z.enum(['applied', 'unknown-id', 'stale-revision', 'expired', 'queue-source-unavailable']), revision: z.number().int().nonnegative().optional(), applied_at: z.number().optional(), delivery: deliverySchema.optional(), state: stateSchema.optional() }).strict()
 
@@ -92,11 +96,34 @@ export class ReconciliationMcp {
   private token: string | null
   readonly leases: CardLeases
   private sessionProbe: SessionProbe
-  constructor(private readers: PresentationReaders, root = getConfigRoot(), private domainReads?: DomainReadTools) {
+  constructor(private readers: PresentationReaders, private root = getConfigRoot(), private domainReads?: DomainReadTools) {
     this.leases = readers.leases ?? new CardLeases(root)
     this.sessionProbe = new SessionProbe(root)
     // MCP config trouble degrades this interface only; source viewing still works.
     try { this.token = installToken(root) } catch { this.token = null }
+  }
+  private createMateJiraServer(actor: string, jira: JiraWork) {
+    const server = new McpServer({ name: 'tinstar-jira-mate', version: '6.0.0' })
+    const catalog = createToolCatalog(server)
+    catalog.registerTool('get_work', {
+      description: 'Read one configured Jira card and its recent comments.',
+      inputSchema: mateJiraRead, annotations: { readOnlyHint: true, idempotentHint: true },
+    }, async input => result(jiraWorkReadback(await jira.get(input.card_id, input.details))))
+    catalog.registerTool('check_jira_write_access', {
+      description: 'Verify the caller credential and read Jira project permissions for mate writes. Makes no Jira writes.',
+      inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, idempotentHint: true },
+    }, async () => result({ caller: actor, ...await jira.checkMateWriteAccess() }))
+    catalog.registerTool('update_work', {
+      description: 'Record an attributed note and optionally update a typed external blocker or add Decision Questions. Use kind:jira_edit and retry with the same operation_id and inputs. Status and assignment are managed separately.',
+      inputSchema: mateJiraEdit, annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
+    }, async input => {
+      // Jira readers recognize control lines such as "Will: merge". Keep every
+      // line of a mate's free-form note visibly quoted as reported content.
+      const note = input.note.split('\n').map(line => `> ${line}`).join('\n')
+      return result(jiraWorkReadback(await jira.edit({ ...input, note }, actor)))
+    })
+    catalog.publish()
+    return server
   }
   createServer(actor = 'Tin Star MCP', request?: IncomingMessage) {
     const server = new McpServer({ name: 'tinstar-overview', version: '6.0.0' })
@@ -308,14 +335,17 @@ export class ReconciliationMcp {
     if (req.method !== 'POST') return fail(res, 'BAD_REQUEST', 'Use POST', { headers, status: 405 })
     if (path.endsWith('/mcp')) {
       if (!this.token) return fail(res, 'CONFIG_UNAVAILABLE', 'MCP token unavailable; check private config permissions', { headers })
-      if (!secretEquals(String(req.headers.authorization ?? ''), `Bearer ${this.token}`)) return fail(res, 'FORBIDDEN', 'unauthorized', { headers, status: 401 })
+      const authorization = String(req.headers.authorization ?? '')
+      const install = secretEquals(authorization, `Bearer ${this.token}`)
+      const jira = this.readers.jiraWork
+      const mate = !install && jira ? await mateJiraCaller(this.root, authorization) : undefined
+      if (!install && !mate) return fail(res, 'FORBIDDEN', 'unauthorized', { headers, status: 401 })
       let parsed: unknown
       try { parsed = await body(req) } catch { return fail(res, 'BAD_REQUEST', 'Invalid bounded JSON request', { headers }) }
-      // The facade authenticates its caller before forwarding. Only the
-      // install-token authority may assert this identity; browser input cannot.
+      // Only the install-token authority may assert a forwarded identity.
       const forwarded = req.headers['x-tinstar-caller']
       const actor = typeof forwarded === 'string' && /^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,99}$/.test(forwarded) ? forwarded : 'Tin Star MCP'
-      const server = this.createServer(actor, req)
+      const server = mate && jira ? this.createMateJiraServer(mate, jira) : this.createServer(actor, req)
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
       for (const [key, value] of Object.entries(headers)) res.setHeader(key, value)
       res.on('close', () => { void transport.close(); void server.close() })

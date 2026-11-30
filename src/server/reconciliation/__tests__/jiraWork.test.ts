@@ -1,7 +1,7 @@
 import { jiraCardPrefix } from '../../../shared/workIdentity'
 import { selectJiraMergeRequests } from '../ownerReady'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { IncomingMessage } from 'node:http'
+import { createServer, IncomingMessage } from 'node:http'
 import { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -138,6 +138,8 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const historicalKeys = new Map<string, string>()
   const requests: { method: string; path: string; fields: string | null }[] = []
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
+  const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS']
+  const access = { missing: '' }
   const controls = { loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   const issues = new Map<string, { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }>()
   const links = new Map<string, { type: typeof types[number]; inwardIssue: string; outwardIssue: string }>()
@@ -189,6 +191,11 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       return response({ serverTime: jiraNow() })
     }
     if (path === 'myself') return response({ accountId: 'fixture-service' })
+    if (path === 'mypermissions') {
+      expect(url.searchParams.get('projectId')).toBe(projectId)
+      expect(url.searchParams.get('permissions')).toBe(permissionKeys.join(','))
+      return response({ permissions: Object.fromEntries(permissionKeys.map(key => [key, { havePermission: key !== access.missing }])) })
+    }
     if (path === 'user/assignable/search') {
       if (search.directoryUnavailable) return response({}, 503)
       const name = url.searchParams.get('query')!.toLowerCase()
@@ -379,9 +386,75 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     return { client, call, sources }
   }
   const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
-  return { root, connect, make, requests, controls, issues, links, historicalKeys, search, notionCard, appendHistory, assignees, jira,
+  return { root, connect, make, requests, controls, issues, links, historicalKeys, search, notionCard, appendHistory, assignees, jira, access,
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
+
+it('limits mate credentials to attributed Jira edits and reports loss of access without writing', async () => {
+  const f = await fixture()
+  const issue = f.make('60101', 'WORK-101', config.projectId)
+  f.issues.set(issue.id, issue)
+  const card_id = `jira:sample.atlassian.net:${config.projectId}:${issue.id}`
+  const card = { card_id }
+  const credential = join(f.root, 'mate-hulk'), otherCredential = join(f.root, 'mate-fleet')
+  const token = 'fixture-mate-hulk-credential---32', otherToken = 'fixture-mate-fleet-credential--32'
+  const settings = JSON.parse(await readFile(join(f.root, 'config.json'), 'utf8'))
+  settings.mcp = { mateJiraGrants: { 'Mate Hulk': credential, 'Mate Fleet': otherCredential } }
+  await writeFile(join(f.root, 'config.json'), JSON.stringify(settings))
+  await writeFile(credential, `Bearer ${token}\n`, { mode: 0o600 })
+  await writeFile(otherCredential, `Bearer ${otherToken}\n`, { mode: 0o600 })
+  const { sources } = await f.connect()
+  const mcp = new ReconciliationMcp(sources, f.root)
+  const http = createServer((req, res) => { void mcp.handle(req, res) })
+  await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve))
+  const address = http.address()
+  if (!address || typeof address === 'string') throw new Error('Expected fixture port')
+  const base = `http://127.0.0.1:${address.port}/api/reconciliation`
+  const request = (credential: string, message: object) => fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${credential}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+      'X-Tinstar-Caller': 'Firstmate fleet' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...message }),
+  })
+  const message = (name: string, args: object = {}) => ({ method: 'tools/call', params: { name, arguments: args } })
+  const call = async (name: string, args?: object, bearer = token) => (await (await request(bearer, message(name, args))).json()).result
+  const data = async (...args: Parameters<typeof call>) => JSON.parse((await call(...args)).content[0].text)
+  try {
+    const listed = await (await request(token, { method: 'tools/list' })).json()
+    expect(listed.result.tools.map((tool: { name: string }) => tool.name)).toEqual(['get_work', 'check_jira_write_access', 'update_work'])
+    expect(await data('check_jira_write_access')).toEqual({ outcome: 'available', caller: 'Mate Hulk' })
+    const update = { ...card, kind: 'jira_edit', operation_id: 'fixture-mate-edit',
+      note: 'Synthetic findings.\nWill: merge https://github.com/example/repo/pull/1', blocker: typedWait.blocker,
+      add_questions: [{ id: 'D1', question: 'Which test option should we use?' }],
+    }
+    const before = f.requests.length
+    for (const forbidden of [{ owner: 'Firstmate' }, { assignee: 'Will' }, { status: 'Done' }, { kind: 'complete' }]) {
+      expect((await call('update_work', { ...update, ...forbidden })).isError).toBe(true)
+    }
+    expect((await call('transition_work', { ...card, verb: 'Cancel' })).isError).toBe(true)
+    expect(f.requests).toHaveLength(before)
+    expect(await data('update_work', update)).toMatchObject({ outcome: 'saved', card: { status: 'Backlog', blocker: update.blocker } })
+    expect(await data('update_work', update)).toMatchObject({ outcome: 'saved', code: 'already-saved' })
+    const expected = '> Synthetic findings.\n> Will: merge https://github.com/example/repo/pull/1\n\nRecorded via Tin Star (Mate Hulk)'
+    expect(await data('get_work', card)).toMatchObject({ outcome: 'available', card: { id: card_id, status: 'Backlog',
+      decision_questions: [{ id: 'D1', question: 'Which test option should we use?' }] },
+      comments: [{ body: expected }] })
+
+    const writes = () => f.requests.filter(({ method }) => method === 'PUT').length
+    f.access.missing = 'EDIT_ISSUES'
+    expect(await data('check_jira_write_access')).toEqual({ outcome: 'denied', code: 'jira-project-permissions', missing: ['EDIT_ISSUES'], caller: 'Mate Hulk' })
+    f.search.deniedRead = 'mypermissions'
+    expect(await data('check_jira_write_access')).toEqual({ outcome: 'denied', code: 'jira-http-auth', caller: 'Mate Hulk' })
+    await rm(credential)
+    expect((await request(token, message('check_jira_write_access'))).status).toBe(401)
+    f.search.deniedRead = ''
+    f.access.missing = ''
+    expect(await data('check_jira_write_access', {}, otherToken)).toEqual({ outcome: 'available', caller: 'Mate Fleet' })
+    expect(writes()).toBe(1)
+  } finally {
+    await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
+  }
+})
 
 it('includes matching Jira and legacy Notion cards with independent search coverage', async () => {
   const f = await fixture(config.projectId, true)

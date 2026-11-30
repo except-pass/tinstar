@@ -31,6 +31,49 @@ This is the transport configuration, not a universal client configuration-file f
 
 Localhost is the default. For a remote client, the operator must explicitly bind the existing backend to its Tailscale address and permit the intended tailnet client under the tailnet ACLs; set the URL to that private address. Both MCP and its UI bridge reject peers outside loopback/Tailscale IPv4/IPv6 ranges, ignore forwarded headers, and enforce the application origin policy for browser requests. Do not publish, forward or reverse-proxy this route publicly: a proxy running on localhost would itself be a trusted network peer. For an outbound ChatGPT tunnel, use the separately authenticated scoped facade below; never target this private route directly. Remote web/desktop UI origins must also be in the existing application origin allowlist. No network configuration is silently changed.
 
+## Private Jira grants for mates
+
+Use a separate bearer credential for each mate on the existing private
+`/api/reconciliation/mcp` endpoint. In the backend's private `config.json`,
+add a caller label and absolute credential file path for each mate.
+
+```json
+{
+  "mcp": {
+    "mateJiraGrants": {
+      "Mate Example": "/absolute/private/mate-example-header"
+    }
+  }
+}
+```
+
+Each file contains one `Bearer <opaque-random-token>` line. Use a unique token
+of at least 32 non-whitespace characters, keep the file owner-only, and give
+the client its own token through the existing secret store. The backend derives
+the caller label from the matching credential. Client-supplied caller headers
+have no bearing on mate attribution. Use labels distinct from trusted workflow
+actors. Remove a grant entry or its credential file to revoke access on the
+next request.
+
+Clients with a mate grant discover three tools:
+
+- `get_work` reads a known card in the configured Jira project by immutable ID.
+- `update_work` accepts `kind: "jira_edit"`, the card ID, an operation ID and a
+  note. It can also update the typed blocker and add Decision Questions.
+  Tin Star quotes the note and records the authenticated caller in Jira.
+  The coordinator retains automatic status moves, while owner and assignee
+  changes, answering decisions, and other work tools use their existing authority.
+- `check_jira_write_access` authenticates the caller and reads the Jira service
+  account's Browse Projects, Edit Issues and Add Comments permissions in the
+  configured project. `available` confirms project permissions. A 401 from MCP
+  or a `denied` result identifies access failure, and `unknown` identifies
+  an unconfirmed Jira read. This check makes no writes. Separately verify a
+  real write and readback on a designated disposable Jira card when enrolling
+  a mate, since issue-specific rules can further restrict writes.
+
+Use this grant over the existing private tailnet connection. The Jira service
+account and MCP installation token stay on the backend.
+
 ## Scoped outbound tunnel facade
 
 `tinstar-mcp-tunnel` is a separate loopback-only MCP facade for an existing backend.

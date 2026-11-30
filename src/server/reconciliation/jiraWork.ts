@@ -467,6 +467,19 @@ export class JiraWork extends JiraClient {
     return this.view(await this.readTswIssue(key))
   }
 
+  async checkMateWriteAccess() {
+    const required = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS']
+    try {
+      const { permissions } = await this.request(`mypermissions?projectId=${this.config.projectId}&permissions=${required.join(',')}`)
+      const missing = required.filter(key => permissions?.[key]?.havePermission === false)
+      if (missing.length) return { outcome: 'denied', code: 'jira-project-permissions', missing }
+      if (required.every(key => permissions?.[key]?.havePermission === true)) return { outcome: 'available' }
+    } catch (error) {
+      if (accessDenied(error)) return { outcome: 'denied', code: 'jira-http-auth' }
+    }
+    return { outcome: 'unknown', code: 'jira-permissions-unconfirmed' }
+  }
+
   async eventWaitCards() {
     const ids = new Set<string>()
     const cursors = new Set<string>()
