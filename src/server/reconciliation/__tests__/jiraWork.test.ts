@@ -1,3 +1,4 @@
+import { jiraCardPrefix } from '../../../shared/workIdentity'
 import { selectJiraMergeRequests } from '../ownerReady'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { IncomingMessage } from 'node:http'
@@ -669,7 +670,7 @@ it.each(['creation', 'transition'])('retries a rate-limited handoff %s with the 
   expect([...f.issues.values()].filter(issue => issue.fields.project.id === config.projectId)).toHaveLength(1)
 })
 
-it('publishes update_work schemas that require Jira IDs in Jira work mode', async () => {
+it('publishes Jira IDs supported by each workflow handler in Jira work mode', async () => {
   const f = await fixture()
   const { client } = await f.connect()
   const { tools } = await client.listTools()
@@ -682,6 +683,8 @@ it('publishes update_work schemas that require Jira IDs in Jira work mode', asyn
   const validateId = ajv.compile(rootId as object)
   const notion = 'a'.repeat(32)
   const jira = `jira:${new URL(config.url).hostname}:${config.projectId}:60001`
+  const pilot = `${jiraCardPrefix}60001`
+  expect(validateId(pilot)).toBe(true)
   expect(validateId(notion)).toBe(false)
   expect(validateId(jira)).toBe(true)
   expect(validateId('invalid-card-id')).toBe(false)
@@ -691,11 +694,25 @@ it('publishes update_work schemas that require Jira IDs in Jira work mode', asyn
     { kind: 'complete', disposition: 'Completed fixture', evidence: 'Read back fixture' },
     { kind: 'park', disposition: 'Parked fixture' },
     { kind: 'edit', note: 'Fixture note' },
+    { kind: 'not_for_me', reason: 'Fixture reason' },
     { kind: 'wait', type: 'Event', id: 'fixture', dependency: 'Fixture deployment',
       unblocks_when: 'Deployment verified', follow_up_by: 'Hulk', next_check_in: observed_at },
   ]) {
-    expect(update({ card_id: jira, operation_id, ...fields }), ajv.errorsText(update.errors)).toBe(true)
+    expect(update({ card_id: pilot, operation_id, ...fields }), ajv.errorsText(update.errors)).toBe(true)
+    expect(update({ card_id: jira, operation_id, ...fields })).toBe(false)
     expect(update({ card_id: notion, operation_id, ...fields })).toBe(false)
+  }
+  for (const [name, args] of [
+    ['claim_card', { operation_id }],
+    ['claim_prepared_decision', { operation_id }],
+    ['start_work', { operation_id, worker: { kind: 'firstmate', fm_home: '/fixture', task_id: 'fixture', first_observed_spawn_gen: '1' } }],
+    ['not_for_me', { operation_id, lease_token: 'fixture', reason: 'Fixture reason' }],
+    ['get_card_context', { scene_id: cloudId }],
+  ] as const) {
+    const validate = ajv.compile(tools.find(tool => tool.name === name)!.inputSchema)
+    expect(validate({ ...args, card_id: pilot }), ajv.errorsText(validate.errors)).toBe(true)
+    expect(validate({ ...args, card_id: jira })).toBe(false)
+    expect(validate({ ...args, card_id: notion })).toBe(false)
   }
   const jiraEdit = { kind: 'jira_edit', operation_id, note: 'Fixture' }
   expect(update({ ...jiraEdit, card_id: jira })).toBe(true)
@@ -1636,7 +1653,12 @@ it.each([false, true])('records and queues a verified Jira handoff after create 
   const nativeId = nativeCandidate.target.candidate_ids[0]
   const existingTarget = { ...input, target: { card_id: nativeId } }
   expect(validate(existingTarget)).toBe(true)
-  const nativeParent = { ...input, target: { card_id: 'a'.repeat(32) }, parent_card_id: nativeId }
+  const notionId = 'a'.repeat(32)
+  const retiredTarget = { ...input, target: { card_id: notionId } }
+  expect(validate(retiredTarget)).toBe(false)
+  expect(await first.client.callTool({ name: 'submit_handoff', arguments: retiredTarget })).toMatchObject({ isError: true })
+  expect(validate({ ...input, target: { ...input.target, candidate_ids: [notionId] }, parent_card_id: notionId })).toBe(true)
+  const nativeParent = { ...existingTarget, parent_card_id: nativeId }
   expect(validate(nativeParent)).toBe(false)
   expect(await first.client.callTool({ name: 'submit_handoff', arguments: nativeParent })).toMatchObject({ isError: true })
   for (const provider of ['jira', 'notion']) {
