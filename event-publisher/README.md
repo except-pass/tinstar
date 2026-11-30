@@ -88,10 +88,10 @@ fixture events, and controlled migration receipts. In JSON mode,
 Replay notices go to stderr so the JSON payloads stay identical.
 
 The optional [JetStream journal relay](jetstream.md) publishes selected
-facts to Tin Star's engineering broker and reports transport progress in
+events to Tin Star's engineering broker and reports transport progress in
 `events sources`. [JetStream subscribers](subscribers.md) use the same CLI
-for local Mate and webhook delivery status. See [Jira work waits](work-waits.md)
-for the optional coordinator integration.
+for local Mate and webhook delivery status. The [state publishers](state-publishers.md)
+provide the exact subjects used by [Jira work waits](work-waits.md).
 
 ## Observe cmsandbox production tags
 
@@ -100,9 +100,11 @@ Keep any other keys already in `github`. This source can run on its own or
 alongside other sources. The observer uses the service account's existing
 authenticated `gh` CLI with read access to `fortresspower/cmsandbox`. It reads
 all pages of GitHub's tag catalog and keeps refs named `vMAJOR.MINOR.PATCH`.
-It polls on startup and every 90 seconds after a pass, independently of fleet
-reads. It uses conditional GETs and shares the linked-PR observer's quota
-reserve and backoff.
+With tag-only observation, it polls on startup and every 90 seconds after a
+pass, independently of fleet reads. It uses conditional GETs and shares the
+linked-PR observer's quota reserve and backoff. See
+[release state setup](state-publishers.md#release-and-deployment) to also
+publish the current release state.
 
 The first complete inventory records all current tags as a silent baseline.
 Restarting with the same inventory produces no new events. Subsequent

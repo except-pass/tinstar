@@ -1,20 +1,27 @@
 import { GitHubReadError, githubReader } from './github.js'
+import { recordStatePoll } from './state.js'
 
 export const tagRepository = 'fortresspower/cmsandbox'
 export const tagInterval = 90
+export const releaseStateInterval = 75
 export const tagSource = {
   source_id: 'github:cmsandbox-tags', provider: 'github', type: 'tag', mode: 'live', home_path: null,
   coverage: 'cmsandbox version tags and exact-SHA Releases evidence',
   command: 'GitHub REST conditional GET /tags',
 }
+export const releaseStateSource = { ...tagSource, source_id: 'github:cmsandbox-release-state', type: 'release',
+  coverage: 'current version tag and exact GitHub Release publication', command: 'GitHub tags and Tin Star Releases API' }
 export const pendingTagEvidence = {
   pulls: { coverage: 'pending', items: [] },
   cards: { coverage: 'pending', items: [] },
   runs: { coverage: 'pending', items: [] },
 }
 
+const releaseReadTimeoutMs = 8000
+const machineCatalogTimeoutMs = 30_000
 const releasesEndpoint = 'http://127.0.0.1:5281/api/releases'
 const tagPattern = /^v\d+\.\d+\.\d+$/
+export const compareReleaseVersions = (a, b) => a.localeCompare(b, 'en', { numeric: true })
 const isSha = value => typeof value === 'string' && /^[a-f0-9]{40,64}$/.test(value)
 const isPullUrl = url => typeof url === 'string' && /^https:\/\/github\.com\/fortresspower\/cmsandbox\/pull\/[1-9]\d*$/.test(url)
 const verifiedPull = pull => isPullUrl(pull.url) && isSha(pull.mergeSha) && pull.state === 'merged' && pull.freshness === 'fresh'
@@ -33,11 +40,33 @@ function cardLink(id) {
   return jira && `https://${jira[1]}/secure/IssueNavigator.jspa?jql=${encodeURIComponent(`id = ${jira[2]}`)}`
 }
 
-function releaseEvidence(data, { tag, sha }) {
-  if (!data?.releaseSource || data.releaseSource.status === 'unknown') return null
-  const release = data.releases?.find(record =>
+function exactRelease(data, { tag, sha }) {
+  if (!data?.releaseSource || data.releaseSource.status === 'unknown' || !Array.isArray(data.releases)) return null
+  return data.releases.find(record =>
     record.repository === tagRepository && record.version === tag && record.sourceSha === sha && record.kind === 'production')
+}
+
+const publicationMaxAgeMs = 120_000
+
+function publishedRevision(release, { tag, sha }, catalogAt, observedAt) {
+  if (release?.github?.record !== 'available' || typeof release.github.body !== 'string') return null
+  const publishedAt = Date.parse(release.github.publishedAt)
+  const age = Date.parse(observedAt) - Date.parse(catalogAt)
+  if (!(age >= 0 && age < publicationMaxAgeMs && publishedAt <= Date.parse(catalogAt))) return null
+  const blocks = [...release.github.body.matchAll(/<!-- native-production-release:start -->([\s\S]*?)<!-- native-production-release:end -->/g)]
+  if (blocks.length !== 1) return null
+  const lines = blocks[0][1].split(/\r?\n/)
+  const selections = lines.filter(line => line.startsWith('Tag ['))
+  const snapshots = lines.filter(line => line.startsWith('Snapshot: '))
+  const snapshotAt = Date.parse(snapshots[0]?.split(' ')[1])
+  const selected = `Tag [${tag}](https://github.com/${tagRepository}/tree/${tag}) · selected commit [${sha}](https://github.com/${tagRepository}/commit/${sha})`
+  return selections.length === 1 && selections[0] === selected && snapshots.length === 1 && snapshotAt <= publishedAt ? sha : null
+}
+
+function releaseEvidence(data, target) {
+  const release = exactRelease(data, target)
   if (!release) return null
+  const { sha } = target
 
   const range = release.membership?.status ?? 'unknown'
   const rangePulls = release.pulls ?? []
@@ -81,8 +110,42 @@ function releaseEvidence(data, { tag, sha }) {
   }
 }
 
-export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fetch, now = () => new Date() } = {}) {
+const releaseId = `release:${tagRepository}:prod`
+
+function recordReleaseState(journal, { startedAt, observedAt, latest, data, reason }, options) {
+  const release = latest ? exactRelease(data, latest) : null
+  const catalogAt = data?.releaseSource?.observedAt
+  const published = latest && publishedRevision(release, latest, catalogAt, observedAt)
+  const state = latest && { tag: latest.tag, revision: latest.sha, status: published ? 'published' : 'tagged',
+    ...(published ? { publishedRevision: published } : {}) }
+  return recordStatePoll(journal, releaseStateSource, { startedAt, observedAt,
+    maxAgeMs: published ? publicationMaxAgeMs : 3 * tagInterval * 1000,
+    partial: latest !== null && !published,
+    reason: reason ?? (latest && !published ? 'exact release publication revision is unverified' : null),
+    samples: [{ id: releaseId, topic: 'tinstar.state.release.cmsandbox.prod', state,
+      measuredAt: published ? catalogAt : undefined,
+      evidence: { source_reference: { repository: tagRepository, environment: 'prod', tag: latest?.tag, sha: latest?.sha,
+        ...(published ? { catalog_observed_at: catalogAt, published_at: release.github.publishedAt, release_url: release.github.url } : {}) },
+        confidence_basis: published ? 'native GitHub Release publication and exact version tag' : latest ? 'GitHub version tag inventory' : 'unknown' } }],
+  }, options)
+}
+
+export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fetch, now = () => new Date(), publishState = false } = {}) {
   let pages = []
+  async function readRelease(tag, signal, awaitCatalog = false) {
+    try {
+      const url = new URL(releasesEndpoint)
+      url.searchParams.set('tag', tag)
+      if (awaitCatalog) url.searchParams.set('awaitCatalog', '1')
+      const timeout = AbortSignal.timeout(awaitCatalog ? machineCatalogTimeoutMs : releaseReadTimeoutMs)
+      const response = await fetchEndpoint(url, {
+        redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      })
+      if (!response.ok) { await response.body?.cancel(); return null }
+      const body = await response.json()
+      return body?.ok === true ? body.data : null
+    } catch { return null }
+  }
   return async (journal, signal) => {
     const startedAt = now().toISOString()
     let tags, reason = null
@@ -105,31 +168,44 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       reason = error instanceof GitHubReadError ? error.message : 'GitHub tag inventory could not be read'
     }
     if (signal?.aborted) return
-    const accepted = journal.recordReleaseTags({ startedAt, observedAt: now().toISOString(), tags, reason })
-
+    const inventoryAt = now().toISOString()
+    let latest = null, invalidated = false
+    const accepted = journal.recordReleaseTags({ startedAt, observedAt: inventoryAt, tags, reason },
+      publishState ? candidate => {
+        latest = candidate?.missing === 0 ? candidate : null
+        const prior = journal.providerFields(releaseStateSource.source_id, releaseId)?.state
+        if (latest && (!prior || prior.tag === latest.tag && prior.revision === latest.sha)) return
+        const why = reason ?? (!latest ? candidate ? 'highest version tag is unconfirmed missing' :
+          'no current release version could be verified' : 'latest version tag changed')
+        recordReleaseState(journal, { startedAt: inventoryAt, observedAt: inventoryAt, latest: null, reason: why }, { inTransaction: true })
+        invalidated = true
+      } : undefined)
     const target = journal.nextReleaseTagEvidence(now().toISOString())
-    if (!target) return accepted
-    let detail = null
-    try {
-      const url = new URL(releasesEndpoint)
-      url.searchParams.set('tag', target.tag)
-      const timeout = AbortSignal.timeout(8000)
-      const response = await fetchEndpoint(url, {
-        redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      })
-      if (response.ok) {
-        const body = await response.json()
-        if (body?.ok === true) detail = releaseEvidence(body.data, target)
-      } else await response.body?.cancel()
-    } catch {
-      // Inventory was already committed. Missing enrichment retries independently.
+    let healthy = accepted && !publishState
+    if (latest) {
+      const data = await readRelease(latest.tag, signal, true)
+      if (signal?.aborted) return
+      const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()
+      const catalogConflict = ['fresh', 'partial'].includes(data?.releaseSource?.status) && Array.isArray(data.releases) &&
+        data.releases.some(record => record?.repository === tagRepository && typeof record.version === 'string' &&
+          tagPattern.test(record.version) && isSha(record.sourceSha) &&
+          (compareReleaseVersions(record.version, latest.tag) > 0 ||
+            record.version === latest.tag && record.sourceSha !== latest.sha))
+      healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest: catalogConflict ? null : latest, data,
+        reason: catalogConflict ? 'release catalog conflicts with the latest tag inventory' : null })
     }
+    if (!target) return healthy
+    return finishEvidence(target, await readRelease(target.tag, signal), signal, journal, healthy)
+  }
+
+  function finishEvidence(target, data, signal, journal, healthy) {
     if (signal?.aborted) return
+    const detail = releaseEvidence(data, target)
     const complete = detail && Object.values(detail).every(group => group.coverage === 'complete') &&
       detail.runs.items.length > 0 && detail.runs.items.every(run => run.status === 'completed')
     const observedAt = now()
     journal.recordReleaseTagEvidence(target, detail, observedAt.toISOString(),
       new Date(observedAt.getTime() + (complete ? 3600 : tagInterval) * 1000).toISOString())
-    return accepted
+    return healthy
   }
 }

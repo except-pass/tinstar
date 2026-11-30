@@ -1,0 +1,321 @@
+import { createHash } from 'node:crypto'
+import { readFile, readdir, realpath } from 'node:fs/promises'
+import { isAbsolute, join } from 'node:path'
+import { entityId, fleetInventory } from './firstmate.js'
+import { readJiraIssue } from './jira.js'
+import { preserveStateRevision, subjectToken } from './state.js'
+
+export const lifecycleInterval = 20
+const freshnessMs = 5 * 60_000
+const recordName = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/
+const mateName = /^[a-zA-Z0-9_-]+$/
+const spawnPattern = /^s([1-9]\d{8,12})\.\d+\.\d+$/
+const cardLine = /^card: ([A-Z][A-Z0-9_]+-[1-9]\d*)$/
+const terminal = new Map([['done', 'finished'], ['failed', 'failed'], ['canceled', 'cancelled'], ['cancelled', 'cancelled']])
+const workerState = new Set(['working', 'running', 'executing', 'idle', 'parked', 'waiting', 'needs-decision', 'blocked', 'paused'])
+
+export function lifecycleConfig(raw, jira) {
+  if (raw === undefined) return null
+  const { mainMate, homes } = raw ?? {}
+  if (!jira || typeof mainMate !== 'string' || !mateName.test(mainMate) || !Array.isArray(homes) || !homes.length ||
+      homes.some(home => !mateName.test(home?.id ?? '') || !mateName.test(home?.mate ?? '') ||
+        ![home.path, home.snapshotFile, home.recordExport, home.outcomesDirectory].every(value => typeof value === 'string' && isAbsolute(value)) ||
+        home.mode !== undefined && !['live', 'fixture'].includes(home.mode)) ||
+      new Set(homes.map(home => home.id)).size !== homes.length || new Set(homes.map(home => home.path)).size !== homes.length) {
+    throw new Error('firstmateLifecycle needs Jira, a Main mate token and distinct homes with snapshot, record export and terminal outcome paths')
+  }
+  return { mainMate, homes }
+}
+
+export function lifecycleSources(home) {
+  return ['worker', 'task'].map(type => ({ source_id: entityId('home', home.id, `${type}-lifecycle`),
+    provider: 'firstmate', type, mode: home.mode ?? 'live', home_id: home.id, home_path: home.path,
+    coverage: 'configured authoritative fleet inventory, record export and outcome receipts',
+    command: 'First Mate fleet snapshot and read-only native records' }))
+}
+
+function factId(id, kind, witness) {
+  return 'event:lifecycle-' + createHash('sha256').update(JSON.stringify([id, kind, witness])).digest('hex')
+}
+
+function outcomeFields(input) {
+  const fields = Object.create(null)
+  for (const line of input.split(/\r?\n/)) {
+    const position = line.indexOf('=')
+    if (position < 0) continue
+    const field = line.slice(0, position)
+    if (Object.hasOwn(fields, field)) return null
+    fields[field] = line.slice(position + 1)
+  }
+  return fields
+}
+
+const readText = path => readFile(path, 'utf8')
+const readJson = async path => JSON.parse(await readText(path))
+const epoch = text => /^\d{9,12}$/.test(text ?? '') ? Number(text) * 1000 : NaN
+
+function declaredCard(row) {
+  if (!Array.isArray(row?.body_lines)) return null
+  const declarations = row.body_lines.filter(line => typeof line === 'string' && /^\s*card\s*:/.test(line))
+  return declarations.length === 1 ? cardLine.exec(row.body_lines[0])?.[1] ?? null : null
+}
+
+function statusRecords(text, started, now) {
+  const records = []
+  for (const line of text.split('\n').slice(0, -1)) {
+    const match = /^(waiting|canceled|cancelled)\s+\[at=(\d+)\].*?:/.exec(line)
+    if (!match) continue
+    const at = epoch(match[2])
+    if (at >= started && at <= now) records.push({ type: match[1] === 'waiting' ? 'waiting' : 'cancelled', at, witness: String(at) })
+  }
+  return records
+}
+
+async function readArchives(home, now, signal) {
+  const marker = await readJson(join(home.recordExport, '.firstmate-record-export-root.v1.json'))
+  if (marker.schema !== 'firstmate-record-export-root.v1' || marker.home !== home.path) throw new Error('record export home mismatch')
+  const items = []
+  const archive = join(home.recordExport, 'archive')
+  const directories = async path => (await readdir(path, { withFileTypes: true }).catch(error => {
+    if (error.code === 'ENOENT' && path === archive) return []
+    throw error
+  })).filter(entry => entry.isDirectory() && recordName.test(entry.name)).map(entry => entry.name)
+  for (const task of await directories(archive)) {
+    for (const spawn of await directories(join(archive, task))) {
+      signal?.throwIfAborted()
+      const started = epoch(spawnPattern.exec(spawn)?.[1])
+      if (!Number.isFinite(started) || started > now) continue
+      const path = join(archive, task, spawn)
+      const manifest = await readJson(join(path, 'manifest.v1.json'))
+      const captured = Date.parse(manifest.captured_at)
+      if (manifest.schema !== 'firstmate-record-export-archive.v1' || manifest.complete !== true ||
+          manifest.task !== task || manifest.spawn_gen !== spawn || !(captured >= started && captured <= now)) {
+        throw new Error('unverified First Mate archive generation')
+      }
+      const meta = outcomeFields(await readText(join(path, 'meta')))
+      if (meta?.spawn_gen !== spawn) throw new Error('archived First Mate metadata generation differs')
+      if (meta.kind === 'secondmate' || meta.remote_host) {
+        items.push({ task, spawn, excluded: true })
+        continue
+      }
+      const status = manifest.files?.some(file => file.archive === 'status') ? await readText(join(path, 'status')) : ''
+      const brief = manifest.files?.some(file => file.archive === 'brief') ? await readText(join(path, 'brief')) : null
+      items.push({ task, spawn, started, captured, status, brief })
+    }
+  }
+  return items
+}
+
+async function readOutcomes(home, now, signal) {
+  const outcomes = new Map()
+  const directory = await readdir(home.outcomesDirectory, { withFileTypes: true })
+  for (const file of directory) {
+    if (!file.isFile() || !/^[a-f0-9]{64}\.(pending|reported|presented)$/.test(file.name)) continue
+    signal?.throwIfAborted()
+    const data = outcomeFields(await readText(join(home.outcomesDirectory, file.name)).catch(error => {
+      if (error.code === 'ENOENT') return '' // native disclosure can rename the receipt between reads
+      throw error
+    }))
+    if (data?.schema !== 'fm-terminal-outcome.v1' || !recordName.test(data?.task_id ?? '') ||
+        !spawnPattern.test(data?.incarnation ?? '') || file.name.split('.')[0] !== data?.fingerprint) continue
+    const at = epoch(data.created_epoch)
+    if (!(at >= epoch(spawnPattern.exec(data.incarnation)[1]) && at <= now) || !terminal.has(data.state)) continue
+    const key = `${data.task_id}/${data.incarnation}`
+    const records = outcomes.get(key) ?? new Map()
+    records.set(data.fingerprint, { type: terminal.get(data.state), at, witness: data.fingerprint })
+    outcomes.set(key, records)
+  }
+  return outcomes
+}
+
+async function readLiveRecords(home, task, spawn) {
+  try {
+    const live = await realpath(join(home.recordExport, 'live'))
+    const base = join(live, 'state', task)
+    const meta = outcomeFields(await readText(`${base}.meta`))
+    if (meta?.spawn_gen !== spawn) return {}
+    const [brief, status] = await Promise.all([
+      readText(`${base}.brief`).catch(() => null),
+      readText(`${base}.status`).catch(() => ''),
+    ])
+    const after = outcomeFields(await readText(`${base}.meta`))
+    return after?.spawn_gen === spawn ? { brief, status } : {}
+  } catch { return {} }
+}
+
+function commit(journal, source, startedAt, observedAt, generatedAt, entries, partial) {
+  return journal.recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries,
+    health: partial ? 'partial' : 'ok', reason: partial ?? null,
+    counts: { observed: entries.length, unverified: partial ? 1 : 0 },
+  }, (before, fields, { entry }) => ({ changes: entry.facts, ...preserveStateRevision(before, fields, entry.stateObservation) }))
+}
+
+export function lifecycleObserver(home, mainMate, jira, token, { now = () => new Date(), readIssue = readJiraIssue } = {}) {
+  const [workerSource, taskSource] = lifecycleSources(home)
+  return async (journal, signal) => {
+    const startedAt = now().toISOString()
+    const wall = Date.parse(startedAt)
+    let fleet, partial
+    try {
+      fleet = fleetInventory(await readText(home.snapshotFile), home.path)
+      const age = wall - Date.parse(fleet.generated)
+      if (!(age >= 0 && age < freshnessMs) || fleet.backlog?.present !== true || !Array.isArray(fleet.backlog.records)) throw new Error('stale fleet inventory')
+      const taskIds = new Set(fleet.tasks.map(row => row.id))
+      const backlogIds = new Set(fleet.backlog.records.map(row => row.id))
+      if (taskIds.size !== fleet.tasks.length || backlogIds.size !== fleet.backlog.records.length ||
+          [...taskIds, ...backlogIds].some(id => !recordName.test(id ?? ''))) throw new Error('ambiguous fleet inventory')
+    } catch {
+      fleet = null
+      partial = 'configured First Mate fleet inventory unavailable or incomplete'
+    }
+    let archives = [], outcomes = new Map(), exportAvailable = false
+    try {
+      archives = await readArchives(home, wall, signal)
+      exportAvailable = true
+    } catch { partial ??= 'First Mate generation archive unavailable or incomplete' }
+    try { outcomes = await readOutcomes(home, wall, signal) } catch { partial ??= 'First Mate terminal outcome records unavailable' }
+    if (signal?.aborted) return
+    const backlog = new Map((fleet?.backlog.records ?? []).map(row => [row.id, row]))
+    const excluded = new Set(archives.filter(item => item.excluded).map(item => `${item.task}/${item.spawn}`))
+    const workers = new Map(archives.filter(item => !item.excluded).map(item => [`${item.task}/${item.spawn}`, item]))
+    const generated = fleet && Date.parse(fleet.generated)
+    for (const row of fleet?.tasks ?? []) {
+      if (!spawnPattern.test(row.spawn_gen ?? '')) continue
+      const key = `${row.id}/${row.spawn_gen}`
+      if (row.kind === 'secondmate' || row.remote !== null) {
+        excluded.add(key)
+        workers.delete(key)
+      }
+      if (excluded.has(key)) continue
+      const started = epoch(spawnPattern.exec(row.spawn_gen)[1])
+      if (started > wall || row.endpoint?.exists !== true) continue
+      workers.set(key, { ...workers.get(key), task: row.id, spawn: row.spawn_gen, started, row })
+    }
+    let unresolvedEligibility = false
+    for (const key of outcomes.keys()) {
+      if (excluded.has(key) || workers.has(key)) continue
+      const [task, spawn] = key.split('/')
+      const previous = journal.providerFields(workerSource.source_id, entityId('worker', home.id, task, spawn))
+      if (previous) workers.set(key, { task, spawn, started: epoch(spawnPattern.exec(spawn)[1]), previous })
+      else unresolvedEligibility = true
+    }
+    const issueReads = new Map()
+    for (const item of workers.values()) {
+      const { row, spawn, task } = item
+      item.previous ??= journal.providerFields(workerSource.source_id, entityId('worker', home.id, task, spawn))
+      item.binding = item.previous?.nativeBinding
+      const live = row && exportAvailable ? await readLiveRecords(home, task, spawn) : {}
+      item.status ??= live.status ?? ''
+      const keys = new Set([item.binding?.cardKey, ...[item.brief, live.brief].map(brief =>
+        brief == null ? null : declaredCard({ body_lines: brief.split(/\r?\n/) }))].filter(Boolean))
+      item.cardKey = keys.size === 1 ? [...keys][0] : null
+      const taskRow = backlog.get(row?.backlog?.id ?? task)
+      const backlogKey = declaredCard(taskRow)
+      const joinedLines = row?.backlog?.body_lines
+      const joinedHasDeclaration = Array.isArray(joinedLines) && joinedLines.some(line => /^\s*card\s*:/.test(line))
+      item.alertKey = row && (!joinedHasDeclaration || declaredCard(row.backlog) === backlogKey) ? backlogKey : null
+    }
+    const unresolved = [...new Set([...workers.values()].flatMap(item =>
+      [item.binding ? null : item.cardKey, item.alertKey === item.binding?.cardKey ? null : item.alertKey]).filter(Boolean))]
+    const timeout = AbortSignal.timeout(8000)
+    const readSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+    for (let offset = 0; offset < unresolved.length && !readSignal.aborted; offset += 8) {
+      await Promise.all(unresolved.slice(offset, offset + 8).map(async key => {
+        issueReads.set(key, await readIssue(jira, token, key, { signal: readSignal }))
+      }))
+    }
+    const entries = [], tasks = []
+    const observedAt = now().toISOString()
+    const observed = Date.parse(observedAt)
+    for (const [key, item] of workers) {
+      if (signal?.aborted) return
+      const { task, spawn, started, row, captured, previous, cardKey } = item
+      const id = entityId('worker', home.id, task, spawn)
+      const issue = cardKey ? item.binding ? { kind: 'tsw', id: item.binding.issueId } : issueReads.get(cardKey) : null
+      const cardId = issue?.kind === 'tsw' ? `jira:ticket:${jira.source.cloud_id}:${issue.id}` : null
+      const alertIssue = item.alertKey === cardKey && issue ? issue : issueReads.get(item.alertKey)
+      const invalid = row && (!item.alertKey || (cardKey && item.alertKey !== cardKey) ||
+        ['foreign', 'not-found', 'unreadable'].includes(alertIssue?.kind))
+      if (!cardId) partial ??= 'some worker Jira links could not be verified'
+      const sourceReference = { home_id: home.id, fm_home: home.path, task_id: task, spawn_gen: spawn,
+        ...(cardId ? { jira_issue_id: cardId } : {}), ...(captured ? { archive_captured_at: new Date(captured).toISOString() } : {}),
+        ...(fleet ? { fleet_generated_at: fleet.generated } : {}) }
+      const related = cardId ? [{ relation: 'jira-work', subject: { type: 'ticket', id: cardId } }] : []
+      const facts = []
+      const add = (type, witness, at, state, basis, reference) => facts.push({ event_id: factId(id, type, witness), event_type: type,
+        occurred_at: new Date(at).toISOString(), change: { after: { state } }, label: basis,
+        evidence: { source_reference: { ...sourceReference, ...reference }, confidence_basis: basis } })
+      if (cardId) add('worker.spawned', spawn, started, 'spawned', 'native worker incarnation')
+      const terminalRecords = [...(outcomes.get(key)?.values() ?? [])]
+      const recordedStatus = statusRecords(item.status, started, wall)
+      const recordedCancellation = captured && recordedStatus.findLast(event => event.type === 'cancelled')
+      const terminalTypes = new Set(terminalRecords.map(record => record.type))
+      if (recordedCancellation) terminalTypes.add('cancelled')
+      const terminalFact = terminalTypes.size === 1 ? terminalRecords.toSorted((a, b) => a.at - b.at ||
+        a.witness.localeCompare(b.witness))[0] ?? recordedCancellation : null
+      if (terminalTypes.size > 1) partial ??= 'conflicting terminal records for a First Mate generation'
+      for (const event of recordedStatus.filter(event => event.type === 'waiting')) {
+        if (cardId) add('worker.waiting', event.witness, event.at, 'waiting', 'native worker status record')
+      }
+      const outcomeReference = terminalFact === recordedCancellation ? {} : { outcome_fingerprint: terminalFact?.witness }
+      if (cardId && terminalFact) add(`worker.${terminalFact.type}`, spawn, terminalFact.at, terminalFact.type,
+        terminalFact === recordedCancellation ? 'committed cancellation status record' : 'native terminal outcome record', outcomeReference)
+      const current = row?.current_state
+      const usable = current?.freshness === 'fresh' && ['run-step', 'pane'].includes(current.source) &&
+        Date.parse(current.observed_at) === generated && generated + freshnessMs > observed && workerState.has(current.state)
+      const terminalRevision = previous?.terminalRevision ?? (terminalFact
+        ? Math.max(terminalFact.at, captured ?? 0, (previous?.revision ?? 0) + 1) : undefined)
+      const state = terminalTypes.size || terminalRevision !== undefined ? terminalFact?.type ?? null : usable ? current.state : null
+      const revision = terminalRevision ?? (usable ? generated : undefined)
+      const value = state ? { state, ...(cardId ? { jiraIssue: cardId } : {}) } : null
+      if (!state) partial ??= 'some worker state could not be verified'
+      const gaps = [
+        ...(!cardId ? ['generation-bound Jira link unavailable'] : []),
+        ...(terminalFact?.type === 'finished' ? ['generation-bound backlog closure unavailable'] : []),
+      ]
+      for (const reason of gaps) {
+        partial ??= reason
+        add('worker.coverage.gap', reason, wall, 'unverified', reason)
+      }
+      if (invalid) {
+        const reason = !item.alertKey ? 'missing or malformed card declaration' : 'Jira link could not be confirmed for this worker generation'
+        add('worker.link.unverified', reason + (item.alertKey ?? ''), wall, 'unverified', reason)
+        for (const mate of new Set([home.mate, mainMate])) {
+          const event_id = factId(id, 'worker.link.notice', `${mate}:${reason}:${item.alertKey ?? ''}`)
+          const topic = `inbox.mate.${mate}`
+          const body = `Tin Star could not verify the Jira work link for ${home.id}/${task} at worker generation ${spawn}. ${reason}. Review the recorded link before further work.`
+          facts.push({ event_id, event_type: 'worker.link.notice', label: reason, change: { after: { state: 'unverified' } },
+            inboxDelivery: { schema: 'tinstar.inbox.v1', event_id, topic, body } })
+        }
+      }
+      entries.push({ id, startedAt, observedAt, related, facts, fields: {
+        nativeBinding: cardId ? { cardKey, issueId: issue.id } : item.binding, state: value, revision, terminalRevision,
+      },
+        evidence: { source_reference: terminalFact ? { ...sourceReference, ...outcomeReference,
+          outcome_at: new Date(terminalFact.at).toISOString() } : sourceReference,
+        confidence_basis: 'exact First Mate worker generation' },
+        ...(row || terminalFact || state !== (previous?.state?.state ?? null) ? { stateObservation: { topic: `tinstar.state.firstmate.worker.${subjectToken(id)}`,
+          state: value, revision,
+          freshUntil: new Date(Math.min(observed + lifecycleInterval * 3000,
+            usable && !terminalFact ? generated + freshnessMs : Infinity)).toISOString() } } : {}) })
+    }
+    const taskRows = new Set([...workers.values()].map(({ task, row }) => backlog.get(row?.backlog?.id ?? task)).filter(Boolean))
+    for (const taskRow of taskRows) {
+      const taskId = entityId('task', home.id, taskRow.id)
+      const freshBacklog = generated + freshnessMs > observed
+      const taskState = freshBacklog && typeof taskRow.state === 'string' ? { state: taskRow.state } : null
+      tasks.push({ id: taskId, startedAt, observedAt, related: [], facts: [], fields: { state: taskState, revision: generated },
+        evidence: { source_reference: { home_id: home.id, fm_home: home.path, task_id: taskRow.id,
+          fleet_generated_at: fleet.generated, closed_on: taskRow.completion?.date },
+        confidence_basis: 'First Mate backlog state' },
+        stateObservation: { topic: `tinstar.state.firstmate.task.${subjectToken(taskId)}`, state: taskState, revision: generated,
+          freshUntil: new Date(Math.min(observed + lifecycleInterval * 3000, freshBacklog ? generated + freshnessMs : Infinity)).toISOString() } })
+    }
+    const generatedAt = generated === null ? null : new Date(generated).toISOString()
+    const workerPartial = unresolvedEligibility
+      ? [partial, 'terminal receipts with unverified worker eligibility'].filter(Boolean).join(', ') : partial
+    const workerOk = commit(journal, workerSource, startedAt, observedAt, generatedAt, entries, workerPartial)
+    const taskOk = commit(journal, taskSource, startedAt, observedAt, generatedAt, tasks, partial)
+    return workerOk && taskOk
+  }
+}

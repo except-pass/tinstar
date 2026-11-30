@@ -3,10 +3,30 @@ import { closeSync, lstatSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { entityId, fleetCommand, prLinkSource, withPullRequests } from './firstmate.js'
-import { pendingTagEvidence, tagRepository, tagSource } from './releaseTags.js'
+import { compareReleaseVersions, pendingTagEvidence, tagRepository, tagSource } from './releaseTags.js'
 import { migrationSource, migrationSourceId } from './routing.js'
 
 const insertEvent = 'INSERT INTO events (event_id, source_id, subject_type, subject_id, envelope) VALUES (?, ?, ?, ?, ?)'
+
+function appendState(append, source, entry) {
+  const { topic, state, freshUntil, revision } = entry.stateObservation
+  const event_id = 'event:state-' + createHash('sha256')
+    .update(JSON.stringify([source.source_id, entry.id, entry.observedAt])).digest('hex')
+  const stateObservation = {
+    schema: 'tinstar.state.v1', kind: 'state', event_id, topic, source_id: source.source_id,
+    observed_at: entry.observedAt, fresh_until: freshUntil, state,
+    ...(revision === undefined ? {} : { revision }),
+    subject: { type: source.type, id: entry.id }, evidence: entry.evidence,
+  }
+  const event = {
+    schema: 'event-publisher.event.v1', event_id, event_type: `${source.type}.state.observed`,
+    source: { provider: source.provider, source_id: source.source_id, mode: source.mode },
+    subject: stateObservation.subject, observed_at: entry.observedAt, occurred_at: null,
+    observation: { method: 'state-read', read_method: source.command, coverage: source.coverage },
+    related: entry.related, change: { after: state }, evidence: entry.evidence, stateObservation,
+  }
+  append.run(event_id, source.source_id, source.type, entry.id, JSON.stringify(event))
+}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS homes (
@@ -68,6 +88,10 @@ CREATE TABLE IF NOT EXISTS events (
   subject_id TEXT NOT NULL,
   envelope TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS events_live_state_topic ON events (
+  json_extract(envelope, '$.stateObservation.topic'), sequence
+) WHERE json_extract(envelope, '$.stateObservation.topic') IS NOT NULL
+    AND json_extract(envelope, '$.source.mode') IS NOT 'fixture';
 CREATE TABLE IF NOT EXISTS release_tag_evidence (
   event_id TEXT PRIMARY KEY REFERENCES events(event_id),
   next_attempt_at TEXT NOT NULL,
@@ -358,7 +382,7 @@ export class Journal {
     `).all(prLinkSource, url, url)
   }
 
-  recordReleaseTags({ startedAt, observedAt, tags, reason }) {
+  recordReleaseTags({ startedAt, observedAt, tags, reason }, beforeCommit) {
     const { source_id: sourceId, type } = tagSource
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -427,12 +451,21 @@ export class Journal {
       }
       this.db.prepare('UPDATE sources SET last_attempt_at = ?, health = ?, reason = ?, counts = ? WHERE source_id = ?')
         .run(observedAt, tags ? 'ok' : 'unavailable', reason, JSON.stringify(counts), sourceId)
+      beforeCommit?.(tags ? this.latestReleaseTag() : null)
       this.db.exec('COMMIT')
       return !!tags
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
     }
+  }
+
+  latestReleaseTag() {
+    return this.db.prepare(`
+      SELECT fields FROM entities
+      WHERE source_id = ? AND json_extract(fields, '$.missing') < 2
+    `).all(tagSource.source_id).map(row => JSON.parse(row.fields))
+      .sort((a, b) => compareReleaseVersions(b.tag, a.tag))[0]
   }
 
   nextReleaseTagEvidence(now) {
@@ -493,15 +526,23 @@ export class Journal {
     }
   }
 
-  recordProviderPoll(source, { startedAt, observedAt, entries, health, reason, counts }, diff) {
-    this.db.exec('BEGIN IMMEDIATE')
+  recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries, health, reason, counts }, diff, { inTransaction = false, previousBatchAt } = {}) {
+    if (!inTransaction) this.db.exec('BEGIN IMMEDIATE')
     try {
-      const previous = this.db.prepare('SELECT last_attempt_at FROM sources WHERE source_id = ?').get(source.source_id)
+      const previous = this.db.prepare('SELECT last_attempt_at, last_generated_at, reason, counts FROM sources WHERE source_id = ?').get(source.source_id)
       if (!previous) throw new Error('observation source was not registered')
-      let accepted = 0
-      if (observedAt >= startedAt && (!previous.last_attempt_at || startedAt >= previous.last_attempt_at)) {
+      let accepted = 0, inconsistent = 0
+      if (observedAt >= startedAt && (!previous.last_attempt_at || startedAt >= previous.last_attempt_at) &&
+          (previousBatchAt === undefined || previousBatchAt === previous.last_attempt_at)) {
+        if (generatedAt && previous.last_generated_at && generatedAt < previous.last_generated_at) {
+          entries = []
+          generatedAt = null
+          health = 'stale'
+          reason = 'provider snapshot predates the last accepted generation'
+          counts = { ...counts, observed: 0 }
+        }
         const snapshot = entries.length ? randomUUID() : null
-        const append = this.db.prepare(insertEvent)
+        const append = this.db.prepare(insertEvent + ' ON CONFLICT(event_id) DO NOTHING')
         const select = this.db.prepare('SELECT fields, snapshot_id, started_at FROM entities WHERE source_id = ? AND entity_id = ?')
         const save = this.db.prepare(`
           INSERT INTO entities (source_id, entity_id, last_seen_snapshot, snapshot_id, started_at, observed_at, fields, evidence)
@@ -513,31 +554,36 @@ export class Journal {
         for (const entry of entries) {
           const prior = select.get(source.source_id, entry.id)
           const result = diff(prior ? JSON.parse(prior.fields) : null, entry.fields,
-            { snapshot, startedAt: entry.startedAt })
+            { snapshot, startedAt: entry.startedAt, entry })
           // A provider can recognize an older source revision after restart.
           if (result === null) continue
-          const { changes, fields = entry.fields } = result
-          const related = source.provider === 'github' ?
+          const { changes, fields = entry.fields, stateObservation = entry.stateObservation } = result
+          const related = source.provider === 'github' && source.type === 'pr' ?
             this.linkedPulls(entry.evidence.source_reference.url).map(({ task_id }) => ({
               relation: 'linked-task', subject: { type: 'task', id: task_id },
             })) : entry.related
           accepted++
-          for (const { previous = prior, ...difference } of changes) {
-            const event_id = `event:${randomUUID()}`
+          for (const { previous = prior, event_id = `event:${randomUUID()}`, occurred_at, evidence = entry.evidence, ...difference } of changes) {
             const event = {
               schema: 'event-publisher.event.v1', event_id, ...difference,
-              source: { provider: source.provider, source_id: source.source_id, mode: source.mode },
+              source: { provider: source.provider, source_id: source.source_id, mode: source.mode,
+                ...(source.home_id ? { home_id: source.home_id } : {}) },
               subject: { type: source.type, id: entry.id },
-              observed_at: entry.observedAt, occurred_at: entry.occurredAt ?? null,
+              observed_at: entry.observedAt, occurred_at: occurred_at ?? entry.occurredAt ?? null,
               observation: {
-                method: entry.occurredAt ? 'audit-record' : 'snapshot-diff', read_method: source.command, coverage: source.coverage,
+                method: occurred_at || entry.occurredAt ? 'audit-record' : 'snapshot-diff', read_method: source.command, coverage: source.coverage,
                 batch_id: snapshot, current_snapshot: snapshot,
                 ...(previous ? { previous_snapshot: previous.snapshot_id } : {}),
                 observed_between: { after: previous?.started_at ?? null, by: entry.observedAt },
               },
-              related, evidence: entry.evidence,
+              related, evidence,
             }
             append.run(event_id, source.source_id, source.type, entry.id, JSON.stringify(event))
+          }
+          // Journal and relay see the same accepted observation, even after a restart.
+          if (stateObservation) {
+            if (entry.stateObservation.state !== null && stateObservation.state === null) inconsistent++
+            appendState(append, source, { ...entry, stateObservation })
           }
           save.run(source.source_id, entry.id, snapshot, snapshot, entry.startedAt, entry.observedAt,
             JSON.stringify(fields), JSON.stringify(entry.evidence))
@@ -547,19 +593,37 @@ export class Journal {
           reason = 'some provider revisions predate their accepted snapshots'
           counts = { ...counts, observed: accepted, stale: entries.length - accepted }
         }
+        if (inconsistent) {
+          health = 'partial'
+          reason = 'some current state was inconsistent with retained source evidence'
+          counts = { ...counts, observed: counts.observed - inconsistent, inconsistent }
+        }
+        if (previousBatchAt !== undefined) {
+          for (const [key, total] of Object.entries(JSON.parse(previous.counts))) {
+            counts[key] = (counts[key] ?? 0) + total
+          }
+          reason ??= previous.reason
+          health = counts.inconsistent || counts.observed && counts.unknown ? 'partial' : counts.unknown ? 'unavailable' : 'ok'
+        }
         this.db.prepare(`
           UPDATE sources SET last_attempt_at = ?, health = ?, reason = ?, counts = ?,
-            last_snapshot_id = COALESCE(?, last_snapshot_id), last_success_at = COALESCE(?, last_success_at)
+            last_snapshot_id = COALESCE(?, last_snapshot_id), last_success_at = COALESCE(?, last_success_at),
+            last_generated_at = COALESCE(?, last_generated_at)
           WHERE source_id = ?
         `).run(observedAt, health, reason, JSON.stringify(counts), accepted ? snapshot : null,
-          accepted ? observedAt : null, source.source_id)
+          accepted ? observedAt : null, generatedAt ?? null, source.source_id)
       } else health = 'stale'
-      this.db.exec('COMMIT')
+      if (!inTransaction) this.db.exec('COMMIT')
       return health === 'ok' || health === 'unconnected'
     } catch (error) {
-      this.db.exec('ROLLBACK')
+      if (!inTransaction) this.db.exec('ROLLBACK')
       throw error
     }
+  }
+
+  providerFields(sourceId, entityId) {
+    const row = this.db.prepare('SELECT fields FROM entities WHERE source_id = ? AND entity_id = ?').get(sourceId, entityId)
+    return row?.fields ? JSON.parse(row.fields) : null
   }
 
   recordAttempt(observation) {
@@ -960,6 +1024,16 @@ export class Journal {
     `).get(through, type ?? null, type ?? null, entity ?? null, entity ?? null,
       provider ?? null, provider ? `${provider}:*` : null, count - 1)
     return row ? row.sequence - 1 : 0
+  }
+
+  latestLiveStateSequence(topic) {
+    return this.db.prepare(`
+      SELECT sequence FROM events
+      WHERE json_extract(envelope, '$.stateObservation.topic') IS NOT NULL
+        AND json_extract(envelope, '$.source.mode') IS NOT 'fixture'
+        AND json_extract(envelope, '$.stateObservation.topic') = ?
+      ORDER BY sequence DESC LIMIT 1
+    `).get(topic)?.sequence
   }
 
   events({ after = 0, through = Number.MAX_SAFE_INTEGER, limit = 100, type, entity, provider } = {}) {

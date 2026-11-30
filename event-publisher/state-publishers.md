@@ -1,0 +1,199 @@
+# State publishers
+
+Merge the needed fragments into the private Event Publisher configuration.
+`events serve` polls each configured source independently. Run one collector
+per journal and use `events observe` for a single collection. Give the publisher
+only the read access needed by those sources. Keep the configuration, journal,
+source exports and service credentials outside the checkout.
+
+| Source | Cadence | Exact subject | State fields |
+| --- | --- | --- | --- |
+| Jira issue | 60 seconds | `tinstar.state.jira.ticket.<encoded-id>` | `status` |
+| Lab Guardian | 10 minutes | `tinstar.state.guardian.<serial>` | `online` |
+| cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
+| cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
+| First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
+
+Encoded IDs use base64url. Jira identity is `jira:ticket:<cloud-id>:<immutable-issue-id>`.
+The First Mate worker identity includes home, task and spawn generation. Polls
+reaffirm known state with a limited lifetime. Failed, stale or conflicting reads
+produce unknown state or let the last observation expire. The work-wait coordinator
+uses the exact subject, revision and freshness before matching its typed condition.
+State-stream subscribers must be fleet-internal principals.
+
+## Jira
+
+Add `stateIssues` to the existing signed Jira configuration. The list holds the
+immutable issue IDs to monitor. It is independent of the waiting-card list.
+For a poll-only process the configuration can omit the webhook and its field map.
+
+```json
+{
+  "jira": {
+    "webhook": false,
+    "site": "https://example.atlassian.net",
+    "cloudId": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+    "projectId": "10001",
+    "stateIssues": ["10042"]
+  }
+}
+```
+
+Supply `EVENTS_JIRA_READ_TOKEN` from the configured Jira service account. The
+publisher confirms the issue and project in the authenticated response. Each
+read records the displayed status name in English and the Jira update time.
+
+## Lab Guardian
+
+```json
+{
+  "guardian": {
+    "environment": "lab",
+    "apiBase": "https://lab-telemetry.example.test",
+    "siteId": "401",
+    "serial": "LAB-EXAMPLE"
+  }
+}
+```
+
+Use the authorized native lab telemetry API and exact full Guardian serial.
+Inject `EVENTS_GUARDIAN_READ_TOKEN` with permission to read historical time
+series for that lab site. The historical query reads connectivity and device
+telemetry for the exact serial. A fresh explicit disconnect yields `online: false`.
+A later sample from the exact device establishes it was reporting at the sample
+time. After 12 minutes from the measurement, that sample expires. Missing,
+ambiguous or stale data stays unknown. Confirm current equipment state before acting.
+
+## Release and deployment
+
+```json
+{
+  "github": { "cmsandboxTags": true, "cmsandboxReleaseState": true },
+  "productionDeployment": {
+    "snapshotFile": "/srv/release-evidence/production-readback.json",
+    "components": ["api"]
+  }
+}
+```
+
+Enable both `cmsandboxTags` and `cmsandboxReleaseState` to extend the existing
+[tag observer](README.md#observe-cmsandbox-production-tags) with release state.
+The release-state option requires the shared tag observer to be enabled explicitly.
+The shared release subject reports the latest published release only while its
+version is the latest observed tag and its exact publication is verified. As
+soon as the publisher observes a higher version tag, that tag supersedes the
+previous state, even before it has a GitHub Release. A newly registered wait for
+a superseded release can still match until the coordinator receives the
+invalidating observation or its cached release state expires, whichever comes
+first. The same window applies when the latest tag moves or is unconfirmed missing.
+A catalog that reports a higher version or a different SHA for the same
+version makes the release state unknown. The publisher uses the
+[machine catalog read](../docs/features/releases.md#github-native-source-and-evidence-boundaries)
+to check for exact publication.
+`tagged` means the exact version tag is available. `published` adds a fresh,
+matching GitHub Release record whose native publication block identifies the
+exact commit with a snapshot timestamp at or before publication. This exposes
+`publishedRevision` until 120 seconds after the catalog observation. Without
+that evidence the publisher reports tag-only state as partial coverage. Runtime
+and verification evidence stay separate.
+
+For runtime state, point `snapshotFile` at an atomically refreshed native
+`cmsandbox.release.prod-snapshot` (schema version 1, `mode: "live"`). The trusted
+reader needs to verify the production runtime and refresh `captured_at` within
+five minutes. Each configured `components` entry must have `status: "observed"`,
+an exact `artifact_digest` and empty `drift` and `drift_gaps` arrays. Set
+`task_definition` to the ECS ARN or to JSON null for a static deployment.
+The state reports the ARN or the static deployment digest in `revision`.
+It reports the observed artifact digest for either deployment type in
+`artifactDigest`. This config reads the export from disk and needs no
+production write or deployment credential.
+
+## First Mate lifecycle
+
+Use the enrolled home's existing fleet snapshot, native record export and
+terminal outcome receipts. Configure explicit read-only access to each home.
+If the legacy First Mate observer is also configured, use the same home ID and
+path for the same home. Include the `jira` config and read credential above.
+
+```json
+{
+  "firstmateLifecycle": {
+    "mainMate": "main",
+    "homes": [{
+      "id": "example-west",
+      "mate": "example-west",
+      "path": "/srv/mate-west",
+      "snapshotFile": "/srv/read-only/mate-west/fleet.json",
+      "recordExport": "/srv/read-only/mate-west/record-export",
+      "outcomesDirectory": "/srv/read-only/mate-west/terminal-outcomes"
+    }]
+  }
+}
+```
+
+The snapshot must identify the exact `FM_HOME` and arrive regularly. For notices
+within one minute, publish the snapshot often enough to leave time for the
+20-second poll and bounded Jira read. The record export includes the existing
+home marker and committed generation records. Export terminal outcomes from
+the home's `state/terminal-outcomes` directory. A `card: <key>` dispatch declaration
+in the generation's archived or generation-checked live brief binds that
+generation after an authenticated Jira read. Receipts can recover a generation
+with a retained verified binding even when its archive is unavailable. A receipt
+with unverified worker eligibility appears in worker-source coverage. When a
+live worker’s backlog declaration is missing, conflicts with the generation
+binding, or fails Jira validation, a durable inbox notice uses the exact home
+and Main topics. Lifecycle worker coverage is limited to local, generation-bearing
+workers and excludes records identified as Second Mate workers.
+
+Worker facts use `worker.spawned`, `worker.waiting`, `worker.finished`,
+`worker.failed`, `worker.cancelled` and `worker.link.unverified`. Native status
+records establish Waiting facts. Fleet Waiting is current state. A
+`worker.coverage.gap` identifies a generation whose Jira link or successful
+worker's backlog closure could not be verified. A native terminal receipt or
+a committed cancellation status record establishes the worker outcome.
+The fleet backlog supplies current task state. Readable native terminal
+evidence reaffirms terminal worker state on each
+poll. The available backlog closure record has no generation identity, so
+`task.completed` coverage remains unverified. Jira status comes from Jira.
+
+## Relay and inspect
+
+Create a named relay per stream using the same journal. Use a scoped
+`EVENTS_NATS_NKEY_SEED` and the broker setup for [state](work-waits.md#set-up-the-coordinator)
+or [Mate inbox](subscribers.md#broker-and-bridge-setup) subjects.
+
+```json
+{
+  "name": "state-publisher",
+  "kind": "state",
+  "stream": "TINSTAR_STATES",
+  "subjectPrefixes": ["tinstar.state.guardian"],
+  "server": "nats://127.0.0.1:4222"
+}
+```
+
+Every state relay requires a nonempty `subjectPrefixes` list of literal
+`tinstar.state` prefixes. A prefix selects its exact subject and descendants at
+dot boundaries. Match the list to the credential's broker publish permissions,
+which the broker enforces. The relay advances its journal cursor past
+out-of-scope and superseded observations. It publishes only the latest live
+journal observation for each selected subject. Use a new relay name if a
+broader selection needs to replay current observations the old cursor skipped.
+
+Use `"kind": "inbox"`, its own name, and `"stream": "TINSTAR_INBOX"` for lifecycle
+notices. Grant that relay publish access only to enrolled `inbox.mate.<mate>`
+subjects, including Main. Only the default `fact` relay accepts an explicit
+`eventTypes` list. Select the topics and audiences before enabling each
+relay, including any replay from the existing journal.
+
+```sh
+events sources
+events replay --type guardian --last 10 --json
+events watch --type release --json
+events relay --config /srv/event-publisher/state-relay.json
+```
+
+Look for `stateObservation` in JSON journal records. It contains the full broker
+envelope, including topic, source identity, UTC observation and expiry times,
+and authority evidence. Transport status and delivery receipts remain visible
+through `events sources` on the corresponding publisher or subscriber journal.

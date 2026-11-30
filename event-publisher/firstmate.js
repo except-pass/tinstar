@@ -182,18 +182,23 @@ export function parseTasks(text, homeId) {
   })
 }
 
-export function parseWorkers(text, home, startedAt, observedAt) {
+export function fleetInventory(text, homePath) {
   let data
   try {
     data = JSON.parse(text)
   } catch {
     partial('invalid fleet JSON')
   }
-  if (data?.schema !== 'fm-fleet-snapshot.v1' || data.fm_home !== home.path ||
+  if (data?.schema !== 'fm-fleet-snapshot.v1' || data.fm_home !== homePath ||
       !Array.isArray(data.tasks) || data.complete === false || data.truncated === true ||
       data.main_inventory?.valid !== true) {
     partial('fleet snapshot lacks verified local inventory')
   }
+  return data
+}
+
+export function parseWorkers(text, home, startedAt, observedAt) {
+  const data = fleetInventory(text, home.path)
   const generated = Date.parse(data.generated)
   if (!Number.isFinite(generated) || generated < Date.parse(startedAt) - 1000 ||
       generated > Date.parse(observedAt)) {

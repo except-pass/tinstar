@@ -10,7 +10,7 @@ Continue the lab check after checking the current device state.
 ```
 
 The target is the actual subject reported by the publisher. The following examples
-show the expected shape for three dependencies. Use an exact `tinstar.state`
+show the expected shape for common dependencies. Use an exact `tinstar.state`
 subject with at least two tokens after that prefix. Topic tokens and field names
 accept ASCII letters, digits, underscores, and hyphens. Equality compares a
 boolean, finite number, or string without type coercion.
@@ -18,12 +18,12 @@ boolean, finite number, or string without type coercion.
 | Dependency | Example target | Equality after `tinstar-wait-v1` |
 | --- | --- | --- |
 | Guardian online | `tinstar.state.guardian.<canonical-device-id>` | `{"field":"online","equals":true}` |
-| Another Jira card Done | `tinstar.state.jira.ticket.<encoded-issue-id>` | `{"field":"status","equals":"Done"}` |
-| A component deployed in PROD | `tinstar.state.deployment.cmsandbox.prod.<component>` | `{"field":"revision","equals":"<commit-sha>"}` |
+| Another Jira card Done | `tinstar.state.jira.ticket.<encoded-id>` | `{"field":"status","equals":"Done"}` |
+| A component deployed in PROD | `tinstar.state.deployment.cmsandbox.prod.<component>` | `{"field":"revision","equals":"<exact-runtime-revision>"}` |
+| The latest published release at an exact SHA | `tinstar.state.release.cmsandbox.prod` | `{"field":"publishedRevision","equals":"<tag-commit-sha>"}` |
 
-Use the existing canonical Jira ticket identity `jira:ticket:<cloud-id>:<immutable-issue-id>`
-for the Jira subject token, encoded as base64url. A deployment wait uses deployment
-observations for the named component. A release or tag has its own state topic.
+See [state publishers](state-publishers.md) for canonical topic identities,
+runtime revision and artifact digest fields, and release state freshness.
 
 The coordinator keeps the latest observation for each subject. Publishers send
 periodic `tinstar.state.v1` messages with `kind: "state"`, exact `topic`, stable
@@ -46,9 +46,9 @@ changes.
 
 ## Set up the coordinator
 
-Keep hosted work-wait delivery disabled for this stage. The coordinator
-consumes state using the protocol above. Independent publishers and live
-Guardian, Jira dependency, and deployment demonstrations are Stage 4 work.
+Enable a controlled route after verifying the publisher subject, scoped broker
+credentials and exact Mate bridge. The coordinator uses the same state protocol
+for each dependency.
 
 For a controlled setup, add `workWaits` under `reconciliation` in the coordinator's
 private `TINSTAR_CONFIG_HOME/config.json` alongside the
