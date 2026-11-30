@@ -485,7 +485,8 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
       const before = writes()
       expect(await data('update_work', refused)).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('Set Owner first') })
       expect(writes()).toBe(before)
-      refusedIssue.fields[config.fields.owner] = { value: 'Mate Hulk' }
+      const refusedFields: Record<string, unknown> = refusedIssue.fields
+      refusedFields[config.fields.owner] = { value: 'Mate Hulk' }
       f.controls.refuseTransition = true
       expect(await data('update_work', refused)).toMatchObject({ outcome: 'partially-saved', code: 'decision-unconfirmed',
         status, message: expect.stringContaining(verb) })
