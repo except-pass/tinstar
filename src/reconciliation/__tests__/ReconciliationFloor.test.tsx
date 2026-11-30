@@ -55,6 +55,19 @@ it('keeps both source lists useful with connectors hidden and exposes both gaps'
   expect(container.querySelector('.ov-card')?.getAttribute('data-tone')).toBe('gap')
   expect(container.querySelector('.ov-execution')?.getAttribute('data-tone')).toBe('orphan')
 })
+it('describes limited gap checks even when the current filters hide all confirmed gaps', () => {
+  const scene = fixtureScene()
+  scene.coverage.absenceConclusions = 'suppressed'
+  const gap = scene.cards.find(card => card.id === fixtureId(2))!
+  gap.source.archived = true
+  observed.scene = scene
+  mount()
+  fireEvent.click(screen.getByRole('button', { name: 'Coverage incomplete · Details' }))
+  expect(screen.getByRole('region', { name: 'Source health' })).toHaveTextContent('Gap checks are limited to cards with sufficient evidence.')
+  fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+  fireEvent.click(screen.getByRole('button', { name: /Gaps only/ }))
+  expect(screen.getByText('No confirmed gaps in this scope. Gap checks are limited by incomplete coverage.')).toBeVisible()
+})
 it('retains last known lists while suspending expired gap conclusions', () => {
   observed.scene = fixtureScene()
   observed.error = 'Read failed'

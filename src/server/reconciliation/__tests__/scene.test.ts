@@ -4,7 +4,6 @@ import type { SourceSnapshot } from '..'
 import type { Observation } from '../observation'
 import { reconcileScene, SceneReconciler } from '../scene'
 import { cardReferences } from '../references'
-import { retainedExecutionLiveness } from '../../../shared/executionLiveness'
 
 type FleetData = NonNullable<SourceSnapshot['fleet'][number]['observation']['data']>
 type NotionData = NonNullable<SourceSnapshot['intentions']['data']>
@@ -550,11 +549,11 @@ describe('execution liveness', () => {
   ])('does not finish a manager reporting %s', raw => {
     for (const hint of [raw, null]) {
       for (const [state, source, expected] of [['working', 'pane', 'running'], ['waiting', 'pane', 'waiting'], ['done', 'status-log', 'liveness-not-observed']] as const) {
-        const mate = task('mate', a, {
+        const scene = reconcileScene(snapshot([task('mate', a, {
           kind: 'secondmate', current_state: { state, source }, lastEventText: hint,
           last_event: { raw, state: 'done', note: 'child complete', age_seconds: 1 },
-        })
-        expect(retainedExecutionLiveness(mate, now)).toBe(expected)
+        })]), now)
+        expect(scene.executions[0]?.liveness).toBe(expected)
       }
     }
   })
