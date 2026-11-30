@@ -4,7 +4,6 @@ import { access, mkdtemp, readFile, realpath, rmdir } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { deploymentLifecycleSource, deploymentSource, observeDeploymentEndpoint } from './deployment.js'
 import { observeHome, sourcesFor } from './firstmate.js'
@@ -14,6 +13,7 @@ import { Journal, JournalConfigurationError, RelayCheckpointError, SubscriberJou
 import { jiraConfig, jiraStateInterval, jiraStateIssueIds, jiraStateObserver, jiraStateSource, JiraWebhookConfigurationError, startJiraWebhook } from './jira.js'
 import { readRelayConfig, RelayConfigurationError, runRelay } from './jetstream.js'
 import { lifecycleConfig, lifecycleInterval, lifecycleObserver, lifecycleSources } from './lifecycle.js'
+import { pause, pollProvider } from './polling.js'
 import { productionConfig, productionInterval, productionObserver, productionSource } from './productionState.js'
 import { releaseStateSource, releaseTagObserver, tagInterval, tagSource } from './releaseTags.js'
 import { migrationReceipt, MigrationReceiptError, routingReplayCheck } from './routing.js'
@@ -155,29 +155,13 @@ function signalController() {
   }
 }
 
-async function pause(ms, signal) {
-  try {
-    await sleep(ms, undefined, { signal })
-  } catch (error) {
-    if (error.name !== 'AbortError') throw error
-  }
-}
-
-async function pollProvider(observe, journal, interval, controller) {
-  do {
-    const healthy = await observe(journal, controller.signal)
-    if (!interval) return healthy
-    await pause(interval * 1000, controller.signal)
-  } while (!controller.signal.aborted)
-}
-
 async function collect(journal, { homes, jira, jiraStateIds, guardian, production, lifecycle, repositories, deployment, tags, releaseState }, interval, { secret, readToken, guardianToken }) {
   const controller = signalController()
   const jobs = []
   let providerError
   let scratch, listener
-  const startProvider = (observe, seconds) => {
-    jobs.push(pollProvider(observe, journal, interval ? seconds : null, controller).catch(error => {
+  const startProvider = (observe, seconds, fromStart = false) => {
+    jobs.push(pollProvider(observe, journal, interval ? seconds : null, controller.signal, { fromStart }).catch(error => {
       providerError ??= error
       controller.abort()
     }))
@@ -200,9 +184,9 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
     journal.registerSources(sources, { reconcile: true })
     if (deployment && !controller.signal.aborted) startProvider(observeDeploymentEndpoint, interval)
     if (production && !controller.signal.aborted) startProvider(productionObserver(production), productionInterval)
-    if (tags && !controller.signal.aborted) startProvider(releaseTagObserver({ reader, publishState: releaseState }), tagInterval)
+    if (tags && !controller.signal.aborted) startProvider(releaseTagObserver({ reader, publishState: releaseState }), tagInterval, releaseState)
     if (jiraStateIds.length && !controller.signal.aborted) {
-      startProvider(jiraStateObserver(jira, jiraStateIds, readToken?.trim()), jiraStateInterval)
+      startProvider(jiraStateObserver(jira, jiraStateIds, readToken?.trim()), jiraStateInterval, true)
     }
     if (guardian && !controller.signal.aborted) startProvider(guardianObserver(guardian, guardianToken), guardianInterval)
     for (const home of lifecycle?.homes ?? []) {

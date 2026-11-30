@@ -526,13 +526,14 @@ export class Journal {
     }
   }
 
-  recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries, health, reason, counts }, diff, { inTransaction = false } = {}) {
+  recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries, health, reason, counts }, diff, { inTransaction = false, previousBatchAt } = {}) {
     if (!inTransaction) this.db.exec('BEGIN IMMEDIATE')
     try {
-      const previous = this.db.prepare('SELECT last_attempt_at, last_generated_at FROM sources WHERE source_id = ?').get(source.source_id)
+      const previous = this.db.prepare('SELECT last_attempt_at, last_generated_at, reason, counts FROM sources WHERE source_id = ?').get(source.source_id)
       if (!previous) throw new Error('observation source was not registered')
       let accepted = 0, inconsistent = 0
-      if (observedAt >= startedAt && (!previous.last_attempt_at || startedAt >= previous.last_attempt_at)) {
+      if (observedAt >= startedAt && (!previous.last_attempt_at || startedAt >= previous.last_attempt_at) &&
+          (previousBatchAt === undefined || previousBatchAt === previous.last_attempt_at)) {
         if (generatedAt && previous.last_generated_at && generatedAt < previous.last_generated_at) {
           entries = []
           generatedAt = null
@@ -596,6 +597,13 @@ export class Journal {
           health = 'partial'
           reason = 'some current state was inconsistent with retained source evidence'
           counts = { ...counts, observed: counts.observed - inconsistent, inconsistent }
+        }
+        if (previousBatchAt !== undefined) {
+          for (const [key, total] of Object.entries(JSON.parse(previous.counts))) {
+            counts[key] = (counts[key] ?? 0) + total
+          }
+          reason ??= previous.reason
+          health = counts.inconsistent || counts.observed && counts.unknown ? 'partial' : counts.unknown ? 'unavailable' : 'ok'
         }
         this.db.prepare(`
           UPDATE sources SET last_attempt_at = ?, health = ?, reason = ?, counts = ?,

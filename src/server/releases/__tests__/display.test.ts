@@ -199,14 +199,17 @@ describe('progressive Releases display', () => {
       await new Promise<void>(resolve => server.close(() => resolve()))
       await rm(root, { recursive: true, force: true })
     })
-    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/releases?tag=v1.24.0&awaitCatalog=1&minFreshMs=106000`
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/releases?tag=v1.24.0&awaitCatalog=1`
     const read = async () => (await fetch(url)).json()
     const initial = await read()
     expect(initial.data.releaseSource.observedAt).toBe(new Date(clock).toISOString())
+    clock += 1000
+    const reused = await (await fetch(url + '&minFreshMs=120000')).json()
+    expect(reused.data.releaseSource.observedAt).toBe(initial.data.releaseSource.observedAt)
     await fetch(url.split('&awaitCatalog')[0]!)
     await actionsStarted
     for (let poll = 1; poll <= 3; poll++) {
-      clock += 90_000
+      clock = now() + poll * 90_000
       const renewed = await read()
       const catalogAt = Date.parse(renewed.data.releaseSource.observedAt)
       expect(catalogAt).toBe(clock)

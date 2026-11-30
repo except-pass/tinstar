@@ -364,10 +364,11 @@ export async function readJiraIssue(config, token, identifier, { includeStatus =
 export function jiraStateObserver(config, issueIds, token, { fetchIssue = fetch, now = () => new Date() } = {}) {
   const source = jiraStateSource(config)
   return async (journal, signal) => {
-    const startedAt = now().toISOString()
-    const samples = []
+    let healthy = true
+    let previousBatchAt
     for (let offset = 0; offset < issueIds.length; offset += 4) {
       if (signal?.aborted) return
+      const startedAt = now().toISOString()
       const batch = await Promise.all(issueIds.slice(offset, offset + 4).map(async issueId => {
         const result = await readJiraIssue(config, token, issueId, { includeStatus: true, fetchIssue, signal })
         const measured = now()
@@ -381,11 +382,15 @@ export function jiraStateObserver(config, issueIds, token, { fetchIssue = fetch,
           confidence_basis: exact ? 'exact authenticated Jira issue read' : 'Jira issue status unavailable' },
         }
       }))
-      samples.push(...batch)
+      if (signal?.aborted) return
+      const observedAt = now().toISOString()
+      const accepted = recordStatePoll(journal, source, { startedAt, observedAt, samples: batch,
+        maxAgeMs: 3 * jiraStateInterval * 1000, reason: token ? null : 'Jira state read token is not configured' },
+      { previousBatchAt })
+      previousBatchAt = observedAt
+      healthy = healthy && accepted
     }
-    if (signal?.aborted) return
-    return recordStatePoll(journal, source, { startedAt, observedAt: now().toISOString(), samples,
-      maxAgeMs: 3 * jiraStateInterval * 1000, reason: token ? null : 'Jira state read token is not configured' })
+    return healthy
   }
 }
 

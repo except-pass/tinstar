@@ -6,6 +6,7 @@ import { ReleaseMembershipReader } from './membership'
 
 const repository = 'fortresspower/cmsandbox'
 const catalogTtl = 120_000
+const machineCatalogFreshness = 106_000
 const actionsTtl = 60_000
 const actionsInterval = (open: boolean | undefined) => open ? actionsTtl : catalogTtl
 const sha = z.string().regex(/^[a-f0-9]{40,64}$/)
@@ -177,8 +178,8 @@ export class GithubReleaseReader {
     return this.catalogPending
   }
 
-  async getCatalog(data: ReleasesRead, minFreshMs: number): Promise<GithubReleaseRead> {
-    const catalog = await this.currentCatalog(Math.min(minFreshMs, catalogTtl))
+  async getCatalog(data: ReleasesRead): Promise<GithubReleaseRead> {
+    const catalog = await this.currentCatalog(machineCatalogFreshness)
     const { publish } = this.catalogProjection(catalog)
     return this.project(data, publish())
   }

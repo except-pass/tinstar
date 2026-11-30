@@ -8,6 +8,7 @@ import { readRelayConfig, publishPage } from '../jetstream.js'
 import { jiraStateObserver, jiraStateSource } from '../jira.js'
 import { Journal } from '../journal.js'
 import { lifecycleObserver, lifecycleSources } from '../lifecycle.js'
+import { pollProvider } from '../polling.js'
 import { productionObserver, productionSource } from '../productionState.js'
 import { releaseStateSource, releaseTagObserver, tagRepository, tagSource } from '../releaseTags.js'
 
@@ -75,7 +76,7 @@ test('Jira reiterates exact authenticated state and retains its revision across 
     options: { msgID: states.at(-1).event_id, expect: { streamName: 'TINSTAR_STATES' } } })
 })
 
-test('Jira freshness follows each completed read across a delayed batch', async t => {
+test('Jira journals completed batches while later successful reads are pending', async t => {
   const { path } = await store(t)
   const journal = new Journal(path)
   t.after(() => journal.close())
@@ -85,15 +86,36 @@ test('Jira freshness follows each completed read across a delayed batch', async 
     now: () => new Date(now),
     fetchIssue: async url => {
       const id = new URL(url).pathname.split('/').at(-1)
-      if (id === '30105') now += 181_000
+      if (id === '30105') {
+        deepEqual(stateEvents(journal).map(row => row.stateObservation.fresh_until), Array(4).fill(iso(baseTime + 180_000)))
+        now += 4900
+      }
       return Response.json({ id, key: 'DEMO-1', fields: { project: { id: '11002' },
         status: { name: 'Done' }, updated: iso(baseTime - 1000) } })
     },
   })
-  await observe(journal)
+  equal(await observe(journal), true)
   const states = stateEvents(journal).map(row => row.stateObservation)
-  deepEqual(states.map(row => row.state), [null, null, null, null, { status: 'Done' }])
+  deepEqual(states.map(row => row.state), Array(5).fill({ status: 'Done' }))
+  equal(states.at(-1).fresh_until, iso(baseTime + 184_900))
+  deepEqual(journal.sources()[0].counts, { observed: 5, unknown: 0 })
   ok(states.every(row => row.revision === baseTime - 1000))
+})
+
+test('slow successful provider polls count work against the start cadence without overlapping', async () => {
+  const controller = new AbortController()
+  const starts = []
+  let elapsed = 0
+  const observe = async () => {
+    starts.push(elapsed)
+    elapsed += [26_000, 123_000, 14_000][starts.length - 1]
+    if (starts.length === 3) controller.abort()
+    return true
+  }
+  await pollProvider(observe, null, 90, controller.signal, {
+    fromStart: true, now: () => elapsed, wait: async delay => { elapsed += delay },
+  })
+  deepEqual(starts, [0, 90_000, 213_000])
 })
 
 test('Guardian reports offline only from exact connectivity and expires the actual telemetry measurement', async t => {

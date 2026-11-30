@@ -132,10 +132,7 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     try {
       const url = new URL(releasesEndpoint)
       url.searchParams.set('tag', tag)
-      if (awaitCatalog) {
-        url.searchParams.set('awaitCatalog', '1')
-        url.searchParams.set('minFreshMs', String(tagInterval * 1000 + 2 * releaseReadTimeoutMs))
-      }
+      if (awaitCatalog) url.searchParams.set('awaitCatalog', '1')
       const timeout = AbortSignal.timeout(releaseReadTimeoutMs)
       const response = await fetchEndpoint(url, {
         redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,

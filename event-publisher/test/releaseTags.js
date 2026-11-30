@@ -385,11 +385,11 @@ test('a pending latest tag uses the legacy enrichment read alongside release sta
     reader: { sample: async () => ({ value: tags }) },
     fetchEndpoint: async url => {
       const selecting = url.searchParams.get('tag')
-      const minFreshMs = url.searchParams.get('minFreshMs')
-      reads.push([selecting, minFreshMs])
+      const awaitCatalog = url.searchParams.get('awaitCatalog')
+      reads.push([selecting, awaitCatalog])
       const release = { repository: tagRepository, version: tag, sourceSha: head, kind: 'production' }
       return Response.json({ ok: true, data: { releaseSource: { status: 'fresh' },
-        releases: [minFreshMs ? release : { ...release, github: { runsStatus: 'fresh', runs: [
+        releases: [awaitCatalog ? release : { ...release, github: { runsStatus: 'fresh', runs: [
           { id: 1, sha: head, url: `https://github.com/${tagRepository}/actions/runs/1`, workflow: 'Example', status: 'completed' },
         ] } }] } })
     },
@@ -399,7 +399,7 @@ test('a pending latest tag uses the legacy enrichment read alongside release sta
   now += 90_000
   tags = [...tags, [tag, head]]
   await observe(journal)
-  deepEqual(reads, [[tag, '106000'], [tag, null]])
+  deepEqual(reads, [[tag, '1'], [tag, null]])
   const evidence = journal.events({ type: 'tag' }).at(-1)
   equal(evidence.event_type, 'tag.evidence.updated')
   deepEqual(evidence.change.after.runs.items.map(run => run.id), [1])
