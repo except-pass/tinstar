@@ -140,8 +140,9 @@ through the provider writer (one PATCH in Notion). Caller attribution comes from
 the existing authenticated interface: the local UI authority is `Tin Star UI`, direct install-token MCP is `Tin Star MCP`, and the
 existing facade supplies its authenticated configured caller ID. Tool arguments
 cannot choose their actor. The facade’s network/credential boundary and explicit
-presentation permission remain; all authenticated consumers get the same workflow
-tools. No shell, dispatch, merge, deployment or production permission is granted.
+presentation permission remain. For the restricted mate catalog, see
+[private Jira grants for mates](reconciliation-mcp.md#private-jira-grants-for-mates).
+No shell, dispatch, merge, deployment or production permission is granted.
 
 Readback confirms each saved property and updates exact-card/scoped-query caches,
 including membership changes. For truncated Initiative/Epic relations, an absent
