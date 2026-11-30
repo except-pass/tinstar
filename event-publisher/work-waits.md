@@ -23,15 +23,16 @@ boolean, finite number, or string without type coercion.
 | The latest published release at an exact SHA | `tinstar.state.release.cmsandbox.prod` | `{"field":"publishedRevision","equals":"<tag-commit-sha>"}` |
 
 See [state publishers](state-publishers.md) for canonical topic identities,
-runtime revision and artifact digest fields, and release state freshness.
-The release publisher currently emits tag-only state with partial coverage.
-Exact publication waits require a verified `publishedRevision`.
+runtime revision and artifact digest fields, and
+[current exact publication coverage](state-publishers.md#release-and-deployment).
 
 The coordinator keeps the latest observation for each subject. Publishers send
 periodic `tinstar.state.v1` messages with `kind: "state"`, exact `topic`, stable
 `event_id` and `source_id`, `observed_at`, `fresh_until`, and a `state` object of
 named scalar values. A source with a numeric monotonic revision can include it as
-`revision`. Publish `state: null` for a current observation whose state is unknown.
+`revision`. A revisionless observation preserves the highest comparable revision
+from the same source so a delayed lower revision cannot replace current state.
+Publish `state: null` for a current observation whose state is unknown.
 The wake includes the source and exact event ID so the Mate can check the evidence.
 Actor blockers and Event blockers without the condition marker keep their usual
 human-owned workflow.

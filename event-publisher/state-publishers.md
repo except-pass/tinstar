@@ -87,6 +87,8 @@ A catalog that reports a higher version or a different SHA for the same
 version makes the release state unknown. The publisher refreshes an older
 [machine catalog read](../docs/features/releases.md#github-native-source-and-evidence-boundaries)
 when it conflicts with the tag inventory.
+Within the running observer, that tag and SHA stay unknown until a usable,
+nonconflicting catalog confirms the pair.
 The Releases API exposes the editable release body and the current tag SHA.
 Exact publication remains unverified because the read path lacks a binding
 recorded at publication. The publisher reports partial coverage and emits
@@ -95,9 +97,10 @@ evidence stay separate.
 
 For runtime state, point `snapshotFile` at an atomically refreshed native
 `cmsandbox.release.prod-snapshot` (schema version 1, `mode: "live"`). The trusted
-reader needs to verify the production runtime and refresh `captured_at` within
-five minutes. Each configured `components` entry must have `status: "observed"`,
-an exact `artifact_digest` and empty `drift` and `drift_gaps` arrays. Set
+reader needs to verify the production runtime and set `captured_at` to a
+timestamp string within the last five minutes. Each configured `components`
+entry must have `status: "observed"`, an exact `artifact_digest` and empty
+`drift` and `drift_gaps` arrays. Set
 `task_definition` to the ECS ARN or to JSON null for a static deployment.
 The state reports the ARN or the static deployment digest in `revision`.
 It reports the observed artifact digest for either deployment type in
@@ -151,10 +154,13 @@ The fleet backlog supplies current task state. A valid archive generation and
 native terminal receipt remain usable while the fleet snapshot is stale or
 another archive generation is unreadable. The observer preserves the retained
 terminal outcome and time and can add the Jira identity after an authenticated
-read of the generation's retained declaration. Retained bindings include the
-Jira cloud and project. If the generation disappears from every native source,
-the journal can reaffirm terminal state for up to five minutes from the
-terminal occurrence. The available backlog closure record has no generation identity, so
+read of the generation's retained declaration. Bounded Jira lookups rotate
+across polls. Retained bindings include the Jira cloud and project and require
+revalidation when that scope changes. If the generation disappears from every
+native source, the journal can reaffirm verified terminal state for up to five
+minutes from the terminal occurrence. Legacy recovery requires the outcome type,
+time and witness to come from the same verified fact or native evidence. The
+available backlog closure record has no generation identity, so
 `task.completed` coverage remains unverified. Jira status comes from Jira.
 
 ## Relay and inspect
