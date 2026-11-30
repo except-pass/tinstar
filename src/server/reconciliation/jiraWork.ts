@@ -9,6 +9,7 @@ import type { JiraWorkConfig } from './config'
 import { adfText, JiraAttachmentPreflightError, JiraClient, JiraWriteError, jiraText, type JiraSection } from './jira'
 import { CachedObservation, retainMissing } from './observation'
 import { mergePublication } from './ownerRequestEvidence'
+import { readGithubScalars } from './queuePulls'
 import {
   checkJiraTransition, editJiraDecisions, formatJiraDecisions, jiraTransitionDestination, jiraTransitions, jiraWaitSchema, jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
   type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
@@ -97,7 +98,7 @@ export class JiraWork extends JiraClient {
       return { ...issue, merges: [...issue.merges, ...retained] }
     })
   })
-  constructor(private readonly config: JiraWorkConfig, private readonly root: string, fetcher?: (input: string, init?: RequestInit) => Promise<Response>, private readonly onAccessDenied?: () => void) {
+  constructor(private readonly config: JiraWorkConfig, private readonly root: string, fetcher?: (input: string, init?: RequestInit) => Promise<Response>, private readonly onAccessDenied?: () => void, private readonly readPull = readGithubScalars) {
     super(`https://api.atlassian.com/ex/jira/${config.cloudId}`, `Bearer ${config.token}`, fetcher)
     this.site = new URL(config.url).hostname
     this.receipts = new CreationReceipts(root)
@@ -1012,63 +1013,79 @@ export class JiraWork extends JiraClient {
     await this.checkProject(id, signal)
     const after = await this.previousReviewExit(id, signal)
     const account = await this.serviceAccountId(signal)
-    let offset = 0
-    let boundary: Awaited<ReturnType<JiraWork['notes']>>['comments'][number] | undefined
-    let expectedTotal: number | undefined
     const heads = new Set<string>()
     let legacy = false
     let newest: { head: string; createdAt: number; id: string } | undefined
+    for await (const comment of this.recentNotes(id, signal)) {
+      const body = comment.body
+      const createdAt = Date.parse(comment.created_at)
+      if (!body || comment.author_id !== account || !nativeId(comment.id) || !(createdAt > after) || !coordinatorReviewNote(body)) continue
+      const request = mergePublication(body.split('\n', 1)[0]!, true)
+      if (request?.url !== pull || request.conditional) continue
+      if (!request.head) { legacy = true; continue }
+      heads.add(request.head)
+      if (!newest || createdAt > newest.createdAt || createdAt === newest.createdAt && BigInt(comment.id) > BigInt(newest.id)) {
+        newest = { head: request.head, createdAt, id: comment.id }
+      }
+    }
+    return { current: newest?.head ?? (legacy ? null : undefined), heads }
+  }
+
+  private async *recentNotes(id: string, signal: AbortSignal) {
+    let offset = 0
+    let boundary: Awaited<ReturnType<JiraWork['notes']>>['comments'][number] | undefined
+    let expectedTotal: number | undefined
     for (let page = 0; page < 5; page++) {
       const { comments, total } = await this.notes(id, offset, signal)
       if (expectedTotal !== undefined && (expectedTotal !== total || !isDeepStrictEqual(comments[0], boundary))) {
-        throw new Error('Jira review comments shifted between pages')
+        throw new Error('Jira comments shifted between pages')
       }
-      for (const comment of page ? comments.slice(1) : comments) {
-        const body = comment.body
-        const createdAt = Date.parse(comment.created_at)
-        if (!body || comment.author_id !== account || !nativeId(comment.id) || !(createdAt > after) || !coordinatorReviewNote(body)) continue
-        const request = mergePublication(body.split('\n', 1)[0]!, true)
-        if (request?.url !== pull || request.conditional) continue
-        if (!request.head) { legacy = true; continue }
-        heads.add(request.head)
-        if (!newest || createdAt > newest.createdAt || createdAt === newest.createdAt && BigInt(comment.id) > BigInt(newest.id)) {
-          newest = { head: request.head, createdAt, id: comment.id }
-        }
-      }
-      if (offset + comments.length >= total) return { current: newest?.head ?? (legacy ? null : undefined), heads }
+      yield* page ? comments.slice(1) : comments
+      if (offset + comments.length >= total) return
       if (comments.length < 2) break
       expectedTotal = total
       boundary = comments.at(-1)
       offset += comments.length - 1
     }
-    throw new Error('Jira review comments exceed the read budget')
+    throw new JiraCommentBudgetExceeded('Jira comments exceed the read budget')
   }
 
-  async tswReleaseNote(cardId: string, pull: string, after: number) {
+  async tswReleaseNote(cardId: string, pull: string, after: number, owner: string | null) {
     const expected = releasePull(pull)
     if (!expected) return
-    const { comments } = await this.notes(this.id(cardId))
-    const recent = comments.filter(note => nativeId(note.id) && Date.parse(note.created_at) >= after)
-      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || (BigInt(a.id) < BigInt(b.id) ? 1 : -1))
-    for (const { body, id } of recent) {
-      if (!body) continue
-      // Existing Jira handoffs record a passing DEV result and an owed PROD
-      // check together. PR and full merge SHA must belong to that DEV proof.
-      const dev = /^\s*(?:hosted )?DEV (?:proof|acceptance)\s*:?\s*(PASS(?:ED)?|FAIL(?:ED)?)\b([\s\S]*)/im.exec(body)
-      if (!dev) continue
-      const prod = /^\s*Owed for PROD(?: \([^\r\n]*\))?:[ \t]*\S/im.exec(dev[2]!)
+    const signal = AbortSignal.timeout(12_000)
+    const concrete = (value: string | undefined) => !!value && !/^(?:tbd|see later|todo|pending|n\/?a)[.!?]*$/i.test(value.trim()) && !!value.trim()
+    let service: string | undefined
+    let ownerAccount: string | null | undefined
+    let newest: { id: string; createdAt: number; proof: string; passed: boolean; prod?: string } | undefined
+    for await (const { body, id, created_at, author_id } of this.recentNotes(this.id(cardId), signal)) {
+      const createdAt = Date.parse(created_at)
+      if (!body || !author_id || !nativeId(id) || !(createdAt >= after)) continue
+      const dev = /^[ \t]*(?:hosted )?DEV (?:proof|acceptance)[ \t]*:?[ \t]*(PASS(?:ED)?|FAIL(?:ED)?)\b([\s\S]*)/im.exec(body)
+      if (!dev || !owner) continue
+      const prod = /^[ \t]*Owed for PROD(?: \([^\r\n]*\))?:[ \t]*([^\r\n]*)/im.exec(dev[2]!)
       const proof = dev[2]!.slice(0, prod?.index).trim()
       const pulls = new Set(Array.from(proof.matchAll(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?![\w/])/gi),
         match => releasePull(match[0])?.id))
       if (!pulls.has(expected.id)) continue
-      const merge = /\b(?:merged as|merge SHA:)\s+([a-f\d]{40})\b/i.exec(proof)
-      const devResult = merge && proof.slice(merge.index + merge[0].length).replace(/^[\s.:-]+/, '')
-      if (prod && pulls.size === 1 && /^pass/i.test(dev[1]!) && merge?.[1] && devResult) {
-        return { id, sha: merge[1].toLowerCase() }
+      service ??= await this.serviceAccountId(signal)
+      if (author_id === service) {
+        if (body.trimEnd().split(/\r?\n/).at(-1) !== `Recorded via Tin Star (${owner})`) continue
+      } else {
+        if (ownerAccount === undefined) ownerAccount = await this.findAssignableAccount(cardId, owner)
+        if (author_id !== ownerAccount) continue
       }
-      // A newer handoff for this PR supersedes the older one, including a failure.
-      return
+      if (!newest || createdAt > newest.createdAt || createdAt === newest.createdAt && BigInt(id) > BigInt(newest.id)) {
+        newest = { id, createdAt, proof, passed: pulls.size === 1 && /^pass/i.test(dev[1]!), prod: prod?.[1] }
+      }
     }
+    if (!newest) return
+    const merge = /\b(?:merged as|merge SHA:)[ \t]+([a-f\d]{40})\b/i.exec(newest.proof)
+    const devResult = merge && newest.proof.slice(merge.index + merge[0].length).replace(/^[\s.:-]+/, '')
+    if (!newest.passed || !merge?.[1] || !concrete(devResult || undefined) || !concrete(newest.prod)) return null
+    const sha = merge[1].toLowerCase()
+    const actual = await this.readPull(`/repos/${expected.repository}/pulls/${expected.number}`, '{merged,merge_commit_sha}')
+    return actual.merged === true && actual.merge_commit_sha === sha ? { id: newest.id, sha } : null
   }
 
   async editAsMate(input: Pick<JiraEdit, 'kind' | 'card_id' | 'operation_id' | 'add_questions' | 'note'> & { blocker?: JiraExternalBlocker }, actor: string) {

@@ -385,7 +385,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     }
     return { client, call, sources }
   }
-  const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
+  const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher, undefined, async path => {
+    expect(path).toBe('/repos/fixture/project/pulls/123')
+    return { merged: true, merge_commit_sha: fixtureMerge }
+  })
   return { root, connect, make, requests, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access,
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
@@ -931,10 +934,10 @@ async function tswFixture() {
       fm_home: '/fixture/fm-offline', generated: new Date().toISOString(),
       main_inventory: { valid: true }, tasks, backlog: { present: true, records: [] } }))
   }
-  const recordReleaseProof = (key: string, proof = fixtureReleaseProof) => {
+  const recordReleaseProof = (key: string, proof = fixtureReleaseProof, actor = 'Firstmate fleet', author = 'fixture-service') => {
     const issue = [...f.issues.values()].find(item => item.key === key)!
-    issue.comments.push({ id: String(9000 + issue.comments.length), body: jiraText(proof),
-      created: jiraNow(), author: { accountId: 'fixture-mate' } })
+    issue.comments.push({ id: String(9000 + issue.comments.length), body: jiraText(author === 'fixture-service' ? `${proof}\n\nRecorded via Tin Star (${actor})` : proof),
+      created: jiraNow(), author: { accountId: author } })
   }
   const publishRelease = async (key: string) => {
     recordReleaseProof(key)
@@ -1506,17 +1509,38 @@ it('preserves the owner’s Park when the earlier worker event returns after rev
   expect(issue.fields.status.name).toBe('In Progress')
 })
 
-it('preserves an owner Park recorded before the first apply', async () => {
+it.each([
+  ['Queued', 'Backlog'],
+  ['To Do', 'Backlog'],
+  ['Decision', 'Backlog'],
+  ['Waiting For', 'Backlog'],
+  ['In Progress', 'Backlog'],
+  ['Queued', 'To Do'],
+  ['Decision', 'Queued'],
+  ['Waiting For', 'To Do'],
+])('preserves owner overrides from %s to %s before first apply', async (from, to) => {
   const f = await tswFixture()
-  const { card: { key } } = await f.create('owner park before apply')
+  const { card: { key } } = await f.create('owner override before apply')
   const issue = f.issues.get('60001')!
-  f.appendHistory(issue.id, [{ fieldId: 'status', fromString: 'In Progress', toString: 'Backlog' }], 'owner-account')
-  await f.publish([tswTask(key)])
+  await f.publish([tswTask(key, '', 'off', { spawn_gen: `s${((Date.now() - 10_000) / 1000).toFixed(3)}.1` })])
+  expect(await f.run(false)).toMatchObject({ plans: [{ event: { target: 'In Progress' } }] })
+  f.appendHistory(issue.id, [{ fieldId: 'status', fromString: from, toString: to }], 'owner-account')
+  issue.fields.status = { name: to }
   for (const apply of [false, true, true]) {
     expect(await f.run(apply)).toMatchObject({ plans: [], stopped: false })
-    expect((await f.jira().readTswCard(key)).status).toBe('Backlog')
+    expect((await f.jira().readTswCard(key)).status).toBe(to)
   }
-  await f.publish([tswTask(key, '', 'off', { spawn_gen: 'attempt-2' })])
+  await f.publish([tswTask(key, '', 'off', { spawn_gen: `s${((Date.now() - 100) / 1000).toFixed(3)}.2` })])
+  expect(await f.run(true)).toMatchObject({ stopped: false, plans: [{ event: { target: 'In Progress' } }] })
+  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
+})
+
+it('starts a genuinely new generation already running on first apply after an owner Park', async () => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('new generation before apply')
+  const issue = f.issues.get('60001')!
+  f.appendHistory(issue.id, [{ fieldId: 'status', fromString: 'In Progress', toString: 'Backlog' }], 'owner-account')
+  await f.publish([tswTask(key, '', 'off', { spawn_gen: `s${((Date.now() - 100) / 1000).toFixed(3)}.2` })])
   expect(await f.run(true)).toMatchObject({ stopped: false, plans: [{ event: { target: 'In Progress' } }] })
   expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
 })
@@ -1863,6 +1887,9 @@ it('requires the exact pull, full merge SHA, passed DEV proof, and the owed PROD
   for (const proof of [
     fixtureReleaseProof.replace(fixturePull, 'https://github.com/fixture/project/pull/124'),
     fixtureReleaseProof.replace(fixtureMerge, fixtureMerge.slice(0, 8)),
+    fixtureReleaseProof.replace(fixtureMerge, 'd'.repeat(40)),
+    fixtureReleaseProof.replace('The hosted DEV fixture returned the accepted result.', 'See later.'),
+    fixtureReleaseProof.replace(/after the release.*/, 'TBD'),
     fixtureReleaseProof.replace('proof PASSED', 'proof FAILED'),
     fixtureReleaseProof.replace('The hosted DEV fixture returned the accepted result.', ''),
     fixtureReleaseProof.split('\n\n')[0]!,
@@ -1882,6 +1909,39 @@ it('requires the exact pull, full merge SHA, passed DEV proof, and the owed PROD
   expect(await f.run(true)).toMatchObject({ stopped: false, plans: [{ steps: [{ verb: 'Release Ready' }] }] })
 })
 
+it('finds an owner-authored release handoff beyond the first comment page', async () => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('paged owner release proof')
+  await f.publish([tswTask(key)])
+  await f.run(true)
+  const issue = f.issues.get('60001')!
+  f.assignees.push({ active: true, accountId: 'owner-account', displayName: 'Firstmate fleet' })
+  await f.publish([], [{ id: 'landed', body_lines: [`card: ${key}`], completion: { verb: 'merged' }, pr_url: fixturePull }])
+  f.recordReleaseProof(key, fixtureReleaseProof, 'Firstmate fleet', 'other-account')
+  f.recordReleaseProof(key, fixtureReleaseProof, 'Firstmate other')
+  expect((await f.run(true)).plans).toEqual([])
+  f.recordReleaseProof(key, fixtureReleaseProof, 'Firstmate fleet', 'owner-account')
+  issue.comments.unshift(...Array.from({ length: 50 }, (_, index) =>
+    ({ id: String(10000 + index), body: jiraText('Later discussion'), created: new Date().toISOString() })))
+  expect(await f.run(true)).toMatchObject({ stopped: false, plans: [{ steps: [{ verb: 'Release Ready' }] }] })
+  expect((await f.jira().readTswCard(key)).status).toBe('Waiting for Prod Release')
+})
+
+it('submits a completed worker with verified review evidence for ordinary review', async () => {
+  const f = await tswFixture()
+  const { card: { key, id } } = await f.create('ordinary completed work')
+  await f.publish([tswTask(key)])
+  await f.run(true)
+  await f.publish([tswTask(key, 'checks green: PR ready for review')], [
+    { id: 'task-' + key, body_lines: [`card: ${key}`], completion: { verb: 'done' }, pr_url: fixturePull },
+  ])
+  expect(await f.run(false)).toMatchObject({ plans: [{ event: { target: 'Ready for Review' } }] })
+  expect(await f.run(true)).toMatchObject({ stopped: false })
+  expect((await f.jira().readTswCard(key)).status).toBe('Ready for Review')
+  expect(await f.call('transition_work', { card_id: id, operation_id: 'owner-accept', verb: 'Accept Final',
+    evidence: 'The owner verified the completed work.' })).toMatchObject({ outcome: 'saved', card: { status: 'Done' } })
+})
+
 it('rechecks a staged release handoff before dispatch and can use a restored proof', async () => {
   const f = await tswFixture()
   const { card: { key } } = await f.create('interrupted release handoff')
@@ -1890,7 +1950,7 @@ it('rechecks a staged release handoff before dispatch and can use a restored pro
   await f.publishRelease(key)
   expect((await f.run(true, 1, '-waiting-for-prod-release')).stopped).toBe(true)
   const issue = f.issues.get('60001')!
-  issue.comments.splice(issue.comments.findIndex(comment => adfText(comment.body) === fixtureReleaseProof), 1)
+  issue.comments.splice(issue.comments.findIndex(comment => adfText(comment.body).startsWith(fixtureReleaseProof)), 1)
   const writes = f.requests.filter(request => request.method !== 'GET').length
   expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'release-evidence-missing' }))
   expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)

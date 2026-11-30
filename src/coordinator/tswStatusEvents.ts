@@ -29,6 +29,7 @@ export type StatusEvent = EventDetails & {
   actor: string
   owner: string
   expiresAt: string | null
+  spawnedAt?: number
   id: string
   evidence: string
 }
@@ -73,13 +74,13 @@ function* classify(id: string, task: Task | undefined, row: Backlog | undefined,
     detail === 'checks green: PR merged (ci monitor ended)'
   const mergedEvent = verb === 'merged' || verb === 'landed' || verb === 'done' &&
     /^(?:merged\b|landed\b|PR https:\/\/github\.com\/\S+\/pull\/\d+ merged\b)/i.test(summary ?? '')
-  if (terminal || mergedState || mergedEvent) {
+  const completed = terminal || mergedState || mergedEvent
+  if (completed) {
     yield pull ? event({ target: 'Waiting for Prod Release', pull }, [pull, terminal?.completedOn ?? null], `First Mate reported delivery for ${id}. ${pull}`)
       : 'completion-without-pull-evidence'
-    return
   }
 
-  for (const request of task?.queue?.decisions ?? []) {
+  for (const request of completed ? [] : task?.queue?.decisions ?? []) {
     if (request.verb !== 'needs-decision' && !request.summary?.trimStart().startsWith('wait ')) continue
     const key = request.key?.trim()
     const summary = request.summary?.trim()
@@ -94,15 +95,15 @@ function* classify(id: string, task: Task | undefined, row: Backlog | undefined,
     }
   }
 
-  if (isPublishedReviewDetail(detail) && attempt?.yolo !== 'on') {
+  const publication = task && workerReviewPublication(task)
+  if ((isPublishedReviewDetail(detail) || completed && publication) && attempt?.yolo !== 'on') {
     if (!pull) yield 'review-without-pull-evidence'
     else if (attempt?.yolo === 'off') {
-      const publication = task && workerReviewPublication(task)
       const head = publication && publication.id === releasePull(pull)?.id ? publication.head : null
       yield event({ target: 'Ready for Review', pull, head }, pull, `First Mate reported checks green. ${pull}`)
     } else yield 'merge-authority-unavailable'
   }
-  if (task?.identity.spawn_gen && task.endpoint.exists !== false && task.endpoint.agent_alive !== 'dead' &&
+  if (!completed && task?.identity.spawn_gen && task.endpoint.exists !== false && task.endpoint.agent_alive !== 'dead' &&
     task.endpoint.status !== 'dead') {
     const liveness = retainedExecutionLiveness(task, now)
     if (codexTurn(task, now) === true || state && liveness === 'running') {
@@ -155,10 +156,12 @@ export function collectTswEvents(fleet: SourceSnapshot['fleet'], now: number) {
         const stable = signal.details.target === 'Waiting for Prod Release' || side
         const subjectId = stable ? row?.id ?? (side ? task?.backlog.id : undefined) ?? id : id
         const generation = stable ? null : task?.identity.spawn_gen ?? null
+        const spawnSeconds = /^s(\d+\.\d+)\.\d+$/.exec(generation ?? '')?.[1]
         events.push({
           ...signal.details, ...authority(label), key, home, task: id, expiresAt: observation.expiresAt,
           id: eventId([home, subjectId, generation, signal.details.target, signal.witness]),
           evidence: signal.evidence,
+          ...(spawnSeconds && { spawnedAt: Number(spawnSeconds) * 1000 }),
         })
       }
       if (events.length) byKey.set(key, [...byKey.get(key) ?? [], events])

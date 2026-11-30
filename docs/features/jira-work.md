@@ -130,19 +130,22 @@ blocked [key=release-window]: wait {"blocker":{"type":"Event","target":"event:re
 
 Use a new key for each new request and resolve the previous key when it closes. The coordinator routes one open side-state request per ticket at a time and records completed identities across worker respawns in its existing checkpoint. A plain blocked report cannot start a wait. A ticket already in Waiting For keeps its existing blocker and due date. Jira must offer the named transition from the current status.
 
-For merged release work, the coordinator reads the existing Jira handoff comment.
-The same visible comment must carry `DEV proof PASSED` or `DEV acceptance: PASS`,
-the matching PR URL, the full merge SHA and the DEV proof result. The `Owed for PROD`
-line names the specific check that the owner will run after the required revision
-is released. The coordinator rechecks that evidence before invoking Release Ready
-from In Progress or Accept Review from Ready for Review. Missing evidence leaves the
-card in place and produces `release-evidence-missing` in the private audit.
+A linked completion that meets the same exact-head review criteria can move to
+Ready for Review. The owner uses Accept Final to move ordinary work to Done.
+
+For merged release work, a single visible Jira comment must carry
+`DEV proof PASSED` or `DEV acceptance: PASS`, the matching PR URL, its full merge
+SHA as recorded by GitHub, the DEV result, and a concrete `Owed for PROD` check.
+The comment must come from the card Owner's Jira account or from the Tin Star
+service account with a caller attribution matching the card Owner. The
+coordinator checks the handoff during planning and again before invoking
+Release Ready from In Progress or Accept Review from Ready for Review.
+An invalid handoff leaves the card in place and produces
+`release-evidence-missing` in the private audit.
 
 The owner-run release workflow records the live revision and moves the card to
 Verify in Prod. The owner records the production check and moves the card to Done.
-Use Release Rejected if the release is dropped. For completed work without a
-production release, the owner records evidence and completes the card using the
-existing Jira transition. Automatic requeue awaits a durable unlanded-cleanup disposition.
+Use Release Rejected if the release is dropped. Automatic requeue awaits a durable unlanded-cleanup disposition.
 
 ## Local smoke check
 
