@@ -1,4 +1,6 @@
+import { gapTargets } from '../../../reconciliation/overviewModel'
 import { describe, expect, it } from 'vitest'
+import { workHealth } from '../../../shared/workHealth'
 import type { SourceSnapshot } from '..'
 import type { Observation } from '../observation'
 import { reconcileScene, SceneReconciler } from '../scene'
@@ -49,10 +51,13 @@ function snapshot(tasks: Task[] = [], cards: Card[] = [card()]): SourceSnapshot 
   }) }
 }
 const findings = (source: SourceSnapshot, kind: string) => reconcileScene(source, now).findings.filter(f => f.kind === kind)
+const expectedBacklog = (pageId = a): NonNullable<FleetData['backlog']>[number] => ({
+  id: 'expected-work', title: 'Authorized work', state: 'in_flight', kind: 'ship', repo: null,
+  hold_reason: null, hold_until: null, blocked_by: null, captain_actionable: null, pr_url: null,
+  cardReferences: [{ pageId, basis: 'explicit', source: 'backlog.notion_page_id' }],
+})
 function expectedHome(source = snapshot()): SourceSnapshot {
-  source.fleet[0]!.observation.data!.backlog = [{ id: 'expected-work', title: 'Authorized work', state: 'in_flight', kind: 'ship', repo: null,
-    hold_reason: null, hold_until: null, blocked_by: null, captain_actionable: null, pr_url: null,
-    cardReferences: [{ pageId: a, basis: 'explicit', source: 'backlog.notion_page_id' }] }]
+  source.fleet[0]!.observation.data!.backlog = [expectedBacklog()]
   return source
 }
 
@@ -66,7 +71,9 @@ it('uses legacy declaration coverage independently of native Jira rows and read 
   source.intentions = { ...intentions, status: 'partial', coverage: 'partial',
     sources: [{ ...coverage, source: 'notion' }, { ...coverage, source: 'jira', status: 'stale', coverage: 'unknown' }],
     data: { ...data!, hasMore: true, cards: [...data!.cards, native] } }
-  expect(findings(source, 'task-execution-gap').map(finding => finding.cardIds)).toEqual([[a]])
+  const scene = new SceneReconciler().reconcile(source, now)
+  expect(scene.findings.filter(finding => finding.kind === 'task-execution-gap').map(finding => finding.cardIds)).toEqual([[a]])
+  expect(gapTargets(scene, now)).toContainEqual({ kind: 'card', id: a })
 })
 
 describe('claim evidence and stable identity', () => {
@@ -215,6 +222,59 @@ describe('truthful reconciliation findings', () => {
     expect(findings(snapshot([], [card(a, { Status: 'Unrecognized' })]), 'task-execution-gap')).toHaveLength(0)
   })
 
+  it('excludes a parent second-mate row from execution coverage for its configured child home', () => {
+    const parentPath = '/example/parent-home'
+    const childPath = '/example/child-home'
+    const mate = task('mate', a, {
+      kind: 'secondmate', spawn_gen: null,
+      identity: { fm_home: parentPath, task_id: 'mate', spawn_gen: null },
+      current_state: { state: 'unknown' },
+    })
+    const source = snapshot()
+    const child = home([], childPath, 'test-machine')
+    child.source.parentHome = parentPath
+    child.observation.data!.backlog = [expectedBacklog()]
+    source.fleet = [home([mate], parentPath, 'test-machine'), child]
+
+    const scene = reconcileScene(source, now)
+    expect(scene.executions).toEqual([expect.objectContaining({ kind: 'secondmate', activity: 'unknown' })])
+    expect(scene.counts).toMatchObject({ attempts: 1, workers: 0 })
+    expect(scene.arrangements.secondMate.find(group => group.homeIds.includes(parentPath))).toMatchObject({
+      executionIds: [scene.executions[0]!.id], counts: { attempts: 1, workers: 0 },
+    })
+    expect(scene.coverage.absenceConclusions).toBe('sufficient-configured-sources')
+    expect(scene.findings).toEqual([
+      expect.objectContaining({ kind: 'unknown-stale-source', cardIds: [], executionIds: [scene.executions[0]!.id] }),
+      expect.objectContaining({ kind: 'task-execution-gap', cardIds: [a], homeIds: [childPath] }),
+    ])
+  })
+
+  it('scopes unknown execution activity to accountable homes and leaves unassigned cards uncertain', () => {
+    const homeA = '/example/home-a'
+    const homeB = '/example/home-b'
+    const unknown = task('unobserved', null, {
+      identity: { fm_home: homeA, task_id: 'unobserved', spawn_gen: 'attempt-1' },
+      current_state: { state: 'unknown' },
+    })
+    const source = snapshot([], [card(a), card(b), card(c)])
+    const first = home([unknown], homeA, 'test-machine')
+    first.observation.data!.backlog = [expectedBacklog()]
+    const second = home([], homeB, 'test-machine')
+    second.observation.data!.backlog = [expectedBacklog(b)]
+    source.fleet = [first, second]
+
+    const scene = new SceneReconciler().project(source, now)
+    expect(scene.executions[0]?.activity).toBe('unknown')
+    expect(scene.coverage.absenceConclusions).toBe('suppressed')
+    expect(scene.findings.filter(f => f.kind === 'task-execution-gap')).toEqual([
+      expect.objectContaining({ cardIds: [b], homeIds: [homeB], executionIds: [] }),
+    ])
+    expect(scene.findings.filter(f => f.kind === 'unknown-stale-source' && f.cardIds.length).map(f => f.cardIds)).toEqual([[a], [c]])
+    expect([a, b, c].map(id => workHealth(scene, id, now).patterns.unstaffed.outcome)).toEqual(['unavailable', 'match', 'unavailable'])
+    expect(workHealth(scene, b, now, true).patterns.unstaffed.outcome).toBe('unavailable')
+    expect(workHealth(scene, b, now + 60_000).patterns.unstaffed.outcome).toBe('unavailable')
+  })
+
   it('separates overdue accountability from execution and progress', () => {
     const overdue = card(a, { 'Next check-in': { start: '2026-11-02T10:00:00Z' } })
     const scene = reconcileScene(snapshot([task()], [overdue]), now)
@@ -327,7 +387,7 @@ describe('truthful reconciliation findings', () => {
 
   it('retains last-known data and does not confuse unknown runtime with metadata freshness', () => {
     const source = snapshot([task('worker', null, { current_state: { state: 'unknown', freshness: 'fresh', observed_at: at } })])
-    const scene = reconcileScene(source, now)
+    const scene = new SceneReconciler().project(source, now)
     expect(scene.executions[0]?.activity).toBe('unknown')
     expect(scene.coverage.absenceConclusions).toBe('suppressed')
     expect(findings(source, 'task-execution-gap')).toHaveLength(0)

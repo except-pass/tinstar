@@ -182,7 +182,7 @@ shows Unknown workers rather than a verified zero. With no authoritative homes,
 counts show last known workers, or Workers unavailable when no workers are known.
 A failed scene read also makes retained counts last-known. Source health details
 name the affected homes and show their observation status, coverage and age.
-Refreshing all homes restores ordinary counts and absence labels.
+Refreshing all homes restores ordinary counts when their observations are complete.
 
 Manager groups scope coverage to their home label. Machine groups use the homes
 publishing the workers placed on that machine, including remote placements;
@@ -412,9 +412,7 @@ The latest report remains visible as activity.
 - Fresh done and failed states show **Done** and **Failed** when no PR label
   applies. Without usable evidence the badge shows **Unknown**.
 
-No worker requires a supported per-card execution-gap finding and fresh source
-coverage. Fresh configured homes alone do not establish absence on an unknown
-home; when absence remains unknown, the card omits that fact.
+**No worker** requires a [per-card execution-gap finding](reconciliation-floor.md#reconciled-scene-s2), fresh and complete work and home observations, and a successful scene read. Gap styling and navigation can use the same finding with unexpired partial observations. Confirmed gaps can appear alongside **Coverage incomplete**.
 An empty result names the selected pattern, for example No blocked work. See the
 [shared execution-health contract](#shared-execution-health-contract) for pattern
 evidence requirements.
@@ -526,7 +524,7 @@ The inspectable builtin definitions live in `patternDefinitions`:
 |---|---|
 | Active | In Progress plus a fresh verified running or runnable path. Missing evidence stays unknown. |
 | Blocked | Fresh, complete Notion evidence with status Waiting For and a nonempty Waiting For field; worker freshness is not required for that Notion state. An In Progress card with Waiting For and a verified waiting worker or published blocker also matches. Done/Archived never match. Legitimate waiting is not called deadlock. |
-| Unstaffed | In Progress, no verified assigned worker, and complete configured source/link coverage with explicit accountability. Missing/blank links or stale/partial homes are unknown. |
+| Unstaffed | A [per-card execution-gap finding](reconciliation-floor.md#reconciled-scene-s2) with fresh, complete work and home observations, verified link evidence, and no verified assigned worker. |
 | Needs my decision | Explicit Notion Will action or structured needs-decision request from a verified worker. Never inferred from prose. |
 | Stalled | In Progress with assigned verified workers and complete fresh running, runnable and resolver zeros; unknown coverage stays unavailable. Done/Archived, explicit Waiting For or a positive running/runnable/resolver path rules it out. |
 | Idle workers | Requires no runnable assignment and distinction from intentional waits/terminal history. Unavailable because assignment availability is unpublished. |

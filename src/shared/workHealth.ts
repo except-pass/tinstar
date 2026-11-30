@@ -69,9 +69,10 @@ export function workHealth(scene: FloorScene, cardId: string, now: number, readF
   const workerIds = new Set(links.filter(verifiedLink).map(link => link.executionId))
   const workers = [...workerIds].flatMap(id => context.workers.get(id) ?? []).filter(worker => activeWorker(worker, now))
   const sourceFresh = !readFailed && freshObservation(scene.coverage.intentions, now)
-  const complete = sourceFresh && scene.coverage.absenceConclusions === 'sufficient-configured-sources' &&
+  const freshLinkCoverage = sourceFresh &&
     scene.coverage.homes.every(home => freshObservation(home.observation, now)) &&
     workerIds.size === workers.length && links.every(verifiedLink) && workers.every(worker => freshObservation(worker.observation, now) && worker.liveness !== 'liveness-not-observed')
+  const complete = freshLinkCoverage && scene.coverage.absenceConclusions === 'sufficient-configured-sources'
   const status = String(card.source.properties.Status?.value ?? '')
   const wait = String(card.source.properties['Waiting For']?.value ?? '').trim()
   const activity = (worker: typeof workers[number]) => !readFailed && scene.coverage.homes.some(home => home.source.home === worker.home && freshObservation(home.observation, now)) ? currentActivity(worker, now) : 'unknown'
@@ -129,7 +130,7 @@ export function workHealth(scene: FloorScene, cardId: string, now: number, readF
         : boolean(!!wait && (status.trim().toLowerCase() === 'waiting for' || waiting > 0 || blockers.length > 0), `Waiting For: ${wait || 'not set'}; ${status.trim().toLowerCase() === 'waiting for' ? 'worker freshness is not required' : 'verified waiting worker or published blocker'}`),
       unstaffed: closed ? boolean(false, 'Work is Done or Archived') : sourceReason ? uncertain(sourceReason) : !inProgress || workers.length > 0 ? boolean(false, workers.length ? 'A verified assigned worker exists' : 'Work is outside In Progress')
         : external.length ? external.some(worker => worker.freshness === 'current-report') ? boolean(false, 'A tracked external worker is reported running') : uncertain('External worker report is stale; current execution is unknown')
-        : complete && absenceKnown ? boolean(true, 'Complete configured source and explicit accountability coverage; no verified assigned worker') : uncertain('Incomplete source, link or accountability coverage; no absence conclusion'),
+        : freshLinkCoverage && absenceKnown ? boolean(true, 'Complete configured source and explicit accountability coverage; no verified assigned worker') : uncertain('Incomplete source, link or accountability coverage; no absence conclusion'),
       decision: !sourceFresh ? uncertain(sourceReason!) : decision || request ? boolean(true, decision ? `Explicit Notion Will action: ${String(will)}` : 'Published needs-decision request on a verified worker')
         : complete ? boolean(false, 'No explicit human decision request') : uncertain('Worker decision requests or assignment coverage are incomplete'),
       stalled: closed ? boolean(false, 'Work is Done or Archived') : sourceReason ? uncertain(sourceReason) : !inProgress ? boolean(false, 'Work is outside In Progress') : wait ? boolean(false, `Explicit Waiting For: ${wait}`) : activePath || (!readFailed && readiness.hasResolver) ? boolean(false, 'A verified running, runnable or active resolver path exists')

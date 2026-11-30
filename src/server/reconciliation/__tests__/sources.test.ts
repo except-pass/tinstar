@@ -278,9 +278,13 @@ describe('fleet collection', () => {
       } } },
     }] }))
     const sources = new ReconciliationSources({ fleet: [{ home: '/farm/hulk', snapshotFile: file }], warnings: [] })
-    const scene = reconcileScene(await sources.snapshot(), Date.parse(timestamp))
-    expect(scene.executions[0]?.liveness).toBe('running')
-    expect(scene.counts).toMatchObject({ running: 1, finished: 0 })
+    const result = await sources.snapshot()
+    const mate = result.fleet[0]!.observation.data!.tasks[0]!
+    expect(mate.last_event).toMatchObject({ state: 'done', raw: 'done [key=child-outcome-child-done-05b032a1]: child child done: complete' })
+    expect(retainedExecutionLiveness(mate, Date.parse(timestamp))).toBe('running')
+    const scene = reconcileScene(result, Date.parse(timestamp))
+    expect(scene.executions).toEqual([expect.objectContaining({ kind: 'secondmate', liveness: 'running' })])
+    expect(scene.counts).toMatchObject({ attempts: 1, workers: 0, running: 1, finished: 0 })
   })
 
   it('reads complete when only second-mate rows lack a spawn generation', async () => {
@@ -303,8 +307,8 @@ describe('fleet collection', () => {
     ])
     const sources = new ReconciliationSources({ fleet: [{ home: '/farm/hulk', snapshotFile: file }], warnings: [] })
     const scene = reconcileScene(await sources.snapshot(), Date.parse(timestamp))
-    expect(scene.counts.workers).toBe(1)
-    expect(scene.executions.filter(row => row.kind === 'secondmate').map(row => row.identity.task_id)).toEqual(['catalog', 'cmsh', 'kdf'])
+    expect(scene.counts).toMatchObject({ attempts: 4, workers: 1 })
+    expect(scene.executions.map(row => row.identity.task_id)).toEqual(['worker', 'catalog', 'cmsh', 'kdf'])
   })
 
   it('stays partial when a normal task row lacks a spawn generation', async () => {

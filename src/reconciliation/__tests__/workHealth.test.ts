@@ -249,6 +249,8 @@ describe('status-aware worker coverage', () => {
     const scene = fixtureScene({ now })
     expect(health(scene, 2).patterns.unstaffed.outcome).toBe('match')
     scene.coverage.absenceConclusions = 'suppressed'
+    expect(health(scene, 2).patterns.unstaffed.outcome).toBe('match')
+    scene.coverage.homes[0]!.observation.coverage = 'partial'
     expect(health(scene, 2).patterns.unstaffed.outcome).toBe('unavailable')
   })
   it('retains unknown instead of a defect for an unaccountable blank link', () => {
