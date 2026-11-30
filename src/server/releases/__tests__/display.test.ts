@@ -199,19 +199,20 @@ describe('progressive Releases display', () => {
       await new Promise<void>(resolve => server.close(() => resolve()))
       await rm(root, { recursive: true, force: true })
     })
-    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/releases?tag=v1.24.0&awaitCatalog=1`
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/releases?tag=v1.24.0&awaitCatalog=1&minFreshMs=106000`
     const read = async () => (await fetch(url)).json()
     const initial = await read()
     expect(initial.data.releaseSource.observedAt).toBe(new Date(clock).toISOString())
-    reader.display(data())
+    await fetch(url.split('&awaitCatalog')[0]!)
     await actionsStarted
-    clock += 90_000
-    const cached = await read()
-    expect(cached.data.releaseSource.observedAt).toBe(initial.data.releaseSource.observedAt)
-    clock += 90_000
-    const renewed = await read()
-    expect(renewed.data.releaseSource.observedAt).toBe(new Date(clock).toISOString())
-    expect(renewed.data.releases[0]).toMatchObject({ version: 'v1.24.0', sourceSha: nativeHead, github: { record: 'available' } })
+    for (let poll = 1; poll <= 3; poll++) {
+      clock += 90_000
+      const renewed = await read()
+      const catalogAt = Date.parse(renewed.data.releaseSource.observedAt)
+      expect(catalogAt).toBe(clock)
+      expect(catalogAt + 120_000).toBeGreaterThan(clock + 90_000)
+      expect(renewed.data.releases[0]).toMatchObject({ version: 'v1.24.0', sourceSha: nativeHead, github: { record: 'available' } })
+    }
   })
 
   it('lists every tag in numeric order and enriches an older selection on demand', async () => {

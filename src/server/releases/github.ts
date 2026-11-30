@@ -166,8 +166,8 @@ export class GithubReleaseReader {
     return Promise.allSettled([this.list(`/repos/${repository}/tags`), this.list(`/repos/${repository}/releases`), this.read(`/repos/${repository}/branches/main`)])
   }
 
-  private async currentCatalog() {
-    if (this.catalog && this.catalog.until > this.now()) return this.catalog
+  private async currentCatalog(minFreshMs = 0) {
+    if (this.catalog && this.catalog.until > this.now() + minFreshMs) return this.catalog
     const observedAt = new Date(this.now()).toISOString()
     this.catalogPending ??= this.readCatalog().then(inputs => {
       const catalog = { inputs, observedAt, until: Date.parse(observedAt) + catalogTtl, ranges: new Map() }
@@ -177,8 +177,8 @@ export class GithubReleaseReader {
     return this.catalogPending
   }
 
-  async getCatalog(data: ReleasesRead): Promise<GithubReleaseRead> {
-    const catalog = await this.currentCatalog()
+  async getCatalog(data: ReleasesRead, minFreshMs: number): Promise<GithubReleaseRead> {
+    const catalog = await this.currentCatalog(Math.min(minFreshMs, catalogTtl))
     const { publish } = this.catalogProjection(catalog)
     return this.project(data, publish())
   }

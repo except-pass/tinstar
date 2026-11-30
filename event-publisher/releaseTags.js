@@ -16,6 +16,7 @@ export const pendingTagEvidence = {
   runs: { coverage: 'pending', items: [] },
 }
 
+const releaseReadTimeoutMs = 8000
 const releasesEndpoint = 'http://127.0.0.1:5281/api/releases'
 const tagPattern = /^v\d+\.\d+\.\d+$/
 const isSha = value => typeof value === 'string' && /^[a-f0-9]{40,64}$/.test(value)
@@ -131,8 +132,11 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     try {
       const url = new URL(releasesEndpoint)
       url.searchParams.set('tag', tag)
-      if (awaitCatalog) url.searchParams.set('awaitCatalog', '1')
-      const timeout = AbortSignal.timeout(8000)
+      if (awaitCatalog) {
+        url.searchParams.set('awaitCatalog', '1')
+        url.searchParams.set('minFreshMs', String(tagInterval * 1000 + 2 * releaseReadTimeoutMs))
+      }
+      const timeout = AbortSignal.timeout(releaseReadTimeoutMs)
       const response = await fetchEndpoint(url, {
         redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       })
@@ -182,7 +186,6 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       if (signal?.aborted) return
       const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()
       healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest, data })
-      if (target && target.tag === latest.tag) return finishEvidence(target, data, signal, journal, healthy)
     }
     if (!target) return healthy
     return finishEvidence(target, await readRelease(target.tag, signal), signal, journal, healthy)

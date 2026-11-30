@@ -371,3 +371,36 @@ test('release state requires explicit tag collection', async t => {
     stderr: /cmsandboxReleaseState requires github.cmsandboxTags to be true/,
   })
 })
+
+test('a pending latest tag uses the legacy enrichment read alongside release state', async t => {
+  const { path } = await setup(t)
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources([tagSource, releaseStateSource])
+  const tag = 'v1.1.0'
+  let now = Date.UTC(2026, 5, 1)
+  let tags = [['v1.0.0', old]]
+  const reads = []
+  const observe = releaseTagObserver({ publishState: true, now: () => new Date(now),
+    reader: { sample: async () => ({ value: tags }) },
+    fetchEndpoint: async url => {
+      const selecting = url.searchParams.get('tag')
+      const minFreshMs = url.searchParams.get('minFreshMs')
+      reads.push([selecting, minFreshMs])
+      const release = { repository: tagRepository, version: tag, sourceSha: head, kind: 'production' }
+      return Response.json({ ok: true, data: { releaseSource: { status: 'fresh' },
+        releases: [minFreshMs ? release : { ...release, github: { runsStatus: 'fresh', runs: [
+          { id: 1, sha: head, url: `https://github.com/${tagRepository}/actions/runs/1`, workflow: 'Example', status: 'completed' },
+        ] } }] } })
+    },
+  })
+  await observe(journal)
+  reads.length = 0
+  now += 90_000
+  tags = [...tags, [tag, head]]
+  await observe(journal)
+  deepEqual(reads, [[tag, '106000'], [tag, null]])
+  const evidence = journal.events({ type: 'tag' }).at(-1)
+  equal(evidence.event_type, 'tag.evidence.updated')
+  deepEqual(evidence.change.after.runs.items.map(run => run.id), [1])
+})
