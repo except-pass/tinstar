@@ -117,6 +117,8 @@ describe('card worker facts', () => {
     expect(gapTargets(scene, now)).toContainEqual({ kind: 'card', id: fixtureId(2) })
     scene.coverage.homes[0]!.observation.coverage = 'partial'
     expect(cardWorkerFact(scene, fixtureId(2), now)).toBeNull()
+    expect(gapTargets(scene, now)).toContainEqual({ kind: 'card', id: fixtureId(2) })
+    scene.coverage.homes[0]!.observation.status = 'stale'
     expect(gapTargets(scene, now)).not.toContainEqual({ kind: 'card', id: fixtureId(2) })
     const { scene: linked, worker, fact } = singleWorker()
     linked.claims.find(link => link.executionId === worker.id)!.verification = 'unverified'

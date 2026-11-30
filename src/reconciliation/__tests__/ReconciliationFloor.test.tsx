@@ -55,18 +55,23 @@ it('keeps both source lists useful with connectors hidden and exposes both gaps'
   expect(container.querySelector('.ov-card')?.getAttribute('data-tone')).toBe('gap')
   expect(container.querySelector('.ov-execution')?.getAttribute('data-tone')).toBe('orphan')
 })
-it('describes limited gap checks even when the current filters hide all confirmed gaps', () => {
-  const scene = fixtureScene()
-  scene.coverage.absenceConclusions = 'suppressed'
-  const gap = scene.cards.find(card => card.id === fixtureId(2))!
-  gap.source.archived = true
+it.each(['hidden gap', 'invalid declaration'])('describes incomplete coverage with a %s', scenario => {
+  const sources = fixtureSources()
+  if (scenario === 'invalid declaration') {
+    sources.intentions.data!.cards.find(card => card.id === fixtureId(2))!.properties['First Mate tasks']!.value = 'invalid JSON'
+  }
+  const scene = new SceneReconciler().reconcile(sources)
+  if (scenario === 'hidden gap') {
+    scene.coverage.absenceConclusions = 'suppressed'
+    scene.cards.find(card => card.id === fixtureId(2))!.source.archived = true
+  }
   observed.scene = scene
   mount()
   fireEvent.click(screen.getByRole('button', { name: 'Coverage incomplete · Details' }))
-  expect(screen.getByRole('region', { name: 'Source health' })).toHaveTextContent('Gap checks are limited to cards with sufficient evidence.')
+  expect(screen.getByRole('region', { name: 'Source health' })).toHaveTextContent('Gap checks require sufficient evidence for each card.')
   fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
   fireEvent.click(screen.getByRole('button', { name: /Gaps only/ }))
-  expect(screen.getByText('No confirmed gaps in this scope. Gap checks are limited by incomplete coverage.')).toBeVisible()
+  expect(screen.getByText('No confirmed gaps in this scope. Coverage is incomplete.')).toBeVisible()
 })
 it('retains last known lists while suspending expired gap conclusions', () => {
   observed.scene = fixtureScene()

@@ -1,3 +1,4 @@
+import { gapTargets } from '../../../reconciliation/overviewModel'
 import { describe, expect, it } from 'vitest'
 import { workHealth } from '../../../shared/workHealth'
 import type { SourceSnapshot } from '..'
@@ -70,7 +71,9 @@ it('uses legacy declaration coverage independently of native Jira rows and read 
   source.intentions = { ...intentions, status: 'partial', coverage: 'partial',
     sources: [{ ...coverage, source: 'notion' }, { ...coverage, source: 'jira', status: 'stale', coverage: 'unknown' }],
     data: { ...data!, hasMore: true, cards: [...data!.cards, native] } }
-  expect(findings(source, 'task-execution-gap').map(finding => finding.cardIds)).toEqual([[a]])
+  const scene = new SceneReconciler().reconcile(source, now)
+  expect(scene.findings.filter(finding => finding.kind === 'task-execution-gap').map(finding => finding.cardIds)).toEqual([[a]])
+  expect(gapTargets(scene, now)).toContainEqual({ kind: 'card', id: a })
 })
 
 describe('claim evidence and stable identity', () => {
@@ -240,7 +243,10 @@ describe('truthful reconciliation findings', () => {
       executionIds: [scene.executions[0]!.id], counts: { attempts: 1, workers: 0 },
     })
     expect(scene.coverage.absenceConclusions).toBe('sufficient-configured-sources')
-    expect(scene.findings).toEqual([expect.objectContaining({ kind: 'task-execution-gap', cardIds: [a], homeIds: [childPath] })])
+    expect(scene.findings).toEqual([
+      expect.objectContaining({ kind: 'unknown-stale-source', cardIds: [], executionIds: [scene.executions[0]!.id] }),
+      expect.objectContaining({ kind: 'task-execution-gap', cardIds: [a], homeIds: [childPath] }),
+    ])
   })
 
   it('scopes unknown execution activity to accountable homes and leaves unassigned cards uncertain', () => {

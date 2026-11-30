@@ -134,6 +134,7 @@ function executionLiveness(task: SourceTask, observation: Observation<unknown>, 
 export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const intentions = ageObservation(input.intentions, now)
   const fleet = input.fleet.map(home => ({ ...home, observation: ageObservation(home.observation, now) }))
+  const unknownRuntimeReason = 'Runtime state or execution identity is unknown; a fresh metadata snapshot alone is insufficient'
   const findings: Finding[] = []
   const add = (kind: FindingKind, cardIds: string[], executionIds: string[], reason: string, homeIds: string[] = [], workerLinkDetectors: WorkerLinkDetector[] = [], sourceHealth = false) => {
     findings.push({ id: key(kind, cardIds, executionIds, homeIds, reason), kind, cardIds, executionIds, homeIds, reason,
@@ -212,7 +213,10 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
           basis: observedMachine ? 'observed' : home.source.machine ? 'configured' : 'unknown', configuredMachine: home.source.machine ?? null },
         liveness, activity: liveness === 'running' ? 'executing' : liveness === 'waiting' ? 'waiting' : liveness === 'finished' || liveness === 'absent' ? 'inactive' : 'unknown', source: task, observation: metadata(observation) }
       executions.push(execution)
-      if (execution.kind === 'secondmate') continue
+      if (execution.kind === 'secondmate') {
+        if (execution.activity === 'unknown') add('unknown-stale-source', [], [id], unknownRuntimeReason)
+        continue
+      }
       const taskBacklog = observation.data?.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
       const dispatch = dispatchForTask(task, taskBacklog)
       const jiraCard = dispatch.status === 'card' ? tswCards.get(dispatch.cardId) : undefined
@@ -254,7 +258,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
         claims.push(claim)
         add('unverified-conflicting', [cardId], [id], `Legacy candidate (${basis}); Notion declaration required; no automatic repair`, [], [], !conflict)
       }
-      if (execution.activity === 'unknown') add('unknown-stale-source', referenced, [id], 'Runtime state or execution identity is unknown; a fresh metadata snapshot alone is insufficient')
+      if (execution.activity === 'unknown') add('unknown-stale-source', referenced, [id], unknownRuntimeReason)
     }
   }
   const workers = executions.filter(execution => execution.kind !== 'secondmate')

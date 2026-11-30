@@ -37,7 +37,7 @@ const cardIds = (container: HTMLElement) => [...container.querySelectorAll<HTMLE
 describe('compact search palette and temporary graph focus', () => {
   it('moves unknown and unverified link information into Source health while keeping conflicts explicit', () => {
     scene.coverage.absenceConclusions = 'suppressed'
-    scene.coverage.homes[0]!.observation.coverage = 'partial'
+    scene.coverage.homes[0]!.observation.status = 'stale'
     scene.claims.find(link => link.cardId === fixtureId(3))!.verification = 'conflicting'
     const { container } = mount()
     for (const card of container.querySelectorAll('.ov-card')) expect(card.textContent).not.toMatch(/Unknown worker|Link unverified/)
