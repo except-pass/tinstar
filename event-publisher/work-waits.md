@@ -10,7 +10,7 @@ Continue the lab check after checking the current device state.
 ```
 
 The target is the actual subject reported by the publisher. The following examples
-show the expected shape for three dependencies. Use an exact `tinstar.state`
+show the expected shape for common dependencies. Use an exact `tinstar.state`
 subject with at least two tokens after that prefix. Topic tokens and field names
 accept ASCII letters, digits, underscores, and hyphens. Equality compares a
 boolean, finite number, or string without type coercion.
@@ -18,21 +18,12 @@ boolean, finite number, or string without type coercion.
 | Dependency | Example target | Equality after `tinstar-wait-v1` |
 | --- | --- | --- |
 | Guardian online | `tinstar.state.guardian.<canonical-device-id>` | `{"field":"online","equals":true}` |
-| Another Jira card Done | `tinstar.state.jira.ticket.<encoded-issue-id>` | `{"field":"status","equals":"Done"}` |
+| Another Jira card Done | `tinstar.state.jira.ticket.<encoded-id>` | `{"field":"status","equals":"Done"}` |
 | A component deployed in PROD | `tinstar.state.deployment.cmsandbox.prod.<component>` | `{"field":"revision","equals":"<exact-runtime-revision>"}` |
 | The latest published release at an exact SHA | `tinstar.state.release.cmsandbox.prod` | `{"field":"publishedRevision","equals":"<tag-commit-sha>"}` |
 
-Use the existing canonical Jira ticket identity `jira:ticket:<cloud-id>:<immutable-issue-id>`
-for the Jira subject token, encoded as base64url. For a deployment wait, use
-`revision` for the reported runtime revision (the ECS task definition ARN or the
-static deployment digest) and `artifactDigest` for artifact digest equality.
-Both fields come from the named component's [state publisher](state-publishers.md).
-The publisher reports `publishedRevision` only when publication of the latest
-observed version tag is verified at its exact SHA. If the publisher observes a
-higher tag, a moved tag, or an unconfirmed omission of the latest tag, a newly
-registered wait for the superseded release can still match until the coordinator
-receives the invalidating observation or its cached release state expires,
-whichever comes first.
+See [state publishers](state-publishers.md) for canonical topic identities,
+runtime revision and artifact digest fields, and release state freshness.
 
 The coordinator keeps the latest observation for each subject. Publishers send
 periodic `tinstar.state.v1` messages with `kind: "state"`, exact `topic`, stable

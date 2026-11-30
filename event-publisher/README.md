@@ -100,9 +100,11 @@ Keep any other keys already in `github`. This source can run on its own or
 alongside other sources. The observer uses the service account's existing
 authenticated `gh` CLI with read access to `fortresspower/cmsandbox`. It reads
 all pages of GitHub's tag catalog and keeps refs named `vMAJOR.MINOR.PATCH`.
-It polls on startup and every 90 seconds after a pass, independently of fleet
-reads. It uses conditional GETs and shares the linked-PR observer's quota
-reserve and backoff.
+With tag-only observation, it polls on startup and every 90 seconds after a
+pass, independently of fleet reads. It uses conditional GETs and shares the
+linked-PR observer's quota reserve and backoff. See
+[release state setup](state-publishers.md#release-and-deployment) to also
+publish the current release state.
 
 The first complete inventory records all current tags as a silent baseline.
 Restarting with the same inventory produces no new events. Subsequent

@@ -10,7 +10,7 @@ source exports and service credentials outside the checkout.
 | --- | --- | --- | --- |
 | Jira issue | 60 seconds | `tinstar.state.jira.ticket.<encoded-id>` | `status` |
 | Lab Guardian | 10 minutes | `tinstar.state.guardian.<serial>` | `online` |
-| cmsandbox release (latest version tag) | 75 seconds | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
+| cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
 
@@ -86,22 +86,27 @@ previous state, even before it has a GitHub Release. A newly registered wait for
 a superseded release can still match until the coordinator receives the
 invalidating observation or its cached release state expires, whichever comes
 first. The same window applies when the latest tag moves or is unconfirmed missing.
+A catalog that reports a higher version or a different SHA for the same
+version makes the release state unknown. The publisher uses the
+[machine catalog read](../docs/features/releases.md#github-native-source-and-evidence-boundaries)
+to check for exact publication.
 `tagged` means the exact version tag is available. `published` adds a fresh,
 matching GitHub Release record whose native publication block identifies the
 exact commit with a snapshot timestamp at or before publication. This exposes
 `publishedRevision` until 120 seconds after the catalog observation. Without
-that evidence the exact release revision is unverified. Runtime and verification
-evidence stay separate.
+that evidence the publisher reports tag-only state as partial coverage. Runtime
+and verification evidence stay separate.
 
 For runtime state, point `snapshotFile` at an atomically refreshed native
 `cmsandbox.release.prod-snapshot` (schema version 1, `mode: "live"`). The trusted
 reader needs to verify the production runtime and refresh `captured_at` within
 five minutes. Each configured `components` entry must have `status: "observed"`,
-an exact `artifact_digest` and empty `drift` and `drift_gaps` arrays. The state
-reports the ECS `task_definition` ARN when present or the observed artifact digest
-for a static deployment in `revision`. It reports the observed artifact digest
-for either deployment type in `artifactDigest`. This config reads the export from
-disk and needs no production write or deployment credential.
+an exact `artifact_digest` and empty `drift` and `drift_gaps` arrays. Set
+`task_definition` to the ECS ARN or to JSON null for a static deployment.
+The state reports the ARN or the static deployment digest in `revision`.
+It reports the observed artifact digest for either deployment type in
+`artifactDigest`. This config reads the export from disk and needs no
+production write or deployment credential.
 
 ## First Mate lifecycle
 
@@ -135,16 +140,19 @@ in the generation's archived or generation-checked live brief binds that
 generation after an authenticated Jira read. Receipts can recover a generation
 with a retained verified binding even when its archive is unavailable. A receipt
 with unverified worker eligibility appears in worker-source coverage. When a
-live link is missing or its issue or project cannot be validated, a durable
-configured inbox notice uses the exact home and Main topics.
+live worker’s backlog declaration is missing, conflicts with the generation
+binding, or fails Jira validation, a durable inbox notice uses the exact home
+and Main topics. Lifecycle worker coverage is limited to local, generation-bearing
+workers and excludes records identified as Second Mate workers.
 
 Worker facts use `worker.spawned`, `worker.waiting`, `worker.finished`,
 `worker.failed`, `worker.cancelled` and `worker.link.unverified`. Native status
 records establish Waiting facts. Fleet Waiting is current state. A
 `worker.coverage.gap` identifies a generation whose Jira link or successful
-worker's backlog closure could not be verified. The native terminal receipt
-establishes the worker outcome, and the fleet backlog supplies current task
-state. Readable native terminal evidence reaffirms terminal worker state on each
+worker's backlog closure could not be verified. A native terminal receipt or
+a committed cancellation status record establishes the worker outcome.
+The fleet backlog supplies current task state. Readable native terminal
+evidence reaffirms terminal worker state on each
 poll. The available backlog closure record has no generation identity, so
 `task.completed` coverage remains unverified. Jira status comes from Jira.
 
@@ -168,8 +176,9 @@ Every state relay requires a nonempty `subjectPrefixes` list of literal
 `tinstar.state` prefixes. A prefix selects its exact subject and descendants at
 dot boundaries. Match the list to the credential's broker publish permissions,
 which the broker enforces. The relay advances its journal cursor past
-out-of-scope observations. Use a new relay name if a broader selection needs to
-replay observations the old cursor skipped.
+out-of-scope and superseded observations. It publishes only the latest live
+journal observation for each selected subject. Use a new relay name if a
+broader selection needs to replay current observations the old cursor skipped.
 
 Use `"kind": "inbox"`, its own name, and `"stream": "TINSTAR_INBOX"` for lifecycle
 notices. Grant that relay publish access only to enrolled `inbox.mate.<mate>`

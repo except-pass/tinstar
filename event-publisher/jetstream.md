@@ -1,9 +1,11 @@
 # JetStream journal relay
 
-The relay publishes selected journal facts to the standalone Tin Star
-engineering broker. It runs independently of `events serve`. Hulk keeps the
+The relay publishes selected journal records to the standalone Tin Star
+engineering broker and runs independently of `events serve`. Hulk keeps the
 signed Jira ingress and the authoritative SQLite journal. Serena hosts the floor
 and the broker. Nothing here needs access to a customer broker or credentials.
+See [state publisher relay setup](state-publishers.md#relay-and-inspect) for
+state observations and lifecycle inbox notices.
 
 ## Install the broker on Serena
 
