@@ -13,9 +13,10 @@ This slice also delivers the work-read part of MCP Slice B. `search_work` wraps
 the configured work reader, scene/link projection and Smart Search predicates.
 `get_work` reads an exact card, including history outside the operational result.
 See [native Jira reads](jira-work.md#mcp-calls) for the provider-specific contract. IDs are the UI’s card/execution/claim IDs; links retain
-current, last-known, historical, conflicting and unverified distinctions. Unknown
-coverage never means no worker. Stalled/Blocked use the UI’s `workHealth` rules,
-including unavailable evidence. Body/comments are on-demand; comments include
+current, last-known, historical, conflicting and unverified distinctions.
+Unstaffed, Stalled and Blocked use the
+[shared execution-health contract](overview.md#shared-execution-health-contract),
+including its rules for unavailable evidence. Body/comments are on-demand; comments include
 published author ID and creation time. Existing associated PR URLs are evidence;
 PR and release reads follow the [MCP domain-read contract](reconciliation-mcp.md#pr-and-release-reads-slice-b), including its PR authorization prerequisite.
 

@@ -75,7 +75,8 @@ relation can suppress absence checks without invalidating a fully read positive
 worker declaration. All findings remain scoped to configured sources. Positive contradictions (such
 as two primary declarations or multiple freshly observed attempts) still surface
 for investigation when absence coverage is incomplete; missing generation evidence
-alone stays unknown.
+alone stays unknown. Second-mate rows from a parent snapshot do not participate
+in card-to-worker matching or candidate detection.
 
 | Observation | Tin Star result |
 | --- | --- |
@@ -269,9 +270,9 @@ and `unknown-coverage`, plus the [lifecycle detectors](#spawn-card-and-backlog-c
 detector, including confirmed links, legacy candidates (`unverified-conflicting`),
 untracked workers and execution gaps. The report labels existing findings; it does
 not implement another classifier. Positive contradictions remain visible with
-partial coverage. Absence requires a complete fresh accountable home and current
-Notion pagination. Offline/stale/unconfigured homes, stale Notion and unreadable
-declarations stay unknown. Historical links are retained, not repair requests;
+partial coverage. See [worker-link classifications](#classification) and the
+[scene execution-gap rule](features/reconciliation-floor.md#reconciled-scene-s2)
+for how each finding handles incomplete evidence. Historical links are retained, not repair requests;
 invalid cached records are accompanied by source freshness in coverage.
 
 Missing/stale/partial observations and nonconflicting legacy link candidates are
