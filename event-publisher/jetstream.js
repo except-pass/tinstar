@@ -41,11 +41,14 @@ export async function readRelayConfig(path) {
     throw new RelayConfigurationError('server must be a NATS URL without credentials or a path')
   }
   if (!['fact', 'state', 'inbox'].includes(kind)) throw new RelayConfigurationError('relay kind must be fact, state, or inbox')
-  if ((kind === 'fact' || eventTypes !== undefined) && (!Array.isArray(eventTypes) || eventTypes.length === 0 ||
+  if (kind === 'fact' && (!Array.isArray(eventTypes) || eventTypes.length === 0 ||
       eventTypes.some(type => typeof type !== 'string' || !eventTypePattern.test(type)))) {
     throw new RelayConfigurationError('eventTypes must list exact journal event types')
   }
-  return { name, server, stream, ...(kind === 'fact' ? {} : { kind }), eventTypes: new Set(eventTypes) }
+  if (kind !== 'fact' && eventTypes !== undefined) {
+    throw new RelayConfigurationError('eventTypes is only supported by fact relays')
+  }
+  return { name, server, stream, ...(kind === 'fact' ? { eventTypes: new Set(eventTypes) } : { kind }) }
 }
 
 export function factTopic(event) {
@@ -54,15 +57,14 @@ export function factTopic(event) {
 }
 
 export async function publishPage(journal, config, js, sequence, signal) {
+  const kind = config.kind ?? 'fact'
   for (const event of journal.events({ after: sequence, limit: pageSize })) {
     if (signal.aborted) break
     let ackAt = null
-    const selected = !config.eventTypes.size || config.eventTypes.has(event.event_type)
-    if (event.source.mode !== 'fixture' && selected) {
-      const kind = config.kind ?? 'fact'
+    if (event.source.mode !== 'fixture') {
       const state = event.stateObservation
       const frame = kind === 'state' ? state && journal.latestLiveStateSequence(state.topic) === event.sequence && state : kind === 'inbox' ? event.inboxDelivery
-        : !event.stateObservation && !event.inboxDelivery && { ...event, kind, topic: factTopic(event) }
+        : config.eventTypes.has(event.event_type) && !event.stateObservation && !event.inboxDelivery && { ...event, kind, topic: factTopic(event) }
       try {
         if (frame) await js.publish(frame.topic, Buffer.from(JSON.stringify(frame)), {
           msgID: event.event_id,

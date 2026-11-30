@@ -123,7 +123,8 @@ home marker and committed generation records. Export terminal outcomes from
 the home's `state/terminal-outcomes` directory. A `card: <key>` dispatch declaration
 in the generation's archived or generation-checked live brief binds that
 generation after an authenticated Jira read. Receipts can recover a generation
-with a retained verified binding even when its archive is unavailable. When a
+with a retained verified binding even when its archive is unavailable. A receipt
+with unverified worker eligibility appears in worker-source coverage. When a
 live link is missing or its issue or project cannot be validated, a durable
 configured inbox notice uses the exact home and Main topics.
 
@@ -154,8 +155,8 @@ or [Mate inbox](subscribers.md#broker-and-bridge-setup) subjects.
 
 Use `"kind": "inbox"`, its own name, and `"stream": "TINSTAR_INBOX"` for lifecycle
 notices. Grant that relay publish access only to enrolled `inbox.mate.<mate>`
-subjects, including Main. The default `fact` relay uses an explicit `eventTypes`
-list for lifecycle facts. Select the topics and audiences before enabling each
+subjects, including Main. Only the default `fact` relay accepts an explicit
+`eventTypes` list. Select the topics and audiences before enabling each
 relay, including any replay from the existing journal.
 
 ```sh

@@ -180,6 +180,7 @@ test('tag publication and authoritative runtime identity are independent exact s
   equal(states[0].state.publishedRevision, sha)
   equal(journal.events({ after: 0, limit: 100 }).some(row => row.subject.type === 'tag'), false)
   equal(states[0].fresh_until, iso(baseTime + 120_000))
+  now += 100
   currentSha = 'b'.repeat(40)
   await observe(journal)
   deepEqual(stateEvents(journal).at(-1).stateObservation.state, { tag, revision: currentSha, status: 'tagged' })
@@ -240,16 +241,21 @@ test('First Mate journals exact linked generations and routes one durable invali
     if (status) await writeFile(join(exportPath, 'status'), status)
     if (brief) await writeFile(join(exportPath, 'brief'), brief)
   }
-  const outcome = (taskId, spawnGen, state, key) => writeFile(join(home.outcomesDirectory, `${key}.reported`),
-    `schema=fm-terminal-outcome.v1\nfingerprint=${key}\ntask_id=${taskId}\nincarnation=${spawnGen}\nstate=${state}\ncreated_epoch=${Math.floor(now / 1000)}\n`)
+  const outcome = (taskId, spawnGen, state, key, at = now) => writeFile(join(home.outcomesDirectory, `${key}.reported`),
+    `schema=fm-terminal-outcome.v1\nfingerprint=${key}\ntask_id=${taskId}\nincarnation=${spawnGen}\nstate=${state}\ncreated_epoch=${Math.floor(at / 1000)}\n`)
   const receipt = 'a'.repeat(64)
-  await outcome('build', first, 'done', receipt)
+  const receiptAt = baseTime - 1000
+  await outcome('build', first, 'done', receipt, receiptAt)
+  await outcome('receipt-only', first, 'done', '9'.repeat(64))
   await outcome('other', first, 'done', 'e'.repeat(64))
   await archive('second-mate', first, '', 'card: DEMO-1', 'secondmate')
   await outcome('second-mate', first, 'done', 'f'.repeat(64))
   await snapshot([{ ...row('other', first, 'working'), remote: { host: 'other-host' } }],
     [task('build', 'done', true), task('other', 'done', true), task('second-mate', 'done', true)])
   await observe(journal)
+  const coverage = journal.sources().find(source => source.source_id === lifecycleSources(home)[0].source_id)
+  equal(coverage.health, 'partial')
+  match(coverage.reason, /terminal receipts with unverified worker eligibility/)
   journal.close()
   journal = new Journal(path)
   now += 61_000
@@ -277,11 +283,13 @@ test('First Mate journals exact linked generations and routes one durable invali
   equal(journal.events({ after: 0, limit: 100 }).length, beforeStale)
   const events = journal.events({ after: 0, limit: 100 })
   const facts = events.filter(row => !row.stateObservation)
-  ok(events.every(event => !['other', 'second-mate'].includes(event.evidence.source_reference.task_id)))
+  ok(events.every(event => !['other', 'second-mate', 'receipt-only'].includes(event.evidence.source_reference.task_id)))
   ok(facts.some(event => event.event_type === 'worker.coverage.gap' && event.evidence.source_reference.task_id === 'edited'))
   const finishedStates = stateEvents(journal).filter(event => event.stateObservation.state?.state === 'finished' &&
     event.evidence.source_reference.spawn_gen === first)
   equal(finishedStates.length, 3)
+  ok(finishedStates.every(event => event.stateObservation.revision > baseTime &&
+    event.evidence.source_reference.outcome_at === iso(receiptAt)))
   ok(Date.parse(finishedStates.at(-1).stateObservation.fresh_until) > Date.parse(finishedStates[0].stateObservation.fresh_until))
   deepEqual(facts.filter(row => row.event_type === 'worker.spawned').map(row => [row.evidence.source_reference.task_id,
     row.evidence.source_reference.spawn_gen]).sort(), [['build', first], ['build', second], ['cancel', second], ['build', missed]].sort())

@@ -124,6 +124,13 @@ test('relay config uses an explicit event selection and credential-free server U
   deepEqual(await readRelayConfig(path), { ...config, server: fields.server })
   await writeFile(path, JSON.stringify({ ...fields, eventTypes: ['ticket.>'] }))
   await rejects(readRelayConfig(path), /exact journal event types/)
+  const { eventTypes, ...base } = fields
+  for (const kind of ['state', 'inbox']) {
+    await writeFile(path, JSON.stringify({ ...base, kind }))
+    deepEqual(await readRelayConfig(path), { ...base, kind })
+    await writeFile(path, JSON.stringify({ ...base, kind, eventTypes }))
+    await rejects(readRelayConfig(path), /only supported by fact relays/)
+  }
   await writeFile(path, JSON.stringify({ ...fields, server: 'nats://user:password@127.0.0.1:4222' }))
   await rejects(readRelayConfig(path), /without credentials/)
 })

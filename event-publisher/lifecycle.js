@@ -191,11 +191,13 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       if (started > wall || row.endpoint?.exists !== true) continue
       workers.set(key, { ...workers.get(key), task: row.id, spawn: row.spawn_gen, started, row })
     }
+    let unresolvedEligibility = false
     for (const key of outcomes.keys()) {
       if (excluded.has(key) || workers.has(key)) continue
       const [task, spawn] = key.split('/')
       const previous = journal.providerFields(workerSource.source_id, entityId('worker', home.id, task, spawn))
       if (previous) workers.set(key, { task, spawn, started: epoch(spawnPattern.exec(spawn)[1]), previous })
+      else unresolvedEligibility = true
     }
     const issueReads = new Map()
     for (const item of workers.values()) {
@@ -261,8 +263,10 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       const current = row?.current_state
       const usable = current?.freshness === 'fresh' && ['run-step', 'pane'].includes(current.source) &&
         Date.parse(current.observed_at) === generated && generated + freshnessMs > observed && workerState.has(current.state)
-      const state = terminalTypes.size ? terminalFact?.type ?? null : usable ? current.state : null
-      const revision = terminalFact ? Math.max(terminalFact.at, captured ?? 0) : usable ? generated : undefined
+      const terminalRevision = previous?.terminalRevision ?? (terminalFact
+        ? Math.max(terminalFact.at, captured ?? 0, (previous?.revision ?? 0) + 1) : undefined)
+      const state = terminalTypes.size || terminalRevision !== undefined ? terminalFact?.type ?? null : usable ? current.state : null
+      const revision = terminalRevision ?? (usable ? generated : undefined)
       const value = state ? { state, ...(cardId ? { jiraIssue: cardId } : {}) } : null
       if (!state) partial ??= 'some worker state could not be verified'
       const gaps = [
@@ -285,9 +289,11 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
         }
       }
       entries.push({ id, startedAt, observedAt, related, facts, fields: {
-        nativeBinding: cardId ? { cardKey, issueId: issue.id } : item.binding, state: value, revision,
+        nativeBinding: cardId ? { cardKey, issueId: issue.id } : item.binding, state: value, revision, terminalRevision,
       },
-        evidence: { source_reference: sourceReference, confidence_basis: 'exact First Mate worker generation' },
+        evidence: { source_reference: terminalFact ? { ...sourceReference, ...outcomeReference,
+          outcome_at: new Date(terminalFact.at).toISOString() } : sourceReference,
+        confidence_basis: 'exact First Mate worker generation' },
         ...(row || terminalFact || state !== (previous?.state?.state ?? null) ? { stateObservation: { topic: `tinstar.state.firstmate.worker.${subjectToken(id)}`,
           state: value, revision,
           freshUntil: new Date(Math.min(observed + lifecycleInterval * 3000,
@@ -306,7 +312,9 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
           freshUntil: new Date(Math.min(observed + lifecycleInterval * 3000, freshBacklog ? generated + freshnessMs : Infinity)).toISOString() } })
     }
     const generatedAt = generated === null ? null : new Date(generated).toISOString()
-    const workerOk = commit(journal, workerSource, startedAt, observedAt, generatedAt, entries, partial)
+    const workerPartial = unresolvedEligibility
+      ? [partial, 'terminal receipts with unverified worker eligibility'].filter(Boolean).join(', ') : partial
+    const workerOk = commit(journal, workerSource, startedAt, observedAt, generatedAt, entries, workerPartial)
     const taskOk = commit(journal, taskSource, startedAt, observedAt, generatedAt, tasks, partial)
     return workerOk && taskOk
   }
