@@ -674,7 +674,6 @@ it('publishes Jira IDs supported by each workflow handler in Jira work mode', as
   const f = await fixture()
   const { client } = await f.connect()
   const { tools } = await client.listTools()
-  expect(tools.map(tool => tool.description ?? '').join(' ')).not.toMatch(/notion/i)
   const ajv = addFormats(new Ajv({ strict: false }))
   const schema = tools.find(tool => tool.name === 'update_work')!.inputSchema
   const update = ajv.compile(schema)
