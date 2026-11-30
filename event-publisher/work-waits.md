@@ -24,6 +24,8 @@ boolean, finite number, or string without type coercion.
 
 See [state publishers](state-publishers.md) for canonical topic identities,
 runtime revision and artifact digest fields, and release state freshness.
+The release publisher currently emits tag-only state with partial coverage.
+Exact publication waits require a verified `publishedRevision`.
 
 The coordinator keeps the latest observation for each subject. Publishers send
 periodic `tinstar.state.v1` messages with `kind: "state"`, exact `topic`, stable

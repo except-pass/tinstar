@@ -54,23 +54,6 @@ function conflictsWithInventory(data, latest) {
         record.version === latest.tag && record.sourceSha !== latest.sha))
 }
 
-const publicationMaxAgeMs = 120_000
-
-function publishedRevision(release, { tag, sha }, catalogAt, observedAt) {
-  if (release?.github?.record !== 'available' || typeof release.github.body !== 'string') return null
-  const publishedAt = Date.parse(release.github.publishedAt)
-  const age = Date.parse(observedAt) - Date.parse(catalogAt)
-  if (!(age >= 0 && age < publicationMaxAgeMs && publishedAt <= Date.parse(catalogAt))) return null
-  const blocks = [...release.github.body.matchAll(/<!-- native-production-release:start -->([\s\S]*?)<!-- native-production-release:end -->/g)]
-  if (blocks.length !== 1) return null
-  const lines = blocks[0][1].split(/\r?\n/)
-  const selections = lines.filter(line => line.startsWith('Tag ['))
-  const snapshots = lines.filter(line => line.startsWith('Snapshot: '))
-  const snapshotAt = Date.parse(snapshots[0]?.split(' ')[1])
-  const selected = `Tag [${tag}](https://github.com/${tagRepository}/tree/${tag}) · selected commit [${sha}](https://github.com/${tagRepository}/commit/${sha})`
-  return selections.length === 1 && selections[0] === selected && snapshots.length === 1 && snapshotAt <= publishedAt ? sha : null
-}
-
 function releaseEvidence(data, target) {
   const release = exactRelease(data, target)
   if (!release) return null
@@ -120,21 +103,15 @@ function releaseEvidence(data, target) {
 
 const releaseId = `release:${tagRepository}:prod`
 
-function recordReleaseState(journal, { startedAt, observedAt, latest, data, reason }, options) {
-  const release = latest ? exactRelease(data, latest) : null
-  const catalogAt = data?.releaseSource?.observedAt
-  const published = latest && publishedRevision(release, latest, catalogAt, observedAt)
-  const state = latest && { tag: latest.tag, revision: latest.sha, status: published ? 'published' : 'tagged',
-    ...(published ? { publishedRevision: published } : {}) }
+function recordReleaseState(journal, { startedAt, observedAt, latest, reason }, options) {
+  const state = latest && { tag: latest.tag, revision: latest.sha, status: 'tagged' }
   return recordStatePoll(journal, releaseStateSource, { startedAt, observedAt,
-    maxAgeMs: published ? publicationMaxAgeMs : 3 * tagInterval * 1000,
-    partial: latest !== null && !published,
-    reason: reason ?? (latest && !published ? 'exact release publication revision is unverified' : null),
+    maxAgeMs: 3 * tagInterval * 1000,
+    partial: latest !== null,
+    reason: reason ?? (latest ? 'exact release publication revision is unverified' : null),
     samples: [{ id: releaseId, topic: 'tinstar.state.release.cmsandbox.prod', state,
-      measuredAt: published ? catalogAt : undefined,
-      evidence: { source_reference: { repository: tagRepository, environment: 'prod', tag: latest?.tag, sha: latest?.sha,
-        ...(published ? { catalog_observed_at: catalogAt, published_at: release.github.publishedAt, release_url: release.github.url } : {}) },
-        confidence_basis: published ? 'native GitHub Release publication and exact version tag' : latest ? 'GitHub version tag inventory' : 'unknown' } }],
+      evidence: { source_reference: { repository: tagRepository, environment: 'prod', tag: latest?.tag, sha: latest?.sha },
+        confidence_basis: latest ? 'GitHub version tag inventory' : 'unknown' } }],
   }, options)
 }
 
@@ -183,29 +160,30 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       publishState ? candidate => {
         latest = candidate?.missing === 0 ? candidate : null
         const prior = journal.providerFields(releaseStateSource.source_id, releaseId)?.state
-        if (latest && (!prior || prior.tag === latest.tag && prior.revision === latest.sha)) return
+        const sameTag = latest && prior?.tag === latest.tag && prior.revision === latest.sha
+        if (latest && (!prior || sameTag && prior.status === 'tagged')) return
         const why = reason ?? (!latest ? candidate ? 'highest version tag is unconfirmed missing' :
-          'no current release version could be verified' : 'latest version tag changed')
+          'no current release version could be verified' : sameTag ?
+          'exact release publication revision is unverified' : 'latest version tag changed')
         recordReleaseState(journal, { startedAt: inventoryAt, observedAt: inventoryAt, latest: null, reason: why }, { inTransaction: true })
         invalidated = true
       } : undefined)
     const target = journal.nextReleaseTagEvidence(now().toISOString())
     let healthy = accepted && !publishState
     if (latest) {
-      let data = await readRelease(latest.tag, signal, true)
+      const data = await readRelease(latest.tag, signal, true)
       let catalogConflict = conflictsWithInventory(data, latest)
       if (catalogConflict && Date.parse(data.releaseSource.observedAt) < Date.parse(inventoryAt)) {
         const refreshed = await readRelease(latest.tag, signal, true, true)
         // Until the refreshed catalog confirms the restored tag, retain the
         // unresolved conflict rather than accepting an unavailable response.
         if (exactRelease(refreshed, latest)) {
-          data = refreshed
-          catalogConflict = conflictsWithInventory(data, latest)
+          catalogConflict = conflictsWithInventory(refreshed, latest)
         }
       }
       if (signal?.aborted) return
       const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()
-      healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest: catalogConflict ? null : latest, data,
+      healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest: catalogConflict ? null : latest,
         reason: catalogConflict ? 'release catalog conflicts with the latest tag inventory' : null })
     }
     if (!target) return healthy

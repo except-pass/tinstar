@@ -114,13 +114,15 @@ async function readArchives(home, now, signal) {
 
 async function readOutcomes(home, now, signal) {
   const outcomes = new Map()
+  let incomplete = false
   const directory = await readdir(home.outcomesDirectory, { withFileTypes: true })
   for (const file of directory) {
-    if (!file.isFile() || !/^(?:[a-f0-9]{16}|[a-f0-9]{32}|[a-f0-9]{64})\.(pending|reported|presented)$/.test(file.name)) continue
+    if (!file.isFile() || !/^(?:[a-f0-9]{32}|[a-f0-9]{64})\.(pending|reported|presented)$/.test(file.name)) continue
     signal?.throwIfAborted()
     const data = outcomeFields(await readText(join(home.outcomesDirectory, file.name)).catch(error => {
       if (error.code === 'ENOENT') return '' // native disclosure can rename the receipt between reads
-      throw error
+      incomplete = true
+      return ''
     }))
     if (data?.schema !== 'fm-terminal-outcome.v1' || !recordName.test(data?.task_id ?? '') ||
         !spawnPattern.test(data?.incarnation ?? '') || file.name.split('.')[0] !== data?.fingerprint) continue
@@ -131,7 +133,7 @@ async function readOutcomes(home, now, signal) {
     records.set(data.fingerprint, { type: terminal.get(data.state), at, witness: data.fingerprint })
     outcomes.set(key, records)
   }
-  return outcomes
+  return { outcomes, incomplete }
 }
 
 async function readLiveRecords(home, task, spawn) {
@@ -195,7 +197,11 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       exportAvailable = true
       if (incomplete) partial ??= 'some First Mate archive generations were unavailable or incomplete'
     } catch { partial ??= 'First Mate generation archive unavailable or incomplete' }
-    try { outcomes = await readOutcomes(home, wall, signal) } catch { partial ??= 'First Mate terminal outcome records unavailable' }
+    try {
+      const result = await readOutcomes(home, wall, signal)
+      outcomes = result.outcomes
+      if (result.incomplete) partial ??= 'some First Mate terminal outcome records were unavailable'
+    } catch { partial ??= 'First Mate terminal outcome records unavailable' }
     if (signal?.aborted) return
     const backlog = new Map((fleet?.backlog.records ?? []).map(row => [row.id, row]))
     const excluded = new Set(archives.filter(item => item.excluded).map(item => `${item.task}/${item.spawn}`))
@@ -221,6 +227,12 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       if (previous) workers.set(key, { task, spawn, started: epoch(spawnPattern.exec(spawn)[1]), previous })
       else unresolvedEligibility = true
     }
+    for (const { task, spawn, previous } of journal.recentTerminalWorkers(workerSource.source_id, wall - freshnessMs, wall)) {
+      const key = `${task}/${spawn}`
+      if (excluded.has(key) || workers.has(key)) continue
+      workers.set(key, { task, spawn, started: epoch(spawnPattern.exec(spawn)[1]), previous,
+        retainedUntil: previous.terminalOutcome.at + freshnessMs })
+    }
     const issueReads = new Map()
     for (const item of workers.values()) {
       const { row, spawn, task } = item
@@ -229,10 +241,12 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       item.binding = saved?.cloudId === cloudId && saved?.projectId === projectId ? saved : null
       const live = row && exportAvailable ? await readLiveRecords(home, task, spawn) : {}
       item.status ??= live.status ?? ''
-      const keys = new Set([saved?.cardKey, ...[item.brief, live.brief].map(brief =>
+      const keys = new Set([saved?.cardKey, item.previous?.declaredCardKey, ...[item.brief, live.brief].map(brief =>
         brief == null ? null : declaredCard({ body_lines: brief.split(/\r?\n/) }))].filter(Boolean))
       if (keys.size > 1) partial ??= 'conflicting Jira declarations for a First Mate generation'
-      item.cardKey = item.binding?.cardKey ?? (keys.size === 1 ? [...keys][0] : null)
+      const declaredKey = keys.size === 1 ? [...keys][0] : null
+      item.declaredCardKey = item.previous?.declaredCardKey ?? (declaredKey && !saved ? declaredKey : undefined)
+      item.cardKey = item.binding?.cardKey ?? declaredKey
       const taskRow = backlog.get(row?.backlog?.id ?? task)
       const backlogKey = declaredCard(taskRow)
       const joinedLines = row?.backlog?.body_lines
@@ -258,6 +272,7 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
     const observed = Date.parse(observedAt)
     for (const [key, item] of workers) {
       if (signal?.aborted) return
+      if (item.retainedUntil <= observed) continue
       const { task, spawn, started, row, captured, previous, cardKey } = item
       const id = entityId('worker', home.id, task, spawn)
       const issue = cardKey ? item.binding ? { kind: 'tsw', id: item.binding.issueId } : issueReads.get(cardKey) : null
@@ -337,17 +352,18 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       }
       entries.push({ id, startedAt, observedAt, related, facts, fields: {
         nativeBinding: cardId ? { cardKey, issueId: issue.id, cloudId, projectId } : savedBinding,
-        state: value, revision, terminalRevision, terminalOutcome,
+        declaredCardKey: item.declaredCardKey, state: value, revision, terminalRevision, terminalOutcome,
       },
         evidence: { source_reference: terminalOutcome ? { ...sourceReference, ...outcomeReference,
           outcome_at: new Date(terminalOutcome.at).toISOString() } : sourceReference,
         confidence_basis: 'exact First Mate worker generation' },
         ...(row || terminalOutcome || state !== (previous?.state?.state ?? null) ? { stateObservation: { topic: `tinstar.state.firstmate.worker.${subjectToken(id)}`,
           state: value, revision,
-          freshUntil: new Date(Math.min(observed + lifecycleInterval * 3000,
+          freshUntil: new Date(Math.min(observed + lifecycleInterval * 3000, item.retainedUntil ?? Infinity,
             usable && terminalRevision === undefined ? generated + freshnessMs : Infinity)).toISOString() } } : {}) })
     }
-    const taskRows = new Set([...workers.values()].map(({ task, row }) => backlog.get(row?.backlog?.id ?? task)).filter(Boolean))
+    const taskRows = new Set([...workers.values()].filter(item => item.retainedUntil === undefined)
+      .map(({ task, row }) => backlog.get(row?.backlog?.id ?? task)).filter(Boolean))
     for (const taskRow of taskRows) {
       const taskId = entityId('task', home.id, taskRow.id)
       const freshBacklog = generated + freshnessMs > observed

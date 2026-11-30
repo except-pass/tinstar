@@ -10,7 +10,7 @@ source exports and service credentials outside the checkout.
 | --- | --- | --- | --- |
 | Jira issue | 60 seconds | `tinstar.state.jira.ticket.<encoded-id>` | `status` |
 | Lab Guardian | 10 minutes | `tinstar.state.guardian.<serial>` | `online` |
-| cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
+| cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status` |
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
 
@@ -79,23 +79,19 @@ ambiguous or stale data stays unknown. Confirm current equipment state before ac
 Enable both `cmsandboxTags` and `cmsandboxReleaseState` to extend the existing
 [tag observer](README.md#observe-cmsandbox-production-tags) with release state.
 The release-state option requires the shared tag observer to be enabled explicitly.
-The shared release subject reports the latest published release only while its
-version is the latest observed tag and its exact publication is verified. As
-soon as the publisher observes a higher version tag, that tag supersedes the
-previous state, even before it has a GitHub Release. A newly registered wait for
-a superseded release can still match until the coordinator receives the
-invalidating observation or its cached release state expires, whichever comes
-first. The same window applies when the latest tag moves or is unconfirmed missing.
+The shared release subject reports the latest verified version tag and its SHA
+with status `tagged`. A higher tag supersedes the previous tag. A move or an
+unconfirmed missing tag invalidates the preceding state as soon as the
+coordinator receives the observation or the cached state expires.
 A catalog that reports a higher version or a different SHA for the same
-version makes the release state unknown. The publisher uses the
+version makes the release state unknown. The publisher refreshes an older
 [machine catalog read](../docs/features/releases.md#github-native-source-and-evidence-boundaries)
-to check for exact publication.
-`tagged` means the exact version tag is available. `published` adds a fresh,
-matching GitHub Release record whose native publication block identifies the
-exact commit with a snapshot timestamp at or before publication. This exposes
-`publishedRevision` until 120 seconds after the catalog observation. Without
-that evidence the publisher reports tag-only state as partial coverage. Runtime
-and verification evidence stay separate.
+when it conflicts with the tag inventory.
+The Releases API exposes the editable release body and the current tag SHA.
+Exact publication remains unverified because the read path lacks a binding
+recorded at publication. The publisher reports partial coverage and emits
+no `publishedRevision` for an exact publication wait. Runtime and verification
+evidence stay separate.
 
 For runtime state, point `snapshotFile` at an atomically refreshed native
 `cmsandbox.release.prod-snapshot` (schema version 1, `mode: "live"`). The trusted
@@ -155,8 +151,10 @@ The fleet backlog supplies current task state. A valid archive generation and
 native terminal receipt remain usable while the fleet snapshot is stale or
 another archive generation is unreadable. The observer preserves the retained
 terminal outcome and time and can add the Jira identity after an authenticated
-read of the generation's declared card. Retained bindings include the Jira
-cloud and project. The available backlog closure record has no generation identity, so
+read of the generation's retained declaration. Retained bindings include the
+Jira cloud and project. If the generation disappears from every native source,
+the journal can reaffirm terminal state for up to five minutes from the
+terminal occurrence. The available backlog closure record has no generation identity, so
 `task.completed` coverage remains unverified. Jira status comes from Jira.
 
 ## Relay and inspect

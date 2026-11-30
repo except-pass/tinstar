@@ -635,6 +635,18 @@ export class Journal {
     return row?.fields ? JSON.parse(row.fields) : null
   }
 
+  recentTerminalWorkers(sourceId, after, through) {
+    return this.db.prepare(`
+      SELECT fields, json_extract(evidence, '$.source_reference.task_id') AS task,
+        json_extract(evidence, '$.source_reference.spawn_gen') AS spawn
+      FROM entities WHERE source_id = ?
+        AND json_extract(fields, '$.terminalOutcome.at') > ?
+        AND json_extract(fields, '$.terminalOutcome.at') <= ?
+    `).all(sourceId, after, through).map(({ task, spawn, fields }) => ({
+      task, spawn, previous: JSON.parse(fields),
+    }))
+  }
+
   providerEvidence(sourceId, entityId) {
     const row = this.db.prepare('SELECT evidence FROM entities WHERE source_id = ? AND entity_id = ?').get(sourceId, entityId)
     return row?.evidence ? JSON.parse(row.evidence) : null
