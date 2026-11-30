@@ -25,7 +25,8 @@ boolean, finite number, or string without type coercion.
 Use the existing canonical Jira ticket identity `jira:ticket:<cloud-id>:<immutable-issue-id>`
 for the Jira subject token, encoded as base64url. For a deployment wait use the
 exact runtime revision or artifact digest reported by the named component's
-[state publisher](state-publishers.md).
+[state publisher](state-publishers.md). Exact-release waits stay pending while
+the Release record lacks commit-specific publication evidence.
 
 The coordinator keeps the latest observation for each subject. Publishers send
 periodic `tinstar.state.v1` messages with `kind: "state"`, exact `topic`, stable

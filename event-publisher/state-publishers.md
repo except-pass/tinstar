@@ -19,6 +19,7 @@ The First Mate worker identity includes home, task and spawn generation. Polls
 reaffirm known state with a limited lifetime. Failed, stale or conflicting reads
 produce unknown state or let the last observation expire. The work-wait coordinator
 uses the exact subject, revision and freshness before matching its typed condition.
+State-stream subscribers must be fleet-internal principals.
 
 ## Jira
 
@@ -77,8 +78,11 @@ ambiguous or stale data stays unknown. Confirm current equipment state before ac
 
 `cmsandboxReleaseState` extends the existing [tag observer](README.md#observe-cmsandbox-production-tags).
 `tagged` means the exact version tag is available. `published` adds a fresh,
-matching GitHub Release record and exposes its tag SHA as `publishedRevision`. Runtime and verification evidence stay separate
-from those source observations.
+matching GitHub Release record whose native publication block identifies the
+exact commit with a snapshot timestamp at or before publication. This exposes
+`publishedRevision` until 120 seconds after the catalog observation. Without
+that evidence the exact release revision is unverified. Runtime and verification
+evidence stay separate.
 
 For runtime state, point `snapshotFile` at an atomically refreshed native
 `cmsandbox.release.prod-snapshot` (schema version 1, `mode: "live"`). The trusted
@@ -117,7 +121,7 @@ within one minute, publish the snapshot often enough to leave time for the
 20-second poll and bounded Jira read. The record export includes the existing
 home marker and committed generation records. Export terminal outcomes from
 the home's `state/terminal-outcomes` directory. A `card: <key>` dispatch declaration
-in the generation's archived brief or joined live worker record binds that
+in the generation's archived or generation-checked live brief binds that
 generation after an authenticated Jira read. Receipts can recover a generation
 with a retained verified binding even when its archive is unavailable. When a
 live link is missing or its issue or project cannot be validated, a durable
@@ -129,7 +133,8 @@ records establish Waiting facts. Fleet Waiting is current state. A
 `worker.coverage.gap` identifies a generation whose Jira link or successful
 worker's backlog closure could not be verified. The native terminal receipt
 establishes the worker outcome, and the fleet backlog supplies current task
-state. The available backlog closure record has no generation identity, so
+state. Readable native terminal evidence reaffirms terminal worker state on each
+poll. The available backlog closure record has no generation identity, so
 `task.completed` coverage remains unverified. Jira status comes from Jira.
 
 ## Relay and inspect

@@ -143,10 +143,19 @@ test('tag publication and authoritative runtime identity are independent exact s
   journal.registerSources([tagSource, releaseStateSource, productionSource])
   let now = baseTime
   const tag = 'v3.2.1', sha = 'a'.repeat(40)
+  let currentSha = sha
+  const body = [
+    '<!-- native-production-release:start -->',
+    `Tag [${tag}](https://github.com/${tagRepository}/tree/${tag}) · selected commit [${sha}](https://github.com/${tagRepository}/commit/${sha})`,
+    `Snapshot: ${iso(baseTime)} · [refresh run](https://github.com/${tagRepository}/actions/runs/100)`,
+    '<!-- native-production-release:end -->',
+  ].join('\n')
+  let releaseBody = body
+  now += 119_000
   const observe = releaseTagObserver({ publishState: true, now: () => new Date(now),
-    reader: { sample: async () => ({ value: [[tag, sha]] }) }, fetchEndpoint: async () => Response.json({ ok: true, data: {
-      releaseSource: { status: 'fresh', observedAt: iso(baseTime) }, releases: [{ repository: tagRepository, version: tag, sourceSha: sha, kind: 'production',
-        github: { record: 'available', publishedAt: iso(baseTime), url: 'https://example.test/release' } }],
+    reader: { sample: async () => ({ value: [[tag, currentSha]] }) }, fetchEndpoint: async () => Response.json({ ok: true, data: {
+      releaseSource: { status: 'fresh', observedAt: iso(baseTime) }, releases: [{ repository: tagRepository, version: tag, sourceSha: currentSha, kind: 'production',
+        github: { record: 'available', body: releaseBody, publishedAt: iso(baseTime), url: 'https://example.test/release' } }],
     } }) })
   await observe(journal)
   const report = { schema: 'cmsandbox.release.prod-snapshot', schema_version: 1, mode: 'live', captured_at: iso(now), components: {
@@ -157,7 +166,7 @@ test('tag publication and authoritative runtime identity are independent exact s
     readSnapshot: async () => JSON.stringify(report), now: () => new Date(now),
   })
   await deployed(journal)
-  now += 1000
+  now += 100
   report.captured_at = iso(now)
   report.components.api.drift = ['replacement not running']
   await deployed(journal)
@@ -170,7 +179,17 @@ test('tag publication and authoritative runtime identity are independent exact s
   equal(states[0].state.status, 'published')
   equal(states[0].state.publishedRevision, sha)
   equal(journal.events({ after: 0, limit: 100 }).some(row => row.subject.type === 'tag'), false)
-  now += 120_000
+  equal(states[0].fresh_until, iso(baseTime + 120_000))
+  currentSha = 'b'.repeat(40)
+  await observe(journal)
+  deepEqual(stateEvents(journal).at(-1).stateObservation.state, { tag, revision: currentSha, status: 'tagged' })
+  now += 100
+  releaseBody = null
+  currentSha = sha
+  await observe(journal)
+  deepEqual(stateEvents(journal).at(-1).stateObservation.state, { tag, revision: sha, status: 'tagged' })
+  now = baseTime + 120_000
+  releaseBody = body
   await observe(journal)
   deepEqual(stateEvents(journal).at(-1).stateObservation.state, { tag, revision: sha, status: 'tagged' })
 })
@@ -186,14 +205,22 @@ test('First Mate journals exact linked generations and routes one durable invali
   await mkdir(home.outcomesDirectory)
   await writeFile(join(home.recordExport, '.firstmate-record-export-root.v1.json'),
     JSON.stringify({ schema: 'firstmate-record-export-root.v1', home: home.path }))
+  const liveState = join(home.recordExport, 'live', 'state')
+  await mkdir(liveState, { recursive: true })
+  const liveBrief = async (taskId, generation, card = 'DEMO-1') => {
+    await writeFile(join(liveState, `${taskId}.meta`), `spawn_gen=${generation}\n`)
+    await writeFile(join(liveState, `${taskId}.brief`), `card: ${card}\n`)
+  }
+  await liveBrief('build', first)
+  await liveBrief('edited', invalid, 'DEMO-2')
   const row = (id, spawnGen, state) => ({ id, backlog: task(id, 'in_flight', id !== 'unlinked'), spawn_gen: spawnGen, kind: 'crewmate', remote: null, endpoint: { exists: true },
     current_state: { state, source: 'run-step', freshness: 'fresh', observed_at: iso(now) } })
   const task = (id, state, valid) => ({ id, state, body_lines: valid ? ['card: DEMO-1'] : ['No link'], completion: { date: iso(now).slice(0, 10) } })
   const snapshot = (tasks, records, generated = now) => writeFile(home.snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home.path,
     generated: iso(generated), main_inventory: { valid: true }, backlog: { present: true, records }, tasks }))
   await snapshot([row('build', first, 'waiting'), row('unlinked', invalid, 'working'),
-    { ...row('other', first, 'working'), remote: { host: 'other-host', root: '/fixture/other' } }],
-    [task('build', 'in_flight', true), task('unlinked', 'in_flight', false)])
+    row('edited', first, 'working'), { ...row('other', first, 'working'), remote: { host: 'other-host', root: '/fixture/other' } }],
+    [task('build', 'in_flight', true), task('unlinked', 'in_flight', false), task('edited', 'in_flight', true)])
   const observe = lifecycleObserver(home, 'main', proofJira, 'fixture-read-token', {
     now: () => new Date(now), readIssue: async (_jira, _token, key) => ({ kind: 'tsw', id: key === 'DEMO-1' ? '30101' : '30102' }),
   })
@@ -204,12 +231,12 @@ test('First Mate journals exact linked generations and routes one durable invali
   equal(stateEvents(journal).some(event => event.stateObservation.state?.state === 'waiting'), true)
   equal(journal.events().some(event => event.event_type === 'worker.waiting'), false)
   now += 3000
-  const archive = async (taskId, spawnGen, status, brief) => {
+  const archive = async (taskId, spawnGen, status, brief, kind = 'crewmate') => {
     const exportPath = join(home.recordExport, 'archive', taskId, spawnGen)
     await mkdir(exportPath, { recursive: true })
     await writeFile(join(exportPath, 'manifest.v1.json'), JSON.stringify({ schema: 'firstmate-record-export-archive.v1', complete: true,
       task: taskId, spawn_gen: spawnGen, captured_at: iso(now), files: [{ archive: 'meta' }, ...(status ? [{ archive: 'status' }] : []), ...(brief ? [{ archive: 'brief' }] : [])] }))
-    await writeFile(join(exportPath, 'meta'), `spawn_gen=${spawnGen}\nkind=crewmate\n`)
+    await writeFile(join(exportPath, 'meta'), `spawn_gen=${spawnGen}\nkind=${kind}\n`)
     if (status) await writeFile(join(exportPath, 'status'), status)
     if (brief) await writeFile(join(exportPath, 'brief'), brief)
   }
@@ -217,12 +244,18 @@ test('First Mate journals exact linked generations and routes one durable invali
     `schema=fm-terminal-outcome.v1\nfingerprint=${key}\ntask_id=${taskId}\nincarnation=${spawnGen}\nstate=${state}\ncreated_epoch=${Math.floor(now / 1000)}\n`)
   const receipt = 'a'.repeat(64)
   await outcome('build', first, 'done', receipt)
-  await snapshot([], [task('build', 'done', true)])
+  await outcome('other', first, 'done', 'e'.repeat(64))
+  await archive('second-mate', first, '', 'card: DEMO-1', 'secondmate')
+  await outcome('second-mate', first, 'done', 'f'.repeat(64))
+  await snapshot([{ ...row('other', first, 'working'), remote: { host: 'other-host' } }],
+    [task('build', 'done', true), task('other', 'done', true), task('second-mate', 'done', true)])
   await observe(journal)
   journal.close()
   journal = new Journal(path)
-  now += 3000
+  now += 61_000
   const second = spawn(now)
+  await liveBrief('build', second)
+  await liveBrief('cancel', second)
   await snapshot([row('build', second, 'working'), row('cancel', second, 'working')],
     [task('build', 'in_flight', true), task('cancel', 'in_flight', true)])
   await observe(journal)
@@ -242,7 +275,14 @@ test('First Mate journals exact linked generations and routes one durable invali
   const beforeStale = journal.events({ after: 0, limit: 100 }).length
   await observe(journal)
   equal(journal.events({ after: 0, limit: 100 }).length, beforeStale)
-  const facts = journal.events({ after: 0, limit: 100 }).filter(row => !row.stateObservation)
+  const events = journal.events({ after: 0, limit: 100 })
+  const facts = events.filter(row => !row.stateObservation)
+  ok(events.every(event => !['other', 'second-mate'].includes(event.evidence.source_reference.task_id)))
+  ok(facts.some(event => event.event_type === 'worker.coverage.gap' && event.evidence.source_reference.task_id === 'edited'))
+  const finishedStates = stateEvents(journal).filter(event => event.stateObservation.state?.state === 'finished' &&
+    event.evidence.source_reference.spawn_gen === first)
+  equal(finishedStates.length, 3)
+  ok(Date.parse(finishedStates.at(-1).stateObservation.fresh_until) > Date.parse(finishedStates[0].stateObservation.fresh_until))
   deepEqual(facts.filter(row => row.event_type === 'worker.spawned').map(row => [row.evidence.source_reference.task_id,
     row.evidence.source_reference.spawn_gen]).sort(), [['build', first], ['build', second], ['cancel', second], ['build', missed]].sort())
   deepEqual(facts.filter(row => row.inboxDelivery).map(row => row.inboxDelivery.topic), ['inbox.mate.proof', 'inbox.mate.main'])

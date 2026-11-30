@@ -42,6 +42,23 @@ function exactRelease(data, { tag, sha }) {
     record.repository === tagRepository && record.version === tag && record.sourceSha === sha && record.kind === 'production')
 }
 
+const publicationMaxAgeMs = 120_000
+
+function publishedRevision(release, { tag, sha }, catalogAt, observedAt) {
+  if (release?.github?.record !== 'available' || typeof release.github.body !== 'string') return null
+  const publishedAt = Date.parse(release.github.publishedAt)
+  const age = Date.parse(observedAt) - Date.parse(catalogAt)
+  if (!(age >= 0 && age < publicationMaxAgeMs && publishedAt <= Date.parse(catalogAt))) return null
+  const blocks = [...release.github.body.matchAll(/<!-- native-production-release:start -->([\s\S]*?)<!-- native-production-release:end -->/g)]
+  if (blocks.length !== 1) return null
+  const lines = blocks[0][1].split(/\r?\n/)
+  const selections = lines.filter(line => line.startsWith('Tag ['))
+  const snapshots = lines.filter(line => line.startsWith('Snapshot: '))
+  const snapshotAt = Date.parse(snapshots[0]?.split(' ')[1])
+  const selected = `Tag [${tag}](https://github.com/${tagRepository}/tree/${tag}) · selected commit [${sha}](https://github.com/${tagRepository}/commit/${sha})`
+  return selections.length === 1 && selections[0] === selected && snapshots.length === 1 && snapshotAt <= publishedAt ? sha : null
+}
+
 function releaseEvidence(data, target) {
   const release = exactRelease(data, target)
   if (!release) return null
@@ -135,18 +152,19 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       if (signal?.aborted) return
       const release = latest ? exactRelease(data, latest) : null
       const observedAt = now().toISOString()
-      const catalogAge = Date.parse(observedAt) - Date.parse(data?.releaseSource?.observedAt)
-      const publishedAt = Date.parse(release?.github?.publishedAt)
-      const published = release?.github?.record === 'available' && catalogAge >= 0 && catalogAge <= 120_000 &&
-        Number.isFinite(publishedAt) && publishedAt <= Date.parse(observedAt)
+      const catalogAt = data?.releaseSource?.observedAt
+      const published = latest && publishedRevision(release, latest, catalogAt, observedAt)
       const state = latest && { tag: latest.tag, revision: latest.sha, status: published ? 'published' : 'tagged',
-        ...(published ? { publishedRevision: latest.sha } : {}) }
-      recordStatePoll(journal, releaseStateSource, { startedAt, observedAt, maxAgeMs: 3 * tagInterval * 1000,
-        reason: !latest ? reason ?? 'no current release version could be verified' : null,
+        ...(published ? { publishedRevision: published } : {}) }
+      recordStatePoll(journal, releaseStateSource, { startedAt, observedAt,
+        maxAgeMs: published ? publicationMaxAgeMs : 3 * tagInterval * 1000,
+        reason: !latest ? reason ?? 'no current release version could be verified'
+          : published ? null : 'exact release publication revision is unverified',
         samples: [{ id: `release:${tagRepository}:prod`, topic: 'tinstar.state.release.cmsandbox.prod', state,
+          measuredAt: published ? catalogAt : undefined,
           evidence: { source_reference: { repository: tagRepository, environment: 'prod', tag: latest?.tag, sha: latest?.sha,
-            ...(published ? { published_at: release.github.publishedAt, release_url: release.github.url } : {}) },
-          confidence_basis: published ? 'exact GitHub Release and version tag' : latest ? 'GitHub version tag inventory' : 'unknown' } }],
+            ...(published ? { catalog_observed_at: catalogAt, published_at: release.github.publishedAt, release_url: release.github.url } : {}) },
+          confidence_basis: published ? 'native GitHub Release publication and exact version tag' : latest ? 'GitHub version tag inventory' : 'unknown' } }],
       })
       if (target && target.tag === latest?.tag) return finishEvidence(target, data, signal, journal, accepted)
     }

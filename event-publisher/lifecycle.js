@@ -94,7 +94,10 @@ async function readArchives(home, now, signal) {
       }
       const meta = outcomeFields(await readText(join(path, 'meta')))
       if (meta?.spawn_gen !== spawn) throw new Error('archived First Mate metadata generation differs')
-      if (meta.kind === 'secondmate' || meta.remote_host) continue
+      if (meta.kind === 'secondmate' || meta.remote_host) {
+        items.push({ task, spawn, excluded: true })
+        continue
+      }
       const status = manifest.files?.some(file => file.archive === 'status') ? await readText(join(path, 'status')) : ''
       const brief = manifest.files?.some(file => file.archive === 'brief') ? await readText(join(path, 'brief')) : null
       items.push({ task, spawn, started, captured, status, brief })
@@ -125,16 +128,19 @@ async function readOutcomes(home, now, signal) {
   return outcomes
 }
 
-async function readLiveStatus(home, task, spawn) {
+async function readLiveRecords(home, task, spawn) {
   try {
     const live = await realpath(join(home.recordExport, 'live'))
     const base = join(live, 'state', task)
     const meta = outcomeFields(await readText(`${base}.meta`))
-    if (meta?.spawn_gen !== spawn) return ''
-    const status = await readText(`${base}.status`)
+    if (meta?.spawn_gen !== spawn) return {}
+    const [brief, status] = await Promise.all([
+      readText(`${base}.brief`).catch(() => null),
+      readText(`${base}.status`).catch(() => ''),
+    ])
     const after = outcomeFields(await readText(`${base}.meta`))
-    return after?.spawn_gen === spawn ? status : ''
-  } catch { return '' }
+    return after?.spawn_gen === spawn ? { brief, status } : {}
+  } catch { return {} }
 }
 
 function commit(journal, source, startedAt, observedAt, generatedAt, entries, partial) {
@@ -170,35 +176,45 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
     try { outcomes = await readOutcomes(home, wall, signal) } catch { partial ??= 'First Mate terminal outcome records unavailable' }
     if (signal?.aborted) return
     const backlog = new Map((fleet?.backlog.records ?? []).map(row => [row.id, row]))
-    const workers = new Map(archives.map(item => [`${item.task}/${item.spawn}`, item]))
+    const excluded = new Set(archives.filter(item => item.excluded).map(item => `${item.task}/${item.spawn}`))
+    const workers = new Map(archives.filter(item => !item.excluded).map(item => [`${item.task}/${item.spawn}`, item]))
     const generated = fleet && Date.parse(fleet.generated)
     for (const row of fleet?.tasks ?? []) {
-      if (row.kind === 'secondmate' || row.remote !== null || !spawnPattern.test(row.spawn_gen ?? '')) continue
+      if (!spawnPattern.test(row.spawn_gen ?? '')) continue
       const key = `${row.id}/${row.spawn_gen}`
+      if (row.kind === 'secondmate' || row.remote !== null) {
+        excluded.add(key)
+        workers.delete(key)
+      }
+      if (excluded.has(key)) continue
       const started = epoch(spawnPattern.exec(row.spawn_gen)[1])
       if (started > wall || row.endpoint?.exists !== true) continue
       workers.set(key, { ...workers.get(key), task: row.id, spawn: row.spawn_gen, started, row })
     }
     for (const key of outcomes.keys()) {
-      if (workers.has(key)) continue
+      if (excluded.has(key) || workers.has(key)) continue
       const [task, spawn] = key.split('/')
-      workers.set(key, { task, spawn, started: epoch(spawnPattern.exec(spawn)[1]) })
+      const previous = journal.providerFields(workerSource.source_id, entityId('worker', home.id, task, spawn))
+      if (previous) workers.set(key, { task, spawn, started: epoch(spawnPattern.exec(spawn)[1]), previous })
     }
     const issueReads = new Map()
     for (const item of workers.values()) {
-      const { row, spawn, task, brief } = item
-      const id = entityId('worker', home.id, task, spawn)
-      item.previous = journal.providerFields(workerSource.source_id, id)
-      if (item.previous?.bindingVerified) item.binding = { cardKey: item.previous.cardKey, issueId: item.previous.jiraIssue }
-      const retained = item.binding?.cardKey
-      const archived = brief == null ? null : declaredCard({ body_lines: brief.split(/\r?\n/) })
-      const live = declaredCard(row?.backlog)
+      const { row, spawn, task } = item
+      item.previous ??= journal.providerFields(workerSource.source_id, entityId('worker', home.id, task, spawn))
+      item.binding = item.previous?.nativeBinding
+      const live = row && exportAvailable ? await readLiveRecords(home, task, spawn) : {}
+      item.status ??= live.status ?? ''
+      const keys = new Set([item.binding?.cardKey, ...[item.brief, live.brief].map(brief =>
+        brief == null ? null : declaredCard({ body_lines: brief.split(/\r?\n/) }))].filter(Boolean))
+      item.cardKey = keys.size === 1 ? [...keys][0] : null
       const taskRow = backlog.get(row?.backlog?.id ?? task)
-      const liveConflict = live && taskRow && declaredCard(taskRow) !== live
-      const keys = new Set([retained, archived, live].filter(Boolean))
-      item.cardKey = keys.size === 1 && !liveConflict ? [...keys][0] : null
+      const backlogKey = declaredCard(taskRow)
+      const joinedLines = row?.backlog?.body_lines
+      const joinedHasDeclaration = Array.isArray(joinedLines) && joinedLines.some(line => /^\s*card\s*:/.test(line))
+      item.alertKey = row && (!joinedHasDeclaration || declaredCard(row.backlog) === backlogKey) ? backlogKey : null
     }
-    const unresolved = [...new Set([...workers.values()].filter(item => item.cardKey && !item.binding).map(item => item.cardKey))]
+    const unresolved = [...new Set([...workers.values()].flatMap(item =>
+      [item.binding ? null : item.cardKey, item.alertKey === item.binding?.cardKey ? null : item.alertKey]).filter(Boolean))]
     const timeout = AbortSignal.timeout(8000)
     const readSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
     for (let offset = 0; offset < unresolved.length && !readSignal.aborted; offset += 8) {
@@ -215,7 +231,9 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       const id = entityId('worker', home.id, task, spawn)
       const issue = cardKey ? item.binding ? { kind: 'tsw', id: item.binding.issueId } : issueReads.get(cardKey) : null
       const cardId = issue?.kind === 'tsw' ? `jira:ticket:${jira.source.cloud_id}:${issue.id}` : null
-      const invalid = row && (!cardKey || issue?.kind === 'foreign' || issue?.kind === 'not-found' || issue?.kind === 'unreadable')
+      const alertIssue = item.alertKey === cardKey && issue ? issue : issueReads.get(item.alertKey)
+      const invalid = row && (!item.alertKey || (cardKey && item.alertKey !== cardKey) ||
+        ['foreign', 'not-found', 'unreadable'].includes(alertIssue?.kind))
       if (!cardId) partial ??= 'some worker Jira links could not be verified'
       const sourceReference = { home_id: home.id, fm_home: home.path, task_id: task, spawn_gen: spawn,
         ...(cardId ? { jira_issue_id: cardId } : {}), ...(captured ? { archive_captured_at: new Date(captured).toISOString() } : {}),
@@ -226,9 +244,8 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
         occurred_at: new Date(at).toISOString(), change: { after: { state } }, label: basis,
         evidence: { source_reference: { ...sourceReference, ...reference }, confidence_basis: basis } })
       if (cardId) add('worker.spawned', spawn, started, 'spawned', 'native worker incarnation')
-      const status = item.status ?? (row && exportAvailable ? await readLiveStatus(home, task, spawn) : '')
       const terminalRecords = [...(outcomes.get(key)?.values() ?? [])]
-      const recordedStatus = statusRecords(status, started, wall)
+      const recordedStatus = statusRecords(item.status, started, wall)
       const recordedCancellation = captured && recordedStatus.findLast(event => event.type === 'cancelled')
       const terminalTypes = new Set(terminalRecords.map(record => record.type))
       if (recordedCancellation) terminalTypes.add('cancelled')
@@ -249,7 +266,7 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       const value = state ? { state, ...(cardId ? { jiraIssue: cardId } : {}) } : null
       if (!state) partial ??= 'some worker state could not be verified'
       const gaps = [
-        ...(!cardId && !invalid ? ['generation-bound Jira link unavailable'] : []),
+        ...(!cardId ? ['generation-bound Jira link unavailable'] : []),
         ...(terminalFact?.type === 'finished' ? ['generation-bound backlog closure unavailable'] : []),
       ]
       for (const reason of gaps) {
@@ -257,10 +274,10 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
         add('worker.coverage.gap', reason, wall, 'unverified', reason)
       }
       if (invalid) {
-        const reason = !cardKey ? 'missing or malformed card declaration' : 'Jira link could not be confirmed in the enrolled project'
-        add('worker.link.unverified', reason + (cardKey ?? ''), wall, 'unverified', reason)
+        const reason = !item.alertKey ? 'missing or malformed card declaration' : 'Jira link could not be confirmed for this worker generation'
+        add('worker.link.unverified', reason + (item.alertKey ?? ''), wall, 'unverified', reason)
         for (const mate of new Set([home.mate, mainMate])) {
-          const event_id = factId(id, 'worker.link.notice', `${mate}:${reason}:${cardKey ?? ''}`)
+          const event_id = factId(id, 'worker.link.notice', `${mate}:${reason}:${item.alertKey ?? ''}`)
           const topic = `inbox.mate.${mate}`
           const body = `Tin Star could not verify the Jira work link for ${home.id}/${task} at worker generation ${spawn}. ${reason}. Review the recorded link before further work.`
           facts.push({ event_id, event_type: 'worker.link.notice', label: reason, change: { after: { state: 'unverified' } },
@@ -268,12 +285,10 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
         }
       }
       entries.push({ id, startedAt, observedAt, related, facts, fields: {
-        cardKey: cardId ? cardKey : item.binding?.cardKey,
-        jiraIssue: cardId ? issue.id : item.binding?.issueId,
-        bindingVerified: Boolean(cardId || item.binding), state: value, revision,
+        nativeBinding: cardId ? { cardKey, issueId: issue.id } : item.binding, state: value, revision,
       },
         evidence: { source_reference: sourceReference, confidence_basis: 'exact First Mate worker generation' },
-        ...(row || state !== (previous?.state?.state ?? null) ? { stateObservation: { topic: `tinstar.state.firstmate.worker.${subjectToken(id)}`,
+        ...(row || terminalFact || state !== (previous?.state?.state ?? null) ? { stateObservation: { topic: `tinstar.state.firstmate.worker.${subjectToken(id)}`,
           state: value, revision,
           freshUntil: new Date(Math.min(observed + lifecycleInterval * 3000,
             usable && !terminalFact ? generated + freshnessMs : Infinity)).toISOString() } } : {}) })
