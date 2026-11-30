@@ -183,6 +183,8 @@ test('edited release bodies cannot prove publication and runtime state stays ind
   ].join('\n')
   let releaseBody = body
   let catalogUnavailable = false
+  let catalogOmitted = false
+  let refreshUnavailable = false
   let refreshes = 0
   let restoredCatalog = false
   const releaseHealth = () => journal.sources().find(source => source.source_id === releaseStateSource.source_id).health
@@ -193,11 +195,12 @@ test('edited release bodies cannot prove publication and runtime state stays ind
       if (catalogUnavailable) return new Response(null, { status: 503 })
       const forced = url.searchParams.get('refreshCatalog') === '1'
       if (forced) refreshes++
+      if (forced && refreshUnavailable) return new Response(null, { status: 503 })
       return Response.json({ ok: true, data: {
         releaseSource: { status: 'fresh', observedAt: iso(baseTime) },
-        releases: [{ repository: tagRepository, version: tag, sourceSha: catalogSha ?? currentSha,
+        releases: [...(catalogOmitted ? [] : [{ repository: tagRepository, version: tag, sourceSha: catalogSha ?? currentSha,
           kind: forced && restoredCatalog ? 'candidate' : 'production',
-          github: { record: 'available', body: releaseBody, publishedAt: iso(baseTime), url: 'https://example.test/release' } },
+          github: { record: 'available', body: releaseBody, publishedAt: iso(baseTime), url: 'https://example.test/release' } }]),
         ...(forced && restoredCatalog ? [] : catalogHigher)],
       } })
     } })
@@ -230,7 +233,23 @@ test('edited release bodies cannot prove publication and runtime state stays ind
   equal(journal.latestReleaseTag().tag, tag)
   equal(releaseHealth(), 'unavailable')
   equal(stateEvents(journal).at(-1).stateObservation.state, null)
+  now += 100
+  refreshUnavailable = true
+  equal(await observe(journal), false)
+  equal(stateEvents(journal).at(-1).stateObservation.state, null)
+  now += 100
+  catalogUnavailable = true
+  equal(await observe(journal), false)
+  equal(releaseHealth(), 'unavailable')
+  equal(stateEvents(journal).at(-1).stateObservation.state, null)
+  now += 100
+  catalogUnavailable = false
+  refreshUnavailable = false
+  catalogOmitted = true
   catalogHigher = []
+  equal(await observe(journal), false)
+  equal(stateEvents(journal).at(-1).stateObservation.state, null)
+  catalogOmitted = false
   now += 100
   catalogSha = 'b'.repeat(40)
   equal(await observe(journal), false)

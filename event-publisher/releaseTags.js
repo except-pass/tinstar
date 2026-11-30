@@ -118,6 +118,7 @@ function recordReleaseState(journal, { startedAt, observedAt, latest, reason }, 
 
 export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fetch, now = () => new Date(), publishState = false } = {}) {
   let pages = []
+  const unresolvedConflicts = new Set()
   async function readRelease(tag, signal, awaitCatalog = false, refreshCatalog = false) {
     try {
       const url = new URL(releasesEndpoint)
@@ -172,17 +173,21 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     const target = journal.nextReleaseTagEvidence(now().toISOString())
     let healthy = accepted && !publishState
     if (latest) {
-      const data = await readRelease(latest.tag, signal, true)
-      let catalogConflict = conflictsWithInventory(data, latest)
-      if (catalogConflict && Date.parse(data.releaseSource.observedAt) < Date.parse(inventoryAt)) {
-        const refreshed = await readRelease(latest.tag, signal, true, true)
-        // Until the refreshed catalog confirms the restored tag, retain the
-        // unresolved conflict rather than accepting an unavailable response.
-        if (exactRelease(refreshed, latest)) {
-          catalogConflict = conflictsWithInventory(refreshed, latest)
+      const candidate = `${latest.tag}/${latest.sha}`
+      let data = await readRelease(latest.tag, signal, true)
+      if (signal?.aborted) return
+      if (conflictsWithInventory(data, latest)) {
+        unresolvedConflicts.add(candidate)
+        if (Date.parse(data.releaseSource.observedAt) < Date.parse(inventoryAt)) {
+          data = await readRelease(latest.tag, signal, true, true)
         }
       }
       if (signal?.aborted) return
+      if (['fresh', 'partial'].includes(data?.releaseSource?.status) &&
+          exactRelease(data, latest) && !conflictsWithInventory(data, latest)) {
+        unresolvedConflicts.delete(candidate)
+      }
+      const catalogConflict = unresolvedConflicts.has(candidate)
       const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()
       healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest: catalogConflict ? null : latest,
         reason: catalogConflict ? 'release catalog conflicts with the latest tag inventory' : null })

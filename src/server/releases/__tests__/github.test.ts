@@ -83,9 +83,11 @@ describe('GitHub-native releases', () => {
     let clock = now
     let tags: unknown = nativeTags
     let unavailable = false
+    let tagReads = 0
     const fixture = nativeFixtureRead()
     const reader = new GithubReleaseReader(async path => {
       if (path.includes('/tags?')) {
+        tagReads++
         if (unavailable) throw new Error('tags unavailable')
         return tags
       }
@@ -101,10 +103,18 @@ describe('GitHub-native releases', () => {
     unavailable = false
     tags = [{ name: 'v1.22.0', commit: {} }]
     expect(await reader.getCatalog(data())).toMatchObject({ status: 'partial', observedAt: original.observedAt })
+    const readsAfterFailure = tagReads
+    clock += 1_000
+    for (let i = 0; i < 2; i++) {
+      expect((await reader.getCatalog(data())).releases[0]!.version).toBe('v1.24.0')
+      expect((await reader.get(data())).status).toBe('unknown')
+    }
+    expect(tagReads).toBe(readsAfterFailure)
     tags = nativeTags.filter(tag => tag.name === 'v1.22.0')
     const refreshed = await reader.getCatalog(data(), true)
     expect(refreshed.observedAt).toBe(new Date(clock).toISOString())
     expect(refreshed.releases[0]!.version).toBe('v1.22.0')
+    expect(tagReads).toBe(readsAfterFailure + 1)
   })
 
   it('keeps an unreadable Actions source unknown and preserves last-known tag history on source loss', async () => {
