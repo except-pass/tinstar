@@ -453,27 +453,13 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
       ({ ...card, kind: 'jira_edit', operation_id, blocker })
     expect(await data('update_work', blockerEdit('replace', { ...update.blocker, target: 'team:other' })))
       .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('already has a blocker') })
-    expect(await data('update_work', blockerEdit('clear-other', null), otherToken))
-      .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('card you own') })
-    issue.fields[config.fields.blockerTarget] = 'team:owner-edited'
-    expect(await data('update_work', blockerEdit('clear-changed', null)))
-      .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('unchanged blocker') })
-    expect(await data('get_work', card)).toMatchObject({ card: { blocker: { ...blocker, target: 'team:owner-edited' } } })
-    issue.fields[config.fields.blockerTarget] = blocker.target
-    expect(writes()).toBe(1)
-    expect(await data('update_work', blockerEdit('clear-own', null)))
-      .toMatchObject({ outcome: 'saved', card: { blocker: null } })
+    expect((await call('update_work', blockerEdit('clear', null))).isError).toBe(true)
     expect(await data('update_work', blockerEdit('set-unowned', update.blocker), otherToken))
       .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('card you own') })
     expect(await data('update_work', blockerEdit('set-will', { ...update.blocker, target: 'wIlL' })))
       .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('Decision Questions') })
-    issue.fields.status = { name: 'Waiting For' }
-    issue.fields[config.fields.blockerType] = { value: update.blocker.type }
-    issue.fields[config.fields.blockerTarget] = update.blocker.target
-    issue.fields[config.fields.blockerCondition] = update.blocker.unblocks_when
-    expect(await data('update_work', blockerEdit('clear-owner-blocker', null))).toMatchObject({ outcome: 'not-saved' })
-    expect(await data('get_work', card)).toMatchObject({ card: { status: 'Waiting For', blocker: update.blocker } })
-    expect(writes()).toBe(2)
+    expect(await data('get_work', card)).toMatchObject({ card: { status: 'Decision', blocker } })
+    expect(writes()).toBe(1)
 
     const { note: _note, blocker: _blocker, ...questionEdit } = update
     const otherQuestions = { ...questionEdit, operation_id: 'other-questions', add_questions: [{ id: 'D2', question: 'Approve this?' }] }
@@ -483,11 +469,11 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
       .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('card you own') })
     const { add_questions: _questions, ...noteEdit } = otherQuestions
     expect(await data('update_work', { ...noteEdit, operation_id: 'empty-note' }, otherToken)).toMatchObject({ outcome: 'not-saved' })
-    expect(writes()).toBe(2)
+    expect(writes()).toBe(1)
     expect(await data('update_work', { ...noteEdit, operation_id: 'fleet-note', note: 'Fleet observation' }, otherToken))
       .toMatchObject({ outcome: 'saved' })
     expect(await data('get_work', { ...card, details: true }, otherToken)).toMatchObject({
-      card: { status: 'Waiting For', decision_questions: update.add_questions },
+      card: { status: 'Decision', decision_questions: update.add_questions },
       comments: expect.arrayContaining([expect.objectContaining({ body: '> Fleet observation\n\nRecorded via Tin Star (Mate Fleet)' })]),
     })
 
@@ -502,14 +488,27 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
       refusedIssue.fields[config.fields.owner] = { value: 'Mate Hulk' }
       f.controls.refuseTransition = true
       expect(await data('update_work', refused)).toMatchObject({ outcome: 'partially-saved', code: 'decision-unconfirmed',
-        message: expect.stringContaining(verb) })
+        status, message: expect.stringContaining(verb) })
       expect(await data('get_work', { card_id })).toMatchObject({ card: { status, decision_questions: update.add_questions } })
       f.controls.refuseTransition = false
-      refusedIssue.fields[config.fields.owner] = { value: 'Mate Fleet' }
-      expect(await data('update_work', refused)).toMatchObject({ outcome: 'partially-saved', message: expect.stringContaining('card you own') })
-      refusedIssue.fields[config.fields.owner] = { value: 'Mate Hulk' }
-      expect(await data('update_work', refused)).toMatchObject({ outcome: 'saved', card: { status: 'Decision', decision_questions: update.add_questions } })
+      const beforeReplay = f.requests.filter(({ method }) => method === 'POST').length
+      expect(await data('update_work', refused)).toMatchObject({ outcome: 'partially-saved', status })
+      refusedIssue.fields.status = { name: 'Ready for Review' }
+      expect(await data('update_work', refused)).toMatchObject({ outcome: 'partially-saved', status: 'Ready for Review' })
+      expect(await data('get_work', { card_id })).toMatchObject({ card: { status: 'Ready for Review', decision_questions: update.add_questions } })
+      expect(f.requests.filter(({ method }) => method === 'POST')).toHaveLength(beforeReplay)
       expect(writes()).toBe(before + 1)
+    }
+    for (const [id, status] of [['60104', 'Done'], ['60105', 'Canceled']] as const) {
+      const terminal = f.make(id, `WORK-${id}`, config.projectId,
+        { status: { name: status }, [config.fields.owner]: { value: 'Mate Hulk' } })
+      f.issues.set(id, terminal)
+      const card_id = `jira:sample.atlassian.net:${config.projectId}:${id}`
+      const before = writes()
+      expect(await data('update_work', { ...update, card_id, operation_id: `terminal-${id}` }))
+        .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining(status) })
+      expect(await data('get_work', { card_id })).toMatchObject({ card: { status, blocker: null, decision_questions: [] } })
+      expect(writes()).toBe(before)
     }
     const writesBeforeAccessChecks = writes()
     f.access.missing = 'EDIT_ISSUES'

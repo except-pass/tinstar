@@ -52,22 +52,24 @@ of at least 32 non-whitespace characters, keep the file owner-only, and give
 the client its own token through the existing secret store. The backend derives
 the caller label from the matching credential. Client-supplied caller headers
 have no bearing on mate attribution. Use labels distinct from trusted workflow
-actors. Remove a grant entry or its credential file to revoke access on the
-next request.
+actors. For example, the grant label `Mate Example` authorizes structured
+writes only when the Jira Owner is exactly `Mate Example`. Remove a grant
+entry or its credential file to revoke access on the next request.
 
 Clients with a mate grant discover three tools:
 
 - `get_work` reads a known card in the configured Jira project by immutable ID.
 - `update_work` accepts `kind: "jira_edit"`, the card ID and an operation ID.
-  Mates can leave notes on any card in the configured Jira project. Tin Star
+  Mates can leave notes on configured Jira Tasks and Epics. Tin Star
   quotes notes and records the authenticated caller in Jira. Blockers and
   Decision Questions require the Jira Owner to match the mate's caller label.
   Notes are optional for those edits. A mate can set a typed external blocker
-  when there is no primary blocker and clear it while it matches the exact
-  confirmed write.
+  when there is no primary blocker.
   Submit requests to Will as Decision Questions. Tin Star saves the questions,
   prioritizes Backlog cards, and requests Decision through Jira's native
   transitions. A saved result confirms the open questions and Decision status.
+  Reusing an operation ID after the questions were written only checks Jira
+  readback. A partial result reports the current status when Jira confirms it.
   Owner and assignee changes, decision answers, and other status moves retain
   their existing authority.
 - `check_jira_write_access` authenticates the caller and reads the Jira service

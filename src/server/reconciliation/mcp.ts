@@ -1,5 +1,5 @@
 import type { JiraWork } from './jiraWork'
-import { jiraCreateSchema, jiraEditSchema, jiraLinkSchema, jiraTransitionSchema, jiraWorkIdSchema, type JiraEdit } from './jiraWorkRules'
+import { jiraCreateSchema, jiraEditSchema, jiraLinkSchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, type JiraEdit } from './jiraWorkRules'
 import { jiraWorkReadback } from './workReadback'
 import { preparedRecoveryInput, preparedSubmitInput, type PreparedSubmissions } from './preparedSubmissions'
 import { preparedClaimInput, preparedReleaseInput, reviewSessionInput, type PreparedReviews } from './preparedReviews'
@@ -86,7 +86,8 @@ export interface PresentationReaders {
 type CardInput<T> = T extends unknown ? Omit<T, 'lease_token'> : never
 const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] })
 const mateJiraRead = getWorkSchema.pick({ details: true }).extend({ card_id: jiraWorkIdSchema }).strict()
-const mateJiraEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, blocker: true, add_questions: true, note: true })
+const mateJiraEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true })
+  .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
 const renderedSchema = renderedObservationSchema
 const ackSchema = z.object({ command_id: z.string().max(128), scene_id: z.string().uuid(), outcome: z.enum(['applied', 'unknown-id', 'stale-revision', 'expired', 'queue-source-unavailable']), revision: z.number().int().nonnegative().optional(), applied_at: z.number().optional(), delivery: deliverySchema.optional(), state: stateSchema.optional() }).strict()
 
@@ -113,7 +114,7 @@ export class ReconciliationMcp {
       inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, idempotentHint: true },
     }, async () => result({ caller: actor, ...await jira.checkMateWriteAccess() }))
     catalog.registerTool('update_work', {
-      description: 'Record an attributed note on any Jira card. On a card you own, you can set an external blocker, clear your unchanged blocker, or submit Decision Questions for Will. Notes are optional for blocker and question edits. Use kind:jira_edit and retry with the same operation_id and inputs.',
+      description: 'Record an attributed note on a configured Jira Task or Epic. On a card you own, you can set an external blocker when none exists or submit Decision Questions for Will. Notes are optional for blocker and question edits. Use kind:jira_edit. Reusing the same operation_id and inputs can confirm a Decision write.',
       inputSchema: mateJiraEdit, annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
     }, async input => {
       // Jira readers recognize control lines such as "Will: merge". Keep every
