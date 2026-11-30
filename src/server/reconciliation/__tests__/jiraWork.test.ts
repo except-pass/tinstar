@@ -1713,7 +1713,8 @@ it('discards the fresh review plan when a superseded Owner edit reveals a blocke
   ]) })
 })
 
-it.each([false, true])('starts a live Codex worker that also has a current review (staged: %s)', async staged => {
+it.each([[false, false], [true, false], [false, true], [true, true]])(
+  'starts a live Codex worker with a current review (staged: %s, conflicting review: %s)', async (staged, conflictingReview) => {
   const f = await tswFixture()
   const { card: { key } } = await f.create('simultaneous start and review')
   const issue = f.issues.get('60001')!
@@ -1728,18 +1729,24 @@ it.each([false, true])('starts a live Codex worker that also has a current revie
     current_state: { state: 'unknown', freshness: 'fresh', detail: 'checks green: PR ready for review' },
     codex: { observed_at: new Date().toISOString(), turn_open: true },
   })])
+  if (conflictingReview) {
+    await f.publishBackup([tswTask(key, 'checks green: PR ready for review', 'off', {
+      pr: { url: fixturePull, head: null },
+      endpoint: { exists: false, agent_alive: 'dead' },
+    })])
+  }
   const result = await f.run(true, 1)
   expect(result.stopped).toBe(false)
   expect(result.audits).toContainEqual(expect.objectContaining({ result: 'verified', operationId: expect.stringMatching(/-in-progress$/) }))
-  expect((await f.jira().readTswCard(key)).status).toBe(staged ? 'Ready for Review' : 'In Progress')
+  expect((await f.jira().readTswCard(key)).status).toBe(staged && !conflictingReview ? 'Ready for Review' : 'In Progress')
 })
 
-it('preserves an explicit Owner clear after a dispatched edit', async () => {
+it.each([false, true])('preserves an explicit Owner clear after a dispatched edit (confirmed: %s)', async confirmed => {
   const f = await tswFixture()
   const { card: { key, id: card_id } } = await f.create('cleared dispatched owner edit')
   await f.publish([tswTask(key)])
-  f.controls.loseEdit = true
-  expect((await f.run(true, 1)).stopped).toBe(true)
+  f.controls.loseEdit = !confirmed
+  expect((await f.run(true, 1, confirmed ? '-queued' : false)).stopped).toBe(true)
   expect((await f.jira().readTswCard(key)).owner).toBe('Firstmate fleet')
   expect(await f.call('update_work', { kind: 'jira_edit', card_id, operation_id: 'manual-clear', owner: null }))
     .toMatchObject({ outcome: 'saved', card: { owner: null } })

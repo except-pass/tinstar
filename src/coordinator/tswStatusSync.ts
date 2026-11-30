@@ -230,16 +230,21 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
         if (previous && previous.cardId !== card.id) { await log('issue-identity-changed'); continue }
         let history = await jira.statusHistory(card.id, previous?.cursor)
         let checkpoint: Checkpoint = previous ?? { cardId: card.id, cursor: history.cursor, eventId, completed: [] }
-        const ownerClear = async (pending: Pending | undefined) => {
-          const input = pending?.input
-          if (!pending || !input || !isEdit(input) || !input.owner || card.owner !== null || card.id !== checkpoint.cardId) return false
+        const clearedOwnerEvent = async (pending: Pending | undefined) => {
+          if (card.owner !== null || card.id !== checkpoint.cardId) return
           const change = history.changes.filter(change => change.field === 'owner').at(-1)
-          return change?.from === input.owner && change.to === null && await jira.writeDispatched(pending.actor, attemptId(pending))
+          if (!change?.from || change.to !== null) return
+          const input = pending?.input
+          if (pending && input && isEdit(input) && change.from === input.owner &&
+              await jira.writeDispatched(pending.actor, attemptId(pending))) return pending.eventId
+          if (checkpoint.target === 'In Progress' && checkpoint.completed.some(operation => operation.endsWith('-edit-owner'))) {
+            return checkpoint.eventId
+          }
         }
         const pendingAtStart = checkpoint.pending
-        const ownerWasCleared = await ownerClear(pendingAtStart)
+        const clearedEvent = await clearedOwnerEvent(pendingAtStart)
         history = { ...history, changes: history.changes.filter(change => change.field !== 'owner') }
-        if (ownerWasCleared || history.changes.length && (!pendingAtStart || !confirms(pendingAtStart, card, history.changes))) {
+        if (clearedEvent || history.changes.length && (!pendingAtStart || !confirms(pendingAtStart, card, history.changes))) {
           const { pending, ...prior } = checkpoint
           const handledEvents = new Set(prior.handledEvents)
           if (prior.completed.length && prior.target === 'Ready for Review') handledEvents.add(prior.eventId)
@@ -251,8 +256,11 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
                   candidate.spawnedAt === undefined && (!previous || candidate.id === prior.eventId)) handledEvents.add(candidate.id)
             }
           }
-          if (pending && (ownerWasCleared || pending.target === 'Ready for Review')) handledEvents.add(pending.eventId)
-          if (ownerWasCleared) await log('preserve-current-owner', attemptId(pendingAtStart!))
+          if (pending?.target === 'Ready for Review') handledEvents.add(pending.eventId)
+          if (clearedEvent) {
+            handledEvents.add(clearedEvent)
+            await log('preserve-current-owner', pendingAtStart && attemptId(pendingAtStart))
+          }
           checkpoint = { ...prior, cursor: history.cursor, statusVersion: statusVersion(history.changes, prior.statusVersion),
             ownerStatusAt, preserveAssignee: prior.preserveAssignee || history.changes.some(change => change.field === 'assignee'),
             handledEvents: [...handledEvents] }
@@ -334,8 +342,9 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           const result = isEdit(input) ? await jira.edit(input, actor, guard) : await jira.transition(input, actor, guard, true)
           card = await jira.readTswCard(key)
           history = await jira.statusHistory(card.id, checkpoint.cursor)
-          if (await ownerClear(pending)) {
-            checkpoint = { ...checkpoint, handledEvents: [...new Set([...checkpoint.handledEvents ?? [], pending.eventId])] }
+          const clearedEvent = await clearedOwnerEvent(pending)
+          if (clearedEvent) {
+            checkpoint = { ...checkpoint, handledEvents: [...new Set([...checkpoint.handledEvents ?? [], clearedEvent])] }
             await dropPending()
             await log('preserve-current-owner', operation_id)
             return 'replan'
@@ -429,12 +438,11 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               await audit(key, 'event-already-applied', { home: candidate.home, task: candidate.task, eventId: candidate.id })
             }
           }
-          const chosen = await arbitrate(key, eligible)
           if (['Backlog', 'To Do', 'Queued'].includes(card.status)) {
-            const start = chosen.find(candidate => candidate.target === 'In Progress')
-            if (start) return [start]
+            const starts = eligible.map(subject => subject.filter(candidate => candidate.target === 'In Progress'))
+            if (starts.some(subject => subject.length)) return arbitrate(key, starts)
           }
-          return chosen
+          return arbitrate(key, eligible)
         }
         let selected = await select()
         event = selected.find(candidate => candidate.id === checkpoint.pending?.eventId) ?? selected[0]

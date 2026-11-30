@@ -145,9 +145,8 @@ export function arbitrateTswEvents(key: string, subjects: StatusEvent[][], confl
     const ordered = [...candidates].sort((a, b) => a.id.localeCompare(b.id))
     const actors = [...new Set(ordered.map(candidate => candidate.actor))].sort()
     const expiresAt = ordered.flatMap(candidate => candidate.expiresAt ?? []).sort()[0] ?? null
-    const starts = subjects.flat().filter(candidate => candidate.target === 'In Progress')
     return { events: [{ ...first, owner: ordered[0]!.owner, pull: pull.url,
-      actor: actors.join(', '), expiresAt, id: eventId([key, pull.url, head]) }, ...(starts.length === 1 ? starts : [])], competing: starts.length > 1 ? starts : [] }
+      actor: actors.join(', '), expiresAt, id: eventId([key, pull.url, head]) }], competing: [] }
   }
   return others.length ? { events: [], competing: candidates } : { events: subjects.find(subject => subject.length)!, competing: [] }
 }
