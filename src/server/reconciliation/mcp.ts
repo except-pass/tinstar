@@ -114,13 +114,13 @@ export class ReconciliationMcp {
       inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, idempotentHint: true },
     }, async () => result({ caller: actor, ...await jira.checkMateWriteAccess() }))
     catalog.registerTool('update_work', {
-      description: 'Record an attributed note and optionally update a typed external blocker or add Decision Questions. Use kind:jira_edit and retry with the same operation_id and inputs. Status and assignment are managed separately.',
+      description: 'Record an attributed note, set a typed external blocker on a card you own with no existing blocker, clear your own blocker, or submit Decision Questions for Will. Use kind:jira_edit and retry with the same operation_id and inputs.',
       inputSchema: mateJiraEdit, annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
     }, async input => {
       // Jira readers recognize control lines such as "Will: merge". Keep every
       // line of a mate's free-form note visibly quoted as reported content.
       const note = input.note.split('\n').map(line => `> ${line}`).join('\n')
-      return result(jiraWorkReadback(await jira.edit({ ...input, note }, actor)))
+      return result(jiraWorkReadback(await jira.editAsMate({ ...input, note }, actor)))
     })
     catalog.publish()
     return server

@@ -468,7 +468,7 @@ export class JiraWork extends JiraClient {
   }
 
   async checkMateWriteAccess() {
-    const required = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS']
+    const required = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
     try {
       const { permissions } = await this.request(`mypermissions?projectId=${this.config.projectId}&permissions=${required.join(',')}`)
       const missing = required.filter(key => permissions?.[key]?.havePermission === false)
@@ -1041,6 +1041,65 @@ export class JiraWork extends JiraClient {
       offset += comments.length - 1
     }
     throw new Error('Jira review comments exceed the read budget')
+  }
+
+  async editAsMate(input: Pick<JiraEdit, 'kind' | 'card_id' | 'operation_id' | 'blocker' | 'add_questions'> & { note: string }, actor: string) {
+    const { blocker, card_id, operation_id, add_questions, note } = input
+    const attribution = `\nRecorded via Tin Star (${actor})`
+    const operation = `mate-${digest(operation_id)}`
+    const checkBlocker: BeforeWrite = current => {
+      if (blocker === null) {
+        if (!current.blocker || current.blocker.type === 'Jira' || !current.blocker.unblocks_when.endsWith(attribution)) {
+          throw new JiraWorkInputError('You may only clear a blocker recorded by your mate identity')
+        }
+      } else if (blocker) {
+        if (blocker.type === 'Actor' && blocker.target.toLowerCase() === 'will') {
+          throw new JiraWorkInputError('Use Decision Questions for requests to Will')
+        }
+        if (current.owner !== actor) throw new JiraWorkInputError('You may only set a blocker on a card you own')
+        if (current.blocker !== null) throw new JiraWorkInputError('The card already has a blocker or its blocker could not be verified')
+      }
+    }
+    const edit = await this.edit({ kind: 'jira_edit', card_id, operation_id: `${operation}-edit`, note, add_questions,
+      blocker: blocker ? { ...blocker, unblocks_when: blocker.unblocks_when + attribution } : blocker,
+    }, actor, blocker === undefined ? undefined : checkBlocker)
+    if (edit.outcome !== 'saved') return { ...edit, operation_id }
+    if (!add_questions) return edit
+
+    const partial = (message: string) => ({
+      outcome: 'partially-saved', code: 'decision-unconfirmed', operation_id, card_id, message,
+    })
+    const questionsOpen = (card: JiraWorkCard) => add_questions.every(question => {
+      const saved = card.decision_questions?.find(item => item.id === question.id)
+      return saved?.question === question.question && saved.answer === undefined &&
+        isDeepStrictEqual(saved.options ?? [], question.options ?? [])
+    })
+    const guard = (status: string): BeforeWrite => current => {
+      if (current.status !== status || !questionsOpen(current)) {
+        throw new JiraWorkInputError('The Jira status or submitted questions changed before the Decision transition')
+      }
+    }
+    let current = await this.get(card_id, false)
+    if (!current.card || !questionsOpen(current.card)) return partial('Jira did not confirm the submitted open questions')
+    if (current.card.status === 'Backlog') {
+      const prioritized = await this.transition({ card_id, operation_id: `${operation}-prioritize`, verb: 'Prioritize' }, actor, guard('Backlog'))
+      if (prioritized.outcome !== 'saved') return partial(`Questions saved. Prioritize could not be confirmed. ${prioritized.message}`)
+      current = await this.get(card_id, false)
+      if (current.card?.status !== 'To Do' && current.card?.status !== 'Decision') {
+        return partial('Questions saved. Jira did not confirm To Do or Decision after Prioritize')
+      }
+    }
+    if (current.card.status !== 'Decision') {
+      const decision = await this.transition({ card_id, operation_id: `${operation}-decision`, verb: 'Request Decision',
+        evidence: `Submitted Decision questions ${add_questions.map(question => question.id).join(', ')}`,
+      }, actor, guard(current.card.status))
+      if (decision.outcome !== 'saved') return partial(`Questions saved. Request Decision could not be confirmed. ${decision.message}`)
+      current = await this.get(card_id, false)
+    }
+    if (current.card?.status !== 'Decision' || !questionsOpen(current.card)) {
+      return partial('Jira did not confirm Decision and the submitted open questions')
+    }
+    return { ...edit, card: current.card }
   }
 
   edit(input: JiraEdit, actor: string, beforeWrite?: BeforeWrite) {

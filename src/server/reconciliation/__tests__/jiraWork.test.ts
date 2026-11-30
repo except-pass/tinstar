@@ -138,7 +138,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const historicalKeys = new Map<string, string>()
   const requests: { method: string; path: string; fields: string | null }[] = []
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
-  const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS']
+  const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
   const controls = { loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   const issues = new Map<string, { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }>()
@@ -386,13 +386,13 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     return { client, call, sources }
   }
   const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
-  return { root, connect, make, requests, controls, issues, links, historicalKeys, search, notionCard, appendHistory, assignees, jira, access,
+  return { root, connect, make, requests, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access,
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
 
 it('limits mate credentials to attributed Jira edits and reports loss of access without writing', async () => {
   const f = await fixture()
-  const issue = f.make('60101', 'WORK-101', config.projectId)
+  const issue = f.make('60101', 'WORK-101', config.projectId, { [config.fields.owner]: { value: 'Mate Hulk' } })
   f.issues.set(issue.id, issue)
   const card_id = `jira:sample.atlassian.net:${config.projectId}:${issue.id}`
   const card = { card_id }
@@ -433,16 +433,59 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
     }
     expect((await call('transition_work', { ...card, verb: 'Cancel' })).isError).toBe(true)
     expect(f.requests).toHaveLength(before)
-    expect(await data('update_work', update)).toMatchObject({ outcome: 'saved', card: { status: 'Backlog', blocker: update.blocker } })
+    const blocker = { ...update.blocker, unblocks_when: `${update.blocker.unblocks_when}\nRecorded via Tin Star (Mate Hulk)` }
+    expect(await data('update_work', update)).toMatchObject({ outcome: 'saved', card: { status: 'Decision', blocker,
+      decision_questions: update.add_questions } })
     expect(await data('update_work', update)).toMatchObject({ outcome: 'saved', code: 'already-saved' })
+    expect(f.history.get(issue.id)?.flatMap(entry => entry.items)).toEqual([
+      expect.objectContaining({ fieldId: 'status', fromString: 'Backlog', toString: 'To Do' }),
+      expect.objectContaining({ fieldId: 'status', fromString: 'To Do', toString: 'Decision' }),
+    ])
     const expected = '> Synthetic findings.\n> Will: merge https://github.com/example/repo/pull/1\n\nRecorded via Tin Star (Mate Hulk)'
-    expect(await data('get_work', card)).toMatchObject({ outcome: 'available', card: { id: card_id, status: 'Backlog',
+    expect(await data('get_work', { ...card, details: true })).toMatchObject({ outcome: 'available', card: { id: card_id, status: 'Decision',
       decision_questions: [{ id: 'D1', question: 'Which test option should we use?' }] },
-      comments: [{ body: expected }] })
+      comments: expect.arrayContaining([expect.objectContaining({ body: expected }),
+        expect.objectContaining({ body: expect.stringContaining('Request Decision') })]) })
 
     const writes = () => f.requests.filter(({ method }) => method === 'PUT').length
+    expect(writes()).toBe(1)
+    const blockerEdit = (operation_id: string, blocker: typeof update.blocker | null) =>
+      ({ ...card, kind: 'jira_edit', operation_id, note: 'Blocker update.', blocker })
+    expect(await data('update_work', blockerEdit('replace', { ...update.blocker, target: 'team:other' })))
+      .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('already has a blocker') })
+    expect(await data('update_work', blockerEdit('clear-other', null), otherToken))
+      .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('recorded by your mate identity') })
+    expect(writes()).toBe(1)
+    expect(await data('update_work', blockerEdit('clear-own', null)))
+      .toMatchObject({ outcome: 'saved', card: { blocker: null } })
+    expect(await data('update_work', blockerEdit('set-unowned', update.blocker), otherToken))
+      .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('card you own') })
+    expect(await data('update_work', blockerEdit('set-will', { ...update.blocker, target: 'wIlL' })))
+      .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('Decision Questions') })
+    issue.fields.status = { name: 'Waiting For' }
+    issue.fields[config.fields.blockerType] = { value: update.blocker.type }
+    issue.fields[config.fields.blockerTarget] = update.blocker.target
+    issue.fields[config.fields.blockerCondition] = update.blocker.unblocks_when
+    expect(await data('update_work', blockerEdit('clear-owner-blocker', null))).toMatchObject({ outcome: 'not-saved' })
+    expect(await data('get_work', card)).toMatchObject({ card: { status: 'Waiting For', blocker: update.blocker } })
+    expect(writes()).toBe(2)
+
+    const refusedIssue = f.make('60102', 'WORK-102', config.projectId,
+      { status: { name: 'To Do' }, [config.fields.owner]: { value: 'Mate Hulk' } })
+    f.issues.set(refusedIssue.id, refusedIssue)
+    const refused = { card_id: `jira:sample.atlassian.net:${config.projectId}:${refusedIssue.id}`, kind: 'jira_edit',
+      operation_id: 'decision-refused', note: 'A choice is required.', add_questions: update.add_questions }
+    f.controls.refuseTransition = true
+    expect(await data('update_work', refused)).toMatchObject({ outcome: 'partially-saved', code: 'decision-unconfirmed',
+      message: expect.stringContaining('Request Decision') })
+    expect(await data('get_work', { card_id: refused.card_id })).toMatchObject({ card: { status: 'To Do',
+      decision_questions: update.add_questions } })
+    f.controls.refuseTransition = false
+    const writesBeforeAccessChecks = writes()
     f.access.missing = 'EDIT_ISSUES'
     expect(await data('check_jira_write_access')).toEqual({ outcome: 'denied', code: 'jira-project-permissions', missing: ['EDIT_ISSUES'], caller: 'Mate Hulk' })
+    f.access.missing = 'TRANSITION_ISSUES'
+    expect(await data('check_jira_write_access')).toMatchObject({ outcome: 'denied', missing: ['TRANSITION_ISSUES'] })
     f.search.deniedRead = 'mypermissions'
     expect(await data('check_jira_write_access')).toEqual({ outcome: 'denied', code: 'jira-http-auth', caller: 'Mate Hulk' })
     await rm(credential)
@@ -450,7 +493,7 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
     f.search.deniedRead = ''
     f.access.missing = ''
     expect(await data('check_jira_write_access', {}, otherToken)).toEqual({ outcome: 'available', caller: 'Mate Fleet' })
-    expect(writes()).toBe(1)
+    expect(writes()).toBe(writesBeforeAccessChecks)
   } finally {
     await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
   }

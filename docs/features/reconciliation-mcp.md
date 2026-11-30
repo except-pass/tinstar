@@ -59,12 +59,16 @@ Clients with a mate grant discover three tools:
 
 - `get_work` reads a known card in the configured Jira project by immutable ID.
 - `update_work` accepts `kind: "jira_edit"`, the card ID, an operation ID and a
-  note. It can also update the typed blocker and add Decision Questions.
+  note. A mate can set a typed external blocker on a card it owns when there is
+  no primary blocker, and clear blockers attributed to its own identity.
   Tin Star quotes the note and records the authenticated caller in Jira.
-  The coordinator retains automatic status moves, while owner and assignee
-  changes, answering decisions, and other work tools use their existing authority.
+  Submit requests to Will as Decision Questions. Tin Star saves the questions,
+  prioritizes Backlog cards, and requests Decision through Jira's native
+  transitions. A saved result confirms the open questions and Decision status.
+  Owner and assignee changes, decision answers, and other status moves retain
+  their existing authority.
 - `check_jira_write_access` authenticates the caller and reads the Jira service
-  account's Browse Projects, Edit Issues and Add Comments permissions in the
+  account's Browse Projects, Edit Issues, Add Comments and Transition Issues permissions in the
   configured project. `available` confirms project permissions. A 401 from MCP
   or a `denied` result identifies access failure, and `unknown` identifies
   an unconfirmed Jira read. This check makes no writes. Separately verify a
