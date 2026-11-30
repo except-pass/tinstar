@@ -112,7 +112,12 @@ describe('card worker facts', () => {
     const scene = fixtureScene({ now })
     expect(cardWorkerFact(scene, fixtureId(2), now)).toBe('No worker')
     scene.coverage.absenceConclusions = 'suppressed'
+    expect(cardWorkerFact(scene, fixtureId(2), now)).toBe('No worker')
+    expect(entityTone(scene, 'card', fixtureId(2), now)).toBe('gap')
+    expect(gapTargets(scene, now)).toContainEqual({ kind: 'card', id: fixtureId(2) })
+    scene.coverage.homes[0]!.observation.coverage = 'partial'
     expect(cardWorkerFact(scene, fixtureId(2), now)).toBeNull()
+    expect(gapTargets(scene, now)).not.toContainEqual({ kind: 'card', id: fixtureId(2) })
     const { scene: linked, worker, fact } = singleWorker()
     linked.claims.find(link => link.executionId === worker.id)!.verification = 'unverified'
     expect(fact()).toBeNull()

@@ -1,3 +1,4 @@
+import { freshObservation } from '../shared/workHealth'
 import { homeLabel } from '../shared/reconciliationLabels'
 import type { Execution, SceneCard } from '../server/reconciliation/scene'
 import { activeWorker, organizedGroups, type FloorGroup } from '../shared/floorOrganization'
@@ -74,7 +75,9 @@ export function entityTone(scene: FloorScene, kind: 'card' | 'execution', id: st
   const findings = scene.findings.filter(f => (kind === 'card' ? f.cardIds : f.executionIds).includes(id))
   const absenceSafe = !readFailed && scene.coverage.absenceConclusions === 'sufficient-configured-sources' &&
     !stale(scene.coverage.intentions, now) && scene.coverage.homes.every(h => !stale(h.observation, now))
-  if (absenceSafe && findings.some(f => f.kind === 'task-execution-gap')) return 'gap'
+  if (findings.some(f => f.kind === 'task-execution-gap') && !readFailed &&
+    freshObservation(scene.coverage.intentions, now) && scene.coverage.homes.length > 0 &&
+    scene.coverage.homes.every(home => freshObservation(home.observation, now))) return 'gap'
   if (absenceSafe && findings.some(f => f.kind === 'untracked-worker')) return 'orphan'
   if (kind === 'card' && findings.some(f => ['legitimate-wait-planned', 'outside-coverage'].includes(f.kind))) return 'quiet'
   const claims = scene.claims.filter(c => (kind === 'card' ? c.cardId : c.executionId) === id)
