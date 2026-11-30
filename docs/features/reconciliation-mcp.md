@@ -58,10 +58,13 @@ next request.
 Clients with a mate grant discover three tools:
 
 - `get_work` reads a known card in the configured Jira project by immutable ID.
-- `update_work` accepts `kind: "jira_edit"`, the card ID, an operation ID and a
-  note. A mate can set a typed external blocker on a card it owns when there is
-  no primary blocker, and clear blockers attributed to its own identity.
-  Tin Star quotes the note and records the authenticated caller in Jira.
+- `update_work` accepts `kind: "jira_edit"`, the card ID and an operation ID.
+  Mates can leave notes on any card in the configured Jira project. Tin Star
+  quotes notes and records the authenticated caller in Jira. Blockers and
+  Decision Questions require the Jira Owner to match the mate's caller label.
+  Notes are optional for those edits. A mate can set a typed external blocker
+  when there is no primary blocker and clear it while it matches the exact
+  confirmed write.
   Submit requests to Will as Decision Questions. Tin Star saves the questions,
   prioritizes Backlog cards, and requests Decision through Jira's native
   transitions. A saved result confirms the open questions and Decision status.

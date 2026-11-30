@@ -450,11 +450,16 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
     const writes = () => f.requests.filter(({ method }) => method === 'PUT').length
     expect(writes()).toBe(1)
     const blockerEdit = (operation_id: string, blocker: typeof update.blocker | null) =>
-      ({ ...card, kind: 'jira_edit', operation_id, note: 'Blocker update.', blocker })
+      ({ ...card, kind: 'jira_edit', operation_id, blocker })
     expect(await data('update_work', blockerEdit('replace', { ...update.blocker, target: 'team:other' })))
       .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('already has a blocker') })
     expect(await data('update_work', blockerEdit('clear-other', null), otherToken))
-      .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('recorded by your mate identity') })
+      .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('card you own') })
+    issue.fields[config.fields.blockerTarget] = 'team:owner-edited'
+    expect(await data('update_work', blockerEdit('clear-changed', null)))
+      .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('unchanged blocker') })
+    expect(await data('get_work', card)).toMatchObject({ card: { blocker: { ...blocker, target: 'team:owner-edited' } } })
+    issue.fields[config.fields.blockerTarget] = blocker.target
     expect(writes()).toBe(1)
     expect(await data('update_work', blockerEdit('clear-own', null)))
       .toMatchObject({ outcome: 'saved', card: { blocker: null } })
@@ -470,17 +475,42 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
     expect(await data('get_work', card)).toMatchObject({ card: { status: 'Waiting For', blocker: update.blocker } })
     expect(writes()).toBe(2)
 
-    const refusedIssue = f.make('60102', 'WORK-102', config.projectId,
-      { status: { name: 'To Do' }, [config.fields.owner]: { value: 'Mate Hulk' } })
-    f.issues.set(refusedIssue.id, refusedIssue)
-    const refused = { card_id: `jira:sample.atlassian.net:${config.projectId}:${refusedIssue.id}`, kind: 'jira_edit',
-      operation_id: 'decision-refused', note: 'A choice is required.', add_questions: update.add_questions }
-    f.controls.refuseTransition = true
-    expect(await data('update_work', refused)).toMatchObject({ outcome: 'partially-saved', code: 'decision-unconfirmed',
-      message: expect.stringContaining('Request Decision') })
-    expect(await data('get_work', { card_id: refused.card_id })).toMatchObject({ card: { status: 'To Do',
-      decision_questions: update.add_questions } })
-    f.controls.refuseTransition = false
+    const { note: _note, blocker: _blocker, ...questionEdit } = update
+    const otherQuestions = { ...questionEdit, operation_id: 'other-questions', add_questions: [{ id: 'D2', question: 'Approve this?' }] }
+    expect(await data('update_work', otherQuestions, otherToken))
+      .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('card you own') })
+    expect(await data('update_work', { ...otherQuestions, operation_id: 'mixed-other-questions', note: 'Bundled note' }, otherToken))
+      .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('card you own') })
+    const { add_questions: _questions, ...noteEdit } = otherQuestions
+    expect(await data('update_work', { ...noteEdit, operation_id: 'empty-note' }, otherToken)).toMatchObject({ outcome: 'not-saved' })
+    expect(writes()).toBe(2)
+    expect(await data('update_work', { ...noteEdit, operation_id: 'fleet-note', note: 'Fleet observation' }, otherToken))
+      .toMatchObject({ outcome: 'saved' })
+    expect(await data('get_work', { ...card, details: true }, otherToken)).toMatchObject({
+      card: { status: 'Waiting For', decision_questions: update.add_questions },
+      comments: expect.arrayContaining([expect.objectContaining({ body: '> Fleet observation\n\nRecorded via Tin Star (Mate Fleet)' })]),
+    })
+
+    for (const [id, status, verb] of [['60102', 'Backlog', 'Prioritize'], ['60103', 'To Do', 'Request Decision']] as const) {
+      const refusedIssue = f.make(id, `WORK-${id}`, config.projectId, { status: { name: status } })
+      f.issues.set(refusedIssue.id, refusedIssue)
+      const card_id = `jira:sample.atlassian.net:${config.projectId}:${refusedIssue.id}`
+      const refused = { ...questionEdit, card_id, operation_id: `refused-${id}` }
+      const before = writes()
+      expect(await data('update_work', refused)).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('Set Owner first') })
+      expect(writes()).toBe(before)
+      refusedIssue.fields[config.fields.owner] = { value: 'Mate Hulk' }
+      f.controls.refuseTransition = true
+      expect(await data('update_work', refused)).toMatchObject({ outcome: 'partially-saved', code: 'decision-unconfirmed',
+        message: expect.stringContaining(verb) })
+      expect(await data('get_work', { card_id })).toMatchObject({ card: { status, decision_questions: update.add_questions } })
+      f.controls.refuseTransition = false
+      refusedIssue.fields[config.fields.owner] = { value: 'Mate Fleet' }
+      expect(await data('update_work', refused)).toMatchObject({ outcome: 'partially-saved', message: expect.stringContaining('card you own') })
+      refusedIssue.fields[config.fields.owner] = { value: 'Mate Hulk' }
+      expect(await data('update_work', refused)).toMatchObject({ outcome: 'saved', card: { status: 'Decision', decision_questions: update.add_questions } })
+      expect(writes()).toBe(before + 1)
+    }
     const writesBeforeAccessChecks = writes()
     f.access.missing = 'EDIT_ISSUES'
     expect(await data('check_jira_write_access')).toEqual({ outcome: 'denied', code: 'jira-project-permissions', missing: ['EDIT_ISSUES'], caller: 'Mate Hulk' })

@@ -87,7 +87,6 @@ type CardInput<T> = T extends unknown ? Omit<T, 'lease_token'> : never
 const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] })
 const mateJiraRead = getWorkSchema.pick({ details: true }).extend({ card_id: jiraWorkIdSchema }).strict()
 const mateJiraEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, blocker: true, add_questions: true, note: true })
-  .required({ note: true })
 const renderedSchema = renderedObservationSchema
 const ackSchema = z.object({ command_id: z.string().max(128), scene_id: z.string().uuid(), outcome: z.enum(['applied', 'unknown-id', 'stale-revision', 'expired', 'queue-source-unavailable']), revision: z.number().int().nonnegative().optional(), applied_at: z.number().optional(), delivery: deliverySchema.optional(), state: stateSchema.optional() }).strict()
 
@@ -114,12 +113,12 @@ export class ReconciliationMcp {
       inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, idempotentHint: true },
     }, async () => result({ caller: actor, ...await jira.checkMateWriteAccess() }))
     catalog.registerTool('update_work', {
-      description: 'Record an attributed note, set a typed external blocker on a card you own with no existing blocker, clear your own blocker, or submit Decision Questions for Will. Use kind:jira_edit and retry with the same operation_id and inputs.',
+      description: 'Record an attributed note on any Jira card. On a card you own, you can set an external blocker, clear your unchanged blocker, or submit Decision Questions for Will. Notes are optional for blocker and question edits. Use kind:jira_edit and retry with the same operation_id and inputs.',
       inputSchema: mateJiraEdit, annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
     }, async input => {
       // Jira readers recognize control lines such as "Will: merge". Keep every
       // line of a mate's free-form note visibly quoted as reported content.
-      const note = input.note.split('\n').map(line => `> ${line}`).join('\n')
+      const note = input.note?.split('\n').map(line => `> ${line}`).join('\n')
       return result(jiraWorkReadback(await jira.editAsMate({ ...input, note }, actor)))
     })
     catalog.publish()
