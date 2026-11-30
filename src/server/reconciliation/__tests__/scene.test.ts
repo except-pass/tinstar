@@ -3,6 +3,7 @@ import type { SourceSnapshot } from '..'
 import type { Observation } from '../observation'
 import { reconcileScene, SceneReconciler } from '../scene'
 import { cardReferences } from '../references'
+import { retainedExecutionLiveness } from '../../../shared/executionLiveness'
 
 type FleetData = NonNullable<SourceSnapshot['fleet'][number]['observation']['data']>
 type NotionData = NonNullable<SourceSnapshot['intentions']['data']>
@@ -49,10 +50,13 @@ function snapshot(tasks: Task[] = [], cards: Card[] = [card()]): SourceSnapshot 
   }) }
 }
 const findings = (source: SourceSnapshot, kind: string) => reconcileScene(source, now).findings.filter(f => f.kind === kind)
+const expectedBacklog = (pageId = a): NonNullable<FleetData['backlog']>[number] => ({
+  id: 'expected-work', title: 'Authorized work', state: 'in_flight', kind: 'ship', repo: null,
+  hold_reason: null, hold_until: null, blocked_by: null, captain_actionable: null, pr_url: null,
+  cardReferences: [{ pageId, basis: 'explicit', source: 'backlog.notion_page_id' }],
+})
 function expectedHome(source = snapshot()): SourceSnapshot {
-  source.fleet[0]!.observation.data!.backlog = [{ id: 'expected-work', title: 'Authorized work', state: 'in_flight', kind: 'ship', repo: null,
-    hold_reason: null, hold_until: null, blocked_by: null, captain_actionable: null, pr_url: null,
-    cardReferences: [{ pageId: a, basis: 'explicit', source: 'backlog.notion_page_id' }] }]
+  source.fleet[0]!.observation.data!.backlog = [expectedBacklog()]
   return source
 }
 
@@ -213,6 +217,50 @@ describe('truthful reconciliation findings', () => {
     expect(findings(expectedHome(snapshot([], [card(a, { Status: 'Backlog' })])), 'task-execution-gap')).toHaveLength(0)
     expect(findings(snapshot([], [card(a, { Owner: null })]), 'task-execution-gap')).toHaveLength(0)
     expect(findings(snapshot([], [card(a, { Status: 'Unrecognized' })]), 'task-execution-gap')).toHaveLength(0)
+  })
+
+  it('excludes a parent second-mate row from execution coverage for its configured child home', () => {
+    const parentPath = '/example/parent-home'
+    const childPath = '/example/child-home'
+    const mate = task('mate', null, {
+      kind: 'secondmate', spawn_gen: null,
+      identity: { fm_home: parentPath, task_id: 'mate', spawn_gen: null },
+      current_state: { state: 'unknown' },
+    })
+    const source = snapshot()
+    const child = home([], childPath, 'test-machine')
+    child.source.parentHome = parentPath
+    child.observation.data!.backlog = [expectedBacklog()]
+    source.fleet = [home([mate], parentPath, 'test-machine'), child]
+
+    const scene = reconcileScene(source, now)
+    expect(scene.executions).toEqual([])
+    expect(scene.counts).toMatchObject({ attempts: 0, workers: 0 })
+    expect(scene.coverage.absenceConclusions).toBe('sufficient-configured-sources')
+    expect(scene.findings).toEqual([expect.objectContaining({ kind: 'task-execution-gap', cardIds: [a], homeIds: [childPath] })])
+  })
+
+  it('scopes unknown execution activity to accountable homes and leaves unassigned cards uncertain', () => {
+    const homeA = '/example/home-a'
+    const homeB = '/example/home-b'
+    const unknown = task('unobserved', null, {
+      identity: { fm_home: homeA, task_id: 'unobserved', spawn_gen: 'attempt-1' },
+      current_state: { state: 'unknown' },
+    })
+    const source = snapshot([], [card(a), card(b), card(c)])
+    const first = home([unknown], homeA, 'test-machine')
+    first.observation.data!.backlog = [expectedBacklog()]
+    const second = home([], homeB, 'test-machine')
+    second.observation.data!.backlog = [expectedBacklog(b)]
+    source.fleet = [first, second]
+
+    const scene = reconcileScene(source, now)
+    expect(scene.executions[0]?.activity).toBe('unknown')
+    expect(scene.coverage.absenceConclusions).toBe('suppressed')
+    expect(scene.findings.filter(f => f.kind === 'task-execution-gap')).toEqual([
+      expect.objectContaining({ cardIds: [b], homeIds: [homeB], executionIds: [] }),
+    ])
+    expect(scene.findings.filter(f => f.kind === 'unknown-stale-source' && f.cardIds.length).map(f => f.cardIds)).toEqual([[a], [c]])
   })
 
   it('separates overdue accountability from execution and progress', () => {
@@ -495,11 +543,11 @@ describe('execution liveness', () => {
   ])('does not finish a manager reporting %s', raw => {
     for (const hint of [raw, null]) {
       for (const [state, source, expected] of [['working', 'pane', 'running'], ['waiting', 'pane', 'waiting'], ['done', 'status-log', 'liveness-not-observed']] as const) {
-        const scene = reconcileScene(snapshot([task('mate', a, {
+        const mate = task('mate', a, {
           kind: 'secondmate', current_state: { state, source }, lastEventText: hint,
           last_event: { raw, state: 'done', note: 'child complete', age_seconds: 1 },
-        })]), now)
-        expect(scene.executions[0]?.liveness).toBe(expected)
+        })
+        expect(retainedExecutionLiveness(mate, now)).toBe(expected)
       }
     }
   })

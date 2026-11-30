@@ -200,6 +200,8 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
     const observation = home.observation
     if (!sufficient(observation)) add('unknown-stale-source', [], [], `Home ${home.source.home}: ${observation.status}/${observation.coverage}; absence conclusions suppressed`, [home.source.home])
     for (const task of observation.data?.tasks ?? []) {
+      // Second mates report their workers through their own home snapshots.
+      if (task.kind === 'secondmate') continue
       const id = key(task.identity.fm_home, task.identity.task_id, task.identity.spawn_gen)
       // Duplicate rows are evidence conflicts, not additional workers.
       if (executions.some(execution => execution.id === id)) {
@@ -215,7 +217,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       const taskBacklog = observation.data?.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
       const dispatch = dispatchForTask(task, taskBacklog)
       const jiraCard = dispatch.status === 'card' ? tswCards.get(dispatch.cardId) : undefined
-      if (jiraCard && execution.kind !== 'secondmate' && task.identity.task_id && task.identity.spawn_gen) {
+      if (jiraCard && task.identity.task_id && task.identity.spawn_gen) {
         const declaration = { card: jiraCard, link: { fm_home: home.source.home, task_id: task.identity.task_id,
           first_observed_spawn_gen: task.identity.spawn_gen }, dispatchSources: dispatch.sources }
         declarations.push(declaration)
@@ -322,7 +324,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   // Independent/ad hoc workers are legitimate. Only positive source evidence
   // of Notion origin can make a missing declaration a mismatch candidate.
   for (const execution of executions) {
-    if (execution.kind === 'secondmate' || declaredFor(execution.home, execution.identity.task_id).length) continue
+    if (declaredFor(execution.home, execution.identity.task_id).length) continue
     const refs = execution.source.cardReferences
     if (execution.activity === 'executing' && refs.length && sufficient(legacy) && declarationsReadable && sufficient({ ...execution.observation, data: execution.source }) && fleet.every(home => sufficient(home.observation))) {
       add('untracked-worker', [...new Set(refs.map(ref => ref.pageId))], [execution.id],
@@ -331,10 +333,11 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   }
   if (!sufficient(intentions)) add('unknown-stale-source', [], [], `${intentions.sources ? 'Work sources' : 'Notion'}: ${intentions.status}/${intentions.coverage}; absence conclusions suppressed`)
   if (!fleet.length) add('unknown-stale-source', [], [], 'No configured homes; fleet coverage is unknown')
-  // Unknown runtime state anywhere in the configured pool can hide an unlinked
-  // execution. Do not turn metadata completeness into a false execution gap.
-  const absenceCovered = sufficient(legacy) && declarationsReadable && fleet.length > 0 && fleet.every(home => sufficient(home.observation)) &&
-    executions.every(execution => execution.activity !== 'unknown')
+  // Absence requires complete source observations. Unknown runtime activity
+  // limits the scene-wide coverage summary and blocks per-card gaps only in
+  // accountable homes. Cards without explicit accountability stay uncertain.
+  const absenceCovered = sufficient(legacy) && declarationsReadable && fleet.length > 0 && fleet.every(home => sufficient(home.observation))
+  const unknownActivityHomes = new Set(executions.filter(execution => execution.activity === 'unknown').map(execution => execution.home))
   for (const card of cards) {
     const external = externalWorkers(property(card.source, 'Delegated To'), now).filter(worker => worker.card_id === card.id)
     const related = claims.filter(claim => claim.cardId === card.id)
@@ -353,6 +356,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       ...backlog.filter(entry => !conflictingBacklog.includes(entry) && entry.source.state === 'in_flight' &&
         entry.source.cardReferences.some(ref => ref.pageId === card.id && ref.basis === 'explicit')).map(entry => entry.home),
     ])]
+    const absenceCoveredForCard = absenceCovered && accountableHomes.length > 0 && !accountableHomes.some(home => unknownActivityHomes.has(home))
     const waits = backlog.filter(entry => !conflictingBacklog.includes(entry) && (entry.observation.status === 'fresh' || entry.observation.status === 'partial') &&
       entry.source.cardReferences.some(ref => ref.pageId === card.id) &&
       (entry.source.state === 'queued' || !!entry.source.hold_reason || !!entry.source.blocked_by || !!entry.source.hold_until))
@@ -368,7 +372,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
         explicit ? 'First Mate backlog accounts for queued/held work; retain hold reason, blocker and checkpoint in source data'
           : 'Textual backlog card reference suggests queued/held work; execution-gap conclusion suppressed pending verification')
     } else if ((!related.length || !live.length) && !external.some(worker => worker.freshness === 'current-report')) {
-      if (!external.length && card.source.source?.synthetic !== false && absenceCovered && accountableHomes.length && related.every(claim => claim.verification === 'confirmed') && !card.source.archived && !card.source.in_trash) {
+      if (!external.length && card.source.source?.synthetic !== false && absenceCoveredForCard && related.every(claim => claim.verification === 'confirmed') && !card.source.archived && !card.source.in_trash) {
         add('task-execution-gap', [card.id], linked.map(e => e.id), `${card.expectationReason}; explicit accountability in ${accountableHomes.join(', ')} and complete fresh configured coverage contain no execution or legitimate wait`, accountableHomes)
       } else add('unknown-stale-source', [card.id], linked.map(e => e.id), 'Expected execution cannot be accounted for; insufficient coverage, unverified claims or missing explicit home accountability suppress an execution-gap conclusion')
     } else if (confirmedWaiting.length) {
@@ -380,7 +384,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   })))
   return {
     generatedAt: new Date(now).toISOString(), scope: input.scope, warnings: input.warnings,
-    coverage: { absenceConclusions: absenceCovered ? 'sufficient-configured-sources' : 'suppressed',
+    coverage: { absenceConclusions: absenceCovered && !unknownActivityHomes.size ? 'sufficient-configured-sources' : 'suppressed',
       wholeFarm: 'not-certified', intentions: metadata(intentions),
       homes: fleet.map(home => ({ source: home.source, observation: metadata(home.observation) })) },
     statusOptions: intentions.data?.schema.Status?.options ?? [],
@@ -390,9 +394,9 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       const relationships = claims.filter(claim => cardIds.includes(claim.cardId))
       const attempts = executions.filter(execution => relationships.some(claim => claim.executionId === execution.id))
       return { cardId: card.id, cardIds, executionIds: attempts.map(e => e.id), counts: { ...countLiveness(attempts), cards: cardIds.length, attempts: attempts.length,
-        workers: new Set(attempts.filter(e => e.kind !== 'secondmate').map(e => key(e.home, e.identity.task_id))).size, claims: relationships.length } }
+        workers: new Set(attempts.map(e => key(e.home, e.identity.task_id))).size, claims: relationships.length } }
     }),
-    counts: { ...countLiveness(executions), cards: cards.length, workers: new Set(executions.filter(e => e.kind !== 'secondmate').map(e => key(e.home, e.identity.task_id))).size,
+    counts: { ...countLiveness(executions), cards: cards.length, workers: new Set(executions.map(e => key(e.home, e.identity.task_id))).size,
       attempts: executions.length, claims: claims.length, exceptions: findings.filter(exception).length },
     // There is intentionally no green/all-clear flag: scope is configured homes,
     // not independently discovered whole-farm coverage.
@@ -446,7 +450,7 @@ function groupScene(cards: SceneCard[], executions: Execution[], claims: Claim[]
     entry.placements = [...new Map(entry.placements.map(placement => [JSON.stringify(placement), placement])).values()]
     const members = executions.filter(execution => entry.executionIds.includes(execution.id))
     entry.counts = { ...countLiveness(members), cards: entry.cardIds.length, attempts: members.length, claims: entry.claimIds.length,
-      workers: new Set(members.filter(e => e.kind !== 'secondmate').map(e => key(e.home, e.identity.task_id))).size,
+      workers: new Set(members.map(e => key(e.home, e.identity.task_id))).size,
       exceptions: findings.filter(f => exception(f) && (f.cardIds.some(id => entry.cardIds.includes(id)) || f.executionIds.some(id => entry.executionIds.includes(id)) || f.homeIds.some(id => entry.homeIds.includes(id)))).length }
     return entry
   })])) as Record<keyof typeof arrangements, SceneGroup[]>
