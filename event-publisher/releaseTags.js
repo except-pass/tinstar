@@ -21,6 +21,7 @@ const releaseReadTimeoutMs = 8000
 const machineCatalogTimeoutMs = 30_000
 const releasesEndpoint = 'http://127.0.0.1:5281/api/releases'
 const tagPattern = /^v\d+\.\d+\.\d+$/
+export const compareReleaseVersions = (a, b) => a.localeCompare(b, 'en', { numeric: true })
 const isSha = value => typeof value === 'string' && /^[a-f0-9]{40,64}$/.test(value)
 const isPullUrl = url => typeof url === 'string' && /^https:\/\/github\.com\/fortresspower\/cmsandbox\/pull\/[1-9]\d*$/.test(url)
 const verifiedPull = pull => isPullUrl(pull.url) && isSha(pull.mergeSha) && pull.state === 'merged' && pull.freshness === 'fresh'
@@ -185,7 +186,11 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       const data = await readRelease(latest.tag, signal, true)
       if (signal?.aborted) return
       const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()
-      healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest, data })
+      const superseded = ['fresh', 'partial'].includes(data?.releaseSource?.status) && Array.isArray(data.releases) &&
+        data.releases.some(record => record?.repository === tagRepository && typeof record.version === 'string' &&
+          tagPattern.test(record.version) && isSha(record.sourceSha) && compareReleaseVersions(record.version, latest.tag) > 0)
+      healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest: superseded ? null : latest, data,
+        reason: superseded ? 'release catalog contains a higher version than the tag inventory' : null })
     }
     if (!target) return healthy
     return finishEvidence(target, await readRelease(target.tag, signal), signal, journal, healthy)

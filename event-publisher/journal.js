@@ -3,7 +3,7 @@ import { closeSync, lstatSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { entityId, fleetCommand, prLinkSource, withPullRequests } from './firstmate.js'
-import { pendingTagEvidence, tagRepository, tagSource } from './releaseTags.js'
+import { compareReleaseVersions, pendingTagEvidence, tagRepository, tagSource } from './releaseTags.js'
 import { migrationSource, migrationSourceId } from './routing.js'
 
 const insertEvent = 'INSERT INTO events (event_id, source_id, subject_type, subject_id, envelope) VALUES (?, ?, ?, ?, ?)'
@@ -465,7 +465,7 @@ export class Journal {
       SELECT fields FROM entities
       WHERE source_id = ? AND json_extract(fields, '$.missing') < 2
     `).all(tagSource.source_id).map(row => JSON.parse(row.fields))
-      .sort((a, b) => b.tag.localeCompare(a.tag, 'en', { numeric: true }))[0]
+      .sort((a, b) => compareReleaseVersions(b.tag, a.tag))[0]
   }
 
   nextReleaseTagEvidence(now) {

@@ -168,6 +168,7 @@ test('tag publication and authoritative runtime identity are independent exact s
   const tag = 'v3.2.1', sha = 'a'.repeat(40)
   let currentSha = sha
   let higherTag = []
+  let catalogHigher = []
   const body = [
     '<!-- native-production-release:start -->',
     `Tag [${tag}](https://github.com/${tagRepository}/tree/${tag}) · selected commit [${sha}](https://github.com/${tagRepository}/commit/${sha})`,
@@ -181,7 +182,7 @@ test('tag publication and authoritative runtime identity are independent exact s
   const observe = releaseTagObserver({ publishState: true, now: () => new Date(now),
     reader: { sample: async () => ({ value: [[tag, currentSha], ...higherTag] }) }, fetchEndpoint: async () => catalogUnavailable ? new Response(null, { status: 503 }) : Response.json({ ok: true, data: {
       releaseSource: { status: 'fresh', observedAt: iso(baseTime) }, releases: [{ repository: tagRepository, version: tag, sourceSha: currentSha, kind: 'production',
-        github: { record: 'available', body: releaseBody, publishedAt: iso(baseTime), url: 'https://example.test/release' } }],
+        github: { record: 'available', body: releaseBody, publishedAt: iso(baseTime), url: 'https://example.test/release' } }, ...catalogHigher],
     } }) })
   equal(await observe(journal), true)
   equal(releaseHealth(), 'ok')
@@ -207,6 +208,13 @@ test('tag publication and authoritative runtime identity are independent exact s
   equal(states[0].state.publishedRevision, sha)
   equal(journal.events({ after: 0, limit: 100 }).some(row => row.subject.type === 'tag'), false)
   equal(states[0].fresh_until, iso(baseTime + 120_000))
+  now += 100
+  catalogHigher = [{ repository: tagRepository, version: 'v3.10.0', sourceSha: 'c'.repeat(40), kind: 'production' }]
+  equal(await observe(journal), false)
+  equal(journal.latestReleaseTag().tag, tag)
+  equal(releaseHealth(), 'unavailable')
+  equal(stateEvents(journal).at(-1).stateObservation.state, null)
+  catalogHigher = []
   now += 100
   currentSha = 'b'.repeat(40)
   catalogUnavailable = true
