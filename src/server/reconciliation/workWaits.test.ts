@@ -1,0 +1,242 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { CardLeases } from './cardLeases'
+import { parseWaitCondition, type JiraEventWait, type WaitState, type WorkWakeRoute } from './waitProtocol'
+import { WorkWaits } from './workWaits'
+import { ReconciliationSources } from './index'
+
+const topic = 'tinstar.state.guardian.lab-0083'
+const condition = { topic, field: 'online', equals: true, reason: 'Guardian connectivity for verification' }
+const route = { mate: 'hilda', home: '/tmp/fm-hilda', task: 'verify-device', spawn: '1' }
+const nextRoute = { mate: 'other', home: '/tmp/fm-other', task: 'verify-device', spawn: '2' }
+const dirs: string[] = []
+const firstTime = Date.parse('2026-11-25T00:40:00Z')
+
+function jira(issueId: string, generation = '8'): JiraEventWait {
+  return { issueId, cardId: `jira:example.atlassian.net:10639:${issueId}`,
+    key: `TSW-${issueId}`, generation, owner: 'Firstmate', condition }
+}
+
+function source(at: number, revision: number, state: WaitState['state'] = { online: true }): WaitState {
+  return { schema: 'tinstar.state.v1', kind: 'state', event_id: `state:${at}:${revision}`, source_id: 'guardian:lab',
+    topic, revision, observed_at: new Date(at).toISOString(), fresh_until: new Date(at + 60_000).toISOString(), state }
+}
+
+async function fixture(initial = [jira('17')]) {
+  const dir = mkdtempSync(join(tmpdir(), 'tinstar-work-waits-'))
+  dirs.push(dir)
+  const journal = new CardLeases(dir)
+  const current = {
+    now: firstTime,
+    cards: new Map(initial.map(card => [card.cardId, card])),
+    route: route as WorkWakeRoute | null,
+    ack: false,
+    acknowledged: new Set<number>(),
+  }
+  let sequence = 0
+  const messages = new Map<string, number>()
+  const warn = vi.fn()
+  const transport = {
+    list: async () => [...current.cards.keys()],
+    read: async (card: string) => current.cards.get(card) ?? null,
+    route: async () => current.route,
+    publish: vi.fn(async (_route: WorkWakeRoute, event: { event_id: string; route_key: string }) => {
+      const messageId = `${event.event_id}:${event.route_key}`
+      const published = messages.get(messageId) ?? ++sequence
+      messages.set(messageId, published)
+      return { sequence: published, streamCreated: 'stream1', consumerCreated: 'consumer1' }
+    }),
+    receipt: vi.fn(async (_route: WorkWakeRoute, receipt: { sequence: number }) =>
+      current.ack || current.acknowledged.has(receipt.sequence) ? 'acknowledged' as const : 'pending' as const),
+    warn,
+  }
+  const runtime = () => new WorkWaits(journal, transport, () => current.now)
+  const waits = runtime()
+  await waits.initialize()
+  const statuses = () => journal.readStorage(db => db.prepare('SELECT status, generation FROM work_wait_index ORDER BY card').all())
+  return { current, waits, runtime, statuses, transport, warn }
+}
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+describe('Jira work wait subscriptions', () => {
+  it.each([true, false])('routes to the unique current owner with worker present = %s', async worker => {
+    const dir = mkdtempSync(join(tmpdir(), 'tinstar-work-wait-owner-'))
+    dirs.push(dir)
+    const home = join(dir, 'hilda')
+    const otherHome = join(dir, 'hulk')
+    const file = join(dir, 'hilda.json')
+    const otherFile = join(dir, 'hulk.json')
+    const card = jira('17')
+    writeFileSync(file, JSON.stringify({
+      schema: 'fm-fleet-snapshot.v1', fm_home: home, generated: new Date().toISOString(),
+      main_inventory: { valid: true },
+      tasks: worker ? [{ id: 'linked', spawn_gen: '1' }] : [],
+      backlog: { present: true, records: [{ id: 'linked', state: 'in_flight', body_lines: [`card: ${card.key}`] }] },
+    }))
+    writeFileSync(otherFile, JSON.stringify({
+      schema: 'fm-fleet-snapshot.v1', fm_home: otherHome, generated: new Date().toISOString(),
+      main_inventory: { valid: true }, tasks: [], backlog: { present: true, records: [] },
+    }))
+    const fleet = [{ home, label: ' Hilda ', snapshotFile: file }, { home: otherHome, label: 'hulk', snapshotFile: otherFile }]
+    const workWaits = { server: 'nats://127.0.0.1:4222', routes: [{ home, mate: 'hilda' }, { home: otherHome, mate: 'hulk' }] }
+    const sources = new ReconciliationSources({ fleet, workWaits, warnings: [] }, fetch, undefined, dir)
+    const owned = { ...card, owner: 'Firstmate Hilda' }
+    await expect(sources.workWakeRoute(owned)).resolves.toEqual({ home, mate: 'hilda', task: 'linked', spawn: worker ? '1' : null })
+    await expect(sources.workWakeRoute({ ...card, owner: 'Hulk' })).resolves.toBeNull()
+    await expect(sources.workWakeRoute({ ...card, owner: 'unmapped' })).resolves.toBeNull()
+    const ambiguousFleet = [fleet[0]!, { ...fleet[1]!, label: 'Hilda' }]
+    const ambiguous = new ReconciliationSources({ fleet: ambiguousFleet, workWaits, warnings: [] }, fetch, undefined, dir)
+    await expect(ambiguous.workWakeRoute(owned)).resolves.toBeNull()
+  })
+
+  it('accepts one typed equality in an Event blocker and leaves human-only waits to their owners', () => {
+    expect(parseWaitCondition('Actor', 'will', 'Ask Will')).toBeNull()
+    expect(parseWaitCondition('Event', topic, 'Guardian online')).toBeNull()
+    expect(parseWaitCondition('Event', topic, 'tinstar-wait-v1 {"field":"online","equals":true}\nGuardian connectivity for verification'))
+      .toEqual(condition)
+    expect(() => parseWaitCondition('Event', 'tinstar.state.guardian.*', 'tinstar-wait-v1 {"field":"online","equals":true}'))
+      .toThrow('one exact')
+    expect(() => parseWaitCondition('Event', topic, 'tinstar-wait-v1 {"field":"online","equals":true,"or":true}'))
+      .toThrow('single field')
+  })
+
+  it('fans out already-satisfied waits and keeps one handoff per generation across restart', async () => {
+    const { waits, current, transport, runtime, statuses } = await fixture([jira('17'), jira('18')])
+    await waits.observe(topic, source(current.now, 1))
+    await waits.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(2)
+    const notices = transport.publish.mock.calls.map(([, event]) => event)
+    expect(new Set(notices.map(event => event.event_id)).size).toBe(2)
+    for (const event of notices) {
+      await expect(waits.verify(event.event_id, route.mate, event.route_key)).resolves.toBe('verified')
+      await expect(waits.verify(event.event_id, route.mate, event.route_key, true)).resolves.toBe('current')
+    }
+    current.ack = true
+    const restarted = runtime()
+    await restarted.initialize()
+    await restarted.reconcile()
+    expect(statuses()).toEqual([{ status: 'retired', generation: '8' }, { status: 'retired', generation: '8' }])
+    expect(transport.publish).toHaveBeenCalledTimes(2)
+
+    current.ack = false
+    const second = jira('17', '12')
+    current.cards.set(second.cardId, second)
+    await restarted.reconcile()
+    expect(statuses()).toEqual([{ status: 'queued', generation: '12' }, { status: 'retired', generation: '8' }])
+    expect(transport.publish).toHaveBeenCalledTimes(3)
+    expect(transport.publish.mock.calls[2]?.[1].event_id).not.toBe(notices[0]?.event_id)
+  })
+
+  it('ignores older observations and requires a fresh known state of the requested type', async () => {
+    const { waits, current, transport } = await fixture()
+    await waits.observe(topic, source(current.now, 1))
+    current.now += 1_000
+    await waits.observe(topic, source(current.now, 2, null))
+    current.now += 1_000
+    expect(await waits.observe(topic, source(current.now, 1))).toBe(false)
+    await waits.reconcile()
+    expect(transport.publish).not.toHaveBeenCalled()
+    await waits.observe(topic, source(current.now, 3, { online: 'true' }))
+    await waits.reconcile()
+    expect(transport.publish).not.toHaveBeenCalled()
+    current.now += 1_000
+    await waits.observe(topic, source(current.now, 4))
+    current.now += 60_000
+    await waits.reconcile()
+    expect(transport.publish).not.toHaveBeenCalled()
+    await waits.observe(topic, source(current.now, 5))
+    await waits.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects an obsolete delivery after cancellation or a new wait generation', async () => {
+    const card = jira('17')
+    const { waits, current, transport, statuses } = await fixture([card])
+    await waits.observe(topic, source(current.now, 1))
+    await waits.reconcile()
+    const first = transport.publish.mock.calls[0]![1]
+    current.cards.clear()
+    await expect(waits.verify(first.event_id, route.mate, first.route_key)).resolves.toBe('obsolete')
+    await waits.reconcile()
+    expect(statuses()).toEqual([])
+
+    current.cards.set(card.cardId, jira('17', '10'))
+    await waits.reconcile()
+    const second = transport.publish.mock.calls[1]![1]
+    current.cards.set(card.cardId, jira('17', '11'))
+    await expect(waits.verify(second.event_id, route.mate, second.route_key)).resolves.toBe('obsolete')
+    await waits.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(3)
+  })
+
+  it('moves a wake after a lost verification reply and rejects the old inbox attempt', async () => {
+    const { waits, current, transport, runtime, statuses } = await fixture()
+    await waits.observe(topic, source(current.now, 1))
+    await waits.reconcile()
+    const first = transport.publish.mock.calls[0]![1]
+    await expect(waits.verify(first.event_id, route.mate, first.route_key)).resolves.toBe('verified')
+    const restarted = runtime()
+    await restarted.initialize()
+    current.route = nextRoute
+    await restarted.reconcile()
+    const replacement = transport.publish.mock.calls[1]![1]
+    expect(replacement.event_id).toBe(first.event_id)
+    await expect(restarted.verify(first.event_id, route.mate, first.route_key, true)).resolves.toBe('obsolete')
+    await expect(restarted.verify(replacement.event_id, nextRoute.mate, replacement.route_key)).resolves.toBe('verified')
+    await expect(restarted.verify(replacement.event_id, nextRoute.mate, replacement.route_key, true)).resolves.toBe('current')
+    current.route = route
+    await restarted.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(2)
+    current.acknowledged.add(2)
+    await restarted.reconcile()
+    expect(statuses()).toEqual([{ status: 'retired', generation: '8' }])
+  })
+
+  it('publishes a fresh broker message when routing rolls back after an obsolete ack', async () => {
+    const { waits, current, transport, statuses } = await fixture()
+    await waits.observe(topic, source(current.now, 1))
+    await waits.reconcile()
+    const first = transport.publish.mock.calls[0]![1]
+    current.route = nextRoute
+    await waits.reconcile()
+    await expect(waits.verify(first.event_id, route.mate, first.route_key)).resolves.toBe('obsolete')
+    current.acknowledged.add(1)
+
+    current.route = route
+    await waits.reconcile()
+    const returned = transport.publish.mock.calls[2]![1]
+    expect(returned.event_id).toBe(first.event_id)
+    await waits.reconcile()
+    expect(transport.receipt).toHaveBeenLastCalledWith(expect.objectContaining(route), expect.objectContaining({ sequence: 3 }))
+    await expect(waits.verify(first.event_id, route.mate, first.route_key)).resolves.toBe('obsolete')
+    await expect(waits.verify(returned.event_id, route.mate, returned.route_key)).resolves.toBe('verified')
+    await expect(waits.verify(returned.event_id, route.mate, returned.route_key, true)).resolves.toBe('current')
+    current.acknowledged.add(3)
+    await waits.reconcile()
+    expect(statuses()).toEqual([{ status: 'retired', generation: '8' }])
+  })
+
+  it('holds ambiguous routing and republishes the same logical ID after a lost publish acknowledgment', async () => {
+    const { waits, current, transport, runtime, warn } = await fixture()
+    await waits.observe(topic, source(current.now, 1))
+    current.route = null
+    await waits.reconcile()
+    expect(transport.publish).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('No unique fresh First Mate'))
+
+    current.route = route
+    transport.publish.mockRejectedValueOnce(new Error('lost publish acknowledgment'))
+    await waits.reconcile()
+    const first = transport.publish.mock.calls[0]![1]
+    const restarted = runtime()
+    await restarted.initialize()
+    await restarted.reconcile()
+    expect(transport.publish.mock.calls[1]![1]).toEqual(first)
+    await expect(restarted.verify(first.event_id, route.mate, first.route_key)).resolves.toBe('verified')
+  })
+})

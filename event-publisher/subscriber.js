@@ -79,16 +79,27 @@ export function deliveryRequestId(event) {
   return 'tinstar-' + createHash('sha256').update(event.topic + '\n' + event.event_id).digest('hex')
 }
 
-export async function deliverMessage(journal, config, message, token) {
+export async function deliverMessage(journal, config, message, token, verifyWorkWait) {
   let requestId = null
   let receiptId = null
+  let obsolete = false
   try {
     const event = readMessage(message, config.topics)
     requestId = deliveryRequestId(event)
     receiptId = journal.subscriberReceipt(config.name, requestId)
     if (!receiptId) {
-      receiptId = await flavors[config.flavor].deliver(config.destination, event, requestId, token)
-      journal.recordSubscriberReceipt(config.name, requestId, event.event_id, receiptId)
+      if (config.flavor === 'mate' && event.kind === 'work_wait') {
+        message.working()
+        const verified = await verifyWorkWait?.(event, false)
+        if (verified !== 'verified' && verified !== 'obsolete') throw new DeliveryError('Jira work wait verification is pending')
+        const decision = verified === 'verified' ? await verifyWorkWait(event, true) : verified
+        if (decision !== 'current' && decision !== 'obsolete') throw new DeliveryError('Jira work wait verification is pending')
+        obsolete = decision === 'obsolete'
+      }
+      if (!obsolete) {
+        receiptId = await flavors[config.flavor].deliver(config.destination, event, requestId, token)
+        journal.recordSubscriberReceipt(config.name, requestId, event.event_id, receiptId)
+      }
     }
   } catch (error) {
     if (!(error instanceof DeliveryError)) throw error
@@ -101,10 +112,10 @@ export async function deliverMessage(journal, config, message, token) {
   }
   // A lost broker acknowledgment can cause redelivery. The durable local
   // receipt makes the next attempt skip the external side effect.
-  journal.updateSubscriber(config.name, 'received', null, { sequence: message.seq, requestId, receiptId })
+  if (!obsolete) journal.updateSubscriber(config.name, 'received', null, { sequence: message.seq, requestId, receiptId })
   const confirmed = await message.ackAck({ timeout: 5000 }).catch(() => false)
   if (!confirmed) throw new DeliveryError('broker did not confirm the acknowledgment')
-  journal.updateSubscriber(config.name, 'ok', null, { sequence: message.seq, requestId, receiptId })
+  journal.updateSubscriber(config.name, obsolete ? 'obsolete' : 'ok', null, { sequence: message.seq, requestId, receiptId })
 }
 
 export async function runSubscriber(journal, config, seed, token, signal) {
@@ -115,6 +126,16 @@ export async function runSubscriber(journal, config, seed, token, signal) {
     try {
       const prefix = `_INBOX.tinstar_subscriber.${config.name}`
       nc = await connectBroker(config.server, config.name, prefix, seed)
+      const verifyWorkWait = async (event, attempt) => {
+        const mate = event.topic.slice('inbox.mate.'.length)
+        try {
+          const request = Buffer.from(JSON.stringify({ id: event.event_id, route: event.route_key, attempt }))
+          const reply = await nc.request(`tinstar.wait.verify.${mate}`, request, { timeout: 30_000 })
+          return reply.json()?.status
+        } catch {
+          return 'retry'
+        }
+      }
       const consumer = await jetstream(nc, { timeout: 5000, checkAPI: false }).consumers.get(config.stream, config.name)
       const { config: durable } = await consumer.info(true)
       const filters = durable.filter_subjects ?? (durable.filter_subject ? [durable.filter_subject] : [])
@@ -131,7 +152,7 @@ export async function runSubscriber(journal, config, seed, token, signal) {
         if (signal.aborted) stop()
         for await (const message of messages) {
           if (signal.aborted) break
-          await deliverMessage(journal, config, message, token)
+          await deliverMessage(journal, config, message, token, verifyWorkWait)
         }
         if (!signal.aborted) throw new DeliveryError('broker delivery stopped')
       } finally {

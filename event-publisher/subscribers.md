@@ -104,7 +104,8 @@ publishing only to `$JS.API.CONSUMER.INFO.<stream>.<durable>`,
 `$JS.API.CONSUMER.MSG.NEXT.<stream>.<durable>`, and
 `$JS.ACK.<stream>.<durable>.>`. Allow subscribing only to
 `_INBOX.tinstar_subscriber.<name>.>`. Stream setup and publishing to inbox
-topics use separate credentials scoped to the approved destinations.
+topics use separate credentials scoped to the approved destinations. For a Mate
+bridge serving Jira work waits, follow the [verification setup](work-waits.md#set-up-the-coordinator).
 
 Start with the bridge seed in `EVENTS_NATS_NKEY_SEED`. Set
 `EVENTS_WEBHOOK_TOKEN` from the endpoint credential for the webhook flavor.
@@ -139,6 +140,10 @@ Confirm pending and acknowledgment counts reach zero, then register a new name
 with its own durable and switch publishing to the new route.
 
 ## Stream recovery
+
+If the affected stream carries Jira work wakes, first
+[check outstanding handoffs](work-waits.md#check-a-waiting-delivery).
+Defer the reset below while a work-wait inbox attempt remains unresolved.
 
 Follow the [relay recovery and checkpoint reset steps](jetstream.md#facts-and-recovery)
 when recreating or replacing a stream. Stop every Mate and webhook subscriber

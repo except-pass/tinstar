@@ -14,6 +14,7 @@ import { ReconciliationSources, handleReconciliationRequest } from './reconcilia
 import { DecisionDeskApi } from './reconciliation/decisionDeskApi'
 import { FirstmateUpdates } from './reconciliation/firstmateUpdates'
 import { WaitingOnMain, mainWaitNotifier } from './reconciliation/waitingOnMain'
+import { startWorkWaits } from './reconciliation/workWaitRuntime'
 import { CheckInWatchdog } from './reconciliation/checkInWatchdog'
 import { ReleasesApi } from './releases/routes'
 import { ReleaseAutomationWriter } from './releases/writer'
@@ -80,6 +81,7 @@ export function startServer(opts: ServerOptions) {
   process.on('exit', () => { try { rmSync(`${lockPath}.mark`, { recursive: true, force: true }) } catch { /* gone */ } })
 
   const reconciliation = new ReconciliationSources()
+  const stopWorkWaits = startWorkWaits(reconciliation)
   const recoverSourceWrites = () => { void reconciliation.recoverSourceWrites().catch(() => log.warn('workflow', 'Source write recovery unavailable; reservations retained for the next pass')) }
   const sourceWriteRecoveryTimer = setInterval(recoverSourceWrites, 60_000)
   sourceWriteRecoveryTimer.unref()
@@ -146,6 +148,7 @@ export function startServer(opts: ServerOptions) {
     getDefaultUserEmail: () => process.env.TINSTAR_USER_EMAIL ?? '',
   })
   const shutdown = async () => {
+    stopWorkWaits()
     clearInterval(sourceWriteRecoveryTimer)
     clearInterval(mainWaitTimer)
     quota.stop()

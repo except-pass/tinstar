@@ -46,6 +46,8 @@ Inject the scoped Jira service-account token as `TINSTAR_JIRA_TOKEN` through the
 
 Owner is one Jira single select with approved names and no default. Decision Questions and Waiting For Condition are multiline fields. Waiting For Type is a single select with Actor and Event. Waiting For ID is a single-line field. For a Jira blocker, use one inward Blocks link from the blocked ticket. Jira's own project permissions and workflow rules apply to native UI edits.
 
+See [Jira work waits](../../event-publisher/work-waits.md) for Event blockers that request a Mate inbox wake.
+
 Block moves and admin-merge handoffs set Due date. Enable that field on the applicable work types and grant the service account permission to schedule work items. [Jira due-date configuration](https://support.atlassian.com/jira-software-cloud/docs/add-the-due-date-field-to-your-issues) · [Jira scheduling permission](https://support.atlassian.com/jira-software-cloud/docs/schedule-an-issue/)
 
 ## MCP calls

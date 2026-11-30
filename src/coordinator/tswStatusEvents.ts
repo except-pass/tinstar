@@ -52,7 +52,7 @@ const mateAuthority = new Map([
   ['hulk', { actor: 'Firstmate Hulk', owner: 'Hulk' }],
 ])
 
-function authority(label: string) {
+export function authority(label: string) {
   return mateAuthority.get(label) ?? { actor: `Firstmate ${label}`, owner: `Firstmate ${label}` }
 }
 
