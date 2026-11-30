@@ -70,13 +70,18 @@ all operation kinds and their required fields as discriminated `oneOf` branches.
 For clients that inspect only root properties, the root exposes the
 [wait inputs](workflow.md#waiting-for-writes) in shared workflow mode or the
 `jira_edit` inputs when native Jira is configured. In both cases, the root
-`card_id` accepts every ID supported by the registered branches. With native
-Jira configured, that includes 32-character hexadecimal Notion IDs and native
-TSW ticket IDs. Each branch still defines the accepted ID and required fields
-for its operation kind.
+`card_id` accepts every ID supported by the registered branches. In Jira work mode,
+`get_work` and the `jira_edit` branch use native Jira IDs. Shared `update_work`
+branches, `start_work`, exact prepared claims, `not_for_me`, and
+`get_card_context` use [Jira pilot IDs](jira-adapter.md#field-mapping).
+See the [handoff target rules](workflow.md#one-call-approved-implementation-handoffs)
+for `submit_handoff`.
 
-Tools with no arguments publish a closed empty object. SDK/Zod validation of calls is
-unchanged. Tools omit optional task-execution metadata: these tools do not
+The retired Notion source is disabled in deployment configuration. Removing the
+legacy Notion integration is a separate follow-up.
+
+Tools with no arguments publish a closed empty object. The SDK validates calls
+against the registered Zod schemas. Tools omit optional task-execution metadata: these tools do not
 support task execution, and `execution` is absent from the `2026-07-28` Tool
 shape (it was optional in `2025-11-25`).
 

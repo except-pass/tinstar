@@ -32,7 +32,8 @@ coverage, warnings, card/worker totals and `next_offset`. The same offset/limit 
 bounded result, not a claim about an incomplete board. Missing source evidence is
 visible in coverage and per-record health. No browser filters are inherited. The UI’s explicit All/custom status choices request history through the same reader; the default operational view does not scan history.
 
-For Notion, `get_work({card_id, details?, refresh?})` verifies configured-board membership.
+With a configured Notion source and Jira work mode off, `get_work({card_id, details?, refresh?})`
+verifies configured-board membership.
 It returns current properties, worker links/evidence, external reports and
 optionally bounded prose/comments. Source failures expose unavailable or visibly
 stale last-known properties, never a successful empty card. External source changes
@@ -384,7 +385,8 @@ writes and does not treat an ordinary reply/status change as a checkpoint.
 
 Slice 2 catalog: added `create_work`, `update_work`; changed
 `get_workflow_rules` to expose enforced remaining-operation rules. Existing
-`start_work`, `search_work` and `get_work` signatures remain compatible; Inspector
+`start_work`, `search_work` and `get_work` signatures remain compatible in shared
+workflow mode. See the [MCP schemas](reconciliation-mcp.md) for Jira work mode. Inspector
 card context now includes comments. Both new tools traverse the existing
 single authenticated tunnel with the same network/credential boundary. After
 deploy, Firstmate must tell the owner to refresh the ChatGPT connector catalog.
@@ -762,8 +764,9 @@ Required input:
 }
 ```
 
-Use `target: {card_id: "<canonical card ID>"}` for an existing Notion, pilot
-Jira or native Jira card on the configured board. See the
+Use `target: {card_id: "<canonical card ID>"}` for an existing card. Jira work
+mode requires a Jira ID for an explicit target. Shared workflow mode also
+accepts a Notion ID for a card on the configured board. See the
 [pilot mapping](jira-adapter.md#field-mapping) and
 [native Jira ID format](jira-work.md#mcp-calls). A fresh `target.external_ref`
 creates a ticket in the configured native Jira work project. The target
