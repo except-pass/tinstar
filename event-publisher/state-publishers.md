@@ -10,7 +10,7 @@ source exports and service credentials outside the checkout.
 | --- | --- | --- | --- |
 | Jira issue | 60 seconds | `tinstar.state.jira.ticket.<encoded-id>` | `status` |
 | Lab Guardian | 10 minutes | `tinstar.state.guardian.<serial>` | `online` |
-| cmsandbox release | 90 seconds | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status` |
+| cmsandbox release | 90 seconds | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
 
@@ -77,7 +77,7 @@ ambiguous or stale data stays unknown. Confirm current equipment state before ac
 
 `cmsandboxReleaseState` extends the existing [tag observer](README.md#observe-cmsandbox-production-tags).
 `tagged` means the exact version tag is available. `published` adds a fresh,
-matching GitHub Release record. Runtime and verification evidence stay separate
+matching GitHub Release record and exposes its tag SHA as `publishedRevision`. Runtime and verification evidence stay separate
 from those source observations.
 
 For runtime state, point `snapshotFile` at an atomically refreshed native
@@ -116,17 +116,21 @@ The snapshot must identify the exact `FM_HOME` and arrive regularly. For notices
 within one minute, publish the snapshot often enough to leave time for the
 20-second poll and bounded Jira read. The record export includes the existing
 home marker and committed generation records. Export terminal outcomes from
-the home's `state/terminal-outcomes` directory. A `card: <key>` declaration in
-the backlog binds a generation to the Jira issue after an authenticated read.
-The archive and receipts preserve observed generations across collector restarts.
-An unverified link is visible in the journal. When the link is missing or the
-project or issue cannot be validated, a durable configured inbox notice uses the
-exact home and Main topics.
+the home's `state/terminal-outcomes` directory. A `card: <key>` dispatch declaration
+in the generation's archived brief or joined live worker record binds that
+generation after an authenticated Jira read. Receipts can recover a generation
+with a retained verified binding even when its archive is unavailable. When a
+live link is missing or its issue or project cannot be validated, a durable
+configured inbox notice uses the exact home and Main topics.
 
 Worker facts use `worker.spawned`, `worker.waiting`, `worker.finished`,
-`worker.failed`, `worker.cancelled` and `worker.link.unverified`. `task.completed`
-requires native successful worker outcome evidence and a verified internal
-backlog closure. Jira status continues to come from the Jira source.
+`worker.failed`, `worker.cancelled` and `worker.link.unverified`. Native status
+records establish Waiting facts. Fleet Waiting is current state. A
+`worker.coverage.gap` identifies a generation whose Jira link or successful
+worker's backlog closure could not be verified. The native terminal receipt
+establishes the worker outcome, and the fleet backlog supplies current task
+state. The available backlog closure record has no generation identity, so
+`task.completed` coverage remains unverified. Jira status comes from Jira.
 
 ## Relay and inspect
 

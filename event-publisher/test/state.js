@@ -69,9 +69,30 @@ test('Jira reiterates exact authenticated state and retains its revision across 
   const frames = []
   await publishPage(journal, relay, { publish: async (topic, data, options) => frames.push({ topic, frame: JSON.parse(data), options }) },
     journal.registerRelay(relay), new AbortController().signal)
-  equal(frames.length, 5)
+  equal(frames.length, 1)
   deepEqual(frames.at(-1), { topic: states.at(-1).topic, frame: states.at(-1),
     options: { msgID: states.at(-1).event_id, expect: { streamName: 'TINSTAR_STATES' } } })
+})
+
+test('Jira freshness follows each completed read across a delayed batch', async t => {
+  const { path } = await store(t)
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources([jiraStateSource(proofJira)])
+  let now = baseTime
+  const observe = jiraStateObserver(proofJira, ['30101', '30102', '30103', '30104', '30105'], 'fixture-read-token', {
+    now: () => new Date(now),
+    fetchIssue: async url => {
+      const id = new URL(url).pathname.split('/').at(-1)
+      if (id === '30105') now += 181_000
+      return Response.json({ id, key: 'DEMO-1', fields: { project: { id: '11002' },
+        status: { name: 'Done' }, updated: iso(baseTime - 1000) } })
+    },
+  })
+  await observe(journal)
+  const states = stateEvents(journal).map(row => row.stateObservation)
+  deepEqual(states.map(row => row.state), [null, null, null, null, { status: 'Done' }])
+  ok(states.every(row => row.revision === baseTime - 1000))
 })
 
 test('Guardian reports offline only from exact connectivity and expires the actual telemetry measurement', async t => {
@@ -147,10 +168,11 @@ test('tag publication and authoritative runtime identity are independent exact s
     ['tinstar.state.deployment.cmsandbox.prod.api', undefined],
   ])
   equal(states[0].state.status, 'published')
+  equal(states[0].state.publishedRevision, sha)
   equal(journal.events({ after: 0, limit: 100 }).some(row => row.subject.type === 'tag'), false)
   now += 120_000
   await observe(journal)
-  equal(stateEvents(journal).at(-1).stateObservation.state.status, 'tagged')
+  deepEqual(stateEvents(journal).at(-1).stateObservation.state, { tag, revision: sha, status: 'tagged' })
 })
 
 test('First Mate journals exact linked generations and routes one durable invalid-link notice to both homes', async t => {
@@ -164,7 +186,7 @@ test('First Mate journals exact linked generations and routes one durable invali
   await mkdir(home.outcomesDirectory)
   await writeFile(join(home.recordExport, '.firstmate-record-export-root.v1.json'),
     JSON.stringify({ schema: 'firstmate-record-export-root.v1', home: home.path }))
-  const row = (id, spawnGen, state) => ({ id, spawn_gen: spawnGen, kind: 'crewmate', remote: null, endpoint: { exists: true },
+  const row = (id, spawnGen, state) => ({ id, backlog: task(id, 'in_flight', id !== 'unlinked'), spawn_gen: spawnGen, kind: 'crewmate', remote: null, endpoint: { exists: true },
     current_state: { state, source: 'run-step', freshness: 'fresh', observed_at: iso(now) } })
   const task = (id, state, valid) => ({ id, state, body_lines: valid ? ['card: DEMO-1'] : ['No link'], completion: { date: iso(now).slice(0, 10) } })
   const snapshot = (tasks, records, generated = now) => writeFile(home.snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home.path,
@@ -173,24 +195,26 @@ test('First Mate journals exact linked generations and routes one durable invali
     { ...row('other', first, 'working'), remote: { host: 'other-host', root: '/fixture/other' } }],
     [task('build', 'in_flight', true), task('unlinked', 'in_flight', false)])
   const observe = lifecycleObserver(home, 'main', proofJira, 'fixture-read-token', {
-    now: () => new Date(now), readIssue: async (_jira, _token, key) => key === 'DEMO-1' ? { kind: 'tsw', id: '30101' } : { kind: 'foreign' },
+    now: () => new Date(now), readIssue: async (_jira, _token, key) => ({ kind: 'tsw', id: key === 'DEMO-1' ? '30101' : '30102' }),
   })
   let journal = new Journal(path)
   t.after(() => journal.close())
   journal.registerSources(lifecycleSources(home))
   await observe(journal)
+  equal(stateEvents(journal).some(event => event.stateObservation.state?.state === 'waiting'), true)
+  equal(journal.events().some(event => event.event_type === 'worker.waiting'), false)
   now += 3000
-  const archive = async (taskId, spawnGen, status) => {
+  const archive = async (taskId, spawnGen, status, brief) => {
     const exportPath = join(home.recordExport, 'archive', taskId, spawnGen)
     await mkdir(exportPath, { recursive: true })
     await writeFile(join(exportPath, 'manifest.v1.json'), JSON.stringify({ schema: 'firstmate-record-export-archive.v1', complete: true,
-      task: taskId, spawn_gen: spawnGen, captured_at: iso(now), files: [{ archive: 'meta' }, ...(status ? [{ archive: 'status' }] : [])] }))
+      task: taskId, spawn_gen: spawnGen, captured_at: iso(now), files: [{ archive: 'meta' }, ...(status ? [{ archive: 'status' }] : []), ...(brief ? [{ archive: 'brief' }] : [])] }))
     await writeFile(join(exportPath, 'meta'), `spawn_gen=${spawnGen}\nkind=crewmate\n`)
     if (status) await writeFile(join(exportPath, 'status'), status)
+    if (brief) await writeFile(join(exportPath, 'brief'), brief)
   }
   const outcome = (taskId, spawnGen, state, key) => writeFile(join(home.outcomesDirectory, `${key}.reported`),
     `schema=fm-terminal-outcome.v1\nfingerprint=${key}\ntask_id=${taskId}\nincarnation=${spawnGen}\nstate=${state}\ncreated_epoch=${Math.floor(now / 1000)}\n`)
-  await archive('build', first)
   const receipt = 'a'.repeat(64)
   await outcome('build', first, 'done', receipt)
   await snapshot([], [task('build', 'done', true)])
@@ -203,10 +227,15 @@ test('First Mate journals exact linked generations and routes one durable invali
     [task('build', 'in_flight', true), task('cancel', 'in_flight', true)])
   await observe(journal)
   now += 3000
+  const missed = spawn(baseTime - 12_000)
+  await archive('build', missed, `waiting [at=${Math.floor(baseTime / 1000)}]: native wait\n`, 'card: DEMO-2\n')
+  await outcome('build', missed, 'done', 'c'.repeat(64))
+  await archive('unknown', missed)
+  await outcome('unknown', missed, 'done', 'd'.repeat(64))
   await archive('build', second)
   await outcome('build', second, 'failed', 'b'.repeat(64))
   await archive('cancel', second, `canceled [at=${Math.floor(now / 1000)}]: observed cancellation\n`)
-  await snapshot([], [task('build', 'done', true), task('cancel', 'canceled', true)])
+  await snapshot([], [task('build', 'done', true), task('cancel', 'canceled', true), task('unknown', 'done', true)])
   await observe(journal)
   now += 3000
   await snapshot([], [task('build', 'in_flight', true)], now - 6000)
@@ -215,16 +244,18 @@ test('First Mate journals exact linked generations and routes one durable invali
   equal(journal.events({ after: 0, limit: 100 }).length, beforeStale)
   const facts = journal.events({ after: 0, limit: 100 }).filter(row => !row.stateObservation)
   deepEqual(facts.filter(row => row.event_type === 'worker.spawned').map(row => [row.evidence.source_reference.task_id,
-    row.evidence.source_reference.spawn_gen]), [['build', first], ['build', second], ['cancel', second]])
+    row.evidence.source_reference.spawn_gen]).sort(), [['build', first], ['build', second], ['cancel', second], ['build', missed]].sort())
   deepEqual(facts.filter(row => row.inboxDelivery).map(row => row.inboxDelivery.topic), ['inbox.mate.proof', 'inbox.mate.main'])
   equal(facts.filter(row => row.event_type === 'worker.waiting').length, 1)
-  equal(facts.filter(row => row.event_type === 'worker.finished').length, 1)
+  const finished = facts.filter(row => row.event_type === 'worker.finished')
+  deepEqual(finished.map(row => [row.evidence.source_reference.outcome_fingerprint, row.related[0].subject.id]),
+    [[receipt, `jira:ticket:${proofJira.source.cloud_id}:30101`], ['c'.repeat(64), `jira:ticket:${proofJira.source.cloud_id}:30102`]])
   equal(facts.filter(row => row.event_type === 'worker.failed').length, 1)
   equal(facts.filter(row => row.event_type === 'worker.cancelled').length, 1)
-  const completed = facts.find(row => row.event_type === 'task.completed')
-  equal(facts.filter(row => row.event_type === 'task.completed').length, 1)
-  equal(completed.evidence.source_reference.outcome_fingerprint, receipt)
-  equal(completed.evidence.source_reference.spawn_gen, first)
-  equal(completed.related[0].subject.id, `jira:ticket:${proofJira.source.cloud_id}:30101`)
+  equal(facts.some(row => row.event_type === 'task.completed'), false)
+  ok(facts.some(row => row.event_type === 'worker.coverage.gap' && row.evidence.source_reference.spawn_gen === first &&
+    row.label === 'generation-bound backlog closure unavailable'))
+  ok(facts.some(row => row.event_type === 'worker.coverage.gap' && row.evidence.source_reference.task_id === 'unknown' &&
+    row.evidence.source_reference.spawn_gen === missed && row.related.length === 0))
   equal(facts.some(row => row.subject.type === 'ticket'), false)
 })

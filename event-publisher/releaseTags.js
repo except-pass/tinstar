@@ -139,7 +139,8 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       const publishedAt = Date.parse(release?.github?.publishedAt)
       const published = release?.github?.record === 'available' && catalogAge >= 0 && catalogAge <= 120_000 &&
         Number.isFinite(publishedAt) && publishedAt <= Date.parse(observedAt)
-      const state = latest && { tag: latest.tag, revision: latest.sha, status: published ? 'published' : 'tagged' }
+      const state = latest && { tag: latest.tag, revision: latest.sha, status: published ? 'published' : 'tagged',
+        ...(published ? { publishedRevision: latest.sha } : {}) }
       recordStatePoll(journal, releaseStateSource, { startedAt, observedAt, maxAgeMs: 3 * tagInterval * 1000,
         reason: !latest ? reason ?? 'no current release version could be verified' : null,
         samples: [{ id: `release:${tagRepository}:prod`, topic: 'tinstar.state.release.cmsandbox.prod', state,

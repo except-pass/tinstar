@@ -88,6 +88,10 @@ CREATE TABLE IF NOT EXISTS events (
   subject_id TEXT NOT NULL,
   envelope TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS events_live_state_topic ON events (
+  json_extract(envelope, '$.stateObservation.topic'), sequence
+) WHERE json_extract(envelope, '$.stateObservation.topic') IS NOT NULL
+    AND json_extract(envelope, '$.source.mode') IS NOT 'fixture';
 CREATE TABLE IF NOT EXISTS release_tag_evidence (
   event_id TEXT PRIMARY KEY REFERENCES events(event_id),
   next_attempt_at TEXT NOT NULL,
@@ -1003,6 +1007,16 @@ export class Journal {
     `).get(through, type ?? null, type ?? null, entity ?? null, entity ?? null,
       provider ?? null, provider ? `${provider}:*` : null, count - 1)
     return row ? row.sequence - 1 : 0
+  }
+
+  latestLiveStateSequence(topic) {
+    return this.db.prepare(`
+      SELECT sequence FROM events
+      WHERE json_extract(envelope, '$.stateObservation.topic') IS NOT NULL
+        AND json_extract(envelope, '$.source.mode') IS NOT 'fixture'
+        AND json_extract(envelope, '$.stateObservation.topic') = ?
+      ORDER BY sequence DESC LIMIT 1
+    `).get(topic)?.sequence
   }
 
   events({ after = 0, through = Number.MAX_SAFE_INTEGER, limit = 100, type, entity, provider } = {}) {

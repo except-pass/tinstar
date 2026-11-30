@@ -368,19 +368,20 @@ export function jiraStateObserver(config, issueIds, token, { fetchIssue = fetch,
     const samples = []
     for (let offset = 0; offset < issueIds.length; offset += 4) {
       if (signal?.aborted) return
-      const ids = issueIds.slice(offset, offset + 4)
-      const results = await Promise.all(ids.map(id => readJiraIssue(config, token, id, { includeStatus: true, fetchIssue, signal })))
-      for (const [index, result] of results.entries()) {
-        const issueId = ids[index]
+      const batch = await Promise.all(issueIds.slice(offset, offset + 4).map(async issueId => {
+        const result = await readJiraIssue(config, token, issueId, { includeStatus: true, fetchIssue, signal })
+        const measured = now()
         const id = `jira:ticket:${source.cloud_id}:${issueId}`
-        const exact = result.kind === 'tsw' && result.updated <= now().getTime()
-        samples.push({ id, topic: `tinstar.state.jira.ticket.${subjectToken(id)}`,
+        const exact = result.kind === 'tsw' && result.updated <= measured.getTime()
+        return { id, topic: `tinstar.state.jira.ticket.${subjectToken(id)}`,
           state: exact ? { status: result.status } : null, revision: exact ? result.updated : undefined,
-          evidence: { source_reference: { cloud_id: source.cloud_id, project_id: source.project_id, issue_id: issueId,
+          measuredAt: measured.toISOString(),
+          evidence: { source_reference: { cloud_id: source.cloud_id, project_id: source.project_id, issue_id: issueId, read_at: measured.toISOString(),
             ...(exact ? { issue_key: result.key, updated_at: new Date(result.updated).toISOString() } : {}) },
           confidence_basis: exact ? 'exact authenticated Jira issue read' : 'Jira issue status unavailable' },
-        })
-      }
+        }
+      }))
+      samples.push(...batch)
     }
     if (signal?.aborted) return
     return recordStatePoll(journal, source, { startedAt, observedAt: now().toISOString(), samples,

@@ -60,7 +60,8 @@ export async function publishPage(journal, config, js, sequence, signal) {
     const selected = !config.eventTypes.size || config.eventTypes.has(event.event_type)
     if (event.source.mode !== 'fixture' && selected) {
       const kind = config.kind ?? 'fact'
-      const frame = kind === 'state' ? event.stateObservation : kind === 'inbox' ? event.inboxDelivery
+      const state = event.stateObservation
+      const frame = kind === 'state' ? state && journal.latestLiveStateSequence(state.topic) === event.sequence && state : kind === 'inbox' ? event.inboxDelivery
         : !event.stateObservation && !event.inboxDelivery && { ...event, kind, topic: factTopic(event) }
       try {
         if (frame) await js.publish(frame.topic, Buffer.from(JSON.stringify(frame)), {

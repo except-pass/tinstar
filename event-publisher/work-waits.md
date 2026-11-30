@@ -20,7 +20,7 @@ boolean, finite number, or string without type coercion.
 | Guardian online | `tinstar.state.guardian.<canonical-device-id>` | `{"field":"online","equals":true}` |
 | Another Jira card Done | `tinstar.state.jira.ticket.<encoded-issue-id>` | `{"field":"status","equals":"Done"}` |
 | A component deployed in PROD | `tinstar.state.deployment.cmsandbox.prod.<component>` | `{"field":"revision","equals":"<exact-runtime-revision>"}` |
-| An exact repository release | `tinstar.state.release.cmsandbox.prod` | `{"field":"revision","equals":"<tag-commit-sha>"}` |
+| An exact repository release | `tinstar.state.release.cmsandbox.prod` | `{"field":"publishedRevision","equals":"<tag-commit-sha>"}` |
 
 Use the existing canonical Jira ticket identity `jira:ticket:<cloud-id>:<immutable-issue-id>`
 for the Jira subject token, encoded as base64url. For a deployment wait use the
