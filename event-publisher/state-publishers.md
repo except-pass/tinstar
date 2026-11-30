@@ -10,7 +10,7 @@ source exports and service credentials outside the checkout.
 | --- | --- | --- | --- |
 | Jira issue | 60 seconds | `tinstar.state.jira.ticket.<encoded-id>` | `status` |
 | Lab Guardian | 10 minutes | `tinstar.state.guardian.<serial>` | `online` |
-| cmsandbox release | 90 seconds | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
+| cmsandbox release (latest version tag) | 90 seconds | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
 
@@ -77,6 +77,11 @@ ambiguous or stale data stays unknown. Confirm current equipment state before ac
 ```
 
 `cmsandboxReleaseState` extends the existing [tag observer](README.md#observe-cmsandbox-production-tags).
+The shared release subject reports the latest published release only while its
+version is the latest observed tag and its exact publication is verified. As
+soon as the publisher observes a higher version tag, that tag supersedes the
+previous state, even before it has a GitHub Release. A newly registered wait for
+the older release stays pending.
 `tagged` means the exact version tag is available. `published` adds a fresh,
 matching GitHub Release record whose native publication block identifies the
 exact commit with a snapshot timestamp at or before publication. This exposes

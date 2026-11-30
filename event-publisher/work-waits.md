@@ -20,13 +20,16 @@ boolean, finite number, or string without type coercion.
 | Guardian online | `tinstar.state.guardian.<canonical-device-id>` | `{"field":"online","equals":true}` |
 | Another Jira card Done | `tinstar.state.jira.ticket.<encoded-issue-id>` | `{"field":"status","equals":"Done"}` |
 | A component deployed in PROD | `tinstar.state.deployment.cmsandbox.prod.<component>` | `{"field":"revision","equals":"<exact-runtime-revision>"}` |
-| An exact repository release | `tinstar.state.release.cmsandbox.prod` | `{"field":"publishedRevision","equals":"<tag-commit-sha>"}` |
+| The latest published release at an exact SHA | `tinstar.state.release.cmsandbox.prod` | `{"field":"publishedRevision","equals":"<tag-commit-sha>"}` |
 
 Use the existing canonical Jira ticket identity `jira:ticket:<cloud-id>:<immutable-issue-id>`
 for the Jira subject token, encoded as base64url. For a deployment wait use the
 exact runtime revision or artifact digest reported by the named component's
-[state publisher](state-publishers.md). Exact-release waits stay pending while
-the Release record lacks commit-specific publication evidence.
+[state publisher](state-publishers.md). An exact-release wait matches only while the
+release is the latest observed version tag and its publication is verified at
+the requested SHA. Once the publisher observes a higher version tag, a newly
+registered wait for the older release will stay pending, even if the higher tag
+has yet to be published.
 
 The coordinator keeps the latest observation for each subject. Publishers send
 periodic `tinstar.state.v1` messages with `kind: "state"`, exact `topic`, stable
