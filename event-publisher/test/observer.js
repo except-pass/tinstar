@@ -10,7 +10,9 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { encode } from '@toon-format/toon'
 import { entityId, fleetPullRequests, observeHome, parseTasks, parseWorkers, sourcesFor } from '../firstmate.js'
+import { jiraConfig, jiraStateSource } from '../jira.js'
 import { Journal } from '../journal.js'
+import { lifecycleSources } from '../lifecycle.js'
 
 const exec = promisify(execFile)
 const cli = fileURLToPath(new URL('../events', import.meta.url))
@@ -198,6 +200,26 @@ test('CLI rejects oversized intervals and JSON source health output', async () =
   }
   await rejects(exec(cli, ['sources', '--json']),
     error => error.code === 2 && /--json is unsupported for sources/.test(error.stderr))
+})
+
+test('state and lifecycle sources do not hide unconnected webhook and inventory coverage', async t => {
+  const path = join(await temp(t), 'journal.sqlite')
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  const jira = jiraConfig({ site: 'https://example.atlassian.net', cloudId: 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa',
+    projectId: '10001', webhook: false })
+  journal.registerSources([jiraStateSource(jira), ...lifecycleSources(home)])
+  const { stdout } = await exec(cli, ['sources', '--db', path])
+  match(stdout, /jira:cloud:.*:state \[live\] pending/)
+  match(stdout, /worker-lifecycle \[fixture\] pending/)
+  for (const source of ['jira:ticket', 'firstmate:task', 'firstmate:worker']) {
+    ok(stdout.includes(`${source} unconnected`))
+  }
+  journal.registerSources([jira.source, tasks, workers])
+  const { stdout: withLegacy } = await exec(cli, ['sources', '--db', path])
+  for (const source of ['jira:ticket', 'firstmate:task', 'firstmate:worker']) {
+    equal(withLegacy.includes(`${source} unconnected`), false)
+  }
 })
 
 test('fleet PR links rebaseline silently after a coverage gap', async t => {

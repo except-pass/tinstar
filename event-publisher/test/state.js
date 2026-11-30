@@ -197,10 +197,10 @@ test('tag publication and authoritative runtime identity are independent exact s
   equal(stateEvents(journal).at(-1).stateObservation.state.tag, 'v3.3.0')
   now += 100
   higherTag = []
-  await observe(journal)
+  equal(await observe(journal), false)
   equal(stateEvents(journal).at(-1).stateObservation.state, null)
   now += 100
-  await observe(journal)
+  equal(await observe(journal), true)
   equal(stateEvents(journal).at(-1).stateObservation.state.publishedRevision, sha)
   now = baseTime + 120_000
   releaseBody = body

@@ -277,14 +277,14 @@ function publishedSources(journal) {
   const sources = journal.sources().filter(source =>
     source.health !== 'deconfigured' || ![githubSource.source_id, tagSource.source_id].includes(source.source_id))
   const defaults = [
-    { source_id: 'firstmate:task', type: 'task', coverage: 'configured active backlogs' },
-    { source_id: 'firstmate:worker', type: 'worker', coverage: 'configured local worker incarnations' },
-    { source_id: 'jira:ticket', type: 'ticket', coverage: 'signed project webhooks' },
-    githubSource, tagSource, deploymentSource,
+    [{ source_id: 'firstmate:task', type: 'task', coverage: 'configured active backlogs' }, 'active-backlog'],
+    [{ source_id: 'firstmate:worker', type: 'worker', coverage: 'configured local worker incarnations' }, 'local-worker-incarnations'],
+    [{ source_id: 'jira:ticket', type: 'ticket', coverage: 'signed project webhooks' }, 'signed-project-webhooks'],
+    [githubSource], [tagSource], [deploymentSource],
   ]
-  for (const source of defaults) {
-    const present = sources.some(current => source.type === 'deployment'
-      ? current.source_id === source.source_id : current.type === source.type)
+  for (const [source, coverage] of defaults) {
+    const present = sources.some(current => current.source_id === source.source_id ||
+      (coverage !== undefined && current.type === source.type && current.coverage === coverage))
     if (!present) {
       sources.push({ ...source, mode: null, health: 'unconnected', reason: 'observer is not configured' })
     }

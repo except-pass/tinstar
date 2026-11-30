@@ -145,6 +145,7 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     if (signal?.aborted) return
     const accepted = journal.recordReleaseTags({ startedAt, observedAt: now().toISOString(), tags, reason })
     const target = journal.nextReleaseTagEvidence(now().toISOString())
+    let healthy = accepted
     if (publishState) {
       const candidate = accepted ? journal.latestReleaseTag() : null
       const latest = candidate?.missing === 0 ? candidate : null
@@ -156,7 +157,7 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       const published = latest && publishedRevision(release, latest, catalogAt, observedAt)
       const state = latest && { tag: latest.tag, revision: latest.sha, status: published ? 'published' : 'tagged',
         ...(published ? { publishedRevision: published } : {}) }
-      recordStatePoll(journal, releaseStateSource, { startedAt, observedAt,
+      const stateAccepted = recordStatePoll(journal, releaseStateSource, { startedAt, observedAt,
         maxAgeMs: published ? publicationMaxAgeMs : 3 * tagInterval * 1000,
         reason: !latest ? reason ?? (candidate ? 'highest version tag is unconfirmed missing' : 'no current release version could be verified')
           : published ? null : 'exact release publication revision is unverified',
@@ -166,13 +167,14 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
             ...(published ? { catalog_observed_at: catalogAt, published_at: release.github.publishedAt, release_url: release.github.url } : {}) },
           confidence_basis: published ? 'native GitHub Release publication and exact version tag' : latest ? 'GitHub version tag inventory' : 'unknown' } }],
       })
-      if (target && target.tag === latest?.tag) return finishEvidence(target, data, signal, journal, accepted)
+      healthy = accepted && stateAccepted
+      if (target && target.tag === latest?.tag) return finishEvidence(target, data, signal, journal, healthy)
     }
-    if (!target) return accepted
-    return finishEvidence(target, await readRelease(target.tag, signal), signal, journal, accepted)
+    if (!target) return healthy
+    return finishEvidence(target, await readRelease(target.tag, signal), signal, journal, healthy)
   }
 
-  function finishEvidence(target, data, signal, journal, accepted) {
+  function finishEvidence(target, data, signal, journal, healthy) {
     if (signal?.aborted) return
     const detail = releaseEvidence(data, target)
     const complete = detail && Object.values(detail).every(group => group.coverage === 'complete') &&
@@ -180,6 +182,6 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     const observedAt = now()
     journal.recordReleaseTagEvidence(target, detail, observedAt.toISOString(),
       new Date(observedAt.getTime() + (complete ? 3600 : tagInterval) * 1000).toISOString())
-    return accepted
+    return healthy
   }
 }
