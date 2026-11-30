@@ -1048,7 +1048,7 @@ export class JiraWork extends JiraClient {
     const operation = `mate-${digest(operation_id)}`
     const requireOwner = (current: JiraWorkCard) => {
       if (!current.owner) {
-        throw new JiraWorkInputError(`Set Owner first, or use the authorized create_work tool to create a request on your own card with Owner=${actor}`)
+        throw new JiraWorkInputError('Set Owner first')
       }
       if (current.owner !== actor) throw new JiraWorkInputError('You may only submit questions or change blockers on a card you own')
     }
