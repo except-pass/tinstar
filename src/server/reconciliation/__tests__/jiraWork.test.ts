@@ -1033,8 +1033,8 @@ it.each([
 
 it('links a running worker from a remote backlog record and leaves undeclared work unlinked', async () => {
   const f = await fixture(tswProjectId)
-  const key = 'TSW-987654321', id = '987654321', home = '/fixture/remote-crew'
-  const unlinkedKey = 'TSW-987654322', unlinkedId = '987654322'
+  const key = 'TSW-70001', id = '987654321', home = '/fixture/remote-crew'
+  const unlinkedKey = 'TSW-70002', unlinkedId = '987654322'
   f.issues.set(id, f.make(id, key, tswProjectId, { status: { name: 'In Progress' }, [config.fields.owner]: { value: 'Firstmate' } }))
   f.issues.set(unlinkedId, f.make(unlinkedId, unlinkedKey, tswProjectId, { status: { name: 'In Progress' }, [config.fields.owner]: { value: 'Firstmate' } }))
   const file = join(f.root, 'remote-snapshot.json')
