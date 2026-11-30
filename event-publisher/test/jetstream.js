@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { publishPage, readRelayConfig } from '../jetstream.js'
 import { Journal, RelayCheckpointError } from '../journal.js'
+import { recordStatePoll } from '../state.js'
 
 const observedAt = '2026-11-24T20:00:00.000Z'
 const source = { provider: 'jira', source_id: 'jira:cloud:test:project:123' }
@@ -126,11 +127,53 @@ test('relay config uses an explicit event selection and credential-free server U
   await rejects(readRelayConfig(path), /exact journal event types/)
   const { eventTypes, ...base } = fields
   for (const kind of ['state', 'inbox']) {
-    await writeFile(path, JSON.stringify({ ...base, kind }))
-    deepEqual(await readRelayConfig(path), { ...base, kind })
+    const selected = kind === 'state' ? { subjectPrefixes: ['tinstar.state.guardian'] } : {}
+    await writeFile(path, JSON.stringify({ ...base, kind, ...selected }))
+    deepEqual(await readRelayConfig(path), { ...base, kind, ...selected })
     await writeFile(path, JSON.stringify({ ...base, kind, eventTypes }))
     await rejects(readRelayConfig(path), /only supported by fact relays/)
   }
+  for (const subjectPrefixes of [undefined, [], ['tinstar.state.guardian.>'], ['tinstar.state..guardian'], ['tinstar.fact']]) {
+    await writeFile(path, JSON.stringify({ ...base, kind: 'state', subjectPrefixes }))
+    await rejects(readRelayConfig(path), /literal tinstar.state subject prefixes/)
+  }
+  await writeFile(path, JSON.stringify({ ...base, kind: 'inbox', subjectPrefixes: ['tinstar.state.guardian'] }))
+  await rejects(readRelayConfig(path), /only supported by state relays/)
   await writeFile(path, JSON.stringify({ ...fields, server: 'nats://user:password@127.0.0.1:4222' }))
   await rejects(readRelayConfig(path), /without credentials/)
+})
+
+test('a scoped state relay skips other sources and checkpoints the shared journal', async t => {
+  const dir = await tempDirectory(t)
+  const journal = new Journal(join(dir, 'journal.sqlite'))
+  t.after(() => journal.close())
+  const path = join(dir, 'relay.json')
+  const prefix = 'tinstar.state.guardian'
+  const relayFields = { name: 'scoped-state', stream: 'TEST_STATES', server: 'nats://127.0.0.1:4222',
+    kind: 'state', subjectPrefixes: [prefix, 'tinstar.state.release.example'] }
+  await writeFile(path, JSON.stringify(relayFields))
+  const relay = await readRelayConfig(path)
+  const inputs = [
+    ['jira', 'tinstar.state.jira.ticket.fixture'],
+    ['guardian-peer', prefix + '-peer.device'],
+    ['guardian', prefix + '.device'],
+    ['release', 'tinstar.state.release.example'],
+    ['deployment', 'tinstar.state.deployment.example'],
+  ]
+  for (const [type, topic] of inputs) {
+    const publisher = { source_id: type, provider: 'fixture', type, mode: 'live', home_path: null }
+    journal.registerSources([publisher])
+    recordStatePoll(journal, publisher, { startedAt: observedAt, observedAt, maxAgeMs: 1000,
+      samples: [{ id: type, topic, state: { ready: true }, evidence: {} }] })
+  }
+  const published = []
+  const permitted = [inputs[2][1], inputs[3][1]]
+  const publish = async (topic, bytes) => {
+    if (!permitted.includes(topic)) throw new Error('broker denied publication')
+    published.push([topic, JSON.parse(bytes).state])
+  }
+  const cursor = await publishPage(journal, relay, { publish }, journal.registerRelay(relay), signal)
+  deepEqual(published, permitted.map(topic => [topic, { ready: true }]))
+  equal(cursor, inputs.length)
+  equal(journal.registerRelay(relay), inputs.length)
 })

@@ -64,7 +64,8 @@ test('Jira reiterates exact authenticated state and retains its revision across 
   match(states[0].topic, /^tinstar\.state\.jira\.ticket\./)
 
   const relayConfig = join(root, 'relay.json')
-  await writeFile(relayConfig, JSON.stringify({ name: 'state-proof', stream: 'TINSTAR_STATES', kind: 'state', server: 'nats://localhost:4222' }))
+  await writeFile(relayConfig, JSON.stringify({ name: 'state-proof', stream: 'TINSTAR_STATES', kind: 'state',
+    server: 'nats://localhost:4222', subjectPrefixes: ['tinstar.state.jira'] }))
   const relay = await readRelayConfig(relayConfig)
   const frames = []
   await publishPage(journal, relay, { publish: async (topic, data, options) => frames.push({ topic, frame: JSON.parse(data), options }) },

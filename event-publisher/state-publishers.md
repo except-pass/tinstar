@@ -81,7 +81,9 @@ The shared release subject reports the latest published release only while its
 version is the latest observed tag and its exact publication is verified. As
 soon as the publisher observes a higher version tag, that tag supersedes the
 previous state, even before it has a GitHub Release. A newly registered wait for
-the older release stays pending.
+a superseded release can still match until the coordinator receives the
+invalidating observation or its cached release state expires, whichever comes
+first. The same window applies when the latest tag moves or is unconfirmed missing.
 `tagged` means the exact version tag is available. `published` adds a fresh,
 matching GitHub Release record whose native publication block identifies the
 exact commit with a snapshot timestamp at or before publication. This exposes
@@ -155,9 +157,17 @@ or [Mate inbox](subscribers.md#broker-and-bridge-setup) subjects.
   "name": "state-publisher",
   "kind": "state",
   "stream": "TINSTAR_STATES",
+  "subjectPrefixes": ["tinstar.state.guardian"],
   "server": "nats://127.0.0.1:4222"
 }
 ```
+
+Every state relay requires a nonempty `subjectPrefixes` list of literal
+`tinstar.state` prefixes. A prefix selects its exact subject and descendants at
+dot boundaries. Match the list to the credential's broker publish permissions,
+which the broker enforces. The relay advances its journal cursor past
+out-of-scope observations. Use a new relay name if a broader selection needs to
+replay observations the old cursor skipped.
 
 Use `"kind": "inbox"`, its own name, and `"stream": "TINSTAR_INBOX"` for lifecycle
 notices. Grant that relay publish access only to enrolled `inbox.mate.<mate>`

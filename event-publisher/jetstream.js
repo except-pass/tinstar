@@ -5,6 +5,7 @@ import { connect, nkeyAuthenticator } from '@nats-io/transport-node'
 
 export const natsName = /^[a-zA-Z0-9_-]+$/
 const eventTypePattern = /^[a-z0-9_]+(?:\.[a-z0-9_]+)+$/
+const statePrefixPattern = /^tinstar\.state(?:\.[A-Za-z0-9_-]+)*$/
 const pageSize = 100
 
 export class RelayConfigurationError extends Error {}
@@ -33,7 +34,7 @@ export async function readRelayConfig(path) {
   } catch {
     throw new RelayConfigurationError('cannot read the JetStream relay configuration as JSON')
   }
-  const { name, server, stream, eventTypes, kind = 'fact' } = config ?? {}
+  const { name, server, stream, eventTypes, subjectPrefixes, kind = 'fact' } = config ?? {}
   if (typeof name !== 'string' || !natsName.test(name) || typeof stream !== 'string' || !natsName.test(stream)) {
     throw new RelayConfigurationError('name and stream must use letters, digits, hyphens or underscores')
   }
@@ -47,6 +48,16 @@ export async function readRelayConfig(path) {
   }
   if (kind !== 'fact' && eventTypes !== undefined) {
     throw new RelayConfigurationError('eventTypes is only supported by fact relays')
+  }
+  if (kind === 'state') {
+    if (!Array.isArray(subjectPrefixes) || !subjectPrefixes.length ||
+        subjectPrefixes.some(prefix => typeof prefix !== 'string' || !statePrefixPattern.test(prefix))) {
+      throw new RelayConfigurationError('subjectPrefixes must list literal tinstar.state subject prefixes')
+    }
+    return { name, server, stream, kind, subjectPrefixes }
+  }
+  if (subjectPrefixes !== undefined) {
+    throw new RelayConfigurationError('subjectPrefixes is only supported by state relays')
   }
   return { name, server, stream, ...(kind === 'fact' ? { eventTypes: new Set(eventTypes) } : { kind }) }
 }
@@ -63,7 +74,10 @@ export async function publishPage(journal, config, js, sequence, signal) {
     let ackAt = null
     if (event.source.mode !== 'fixture') {
       const state = event.stateObservation
-      const frame = kind === 'state' ? state && journal.latestLiveStateSequence(state.topic) === event.sequence && state : kind === 'inbox' ? event.inboxDelivery
+      const frame = kind === 'state' ? state &&
+        config.subjectPrefixes.some(prefix => state.topic === prefix || state.topic.startsWith(prefix + '.')) &&
+        journal.latestLiveStateSequence(state.topic) === event.sequence && state
+        : kind === 'inbox' ? event.inboxDelivery
         : config.eventTypes.has(event.event_type) && !event.stateObservation && !event.inboxDelivery && { ...event, kind, topic: factTopic(event) }
       try {
         if (frame) await js.publish(frame.topic, Buffer.from(JSON.stringify(frame)), {
