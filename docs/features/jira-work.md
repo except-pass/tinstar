@@ -104,7 +104,7 @@ for how Tin Star groups notes and verifies heads.
 
 ## First Mate status sync
 
-The worker-link coordinator accepts fresh, complete snapshots from the configured files and uses fleet labels for Jira attribution. The [canonical Jira dispatch line](../notion-worker-links.md#coordinator-adapter) binds the task to the issue. If the task and backlog copies name different TSW issues, both keys are excluded from event-driven writes. In Progress requires affirmative current activity for the exact worker attempt. Ready for Review starts from In Progress and uses the existing exact-head review gate. With `yolo` off, Submit for Review requires the exact Jira assignee William Gathright and a current coordinator merge note for the verified PR and full head SHA. The coordinator appends one note per ticket, canonical PR and exact head in the current review cycle, crediting the publishing mates known at the time in the standard attribution footer. Later equivalent publications remain in their own work records. On a ticket already in Ready for Review, a verified replacement head can append a note without a transition or assignment change. This also applies when the current-cycle coordinator note contains only the PR URL. See [owner-ready request precedence](reconciliation-queue.md#owner-ready-by-repository) for how the bundle selects a note. If a previously recorded note is missing at submit, the coordinator leaves the ticket in place and audits that the note needs attention. An unavailable reviewer also blocks review. With `yolo` on, worker activity still governs whether the issue starts. Worker activity events include the spawn generation. A completion with an exact pull request can propose a release handoff. The same completion keeps its event ID when the worker leaves the snapshot and the backlog retains it. The CI monitor detail `checks green: PR merged (ci monitor ended)` is recognized verbatim.
+The worker-link coordinator accepts fresh, complete snapshots from the configured files and uses fleet labels for Jira attribution. The [canonical Jira dispatch line](../notion-worker-links.md#coordinator-adapter) binds the task to the issue. If the task and backlog copies name different TSW issues, both keys are excluded from event-driven writes. In Progress requires affirmative current activity for the exact worker attempt. Ready for Review starts from In Progress and uses the existing exact-head review gate. With `yolo` off, Submit for Review requires the exact Jira assignee William Gathright and a current coordinator merge note for the verified PR and full head SHA. The coordinator appends one note per ticket, canonical PR and exact head in the current review cycle, crediting the publishing mates known at the time in the standard attribution footer. Later equivalent publications remain in their own work records. On a ticket already in Ready for Review, a verified replacement head can append a note without a transition or assignment change. This also applies when the current-cycle coordinator note contains only the PR URL. See [owner-ready request precedence](reconciliation-queue.md#owner-ready-by-repository) for how the bundle selects a note. If a previously recorded note is missing at submit, the coordinator leaves the ticket in place and audits that the note needs attention. An unavailable reviewer also blocks review. With `yolo` on, worker activity still governs whether the issue starts. Worker activity events include the spawn generation.
 
 Exact-head worker publications must agree with the snapshot PR and full head
 SHA. Legacy checks-green publications can use the full snapshot SHA when the
@@ -122,37 +122,15 @@ npm run --silent worker-links:adapter -- --config-home DIR --audit-file FILE --c
 
 For the existing scheduled adapter, use `--tsw --apply --max-cards N` after pilot readback and replay. Apply accepts an integer limit from 1 to 5. Keep the audit and its adjacent `.tsw-state.json` checkpoint across invocations and preserve the coordinator's Jira receipts in its config root. Each confirmed step records the Jira history position and includes its audit evidence in the private audit file. The coordinator moves forward from the current Jira status. The operation ID includes the current Jira status and its recorded history version. The checkpoint suppresses replay of recently applied events after an intervening owner move, including reopening a completed card. The coordinator reads back an uncertain dispatch and can retry an unapplied step once with a derived attempt ID. After a definitive rejection, a later pass can replan the step with a derived attempt ID. The coordinator audits each attempt and records `rejected-cap-reached` at the three-attempt step limit. When readback confirms a transition landed with a missing note, the coordinator can continue the workflow and queues the note for repair under the persisted operation ID. Each apply pass selects up to `--max-cards` eligible repair records, oldest first, using an allowance separate from forward writes. Repair checks for the original note before posting. Each dispatched repair POST counts toward the three-attempt cap, including an unconfirmed POST. A failure before dispatch leaves the attempt count unchanged. The audit records successful repair or abandonment. If the issue identity has changed, or the pre-POST check finds the issue Canceled, the repair is abandoned. The adapter is Jira-only. An unfiltered apply requires `--tsw` so an ordinary invocation stays report-only.
 
-A keyed open `needs-decision [key=choose-window]: Which release window should we use?` report adds a D-question, assigns William Gathright and requests Decision through Jira's named transition. Use a keyed `blocked` report with `wait` and the same typed Block payload to declare an external wait:
+The coordinator moves work to In Progress or Ready for Review. A merge by itself
+does not move the card. Review uses the current worker's exact-head PR evidence.
 
-```text
-blocked [key=release-window]: wait {"blocker":{"type":"Event","target":"event:release-window","unblocks_when":"The release window opens."},"next_check_in":"2026-12-01"}
-```
-
-Use a new key for each new request and resolve the previous key when it closes. The coordinator routes one open side-state request per ticket at a time and records completed identities across worker respawns in its existing checkpoint. A plain blocked report cannot start a wait. A ticket already in Waiting For keeps its existing blocker and due date. Jira must offer the named transition from the current status.
-
-A linked completion that meets the same exact-head review criteria can move to
-Ready for Review. The owner uses Accept Final to move ordinary work to Done.
-
-For merged release work, use one visible Jira comment with these two lines.
-
-```text
-DEV proof PASSED: PR <GitHub PR URL> merged as <full merge SHA>. <DEV check result>
-Owed for PROD: <specific production check>
-```
-
-Use `FAILED` in the same format to record a failed DEV check. The SHA must match
-GitHub. A direct Jira comment is authorized when its author account ID matches
-the card's Owner in the optional `reconciliation.jira.ownerAccountIds` config
-map, keyed by exact Owner label. The Tin Star service account can also post the
-comment with caller attribution matching the card Owner. The
-coordinator checks the handoff during planning and again before invoking
-Release Ready from In Progress or Accept Review from Ready for Review.
-An invalid handoff leaves the card in place and produces
-`release-evidence-missing` in the private audit.
-
-The owner-run release workflow records the live revision and moves the card to
-Verify in Prod. The owner records the production check and moves the card to Done.
-Use Release Rejected if the release is dropped. Automatic requeue awaits a durable unlanded-cleanup disposition.
+The card owner runs acceptance and release through the existing Jira workflow.
+For ordinary work, the owner uses Accept Final after review. For release-bound
+work, the owner verifies DEV acceptance and the merged revision, moves the card
+to Waiting for Prod Release, and confirms the required revision is live before
+moving it to Verify in Prod. The owner records the passing production check
+before moving the card to Done.
 
 ## Local smoke check
 

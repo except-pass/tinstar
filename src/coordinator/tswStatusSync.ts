@@ -2,35 +2,30 @@ import { createHash, randomUUID } from 'node:crypto'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import type { SourceSnapshot } from '../server/reconciliation'
-import { JiraCommentBudgetExceeded, type JiraHistoryCursor, type JiraTrackedChange, type JiraWork, type JiraWorkCard } from '../server/reconciliation/jiraWork'
+import { type JiraHistoryCursor, type JiraTrackedChange, type JiraWork, type JiraWorkCard } from '../server/reconciliation/jiraWork'
 import { jiraTransitions, jiraTransitionDestination, JiraWorkInputError, type JiraEdit, type JiraTransition } from '../server/reconciliation/jiraWorkRules'
 import { acquireLock } from '../server/infra/lock'
-import { arbitrateTswEvents, collectTswEvents, isSideState, type StatusEvent } from './tswStatusEvents'
+import { arbitrateTswEvents, collectTswEvents, type StatusEvent } from './tswStatusEvents'
 
 type ReviewNote = Awaited<ReturnType<JiraWork['tswReviewNote']>>
-type ReleaseNoteRead = Awaited<ReturnType<JiraWork['tswReleaseNote']>>
-type ReleaseNote = NonNullable<ReleaseNoteRead>
 type Step = JiraTransition | JiraEdit
 type CardState = Pick<JiraWorkCard, 'status' | 'assignee_id' | 'owner'>
-type Pending = { eventId: string; target?: StatusEvent['target'] | 'Done'; input: Step; actor: string; before: CardState; releaseNote?: ReleaseNote; unconfirmed?: number; retry?: boolean; rejectedAttempts?: number }
+type Pending = { eventId: string; target?: StatusEvent['target']; input: Step; actor: string; before: CardState; unconfirmed?: number; retry?: boolean; rejectedAttempts?: number }
 type NoteRepair = { input: JiraTransition; actor: string; attempts: number; queuedAt?: number }
-type Checkpoint = { cardId: string; cursor: JiraHistoryCursor; eventId: string; target?: Pending['target']; completed: string[]; pending?: Pending; noteRepairs?: NoteRepair[]; statusVersion?: string; ownerStatusAt?: number | null; preserveAssignee?: boolean; rejectedSteps?: Record<string, number>; handledEvents?: string[]; appliedEvents?: string[]; reviewNotes?: string[]; decisionQuestions?: Record<string, string> }
+type Checkpoint = { cardId: string; cursor: JiraHistoryCursor; eventId: string; target?: Pending['target']; completed: string[]; pending?: Pending; noteRepairs?: NoteRepair[]; statusVersion?: string; ownerStatusAt?: number | null; preserveAssignee?: boolean; rejectedSteps?: Record<string, number>; handledEvents?: string[]; appliedEvents?: string[]; reviewNotes?: string[] }
 type StatusAudit = { provider: 'jira'; time: string; cardId: string | null; result: string; home?: string; task?: string; eventId?: string; operationId?: string; detail?: string; from?: string; target?: StatusEvent['target']; transitions?: JiraTransition['verb'][] }
 type Options = {
-  jira?: Pick<JiraWork, 'readTswCard' | 'statusHistory' | 'tswReviewNote' | 'tswReleaseNote' | 'edit' | 'transition' | 'findAssignableAccount' | 'repairTransitionAudit' | 'offersTransition' | 'writeDispatched' | 'hasTransitionAudit'>
+  jira?: Pick<JiraWork, 'readTswCard' | 'statusHistory' | 'tswReviewNote' | 'edit' | 'transition' | 'findAssignableAccount' | 'repairTransitionAudit' | 'writeDispatched'>
   apply: boolean; maxCards?: number; cards?: string[]; stateFile: string
   audit: (entry: StatusAudit) => Promise<void>
   now?: () => number
 }
 
 const linearVerbs = ['Fast-track', 'Queue', 'Start', 'Submit for Review'] as const
-const releaseStatus = 'Waiting for Prod Release'
-const protectedReleaseStatuses = ['Decision', 'Waiting For', 'Verify in Prod']
 const noteRepairLimit = 3
 const stepAttemptLimit = 3
 const reviewer = 'William Gathright'
 const isEdit = (step: Step): step is JiraEdit => 'kind' in step
-const isReleaseStep = (input: Step) => !isEdit(input) && (input.verb === 'Release Ready' || input.verb === 'Accept Review')
 function attemptId({ input, retry, rejectedAttempts = 0 }: Pending) {
   const id = rejectedAttempts ? `${input.operation_id}-attempt-${rejectedAttempts + 1}` : input.operation_id
   return retry ? `${id}-retry-1` : id
@@ -39,49 +34,12 @@ const transitionAttempt = (input: JiraTransition, operation_id: string): JiraTra
   ({ ...input, operation_id, evidence: input.evidence + `\nOperation: ${operation_id}` })
 const cardState = ({ status, assignee_id, owner }: JiraWorkCard): CardState => ({ status, assignee_id, owner })
 
-function planDecision(event: Extract<StatusEvent, { target: 'Decision' }>, card: JiraWorkCard, stagedId?: string): Step[] | string {
-  if (!card.decision_questions) return 'current-decision-questions-unreadable'
-  const base = { card_id: card.id }
-  const steps: Step[] = []
-  if (stagedId) {
-    const staged = card.decision_questions.find(item => item.id === stagedId)
-    if (staged?.question !== event.question || staged.answer !== undefined || card.assignee !== reviewer) return 'preserve-current-decision'
-  } else {
-    const used = new Set(card.decision_questions.map(item => item.id))
-    let index = 1
-    while (used.has(`D${index}`)) index++
-    steps.push({ ...base, kind: 'jira_edit', operation_id: 'edit-decision', assignee: reviewer,
-      ...(!card.owner && { owner: event.owner }), add_questions: [{ id: `D${index}`, question: event.question }] })
-  }
-  if (card.status !== event.target) steps.push({ ...base, verb: 'Request Decision', operation_id: 'decision', evidence: event.evidence })
-  return steps
-}
-
-function plan(event: StatusEvent, card: JiraWorkCard, existing: ReviewNote | undefined, recorded: boolean, stagedId?: string, releaseNote?: ReleaseNote): Step[] | string {
+function plan(event: StatusEvent, card: JiraWorkCard, existing: ReviewNote | undefined, recorded: boolean): Step[] | string {
   if (['Done', 'Canceled'].includes(card.status)) return 'terminal-card'
-  if (event.target === 'Decision') return planDecision(event, card, stagedId)
-  if (event.target === 'Waiting For') {
-    if (card.status === event.target) return 'already-at-target'
-    if (card.blocker === undefined) return 'current-blocker-unreadable'
-    if (card.blocker && !isDeepStrictEqual(card.blocker, event.blocker)) return 'preserve-current-blocker'
-    return [
-      ...(!card.owner ? [{ card_id: card.id, kind: 'jira_edit' as const, operation_id: 'edit-owner', owner: event.owner }] : []),
-      { card_id: card.id, operation_id: 'waiting-for', verb: 'Block', blocker: event.blocker, next_check_in: event.next_check_in, evidence: event.evidence },
-    ]
-  }
   const review = card.status === 'Ready for Review'
   const replacement = review && event.target === 'Ready for Review' && !!event.head &&
     existing?.current !== undefined && existing.current !== event.head
   if (card.status === event.target && !replacement) return 'already-at-target'
-  if (event.target === releaseStatus) {
-    if (protectedReleaseStatuses.includes(card.status)) return 'preserve-current-status'
-    if (card.blocker === undefined) return 'current-blocker-unreadable'
-    if (card.blocker) return 'preserve-current-blocker'
-    if (!releaseNote) return 'release-evidence-missing'
-    if (card.status !== 'In Progress' && !review) return 'preserve-current-status'
-    return [{ card_id: card.id, operation_id: 'waiting-for-prod-release', verb: review ? 'Accept Review' : 'Release Ready',
-      evidence: `${event.evidence}\nMerge SHA: ${releaseNote.sha}\nDEV acceptance and owed PROD check: ${card.url}?focusedCommentId=${releaseNote.id}` }]
-  }
   if (event.target === 'Ready for Review') {
     if (!event.head) return 'review-head-unverified'
     if (existing?.current !== event.head && (recorded || existing?.heads.has(event.head))) return 'review-note-needs-attention'
@@ -254,10 +212,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
       }
     }
     for (const [key, checkpoint] of Object.entries(state)) {
-      const input = checkpoint.pending?.input
-      const target = checkpoint.pending?.target
-      if (!events.has(key) && input && (target === 'Done' || isSideState(target) || isReleaseStep(input) ||
-          linearVerbs.some(verb => !isEdit(input) && input.verb === verb))) events.set(key, [])
+      if (!events.has(key) && checkpoint.pending) events.set(key, [])
     }
     for (const [key, subjects] of events) {
       const candidates = subjects.flat()
@@ -275,16 +230,11 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
         if (previous && previous.cardId !== card.id) { await log('issue-identity-changed'); continue }
         let history = await jira.statusHistory(card.id, previous?.cursor)
         let checkpoint: Checkpoint = previous ?? { cardId: card.id, cursor: history.cursor, eventId, completed: [] }
-        const stagedQuestions = { ...checkpoint.decisionQuestions }
-        const previousTarget = () => checkpoint.target ?? candidates.find(candidate => candidate.id === checkpoint.eventId)?.target ??
-          (checkpoint.pending?.eventId === checkpoint.eventId ? checkpoint.pending?.target : undefined)
         const pendingAtStart = checkpoint.pending
-        if (history.changes.length && (!pendingAtStart || !confirms(pendingAtStart, card, history.changes) ||
-          isSideState(pendingAtStart.target) && !await jira.writeDispatched(pendingAtStart.actor, attemptId(pendingAtStart)))) {
+        if (history.changes.length && (!pendingAtStart || !confirms(pendingAtStart, card, history.changes))) {
           const { pending, ...prior } = checkpoint
           const handledEvents = new Set(prior.handledEvents)
-          const priorTarget = previousTarget()
-          if (prior.completed.length && priorTarget !== 'In Progress' && !isSideState(priorTarget) && !stagedQuestions[prior.eventId]) handledEvents.add(prior.eventId)
+          if (prior.completed.length && prior.target === 'Ready for Review') handledEvents.add(prior.eventId)
           const override = lastAttemptEndingChange(history.changes)
           const ownerStatusAt = override ? override.occurredAt : prior.ownerStatusAt
           if (override) {
@@ -293,43 +243,15 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
                   candidate.spawnedAt === undefined && (!previous || candidate.id === prior.eventId)) handledEvents.add(candidate.id)
             }
           }
-          if (pending) {
-            const { input } = pending
-            const target = pending.target ?? candidates.find(candidate => candidate.id === pending.eventId)?.target ??
-              (!isEdit(input) && input.verb === 'Start' ? 'In Progress' : undefined)
-            if (!isEdit(input) && (input.verb === 'Block' || input.verb === 'Request Decision')) {
-              const change = history.changes.find(change => change.field === 'status')
-              if (change?.byService && change.from === pending.before.status && change.to === jiraTransitionDestination(input) &&
-                await jira.hasTransitionAudit(transitionAttempt(input, attemptId(pending)), pending.actor)) {
-                handledEvents.add(pending.eventId)
-              }
-            } else if (isEdit(input) && target === 'Decision') {
-              const question = input.add_questions?.[0]
-              if (question && card.decision_questions?.some(item => item.id === question.id && item.question === question.question) &&
-                await jira.writeDispatched(pending.actor, attemptId(pending))) {
-                stagedQuestions[pending.eventId] = question.id
-              }
-            } else if (target !== 'Waiting For' && target !== 'In Progress') {
-              handledEvents.add(pending.eventId)
-            }
-          }
+          if (pending?.target === 'Ready for Review') handledEvents.add(pending.eventId)
           checkpoint = { ...prior, cursor: history.cursor, statusVersion: statusVersion(history.changes, prior.statusVersion),
             ownerStatusAt, preserveAssignee: prior.preserveAssignee || history.changes.some(change => change.field === 'assignee'),
-            handledEvents: [...handledEvents], decisionQuestions: stagedQuestions }
+            handledEvents: [...handledEvents] }
           history = { ...history, changes: [] }
           if (apply) await save(key, checkpoint)
         }
 
-        const releaseEvidence = async (candidate: StatusEvent, current: JiraWorkCard, recheck = false): Promise<ReleaseNoteRead> => {
-          if (candidate.target !== releaseStatus || current.blocker !== null ||
-              [...protectedReleaseStatuses, releaseStatus, 'Done', 'Canceled'].includes(current.status)) return
-          // A DEV handoff from before a status override cannot authorize a new move.
-          const after = checkpoint.ownerStatusAt === null ? Infinity : checkpoint.ownerStatusAt ?? -Infinity
-          return jira.tswReleaseNote(current.id, candidate.pull, after, current.owner, recheck)
-        }
-
         let resumed = false
-        const heldReleases = new Map<string, string>()
         // A resumed operation may confirm its original write. If a newer source
         // event arrived, it may not issue the older operation's mutation.
         const execute = async (pending: Pending): Promise<boolean> => {
@@ -344,8 +266,6 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           const expected = { ...cardState(card), updated_at: card.updated_at, id: card.id, key: card.key }
           const starting = !isEdit(input) && input.verb === 'Start'
           const submitting = !isEdit(input) && input.verb === 'Submit for Review'
-          // Old checkpoints may confirm a dispatched completion, but cannot dispatch it.
-          const legacyCompletion = pending.target === 'Done' || !isEdit(input) && jiraTransitionDestination(input) === 'Done'
           const reviewerId = submitting && !alreadyChanged && event?.id === pending.eventId
             ? await jira.findAssignableAccount(card.id, reviewer) : null
           let reviewerBlocked = false
@@ -356,6 +276,14 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
             const { pending: _pending, ...prior } = checkpoint
             checkpoint = prior
             await save(key, checkpoint)
+          }
+          const allowedStep = isEdit(input)
+            ? !input.add_questions && !input.answers && input.blocker === undefined
+            : linearVerbs.some(verb => input.verb === verb)
+          if (!allowedStep || pending.target !== undefined && pending.target !== 'In Progress' && pending.target !== 'Ready for Review') {
+            await dropPending()
+            await log('obsolete-coordinator-step', operation_id)
+            return true
           }
           if (starting && !liveStart() && !await jira.writeDispatched(actor, operation_id)) {
             await dropPending()
@@ -369,7 +297,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               missingEvidence = 'start-worker-evidence-missing'
               throw new JiraWorkInputError('Start requires current activity for the linked worker')
             }
-            if (legacyCompletion || alreadyChanged || !event || pending.eventId !== event.id || !sourceIsCurrent() ||
+            if (alreadyChanged || !event || pending.eventId !== event.id || !sourceIsCurrent() ||
               ['Done', 'Canceled'].includes(current.status) || !cardIsCurrent(current)) {
               throw new JiraWorkInputError('TSW source or Jira ticket changed before the planned write')
             }
@@ -382,28 +310,6 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               missingEvidence = 'review-note-needs-attention'
               throw new JiraWorkInputError('The current exact-head coordinator note needs attention')
             }
-            if (isReleaseStep(input)) {
-              missingEvidence = heldReleases.get(event.id)
-              const evidence = missingEvidence ? null : await releaseEvidence(event, current, true).catch(error => {
-                missingEvidence = error instanceof JiraCommentBudgetExceeded ? 'release-comment-budget-exhausted' : 'release-evidence-missing'
-                return null
-              })
-              if (!pending.releaseNote || !isDeepStrictEqual(evidence, pending.releaseNote)) {
-                missingEvidence ??= 'release-evidence-missing'
-                throw new JiraWorkInputError('Jira DEV acceptance and owed PROD check must still be visible')
-              }
-              const latest = await jira.readTswCard(key)
-              if (!cardIsCurrent(latest) || latest.blocker !== null || !sourceIsCurrent()) {
-                missingEvidence = 'release-card-or-source-changed'
-                throw new JiraWorkInputError('TSW source or Jira ticket changed during release evidence verification')
-              }
-            }
-            if (!isEdit(input) && input.verb === 'Request Decision' && event.target === 'Decision') {
-              const staged = current.decision_questions?.find(item => item.id === stagedQuestions[pending.eventId])
-              if (staged?.question !== event.question || staged.answer !== undefined || current.assignee !== reviewer) {
-                throw new JiraWorkInputError('The staged Jira decision or its assignee changed')
-              }
-            }
           }
           await log('write-planned', input.operation_id, 'evidence' in input ? input.evidence : undefined)
           const result = isEdit(input) ? await jira.edit(input, actor, guard) : await jira.transition(input, actor, guard, true)
@@ -411,16 +317,8 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           history = await jira.statusHistory(card.id, checkpoint.cursor)
           const outcome = result as { outcome: string; code?: string; message?: string; card_id?: string }
           if (missingEvidence) {
-            const release = isReleaseStep(input)
-            const undispatched = (starting || release) && !await jira.writeDispatched(actor, operation_id)
-            const canReselect = release && undispatched && !pending.retry && missingEvidence !== 'release-card-or-source-changed' &&
-              card.id === checkpoint.cardId && !history.changes.length && isDeepStrictEqual(cardState(card), pending.before) && sourceIsCurrent()
-            if (undispatched && (!release || !pending.retry)) await dropPending()
+            if (starting && !await jira.writeDispatched(actor, operation_id)) await dropPending()
             await log(missingEvidence, input.operation_id)
-            if (canReselect) {
-              heldReleases.set(pending.eventId, missingEvidence)
-              return true
-            }
             stopped = true
             return false
           }
@@ -435,29 +333,17 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           }
           const verified = outcome.outcome === 'saved' && !outcome.message
           const missingNote = !isEdit(input) && (outcome.code === 'unconfirmed' || outcome.outcome === 'saved' && !!outcome.message)
-          if ((verified || missingNote) && card.id === checkpoint.cardId && confirms(pending, card, history.changes) &&
-            (!isSideState(pending.target) || await jira.writeDispatched(actor, operation_id))) {
+          if ((verified || missingNote) && card.id === checkpoint.cardId && confirms(pending, card, history.changes)) {
             const { pending: _pending, ...prior } = checkpoint
             const appliedEvents = new Set(prior.appliedEvents)
-            const handledEvents = new Set(prior.handledEvents)
-            if (prior.eventId !== pending.eventId && prior.completed.length && !isSideState(previousTarget()) && !stagedQuestions[prior.eventId]) {
-              appliedEvents.add(prior.eventId)
-            }
+            if (prior.eventId !== pending.eventId && prior.completed.length && prior.target === 'Ready for Review') appliedEvents.add(prior.eventId)
             const target = pending.target ?? (event?.id === pending.eventId ? event.target : undefined)
-            if (card.status === target) {
-              if (isSideState(target)) {
-                if (target !== 'Waiting For' || !isEdit(original)) handledEvents.add(pending.eventId)
-              } else appliedEvents.add(pending.eventId)
-            }
-            const questionId = target === 'Decision' && isEdit(original) ? original.add_questions?.[0]?.id : undefined
-            if (questionId) stagedQuestions[pending.eventId] = questionId
+            if (card.status === target) appliedEvents.add(pending.eventId)
             if (missingNote) lastQueuedAt = Math.max(now(), lastQueuedAt + 1)
             checkpoint = { ...prior, cursor: history.cursor, eventId: pending.eventId, target,
               reviewNotes: isEdit(original) && /-edit-review$/.test(original.operation_id)
                 ? [...new Set([...prior.reviewNotes ?? [], pending.eventId])] : prior.reviewNotes,
               appliedEvents: [...appliedEvents].slice(-50),
-              handledEvents: [...handledEvents],
-              decisionQuestions: stagedQuestions,
               statusVersion: statusVersion(history.changes, prior.statusVersion),
               noteRepairs: missingNote ? [...(prior.noteRepairs ?? []), { input, actor, attempts: 0, queuedAt: lastQueuedAt }] : prior.noteRepairs,
               completed: [...(checkpoint.eventId === pending.eventId ? checkpoint.completed : []), original.operation_id] }
@@ -493,12 +379,6 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           return false
         }
 
-        const answered = new Set(Object.entries(stagedQuestions).flatMap(([id, questionId]) =>
-          card.decision_questions?.some(question => question.id === questionId && question.answer !== undefined) ? [id] : []))
-        if ([...answered].some(id => !checkpoint.handledEvents?.includes(id))) {
-          checkpoint = { ...checkpoint, handledEvents: [...new Set([...checkpoint.handledEvents ?? [], ...answered])] }
-          if (apply) await save(key, checkpoint)
-        }
         const handled = (id: string) => checkpoint.handledEvents?.includes(id) || checkpoint.appliedEvents?.includes(id)
         const remaining = (candidate: StatusEvent, steps: Step[]) => steps.filter(step => checkpoint.eventId !== candidate.id ||
           !checkpoint.completed.includes(identify(step, candidate, card.status, checkpoint.statusVersion).operation_id))
@@ -506,58 +386,18 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           const id = identify(step, candidate, card.status, checkpoint.statusVersion).operation_id
           return (checkpoint.rejectedSteps?.[id] ?? 0) >= stepAttemptLimit ? id : undefined
         }
-        const sideUnavailable = async (steps: Step[]) => {
-          const transition = steps.find((step): step is JiraTransition => !isEdit(step))
-          if (transition && !await jira.offersTransition(transition)) return 'side-state-transition-unavailable'
-        }
-        const releaseNotes = new Map<string, ReleaseNote>()
         const select = async () => {
-          releaseNotes.clear()
-          const eligible: StatusEvent[][] = []
-          for (const subject of subjects) {
-            const choices: StatusEvent[] = []
-            for (const candidate of subject) {
-              let reason: string | undefined
-              let operationId: string | undefined
-              if (handled(candidate.id) || supersededStart(candidate, checkpoint.ownerStatusAt)) {
-                reason = 'event-already-applied'
-              } else if (candidate.target === releaseStatus) {
-                if (heldReleases.has(candidate.id)) continue
-                try {
-                  const note = await releaseEvidence(candidate, card)
-                  const proposed = plan(candidate, card, undefined, false, undefined, note ?? undefined)
-                  if (typeof proposed === 'string') reason = proposed
-                  else if (note) releaseNotes.set(candidate.id, note)
-                } catch (error) {
-                  reason = error instanceof JiraCommentBudgetExceeded ? 'release-comment-budget-exhausted' : 'release-evidence-missing'
-                }
-              } else if (isSideState(candidate.target)) {
-                const proposed = plan(candidate, card, undefined, false, stagedQuestions[candidate.id])
-                if (typeof proposed === 'string') {
-                  reason = proposed
-                } else {
-                  const steps = remaining(candidate, proposed)
-                  const [next] = steps
-                  operationId = next && capped(candidate, next)
-                  reason = !next ? 'event-already-applied' : operationId ? 'rejected-cap-reached' : await sideUnavailable(steps)
-                }
-              }
-              if (reason) {
-                if (candidate.target === releaseStatus && (reason === 'release-evidence-missing' || reason === 'release-comment-budget-exhausted')) {
-                  heldReleases.set(candidate.id, reason)
-                }
-                await audit(key, reason, { home: candidate.home, task: candidate.task, eventId: candidate.id, operationId })
-              } else {
-                choices.push(candidate)
-              }
+          const eligible = subjects.map(subject => subject.filter(candidate =>
+            !handled(candidate.id) && !supersededStart(candidate, checkpoint.ownerStatusAt)))
+          for (const candidate of candidates) {
+            if (handled(candidate.id) || supersededStart(candidate, checkpoint.ownerStatusAt)) {
+              await audit(key, 'event-already-applied', { home: candidate.home, task: candidate.task, eventId: candidate.id })
             }
-            eligible.push(choices)
           }
           return arbitrate(key, eligible)
         }
         let selected = await select()
-        event = selected.find(candidate => candidate.id === checkpoint.pending?.eventId) ??
-          candidates.find(candidate => candidate.id === checkpoint.pending?.eventId && heldReleases.has(candidate.id)) ?? selected[0]
+        event = selected.find(candidate => candidate.id === checkpoint.pending?.eventId) ?? selected[0]
         eventId = event?.id ?? checkpoint.pending?.eventId ?? ''
 
         if (checkpoint.pending) {
@@ -567,8 +407,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           if (!await execute(checkpoint.pending)) continue
           selected = await select()
         }
-        candidatesLoop: for (let index = 0; index < selected.length; index++) {
-          const candidate = selected[index]!
+        for (const candidate of selected) {
           event = candidate
           eventId = candidate.id
           if (handled(eventId)) {
@@ -584,9 +423,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           }
           const recorded = checkpoint.reviewNotes?.includes(eventId) ||
             checkpoint.eventId === eventId && checkpoint.completed.some(operation => operation.endsWith('-edit-review'))
-          const stagedId = stagedQuestions[eventId]
-          const releaseNote = releaseNotes.get(eventId)
-          const proposed = plan(event, card, existing, !!recorded, stagedId, releaseNote)
+          const proposed = plan(event, card, existing, !!recorded)
           if (typeof proposed === 'string') {
             await log(proposed)
             continue
@@ -601,7 +438,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               continue
             }
           }
-          const cappedOperation = !isSideState(event.target) && capped(event, next)
+          const cappedOperation = capped(event, next)
           if (cappedOperation) {
             await log('rejected-cap-reached', cappedOperation)
             continue
@@ -613,7 +450,6 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
             break
           }
           if (!resumed) processed++
-          resumed = true
           for (const step of steps) {
             const input = identify(step, event, card.status, checkpoint.statusVersion)
             const rejectedAttempts = checkpoint.rejectedSteps?.[input.operation_id] ?? 0
@@ -622,16 +458,11 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               stopped = true
               break
             }
-            const pending = { eventId, target: event.target, input, actor: event.actor, before: cardState(card), releaseNote, rejectedAttempts }
+            const pending = { eventId, target: event.target, input, actor: event.actor, before: cardState(card), rejectedAttempts }
             checkpoint = { ...checkpoint, cursor: history.cursor, pending }
             history = { ...history, changes: [] }
             await save(key, checkpoint)
             if (!await execute(pending)) break
-            if (heldReleases.has(eventId)) {
-              selected = await select()
-              index = -1
-              continue candidatesLoop
-            }
           }
           break
         }

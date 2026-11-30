@@ -27,7 +27,6 @@ const config = {
   issueTypes: { Task: '10100', Epic: '10101' },
   fields: { owner: 'customfield_11001', decisions: 'customfield_11002', blockerType: 'customfield_11003', blockerTarget: 'customfield_11004', blockerCondition: 'customfield_11005' },
   blocksLinkTypeId: '10000',
-  ownerAccountIds: { 'Firstmate fleet': 'owner-account' },
 } satisfies JiraWorkConfig
 const roots: string[] = []
 const clients: Client[] = []
@@ -386,13 +385,8 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     }
     return { client, call, sources }
   }
-  const github = { onRead: () => {} }
-  const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher, undefined, async path => {
-    expect(path).toBe('/repos/fixture/project/pulls/123')
-    github.onRead()
-    return { merged: true, merge_commit_sha: fixtureMerge }
-  })
-  return { root, connect, make, requests, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, github,
+  const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
+  return { root, connect, make, requests, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access,
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
 
@@ -937,28 +931,17 @@ async function tswFixture() {
       fm_home: '/fixture/fm-offline', generated: new Date().toISOString(),
       main_inventory: { valid: true }, tasks, backlog: { present: true, records: [] } }))
   }
-  const recordReleaseProof = (key: string, proof = fixtureReleaseProof, actor = 'Firstmate fleet', author = 'fixture-service') => {
-    const issue = [...f.issues.values()].find(item => item.key === key)!
-    issue.comments.push({ id: String(9000 + issue.comments.length), body: jiraText(author === 'fixture-service' ? `${proof}\n\nRecorded via Tin Star (${actor})` : proof),
-      created: jiraNow(), author: { accountId: author } })
-  }
-  const publishRelease = async (key: string) => {
-    recordReleaseProof(key)
-    await publish([], [{ id: `landed-${key}`, body_lines: [`card: ${key}`], completion: { verb: 'done' }, pr_url: fixturePull }])
-  }
-  const clock = { now: Date.now }
   const run = async (apply: boolean, maxCards = 5, interruptSubmit: boolean | string = false) => runTswStatusSync(await sources.fleetSnapshot(true), {
-    jira: f.jira(), stateFile: join(f.root, 'status-checkpoints.json'), apply, maxCards, now: () => clock.now(), audit: async entry => {
+    jira: f.jira(), stateFile: join(f.root, 'status-checkpoints.json'), apply, maxCards, audit: async entry => {
       if (interruptSubmit && entry.result === 'write-planned' && entry.operationId?.slice('tsw-'.length + 64) === (typeof interruptSubmit === 'string' ? interruptSubmit : '-ready-for-review')) throw new Error('Interrupted before write')
     },
   })
-  return { ...f, call, create, publish, publishBackup, publishRelease, recordReleaseProof, run, clock }
+  return { ...f, call, create, publish, publishBackup, run }
 }
 
 const fixturePull = 'https://github.com/fixture/project/pull/123'
 const fixtureHead = 'a'.repeat(40)
 const fixtureMerge = 'b'.repeat(40)
-const fixtureReleaseProof = `DEV proof PASSED: PR ${fixturePull} merged as ${fixtureMerge}. The hosted DEV fixture returned the accepted result.\n\nOwed for PROD: after the release containing this revision goes live, confirm the same read-only result on the approved fixture.`
 const tswTask = (key: string, detail = '', yolo = 'off', overrides: Record<string, unknown> = {}) => ({
   id: 'task-' + key, kind: 'crewmate', spawn_gen: 'attempt-1', yolo, endpoint: { exists: true },
   current_state: { state: detail ? 'done' : 'working', detail, freshness: 'fresh' },
@@ -966,242 +949,6 @@ const tswTask = (key: string, detail = '', yolo = 'off', overrides: Record<strin
   pr: { url: detail ? fixturePull : null, head: fixtureHead },
   hints: { last_event_text: detail && yolo === 'off' ? `done: PR ${fixturePull} checks green at head ${fixtureHead}` : '' },
   ...overrides,
-})
-
-it('applies each TSW decision and external wait once even after an answer, wait resolution, or respawn', async () => {
-  const f = await tswFixture()
-  const { card: { id: card_id, key } } = await f.create('side states')
-  const issue = f.issues.get('60001')!
-  issue.fields.status = { name: 'Waiting for Prod Release' }
-  issue.fields[config.fields.decisions] = 'D1 [Answered]: Which region?\n  Answer: East.'
-  const request = (verb: string, key: string, summary: string) => ({ verb, key, summary })
-  const publish = (decision: ReturnType<typeof request>, spawn_gen = 'attempt-1') => f.publish([tswTask(key, '', 'off', {
-    spawn_gen, hints: { open_decisions: [decision] },
-  })])
-  const writes = () => f.requests.filter(item => item.method !== 'GET' && item.path.startsWith('issue/60001')).length
-  const decision = request('needs-decision', 'select-release', 'Which release window should we use?')
-  await publish(decision)
-  expect((await f.run(false)).plans[0]?.steps).toMatchObject([
-    { kind: 'jira_edit', assignee: 'William Gathright', add_questions: [{ id: 'D2', question: decision.summary }] },
-    { verb: 'Request Decision' },
-  ])
-  expect(writes()).toBe(0)
-  expect((await f.run(true)).stopped).toBe(false)
-  expect(await f.jira().readTswCard(key)).toMatchObject({
-    status: 'Decision', assignee: 'William Gathright', decision_questions: [
-      { id: 'D1', question: 'Which region?', answer: 'East.' }, { id: 'D2', question: decision.summary },
-    ],
-  })
-  expect(issue.comments.map(comment => adfText(comment.body))).not.toEqual(
-    expect.arrayContaining([expect.stringContaining(decision.summary)]),
-  )
-  const edit = (operation_id: string, fields: Record<string, unknown>) => f.call('update_work',
-    { card_id, operation_id, kind: 'jira_edit', ...fields })
-  expect(await edit('answer-decision', { answers: [{ id: 'D2', answer: 'Tonight.' }] })).toMatchObject({ outcome: 'saved' })
-  expect(await f.call('transition_work', {
-    card_id, operation_id: 'decision-exit', verb: 'Answer Decision', to: 'In Progress', evidence: 'The worker has resumed.',
-  })).toMatchObject({ outcome: 'saved' })
-  await publish({ ...decision, summary: 'The wording changed after the answer.' }, 'attempt-2')
-  const afterAnswer = writes()
-  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'event-already-applied' }))
-  expect(writes()).toBe(afterAnswer)
-
-  const invalid = request('blocked', 'release-event', 'wait {"blocker":{"type":"Event","target":"event:release","unblocks_when":"Production is ready."}}')
-  await publish(invalid, 'attempt-2')
-  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'external-wait-invalid' }))
-  expect(writes()).toBe(afterAnswer)
-  const wait = { ...typedWait, blocker: { type: 'Event', target: 'event:release', unblocks_when: 'Production is ready.' } }
-  await publish({ ...invalid, summary: `wait ${JSON.stringify(wait)}` }, 'attempt-2')
-  expect((await f.run(true)).stopped).toBe(false)
-  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'Waiting For', blocker: wait.blocker, due_date: wait.next_check_in })
-  expect(await edit('clear-wait', { blocker: null })).toMatchObject({ outcome: 'saved' })
-  expect(await f.call('transition_work', {
-    card_id, operation_id: 'wait-exit', verb: 'Resolve Wait', to: 'In Progress', evidence: 'The release is available.',
-  })).toMatchObject({ outcome: 'saved' })
-  await publish({ ...invalid, summary: `wait ${JSON.stringify(wait)}` }, 'attempt-3')
-  const afterResolve = writes()
-  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'event-already-applied' }))
-  expect(writes()).toBe(afterResolve)
-})
-
-it('considers review and later wait requests while an answered decision remains open', async () => {
-  const f = await tswFixture()
-  const { card: { id: card_id, key } } = await f.create('open requests')
-  const decision = { verb: 'needs-decision', key: 'window', summary: 'Which release window?' }
-  const seen = { last_event_text: `done: PR ${fixturePull} checks green at head ${fixtureHead}` }
-  const publish = (open_decisions: unknown[], detail = '') => f.publish([
-    tswTask(key, detail, 'off', { hints: { ...seen, open_decisions } }),
-  ])
-  await publish([decision])
-  await f.run(true)
-  expect(await f.call('update_work', { kind: 'jira_edit', card_id, operation_id: 'answer', answers: [{ id: 'D1', answer: 'Tonight.' }] }))
-    .toMatchObject({ outcome: 'saved' })
-  expect(await f.call('transition_work', { card_id, operation_id: 'resume', verb: 'Answer Decision', to: 'In Progress', evidence: 'Resuming.' }))
-    .toMatchObject({ outcome: 'saved' })
-  await publish([decision], 'checks green: PR ready for review')
-  expect((await f.run(false)).plans[0]?.event.target).toBe('Ready for Review')
-  await publish([decision, { verb: 'blocked', key: 'invalid', summary: 'wait {}' },
-    { verb: 'blocked', key: 'valid', summary: `wait ${JSON.stringify(typedWait)}` }])
-  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'external-wait-invalid' }))
-  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'Waiting For', blocker: typedWait.blocker })
-})
-
-it('replans a staged decision after a human advances Jira without duplicating the question', async () => {
-  const f = await tswFixture()
-  const { card: { key } } = await f.create('staged decision')
-  const summary = 'Which release window?'
-  await f.publish([tswTask(key, '', 'off', { hints: { open_decisions: [{ verb: 'needs-decision', key: 'window', summary }] } })])
-  expect((await f.run(true, 1, '-decision')).stopped).toBe(true)
-  const issue = f.issues.get('60001')!
-  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'Backlog', assignee: 'William Gathright',
-    decision_questions: [{ id: 'D1', question: summary }] })
-  issue.fields.status = { name: 'To Do' }
-  f.appendHistory(issue.id, [{ fieldId: 'status', fromString: 'Backlog', toString: 'To Do' }], 'jira-owner')
-  expect((await f.run(true)).stopped).toBe(false)
-  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'Decision', assignee: 'William Gathright',
-    decision_questions: [{ id: 'D1', question: summary }] })
-})
-
-it('skips a capped decision in both modes and applies the next wait', async () => {
-  const f = await tswFixture()
-  const { card: { id: card_id, key } } = await f.create('capped decision')
-  const decision = { verb: 'needs-decision', key: 'window', summary: 'Which release window?' }
-  const wait = { verb: 'blocked', key: 'release', summary: `wait ${JSON.stringify(typedWait)}` }
-  const publish = (open_decisions: unknown[]) => f.publish([tswTask(key, '', 'off', { hints: { open_decisions } })])
-  await publish([decision])
-  f.controls.refuseTransition = true
-  for (let attempt = 0; attempt < 3; attempt++) await f.run(true)
-  f.controls.refuseTransition = false
-  await publish([decision, wait])
-  for (const apply of [false, true]) {
-    const result = await f.run(apply)
-    expect(result.audits).toContainEqual(expect.objectContaining({ result: 'rejected-cap-reached' }))
-    expect(result.plans.map(plan => plan.event.target)).toEqual(['Waiting For'])
-  }
-  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'Waiting For', blocker: typedWait.blocker,
-    decision_questions: [{ id: 'D1', question: decision.summary }] })
-  expect(await f.call('update_work', { kind: 'jira_edit', card_id, operation_id: 'clear-wait', blocker: null })).toMatchObject({ outcome: 'saved' })
-  expect(await f.call('transition_work', { card_id, operation_id: 'resolve', verb: 'Resolve Wait', to: 'To Do', evidence: 'Resolved.' }))
-    .toMatchObject({ outcome: 'saved' })
-  expect((await f.run(true)).stopped).toBe(false)
-  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'Decision',
-    decision_questions: [{ id: 'D1', question: decision.summary }] })
-})
-
-it('combines review signals from two mates after filtering an answered decision', async () => {
-  const f = await tswFixture()
-  const { card: { id: card_id, key } } = await f.create('shared review')
-  const decision = { verb: 'needs-decision', key: 'window', summary: 'Which release window?' }
-  await f.publish([tswTask(key, '', 'off', { hints: { open_decisions: [decision] } })])
-  await f.run(true)
-  await f.call('update_work', { kind: 'jira_edit', card_id, operation_id: 'answer', answers: [{ id: 'D1', answer: 'Tonight.' }] })
-  await f.call('transition_work', { card_id, operation_id: 'resume', verb: 'Answer Decision', to: 'In Progress', evidence: 'Resuming.' })
-  const detail = 'checks green: PR ready for review'
-  await f.publish([tswTask(key, detail, 'off', { hints: {
-    last_event_text: `done: PR ${fixturePull} checks green at head ${fixtureHead}`, open_decisions: [decision],
-  } })])
-  await f.publishBackup([tswTask(key, detail)])
-  const result = await f.run(true)
-  expect(result.plans[0]?.event).toMatchObject({ target: 'Ready for Review', actor: 'Firstmate backup, Firstmate fleet' })
-  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'Ready for Review' })
-})
-
-it('does not retire an undispatched mate wait after a separate service-account wait', async () => {
-  const f = await tswFixture()
-  const { card: { id: card_id, key } } = await f.create('unrelated wait')
-  const request = { verb: 'blocked', key: 'mate-wait', summary: `wait ${JSON.stringify(typedWait)}` }
-  await f.publish([tswTask(key, '', 'off', { hints: { open_decisions: [request] } })])
-  expect((await f.run(true, 1, '-waiting-for')).stopped).toBe(true)
-  const other = { ...typedWait, blocker: { ...typedWait.blocker, target: 'team:other' } }
-  expect(await f.call('transition_work', { card_id, operation_id: 'other-wait', verb: 'Block', ...other })).toMatchObject({ outcome: 'saved' })
-  expect(await f.call('update_work', { card_id, operation_id: 'clear', kind: 'jira_edit', blocker: null })).toMatchObject({ outcome: 'saved' })
-  expect(await f.call('transition_work', { card_id, operation_id: 'resolve', verb: 'Resolve Wait', to: 'To Do', evidence: 'Resolved.' }))
-    .toMatchObject({ outcome: 'saved' })
-  expect((await f.run(true)).stopped).toBe(false)
-  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'Waiting For', blocker: typedWait.blocker })
-})
-
-it('arbitrates equivalent reviews after skipping a staged decision Jira no longer offers', async () => {
-  const f = await tswFixture()
-  const { card: { key } } = await f.create('unoffered decision')
-  const issue = f.issues.get('60001')!
-  issue.fields.status = { name: 'Queued' }
-  const decision = { verb: 'needs-decision', key: 'window', summary: 'Which window?' }
-  await f.publish([tswTask(key, '', 'off', { hints: { open_decisions: [decision] } })])
-  expect((await f.run(true, 1, '-decision')).stopped).toBe(true)
-  issue.fields.status = { name: 'In Progress' }
-  f.appendHistory(issue.id, [{ fieldId: 'status', fromString: 'Queued', toString: 'In Progress' }], 'jira-owner')
-  f.controls.transitionList = transitions.filter(transition => transition.name !== 'Request Decision')
-  const detail = 'checks green: PR ready for review'
-  await f.publish([tswTask(key, detail, 'off', { hints: {
-    last_event_text: `done: PR ${fixturePull} checks green at head ${fixtureHead}`, open_decisions: [decision],
-  } })])
-  await f.publishBackup([tswTask(key, detail)])
-  for (const apply of [false, true]) {
-    const result = await f.run(apply)
-    expect(result.audits).toContainEqual(expect.objectContaining({ result: 'side-state-transition-unavailable' }))
-    expect(result.plans[0]?.event).toMatchObject({ target: 'Ready for Review', actor: 'Firstmate backup, Firstmate fleet' })
-  }
-  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'Ready for Review' })
-})
-
-it('replans an owner-only wait after a Jira move and definitive Block rejections', async () => {
-  const f = await tswFixture()
-  const { card: { id: card_id, key } } = await f.create('interrupted wait')
-  const wait = { verb: 'blocked', key: 'window', summary: `wait ${JSON.stringify(typedWait)}` }
-  await f.publish([tswTask(key, '', 'off', { hints: { open_decisions: [wait] } })])
-  expect((await f.run(true, 1, '-waiting-for')).stopped).toBe(true)
-  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'Backlog', owner: 'Firstmate fleet' })
-  expect(await f.call('transition_work', { card_id, operation_id: 'prioritize', verb: 'Prioritize' })).toMatchObject({ outcome: 'saved' })
-  f.controls.refuseTransition = true
-  for (let attempt = 0; attempt < 2; attempt++) {
-    expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'write-rejected' }))
-    expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'To Do', blocker: typedWait.blocker })
-  }
-  f.controls.refuseTransition = false
-  expect((await f.run(true)).stopped).toBe(false)
-  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'Waiting For', blocker: typedWait.blocker })
-})
-
-it('keeps a distinct wait actionable after a matching Jira wait resolves', async () => {
-  const f = await tswFixture()
-  const { card: { id: card_id, key } } = await f.create('matching wait')
-  const issue = f.issues.get('60001')!
-  issue.fields.status = { name: 'To Do' }
-  issue.fields[config.fields.owner] = { value: 'Avery' }
-  expect(await f.call('transition_work', { card_id, operation_id: 'native-wait', verb: 'Block', ...typedWait })).toMatchObject({ outcome: 'saved' })
-  const wait = { verb: 'blocked', key: 'new-wait', summary: `wait ${JSON.stringify(typedWait)}` }
-  await f.publish([tswTask(key, '', 'off', { hints: { open_decisions: [wait] } })])
-  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'already-at-target' }))
-  expect(await f.call('update_work', { card_id, operation_id: 'clear-blocker', kind: 'jira_edit', blocker: null })).toMatchObject({ outcome: 'saved' })
-  expect(await f.call('transition_work', { card_id, operation_id: 'resolve-wait', verb: 'Resolve Wait', to: 'To Do', evidence: 'Resolved.' }))
-    .toMatchObject({ outcome: 'saved' })
-  expect((await f.run(true)).stopped).toBe(false)
-  expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'Waiting For', blocker: typedWait.blocker })
-})
-
-it('keeps existing Waiting For fields and skips a decision when Jira does not offer the move', async () => {
-  const f = await tswFixture()
-  const { card: { key } } = await f.create('existing wait')
-  const issue = f.issues.get('60001')!
-  issue.fields.status = { name: 'Waiting For' }
-  issue.fields[config.fields.owner] = { value: 'Avery' }
-  issue.fields[config.fields.blockerType] = { value: typedWait.blocker.type }
-  issue.fields[config.fields.blockerTarget] = typedWait.blocker.target
-  issue.fields[config.fields.blockerCondition] = typedWait.blocker.unblocks_when
-  issue.fields.duedate = typedWait.next_check_in
-  const publish = (verb: string, summary: string) => f.publish([tswTask(key, '', 'off', {
-    hints: { open_decisions: [{ verb, key: 'different-request', summary }] },
-  })])
-  await publish('blocked', `wait ${JSON.stringify({ ...typedWait, next_check_in: '2026-12-02' })}`)
-  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'already-at-target' }))
-  f.controls.transitionList = []
-  await publish('needs-decision', 'Which reviewer should we ask?')
-  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'side-state-transition-unavailable' }))
-  expect(f.requests.filter(request => request.method !== 'GET' && request.path.startsWith('issue/60001'))).toHaveLength(0)
-  expect(await f.jira().readTswCard(key)).toMatchObject({
-    status: 'Waiting For', blocker: typedWait.blocker, due_date: typedWait.next_check_in, decision_questions: [], assignee: null,
-  })
 })
 
 it.each([
@@ -1298,7 +1045,7 @@ it('does not request review for an open PR without checks-green evidence', async
   expect(issue.comments).toEqual([])
 })
 
-it('walks TSW from Backlog through review and a proven release handoff, preserving idempotence', async () => {
+it('walks TSW from Backlog through review and owner-driven release, preserving idempotence', async () => {
   const f = await tswFixture()
   await f.create('delivery')
   await f.publish([tswTask('TSW-1'), tswTask('OTHER-1')])
@@ -1336,22 +1083,17 @@ it('walks TSW from Backlog through review and a proven release handoff, preservi
   expect(mergeNotes[0]?.split('\n')[0]).toBe(`Will: merge ${fixturePull} head ${head}`)
   expect(mergeNotes[0]).toContain('Recorded via Tin Star (Firstmate fleet)')
 
-  f.appendHistory(issue.id, [{ fieldId: 'status', from: '9', to: '10', fromString: 'Ready for Review', toString: 'Ready for Review' }], 'workflow-admin')
-  await f.publish([], [{ id: 'task-TSW-1', body_lines: ['card: TSW-1'], completion: { verb: 'merged', date: '2026-11-23' }, pr_url: fixturePull }])
-  expect(await f.run(true)).toMatchObject({ plans: [], audits: expect.arrayContaining([
-    expect.objectContaining({ result: 'release-evidence-missing' }),
-  ]) })
-  expect(issue.fields.status.name).toBe('Ready for Review')
-
-  await f.publishRelease('TSW-1')
-  expect((await f.run(false)).audits).toContainEqual(expect.objectContaining({ result: 'planned',
-    from: 'Ready for Review', target: 'Waiting for Prod Release', transitions: ['Accept Review'] }))
-  expect(await f.run(true)).toMatchObject({ stopped: false })
-  expect(issue.fields.status.name).toBe('Waiting for Prod Release')
-  expect(issue.comments.map(comment => adfText(comment.body))).toContainEqual(expect.stringContaining(`Merge SHA: ${fixtureMerge}`))
-  const writes = f.requests.filter(request => request.method !== 'GET').length
+  await f.publish([], [{ id: 'task-TSW-1', body_lines: ['card: TSW-1'], completion: { verb: 'merged' }, pr_url: fixturePull }])
   expect(await f.run(true)).toMatchObject({ plans: [] })
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+  expect(issue.fields.status.name).toBe('Ready for Review')
+  const { id: card_id } = await f.jira().readTswCard('TSW-1')
+  expect(await f.call('transition_work', { card_id, operation_id: 'owner-release', verb: 'Accept Review',
+    evidence: 'The owner accepted the DEV fixture result.' })).toMatchObject({ card: { status: 'Waiting for Prod Release' } })
+  expect(await f.call('transition_work', { card_id, operation_id: 'owner-deployed', verb: 'Deployed',
+    required_revision: fixtureMerge, live_revision: fixtureMerge, evidence: 'The fixture revision is live.' }))
+    .toMatchObject({ card: { status: 'Verify in Prod' } })
+  expect(await f.call('transition_work', { card_id, operation_id: 'owner-verified', verb: 'Verify Passed',
+    evidence: 'The production fixture passed.' })).toMatchObject({ card: { status: 'Done' } })
   expect(f.requests.some(request => request.path.includes('OTHER-1') || request.path.includes('70001'))).toBe(false)
 })
 
@@ -1564,38 +1306,6 @@ it('starts a genuinely new generation already running on first apply after an ow
   expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
 })
 
-it('preserves an owner reopen when the completed worker disappears', async () => {
-  const f = await tswFixture()
-  await f.create('reopened completion')
-  const completion = { id: 'backlog-delivery', body_lines: ['card: TSW-1'],
-    completion: { verb: 'done', date: '2026-11-23' }, pr_url: fixturePull }
-  const task = tswTask('TSW-1', '', 'off', { backlog: { id: completion.id, body_lines: completion.body_lines } })
-  await f.publish([task])
-  await f.run(true)
-  f.recordReleaseProof('TSW-1')
-  await f.publish([task], [completion])
-  expect(await f.run(true)).toMatchObject({ stopped: false })
-  const card = await f.jira().readTswCard('TSW-1')
-  expect(card.status).toBe('Waiting for Prod Release')
-  expect(await f.call('transition_work', { card_id: card.id, operation_id: 'released', verb: 'Deployed',
-    required_revision: fixtureMerge, live_revision: fixtureMerge, evidence: 'The required revision is live.' }))
-    .toMatchObject({ outcome: 'saved', card: { status: 'Verify in Prod' } })
-  expect(await f.run(true)).toMatchObject({ plans: [] })
-  expect((await f.jira().readTswCard('TSW-1')).status).toBe('Verify in Prod')
-  expect(await f.call('transition_work', { card_id: card.id, operation_id: 'verify-passed', verb: 'Verify Passed',
-    evidence: 'The owner recorded the passing read-only production check.' }))
-    .toMatchObject({ outcome: 'saved', card: { status: 'Done' } })
-  expect(await f.call('transition_work', {
-    card_id: card.id, operation_id: 'owner-reopen', verb: 'Reopen', to: 'Queued', reason: 'More work is needed.',
-  })).toMatchObject({ outcome: 'saved', card: { status: 'Queued' } })
-
-  await f.publish([], [completion])
-  expect(await f.run(true)).toMatchObject({ plans: [], stopped: false, audits: expect.arrayContaining([
-    expect.objectContaining({ cardId: 'TSW-1', result: 'event-already-applied' }),
-  ]) })
-  expect((await f.jira().readTswCard('TSW-1')).status).toBe('Queued')
-})
-
 it('replans a rejected Fast-track with a new operation ID on the next pass', async () => {
   const f = await tswFixture()
   await f.create('rejected Fast-track')
@@ -1646,7 +1356,12 @@ it.each(['review note', 'transition'] as const)('resumes the persisted TSW retry
     issue.fields.assignee = f.assignees[0]
     await f.publish([tswTask('TSW-1', 'checks green: PR ready for review')])
   } else {
-    await f.publishRelease('TSW-1')
+    issue.fields.assignee = f.assignees[0]
+    await f.publish([tswTask('TSW-1', 'checks green: PR ready for review')])
+  }
+  if (!isReview) {
+    issue.comments.push({ id: '9000', author: { accountId: 'fixture-service' }, created: jiraNow(),
+      body: jiraText(`Will: merge ${fixturePull} head ${fixtureHead}\nOperation: tsw-${fixtureHead.padEnd(64, 'a')}-edit-review`) })
   }
   const [method, path] = isReview ? ['PUT', 'issue/60001'] : ['POST', 'issue/60001/transitions']
   f.controls.beforeWrite = `${method} ${path}`
@@ -1669,7 +1384,7 @@ it.each(['review note', 'transition'] as const)('resumes the persisted TSW retry
   expect(f.requests.filter(request => request.path === path && request.method === method ||
     request.path === 'issue/60001/comment' && request.method === 'POST'))
     .toHaveLength(writeCount + Number(isReview))
-  expect(issue.fields.status.name).toBe(isReview ? 'Ready for Review' : 'Waiting for Prod Release')
+  expect(issue.fields.status.name).toBe('Ready for Review')
   expect(issue.comments.filter(comment => adfText(comment.body).includes(`Operation: ${operationId}`))).toHaveLength(1)
 })
 
@@ -1689,31 +1404,25 @@ it('retries the review edit if Jira applied the assignee but omitted the merge n
   expect((await f.jira().readTswCard('TSW-1')).status).toBe('Ready for Review')
 })
 
-it.each(['Fast-track', 'Release Ready'] as const)('recovers evidence for a landed %s without repeating the transition', async verb => {
+it('recovers evidence for a landed Fast-track without repeating the transition', async () => {
   const f = await tswFixture()
   await f.create('recover transition note')
   await f.publish([tswTask('TSW-1')])
-  if (verb === 'Release Ready') {
-    await f.run(true)
-    await f.publishRelease('TSW-1')
-  }
   f.controls.commentResponse = 'rejected'
   const first = await f.run(true)
   expect(first.stopped).toBe(false)
   const operationId = first.audits.find(entry => entry.result === 'landed-note-pending')!.operationId
-  expect((await f.jira().readTswCard('TSW-1')).status).toBe(verb === 'Fast-track' ? 'In Progress' : 'Waiting for Prod Release')
+  expect((await f.jira().readTswCard('TSW-1')).status).toBe('In Progress')
   f.controls.commentResponse = undefined
-  if (verb === 'Release Ready') await f.publish([])
   const resumed = await f.run(true)
   expect(resumed).toMatchObject({ stopped: false, audits: expect.arrayContaining([
     expect.objectContaining({ result: 'note-repaired', operationId }),
   ]) })
   const issue = f.issues.get('60001')!
-  expect(issue.fields.status.name).toBe(verb === 'Fast-track' ? 'In Progress' : 'Waiting for Prod Release')
-  expect(f.requests.filter(request => request.method === 'POST' && request.path === 'issue/60001/transitions')).toHaveLength(verb === 'Fast-track' ? 2 : 3)
+  expect(issue.fields.status.name).toBe('In Progress')
+  expect(f.requests.filter(request => request.method === 'POST' && request.path === 'issue/60001/transitions')).toHaveLength(2)
   const notes = issue.comments.map(comment => adfText(comment.body))
   expect(notes.filter(note => note.includes(`Operation: ${operationId}`))).toHaveLength(1)
-  if (verb === 'Release Ready') expect(notes.some(note => note.includes(fixtureMerge))).toBe(true)
 })
 
 it('skips a deferred Fast-track note after the owner cancels the card', async () => {
@@ -1743,12 +1452,12 @@ it('repairs the oldest note first without consuming the forward-write allowance'
   await f.create('forward')
   await f.create('newer repair')
   await f.create('older repair')
-  await f.publish([tswTask('TSW-2'), tswTask('TSW-3')])
-  await f.run(true)
+  f.issues.get('60002')!.fields.status = { name: 'Queued' }
+  f.issues.get('60003')!.fields.status = { name: 'Queued' }
   f.controls.commentResponse = 'rejected'
-  await f.publishRelease('TSW-3')
+  await f.publish([tswTask('TSW-3')])
   await f.run(true, 1)
-  await f.publishRelease('TSW-2')
+  await f.publish([tswTask('TSW-2')])
   await f.run(true, 1)
   f.controls.commentResponse = undefined
   await f.publish([tswTask('TSW-1')])
@@ -1759,29 +1468,11 @@ it('repairs the oldest note first without consuming the forward-write allowance'
   expect(second.audits.filter(entry => entry.result === 'note-repaired').map(entry => entry.cardId)).toEqual(['TSW-2'])
 })
 
-it('routes a CI-monitor merge to a proven release wait after worker exit', async () => {
-  const f = await tswFixture()
-  await f.create('CI monitor merge')
-  await f.publish([tswTask('TSW-1')])
-  await f.run(true)
-  f.recordReleaseProof('TSW-1')
-  await f.publish([tswTask('TSW-1', 'checks green: PR merged (ci monitor ended)', 'on', {
-    endpoint: { exists: false, agent_alive: 'dead' },
-    hints: { last_event_text: 'done [at=1]: checks green' },
-  })])
-  expect(await f.run(true)).toMatchObject({ stopped: false })
-  expect((await f.jira().readTswCard('TSW-1')).status).toBe('Waiting for Prod Release')
-  expect(f.issues.get('60001')!.comments.map(comment => adfText(comment.body))).toContainEqual(
-    expect.stringContaining(`Release Ready via Tin Star (Firstmate fleet)\nEvidence: First Mate reported delivery for task-TSW-1. ${fixturePull}`),
-  )
-})
-
 it.each(['issue/60001', 'issue/60001/comment'])('preserves a repair through repeated pre-write failures on %s', async path => {
   const f = await tswFixture()
   await f.create('transient repair read failure')
   await f.publish([tswTask('TSW-1')])
-  await f.run(true)
-  await f.publishRelease('TSW-1')
+  f.issues.get('60001')!.fields.status = { name: 'Queued' }
   f.controls.commentResponse = 'rejected'
   const initial = await f.run(true)
   const operationId = initial.audits.find(entry => entry.result === 'landed-note-pending')!.operationId
@@ -1865,17 +1556,6 @@ it('starts a mate-merged green PR only with live worker evidence', async () => {
   expect(await f.jira().readTswCard('TSW-1')).toMatchObject({ status: 'In Progress', assignee: null })
 })
 
-it('reports a completion without a linked pull and leaves the card alone', async () => {
-  const f = await tswFixture()
-  await f.create('direct')
-  const completion = { id: 'landed', body_lines: ['card: TSW-1'], completion: { verb: 'done', date: '2026-11-23' } }
-  await f.publish([], [completion])
-  expect(await f.run(true)).toMatchObject({ plans: [], audits: expect.arrayContaining([
-    expect.objectContaining({ result: 'completion-without-pull-evidence' }),
-  ]) })
-  expect((await f.jira().readTswCard('TSW-1')).status).toBe('Backlog')
-})
-
 it.each([
   ['operational cutover with follow-up still owed', 'In Progress'],
   ['queued release feature with a landed component', 'Queued'],
@@ -1889,208 +1569,27 @@ it.each([
   const writes = f.requests.filter(request => request.method !== 'GET').length
   await f.publish([], [{ id: 'landed', body_lines: [`card: ${key}`], completion: { verb: 'merged' }, pr_url: fixturePull }])
   for (const apply of [false, true]) {
-    expect(await f.run(apply)).toMatchObject({ stopped: false, plans: [], audits: expect.arrayContaining([
-      expect.objectContaining({ cardId: key, result: 'release-evidence-missing' }),
-    ]) })
+    expect(await f.run(apply)).toMatchObject({ stopped: false, plans: [] })
   }
   expect((await f.jira().readTswCard(key)).status).toBe(status)
   expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
 })
 
-it('requires the exact pull, full merge SHA, passed DEV proof, and the owed PROD check together', async () => {
+it('uses the current exact-head pull despite a retained completion for a different pull', async () => {
   const f = await tswFixture()
-  const { card: { key } } = await f.create('release proof')
-  await f.publish([tswTask(key)])
-  await f.run(true)
-  await f.publish([], [{ id: 'landed', body_lines: [`card: ${key}`], completion: { verb: 'merged' }, pr_url: fixturePull }])
-  for (const proof of [
-    fixtureReleaseProof.replace(fixturePull, 'https://github.com/fixture/project/pull/124'),
-    fixtureReleaseProof.replace(fixtureMerge, fixtureMerge.slice(0, 8)),
-    fixtureReleaseProof.replace(fixtureMerge, 'd'.repeat(40)),
-    fixtureReleaseProof.replace('merged as', 'merge SHA:'),
-    fixtureReleaseProof.replace(`PR ${fixturePull} merged as`, `See the discussion for ${fixturePull}\nmerged as`),
-    fixtureReleaseProof.replace('The hosted DEV fixture returned the accepted result.', 'See later.'),
-    fixtureReleaseProof.replace(/after the release.*/, 'TBD'),
-    fixtureReleaseProof.replace('proof PASSED', 'proof FAILED'),
-    fixtureReleaseProof.replace('The hosted DEV fixture returned the accepted result.', ''),
-    fixtureReleaseProof.split('\n\n')[0]!,
-    `${fixtureReleaseProof}\n\n${fixtureReleaseProof}`,
-  ]) {
-    f.recordReleaseProof(key, proof)
-    expect(await f.run(true)).toMatchObject({ stopped: false, plans: [], audits: expect.arrayContaining([
-      expect.objectContaining({ result: 'release-evidence-missing' }),
-    ]) })
-  }
-  await f.publishRelease(key)
-  expect(await f.run(false)).toMatchObject({ stopped: false, plans: [{ steps: [{ verb: 'Release Ready' }] }] })
-  f.recordReleaseProof(key, fixtureReleaseProof.replace('proof PASSED', 'proof FAILED'))
-  expect(await f.run(true)).toMatchObject({ stopped: false, plans: [], audits: expect.arrayContaining([
-    expect.objectContaining({ result: 'release-evidence-missing' }),
-  ]) })
-  await f.publishRelease(key)
-  expect(await f.run(true)).toMatchObject({ stopped: false, plans: [{ steps: [{ verb: 'Release Ready' }] }] })
-})
-
-it('finds an owner-authored release handoff beyond the first comment page', async () => {
-  const f = await tswFixture()
-  const { card: { key } } = await f.create('paged owner release proof')
-  await f.publish([tswTask(key)])
-  await f.run(true)
-  const issue = f.issues.get('60001')!
-  f.assignees.push({ active: true, accountId: 'other-account', displayName: 'Firstmate fleet' })
-  await f.publish([], [{ id: 'landed', body_lines: [`card: ${key}`], completion: { verb: 'merged' }, pr_url: fixturePull }])
-  f.recordReleaseProof(key, fixtureReleaseProof, 'Firstmate fleet', 'other-account')
-  f.recordReleaseProof(key, fixtureReleaseProof, 'Firstmate other')
-  expect((await f.run(true)).plans).toEqual([])
-  f.recordReleaseProof(key, fixtureReleaseProof, 'Firstmate fleet', 'owner-account')
-  issue.comments.unshift(...Array.from({ length: 50 }, (_, index) =>
-    ({ id: String(10000 + index), body: jiraText('Later discussion'), created: new Date().toISOString() })))
-  expect(await f.run(true)).toMatchObject({ stopped: false, plans: [{ steps: [{ verb: 'Release Ready' }] }] })
-  expect((await f.jira().readTswCard(key)).status).toBe('Waiting for Prod Release')
-})
-
-it.each(['absent', 'failed', 'unavailable'])('submits a completed worker for ordinary review when release evidence is %s', async handoff => {
-  const f = await tswFixture()
-  const { card: { key, id } } = await f.create('ordinary completed work')
-  await f.publish([tswTask(key)])
-  await f.run(true)
-  await f.publish([tswTask(key, 'checks green: PR ready for review')], [
-    { id: 'task-' + key, body_lines: [`card: ${key}`], completion: { verb: 'done' }, pr_url: fixturePull },
-  ])
-  if (handoff === 'failed') f.recordReleaseProof(key, fixtureReleaseProof.replace('PASSED', 'FAILED'))
-  if (handoff === 'unavailable') {
-    f.recordReleaseProof(key)
-    f.github.onRead = () => { throw new Error('GitHub unavailable') }
-  }
-  expect(await f.run(false)).toMatchObject({ plans: [{ event: { target: 'Ready for Review' } }] })
-  expect(await f.run(true)).toMatchObject({ stopped: false })
-  expect((await f.jira().readTswCard(key)).status).toBe('Ready for Review')
-  expect(await f.call('transition_work', { card_id: id, operation_id: 'owner-accept', verb: 'Accept Final',
-    evidence: 'The owner verified the completed work.' })).toMatchObject({ outcome: 'saved', card: { status: 'Done' } })
-})
-
-it('coalesces exact-head reviews after excluding a failed release before arbitration', async () => {
-  const f = await tswFixture()
-  const { card: { key } } = await f.create('joint review after release hold')
+  const { card: { key, id: card_id } } = await f.create('replacement review')
   await f.publish([tswTask(key)])
   await f.run(true)
   const task = tswTask(key, 'checks green: PR ready for review')
-  await f.publish([task], [{ id: task.id, body_lines: [`card: ${key}`], completion: { verb: 'done' }, pr_url: fixturePull }])
+  await f.publish([task], [{ id: task.id, body_lines: [`card: ${key}`], completion: { verb: 'done' },
+    pr_url: 'https://github.com/fixture/project/pull/122' }])
   await f.publishBackup([task])
-  f.recordReleaseProof(key, fixtureReleaseProof.replace('PASSED', 'FAILED'))
   expect(await f.run(true)).toMatchObject({ stopped: false, plans: [{
-    event: { target: 'Ready for Review', actor: 'Firstmate backup, Firstmate fleet' },
+    event: { target: 'Ready for Review', pull: fixturePull, head: fixtureHead, actor: 'Firstmate backup, Firstmate fleet' },
   }] })
   expect((await f.jira().readTswCard(key)).status).toBe('Ready for Review')
-})
-
-it.each([false, true])('reviews after release evidence is revoked at dispatch (resumed: %s)', async resumed => {
-  const f = await tswFixture()
-  const { card: { key } } = await f.create('review after dispatch hold')
-  await f.publish([tswTask(key)])
-  await f.run(true)
-  const task = tswTask(key, 'checks green: PR ready for review')
-  await f.publish([task], [{ id: task.id, body_lines: [`card: ${key}`], completion: { verb: 'done' }, pr_url: fixturePull }])
-  f.recordReleaseProof(key)
-  if (resumed) expect((await f.run(true, 1, '-waiting-for-prod-release')).stopped).toBe(true)
-  let reads = 0
-  f.github.onRead = () => {
-    if (++reads === 2) f.recordReleaseProof(key, fixtureReleaseProof.replace('PASSED', 'FAILED'))
-  }
-  const result = await f.run(true)
-  expect(result).toMatchObject({ stopped: false, audits: expect.arrayContaining([
-    expect.objectContaining({ result: 'release-evidence-missing' }),
-    expect.objectContaining({ result: 'verified', operationId: expect.stringMatching(/-ready-for-review$/) }),
-  ]) })
-  expect((await f.jira().readTswCard(key)).status).toBe('Ready for Review')
-})
-
-it('keeps a handoff across Submit for Review when GitHub recovers', async () => {
-  const f = await tswFixture()
-  const { card: { key } } = await f.create('review before release verification recovers')
-  await f.publish([tswTask(key)])
-  await f.run(true)
-  const task = tswTask(key, 'checks green: PR ready for review')
-  await f.publish([task], [{ id: task.id, body_lines: [`card: ${key}`], completion: { verb: 'done' }, pr_url: fixturePull }])
-  f.recordReleaseProof(key)
-  f.issues.get('60001')!.comments.at(-1)!.created = new Date(Date.now() - 10_000).toISOString()
-  f.github.onRead = () => { throw new Error('GitHub unavailable') }
-  await f.run(true)
-  expect((await f.jira().readTswCard(key)).status).toBe('Ready for Review')
-  f.github.onRead = () => {}
-  expect(await f.run(true)).toMatchObject({ stopped: false, plans: [{ steps: [{ verb: 'Accept Review' }] }] })
-  expect((await f.jira().readTswCard(key)).status).toBe('Waiting for Prod Release')
-})
-
-it.each(['owner change', 'source expiry'])('holds release dispatch on %s during GitHub verification', async change => {
-  const f = await tswFixture()
-  const { card: { key } } = await f.create('slow release verification')
-  await f.publish([tswTask(key)])
-  await f.run(true)
-  await f.publishRelease(key)
-  let reads = 0
-  f.github.onRead = () => {
-    if (++reads !== 2) return
-    if (change === 'source expiry') f.clock.now = () => Date.now() + 600_000
-    else f.issues.get('60001')!.fields[config.fields.owner] = { value: 'New Owner' }
-  }
-  const writes = f.requests.filter(request => request.method !== 'GET').length
-  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'release-card-or-source-changed' }))
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
-  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
-})
-
-it.each(['failed', 'appended failure', 'deleted', 'restricted'])('holds release when the handoff is %s during GitHub verification', async change => {
-  const f = await tswFixture()
-  const { card: { key } } = await f.create('handoff revocation')
-  await f.publish([tswTask(key)])
-  await f.run(true)
-  await f.publishRelease(key)
-  const issue = f.issues.get('60001')!
-  let reads = 0
-  f.github.onRead = () => {
-    if (++reads !== 2) return
-    const index = issue.comments.findIndex(comment => adfText(comment.body).startsWith(fixtureReleaseProof))
-    if (change === 'failed') f.recordReleaseProof(key, fixtureReleaseProof.replace('PASSED', 'FAILED'))
-    else if (change === 'appended failure') {
-      issue.comments[index].body = jiraText(`${fixtureReleaseProof}\n\n${fixtureReleaseProof.replace('PASSED', 'FAILED')}\n\nRecorded via Tin Star (Firstmate fleet)`)
-    } else if (change === 'deleted') issue.comments.splice(index, 1)
-    else issue.comments[index].visibility = { type: 'role', value: 'Admins' }
-  }
-  const writes = f.requests.filter(request => request.method !== 'GET').length
-  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'release-evidence-missing' }))
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
-  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
-})
-
-it.each(['hosted DEV proof PASSED:', 'DEV acceptance: PASS', 'DEV proof PASSED'])('holds release with retired DEV header %s', async header => {
-  const f = await tswFixture()
-  const { card: { key } } = await f.create('alternate release spelling')
-  await f.publish([tswTask(key)])
-  await f.run(true)
-  await f.publish([], [{ id: 'landed', body_lines: [`card: ${key}`], completion: { verb: 'merged' }, pr_url: fixturePull }])
-  f.recordReleaseProof(key, fixtureReleaseProof.replace('DEV proof PASSED:', header))
-  expect((await f.run(true)).plans).toEqual([])
-  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
-})
-
-it('rechecks a staged release handoff before dispatch and can use a restored proof', async () => {
-  const f = await tswFixture()
-  const { card: { key } } = await f.create('interrupted release handoff')
-  await f.publish([tswTask(key)])
-  await f.run(true)
-  await f.publishRelease(key)
-  expect((await f.run(true, 1, '-waiting-for-prod-release')).stopped).toBe(true)
-  const issue = f.issues.get('60001')!
-  issue.comments.splice(issue.comments.findIndex(comment => adfText(comment.body).startsWith(fixtureReleaseProof)), 1)
-  const writes = f.requests.filter(request => request.method !== 'GET').length
-  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'release-evidence-missing' }))
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
-  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
-
-  await f.publishRelease(key)
-  expect(await f.run(true)).toMatchObject({ stopped: false })
-  expect((await f.jira().readTswCard(key)).status).toBe('Waiting for Prod Release')
+  expect(await f.call('transition_work', { card_id, operation_id: 'owner-final', verb: 'Accept Final',
+    evidence: 'The owner verified the completed fixture.' })).toMatchObject({ card: { status: 'Done' } })
 })
 
 it('keeps idle, long-running and externally waiting work in place without a liveness finding', async () => {
@@ -2143,7 +1642,7 @@ it('drops a staged legacy Start backed only by the exited worker’s review even
   expect((await f.jira().readTswCard(key)).status).toBe('Queued')
 })
 
-it('does not dispatch a coordinator completion staged before the release gate was installed', async () => {
+it.each([['Done', 'Complete Directly'], ['Waiting for Prod Release', 'Release Ready']])('drops an obsolete coordinator checkpoint targeting %s', async (target, verb) => {
   const f = await tswFixture()
   const { card: { id: cardId, key } } = await f.create('legacy staged completion')
   const issue = f.issues.get('60001')!
@@ -2151,15 +1650,15 @@ it('does not dispatch a coordinator completion staged before the release gate wa
   issue.fields[config.fields.owner] = { value: 'Firstmate fleet' }
   const eventId = 'legacy-completion'
   await writeFile(join(f.root, 'status-checkpoints.json'), JSON.stringify({ [key]: {
-    cardId, eventId, target: 'Done', cursor: { total: 0, last: null }, completed: [],
-    pending: { eventId, target: 'Done', actor: 'Firstmate fleet',
+    cardId, eventId, target, cursor: { total: 0, last: null }, completed: [],
+    pending: { eventId, target, actor: 'Firstmate fleet',
       before: { status: 'In Progress', assignee_id: null, owner: 'Firstmate fleet' },
-      input: { card_id: cardId, operation_id: 'legacy-complete', verb: 'Complete Directly', evidence: fixturePull } },
+      input: { card_id: cardId, operation_id: 'legacy-complete', verb, evidence: fixturePull } },
   } }))
   await f.publish([], [{ id: 'completed', body_lines: [`card: ${key}`], completion: { verb: 'merged' }, pr_url: fixturePull }])
   const writes = f.requests.filter(request => request.method !== 'GET').length
   expect(await f.run(true)).toMatchObject({ stopped: false, plans: [], audits: expect.arrayContaining([
-    expect.objectContaining({ result: 'release-evidence-missing' }),
+    expect.objectContaining({ result: 'obsolete-coordinator-step' }),
   ]) })
   expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
   expect((await f.jira().readTswCard(key)).status).toBe('In Progress')

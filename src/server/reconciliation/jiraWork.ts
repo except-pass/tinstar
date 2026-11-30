@@ -9,7 +9,6 @@ import type { JiraWorkConfig } from './config'
 import { adfText, JiraAttachmentPreflightError, JiraClient, JiraWriteError, jiraText, type JiraSection } from './jira'
 import { CachedObservation, retainMissing } from './observation'
 import { mergePublication } from './ownerRequestEvidence'
-import { readGithubScalars } from './queuePulls'
 import {
   checkJiraTransition, editJiraDecisions, formatJiraDecisions, jiraTransitionDestination, jiraTransitions, jiraWaitSchema, jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
   type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
@@ -47,7 +46,6 @@ function text(value: unknown, unsupported: true | 'omit' = true) {
 class JiraWorkUnconfirmed extends Error {}
 class JiraCreateContradiction extends JiraWorkUnconfirmed {}
 class JiraAuditRejected extends JiraWorkUnconfirmed {}
-export class JiraCommentBudgetExceeded extends Error {}
 const isWriteRejection = (error: unknown): error is JiraWriteError =>
   error instanceof JiraWriteError && error.method !== 'GET' && error.status >= 400 && error.status < 500 && error.status !== 408
 type Link = { id: string; type_id: string; type: string; label: string; direction: 'inward' | 'outward'; target_key: string; target_id: string }
@@ -99,7 +97,7 @@ export class JiraWork extends JiraClient {
       return { ...issue, merges: [...issue.merges, ...retained] }
     })
   })
-  constructor(private readonly config: JiraWorkConfig, private readonly root: string, fetcher?: (input: string, init?: RequestInit) => Promise<Response>, private readonly onAccessDenied?: () => void, private readonly readPull = readGithubScalars) {
+  constructor(private readonly config: JiraWorkConfig, private readonly root: string, fetcher?: (input: string, init?: RequestInit) => Promise<Response>, private readonly onAccessDenied?: () => void) {
     super(`https://api.atlassian.com/ex/jira/${config.cloudId}`, `Bearer ${config.token}`, fetcher)
     this.site = new URL(config.url).hostname
     this.receipts = new CreationReceipts(root)
@@ -1048,44 +1046,7 @@ export class JiraWork extends JiraClient {
       boundary = comments.at(-1)
       offset += comments.length - 1
     }
-    throw new JiraCommentBudgetExceeded('Jira comments exceed the read budget')
-  }
-
-  private async releaseHandoff(cardId: string, pullId: string, after: number, owner: string) {
-    const signal = AbortSignal.timeout(12_000)
-    let service: string | undefined
-    const accounts = this.config.ownerAccountIds
-    const ownerAccount = accounts && Object.hasOwn(accounts, owner) ? accounts[owner] : undefined
-    let newest: { id: string; createdAt: number; sha: string; dev: string; passed: boolean; prod?: string } | undefined
-    for await (const { body, id, created_at, author_id } of this.recentNotes(this.id(cardId), signal)) {
-      const createdAt = Date.parse(created_at)
-      if (!body || !author_id || !nativeId(id) || !(createdAt >= after)) continue
-      const handoffs = [...body.matchAll(/^DEV proof (PASSED|FAILED): PR (\S+) merged as ([a-fA-F\d]{40})\.[ \t]*([^\r\n]*)/gm)]
-      const dev = handoffs.find(match => releasePull(match[2]!)?.id === pullId)
-      if (!dev) continue
-      const prod = /^(?:\r?\n)+Owed for PROD:[ \t]*([^\r\n]*)/.exec(body.slice(dev.index! + dev[0].length))
-      service ??= await this.serviceAccountId(signal)
-      if (author_id === service) {
-        if (body.trimEnd().split(/\r?\n/).at(-1) !== `Recorded via Tin Star (${owner})`) continue
-      } else if (author_id !== ownerAccount) continue
-      if (!newest || createdAt > newest.createdAt || createdAt === newest.createdAt && BigInt(id) > BigInt(newest.id)) {
-        newest = { id, createdAt, sha: dev[3]!.toLowerCase(), dev: dev[4]!, passed: handoffs.length === 1 && dev[1] === 'PASSED', prod: prod?.[1] }
-      }
-    }
-    return newest
-  }
-
-  async tswReleaseNote(cardId: string, pull: string, after: number, owner: string | null, recheck = false) {
-    const expected = releasePull(pull)
-    if (!expected || !owner) return
-    const newest = await this.releaseHandoff(cardId, expected.id, after, owner)
-    if (!newest) return
-    const concrete = (value: string | undefined) => value !== undefined && !!value.trim() && !/^(?:tbd|see later|todo|pending|n\/?a)[.!?]*$/i.test(value.trim())
-    if (!newest.passed || !concrete(newest.dev) || !concrete(newest.prod)) return null
-    const actual = await this.readPull(`/repos/${expected.repository}/pulls/${expected.number}`, '{merged,merge_commit_sha}')
-    if (actual.merged !== true || actual.merge_commit_sha !== newest.sha) return null
-    if (recheck && !isDeepStrictEqual(newest, await this.releaseHandoff(cardId, expected.id, after, owner))) return null
-    return { id: newest.id, sha: newest.sha }
+    throw new Error('Jira comments exceed the read budget')
   }
 
   async editAsMate(input: Pick<JiraEdit, 'kind' | 'card_id' | 'operation_id' | 'add_questions' | 'note'> & { blocker?: JiraExternalBlocker }, actor: string) {
@@ -1238,29 +1199,6 @@ export class JiraWork extends JiraClient {
       return attempt.confirm(await this.read(id))
     })
     return { outcome: result.outcome, dispatched }
-  }
-
-  async hasTransitionAudit(input: JiraTransition, actor: string) {
-    const note = this.transitionAudit(input, actor)
-    if (!note || !await this.writeDispatched(actor, input.operation_id)) return false
-    const id = this.id(input.card_id)
-    await this.checkProject(id)
-    try {
-      await this.checkComment(id, note)
-      await this.checkProject(id)
-      return true
-    } catch (error) {
-      if (error instanceof JiraWorkUnconfirmed) return false
-      throw error
-    }
-  }
-
-  async offersTransition(input: JiraTransition) {
-    const id = this.id(input.card_id)
-    const destination = jiraTransitionDestination(input)
-    await this.checkProject(id)
-    const response = await this.request(`issue/${id}/transitions`)
-    return !!destination && Boolean(offeredTransition(response.transitions, input.verb, destination))
   }
 
   transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>) {
