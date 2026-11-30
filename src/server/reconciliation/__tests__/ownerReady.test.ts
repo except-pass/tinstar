@@ -231,6 +231,7 @@ it('keeps one current owner bundle per repo during Main downtime and reconciles 
         offersTransition: async () => true,
         writeDispatched: async () => true,
         hasTransitionAudit: async () => false,
+        tswReleaseNote: async () => undefined,
         tswReviewNote: async () => ({
           current: edit.mock.calls.length ? original : undefined,
           heads: new Set(edit.mock.calls.length ? [original] : []),

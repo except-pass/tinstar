@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { releasePull } from '../../shared/pullIdentity'
 import { acquireLock } from '../infra/lock'
 import type { JiraWorkConfig } from './config'
 import { adfText, JiraAttachmentPreflightError, JiraClient, JiraWriteError, jiraText, type JiraSection } from './jira'
@@ -1041,6 +1042,33 @@ export class JiraWork extends JiraClient {
       offset += comments.length - 1
     }
     throw new Error('Jira review comments exceed the read budget')
+  }
+
+  async tswReleaseNote(cardId: string, pull: string, after: number) {
+    const expected = releasePull(pull)
+    if (!expected) return
+    const { comments } = await this.notes(this.id(cardId))
+    const recent = comments.filter(note => nativeId(note.id) && Date.parse(note.created_at) >= after)
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || (BigInt(a.id) < BigInt(b.id) ? 1 : -1))
+    for (const { body, id } of recent) {
+      if (!body) continue
+      // Existing Jira handoffs record a passing DEV result and an owed PROD
+      // check together. PR and full merge SHA must belong to that DEV proof.
+      const dev = /^\s*(?:hosted )?DEV (?:proof|acceptance)\s*:?\s*(PASS(?:ED)?|FAIL(?:ED)?)\b([\s\S]*)/im.exec(body)
+      if (!dev) continue
+      const prod = /^\s*Owed for PROD(?: \([^\r\n]*\))?:[ \t]*\S/im.exec(dev[2]!)
+      const proof = dev[2]!.slice(0, prod?.index).trim()
+      const pulls = new Set(Array.from(proof.matchAll(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?![\w/])/gi),
+        match => releasePull(match[0])?.id))
+      if (!pulls.has(expected.id)) continue
+      const merge = /\b(?:merged as|merge SHA:)\s+([a-f\d]{40})\b/i.exec(proof)
+      const devResult = merge && proof.slice(merge.index + merge[0].length).replace(/^[\s.:-]+/, '')
+      if (prod && pulls.size === 1 && /^pass/i.test(dev[1]!) && merge?.[1] && devResult) {
+        return { id, sha: merge[1].toLowerCase() }
+      }
+      // A newer handoff for this PR supersedes the older one, including a failure.
+      return
+    }
   }
 
   async editAsMate(input: Pick<JiraEdit, 'kind' | 'card_id' | 'operation_id' | 'add_questions' | 'note'> & { blocker?: JiraExternalBlocker }, actor: string) {

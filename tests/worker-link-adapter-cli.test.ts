@@ -37,6 +37,8 @@ describe('coordinator adapter CLI', () => {
 
     const { stdout } = await cli([...args, '--card', 'TSW-1'])
     expect(JSON.parse(stdout)).toMatchObject({ mode: 'apply', stopped: false, tsw: [] })
+    const scheduled = await cli([...args, '--tsw'])
+    expect(JSON.parse(scheduled.stdout)).toMatchObject({ mode: 'apply', stopped: false, tsw: [] })
   })
   it('rejects mixed-board apply before opening the audit file', async () => {
     const dir = await mkdtemp(resolve('.tinstar-adapter-cli-')); dirs.push(dir)
