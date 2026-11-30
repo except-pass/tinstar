@@ -92,10 +92,6 @@ async function readConfig(path) {
   const configuredHomes = config?.homes ?? []
   const tags = config?.github?.cmsandboxTags === true
   const releaseState = config?.github?.cmsandboxReleaseState === true
-  if (!Array.isArray(configuredHomes) || (!configuredHomes.length && !jira?.webhook && !jiraStateIds.length &&
-      !lifecycle && !guardian && !production && config?.deployment !== true && !tags && !releaseState)) {
-    throw new UsageError('configure at least one home, a Jira project, a lab Guardian, deployment or cmsandbox tags')
-  }
   if (config.deployment !== undefined && typeof config.deployment !== 'boolean') {
     throw new UsageError('deployment must be true or false')
   }
@@ -111,6 +107,13 @@ async function readConfig(path) {
   }
   if (config.github?.cmsandboxReleaseState !== undefined && typeof config.github.cmsandboxReleaseState !== 'boolean') {
     throw new UsageError('github.cmsandboxReleaseState must be true or false')
+  }
+  if (releaseState && !tags) {
+    throw new UsageError('github.cmsandboxReleaseState requires github.cmsandboxTags to be true')
+  }
+  if (!Array.isArray(configuredHomes) || (!configuredHomes.length && !jira?.webhook && !jiraStateIds.length &&
+      !lifecycle && !guardian && !production && config?.deployment !== true && !tags)) {
+    throw new UsageError('configure at least one home, a Jira project, a lab Guardian, deployment or cmsandbox tags')
   }
   const ids = new Set()
   const paths = new Set()
@@ -134,7 +137,7 @@ async function readConfig(path) {
       markdownFastPath: home.markdownFastPath ?? false })
   }
   return { homes, jira, jiraStateIds, guardian, production, lifecycle, repositories: repositories ?? [], deployment: config.deployment === true,
-    tags: tags || releaseState, releaseState }
+    tags, releaseState }
 }
 
 function signalController() {

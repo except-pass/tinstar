@@ -58,6 +58,8 @@ export class GithubReleaseReader {
     inputs: Awaited<ReturnType<GithubReleaseReader['readCatalog']>>
     ranges: Map<string, Awaited<ReturnType<ReleaseMembershipReader['get']>>>
   } | null = null
+  private catalogPending: Promise<NonNullable<GithubReleaseReader['catalog']>> | null = null
+  private projectedCatalog: GithubReleaseReader['catalog'] = null
   private selectedTag: string | undefined
   private pending: Promise<void> | null = null
   private actionsPending: Promise<void> | null = null
@@ -68,7 +70,7 @@ export class GithubReleaseReader {
   constructor(private read: Read = githubJson, private now = Date.now) { this.memberships = new ReleaseMembershipReader(read, now) }
 
   async get(data: ReleasesRead, tag?: string): Promise<GithubReleaseRead> {
-    while (this.pending || !this.catalog || this.catalog.until <= this.now() || tag !== this.selectedTag) {
+    while (this.pending || !this.catalog || this.catalog.until <= this.now() || this.projectedCatalog !== this.catalog || tag !== this.selectedTag) {
       const refreshing = this.pending
       this.pending ??= this.refresh(tag).then(result => {
         this.cached = result
@@ -115,8 +117,8 @@ export class GithubReleaseReader {
     return this.containmentPending
   }
 
-  private project(data: ReleasesRead): GithubReleaseRead {
-    const value = this.cached ?? { releases: [], status: 'unknown' as const, observedAt: null, warnings: ['Reading GitHub release sources.'] }
+  private project(data: ReleasesRead, catalog = this.cached): GithubReleaseRead {
+    const value = catalog ?? { releases: [], status: 'unknown' as const, observedAt: null, warnings: ['Reading GitHub release sources.'] }
     const releases = value.releases.map(release => {
       const pulls = release.pulls.map(pull => ({ ...pull, links: data.pulls.find(existing => existing.id === pull.id)?.links ?? [] }))
       const ids = new Set(pulls.map(pull => pull.id)), cards = new Set(pulls.flatMap(pull => activeReleaseLinks(pull).map(link => link.cardId)))
@@ -164,22 +166,31 @@ export class GithubReleaseReader {
     return Promise.allSettled([this.list(`/repos/${repository}/tags`), this.list(`/repos/${repository}/releases`), this.read(`/repos/${repository}/branches/main`)])
   }
 
-  private async refresh(selectedTag?: string): Promise<GithubReleaseRead> {
-    const renewCatalog = !this.catalog || this.catalog.until <= this.now()
-    if (renewCatalog) {
-      const observedAt = new Date(this.now()).toISOString()
-      const inputs = await this.readCatalog()
-      this.catalog = { inputs, observedAt, until: this.now() + catalogTtl, ranges: new Map() }
-    }
-    const { inputs: [tagRead, recordRead, mainRead], observedAt, ranges } = this.catalog!
+  private async currentCatalog() {
+    if (this.catalog && this.catalog.until > this.now()) return this.catalog
+    const observedAt = new Date(this.now()).toISOString()
+    this.catalogPending ??= this.readCatalog().then(inputs => {
+      const catalog = { inputs, observedAt, until: Date.parse(observedAt) + catalogTtl, ranges: new Map() }
+      this.catalog = catalog
+      return catalog
+    }).finally(() => { this.catalogPending = null })
+    return this.catalogPending
+  }
+
+  async getCatalog(data: ReleasesRead): Promise<GithubReleaseRead> {
+    const catalog = await this.currentCatalog()
+    const { publish } = this.catalogProjection(catalog)
+    return this.project(data, publish())
+  }
+
+  private catalogProjection({ inputs: [tagRead, recordRead, mainRead], observedAt, ranges }: NonNullable<GithubReleaseReader['catalog']>) {
     const warnings: string[] = []
     if (tagRead.status === 'rejected') {
-      if (!renewCatalog && this.cached) return this.cached
-      return { status: 'unknown', observedAt: this.cached?.observedAt ?? null, warnings: ['GitHub version tags unavailable; release history is unknown.'], releases: (this.cached?.releases ?? []).map(release => ({ ...release, state: 'Unknown', provenance: { ...release.provenance, historical: true }, gaps: [...release.gaps, 'GitHub version tags unavailable; this is a last-known observation.'] })) }
+      return { tags: [], mainSha: null, publish: (): GithubReleaseRead => ({ status: 'unknown', observedAt: this.cached?.observedAt ?? null, warnings: ['GitHub version tags unavailable; release history is unknown.'], releases: (this.cached?.releases ?? []).map(release => ({ ...release, state: 'Unknown', provenance: { ...release.provenance, historical: true }, gaps: [...new Set([...release.gaps, 'GitHub version tags unavailable; this is a last-known observation.'])] })) }) }
     }
     let tags: z.infer<typeof tagSchema>[]
     try { tags = z.array(tagSchema).parse(tagRead.value.rows).filter(tag => version(tag.name)).sort(compareTags) }
-    catch { return { status: 'unknown', observedAt: null, warnings: ['GitHub version tags unreadable; release history is unknown.'], releases: [] } }
+    catch { return { tags: [], mainSha: null, publish: (): GithubReleaseRead => ({ status: 'unknown', observedAt: null, warnings: ['GitHub version tags unreadable; release history is unknown.'], releases: [] }) } }
     if (!tagRead.value.complete) warnings.push('GitHub tag history is partial; older releases may be missing.')
     let records: z.infer<typeof recordSchema>[] = [], recordsKnown = false
     if (recordRead.status === 'fulfilled') {
@@ -189,7 +200,6 @@ export class GithubReleaseReader {
     const main = mainRead.status === 'fulfilled' ? z.object({ commit: z.object({ sha }) }).safeParse(mainRead.value) : null
     const mainSha = main?.success ? main.data.commit.sha : null
     if (!mainSha) warnings.push('Main HEAD is unavailable; untagged work is unknown.')
-    const requested = tags.find(tag => tag.name === selectedTag)
     // Publish identities before waiting for Actions, compare or per-commit PRs.
     const publish = () => {
       const releases = tags.map((tag): ReleaseObject => {
@@ -228,7 +238,17 @@ export class GithubReleaseReader {
       }
       return { releases, observedAt, status: warnings.length ? 'partial' as const : 'fresh' as const, warnings: [...warnings] }
     }
+    return { tags, mainSha, publish }
+  }
+
+  private async refresh(selectedTag?: string): Promise<GithubReleaseRead> {
+    const catalog = await this.currentCatalog()
+    this.projectedCatalog = catalog
+    const { ranges } = catalog
+    const { tags, mainSha, publish } = this.catalogProjection(catalog)
+    const requested = tags.find(tag => tag.name === selectedTag)
     this.cached = publish()
+    if (this.cached.status === 'unknown') return this.cached
     await this.refreshPublishedActions(selectedTag)
     for (const tag of new Set([tags[0], requested])) {
       if (!tag || ranges.has(tag.name)) continue

@@ -10,7 +10,7 @@ import { ReleasePullReader } from '../pulls'
 import * as acceptance from '../acceptance'
 import { releaseAssociations } from '../../../shared/releases'
 import { fixtureScene } from '../../../../test-fixtures/reconciliation/scenes'
-import { nativeFixtureRead, nativeHead, nativeMain, nativeTime, nativeTags, nativeRun } from '../../../../test-fixtures/releases/github-native'
+import { nativeFixtureRead, nativeHead, nativeMain, nativeTime, nativeTags, nativeRun, nativeRecord } from '../../../../test-fixtures/releases/github-native'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { await Promise.all(cleanups.splice(0).map(cleanup => cleanup())); vi.restoreAllMocks() })
@@ -173,6 +173,45 @@ describe('progressive Releases display', () => {
     expect(body.data.associationsComplete).toBe(false)
     expect(body.data.releases[0]).toMatchObject({ version: 'v1.24.0', sourceSha: nativeHead, kind: 'production', github: { runs: [expect.objectContaining({ name: 'RA Command' })] } })
     expect(body.data.releases.find((release: { kind: string }) => release.kind === 'draft')).toMatchObject({ version: 'main', sourceSha: nativeMain, membership: { baseline: 'v1.24.0' } })
+  })
+
+  it('serves renewed publication proof to machine reads while enrichment is blocked', async () => {
+    let clock = now()
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    let markActionsStarted!: () => void
+    const actionsStarted = new Promise<void>(resolve => { markActionsStarted = resolve })
+    const fixture = nativeFixtureRead({ records: [nativeRecord] })
+    const reader = new GithubReleaseReader(async path => {
+      if (path.includes('/actions/runs?')) { markActionsStarted(); await gate }
+      return fixture(path)
+    }, () => clock)
+    const root = await mkdtemp(join(tmpdir(), 'release-catalog-'))
+    const api = new ReleasesApi({ scene: async () => {
+      await gate
+      return { ...fixtureScene(), searchIndex: { documents: [], notes: [] } }
+    } }, root, undefined, undefined, reader)
+    const server = createServer((req, res) => { void api.handle(req, res) })
+    server.listen(0, '127.0.0.1'); await once(server, 'listening')
+    cleanups.push(async () => {
+      finish()
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      await rm(root, { recursive: true, force: true })
+    })
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/releases?tag=v1.24.0&awaitCatalog=1`
+    const read = async () => (await fetch(url)).json()
+    const initial = await read()
+    expect(initial.data.releaseSource.observedAt).toBe(new Date(clock).toISOString())
+    reader.display(data())
+    await actionsStarted
+    clock += 90_000
+    const cached = await read()
+    expect(cached.data.releaseSource.observedAt).toBe(initial.data.releaseSource.observedAt)
+    clock += 90_000
+    const renewed = await read()
+    expect(renewed.data.releaseSource.observedAt).toBe(new Date(clock).toISOString())
+    expect(renewed.data.releases[0]).toMatchObject({ version: 'v1.24.0', sourceSha: nativeHead, github: { record: 'available' } })
   })
 
   it('lists every tag in numeric order and enriches an older selection on demand', async () => {

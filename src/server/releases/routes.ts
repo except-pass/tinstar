@@ -37,7 +37,9 @@ export class ReleasesApi {
 
   /** Fast list projection, like Decisions: serve known records while source,
    * associations and PR enrichment refresh independently in the background. */
-  display(writable = false, tag?: string): ReleasesRead {
+  display(writable?: boolean, tag?: string): ReleasesRead
+  display(writable: boolean, tag: string | undefined, awaitCatalog: boolean): ReleasesRead | Promise<ReleasesRead>
+  display(writable = false, tag?: string, awaitCatalog = false): ReleasesRead | Promise<ReleasesRead> {
     const cached: ReleasesRead = this.displayCache ?? { generatedAt: new Date().toISOString(), pulls: [], unassociatedCards: [], warnings: ['Notion PR associations are still loading.'], associationsComplete: false, associationsWritable: false }
     if (!this.displayPending && Date.now() >= this.displayUntil) {
       this.displayPending = this.read(false, false, tag).then(() => {}, () => { this.displayFailed = true }).finally(() => {
@@ -47,11 +49,13 @@ export class ReleasesApi {
     }
     const failure = 'Release association refresh failed; retained associations are last known and may be stale or unavailable.'
     const data = this.displayFailed ? { ...cached, associationsComplete: false, warnings: [...cached.warnings.filter(warning => warning !== 'Notion PR associations are still loading.'), failure] } : cached
-    const native = this.releaseObjects.display(data, tag)
-    const gaps = data.warnings.filter(warning => warning.startsWith('Acceptance receipt store') || warning === failure)
-    const refreshing = !!this.displayPending || !!native.refreshing
-    return { ...data, associationsWritable: writable && !!this.displayCache && !data.warnings.some(warning => warning.startsWith('Local association audit')), refreshing, releases: native.releases.map(release => ({ ...release, gaps: [...new Set([...release.gaps, ...gaps])] })),
-      releaseSource: { status: native.status, observedAt: native.observedAt, warnings: native.warnings, refreshing: native.refreshing } }
+    const project = (native: ReturnType<GithubReleaseReader['display']>): ReleasesRead => {
+      const gaps = data.warnings.filter(warning => warning.startsWith('Acceptance receipt store') || warning === failure)
+      const refreshing = !!this.displayPending || !!native.refreshing
+      return { ...data, associationsWritable: writable && !!this.displayCache && !data.warnings.some(warning => warning.startsWith('Local association audit')), refreshing, releases: native.releases.map(release => ({ ...release, gaps: [...new Set([...release.gaps, ...gaps])] })),
+        releaseSource: { status: native.status, observedAt: native.observedAt, warnings: native.warnings, refreshing: native.refreshing } }
+    }
+    return awaitCatalog ? this.releaseObjects.getCatalog(data).then(project) : project(this.releaseObjects.display(data, tag))
   }
   /** Shared authorized-source projection for Releases and contextual Ask. */
   async read(writable = false, force = false, tag?: string) {
@@ -103,8 +107,9 @@ export class ReleasesApi {
     const writable = (peer === '::1' || peer.startsWith('127.')) && typeof login === 'string' && (await this.owners(this.root)).includes(login)
     try {
       if (path !== '/api/releases/associations' && req.method === 'GET') {
-        const tag = new URL(req.url ?? '/', 'http://localhost').searchParams.get('tag') ?? undefined
-        const reconciled = path === '/api/releases' ? this.display(writable, tag) : await this.read(writable, false, tag)
+        const params = new URL(req.url ?? '/', 'http://localhost').searchParams
+        const tag = params.get('tag') ?? undefined
+        const reconciled = path === '/api/releases' ? await this.display(writable, tag, params.get('awaitCatalog') === '1') : await this.read(writable, false, tag)
         return ok(res, path === '/api/releases/automation' ? reconciled.automation : path === '/api/releases/reconciliation' ? reconciled.reconciliation : reconciled, { headers })
       }
       if (path !== '/api/releases/associations' || req.method !== 'POST') return fail(res, 'BAD_REQUEST', 'Use GET for Releases or POST for a local association', { headers })

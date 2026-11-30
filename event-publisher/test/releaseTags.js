@@ -335,6 +335,7 @@ test('a superseded release is ineligible if enrichment is interrupted after inve
   const observe = releaseTagObserver({ publishState: true, now: () => new Date(now),
     reader: { sample: async () => ({ value: tags }) },
     fetchEndpoint: async url => {
+      equal(url.searchParams.get('awaitCatalog'), '1')
       if (url.searchParams.get('tag') === nextTag) {
         controller.abort()
         return new Response(null, { status: 503 })
@@ -359,4 +360,14 @@ test('a superseded release is ineligible if enrichment is interrupted after inve
   t.after(() => reopened.close())
   equal(reopened.latestReleaseTag().tag, nextTag)
   equal(latestState(reopened).state, null)
+})
+
+test('release state requires explicit tag collection', async t => {
+  const { dir, path } = await setup(t)
+  const config = join(dir, 'publisher.json')
+  await writeFile(config, JSON.stringify({ github: { cmsandboxTags: false, cmsandboxReleaseState: true } }))
+  await rejects(exec(cli, ['observe', '--config', config, '--db', path]), {
+    code: 2,
+    stderr: /cmsandboxReleaseState requires github.cmsandboxTags to be true/,
+  })
 })

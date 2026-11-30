@@ -76,7 +76,9 @@ ambiguous or stale data stays unknown. Confirm current equipment state before ac
 }
 ```
 
-`cmsandboxReleaseState` extends the existing [tag observer](README.md#observe-cmsandbox-production-tags).
+Enable both `cmsandboxTags` and `cmsandboxReleaseState` to extend the existing
+[tag observer](README.md#observe-cmsandbox-production-tags) with release state.
+The release-state option requires the shared tag observer to be enabled explicitly.
 The shared release subject reports the latest published release only while its
 version is the latest observed tag and its exact publication is verified. As
 soon as the publisher observes a higher version tag, that tag supersedes the

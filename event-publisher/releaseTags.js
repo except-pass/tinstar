@@ -127,10 +127,11 @@ function recordReleaseState(journal, { startedAt, observedAt, latest, data, reas
 
 export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fetch, now = () => new Date(), publishState = false } = {}) {
   let pages = []
-  async function readRelease(tag, signal) {
+  async function readRelease(tag, signal, awaitCatalog = false) {
     try {
       const url = new URL(releasesEndpoint)
       url.searchParams.set('tag', tag)
+      if (awaitCatalog) url.searchParams.set('awaitCatalog', '1')
       const timeout = AbortSignal.timeout(8000)
       const response = await fetchEndpoint(url, {
         redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -177,7 +178,7 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     const target = journal.nextReleaseTagEvidence(now().toISOString())
     let healthy = accepted && !publishState
     if (latest) {
-      const data = await readRelease(latest.tag, signal)
+      const data = await readRelease(latest.tag, signal, true)
       if (signal?.aborted) return
       const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()
       healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest, data })
