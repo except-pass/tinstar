@@ -10,7 +10,10 @@ Continue the lab check after checking the current device state.
 ```
 
 The target is the actual subject reported by the publisher. The following examples
-show how to represent three common dependencies.
+show the expected shape for three dependencies. Use an exact `tinstar.state`
+subject with at least two tokens after that prefix. Topic tokens and field names
+accept ASCII letters, digits, underscores, and hyphens. Equality compares a
+boolean, finite number, or string without type coercion.
 
 | Dependency | Example target | Equality after `tinstar-wait-v1` |
 | --- | --- | --- |
@@ -32,19 +35,26 @@ Actor blockers and Event blockers without the condition marker keep their usual
 human-owned workflow.
 
 The coordinator catches up with state before evaluating Jira waits, then checks
-Jira and the linked task before queueing a wake. The Mate bridge checks them again
-before writing the inbox note. A successful note is recorded by the existing
-`fm-inbox.sh` and acknowledged on the broker. Changes to the blocker, ownership,
+Jira and the linked task before queueing a wake. Before its first inbox write,
+the Mate bridge asks the coordinator to verify the wait and then to reserve the
+inbox attempt. Both requests recheck the current wait, route, and matching state.
+A successful note is recorded by the existing `fm-inbox.sh` and acknowledged
+on the broker. Changes to the blocker, ownership,
 and leaving and re-entering Waiting For can start a new wait generation. The Mate
 or worker rechecks volatile state before acting and owns subsequent work and card
 changes.
 
 ## Set up the coordinator
 
-Add `workWaits` to the existing `reconciliation` settings on the hosted Tin Star
-coordinator. Each destination must already have a fresh configured fleet snapshot
-for that exact home and a working [Mate bridge](subscribers.md) with a durable named
-for its `mate` token.
+Keep hosted work-wait delivery disabled for this stage. The coordinator
+consumes state using the protocol above. Independent publishers and live
+Guardian, Jira dependency, and deployment demonstrations are Stage 4 work.
+
+For a controlled setup, add `workWaits` under `reconciliation` in the coordinator's
+private `TINSTAR_CONFIG_HOME/config.json` alongside the
+[Jira work reader](../docs/features/jira-work.md). Configure each Mate token and
+absolute home path once. Each destination needs a working [Mate bridge](subscribers.md)
+with a durable named for its `mate` token.
 
 ```json
 {
@@ -61,9 +71,10 @@ Set `TINSTAR_WAIT_NKEY_SEED` from the engineering Clavis bundle in the coordinat
 service environment. Provision `TINSTAR_STATES` with file storage, limits retention,
 the `tinstar.state.>` subject, and a pull durable `work-waits` on that subject with
 explicit acknowledgment. Leave deliveries unlimited and size retention to cover
-the replay interval. Keep the existing `TINSTAR_INBOX` file-backed work queue and
-one exact durable per home. Retain inbox messages up to receipt and reject new
-publishes at capacity, so the coordinator can retry from its local delivery record.
+the replay interval. Use the [Mate inbox setup](subscribers.md#broker-and-bridge-setup)
+with no message age limit and unlimited delivery attempts. Set its acknowledgment
+wait to allow up to two 30-second verification requests, the inbox call, and the
+local receipt write.
 
 Scope the coordinator's NKey to these subjects. Repeat each `<mate>` entry for each
 approved destination.
@@ -75,8 +86,9 @@ approved destination.
 | Subscribe | `_INBOX.tinstar_work_waits.>`, `tinstar.wait.verify.*` |
 | Respond | `allow_responses: true` enables scoped request replies. |
 
-Upgrade the coordinator and Mate bridge together while work-wait delivery is disabled. Add `tinstar.wait.verify.<mate>` to its existing
-publish permissions before enabling that route. The verification uses the
+Upgrade the coordinator and Mate bridge together while work-wait delivery is
+disabled. Add `tinstar.wait.verify.<mate>` to the bridge's existing publish
+permissions before enabling that route. The verification uses the
 bridge's existing response inbox. [NATS authorization documentation](https://docs.nats.io/learn/security/authorization)
 
 ## Check a waiting delivery
@@ -93,14 +105,18 @@ sqlite3 -readonly "$TINSTAR_CONFIG_HOME/card-leases.sqlite" \
 
 If delivery is pending, check the card's current condition, the publisher's
 freshness, and the exact task and home in the fleet snapshot. The card owner must
-resolve uniquely through the configured fleet labels using the TSW owner convention.
+resolve uniquely through the configured fleet labels using the
+[TSW owner convention](../src/coordinator/tswStatusEvents.ts). The snapshot for
+that configured home must be fresh and complete and contain one matching
+in-flight task with canonical card linkage.
 
 The `approved` column records the handoff: 0 means unverified, 2 means verified
 without an inbox attempt reserved, and 1 means an inbox attempt may have happened
 (including approvals from the original protocol). A route can move before an
 attempt is reserved, including after a lost verification reply. The replacement
-binding has a fresh broker message ID and the same logical wake ID. The old
-binding acknowledges its obsolete message without writing to the inbox.
+binding has a fresh broker message ID even when it returns to a previous route.
+The logical wake ID stays the same. The old bridge acknowledges its obsolete
+message without writing to the inbox.
 
 After an attempt is reserved, a lost reply or interrupted inbox call leaves the
 outcome uncertain. Recover that home's journal and inbox first. Preserve the
