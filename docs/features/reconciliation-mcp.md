@@ -18,7 +18,7 @@ Open `http://127.0.0.1:5281/`. Each window has an ephemeral `scene_id` available
 
 The first backend start creates `<TINSTAR_CONFIG_HOME>/mcp-token` (default `~/.config/tinstar/mcp-token`), a random per-install token with mode 0600. Tin Star never prints it or sends it to the browser. Config permission trouble disables MCP with a visible API error while source viewing continues. The operator can rotate the token by removing that file while the backend is stopped, restarting, and updating their client’s private secret. Do not paste it into chat, command history, screenshots or source control.
 
-Use a conversational client with **Streamable HTTP and custom Authorization headers**. In its private connection settings, supply:
+Use a conversational client with **Streamable HTTP and custom Authorization headers**. For an installation-token client, use these private connection settings. For a mate client, follow the [private Jira grant instructions](#private-jira-grants-for-mates).
 
 ```json
 {
@@ -48,9 +48,10 @@ add a caller label and absolute credential file path for each mate.
 ```
 
 Each file contains one `Bearer <opaque-random-token>` line. Use a unique token
-of at least 32 non-whitespace characters, keep the file owner-only, and give
-the client its own token through the existing secret store. The backend derives
-the caller label from the matching credential. Client-supplied caller headers
+of at least 32 non-whitespace characters and an owner-only file owned by the
+backend process user. Set the mate client's Authorization header to the full
+line through its existing secret store. The backend derives the caller label
+from the matching credential. Client-supplied caller headers
 have no bearing on mate attribution. Use labels distinct from trusted workflow
 actors. For example, the grant label `Mate Example` authorizes structured
 writes only when the Jira Owner is exactly `Mate Example`. Remove a grant
@@ -245,6 +246,8 @@ If a thread loses its token, record the failure. Restart/eviction yields unknown
 by design; do not restart the backend between the live continuity calls.
 Durable claims use the separate [session-scoped card lease contract](#session-scoped-card-leases).
 
+The table describes the installation-token catalog. See [private Jira grants for mates](#private-jira-grants-for-mates) for the restricted catalog.
+
 | Tool | Result |
 | --- | --- |
 | `search_work(...)` | Scoped, paginated work properties, UI search predicates, links, evidence and coverage without a browser |
@@ -429,7 +432,7 @@ For `present_view` and `next_queue_item`, an implicit command reserves its tab b
 - `ambiguous-session`: multiple connected tabs have no owner designation and no explicit code/ID was supplied. Ask for the visible code or use the tab menu.
 - `disconnected`: the known window is offline/stale. Reconnect/open it and obtain its current ID/revision.
 - `unknown-id`: no recognized window, target or retained receipt. Reads never invent a missing item.
-- `unauthorized`: wrong/missing install token (HTTP 401), wrong browser key or foreign browser origin (HTTP 403). No secret is returned.
+- `unauthorized`: missing or invalid MCP bearer credential (HTTP 401), wrong browser key or foreign browser origin (HTTP 403). No secret is returned.
 - `queue-source-unavailable`: queue navigation or opening the ordered queue lacks a usable queue source; no navigation is applied.
 - `stale-revision`: input revision differs from the browser’s current revision. Read the window again before deciding to send a new command.
 - `conflict`: the same command ID was reused with different input, or the bounded receipt capacity was reached. Identical retries return the original receipt.
