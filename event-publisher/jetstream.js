@@ -33,18 +33,19 @@ export async function readRelayConfig(path) {
   } catch {
     throw new RelayConfigurationError('cannot read the JetStream relay configuration as JSON')
   }
-  const { name, server, stream, eventTypes } = config ?? {}
+  const { name, server, stream, eventTypes, kind = 'fact' } = config ?? {}
   if (typeof name !== 'string' || !natsName.test(name) || typeof stream !== 'string' || !natsName.test(stream)) {
     throw new RelayConfigurationError('name and stream must use letters, digits, hyphens or underscores')
   }
   if (!isBrokerServer(server)) {
     throw new RelayConfigurationError('server must be a NATS URL without credentials or a path')
   }
-  if (!Array.isArray(eventTypes) || eventTypes.length === 0 ||
-      eventTypes.some(type => typeof type !== 'string' || !eventTypePattern.test(type))) {
+  if (!['fact', 'state', 'inbox'].includes(kind)) throw new RelayConfigurationError('relay kind must be fact, state, or inbox')
+  if ((kind === 'fact' || eventTypes !== undefined) && (!Array.isArray(eventTypes) || eventTypes.length === 0 ||
+      eventTypes.some(type => typeof type !== 'string' || !eventTypePattern.test(type)))) {
     throw new RelayConfigurationError('eventTypes must list exact journal event types')
   }
-  return { name, server, stream, eventTypes: new Set(eventTypes) }
+  return { name, server, stream, ...(kind === 'fact' ? {} : { kind }), eventTypes: new Set(eventTypes) }
 }
 
 export function factTopic(event) {
@@ -56,10 +57,13 @@ export async function publishPage(journal, config, js, sequence, signal) {
   for (const event of journal.events({ after: sequence, limit: pageSize })) {
     if (signal.aborted) break
     let ackAt = null
-    if (event.source.mode !== 'fixture' && config.eventTypes.has(event.event_type)) {
-      const topic = factTopic(event)
+    const selected = !config.eventTypes.size || config.eventTypes.has(event.event_type)
+    if (event.source.mode !== 'fixture' && selected) {
+      const kind = config.kind ?? 'fact'
+      const frame = kind === 'state' ? event.stateObservation : kind === 'inbox' ? event.inboxDelivery
+        : !event.stateObservation && !event.inboxDelivery && { ...event, kind, topic: factTopic(event) }
       try {
-        await js.publish(topic, Buffer.from(JSON.stringify({ ...event, kind: 'fact', topic })), {
+        if (frame) await js.publish(frame.topic, Buffer.from(JSON.stringify(frame)), {
           msgID: event.event_id,
           expect: { streamName: config.stream },
         })
@@ -68,7 +72,7 @@ export async function publishPage(journal, config, js, sequence, signal) {
         // and exact journal position without copying credentials or payloads.
         throw new RelayTransportError(`publish at journal #${event.sequence} failed (${error.name})`)
       }
-      ackAt = new Date().toISOString()
+      if (frame) ackAt = new Date().toISOString()
     }
     sequence = event.sequence
     journal.updateRelay(config.name, sequence, 'ok', null, ackAt)

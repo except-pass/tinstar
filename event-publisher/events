@@ -8,11 +8,14 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { deploymentLifecycleSource, deploymentSource, observeDeploymentEndpoint } from './deployment.js'
 import { observeHome, sourcesFor } from './firstmate.js'
+import { guardianConfig, guardianInterval, guardianObserver, guardianSource } from './guardian.js'
 import { githubInterval, githubObserver, githubReader, githubSource, repositoryPattern } from './github.js'
 import { Journal, JournalConfigurationError, RelayCheckpointError, SubscriberJournalError } from './journal.js'
-import { jiraConfig, JiraWebhookConfigurationError, startJiraWebhook } from './jira.js'
+import { jiraConfig, jiraStateInterval, jiraStateIssueIds, jiraStateObserver, jiraStateSource, JiraWebhookConfigurationError, startJiraWebhook } from './jira.js'
 import { readRelayConfig, RelayConfigurationError, runRelay } from './jetstream.js'
-import { releaseTagObserver, tagInterval, tagSource } from './releaseTags.js'
+import { lifecycleConfig, lifecycleInterval, lifecycleObserver, lifecycleSources } from './lifecycle.js'
+import { productionConfig, productionInterval, productionObserver, productionSource } from './productionState.js'
+import { releaseStateSource, releaseTagObserver, tagInterval, tagSource } from './releaseTags.js'
 import { migrationReceipt, MigrationReceiptError, routingReplayCheck } from './routing.js'
 import { readSubscriberConfig, runSubscriber, SubscriberConfigurationError } from './subscriber.js'
 
@@ -29,8 +32,8 @@ const usage = `Usage
   events routing-metrics-input < routing-observations.jsonl
 
 Filters
-  --source firstmate|jira|github|deployment|routing
-  --type task|worker|ticket|pr|tag|deployment|mate    --entity <entity-id>
+  --source firstmate|jira|github|deployment|guardian|routing
+  --type task|worker|ticket|pr|tag|release|deployment|guardian|mate    --entity <entity-id>
 All commands accept --db <path>. The default is ~/srv/event-publisher/journal.sqlite.
 EVENTS_DB provides the --db default. EVENTS_CONFIG provides the --config
 default for serve and observe.`
@@ -79,10 +82,19 @@ async function readConfig(path) {
     throw new UsageError('cannot read the configuration as JSON')
   }
   const jira = config?.jira === undefined ? null : jiraConfig(config.jira)
+  const jiraStateIds = jiraStateIssueIds(config?.jira?.stateIssues)
+  let guardian, production, lifecycle
+  try {
+    guardian = guardianConfig(config?.guardian)
+    production = productionConfig(config?.productionDeployment)
+    lifecycle = lifecycleConfig(config?.firstmateLifecycle, jira)
+  } catch (error) { throw new UsageError(error.message) }
   const configuredHomes = config?.homes ?? []
   const tags = config?.github?.cmsandboxTags === true
-  if (!Array.isArray(configuredHomes) || (!configuredHomes.length && !jira && config?.deployment !== true && !tags)) {
-    throw new UsageError('configure at least one home, a Jira project, deployment or cmsandbox tags')
+  const releaseState = config?.github?.cmsandboxReleaseState === true
+  if (!Array.isArray(configuredHomes) || (!configuredHomes.length && !jira?.webhook && !jiraStateIds.length &&
+      !lifecycle && !guardian && !production && config?.deployment !== true && !tags && !releaseState)) {
+    throw new UsageError('configure at least one home, a Jira project, a lab Guardian, deployment or cmsandbox tags')
   }
   if (config.deployment !== undefined && typeof config.deployment !== 'boolean') {
     throw new UsageError('deployment must be true or false')
@@ -96,6 +108,9 @@ async function readConfig(path) {
   }
   if (config.github?.cmsandboxTags !== undefined && typeof config.github.cmsandboxTags !== 'boolean') {
     throw new UsageError('github.cmsandboxTags must be true or false')
+  }
+  if (config.github?.cmsandboxReleaseState !== undefined && typeof config.github.cmsandboxReleaseState !== 'boolean') {
+    throw new UsageError('github.cmsandboxReleaseState must be true or false')
   }
   const ids = new Set()
   const paths = new Set()
@@ -118,7 +133,8 @@ async function readConfig(path) {
     homes.push({ id: home.id, path, configuredPath, codeRoot: home.codeRoot && resolve(home.codeRoot), mode: home.mode ?? 'live',
       markdownFastPath: home.markdownFastPath ?? false })
   }
-  return { homes, jira, repositories: repositories ?? [], deployment: config.deployment === true, tags }
+  return { homes, jira, jiraStateIds, guardian, production, lifecycle, repositories: repositories ?? [], deployment: config.deployment === true,
+    tags: tags || releaseState, releaseState }
 }
 
 function signalController() {
@@ -152,7 +168,7 @@ async function pollProvider(observe, journal, interval, controller) {
   } while (!controller.signal.aborted)
 }
 
-async function collect(journal, { homes, jira, repositories, deployment, tags }, interval, secret, readToken) {
+async function collect(journal, { homes, jira, jiraStateIds, guardian, production, lifecycle, repositories, deployment, tags, releaseState }, interval, { secret, readToken, guardianToken }) {
   const controller = signalController()
   const jobs = []
   let providerError
@@ -166,17 +182,31 @@ async function collect(journal, { homes, jira, repositories, deployment, tags },
   try {
     if (homes.length) scratch = await mkdtemp(join(tmpdir(), 'event-publisher-'))
     const sources = homes.flatMap(sourcesFor)
-    if (jira) sources.push(jira.source)
+    if (jira?.webhook) sources.push(jira.source)
+    if (jiraStateIds.length) sources.push(jiraStateSource(jira))
+    if (guardian) sources.push(guardianSource(guardian))
+    if (production) sources.push(productionSource)
+    if (lifecycle) sources.push(...lifecycle.homes.flatMap(lifecycleSources))
     const reader = githubReader()
     let observeGitHub = repositories.length ? githubObserver({ repositories, reader }) : null
     if (observeGitHub) sources.push(githubSource)
     if (tags) sources.push(tagSource)
+    if (releaseState) sources.push(releaseStateSource)
     if (deployment) sources.push(deploymentSource)
     const taskCaches = new Map(homes.map(home => [home.id, {}]))
     journal.registerSources(sources, { reconcile: true })
     if (deployment && !controller.signal.aborted) startProvider(observeDeploymentEndpoint, interval)
-    if (tags && !controller.signal.aborted) startProvider(releaseTagObserver({ reader }), tagInterval)
-    if (jira && interval) {
+    if (production && !controller.signal.aborted) startProvider(productionObserver(production), productionInterval)
+    if (tags && !controller.signal.aborted) startProvider(releaseTagObserver({ reader, publishState: releaseState }), tagInterval)
+    if (jiraStateIds.length && !controller.signal.aborted) {
+      startProvider(jiraStateObserver(jira, jiraStateIds, readToken?.trim()), jiraStateInterval)
+    }
+    if (guardian && !controller.signal.aborted) startProvider(guardianObserver(guardian, guardianToken), guardianInterval)
+    for (const home of lifecycle?.homes ?? []) {
+      if (controller.signal.aborted) break
+      startProvider(lifecycleObserver(home, lifecycle.mainMate, jira, readToken?.trim()), lifecycleInterval)
+    }
+    if (jira?.webhook && interval) {
       listener = await startJiraWebhook(journal, jira, secret, readToken)
       console.error(`Jira webhook listening on ${listener.url}`)
     }
@@ -293,6 +323,12 @@ function checkTransitions(before, after) {
 function eventText(event, replay, health) {
   const time = new Date(event.observed_at).toLocaleTimeString()
   const { source, subject, change, evidence } = event
+  if (event.stateObservation) {
+    const { topic, state, fresh_until } = event.stateObservation
+    const values = state === null ? 'unknown' : Object.entries(state).map(([key, value]) => `${key}=${value}`).join(', ')
+    const freshness = Date.parse(fresh_until) > Date.now() ? `fresh until ${fresh_until}` : 'expired'
+    return `${time} ${replay ? '[replay] ' : ''}${topic} · ${values} · ${freshness} · ${health ?? 'unknown'} · #${event.sequence} ${event.event_id}`
+  }
   const reference = evidence.source_reference
   if (source.provider === 'jira') {
     const omissions = event.observation?.projection_omissions
@@ -330,6 +366,9 @@ function eventText(event, replay, health) {
     return `${time} [${labels.join('/')}] ${category} ${compact} · ${meaning} · ${age(event.observed_at)} ago · ${health ?? 'unknown'} · #${event.sequence} ${event.event_id}`
   }
   const compact = [reference.task_id, reference.spawn_gen].filter(Boolean).join('@')
+  if (event.label && source.provider === 'firstmate') {
+    return `${time} ${replay ? '[replay] ' : ''}firstmate/${subject.type} ${source.home_id}/${compact} · ${event.event_type} · ${event.label} · #${event.sequence} ${event.event_id}`
+  }
   let meaning = change.field
     ? Object.hasOwn(change, 'before')
       ? `${change.field} ${valueText(change.before)} → ${valueText(change.after)}`
@@ -437,11 +476,13 @@ async function main() {
       throw new UsageError(`--${key} is unsupported for ${command}`)
     }
   }
-  if (values.type !== undefined && !['task', 'worker', 'ticket', 'pr', 'tag', 'deployment', 'mate'].includes(values.type)) throw new UsageError('--type must be task, worker, ticket, pr, tag, deployment or mate')
+  if (values.type !== undefined && !['task', 'worker', 'ticket', 'pr', 'tag', 'release', 'deployment', 'guardian', 'mate'].includes(values.type)) {
+    throw new UsageError('--type must be task, worker, ticket, pr, tag, release, deployment, guardian or mate')
+  }
   if (values.after !== undefined && values.last !== undefined) throw new UsageError('choose --after or --last')
   const after = values.after === undefined ? undefined : integer(values.after, '--after', 0)
   const last = integer(values.last ?? '100', '--last', 1)
-  if (values.source !== undefined && !['firstmate', 'jira', 'github', 'deployment', 'routing'].includes(values.source)) throw new UsageError('--source must be firstmate, jira, github, deployment or routing')
+  if (values.source !== undefined && !['firstmate', 'jira', 'github', 'deployment', 'guardian', 'routing'].includes(values.source)) throw new UsageError('--source must be firstmate, jira, github, deployment, guardian or routing')
   const filters = { type: values.type, entity: values.entity, provider: values.source }
   const defaultPath = join(homedir(), 'srv/event-publisher/journal.sqlite')
   const configuredPath = resolve(process.env.EVENTS_DB ?? defaultPath)
@@ -473,17 +514,21 @@ async function main() {
   }
   const secret = process.env.EVENTS_JIRA_WEBHOOK_SECRET
   const readToken = process.env.EVENTS_JIRA_READ_TOKEN
-  // First Mate polling starts subprocesses. Keep Jira credentials in this process.
+  const guardianToken = process.env.EVENTS_GUARDIAN_READ_TOKEN?.trim()
+  // First Mate polling starts subprocesses. Keep provider credentials in this process.
   delete process.env.EVENTS_JIRA_WEBHOOK_SECRET
   delete process.env.EVENTS_JIRA_READ_TOKEN
-  if (config?.jira && command === 'serve' && !secret?.trim()) {
+  delete process.env.EVENTS_GUARDIAN_READ_TOKEN
+  if (config?.jira?.webhook && command === 'serve' && !secret?.trim()) {
     throw new UsageError('set EVENTS_JIRA_WEBHOOK_SECRET from the Jira admin webhook secret')
   }
-  if (command === 'observe' && !config.homes.length && !config.deployment && !config.tags) throw new UsageError('use events serve to receive Jira webhooks')
+  if (command === 'observe' && !config.homes.length && !config.lifecycle && !config.deployment && !config.production && !config.tags && !config.guardian && !config.jiraStateIds.length) {
+    throw new UsageError('use events serve to receive Jira webhooks')
+  }
   const journal = new Journal(path, { readOnly: !collector && !migration && !relay && !subscriber })
   try {
     if (collector) {
-      const healthy = await collect(journal, config, interval, secret, readToken)
+      const healthy = await collect(journal, config, interval, { secret, readToken, guardianToken })
       if (command === 'observe' && !healthy) process.exitCode = 1
     } else if (relay || subscriber) {
       const controller = signalController()
@@ -505,8 +550,8 @@ async function main() {
       console.log(JSON.stringify(event, null, 2))
     } else if (command === 'sources') {
       for (const source of publishedSources(journal)) {
-        const last = source.provider === 'jira' ? 'last signed delivery' : source.provider === 'routing'
-          ? 'last recorded migration' : ['github', 'deployment'].includes(source.provider)
+        const last = source.provider === 'jira' && !source.source_id.endsWith(':state') ? 'last signed delivery' : source.provider === 'routing'
+          ? 'last recorded migration' : ['github', 'deployment', 'guardian', 'jira'].includes(source.provider)
             ? 'last accepted observation' : 'last accepted inventory'
         console.log(`${healthText(source)} · last attempt ${age(source.last_attempt_at)} · ${last} ${age(source.last_success_at)}`)
       }

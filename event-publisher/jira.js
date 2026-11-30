@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
+import { recordStatePoll, subjectToken } from './state.js'
 
 const host = '127.0.0.1'
 const port = 18573
@@ -26,26 +27,41 @@ const tokenLike = /\b(?:ATATT|ATCTT|ntn_|secret_|sk-|github_pat_|gh[pousr]_)[a-z
 export class JiraWebhookConfigurationError extends Error {}
 
 export function jiraConfig(raw) {
-  const { site, cloudId, projectId, fields } = raw ?? {}
+  const { site, cloudId, projectId, fields, webhook = true } = raw ?? {}
   if (typeof site !== 'string' || !/^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net$/.test(site) ||
       typeof cloudId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(cloudId) ||
       !nativeId(projectId)) {
     throw new JiraWebhookConfigurationError('Jira configuration needs a Cloud site URL, cloud ID, immutable project ID')
   }
-  if (!fields || typeof fields !== 'object' || Array.isArray(fields) ||
+  if (typeof webhook !== 'boolean') throw new JiraWebhookConfigurationError('jira.webhook must be true or false')
+  if (webhook && (!fields || typeof fields !== 'object' || Array.isArray(fields) ||
       Object.keys(fields).length !== projectFields.size ||
       Object.entries(fields).some(([key, id]) => !projectFields.has(key) || typeof id !== 'string' || !customField.test(id)) ||
-      new Set(Object.values(fields)).size !== Object.keys(fields).length) {
+      new Set(Object.values(fields)).size !== Object.keys(fields).length)) {
     throw new JiraWebhookConfigurationError('Jira requires all five distinct native custom field IDs')
   }
   const normalizedCloud = cloudId.toLowerCase()
   return {
-    fields,
+    fields, webhook,
     source: {
       source_id: `jira:cloud:${normalizedCloud}:project:${projectId}`, provider: 'jira', cloud_id: normalizedCloud,
       site, project_id: String(projectId), home_path: null, type: 'ticket', coverage: 'signed-project-webhooks',
     },
   }
+}
+
+export const jiraStateInterval = 60
+export const jiraStateSource = ({ source }) => ({ ...source,
+  source_id: `${source.source_id}:state`, coverage: 'configured immutable Jira issue IDs',
+  command: 'Jira REST GET /issue', mode: 'live',
+})
+
+export function jiraStateIssueIds(raw) {
+  if (raw === undefined) return []
+  if (!Array.isArray(raw) || raw.some(id => !nativeId(id))) {
+    throw new JiraWebhookConfigurationError('jira.stateIssues must list immutable Jira issue IDs')
+  }
+  return [...new Set(raw.map(nativeId))]
 }
 
 const credentialKey = String.raw`(?:[a-z][a-z0-9_-]{0,48}[_-])?(?:password|passwd|token|api[_ -]?key|secret|authorization)`
@@ -266,6 +282,112 @@ function parseLink(body) {
   }
 }
 
+async function readBounded(response) {
+  const reader = response.body?.getReader()
+  if (!reader) return undefined
+  const chunks = []
+  let bytes = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) return Buffer.concat(chunks.map(chunk => Buffer.from(chunk)))
+      bytes += value.byteLength
+      // Same ceiling as a webhook body, so one issue read cannot pin more
+      // memory than a delivery the listener already accepts.
+      if (bytes > bodyLimit) {
+        await reader.cancel()
+        return undefined
+      }
+      chunks.push(value)
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {})
+    throw error
+  }
+}
+
+export async function readJiraIssue(config, token, identifier, { includeStatus = false, fetchIssue = fetch, signal } = {}) {
+  const requestedId = nativeId(identifier)
+  if (!requestedId && (typeof identifier !== 'string' || !issueKey.test(identifier))) return { kind: 'unreadable' }
+  if (!token) return { kind: 'transient' }
+  const fields = includeStatus ? 'project,key,status,updated' : 'project,key'
+  const url = `https://api.atlassian.com/ex/jira/${config.source.cloud_id}/rest/api/3/issue/${encodeURIComponent(identifier)}?fields=${fields}`
+  let response
+  try {
+    // Stop a stalled read before the webhook socket is destroyed, and refuse
+    // redirects so the bearer token stays on the configured Jira cloud.
+    response = await fetchIssue(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json', Authorization: `Bearer ${token}`,
+        ...(includeStatus ? { 'Accept-Language': 'en', 'X-Force-Accept-Language': 'true' } : {}) },
+      redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
+    })
+  } catch {
+    return { kind: 'transient' }
+  }
+  if (response.status !== 200) {
+    await response.body?.cancel()
+    const retryable = [401, 403, 408, 429].includes(response.status) || response.status >= 500
+    return { kind: retryable ? 'transient' : response.status === 404 ? 'not-found' : 'unreadable' }
+  }
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > bodyLimit) {
+    await response.body?.cancel()
+    return { kind: 'unreadable' }
+  }
+  let bytes
+  try {
+    bytes = await readBounded(response)
+  } catch {
+    return { kind: 'transient' }
+  }
+  if (!bytes) return { kind: 'unreadable' }
+  try {
+    const payload = JSON.parse(decoder.decode(bytes))
+    const id = nativeId(payload?.id)
+    const key = typeof payload?.key === 'string' && issueKey.test(payload.key) ? payload.key : null
+    const project = nativeId(payload?.fields?.project?.id)
+    if (!id || !key || !project || (requestedId ? id !== requestedId : key !== identifier)) return { kind: 'unreadable' }
+    if (project !== config.source.project_id) return { kind: 'foreign' }
+    if (!includeStatus) return { kind: 'tsw', id, key }
+    const status = payload.fields.status?.name
+    const updated = Date.parse(payload.fields.updated)
+    return typeof status === 'string' && status && Number.isFinite(updated)
+      ? { kind: 'tsw', id, key, status, updated }
+      : { kind: 'unreadable' }
+  } catch {
+    return { kind: 'unreadable' }
+  }
+}
+
+export function jiraStateObserver(config, issueIds, token, { fetchIssue = fetch, now = () => new Date() } = {}) {
+  const source = jiraStateSource(config)
+  return async (journal, signal) => {
+    const startedAt = now().toISOString()
+    const samples = []
+    for (let offset = 0; offset < issueIds.length; offset += 4) {
+      if (signal?.aborted) return
+      const ids = issueIds.slice(offset, offset + 4)
+      const results = await Promise.all(ids.map(id => readJiraIssue(config, token, id, { includeStatus: true, fetchIssue, signal })))
+      for (const [index, result] of results.entries()) {
+        const issueId = ids[index]
+        const id = `jira:ticket:${source.cloud_id}:${issueId}`
+        const exact = result.kind === 'tsw' && result.updated <= now().getTime()
+        samples.push({ id, topic: `tinstar.state.jira.ticket.${subjectToken(id)}`,
+          state: exact ? { status: result.status } : null, revision: exact ? result.updated : undefined,
+          evidence: { source_reference: { cloud_id: source.cloud_id, project_id: source.project_id, issue_id: issueId,
+            ...(exact ? { issue_key: result.key, updated_at: new Date(result.updated).toISOString() } : {}) },
+          confidence_basis: exact ? 'exact authenticated Jira issue read' : 'Jira issue status unavailable' },
+        })
+      }
+    }
+    if (signal?.aborted) return
+    return recordStatePoll(journal, source, { startedAt, observedAt: now().toISOString(), samples,
+      maxAgeMs: 3 * jiraStateInterval * 1000, reason: token ? null : 'Jira state read token is not configured' })
+  }
+}
+
 export async function startJiraWebhook(journal, config, secret, readToken) {
   if (typeof secret !== 'string' || !secret.trim()) {
     throw new JiraWebhookConfigurationError('set EVENTS_JIRA_WEBHOOK_SECRET from the Jira admin webhook secret')
@@ -279,75 +401,7 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     const hidden = projector(secret)(value)
     return token.length >= 12 && typeof hidden === 'string' ? projector(token)(hidden) : hidden
   }
-  const classify = (payload, requestedId) => {
-    const id = nativeId(payload?.id)
-    const keyText = typeof payload?.key === 'string' && issueKey.test(payload.key) ? payload.key : undefined
-    const project = nativeId(payload?.fields?.project?.id)
-    if (id !== requestedId || !keyText || !project) return { kind: 'unreadable' }
-    if (project !== config.source.project_id) return { kind: 'foreign' }
-    return { kind: 'tsw', id, key: keyText }
-  }
-  const readBounded = async response => {
-    const reader = response.body?.getReader()
-    if (!reader) return undefined
-    const chunks = []
-    let bytes = 0
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) return Buffer.concat(chunks.map(chunk => Buffer.from(chunk)))
-        bytes += value.byteLength
-        // Same ceiling as a webhook body, so one issue read cannot pin more
-        // memory than a delivery the listener already accepts.
-        if (bytes > bodyLimit) {
-          await reader.cancel()
-          return undefined
-        }
-        chunks.push(value)
-      }
-    } catch (error) {
-      await reader.cancel().catch(() => {})
-      throw error
-    }
-  }
-  const readIssue = async issueId => {
-    const url = `https://api.atlassian.com/ex/jira/${config.source.cloud_id}/rest/api/3/issue/${issueId}?fields=project,key`
-    let response
-    try {
-      // Stop a stalled read before the webhook socket is destroyed, and refuse
-      // redirects so the bearer token stays on the configured Jira cloud.
-      response = await fetch(url, {
-        method: 'GET',
-        headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
-        redirect: 'error',
-        signal: AbortSignal.timeout(5000),
-      })
-    } catch {
-      return { kind: 'transient' }
-    }
-    if (response.status !== 200) {
-      await response.body?.cancel()
-      const retryable = [401, 403, 408, 429].includes(response.status) || response.status >= 500
-      return { kind: retryable ? 'transient' : 'unreadable' }
-    }
-    const declared = Number(response.headers.get('content-length'))
-    if (Number.isFinite(declared) && declared > bodyLimit) {
-      await response.body?.cancel()
-      return { kind: 'unreadable' }
-    }
-    let bytes
-    try {
-      bytes = await readBounded(response)
-    } catch {
-      return { kind: 'transient' }
-    }
-    if (!bytes) return { kind: 'unreadable' }
-    try {
-      return classify(JSON.parse(decoder.decode(bytes)), issueId)
-    } catch {
-      return { kind: 'unreadable' }
-    }
-  }
+  const readIssue = issueId => readJiraIssue(config, token, issueId)
   const acceptLink = async (delivery, body) => {
     const style = body.issueLink?.issueLinkType?.style
     if (style === 'jira_subtask' || style === 'jira_gh_epic_story') return { status: 204 }
