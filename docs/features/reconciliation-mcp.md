@@ -70,9 +70,8 @@ all operation kinds and their required fields as discriminated `oneOf` branches.
 For clients that inspect only root properties, the root exposes the
 [wait inputs](workflow.md#waiting-for-writes) in shared workflow mode or the
 `jira_edit` inputs when native Jira is configured. In both cases, the root
-`card_id` accepts every ID supported by the registered branches. With native
-Jira configured, that includes 32-character hexadecimal Notion IDs and native
-TSW ticket IDs. Each branch still defines the accepted ID and required fields
+`card_id` accepts every ID supported by the registered branches. In Jira work mode, `get_work` and every `update_work`
+branch require an exact Jira card ID. Each branch still defines the accepted ID and required fields
 for its operation kind.
 
 Tools with no arguments publish a closed empty object. SDK/Zod validation of calls is

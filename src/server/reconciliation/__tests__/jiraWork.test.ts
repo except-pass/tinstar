@@ -669,9 +669,11 @@ it.each(['creation', 'transition'])('retries a rate-limited handoff %s with the 
   expect([...f.issues.values()].filter(issue => issue.fields.project.id === config.projectId)).toHaveLength(1)
 })
 
-it('publishes update_work schemas that accept Notion IDs for shared updates', async () => {
-  const { client } = await (await fixture()).connect()
+it('publishes update_work schemas that require Jira IDs in Jira work mode', async () => {
+  const f = await fixture()
+  const { client } = await f.connect()
   const { tools } = await client.listTools()
+  expect(tools.map(tool => tool.description ?? '').join(' ')).not.toMatch(/notion/i)
   const ajv = addFormats(new Ajv({ strict: false }))
   const schema = tools.find(tool => tool.name === 'update_work')!.inputSchema
   const update = ajv.compile(schema)
@@ -680,7 +682,7 @@ it('publishes update_work schemas that accept Notion IDs for shared updates', as
   const validateId = ajv.compile(rootId as object)
   const notion = 'a'.repeat(32)
   const jira = `jira:${new URL(config.url).hostname}:${config.projectId}:60001`
-  expect(validateId(notion)).toBe(true)
+  expect(validateId(notion)).toBe(false)
   expect(validateId(jira)).toBe(true)
   expect(validateId('invalid-card-id')).toBe(false)
   const operation_id = 'schema-proof'
@@ -692,12 +694,17 @@ it('publishes update_work schemas that accept Notion IDs for shared updates', as
     { kind: 'wait', type: 'Event', id: 'fixture', dependency: 'Fixture deployment',
       unblocks_when: 'Deployment verified', follow_up_by: 'Hulk', next_check_in: observed_at },
   ]) {
-    expect(update({ card_id: notion, operation_id, ...fields }), ajv.errorsText(update.errors)).toBe(true)
+    expect(update({ card_id: jira, operation_id, ...fields }), ajv.errorsText(update.errors)).toBe(true)
+    expect(update({ card_id: notion, operation_id, ...fields })).toBe(false)
   }
   const jiraEdit = { kind: 'jira_edit', operation_id, note: 'Fixture' }
   expect(update({ ...jiraEdit, card_id: jira })).toBe(true)
   expect(update({ ...jiraEdit, card_id: jira, assignee: null })).toBe(false)
   expect(update({ ...jiraEdit, card_id: notion })).toBe(false)
+  const before = f.requests.length
+  const rejected = await client.callTool({ name: 'update_work', arguments: { kind: 'edit', card_id: notion, operation_id, note: 'Fixture' } })
+  expect(rejected.isError).toBe(true)
+  expect(f.requests).toHaveLength(before)
 })
 
 it('assigns only an exact Jira display name', async () => {
@@ -2003,7 +2010,11 @@ it('checks the live project before fetching moved ticket content or comments', a
     expect(result.isError).toBe(true)
     expect(f.requests).toHaveLength(before)
   }
-  expect(validate({ card_id: 'a'.repeat(32), refresh: true, implementation_contract: {} })).toBe(true)
+  const legacyId = { card_id: 'a'.repeat(32) }
+  expect(validate(legacyId)).toBe(false)
+  const beforeLegacyRead = f.requests.length
+  expect((await client.callTool({ name: 'get_work', arguments: legacyId })).isError).toBe(true)
+  expect(f.requests).toHaveLength(beforeLegacyRead)
   f.issues.get('60001')!.fields.project = { id: '10002' }
   const before = f.requests.length
   expect(await call('get_work', { card_id, implementation_contract: {} })).toMatchObject({ outcome: 'unavailable' })
