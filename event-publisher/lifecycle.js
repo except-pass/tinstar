@@ -155,11 +155,15 @@ function previousTerminalType(previous) {
   return previous?.terminalRevision === undefined ? null : previous.knownState?.state ?? previous.state?.state
 }
 
-function recoverLegacyOutcome(previous, reference, started, wall) {
+function recoverLegacyOutcome(journal, sourceId, id, spawn, previous, reference, started, wall) {
   const type = previousTerminalType(previous)
-  const at = Date.parse(reference?.outcome_at)
-  const witness = reference?.outcome_fingerprint
-  return type && at >= started && at <= wall && (witness || type === 'cancelled')
+  if (!type) return null
+  const fact = journal.providerFact(sourceId, factId(id, `worker.${type}`, spawn))
+  const acceptedReference = fact ? fact.evidence?.source_reference
+    : !previous.conflict && previous.state?.state === type ? reference : null
+  const at = Date.parse(fact ? fact.occurred_at : acceptedReference?.outcome_at)
+  const witness = acceptedReference?.outcome_fingerprint
+  return at >= started && at <= wall && (witness || type === 'cancelled')
     ? { type, at, witness: witness ?? String(at), cancellation: !witness } : null
 }
 
@@ -172,6 +176,9 @@ function commit(journal, source, startedAt, observedAt, generatedAt, entries, pa
     // Keep the native revision and occurrence time; other same-revision
     // changes still go through the ordinary conflict check.
     const known = before?.knownState
+    if (before?.conflict && !before.terminalOutcome && fields.terminalOutcome && fields.terminalOutcome.type === known?.state) {
+      before = { ...before, conflict: false }
+    }
     if (fields.terminalOutcome && fields.state?.jiraIssue && known?.state === fields.state.state && !known.jiraIssue) {
       before = { ...before, knownState: fields.state, conflict: false }
     }
@@ -245,8 +252,13 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       const key = `${task}/${spawn}`
       if (excluded.has(key) || workers.has(key)) continue
       const started = epoch(spawnPattern.exec(spawn)?.[1])
-      const outcome = previous.terminalOutcome ?? recoverLegacyOutcome(previous, reference, started, wall)
-      if (outcome) workers.set(key, { task, spawn, started, previous, reference, retainedUntil: outcome.at + freshnessMs })
+      const id = entityId('worker', home.id, task, spawn)
+      const outcome = previous.terminalOutcome ??
+        recoverLegacyOutcome(journal, workerSource.source_id, id, spawn, previous, reference, started, wall)
+      if (!outcome) partial ??= 'some legacy worker outcomes could not be verified'
+      if (outcome?.at > wall - freshnessMs) workers.set(key, {
+        task, spawn, started, previous, reference, retainedOutcome: outcome, retainedUntil: outcome.at + freshnessMs,
+      })
     }
     const issueReads = new Map()
     for (const item of workers.values()) {
@@ -320,10 +332,11 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       const observedOutcome = terminalTypes.size === 1 ? terminalRecords.toSorted((a, b) => a.at - b.at ||
         a.witness.localeCompare(b.witness))[0] ?? recordedCancellation : null
       const previousType = previousTerminalType(previous)
-      const terminalOutcome = previous?.terminalOutcome ?? recoverLegacyOutcome(previous, legacyEvidence, started, wall) ??
+      const terminalOutcome = previous?.terminalOutcome ?? item.retainedOutcome ??
+        recoverLegacyOutcome(journal, workerSource.source_id, id, spawn, previous, legacyEvidence, started, wall) ??
         (observedOutcome && (!previousType || previousType === observedOutcome.type)
           ? { ...observedOutcome, cancellation: observedOutcome === recordedCancellation } : null)
-      const terminalType = terminalOutcome?.type ?? previousType
+      const terminalType = terminalOutcome?.type
       if (terminalTypes.size > 1 || terminalType && [...terminalTypes].some(type => type !== terminalType)) {
         partial ??= 'conflicting terminal records for a First Mate generation'
       }

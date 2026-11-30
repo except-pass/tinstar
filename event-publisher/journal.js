@@ -642,12 +642,15 @@ export class Journal {
         (json_extract(fields, '$.terminalOutcome.at') > ?
           AND json_extract(fields, '$.terminalOutcome.at') <= ?)
         OR (json_extract(fields, '$.terminalOutcome') IS NULL
-          AND json_extract(fields, '$.terminalRevision') IS NOT NULL
-          AND json_extract(evidence, '$.source_reference.outcome_at') > ?
-          AND json_extract(evidence, '$.source_reference.outcome_at') <= ?)
+          AND json_extract(fields, '$.terminalRevision') > ?)
       )
-    `).all(sourceId, after, through, new Date(after).toISOString(), new Date(through).toISOString())
+    `).all(sourceId, after, through, after)
       .map(({ reference, fields }) => ({ reference: JSON.parse(reference), previous: JSON.parse(fields) }))
+  }
+
+  providerFact(sourceId, eventId) {
+    const row = this.db.prepare('SELECT envelope FROM events WHERE event_id = ? AND source_id = ?').get(eventId, sourceId)
+    return row ? JSON.parse(row.envelope) : null
   }
 
   providerEvidence(sourceId, entityId) {

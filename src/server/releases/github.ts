@@ -172,14 +172,23 @@ export class GithubReleaseReader {
     const observedAt = new Date(this.now()).toISOString()
     this.catalogPending ??= this.readCatalog().then(inputs => {
       const catalog = { inputs, observedAt, until: Date.parse(observedAt) + catalogTtl, ranges: new Map() }
-      this.catalog = catalog
+      if (!this.catalog || this.usableTags(inputs[0]) || !this.usableTags(this.catalog.inputs[0])) this.catalog = catalog
       return catalog
     }).finally(() => { this.catalogPending = null })
     return this.catalogPending
   }
 
+  private usableTags(read: Awaited<ReturnType<GithubReleaseReader['readCatalog']>>[0]) {
+    return read.status === 'fulfilled' && z.array(tagSchema).safeParse(read.value.rows).success
+  }
+
   async getCatalog(data: ReleasesRead, refresh = false): Promise<GithubReleaseRead> {
     const catalog = await this.currentCatalog(machineCatalogFreshness, refresh)
+    if (!this.usableTags(catalog.inputs[0]) && this.catalog && this.catalog !== catalog) {
+      const retained = this.catalogProjection(this.catalog).publish()
+      return this.project(data, { ...retained, status: 'partial',
+        warnings: [...retained.warnings, 'GitHub version tags unavailable; showing the last known tag catalog.'] })
+    }
     const { publish } = this.catalogProjection(catalog)
     return this.project(data, publish())
   }

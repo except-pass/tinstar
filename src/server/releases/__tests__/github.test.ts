@@ -79,6 +79,34 @@ describe('GitHub-native releases', () => {
     expect(partial.releases[0]!.github!.record).toBe('unknown')
     expect(partial.status).toBe('partial')
   })
+  it('preserves the machine tag catalog across failed refreshes until tags can be read again', async () => {
+    let clock = now
+    let tags: unknown = nativeTags
+    let unavailable = false
+    const fixture = nativeFixtureRead()
+    const reader = new GithubReleaseReader(async path => {
+      if (path.includes('/tags?')) {
+        if (unavailable) throw new Error('tags unavailable')
+        return tags
+      }
+      return fixture(path)
+    }, () => clock)
+    const original = await reader.getCatalog(data())
+    expect(original.releases[0]!.version).toBe('v1.24.0')
+    clock += 1_000
+    unavailable = true
+    expect(await reader.getCatalog(data(), true)).toMatchObject({ status: 'partial', observedAt: original.observedAt })
+    expect((await reader.getCatalog(data())).releases[0]!.version).toBe('v1.24.0')
+    clock += 120_000
+    unavailable = false
+    tags = [{ name: 'v1.22.0', commit: {} }]
+    expect(await reader.getCatalog(data())).toMatchObject({ status: 'partial', observedAt: original.observedAt })
+    tags = nativeTags.filter(tag => tag.name === 'v1.22.0')
+    const refreshed = await reader.getCatalog(data(), true)
+    expect(refreshed.observedAt).toBe(new Date(clock).toISOString())
+    expect(refreshed.releases[0]!.version).toBe('v1.22.0')
+  })
+
   it('keeps an unreadable Actions source unknown and preserves last-known tag history on source loss', async () => {
     let clock = now, failed = false
     const fixture = nativeFixtureRead()

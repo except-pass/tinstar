@@ -1,4 +1,5 @@
 import { deepEqual, equal, match, ok } from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -528,15 +529,27 @@ test('First Mate recovers legacy terminal evidence and fences legacy Jira identi
   const journal = new Journal(path)
   t.after(() => journal.close())
   journal.registerSources([source, taskSource])
-  const legacyEntries = ['finished', 'running'].map(state => ({
-    id: entityId('worker', home.id, state, spawn), startedAt: iso(baseTime), observedAt: iso(baseTime), related: [],
-    fields: { state: { state, jiraIssue: identity }, knownState: { state, jiraIssue: identity }, revision: baseTime,
-      nativeBinding: { cardKey: 'DEMO-8', issueId }, ...(state === 'finished' ? { terminalRevision: baseTime } : {}) },
-    evidence: { source_reference: { task_id: state, spawn_gen: spawn, jira_issue_id: identity,
-      ...(state === 'finished' ? { outcome_at: iso(receivedAt), outcome_fingerprint: fingerprint } : {}) } },
-  }))
+  const legacyEntries = ['finished', 'running', 'conflicting', 'unproven'].map(task => {
+    const state = task === 'running' ? 'running' : 'finished'
+    const conflict = task === 'conflicting' || task === 'unproven'
+    return {
+      id: entityId('worker', home.id, task, spawn), startedAt: iso(baseTime), observedAt: iso(baseTime), related: [],
+      fields: { state: conflict ? null : { state, jiraIssue: identity }, knownState: { state, jiraIssue: identity },
+        conflict, revision: baseTime, nativeBinding: { cardKey: 'DEMO-8', issueId },
+        ...(state === 'finished' ? { terminalRevision: baseTime } : {}) },
+      evidence: { source_reference: { task_id: task, spawn_gen: spawn, jira_issue_id: identity,
+        ...(state === 'finished' ? { outcome_at: iso(conflict ? baseTime : receivedAt),
+          outcome_fingerprint: conflict ? 'b'.repeat(64) : fingerprint } : {}) } },
+    }
+  })
   journal.recordProviderPoll(source, { startedAt: iso(baseTime), observedAt: iso(baseTime), entries: legacyEntries,
-    health: 'ok', reason: null, counts: { observed: 2 } }, () => ({ changes: [] }))
+    health: 'ok', reason: null, counts: { observed: legacyEntries.length } }, (_, __, { entry }) => ({
+    changes: entry.evidence.source_reference.task_id === 'conflicting' ? [{
+      event_id: 'event:lifecycle-' + createHash('sha256').update(JSON.stringify([entry.id, 'worker.finished', spawn])).digest('hex'),
+      event_type: 'worker.finished', occurred_at: iso(receivedAt),
+      evidence: { source_reference: { ...entry.evidence.source_reference, outcome_at: iso(receivedAt), outcome_fingerprint: fingerprint } },
+    }] : [],
+  }))
 
   let now = baseTime
   const snapshot = () => writeFile(home.snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home.path,
@@ -562,7 +575,7 @@ test('First Mate recovers legacy terminal evidence and fences legacy Jira identi
     equal(latest('running').state, null)
     equal(latest('finished').state, null)
   }
-  equal(journal.events().some(event => event.event_type === 'worker.finished'), false)
+  equal(journal.events().filter(event => event.event_type === 'worker.finished').length, 1)
 
   now += 20_000
   await snapshot()
@@ -570,9 +583,16 @@ test('First Mate recovers legacy terminal evidence and fences legacy Jira identi
   deepEqual(lookups, ['DEMO-8', 'DEMO-8', 'DEMO-8'])
   deepEqual(latest('running').state, { state: 'running', jiraIssue: identity })
   deepEqual(latest('finished').state, { state: 'finished', jiraIssue: identity })
-  const [fact] = journal.events().filter(event => event.event_type === 'worker.finished')
-  equal(fact.occurred_at, iso(receivedAt))
-  equal(fact.evidence.source_reference.outcome_fingerprint, fingerprint)
+  deepEqual(latest('conflicting').state, { state: 'finished', jiraIssue: identity })
+  equal(latest('conflicting').evidence.source_reference.outcome_fingerprint, fingerprint)
+  equal(latest('conflicting').evidence.source_reference.outcome_at, iso(receivedAt))
+  equal(stateEvents(journal).some(event => event.evidence.source_reference.task_id === 'unproven'), false)
+  const facts = journal.events().filter(event => event.event_type === 'worker.finished')
+  equal(facts.length, 2)
+  for (const fact of facts) {
+    equal(fact.occurred_at, iso(receivedAt))
+    equal(fact.evidence.source_reference.outcome_fingerprint, fingerprint)
+  }
 
   now = receivedAt + 5 * 60_000 - 1000
   await snapshot()
@@ -583,5 +603,5 @@ test('First Mate recovers legacy terminal evidence and fences legacy Jira identi
   await snapshot()
   await local(journal)
   deepEqual(latest('finished'), last)
-  equal(journal.events().filter(event => event.event_type === 'worker.finished').length, 1)
+  equal(journal.events().filter(event => event.event_type === 'worker.finished').length, 2)
 })
