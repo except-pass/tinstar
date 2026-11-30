@@ -3,6 +3,7 @@ import { recordStatePoll } from './state.js'
 
 export const tagRepository = 'fortresspower/cmsandbox'
 export const tagInterval = 90
+export const releaseStateInterval = 75
 export const tagSource = {
   source_id: 'github:cmsandbox-tags', provider: 'github', type: 'tag', mode: 'live', home_path: null,
   coverage: 'cmsandbox version tags and exact-SHA Releases evidence',
@@ -17,6 +18,7 @@ export const pendingTagEvidence = {
 }
 
 const releaseReadTimeoutMs = 8000
+const machineCatalogTimeoutMs = 30_000
 const releasesEndpoint = 'http://127.0.0.1:5281/api/releases'
 const tagPattern = /^v\d+\.\d+\.\d+$/
 const isSha = value => typeof value === 'string' && /^[a-f0-9]{40,64}$/.test(value)
@@ -133,7 +135,7 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       const url = new URL(releasesEndpoint)
       url.searchParams.set('tag', tag)
       if (awaitCatalog) url.searchParams.set('awaitCatalog', '1')
-      const timeout = AbortSignal.timeout(releaseReadTimeoutMs)
+      const timeout = AbortSignal.timeout(awaitCatalog ? machineCatalogTimeoutMs : releaseReadTimeoutMs)
       const response = await fetchEndpoint(url, {
         redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       })

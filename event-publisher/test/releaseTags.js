@@ -404,3 +404,45 @@ test('a pending latest tag uses the legacy enrichment read alongside release sta
   equal(evidence.event_type, 'tag.evidence.updated')
   deepEqual(evidence.change.after.runs.items.map(run => run.id), [1])
 })
+
+test('a successful nine-second machine catalog read publishes with native expiry', async t => {
+  const { path } = await setup(t)
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources([tagSource, releaseStateSource])
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    const controller = new AbortController()
+    setTimeout(() => controller.abort(), ms)
+    return controller.signal
+  })
+  const tag = 'v1.0.0'
+  const observed = Date.UTC(2026, 5, 1)
+  const catalogAt = new Date(observed).toISOString()
+  let now = observed
+  const body = [
+    '<!-- native-production-release:start -->',
+    `Tag [${tag}](https://github.com/${tagRepository}/tree/${tag}) · selected commit [${head}](https://github.com/${tagRepository}/commit/${head})`,
+    `Snapshot: ${catalogAt}`,
+    '<!-- native-production-release:end -->',
+  ].join('\n')
+  const observe = releaseTagObserver({ publishState: true, now: () => new Date(now),
+    reader: { sample: async () => ({ value: [[tag, head]] }) },
+    fetchEndpoint: async (url, { signal }) => {
+      equal(url.searchParams.get('awaitCatalog'), '1')
+      now += 9000
+      t.mock.timers.tick(9000)
+      signal.throwIfAborted()
+      return Response.json({ ok: true, data: {
+        releaseSource: { status: 'fresh', observedAt: catalogAt },
+        releases: [{ repository: tagRepository, version: tag, sourceSha: head, kind: 'production',
+          github: { record: 'available', body, publishedAt: catalogAt } }],
+      } })
+    },
+  })
+  equal(await observe(journal, new AbortController().signal), true)
+  const state = journal.events({ type: 'release' }).at(-1).stateObservation
+  equal(state.state.publishedRevision, head)
+  equal(state.observed_at, new Date(observed + 9000).toISOString())
+  equal(state.fresh_until, new Date(observed + 120_000).toISOString())
+})
