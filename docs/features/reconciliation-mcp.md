@@ -35,7 +35,8 @@ Localhost is the default. For a remote client, the operator must explicitly bind
 
 Use a separate bearer credential for each mate on the existing private
 `/api/reconciliation/mcp` endpoint. In the backend's private `config.json`,
-add a caller label and absolute credential file path for each mate.
+add a caller label and absolute credential file path for each mate. The backend
+needs a configured Jira work project and a readable MCP installation token.
 
 ```json
 {
@@ -65,8 +66,8 @@ Clients with a mate grant discover three tools:
   quotes notes and records the authenticated caller in Jira. Blockers and
   Decision Questions require the Jira Owner to match the mate's caller label.
   Notes are optional for those edits. A mate can set a typed external blocker
-  when there is no primary blocker.
-  Submit requests for an owner decision as Decision Questions. Tin Star saves the questions,
+  when there is no primary blocker. For requests to Will, use
+  `add_questions` for Decision Questions. Tin Star saves the questions,
   prioritizes Backlog cards, and requests Decision through Jira's native
   transitions. A saved result confirms the open questions and Decision status.
   Reusing an operation ID after the questions were written only checks Jira
