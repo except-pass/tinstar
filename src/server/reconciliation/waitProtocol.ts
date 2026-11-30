@@ -55,7 +55,7 @@ const stateSchema = z.object({
   revision: z.number().int().nonnegative().safe().optional(),
   state: z.record(z.string().regex(token), scalar).nullable(),
 })
-export type WaitState = z.infer<typeof stateSchema>
+export type WaitState = z.infer<typeof stateSchema> & { revisionWatermark?: number }
 
 export function readWaitState(subject: string, payload: unknown, now = Date.now()): WaitState | null {
   const parsed = stateSchema.safeParse(payload)
@@ -68,17 +68,18 @@ export function readWaitState(subject: string, payload: unknown, now = Date.now(
 export function newerWaitState(previous: WaitState | undefined, next: WaitState): WaitState | undefined {
   if (!previous) return next
   if (previous.event_id === next.event_id) return undefined
-  if (previous.source_id === next.source_id && previous.revision !== undefined &&
-      next.revision !== undefined && next.revision < previous.revision) return undefined
+  const watermark = previous.source_id === next.source_id ? previous.revisionWatermark ?? previous.revision : undefined
+  if (watermark !== undefined && next.revision !== undefined && next.revision < watermark) return undefined
   const order = Date.parse(next.observed_at) - Date.parse(previous.observed_at)
   if (order < 0) return undefined
   if (order === 0) {
     // Conflicting observations with the same order cannot establish current truth.
     const same = previous.source_id === next.source_id && previous.revision === next.revision &&
       isDeepStrictEqual(previous.state, next.state)
-    return same ? undefined : { ...next, state: null }
+    if (same) return undefined
+    next = { ...next, state: null }
   }
-  return next
+  return next.revision === undefined && watermark !== undefined ? { ...next, revisionWatermark: watermark } : next
 }
 
 export function matchesWait(condition: WaitCondition, state: WaitState | undefined, now = Date.now()) {
@@ -97,6 +98,7 @@ export type JiraEventWait = {
 }
 
 export type WorkWakeRoute = { mate: string; home: string; task: string; spawn: string | null; incarnation?: number }
+export type WorkWakeAttempt = { epoch: string; sequence: number; started: number }
 
 export function workWakeId(wait: JiraEventWait) {
   return 'event:wait-' + createHash('sha256').update(JSON.stringify([wait.cardId, wait.generation])).digest('hex')

@@ -314,7 +314,7 @@ test('overlapping GitHub responses keep the longest backoff and its reason', asy
   }
 })
 
-test('a superseded release is ineligible if enrichment is interrupted after inventory commit', async t => {
+test('a superseded tag is invalidated if enrichment is interrupted after inventory commit', async t => {
   const { path } = await setup(t)
   const journal = new Journal(path)
   t.after(() => journal.close())
@@ -349,10 +349,10 @@ test('a superseded release is ineligible if enrichment is interrupted after inve
   })
   const latestState = db => db.events({ after: db.latestLiveStateSequence(topic) - 1, limit: 1 })[0].stateObservation
   await observe(journal)
-  const published = latestState(journal)
-  equal(published.state.publishedRevision, head)
+  const tagged = latestState(journal)
+  deepEqual(tagged.state, { tag, revision: head, status: 'tagged' })
   now += 1000
-  ok(Date.parse(published.fresh_until) > now)
+  ok(Date.parse(tagged.fresh_until) > now)
   tags = [[tag, head], [nextTag, moved]]
   await observe(journal, controller.signal)
   equal(controller.signal.aborted, true)
@@ -405,7 +405,7 @@ test('a pending latest tag uses the legacy enrichment read alongside release sta
   deepEqual(evidence.change.after.runs.items.map(run => run.id), [1])
 })
 
-test('a successful nine-second machine catalog read publishes with native expiry', async t => {
+test('a successful nine-second machine catalog read preserves tag freshness', async t => {
   const { path } = await setup(t)
   const journal = new Journal(path)
   t.after(() => journal.close())
@@ -440,9 +440,9 @@ test('a successful nine-second machine catalog read publishes with native expiry
       } })
     },
   })
-  equal(await observe(journal, new AbortController().signal), true)
+  equal(await observe(journal, new AbortController().signal), false)
   const state = journal.events({ type: 'release' }).at(-1).stateObservation
-  equal(state.state.publishedRevision, head)
+  deepEqual(state.state, { tag, revision: head, status: 'tagged' })
   equal(state.observed_at, new Date(observed + 9000).toISOString())
-  equal(state.fresh_until, new Date(observed + 120_000).toISOString())
+  equal(state.fresh_until, new Date(observed + 9000 + 270_000).toISOString())
 })

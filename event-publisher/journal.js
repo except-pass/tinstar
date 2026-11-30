@@ -126,6 +126,15 @@ CREATE TABLE IF NOT EXISTS jetstream_subscriber_receipts (
   delivered_at TEXT NOT NULL,
   PRIMARY KEY (name, request_id)
 );
+CREATE TABLE IF NOT EXISTS jetstream_subscriber_wait_attempts (
+  name TEXT NOT NULL REFERENCES jetstream_subscribers(name),
+  request_id TEXT NOT NULL,
+  route_key TEXT NOT NULL,
+  epoch TEXT NOT NULL,
+  sequence INTEGER NOT NULL DEFAULT 1,
+  started INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (name, request_id, route_key)
+);
 `
 
 function freshFleet(read, window, previousGeneration, allowSameRead = false) {
@@ -626,6 +635,29 @@ export class Journal {
     return row?.fields ? JSON.parse(row.fields) : null
   }
 
+  recentTerminalWorkers(sourceId, after, through) {
+    return this.db.prepare(`
+      SELECT fields, json_extract(evidence, '$.source_reference') AS reference
+      FROM entities WHERE source_id = ? AND (
+        (json_extract(fields, '$.terminalOutcome.at') > ?
+          AND json_extract(fields, '$.terminalOutcome.at') <= ?)
+        OR (json_extract(fields, '$.terminalOutcome') IS NULL
+          AND json_extract(fields, '$.terminalRevision') > ?)
+      )
+    `).all(sourceId, after, through, after)
+      .map(({ reference, fields }) => ({ reference: JSON.parse(reference), previous: JSON.parse(fields) }))
+  }
+
+  providerFact(sourceId, eventId) {
+    const row = this.db.prepare('SELECT envelope FROM events WHERE event_id = ? AND source_id = ?').get(eventId, sourceId)
+    return row ? JSON.parse(row.envelope) : null
+  }
+
+  providerEvidence(sourceId, entityId) {
+    const row = this.db.prepare('SELECT evidence FROM entities WHERE source_id = ? AND entity_id = ?').get(sourceId, entityId)
+    return row?.evidence ? JSON.parse(row.evidence) : null
+  }
+
   recordAttempt(observation) {
     return this.recordAttempts([observation])[0]
   }
@@ -990,6 +1022,32 @@ export class Journal {
       `).get(name, requestId)?.receipt_id
     } catch {
       throw new SubscriberJournalError(`JetStream subscriber ${name} could not read receipt ${requestId}`)
+    }
+  }
+
+  subscriberWaitAttempt(name, requestId, routeKey) {
+    try {
+      return this.db.prepare(`
+        INSERT INTO jetstream_subscriber_wait_attempts (name, request_id, route_key, epoch)
+        VALUES (?, ?, ?, ?) ON CONFLICT(name, request_id, route_key) DO UPDATE
+        SET sequence = sequence + (started = 0)
+        RETURNING epoch, sequence, started
+      `).get(name, requestId, routeKey, randomUUID())
+    } catch {
+      throw new SubscriberJournalError(`JetStream subscriber ${name} could not prepare work wake ${requestId}`)
+    }
+  }
+
+  startSubscriberWaitAttempt(name, requestId, routeKey, { epoch, sequence }) {
+    try {
+      // A concurrent redelivery can supersede an unstarted reservation. Only
+      // its current owner can mark this binding before calling the inbox.
+      return this.db.prepare(`
+        UPDATE jetstream_subscriber_wait_attempts SET started = 1
+        WHERE name = ? AND request_id = ? AND route_key = ? AND epoch = ? AND sequence = ?
+      `).run(name, requestId, routeKey, epoch, sequence).changes !== 0
+    } catch {
+      throw new SubscriberJournalError(`JetStream subscriber ${name} could not record work wake ${requestId} start`)
     }
   }
 

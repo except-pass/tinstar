@@ -59,6 +59,7 @@ export class GithubReleaseReader {
     inputs: Awaited<ReturnType<GithubReleaseReader['readCatalog']>>
     ranges: Map<string, Awaited<ReturnType<ReleaseMembershipReader['get']>>>
   } | null = null
+  private usableCatalog: GithubReleaseReader['catalog'] = null
   private catalogPending: Promise<NonNullable<GithubReleaseReader['catalog']>> | null = null
   private projectedCatalog: GithubReleaseReader['catalog'] = null
   private selectedTag: string | undefined
@@ -167,19 +168,29 @@ export class GithubReleaseReader {
     return Promise.allSettled([this.list(`/repos/${repository}/tags`), this.list(`/repos/${repository}/releases`), this.read(`/repos/${repository}/branches/main`)])
   }
 
-  private async currentCatalog(minFreshMs = 0) {
-    if (this.catalog && this.catalog.until > this.now() + minFreshMs) return this.catalog
+  private async currentCatalog(minFreshMs = 0, refresh = false) {
+    if (!refresh && this.catalog && this.catalog.until > this.now() + minFreshMs) return this.catalog
     const observedAt = new Date(this.now()).toISOString()
     this.catalogPending ??= this.readCatalog().then(inputs => {
       const catalog = { inputs, observedAt, until: Date.parse(observedAt) + catalogTtl, ranges: new Map() }
       this.catalog = catalog
+      if (this.usableTags(inputs[0])) this.usableCatalog = catalog
       return catalog
     }).finally(() => { this.catalogPending = null })
     return this.catalogPending
   }
 
-  async getCatalog(data: ReleasesRead): Promise<GithubReleaseRead> {
-    const catalog = await this.currentCatalog(machineCatalogFreshness)
+  private usableTags(read: Awaited<ReturnType<GithubReleaseReader['readCatalog']>>[0]) {
+    return read.status === 'fulfilled' && z.array(tagSchema).safeParse(read.value.rows).success
+  }
+
+  async getCatalog(data: ReleasesRead, refresh = false): Promise<GithubReleaseRead> {
+    const catalog = await this.currentCatalog(machineCatalogFreshness, refresh)
+    if (!this.usableTags(catalog.inputs[0]) && this.usableCatalog) {
+      const retained = this.catalogProjection(this.usableCatalog).publish()
+      return this.project(data, { ...retained, status: 'partial',
+        warnings: [...retained.warnings, 'GitHub version tags unavailable; showing the last known tag catalog.'] })
+    }
     const { publish } = this.catalogProjection(catalog)
     return this.project(data, publish())
   }

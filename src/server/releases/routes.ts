@@ -38,8 +38,8 @@ export class ReleasesApi {
   /** Fast list projection, like Decisions: serve known records while source,
    * associations and PR enrichment refresh independently in the background. */
   display(writable?: boolean, tag?: string): ReleasesRead
-  display(writable: boolean, tag: string | undefined, awaitCatalog: boolean): ReleasesRead | Promise<ReleasesRead>
-  display(writable = false, tag?: string, awaitCatalog = false): ReleasesRead | Promise<ReleasesRead> {
+  display(writable: boolean, tag: string | undefined, awaitCatalog: boolean, refreshCatalog?: boolean): ReleasesRead | Promise<ReleasesRead>
+  display(writable = false, tag?: string, awaitCatalog = false, refreshCatalog = false): ReleasesRead | Promise<ReleasesRead> {
     const cached: ReleasesRead = this.displayCache ?? { generatedAt: new Date().toISOString(), pulls: [], unassociatedCards: [], warnings: ['Notion PR associations are still loading.'], associationsComplete: false, associationsWritable: false }
     if (!this.displayPending && Date.now() >= this.displayUntil) {
       this.displayPending = this.read(false, false, tag).then(() => {}, () => { this.displayFailed = true }).finally(() => {
@@ -55,7 +55,7 @@ export class ReleasesApi {
       return { ...data, associationsWritable: writable && !!this.displayCache && !data.warnings.some(warning => warning.startsWith('Local association audit')), refreshing, releases: native.releases.map(release => ({ ...release, gaps: [...new Set([...release.gaps, ...gaps])] })),
         releaseSource: { status: native.status, observedAt: native.observedAt, warnings: native.warnings, refreshing: native.refreshing } }
     }
-    return awaitCatalog ? this.releaseObjects.getCatalog(data).then(project) : project(this.releaseObjects.display(data, tag))
+    return awaitCatalog ? this.releaseObjects.getCatalog(data, refreshCatalog).then(project) : project(this.releaseObjects.display(data, tag))
   }
   /** Shared authorized-source projection for Releases and contextual Ask. */
   async read(writable = false, force = false, tag?: string) {
@@ -103,13 +103,19 @@ export class ReleasesApi {
     if (req.method === 'OPTIONS') { res.writeHead(204, headers); res.end(); return true }
     const peer = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '')
     const login = req.headers['tailscale-user-login']
+    const local = peer === '::1' || peer.startsWith('127.')
     // Same tailnet owner boundary as Ask: only the local serve proxy injects this identity.
-    const writable = (peer === '::1' || peer.startsWith('127.')) && typeof login === 'string' && (await this.owners(this.root)).includes(login)
+    const writable = local && typeof login === 'string' && (await this.owners(this.root)).includes(login)
     try {
       if (path !== '/api/releases/associations' && req.method === 'GET') {
         const params = new URL(req.url ?? '/', 'http://localhost').searchParams
         const tag = params.get('tag') ?? undefined
-        const reconciled = path === '/api/releases' ? await this.display(writable, tag, params.get('awaitCatalog') === '1') : await this.read(writable, false, tag)
+        // Only the local publisher can bypass the cache after a conflicting
+        // tag read. Display requests keep their normal refresh cadence.
+        const refresh = local && !login && !origin && params.get('refreshCatalog') === '1'
+        const reconciled = path === '/api/releases'
+          ? await this.display(writable, tag, params.get('awaitCatalog') === '1', refresh)
+          : await this.read(writable, false, tag)
         return ok(res, path === '/api/releases/automation' ? reconciled.automation : path === '/api/releases/reconciliation' ? reconciled.reconciliation : reconciled, { headers })
       }
       if (path !== '/api/releases/associations' || req.method !== 'POST') return fail(res, 'BAD_REQUEST', 'Use GET for Releases or POST for a local association', { headers })

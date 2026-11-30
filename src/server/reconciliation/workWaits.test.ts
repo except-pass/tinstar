@@ -10,6 +10,7 @@ import { ReconciliationSources } from './index'
 const topic = 'tinstar.state.guardian.lab-0083'
 const condition = { topic, field: 'online', equals: true, reason: 'Guardian connectivity for verification' }
 const route = { mate: 'hilda', home: '/tmp/fm-hilda', task: 'verify-device', spawn: '1' }
+const defaultAttempt = { epoch: 'bridge-fixture', sequence: 1, started: 0 }
 const nextRoute = { mate: 'other', home: '/tmp/fm-other', task: 'verify-device', spawn: '2' }
 const dirs: string[] = []
 const firstTime = Date.parse('2026-11-25T00:40:00Z')
@@ -32,6 +33,7 @@ async function fixture(initial = [jira('17')]) {
     now: firstTime,
     cards: new Map(initial.map(card => [card.cardId, card])),
     route: route as WorkWakeRoute | null,
+    routeUnavailable: false,
     ack: false,
     acknowledged: new Set<number>(),
   }
@@ -41,8 +43,11 @@ async function fixture(initial = [jira('17')]) {
   const transport = {
     list: async () => [...current.cards.keys()],
     read: async (card: string) => current.cards.get(card) ?? null,
-    route: async () => current.route,
-    publish: vi.fn(async (_route: WorkWakeRoute, event: { event_id: string; route_key: string }) => {
+    route: async () => {
+      if (current.routeUnavailable) throw new Error('fleet snapshot is stale')
+      return current.route
+    },
+    publish: vi.fn(async (_route: WorkWakeRoute, event: { event_id: string; route_key: string; body: string }) => {
       const messageId = `${event.event_id}:${event.route_key}`
       const published = messages.get(messageId) ?? ++sequence
       messages.set(messageId, published)
@@ -113,8 +118,8 @@ describe('Jira work wait subscriptions', () => {
     const notices = transport.publish.mock.calls.map(([, event]) => event)
     expect(new Set(notices.map(event => event.event_id)).size).toBe(2)
     for (const event of notices) {
-      await expect(waits.verify(event.event_id, route.mate, event.route_key)).resolves.toBe('verified')
-      await expect(waits.verify(event.event_id, route.mate, event.route_key, true)).resolves.toBe('current')
+      await expect(waits.verify(event.event_id, route.mate, event.route_key, false, defaultAttempt)).resolves.toMatchObject({ status: 'verified' })
+      await expect(waits.verify(event.event_id, route.mate, event.route_key, true, defaultAttempt)).resolves.toMatchObject({ status: 'current' })
     }
     current.ack = true
     const restarted = runtime()
@@ -137,6 +142,8 @@ describe('Jira work wait subscriptions', () => {
     await waits.observe(topic, source(current.now, 1))
     current.now += 1_000
     await waits.observe(topic, source(current.now, 2, null))
+    current.now += 1_000
+    await waits.observe(topic, { ...source(current.now, 2, { online: false }), revision: undefined })
     current.now += 1_000
     expect(await waits.observe(topic, source(current.now, 1))).toBe(false)
     await waits.reconcile()
@@ -161,7 +168,7 @@ describe('Jira work wait subscriptions', () => {
     await waits.reconcile()
     const first = transport.publish.mock.calls[0]![1]
     current.cards.clear()
-    await expect(waits.verify(first.event_id, route.mate, first.route_key)).resolves.toBe('obsolete')
+    await expect(waits.verify(first.event_id, route.mate, first.route_key, false, defaultAttempt)).resolves.toMatchObject({ status: 'obsolete' })
     await waits.reconcile()
     expect(statuses()).toEqual([])
 
@@ -169,7 +176,7 @@ describe('Jira work wait subscriptions', () => {
     await waits.reconcile()
     const second = transport.publish.mock.calls[1]![1]
     current.cards.set(card.cardId, jira('17', '11'))
-    await expect(waits.verify(second.event_id, route.mate, second.route_key)).resolves.toBe('obsolete')
+    await expect(waits.verify(second.event_id, route.mate, second.route_key, false, defaultAttempt)).resolves.toMatchObject({ status: 'obsolete' })
     await waits.reconcile()
     expect(transport.publish).toHaveBeenCalledTimes(3)
   })
@@ -179,22 +186,77 @@ describe('Jira work wait subscriptions', () => {
     await waits.observe(topic, source(current.now, 1))
     await waits.reconcile()
     const first = transport.publish.mock.calls[0]![1]
-    await expect(waits.verify(first.event_id, route.mate, first.route_key)).resolves.toBe('verified')
+    await expect(waits.verify(first.event_id, route.mate, first.route_key, false, defaultAttempt)).resolves.toMatchObject({ status: 'verified' })
     const restarted = runtime()
     await restarted.initialize()
     current.route = nextRoute
     await restarted.reconcile()
     const replacement = transport.publish.mock.calls[1]![1]
     expect(replacement.event_id).toBe(first.event_id)
-    await expect(restarted.verify(first.event_id, route.mate, first.route_key, true)).resolves.toBe('obsolete')
-    await expect(restarted.verify(replacement.event_id, nextRoute.mate, replacement.route_key)).resolves.toBe('verified')
-    await expect(restarted.verify(replacement.event_id, nextRoute.mate, replacement.route_key, true)).resolves.toBe('current')
+    await expect(restarted.verify(first.event_id, route.mate, first.route_key, true, defaultAttempt)).resolves.toMatchObject({ status: 'obsolete' })
+    await expect(restarted.verify(replacement.event_id, nextRoute.mate, replacement.route_key, false, defaultAttempt)).resolves.toMatchObject({ status: 'verified' })
+    await expect(restarted.verify(replacement.event_id, nextRoute.mate, replacement.route_key, true, defaultAttempt)).resolves.toMatchObject({ status: 'current' })
     current.route = route
     await restarted.reconcile()
     expect(transport.publish).toHaveBeenCalledTimes(2)
     current.acknowledged.add(2)
     await restarted.reconcile()
     expect(statuses()).toEqual([{ status: 'retired', generation: '8' }])
+  })
+
+  it('moves a wake after a lost reservation reply and fences the previous bridge attempt', async () => {
+    const { waits, current, transport, runtime, statuses } = await fixture()
+    await waits.observe(topic, source(current.now, 1))
+    await waits.reconcile()
+    const first = transport.publish.mock.calls[0]![1]
+    await expect(waits.verify(first.event_id, route.mate, first.route_key, false, defaultAttempt)).resolves.toEqual({ status: 'verified' })
+    await expect(waits.verify(first.event_id, route.mate, first.route_key, true, defaultAttempt)).resolves.toMatchObject({ status: 'current' })
+    const restarted = runtime()
+    await restarted.initialize()
+    current.route = nextRoute
+    await restarted.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(1)
+    const retry = { ...defaultAttempt, sequence: 2 }
+    await expect(restarted.verify(first.event_id, route.mate, first.route_key, false, retry)).resolves.toEqual({ status: 'retry' })
+    await expect(restarted.verify(first.event_id, route.mate, first.route_key, true, defaultAttempt)).resolves.toEqual({ status: 'retry' })
+    await restarted.reconcile()
+    const replacement = transport.publish.mock.calls[1]![1]
+    expect(replacement.event_id).toBe(first.event_id)
+    await expect(restarted.verify(first.event_id, route.mate, first.route_key, false, retry)).resolves.toEqual({ status: 'obsolete' })
+    await expect(restarted.verify(replacement.event_id, nextRoute.mate, replacement.route_key, false, defaultAttempt)).resolves.toEqual({ status: 'verified' })
+    await expect(restarted.verify(replacement.event_id, nextRoute.mate, replacement.route_key, true, defaultAttempt)).resolves.toMatchObject({ status: 'current' })
+    current.acknowledged.add(2)
+    await restarted.reconcile()
+    expect(statuses()).toEqual([{ status: 'retired', generation: '8' }])
+  })
+
+  it('retires a confirmed inbox attempt even when the fleet route is unavailable', async () => {
+    const { waits, current, transport, statuses } = await fixture()
+    await waits.observe(topic, source(current.now, 1))
+    await waits.reconcile()
+    const event = transport.publish.mock.calls[0]![1]
+    await waits.verify(event.event_id, route.mate, event.route_key, false, defaultAttempt)
+    await waits.verify(event.event_id, route.mate, event.route_key, true, defaultAttempt)
+    current.acknowledged.add(1)
+    current.routeUnavailable = true
+    await waits.reconcile()
+    expect(statuses()).toEqual([{ status: 'retired', generation: '8' }])
+    expect(transport.publish).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns the current evidence and worker generation when reserving a delayed wake', async () => {
+    const { waits, current, transport } = await fixture()
+    await waits.observe(topic, source(current.now, 1))
+    await waits.reconcile()
+    const first = transport.publish.mock.calls[0]![1]
+    await waits.verify(first.event_id, route.mate, first.route_key, false, defaultAttempt)
+    current.now += 1_000
+    current.route = { ...route, spawn: 'replacement' }
+    const latest = source(current.now, 2)
+    await waits.observe(topic, latest)
+    const decision = await waits.verify(first.event_id, route.mate, first.route_key, true, defaultAttempt)
+    expect(decision.status).toBe('current')
+    expect(JSON.parse(decision.body!.split('\n')[1]!)).toMatchObject({ spawn: 'replacement', evidence_event: latest.event_id })
   })
 
   it('publishes a fresh broker message when routing rolls back after an obsolete ack', async () => {
@@ -204,7 +266,7 @@ describe('Jira work wait subscriptions', () => {
     const first = transport.publish.mock.calls[0]![1]
     current.route = nextRoute
     await waits.reconcile()
-    await expect(waits.verify(first.event_id, route.mate, first.route_key)).resolves.toBe('obsolete')
+    await expect(waits.verify(first.event_id, route.mate, first.route_key, false, defaultAttempt)).resolves.toMatchObject({ status: 'obsolete' })
     current.acknowledged.add(1)
 
     current.route = route
@@ -213,9 +275,9 @@ describe('Jira work wait subscriptions', () => {
     expect(returned.event_id).toBe(first.event_id)
     await waits.reconcile()
     expect(transport.receipt).toHaveBeenLastCalledWith(expect.objectContaining(route), expect.objectContaining({ sequence: 3 }))
-    await expect(waits.verify(first.event_id, route.mate, first.route_key)).resolves.toBe('obsolete')
-    await expect(waits.verify(returned.event_id, route.mate, returned.route_key)).resolves.toBe('verified')
-    await expect(waits.verify(returned.event_id, route.mate, returned.route_key, true)).resolves.toBe('current')
+    await expect(waits.verify(first.event_id, route.mate, first.route_key, false, defaultAttempt)).resolves.toMatchObject({ status: 'obsolete' })
+    await expect(waits.verify(returned.event_id, route.mate, returned.route_key, false, defaultAttempt)).resolves.toMatchObject({ status: 'verified' })
+    await expect(waits.verify(returned.event_id, route.mate, returned.route_key, true, defaultAttempt)).resolves.toMatchObject({ status: 'current' })
     current.acknowledged.add(3)
     await waits.reconcile()
     expect(statuses()).toEqual([{ status: 'retired', generation: '8' }])
@@ -237,6 +299,6 @@ describe('Jira work wait subscriptions', () => {
     await restarted.initialize()
     await restarted.reconcile()
     expect(transport.publish.mock.calls[1]![1]).toEqual(first)
-    await expect(restarted.verify(first.event_id, route.mate, first.route_key)).resolves.toBe('verified')
+    await expect(restarted.verify(first.event_id, route.mate, first.route_key, false, defaultAttempt)).resolves.toMatchObject({ status: 'verified' })
   })
 })

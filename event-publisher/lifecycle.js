@@ -80,41 +80,49 @@ async function readArchives(home, now, signal) {
     if (error.code === 'ENOENT' && path === archive) return []
     throw error
   })).filter(entry => entry.isDirectory() && recordName.test(entry.name)).map(entry => entry.name)
+  let incomplete = false
   for (const task of await directories(archive)) {
-    for (const spawn of await directories(join(archive, task))) {
+    const spawns = await directories(join(archive, task)).catch(() => { incomplete = true; return [] })
+    for (const spawn of spawns) {
       signal?.throwIfAborted()
       const started = epoch(spawnPattern.exec(spawn)?.[1])
       if (!Number.isFinite(started) || started > now) continue
       const path = join(archive, task, spawn)
-      const manifest = await readJson(join(path, 'manifest.v1.json'))
-      const captured = Date.parse(manifest.captured_at)
-      if (manifest.schema !== 'firstmate-record-export-archive.v1' || manifest.complete !== true ||
+      try {
+        const manifest = await readJson(join(path, 'manifest.v1.json'))
+        const captured = typeof manifest.captured_at === 'string' ? Date.parse(manifest.captured_at) : NaN
+        if (manifest.schema !== 'firstmate-record-export-archive.v1' || manifest.complete !== true ||
           manifest.task !== task || manifest.spawn_gen !== spawn || !(captured >= started && captured <= now)) {
-        throw new Error('unverified First Mate archive generation')
+          throw new Error('unverified First Mate archive generation')
+        }
+        const meta = outcomeFields(await readText(join(path, 'meta')))
+        if (meta?.spawn_gen !== spawn) throw new Error('archived First Mate metadata generation differs')
+        if (meta.kind === 'secondmate' || meta.remote_host) {
+          items.push({ task, spawn, excluded: true })
+          continue
+        }
+        const status = manifest.files?.some(file => file.archive === 'status') ? await readText(join(path, 'status')) : ''
+        const brief = manifest.files?.some(file => file.archive === 'brief') ? await readText(join(path, 'brief')) : null
+        items.push({ task, spawn, started, captured, status, brief })
+      } catch {
+        incomplete = true
       }
-      const meta = outcomeFields(await readText(join(path, 'meta')))
-      if (meta?.spawn_gen !== spawn) throw new Error('archived First Mate metadata generation differs')
-      if (meta.kind === 'secondmate' || meta.remote_host) {
-        items.push({ task, spawn, excluded: true })
-        continue
-      }
-      const status = manifest.files?.some(file => file.archive === 'status') ? await readText(join(path, 'status')) : ''
-      const brief = manifest.files?.some(file => file.archive === 'brief') ? await readText(join(path, 'brief')) : null
-      items.push({ task, spawn, started, captured, status, brief })
     }
   }
-  return items
+  return { items, incomplete }
 }
 
 async function readOutcomes(home, now, signal) {
   const outcomes = new Map()
+  let incomplete = false
   const directory = await readdir(home.outcomesDirectory, { withFileTypes: true })
   for (const file of directory) {
-    if (!file.isFile() || !/^[a-f0-9]{64}\.(pending|reported|presented)$/.test(file.name)) continue
+    if (!file.isFile() || !/^(?:[a-f0-9]{32}|[a-f0-9]{64})\.(pending|reported|presented)$/.test(file.name)) continue
     signal?.throwIfAborted()
     const data = outcomeFields(await readText(join(home.outcomesDirectory, file.name)).catch(error => {
       if (error.code === 'ENOENT') return '' // native disclosure can rename the receipt between reads
-      throw error
+      incomplete = true
+      return ''
     }))
     if (data?.schema !== 'fm-terminal-outcome.v1' || !recordName.test(data?.task_id ?? '') ||
         !spawnPattern.test(data?.incarnation ?? '') || file.name.split('.')[0] !== data?.fingerprint) continue
@@ -125,7 +133,7 @@ async function readOutcomes(home, now, signal) {
     records.set(data.fingerprint, { type: terminal.get(data.state), at, witness: data.fingerprint })
     outcomes.set(key, records)
   }
-  return outcomes
+  return { outcomes, incomplete }
 }
 
 async function readLiveRecords(home, task, spawn) {
@@ -143,15 +151,45 @@ async function readLiveRecords(home, task, spawn) {
   } catch { return {} }
 }
 
+function previousTerminalType(previous) {
+  return previous?.terminalRevision === undefined ? null : previous.knownState?.state ?? previous.state?.state
+}
+
+function recoverLegacyOutcome(journal, sourceId, id, spawn, previous, reference, started, wall) {
+  const type = previousTerminalType(previous)
+  if (!type) return null
+  const fact = journal.providerFact(sourceId, factId(id, `worker.${type}`, spawn))
+  const acceptedReference = fact ? fact.evidence?.source_reference
+    : !previous.conflict && previous.state?.state === type ? reference : null
+  const at = Date.parse(fact ? fact.occurred_at : acceptedReference?.outcome_at)
+  const witness = acceptedReference?.outcome_fingerprint
+  return at >= started && at <= wall && (witness || type === 'cancelled')
+    ? { type, at, witness: witness ?? String(at), cancellation: !witness } : null
+}
+
 function commit(journal, source, startedAt, observedAt, generatedAt, entries, partial) {
   return journal.recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries,
     health: partial ? 'partial' : 'ok', reason: partial ?? null,
     counts: { observed: entries.length, unverified: partial ? 1 : 0 },
-  }, (before, fields, { entry }) => ({ changes: entry.facts, ...preserveStateRevision(before, fields, entry.stateObservation) }))
+  }, (before, fields, { entry }) => {
+    // A first verified Jira identity enriches this exact terminal outcome.
+    // Keep the native revision and occurrence time; other same-revision
+    // changes still go through the ordinary conflict check.
+    const known = before?.knownState
+    if (before?.conflict && !before.terminalOutcome && fields.terminalOutcome && fields.terminalOutcome.type === known?.state) {
+      before = { ...before, conflict: false }
+    }
+    if (fields.terminalOutcome && fields.state?.jiraIssue && known?.state === fields.state.state && !known.jiraIssue) {
+      before = { ...before, knownState: fields.state, conflict: false }
+    }
+    return { changes: entry.facts, ...preserveStateRevision(before, fields, entry.stateObservation) }
+  })
 }
 
 export function lifecycleObserver(home, mainMate, jira, token, { now = () => new Date(), readIssue = readJiraIssue } = {}) {
   const [workerSource, taskSource] = lifecycleSources(home)
+  const { cloud_id: cloudId, project_id: projectId } = jira.source
+  let lastLookup = ''
   return async (journal, signal) => {
     const startedAt = now().toISOString()
     const wall = Date.parse(startedAt)
@@ -164,16 +202,25 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       const backlogIds = new Set(fleet.backlog.records.map(row => row.id))
       if (taskIds.size !== fleet.tasks.length || backlogIds.size !== fleet.backlog.records.length ||
           [...taskIds, ...backlogIds].some(id => !recordName.test(id ?? ''))) throw new Error('ambiguous fleet inventory')
+      const lastFleet = journal.sources().filter(source => [workerSource.source_id, taskSource.source_id].includes(source.source_id))
+        .map(source => source.last_generated_at).filter(Boolean).sort().at(-1)
+      if (lastFleet && new Date(fleet.generated).toISOString() < lastFleet) throw new Error('regressed fleet inventory')
     } catch {
       fleet = null
       partial = 'configured First Mate fleet inventory unavailable or incomplete'
     }
     let archives = [], outcomes = new Map(), exportAvailable = false
     try {
-      archives = await readArchives(home, wall, signal)
+      const { items, incomplete } = await readArchives(home, wall, signal)
+      archives = items
       exportAvailable = true
+      if (incomplete) partial ??= 'some First Mate archive generations were unavailable or incomplete'
     } catch { partial ??= 'First Mate generation archive unavailable or incomplete' }
-    try { outcomes = await readOutcomes(home, wall, signal) } catch { partial ??= 'First Mate terminal outcome records unavailable' }
+    try {
+      const result = await readOutcomes(home, wall, signal)
+      outcomes = result.outcomes
+      if (result.incomplete) partial ??= 'some First Mate terminal outcome records were unavailable'
+    } catch { partial ??= 'First Mate terminal outcome records unavailable' }
     if (signal?.aborted) return
     const backlog = new Map((fleet?.backlog.records ?? []).map(row => [row.id, row]))
     const excluded = new Set(archives.filter(item => item.excluded).map(item => `${item.task}/${item.spawn}`))
@@ -199,16 +246,34 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       if (previous) workers.set(key, { task, spawn, started: epoch(spawnPattern.exec(spawn)[1]), previous })
       else unresolvedEligibility = true
     }
+    for (const { reference, previous } of journal.recentTerminalWorkers(workerSource.source_id, wall - freshnessMs, wall)) {
+      const { task_id: task, spawn_gen: spawn } = reference ?? {}
+      if (!recordName.test(task ?? '') || !spawnPattern.test(spawn ?? '')) continue
+      const key = `${task}/${spawn}`
+      if (excluded.has(key) || workers.has(key)) continue
+      const started = epoch(spawnPattern.exec(spawn)?.[1])
+      const id = entityId('worker', home.id, task, spawn)
+      const outcome = previous.terminalOutcome ??
+        recoverLegacyOutcome(journal, workerSource.source_id, id, spawn, previous, reference, started, wall)
+      if (!outcome) partial ??= 'some legacy worker outcomes could not be verified'
+      if (outcome?.at > wall - freshnessMs) workers.set(key, {
+        task, spawn, started, previous, reference, retainedOutcome: outcome, retainedUntil: outcome.at + freshnessMs,
+      })
+    }
     const issueReads = new Map()
     for (const item of workers.values()) {
       const { row, spawn, task } = item
       item.previous ??= journal.providerFields(workerSource.source_id, entityId('worker', home.id, task, spawn))
-      item.binding = item.previous?.nativeBinding
+      const saved = item.previous?.nativeBinding
+      item.binding = saved?.cloudId === cloudId && saved?.projectId === projectId ? saved : null
       const live = row && exportAvailable ? await readLiveRecords(home, task, spawn) : {}
       item.status ??= live.status ?? ''
-      const keys = new Set([item.binding?.cardKey, ...[item.brief, live.brief].map(brief =>
+      const keys = new Set([saved?.cardKey, item.previous?.declaredCardKey, ...[item.brief, live.brief].map(brief =>
         brief == null ? null : declaredCard({ body_lines: brief.split(/\r?\n/) }))].filter(Boolean))
-      item.cardKey = keys.size === 1 ? [...keys][0] : null
+      if (keys.size > 1) partial ??= 'conflicting Jira declarations for a First Mate generation'
+      const declaredKey = keys.size === 1 ? [...keys][0] : null
+      item.declaredCardKey = item.previous?.declaredCardKey ?? (declaredKey && !saved ? declaredKey : undefined)
+      item.cardKey = item.binding?.cardKey ?? declaredKey
       const taskRow = backlog.get(row?.backlog?.id ?? task)
       const backlogKey = declaredCard(taskRow)
       const joinedLines = row?.backlog?.body_lines
@@ -216,12 +281,17 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       item.alertKey = row && (!joinedHasDeclaration || declaredCard(row.backlog) === backlogKey) ? backlogKey : null
     }
     const unresolved = [...new Set([...workers.values()].flatMap(item =>
-      [item.binding ? null : item.cardKey, item.alertKey === item.binding?.cardKey ? null : item.alertKey]).filter(Boolean))]
+      [item.binding ? null : item.cardKey, item.alertKey === item.binding?.cardKey ? null : item.alertKey]).filter(Boolean))].sort()
+    const after = Math.max(0, unresolved.findIndex(key => key > lastLookup))
+    const lookups = [...unresolved.slice(after), ...unresolved.slice(0, after)].slice(0, 32)
     const timeout = AbortSignal.timeout(8000)
     const readSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
-    for (let offset = 0; offset < unresolved.length && !readSignal.aborted; offset += 8) {
-      await Promise.all(unresolved.slice(offset, offset + 8).map(async key => {
-        issueReads.set(key, await readIssue(jira, token, key, { signal: readSignal }))
+    for (let offset = 0; offset < lookups.length && !readSignal.aborted; offset += 8) {
+      const batch = lookups.slice(offset, offset + 8)
+      lastLookup = batch.at(-1)
+      await Promise.all(batch.map(async key => {
+        try { issueReads.set(key, await readIssue(jira, token, key, { signal: readSignal })) }
+        catch { issueReads.set(key, { kind: 'transient' }) }
       }))
     }
     const entries = [], tasks = []
@@ -229,10 +299,18 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
     const observed = Date.parse(observedAt)
     for (const [key, item] of workers) {
       if (signal?.aborted) return
+      if (item.retainedUntil <= observed) continue
       const { task, spawn, started, row, captured, previous, cardKey } = item
       const id = entityId('worker', home.id, task, spawn)
       const issue = cardKey ? item.binding ? { kind: 'tsw', id: item.binding.issueId } : issueReads.get(cardKey) : null
-      const cardId = issue?.kind === 'tsw' ? `jira:ticket:${jira.source.cloud_id}:${issue.id}` : null
+      const candidateId = issue?.kind === 'tsw' ? `jira:ticket:${cloudId}:${issue.id}` : null
+      const savedBinding = previous?.nativeBinding
+      const legacyEvidence = previous && (!savedBinding?.cloudId || previous.terminalRevision !== undefined && !previous.terminalOutcome)
+        ? item.reference ?? journal.providerEvidence(workerSource.source_id, id)?.source_reference : null
+      const savedId = savedBinding?.cloudId ? `jira:ticket:${savedBinding.cloudId}:${savedBinding.issueId}`
+        : previous?.legacyJiraIssue ?? previous?.knownState?.jiraIssue ?? previous?.state?.jiraIssue ?? legacyEvidence?.jira_issue_id
+      const cardId = candidateId && (!savedId || savedId === candidateId) &&
+        (!savedBinding || savedBinding.issueId === issue.id) ? candidateId : null
       const alertIssue = item.alertKey === cardKey && issue ? issue : issueReads.get(item.alertKey)
       const invalid = row && (!item.alertKey || (cardKey && item.alertKey !== cardKey) ||
         ['foreign', 'not-found', 'unreadable'].includes(alertIssue?.kind))
@@ -251,27 +329,35 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       const recordedCancellation = captured && recordedStatus.findLast(event => event.type === 'cancelled')
       const terminalTypes = new Set(terminalRecords.map(record => record.type))
       if (recordedCancellation) terminalTypes.add('cancelled')
-      const terminalFact = terminalTypes.size === 1 ? terminalRecords.toSorted((a, b) => a.at - b.at ||
+      const observedOutcome = terminalTypes.size === 1 ? terminalRecords.toSorted((a, b) => a.at - b.at ||
         a.witness.localeCompare(b.witness))[0] ?? recordedCancellation : null
-      if (terminalTypes.size > 1) partial ??= 'conflicting terminal records for a First Mate generation'
+      const previousType = previousTerminalType(previous)
+      const terminalOutcome = previous?.terminalOutcome ?? item.retainedOutcome ??
+        recoverLegacyOutcome(journal, workerSource.source_id, id, spawn, previous, legacyEvidence, started, wall) ??
+        (observedOutcome && (!previousType || previousType === observedOutcome.type)
+          ? { ...observedOutcome, cancellation: observedOutcome === recordedCancellation } : null)
+      const terminalType = terminalOutcome?.type
+      if (terminalTypes.size > 1 || terminalType && [...terminalTypes].some(type => type !== terminalType)) {
+        partial ??= 'conflicting terminal records for a First Mate generation'
+      }
       for (const event of recordedStatus.filter(event => event.type === 'waiting')) {
         if (cardId) add('worker.waiting', event.witness, event.at, 'waiting', 'native worker status record')
       }
-      const outcomeReference = terminalFact === recordedCancellation ? {} : { outcome_fingerprint: terminalFact?.witness }
-      if (cardId && terminalFact) add(`worker.${terminalFact.type}`, spawn, terminalFact.at, terminalFact.type,
-        terminalFact === recordedCancellation ? 'committed cancellation status record' : 'native terminal outcome record', outcomeReference)
+      const outcomeReference = terminalOutcome?.cancellation ? {} : { outcome_fingerprint: terminalOutcome?.witness }
+      if (cardId && terminalOutcome) add(`worker.${terminalOutcome.type}`, spawn, terminalOutcome.at, terminalOutcome.type,
+        terminalOutcome.cancellation ? 'committed cancellation status record' : 'native terminal outcome record', outcomeReference)
       const current = row?.current_state
       const usable = current?.freshness === 'fresh' && ['run-step', 'pane'].includes(current.source) &&
         Date.parse(current.observed_at) === generated && generated + freshnessMs > observed && workerState.has(current.state)
-      const terminalRevision = previous?.terminalRevision ?? (terminalFact
-        ? Math.max(terminalFact.at, captured ?? 0, (previous?.revision ?? 0) + 1) : undefined)
-      const state = terminalTypes.size || terminalRevision !== undefined ? terminalFact?.type ?? null : usable ? current.state : null
+      const terminalRevision = previous?.terminalRevision ?? (terminalOutcome
+        ? Math.max(terminalOutcome.at, captured ?? 0, (previous?.revision ?? 0) + 1) : undefined)
+      const state = terminalTypes.size || terminalRevision !== undefined ? terminalType ?? null : usable ? current.state : null
       const revision = terminalRevision ?? (usable ? generated : undefined)
-      const value = state ? { state, ...(cardId ? { jiraIssue: cardId } : {}) } : null
+      const value = state && (!savedId || cardId) ? { state, ...(cardId ? { jiraIssue: cardId } : {}) } : null
       if (!state) partial ??= 'some worker state could not be verified'
       const gaps = [
         ...(!cardId ? ['generation-bound Jira link unavailable'] : []),
-        ...(terminalFact?.type === 'finished' ? ['generation-bound backlog closure unavailable'] : []),
+        ...(terminalType === 'finished' ? ['generation-bound backlog closure unavailable'] : []),
       ]
       for (const reason of gaps) {
         partial ??= reason
@@ -289,17 +375,20 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
         }
       }
       entries.push({ id, startedAt, observedAt, related, facts, fields: {
-        nativeBinding: cardId ? { cardKey, issueId: issue.id } : item.binding, state: value, revision, terminalRevision,
+        nativeBinding: cardId ? { cardKey, issueId: issue.id, cloudId, projectId } : savedBinding,
+        legacyJiraIssue: !cardId && !savedBinding?.cloudId ? savedId : undefined,
+        declaredCardKey: item.declaredCardKey, state: value, revision, terminalRevision, terminalOutcome,
       },
-        evidence: { source_reference: terminalFact ? { ...sourceReference, ...outcomeReference,
-          outcome_at: new Date(terminalFact.at).toISOString() } : sourceReference,
+        evidence: { source_reference: terminalOutcome ? { ...sourceReference, ...outcomeReference,
+          outcome_at: new Date(terminalOutcome.at).toISOString() } : sourceReference,
         confidence_basis: 'exact First Mate worker generation' },
-        ...(row || terminalFact || state !== (previous?.state?.state ?? null) ? { stateObservation: { topic: `tinstar.state.firstmate.worker.${subjectToken(id)}`,
+        ...(row || terminalOutcome || state !== (previous?.state?.state ?? null) ? { stateObservation: { topic: `tinstar.state.firstmate.worker.${subjectToken(id)}`,
           state: value, revision,
-          freshUntil: new Date(Math.min(observed + lifecycleInterval * 3000,
-            usable && !terminalFact ? generated + freshnessMs : Infinity)).toISOString() } } : {}) })
+          freshUntil: new Date(Math.min(observed + lifecycleInterval * 3000, item.retainedUntil ?? Infinity,
+            usable && terminalRevision === undefined ? generated + freshnessMs : Infinity)).toISOString() } } : {}) })
     }
-    const taskRows = new Set([...workers.values()].map(({ task, row }) => backlog.get(row?.backlog?.id ?? task)).filter(Boolean))
+    const taskRows = new Set([...workers.values()].filter(item => item.retainedUntil === undefined)
+      .map(({ task, row }) => backlog.get(row?.backlog?.id ?? task)).filter(Boolean))
     for (const taskRow of taskRows) {
       const taskId = entityId('task', home.id, taskRow.id)
       const freshBacklog = generated + freshnessMs > observed
@@ -314,7 +403,9 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
     const generatedAt = generated === null ? null : new Date(generated).toISOString()
     const workerPartial = unresolvedEligibility
       ? [partial, 'terminal receipts with unverified worker eligibility'].filter(Boolean).join(', ') : partial
-    const workerOk = commit(journal, workerSource, startedAt, observedAt, generatedAt, entries, workerPartial)
+    // The fleet generation orders task snapshots. Archive generations and
+    // terminal receipts have their own independent native ordering.
+    const workerOk = commit(journal, workerSource, startedAt, observedAt, null, entries, workerPartial)
     const taskOk = commit(journal, taskSource, startedAt, observedAt, generatedAt, tasks, partial)
     return workerOk && taskOk
   }

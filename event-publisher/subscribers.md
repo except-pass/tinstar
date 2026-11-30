@@ -57,7 +57,8 @@ Use the home's normal receipt tools to verify handling or any later execution.
 Provision a separate consumer for the topics the operator approves forwarding
 to the owner-operated endpoint. Any external webhook route requires an
 approved audience policy covering its topics and forwarded fields before
-it is enabled. GrokBot is deferred to a follow-up.
+it is enabled. GrokBot uses this generic authenticated webhook flavor.
+Live delivery requires the owner's approved ingress and credential.
 
 ```json
 {
