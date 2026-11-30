@@ -1031,6 +1031,38 @@ it.each([
   expect(JSON.stringify(report)).not.toContain(unrelated)
 })
 
+it('links a running worker from a remote backlog record and leaves undeclared work unlinked', async () => {
+  const f = await fixture(tswProjectId)
+  const key = 'TSW-70001', id = '987654321', home = '/fixture/remote-crew'
+  const unlinkedKey = 'TSW-70002', unlinkedId = '987654322'
+  f.issues.set(id, f.make(id, key, tswProjectId, { status: { name: 'In Progress' }, [config.fields.owner]: { value: 'Firstmate' } }))
+  f.issues.set(unlinkedId, f.make(unlinkedId, unlinkedKey, tswProjectId, { status: { name: 'In Progress' }, [config.fields.owner]: { value: 'Firstmate' } }))
+  const file = join(f.root, 'remote-snapshot.json')
+  const worker = (taskId: string) => ({
+    id: taskId, kind: 'crewmate', spawn_gen: 'attempt-1', endpoint: { exists: true },
+    current_state: { state: 'working', source: 'run-step', freshness: 'fresh' }, backlog: { id: taskId, state: 'in_flight' },
+  })
+  await writeFile(file, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home, generated: new Date().toISOString(),
+    main_inventory: { valid: true }, tasks: [worker('linked-worker'), worker('independent-worker')],
+    backlog: { present: true, records: [
+      { id: 'linked-worker', state: 'in_flight', body_lines: [`card: ${key}`, 'Fixture note'] },
+      { id: 'independent-worker', state: 'in_flight', body_lines: ['Independent fixture note'] },
+    ] } }))
+  const { call } = await f.connect('Fixture agent', [{ home, machine: 'remote-fixture', snapshotFile: file }])
+  const cardId = `jira:${new URL(config.url).hostname}:${tswProjectId}:${id}`
+  const report = await call('get_worker_link_report', {})
+  expect(report.homes[0].tiers['already confirmed']).toMatchObject([
+    { task_id: 'linked-worker', cardIds: [cardId], sources: ['backlog.body_lines'] },
+  ])
+  expect(report.findings.filter((finding: { cardIds: string[] }) => finding.cardIds.includes(cardId))).toMatchObject([
+    { detector: 'confirmed-link', homeIds: [home] },
+  ])
+  const result = await call('search_work', { query: key })
+  expect(result.records).toMatchObject([{ health: { workerCount: 1, running: 1 } }])
+  const unlinked = await call('search_work', { query: unlinkedKey })
+  expect(unlinked.records).toMatchObject([{ links: [], health: { workerCount: 0, running: 0 } }])
+})
+
 it('blocks both card keys in conflicting dispatch copies even with separate live candidates', async () => {
   const f = await tswFixture()
   await f.create('first')
