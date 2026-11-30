@@ -1050,40 +1050,40 @@ export class JiraWork extends JiraClient {
     throw new JiraCommentBudgetExceeded('Jira comments exceed the read budget')
   }
 
-  async tswReleaseNote(cardId: string, pull: string, after: number, owner: string | null) {
-    const expected = releasePull(pull)
-    if (!expected || !owner) return
+  private async releaseHandoff(cardId: string, pullId: string, after: number, owner: string) {
     const signal = AbortSignal.timeout(12_000)
-    const concrete = (value: string | undefined) => !!value && !/^(?:tbd|see later|todo|pending|n\/?a)[.!?]*$/i.test(value.trim()) && !!value.trim()
     let service: string | undefined
     const accounts = this.config.ownerAccountIds
     const ownerAccount = accounts && Object.hasOwn(accounts, owner) ? accounts[owner] : undefined
-    let newest: { id: string; createdAt: number; proof: string; passed: boolean; prod?: string } | undefined
+    let newest: { id: string; createdAt: number; sha: string; dev: string; passed: boolean; prod?: string } | undefined
     for await (const { body, id, created_at, author_id } of this.recentNotes(this.id(cardId), signal)) {
       const createdAt = Date.parse(created_at)
       if (!body || !author_id || !nativeId(id) || !(createdAt >= after)) continue
-      const dev = /^DEV proof (PASSED|FAILED):[ \t]*([\s\S]*)/m.exec(body)
-      if (!dev) continue
-      const prod = /^Owed for PROD:[ \t]*([^\r\n]*)/m.exec(dev[2]!)
-      const proof = dev[2]!.slice(0, prod?.index).trim()
-      const pulls = new Set(Array.from(proof.matchAll(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?![\w/])/gi),
-        match => releasePull(match[0])?.id))
-      if (!pulls.has(expected.id)) continue
+      const dev = /^DEV proof (PASSED|FAILED): PR (\S+) merged as ([a-fA-F\d]{40})\.[ \t]*([^\r\n]*)/m.exec(body)
+      if (!dev || releasePull(dev[2]!)?.id !== pullId) continue
+      const prod = /^(?:\r?\n)+Owed for PROD:[ \t]*([^\r\n]*)/.exec(body.slice(dev.index + dev[0].length))
       service ??= await this.serviceAccountId(signal)
       if (author_id === service) {
         if (body.trimEnd().split(/\r?\n/).at(-1) !== `Recorded via Tin Star (${owner})`) continue
       } else if (author_id !== ownerAccount) continue
       if (!newest || createdAt > newest.createdAt || createdAt === newest.createdAt && BigInt(id) > BigInt(newest.id)) {
-        newest = { id, createdAt, proof, passed: pulls.size === 1 && dev[1] === 'PASSED', prod: prod?.[1] }
+        newest = { id, createdAt, sha: dev[3]!.toLowerCase(), dev: dev[4]!, passed: dev[1] === 'PASSED', prod: prod?.[1] }
       }
     }
+    return newest
+  }
+
+  async tswReleaseNote(cardId: string, pull: string, after: number, owner: string | null, recheck = false) {
+    const expected = releasePull(pull)
+    if (!expected || !owner) return
+    const newest = await this.releaseHandoff(cardId, expected.id, after, owner)
     if (!newest) return
-    const merge = /\bmerged as[ \t]+([a-fA-F\d]{40})\b/.exec(newest.proof)
-    const devResult = merge && newest.proof.slice(merge.index + merge[0].length).replace(/^[\s.:-]+/, '')
-    if (!newest.passed || !merge?.[1] || !concrete(devResult || undefined) || !concrete(newest.prod)) return null
-    const sha = merge[1].toLowerCase()
+    const concrete = (value: string | undefined) => value !== undefined && !!value.trim() && !/^(?:tbd|see later|todo|pending|n\/?a)[.!?]*$/i.test(value.trim())
+    if (!newest.passed || !concrete(newest.dev) || !concrete(newest.prod)) return null
     const actual = await this.readPull(`/repos/${expected.repository}/pulls/${expected.number}`, '{merged,merge_commit_sha}')
-    return actual.merged === true && actual.merge_commit_sha === sha ? { id: newest.id, sha } : null
+    if (actual.merged !== true || actual.merge_commit_sha !== newest.sha) return null
+    if (recheck && !isDeepStrictEqual(newest, await this.releaseHandoff(cardId, expected.id, after, owner))) return null
+    return { id: newest.id, sha: newest.sha }
   }
 
   async editAsMate(input: Pick<JiraEdit, 'kind' | 'card_id' | 'operation_id' | 'add_questions' | 'note'> & { blocker?: JiraExternalBlocker }, actor: string) {

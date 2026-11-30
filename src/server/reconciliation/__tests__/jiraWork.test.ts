@@ -1539,6 +1539,21 @@ it.each([
   expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
 })
 
+it.each([
+  ['Backlog', 'To Do'],
+  ['Backlog', 'Queued'],
+  ['To Do', 'Queued'],
+])('starts an active worker after a forward move from %s to %s', async (from, to) => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('forward move before apply')
+  const issue = f.issues.get('60001')!
+  await f.publish([tswTask(key, '', 'off', { spawn_gen: `s${((Date.now() - 10_000) / 1000).toFixed(3)}.1` })])
+  f.appendHistory(issue.id, [{ fieldId: 'status', fromString: from, toString: to }], 'owner-account')
+  issue.fields.status = { name: to }
+  expect(await f.run(true)).toMatchObject({ stopped: false, plans: [{ event: { target: 'In Progress' } }] })
+  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
+})
+
 it('starts a genuinely new generation already running on first apply after an owner Park', async () => {
   const f = await tswFixture()
   const { card: { key } } = await f.create('new generation before apply')
@@ -1893,6 +1908,7 @@ it('requires the exact pull, full merge SHA, passed DEV proof, and the owed PROD
     fixtureReleaseProof.replace(fixtureMerge, fixtureMerge.slice(0, 8)),
     fixtureReleaseProof.replace(fixtureMerge, 'd'.repeat(40)),
     fixtureReleaseProof.replace('merged as', 'merge SHA:'),
+    fixtureReleaseProof.replace(`PR ${fixturePull} merged as`, `See the discussion for ${fixturePull}\nmerged as`),
     fixtureReleaseProof.replace('The hosted DEV fixture returned the accepted result.', 'See later.'),
     fixtureReleaseProof.replace(/after the release.*/, 'TBD'),
     fixtureReleaseProof.replace('proof PASSED', 'proof FAILED'),
@@ -1961,6 +1977,27 @@ it.each(['owner change', 'source expiry'])('holds release dispatch on %s during 
   }
   const writes = f.requests.filter(request => request.method !== 'GET').length
   expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'release-card-or-source-changed' }))
+  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
+})
+
+it.each(['failed', 'deleted', 'restricted'])('holds release when the handoff is %s during GitHub verification', async change => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('handoff revocation')
+  await f.publish([tswTask(key)])
+  await f.run(true)
+  await f.publishRelease(key)
+  const issue = f.issues.get('60001')!
+  let reads = 0
+  f.github.onRead = () => {
+    if (++reads !== 2) return
+    const index = issue.comments.findIndex(comment => adfText(comment.body).startsWith(fixtureReleaseProof))
+    if (change === 'failed') f.recordReleaseProof(key, fixtureReleaseProof.replace('PASSED', 'FAILED'))
+    else if (change === 'deleted') issue.comments.splice(index, 1)
+    else issue.comments[index].visibility = { type: 'role', value: 'Admins' }
+  }
+  const writes = f.requests.filter(request => request.method !== 'GET').length
+  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'release-evidence-missing' }))
   expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
   expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
 })
