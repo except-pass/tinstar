@@ -1914,6 +1914,7 @@ it('requires the exact pull, full merge SHA, passed DEV proof, and the owed PROD
     fixtureReleaseProof.replace('proof PASSED', 'proof FAILED'),
     fixtureReleaseProof.replace('The hosted DEV fixture returned the accepted result.', ''),
     fixtureReleaseProof.split('\n\n')[0]!,
+    `${fixtureReleaseProof}\n\n${fixtureReleaseProof}`,
   ]) {
     f.recordReleaseProof(key, proof)
     expect(await f.run(true)).toMatchObject({ stopped: false, plans: [], audits: expect.arrayContaining([
@@ -1948,7 +1949,7 @@ it('finds an owner-authored release handoff beyond the first comment page', asyn
   expect((await f.jira().readTswCard(key)).status).toBe('Waiting for Prod Release')
 })
 
-it('submits a completed worker with verified review evidence for ordinary review', async () => {
+it.each(['absent', 'failed', 'unavailable'])('submits a completed worker for ordinary review when release evidence is %s', async handoff => {
   const f = await tswFixture()
   const { card: { key, id } } = await f.create('ordinary completed work')
   await f.publish([tswTask(key)])
@@ -1956,6 +1957,11 @@ it('submits a completed worker with verified review evidence for ordinary review
   await f.publish([tswTask(key, 'checks green: PR ready for review')], [
     { id: 'task-' + key, body_lines: [`card: ${key}`], completion: { verb: 'done' }, pr_url: fixturePull },
   ])
+  if (handoff === 'failed') f.recordReleaseProof(key, fixtureReleaseProof.replace('PASSED', 'FAILED'))
+  if (handoff === 'unavailable') {
+    f.recordReleaseProof(key)
+    f.github.onRead = () => { throw new Error('GitHub unavailable') }
+  }
   expect(await f.run(false)).toMatchObject({ plans: [{ event: { target: 'Ready for Review' } }] })
   expect(await f.run(true)).toMatchObject({ stopped: false })
   expect((await f.jira().readTswCard(key)).status).toBe('Ready for Review')
@@ -1981,7 +1987,7 @@ it.each(['owner change', 'source expiry'])('holds release dispatch on %s during 
   expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
 })
 
-it.each(['failed', 'deleted', 'restricted'])('holds release when the handoff is %s during GitHub verification', async change => {
+it.each(['failed', 'appended failure', 'deleted', 'restricted'])('holds release when the handoff is %s during GitHub verification', async change => {
   const f = await tswFixture()
   const { card: { key } } = await f.create('handoff revocation')
   await f.publish([tswTask(key)])
@@ -1993,7 +1999,9 @@ it.each(['failed', 'deleted', 'restricted'])('holds release when the handoff is 
     if (++reads !== 2) return
     const index = issue.comments.findIndex(comment => adfText(comment.body).startsWith(fixtureReleaseProof))
     if (change === 'failed') f.recordReleaseProof(key, fixtureReleaseProof.replace('PASSED', 'FAILED'))
-    else if (change === 'deleted') issue.comments.splice(index, 1)
+    else if (change === 'appended failure') {
+      issue.comments[index].body = jiraText(`${fixtureReleaseProof}\n\n${fixtureReleaseProof.replace('PASSED', 'FAILED')}\n\nRecorded via Tin Star (Firstmate fleet)`)
+    } else if (change === 'deleted') issue.comments.splice(index, 1)
     else issue.comments[index].visibility = { type: 'role', value: 'Admins' }
   }
   const writes = f.requests.filter(request => request.method !== 'GET').length

@@ -47,6 +47,7 @@ function text(value: unknown, unsupported: true | 'omit' = true) {
 class JiraWorkUnconfirmed extends Error {}
 class JiraCreateContradiction extends JiraWorkUnconfirmed {}
 class JiraAuditRejected extends JiraWorkUnconfirmed {}
+export class JiraCommentBudgetExceeded extends Error {}
 const isWriteRejection = (error: unknown): error is JiraWriteError =>
   error instanceof JiraWriteError && error.method !== 'GET' && error.status >= 400 && error.status < 500 && error.status !== 408
 type Link = { id: string; type_id: string; type: string; label: string; direction: 'inward' | 'outward'; target_key: string; target_id: string }
@@ -1059,15 +1060,16 @@ export class JiraWork extends JiraClient {
     for await (const { body, id, created_at, author_id } of this.recentNotes(this.id(cardId), signal)) {
       const createdAt = Date.parse(created_at)
       if (!body || !author_id || !nativeId(id) || !(createdAt >= after)) continue
-      const dev = /^DEV proof (PASSED|FAILED): PR (\S+) merged as ([a-fA-F\d]{40})\.[ \t]*([^\r\n]*)/m.exec(body)
-      if (!dev || releasePull(dev[2]!)?.id !== pullId) continue
-      const prod = /^(?:\r?\n)+Owed for PROD:[ \t]*([^\r\n]*)/.exec(body.slice(dev.index + dev[0].length))
+      const handoffs = [...body.matchAll(/^DEV proof (PASSED|FAILED): PR (\S+) merged as ([a-fA-F\d]{40})\.[ \t]*([^\r\n]*)/gm)]
+      const dev = handoffs.find(match => releasePull(match[2]!)?.id === pullId)
+      if (!dev) continue
+      const prod = /^(?:\r?\n)+Owed for PROD:[ \t]*([^\r\n]*)/.exec(body.slice(dev.index! + dev[0].length))
       service ??= await this.serviceAccountId(signal)
       if (author_id === service) {
         if (body.trimEnd().split(/\r?\n/).at(-1) !== `Recorded via Tin Star (${owner})`) continue
       } else if (author_id !== ownerAccount) continue
       if (!newest || createdAt > newest.createdAt || createdAt === newest.createdAt && BigInt(id) > BigInt(newest.id)) {
-        newest = { id, createdAt, sha: dev[3]!.toLowerCase(), dev: dev[4]!, passed: dev[1] === 'PASSED', prod: prod?.[1] }
+        newest = { id, createdAt, sha: dev[3]!.toLowerCase(), dev: dev[4]!, passed: handoffs.length === 1 && dev[1] === 'PASSED', prod: prod?.[1] }
       }
     }
     return newest

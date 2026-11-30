@@ -562,11 +562,11 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           let releaseNote: ReleaseNote | undefined
           try {
             const evidence = await releaseEvidence(event, card)
-            if (evidence === null) { await log('release-evidence-missing'); break }
+            if (evidence === null) { await log('release-evidence-missing'); continue }
             releaseNote = evidence
           } catch (error) {
             await log(error instanceof JiraCommentBudgetExceeded ? 'release-comment-budget-exhausted' : 'release-evidence-missing')
-            break
+            continue
           }
           const proposed = plan(event, card, existing, !!recorded, stagedId, releaseNote)
           if (typeof proposed === 'string') {
