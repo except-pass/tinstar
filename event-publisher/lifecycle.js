@@ -151,6 +151,18 @@ async function readLiveRecords(home, task, spawn) {
   } catch { return {} }
 }
 
+function previousTerminalType(previous) {
+  return previous?.terminalRevision === undefined ? null : previous.knownState?.state ?? previous.state?.state
+}
+
+function recoverLegacyOutcome(previous, reference, started, wall) {
+  const type = previousTerminalType(previous)
+  const at = Date.parse(reference?.outcome_at)
+  const witness = reference?.outcome_fingerprint
+  return type && at >= started && at <= wall && (witness || type === 'cancelled')
+    ? { type, at, witness: witness ?? String(at), cancellation: !witness } : null
+}
+
 function commit(journal, source, startedAt, observedAt, generatedAt, entries, partial) {
   return journal.recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries,
     health: partial ? 'partial' : 'ok', reason: partial ?? null,
@@ -227,11 +239,14 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       if (previous) workers.set(key, { task, spawn, started: epoch(spawnPattern.exec(spawn)[1]), previous })
       else unresolvedEligibility = true
     }
-    for (const { task, spawn, previous } of journal.recentTerminalWorkers(workerSource.source_id, wall - freshnessMs, wall)) {
+    for (const { reference, previous } of journal.recentTerminalWorkers(workerSource.source_id, wall - freshnessMs, wall)) {
+      const { task_id: task, spawn_gen: spawn } = reference ?? {}
+      if (!recordName.test(task ?? '') || !spawnPattern.test(spawn ?? '')) continue
       const key = `${task}/${spawn}`
       if (excluded.has(key) || workers.has(key)) continue
-      workers.set(key, { task, spawn, started: epoch(spawnPattern.exec(spawn)[1]), previous,
-        retainedUntil: previous.terminalOutcome.at + freshnessMs })
+      const started = epoch(spawnPattern.exec(spawn)?.[1])
+      const outcome = previous.terminalOutcome ?? recoverLegacyOutcome(previous, reference, started, wall)
+      if (outcome) workers.set(key, { task, spawn, started, previous, reference, retainedUntil: outcome.at + freshnessMs })
     }
     const issueReads = new Map()
     for (const item of workers.values()) {
@@ -279,9 +294,9 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       const candidateId = issue?.kind === 'tsw' ? `jira:ticket:${cloudId}:${issue.id}` : null
       const savedBinding = previous?.nativeBinding
       const legacyEvidence = previous && (!savedBinding?.cloudId || previous.terminalRevision !== undefined && !previous.terminalOutcome)
-        ? journal.providerEvidence(workerSource.source_id, id)?.source_reference : null
+        ? item.reference ?? journal.providerEvidence(workerSource.source_id, id)?.source_reference : null
       const savedId = savedBinding?.cloudId ? `jira:ticket:${savedBinding.cloudId}:${savedBinding.issueId}`
-        : previous?.knownState?.jiraIssue ?? previous?.state?.jiraIssue ?? legacyEvidence?.jira_issue_id
+        : previous?.legacyJiraIssue ?? previous?.knownState?.jiraIssue ?? previous?.state?.jiraIssue ?? legacyEvidence?.jira_issue_id
       const cardId = candidateId && (!savedId || savedId === candidateId) &&
         (!savedBinding || savedBinding.issueId === issue.id) ? candidateId : null
       const alertIssue = item.alertKey === cardKey && issue ? issue : issueReads.get(item.alertKey)
@@ -304,12 +319,8 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       if (recordedCancellation) terminalTypes.add('cancelled')
       const observedOutcome = terminalTypes.size === 1 ? terminalRecords.toSorted((a, b) => a.at - b.at ||
         a.witness.localeCompare(b.witness))[0] ?? recordedCancellation : null
-      const previousType = previous?.terminalRevision === undefined ? null : previous.knownState?.state ?? previous.state?.state
-      const legacyAt = Date.parse(legacyEvidence?.outcome_at)
-      const legacyWitness = legacyEvidence?.outcome_fingerprint
-      const legacyOutcome = previousType && legacyAt >= started && legacyAt <= wall && (legacyWitness || previousType === 'cancelled')
-        ? { type: previousType, at: legacyAt, witness: legacyWitness ?? String(legacyAt), cancellation: !legacyWitness } : null
-      const terminalOutcome = previous?.terminalOutcome ?? legacyOutcome ??
+      const previousType = previousTerminalType(previous)
+      const terminalOutcome = previous?.terminalOutcome ?? recoverLegacyOutcome(previous, legacyEvidence, started, wall) ??
         (observedOutcome && (!previousType || previousType === observedOutcome.type)
           ? { ...observedOutcome, cancellation: observedOutcome === recordedCancellation } : null)
       const terminalType = terminalOutcome?.type ?? previousType
@@ -352,6 +363,7 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       }
       entries.push({ id, startedAt, observedAt, related, facts, fields: {
         nativeBinding: cardId ? { cardKey, issueId: issue.id, cloudId, projectId } : savedBinding,
+        legacyJiraIssue: !cardId && !savedBinding?.cloudId ? savedId : undefined,
         declaredCardKey: item.declaredCardKey, state: value, revision, terminalRevision, terminalOutcome,
       },
         evidence: { source_reference: terminalOutcome ? { ...sourceReference, ...outcomeReference,

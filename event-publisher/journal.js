@@ -637,14 +637,17 @@ export class Journal {
 
   recentTerminalWorkers(sourceId, after, through) {
     return this.db.prepare(`
-      SELECT fields, json_extract(evidence, '$.source_reference.task_id') AS task,
-        json_extract(evidence, '$.source_reference.spawn_gen') AS spawn
-      FROM entities WHERE source_id = ?
-        AND json_extract(fields, '$.terminalOutcome.at') > ?
-        AND json_extract(fields, '$.terminalOutcome.at') <= ?
-    `).all(sourceId, after, through).map(({ task, spawn, fields }) => ({
-      task, spawn, previous: JSON.parse(fields),
-    }))
+      SELECT fields, json_extract(evidence, '$.source_reference') AS reference
+      FROM entities WHERE source_id = ? AND (
+        (json_extract(fields, '$.terminalOutcome.at') > ?
+          AND json_extract(fields, '$.terminalOutcome.at') <= ?)
+        OR (json_extract(fields, '$.terminalOutcome') IS NULL
+          AND json_extract(fields, '$.terminalRevision') IS NOT NULL
+          AND json_extract(evidence, '$.source_reference.outcome_at') > ?
+          AND json_extract(evidence, '$.source_reference.outcome_at') <= ?)
+      )
+    `).all(sourceId, after, through, new Date(after).toISOString(), new Date(through).toISOString())
+      .map(({ reference, fields }) => ({ reference: JSON.parse(reference), previous: JSON.parse(fields) }))
   }
 
   providerEvidence(sourceId, entityId) {

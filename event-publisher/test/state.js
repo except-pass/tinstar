@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { entityId } from '../firstmate.js'
 import { guardianObserver, guardianSource } from '../guardian.js'
 import { readRelayConfig, publishPage } from '../jetstream.js'
 import { jiraStateObserver, jiraStateSource } from '../jira.js'
@@ -193,7 +194,8 @@ test('edited release bodies cannot prove publication and runtime state stays ind
       if (forced) refreshes++
       return Response.json({ ok: true, data: {
         releaseSource: { status: 'fresh', observedAt: iso(baseTime) },
-        releases: [{ repository: tagRepository, version: tag, sourceSha: catalogSha ?? currentSha, kind: 'production',
+        releases: [{ repository: tagRepository, version: tag, sourceSha: catalogSha ?? currentSha,
+          kind: forced && restoredCatalog ? 'candidate' : 'production',
           github: { record: 'available', body: releaseBody, publishedAt: iso(baseTime), url: 'https://example.test/release' } },
         ...(forced && restoredCatalog ? [] : catalogHigher)],
       } })
@@ -510,5 +512,76 @@ test('First Mate keeps independent terminal evidence when Jira arrives late and 
   now += 1000
   await observe(journal)
   deepEqual(stateEvents(journal).at(-1).stateObservation, last)
+  equal(journal.events().filter(event => event.event_type === 'worker.finished').length, 1)
+})
+
+test('First Mate recovers legacy terminal evidence and fences legacy Jira identities across polls', async t => {
+  const { root, path } = await store(t)
+  const home = { id: 'proof', mate: 'proof', path: '/fixture/home', snapshotFile: join(root, 'fleet.json'),
+    recordExport: root, outcomesDirectory: join(root, 'terminal') }
+  const spawn = `s${Math.floor(baseTime / 1000) - 10}.1.2`
+  const receivedAt = baseTime - 1000
+  const fingerprint = 'a'.repeat(64)
+  const issueId = '30108'
+  const identity = `jira:ticket:${proofJira.source.cloud_id}:${issueId}`
+  const [source, taskSource] = lifecycleSources(home)
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources([source, taskSource])
+  const legacyEntries = ['finished', 'running'].map(state => ({
+    id: entityId('worker', home.id, state, spawn), startedAt: iso(baseTime), observedAt: iso(baseTime), related: [],
+    fields: { state: { state, jiraIssue: identity }, knownState: { state, jiraIssue: identity }, revision: baseTime,
+      nativeBinding: { cardKey: 'DEMO-8', issueId }, ...(state === 'finished' ? { terminalRevision: baseTime } : {}) },
+    evidence: { source_reference: { task_id: state, spawn_gen: spawn, jira_issue_id: identity,
+      ...(state === 'finished' ? { outcome_at: iso(receivedAt), outcome_fingerprint: fingerprint } : {}) } },
+  }))
+  journal.recordProviderPoll(source, { startedAt: iso(baseTime), observedAt: iso(baseTime), entries: legacyEntries,
+    health: 'ok', reason: null, counts: { observed: 2 } }, () => ({ changes: [] }))
+
+  let now = baseTime
+  const snapshot = () => writeFile(home.snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home.path,
+    generated: iso(now), main_inventory: { valid: true }, backlog: { present: true, records: [] }, tasks: [{
+      id: 'running', spawn_gen: spawn, kind: 'crewmate', remote: null, endpoint: { exists: true },
+      current_state: { state: 'running', source: 'run-step', freshness: 'fresh', observed_at: iso(now) },
+    }] }))
+  const foreignJira = { source: { ...proofJira.source, cloud_id: 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb' } }
+  const lookups = []
+  const observer = jira => lifecycleObserver(home, 'main', jira, 'fixture-read-token', {
+    now: () => new Date(now), readIssue: async (_jira, _token, key) => {
+      lookups.push(key)
+      return { kind: 'tsw', id: issueId }
+    },
+  })
+  const foreign = observer(foreignJira)
+  const local = observer(proofJira)
+  const latest = task => stateEvents(journal).findLast(event => event.evidence.source_reference.task_id === task).stateObservation
+  for (let i = 0; i < 2; i++) {
+    now += 20_000
+    await snapshot()
+    await foreign(journal)
+    equal(latest('running').state, null)
+    equal(latest('finished').state, null)
+  }
+  equal(journal.events().some(event => event.event_type === 'worker.finished'), false)
+
+  now += 20_000
+  await snapshot()
+  await local(journal)
+  deepEqual(lookups, ['DEMO-8', 'DEMO-8', 'DEMO-8'])
+  deepEqual(latest('running').state, { state: 'running', jiraIssue: identity })
+  deepEqual(latest('finished').state, { state: 'finished', jiraIssue: identity })
+  const [fact] = journal.events().filter(event => event.event_type === 'worker.finished')
+  equal(fact.occurred_at, iso(receivedAt))
+  equal(fact.evidence.source_reference.outcome_fingerprint, fingerprint)
+
+  now = receivedAt + 5 * 60_000 - 1000
+  await snapshot()
+  await local(journal)
+  const last = latest('finished')
+  equal(last.fresh_until, iso(receivedAt + 5 * 60_000))
+  now += 1000
+  await snapshot()
+  await local(journal)
+  deepEqual(latest('finished'), last)
   equal(journal.events().filter(event => event.event_type === 'worker.finished').length, 1)
 })

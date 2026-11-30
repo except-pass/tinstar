@@ -40,10 +40,11 @@ function cardLink(id) {
   return jira && `https://${jira[1]}/secure/IssueNavigator.jspa?jql=${encodeURIComponent(`id = ${jira[2]}`)}`
 }
 
-function exactRelease(data, { tag, sha }) {
+function exactRelease(data, { tag, sha }, kind) {
   if (!data?.releaseSource || data.releaseSource.status === 'unknown' || !Array.isArray(data.releases)) return null
   return data.releases.find(record =>
-    record.repository === tagRepository && record.version === tag && record.sourceSha === sha && record.kind === 'production')
+    record?.repository === tagRepository && record.version === tag && record.sourceSha === sha &&
+    (kind === undefined || record.kind === kind))
 }
 
 function conflictsWithInventory(data, latest) {
@@ -55,7 +56,7 @@ function conflictsWithInventory(data, latest) {
 }
 
 function releaseEvidence(data, target) {
-  const release = exactRelease(data, target)
+  const release = exactRelease(data, target, 'production')
   if (!release) return null
   const { sha } = target
 
