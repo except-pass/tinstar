@@ -1,4 +1,4 @@
-import { deepEqual, equal, match, rejects } from 'node:assert/strict'
+import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { githubReader } from '../github.js'
 import { Journal } from '../journal.js'
-import { releaseTagObserver, tagRepository, tagSource } from '../releaseTags.js'
+import { releaseStateSource, releaseTagObserver, tagRepository, tagSource } from '../releaseTags.js'
 
 const exec = promisify(execFile)
 const cli = fileURLToPath(new URL('../events', import.meta.url))
@@ -312,4 +312,51 @@ test('overlapping GitHub responses keep the longest backoff and its reason', asy
     time = 3_600_000
     equal(reader.deferred(), null)
   }
+})
+
+test('a superseded release is ineligible if enrichment is interrupted after inventory commit', async t => {
+  const { path } = await setup(t)
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources([tagSource, releaseStateSource])
+  const tag = 'v1.0.0'
+  const nextTag = 'v2.0.0'
+  const topic = 'tinstar.state.release.cmsandbox.prod'
+  let now = Date.UTC(2026, 5, 1, 1)
+  let tags = [[tag, head]]
+  const catalogAt = new Date(now).toISOString()
+  const body = [
+    '<!-- native-production-release:start -->',
+    `Tag [${tag}](https://github.com/${tagRepository}/tree/${tag}) · selected commit [${head}](https://github.com/${tagRepository}/commit/${head})`,
+    `Snapshot: ${catalogAt}`,
+    '<!-- native-production-release:end -->',
+  ].join('\n')
+  const controller = new AbortController()
+  const observe = releaseTagObserver({ publishState: true, now: () => new Date(now),
+    reader: { sample: async () => ({ value: tags }) },
+    fetchEndpoint: async url => {
+      if (url.searchParams.get('tag') === nextTag) {
+        controller.abort()
+        return new Response(null, { status: 503 })
+      }
+      return Response.json({ ok: true, data: {
+        releaseSource: { status: 'fresh', observedAt: catalogAt },
+        releases: [{ repository: tagRepository, version: tag, sourceSha: head, kind: 'production',
+          github: { record: 'available', body, publishedAt: catalogAt } }],
+      } })
+    },
+  })
+  const latestState = db => db.events({ after: db.latestLiveStateSequence(topic) - 1, limit: 1 })[0].stateObservation
+  await observe(journal)
+  const published = latestState(journal)
+  equal(published.state.publishedRevision, head)
+  now += 1000
+  ok(Date.parse(published.fresh_until) > now)
+  tags = [[tag, head], [nextTag, moved]]
+  await observe(journal, controller.signal)
+  equal(controller.signal.aborted, true)
+  const reopened = new Journal(path)
+  t.after(() => reopened.close())
+  equal(reopened.latestReleaseTag().tag, nextTag)
+  equal(latestState(reopened).state, null)
 })

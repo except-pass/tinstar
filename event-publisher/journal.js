@@ -382,7 +382,7 @@ export class Journal {
     `).all(prLinkSource, url, url)
   }
 
-  recordReleaseTags({ startedAt, observedAt, tags, reason }) {
+  recordReleaseTags({ startedAt, observedAt, tags, reason }, beforeCommit) {
     const { source_id: sourceId, type } = tagSource
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -451,6 +451,7 @@ export class Journal {
       }
       this.db.prepare('UPDATE sources SET last_attempt_at = ?, health = ?, reason = ?, counts = ? WHERE source_id = ?')
         .run(observedAt, tags ? 'ok' : 'unavailable', reason, JSON.stringify(counts), sourceId)
+      beforeCommit?.(tags ? this.latestReleaseTag() : null)
       this.db.exec('COMMIT')
       return !!tags
     } catch (error) {
@@ -525,8 +526,8 @@ export class Journal {
     }
   }
 
-  recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries, health, reason, counts }, diff) {
-    this.db.exec('BEGIN IMMEDIATE')
+  recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries, health, reason, counts }, diff, { inTransaction = false } = {}) {
+    if (!inTransaction) this.db.exec('BEGIN IMMEDIATE')
     try {
       const previous = this.db.prepare('SELECT last_attempt_at, last_generated_at FROM sources WHERE source_id = ?').get(source.source_id)
       if (!previous) throw new Error('observation source was not registered')
@@ -604,10 +605,10 @@ export class Journal {
         `).run(observedAt, health, reason, JSON.stringify(counts), accepted ? snapshot : null,
           accepted ? observedAt : null, generatedAt ?? null, source.source_id)
       } else health = 'stale'
-      this.db.exec('COMMIT')
+      if (!inTransaction) this.db.exec('COMMIT')
       return health === 'ok' || health === 'unconnected'
     } catch (error) {
-      this.db.exec('ROLLBACK')
+      if (!inTransaction) this.db.exec('ROLLBACK')
       throw error
     }
   }

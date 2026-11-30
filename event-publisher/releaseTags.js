@@ -106,6 +106,25 @@ function releaseEvidence(data, target) {
   }
 }
 
+const releaseId = `release:${tagRepository}:prod`
+
+function recordReleaseState(journal, { startedAt, observedAt, latest, data, reason }, options) {
+  const release = latest ? exactRelease(data, latest) : null
+  const catalogAt = data?.releaseSource?.observedAt
+  const published = latest && publishedRevision(release, latest, catalogAt, observedAt)
+  const state = latest && { tag: latest.tag, revision: latest.sha, status: published ? 'published' : 'tagged',
+    ...(published ? { publishedRevision: published } : {}) }
+  return recordStatePoll(journal, releaseStateSource, { startedAt, observedAt,
+    maxAgeMs: published ? publicationMaxAgeMs : 3 * tagInterval * 1000,
+    reason: reason ?? (latest && !published ? 'exact release publication revision is unverified' : null),
+    samples: [{ id: releaseId, topic: 'tinstar.state.release.cmsandbox.prod', state,
+      measuredAt: published ? catalogAt : undefined,
+      evidence: { source_reference: { repository: tagRepository, environment: 'prod', tag: latest?.tag, sha: latest?.sha,
+        ...(published ? { catalog_observed_at: catalogAt, published_at: release.github.publishedAt, release_url: release.github.url } : {}) },
+        confidence_basis: published ? 'native GitHub Release publication and exact version tag' : latest ? 'GitHub version tag inventory' : 'unknown' } }],
+  }, options)
+}
+
 export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fetch, now = () => new Date(), publishState = false } = {}) {
   let pages = []
   async function readRelease(tag, signal) {
@@ -143,32 +162,26 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       reason = error instanceof GitHubReadError ? error.message : 'GitHub tag inventory could not be read'
     }
     if (signal?.aborted) return
-    const accepted = journal.recordReleaseTags({ startedAt, observedAt: now().toISOString(), tags, reason })
+    const inventoryAt = now().toISOString()
+    let latest = null, invalidated = false
+    const accepted = journal.recordReleaseTags({ startedAt, observedAt: inventoryAt, tags, reason },
+      publishState ? candidate => {
+        latest = candidate?.missing === 0 ? candidate : null
+        const prior = journal.providerFields(releaseStateSource.source_id, releaseId)?.state
+        if (latest && (!prior || prior.tag === latest.tag && prior.revision === latest.sha)) return
+        const why = reason ?? (!latest ? candidate ? 'highest version tag is unconfirmed missing' :
+          'no current release version could be verified' : 'latest version tag changed')
+        recordReleaseState(journal, { startedAt: inventoryAt, observedAt: inventoryAt, latest: null, reason: why }, { inTransaction: true })
+        invalidated = true
+      } : undefined)
     const target = journal.nextReleaseTagEvidence(now().toISOString())
-    let healthy = accepted
-    if (publishState) {
-      const candidate = accepted ? journal.latestReleaseTag() : null
-      const latest = candidate?.missing === 0 ? candidate : null
-      const data = latest ? await readRelease(latest.tag, signal) : null
+    let healthy = accepted && !publishState
+    if (latest) {
+      const data = await readRelease(latest.tag, signal)
       if (signal?.aborted) return
-      const release = latest ? exactRelease(data, latest) : null
-      const observedAt = now().toISOString()
-      const catalogAt = data?.releaseSource?.observedAt
-      const published = latest && publishedRevision(release, latest, catalogAt, observedAt)
-      const state = latest && { tag: latest.tag, revision: latest.sha, status: published ? 'published' : 'tagged',
-        ...(published ? { publishedRevision: published } : {}) }
-      const stateAccepted = recordStatePoll(journal, releaseStateSource, { startedAt, observedAt,
-        maxAgeMs: published ? publicationMaxAgeMs : 3 * tagInterval * 1000,
-        reason: !latest ? reason ?? (candidate ? 'highest version tag is unconfirmed missing' : 'no current release version could be verified')
-          : published ? null : 'exact release publication revision is unverified',
-        samples: [{ id: `release:${tagRepository}:prod`, topic: 'tinstar.state.release.cmsandbox.prod', state,
-          measuredAt: published ? catalogAt : undefined,
-          evidence: { source_reference: { repository: tagRepository, environment: 'prod', tag: latest?.tag, sha: latest?.sha,
-            ...(published ? { catalog_observed_at: catalogAt, published_at: release.github.publishedAt, release_url: release.github.url } : {}) },
-          confidence_basis: published ? 'native GitHub Release publication and exact version tag' : latest ? 'GitHub version tag inventory' : 'unknown' } }],
-      })
-      healthy = accepted && stateAccepted
-      if (target && target.tag === latest?.tag) return finishEvidence(target, data, signal, journal, healthy)
+      const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()
+      healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest, data })
+      if (target && target.tag === latest.tag) return finishEvidence(target, data, signal, journal, healthy)
     }
     if (!target) return healthy
     return finishEvidence(target, await readRelease(target.tag, signal), signal, journal, healthy)

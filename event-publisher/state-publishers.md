@@ -95,8 +95,9 @@ reader needs to verify the production runtime and refresh `captured_at` within
 five minutes. Each configured `components` entry must have `status: "observed"`,
 an exact `artifact_digest` and empty `drift` and `drift_gaps` arrays. The state
 reports the ECS `task_definition` ARN when present or the observed artifact digest
-for a static deployment. This config reads the export from disk and needs no
-production write or deployment credential.
+for a static deployment in `revision`. It reports the observed artifact digest
+for either deployment type in `artifactDigest`. This config reads the export from
+disk and needs no production write or deployment credential.
 
 ## First Mate lifecycle
 
