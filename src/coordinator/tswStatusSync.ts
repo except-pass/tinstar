@@ -26,6 +26,12 @@ const noteRepairLimit = 3
 const stepAttemptLimit = 3
 const reviewer = 'William Gathright'
 const isEdit = (step: Step): step is JiraEdit => 'kind' in step
+function obsoleteStep({ input, target }: Pending) {
+  if (target !== undefined && target !== 'In Progress' && target !== 'Ready for Review') return true
+  return isEdit(input)
+    ? !!input.add_questions || !!input.answers || input.blocker !== undefined
+    : !linearVerbs.some(verb => input.verb === verb)
+}
 function attemptId({ input, retry, rejectedAttempts = 0 }: Pending) {
   const id = rejectedAttempts ? `${input.operation_id}-attempt-${rejectedAttempts + 1}` : input.operation_id
   return retry ? `${id}-retry-1` : id
@@ -249,7 +255,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
         const pendingAtStart = checkpoint.pending
         const clearedEvent = await clearedOwnerEvent(pendingAtStart)
         history = { ...history, changes: history.changes.filter(change => change.field !== 'owner') }
-        if (clearedEvent || history.changes.length && (!pendingAtStart || !confirms(pendingAtStart, card, history.changes))) {
+        if (clearedEvent || history.changes.length && (!pendingAtStart || !obsoleteStep(pendingAtStart) && !confirms(pendingAtStart, card, history.changes))) {
           const { pending, ...prior } = checkpoint
           const handledEvents = new Set(prior.handledEvents)
           if (prior.completed.length && prior.target === 'Ready for Review') handledEvents.add(prior.eventId)
@@ -279,7 +285,10 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
         // event arrived, it may not issue the older operation's mutation.
         const execute = async (pending: Pending): Promise<boolean | 'replan'> => {
           const { input: original, actor } = pending
-          const operation_id = attemptId(pending)
+          const obsolete = obsoleteStep(pending)
+          const activeId = attemptId(pending)
+          const operation_id = obsolete && pending.retry && !await jira.writeDispatched(actor, activeId)
+            ? attemptId({ ...pending, retry: false }) : activeId
           const reference = `\nOperation: ${operation_id}`
           const input = isEdit(original)
             ? { ...original, operation_id, ...(original.note && { note: original.note + reference }) }
@@ -304,10 +313,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
             checkpoint = prior
             await save(key, checkpoint)
           }
-          const allowedStep = isEdit(input)
-            ? !input.add_questions && !input.answers && input.blocker === undefined
-            : linearVerbs.some(verb => input.verb === verb)
-          if (!allowedStep || pending.target !== undefined && pending.target !== 'In Progress' && pending.target !== 'Ready for Review') {
+          if (obsolete && !await jira.writeDispatched(actor, operation_id)) {
             await dropPending()
             await log('obsolete-coordinator-step', operation_id)
             return true
@@ -322,6 +328,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           const cardIsCurrent = (current: JiraWorkCard) => isDeepStrictEqual(expected,
             { ...cardState(current), updated_at: current.updated_at, id: current.id, key: current.key })
           const guard = async (current: JiraWorkCard) => {
+            if (obsolete) throw new JiraWorkInputError('Obsolete coordinator operations are readback only')
             if (ownerChanged(current)) {
               missingEvidence = 'preserve-current-owner'
               throw new JiraWorkInputError('The Jira Owner changed since the edit was planned')
@@ -379,7 +386,11 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           if (missingEvidence) {
             const replanOwner = missingEvidence === 'preserve-current-owner'
             const noteHold = submitting && missingEvidence === 'review-note-needs-attention'
-            const undispatched = (startStep || replanOwner || noteHold && !pending.retry) && !await jira.writeDispatched(actor, operation_id)
+            const originalDidNotLand = noteHold && pending.retry &&
+              await jira.writeDispatched(actor, attemptId({ ...pending, retry: false })) &&
+              card.id === checkpoint.cardId && !history.changes.length && card.status === pending.before.status
+            const undispatched = (startStep || replanOwner || noteHold && (!pending.retry || originalDidNotLand)) &&
+              !await jira.writeDispatched(actor, operation_id)
             if (undispatched) {
               if (noteHold) checkpoint = { ...checkpoint, reviewNotes: [...new Set([...checkpoint.reviewNotes ?? [], pending.eventId])] }
               await dropPending()
@@ -389,7 +400,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
             return false
           }
           const attempts = (pending.rejectedAttempts ?? 0) + 1 + Number(!!pending.retry)
-          if (outcome.code === 'jira-unavailable' && outcome.card_id === undefined) {
+          if (!obsolete && outcome.code === 'jira-unavailable' && outcome.card_id === undefined) {
             const { pending: _pending, ...prior } = checkpoint
             checkpoint = { ...prior, rejectedSteps: { ...prior.rejectedSteps, [original.operation_id]: attempts } }
             await save(key, checkpoint)
@@ -414,8 +425,13 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               noteRepairs: missingNote ? [...(prior.noteRepairs ?? []), { input, actor, attempts: 0, queuedAt: lastQueuedAt }] : prior.noteRepairs,
               completed: [...(checkpoint.eventId === pending.eventId ? checkpoint.completed : []), original.operation_id] }
             await save(key, checkpoint)
-            await log(missingNote ? 'landed-note-pending' : 'verified', input.operation_id, outcome.message)
+            await log(missingNote ? 'landed-note-pending' : obsolete ? 'obsolete-coordinator-step-confirmed' : 'verified', input.operation_id, outcome.message)
             return true
+          }
+          if (obsolete) {
+            await dropPending()
+            await log('obsolete-coordinator-step-unresolved', operation_id)
+            return false
           }
           const safeRetry = !history.changes.length && isDeepStrictEqual(cardState(card), pending.before) ||
             isEdit(input) && confirms(pending, card, history.changes)

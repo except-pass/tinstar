@@ -1812,6 +1812,29 @@ it('retires an undispatched Submit with a deleted note so another card can use t
   expect((await f.jira().readTswCard(other)).status).toBe('In Progress')
 })
 
+it('retires an undispatched Submit retry after its original write fails to land and the note is deleted', async () => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('deleted review note before retry')
+  const { card: { key: other } } = await f.create('another active worker')
+  await f.publish([tswTask(key)])
+  await f.run(true, 1)
+  const review = tswTask(key, 'checks green: PR ready for review')
+  await f.publish([review])
+  expect((await f.run(true, 1, true)).stopped).toBe(true)
+  f.controls.beforeWrite = 'POST issue/60001/transitions'
+  expect((await f.run(true, 1)).stopped).toBe(true)
+  expect((await f.run(true, 1, '-ready-for-review-retry-1')).audits)
+    .toContainEqual(expect.objectContaining({ result: 'dispatch-retry' }))
+  const issue = f.issues.get('60001')!
+  issue.comments = issue.comments.filter(comment => !adfText(comment.body).startsWith('Will: merge'))
+  await f.publish([review, tswTask(other)])
+  for (let pass = 0; pass < 2; pass++) {
+    expect((await f.run(true, 1)).audits).toContainEqual(expect.objectContaining({ result: 'review-note-needs-attention' }))
+  }
+  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
+  expect((await f.jira().readTswCard(other)).status).toBe('In Progress')
+})
+
 it('keeps retained completion and an exact-head publication without a current review disposition in progress', async () => {
   const f = await tswFixture()
   const { card: { key } } = await f.create('stale review disposition')
@@ -1845,6 +1868,28 @@ it.each([['Done', 'Complete Directly'], ['Waiting for Prod Release', 'Release Re
   ]) })
   expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
   expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
+})
+
+it('reads back a dispatched obsolete transition and repairs its audit without resending it', async () => {
+  const f = await tswFixture()
+  const { card: { id: cardId, key } } = await f.create('legacy dispatched completion')
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: 'In Progress' }
+  issue.fields[config.fields.owner] = { value: 'Firstmate fleet' }
+  const eventId = 'legacy-completion'
+  const actor = 'Firstmate fleet'
+  const input = { card_id: cardId, operation_id: 'legacy-complete', verb: 'Complete Directly' as const, evidence: 'Fixture complete' }
+  f.controls.commentResponse = 'rejected'
+  await f.jira().transition({ ...input, evidence: `${input.evidence}\nOperation: ${input.operation_id}` }, actor, undefined, true)
+  expect((await f.jira().readTswCard(key)).status).toBe('Done')
+  await writeFile(join(f.root, 'status-checkpoints.json'), JSON.stringify({ [key]: {
+    cardId, eventId, target: 'Done', cursor: { total: 0, last: null }, completed: [],
+    pending: { eventId, target: 'Done', input, actor, before: { status: 'In Progress', assignee_id: null, owner: actor } },
+  } }))
+  f.controls.commentResponse = undefined
+  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'landed-note-pending' }))
+  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'note-repaired' }))
+  expect(f.requests.filter(request => request.method === 'POST' && request.path === 'issue/60001/transitions')).toHaveLength(1)
 })
 
 it('creates Jira work by default through the advertised MCP tool', async () => {
