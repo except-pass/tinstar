@@ -67,7 +67,7 @@ type Attempt = {
 type WriteInput = JiraCreate | JiraEdit | JiraTransition | JiraLink
 export type JiraWorkCard = ReturnType<JiraWork['view']>
 export type JiraHistoryCursor = { total: number; last: string | null }
-export type JiraTrackedChange = { field: 'status' | 'assignee'; from: string | null; to: string | null; byService: boolean; occurredAt: number | null; entryId: string }
+export type JiraTrackedChange = { field: 'status' | 'assignee' | 'owner'; from: string | null; to: string | null; byService: boolean; occurredAt: number | null; entryId: string }
 const coordinatorReviewNote = (body: string) => /^Operation: tsw-[a-f0-9]{64}-edit-review(?:-(?:attempt-\d+|retry-1))*$/m.test(body)
 type BeforeWrite = (current: JiraWorkCard) => void | Promise<void>
 type TransitionOffer = { name?: unknown; to?: { name?: unknown }; isAvailable?: boolean; id?: unknown }
@@ -610,14 +610,15 @@ export class JiraWork extends JiraClient {
       for (const entry of result.values.slice(Math.max(0, after.total - offset))) {
         last = entry.id
         for (const item of entry.items) {
-          const field = item.fieldId ?? item.field
-          if (field !== 'status' && field !== 'assignee') continue
-          const from = field === 'status' ? item.fromString : item.from
-          const to = field === 'status' ? item.toString : item.to
+          const fieldId = item.fieldId ?? item.field
+          const field = fieldId === this.config.fields.owner ? 'owner' : fieldId
+          if (field !== 'status' && field !== 'assignee' && field !== 'owner') continue
+          const from = field === 'assignee' ? item.from : item.fromString
+          const to = field === 'assignee' ? item.to : item.toString
           // Jira may migrate between native status IDs with the same name.
           if (field === 'status' && (typeof from !== 'string' || typeof to !== 'string') ||
               field === 'assignee' && (from != null && typeof from !== 'string' || to != null && typeof to !== 'string')) {
-            throw new Error('Incomplete Jira status or assignee history')
+            throw new Error('Incomplete Jira status, assignee, or Owner history')
           }
           if (from === to) continue
           service ??= await this.serviceAccountId()

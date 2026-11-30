@@ -230,8 +230,16 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
         if (previous && previous.cardId !== card.id) { await log('issue-identity-changed'); continue }
         let history = await jira.statusHistory(card.id, previous?.cursor)
         let checkpoint: Checkpoint = previous ?? { cardId: card.id, cursor: history.cursor, eventId, completed: [] }
+        const ownerClear = async (pending: Pending | undefined) => {
+          const input = pending?.input
+          if (!pending || !input || !isEdit(input) || !input.owner || card.owner !== null || card.id !== checkpoint.cardId) return false
+          const change = history.changes.filter(change => change.field === 'owner').at(-1)
+          return change?.from === input.owner && change.to === null && await jira.writeDispatched(pending.actor, attemptId(pending))
+        }
         const pendingAtStart = checkpoint.pending
-        if (history.changes.length && (!pendingAtStart || !confirms(pendingAtStart, card, history.changes))) {
+        const ownerWasCleared = await ownerClear(pendingAtStart)
+        history = { ...history, changes: history.changes.filter(change => change.field !== 'owner') }
+        if (ownerWasCleared || history.changes.length && (!pendingAtStart || !confirms(pendingAtStart, card, history.changes))) {
           const { pending, ...prior } = checkpoint
           const handledEvents = new Set(prior.handledEvents)
           if (prior.completed.length && prior.target === 'Ready for Review') handledEvents.add(prior.eventId)
@@ -243,7 +251,8 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
                   candidate.spawnedAt === undefined && (!previous || candidate.id === prior.eventId)) handledEvents.add(candidate.id)
             }
           }
-          if (pending?.target === 'Ready for Review') handledEvents.add(pending.eventId)
+          if (pending && (ownerWasCleared || pending.target === 'Ready for Review')) handledEvents.add(pending.eventId)
+          if (ownerWasCleared) await log('preserve-current-owner', attemptId(pendingAtStart!))
           checkpoint = { ...prior, cursor: history.cursor, statusVersion: statusVersion(history.changes, prior.statusVersion),
             ownerStatusAt, preserveAssignee: prior.preserveAssignee || history.changes.some(change => change.field === 'assignee'),
             handledEvents: [...handledEvents] }
@@ -325,6 +334,13 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           const result = isEdit(input) ? await jira.edit(input, actor, guard) : await jira.transition(input, actor, guard, true)
           card = await jira.readTswCard(key)
           history = await jira.statusHistory(card.id, checkpoint.cursor)
+          if (await ownerClear(pending)) {
+            checkpoint = { ...checkpoint, handledEvents: [...new Set([...checkpoint.handledEvents ?? [], pending.eventId])] }
+            await dropPending()
+            await log('preserve-current-owner', operation_id)
+            return 'replan'
+          }
+          history = { ...history, changes: history.changes.filter(change => change.field !== 'owner') }
           const outcome = result as { outcome: string; code?: string; message?: string; card_id?: string }
           if (isEdit(input) && input.owner !== undefined && card.owner !== null &&
               card.owner !== pending.before.owner && card.owner !== input.owner &&
@@ -413,7 +429,12 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               await audit(key, 'event-already-applied', { home: candidate.home, task: candidate.task, eventId: candidate.id })
             }
           }
-          return arbitrate(key, eligible)
+          const chosen = await arbitrate(key, eligible)
+          if (['Backlog', 'To Do', 'Queued'].includes(card.status)) {
+            const start = chosen.find(candidate => candidate.target === 'In Progress')
+            if (start) return [start]
+          }
+          return chosen
         }
         let selected = await select()
         event = selected.find(candidate => candidate.id === checkpoint.pending?.eventId) ?? selected[0]
