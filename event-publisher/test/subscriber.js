@@ -178,6 +178,16 @@ test('the Mate bridge retries an unverified work wake and acks an obsolete wake 
     deepEqual(pending.retries, [2000])
     equal(pending.acks, 0)
     match(journal.subscriberStatus()[0].reason, /verification is pending/)
+    const unreserved = delivery(event)
+    const phases = []
+    await deliverMessage(journal, config, unreserved, undefined, async (_seen, attempt) => {
+      phases.push(attempt)
+      return attempt ? 'retry' : 'verified'
+    })
+    deepEqual(phases, [false, true])
+    equal(unreserved.acks, 0)
+    equal(journal.subscriberReceipt(config.name, deliveryRequestId(event)), undefined)
+
     const stale = delivery(event)
     await deliverMessage(journal, config, stale, undefined, async () => 'obsolete')
     equal(stale.acks, 1)

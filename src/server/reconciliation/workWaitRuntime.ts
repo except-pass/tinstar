@@ -2,7 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { connect, nkeyAuthenticator, type Msg } from '@nats-io/transport-node'
 import { jetstream, jetstreamManager } from '@nats-io/jetstream'
 import type { ReconciliationSources } from './index'
-import { WorkWaits } from './workWaits'
+import { WorkWaits, type WakeDecision } from './workWaits'
 import { log } from '../logger'
 
 const stateStream = 'TINSTAR_STATES'
@@ -85,13 +85,15 @@ export function startWorkWaits(sources: ReconciliationSources) {
             .finally(() => { pass = undefined })
         }
         const verify = async (message: Msg) => {
-          let status: 'current' | 'obsolete' | 'retry' = 'retry'
+          let status: WakeDecision = 'retry'
           try {
             const mate = message.subject.slice(verification.length + 1)
-            const request = message.json<{ id?: string; route?: string }>()
+            const request = message.json<{ id?: string; route?: string; attempt?: boolean }>()
             if (!request?.id || !wakeId.test(request.id) || !request.route || !routeKey.test(request.route) ||
                 !settings.routes.some(route => route.mate === mate)) status = 'obsolete'
-            else if (await ready()) status = await waits.verify(request.id, mate, request.route)
+            else if (typeof request.attempt === 'boolean' && await ready()) {
+              status = await waits.verify(request.id, mate, request.route, request.attempt)
+            }
           } catch { warn('Jira wait verification unavailable; mate delivery will retry') }
           message.respond(Buffer.from(JSON.stringify({ status })))
         }

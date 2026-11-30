@@ -96,14 +96,16 @@ export type JiraEventWait = {
   condition: WaitCondition
 }
 
-export type WorkWakeRoute = { mate: string; home: string; task: string; spawn: string | null }
+export type WorkWakeRoute = { mate: string; home: string; task: string; spawn: string | null; incarnation?: number }
 
 export function workWakeId(wait: JiraEventWait) {
   return 'event:wait-' + createHash('sha256').update(JSON.stringify([wait.cardId, wait.generation])).digest('hex')
 }
 
 export function workWakeRouteKey(route: WorkWakeRoute) {
-  return createHash('sha256').update(JSON.stringify([route.mate, route.home, route.task])).digest('hex')
+  const binding: (string | number)[] = [route.mate, route.home, route.task]
+  if (route.incarnation !== undefined) binding.push(route.incarnation)
+  return createHash('sha256').update(JSON.stringify(binding)).digest('hex')
 }
 
 export function workWake(wait: JiraEventWait, route: WorkWakeRoute, state: WaitState) {

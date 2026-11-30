@@ -75,7 +75,7 @@ approved destination.
 | Subscribe | `_INBOX.tinstar_work_waits.>`, `tinstar.wait.verify.*` |
 | Respond | `allow_responses: true` enables scoped request replies. |
 
-Upgrade the Mate bridge and add `tinstar.wait.verify.<mate>` to its existing
+Upgrade the coordinator and Mate bridge together while work-wait delivery is disabled. Add `tinstar.wait.verify.<mate>` to its existing
 publish permissions before enabling that route. The verification uses the
 bridge's existing response inbox. [NATS authorization documentation](https://docs.nats.io/learn/security/authorization)
 
@@ -92,11 +92,18 @@ sqlite3 -readonly "$TINSTAR_CONFIG_HOME/card-leases.sqlite" \
 ```
 
 If delivery is pending, check the card's current condition, the publisher's
-freshness, and the exact task and home in the fleet snapshot. An unavailable Mate
-leaves the wake queued on its durable. If routing changes before the bridge has
-approval, the coordinator can rebind the same wake and the old route rejects it.
-If a bridge was already approved, recover its journal and inbox first. Its durable
-receipt resolves whether that home accepted the wake. Preserve the durable and
-receipt database during normal recovery so an acknowledgment retry can reuse the
-same request ID. A worker can still act on the card directly through the normal
-workflow while an infrastructure problem is investigated.
+freshness, and the exact task and home in the fleet snapshot. The card owner must
+resolve uniquely through the configured fleet labels using the TSW owner convention.
+
+The `approved` column records the handoff: 0 means unverified, 2 means verified
+without an inbox attempt reserved, and 1 means an inbox attempt may have happened
+(including approvals from the original protocol). A route can move before an
+attempt is reserved, including after a lost verification reply. The replacement
+binding has a fresh broker message ID and the same logical wake ID. The old
+binding acknowledges its obsolete message without writing to the inbox.
+
+After an attempt is reserved, a lost reply or interrupted inbox call leaves the
+outcome uncertain. Recover that home's journal and inbox first. Preserve the
+durable and receipt database so a retry on that binding uses the same request ID.
+If the route moved and the receipt is unavailable, the coordinator reports the
+unresolved delivery. A worker can still act on the card through the normal workflow.

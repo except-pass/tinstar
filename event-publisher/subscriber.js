@@ -90,7 +90,9 @@ export async function deliverMessage(journal, config, message, token, verifyWork
     if (!receiptId) {
       if (config.flavor === 'mate' && event.kind === 'work_wait') {
         message.working()
-        const decision = await verifyWorkWait?.(event)
+        const verified = await verifyWorkWait?.(event, false)
+        if (verified !== 'verified' && verified !== 'obsolete') throw new DeliveryError('Jira work wait verification is pending')
+        const decision = verified === 'verified' ? await verifyWorkWait(event, true) : verified
         if (decision !== 'current' && decision !== 'obsolete') throw new DeliveryError('Jira work wait verification is pending')
         obsolete = decision === 'obsolete'
       }
@@ -124,10 +126,10 @@ export async function runSubscriber(journal, config, seed, token, signal) {
     try {
       const prefix = `_INBOX.tinstar_subscriber.${config.name}`
       nc = await connectBroker(config.server, config.name, prefix, seed)
-      const verifyWorkWait = async event => {
+      const verifyWorkWait = async (event, attempt) => {
         const mate = event.topic.slice('inbox.mate.'.length)
         try {
-          const request = Buffer.from(JSON.stringify({ id: event.event_id, route: event.route_key }))
+          const request = Buffer.from(JSON.stringify({ id: event.event_id, route: event.route_key, attempt }))
           const reply = await nc.request(`tinstar.wait.verify.${mate}`, request, { timeout: 30_000 })
           return reply.json()?.status
         } catch {

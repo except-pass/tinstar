@@ -5,6 +5,9 @@ import { matchesWait, newerWaitState, readWaitState, waitTerms, workWake, workWa
 
 type Storage = Pick<CardLeases, 'readStorage' | 'writeStorage'>
 type Wake = ReturnType<typeof workWake>
+export type WakeDecision = 'verified' | 'current' | 'obsolete' | 'retry'
+const inboxAttempted = 1
+const verified = 2
 type WakeStatus = 'pending' | 'queued' | 'retired' | 'obsolete'
 type BrokerReceipt = { sequence: number; streamCreated: string; consumerCreated: string }
 type Delivery = { id: string; card: string; generation: string; terms: string; owner: string | null;
@@ -90,12 +93,12 @@ export class WorkWaits {
     const previous = this.store.readStorage(db => db.prepare(`
       SELECT delivery.* FROM work_wait_deliveries AS delivery
       LEFT JOIN work_wait_index AS active ON active.card = delivery.card AND active.generation = delivery.generation
-      WHERE delivery.status = 'queued' AND delivery.approved = 1 AND active.card IS NULL
-    `).all() as unknown as Delivery[])
+      WHERE delivery.status = 'queued' AND delivery.approved = ? AND active.card IS NULL
+    `).all(inboxAttempted) as unknown as Delivery[])
     for (const delivery of previous) {
       try {
         const receipt = await this.dependencies.receipt(JSON.parse(delivery.route), JSON.parse(delivery.broker!))
-        if (receipt === 'acknowledged') await this.finish(delivery.id, 'retired')
+        if (receipt === 'acknowledged') await this.retire(delivery.id)
         if (receipt === 'replaced') this.dependencies.warn(`Previous work wake receipt unresolved for ${delivery.card}`)
       } catch { this.dependencies.warn(`Previous work wake receipt unavailable for ${delivery.card}`) }
     }
@@ -104,41 +107,38 @@ export class WorkWaits {
   private async checkWait(wait: JiraEventWait) {
     const id = workWakeId(wait)
     const current = this.store.readStorage(db => readDelivery(db, id))
-    let alreadyQueued = false
     if (current?.status === 'retired' || current?.status === 'obsolete') {
       await this.index(wait.cardId, wait, current.status)
       return
     }
-    if (current?.status === 'queued' && current.broker) {
+    const previous = current && JSON.parse(current.route) as WorkWakeRoute
+    const state = this.store.readStorage(db => this.state(db, wait.condition.topic))
+    const matching = matchesWait(wait.condition, state, this.now())
+    const route = matching ? await this.dependencies.route(wait) : null
+    const sameBinding = route && previous && sameRoute(previous, route)
+    if (current?.status === 'queued' && current.broker && (sameBinding || current.approved === inboxAttempted)) {
       const outcome = await this.dependencies.receipt(JSON.parse(current.route), JSON.parse(current.broker))
       if (outcome === 'acknowledged') {
         const delivered = this.store.readStorage(db => readDelivery(db, id))
         if (delivered?.status === 'obsolete') return
-        if (!delivered?.approved) throw new Error('Inbox acknowledgment has no current-wait verification')
-        await this.finish(id, 'retired')
+        if (delivered?.approved !== inboxAttempted) throw new Error('Inbox acknowledgment has no recorded inbox attempt')
+        await this.retire(id)
         await this.index(wait.cardId, wait, 'retired')
         return
       }
-      if (outcome === 'pending' && current.approved) {
+      if (outcome === 'pending' && sameBinding) {
         await this.index(wait.cardId, wait, 'queued')
         return
       }
-      alreadyQueued = outcome === 'pending'
     }
-    const state = this.store.readStorage(db => this.state(db, wait.condition.topic))
-    if (!state || !matchesWait(wait.condition, state, this.now())) {
+    if (!matching) {
       await this.index(wait.cardId, wait, 'waiting', 'Waiting for a fresh matching state')
       return
     }
-    const route = await this.dependencies.route(wait)
     if (!route) throw new Error('No unique fresh First Mate task and home match this card')
-    const changed = current && !sameRoute(JSON.parse(current.route), route)
-    if (changed && current.approved) {
+    const changed = previous && !sameBinding
+    if (changed && current?.approved === inboxAttempted) {
       throw new Error('Work wake route changed with a prior delivery unresolved')
-    }
-    if (alreadyQueued && !changed) {
-      await this.index(wait.cardId, wait, 'queued')
-      return
     }
     const confirmed = await this.dependencies.read(wait.cardId)
     if (!confirmed || confirmed.generation !== wait.generation || confirmed.owner !== wait.owner ||
@@ -150,36 +150,36 @@ export class WorkWaits {
       await this.index(wait.cardId, wait, 'waiting', 'Waiting for a fresh matching state')
       return
     }
+    const binding = !previous || changed ? { ...route, incarnation: (previous?.incarnation ?? 0) + 1 } : previous
+    const encoded = JSON.stringify(binding)
     const staged = await this.store.writeStorage(db => {
-      if (changed) {
-        // Once a mate was authorized, only its durable receipt resolves the
-        // uncertainty about an inbox write. Before approval a route can move.
+      if (changed && current) {
         return db.prepare(`
-          UPDATE work_wait_deliveries SET route = ?, status = 'pending', broker = NULL
-          WHERE id = ? AND route = ? AND approved = 0 AND status IN ('pending','queued')
-        `).run(JSON.stringify(route), id, current.route).changes !== 0
+          UPDATE work_wait_deliveries SET route = ?, status = 'pending', broker = NULL, approved = 0
+          WHERE id = ? AND route = ? AND approved != ? AND status IN ('pending','queued')
+        `).run(encoded, id, current.route, inboxAttempted).changes !== 0
       }
       if (current) return true
       return db.prepare(`
         INSERT INTO work_wait_deliveries (id, card, generation, terms, owner, route, status)
         VALUES (?, ?, ?, ?, ?, ?, 'pending') ON CONFLICT(id) DO NOTHING
-      `).run(id, wait.cardId, wait.generation, waitTerms(wait.condition), wait.owner, JSON.stringify(route)).changes !== 0
+      `).run(id, wait.cardId, wait.generation, waitTerms(wait.condition), wait.owner, encoded).changes !== 0
     })
     if (!staged) return
-    const broker = await this.dependencies.publish(route, workWake(wait, route, latest))
+    const broker = await this.dependencies.publish(binding, workWake(wait, { ...binding, spawn: route.spawn }, latest))
     await this.store.writeStorage(db => db.prepare(`
-      UPDATE work_wait_deliveries SET status = 'queued', broker = ? WHERE id = ? AND status IN ('pending','queued')
-    `).run(JSON.stringify(broker), id))
+      UPDATE work_wait_deliveries SET status = 'queued', broker = ? WHERE id = ? AND route = ? AND status IN ('pending','queued')
+    `).run(JSON.stringify(broker), id, encoded))
     await this.index(wait.cardId, wait, 'queued')
   }
 
-  private async finish(id: string, status: WakeStatus) {
+  private async retire(id: string) {
     await this.store.writeStorage(db => db.prepare(`
-      UPDATE work_wait_deliveries SET status = ? WHERE id = ? AND status IN ('pending','queued')
-    `).run(status, id))
+      UPDATE work_wait_deliveries SET status = 'retired' WHERE id = ? AND status IN ('pending','queued')
+    `).run(id))
   }
 
-  async verify(id: string, mate: string, routeKey: string): Promise<'current' | 'obsolete' | 'retry'> {
+  async verify(id: string, mate: string, routeKey: string, attempt = false): Promise<WakeDecision> {
     const delivery = this.store.readStorage(db => readDelivery(db, id))
     if (!delivery) return 'retry'
     const previousRoute = JSON.parse(delivery.route) as WorkWakeRoute
@@ -188,17 +188,23 @@ export class WorkWaits {
     const wait = await this.dependencies.read(delivery.card)
     if (!wait || wait.generation !== delivery.generation || wait.owner !== delivery.owner ||
         waitTerms(wait.condition) !== delivery.terms) {
-      await this.finish(id, 'obsolete')
-      return 'obsolete'
+      const obsolete = await this.store.writeStorage(db => db.prepare(`
+        UPDATE work_wait_deliveries SET status = 'obsolete'
+        WHERE id = ? AND route = ? AND approved != ? AND status IN ('pending','queued')
+      `).run(id, delivery.route, inboxAttempted).changes !== 0)
+      return obsolete ? 'obsolete' : 'retry'
     }
     const route = await this.dependencies.route(wait)
-    if (!sameRoute(route, previousRoute)) return 'retry'
+    if (!sameRoute(route, previousRoute)) {
+      this.dependencies.warn(`Jira work wait ${wait.cardId} pending: No unique fresh First Mate task and home match the bound route`)
+      return 'retry'
+    }
     const state = this.store.readStorage(db => this.state(db, wait.condition.topic))
     if (!matchesWait(wait.condition, state, this.now())) return 'retry'
     const approved = await this.store.writeStorage(db => db.prepare(`
-      UPDATE work_wait_deliveries SET approved = 1
-      WHERE id = ? AND route = ? AND status IN ('pending','queued')
-    `).run(id, delivery.route).changes !== 0)
-    return approved ? 'current' : 'retry'
+      UPDATE work_wait_deliveries SET approved = CASE WHEN approved = ? THEN approved ELSE ? END
+      WHERE id = ? AND route = ? AND status IN ('pending','queued') AND (? = 0 OR approved != 0)
+    `).run(inboxAttempted, attempt ? inboxAttempted : verified, id, delivery.route, Number(attempt)).changes !== 0)
+    return approved ? (attempt ? 'current' : 'verified') : 'retry'
   }
 }

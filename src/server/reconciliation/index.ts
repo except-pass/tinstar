@@ -1,3 +1,4 @@
+import { authority } from '../../coordinator/tswStatusEvents'
 import { legacyWorkObservation } from './workReader'
 import { JiraWork } from './jiraWork'
 import { CardLeases, CardLeaseError } from './cardLeases'
@@ -160,33 +161,36 @@ export class ReconciliationSources {
 
   async workWakeRoute(wait: JiraEventWait): Promise<WorkWakeRoute | null> {
     if (!wait.owner || !this.config.workWaits) return null
-    const routes = await Promise.all(this.config.workWaits.routes.map(async route => {
-      const source = this.fleet.find(row => row.source.home === route.home)
-      const read = source && ageObservation(await source.observation.get())
-      if (read?.status !== 'fresh' || read.coverage !== 'complete' || !read.data) {
-        throw new Error('An approved work wake home has no fresh routing evidence')
+    const owners = this.fleet.filter(({ source }) => {
+      const label = source.label?.trim()
+      return label && authority(label).owner === wait.owner
+    })
+    if (owners.length !== 1) return null
+    const source = owners[0]!
+    const route = this.config.workWaits.routes.find(route => route.home === source.source.home)
+    if (!route) return null
+    const read = ageObservation(await source.observation.get())
+    if (read?.status !== 'fresh' || read.coverage !== 'complete' || !read.data) {
+      throw new Error('An approved work wake home has no fresh routing evidence')
+    }
+    const matched: WorkWakeRoute[] = []
+    const rows = read.data.backlog ?? []
+    for (const task of read.data.tasks) {
+      if (!task.identity.task_id || !task.identity.spawn_gen || task.kind === 'secondmate') continue
+      const backlog = rows.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
+      if ((backlog?.state ?? task.backlog.state) !== 'in_flight') continue
+      const dispatch = dispatchForTask(task, backlog)
+      if (dispatch.status === 'card' && dispatch.cardId === wait.key) {
+        matched.push({ ...route, task: task.identity.task_id, spawn: task.identity.spawn_gen })
       }
-      const matched: WorkWakeRoute[] = []
-      const rows = read.data.backlog ?? []
-      for (const task of read.data.tasks) {
-        if (!task.identity.task_id || !task.identity.spawn_gen || task.kind === 'secondmate') continue
-        const backlog = rows.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
-        if ((backlog?.state ?? task.backlog.state) !== 'in_flight') continue
-        const dispatch = dispatchForTask(task, backlog)
-        if (dispatch.status === 'card' && dispatch.cardId === wait.key) {
-          matched.push({ ...route, task: task.identity.task_id, spawn: task.identity.spawn_gen })
-        }
-      }
-      for (const backlog of rows) {
-        if (typeof backlog.id !== 'string' || backlog.state !== 'in_flight' ||
-            read.data.tasks.some(task => (task.backlog.id ?? task.identity.task_id) === backlog.id)) continue
-        const dispatch = dispatchForTask(backlog)
-        if (dispatch.status === 'card' && dispatch.cardId === wait.key) matched.push({ ...route, task: backlog.id, spawn: null })
-      }
-      return matched
-    }))
-    const matches = routes.flat()
-    return matches.length === 1 ? matches[0]! : null
+    }
+    for (const backlog of rows) {
+      if (typeof backlog.id !== 'string' || backlog.state !== 'in_flight' ||
+          read.data.tasks.some(task => (task.backlog.id ?? task.identity.task_id) === backlog.id)) continue
+      const dispatch = dispatchForTask(backlog)
+      if (dispatch.status === 'card' && dispatch.cardId === wait.key) matched.push({ ...route, task: backlog.id, spawn: null })
+    }
+    return matched.length === 1 ? matched[0]! : null
   }
 
   async snapshot(force = false, scope: WorkScope = {}, background = false, includeNative = false) {
