@@ -133,11 +133,18 @@ Use a new key for each new request and resolve the previous key when it closes. 
 A linked completion that meets the same exact-head review criteria can move to
 Ready for Review. The owner uses Accept Final to move ordinary work to Done.
 
-For merged release work, a single visible Jira comment must carry
-`DEV proof PASSED` or `DEV acceptance: PASS`, the matching PR URL, its full merge
-SHA as recorded by GitHub, the DEV result, and a concrete `Owed for PROD` check.
-The comment must come from the card Owner's Jira account or from the Tin Star
-service account with a caller attribution matching the card Owner. The
+For merged release work, use one visible Jira comment with these two lines.
+
+```text
+DEV proof PASSED: PR <GitHub PR URL> merged as <full merge SHA>. <DEV check result>
+Owed for PROD: <specific production check>
+```
+
+Use `FAILED` in the same format to record a failed DEV check. The SHA must match
+GitHub. A direct Jira comment is authorized when its author account ID matches
+the card's Owner in the optional `reconciliation.jira.ownerAccountIds` config
+map, keyed by exact Owner label. The Tin Star service account can also post the
+comment with caller attribution matching the card Owner. The
 coordinator checks the handoff during planning and again before invoking
 Release Ready from In Progress or Accept Review from Ready for Review.
 An invalid handoff leaves the card in place and produces

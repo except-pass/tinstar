@@ -36,6 +36,7 @@ const jiraWorkSchema = z.object({
   fields: z.object({ owner: jiraFieldId, decisions: jiraFieldId, blockerType: jiraFieldId, blockerTarget: jiraFieldId, blockerCondition: jiraFieldId })
     .refine(fields => new Set(Object.values(fields)).size === Object.keys(fields).length, 'Jira field IDs must be distinct'),
   blocksLinkTypeId: jiraId,
+  ownerAccountIds: z.record(z.string().min(1), z.string().trim().min(1)).optional(),
   token: z.string().min(1),
 })
 export type JiraWorkConfig = z.infer<typeof jiraWorkSchema>

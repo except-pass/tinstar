@@ -27,6 +27,7 @@ const config = {
   issueTypes: { Task: '10100', Epic: '10101' },
   fields: { owner: 'customfield_11001', decisions: 'customfield_11002', blockerType: 'customfield_11003', blockerTarget: 'customfield_11004', blockerCondition: 'customfield_11005' },
   blocksLinkTypeId: '10000',
+  ownerAccountIds: { 'Firstmate fleet': 'owner-account' },
 } satisfies JiraWorkConfig
 const roots: string[] = []
 const clients: Client[] = []
@@ -385,11 +386,13 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     }
     return { client, call, sources }
   }
+  const github = { onRead: () => {} }
   const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher, undefined, async path => {
     expect(path).toBe('/repos/fixture/project/pulls/123')
+    github.onRead()
     return { merged: true, merge_commit_sha: fixtureMerge }
   })
-  return { root, connect, make, requests, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access,
+  return { root, connect, make, requests, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, github,
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
 
@@ -943,18 +946,19 @@ async function tswFixture() {
     recordReleaseProof(key)
     await publish([], [{ id: `landed-${key}`, body_lines: [`card: ${key}`], completion: { verb: 'done' }, pr_url: fixturePull }])
   }
+  const clock = { now: Date.now }
   const run = async (apply: boolean, maxCards = 5, interruptSubmit: boolean | string = false) => runTswStatusSync(await sources.fleetSnapshot(true), {
-    jira: f.jira(), stateFile: join(f.root, 'status-checkpoints.json'), apply, maxCards, audit: async entry => {
+    jira: f.jira(), stateFile: join(f.root, 'status-checkpoints.json'), apply, maxCards, now: () => clock.now(), audit: async entry => {
       if (interruptSubmit && entry.result === 'write-planned' && entry.operationId?.slice('tsw-'.length + 64) === (typeof interruptSubmit === 'string' ? interruptSubmit : '-ready-for-review')) throw new Error('Interrupted before write')
     },
   })
-  return { ...f, call, create, publish, publishBackup, publishRelease, recordReleaseProof, run }
+  return { ...f, call, create, publish, publishBackup, publishRelease, recordReleaseProof, run, clock }
 }
 
 const fixturePull = 'https://github.com/fixture/project/pull/123'
 const fixtureHead = 'a'.repeat(40)
 const fixtureMerge = 'b'.repeat(40)
-const fixtureReleaseProof = `DEV proof PASSED: PR ${fixturePull} merged as ${fixtureMerge}. The hosted DEV fixture returned the accepted result.\n\nOwed for PROD (Waiting for Prod Release): after the release containing this revision goes live, confirm the same read-only result on the approved fixture.`
+const fixtureReleaseProof = `DEV proof PASSED: PR ${fixturePull} merged as ${fixtureMerge}. The hosted DEV fixture returned the accepted result.\n\nOwed for PROD: after the release containing this revision goes live, confirm the same read-only result on the approved fixture.`
 const tswTask = (key: string, detail = '', yolo = 'off', overrides: Record<string, unknown> = {}) => ({
   id: 'task-' + key, kind: 'crewmate', spawn_gen: 'attempt-1', yolo, endpoint: { exists: true },
   current_state: { state: detail ? 'done' : 'working', detail, freshness: 'fresh' },
@@ -1888,6 +1892,7 @@ it('requires the exact pull, full merge SHA, passed DEV proof, and the owed PROD
     fixtureReleaseProof.replace(fixturePull, 'https://github.com/fixture/project/pull/124'),
     fixtureReleaseProof.replace(fixtureMerge, fixtureMerge.slice(0, 8)),
     fixtureReleaseProof.replace(fixtureMerge, 'd'.repeat(40)),
+    fixtureReleaseProof.replace('merged as', 'merge SHA:'),
     fixtureReleaseProof.replace('The hosted DEV fixture returned the accepted result.', 'See later.'),
     fixtureReleaseProof.replace(/after the release.*/, 'TBD'),
     fixtureReleaseProof.replace('proof PASSED', 'proof FAILED'),
@@ -1915,7 +1920,7 @@ it('finds an owner-authored release handoff beyond the first comment page', asyn
   await f.publish([tswTask(key)])
   await f.run(true)
   const issue = f.issues.get('60001')!
-  f.assignees.push({ active: true, accountId: 'owner-account', displayName: 'Firstmate fleet' })
+  f.assignees.push({ active: true, accountId: 'other-account', displayName: 'Firstmate fleet' })
   await f.publish([], [{ id: 'landed', body_lines: [`card: ${key}`], completion: { verb: 'merged' }, pr_url: fixturePull }])
   f.recordReleaseProof(key, fixtureReleaseProof, 'Firstmate fleet', 'other-account')
   f.recordReleaseProof(key, fixtureReleaseProof, 'Firstmate other')
@@ -1940,6 +1945,35 @@ it('submits a completed worker with verified review evidence for ordinary review
   expect((await f.jira().readTswCard(key)).status).toBe('Ready for Review')
   expect(await f.call('transition_work', { card_id: id, operation_id: 'owner-accept', verb: 'Accept Final',
     evidence: 'The owner verified the completed work.' })).toMatchObject({ outcome: 'saved', card: { status: 'Done' } })
+})
+
+it.each(['owner change', 'source expiry'])('holds release dispatch on %s during GitHub verification', async change => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('slow release verification')
+  await f.publish([tswTask(key)])
+  await f.run(true)
+  await f.publishRelease(key)
+  let reads = 0
+  f.github.onRead = () => {
+    if (++reads !== 2) return
+    if (change === 'source expiry') f.clock.now = () => Date.now() + 600_000
+    else f.issues.get('60001')!.fields[config.fields.owner] = { value: 'New Owner' }
+  }
+  const writes = f.requests.filter(request => request.method !== 'GET').length
+  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'release-card-or-source-changed' }))
+  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
+})
+
+it.each(['hosted DEV proof PASSED:', 'DEV acceptance: PASS', 'DEV proof PASSED'])('holds release with retired DEV header %s', async header => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('alternate release spelling')
+  await f.publish([tswTask(key)])
+  await f.run(true)
+  await f.publish([], [{ id: 'landed', body_lines: [`card: ${key}`], completion: { verb: 'merged' }, pr_url: fixturePull }])
+  f.recordReleaseProof(key, fixtureReleaseProof.replace('DEV proof PASSED:', header))
+  expect((await f.run(true)).plans).toEqual([])
+  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
 })
 
 it('rechecks a staged release handoff before dispatch and can use a restored proof', async () => {
@@ -1983,6 +2017,32 @@ it('keeps idle, long-running and externally waiting work in place without a live
   expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
   const cards = await Promise.all([idle, running, waiting].map(item => f.jira().readTswCard(item.card.key)))
   expect(cards.map(card => card.status)).toEqual(['Backlog', 'In Progress', 'Waiting For'])
+})
+
+it('drops a staged legacy Start backed only by the exited worker’s review event', async () => {
+  const f = await tswFixture()
+  const { card: { id: cardId, key } } = await f.create('legacy staged Start')
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: 'In Progress' }
+  await f.publish([tswTask(key, 'checks green: PR ready for review', 'off', {
+    endpoint: { exists: false, agent_alive: 'dead' },
+  })])
+  const report = await f.run(false)
+  expect(report.plans[0]?.event.target).toBe('Ready for Review')
+  const eventId = report.plans[0]!.event.id
+  issue.fields.status = { name: 'Queued' }
+  const file = join(f.root, 'status-checkpoints.json')
+  await writeFile(file, JSON.stringify({ [key]: {
+    cardId, eventId, target: 'Ready for Review', cursor: { total: 0, last: null }, completed: [],
+    pending: { eventId, target: 'Ready for Review', actor: 'Firstmate fleet',
+      before: { status: 'Queued', assignee_id: null, owner: null },
+      input: { card_id: cardId, operation_id: 'legacy-start', verb: 'Start', evidence: fixturePull } },
+  } }))
+  const writes = f.requests.filter(request => request.method !== 'GET').length
+  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'start-worker-evidence-missing' }))
+  expect(JSON.parse(await readFile(file, 'utf8'))[key].pending).toBeUndefined()
+  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+  expect((await f.jira().readTswCard(key)).status).toBe('Queued')
 })
 
 it('does not dispatch a coordinator completion staged before the release gate was installed', async () => {

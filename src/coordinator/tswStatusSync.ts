@@ -328,6 +328,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           const alreadyChanged = history.changes.length > 0 &&
             !(pending.retry && isEdit(input) && confirms(pending, card, history.changes))
           const expected = { ...cardState(card), updated_at: card.updated_at, id: card.id, key: card.key }
+          const starting = !isEdit(input) && input.verb === 'Start'
           const submitting = !isEdit(input) && input.verb === 'Submit for Review'
           // Old checkpoints may confirm a dispatched completion, but cannot dispatch it.
           const legacyCompletion = pending.target === 'Done' || !isEdit(input) && jiraTransitionDestination(input) === 'Done'
@@ -335,9 +336,27 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
             ? await jira.findAssignableAccount(card.id, reviewer) : null
           let reviewerBlocked = false
           let missingEvidence: string | undefined
+          const sourceIsCurrent = () => !!event && (!event.expiresAt || Date.parse(event.expiresAt) > now())
+          const liveStart = () => event?.target === 'In Progress' && pending.eventId === event.id && sourceIsCurrent()
+          const dropPending = async () => {
+            const { pending: _pending, ...prior } = checkpoint
+            checkpoint = prior
+            await save(key, checkpoint)
+          }
+          if (starting && !liveStart() && !await jira.writeDispatched(actor, operation_id)) {
+            await dropPending()
+            await log('start-worker-evidence-missing', operation_id)
+            return true
+          }
+          const cardIsCurrent = (current: JiraWorkCard) => isDeepStrictEqual(expected,
+            { ...cardState(current), updated_at: current.updated_at, id: current.id, key: current.key })
           const guard = async (current: JiraWorkCard) => {
-            if (legacyCompletion || alreadyChanged || !event || pending.eventId !== event.id || ['Done', 'Canceled'].includes(current.status) || event.expiresAt && Date.parse(event.expiresAt) <= now() ||
-              !isDeepStrictEqual(expected, { ...cardState(current), updated_at: current.updated_at, id: current.id, key: current.key })) {
+            if (starting && !liveStart()) {
+              missingEvidence = 'start-worker-evidence-missing'
+              throw new JiraWorkInputError('Start requires current activity for the linked worker')
+            }
+            if (legacyCompletion || alreadyChanged || !event || pending.eventId !== event.id || !sourceIsCurrent() ||
+              ['Done', 'Canceled'].includes(current.status) || !cardIsCurrent(current)) {
               throw new JiraWorkInputError('TSW source or Jira ticket changed before the planned write')
             }
             if (submitting && (!reviewerId || current.assignee_id !== reviewerId || current.assignee !== reviewer)) {
@@ -354,9 +373,15 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
                 missingEvidence = error instanceof JiraCommentBudgetExceeded ? 'release-comment-budget-exhausted' : 'release-evidence-missing'
                 return null
               })
-              if (pending.releaseNote && isDeepStrictEqual(evidence, pending.releaseNote)) return
-              missingEvidence ??= 'release-evidence-missing'
-              throw new JiraWorkInputError('Jira DEV acceptance and owed PROD check must still be visible')
+              if (!pending.releaseNote || !isDeepStrictEqual(evidence, pending.releaseNote)) {
+                missingEvidence ??= 'release-evidence-missing'
+                throw new JiraWorkInputError('Jira DEV acceptance and owed PROD check must still be visible')
+              }
+              const latest = await jira.readTswCard(key)
+              if (!cardIsCurrent(latest) || latest.blocker !== null || !sourceIsCurrent()) {
+                missingEvidence = 'release-card-or-source-changed'
+                throw new JiraWorkInputError('TSW source or Jira ticket changed during release evidence verification')
+              }
             }
             if (!isEdit(input) && input.verb === 'Request Decision' && event.target === 'Decision') {
               const staged = current.decision_questions?.find(item => item.id === stagedQuestions[pending.eventId])
@@ -371,11 +396,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           history = await jira.statusHistory(card.id, checkpoint.cursor)
           const outcome = result as { outcome: string; code?: string; message?: string; card_id?: string }
           if (missingEvidence) {
-            if (isReleaseStep(input) && !await jira.writeDispatched(actor, operation_id)) {
-              const { pending: _pending, ...prior } = checkpoint
-              checkpoint = prior
-              await save(key, checkpoint)
-            }
+            if ((starting || isReleaseStep(input)) && !await jira.writeDispatched(actor, operation_id)) await dropPending()
             await log(missingEvidence, input.operation_id)
             stopped = true
             return false
@@ -426,9 +447,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           const atDestination = !isEdit(input) && card.status === jiraTransitionDestination(input)
           if (!atDestination && !history.changes.length && card.id === checkpoint.cardId) {
             if (pending.eventId !== event?.id || outcome.outcome === 'not-saved' && !pending.retry) {
-              const { pending: _pending, ...prior } = checkpoint
-              checkpoint = prior
-              await save(key, checkpoint)
+              await dropPending()
               if (pending.eventId !== event?.id) return true
             }
           }

@@ -1052,18 +1052,19 @@ export class JiraWork extends JiraClient {
 
   async tswReleaseNote(cardId: string, pull: string, after: number, owner: string | null) {
     const expected = releasePull(pull)
-    if (!expected) return
+    if (!expected || !owner) return
     const signal = AbortSignal.timeout(12_000)
     const concrete = (value: string | undefined) => !!value && !/^(?:tbd|see later|todo|pending|n\/?a)[.!?]*$/i.test(value.trim()) && !!value.trim()
     let service: string | undefined
-    let ownerAccount: string | null | undefined
+    const accounts = this.config.ownerAccountIds
+    const ownerAccount = accounts && Object.hasOwn(accounts, owner) ? accounts[owner] : undefined
     let newest: { id: string; createdAt: number; proof: string; passed: boolean; prod?: string } | undefined
     for await (const { body, id, created_at, author_id } of this.recentNotes(this.id(cardId), signal)) {
       const createdAt = Date.parse(created_at)
       if (!body || !author_id || !nativeId(id) || !(createdAt >= after)) continue
-      const dev = /^[ \t]*(?:hosted )?DEV (?:proof|acceptance)[ \t]*:?[ \t]*(PASS(?:ED)?|FAIL(?:ED)?)\b([\s\S]*)/im.exec(body)
-      if (!dev || !owner) continue
-      const prod = /^[ \t]*Owed for PROD(?: \([^\r\n]*\))?:[ \t]*([^\r\n]*)/im.exec(dev[2]!)
+      const dev = /^DEV proof (PASSED|FAILED):[ \t]*([\s\S]*)/m.exec(body)
+      if (!dev) continue
+      const prod = /^Owed for PROD:[ \t]*([^\r\n]*)/m.exec(dev[2]!)
       const proof = dev[2]!.slice(0, prod?.index).trim()
       const pulls = new Set(Array.from(proof.matchAll(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?![\w/])/gi),
         match => releasePull(match[0])?.id))
@@ -1071,16 +1072,13 @@ export class JiraWork extends JiraClient {
       service ??= await this.serviceAccountId(signal)
       if (author_id === service) {
         if (body.trimEnd().split(/\r?\n/).at(-1) !== `Recorded via Tin Star (${owner})`) continue
-      } else {
-        if (ownerAccount === undefined) ownerAccount = await this.findAssignableAccount(cardId, owner)
-        if (author_id !== ownerAccount) continue
-      }
+      } else if (author_id !== ownerAccount) continue
       if (!newest || createdAt > newest.createdAt || createdAt === newest.createdAt && BigInt(id) > BigInt(newest.id)) {
-        newest = { id, createdAt, proof, passed: pulls.size === 1 && /^pass/i.test(dev[1]!), prod: prod?.[1] }
+        newest = { id, createdAt, proof, passed: pulls.size === 1 && dev[1] === 'PASSED', prod: prod?.[1] }
       }
     }
     if (!newest) return
-    const merge = /\b(?:merged as|merge SHA:)[ \t]+([a-f\d]{40})\b/i.exec(newest.proof)
+    const merge = /\bmerged as[ \t]+([a-fA-F\d]{40})\b/.exec(newest.proof)
     const devResult = merge && newest.proof.slice(merge.index + merge[0].length).replace(/^[\s.:-]+/, '')
     if (!newest.passed || !merge?.[1] || !concrete(devResult || undefined) || !concrete(newest.prod)) return null
     const sha = merge[1].toLowerCase()
