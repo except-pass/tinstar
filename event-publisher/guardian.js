@@ -31,6 +31,7 @@ function latestReading(body, serial, observedAt) {
       row.seriesId.pointId.blockString === 'fixed' && row.seriesId.equipment?.gsn === serial && row.seriesId.equipment?.psn === serial)
     if (matches.length !== 1 || !Array.isArray(matches[0].records)) return null
     for (const record of matches[0].records) {
+      if (typeof record.ts !== 'string') continue
       const instant = Date.parse(record.ts)
       if (!Number.isFinite(instant) || instant > observedAt || !Number.isFinite(record.valueDouble)) continue
       if (model === -1 && ![0, 1].includes(record.valueDouble)) continue

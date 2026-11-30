@@ -153,8 +153,11 @@ test('Guardian reports offline only from exact connectivity and expires the actu
   offline = null
   now += 13 * 60_000
   await observe(journal)
+  now += 1000
+  heartbeat = { ts: [iso(now)], valueDouble: 1 }
+  await observe(journal)
   const states = stateEvents(journal).map(row => row.stateObservation)
-  deepEqual(states.map(item => item.state), [{ online: false }, { online: true }, null, null])
+  deepEqual(states.map(item => item.state), [{ online: false }, { online: true }, null, null, null])
   equal(states[1].evidence.source_reference.measured_at, iso(baseTime))
   equal(states[1].fresh_until, iso(baseTime + 12 * 60_000))
 })
