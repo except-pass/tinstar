@@ -1055,6 +1055,9 @@ export class JiraWork extends JiraClient {
     let sourceStatus: string | undefined
     const authorize: BeforeWrite = current => {
       requireOwner(current)
+      if (add_questions && current.status === 'Ready for Review') {
+        throw new JiraWorkInputError('Acceptance reviews stay in Ready for Review. Put a separate blocking decision on its own card.')
+      }
       if (add_questions && current.status !== 'Decision' &&
           !jiraTransitions['Request Decision'][0].some(status => status === current.status)) {
         throw new JiraWorkInputError(`Decision Questions cannot be submitted from ${current.status}`)

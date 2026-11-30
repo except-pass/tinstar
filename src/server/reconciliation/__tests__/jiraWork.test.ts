@@ -510,6 +510,19 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
       expect(await data('get_work', { card_id })).toMatchObject({ card: { status, blocker: null, decision_questions: [] } })
       expect(writes()).toBe(before)
     }
+    const review = f.make('60106', 'WORK-106', config.projectId,
+      { status: { name: 'Ready for Review' }, [config.fields.owner]: { value: 'Mate Hulk' } })
+    f.issues.set(review.id, review)
+    const reviewCard = { card_id: `jira:sample.atlassian.net:${config.projectId}:${review.id}` }
+    const beforeReview = f.requests.length
+    expect(await data('update_work', { ...update, ...reviewCard, operation_id: 'decision-on-review',
+      add_questions: [{ id: 'D1', question: 'Will, approve this PR for release?' }] }))
+      .toMatchObject({ outcome: 'not-saved',
+        message: 'Acceptance reviews stay in Ready for Review. Put a separate blocking decision on its own card.' })
+    expect(await data('get_work', reviewCard)).toMatchObject({
+      card: { status: 'Ready for Review', blocker: null, decision_questions: [] }, comments: [],
+    })
+    expect(f.requests.slice(beforeReview).every(({ method }) => method === 'GET')).toBe(true)
     const writesBeforeAccessChecks = writes()
     f.access.missing = 'EDIT_ISSUES'
     expect(await data('check_jira_write_access')).toEqual({ outcome: 'denied', code: 'jira-project-permissions', missing: ['EDIT_ISSUES'], caller: 'Mate Hulk' })
