@@ -175,13 +175,16 @@ test('tag publication and authoritative runtime identity are independent exact s
     '<!-- native-production-release:end -->',
   ].join('\n')
   let releaseBody = body
+  let catalogUnavailable = false
+  const releaseHealth = () => journal.sources().find(source => source.source_id === releaseStateSource.source_id).health
   now += 119_000
   const observe = releaseTagObserver({ publishState: true, now: () => new Date(now),
-    reader: { sample: async () => ({ value: [[tag, currentSha], ...higherTag] }) }, fetchEndpoint: async () => Response.json({ ok: true, data: {
+    reader: { sample: async () => ({ value: [[tag, currentSha], ...higherTag] }) }, fetchEndpoint: async () => catalogUnavailable ? new Response(null, { status: 503 }) : Response.json({ ok: true, data: {
       releaseSource: { status: 'fresh', observedAt: iso(baseTime) }, releases: [{ repository: tagRepository, version: tag, sourceSha: currentSha, kind: 'production',
         github: { record: 'available', body: releaseBody, publishedAt: iso(baseTime), url: 'https://example.test/release' } }],
     } }) })
-  await observe(journal)
+  equal(await observe(journal), true)
+  equal(releaseHealth(), 'ok')
   const report = { schema: 'cmsandbox.release.prod-snapshot', schema_version: 1, mode: 'live', captured_at: iso(now), components: {
     api: { status: 'observed', artifact_digest: `sha256:${'b'.repeat(64)}`, drift: [], drift_gaps: [],
       task_definition: 'arn:aws:ecs:us-east-1:000000000000:task-definition/example:7' },
@@ -206,12 +209,17 @@ test('tag publication and authoritative runtime identity are independent exact s
   equal(states[0].fresh_until, iso(baseTime + 120_000))
   now += 100
   currentSha = 'b'.repeat(40)
-  await observe(journal)
+  catalogUnavailable = true
+  equal(await observe(journal), false)
+  equal(releaseHealth(), 'partial')
+  equal(journal.sources().find(source => source.source_id === tagSource.source_id).health, 'ok')
+  catalogUnavailable = false
   deepEqual(stateEvents(journal).at(-1).stateObservation.state, { tag, revision: currentSha, status: 'tagged' })
   now += 100
   releaseBody = null
   currentSha = sha
-  await observe(journal)
+  equal(await observe(journal), false)
+  equal(releaseHealth(), 'partial')
   deepEqual(stateEvents(journal).at(-1).stateObservation.state, { tag, revision: sha, status: 'tagged' })
   releaseBody = body
   now += 100
@@ -222,12 +230,14 @@ test('tag publication and authoritative runtime identity are independent exact s
   higherTag = []
   equal(await observe(journal), false)
   equal(stateEvents(journal).at(-1).stateObservation.state, null)
+  equal(releaseHealth(), 'unavailable')
   now += 100
   equal(await observe(journal), true)
   equal(stateEvents(journal).at(-1).stateObservation.state.publishedRevision, sha)
   now = baseTime + 120_000
   releaseBody = body
-  await observe(journal)
+  equal(await observe(journal), false)
+  equal(releaseHealth(), 'partial')
   deepEqual(stateEvents(journal).at(-1).stateObservation.state, { tag, revision: sha, status: 'tagged' })
 })
 

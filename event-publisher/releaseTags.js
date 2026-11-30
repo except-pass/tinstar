@@ -119,6 +119,7 @@ function recordReleaseState(journal, { startedAt, observedAt, latest, data, reas
     ...(published ? { publishedRevision: published } : {}) }
   return recordStatePoll(journal, releaseStateSource, { startedAt, observedAt,
     maxAgeMs: published ? publicationMaxAgeMs : 3 * tagInterval * 1000,
+    partial: latest !== null && !published,
     reason: reason ?? (latest && !published ? 'exact release publication revision is unverified' : null),
     samples: [{ id: releaseId, topic: 'tinstar.state.release.cmsandbox.prod', state,
       measuredAt: published ? catalogAt : undefined,
