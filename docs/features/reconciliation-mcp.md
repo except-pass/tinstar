@@ -41,7 +41,7 @@ add a caller label and absolute credential file path for each mate.
 {
   "mcp": {
     "mateJiraGrants": {
-      "Mate Example": "/absolute/private/mate-example-header"
+      "Mate A": "/absolute/private/mate-a-header"
     }
   }
 }
@@ -53,8 +53,8 @@ backend process user. Set the mate client's Authorization header to the full
 line through its existing secret store. The backend derives the caller label
 from the matching credential. Client-supplied caller headers
 have no bearing on mate attribution. Use labels distinct from trusted workflow
-actors. For example, the grant label `Mate Example` authorizes structured
-writes only when the Jira Owner is exactly `Mate Example`. Remove a grant
+actors. For example, the grant label `Mate A` authorizes structured
+writes only when the Jira Owner is exactly `Mate A`. Remove a grant
 entry or its credential file to revoke access on the next request.
 
 Clients with a mate grant discover three tools:
@@ -66,7 +66,7 @@ Clients with a mate grant discover three tools:
   Decision Questions require the Jira Owner to match the mate's caller label.
   Notes are optional for those edits. A mate can set a typed external blocker
   when there is no primary blocker.
-  Submit requests to Will as Decision Questions. Tin Star saves the questions,
+  Submit requests for an owner decision as Decision Questions. Tin Star saves the questions,
   prioritizes Backlog cards, and requests Decision through Jira's native
   transitions. A saved result confirms the open questions and Decision status.
   Reusing an operation ID after the questions were written only checks Jira

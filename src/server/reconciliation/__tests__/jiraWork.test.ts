@@ -392,14 +392,14 @@ async function fixture(projectId = config.projectId, withNotion = false) {
 
 it('limits mate credentials to attributed Jira edits and reports loss of access without writing', async () => {
   const f = await fixture()
-  const issue = f.make('60101', 'WORK-101', config.projectId, { [config.fields.owner]: { value: 'Mate Hulk' } })
+  const issue = f.make('60101', 'WORK-101', config.projectId, { [config.fields.owner]: { value: 'Mate A' } })
   f.issues.set(issue.id, issue)
   const card_id = `jira:sample.atlassian.net:${config.projectId}:${issue.id}`
   const card = { card_id }
-  const credential = join(f.root, 'mate-hulk'), otherCredential = join(f.root, 'mate-fleet')
-  const token = 'fixture-mate-hulk-credential---32', otherToken = 'fixture-mate-fleet-credential--32'
+  const credential = join(f.root, 'mate-a'), otherCredential = join(f.root, 'mate-b')
+  const token = 'fixture-mate-a-credential-placeholder', otherToken = 'fixture-mate-b-credential-placeholder'
   const settings = JSON.parse(await readFile(join(f.root, 'config.json'), 'utf8'))
-  settings.mcp = { mateJiraGrants: { 'Mate Hulk': credential, 'Mate Fleet': otherCredential } }
+  settings.mcp = { mateJiraGrants: { 'Mate A': credential, 'Mate B': otherCredential } }
   await writeFile(join(f.root, 'config.json'), JSON.stringify(settings))
   await writeFile(credential, `Bearer ${token}\n`, { mode: 0o600 })
   await writeFile(otherCredential, `Bearer ${otherToken}\n`, { mode: 0o600 })
@@ -413,7 +413,7 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
   const request = (credential: string, message: object) => fetch(`${base}/mcp`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${credential}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
-      'X-Tinstar-Caller': 'Firstmate fleet' },
+      'X-Tinstar-Caller': 'Mate B' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...message }),
   })
   const message = (name: string, args: object = {}) => ({ method: 'tools/call', params: { name, arguments: args } })
@@ -422,13 +422,13 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
   try {
     const listed = await (await request(token, { method: 'tools/list' })).json()
     expect(listed.result.tools.map((tool: { name: string }) => tool.name)).toEqual(['get_work', 'check_jira_write_access', 'update_work'])
-    expect(await data('check_jira_write_access')).toEqual({ outcome: 'available', caller: 'Mate Hulk' })
+    expect(await data('check_jira_write_access')).toEqual({ outcome: 'available', caller: 'Mate A' })
     const update = { ...card, kind: 'jira_edit', operation_id: 'fixture-mate-edit',
       note: 'Synthetic findings.\nWill: merge https://github.com/example/repo/pull/1', blocker: typedWait.blocker,
       add_questions: [{ id: 'D1', question: 'Which test option should we use?' }],
     }
     const before = f.requests.length
-    for (const forbidden of [{ owner: 'Firstmate' }, { assignee: 'Will' }, { status: 'Done' }, { kind: 'complete' }]) {
+    for (const forbidden of [{ owner: 'Mate B' }, { assignee: 'Reviewer' }, { status: 'Done' }, { kind: 'complete' }]) {
       expect((await call('update_work', { ...update, ...forbidden })).isError).toBe(true)
     }
     expect((await call('transition_work', { ...card, verb: 'Cancel' })).isError).toBe(true)
@@ -441,7 +441,7 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
       expect.objectContaining({ fieldId: 'status', fromString: 'Backlog', toString: 'To Do' }),
       expect.objectContaining({ fieldId: 'status', fromString: 'To Do', toString: 'Decision' }),
     ])
-    const expected = '> Synthetic findings.\n> Will: merge https://github.com/example/repo/pull/1\n\nRecorded via Tin Star (Mate Hulk)'
+    const expected = '> Synthetic findings.\n> Will: merge https://github.com/example/repo/pull/1\n\nRecorded via Tin Star (Mate A)'
     expect(await data('get_work', { ...card, details: true })).toMatchObject({ outcome: 'available', card: { id: card_id, status: 'Decision',
       decision_questions: [{ id: 'D1', question: 'Which test option should we use?' }] },
       comments: expect.arrayContaining([expect.objectContaining({ body: expected }),
@@ -470,11 +470,11 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
     const { add_questions: _questions, ...noteEdit } = otherQuestions
     expect(await data('update_work', { ...noteEdit, operation_id: 'empty-note' }, otherToken)).toMatchObject({ outcome: 'not-saved' })
     expect(writes()).toBe(1)
-    expect(await data('update_work', { ...noteEdit, operation_id: 'fleet-note', note: 'Fleet observation' }, otherToken))
+    expect(await data('update_work', { ...noteEdit, operation_id: 'mate-b-note', note: 'Second mate observation' }, otherToken))
       .toMatchObject({ outcome: 'saved' })
     expect(await data('get_work', { ...card, details: true }, otherToken)).toMatchObject({
       card: { status: 'Decision', decision_questions: update.add_questions },
-      comments: expect.arrayContaining([expect.objectContaining({ body: '> Fleet observation\n\nRecorded via Tin Star (Mate Fleet)' })]),
+      comments: expect.arrayContaining([expect.objectContaining({ body: '> Second mate observation\n\nRecorded via Tin Star (Mate B)' })]),
     })
 
     for (const [id, status, verb] of [['60102', 'Backlog', 'Prioritize'], ['60103', 'To Do', 'Request Decision']] as const) {
@@ -486,7 +486,7 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
       expect(await data('update_work', refused)).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('Set Owner first') })
       expect(writes()).toBe(before)
       const refusedFields: Record<string, unknown> = refusedIssue.fields
-      refusedFields[config.fields.owner] = { value: 'Mate Hulk' }
+      refusedFields[config.fields.owner] = { value: 'Mate A' }
       f.controls.refuseTransition = true
       expect(await data('update_work', refused)).toMatchObject({ outcome: 'partially-saved', code: 'decision-unconfirmed',
         status, message: expect.stringContaining(verb) })
@@ -502,7 +502,7 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
     }
     for (const [id, status] of [['60104', 'Done'], ['60105', 'Canceled']] as const) {
       const terminal = f.make(id, `WORK-${id}`, config.projectId,
-        { status: { name: status }, [config.fields.owner]: { value: 'Mate Hulk' } })
+        { status: { name: status }, [config.fields.owner]: { value: 'Mate A' } })
       f.issues.set(id, terminal)
       const card_id = `jira:sample.atlassian.net:${config.projectId}:${id}`
       const before = writes()
@@ -512,12 +512,12 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
       expect(writes()).toBe(before)
     }
     const review = f.make('60106', 'WORK-106', config.projectId,
-      { status: { name: 'Ready for Review' }, [config.fields.owner]: { value: 'Mate Hulk' } })
+      { status: { name: 'Ready for Review' }, [config.fields.owner]: { value: 'Mate A' } })
     f.issues.set(review.id, review)
     const reviewCard = { card_id: `jira:sample.atlassian.net:${config.projectId}:${review.id}` }
     const beforeReview = f.requests.length
     expect(await data('update_work', { ...update, ...reviewCard, operation_id: 'decision-on-review',
-      add_questions: [{ id: 'D1', question: 'Will, approve this PR for release?' }] }))
+      add_questions: [{ id: 'D1', question: 'Approve this release?' }] }))
       .toMatchObject({ outcome: 'not-saved',
         message: 'Acceptance reviews stay in Ready for Review. Put a separate blocking decision on its own card.' })
     expect(await data('get_work', reviewCard)).toMatchObject({
@@ -526,16 +526,16 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
     expect(f.requests.slice(beforeReview).every(({ method }) => method === 'GET')).toBe(true)
     const writesBeforeAccessChecks = writes()
     f.access.missing = 'EDIT_ISSUES'
-    expect(await data('check_jira_write_access')).toEqual({ outcome: 'denied', code: 'jira-project-permissions', missing: ['EDIT_ISSUES'], caller: 'Mate Hulk' })
+    expect(await data('check_jira_write_access')).toEqual({ outcome: 'denied', code: 'jira-project-permissions', missing: ['EDIT_ISSUES'], caller: 'Mate A' })
     f.access.missing = 'TRANSITION_ISSUES'
     expect(await data('check_jira_write_access')).toMatchObject({ outcome: 'denied', missing: ['TRANSITION_ISSUES'] })
     f.search.deniedRead = 'mypermissions'
-    expect(await data('check_jira_write_access')).toEqual({ outcome: 'denied', code: 'jira-http-auth', caller: 'Mate Hulk' })
+    expect(await data('check_jira_write_access')).toEqual({ outcome: 'denied', code: 'jira-http-auth', caller: 'Mate A' })
     await rm(credential)
     expect((await request(token, message('check_jira_write_access'))).status).toBe(401)
     f.search.deniedRead = ''
     f.access.missing = ''
-    expect(await data('check_jira_write_access', {}, otherToken)).toEqual({ outcome: 'available', caller: 'Mate Fleet' })
+    expect(await data('check_jira_write_access', {}, otherToken)).toEqual({ outcome: 'available', caller: 'Mate B' })
     expect(writes()).toBe(writesBeforeAccessChecks)
   } finally {
     await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
