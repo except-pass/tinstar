@@ -24,11 +24,11 @@ export function productionConfig(raw) {
 }
 
 function componentState(component) {
-  if (component?.status !== 'observed' || !digest.test(component.artifact_digest) ||
+  if (component?.status !== 'observed' || typeof component.artifact_digest !== 'string' || !digest.test(component.artifact_digest) ||
       !Array.isArray(component.drift) || component.drift.length ||
       !Array.isArray(component.drift_gaps) || component.drift_gaps.length) return null
   const revision = component.task_definition === null ? component.artifact_digest : component.task_definition
-  if (component.task_definition !== null && !taskDefinition.test(revision)) return null
+  if (component.task_definition !== null && (typeof revision !== 'string' || !taskDefinition.test(revision))) return null
   return { revision, artifactDigest: component.artifact_digest }
 }
 
@@ -46,14 +46,17 @@ export function productionObserver({ snapshotFile, components }, { readSnapshot 
     const captured = Number.isFinite(revision) && revision <= Date.parse(observedAt)
     return recordStatePoll(journal, productionSource, { startedAt, observedAt, maxAgeMs: freshnessMs,
       reason: captured ? null : 'live production snapshot unavailable',
-      samples: components.map(component => ({ id: `deployment:cmsandbox:prod:${component}`,
-        topic: `tinstar.state.deployment.cmsandbox.prod.${component}`,
-        state: captured ? componentState(snapshot.components?.[component]) : null,
-        measuredAt: captured ? snapshot.captured_at : undefined, revision: captured ? revision : undefined,
-        evidence: { source_reference: { repository: tagRepository, environment: 'prod', component,
-          captured_at: captured ? snapshot.captured_at : undefined, task_definition: snapshot?.components?.[component]?.task_definition },
-          confidence_basis: 'component identity in the native live production snapshot' },
-      })),
+      samples: components.map(component => {
+        const state = captured ? componentState(snapshot.components?.[component]) : null
+        return { id: `deployment:cmsandbox:prod:${component}`,
+          topic: `tinstar.state.deployment.cmsandbox.prod.${component}`,
+          state, measuredAt: captured ? snapshot.captured_at : undefined, revision: captured ? revision : undefined,
+          evidence: { source_reference: { repository: tagRepository, environment: 'prod', component,
+            captured_at: captured ? snapshot.captured_at : undefined,
+            ...(state ? { task_definition: state.revision === state.artifactDigest ? null : state.revision } : {}) },
+            confidence_basis: 'component identity in the native live production snapshot' },
+        }
+      }),
     })
   }
 }

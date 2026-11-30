@@ -186,11 +186,13 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       const data = await readRelease(latest.tag, signal, true)
       if (signal?.aborted) return
       const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()
-      const superseded = ['fresh', 'partial'].includes(data?.releaseSource?.status) && Array.isArray(data.releases) &&
+      const catalogConflict = ['fresh', 'partial'].includes(data?.releaseSource?.status) && Array.isArray(data.releases) &&
         data.releases.some(record => record?.repository === tagRepository && typeof record.version === 'string' &&
-          tagPattern.test(record.version) && isSha(record.sourceSha) && compareReleaseVersions(record.version, latest.tag) > 0)
-      healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest: superseded ? null : latest, data,
-        reason: superseded ? 'release catalog contains a higher version than the tag inventory' : null })
+          tagPattern.test(record.version) && isSha(record.sourceSha) &&
+          (compareReleaseVersions(record.version, latest.tag) > 0 ||
+            record.version === latest.tag && record.sourceSha !== latest.sha))
+      healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest: catalogConflict ? null : latest, data,
+        reason: catalogConflict ? 'release catalog conflicts with the latest tag inventory' : null })
     }
     if (!target) return healthy
     return finishEvidence(target, await readRelease(target.tag, signal), signal, journal, healthy)

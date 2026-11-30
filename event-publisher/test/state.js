@@ -167,6 +167,7 @@ test('tag publication and authoritative runtime identity are independent exact s
   let now = baseTime
   const tag = 'v3.2.1', sha = 'a'.repeat(40)
   let currentSha = sha
+  let catalogSha
   let higherTag = []
   let catalogHigher = []
   const body = [
@@ -181,7 +182,7 @@ test('tag publication and authoritative runtime identity are independent exact s
   now += 119_000
   const observe = releaseTagObserver({ publishState: true, now: () => new Date(now),
     reader: { sample: async () => ({ value: [[tag, currentSha], ...higherTag] }) }, fetchEndpoint: async () => catalogUnavailable ? new Response(null, { status: 503 }) : Response.json({ ok: true, data: {
-      releaseSource: { status: 'fresh', observedAt: iso(baseTime) }, releases: [{ repository: tagRepository, version: tag, sourceSha: currentSha, kind: 'production',
+      releaseSource: { status: 'fresh', observedAt: iso(baseTime) }, releases: [{ repository: tagRepository, version: tag, sourceSha: catalogSha ?? currentSha, kind: 'production',
         github: { record: 'available', body: releaseBody, publishedAt: iso(baseTime), url: 'https://example.test/release' } }, ...catalogHigher],
     } }) })
   equal(await observe(journal), true)
@@ -216,6 +217,13 @@ test('tag publication and authoritative runtime identity are independent exact s
   equal(stateEvents(journal).at(-1).stateObservation.state, null)
   catalogHigher = []
   now += 100
+  catalogSha = 'b'.repeat(40)
+  equal(await observe(journal), false)
+  equal(journal.latestReleaseTag().sha, sha)
+  equal(releaseHealth(), 'unavailable')
+  equal(stateEvents(journal).at(-1).stateObservation.state, null)
+  catalogSha = undefined
+  now += 100
   currentSha = 'b'.repeat(40)
   catalogUnavailable = true
   equal(await observe(journal), false)
@@ -247,6 +255,41 @@ test('tag publication and authoritative runtime identity are independent exact s
   equal(await observe(journal), false)
   equal(releaseHealth(), 'partial')
   deepEqual(stateEvents(journal).at(-1).stateObservation.state, { tag, revision: sha, status: 'tagged' })
+})
+
+test('runtime state and replay evidence carry only validated scalar identities', async t => {
+  const { path } = await store(t)
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources([productionSource])
+  const artifact = `sha256:${'a'.repeat(64)}`
+  const task = 'arn:aws:ecs:us-east-1:000000000000:task-definition/example:7'
+  const component = { status: 'observed', artifact_digest: artifact, drift: [], drift_gaps: [] }
+  const components = {
+    static: { ...component, task_definition: null },
+    ecs: { ...component, task_definition: task },
+    digest_array: { ...component, artifact_digest: [artifact], task_definition: null },
+    task_array: { ...component, task_definition: [task] },
+    digest_object: { ...component, artifact_digest: { value: artifact }, task_definition: null },
+    task_object: { ...component, task_definition: { value: task } },
+  }
+  const report = { schema: 'cmsandbox.release.prod-snapshot', schema_version: 1, mode: 'live',
+    captured_at: iso(baseTime), components }
+  const observe = productionObserver({ snapshotFile: '/configured/readback.json', components: Object.keys(components) }, {
+    readSnapshot: async () => JSON.stringify(report), now: () => new Date(baseTime),
+  })
+  equal(await observe(journal), false)
+  equal(journal.sources()[0].health, 'partial')
+  const events = stateEvents(journal)
+  deepEqual(events.map(event => event.stateObservation.state), [
+    { revision: artifact, artifactDigest: artifact }, { revision: task, artifactDigest: artifact }, null, null, null, null,
+  ])
+  for (const [index, event] of events.entries()) {
+    const expected = [null, task][index]
+    for (const evidence of [event.evidence, event.stateObservation.evidence]) {
+      equal(evidence.source_reference.task_definition, expected)
+    }
+  }
 })
 
 test('First Mate journals exact linked generations and routes one durable invalid-link notice to both homes', async t => {
