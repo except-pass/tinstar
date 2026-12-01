@@ -72,6 +72,7 @@ export interface PresentationReaders {
   authorizePulls?(req?: IncomingMessage): Promise<boolean>
   searchWork?(input: unknown, includeNative?: boolean): Promise<unknown>
   getWork?(input: unknown): Promise<unknown>
+  followOnDelivery?(id: string, operationId: string): Promise<unknown>
   workViews?(): Promise<QueueRead>
   startWork?(input: StartWorkInput, actor: string): Promise<unknown>
   updateWork?(input: UpdateWorkInput, actor: string): Promise<unknown>
@@ -113,13 +114,20 @@ export class ReconciliationMcp {
     // MCP config trouble degrades this interface only; source viewing still works.
     try { this.token = installToken(root) } catch { this.token = null }
   }
+  private async getJiraWork(jira: JiraWork, cardId: string, details: boolean) {
+    const read = await jira.get(cardId, details)
+    const followOn = read.card?.follow_on
+    if (!followOn) return jiraWorkReadback(read)
+    const pickup = await this.readers.followOnDelivery?.(cardId, followOn.operation_id)
+    return jiraWorkReadback({ ...read, follow_on_pickup: pickup ?? { state: 'unknown' } })
+  }
   private createMateServer(actor: string, jira: JiraWork) {
     const server = new McpServer({ name: 'tinstar-mate', version: '6.0.0' })
     const catalog = createToolCatalog(server)
     catalog.registerTool('get_work', {
       description: 'Read one work card and its recent comments through Tin Star.',
       inputSchema: mateWorkRead, annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async input => result(jiraWorkReadback(await jira.get(input.card_id, input.details))))
+    }, async input => result(await this.getJiraWork(jira, input.card_id, input.details)))
     catalog.registerTool('check_write_access', {
       description: 'Check whether Tin Star work tools have project write access for the supplied mate label. Makes no writes.',
       inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, idempotentHint: true },
@@ -237,7 +245,7 @@ export class ReconciliationMcp {
     catalog.registerTool('search_work', { description: 'Find configured-board work by owner, status, initiative, epic or checkpoint. Independent of browser filters; default scope excludes Done/Archived. Paginated bounded property reads share UI links and Smart Search patterns (unknown is not none). No scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: searchWorkSchema, annotations: readAnnotations }, async input => result(await this.readers.searchWork?.(input) ?? { outcome: 'unavailable' }))
     catalog.registerTool('get_work', { description: (jira ? 'Jira tickets accept card_id, details and optional implementation_contract. ' : 'Explicit refresh reconciles previously recorded source decision answers. ') + 'Read an exact configured-board card, bounded body/comments, linked worker/PR evidence and freshness. Routine body reads are not the full specification. For exact approved contract chunks request implementation_contract {revision?,offset?,limit?}; follow next_offset, concatenate chunks, verify manifest SHA-256, length and version. Previous versions remain readable. No scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: getSchema, annotations: { ...readAnnotations, readOnlyHint: false, idempotentHint: true, openWorldHint: true } }, async (input: z.infer<typeof jiraGetSchema> | z.infer<typeof getWorkSchema>) => {
       if (!('refresh' in input)) {
-        const read = jiraWorkReadback(await jira?.get(input.card_id, input.details) ?? { outcome: 'unavailable' })
+        const read = jira ? await this.getJiraWork(jira, input.card_id, input.details) : { outcome: 'unavailable' }
         return result(input.implementation_contract && read.outcome === 'available' ? { ...read, implementation_contract: await this.readers.readImplementationContract?.(input.card_id, input.implementation_contract) } : read)
       }
       return result(await cardCall(input, async clean => this.readers.getWork?.(clean)) ?? { outcome: 'unavailable' })

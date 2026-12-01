@@ -99,6 +99,10 @@ includes the configured work sources. An unread Jira result page or incomplete
 issue record can prevent complete coverage. Card-level Decision verification
 warnings leave complete, fresh Jira census coverage intact.
 
+For native Queued results, require `pickup_ready: true` and verify the current
+card with `get_work` before dispatch. A reopen can make a previously satisfied
+prerequisite block Start. Cards already In Progress keep their status.
+
 <a id="jira-check-in-edits"></a>
 
 To set or move the Jira due date while the ticket is in Waiting For, send
@@ -130,7 +134,7 @@ The main path is Backlog → To Do → Queued → In Progress. Review and releas
 
 See the [Desk queue](reconciliation-queue.md#source-limits-and-prerequisites) for Jira owner requests and the [admin-merge handoff](../pr-actions.md#send-selected-prs-to-clawson-for-admin-merge) for Pulls and Ask. Clawson can use `jira_edit` to comment and return Owner to Firstmate or the requesting mate.
 
-Before entering Queued, provide an owner, instructions and a clear success condition, with the primary blocker removed. Start rechecks instructions and blockers, including blockers staged before Block. Return a Queued ticket to To Do before clearing its instructions. Tin Star checks the declared evidence and Jira readback. Jira remains the place to inspect the underlying work and its history.
+Before entering Queued, provide an owner, instructions and a clear success condition, with any primary blocker resolved. A native Blocks link stays in place when Jira confirms the prerequisite is Done. Start rechecks instructions and blockers, including blockers staged before Block. Return a Queued ticket to To Do before clearing its instructions. Tin Star checks the declared evidence and Jira readback. Jira remains the place to inspect the underlying work and its history.
 
 ### Answer Decision
 
@@ -152,6 +156,27 @@ Decision Questions uses headings such as `D1 [Open]: Which option should we adop
 Answer every question before calling `transition_work` with `verb: "Answer Decision"` and a destination. When the requested destination is In Progress, Tin Star uses Queued unless it can verify a single live TSW worker for the ticket from fresh fleet evidence. Jira must offer the named transition to the effective destination, and the destination's normal prerequisites apply.
 
 Tin Star captures the Jira history position before dispatch. It verifies that the first subsequent status change was the service account's move from Decision to the effective destination. A dispatched retry with the same operation ID checks Jira history and the audit note without repeating either write. A dispatched receipt without a saved history position or outcome cannot confirm the move. A saved receipt returns `already-saved` even after later status changes, with current card data when Jira can supply it.
+
+### Prioritized follow-ons
+
+The scheduled status sync also looks for To Do tickets with an inward Blocks
+link. It queues a prepared successor when a fresh read confirms the single
+prerequisite is Done in the configured work project. It rechecks the
+successor's status, owner, instructions, decision questions and blockers before
+calling Jira's source-status-specific Queue transition. The apply limit is
+shared with worker status sync. The next pass can discover a link added after
+completion and recover from a missed observation. An owner who returns an
+automatically queued ticket to To Do can queue it again manually.
+
+`get_work` and `search_work` show `prerequisite` with the link, current
+status and any withholding reason. A missing, unreadable or conflicting
+target remains unresolved. The Queue transition records the predecessor,
+time and operation ID on the native issue as `follow_on` and in the
+coordinator audit. The existing First Mate inbox bridge checks the live
+prerequisite and Queue cycle before offering the receipt. `get_work` shows
+the retained bridge receipt as `follow_on_pickup`. Confirmed delivery means
+the inbox notice was announced. First Mate records worker acceptance and
+execution separately.
 
 ### Owner review merge notes
 

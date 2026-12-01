@@ -13,9 +13,10 @@ type CardState = Pick<JiraWorkCard, 'status' | 'assignee_id' | 'owner'>
 type Pending = { eventId: string; target?: StatusEvent['target']; input: Step; actor: string; before: CardState; reviewComment?: string | null; unconfirmed?: number; retry?: boolean; rejectedAttempts?: number }
 type NoteRepair = { input: JiraTransition; actor: string; attempts: number; queuedAt?: number }
 type Checkpoint = { cardId: string; cursor: JiraHistoryCursor; eventId: string; target?: Pending['target']; completed: string[]; pending?: Pending; noteRepairs?: NoteRepair[]; statusVersion?: string; ownerStatusAt?: number | null; clearedOwnerEvents?: string[]; preserveAssignee?: boolean; rejectedSteps?: Record<string, number>; handledEvents?: string[]; appliedEvents?: string[]; reviewNotes?: string[] }
-type StatusAudit = { provider: 'jira'; time: string; cardId: string | null; result: string; home?: string; task?: string; eventId?: string; operationId?: string; detail?: string; from?: string; target?: StatusEvent['target']; transitions?: JiraTransition['verb'][] }
+type StatusAudit = { provider: 'jira'; time: string; cardId: string | null; result: string; home?: string; task?: string; eventId?: string; operationId?: string; detail?: string; from?: string; target?: StatusEvent['target'] | 'Queued'; transitions?: JiraTransition['verb'][] }
 type Options = {
-  jira?: Pick<JiraWork, 'readTswCard' | 'statusHistory' | 'tswReviewNote' | 'edit' | 'transition' | 'findAssignableAccount' | 'repairTransitionAudit' | 'writeDispatched'>
+  jira?: Pick<JiraWork, 'readTswCard' | 'statusHistory' | 'tswReviewNote' | 'edit' | 'transition' | 'findAssignableAccount' | 'repairTransitionAudit' | 'writeDispatched'> &
+    Partial<Pick<JiraWork, 'followOnCandidates' | 'queueFollowOn'>>
   apply: boolean; maxCards?: number; cards?: string[]; stateFile: string
   audit: (entry: StatusAudit) => Promise<void>
   now?: () => number
@@ -564,6 +565,27 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
         // this audit safe while allowing other independently verified cards.
         await log('tsw-read-or-write-unavailable')
         stopped ||= apply
+      }
+    }
+    if (jira.followOnCandidates && jira.queueFollowOn && (!apply || processed < options.maxCards!)) {
+      let candidates: Awaited<ReturnType<JiraWork['followOnCandidates']>> = []
+      try { candidates = await jira.followOnCandidates('To Do', options.cards) }
+      catch {
+        await audit(null, 'follow-on-census-unavailable')
+        stopped ||= apply
+      }
+      for (const candidate of candidates) {
+        if (apply && processed >= options.maxCards!) break
+        try {
+          const outcome = await jira.queueFollowOn(candidate, apply)
+          if (outcome.result !== 'follow-on-withheld') processed++
+          if (apply && (outcome.result === 'follow-on-rejected' || outcome.result === 'follow-on-unconfirmed')) stopped = true
+          await audit(candidate.key, outcome.result, { operationId: outcome.operationId, detail: outcome.detail, from: 'To Do', target: 'Queued',
+            ...(['follow-on-planned', 'follow-on-queued'].includes(outcome.result) ? { transitions: ['Queue'] } : {}) })
+        } catch {
+          await audit(candidate.key, 'follow-on-read-or-write-unavailable')
+          stopped ||= apply
+        }
       }
     }
   } finally { await unlock?.() }
