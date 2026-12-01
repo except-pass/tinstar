@@ -10,7 +10,7 @@ source exports and service credentials outside the checkout.
 | --- | --- | --- | --- |
 | Jira issue | 60 seconds | `tinstar.state.jira.ticket.<encoded-id>` | `status` |
 | Lab Guardian | 10 minutes | `tinstar.state.guardian.<serial>` | `online` |
-| cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status` |
+| cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
 
@@ -93,11 +93,19 @@ tag and SHA with `tagFreshness: 'fresh'`.
 When a writable journal first creates the dispute table, it seeds disputes for
 retained tag candidates if the legacy release source was unavailable for any
 reason.
-The Releases API exposes the editable release body and the current tag SHA.
-Exact publication remains unverified because the read path lacks a binding
-recorded at publication. The publisher reports partial coverage and emits
-no `publishedRevision` for an exact publication wait. Runtime and verification
-evidence stay separate.
+The Releases API exposes the editable release body, `targetCommitish`, and
+`publishedAt`. Because post-publication component workflows refresh the mutable
+release body, exact publication is verified from immutable publish-time records:
+the matching production GitHub Release (`draft: false`, `prerelease: false`,
+exact `targetCommitish` equal to the tag SHA, and `publishedAt` within the
+publish-time window) paired with a single completed, successful `push` run of
+`.github/workflows/release-production.yml` for that exact tag and commit, and no
+moved, deleted, or restored tag transition in the journal or workflow runs.
+Verified releases emit `status: "published"` and `publishedRevision` (the exact
+published commit SHA). Tag-only, moved-tag, draft/prerelease, branch-targeted,
+and unverifiable records emit `status: "tagged"` without `publishedRevision`,
+report partial source coverage and its reason in `events sources`, and never
+satisfy an exact-release wait. Runtime and verification evidence stay separate.
 
 For runtime state, point `snapshotFile` at an atomically refreshed native
 `cmsandbox.release.prod-snapshot` (schema version 1, `mode: "live"`). The trusted

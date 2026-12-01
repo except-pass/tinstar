@@ -512,6 +512,17 @@ export class Journal {
     this.db.prepare('DELETE FROM release_tag_conflicts WHERE candidate = ?').run(candidate)
   }
 
+  hasReleaseTagMoved(tag) {
+    const id = `github:tag:${tagRepository}:${tag}`
+    return this.db.prepare(`
+      SELECT 1 FROM events
+      WHERE source_id = ? AND subject_id = ?
+        AND json_extract(envelope, '$.event_type') IN ('tag.pushed', 'tag.ref.changed', 'tag.deleted')
+        AND json_extract(envelope, '$.evidence.action') IN ('moved', 'deleted', 'restored')
+      LIMIT 1
+    `).get(tagSource.source_id, id) !== undefined
+  }
+
   nextReleaseTagEvidence(now) {
     return this.db.prepare(`
       SELECT entity_id AS subject, json_extract(fields, '$.tag') AS tag,

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { ReleaseObject, NativeReleaseEvidence, ReleaseContainment } from '../../shared/releaseObjects'
+import type { ReleaseObject, NativeReleaseEvidence, ReleaseContainment, ReleasePublicationRun } from '../../shared/releaseObjects'
 import { activeReleaseLinks, type ReleasesRead } from '../../shared/releases'
 import { githubJson } from '../pulls/github'
 import { ReleaseMembershipReader } from './membership'
@@ -8,10 +8,13 @@ const repository = 'fortresspower/cmsandbox'
 const catalogTtl = 120_000
 const machineCatalogFreshness = 106_000
 const actionsTtl = 60_000
+const publicationWorkflow = '.github/workflows/release-production.yml'
+const publicationWindowPreMs = 15_000
+const publicationWindowPostMs = 15 * 60_000
 const actionsInterval = (open: boolean | undefined) => open ? actionsTtl : catalogTtl
 const sha = z.string().regex(/^[a-f0-9]{40,64}$/)
 const tagSchema = z.object({ name: z.string(), commit: z.object({ sha }) })
-const recordSchema = z.object({ tag_name: z.string(), html_url: z.string(), body: z.string().nullable(), published_at: z.string().nullable(), draft: z.boolean(), prerelease: z.boolean().default(false) })
+const recordSchema = z.object({ tag_name: z.string(), html_url: z.string(), body: z.string().nullable(), published_at: z.string().nullable(), target_commitish: z.string().optional(), draft: z.boolean(), prerelease: z.boolean().default(false) })
 const runSchema = z.object({ id: z.number(), name: z.string(), path: z.string(), html_url: z.string(), head_sha: sha, head_branch: z.string().nullable(), event: z.string(), status: z.string(), conclusion: z.string().nullable(), run_attempt: z.number(), created_at: z.string(), updated_at: z.string(), run_started_at: z.string().nullable().optional() })
 const version = (name: string) => /^v\d+\.\d+\.\d+$/.test(name)
 const compareTags = (a: { name: string }, b: { name: string }) => {
@@ -48,6 +51,57 @@ export function nativeReleaseSummary(body: string): Pick<NativeReleaseEvidence, 
   }
 }
 
+/** Verify publish-time release commit from the GitHub Release metadata and
+ * immutable tag-push workflow run rather than mutable release-body snapshots. */
+function verifyReleasePublication({ kind, version, sourceSha, github, readable, publicationRuns }: {
+  kind: ReleaseObject['kind']
+  version: string
+  sourceSha: string | null
+  github: NativeReleaseEvidence
+  readable: boolean
+  publicationRuns: ReleasePublicationRun[]
+}): Pick<NativeReleaseEvidence, 'publishedRevision' | 'publicationStatus' | 'publicationReason' | 'publicationRun'> {
+  if (kind !== 'production') {
+    return { publishedRevision: null, publicationStatus: 'unverified', publicationReason: 'Release is a draft or prerelease', publicationRun: null }
+  }
+  if (github.record !== 'available') {
+    return { publishedRevision: null, publicationStatus: github.record === 'missing' ? 'unverified' : 'unknown',
+      publicationReason: github.record === 'missing' ? 'GitHub Release record is missing' : 'GitHub Release record is unknown', publicationRun: null }
+  }
+  if (!sourceSha || !sha.safeParse(sourceSha).success) {
+    return { publishedRevision: null, publicationStatus: 'unknown', publicationReason: 'Release source commit is unknown', publicationRun: null }
+  }
+  if (github.targetCommitish !== sourceSha) {
+    return { publishedRevision: null, publicationStatus: 'unverified', publicationReason: 'Release target_commitish does not match the tag commit', publicationRun: null }
+  }
+  const publishedMs = github.publishedAt ? Date.parse(github.publishedAt) : NaN
+  if (!Number.isFinite(publishedMs)) {
+    return { publishedRevision: null, publicationStatus: 'unverified', publicationReason: 'Release published_at timestamp is unavailable', publicationRun: null }
+  }
+  if (/> Warning: Tag moved since this event/.test(github.body ?? '')) {
+    return { publishedRevision: null, publicationStatus: 'unverified', publicationReason: 'Release record reports that the tag moved', publicationRun: null }
+  }
+  if (!readable) {
+    return { publishedRevision: null, publicationStatus: 'unknown', publicationReason: 'Publish-time Actions workflow evidence is pending, stale or unreadable', publicationRun: null }
+  }
+  const matching = publicationRuns.filter(run => run.branch === version && run.sha === sourceSha && run.event === 'push')
+  if (matching.length !== 1) {
+    return { publishedRevision: null, publicationStatus: 'unverified',
+      publicationReason: matching.length === 0 ? 'No publish-time tag-push workflow run proves this release' : 'Multiple publish-time tag-push workflow runs exist for this tag',
+      publicationRun: null }
+  }
+  const run = matching[0]!
+  if (run.status !== 'completed' || run.conclusion !== 'success') {
+    return { publishedRevision: null, publicationStatus: 'unverified', publicationReason: 'Publish-time tag-push workflow run has not succeeded', publicationRun: run }
+  }
+  const createdMs = Date.parse(run.createdAt), updatedMs = Date.parse(run.updatedAt)
+  if (!Number.isFinite(createdMs) || !Number.isFinite(updatedMs) ||
+      publishedMs < createdMs - publicationWindowPreMs || publishedMs > Math.min(updatedMs, createdMs + publicationWindowPostMs)) {
+    return { publishedRevision: null, publicationStatus: 'unverified', publicationReason: 'Release publication time does not match the publish-time workflow run', publicationRun: run }
+  }
+  return { publishedRevision: sourceSha, publicationStatus: 'verified', publicationReason: null, publicationRun: run }
+}
+
 /** Catalog and observations use the PR screen's Reader transport. No coordinator
  * export, GitHub mutation, synthetic deployment receipt or local release ledger.
  * Work is incremental to keep this shared API budget and HTTP latency bounded. */
@@ -65,7 +119,7 @@ export class GithubReleaseReader {
   private selectedTag: string | undefined
   private pending: Promise<void> | null = null
   private actionsPending: Promise<void> | null = null
-  private details = new Map<string, { at: number; observedAt: string | null; runs: NativeReleaseEvidence['runs']; known: boolean; open: boolean }>()
+  private details = new Map<string, { at: number; observedAt: string | null; runs: NativeReleaseEvidence['runs']; publicationRuns: ReleasePublicationRun[]; known: boolean; open: boolean }>()
   private containment = new Map<string, ReleaseContainment & { retryAt: number }>()
   private containmentPending: Promise<void> | null = null
   private memberships: ReleaseMembershipReader
@@ -140,11 +194,18 @@ export class GithubReleaseReader {
         return { pull: pull.url, mergeSha: pull.mergeSha, state: proof?.state ?? 'unknown', observedAt: proof?.observedAt ?? null,
           reason: proof?.reason ?? (proof?.state === 'included' ? null : 'Fresh effective merge and production ancestry comparison pending') }
       }) : undefined
+      const publicationRuns = detail?.publicationRuns ?? []
+      const publication = release.github
+        ? verifyReleasePublication({
+          kind: release.kind, version: release.version, sourceSha: release.sourceSha,
+          github: release.github, readable: release.kind === 'production' && readable, publicationRuns,
+        })
+        : {}
       return { ...release, ...actions,
         observedAt: runs.map(run => run.updatedAt).sort().at(-1) ?? release.observedAt,
         provenance: { ...release.provenance, asOf: detail?.observedAt ?? release.provenance.asOf,
           historical: release.kind === 'production' ? !readable : release.provenance.historical },
-        github: release.github ? { ...release.github, runs, runsStatus: release.kind === 'production' && readable ? 'fresh' as const : 'unknown' as const } : undefined,
+        github: release.github ? { ...release.github, ...publication, runs, runsStatus: release.kind === 'production' && readable ? 'fresh' as const : 'unknown' as const } : undefined,
         gaps, pulls, containedPulls, supportingPulls: data.pulls.filter(pull => !ids.has(pull.id) && activeReleaseLinks(pull).some(link => cards.has(link.cardId))) }
     })
     const status = value.status === 'unknown' ? 'unknown' : value.warnings.length || releases.some(release => release.kind === 'production' && release.github?.runsStatus === 'unknown') ? 'partial' : 'fresh'
@@ -238,7 +299,7 @@ export class GithubReleaseReader {
           evidenceUrl: record?.html_url ?? `https://github.com/${repository}/tree/${tag.name}`,
           membership: range?.membership ?? previous?.membership ?? { status: 'pending', baseline: null, baselineSha: null, observedAt: null, reason: 'Git release comparison pending; Changes are unknown.' },
           pulls: range ? [...range.pulls.values()] : previous?.pulls ?? [], gaps,
-          github: { record: record ? 'available' : recordsKnown ? 'missing' : 'unknown', url: record?.html_url ?? null, body: record?.body ?? null, publishedAt: record?.published_at ?? null, ...summary, runs: [], runsStatus: 'unknown' },
+          github: { record: record ? 'available' : recordsKnown ? 'missing' : 'unknown', url: record?.html_url ?? null, body: record?.body ?? null, publishedAt: record?.published_at ?? null, targetCommitish: record?.target_commitish ?? null, ...summary, runs: [], runsStatus: 'unknown' },
         }
       })
       if (tags[0] && mainSha !== tags[0].commit.sha) {
@@ -251,7 +312,7 @@ export class GithubReleaseReader {
           membership: range ? { ...range.membership } : previous?.membership ?? { status: mainSha ? 'pending' : 'unknown', baseline: baseline.name, baselineSha: baseline.commit.sha, observedAt: null, reason: mainSha ? 'Reading untagged main changes.' : 'Main HEAD unavailable; untagged changes are unknown.' },
           pulls: range ? [...range.pulls.values()] : previous?.pulls ?? [],
           gaps: [`Main work since ${baseline.name} has no version tag; it is not a released version.`],
-          github: { record: 'missing', url: null, body: null, publishedAt: null, snapshotAt: null, componentResults: [], runs: [], runsStatus: 'unknown' },
+          github: { record: 'missing', url: null, body: null, publishedAt: null, targetCommitish: null, snapshotAt: null, componentResults: [], runs: [], runsStatus: 'unknown' },
         })
       }
       return { releases, observedAt, status: warnings.length ? 'partial' as const : 'fresh' as const, warnings: [...warnings] }
@@ -317,7 +378,11 @@ export class GithubReleaseReader {
         } catch {
           failed = true
         }
-        const visibleRuns = runs.filter(run => ['push', 'workflow_run'].includes(run.event) && run.head_sha === tag.commit.sha && run.head_branch === tag.name && run.path.split('@')[0] !== '.github/workflows/release-production.yml').map(run => ({ id: run.id, name: run.name, workflow: run.path, url: run.html_url, sha: run.head_sha, status: run.status, conclusion: run.conclusion, attempt: run.run_attempt, createdAt: run.created_at, updatedAt: run.updated_at, startedAt: run.run_started_at ?? null }))
+        const visibleRuns = runs.filter(run => ['push', 'workflow_run'].includes(run.event) && run.head_sha === tag.commit.sha && run.head_branch === tag.name && run.path.split('@')[0] !== publicationWorkflow).map(run => ({ id: run.id, name: run.name, workflow: run.path, url: run.html_url, sha: run.head_sha, status: run.status, conclusion: run.conclusion, attempt: run.run_attempt, createdAt: run.created_at, updatedAt: run.updated_at, startedAt: run.run_started_at ?? null }))
+        const publicationRuns = runs
+          .filter(run => run.event === 'push' && run.head_sha === tag.commit.sha && run.head_branch === tag.name && run.path.split('@')[0] === publicationWorkflow)
+          .map(run => ({ id: run.id, url: run.html_url, sha: run.head_sha, branch: run.head_branch!, event: run.event, status: run.status, conclusion: run.conclusion, createdAt: run.created_at, updatedAt: run.updated_at }))
+          .sort((a, b) => a.id - b.id)
         const open = visibleRuns.some(run => run.status !== 'completed')
         const previous = this.details.get(key)
         this.details.set(key, {
@@ -326,6 +391,7 @@ export class GithubReleaseReader {
           known: complete,
           open,
           runs: failed ? previous?.runs ?? [] : visibleRuns,
+          publicationRuns: failed ? previous?.publicationRuns ?? [] : publicationRuns,
         })
       }))
     }

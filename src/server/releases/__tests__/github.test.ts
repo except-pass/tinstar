@@ -543,3 +543,46 @@ it('refreshes a merged association first observed outside main', async () => {
   }
   expect(read.mock.calls.filter(([path]) => path.includes(`/commits/${first}/pulls`))).toHaveLength(2)
 })
+
+it('verifies exact publishedRevision from publish-time workflow runs even after body refresh and rejects unverified records', async () => {
+  const publishRun = {
+    ...nativeRun,
+    id: 45431717731,
+    name: 'Release production — v1.24.0 (record only)',
+    path: '.github/workflows/release-production.yml@refs/tags/v1.24.0',
+    html_url: `https://github.com/${nativeRepo}/actions/runs/45431717731`,
+    created_at: '2026-11-11T13:59:41Z',
+    updated_at: '2026-11-11T14:00:05Z',
+  }
+  const refreshedBody = nativeBody.replace(nativeTime, '2026-11-11T14:47:26.038Z')
+  const verifiedRecord = { ...nativeRecord, target_commitish: nativeHead, body: refreshedBody }
+
+  const verified = (await new GithubReleaseReader(nativeFixtureRead({
+    records: [verifiedRecord],
+    runs: [nativeRun, publishRun],
+  }), () => now).get(data())).releases[0]!
+  expect(verified.targets).toEqual([])
+  expect(verified.github).toMatchObject({
+    record: 'available',
+    targetCommitish: nativeHead,
+    publishedRevision: nativeHead,
+    publicationStatus: 'verified',
+    publicationReason: null,
+    publicationRun: { id: 45431717731, sha: nativeHead, branch: 'v1.24.0', event: 'push' },
+  })
+  expect(verified.github!.runs.map(run => run.id)).toEqual([nativeRun.id])
+
+  for (const [label, records, runs] of [
+    ['tag-only', [], [nativeRun, publishRun]],
+    ['branch target_commitish', [{ ...verifiedRecord, target_commitish: 'main' }], [nativeRun, publishRun]],
+    ['prerelease', [{ ...verifiedRecord, prerelease: true }], [nativeRun, publishRun]],
+    ['out-of-window publish run', [verifiedRecord], [nativeRun, { ...publishRun, created_at: '2026-11-11T14:05:00Z', updated_at: '2026-11-11T14:05:20Z' }]],
+    ['failed publish run', [verifiedRecord], [nativeRun, { ...publishRun, conclusion: 'failure' }]],
+    ['duplicate push runs', [verifiedRecord], [nativeRun, publishRun, { ...publishRun, id: 45431717732 }]],
+    ['moved-tag warning in body', [{ ...verifiedRecord, body: `${refreshedBody}\n> Warning: Tag moved since this event` }], [nativeRun, publishRun]],
+  ] as const) {
+    const release = (await new GithubReleaseReader(nativeFixtureRead({ records: [...records], runs: [...runs] }), () => now).get(data())).releases[0]!
+    expect(release.github?.publishedRevision, label).toBeNull()
+    expect(release.github?.publicationStatus, label).toBe('unverified')
+  }
+})

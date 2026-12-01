@@ -2,10 +2,27 @@ import type { AcceptanceResult } from './releaseAcceptance'
 import type { DeploymentReceipt, RequiredTarget } from './releaseReconciliation'
 import type { ReleasePull } from './releases'
 
+export interface ReleasePublicationRun {
+  id: number
+  url: string
+  sha: string
+  branch: string
+  event: string
+  status: string
+  conclusion: string | null
+  createdAt: string
+  updatedAt: string
+}
+
 /** Native GitHub observations are separate from verified deployment receipts. */
 export interface NativeReleaseEvidence {
   record: 'available' | 'missing' | 'unknown'
   url: string | null; body: string | null; publishedAt: string | null; snapshotAt: string | null
+  targetCommitish?: string | null
+  publishedRevision?: string | null
+  publicationStatus?: 'verified' | 'unverified' | 'unknown'
+  publicationReason?: string | null
+  publicationRun?: ReleasePublicationRun | null
   componentResults: Array<{ component: string; result: string; url: string }>
   runsStatus: 'fresh' | 'unknown'
   runs: Array<{ id: number; name: string; workflow: string; url: string; sha: string; status: string; conclusion: string | null; attempt: number; createdAt: string; updatedAt: string; startedAt: string | null }>
