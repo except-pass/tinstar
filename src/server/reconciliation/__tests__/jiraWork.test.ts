@@ -144,6 +144,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', deniedReadStatus: 403, pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
+  let holdIssueRead: ((id: string, result: Response) => Promise<Response>) | undefined
   const decisionHistory = { moveOnForbidden: '', deleteBeforeHistory: '', deleteOnForbidden: '', deleteAfterHistory: '',
     timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
   let pendingScopeTimeout = ''
@@ -207,8 +208,9 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     if (path === 'myself') return response({ accountId: 'fixture-service' })
     if (path === 'mypermissions') {
       expect(url.searchParams.get('projectId')).toBe(projectId)
-      expect(url.searchParams.get('permissions')).toBe(permissionKeys.join(','))
-      return response({ permissions: Object.fromEntries(permissionKeys.map(key => [key, { havePermission: key !== access.missing }])) })
+      const requested = url.searchParams.get('permissions')!.split(',')
+      expect(requested).toEqual(requested.length === 1 ? ['BROWSE_PROJECTS'] : permissionKeys)
+      return response({ permissions: Object.fromEntries(requested.map(key => [key, { havePermission: key !== access.missing }])) })
     }
     if (path === 'user/assignable/search') {
       if (search.directoryUnavailable) return response({}, 503)
@@ -347,7 +349,8 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       }
       const issuelinks = issueLinks(issue.id)
       const status = { ...issue.fields.status, name: statusName(issue.fields.status.name) }
-      return response({ ...issue, fields: { ...issue.fields, status, issuelinks } })
+      const result = response({ ...issue, fields: { ...issue.fields, status, issuelinks } })
+      return holdIssueRead?.(issue.id, result) ?? result
     }
     if (part === 'attachments' && method === 'POST') {
       const file = (init?.body as FormData).get('file') as File
@@ -482,6 +485,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
   const mutations = () => requests.filter(request => request.method !== 'GET' && request.path !== 'search/jql')
   return { root, connect, make, requests, mutations, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory,
+    holdIssueRead: (hold: typeof holdIssueRead) => { holdIssueRead = hold },
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
 
@@ -1383,9 +1387,56 @@ it.each(['drawer', 'MCP', 'Desk'])('omits a Jira review evicted during and after
   expect((await read()).reviews).toMatchObject(expected)
   f.search.deniedRead = ''
   moved.fields.project = { id: config.projectId }
-  expect((await read()).reviews).toMatchObject({ complete: true, warning: null, items: [moved, kept].map(issue =>
-    expect.objectContaining({ cardUrl: `${config.url}/browse/${issue.key}` })) })
+  moved.fields.status = { name: 'Done' }
+  expect((await read()).reviews).toMatchObject(expected)
+  expect((await sources.jiraWork!.ownerRequests.get(true)).data?.map(issue => issue.key)).toEqual([kept.key])
+  moved.fields.status = status
+  moved.fields.issuetype = { id: '99999', name: 'Unsupported' }
+  expect((await read()).reviews).toMatchObject(expected)
+  moved.fields.issuetype = { id: config.issueTypes.Task, name: 'Task' }
+  moved.fields.summary = 'Current sample review title'
+  expect((await read()).reviews).toMatchObject({ complete: true, warning: null, items: [
+    expect.objectContaining({ title: moved.fields.summary, cardUrl: `${config.url}/browse/${moved.key}` }),
+    expect.objectContaining({ cardUrl: `${config.url}/browse/${kept.key}` }),
+  ] })
+  if (surface === 'drawer') {
+    f.search.deniedRead = `issue/${moved.id}`
+    f.access.missing = 'BROWSE_PROJECTS'
+    expect((await read()).reviews).toMatchObject({ complete: false, items: [] })
+    expect(sources.jiraWork!.ownerRequests.peek()?.data).toBeNull()
+  }
 }, 10_000)
+
+it('rejects a delayed positive readmission after the owner census confirms another move', async () => {
+  const f = await fixture()
+  const jira = f.jira()
+  const review = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Ready for Review' } })
+  f.issues.set(review.id, review)
+  f.search.indexed.set(review.id, { ...review.fields })
+  const cardId = `jira:${new URL(config.url).hostname}:${config.projectId}:${review.id}`
+  review.fields.project = { id: '10002' }
+  expect(await jira.get(cardId, false)).toMatchObject({ outcome: 'unavailable' })
+  review.fields.project = { id: config.projectId }
+  let entered!: () => void, resume!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const release = new Promise<void>(resolve => { resume = resolve })
+  f.holdIssueRead(async (id, result) => {
+    if (id !== review.id) return result
+    f.holdIssueRead(undefined)
+    entered()
+    await release
+    return result
+  })
+  const board = jira.observation.get(true)
+  try {
+    await started
+    review.fields.project = { id: '10002' }
+    expect((await jira.ownerRequests.get(true)).data).toEqual([])
+  } finally {
+    resume()
+  }
+  expect(await board).toMatchObject({ coverage: 'complete', data: { cards: [] } })
+})
 
 it('leaves native Jira pickup and Waiting For cards in their work views', async () => {
   const f = await fixture('10639', true)
