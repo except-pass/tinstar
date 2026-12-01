@@ -222,7 +222,7 @@ export class WaitingOnMain implements MainWaitBridge {
       if (/preview/i.test(basename(configRoot)) || process.env.NODE_ENV === 'test') return false
       try {
         const config = JSON.parse(await readFile(join(configRoot, 'config.json'), 'utf8'))
-        return config.waitingOnMain?.deliveryEnabled !== false
+        return config.waitingOnMain?.deliveryEnabled === true
       } catch { return false }
     }, private now = Date.now) {}
   view(): MainWaitRead { return structuredClone(this.latest) }

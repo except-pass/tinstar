@@ -15,7 +15,7 @@ import { DecisionDeskApi } from './reconciliation/decisionDeskApi'
 import { FirstmateUpdates } from './reconciliation/firstmateUpdates'
 import { WaitingOnMain, mainWaitNotifier } from './reconciliation/waitingOnMain'
 import { startWorkWaits } from './reconciliation/workWaitRuntime'
-import { CheckInWatchdog } from './reconciliation/checkInWatchdog'
+import { CheckInWatchdog, checkInSettings } from './reconciliation/checkInWatchdog'
 import { ReleasesApi } from './releases/routes'
 import { ReleaseAutomationWriter } from './releases/writer'
 import { PullsApi } from './pulls/routes'
@@ -99,7 +99,11 @@ export function startServer(opts: ServerOptions) {
   reconciliation.workflow.onChange = change => workUpdates.confirmed(change)
   reconciliation.workflow.deliveryStatus = (id, operationId) => workUpdates.deliveryStatus(id, operationId)
   reconciliation.checkInIndicators = () => checkIns.indicators()
-  const fleet = new CockpitFleet(() => { void reconciliation.reconcileReviewHandoffs?.().catch(() => log.warn('review', 'Review handoff reconciliation unavailable; retained audit exceptions remain unresolved')); void workUpdates.sweep().catch(() => log.warn('workflow', 'Firstmate pickup/update scan unavailable; current-state reconciliation will retry')); void checkIns.sweep().catch(() => log.warn('check-in', 'Check-in sweep unavailable; retained requests will retry on the next source refresh')) })
+  const fleet = new CockpitFleet(() => {
+    void reconciliation.reconcileReviewHandoffs?.().catch(() => log.warn('review', 'Review handoff reconciliation unavailable; retained audit exceptions remain unresolved'))
+    void workUpdates.sweep().catch(() => log.warn('workflow', 'Firstmate pickup/update scan unavailable; current-state reconciliation will retry'))
+    void checkInSettings(configDir).then(settings => settings.nagsEnabled ? checkIns.sweep() : undefined).catch(() => log.warn('check-in', 'Check-in sweep unavailable; retained requests will retry on the next source refresh'))
+  })
   const releases = new ReleasesApi(reconciliation)
   const releaseWriter = new ReleaseAutomationWriter(getConfigRoot(), reconciliation.releaseTransport(), () => releases.read(false, true))
   reconciliation.releaseDesk = () => releaseWriter.desk()

@@ -3066,3 +3066,35 @@ it.each([fixturePull, 'https://github.com/fixture/project/pull/456'])('keeps a v
   expect(result.plans[0]?.event).toMatchObject({ target: 'Ready for Review', head: fixtureHead })
   expect(f.issues.get('60001')!.fields.status.name).toBe('Ready for Review')
 })
+
+it('projects Open Decisions and Answered Decisions summaries onto search_work records', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const { card: { id: openId } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-open-dec', name: 'Hidden decision card', owner: 'Avery', description: 'Work',
+  })
+  await call('update_work', {
+    card_id: openId, operation_id: 'add-q', kind: 'jira_edit',
+    add_questions: [{ id: 'D1', question: 'Approve path?' }],
+  })
+  const { card: { id: answeredId } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-ans-dec', name: 'Answered decision card', owner: 'Avery', description: 'Work',
+  })
+  await call('update_work', {
+    card_id: answeredId, operation_id: 'add-q2', kind: 'jira_edit',
+    add_questions: [{ id: 'D1', question: 'Which option?' }],
+  })
+  await call('transition_work', { card_id: answeredId, operation_id: 'req-dec', verb: 'Request Decision', evidence: 'Need decision' })
+  await call('update_work', {
+    card_id: answeredId, operation_id: 'ans-q2', kind: 'jira_edit',
+    answers: [{ id: 'D1', answer: 'Option A' }],
+  })
+
+  const search = await call('search_work', { limit: 50, refresh: true })
+  const openRec = search.records.find((r: any) => r.card.id === openId)
+  const ansRec = search.records.find((r: any) => r.card.id === answeredId)
+  expect(openRec.card.source.properties['Open Decisions'].value).toBe('D1')
+  expect(openRec.card.source.properties['Answered Decisions'].value).toBeNull()
+  expect(ansRec.card.source.properties['Open Decisions'].value).toBeNull()
+  expect(ansRec.card.source.properties['Answered Decisions'].value).toBe('D1')
+})

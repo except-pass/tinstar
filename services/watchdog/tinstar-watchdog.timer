@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Tin Star deterministic watchdog every 5 minutes
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=5m
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

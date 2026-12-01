@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Tin Star watchdog dead-man heartbeat every 5 minutes
+
+[Timer]
+OnBootSec=120s
+OnUnitActiveSec=5m
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

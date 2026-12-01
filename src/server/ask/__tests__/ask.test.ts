@@ -84,6 +84,31 @@ describe('versioned bridge negotiation', () => {
     expect((await call('requests')).data.data[0].status).toBe('sent')
   })
 
+  it('tracks non-synthetic puller polls and 426 rejections on /api/ask/bridge/health without synthetic spoofing', async () => {
+    const { base } = await setup()
+    expect((await fetch(base + '/api/ask/bridge/health')).status).toBe(401)
+    expect((await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}`, Origin: base } })).status).toBe(401)
+    const initial = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
+    expect(initial.data).toMatchObject({ last_poll_at: null, last_post_at: null, last_puller_version: null, last_upgrade_rejected_at: null })
+
+    // Synthetic probe must not populate last_poll_at.
+    const synthId = randomUUID()
+    await fetch(`${base}/api/ask/bridge?synthetic_id=${synthId}`, { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.1' } })
+    const afterSynth = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
+    expect(afterSynth.data.last_poll_at).toBeNull()
+
+    // Real versioned puller poll updates last_poll_at and version.
+    await fetch(base + '/api/ask/bridge', { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.1' } })
+    const afterPoll = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
+    expect(afterPoll.data.last_poll_at).toEqual(expect.any(String))
+    expect(afterPoll.data.last_puller_version).toBe('6.0.1')
+
+    // Rejected obsolete puller records last_upgrade_rejected_at.
+    await fetch(base + '/api/ask/bridge', { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '5.0.0' } })
+    const afterReject = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
+    expect(afterReject.data.last_upgrade_rejected_at).toEqual(expect.any(String))
+  })
+
   it('serves packaged code and its digest only to authenticated pullers, including obsolete ones', async () => {
     const { base } = await setup()
     expect((await fetch(base + '/api/ask/bridge/puller')).status).toBe(401)

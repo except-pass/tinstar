@@ -1,6 +1,7 @@
 import { cardSourceUrl } from '../../shared/workIdentity'
+import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { askCreateSchema, askSelectionInputSchema, bridgeUpdateSchema, publicAsk, isArtifactTarget, type AskContext } from '../../shared/ask'
@@ -46,6 +47,50 @@ async function readBody(req: IncomingMessage) {
   } finally { clearTimeout(timeout) }
 }
 
+const bridgeHealthSchema = z.object({
+  last_poll_at: z.string().nullable().default(null),
+  last_post_at: z.string().nullable().default(null),
+  last_puller_version: z.string().nullable().default(null),
+  last_upgrade_rejected_at: z.string().nullable().default(null),
+})
+type BridgeHealthRecord = z.infer<typeof bridgeHealthSchema>
+
+/** Tracks real (non-synthetic) Ask puller polls without storing secrets or payloads. */
+class BridgeHealthTracker {
+  private readonly startedAt = new Date().toISOString()
+  private state: BridgeHealthRecord | null = null
+  private writing: Promise<unknown> = Promise.resolve()
+  private readonly path: string
+  constructor(private readonly root: string) {
+    this.path = join(root, 'ask-bridge-health.json')
+  }
+  private async load(): Promise<BridgeHealthRecord> {
+    if (!this.state) {
+      try { this.state = bridgeHealthSchema.parse(JSON.parse(await readFile(this.path, 'utf8'))) }
+      catch { this.state = { last_poll_at: null, last_post_at: null, last_puller_version: null, last_upgrade_rejected_at: null } }
+    }
+    return this.state
+  }
+  record(update: Partial<BridgeHealthRecord>) {
+    const task = this.writing.then(async () => {
+      const current = await this.load()
+      const next = { ...current, ...update }
+      this.state = next
+      await mkdir(this.root, { recursive: true, mode: 0o700 })
+      const temp = `${this.path}.${randomUUID()}.tmp`
+      await writeFile(temp, JSON.stringify(next), { mode: 0o600 })
+      await rename(temp, this.path)
+    })
+    this.writing = task.catch(() => undefined)
+    return task
+  }
+  async read() {
+    await this.writing
+    const state = await this.load()
+    return { started_at: this.startedAt, ...state }
+  }
+}
+
 /** The browser route must be behind tailnet-only tailscale serve with the backend
  * bound to loopback. Only serve may inject Tailscale-User-Login. A directly exposed
  * backend would let clients forge it; CORS is not authentication. See ask.md.
@@ -53,10 +98,12 @@ async function readBody(req: IncomingMessage) {
  */
 export class AskApi {
   readonly store: AskStore
+  private readonly bridgeHealth: BridgeHealthTracker
   /** Waiting-on-main nudges ride the same bridge pull as check-ins and workflow notices. */
   mainWaits?: MainWaitBridge
   constructor(private sources: Pick<ReconciliationSources, 'scene'> & Partial<Pick<ReconciliationSources, 'queue' | 'askStore' | 'proposalSource'>>, private root = getConfigRoot(), private getConfig = config, private artifacts?: AskArtifactSources, private checkIns?: CheckInWatchdog, private workUpdates?: FirstmateUpdates, private voice = new LocalTranscriber(root)) {
     this.store = sources.askStore ?? new AskStore(root)
+    this.bridgeHealth = new BridgeHealthTracker(root)
   }
   private async sendMerge(input: ClawsonMergeInput, login: string) {
     if (!this.artifacts?.sendMerge) throw new AskConflict('Merge handoff unavailable')
@@ -73,7 +120,7 @@ export class AskApi {
     if (req.headers.origin && !allowlist.includes(req.headers.origin)) return fail(res, 'FORBIDDEN', 'Origin not allowed', { headers })
     const settings = await this.getConfig()
     if (!settings) return fail(res, 'CONFIG_UNAVAILABLE', 'Ask is not configured', { headers })
-    if (path === '/api/ask/bridge' || path === '/api/ask/bridge/puller') {
+    if (path === '/api/ask/bridge' || path === '/api/ask/bridge/puller' || path === '/api/ask/bridge/health') {
       if (req.headers.origin || !secretEquals(String(req.headers.authorization ?? ''), `Bearer ${settings.bridgeToken}`)) return fail(res, 'FORBIDDEN', 'Bridge authorization required', { headers, status: 401 })
       Object.assign(headers, bridgeHeaders)
       try {
@@ -82,11 +129,30 @@ export class AskApi {
           if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Use GET', { headers, status: 405 })
           return ok(res, await pullerRelease(), { headers })
         }
-        if (!supportedPuller(req.headers['x-tinstar-puller-version'] as string | undefined)) {
-          return fail(res, 'puller-upgrade-required', 'Upgrade the Tin Star Ask puller', { headers, details: bridgeContract })
+        if (path === '/api/ask/bridge/health') {
+          if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Use GET', { headers, status: 405 })
+          const deliveryEnabled = (await checkInSettings(this.root)).deliveryEnabled
+          const [health, data, system, work, waits] = await Promise.all([
+            this.bridgeHealth.read(),
+            this.store.bridgeWork(undefined, deliveryEnabled),
+            this.checkIns ? this.checkIns.bridgeWork() : Promise.resolve({ pending: [], tracked: [] }),
+            this.workUpdates ? this.workUpdates.bridgeWork() : Promise.resolve({ pending: [], tracked: [] }),
+            this.mainWaits ? this.mainWaits.bridgeWork() : Promise.resolve({ pending: [], tracked: [] }),
+          ])
+          return ok(res, {
+            ...health,
+            pending_count: data.pending.length + system.pending.length + work.pending.length + waits.pending.length,
+            tracked_count: data.tracked.length + system.tracked.length + waits.tracked.length,
+            ...bridgeContract,
+          }, { headers })
         }
+        const pullerVersion = typeof req.headers['x-tinstar-puller-version'] === 'string' ? req.headers['x-tinstar-puller-version'].slice(0, 32) : undefined
         const query = new URL(req.url!, 'http://localhost').searchParams
         const syntheticId = query.has('synthetic_id') ? z.string().uuid().parse(query.get('synthetic_id')) : undefined
+        if (!supportedPuller(pullerVersion)) {
+          if (!syntheticId) await this.bridgeHealth.record({ last_upgrade_rejected_at: new Date().toISOString(), ...(pullerVersion ? { last_puller_version: pullerVersion } : {}) })
+          return fail(res, 'puller-upgrade-required', 'Upgrade the Tin Star Ask puller', { headers, details: bridgeContract })
+        }
         if (req.method === 'DELETE' && syntheticId) { await this.store.removeSynthetic(syntheticId); return ok(res, { removed: true }, { headers }) }
         if (req.method === 'GET') {
           const conversation = new URL(req.url!, 'http://localhost').searchParams.get('conversation_id')
@@ -95,10 +161,16 @@ export class AskApi {
           const system = !syntheticId && this.checkIns ? await this.checkIns.bridgeWork() : { pending: [], tracked: [] }
           const work = !syntheticId && this.workUpdates ? await this.workUpdates.bridgeWork() : { pending: [], tracked: [] }
           const waits = !syntheticId && this.mainWaits ? await this.mainWaits.bridgeWork() : { pending: [], tracked: [] }
+          if (!syntheticId && pullerVersion) {
+            await this.bridgeHealth.record({ last_poll_at: new Date().toISOString(), last_puller_version: pullerVersion })
+          }
           return ok(res, { pending: [...data.pending, ...system.pending, ...work.pending, ...waits.pending], tracked: [...data.tracked, ...system.tracked, ...waits.tracked], ...bridgeContract }, { headers })
         }
         if (req.method === 'POST') {
           const update = bridgeUpdateSchema.parse(await readBody(req))
+          if (!syntheticId && pullerVersion) {
+            await this.bridgeHealth.record({ last_post_at: new Date().toISOString(), last_puller_version: pullerVersion })
+          }
           if (!syntheticId && await this.checkIns?.owns(update.request_id)) {
             await this.checkIns!.ingest(update)
             return ok(res, { accepted: true }, { headers })
