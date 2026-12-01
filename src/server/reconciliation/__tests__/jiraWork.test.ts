@@ -16,6 +16,7 @@ import { installToken, ReconciliationMcp } from '../mcp'
 import { buildQueue } from '../queue'
 import { jiraTransitions, jiraVerbs } from '../jiraWorkRules'
 import { JiraWork } from '../jiraWork'
+import { followOnProperty } from '../jiraFollowOn'
 import { adfText, jiraText } from '../jira'
 import { runTswStatusSync } from '../../../coordinator/tswStatusSync'
 import { prepareClawsonMerge } from '../../pulls/clawsonMerge'
@@ -151,6 +152,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, refuseTransitionFor: '', omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   type FixtureIssue = { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }
   const issues = new Map<string, FixtureIssue>()
+  const propertyWrite = { outcome: undefined as 'lost-response' | 'ignored' | undefined }
   const links = new Map<string, { type: typeof types[number]; inwardIssue: string; outwardIssue: string }>()
   const issueLinks = (issueId: string) => [...links].filter(([, link]) => [link.inwardIssue, link.outwardIssue].includes(issueId)).map(([id, link]) => {
     const inward = issueId === link.outwardIssue
@@ -160,10 +162,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   })
   const attachments = new Map<string, unknown>()
   let dropCompletionAfterRead = false
-  const history = new Map<string, Array<{ id: string; created: string; author: { accountId: string }; items: unknown[] }>>()
-  const appendHistory = (id: string, items: unknown[], accountId = 'fixture-service') => {
+  const history = new Map<string, Array<{ id: string; created: string; author: { accountId: string }; items: unknown[]; historyMetadata?: unknown }>>()
+  const appendHistory = (id: string, items: unknown[], accountId = 'fixture-service', historyMetadata?: unknown) => {
     const entries = history.get(id) ?? []
-    entries.push({ id: String(entries.length + 1), created: jiraNow(), author: { accountId }, items })
+    entries.push({ id: String(entries.length + 1), created: jiraNow(), author: { accountId }, items, historyMetadata })
     history.set(id, entries)
   }
   const assignees = [
@@ -359,9 +361,15 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       issue.fields.attachment.push({ id, filename: file.name })
       return response([{ id }], 201)
     }
-    if (part?.startsWith('properties/') && method === 'GET') {
+    if (part?.startsWith('properties/')) {
       const key = part.slice('properties/'.length)
-      return Object.hasOwn(issue.properties, key) ? response({ key, value: issue.properties[key] }) : response({}, 404)
+      const present = Object.hasOwn(issue.properties, key)
+      if (method === 'GET') return present ? response({ key, value: issue.properties[key] }) : response({}, 404)
+      if (method === 'PUT') {
+        if (propertyWrite.outcome !== 'ignored') issue.properties[key] = body
+        if (propertyWrite.outcome === 'lost-response') throw new Error('Dropped issue property response')
+        return response(undefined, present ? 200 : 201)
+      }
     }
     if (method === 'GET' && (part === 'comment' || part?.startsWith('comment/'))) {
       const commentId = part === 'comment' ? undefined : part.slice('comment/'.length)
@@ -423,7 +431,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         controls.lastTransitionId = body.transition.id
         const to = (controls.transitionList ?? transitions).find(transition => transition.id === body.transition.id)!.to
         appendHistory(issue.id, [{ fieldId: 'status', fromString: issue.fields.status.name, toString: to.name }],
-          controls.manualDecisionExit ? 'fixture-owner' : undefined)
+          controls.manualDecisionExit ? 'fixture-owner' : undefined, body.historyMetadata)
         issue.fields.status = to
         if (controls.manualDecisionExit) throw new Error('Jira did not receive the transition; owner moved the card')
       }
@@ -439,7 +447,8 @@ async function fixture(projectId = config.projectId, withNotion = false) {
           fromString: plain(issue.fields[config.fields.decisions]), toString: plain(body.fields[config.fields.decisions]) }])
       }
       Object.assign(issue.fields, body.fields)
-      for (const property of body.properties ?? []) issue.properties[property.key] = property.value
+      // Jira applies properties on issue edits and ignores them on transitions.
+      if (!part) for (const property of body.properties ?? []) issue.properties[property.key] = property.value
       const created = jiraNow()
       for (const comment of body.update?.comment ?? []) {
         if (!controls.omitComment) {
@@ -484,7 +493,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   }
   const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
   const mutations = () => requests.filter(request => request.method !== 'GET' && request.path !== 'search/jql')
-  return { root, connect, make, requests, mutations, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory,
+  return { root, connect, make, requests, mutations, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory, propertyWrite,
     holdIssueRead: (hold: typeof holdIssueRead) => { holdIssueRead = hold },
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
@@ -2127,6 +2136,7 @@ it('reconciles a completion and lost Jira response through one durable pickup ac
   expect((await f.sync(false)).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-planned', transitions: ['Queue'] }))
   expect(f.queueWrites()).toHaveLength(0)
   f.controls.loseEdit = true
+  f.propertyWrite.outcome = 'lost-response'
   const applied = await f.sync(true, async entry => {
     if (entry.result === 'follow-on-queued') throw new Error('Coordinator audit sink unavailable after Jira accepted Queue')
   })
@@ -2136,6 +2146,10 @@ it('reconciles a completion and lost Jira response through one durable pickup ac
   expect(result.card).toMatchObject({ status: 'Queued', owner: 'Avery', blocker: { type: 'Jira' }, prerequisite: { state: 'satisfied', status: 'Done' }, follow_on: {
     operation_id: expect.any(String), predecessor_key: f.predecessor.key, link_id: result.card.links[0].id, queued_at: expect.any(String),
   } })
+  const propertyPath = `issue/${f.successor.id}/properties/${followOnProperty}`
+  expect(f.requests.filter(request => request.path === propertyPath).map(request => request.method)).toEqual(['PUT', 'GET'])
+  expect(f.successor.properties[followOnProperty]).toMatchObject({ operation_id: receipt.operation_id })
+  expect(f.history.get(f.successor.id)?.at(-1)?.historyMetadata).toMatchObject({ extraData: { operationId: receipt.operation_id } })
   await f.sync()
   expect(f.queueWrites()).toHaveLength(1)
 
@@ -2244,17 +2258,75 @@ it('preserves the native blocker for Fast-track even after the prerequisite is D
   expect(f.queueWrites()).toHaveLength(0)
 })
 
-it('queues a link added after Done and recovers a transition request that did not reach Jira', async () => {
+it('recovers an interrupted Queue after an Assignee change on a link added after Done', async () => {
   const f = await followOnFixture('To Do', 'Done')
   await f.sync()
   expect(f.queueWrites()).toHaveLength(0)
   await f.link()
   f.controls.beforeWrite = `POST issue/${f.successor.id}/transitions`
   expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-unconfirmed' }))
+  const receipt = f.successor.properties[followOnProperty] as { operation_id: string }
+  expect(receipt).toMatchObject({ operation_id: expect.any(String) })
+  const assignee = 'will-account'
+  const previousAssignee = f.successor.fields.assignee?.accountId ?? null
+  f.successor.fields.assignee = { accountId: assignee, displayName: assignee }
+  f.appendHistory(f.successor.id, [{ field: 'assignee', from: previousAssignee, to: assignee }], 'owner-account')
+  const prepared = (await f.read()).card
+  expect(prepared).toMatchObject({ status: 'To Do', follow_on_hold: null })
+  expect(prepared).not.toHaveProperty('follow_on')
+  expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-queued', operationId: receipt.operation_id }))
+  expect((await f.read()).card).toMatchObject({ status: 'Queued', follow_on: { operation_id: receipt.operation_id } })
+  expect(f.successor.properties[followOnProperty]).toEqual(receipt)
+  expect(f.requests.filter(request => request.method === 'PUT' && request.path.endsWith(followOnProperty))).toHaveLength(1)
+  await f.sync()
+  expect(f.queueWrites()).toHaveLength(2)
+  const history = f.history.get(f.successor.id)
+  expect(history).toHaveLength(2)
+  expect(history?.at(-1)).toMatchObject({
+    items: [expect.objectContaining({ fieldId: 'status', fromString: 'To Do', toString: 'Queued' })],
+    historyMetadata: { extraData: { operationId: receipt.operation_id } },
+  })
+  const bridge = f.bridge()
+  await bridge.sweep(true)
+  f.advance()
+  await bridge.sweep(true)
+  const { pending } = await bridge.bridgeWork()
+  expect(pending).toHaveLength(1)
+  expect(pending[0]!.body).toContain(receipt.operation_id)
+})
+
+it('leaves the successor To Do when Jira does not confirm the prepared receipt', async () => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  f.propertyWrite.outcome = 'ignored'
+  expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-unconfirmed' }))
   expect((await f.read()).card.status).toBe('To Do')
+  expect(f.queueWrites()).toHaveLength(0)
+  f.propertyWrite.outcome = undefined
   expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-queued' }))
-  expect((await f.read()).card.status).toBe('Queued')
-  expect(f.history.get(f.successor.id)).toHaveLength(1)
+  expect(f.queueWrites()).toHaveLength(1)
+})
+
+it('preserves a manual Queue and Dequeue after an interrupted automatic attempt', async () => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  f.controls.beforeWrite = `POST issue/${f.successor.id}/transitions`
+  expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-unconfirmed' }))
+  const manual = await f.transition('Queue', 'manual-queue-after-interruption')
+  expect(manual).toMatchObject({ outcome: 'saved' })
+  expect(manual.card).not.toHaveProperty('follow_on')
+  expect((await f.read()).card).not.toHaveProperty('follow_on')
+  const bridge = f.bridge()
+  await bridge.sweep(true)
+  f.advance()
+  await bridge.sweep(true)
+  expect((await bridge.bridgeWork()).pending).toEqual([])
+  expect(await f.transition('Dequeue', 'manual-dequeue-after-interruption')).toMatchObject({ outcome: 'saved' })
+  expect((await f.sync()).audits).toContainEqual(expect.objectContaining({
+    result: 'follow-on-withheld', detail: expect.stringContaining('status or Owner changed'),
+  }))
+  expect((await f.read()).card).toMatchObject({ status: 'To Do', follow_on_hold: expect.stringContaining('status or Owner changed') })
+  expect(f.queueWrites()).toHaveLength(3)
 })
 
 it('leaves room for an eligible successor after a definitive Queue rejection', async () => {
@@ -2352,7 +2424,9 @@ it('retires an offered follow-on when an owner starts a different Queue cycle be
   expect((await f.bridge().bridgeWork()).pending).toEqual([])
   await f.bridge().sweep(true)
   expect((await f.bridge().bridgeWork()).pending).toEqual([])
-  expect((await f.read()).card).toMatchObject({ status: 'Queued', prerequisite: { state: 'satisfied' } })
+  const { card } = await f.read()
+  expect(card).toMatchObject({ status: 'Queued', prerequisite: { state: 'satisfied' } })
+  expect(card).not.toHaveProperty('follow_on')
   expect((await f.workerSync()).audits).toContainEqual(expect.objectContaining({ result: 'preserve-current-blocker' }))
   expect(f.successor.fields.status.name).toBe('Queued')
   expect(f.queueWrites()).toHaveLength(3)

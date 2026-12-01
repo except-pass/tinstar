@@ -169,17 +169,29 @@ Done episode and the successor is in To Do.
 
 `get_work` shows `prerequisite` with the links, current status and evidence
 reason, and `follow_on_hold` with any hold identified from the card and
-prerequisite readback. The native link still appears in `blocker` when the
-prerequisite state is `satisfied`.
-A missing, unreadable or conflicting target remains unresolved. An automatic
-Queue stores a receipt in the native Jira issue property `tinstar.work.follow-on`.
-The `follow_on` readback shows the operation ID, Queue time, predecessor key
-and link ID. The coordinator audit records the operation ID and the
-prerequisite evidence used to Queue.
+prerequisite readback or from the successor's retry history. The native link
+still appears in `blocker` when the prerequisite state is `satisfied`.
+A missing, unreadable or conflicting target remains unresolved. Before
+automatic Queue, Tin Star writes and reads back the receipt through Jira's
+issue-property API using `tinstar.work.follow-on`. The Queue transition
+records the same operation ID in Jira's change history. If a request is
+interrupted before Queue, reconciliation can reuse the prepared receipt
+after rechecking Jira. During retry, recorded status or Owner changes hold
+automatic Queue for that Done episode. Assignee-only history permits retry
+when the live checks pass. Apply also holds a prepared receipt if the Jira
+service account has changed.
+
+On a Queued card, `get_work` includes `follow_on` only when the current Queue
+cycle matches the receipt. Outside Queued, it can show a historical automatic
+Queue matching the receipt. The readback includes the operation ID, predecessor
+key, link ID and Jira's Queue timestamp when usable. If that timestamp is
+unavailable, `queued_at` uses the receipt preparation time. The coordinator audit
+records the operation ID and the prerequisite evidence used to Queue.
 
 The First Mate inbox bridge discovers automatic Queue receipts regardless of
-which approved Owner is on the card. It rechecks the live prerequisite and
-Queue cycle before offering pickup and when the bridge polls pending offers.
+which approved Owner is on the card. It matches the receipt to Jira's
+current Queue cycle and rechecks the live prerequisite before offering pickup
+and when the bridge polls pending offers.
 Unreadable pickup evidence holds the affected card while preserving board
 coverage. Failed reads and unavailable prerequisite evidence are logged.
 First Mate reads the current card, Owner and prerequisite through `get_work`

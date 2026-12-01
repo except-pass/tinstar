@@ -2,6 +2,7 @@ import { z } from 'zod'
 
 export const followOnProperty = 'tinstar.work.follow-on'
 export const followOnActor = 'Tin Star follow-on'
+export const followOnHistoryType = 'tinstar:follow-on'
 
 const jiraId = z.string().regex(/^[1-9]\d*$/)
 export const followOnReceipt = z.object({
