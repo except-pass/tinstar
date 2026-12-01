@@ -1463,6 +1463,28 @@ it.each(['another move', 'a card denial', 'a missing issue'])('rejects a delayed
   ] } })
 })
 
+it.each(['project', 'full fields'])('evicts a cached review after get_work returns a 404 for %s', async fields => {
+  const f = await fixture()
+  const { call, sources } = await f.connect()
+  const owner = new IncomingMessage(new Socket())
+  sources.authorizePulls = async request => request === owner
+  const review = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Ready for Review' } })
+  const kept = f.make('61002', 'WORK-2', config.projectId, { status: { name: 'Ready for Review' } })
+  for (const issue of [review, kept]) f.issues.set(issue.id, issue)
+  const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${review.id}`
+  review.fields.project = { id: '10002' }
+  expect(await call('get_work', { card_id })).toMatchObject({ outcome: 'unavailable' })
+  review.fields.project = { id: config.projectId }
+  expect((await sources.reviews(true, owner)).reviews.items.map(item => item.cardId)).toContain(card_id)
+
+  if (fields === 'project') f.issues.delete(review.id)
+  else f.holdIssueRead(async (id, result) => id === review.id ? Response.json({}, { status: 404 }) : result)
+  expect(await call('get_work', { card_id })).toMatchObject({ outcome: 'unavailable' })
+  expect((await sources.reviews(false, owner)).reviews).toMatchObject({ complete: true, warning: null, items: [
+    expect.objectContaining({ cardUrl: `${config.url}/browse/${kept.key}` }),
+  ] })
+})
+
 it('reports a saved Jira review transition without caching an evicted readback', async () => {
   const f = await fixture()
   const { sources } = await f.connect()
