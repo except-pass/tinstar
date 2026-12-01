@@ -287,20 +287,7 @@ export class JiraWork extends JiraClient {
     let exited = false
     let baseline: ReviewChange | undefined
     for (let page = 0; page < 20; page++) {
-      signal.throwIfAborted()
-      try { await this.checkProject(id, signal) }
-      catch (error) {
-        if (error instanceof JiraWorkProjectMoved) {
-          const cardId = this.qualified(id)
-          this.confirmed.delete(cardId)
-          const remove = (data: WorkData) => ({ ...data, cards: data.cards.filter(card => card.id !== cardId) })
-          this.observation.updateData(remove)
-          for (const { observation } of this.scoped.values()) observation.updateData(remove)
-          this.ownerRequests.updateData(issues => issues.filter(issue => issue.id !== id))
-        }
-        throw error
-      }
-      const history = await this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=100`, 'GET', undefined, signal)
+      const history = await this.scopedChangelogPage(id, offset, 100, signal)
       if (history.startAt !== offset || !Number.isSafeInteger(history.total) || !Array.isArray(history.values)) {
         throw new Error('Incomplete Jira Decision history')
       }
@@ -817,8 +804,25 @@ export class JiraWork extends JiraClient {
     return issue
   }
 
+  private async scopedChangelogPage(id: string, offset: number, count: number, signal?: AbortSignal) {
+    signal?.throwIfAborted()
+    try { await this.checkProject(id, signal) }
+    catch (error) {
+      if (error instanceof JiraWorkProjectMoved) {
+        const cardId = this.qualified(id)
+        this.confirmed.delete(cardId)
+        const remove = (data: WorkData) => ({ ...data, cards: data.cards.filter(card => card.id !== cardId) })
+        this.observation.updateData(remove)
+        for (const { observation } of this.scoped.values()) observation.updateData(remove)
+        this.ownerRequests.updateData(issues => issues.filter(issue => issue.id !== cardId))
+      }
+      throw error
+    }
+    return this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal)
+  }
+
   private async statusHistoryPage(id: string, offset: number, count: number, signal?: AbortSignal) {
-    const result = await this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal)
+    const result = await this.scopedChangelogPage(id, offset, count, signal)
     if (!Number.isSafeInteger(result.total) || result.total < 0 || result.startAt !== offset || !Array.isArray(result.values) ||
       result.values.some(entry => !nativeId(entry.id) || !Array.isArray(entry.items))) throw new Error('Incomplete Jira change history')
     return { total: result.total as number, values: result.values as Array<{ id: string; created?: string; author?: { accountId?: string }; items: Array<Record<string, any>> }> }
@@ -826,7 +830,6 @@ export class JiraWork extends JiraClient {
 
   private async statusHistoryCursor(cardId: string, signal: AbortSignal): Promise<JiraHistoryCursor> {
     const id = this.id(cardId)
-    await this.checkProject(id, signal)
     const { total, values } = await this.statusHistoryPage(id, 0, 1, signal)
     if (values.length !== Math.min(total, 1)) throw new Error('Incomplete Jira change history head')
     if (total === 0) return { total, last: null }
@@ -837,7 +840,6 @@ export class JiraWork extends JiraClient {
 
   async statusHistory(cardId: string, after: JiraHistoryCursor = { total: 0, last: null }, signal?: AbortSignal) {
     const id = this.id(cardId)
-    await this.checkProject(id, signal)
     const changes: JiraTrackedChange[] = []
     let offset = Math.max(0, after.total - 1)
     let last = after.last

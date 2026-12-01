@@ -141,7 +141,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
-  const controls = { reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
+  const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   const issues = new Map<string, { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }>()
   const links = new Map<string, { type: typeof types[number]; inwardIssue: string; outwardIssue: string }>()
   const attachments = new Map<string, unknown>()
@@ -282,6 +282,9 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       const maxResults = Number(url.searchParams.get('maxResults'))
       historyPages.push({ startAt, maxResults })
       const entries = history.get(issue.id) ?? []
+      if (controls.moveAfterHistoryHead === issue.id && startAt === 0 && maxResults === 1) {
+        issue.fields.project = { id: '10002' }
+      }
       return response({ startAt, total: entries.length, values: entries.slice(startAt, startAt + maxResults) })
     }
     if (!part && method === 'GET') {
@@ -1040,11 +1043,14 @@ it('finishes Jira census pages and confirmed-card reads before slow Decision his
 
 it('discards a moved Jira Decision before reading its history', async () => {
   const f = await fixture(config.projectId)
-  const { call } = await f.connect()
+  const { call, sources } = await f.connect()
   const issue = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Decision' },
     [config.fields.decisions]: jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.') })
   f.issues.set(issue.id, issue)
   expect((await call('search_work', { refresh: true })).total).toBe(1)
+
+  const grouped = sources.jiraWork!.ownerRequests
+  expect((await grouped.get(true)).data?.flatMap(row => row.decisions)).toMatchObject([{ id: 'D1' }])
 
   f.search.indexed.set(issue.id, { ...issue.fields })
   issue.fields.project = { id: '10002' }
@@ -1053,6 +1059,7 @@ it('discards a moved Jira Decision before reading its history', async () => {
   expect(f.requests.slice(before)).toContainEqual({ method: 'GET', path: `issue/${issue.id}`, fields: 'project' })
   expect(f.requests.slice(before)).not.toContainEqual(expect.objectContaining({ path: `issue/${issue.id}/changelog` }))
   expect((await call('get_work_views', {})).needsWill).toEqual([])
+  expect((await grouped.get()).data).toEqual([])
 })
 
 it('evicts Jira cards omitted from a complete census despite incomplete Decision history', async () => {
@@ -1078,6 +1085,24 @@ it('evicts Jira cards omitted from a complete census despite incomplete Decision
   expect(queue.needsWill).toEqual(pending)
   expect(queue.ownerReady?.repositories.flatMap(group => group.decisions)).toEqual([])
   expect(queue.ownerReady?.warnings).toContain('WORK-2 · Decision Questions could not be verified.')
+})
+
+it('rechecks project scope before reading the Answer Decision history tail', async () => {
+  const f = await fixture(config.projectId)
+  const { call } = await f.connect()
+  const { card: { id: card_id } } = await call('create_work', {
+    operation_id: 'create-moved-history-tail', name: 'History tail', owner: 'Avery', description: 'Process the sample.',
+  })
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: 'Decision' }
+  issue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.')
+  f.appendHistory(issue.id, [])
+  f.appendHistory(issue.id, [])
+  f.controls.moveAfterHistoryHead = issue.id
+  expect(await call('transition_work', { card_id, operation_id: 'answer-moved', verb: 'Answer Decision', to: 'Queued' }))
+    .toMatchObject({ outcome: 'not-saved' })
+  expect(f.historyPages).toEqual([{ startAt: 0, maxResults: 1 }])
+  expect(f.requests).not.toContainEqual(expect.objectContaining({ method: 'POST', path: `issue/${issue.id}/transitions` }))
 })
 
 it('captures only the Jira history tail before dispatching Answer Decision', async () => {
