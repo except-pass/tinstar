@@ -66,7 +66,7 @@ type Attempt = {
 type WriteInput = JiraCreate | JiraEdit | JiraTransition | JiraLink
 export type JiraWorkCard = ReturnType<JiraWork['view']>
 export type JiraHistoryCursor = { total: number; last: string | null }
-export type JiraTrackedChange = { field: 'status' | 'assignee'; from: string | null; to: string | null; byService: boolean; occurredAt: number | null; entryId: string }
+export type JiraTrackedChange = { field: 'status' | 'assignee' | 'owner'; from: string | null; to: string | null; byService: boolean; occurredAt: number | null; entryId: string }
 const coordinatorReviewNote = (body: string) => /^Operation: tsw-[a-f0-9]{64}-edit-review(?:-(?:attempt-\d+|retry-1))*$/m.test(body)
 type BeforeWrite = (current: JiraWorkCard) => void | Promise<void>
 type TransitionOffer = { name?: unknown; to?: { name?: unknown }; isAvailable?: boolean; id?: unknown }
@@ -609,14 +609,15 @@ export class JiraWork extends JiraClient {
       for (const entry of result.values.slice(Math.max(0, after.total - offset))) {
         last = entry.id
         for (const item of entry.items) {
-          const field = item.fieldId ?? item.field
-          if (field !== 'status' && field !== 'assignee') continue
-          const from = field === 'status' ? item.fromString : item.from
-          const to = field === 'status' ? item.toString : item.to
+          const fieldId = item.fieldId ?? item.field
+          const field = fieldId === this.config.fields.owner ? 'owner' : fieldId
+          if (field !== 'status' && field !== 'assignee' && field !== 'owner') continue
+          const from = field === 'assignee' ? item.from : item.fromString
+          const to = field === 'assignee' ? item.to : item.toString
           // Jira may migrate between native status IDs with the same name.
           if (field === 'status' && (typeof from !== 'string' || typeof to !== 'string') ||
               field === 'assignee' && (from != null && typeof from !== 'string' || to != null && typeof to !== 'string')) {
-            throw new Error('Incomplete Jira status or assignee history')
+            throw new Error('Incomplete Jira status, assignee, or Owner history')
           }
           if (from === to) continue
           service ??= await this.serviceAccountId()
@@ -1011,36 +1012,41 @@ export class JiraWork extends JiraClient {
     await this.checkProject(id, signal)
     const after = await this.previousReviewExit(id, signal)
     const account = await this.serviceAccountId(signal)
-    let offset = 0
-    let boundary: Awaited<ReturnType<JiraWork['notes']>>['comments'][number] | undefined
-    let expectedTotal: number | undefined
     const heads = new Set<string>()
     let legacy = false
     let newest: { head: string; createdAt: number; id: string } | undefined
+    for await (const comment of this.recentNotes(id, signal)) {
+      const body = comment.body
+      const createdAt = Date.parse(comment.created_at)
+      if (!body || comment.author_id !== account || !nativeId(comment.id) || !(createdAt > after) || !coordinatorReviewNote(body)) continue
+      const request = mergePublication(body.split('\n', 1)[0]!, true)
+      if (request?.url !== pull || request.conditional) continue
+      if (!request.head) { legacy = true; continue }
+      heads.add(request.head)
+      if (!newest || createdAt > newest.createdAt || createdAt === newest.createdAt && BigInt(comment.id) > BigInt(newest.id)) {
+        newest = { head: request.head, createdAt, id: comment.id }
+      }
+    }
+    return { current: newest?.head ?? (legacy ? null : undefined), heads }
+  }
+
+  private async *recentNotes(id: string, signal: AbortSignal) {
+    let offset = 0
+    let boundary: Awaited<ReturnType<JiraWork['notes']>>['comments'][number] | undefined
+    let expectedTotal: number | undefined
     for (let page = 0; page < 5; page++) {
       const { comments, total } = await this.notes(id, offset, signal)
       if (expectedTotal !== undefined && (expectedTotal !== total || !isDeepStrictEqual(comments[0], boundary))) {
-        throw new Error('Jira review comments shifted between pages')
+        throw new Error('Jira comments shifted between pages')
       }
-      for (const comment of page ? comments.slice(1) : comments) {
-        const body = comment.body
-        const createdAt = Date.parse(comment.created_at)
-        if (!body || comment.author_id !== account || !nativeId(comment.id) || !(createdAt > after) || !coordinatorReviewNote(body)) continue
-        const request = mergePublication(body.split('\n', 1)[0]!, true)
-        if (request?.url !== pull || request.conditional) continue
-        if (!request.head) { legacy = true; continue }
-        heads.add(request.head)
-        if (!newest || createdAt > newest.createdAt || createdAt === newest.createdAt && BigInt(comment.id) > BigInt(newest.id)) {
-          newest = { head: request.head, createdAt, id: comment.id }
-        }
-      }
-      if (offset + comments.length >= total) return { current: newest?.head ?? (legacy ? null : undefined), heads }
+      yield* page ? comments.slice(1) : comments
+      if (offset + comments.length >= total) return
       if (comments.length < 2) break
       expectedTotal = total
       boundary = comments.at(-1)
       offset += comments.length - 1
     }
-    throw new Error('Jira review comments exceed the read budget')
+    throw new Error('Jira comments exceed the read budget')
   }
 
   async editAsMate(input: Pick<JiraEdit, 'kind' | 'card_id' | 'operation_id' | 'add_questions' | 'note'> & { blocker?: JiraExternalBlocker }, actor: string) {
@@ -1193,29 +1199,6 @@ export class JiraWork extends JiraClient {
       return attempt.confirm(await this.read(id))
     })
     return { outcome: result.outcome, dispatched }
-  }
-
-  async hasTransitionAudit(input: JiraTransition, actor: string) {
-    const note = this.transitionAudit(input, actor)
-    if (!note || !await this.writeDispatched(actor, input.operation_id)) return false
-    const id = this.id(input.card_id)
-    await this.checkProject(id)
-    try {
-      await this.checkComment(id, note)
-      await this.checkProject(id)
-      return true
-    } catch (error) {
-      if (error instanceof JiraWorkUnconfirmed) return false
-      throw error
-    }
-  }
-
-  async offersTransition(input: JiraTransition) {
-    const id = this.id(input.card_id)
-    const destination = jiraTransitionDestination(input)
-    await this.checkProject(id)
-    const response = await this.request(`issue/${id}/transitions`)
-    return !!destination && Boolean(offeredTransition(response.transitions, input.verb, destination))
   }
 
   transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>) {

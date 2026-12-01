@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { codexTurn } from '../shared/codexActivity'
+import { CODEX_ACTIVITY_FRESH_MS, codexTurn } from '../shared/codexActivity'
 import { retainedExecutionLiveness } from '../shared/executionLiveness'
 import { releasePull } from '../shared/pullIdentity'
 import { parsePullUrl } from '../server/fleet/attention'
@@ -7,7 +7,6 @@ import type { SourceSnapshot } from '../server/reconciliation'
 import { dispatchForTask } from '../server/reconciliation/dispatchProvenance'
 import { workerReviewPublication } from '../server/reconciliation/ownerRequestEvidence'
 import { ageObservation } from '../server/reconciliation/observation'
-import { jiraWaitSchema, type JiraWait } from '../server/reconciliation/jiraWorkRules'
 import { tswEvidence } from '../server/reconciliation/tswSnapshot'
 import { isPublishedReviewDetail } from '../server/reconciliation/workerLinkReport'
 
@@ -18,9 +17,6 @@ type Backlog = NonNullable<Fleet['backlog']>[number]
 type EventDetails =
   | { target: 'In Progress' }
   | { target: 'Ready for Review'; pull: string; head: string | null }
-  | { target: 'Done' }
-  | { target: 'Decision'; question: string }
-  | ({ target: 'Waiting For' } & JiraWait)
 
 export type StatusEvent = EventDetails & {
   key: string
@@ -29,6 +25,8 @@ export type StatusEvent = EventDetails & {
   actor: string
   owner: string
   expiresAt: string | null
+  spawnedAt?: number
+  startIds?: string[]
   id: string
   evidence: string
 }
@@ -37,15 +35,6 @@ export type StatusSourceFinding = { home: string; key?: string; task?: string; r
 const eventId = (parts: unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 const pullUrl = (value: unknown) => typeof value === 'string' && parsePullUrl(value) ? value : null
 const eventVerb = (value: string | null) => value?.trim().match(/^([a-z-]+)(?=\s|:|$)/i)?.[1]?.toLowerCase()
-export const isSideState = (target: StatusEvent['target'] | undefined) => target === 'Decision' || target === 'Waiting For'
-
-function declaredWait(summary: string) {
-  try {
-    const parsed = jiraWaitSchema.safeParse(JSON.parse(summary.slice('wait '.length)))
-    return parsed.success ? parsed.data : undefined
-  } catch { return undefined }
-}
-
 // TSW Owner dropdown values follow the owner/main convention agreed on 2026-11-23.
 const mateAuthority = new Map([
   ['main', { actor: 'Firstmate', owner: 'Firstmate' }],
@@ -56,65 +45,37 @@ export function authority(label: string) {
   return mateAuthority.get(label) ?? { actor: `Firstmate ${label}`, owner: `Firstmate ${label}` }
 }
 
-function* classify(id: string, task: Task | undefined, row: Backlog | undefined, now: number) {
-  function event(details: EventDetails, witness: unknown, evidence: string) {
-    return { details, witness, evidence }
+function* classify(id: string, task: Task | undefined, now: number) {
+  function event(details: EventDetails, witness: unknown, evidence: string, expiresAt?: number) {
+    return { details, witness, evidence, expiresAt }
   }
   const state = task?.current_state.freshness === 'fresh' ? task.current_state : null
   const detail = typeof state?.detail === 'string' ? state.detail : ''
   const last = task?.lastEventText ?? (typeof task?.last_event.raw === 'string' ? task.last_event.raw : null)
   const verb = eventVerb(last)
   const summary = last?.replace(/^[^:]*:\s*/, '').trim()
-  const source = row?.[tswEvidence]
   const attempt = task?.[tswEvidence]
-  const terminal = [source, attempt].find(s => s?.merged || s?.completion === 'merged' || s?.completion === 'done')
-  const pull = pullUrl(terminal?.pull) ?? pullUrl(task?.pr.url) ?? pullUrl(source?.pull) ?? pullUrl(attempt?.pull)
+  const pull = pullUrl(task?.pr.url)
   const mergedState = detail === 'PR merged' || detail === 'run passed: PR merged' ||
     detail === 'checks green: PR merged (ci monitor ended)'
   const mergedEvent = verb === 'merged' || verb === 'landed' || verb === 'done' &&
     /^(?:merged\b|landed\b|PR https:\/\/github\.com\/\S+\/pull\/\d+ merged\b)/i.test(summary ?? '')
-  if (terminal || mergedState || mergedEvent) {
-    yield pull ? event({ target: 'Done' }, [pull, terminal?.completedOn ?? null], `First Mate reported delivery for ${id}. ${pull}`)
-      : 'completion-without-pull-evidence'
-    return
-  }
-
-  let sideRequest = false
-  for (const request of task?.queue?.decisions ?? []) {
-    if (request.verb !== 'needs-decision' && !request.summary?.trimStart().startsWith('wait ')) continue
-    sideRequest = true
-    const key = request.key?.trim()
-    const summary = request.summary?.trim()
-    if (!key || !summary) {
-      yield 'side-state-request-missing-key-or-summary'
-    } else if (request.verb === 'needs-decision') {
-      yield event({ target: 'Decision', question: summary.replace(/\r\n?/g, '\n') }, key, `First Mate requested a decision for ${id} (${key}).`)
-    } else {
-      const wait = declaredWait(summary)
-      yield wait ? event({ target: 'Waiting For', ...wait }, key, `First Mate declared an external wait for ${id} (${key}).`)
-        : 'external-wait-invalid'
-    }
-  }
-
+  const publication = task && workerReviewPublication(task)
   if (isPublishedReviewDetail(detail) && attempt?.yolo !== 'on') {
     if (!pull) yield 'review-without-pull-evidence'
     else if (attempt?.yolo === 'off') {
-      const publication = task && workerReviewPublication(task)
       const head = publication && publication.id === releasePull(pull)?.id ? publication.head : null
       yield event({ target: 'Ready for Review', pull, head }, pull, `First Mate reported checks green. ${pull}`)
     } else yield 'merge-authority-unavailable'
-    return
   }
-  if (task?.identity.spawn_gen && task.endpoint.exists !== false && task.endpoint.agent_alive !== 'dead' &&
+  if (!mergedState && !mergedEvent && task?.identity.spawn_gen && task.endpoint.exists !== false && task.endpoint.agent_alive !== 'dead' &&
     task.endpoint.status !== 'dead') {
-    const liveness = retainedExecutionLiveness(task, now)
-    if (codexTurn(task, now) === true || state && (liveness === 'running' ||
-      liveness === 'liveness-not-observed' && state.state === 'working')) {
-      yield event({ target: 'In Progress' }, 'spawned', `First Mate worker ${id} is active (attempt ${task.identity.spawn_gen}).`)
-      return
+    const openTurn = codexTurn(task, now) === true
+    if (openTurn || state && retainedExecutionLiveness(task, now) === 'running') {
+      yield event({ target: 'In Progress' }, 'spawned', `First Mate worker ${id} is active (attempt ${task.identity.spawn_gen}).`,
+        openTurn ? Date.parse(task.codex!.observed_at!) + CODEX_ACTIVITY_FRESH_MS : undefined)
     }
   }
-  if (!sideRequest) yield 'no-actionable-event'
 }
 
 export function collectTswEvents(fleet: SourceSnapshot['fleet'], now: number) {
@@ -152,19 +113,21 @@ export function collectTswEvents(fleet: SourceSnapshot['fleet'], now: number) {
         continue
       }
       const events: StatusEvent[] = []
-      for (const signal of classify(id, task, row, now)) {
+      for (const signal of classify(id, task, now)) {
         if (typeof signal === 'string') {
           findings.push({ home, key, task: id, reason: signal })
           continue
         }
-        const side = isSideState(signal.details.target)
-        const stable = signal.details.target === 'Done' || side
-        const subjectId = stable ? row?.id ?? (side ? task?.backlog.id : undefined) ?? id : id
-        const generation = stable ? null : task?.identity.spawn_gen ?? null
+        const generation = task?.identity.spawn_gen ?? null
+        const spawnSeconds = /^s(\d+\.\d+)\.\d+$/.exec(generation ?? '')?.[1]
+        const expiresAt = signal.expiresAt === undefined ? observation.expiresAt
+          : new Date(Math.min(signal.expiresAt, observation.expiresAt ? Date.parse(observation.expiresAt) : Infinity)).toISOString()
         events.push({
-          ...signal.details, ...authority(label), key, home, task: id, expiresAt: observation.expiresAt,
-          id: eventId([home, subjectId, generation, signal.details.target, signal.witness]),
+          ...signal.details, ...authority(label), key, home, task: id, expiresAt,
+          id: eventId([home, id, generation, signal.details.target, signal.witness]),
           evidence: signal.evidence,
+          ...(signal.details.target === 'Ready for Review' && { startIds: [eventId([home, id, generation, 'In Progress', 'spawned'])] }),
+          ...(spawnSeconds && { spawnedAt: Number(spawnSeconds) * 1000 }),
         })
       }
       if (events.length) byKey.set(key, [...byKey.get(key) ?? [], events])
@@ -185,7 +148,7 @@ export function arbitrateTswEvents(key: string, subjects: StatusEvent[][], confl
     const actors = [...new Set(ordered.map(candidate => candidate.actor))].sort()
     const expiresAt = ordered.flatMap(candidate => candidate.expiresAt ?? []).sort()[0] ?? null
     return { events: [{ ...first, owner: ordered[0]!.owner, pull: pull.url,
-      actor: actors.join(', '), expiresAt, id: eventId([key, pull.url, head]) }], competing: [] }
+      actor: actors.join(', '), expiresAt, startIds: ordered.flatMap(candidate => candidate.startIds ?? []), id: eventId([key, pull.url, head]) }], competing: [] }
   }
   return others.length ? { events: [], competing: candidates } : { events: subjects.find(subject => subject.length)!, competing: [] }
 }

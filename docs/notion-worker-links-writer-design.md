@@ -1,10 +1,8 @@
 # Coordinator-side worker-link writer design
 
-The coordinator CLI implements this Notion worker-link design through
-`npm run worker-links:adapter`. Tin Star's server, browser and MCP keep
-these worker links read-only. The same CLI also supports [First Mate status sync for Jira](features/jira-work.md#first-mate-status-sync).
-Live rollout and the real Notion-to-gutter acceptance proof belong to
-First Mate after merge; automated tests use fake Notion responses only.
+This is the historical Notion worker-link writer design. See the
+[coordinator adapter documentation](notion-worker-links.md#coordinator-adapter)
+for current CLI availability.
 
 ## Approved dispatch provenance
 

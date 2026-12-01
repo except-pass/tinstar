@@ -95,8 +95,7 @@ contract does not publish positive continuity evidence. Tin Star therefore
 surfaces differing spawn evidence for investigation. The responsible First Mate
 must verify a relaunch or handoff from durable evidence before maintaining or
 correcting the Notion entry. Merely seeing the same task ID, title, or changed
-metadata is not continuity proof. Tin Star's scene and report remain read-only;
-eligible writes use the separate [coordinator adapter](#coordinator-adapter).
+metadata is not continuity proof. Tin Star's scene and report remain read-only.
 
 ## Display and operation
 
@@ -249,8 +248,8 @@ enter `ambiguous`; no operational Notion provenance enters `independent` only
 with current sources. The report does not mint dispatch provenance.
 Coordinator-authored backlog lines can populate the eligible tier under the adapter contract below.
 
-Merges for ambiguous candidates are manual verification aids. Only proposals in
-the eligible tier may be consumed automatically by the coordinator adapter.
+Merges for ambiguous candidates are manual verification aids. Eligible proposals
+are available for the coordinator to review.
 The card-wide report merges preserve all existing declarations and add all proposed workers for that
 card, sorted by home/task. Missing, wrong-type, truncated, unreadable and invalid
 properties cannot be replaced as empty. Explicit `tasks: []` is mergeable. A fully
@@ -342,9 +341,9 @@ text edit, progress update or checkpoint change.
 
 ## Coordinator adapter
 
-The coordinator-run CLI shares the report's configured fleet snapshot files/homes
-and Notion reads. It is separate from the Tin Star server, UI and MCP. Dispatch
-provenance is collected from the task's backlog note `body_lines`, published in
+The coordinator-run CLI currently supports [Jira status sync](features/jira-work.md#first-mate-status-sync).
+It is separate from the Tin Star server, UI and MCP. Dispatch provenance is
+collected from the task's backlog note `body_lines`, published in
 `tasks[].backlog` and/or `backlog.records[]`. First Mate writes exactly one line
 at dispatch, when it selects the canonical card. A Notion dispatch uses the page
 ID as shown below.
@@ -371,6 +370,9 @@ generation differences remain conflicts requiring coordinator continuity
 evidence.
 
 `dispatchProvenance.status` becomes `collected` for homes publishing markers.
+
+The following Notion proposal and write protocol describes the retired CLI path.
+
 An eligible proposal requires a fresh complete home, operational exact worker
 identity, complete current Notion coverage, an operational card on the configured
 board, readable declarations and no competing worker declaration/reference.
@@ -389,28 +391,6 @@ exact dispatch evidence proves the links. Fully read blank properties can also
 be initialized by explicit apply.
 Changed generation and duplicate attempts require investigation, never an
 automatic anchor refresh. Existing confirmed links need no write.
-
-The Notion adapter defaults to report-only, using the shared Notion source reads
-without opening the write-token file.
-For Jira invocations and write scope, see [First Mate status sync](features/jira-work.md#first-mate-status-sync).
-
-```sh
-npm run --silent worker-links:adapter -- --config-home /example/tinstar-config --audit-file /example/worker-links.jsonl
-```
-
-Review the `plannedWrites` property replacements and source coverage, then run
-one coordinator invocation per board at a time:
-
-```sh
-npm run --silent worker-links:adapter -- --config-home /example/tinstar-config --audit-file /example/worker-links.jsonl --apply --max-cards 1 --card 40f50ce6d42281b08375d793820e2e40 --write-token-file /example/coordinator-notion-token
-```
-
-The write token comes only from the named file; never pass its value in argv or
-an environment variable. `--apply` requires an explicit integer `--max-cards`
-between 1 and 5. Repeated `--card` filters are supported. Apply adds at most ten
-worker references per invocation, preserves all existing siblings, and reports
-queued cards as `batch-limit`. The source configuration still supplies the read
-credential and board scope. A Notion-only invocation skips Jira target reads.
 
 Each card is reread with its entire paginated property before merging. The
 adapter writes only `First Mate tasks`, then reads the full record back and
