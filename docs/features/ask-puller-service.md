@@ -114,9 +114,11 @@ the version headers.
 and remains available regardless of puller version. It returns the server's
 `started_at`, the most recent ordinary work poll in `last_poll_at`, the most
 recent version rejection in `last_upgrade_rejected_at`, and
-`last_puller_version` from the latest recorded poll or rejection. Partitioned
-requests and requests marked `X-Tinstar-Synthetic-Check: 1` do not update those
-observations. The server retains the last observations across restarts in
+`last_puller_version` from the latest recorded poll or rejection that supplied
+a nonempty version. An unpartitioned work poll without a version header is
+recorded as 6.0.0. Partitioned requests and requests marked
+`X-Tinstar-Synthetic-Check: 1` do not update those observations. The server
+retains the last observations across restarts in
 `ask-bridge-health.json` under its config root when persistence succeeds.
 
 Starting with 6.0.1, each eligible LaunchAgent pass uses its existing lock,
