@@ -1038,6 +1038,23 @@ it('finishes Jira census pages and confirmed-card reads before slow Decision his
   }))
 }, 10_000)
 
+it('discards a moved Jira Decision before reading its history', async () => {
+  const f = await fixture(config.projectId)
+  const { call } = await f.connect()
+  const issue = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Decision' },
+    [config.fields.decisions]: jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.') })
+  f.issues.set(issue.id, issue)
+  expect((await call('search_work', { refresh: true })).total).toBe(1)
+
+  f.search.indexed.set(issue.id, { ...issue.fields })
+  issue.fields.project = { id: '10002' }
+  const before = f.requests.length
+  expect(await call('search_work', { refresh: true })).toMatchObject({ total: 0, records: [] })
+  expect(f.requests.slice(before)).toContainEqual({ method: 'GET', path: `issue/${issue.id}`, fields: 'project' })
+  expect(f.requests.slice(before)).not.toContainEqual(expect.objectContaining({ path: `issue/${issue.id}/changelog` }))
+  expect((await call('get_work_views', {})).needsWill).toEqual([])
+})
+
 it('evicts Jira cards omitted from a complete census despite incomplete Decision history', async () => {
   const f = await fixture(config.projectId)
   const { call, sources } = await f.connect()
