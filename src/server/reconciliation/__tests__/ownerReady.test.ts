@@ -338,6 +338,11 @@ it('keeps one current owner bundle per repo during Main downtime and reconciles 
     })
 
     tickets.push(issue('16'))
+    comments.set('16', [{ ...entry(moving, '', '30', '2026-11-23T14:00:00Z'), body: `Will: merge ${moving} after rollout` }])
+    expect(merge((await (await browse()).json()).data, moving)).toMatchObject({
+      requestedHeads: [changed], unverifiedRequest: false, live: { state: 'ready' },
+      sources: expect.arrayContaining([expect.objectContaining({ url: expect.stringContaining('focusedCommentId=30'), superseded: true })]),
+    })
     comments.set('16', [entry(moving, original, '30', '2026-11-23T11:00:00Z')])
     await browse()
     olderJiraHistoryUnavailable = true

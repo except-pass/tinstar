@@ -31,8 +31,16 @@ type MergeInstruction = NonNullable<ReturnType<typeof mergePublication>> & { com
 export const newerMergeInstruction = (candidate: MergeInstruction, current?: MergeInstruction) =>
   !current || candidate.createdAt > current.createdAt ||
   candidate.createdAt === current.createdAt && BigInt(candidate.comment) > BigInt(current.comment)
-export const latestMergeInstruction = (instructions: MergeInstruction[]) =>
-  instructions.reduce<MergeInstruction | undefined>((latest, instruction) => newerMergeInstruction(instruction, latest) ? instruction : latest, undefined)
+export function latestMergeInstruction(instructions: MergeInstruction[]) {
+  const coordinatorHeads = new Set(instructions.filter(note => note.coordinator && note.head)
+    .map(note => JSON.stringify([note.id, note.head])))
+  let latest: MergeInstruction | undefined
+  for (const note of instructions) {
+    if (!note.coordinator && note.head && coordinatorHeads.has(JSON.stringify([note.id, note.head]))) continue
+    if (newerMergeInstruction(note, latest)) latest = note
+  }
+  return latest
+}
 type OwnerIssue = {
   id: string; key: string; url: string
   decisions: ReturnType<typeof readJiraDecisions>

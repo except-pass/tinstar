@@ -1161,13 +1161,17 @@ it.each(['late publisher', 'new head', 'new head after submit', 'publisher after
     expect(adfText(mergeNotes()[1].body).split('\n')[0]).toBe(`Will: merge ${fixturePull} head ${next}`)
     issue.comments.push({ id: '99', body: jiraText(`Will: merge ${fixturePull} head ${original}`), created: new Date().toISOString(),
       author: { accountId: 'fixture-mate' } })
-    const read = await f.jira().ownerRequests.get(true)
-    expect(selectJiraMergeRequests(read).get('fixture/project#123')?.merge).toMatchObject({ head: original, coordinator: false })
+    const jira = f.jira()
+    const read = await jira.ownerRequests.get(true)
+    expect(selectJiraMergeRequests(read).get('fixture/project#123')?.merge).toMatchObject({ head: next, coordinator: true })
+    const { id: cardId } = await jira.readTswCard('TSW-1')
+    expect(await jira.tswReviewNote(cardId, fixturePull)).toMatchObject({ current: next })
     const distinct = 'c'.repeat(40)
     issue.comments.push({ id: '100', body: jiraText(`Will: merge ${fixturePull} head ${distinct}`), created: new Date().toISOString(),
       author: { accountId: 'fixture-reviewer' } })
     const withDistinct = await f.jira().ownerRequests.get(true)
     expect(selectJiraMergeRequests(withDistinct).get('fixture/project#123')?.merge).toMatchObject({ head: distinct, coordinator: false })
+    expect(await jira.tswReviewNote(cardId, fixturePull)).toMatchObject({ interveningInstruction: true })
   }
   expect(issue.comments.filter(comment => adfText(comment.body).startsWith('Submit for Review via Tin Star'))).toHaveLength(1)
 })

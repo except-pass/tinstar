@@ -44,9 +44,14 @@ export function selectJiraMergeRequests(jira?: JiraRead) {
   const selected = new Map<string, { merge: Merge; fresh: boolean; unverifiedRequest: boolean }>()
   for (const issue of jira?.data ?? []) {
     const merge = latestMergeInstruction(issue.merges)
-    if (!merge || !newerMergeInstruction(merge, selected.get(merge.id)?.merge)) continue
+    if (!merge) continue
     const fresh = current(jira!.status) && !issue.notesUnavailable && !merge.conditional
-    selected.set(merge.id, { merge, fresh, unverifiedRequest: !fresh || !merge.head })
+    const unverifiedRequest = !fresh || !merge.head
+    const prior = selected.get(merge.id)
+    if (prior && (prior.unverifiedRequest === unverifiedRequest
+      ? !newerMergeInstruction(merge, prior.merge)
+      : unverifiedRequest)) continue
+    selected.set(merge.id, { merge, fresh, unverifiedRequest })
   }
   return selected
 }
