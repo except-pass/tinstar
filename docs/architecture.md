@@ -51,7 +51,7 @@ The backend is the standalone HTTP server in `src/server/standalone.ts`, started
 | Cockpit fleet | `src/server/fleet/cockpit.ts` | Reads each configured First Mate home's fleet snapshot and serves `GET /api/fleet`, `GET/POST /api/fleet/messages`, `POST /api/fleet/dismiss`, `POST /api/fleet/:key/direct`, `GET /api/fleet/:key/terminal` and `POST /api/fleet/:key/terminal/leave` ([details](./features/firstmate-observer.md)). |
 | Decision dismiss | `src/server/fleet/dismiss.ts` | Closes a classified decision by running that home's `fm-captain-hold.sh` or `fm-send.sh`. An unclassified decision still uses the inbox note. |
 | Needs You cards | `src/server/fleet/attention.ts` | Derives decision, blocked, failure and review-ready cards from each snapshot. |
-| First Mate inbox | `src/server/fleet/inbox.ts` | Sends answers and messages through `fm-inbox.sh`; keeps unfinished ones in `fleet-outbox.json`. |
+| First Mate inbox | `src/server/fleet/inbox.ts` | Sends cockpit answers and messages through `fm-inbox.sh`. See also [watchdog inbox delivery](features/watchdog.md#recovery-deduplication--independent-heartbeat). |
 | Fleet config and ports | `src/server/fleet/config.ts`, `src/server/fleet/ports.ts` | Reads `firstmate.homes` and `firstmate.ports` from `config.json`; allocates loopback ttyd ports in that window. |
 | Terminal views | `src/server/firstmate/views.ts`, `src/server/firstmate/ledger-watcher.ts` | One ttyd per viewed worker, running `bin/tinstar-fm-view`; ledger changes trigger a snapshot re-read. |
 | Terminal proxy | `src/server/sessionProxy.ts` | Proxies `/s/<key>/` HTTP and WebSocket traffic to the worker's view ttyd, with an origin check on upgrades. |
@@ -104,7 +104,7 @@ The directory comes from `getConfigRoot()` (override: `TINSTAR_CONFIG_HOME`).
 ```
 ~/.config/tinstar/
 ├── config.json              # firstmate.homes and firstmate.ports
-├── fleet-outbox.json        # Cockpit messages to First Mate not yet finished
+├── fleet-outbox.json        # Cockpit message state and watchdog delivery receipts
 ├── worker-marks.json        # Direct workers, keyed by home and worker id
 ├── server.log               # Structured log output
 ├── server.lock              # Backend singleton lock

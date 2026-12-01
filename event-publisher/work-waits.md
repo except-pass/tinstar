@@ -75,13 +75,20 @@ with a durable named for its `mate` token.
 ```
 
 Set `TINSTAR_WAIT_NKEY_SEED` from the engineering Clavis bundle in the coordinator's
-service environment. Provision `TINSTAR_STATES` with file storage, limits retention,
-the `tinstar.state.>` subject, and a pull durable `work-waits` on that subject with
+service environment. The [watchdog](../docs/features/watchdog.md#recovery-deduplication--independent-heartbeat)
+shares these inbox routes and credentials. For watchdog delivery, grant the
+`TINSTAR_INBOX` and `inbox.mate.<mate>` publish permissions and the
+`_INBOX.tinstar_work_waits.>` subscription below.
+
+Use the [Mate inbox setup](subscribers.md#broker-and-bridge-setup) with no
+message age limit and unlimited delivery attempts.
+
+For Jira work waits, set the inbox acknowledgment wait to allow up to two
+30-second verification requests, the inbox call, and the local receipt write.
+Provision `TINSTAR_STATES` with file storage, limits retention, the
+`tinstar.state.>` subject, and a pull durable `work-waits` on that subject with
 explicit acknowledgment. Leave deliveries unlimited and size retention to cover
-the replay interval. Use the [Mate inbox setup](subscribers.md#broker-and-bridge-setup)
-with no message age limit and unlimited delivery attempts. Set its acknowledgment
-wait to allow up to two 30-second verification requests, the inbox call, and the
-local receipt write.
+the replay interval.
 
 Scope the coordinator's NKey to these subjects. Repeat each `<mate>` entry for each
 approved destination.
