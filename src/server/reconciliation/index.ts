@@ -304,6 +304,11 @@ export class ReconciliationSources {
     }
   }
 
+  onWorkChange(id: string) {
+    this.context.invalidate(id)
+    this.invalidateQueueDisplays()
+  }
+
   /** The same queue, progressively displayed from known sources. Operational
    * reconciliation remains shared in the background; selections still use the
    * existing fresh, request-scoped queue and writer validation. */

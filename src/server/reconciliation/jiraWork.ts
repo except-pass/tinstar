@@ -12,10 +12,12 @@ import { adfText, JiraAttachmentPreflightError, JiraClient, JiraWriteError, jira
 import { CachedObservation, retainMissing } from './observation'
 import { mergePublication } from './ownerRequestEvidence'
 import {
-  checkJiraTransition, editJiraDecisions, formatJiraDecisions, jiraTransitionDestination, jiraTransitions, jiraWaitSchema, jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
-  type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
+  checkJiraTransition, decisionHeadingPattern, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
+  jiraTransitionDestination, jiraTransitions, jiraWaitSchema, jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
+  type AnswerDecisionToolInput, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
+  type ReturnToMateInput,
 } from './jiraWorkRules'
-import { CreationReceipts } from './workflowReceipts'
+import { CreationReceipts, type DecisionToolReceiptState } from './workflowReceipts'
 import { tswKey, tswProjectId } from './tswSnapshot'
 import { scopeMatches, type WorkCard, type WorkData } from './workReader'
 import { jiraWorkReadback } from './workReadback'
@@ -91,6 +93,13 @@ class JiraCreateContradiction extends JiraWorkUnconfirmed {}
 class JiraAuditRejected extends JiraWorkUnconfirmed {}
 const isWriteRejection = (error: unknown): error is JiraWriteError =>
   error instanceof JiraWriteError && error.method !== 'GET' && error.status >= 400 && error.status < 500 && error.status !== 408
+const decisionWriteNotApplied = (error: unknown): boolean => {
+  if (isWriteRejection(error)) return true
+  if (error instanceof AggregateError) return error.errors.length > 0 && error.errors.every(decisionWriteNotApplied)
+  const code = (error as { code?: string } | null)?.code ?? ''
+  return ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(code) ||
+    (error instanceof Error && error.cause !== undefined && decisionWriteNotApplied(error.cause))
+}
 type Link = { id: string; type_id: string; type: string; label: string; direction: 'inward' | 'outward'; target_key: string; target_id: string }
 type Issue = {
   id: string; issue_id: string; key: string; url: string; project_id: string; issue_type: string; status: string; name: string;
@@ -202,7 +211,7 @@ export class JiraWork extends JiraClient {
     return ['project', 'issuetype', 'summary', 'status', 'updated', 'duedate', owner, blockerType, blockerTarget, blockerCondition, decisions]
   }
 
-  private boardFieldsFrom(raw: Record<string, any>, boardOnly = false) {
+  private boardFieldsFrom(raw: Record<string, any>, boardOnly = false, allowMissingOwner = false) {
     const fields = raw.fields, { owner, blockerType, blockerTarget, blockerCondition, decisions } = this.config.fields
     if (!nativeId(raw.id) || !nonempty(raw.key) || !/^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(raw.key) ||
       fields?.project?.id !== this.config.projectId || !nativeId(fields.issuetype?.id) ||
@@ -210,7 +219,7 @@ export class JiraWork extends JiraClient {
       !calendarDate(fields.updated.slice(0, 10)) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(fields.updated) ||
       !Number.isFinite(Date.parse(fields.updated)) ||
       (fields.duedate !== null && !calendarDate(fields.duedate)) ||
-      (fields[owner] !== null && !nonempty(fields[owner]?.value))) {
+      (fields[owner] !== null && !(allowMissingOwner && fields[owner] === undefined) && !nonempty(fields[owner]?.value))) {
       throw new Error('Incomplete Jira work issue')
     }
     let decisionSummary: { open: string[]; answered: string[]; error: string | null }
@@ -574,7 +583,7 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false, request = this.observationRequest): Promise<Issue> {
+  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false, request = this.observationRequest, decisionTool?: 'answer' | 'return'): Promise<Issue> {
     await this.checkProject(id, signal, request)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
     const raw = await this.readExactIssue(id, fields.join(','), signal, { request, properties: followOnProperty })
@@ -582,13 +591,13 @@ export class JiraWork extends JiraClient {
     if (this.evictIfProjectMoved(id, raw) || raw.id !== id || f?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Jira readback did not confirm the configured issue identity and project')
     }
-    const projection = this.boardFieldsFrom(raw, boardOnly)
+    const projection = this.boardFieldsFrom(raw, boardOnly, !!decisionTool)
     const { owner, decisions } = this.config.fields
     const requiredFields = boardOnly ? [owner, decisions] : Object.values(this.config.fields)
     const issueType = Object.entries(this.config.issueTypes).find(([, typeId]) => typeId === f.issuetype?.id)?.[0]
     if ((!issueType && (!allowOtherTypes || !nativeId(f.issuetype?.id))) ||
       (f.assignee !== null && (!nonempty(f.assignee?.displayName) || !nonempty(f.assignee?.accountId))) ||
-      !Array.isArray(f.issuelinks) || requiredFields.some(field => !Object.hasOwn(f, field))) {
+      !Array.isArray(f.issuelinks) || requiredFields.some(field => !Object.hasOwn(f, field) && !(decisionTool && field === owner) && !(decisionTool === 'return' && field === decisions))) {
       throw new Error('Incomplete Jira work readback')
     }
     const links = f.issuelinks.map((link: Record<string, any>): Link => {
@@ -597,11 +606,14 @@ export class JiraWork extends JiraClient {
       if (!nativeId(link.id) || !nativeId(link.type?.id) || !nativeId(target?.id) || typeof target.key !== 'string') throw new Error('Incomplete Jira issue link readback')
       return { id: link.id, type_id: link.type.id, type: link.type.name, label: link.type[direction], direction, target_key: target.key, target_id: target.id }
     })
+    let decisionValue = ''
+    try { decisionValue = decisionText(f[decisions]) }
+    catch (error) { if (decisionTool !== 'return') throw error }
     return {
       ...projection, id: this.qualified(id), url: `${this.config.url}/browse/${encodeURIComponent(raw.key)}`,
       assignee: f.assignee?.displayName ?? null, assignee_id: f.assignee?.accountId ?? null,
       project_id: this.config.projectId, issue_type: issueType ?? f.issuetype.name ?? f.issuetype.id,
-      description: text(f.description), instructionText: text(f.description, 'omit'), decisions: decisionText(f[decisions]), links,
+      description: text(f.description), instructionText: text(f.description, 'omit'), decisions: decisionValue, links,
       followOn: followOnReceipt.safeParse(raw.properties?.[followOnProperty]).data,
     }
   }
@@ -1293,8 +1305,8 @@ export class JiraWork extends JiraClient {
     return { outcome: 'saved' as const, code: already ? 'already-saved' : 'confirmed', card: this.view(issue) }
   }
 
-  private receiptKey(actor: string, operationId: string) {
-    return JSON.stringify(['jira-work', this.config.cloudId, this.config.projectId, actor, operationId])
+  private receiptKey(actor: string, operationId: string, namespace = 'jira-work') {
+    return JSON.stringify([namespace, this.config.cloudId, this.config.projectId, actor, operationId])
   }
 
   async writeDispatched(actor: string, operationId: string) {
@@ -1373,22 +1385,7 @@ export class JiraWork extends JiraClient {
             if (revision !== this.accessRevision) throw new JiraWorkUnconfirmed('Jira access changed during the operation')
           }
           const result = { ...this.saved(issue, dispatched), ...(warning ? { message: warning } : {}) }
-          if (this.issueEvictedSince(card.id, evictionRevision)) return result
-          if (this.confirmed.size >= 100) this.confirmed.delete(this.confirmed.keys().next().value!)
-          this.confirmed.set(card.id, { card, until: Date.now() + 120_000 })
-          const eviction = this.issueEvictions.get(card.id)
-          if (eviction) eviction.readmitted = true
-          const update = (observation: CachedObservation<WorkData>, current?: WorkCard) => {
-            observation.updateData(data => {
-              const prior = data.cards.find(item => item.id === card.id)
-              if (prior ? Date.parse(prior.last_edited_time) > Date.parse(card.last_edited_time) : !current) return data
-              return { ...data, cards: [...data.cards.filter(item => item.id !== card.id), ...(current ? [current] : [])] }
-            }, false, 'recheck-partial')
-          }
-          update(this.observation, card)
-          for (const { scope, observation } of this.scoped.values()) {
-            update(observation, scopeMatches(card, scope) ? card : undefined)
-          }
+          await this.recordConfirmedCard(card, evictionRevision)
           return result
         },
       })
@@ -1583,13 +1580,13 @@ export class JiraWork extends JiraClient {
     const added = new Set(input.add_questions?.map(question => question.id))
     const answers = new Map(desired.filter(item => !added.has(item.id) && input.answers?.some(answer => answer.id === item.id))
       .map(item => [item.id, item.answer!]))
-    const headings = [...issue.decisions.matchAll(/^(D[1-9]\d*) \[(?:Open|Answered)\]: /gm)]
+    const headings = [...issue.decisions.matchAll(decisionHeadingPattern)]
     const edits = headings.flatMap((heading, index) => {
       const answer = answers.get(heading[1]!)
       if (answer === undefined) return []
       const status = heading.index + heading[1]!.length + 2
       const end = heading.index + issue.decisions.slice(heading.index, headings[index + 1]?.index).replace(/(?:\n[ \t]*)+$/, '').length
-      const lines = answer.replace(/\r\n/g, '\n').split('\n')
+      const lines = answer.split('\n')
       return [{ start: status, end: status + 4, answer: undefined },
         { start: end, end, answer: lines.map((line, i) => ({ type: 'text', text: i ? `    ${line}` : `  Answer: ${line}` })) }]
     })
@@ -2012,5 +2009,498 @@ export class JiraWork extends JiraClient {
       if (!matches(card)) throw new JiraWorkUnconfirmed('Jira has not confirmed the requested link')
       return attempt.confirm(card)
     })
+  }
+
+  private async recordConfirmedCard(card: WorkCard, evictionRevision: number) {
+    if (this.issueEvictedSince(card.id, evictionRevision)) return
+    if (this.confirmed.size >= 100) this.confirmed.delete(this.confirmed.keys().next().value!)
+    this.confirmed.set(card.id, { card, until: Date.now() + 120_000 })
+    const eviction = this.issueEvictions.get(card.id)
+    if (eviction) eviction.readmitted = true
+    const update = (observation: CachedObservation<WorkData>, current?: WorkCard) => {
+      observation.updateData(data => {
+        const prior = data.cards.find(item => item.id === card.id)
+        if (prior ? Date.parse(prior.last_edited_time) > Date.parse(card.last_edited_time) : !current) return data
+        return { ...data, cards: [...data.cards.filter(item => item.id !== card.id), ...(current ? [current] : [])] }
+      }, false, 'recheck-partial')
+    }
+    update(this.observation, card)
+    for (const { scope, observation } of this.scoped.values()) {
+      update(observation, scopeMatches(card, scope) ? card : undefined)
+    }
+  }
+
+  private async confirmSavedIssue(issue: Issue, evictionRevision: number) {
+    const card = await this.projectCard(issue, undefined, true)
+    await this.recordConfirmedCard(card, evictionRevision)
+  }
+
+  private parseDecisionItems(document: unknown) {
+    if (document == null) return []
+    if (typeof document !== 'string' && (typeof document !== 'object' || !('type' in document) ||
+      (document as { type?: unknown }).type !== 'doc' || !('content' in document) || !Array.isArray((document as { content?: unknown }).content))) {
+      throw new JiraWorkInputError('Incomplete Jira Decision Questions')
+    }
+    return displayDecisions(document).items
+  }
+
+  private async notifyCoordinator(
+    notify: ((note: { finding_key: string; first_seen_at: number; owner?: string; subject: string; body: string }, actor: string) => Promise<{ saved: boolean; error: string | null; home: string | null; pending?: true }>) | undefined,
+    receiptKey: string,
+    actor: string,
+    owner: string | null,
+    subject: string,
+    body: string,
+  ): Promise<NonNullable<DecisionToolReceiptState['notification']>> {
+    if (!notify) return { state: 'unavailable', error: 'Coordinator inbox bridge is not configured' }
+    try {
+      const delivery = await notify({
+        finding_key: `decision:${receiptKey}`,
+        first_seen_at: 0,
+        ...(owner ? { owner } : {}),
+        subject,
+        body,
+      }, actor)
+      if (delivery.saved) return { state: 'delivered', home: delivery.home }
+      if (delivery.pending) return { state: 'queued', detail: 'Queued for coordinator inbox delivery over the Ask bridge' }
+      return { state: 'unavailable', error: delivery.error ?? 'Coordinator inbox delivery unavailable' }
+    } catch (error) {
+      return { state: 'unavailable', error: error instanceof Error ? error.message : 'Coordinator inbox delivery failed' }
+    }
+  }
+
+  private async replayDecisionOutcome<T extends object>(cardId: string, metadata: T, read: (id: string) => Promise<Issue>) {
+    const revision = this.accessRevision
+    const issue = await read(this.id(cardId)).catch(() => undefined)
+    const outcome = { ...metadata, outcome: 'saved' as const, code: 'already-saved' as const }
+    if (!issue || revision !== this.accessRevision) {
+      return { ...outcome, message: 'Current Jira card unavailable.' }
+    }
+    return { ...outcome, card: this.view(issue) }
+  }
+
+  private async dispatchDecisionWrite(
+    state: DecisionToolReceiptState,
+    field: 'edit_dispatched' | 'transition_dispatched',
+    saveState: () => Promise<void>,
+    write: () => Promise<unknown>,
+  ) {
+    state[field] = true
+    await saveState()
+    try {
+      await write()
+    } catch (error) {
+      if (decisionWriteNotApplied(error)) {
+        state[field] = false
+        await saveState()
+        throw error
+      }
+      if (field === 'edit_dispatched') throw error
+    }
+  }
+
+  private checkDecisionOwner(issue: Issue, state: DecisionToolReceiptState) {
+    if (issue.owner !== state.owner) throw new JiraWorkUnconfirmed('Jira did not preserve the original Owner')
+  }
+
+  private async runDecisionTransition(current: Issue, state: DecisionToolReceiptState, saveState: () => Promise<void>, read: (id: string) => Promise<Issue>, canMove?: (issue: Issue) => boolean) {
+    const { id: cardId, issue_id: id } = current
+    this.checkDecisionOwner(current, state)
+    if (!state.transition_dispatched) {
+      if (current.status !== 'Decision') throw new JiraWorkUnconfirmed('Jira ticket is no longer in Decision')
+      const offers = await this.request(`issue/${id}/transitions`)
+      const transitionId = offeredTransition(offers.transitions, 'Answer Decision', 'Queued')
+      if (!transitionId) throw new JiraWorkInputError('Jira does not offer Answer Decision to Queued')
+      const history = await this.statusHistoryCursor(cardId, AbortSignal.timeout(2_000))
+      if (canMove) {
+        const live = await read(id)
+        this.checkDecisionOwner(live, state)
+        if (live.status !== 'Decision') throw new JiraWorkUnconfirmed('Jira ticket is no longer in Decision')
+        if (!canMove(live)) return live
+      }
+      state.history = history
+      await this.dispatchDecisionWrite(state, 'transition_dispatched', saveState,
+        () => this.request(`issue/${id}/transitions`, 'POST', { transition: { id: transitionId } }))
+    }
+    if (!state.history) throw new JiraWorkUnconfirmed('Jira Decision transition history is unavailable')
+    const { changes } = await this.statusHistory(cardId, state.history, AbortSignal.timeout(2_000))
+    const first = changes.filter(change => change.field === 'status')[0]
+    if (first?.from !== 'Decision' || first.to !== 'Queued' || !first.byService) {
+      throw new JiraWorkUnconfirmed('Jira did not confirm the transition from Decision to Queued')
+    }
+    const saved = await read(id)
+    this.checkDecisionOwner(saved, state)
+    return saved
+  }
+
+  private async ensureDecisionComment(id: string, note: string, state: DecisionToolReceiptState, saveState: () => Promise<void>) {
+    if (state.comment_posted) return
+    try {
+      await this.checkComment(id, note)
+    } catch (error) {
+      if (!(error instanceof JiraWorkUnconfirmed)) throw error
+      await this.postTransitionAudit(id, note, false)
+    }
+    state.comment_posted = true
+    await saveState()
+  }
+
+  async nextDecision(signal = AbortSignal.timeout(20_000)) {
+    const { owner, decisions } = this.config.fields
+    const fields = ['project', 'status', 'summary', owner, decisions].join(',')
+    const revision = this.accessRevision
+    const seenCursors = new Set<string>()
+    let cursor: string | undefined
+    try {
+      while (true) {
+        signal.throwIfAborted()
+        const result = await this.request('search/jql', 'POST', {
+          jql: `project = ${this.config.projectId} AND status = "Decision" ORDER BY id`,
+          fields: ['id'],
+          maxResults: 100,
+          ...(cursor ? { nextPageToken: cursor } : {}),
+        }, signal)
+        if (!Array.isArray(result.issues)) throw new Error('Incomplete Jira Decision search')
+        for (const row of result.issues) {
+          const id = row?.id
+          if (!nativeId(id)) throw new Error('Incomplete Jira Decision search issue')
+          const live = await this.readExactIssue(id, fields, signal, { evictionRecheck: this.issueEvictions.has(this.qualified(id)) }).catch(error => {
+            if (error instanceof JiraWriteError && error.status === 404) return null
+            throw error
+          })
+          if (!live || this.evictIfProjectMoved(id, live, true)) continue
+          const f = live.fields
+          if (live.id !== id || f?.project?.id !== this.config.projectId || !nonempty(f.status?.name)) {
+            throw new Error('Incomplete Jira Decision issue identity or status')
+          }
+          if (f.status.name !== 'Decision') continue
+          if (!nonempty(live.key) || !nonempty(f.summary) || (f[owner] != null && !nonempty(f[owner].value))) {
+            throw new Error('Incomplete Jira Decision issue')
+          }
+          let items: ReturnType<JiraWork['parseDecisionItems']> = []
+          let flag: 'no-questions' | 'already-satisfied' | 'unreadable-questions' | undefined
+          try {
+            if (Object.hasOwn(f, decisions)) items = this.parseDecisionItems(f[decisions])
+            else flag = 'unreadable-questions'
+          } catch {
+            flag = 'unreadable-questions'
+          }
+          const open = items.filter(item => item.answer === undefined)
+          if (!flag && !open.length) flag = items.length ? 'already-satisfied' : 'no-questions'
+          if (revision !== this.accessRevision) throw new Error('Jira access changed during the read')
+          return jiraWorkReadback({
+            outcome: 'available' as const,
+            card: {
+              card_id: this.qualified(id),
+              key: live.key,
+              title: f.summary,
+              status: f.status.name,
+              owner: f[owner]?.value ?? null,
+              url: `${this.config.url}/browse/${encodeURIComponent(live.key)}`,
+            },
+            open_questions: open.map(item => ({
+              id: item.id,
+              question: item.question,
+              options: item.options ?? [],
+              recommendation: extractDecisionRecommendation(item),
+            })),
+            ...(flag ? { flag } : {}),
+          })
+        }
+        if (revision !== this.accessRevision) throw new Error('Jira access changed during the read')
+        if (result.isLast === true) return { outcome: 'empty' as const, card: null, open_questions: [] }
+        cursor = result.nextPageToken
+        if (typeof cursor !== 'string' || !cursor || seenCursors.has(cursor)) throw new Error('Invalid Jira Decision search cursor')
+        seenCursors.add(cursor)
+      }
+    } catch (error) {
+      return { outcome: 'unavailable' as const, message: this.message(error) }
+    }
+  }
+
+  async answerDecision(
+    input: AnswerDecisionToolInput,
+    actor: string,
+    options: {
+      notify?: Parameters<JiraWork['notifyCoordinator']>[0]
+      audit?: (cardId: string, type: string, detail: unknown) => Promise<void> | void
+      onChanged?: (card: Issue) => void
+    } = {},
+  ) {
+    const read = (id: string) => this.read(id, true, undefined, false, this.observationRequest, 'answer')
+    let id: string
+    try { id = this.id(input.card_id) }
+    catch (error) { return { outcome: 'not-saved' as const, code: 'invalid-work' as const, operation_id: input.operation_id, card_id: input.card_id, message: this.message(error) } }
+    await mkdir(this.root, { recursive: true, mode: 0o700 })
+    const unlock = await acquireLock(join(this.root, 'jira-work-writes.lock'))
+    const key = this.receiptKey(actor, input.operation_id, 'answer_decision')
+    const signature = digest(JSON.stringify({
+      kind: 'answer_decision', card_id: input.card_id, question_id: input.question_id,
+      answer: input.answer, chosen_option: input.chosen_option ?? null,
+    }))
+    let state: DecisionToolReceiptState | undefined
+    const saveState = async () => { if (state) await this.receipts.putDecisionTool(key, 'answer_decision', state) }
+    try {
+      const revision = this.accessRevision
+      const evictionRevision = this.issueEvictionRevision
+      const prior = await this.receipts.get(key)
+      if (prior) {
+        if (prior.input !== 'answer_decision' || prior.decisionTool?.signature !== signature) {
+          return { outcome: 'not-saved' as const, code: 'invalid-work' as const, operation_id: input.operation_id, card_id: input.card_id, message: 'Operation ID was used for another decision or different inputs' }
+        }
+        if (prior.decisionTool.outcome) return await this.replayDecisionOutcome(input.card_id, {
+          operation_id: input.operation_id,
+          question_id: input.question_id,
+          moved_to_queued: !!prior.decisionTool.transition_dispatched,
+          remaining_open_questions: prior.decisionTool.outcome.remaining_open_questions ?? [],
+          ...(prior.decisionTool.notification ? { notification: prior.decisionTool.notification } : {}),
+        }, read)
+        state = { ...prior.decisionTool }
+      }
+      const current = await read(id)
+      if (!state?.edit_dispatched) {
+        if (current.status !== 'Decision') throw new JiraWorkInputError('Ticket must be in Decision status to answer a decision')
+        const items = readJiraDecisions(current.decisions)
+        const target = items.find(item => item.id === input.question_id)
+        if (!target) throw new JiraWorkInputError(`Unknown question ${input.question_id}`)
+        if (target.answer !== undefined) throw new JiraWorkInputError(`Question ${input.question_id} is already answered`)
+        if (!items.some(item => item.id !== input.question_id && item.answer === undefined)) {
+          const offers = await this.request(`issue/${id}/transitions`)
+          if (!offeredTransition(offers.transitions, 'Answer Decision', 'Queued')) {
+            throw new JiraWorkInputError('Jira does not offer Answer Decision to Queued')
+          }
+        }
+      }
+      state ??= { signature, owner: current.owner, when: new Date().toISOString() }
+      this.checkDecisionOwner(current, state)
+      const note = [
+        `Answer Decision (${input.question_id}) via Tin Star (${actor})`,
+        `At: ${state.when}`,
+        `Operation: ${input.operation_id}`,
+        ...(input.chosen_option ? [`Chosen option: ${input.chosen_option}`] : []),
+        `Owner words: ${input.answer}`,
+      ].join('\n')
+
+      if (!state.edit_dispatched) {
+        const fields = {
+          [this.config.fields.decisions]: this.editDecisionDocument(current, {
+            kind: 'jira_edit', card_id: input.card_id, operation_id: input.operation_id,
+            answers: [{ id: input.question_id, answer: input.answer }],
+          }),
+        }
+        await this.dispatchDecisionWrite(state, 'edit_dispatched', saveState,
+          () => this.request(`issue/${id}`, 'PUT', { fields }))
+      }
+      const openQuestions = (issue: Issue) => {
+        const items = readJiraDecisions(issue.decisions)
+        if (items.find(item => item.id === input.question_id)?.answer !== input.answer) {
+          throw new JiraWorkUnconfirmed('Jira did not confirm the answered Decision question')
+        }
+        return items.filter(item => item.answer === undefined).map(item => item.id)
+      }
+      let saved = await read(id)
+      this.checkDecisionOwner(saved, state)
+      let remainingOpen = openQuestions(saved)
+      if (state.transition_dispatched || (!state.audited && !remainingOpen.length)) {
+        saved = await this.runDecisionTransition(saved, state, saveState, read, live => !openQuestions(live).length)
+        remainingOpen = openQuestions(saved)
+      }
+      const movedToQueued = !!state.transition_dispatched
+      await this.ensureDecisionComment(id, note, state, saveState)
+      if (movedToQueued && !state.notified) {
+        state.notification = await this.notifyCoordinator(
+          options.notify, key, actor, saved.owner,
+          `Decision answered on ${saved.key} (${saved.owner ?? 'Unassigned'}) — moved to Queued`,
+          [
+            `Card: ${saved.key} (${saved.url})`,
+            `Title: ${saved.name}`,
+            `Owner: ${saved.owner ?? 'Unassigned'}`,
+            `Question: ${input.question_id}`,
+            ...(input.chosen_option ? [`Chosen option: ${input.chosen_option}`] : []),
+            `Owner words: ${input.answer}`,
+            `Answered by: ${actor} at ${state.when}`,
+            `Status: Decision -> Queued`,
+          ].join('\n'),
+        )
+        state.notified = true
+        await saveState()
+      }
+      if (!state.audited) {
+        const auditDetail = {
+          who: actor,
+          when: state.when,
+          what: {
+            operation_id: input.operation_id,
+            card_id: input.card_id,
+            key: saved.key,
+            question_id: input.question_id,
+            chosen_option: input.chosen_option ?? null,
+            answer: input.answer,
+            moved_to_queued: movedToQueued,
+            owner: saved.owner,
+          },
+        }
+        await options.audit?.(input.card_id, 'decision-answered', auditDetail)
+        state.audited = true
+        await saveState()
+      }
+      if (revision !== this.accessRevision) throw new JiraWorkUnconfirmed('Jira access changed during the operation')
+      await this.confirmSavedIssue(saved, evictionRevision)
+      options.onChanged?.(saved)
+      state.outcome = { remaining_open_questions: remainingOpen }
+      await saveState()
+      return {
+        outcome: 'saved' as const,
+        code: 'confirmed' as const,
+        operation_id: input.operation_id,
+        question_id: input.question_id,
+        moved_to_queued: movedToQueued,
+        remaining_open_questions: remainingOpen,
+        ...(state.notification ? { notification: state.notification } : {}),
+        card: this.view(saved),
+      }
+    } catch (error) {
+      const dispatched = !!(state?.edit_dispatched || state?.transition_dispatched)
+      const result = {
+        outcome: (dispatched ? 'partially-saved' : 'not-saved') as 'partially-saved' | 'not-saved',
+        code: (error instanceof JiraWorkInputError && !dispatched ? 'invalid-work'
+          : dispatched ? 'unconfirmed' : 'jira-unavailable') as 'invalid-work' | 'unconfirmed' | 'jira-unavailable',
+        operation_id: input.operation_id,
+        card_id: input.card_id,
+        message: dispatched ? `Unconfirmed. Check Jira and retry with the same operation_id. ${this.message(error)}` : this.message(error),
+      }
+      return result
+    } finally {
+      await unlock()
+    }
+  }
+
+  async returnToMate(
+    input: ReturnToMateInput,
+    actor: string,
+    options: {
+      notify?: Parameters<JiraWork['notifyCoordinator']>[0]
+      audit?: (cardId: string, type: string, detail: unknown) => Promise<void> | void
+      onChanged?: (card: Issue) => void
+    } = {},
+  ) {
+    const read = (id: string) => this.read(id, true, undefined, false, this.observationRequest, 'return')
+    let id: string
+    try { id = this.id(input.card_id) }
+    catch (error) { return { outcome: 'not-saved' as const, code: 'invalid-work' as const, operation_id: input.operation_id, card_id: input.card_id, message: this.message(error) } }
+    await mkdir(this.root, { recursive: true, mode: 0o700 })
+    const unlock = await acquireLock(join(this.root, 'jira-work-writes.lock'))
+    const key = this.receiptKey(actor, input.operation_id, 'return_to_mate')
+    const signature = digest(JSON.stringify({ kind: 'return_to_mate', card_id: input.card_id, reason: input.reason }))
+    let state: DecisionToolReceiptState | undefined
+    const saveState = async () => { if (state) await this.receipts.putDecisionTool(key, 'return_to_mate', state) }
+    try {
+      const revision = this.accessRevision
+      const evictionRevision = this.issueEvictionRevision
+      const prior = await this.receipts.get(key)
+      if (prior) {
+        if (prior.input !== 'return_to_mate' || prior.decisionTool?.signature !== signature) {
+          return { outcome: 'not-saved' as const, code: 'invalid-work' as const, operation_id: input.operation_id, card_id: input.card_id, message: 'Operation ID was used for another return or different inputs' }
+        }
+        if (prior.decisionTool.outcome) return await this.replayDecisionOutcome(input.card_id, {
+          operation_id: input.operation_id,
+          moved_to_queued: true,
+          owner: prior.decisionTool.owner,
+          reason: input.reason,
+          ...(prior.decisionTool.notification ? { notification: prior.decisionTool.notification } : {}),
+        }, read)
+        state = { ...prior.decisionTool }
+      }
+      const current = await read(id)
+      if (!state) {
+        if (current.status !== 'Decision') throw new JiraWorkInputError('Ticket must be in Decision status to return to mate')
+        const offers = await this.request(`issue/${id}/transitions`)
+        if (!offeredTransition(offers.transitions, 'Answer Decision', 'Queued')) {
+          throw new JiraWorkInputError('Jira does not offer Answer Decision to Queued')
+        }
+        state = {
+          signature,
+          owner: current.owner,
+          when: new Date().toISOString(),
+          transition_dispatched: false,
+          comment_posted: false,
+          notified: false,
+          audited: false,
+        }
+        await saveState()
+      }
+      const note = [
+        `Return to Mate via Tin Star (${actor})`,
+        `At: ${state.when}`,
+        `Operation: ${input.operation_id}`,
+        `Owner: ${state.owner}`,
+        `Reason: ${input.reason}`,
+        `Status: Decision -> Queued (Owner: ${state.owner})`,
+      ].join('\n')
+
+      const saved = await this.runDecisionTransition(current, state, saveState, read)
+      await this.ensureDecisionComment(id, note, state, saveState)
+      if (!state.notified) {
+        state.notification = await this.notifyCoordinator(
+          options.notify, key, actor, saved.owner,
+          `Card returned from Decision to Queued: ${saved.key} (${saved.owner ?? 'Unassigned'})`,
+          [
+            `Card: ${saved.key} (${saved.url})`,
+            `Title: ${saved.name}`,
+            `Owner: ${saved.owner ?? 'Unassigned'}`,
+            `Returned by: ${actor} at ${state.when}`,
+            `Reason: ${input.reason}`,
+            `Status: Decision -> Queued`,
+          ].join('\n'),
+        )
+        state.notified = true
+        await saveState()
+      }
+      if (!state.audited) {
+        const auditDetail = {
+          who: actor,
+          when: state.when,
+          what: {
+            operation_id: input.operation_id,
+            card_id: input.card_id,
+            key: saved.key,
+            owner: saved.owner,
+            reason: input.reason,
+            moved_to_queued: true,
+          },
+        }
+        await options.audit?.(input.card_id, 'decision-returned', auditDetail)
+        state.audited = true
+        await saveState()
+      }
+      if (revision !== this.accessRevision) throw new JiraWorkUnconfirmed('Jira access changed during the operation')
+      await this.confirmSavedIssue(saved, evictionRevision)
+      options.onChanged?.(saved)
+      state.outcome = {}
+      await saveState()
+      return {
+        outcome: 'saved' as const,
+        code: 'confirmed' as const,
+        operation_id: input.operation_id,
+        moved_to_queued: true,
+        owner: saved.owner,
+        reason: input.reason,
+        ...(state.notification ? { notification: state.notification } : {}),
+        card: this.view(saved),
+      }
+    } catch (error) {
+      const dispatched = !!state?.transition_dispatched
+      const result = {
+        outcome: (dispatched ? 'partially-saved' : 'not-saved') as 'partially-saved' | 'not-saved',
+        code: (error instanceof JiraWorkInputError && !dispatched ? 'invalid-work'
+          : dispatched ? 'unconfirmed' : 'jira-unavailable') as 'invalid-work' | 'unconfirmed' | 'jira-unavailable',
+        operation_id: input.operation_id,
+        card_id: input.card_id,
+        message: dispatched ? `Unconfirmed. Check Jira and retry with the same operation_id. ${this.message(error)}` : this.message(error),
+      }
+      return result
+    } finally {
+      await unlock()
+    }
   }
 }

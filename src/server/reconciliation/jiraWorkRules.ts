@@ -12,8 +12,8 @@ type Verb = typeof jiraVerbs[number]
 const work: JiraStatus[] = ['To Do', 'Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release', 'Verify in Prod']
 const active: JiraStatus[] = [...work, 'Decision', 'Waiting For']
 const nonterminal: JiraStatus[] = ['Backlog', ...active]
-const decisionExits = ['To Do', 'Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release'] as const
-const waitExits = [...decisionExits, 'Decision'] as const
+const decisionExits = ['Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release'] as const
+const waitExits = ['To Do', ...decisionExits, 'Decision'] as const
 const dispositionVerbs = ['Park', 'Cancel', 'Stop and Requeue'] as const
 const interruptVerbs = ['Answer Decision', 'Resolve Wait'] as const
 const recovery = ['To Do', 'Queued'] as const
@@ -49,13 +49,20 @@ export const jiraTransitions: Record<Verb, [from: JiraStatus[], to: readonly Jir
 
 const prose = z.string().trim().min(1)
 const multiline = prose.transform(value => value.replace(/\r\n?/g, '\n'))
+const verbatimAnswer = z.string().refine(value => value.trim().length > 0, 'Enter an answer')
 const singleLine = prose.regex(/^[^\r\n]+$/, 'Use one line')
 const nativeId = z.string().regex(/^[1-9]\d*$/)
 const jiraKey = z.string().regex(/^[A-Z][A-Z0-9_]*-[1-9]\d*$/)
 const decisionId = z.string().regex(/^D[1-9]\d*$/)
 const issueType = z.enum(['Task', 'Epic'])
 const operation = z.string().min(1).max(128)
-const question = z.object({ id: decisionId, question: multiline, options: z.array(multiline).optional(), answer: multiline.optional() }).strict()
+const question = z.object({
+  id: decisionId,
+  question: multiline,
+  options: z.array(multiline).optional(),
+  recommendation: multiline.optional(),
+  answer: verbatimAnswer.optional(),
+}).strict()
 export type JiraDecision = z.infer<typeof question>
 const externalBlocker = z.object({
   type: z.enum(['Actor', 'Event']),
@@ -101,25 +108,52 @@ export const jiraLinkSchema = z.object({
   direction: z.enum(['outward', 'inward']).optional(), link_id: nativeId.optional(),
 }).strict()
 
+export const nextDecisionSchema = z.object({}).strict()
+export const answerDecisionToolSchema = z.object({
+  card_id: jiraWorkIdSchema,
+  operation_id: operation,
+  question_id: decisionId,
+  answer: verbatimAnswer,
+  chosen_option: multiline.optional(),
+}).strict()
+export const returnToMateSchema = z.object({
+  card_id: jiraWorkIdSchema,
+  operation_id: operation,
+  reason: singleLine.max(1000),
+}).strict()
+
 export type JiraCreate = z.infer<typeof jiraCreateSchema>
 export type JiraEdit = z.infer<typeof jiraEditSchema>
 export type JiraTransition = z.infer<typeof jiraTransitionSchema>
 export type JiraLink = z.infer<typeof jiraLinkSchema>
+export type AnswerDecisionToolInput = z.infer<typeof answerDecisionToolSchema>
+export type ReturnToMateInput = z.infer<typeof returnToMateSchema>
 export class JiraWorkInputError extends Error {}
 
-const header = /^(D[1-9]\d*) (\[Open\]|\[Answered\]): (.*)$/
+const answeredState = 'Answered(?:(?:\\s|:|-|,|\\()[^\\]\\n]*)?'
+const header = new RegExp(`^(D[1-9]\\d*) \\[(Open|${answeredState})\\]: (.*)$`)
+const decisionBlockSplit = new RegExp(`\\n(?:[ \t]{0,3}\\r?\\n)*(?=D[1-9]\\d* \\[(?:Open|${answeredState})\\]:)`)
+export const decisionHeadingPattern = new RegExp(`^(D[1-9]\\d*) \\[(?:Open|${answeredState})\\]: `, 'gm')
+
 function decisionBlocks(text: string) {
   if (!text.trim()) return []
-  return text.trimEnd().replace(/\r\n/g, '\n').split(/\n(?=D[1-9]\d* \[(?:Open|Answered)\]:)/).map(block => {
-    const [first = '', ...lines] = block.trimEnd().split('\n')
-    const match = header.exec(first)
+  return text.split(decisionBlockSplit).map(block => {
+    const [first = '', ...lines] = block.replace(/(?:\n[ \t]{0,3}\r?)+$/, '').split('\n')
+    const match = header.exec(first.replace(/\r$/, ''))
     if (!match) throw new JiraWorkInputError('Decision Questions must use D1 [Open]: … headers and indented options or answers.')
-    const [, id, state, prompt] = match
+    const [, id, state = '', prompt] = match
+    const isAnswered = state.startsWith('Answered')
+    const headerAnswer = isAnswered ? state.slice('Answered'.length).replace(/^[\s:,-]+/, '').trim() : ''
     const options: string[] = []
+    let recommendation: string | undefined
     let answer: string | undefined
-    let current = { value: prompt ?? '', kind: 'question' }
+    let current: { value: string; kind: 'question' | 'option' | 'recommendation' | 'answer' } = { value: prompt ?? '', kind: 'question' }
     const flush = () => {
       if (current.kind === 'option') options.push(current.value)
+      if (current.kind === 'recommendation') {
+        if (recommendation !== undefined) throw new JiraWorkInputError(`Question ${id} has multiple recommendations`)
+        recommendation = current.value
+      }
       if (current.kind === 'answer') {
         if (answer !== undefined) throw new JiraWorkInputError(`Question ${id} has multiple answers`)
         answer = current.value
@@ -127,25 +161,43 @@ function decisionBlocks(text: string) {
     }
     let questionText = current.value
     for (const line of lines) {
-      const field = /^  (Option|Answer): (.*)$/.exec(line)
+      const field = /^  (Option|Recommendation|Answer): ([^\n]*)$/.exec(line)
       if (field) {
         if (current.kind === 'question') questionText = current.value
         flush()
-        current = { kind: field[1] === 'Option' ? 'option' : 'answer', value: field[2] ?? '' }
-      } else if (line.startsWith('    ')) current.value += '\n' + line.slice(4)
+        const kind = field[1] === 'Option' ? 'option' : field[1] === 'Recommendation' ? 'recommendation' : 'answer'
+        current = { kind, value: kind === 'answer' ? field[2] ?? '' : (field[2] ?? '').replace(/\r$/, '') }
+      } else if (line.startsWith('    ')) current.value += '\n' + (current.kind === 'answer' ? line.slice(4) : line.slice(4).replace(/\r$/, ''))
       else throw new JiraWorkInputError(`Invalid Decision Questions line in ${id}`)
     }
     if (current.kind === 'question') questionText = current.value
     flush()
-    const parsed = question.safeParse({ id, question: questionText, ...(options.length ? { options } : {}), ...(answer === undefined ? {} : { answer }) })
-    if (!parsed.success || (state === '[Answered]') !== (answer !== undefined)) throw new JiraWorkInputError(`Invalid question or answer state in ${id}`)
+    if (isAnswered && answer === undefined && headerAnswer) answer = headerAnswer
+    const parsed = question.safeParse({
+      id,
+      question: questionText,
+      ...(options.length ? { options } : {}),
+      ...(recommendation === undefined ? {} : { recommendation }),
+      ...(answer === undefined ? {} : { answer }),
+    })
+    if (!parsed.success || isAnswered !== (answer !== undefined)) throw new JiraWorkInputError(`Invalid question or answer state in ${id}`)
     return parsed.data
   })
 }
 
+export function extractDecisionRecommendation(item: Pick<JiraDecision, 'question' | 'options' | 'recommendation'>): string | null {
+  if (item.recommendation?.trim()) return item.recommendation.trim()
+  for (const line of item.question.split('\n')) {
+    const match = /^\s*(?:recommendation|recommended)\s*:\s*(.+)$/i.exec(line)
+    if (match?.[1]?.trim()) return match[1].trim()
+  }
+  const marked = (item.options ?? []).find(option => /\((?:recommended(?:\b[^)]*)?)\)|\[(?:recommended(?:\b[^\]]*)?)\]|^\s*recommended\s*:/i.test(option))
+  return marked?.trim() ?? null
+}
+
 export function readJiraDecisions(text: string): JiraDecision[] {
   // Blank separator lines are optional. Continuations within a value are indented.
-  const decisions = decisionBlocks(text.replace(/\r\n/g, '\n').replace(/\n\n+(?=D[1-9]\d* \[)/g, '\n'))
+  const decisions = decisionBlocks(text)
   if (new Set(decisions.map(item => item.id)).size !== decisions.length) throw new JiraWorkInputError('Duplicate Decision question IDs')
   return decisions
 }
@@ -155,7 +207,8 @@ export function formatJiraDecisions(items: JiraDecision[]) {
   return items.map(item => [
     `${item.id} [${item.answer ? 'Answered' : 'Open'}]: ${multiline(item.question)}`,
     ...(item.options ?? []).map(option => `  Option: ${multiline(option)}`),
-    ...(item.answer ? [`  Answer: ${multiline(item.answer)}`] : []),
+    ...(item.recommendation ? [`  Recommendation: ${multiline(item.recommendation)}`] : []),
+    ...(item.answer ? [`  Answer: ${item.answer.replace(/\n/g, '\n    ')}`] : []),
   ].join('\n')).join('\n\n')
 }
 

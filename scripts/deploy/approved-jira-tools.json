@@ -1,4 +1,7 @@
 [
+  "answer_decision",
   "link_work",
+  "next_decision",
+  "return_to_mate",
   "transition_work"
 ]

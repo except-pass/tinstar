@@ -1,5 +1,5 @@
 import type { JiraWork } from './jiraWork'
-import { jiraCreateSchema, jiraEditSchema, jiraLinkSchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, type JiraEdit } from './jiraWorkRules'
+import { answerDecisionToolSchema, jiraCreateSchema, jiraEditSchema, jiraLinkSchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, nextDecisionSchema, returnToMateSchema, type JiraEdit } from './jiraWorkRules'
 import { jiraWorkReadback } from './workReadback'
 import { preparedRecoveryInput, preparedSubmitInput, type PreparedSubmissions } from './preparedSubmissions'
 import { preparedClaimInput, preparedReleaseInput, reviewSessionInput, type PreparedReviews } from './preparedReviews'
@@ -76,6 +76,7 @@ export interface PresentationReaders {
   searchWork?(input: unknown, includeNative?: boolean): Promise<unknown>
   getWork?(input: unknown): Promise<unknown>
   workViews?(): Promise<QueueRead>
+  onWorkChange?(cardId: string): void
   startWork?(input: StartWorkInput, actor: string): Promise<unknown>
   updateWork?(input: UpdateWorkInput, actor: string): Promise<unknown>
   readImplementationContract?(id: string, options: NonNullable<z.infer<typeof getWorkSchema>['implementation_contract']>): Promise<unknown>
@@ -275,6 +276,11 @@ export class ReconciliationMcp {
       description: 'Create a ticket in Jira TSW. Jira is the only creation target. Supply a name and operation_id. Task is the default. Epic, description and Owner are optional. Jira confirms Backlog on creation.',
       inputSchema: jiraCreateSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     }, async input => result(jiraWorkReadback(await jira?.create(input, actor) ?? { outcome: 'not-saved', code: 'unavailable', message: 'Jira work creation is not configured' })))
+    const decisionWriteOptions = {
+      notify: this.deliverWatchdogFinding,
+      audit: (cardId: string, type: string, detail: unknown) => this.leases.writeStorage(db => this.leases.auditInStorage(db, cardId, type, detail)),
+      onChanged: (card: { id: string }) => this.readers.onWorkChange?.(card.id),
+    }
     catalog.registerTool('update_work', { description: (jira ? 'For native Jira use kind:jira_edit with an exact ticket ID and operation_id. Edit description, Owner or Assignee (assignable Jira display name), add D1-style questions, answer them by ID, set or clear one typed external blocker, set next_check_in (YYYY-MM-DD, today or later) while in Waiting For, or append a note. Use transition_work for status and link_work for Jira links. ' : '') + 'Shared workflow operation: submit_for_review requires deployed SHA/receipt, canonical PR/card links, live proof and scope; accept_review/request_review_changes explicitly record owner feedback. Review retries reconcile durable receipts and preserve feedback. Other operations: close_worker explicitly removes one exact First Mate home/task/spawn declaration with done/failed/absent/cancelled disposition and evidence, preserving siblings and card status; release_wait adds awaited PR URLs to a Waiting for Prod Release card without converting it to generic Waiting For. edit ordinary properties/brief/acceptance or note; assign/handoff; evidence-backed checkpoint (provisional or owner-confirmed); wait requires type (Actor/Event/Work), id, dependency, unblocks_when, follow_up_by and future next_check_in and rejects worker pickup, queue position and a check-in date alone. Supply replace_wait with the exact current entry to replace; withdraw_decision retires an exact open card-native request_id with a reason. supersede_decision also records replacement {request_id,question,requested_from,options?} with a fresh ID in the same audit note; request/answer a specific decision with declared next owner/status (source_request binds an exact First Mate home/task/id/kind; its answer is delivered through the existing receipt bridge and remains pending until acknowledgment plus source closure); complete/park with supported disposition. In Progress requires worker evidence, other asks/history survive. Returns exact saved fields and partial results. Retry identical operation_id/input; no scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: updateSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async (input: UpdateWorkInput | JiraEdit) => {
       if (input.kind === 'jira_edit') return result(jiraWorkReadback(await jira?.edit(input, actor) ?? { outcome: 'not-saved', code: 'unavailable' }))
       return result(await cardCall(input, async clean => await this.readers.updateWork?.(clean, actor)) ?? { outcome: 'not-saved', code: 'unavailable' })
@@ -290,6 +296,18 @@ export class ReconciliationMcp {
         description: 'Add a native Jira issue link from the ticket to a visible target key, including across projects. Inward Blocks means this ticket is blocked by the target. Remove a link by the exact ID returned by get_work. Retry the same operation ID and inputs.',
         inputSchema: jiraLinkSchema, annotations: { ...writeAnnotations, destructiveHint: true },
       }, async input => result(jiraWorkReadback(await jira.link(input, actor))))
+      catalog.registerTool('next_decision', {
+        description: 'Return the next card in Decision status on the configured Jira work board with its open D-questions, options, recommendation, and card link. Cards without readable open questions include a flag and can be returned. No UI window or prepared packet required.',
+        inputSchema: nextDecisionSchema, annotations: readAnnotations,
+      }, async () => result(await jira.nextDecision()))
+      catalog.registerTool('answer_decision', {
+        description: 'Record the owner answer and optional chosen option for one D-question on a Decision card, log the audit entry, move the card from Decision to Queued with the same Owner once all D-questions are answered, and notify the owning agent. Retry with the same operation_id for idempotency.',
+        inputSchema: answerDecisionToolSchema, annotations: { ...writeAnnotations, destructiveHint: false },
+      }, async input => result(jiraWorkReadback(await jira.answerDecision(input, actor, decisionWriteOptions))))
+      catalog.registerTool('return_to_mate', {
+        description: 'Return a misfiled Decision card back to Queued for the same Owner with a one-line reason, log the return in Tin Star audit, and notify the owning agent. Retry with the same operation_id for idempotency.',
+        inputSchema: returnToMateSchema, annotations: { ...writeAnnotations, destructiveHint: false },
+      }, async input => result(jiraWorkReadback(await jira.returnToMate(input, actor, decisionWriteOptions))))
     }
     catalog.registerTool('list_ui_sessions', { description: 'List authorized tabs with copyable session_code, owner designation, route, surface, rendered time, selection and visibility. Match the code the user sees or their designated tab; never guess by last_seen. Multiple undesignated tabs are ambiguous.', inputSchema: {}, annotations: readAnnotations }, async () => result({ sessions: this.sessions.list(), targeting: this.sessions.resolve() }))
     catalog.registerTool('get_scene', { description: 'Read this window’s applied arrangement, selection, filters, expansion and source freshness.', inputSchema: { scene_id: z.string().uuid().optional(), session_code: z.string().regex(/^[a-fA-F0-9]{6}$/).optional() }, annotations: readAnnotations }, async input => {

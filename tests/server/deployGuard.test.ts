@@ -147,8 +147,8 @@ exec '${process.execPath.replaceAll("'", "'\\''")}' "$@"
 describe('floor deploy executable', () => {
   it.each([false, true])('accepts the default Jira catalog with check-only=%s', async checkOnly => {
     const { run, setFacadeCatalog, setCatalog, setDeployedSha } = await fixture()
-    const { base } = await loadApprovedTools(undefined)
-    const catalog = [...base, 'link_work', 'transition_work'].map(name => ({ ...sceneTool, name }))
+    const { base, jiraTools } = await loadApprovedTools(undefined)
+    const catalog = [...base, ...jiraTools].map(name => ({ ...sceneTool, name }))
     setFacadeCatalog(catalog)
     setCatalog(catalog)
     setDeployedSha(head)
@@ -550,7 +550,7 @@ it.each([false, true])('checks the real facade catalog with Jira work enabled=%s
   const { root: fixtureRoot, base, setCatalog } = await fixture()
   const policy = await loadApprovedTools(undefined)
   const catalog = await toolsList(facadeUrl, caller)
-  const expected = jiraEnabled ? [...policy.base, 'link_work', 'transition_work'] : policy.base
+  const expected = jiraEnabled ? [...policy.base, ...policy.jiraTools] : policy.base
   expect(catalog.map(tool => tool.name).sort()).toEqual([...expected].sort())
   setCatalog(catalog)
   await expect(mcpSmoke({ facadeUrl, targetUrl: base + '/target', healthBase: base,

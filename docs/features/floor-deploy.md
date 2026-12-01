@@ -92,7 +92,7 @@ neither restart nor target a shim. Legacy installations can explicitly set
 
 Normal deploys and `--check-only` use the same caller scope contract. By default,
 the facade must expose exactly the [base catalog](../../scripts/deploy/approved-tools.json)
-or the base catalog plus both tools in the [Jira supplement](../../scripts/deploy/approved-jira-tools.json).
+or the base catalog plus the full [Jira supplement](../../scripts/deploy/approved-jira-tools.json).
 Setting `TINSTAR_APPROVED_TOOLS_FILE` requires an exact match to that file alone.
 Missing, unexpected or duplicate tools fail the smoke because they can break
 ChatGPT's expected tools or expose tools outside the approved scope.

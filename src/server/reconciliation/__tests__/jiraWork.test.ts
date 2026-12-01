@@ -774,7 +774,7 @@ it('redacts complete visible Jira URLs before expanding link destinations', () =
 
 it('shows native Jira Decisions and preserves existing Will waits in browser and MCP views', async () => {
   const f = await fixture(config.projectId)
-  const { call, sources } = await f.connect()
+  const { call, client, sources } = await f.connect()
   const owner = new IncomingMessage(new Socket())
   sources.authorizePulls = async request => request === owner
   const token = 'ATATT' + 'a'.repeat(24)
@@ -793,6 +793,7 @@ it('shows native Jira Decisions and preserves existing Will waits in browser and
   const visibleSamplePrefix = `${visibleSampleUrl}&X-Amz-Sig`
   const sampleDisplay = `${sampleUrl} and ${visibleSampleUrl} (${sampleUrl})`
   const decision = f.make('80101', 'WORK-101', config.projectId, { status: { name: 'Decision' },
+    description: jiraText('Upload the sample and verify it.'),
     [config.fields.decisions]: { type: 'doc', version: 1, content: [
       { type: 'paragraph', content: [
         { type: 'text', text: 'D1 [Open]: ' },
@@ -859,8 +860,12 @@ it('shows native Jira Decisions and preserves existing Will waits in browser and
   const card_id = `jira:sample.atlassian.net:${config.projectId}:${decision.id}`
   expect(await call('update_work', { card_id, operation_id: 'assign-linked-decision', kind: 'jira_edit', owner: 'Avery' }))
     .toMatchObject({ outcome: 'saved' })
-  expect(await call('transition_work', { card_id, operation_id: 'resolve-linked-decision', verb: 'Answer Decision', to: 'To Do' }))
-    .toMatchObject({ outcome: 'saved', card: { status: 'To Do' } })
+  expect((await client.callTool({
+    name: 'transition_work',
+    arguments: { card_id, operation_id: 'resolve-linked-decision-todo', verb: 'Answer Decision', to: 'To Do' },
+  })).isError).toBe(true)
+  expect(await call('transition_work', { card_id, operation_id: 'resolve-linked-decision', verb: 'Answer Decision', to: 'Queued' }))
+    .toMatchObject({ outcome: 'saved', card: { status: 'Queued' } })
   expect(await groupedDecisions()).toEqual([])
   expect((await sources.queueDisplay()).needsWill).toEqual([])
 })
@@ -4071,13 +4076,16 @@ it('scopes transition revisions and disposition to their supported paths', async
     expect(JSON.stringify(result.content)).toContain('Revision arguments')
   }
   for (const verb of ['Answer Decision', 'Resolve Wait']) {
-    for (const to of ['Backlog', 'Waiting For']) {
+    const allowed = ['Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release', 'Verify in Prod']
+    if (verb === 'Resolve Wait') allowed.push('To Do', 'Decision')
+    const forbidden = ['Backlog', 'Waiting For', ...(verb === 'Answer Decision' ? ['To Do', 'Decision'] : [])]
+    for (const to of forbidden) {
       const args = { card_id, operation_id: 'interrupt', verb, to }
       expect(validate(args)).toBe(false)
       expect((await client.callTool({ name: 'transition_work', arguments: args })).isError).toBe(true)
     }
-    for (const to of ['To Do', 'Queued', 'In Progress', 'Ready for Review', 'Decision', 'Waiting for Prod Release', 'Verify in Prod']) {
-      expect(validate({ card_id, operation_id: 'interrupt', verb, to })).toBe(to !== 'Decision' || verb === 'Resolve Wait')
+    for (const to of allowed) {
+      expect(validate({ card_id, operation_id: 'interrupt', verb, to })).toBe(true)
     }
   }
   for (const verb of jiraVerbs) {
