@@ -1,8 +1,8 @@
 # Coordinator-side worker-link writer design
 
-This is the historical Notion worker-link writer design. The Notion coordinator
-CLI path is retired. `npm run worker-links:adapter` now runs only
-[First Mate status sync for Jira](features/jira-work.md#first-mate-status-sync).
+This is the historical Notion worker-link writer design. See the
+[coordinator adapter documentation](notion-worker-links.md#coordinator-adapter)
+for current CLI availability.
 
 ## Approved dispatch provenance
 

@@ -122,8 +122,11 @@ npm run --silent worker-links:adapter -- --config-home DIR --audit-file FILE --c
 
 For the existing scheduled adapter, use `--tsw --apply --max-cards N` after pilot readback and replay. Apply accepts an integer limit from 1 to 5. Keep the audit and its adjacent `.tsw-state.json` checkpoint across invocations and preserve the coordinator's Jira receipts in its config root. Each confirmed step records the Jira history position and includes its audit evidence in the private audit file. The coordinator moves forward from the current Jira status. The operation ID includes the current Jira status and its recorded history version. The checkpoint suppresses replay of recently applied events after an intervening owner move, including reopening a completed card. The coordinator reads back an uncertain dispatch and can retry an unapplied step once with a derived attempt ID. After a definitive rejection, a later pass can replan the step with a derived attempt ID. The coordinator audits each attempt and records `rejected-cap-reached` at the three-attempt step limit. When readback confirms a transition landed with a missing note, the coordinator can continue the workflow and queues the note for repair under the persisted operation ID. Each apply pass selects up to `--max-cards` eligible repair records, oldest first, using an allowance separate from forward writes. Repair checks for the original note before posting. Each dispatched repair POST counts toward the three-attempt cap, including an unconfirmed POST. A failure before dispatch leaves the attempt count unchanged. The audit records successful repair or abandonment. If the issue identity has changed, or the pre-POST check finds the issue Canceled, the repair is abandoned. The adapter is Jira-only. An unfiltered apply requires `--tsw` so an ordinary invocation stays report-only.
 
-The coordinator moves work to In Progress or Ready for Review. A merge by itself
-does not move the card. Review uses the current worker's exact-head PR evidence.
+The coordinator moves work to In Progress or Ready for Review. Decision,
+Waiting For, acceptance and release transitions remain part of the Jira
+workflow described above. When the adapter encounters those steps in older
+checkpoints, it retires undispatched steps and uses readback for dispatched
+steps. A merge by itself does not move the card.
 
 The card owner runs acceptance and release through the existing Jira workflow.
 For ordinary work, the owner uses Accept Final after review. For release-bound

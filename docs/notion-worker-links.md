@@ -371,6 +371,12 @@ generation differences remain conflicts requiring coordinator continuity
 evidence.
 
 `dispatchProvenance.status` becomes `collected` for homes publishing markers.
+
+The Notion coordinator CLI path is retired. See
+[First Mate status sync](features/jira-work.md#first-mate-status-sync) for
+current adapter invocations. The following Notion proposal and write protocol
+describes the former implementation.
+
 An eligible proposal requires a fresh complete home, operational exact worker
 identity, complete current Notion coverage, an operational card on the configured
 board, readable declarations and no competing worker declaration/reference.
@@ -389,11 +395,6 @@ exact dispatch evidence proves the links. Fully read blank properties can also
 be initialized by explicit apply.
 Changed generation and duplicate attempts require investigation, never an
 automatic anchor refresh. Existing confirmed links need no write.
-
-The Notion coordinator CLI path is retired. The current `worker-links:adapter`
-command only reconciles Jira work. See [First Mate status sync](features/jira-work.md#first-mate-status-sync)
-for current invocations. The write and readback protocol below documents the
-former Notion implementation.
 
 Each card is reread with its entire paginated property before merging. The
 adapter writes only `First Mate tasks`, then reads the full record back and
