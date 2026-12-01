@@ -5,6 +5,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { randomUUID } from 'node:crypto'
@@ -122,9 +123,16 @@ interface MarkerReplacementOps {
   createMarker: (dir: string) => boolean
 }
 
-const markerReplacementOps: MarkerReplacementOps = {
-  removeMarker: dir => rmSync(dir, { recursive: true, force: true }),
-  createMarker: tryCreateMarker,
+function retireMarker(dir: string): void {
+  const retiredDir = `${dir}.retired-${randomUUID()}`
+  try {
+    renameSync(dir, retiredDir)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+  // The lock is detached. Cleanup can only affect this retired generation.
+  try { rmSync(retiredDir, { recursive: true, force: true }) } catch { /* retired dirs are not locks */ }
 }
 
 interface MarkerReplacementOutcome {
@@ -291,7 +299,7 @@ function replaceMarker(
   }
   if (!recoveryClaim) return { replaced: false }
 
-  const removeMarker = ops.removeMarker ?? markerReplacementOps.removeMarker
+  const removeMarker = ops.removeMarker ?? retireMarker
   const createMarker = ops.createMarker
   let removeError: unknown
   let createError: unknown
@@ -306,9 +314,19 @@ function replaceMarker(
     if (!claimStillOwned) {
       contentionDetail = 'recovery claim was displaced before the stale-owner check'
     }
-    const primaryStillStale = claimStillOwned && !isOwnerAlive(dir, deps)
-    if (primaryStillStale) {
-      try { removeMarker(dir) } catch (error) { removeError = error }
+    const observedMarker = claimStillOwned ? statSync(dir, { throwIfNoEntry: false }) : undefined
+    const observedOwner = observedMarker ? readOwnerRecord(dir)?.raw : undefined
+    const currentMarker = observedMarker && !isOwnerAlive(dir, deps)
+      ? statSync(dir, { throwIfNoEntry: false })
+      : undefined
+    const primaryStillStale = observedMarker && currentMarker
+      && currentMarker.dev === observedMarker.dev
+      && currentMarker.ino === observedMarker.ino
+      && readOwnerRecord(dir)?.raw === observedOwner
+    if (claimStillOwned && (!observedMarker || primaryStillStale)) {
+      if (primaryStillStale) {
+        try { removeMarker(dir) } catch (error) { removeError = error }
+      }
       if (recoveryClaimIsOwned(recoveryClaim)) {
         try {
           if (createMarker) {
@@ -384,7 +402,7 @@ function stealLock(
 
 function removeReleasedMarker(
   dir: string,
-  removeMarker: (dir: string) => void = markerReplacementOps.removeMarker,
+  removeMarker: (dir: string) => void = dir => rmSync(dir, { recursive: true, force: true }),
 ): void {
   try {
     removeMarker(dir)
@@ -407,7 +425,7 @@ function makeRelease(
       claimReleased = true
     }
     if (!primaryReleased) {
-      removeReleasedMarker(dir, deps.releaseMarker)
+      removeReleasedMarker(dir, deps.releaseMarker ?? retireMarker)
       primaryReleased = true
     }
   }

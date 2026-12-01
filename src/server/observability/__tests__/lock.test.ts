@@ -54,6 +54,26 @@ describe('observability lock', () => {
     await r2()
   })
 
+  it('preserves a successor installed during a stale-owner probe', async () => {
+    const path = join(tmp, 'o.lock')
+    const release = await acquireLock(path)
+    let successor: ReturnType<typeof tryAcquireLock> | undefined
+    const probe = vi.fn()
+      .mockReturnValueOnce({ state: 'gone' })
+      .mockImplementationOnce(() => {
+        void release()
+        successor = tryAcquireLock(path)
+        return { state: 'gone' }
+      })
+
+    const contender = await tryAcquireLock(path, { probeProcessLiveness: probe })
+    const releaseSuccessor = await successor
+    expect(contender).toBeNull()
+    expect(releaseSuccessor).toBeTypeOf('function')
+    expect(await tryAcquireLock(path)).toBeNull()
+    await releaseSuccessor!()
+  })
+
   it('steals a stale lock left by a dead process', async () => {
     const dir = join(tmp, 'o.lock.mark')
     mkdirSync(dir)
