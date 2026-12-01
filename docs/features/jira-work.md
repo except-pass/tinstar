@@ -130,7 +130,7 @@ The main path is Backlog → To Do → Queued → In Progress. Review and releas
 
 See the [Desk queue](reconciliation-queue.md#source-limits-and-prerequisites) for Jira owner requests and the [admin-merge handoff](../pr-actions.md#send-selected-prs-to-clawson-for-admin-merge) for Pulls and Ask. Clawson can use `jira_edit` to comment and return Owner to Firstmate or the requesting mate.
 
-Before entering Queued, provide an owner, instructions and a clear success condition, with any primary blocker resolved. A native Blocks link stays in place when Jira confirms the prerequisite is Done. Start rechecks instructions and blockers, including blockers staged before Block. Return a Queued ticket to To Do before clearing its instructions. Tin Star checks the declared evidence and Jira readback. Jira remains the place to inspect the underlying work and its history.
+Before entering Queued, provide an owner, instructions and a clear success condition, with any primary blocker resolved. For manual Queue and Start through Tin Star, keep the native Blocks link in place when Jira confirms the prerequisite is Done. Start rechecks instructions and blockers, including blockers staged before Block. Return a Queued ticket to To Do before clearing its instructions. Tin Star checks the declared evidence and Jira readback. Jira remains the place to inspect the underlying work and its history.
 
 ### Answer Decision
 
@@ -156,23 +156,30 @@ Tin Star captures the Jira history position before dispatch. It verifies that th
 ### Prioritized follow-ons
 
 The scheduled status sync also looks for To Do tickets with an inward Blocks
-link. It queues a prepared successor when a fresh read confirms the single
-prerequisite is Done in Jira, including a readable prerequisite in another project. It rechecks the
-successor's status, owner, instructions, decision questions and blockers before
-calling Jira's source-status-specific Queue transition. The apply limit is
-shared with worker status sync. The next pass can discover a link added after
+link. It queues a prepared successor when fresh Jira evidence confirms the
+single prerequisite is Done, subject to the cross-project access policy above.
+It rechecks the successor's status, owner, instructions, decision questions
+and blockers before calling Jira's source-status-specific Queue transition.
+The apply limit is shared with worker status sync. The next pass can discover a link added after
 completion and recover from a missed observation. An owner who returns an
 automatically queued ticket to To Do can queue it again manually. Automatic
 Queue can run again after a new Done transition while the successor is To Do.
 
-`get_work` shows `prerequisite` with the link, current
-status and any withholding reason. A missing, unreadable or conflicting
-target remains unresolved. The Queue transition records the predecessor,
-time and operation ID on the native issue as `follow_on` and in the
-coordinator audit. The existing First Mate inbox bridge checks the live
-prerequisite and Queue cycle before offering the receipt. Confirmed delivery means
-the inbox notice was announced. First Mate records worker acceptance and
-execution separately.
+`get_work` shows `prerequisite` with the links, current status and evidence
+reason, and `follow_on_hold` with any hold identified from the card and
+prerequisite readback.
+A missing, unreadable or conflicting target remains unresolved. An automatic
+Queue stores a receipt in the native Jira issue property `tinstar.work.follow-on`.
+The `follow_on` readback shows the operation ID, Queue time, predecessor key
+and link ID. The coordinator audit records the operation ID and the
+prerequisite evidence used to Queue.
+
+The First Mate inbox bridge rechecks the live prerequisite and Queue cycle
+before offering pickup. Unreadable pickup evidence holds the affected card and
+logs a warning while preserving board coverage. Confirmed delivery means the
+inbox notice was announced. The status coordinator can Start an automatically
+queued follow-on with its link intact when it verifies the pickup cycle and
+observes current execution for the linked worker attempt.
 
 ### Owner review merge notes
 
@@ -206,7 +213,7 @@ review note or submitting the ticket, the coordinator checks the current
 Jira instruction and holds the write if it encounters an intervening
 instruction.
 
-Configure Jira work mode for project 10639 on the coordinator's existing config root. In addition to the [Jira work permissions](#private-server-configuration), the coordinator’s service account needs access to TSW issue history. The adapter uses the shared Jira workflow and audits missing snapshots, skipped issues, and mutation readback. It preserves terminal statuses and existing blockers. The coordinator preserves a different Jira Assignee and holds review after an intervening Assignee change unless the issue is already assigned to the configured reviewer. It also preserves a move back to preparation for the observed worker attempt. If Jira history records that the Owner set by a confirmed Start was cleared, the coordinator holds further writes for that attempt while Owner stays empty.
+Configure Jira work mode for project 10639 on the coordinator's existing config root. In addition to the [Jira work permissions](#private-server-configuration), the coordinator’s service account needs access to TSW issue history. The adapter uses the shared Jira workflow and audits missing snapshots, skipped issues, and mutation readback. It preserves terminal statuses and respects the blocker rules above. The coordinator preserves a different Jira Assignee and holds review after an intervening Assignee change unless the issue is already assigned to the configured reviewer. It also preserves a move back to preparation for the observed worker attempt. If Jira history records that the Owner set by a confirmed Start was cleared, the coordinator holds further writes for that attempt while Owner stays empty.
 
 Use one report-only and one apply invocation for an exact Jira card during a pilot. Confirm the report's source status, target and named transitions, then check the Jira and audit readback after apply.
 

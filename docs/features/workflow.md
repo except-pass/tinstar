@@ -347,8 +347,9 @@ changes become contextual updates. Nearby changes by one actor coalesce for ten
 seconds in batches of up to twenty cards. An offered notice retains its inbox
 request ID, and failed wakes retry that same note. A pickup that is no longer
 eligible is removed from a pending batch; remaining items retain that identity.
+See [prioritized follow-ons](jira-work.md#prioritized-follow-ons) for automatic Jira pickup.
 
-The safety scan queries only Owner Firstmate and Queued/In Progress/Waiting For,
+The regular safety scan queries Owner Firstmate and Queued/In Progress/Waiting For,
 roughly once per minute on the existing callback. It does not require historical
 coverage or body reads. Changed active cards fetch bounded shared details on
 demand for available comments/authors and body section changes. Property/body
