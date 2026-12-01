@@ -31,11 +31,26 @@ const nativeId = (id: unknown): id is string => typeof id === 'string' && /^[1-9
 const checkInDay = new Intl.DateTimeFormat('en-CA', { timeZone: CHECK_IN_ZONE, dateStyle: 'short' })
 const property = (id: string | null, type: string, value: unknown) => ({ id, type, value, hasMore: false })
 const reviewStatus = 'Ready for Review'
+export const tswReviewer = 'William Gathright'
+type MergeInstruction = NonNullable<ReturnType<typeof mergePublication>> & { comment: string; createdAt: number; coordinator: boolean }
+export const newerMergeInstruction = (candidate: MergeInstruction, current?: MergeInstruction) =>
+  !current || candidate.createdAt > current.createdAt ||
+  candidate.createdAt === current.createdAt && BigInt(candidate.comment) > BigInt(current.comment)
+export function latestMergeInstruction(instructions: MergeInstruction[]) {
+  const coordinatorHeads = new Set(instructions.filter(note => note.coordinator && note.head)
+    .map(note => JSON.stringify([note.id, note.head])))
+  let latest: MergeInstruction | undefined
+  for (const note of instructions) {
+    if (!note.coordinator && note.head && coordinatorHeads.has(JSON.stringify([note.id, note.head]))) continue
+    if (newerMergeInstruction(note, latest)) latest = note
+  }
+  return latest
+}
 type OwnerIssue = {
   id: string; key: string; url: string
   decisions: ReturnType<typeof readJiraDecisions>
   reviewAssigned: boolean
-  merges: Array<NonNullable<ReturnType<typeof mergePublication>> & { comment: string; createdAt: number; coordinator?: boolean }>
+  merges: MergeInstruction[]
   notesUnavailable?: boolean
   reviewAfter?: number
   readComments?: Set<string>
@@ -377,11 +392,15 @@ export class JiraWork extends JiraClient {
   }
 
   private async readOwnerRequests() {
+    const reviewer = await this.assignableAccount({ project: this.config.projectId }, tswReviewer, AbortSignal.timeout(4_000))
+      .then(account => account ?? undefined, () => undefined)
     const signal = AbortSignal.timeout(12_000)
     const issues = new Map<string, OwnerIssue>()
     const decisions = this.config.fields.decisions
-    const jql = `project = ${this.config.projectId} AND status NOT IN (Done, Canceled) AND (cf[${decisions.slice('customfield_'.length)}] IS NOT EMPTY OR status = "${reviewStatus}") ORDER BY id`
+    const recovery = reviewer ? ` OR (status = "In Progress" AND assignee = ${JSON.stringify(reviewer)})` : ''
+    const jql = `project = ${this.config.projectId} AND status NOT IN (Done, Canceled) AND (cf[${decisions.slice('customfield_'.length)}] IS NOT EMPTY OR status = "${reviewStatus}"${recovery}) ORDER BY id`
     const fields = ['project', 'status', 'assignee', decisions]
+    const noteCandidates = new Set<string>()
     const cursors = new Set<string>()
     let nextPageToken: string | undefined, last = false
     for (let page = 0; page < 10 && !last; page++) {
@@ -395,10 +414,15 @@ export class JiraWork extends JiraClient {
             throw new Error('Jira search did not confirm issue identity, project and request fields')
           }
           if (['Done', 'Canceled'].includes(f.status.name)) continue
+          const reviewAssigned = f.status.name === reviewStatus && f.assignee?.displayName === tswReviewer &&
+            !!f.assignee?.accountId && (!reviewer || f.assignee.accountId === reviewer) && f.assignee.active !== false
           const issue: OwnerIssue = { id: this.qualified(raw.id), key: raw.key, url: `${this.config.url}/browse/${raw.key}`,
-            decisions: [], merges: [],
-            // Matches the native assignee used by the TSW status coordinator.
-            reviewAssigned: f.status.name === reviewStatus && f.assignee?.displayName === 'William Gathright' && !!f.assignee?.accountId && f.assignee.active !== false }
+            decisions: [], merges: [], reviewAssigned }
+          if (reviewAssigned || f.status.name === 'In Progress' && reviewer && f.assignee?.accountId === reviewer && f.assignee.active !== false) {
+            noteCandidates.add(raw.id)
+          } else if (f.status.name === 'In Progress' && reviewer === undefined) {
+            issue.notesUnavailable = true
+          }
           try { issue.decisions = readJiraDecisions(text(f[decisions])).filter(item => item.answer === undefined) }
           catch { issue.warning = 'Decision Questions could not be read.' }
           issues.set(raw.id, issue)
@@ -414,7 +438,7 @@ export class JiraWork extends JiraClient {
         break
       }
     }
-    const candidates = [...issues].filter(([, issue]) => issue.reviewAssigned)
+    const candidates = [...issues].filter(([id]) => noteCandidates.has(id))
     const start = candidates.findIndex(([id]) => id === this.reviewHistoryCursor) + 1
     const reviews = [...candidates.slice(start), ...candidates.slice(0, start)]
     let serviceAccount: Promise<string> | undefined
@@ -446,14 +470,7 @@ export class JiraWork extends JiraClient {
               seen.add(note.id)
               if (createdAt <= after) reachedPreviousCycle = true
               if (!note.body || createdAt <= after) continue
-              for (const line of note.body.split(/\r?\n/)) {
-                const pull = mergePublication(line, true)
-                if (pull) {
-                  const coordinator = !!pull.head && !!note.author_id && coordinatorReviewNote(note.body) &&
-                    note.author_id === await (serviceAccount ??= this.serviceAccountId(signal))
-                  issue.merges.push({ ...pull, comment: note.id, createdAt, coordinator })
-                }
-              }
+              issue.merges.push(...await this.mergeInstructions(note, createdAt, () => serviceAccount ??= this.serviceAccountId(signal)))
             }
             if (shifted) throw new Error('Jira comment history shifted between pages')
             const end = startAt + notes.comments.length
@@ -469,7 +486,7 @@ export class JiraWork extends JiraClient {
         }
       }))
     }
-    return { observedAt: new Date().toISOString(), coverage: last ? 'complete' as const : 'partial' as const, data: [...issues.values()] }
+    return { observedAt: new Date().toISOString(), coverage: last && reviewer ? 'complete' as const : 'partial' as const, data: [...issues.values()] }
   }
 
   async get(cardId: string, details: boolean) {
@@ -952,7 +969,11 @@ export class JiraWork extends JiraClient {
   async findAssignableAccount(cardId: string, name: string) {
     const id = this.id(cardId)
     await this.checkProject(id)
-    const users = await this.request(`user/assignable/search?${new URLSearchParams({ issueId: id, query: name, maxResults: '1000' })}`)
+    return this.assignableAccount({ issueId: id }, name)
+  }
+
+  private async assignableAccount(scope: { issueId: string } | { project: string }, name: string, signal?: AbortSignal) {
+    const users = await this.request(`user/assignable/search?${new URLSearchParams({ ...scope, query: name, maxResults: '1000' })}`, 'GET', undefined, signal)
     if (!Array.isArray(users)) throw new Error('Incomplete Jira assignee search')
     const eligible = users.filter(user => user.active === true && typeof user.accountId === 'string' && user.accountId &&
       typeof user.displayName === 'string')
@@ -1033,28 +1054,33 @@ export class JiraWork extends JiraClient {
     return result
   }
 
-  async tswReviewNote(cardId: string, pull: string) {
+  private async mergeInstructions(note: Awaited<ReturnType<JiraWork['notes']>>['comments'][number], createdAt: number, serviceAccount: () => Promise<string>) {
+    if (!note.body) return []
+    const lines = note.body.split(/\r?\n/)
+    const coordinator = !!note.author_id && coordinatorReviewNote(note.body) && note.author_id === await serviceAccount()
+    return (coordinator ? lines.slice(0, 1) : lines).flatMap(line => {
+      const request = mergePublication(line, true)
+      return request ? [{ ...request, comment: note.id, createdAt, coordinator: coordinator && !request.conditional }] : []
+    })
+  }
+
+  async tswReviewNote(cardId: string, pull: string): Promise<{ current: string | null | undefined; heads: Set<string>; interveningInstruction?: boolean; comment?: string }> {
     const id = this.id(cardId)
     const signal = AbortSignal.timeout(12_000)
     await this.checkProject(id, signal)
     const after = await this.previousReviewExit(id, signal)
-    const account = await this.serviceAccountId(signal)
-    const heads = new Set<string>()
-    let legacy = false
-    let newest: { head: string; createdAt: number; id: string } | undefined
+    let account: Promise<string> | undefined
+    const instructions: MergeInstruction[] = []
     for await (const comment of this.recentNotes(id, signal)) {
-      const body = comment.body
       const createdAt = Date.parse(comment.created_at)
-      if (!body || comment.author_id !== account || !nativeId(comment.id) || !(createdAt > after) || !coordinatorReviewNote(body)) continue
-      const request = mergePublication(body.split('\n', 1)[0]!, true)
-      if (request?.url !== pull || request.conditional) continue
-      if (!request.head) { legacy = true; continue }
-      heads.add(request.head)
-      if (!newest || createdAt > newest.createdAt || createdAt === newest.createdAt && BigInt(comment.id) > BigInt(newest.id)) {
-        newest = { head: request.head, createdAt, id: comment.id }
-      }
+      if (!comment.body || !nativeId(comment.id) || !(createdAt > after)) continue
+      instructions.push(...await this.mergeInstructions(comment, createdAt, () => account ??= this.serviceAccountId(signal)))
     }
-    return { current: newest?.head ?? (legacy ? null : undefined), heads }
+    const latest = latestMergeInstruction(instructions)
+    const heads = new Set(instructions.flatMap(note => note.coordinator && note.url === pull && note.head ? [note.head] : []))
+    return latest && (!latest.coordinator || latest.url !== pull)
+      ? { current: undefined, heads, interveningInstruction: true, comment: latest.comment }
+      : { current: latest?.head, heads, comment: latest?.comment }
   }
 
   private async *recentNotes(id: string, signal: AbortSignal) {

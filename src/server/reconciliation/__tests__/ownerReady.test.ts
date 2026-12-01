@@ -15,7 +15,6 @@ import { DomainReadTools } from '../domainReads'
 import { ReconciliationMcp } from '../mcp'
 import { authorizePrReadGrant } from '../prReadGrant'
 import { mergePublication, readyHeadPublication } from '../ownerRequestEvidence'
-import { verifyOwnerMerges } from '../ownerReady'
 import { releasePull } from '../../../shared/pullIdentity'
 import { NotionApi } from '../notionApi'
 import { SceneReconciler } from '../scene'
@@ -105,6 +104,7 @@ it('keeps one current owner bundle per repo during Main downtime and reconciles 
         : { issues: tickets.slice(0, 3), isLast: false, nextPageToken: 'next-issues' })
     }
     if (init?.method && init.method !== 'GET') sourceWrites.push(`${init.method} ${path}`)
+    if (path.endsWith('/user/assignable/search')) return Response.json([{ displayName: 'William Gathright', accountId: 'fixture-will', active: true }])
     if (path.endsWith('/myself')) return Response.json({ accountId: 'fixture-service' })
     if (path === '/v1/comments') {
       if (boardHistoryUnavailable) return new Response(null, { status: 503 })
@@ -338,6 +338,11 @@ it('keeps one current owner bundle per repo during Main downtime and reconciles 
     })
 
     tickets.push(issue('16'))
+    comments.set('16', [{ ...entry(moving, '', '30', '2026-11-23T14:00:00Z'), body: `Will: merge ${moving} after rollout` }])
+    expect(merge((await (await browse()).json()).data, moving)).toMatchObject({
+      requestedHeads: [changed], unverifiedRequest: false, live: { state: 'ready' },
+      sources: expect.arrayContaining([expect.objectContaining({ url: expect.stringContaining('focusedCommentId=30'), superseded: true })]),
+    })
     comments.set('16', [entry(moving, original, '30', '2026-11-23T11:00:00Z')])
     await browse()
     olderJiraHistoryUnavailable = true
@@ -482,11 +487,7 @@ it('retains explicit closure when another associated PR summary fails', async ()
   const [repo] = await reader.inventory(['owner/repo'], { account: 'member', owners: ['member'],
     associated: [releasePull(closing)!, releasePull(moving)!] })
   expect(repo!.coverage.complete).toBe(false)
-  const read: OwnerReadyRead = { observedAt: at, warnings: [], repositories: [{ repository: 'owner/repo', decisions: [],
-    merges: [closing, moving].map(url => ({ url, requestedHeads: [sibling], unverifiedRequest: false, fresh: true, sources: [] })) }] }
-  verifyOwnerMerges(read, { pulls: [], closedPulls: repo!.closedPulls, repositories: [repo!.coverage],
-    warnings: [], associationsComplete: true }, new Map())
-  expect(read.repositories[0]?.merges).toMatchObject([{ url: moving, live: { state: 'unverified' } }])
+  expect(repo!.closedPulls).toEqual([releasePull(closing)!.id])
 })
 
 it('rotates five owner histories beyond the ordinary twenty without displacing queue history', async () => {
@@ -530,3 +531,107 @@ it('rotates five owner histories beyond the ordinary twenty without displacing q
     expect(questions(next)).toContain(lastQuestion)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+it('does not resurface a confirmed closed PR on an ordinary Decisions refresh after a return recheck', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tinstar-owner-closed-refresh-'))
+  try {
+    const snapshot = fixtureSources()
+    snapshot.fleet = []
+    snapshot.intentions.data!.cards = []
+    await writeFile(join(root, 'config.json'), JSON.stringify({
+      ask: { ownerLogins: [author] },
+      prOperations: { repositories: ['owner/repo'] },
+    }))
+    const readSource: typeof fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname
+      if (path.endsWith('/search/jql')) {
+        expect(JSON.parse(String(init?.body)).jql).toContain(`project = ${project}`)
+        return Response.json({ issues: [issue('11')], isLast: true })
+      }
+      if (path.endsWith('/user/assignable/search')) return Response.json([{ displayName: 'William Gathright', accountId: 'fixture-will', active: true }])
+      if (path.endsWith('/myself')) return Response.json({ accountId: 'fixture-service' })
+      if (path.endsWith('/issue/11/comment')) {
+        return Response.json({ startAt: 0, total: 1, comments: [entry(closing, sibling, '22')] })
+      }
+      if (path.endsWith('/issue/11/changelog')) return Response.json({ startAt: 0, total: 0, values: [] })
+      if (path.endsWith('/issue/11')) return Response.json({ id: '11', fields: { project: { id: project } } })
+      throw new Error(`Unexpected source request ${path}`)
+    }
+    let closedOnGithub = false
+    let githubUnavailable = false
+    let scalarOffset = 0
+    let holdChecks: (() => Promise<void>) | undefined
+    const now = new Date().toISOString()
+    const readGithub = async (path: string): Promise<unknown> => {
+      if (path === '/user') return { login: 'owner' }
+      if (path.startsWith('/user/orgs?')) return []
+      if (path.startsWith('/repos/owner/repo/pulls?')) return closedOnGithub ? [] : [{
+        number: 2, title: 'Closing PR', html_url: closing, user: { login: 'owner' }, draft: false,
+        head: { sha: sibling }, base: { ref: 'main' }, created_at: now, updated_at: now,
+      }]
+      throw new Error(`Unexpected inventory request ${path}`)
+    }
+    const readScalars = async (path: string): Promise<Record<string, unknown>> => {
+      if (githubUnavailable) throw new Error('GitHub timed out')
+      if (path.endsWith('/pulls/2')) return { state: closedOnGithub ? 'closed' : 'open', merged: false, draft: false, head: sibling, mergeable: !closedOnGithub, mergeable_state: closedOnGithub ? 'dirty' : 'clean' }
+      if (path.includes('/check-runs?')) {
+        await holdChecks?.()
+        return { total: 1, returned: 1, pending: 0, failed: 0 }
+      }
+      if (path.includes('/status?')) return { total: 0, state: 'pending' }
+      throw new Error(`Unexpected scalar request ${path}`)
+    }
+    const sources = new ReconciliationSources({ fleet: [], warnings: [],
+      jiraWork: { mode: 'work', url: jiraSite, cloudId, projectId: project, fields, issueTypes: { Task: '1' }, blocksLinkTypeId: '42', token: 'fixture' } },
+      readSource, undefined, root)
+    vi.spyOn(sources, 'snapshot').mockResolvedValue({ ...snapshot, diagnostics: { notion: sources.notionApi.diagnostics } })
+    const pulls = new PullsApi(sources, new AssociationStore(root), root, new PullReader(readGithub, Date.now, new QueuePullReader(readScalars, () => Date.now() + scalarOffset)))
+    sources.authorizePulls = async () => true
+    sources.readPulls = async () => pulls.readForReconciliation(false, undefined, new SceneReconciler().project(await sources.snapshot()))
+    sources.readOwnerInventory = (repositories, force, scene) => pulls.readForReconciliation(force, repositories, scene)
+    sources.readPullReadiness = (...args) => pulls.readiness(...args)
+    const initial = await sources.ownerReadyWithPulls(false)
+    expect(initial.warnings).toEqual([])
+    expect(initial).toMatchObject({ repositories: [{ repository: 'owner/repo', merges: [{ url: closing, live: { state: 'ready' } }] }] })
+    const cached = async () => {
+      const display = await sources.queueDisplay()
+      return display.refreshing ? undefined : display.ownerReady
+    }
+    await vi.waitFor(async () => {
+      const read = await cached()
+      expect(read && merge(read, closing)).toBeDefined()
+    }, { timeout: 5_000 })
+    scalarOffset += 61_000
+    let releaseChecks!: () => void
+    const blocked = new Promise<void>(resolve => { releaseChecks = resolve })
+    const checksStarted = new Promise<void>(resolve => {
+      holdChecks = () => { resolve(); return blocked }
+    })
+    const overlapping = sources.queue(undefined, undefined, false, 'read', 'full', true)
+    try {
+      await checksStarted
+      closedOnGithub = true
+      scalarOffset++
+      const rechecked = await sources.ownerReadyWithPulls(true)
+      expect(merge(rechecked, closing)).toBeUndefined()
+      expect(merge((await cached())!, closing)).toBeUndefined()
+    } finally {
+      scalarOffset++
+      holdChecks = undefined
+      releaseChecks()
+    }
+    expect(merge((await overlapping).ownerReady!, closing)).toBeUndefined()
+    githubUnavailable = true
+    scalarOffset += 61_000
+    const inventory = sources.readOwnerInventory
+    sources.readOwnerInventory = async () => { throw new Error('Inventory timed out') }
+    expect(merge(await sources.ownerReadyWithPulls(true), closing)).toBeUndefined()
+    sources.readOwnerInventory = inventory
+    const refreshed = await sources.queue(undefined, undefined, false, 'read', 'summary', true)
+    expect(merge(refreshed.ownerReady!, closing)).toBeUndefined()
+    expect(merge((await sources.queueDisplay(undefined, true)).ownerReady!, closing)).toBeUndefined()
+    githubUnavailable = false
+    closedOnGithub = false
+    expect(merge(await sources.ownerReadyWithPulls(true), closing)?.live?.state).toBe('ready')
+  } finally { await rm(root, { recursive: true, force: true }) }
+}, 20_000)

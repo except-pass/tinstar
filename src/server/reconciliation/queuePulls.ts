@@ -46,14 +46,16 @@ export async function readGithubScalars(path: string, projection: string, onStar
   return await githubCliJson(path, projection, { timeout: 5_000, maxBuffer: 64 * 1024 }, true, onStart) as Record<string, unknown>
 }
 
-async function readPull(url: string, read = readGithubScalars, expectedHead?: string | null): Promise<Omit<PullReadiness, 'status' | 'observedAt' | 'expiresAt'>> {
+async function readPull(url: string, read: typeof readGithubScalars, now: () => number, expectedHead?: string | null): Promise<Omit<PullReadiness, 'status'>> {
   const pull = parsePullUrl(url)
   if (!pull) throw new Error('Unsupported PR URL')
   const info = await read(pull.apiPath, '{state,merged,draft,head:.head.sha,mergeable,mergeable_state}')
   if (!['open', 'closed'].includes(String(info.state)) || typeof info.merged !== 'boolean' || typeof info.draft !== 'boolean' || !/^[a-f0-9]{40,64}$/.test(String(info.head))) throw new Error('Incomplete PR response')
+  const observed = now()
+  const timing = { observedAt: new Date(observed).toISOString(), expiresAt: new Date(observed + 60_000).toISOString() }
   const state = info.merged ? 'merged' : info.state as 'open' | 'closed'
   if (state !== 'open' || expectedHead !== undefined && info.head !== expectedHead) {
-    return { state, head: String(info.head), draft: info.draft, checks: 'unknown', mergeability: 'unknown' }
+    return { ...timing, state, head: String(info.head), draft: info.draft, checks: 'unknown', mergeability: 'unknown' }
   }
   const headPath = `/repos/${pull.repository}/commits/${info.head}`
   const [checks, statuses] = await Promise.all([
@@ -66,7 +68,7 @@ async function readPull(url: string, read = readGithubScalars, expectedHead?: st
     Number(checks.failed) > 0 || ['failure', 'error'].includes(String(statuses.state)) ? 'failed' :
     Number(checks.pending) > 0 || Number(statuses.total) > 0 && statuses.state === 'pending' ? 'pending' :
     Number(checks.total) + Number(statuses.total) > 0 ? 'passed' : 'unknown'
-  return { state, head: String(info.head), draft: info.draft, checks: checkState,
+  return { ...timing, state, head: String(info.head), draft: info.draft, checks: checkState,
     mergeability: info.mergeable === true && info.mergeable_state === 'clean' ? 'ready' :
       info.mergeable === false || ['blocked', 'dirty', 'behind', 'unstable', 'draft'].includes(String(info.mergeable_state)) ? 'blocked' : 'unknown' }
 }
@@ -115,9 +117,7 @@ export class QueuePullReader {
   private async refresh(url: string, key: string, expectedHead?: string | null): Promise<PullReadiness> {
     let value: PullReadiness
     try {
-      const result = await readPull(url, this.read, expectedHead)
-      const observedAt = new Date(this.now()).toISOString()
-      value = { ...result, status: 'fresh', observedAt, expiresAt: new Date(this.now() + 60_000).toISOString() }
+      value = { ...await readPull(url, this.read, this.now, expectedHead), status: 'fresh' }
     } catch {
       const previous = this.cache.get(key)?.value
       value = previous ? { ...previous, status: 'stale' } : { status: 'unknown', observedAt: null, expiresAt: null,

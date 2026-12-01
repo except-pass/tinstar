@@ -140,15 +140,17 @@ export function arbitrateTswEvents(key: string, subjects: StatusEvent[][], confl
   const candidates = subjects.flatMap(subject => subject.slice(0, 1))
   const [first, ...others] = candidates
   if (!first || conflicting) return { events: [], competing: candidates }
-  const head = first.target === 'Ready for Review' ? first.head : null
-  const pull = first.target === 'Ready for Review' && head ? releasePull(first.pull) : null
-  if (first.target === 'Ready for Review' && pull && others.every(candidate =>
-    candidate.target === 'Ready for Review' && candidate.head === head && releasePull(candidate.pull)?.id === pull.id)) {
-    const ordered = [...candidates].sort((a, b) => a.id.localeCompare(b.id))
+  const verifiedReviews = candidates.filter((candidate): candidate is Extract<StatusEvent, { target: 'Ready for Review' }> =>
+    candidate.target === 'Ready for Review' && !!candidate.head && !!releasePull(candidate.pull))
+  const verified = verifiedReviews[0]
+  const pull = verified ? releasePull(verified.pull) : null
+  if (verified && pull && verifiedReviews.every(candidate =>
+    releasePull(candidate.pull)?.id === pull.id && candidate.head === verified.head)) {
+    const ordered = [...verifiedReviews].sort((a, b) => a.id.localeCompare(b.id))
     const actors = [...new Set(ordered.map(candidate => candidate.actor))].sort()
     const expiresAt = ordered.flatMap(candidate => candidate.expiresAt ?? []).sort()[0] ?? null
-    return { events: [{ ...first, owner: ordered[0]!.owner, pull: pull.url,
-      actor: actors.join(', '), expiresAt, startIds: ordered.flatMap(candidate => candidate.startIds ?? []), id: eventId([key, pull.url, head]) }], competing: [] }
+    return { events: [{ ...verified, owner: ordered[0]!.owner, pull: pull.url,
+      actor: actors.join(', '), expiresAt, startIds: ordered.flatMap(candidate => candidate.startIds ?? []), id: eventId([key, pull.url, verified.head]) }], competing: [] }
   }
   return others.length ? { events: [], competing: candidates } : { events: subjects.find(subject => subject.length)!, competing: [] }
 }

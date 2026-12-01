@@ -113,7 +113,12 @@ with `Will: merge <GitHub PR URL> head <full SHA>` on its own line to bind the
 request to an exact revision. A line with only the URL leaves the requested
 head unverified. Other suffixes leave the request conditional. Only comments
 created after the ticket's last exit from Ready for Review count toward the
-current request. See [Owner-ready by repository](reconciliation-queue.md#owner-ready-by-repository)
+current request. Tin Star also reads eligible comments on In Progress tickets
+assigned to the configured reviewer, so a merge note can surface if the
+coordinator recorded it before Submit for Review completed. If the reviewer
+lookup fails, Jira owner-request coverage is partial and retained recovery
+notes require verification. See
+[Owner-ready by repository](reconciliation-queue.md#owner-ready-by-repository)
 for how Tin Star groups notes and verifies heads.
 
 ## First Mate status sync
@@ -125,6 +130,13 @@ Exact-head worker publications must agree with the snapshot PR and full head
 SHA. Legacy checks-green publications can use the full snapshot SHA when the
 worker reports a fresh held-for-merge or ready-for-review state. A publication
 that reports only an open PR does not verify the head.
+
+When worker attempts compete for the same ticket, agreeing exact-head
+review publications take precedence over other status candidates.
+Conflicting exact-head publications hold status sync. Before appending a
+review note or submitting the ticket, the coordinator checks the current
+Jira instruction and holds the write if it encounters an intervening
+instruction.
 
 Configure Jira work mode for project 10639 on the coordinator's existing config root. In addition to the [Jira work permissions](#private-server-configuration), the coordinator’s service account needs access to TSW issue history. The adapter uses the shared Jira workflow and audits missing snapshots, skipped issues, and mutation readback. It preserves terminal statuses and existing blockers. The coordinator preserves a different Jira Assignee and holds review after an intervening Assignee change unless the issue is already assigned to the configured reviewer. It also preserves a move back to preparation for the observed worker attempt. If Jira history records that the Owner set by a confirmed Start was cleared, the coordinator holds further writes for that attempt while Owner stays empty.
 
