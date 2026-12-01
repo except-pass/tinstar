@@ -426,7 +426,7 @@ export class ReconciliationSources {
   private workRecord(scene: ReturnType<SceneReconciler['reconcile']>, card: SceneCard, work: ReadonlyMap<string, WorkBlocker>) {
     const { id } = card
     const links = [...scene.claims, ...scene.claimHistory].filter(claim => claim.cardId === id)
-    const blockerError = typeof card.source.properties['Waiting For Error']?.value === 'string' ? card.source.properties['Waiting For Error'].value : null
+    const blockerError = this.jiraWork?.blockerError(card.source)
     const state = card.source.source?.synthetic === false ? null : waitState(card.source)
     const coverage = coverageFromObservation(scene.coverage.intentions.status, scene.coverage.intentions.coverage)
     const waiting_for_issues = state ? waitingForIssues({ ...state, coverage }, work)

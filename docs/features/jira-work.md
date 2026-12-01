@@ -92,9 +92,8 @@ returns the resulting `due_date`.
 
 On Waiting For tickets, `Waiting For Type` and `Waiting For ID` expose the
 kind and target of a valid Jira blocker. When a card's external blocker fields
-are partial or malformed, `Waiting For` stays unset and the per-card
-`Waiting For Error` property and `waiting_for_exception` record the reason without
-downgrading whole-board search coverage. The `Next action` property carries
+are partial or malformed, `Waiting For` stays unset, `waiting_for_exception`
+records the per-card reason, and board coverage is unaffected. The `Next action` property carries
 the blocker condition for an Actor wait targeting Will.
 `Open Decisions` lists unanswered question IDs, and
 `Answered Decisions` lists question IDs once all questions are answered.

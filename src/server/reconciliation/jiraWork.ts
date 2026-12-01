@@ -72,6 +72,7 @@ type Issue = {
   id: string; issue_id: string; key: string; url: string; project_id: string; issue_type: string; status: string; name: string;
   description: string; instructionText: string; owner: string | null; decisions: string; decisionDocument: any; updated_at: string; due_date: string | null; links: Link[];
   blockerConditionText: string;
+  malformedBlockerFields?: boolean;
   decisionSummary: { open: string[]; answered: string[]; error: string | null };
   assignee: string | null; assignee_id: string | null;
   externalBlocker: { type: string | null; target: string; unblocks_when: string };
@@ -106,6 +107,7 @@ function offeredTransition(offers: TransitionOffer[] | undefined, verb: JiraTran
 export class JiraWork extends JiraClient {
   private readonly receipts: CreationReceipts
   private readonly site: string
+  private readonly blockerErrors = new WeakMap<WorkCard, string>()
   private readonly confirmed = new Map<string, { card: WorkCard; until: number }>()
   accessRevision = 0
   private readonly scoped = new Map<string, { scope: WorkScope; observation: CachedObservation<WorkData> }>()
@@ -183,7 +185,7 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'externalBlocker' | 'blockerConditionText' | 'decisionSummary'> & { malformedBlockerFields?: boolean }) {
+  private projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'externalBlocker' | 'blockerConditionText' | 'decisionSummary' | 'malformedBlockerFields'>) {
     const { status, due_date, externalBlocker, decisionSummary } = issue
     const { type, target, unblocks_when } = jiraWorkReadback(externalBlocker)
     const valid = validExternalBlocker(issue)
@@ -202,7 +204,6 @@ export class JiraWork extends JiraClient {
         'Waiting For': property(this.config.fields.blockerTarget, 'rich_text', wait),
         'Waiting For Type': property(this.config.fields.blockerType, 'select', wait ? type : null),
         'Waiting For ID': property(this.config.fields.blockerTarget, 'rich_text', wait ? target : null),
-        'Waiting For Error': property(this.config.fields.blockerTarget, 'rich_text', blockerError),
         'Next check-in': property('duedate', 'date', due_date ? { start: due_date, end: null, time_zone: null } : null),
         'Next action': property(this.config.fields.blockerCondition, 'rich_text', request ? issue.blockerConditionText : null),
         'Last touched by': property(null, 'rich_text', null),
@@ -211,8 +212,11 @@ export class JiraWork extends JiraClient {
         'Decisions Error': property(this.config.fields.decisions, 'rich_text', decisionSummary.error),
       },
     }
+    if (blockerError) this.blockerErrors.set(card, blockerError)
     return card
   }
+
+  blockerError(card: WorkCard) { return this.blockerErrors.get(card) }
 
   private discardObservations() {
     this.accessRevision++
@@ -305,7 +309,7 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal): Promise<Issue> {
+  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false): Promise<Issue> {
     await this.checkProject(id, signal)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
     const raw = await this.request(`issue/${id}?fields=${fields.join(',')}`, 'GET', undefined, signal)
@@ -313,10 +317,13 @@ export class JiraWork extends JiraClient {
     if (raw.id !== id || f?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Jira readback did not confirm the configured issue identity and project')
     }
-    const projection = this.boardFieldsFrom(raw)
+    const projection = this.boardFieldsFrom(raw, boardOnly)
+    const { owner, decisions } = this.config.fields
+    const requiredFields = boardOnly ? [owner, decisions] : Object.values(this.config.fields)
     const issueType = Object.entries(this.config.issueTypes).find(([, typeId]) => typeId === f.issuetype?.id)?.[0]
     if ((!issueType && (!allowOtherTypes || !nativeId(f.issuetype?.id))) ||
-      (f.assignee !== null && (!nonempty(f.assignee?.displayName) || !nonempty(f.assignee?.accountId))) || !Array.isArray(f.issuelinks) || Object.values(this.config.fields).some(field => !Object.hasOwn(f, field))) {
+      (f.assignee !== null && (!nonempty(f.assignee?.displayName) || !nonempty(f.assignee?.accountId))) ||
+      !Array.isArray(f.issuelinks) || requiredFields.some(field => !Object.hasOwn(f, field))) {
       throw new Error('Incomplete Jira work readback')
     }
     const links = f.issuelinks.map((link: Record<string, any>): Link => {
@@ -325,7 +332,6 @@ export class JiraWork extends JiraClient {
       if (!nativeId(link.id) || !nativeId(link.type?.id) || !nativeId(target?.id) || typeof target.key !== 'string') throw new Error('Incomplete Jira issue link readback')
       return { id: link.id, type_id: link.type.id, type: link.type.name, label: link.type[direction], direction, target_key: target.key, target_id: target.id }
     })
-    const { decisions } = this.config.fields
     return {
       ...projection, id: this.qualified(id), url: `${this.config.url}/browse/${encodeURIComponent(raw.key)}`,
       assignee: f.assignee?.displayName ?? null, assignee_id: f.assignee?.accountId ?? null,
@@ -620,7 +626,7 @@ export class JiraWork extends JiraClient {
       for (let offset = 0; offset < keys.length; offset += 4) {
         signal.throwIfAborted()
         const batch = await Promise.all(keys.slice(offset, offset + 4).map(async key => {
-          try { return this.projectCard(await this.readTswIssue(key, signal)) }
+          try { return this.projectCard(await this.readTswIssue(key, signal, true)) }
           catch (error) {
             if (accessDenied(error)) throw error
             if (!(error instanceof JiraWriteError && error.status === 404)) complete = false
@@ -635,11 +641,11 @@ export class JiraWork extends JiraClient {
     }, 60_000, 120_000, 'Jira dispatch target read failed').get()
   }
 
-  private async readTswIssue(key: string, signal?: AbortSignal) {
+  private async readTswIssue(key: string, signal?: AbortSignal, boardOnly = false) {
     if (this.config.projectId !== tswProjectId || !tswKey(key)) throw new JiraWorkInputError('Status sync requires an exact TSW issue key')
     const target = await this.resolveLinkTarget(key, signal)
     if (target.key !== key || target.projectId !== tswProjectId) throw new JiraWorkInputError('Jira key no longer identifies this TSW issue')
-    const issue = await this.read(target.id, false, signal)
+    const issue = await this.read(target.id, false, signal, boardOnly)
     if (issue.key !== key) throw new JiraWorkInputError('Jira key changed while reading the TSW issue')
     return issue
   }
