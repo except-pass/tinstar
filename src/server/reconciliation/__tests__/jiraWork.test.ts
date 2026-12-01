@@ -141,6 +141,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
+  const decisionHistory = { moveOnForbidden: '', firstPageTotal: undefined as number | undefined }
   const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   const issues = new Map<string, { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }>()
   const links = new Map<string, { type: typeof types[number]; inwardIssue: string; outwardIssue: string }>()
@@ -266,6 +267,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     if (!issue) return response({}, 404)
     const part = match[2]
     if (part === 'changelog' && method === 'GET') {
+      if (decisionHistory.moveOnForbidden === issue.id) {
+        issue.fields.project = { id: '10002' }
+        return response({}, 403)
+      }
       if (controls.decisionHistoryUnavailable) return response({}, 503)
       if (controls.decisionHistoryForbidden) return response({}, 403)
       if (controls.slowDecisionHistory === issue.id && init?.signal) {
@@ -286,7 +291,8 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       if (controls.moveAfterHistoryHead === issue.id && startAt === 0 && maxResults === 1) {
         issue.fields.project = { id: '10002' }
       }
-      return response({ startAt, total: entries.length, values: entries.slice(startAt, startAt + maxResults) })
+      const total = startAt === 0 && maxResults === 100 ? decisionHistory.firstPageTotal ?? entries.length : entries.length
+      return response({ startAt, total, values: entries.slice(startAt, startAt + maxResults) })
     }
     if (!part && method === 'GET') {
       if (controls.loseDecisionConfirmation && issue.comments.length) {
@@ -432,7 +438,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     return { client, call, sources }
   }
   const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
-  return { root, connect, make, requests, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access,
+  return { root, connect, make, requests, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory,
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
 
@@ -1086,7 +1092,7 @@ it.each(['search_work', 'get_work'])('discards a moved Jira Decision detected by
   expect((await grouped.get()).data).toEqual([])
 })
 
-it.each(['decisionHistoryUnavailable', 'decisionHistoryForbidden'] as const)('keeps census coverage fresh and reports a per-card warning for %s', async failure => {
+it.each(['decisionHistoryUnavailable', 'decisionHistoryForbidden', 'changing total', 'overfull history'] as const)('keeps census coverage fresh and reports a per-card warning for %s', async failure => {
   const f = await fixture(config.projectId)
   const { call, sources } = await f.connect()
   const owner = new IncomingMessage(new Socket())
@@ -1098,7 +1104,13 @@ it.each(['decisionHistoryUnavailable', 'decisionHistoryForbidden'] as const)('ke
   for (const issue of [moved, kept]) f.issues.set(issue.id, issue)
   expect((await call('search_work', { refresh: true })).total).toBe(2)
   moved.fields.project = { id: '10002' }
-  f.controls[failure] = true
+  if (failure === 'changing total' || failure === 'overfull history') {
+    const entries = failure === 'changing total' ? 100 : 1
+    for (let index = 0; index < entries; index++) f.appendHistory(kept.id, [])
+    f.decisionHistory.firstPageTotal = failure === 'changing total' ? 101 : 0
+  } else {
+    f.controls[failure] = true
+  }
   const result = await call('search_work', { refresh: true })
   expect(result).toMatchObject({ total: 1, coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
     records: [{ card: { source: { url: `${config.url}/browse/WORK-2` } } }] })
@@ -1109,6 +1121,18 @@ it.each(['decisionHistoryUnavailable', 'decisionHistoryForbidden'] as const)('ke
   expect(queue.needsWill).toEqual(pending)
   expect(queue.ownerReady?.repositories.flatMap(group => group.decisions)).toEqual([])
   expect(queue.ownerReady?.warnings).toContain('WORK-2 · Verify the recorded answers and continuation in Jira. Decision history could not be confirmed.')
+})
+
+it('excludes a Decision that moves when its changelog is denied', async () => {
+  const f = await fixture(config.projectId)
+  const { call } = await f.connect()
+  const issue = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Decision' },
+    [config.fields.decisions]: jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.\nD2 [Open]: Continue?') })
+  f.issues.set(issue.id, issue)
+  expect((await call('search_work', { refresh: true })).total).toBe(1)
+  f.decisionHistory.moveOnForbidden = issue.id
+  expect(await call('search_work', { refresh: true })).toMatchObject({ total: 0, records: [],
+    coverage: { intentions: { status: 'fresh', coverage: 'complete' } } })
 })
 
 it.each([0, 1, 2])('rechecks project scope after the Answer Decision history head with %s entries', async count => {

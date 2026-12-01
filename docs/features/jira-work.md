@@ -89,8 +89,9 @@ HTTP(S) redirect URLs, and uses the canonical field text when link expansion
 would invalidate the Decision structure.
 
 Require fresh, complete `coverage.intentions` before pickup. The verdict
-includes the configured work sources. An unread Jira result page, incomplete
-issue record, or unverified Decision history can prevent complete coverage.
+includes the configured work sources. An unread Jira result page or incomplete
+issue record can prevent complete coverage. Unverified Decision history and
+unreadable Decision Questions are reported on the affected card.
 
 <a id="jira-check-in-edits"></a>
 

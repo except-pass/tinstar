@@ -156,12 +156,18 @@ export class JiraWork extends JiraClient {
   }
 
   protected override async request(path: string, method = 'GET', body?: unknown, signal?: AbortSignal,
-    fetcher?: (input: string, init?: RequestInit) => Promise<Response>, optionalDecisionHistory = false) {
+    fetcher?: (input: string, init?: RequestInit) => Promise<Response>, optionalDecisionIssueId?: string) {
     const revision = this.accessRevision
     try { return await super.request(path, method, body, signal, fetcher) }
     catch (error) {
-      // A forbidden changelog can follow a successful issue scope check. The card still came from the census.
-      if (optionalDecisionHistory && error instanceof JiraWriteError && error.status === 403) {
+      if (optionalDecisionIssueId && error instanceof JiraWriteError && error.status === 403) {
+        try {
+          await this.checkProject(optionalDecisionIssueId, signal)
+        } catch (scopeError) {
+          if (accessDenied(scopeError) || scopeError instanceof JiraWorkProjectMoved) throw scopeError
+          if (revision === this.accessRevision) this.discardObservations()
+          throw error
+        }
         throw new Error('Jira did not grant access to this Decision history', { cause: error })
       }
       if ((method === 'GET' && path.startsWith('issue/') || path === 'search/jql') && accessDenied(error) && revision === this.accessRevision) this.discardObservations()
@@ -290,13 +296,17 @@ export class JiraWork extends JiraClient {
 
   private async completedDecisionQuestions(id: string, document: unknown, signal: AbortSignal) {
     let offset = 0
+    let total: number | undefined
     let exited = false
     let baseline: ReviewChange | undefined
     for (let page = 0; page < 20; page++) {
       const history = await this.scopedChangelogPage(id, offset, 100, signal, true)
-      if (history.startAt !== offset || !Number.isSafeInteger(history.total) || !Array.isArray(history.values)) {
+      if (history.startAt !== offset || !Number.isSafeInteger(history.total) || history.total < 0 ||
+        (total !== undefined && history.total !== total) || !Array.isArray(history.values) ||
+        offset + history.values.length > history.total) {
         throw new Error('Incomplete Jira Decision history')
       }
+      total = history.total
       for (const entry of history.values) {
         if (!nativeId(entry.id) || !Array.isArray(entry.items)) throw new Error('Incomplete Jira Decision history')
         if (entry.items.some((item: ReviewChange) => (item.fieldId ?? item.field) === 'status' &&
@@ -308,7 +318,7 @@ export class JiraWork extends JiraClient {
         if (exited) baseline ??= entry.items.find((item: ReviewChange) => item.fieldId === this.config.fields.decisions)
       }
       offset += history.values.length
-      if (offset >= history.total) {
+      if (offset === total) {
         if (!exited) return new Set<string>()
         const prior = baseline ? baseline.fromString === null ? '' : baseline.fromString : decisionText(document)
         if (typeof prior !== 'string') throw new Error('Incomplete Jira Decision field history')
@@ -825,7 +835,7 @@ export class JiraWork extends JiraClient {
   private async scopedChangelogPage(id: string, offset: number, count: number, signal?: AbortSignal, optionalDecisionHistory = false) {
     signal?.throwIfAborted()
     await this.checkProject(id, signal)
-    const history = await this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal, undefined, optionalDecisionHistory)
+    const history = await this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal, undefined, optionalDecisionHistory ? id : undefined)
     await this.checkProject(id, signal)
     return history
   }
