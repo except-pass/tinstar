@@ -317,8 +317,9 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         linked_home = "/srv/home-linked"
         worker_link = {"verification": "confirmed", "state": "current", "identity": {"fm_home": linked_home}}
         historic_link = {**worker_link, "state": "historical"}
+        second_link = {**worker_link, "identity": {"fm_home": "/srv/second-link"}}
         records = [
-            make_card("linked", "Linked", "Waiting For", owner="Team A", next_check_in=None, links=[worker_link]),
+            make_card("linked", "Linked", "Waiting For", owner="Team A", next_check_in=None, links=[worker_link, second_link]),
             make_card("owned", "Owned", "Waiting For", owner="Team A", next_check_in=None, links=[historic_link]),
             make_card("unknown", "Unknown", "Waiting For", owner="External", next_check_in=None),
             make_card("unowned", "Unowned", "Waiting For", owner="", next_check_in=None),
@@ -342,7 +343,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             deliveries.append(arguments)
             if len(deliveries) == 1:
                 return 200, {"saved": False, "error": "inbox unavailable", "home": None}
-            selector = arguments.get("worker_home") or arguments.get("owner")
+            selector = next(iter(arguments.get("worker_homes", [])), None) or arguments.get("owner")
             home = {linked_home: linked_home, "/srv/home-a": "/srv/home-a"}.get(selector, "/srv/main")
             return 200, {"saved": True, "home": home}
 
@@ -357,7 +358,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             state.clear()
             first = evaluate(now)
             self.assertEqual([d.get("owner") for d in deliveries], ["/srv/home-a", "/srv/home-a", "External", None])
-            self.assertEqual([d.get("worker_home") for d in deliveries], [linked_home, None, None, None])
+            self.assertEqual([d.get("worker_homes") for d in deliveries], [[linked_home, "/srv/second-link"], None, None, None])
             self.assertNotIn("finding_delivered_at", state["incidents"]["waiting_no_checkin:linked"])
             self.assertEqual(first["routed_findings"][0]["operator_delivery"], {"sent": False, "detail": "inbox unavailable"})
             self.assertEqual([a["key"] for a in first["alerts_sent"]], ["jira_watcher:sources"])

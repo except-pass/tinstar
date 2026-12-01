@@ -10,7 +10,7 @@ import { renderedObservationSchema, deliverySchema } from '../../shared/presenta
 import { organizedGroups } from '../../shared/floorOrganization'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -242,11 +242,11 @@ export class ReconciliationMcp {
     const deliverFinding = this.deliverWatchdogFinding
     const watchdogCaller = actor === this.watchdogLabel && request?.headers['x-tinstar-caller'] === actor
     if (deliverFinding && watchdogCaller) catalog.registerTool('deliver_watchdog_finding', {
-      description: 'Save a watchdog finding in the configured home inbox. Supply the linked home and card Owner when available. Reuse the finding key and first-seen timestamp on retries.',
+      description: 'Save a watchdog finding in the configured home inbox. Supply current confirmed linked home paths and the card Owner when available. Reuse the finding key and first-seen timestamp on retries.',
       inputSchema: {
         finding_key: z.string().trim().min(1),
         first_seen_at: z.number().finite(),
-        worker_home: z.string().optional(),
+        worker_homes: z.array(z.string().refine(isAbsolute, 'Expected an absolute home path')).optional(),
         owner: z.string().optional(),
         subject: z.string().trim().min(1),
         body: z.string().trim().min(1),

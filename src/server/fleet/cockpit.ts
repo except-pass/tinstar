@@ -21,6 +21,8 @@ import { deliverKeys, deliverPrompt, PromptDeliveryError } from './promptInput'
 import { displayedWorkerState, secondmateActivityById, type MateSnapshot } from './workerState'
 import { readFleetSnapshot } from './snapshot'
 import { loadReviewHomes, resolveReviewHome } from './reviewHomes.mjs'
+import type { HomeInboxTransport } from '../reconciliation/workWaitRuntime'
+import { homeLabel } from '../../shared/reconciliationLabels'
 import { mainHomeLabel } from '../../shared/waitingOnMain'
 
 interface SnapshotTask extends AttentionTask {
@@ -59,7 +61,7 @@ const homeNoteId = (identity: string) => `${identity.slice(0, 8)}-${identity.sli
 export interface WatchdogFindingNote {
   finding_key: string
   first_seen_at: number
-  worker_home?: string
+  worker_homes?: string[]
   owner?: string
   subject: string
   body: string
@@ -91,7 +93,7 @@ export class CockpitFleet {
   private outbox = new FleetOutbox()
   private marks = new WorkerMarks()
 
-  constructor(private onSourceRefreshTick?: () => void) {
+  constructor(private onSourceRefreshTick?: () => void, private watchdogInbox?: HomeInboxTransport) {
     const config = loadFleetConfig(getConfigRoot())
     this.homes = config.firstmate.homes
     this.views = new FirstmateViews({ window: firstmatePortWindow(config) })
@@ -192,17 +194,19 @@ export class CockpitFleet {
     return this.outbox.submit(prior ?? { requestId, home: ownerHome, kind: 'message', taskId: null, decisionKey: null, holdId: null, cardType: null, text }, 'Tin Star guarded deployment')
   }
 
-  async deliverWatchdogFinding({ finding_key, first_seen_at, worker_home, owner, subject, body }: WatchdogFindingNote, caller: string): Promise<WatchdogDelivery> {
+  async deliverWatchdogFinding({ finding_key, first_seen_at, worker_homes, owner, subject, body }: WatchdogFindingNote, caller: string): Promise<WatchdogDelivery> {
     const identity = JSON.stringify([finding_key, first_seen_at])
     const requestId = homeNoteId(createHash('sha256').update(`watchdog-finding:${identity}`).digest('hex'))
-    const homes = loadReviewHomes(getConfigRoot()).map(row => ({ ...row, label: row.label?.trim().toLowerCase() }))
-    const resolve = (candidate?: string) => {
-      const selector = candidate?.trim()
-      return selector ? resolveReviewHome(homes, selector.startsWith('/') ? selector : selector.toLowerCase()) : null
-    }
-    const home = resolve(worker_home) ?? resolve(owner) ?? resolveReviewHome(homes.filter(row => mainHomeLabel(row.label)), undefined)
+    const homes = loadReviewHomes(getConfigRoot()).map(row => ({ ...row, label: homeLabel(row).toLowerCase() }))
+    const selector = owner?.trim()
+    const ownerHome = selector
+      ? resolveReviewHome(homes, selector.startsWith('/') ? selector : selector.toLowerCase())
+      : null
+    const linked = (worker_homes ?? []).filter(path => homes.some(row => row.home === path)).sort()
+    const linkedHome = ownerHome && linked.includes(ownerHome) ? ownerHome : linked[0]
+    const home = linkedHome ?? ownerHome ?? resolveReviewHome(homes.filter(row => mainHomeLabel(row.label)), undefined)
     try {
-      return await this.outbox.submitWatchdogFinding(requestId, home, `${subject}\n\n${body}`, caller)
+      return await this.outbox.submitWatchdogFinding(requestId, home, `${caller}:\n${subject}\n\n${body}`, this.watchdogInbox)
     } catch (error) {
       return { saved: false, error: (error as Error).message, home: null }
     }
