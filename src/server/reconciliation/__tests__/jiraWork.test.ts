@@ -2265,7 +2265,7 @@ it('recovers an interrupted Queue after an Assignee change on a link added after
   await f.link()
   f.controls.beforeWrite = `POST issue/${f.successor.id}/transitions`
   expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-unconfirmed' }))
-  const receipt = f.successor.properties[followOnProperty]
+  const receipt = f.successor.properties[followOnProperty] as { operation_id: string }
   expect(receipt).toMatchObject({ operation_id: expect.any(String) })
   const assignee = 'will-account'
   const previousAssignee = f.successor.fields.assignee?.accountId ?? null
