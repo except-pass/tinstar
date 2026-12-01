@@ -195,23 +195,28 @@ exact-head request format. A current Jira request without a bound head is
 shown as **Requested head unverified**. Decisions without an exact repository
 stay under **Repository unspecified**.
 
-Merge entries share the canonical repository and PR identity while the source
-records remain separately linked. The newest eligible Jira merge note by
-creation time determines the requested head, with the higher comment ID
-breaking ties. A non-coordinator note that repeats a coordinator note’s exact
-PR and head on the same ticket stays linked without taking precedence. Only a
-current, unconditional Jira request can qualify for readiness checks on a
-matching head. Decisions shows **Ready at requested head** when fresh evidence
-confirms that the matching PR is open, out of draft, mergeable and passing its
-checks. The regular Decisions queue uses its existing readiness rules.
-Other Jira requests remain linked with their heads and are marked **Superseded**.
-Notion requests and worker notices retain their own links and heads and are
-marked **Not used for readiness**. Uncertainty about earlier Jira requests and
-non-Jira records appears in source coverage.
-Jira questions on the same ticket remain independent. Rechecks compare
+Merge entries share the canonical repository and PR identity. Each Jira
+ticket contributes links for the PR named by its newest eligible merge
+instruction, ordered by creation time and then by numeric comment ID.
+A non-coordinator note matching a coordinator note’s exact PR and head on
+the same ticket is excluded from instruction selection. Across tickets
+requesting the same PR, a current, unconditional exact-head request takes
+precedence over an unverified request. Requests with the same verification
+status are ordered by creation time and then by comment ID. Decisions shows
+**Ready at requested head** when fresh evidence confirms that the matching
+PR is open, out of draft, mergeable and passing its checks. The regular
+Decisions queue uses its existing readiness rules.
+Jira notes for a ticket’s selected PR remain linked with their heads. Those
+that lose precedence are marked **Superseded**. Notion requests and eligible
+worker notices retain their links and heads and are marked
+**Not used for readiness**. A worker notice linked through Jira must match
+the selected PR on its Ready for Review ticket. Uncertainty about earlier Jira
+requests and non-Jira records appears in source coverage.
+Jira questions on the same ticket have their own entries. Rechecks compare
 available PR heads with their requested heads and use the existing bounded
 checks reader for matches. When a current, unconditional request names a
-different head, Decisions shows **Requested head changed**. Closure evidence
-in the current read removes the active merge entry from that result. Source
-omissions, out-of-scope PRs and checks beyond the read budget remain visible as
-unverified.
+different head, Decisions shows **Requested head changed**. In views with PR
+read access, confirmed closure or merge hides the entry from rechecks and
+ordinary refreshes. A newer open observation can make the entry visible again.
+Source omissions, out-of-scope PRs and checks beyond the read budget remain
+visible as unverified.
