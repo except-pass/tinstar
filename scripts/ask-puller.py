@@ -207,7 +207,10 @@ def pull_once(base, token, home):
                     'schema': 'fm-inbox-note.v1', 'outcome': 'created', 'id': 'probe-' + request_id,
                     'request_id': request['inbox_request_id'], 'saved': True, 'announced': True, 'acknowledged': False,
                 }})
-            except (PullerError, OSError):
+            except PullerError as error:
+                if error.code == 'puller-upgrade-required':
+                    raise
+            except OSError:
                 pass
             queued.discard(request_id)
             continue

@@ -105,7 +105,8 @@ body includes both original and current checkpoints. Closed/out-of-scope cards
 receive no new request. The old exception remains visible until a legitimate
 readback. Ordinary waiting never creates owner alerts or approvals.
 
-Defaults require no new live config. Optional `config.json` settings:
+Check-in offer delivery defaults to off. Set `checkInWatchdog.deliveryEnabled`
+to `true` in `config.json` to enable offers:
 
 ```json
 {
@@ -117,11 +118,11 @@ Defaults require no new live config. Optional `config.json` settings:
 }
 ```
 
-Delivery is disabled by default when `NODE_ENV=test` or the config-root basename
-contains `preview`. Preview opt-in is explicit; use isolated fake bridge tokens
-and a fake First Mate inbox. `deliveryEnabled:false` pauses delivery without
-discarding accepted state; turning it back on resumes those same IDs. No live
-configuration edit is needed to enable the ordinary installed service.
+Preview and test installs also require `previewDeliveryEnabled: true`. Use
+isolated fake bridge tokens and a fake First Mate inbox in those environments.
+With offer delivery disabled, sweeps still evaluate thresholds and the bridge
+still reads receipts for tracked requests. Re-enabling delivery resumes
+eligible offers with their existing request IDs.
 
 ## Notion closure and repair
 

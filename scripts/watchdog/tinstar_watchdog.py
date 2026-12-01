@@ -89,7 +89,7 @@ class PassBudgetExhausted(Exception):
 def remaining_timeout(requested: float, deadline: float | None) -> float:
     if deadline is None:
         return requested
-    remaining = deadline - time.monotonic() - PASS_PERSISTENCE_RESERVE_SECONDS
+    remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise PassBudgetExhausted
     return min(requested, remaining)
@@ -341,7 +341,7 @@ def check_discuss_delivery(
     results: list[dict] = []
 
     bridge_ok = False
-    poll_deadline = deadline - 10.0 if deadline is not None else None
+    poll_deadline = deadline - min(10.0, remaining_timeout(float("inf"), deadline) * 0.25) if deadline is not None else None
     try:
         req_timeout = remaining_timeout(timeout, poll_deadline)
         st, created = http_fn(
@@ -1058,11 +1058,10 @@ def _resolve_accountable_homes(
             entry = home_by_id.get(mapped) or home_by_label.get(mapped_l)
             key = str(((entry or {}).get("source") or {}).get("home") or mapped_l)
             matched[key] = entry or {}
-        for token in re.split(r"[\s_/:-]+", owner_norm):
-            if token in home_by_label:
-                entry = home_by_label[token]
-                key = str((entry.get("source") or {}).get("home") or token)
-                matched[key] = entry
+        if owner_norm in home_by_label:
+            entry = home_by_label[owner_norm]
+            key = str((entry.get("source") or {}).get("home") or owner_norm)
+            matched[key] = entry
     return list(matched.values())
 
 
@@ -1736,6 +1735,12 @@ def _unverified_covers_incident(result: dict, key: str, check: str) -> bool:
     return result["status"] in ("fail", "unknown") and key.startswith(prefixes.get(scope, ()))
 
 
+def _pass_budget(config: dict) -> tuple[float, float, float]:
+    requested = float(config.get("pass_budget_seconds", DEFAULT_PASS_BUDGET_SECONDS))
+    budget = min(requested if requested > 0 else DEFAULT_PASS_BUDGET_SECONDS, SERVICE_TIMEOUT_SECONDS)
+    return budget, min(PASS_ALERT_RESERVE_SECONDS, budget * 0.25), min(PASS_PERSISTENCE_RESERVE_SECONDS, budget * 0.15)
+
+
 def evaluate_once(
     config: dict,
     state: dict,
@@ -1749,11 +1754,9 @@ def evaluate_once(
     dry_run_alert: bool = False,
 ) -> dict:
     persistence = float(config.get("persistence_seconds", DEFAULT_PERSISTENCE_SECONDS))
-    budget_seconds = float(config.get("pass_budget_seconds", DEFAULT_PASS_BUDGET_SECONDS))
-    deadline = time.monotonic() + min(budget_seconds if budget_seconds > 0 else DEFAULT_PASS_BUDGET_SECONDS, SERVICE_TIMEOUT_SECONDS)
-    work_cutoff = deadline - PASS_PERSISTENCE_RESERVE_SECONDS
-    probe_deadline = deadline - PASS_ALERT_RESERVE_SECONDS
-    probe_cutoff = probe_deadline - PASS_PERSISTENCE_RESERVE_SECONDS
+    budget, alert_reserve, persistence_reserve = _pass_budget(config)
+    alert_deadline = time.monotonic() + budget - persistence_reserve
+    probe_deadline = alert_deadline - alert_reserve
     prior_incidents = state.get("incidents", {})
     def read_credential(spec):
         return read_token(spec, deadline=probe_deadline) if token_fn is read_token else token_fn(spec)
@@ -1785,7 +1788,7 @@ def evaluate_once(
 
         recoverable_fails = [f for f in findings if f["status"] == "fail" and f.get("recoverable")]
         commands = _select_recovery_commands(c_cfg, recoverable_fails) if recoverable_fails and not dry_run_alert else []
-        if commands and time.monotonic() < probe_cutoff:
+        if commands and time.monotonic() < probe_deadline:
             rec_note = attempt_recovery(name, commands, c_cfg, state, now, cmd_fn=cmd_fn, deadline=probe_deadline)
             delay = float(c_cfg.get("post_recovery_delay_seconds", 3.0))
             try:
@@ -1793,7 +1796,7 @@ def evaluate_once(
                     sleep_fn(remaining_timeout(delay, probe_deadline))
                 remaining_timeout(1.0, probe_deadline)
                 after = fn(c_cfg)
-                if time.monotonic() >= probe_cutoff:
+                if time.monotonic() >= probe_deadline:
                     after = findings
             except PassBudgetExhausted:
                 after = findings
@@ -1839,7 +1842,7 @@ def evaluate_once(
             rec["evidence"] = f.get("evidence", "")
 
         age = now - float(rec["first_seen_at"])
-        if age >= persistence and rec.get("alerted_at") is None and time.monotonic() < work_cutoff:
+        if age >= persistence and rec.get("alerted_at") is None and time.monotonic() < alert_deadline:
             rec_info = recoveries.get(f["check"])
             if rec_info:
                 recovery_line = f"Recovery: {redact_text(str(rec_info['note']))} (verified_recovered={rec_info['verified_recovered']})"
@@ -1855,7 +1858,7 @@ def evaluate_once(
                 f"Evidence: {f.get('evidence') or 'none'}",
                 recovery_line,
             ])
-            sent, detail = send_alert(alert_cfg, subject, body, dry_run=dry_run_alert, deadline=deadline)
+            sent, detail = send_alert(alert_cfg, subject, body, dry_run=dry_run_alert, deadline=alert_deadline)
             if sent and not dry_run_alert:
                 rec["alerted_at"] = now
             alerts_sent.append({"key": key, "sent": sent, "detail": detail, "subject": subject})
@@ -1885,9 +1888,10 @@ def write_heartbeat(config: dict, result: dict, *, cmd_fn=run_cmd) -> None:
     if hb.get("local_file"):
         atomic_write_json(Path(hb["local_file"]), payload)
     if hb.get("publish_command"):
+        _, _, persistence_reserve = _pass_budget(config)
         rc, _out, err = cmd_fn(
             list(hb["publish_command"]),
-            timeout=min(float(hb.get("timeout_seconds", 15)), PASS_PERSISTENCE_RESERVE_SECONDS - 5.0),
+            timeout=min(float(hb.get("timeout_seconds", 15)), persistence_reserve * 0.75),
             stdin_text=json.dumps(payload) + "\n",
         )
         if rc != 0:

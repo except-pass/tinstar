@@ -79,6 +79,16 @@ class ServiceTests(unittest.TestCase):
         }})
         self.assertEqual(self.health()['queued'], 0)
 
+    def test_synthetic_ack_propagates_upgrade_negotiation(self):
+        work = {'pending': [{'request_id': 'probe', 'inbox_request_id': 'tinstar-ask-probe',
+                             'synthetic_probe': True}], 'tracked': []}
+        upgrade = service.puller.PullerError('Upgrade required', 'puller-upgrade-required', '7.0.0')
+        with patch.object(service.puller, 'api', side_effect=[work, upgrade]):
+            with self.assertRaises(service.puller.PullerError) as raised:
+                service.puller.pull_once(self.settings['url'], 'token', self.home)
+        self.assertIs(raised.exception, upgrade)
+        self.assertEqual(raised.exception.minimum_version, '7.0.0')
+
     def test_failed_synthetic_ack_keeps_ordinary_capture_and_readback_running(self):
         work = {'pending': [
             {'request_id': 'probe', 'inbox_request_id': 'tinstar-ask-probe', 'synthetic_probe': True},

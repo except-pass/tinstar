@@ -318,6 +318,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             make_card("c-native-gap", "WORK-1", "In Progress", owner="mate-a", synthetic=False,
                       workers=[make_worker("w-old", "t-old")],
                       links=[{"executionId": "w-old", "verification": "confirmed", "state": "historical"}]),
+            make_card("c-owner-lookalike", "WORK-20", "In Progress", owner="Mate-A Backup", synthetic=False),
             make_card("c-uncovered-gap", "WORK-2", "In Progress", owner="mate-stale", synthetic=False),
             make_card("c-wait", "WORK-3", "Waiting For", waiting_for="Reviewer-1", next_action="Approve key"),
             make_card("c-review-dec", "WORK-4", "Ready for Review", open_decisions="D1"),
@@ -380,6 +381,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         self.assertIn("card_reconciliation:coverage_gap_unknown", unknown_keys)
         self.assertIn("card_reconciliation:decisions_unavailable", unknown_keys)
         self.assertNotIn("card_gap:c-uncovered-gap", fail_keys)
+        self.assertNotIn("card_gap:c-owner-lookalike", fail_keys)
 
     def test_hidden_actor_requires_an_exact_identity(self):
         actors = {"reviewer-1"}
@@ -463,17 +465,18 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
 
     def test_acceptance_6_no_false_alerts_on_idle_long_running_waiting_or_unknown(self):
         now = 1_796_084_000.0
+        claim = {"cardId": "long1", "executionId": "w-long", "verification": "confirmed", "state": "current"}
+        worker = make_worker("w-long", "t-long", links=[claim], activity="waiting", last_state="paused",
+                             cur_state="unknown", last_note="waiting for build until 01:00Z", age_seconds=1800)
         records = [
             make_card("idle1", "WORK-10", "Backlog"),
             make_card("idle2", "WORK-11", "To Do"),
             make_card("idle3", "WORK-12", "Queued"),
-            make_card("long1", "WORK-13", "In Progress", synthetic=False, workers=[make_worker("w-long", "t-long", age_seconds=1800)]),
+            make_card("long1", "WORK-13", "In Progress", synthetic=False, workers=[worker], links=[claim]),
             make_card("wait1", "WORK-14", "Waiting For", waiting_for=None, findings=[{"kind": "legitimate-wait-planned"}]),
             make_card("unk1", "WORK-15", "In Progress", findings=[{"kind": "unknown-stale-source"}]),
         ]
-        workers = [
-            make_worker("w-long", "t-long", links=[{"cardId": "long1"}], activity="waiting", last_state="paused", cur_state="unknown", last_note="waiting for build until 01:00Z"),
-        ]
+        workers = [worker]
         cov = make_coverage(now)
         res = wd.check_card_worker_reconciliation(
             {"mcp_url": "http://127.0.0.1:5297/mcp", "hidden_request_actors": ["Reviewer-1"]},
@@ -665,7 +668,7 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
                          "workers": [], "total": 2, "worker_total": 0, "next_offset": 1}
 
         with patch.object(wd.time, "monotonic", side_effect=lambda: ticks[0]):
-            result = wd._paginate_search_work("fixture", None, {"limit": 1}, mcp_fn=page, deadline=30)
+            result = wd._paginate_search_work("fixture", None, {"limit": 1}, mcp_fn=page, deadline=10)
         self.assertFalse(result["complete"])
         self.assertEqual(pages, [0])
 
@@ -674,23 +677,24 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
 
         def send(cmd, *, timeout, stdin_text):
             sent.append((cmd[0], timeout))
-            ticks[0] = 40
+            ticks[0] = 38.25
             return 0, "", ""
 
-        cfg = {"pass_budget_seconds": 60, "persistence_seconds": 0, "alert": {"command": ["page"]},
+        cfg = {"pass_budget_seconds": 45, "persistence_seconds": 0, "alert": {"command": ["page"]},
                "checks": {"jira_watcher": {"sources_command": ["sources"], "replay_command": ["replay"]},
-                          "card_worker_reconciliation": {"mcp_url": "fixture"}}}
+                          "card_worker_reconciliation": {"mcp_url": "fixture", "timeout_seconds": 40}}}
         state = {}
 
         def slow_page(*args, timeout, **kwargs):
-            self.assertEqual(timeout, 10)
+            self.assertEqual(timeout, 27)
             _, payload = page(*args, **kwargs)
+            ticks[0] = 27
             records = [make_card(str(i), f"WORK-{i}", "Queued") for i in range(50)]
             return 200, {**payload, "records": records, "total": 51, "next_offset": 50}
 
         with patch.object(wd.time, "monotonic", side_effect=lambda: ticks[0]), patch.object(wd, "run_cmd", side_effect=send):
             wd.evaluate_once(cfg, state, 100, cmd_fn=lambda *a, **k: (1, "", "unavailable"), mcp_fn=slow_page)
-        self.assertEqual(sent, [("page", 30)])
+        self.assertEqual(sent, [("page", 11.25)])
         self.assertEqual(pages, [0, 0])
         self.assertEqual(state["incidents"]["jira_watcher:sources"]["alerted_at"], 100)
         self.assertIsNone(state["incidents"]["jira_watcher:replay"]["alerted_at"])
@@ -701,7 +705,7 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
                 ticks[0] = 10
                 return 1, "", "failed"
             command.side_effect = fail_primary
-            wd.send_alert({"command": ["primary"], "fallback_command": ["fallback"]}, "sub", "body", deadline=30)
+            wd.send_alert({"command": ["primary"], "fallback_command": ["fallback"]}, "sub", "body", deadline=10)
         self.assertEqual(command.call_count, 1)
 
     def test_alert_fallback_when_primary_fails(self):
