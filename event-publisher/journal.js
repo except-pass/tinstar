@@ -516,14 +516,25 @@ export class Journal {
     this.db.prepare('DELETE FROM release_tag_conflicts WHERE candidate = ?').run(candidate)
   }
 
-  recordReleaseTagWorkflowConflict(tag, sha, run, observedAt) {
+  recordReleaseTagConflict({ tag, sha, conflictingSha, workflowRunId, observedAt }, beforeCommit) {
     const id = `github:tag:${tagRepository}:${tag}`
-    const event_id = `event:${id}:workflow-conflict`
-    const event = releaseTagEvent(id, tag, sha, observedAt, 'tag.workflow.conflict', 'tag workflow SHA conflicts with inventory',
-      { field: 'workflow_sha', after: run.sha }, { action: 'moved', workflow_run_id: run.id })
-    event.observation = { method: 'comparison', read_method: 'GitHub REST GET workflow runs and tags', coverage: tagSource.coverage }
-    this.db.prepare(insertEvent + ' ON CONFLICT(event_id) DO NOTHING')
-      .run(event_id, tagSource.source_id, tagSource.type, id, JSON.stringify({ ...event, event_id }))
+    const source = workflowRunId ? 'workflow' : 'catalog'
+    const event_id = `event:${id}:${source}-conflict`
+    const event = releaseTagEvent(id, tag, sha, observedAt, `tag.${source}.conflict`, `tag ${source} SHA conflicts with inventory`,
+      { field: `${source}_sha`, after: conflictingSha },
+      { action: 'moved', ...(workflowRunId ? { workflow_run_id: workflowRunId } : {}) })
+    event.observation = { method: 'comparison', coverage: tagSource.coverage,
+      read_method: workflowRunId ? 'GitHub REST GET workflow runs and tags' : 'loopback GET /api/releases and GitHub REST GET tags' }
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.prepare(insertEvent + ' ON CONFLICT(event_id) DO NOTHING')
+        .run(event_id, tagSource.source_id, tagSource.type, id, JSON.stringify({ ...event, event_id }))
+      beforeCommit()
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   hasReleaseTagMoved(tag) {
@@ -531,7 +542,7 @@ export class Journal {
     return this.db.prepare(`
       SELECT 1 FROM events
       WHERE source_id = ? AND subject_id = ?
-        AND json_extract(envelope, '$.event_type') IN ('tag.pushed', 'tag.ref.changed', 'tag.deleted', 'tag.workflow.conflict')
+        AND json_extract(envelope, '$.event_type') IN ('tag.pushed', 'tag.ref.changed', 'tag.deleted', 'tag.workflow.conflict', 'tag.catalog.conflict')
         AND json_extract(envelope, '$.evidence.action') IN ('moved', 'deleted', 'restored')
       LIMIT 1
     `).get(tagSource.source_id, id) !== undefined

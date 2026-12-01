@@ -234,6 +234,7 @@ test('edited release bodies cannot prove publication and runtime state stays ind
   equal(journal.latestReleaseTag().tag, tag)
   equal(releaseHealth(), 'unavailable')
   equal(stateEvents(journal).at(-1).stateObservation.state, null)
+  equal(journal.hasReleaseTagMoved(tag), false)
   now += 100
   refreshUnavailable = true
   equal(await observe(journal), false)
@@ -661,7 +662,10 @@ test('exact release publication verifies from publish-time workflow proof even a
   let workflowStatus = 200
   let runCalls = 0
   let revalidateRuns = false
-  let catalogAgeMs = 0
+  let catalogAgeMs = 1000
+  let catalogConflictSha
+  let beforeCatalogRefresh
+  let workflowAbort
 
   const observe = releaseTagObserver({
     publishState: true,
@@ -673,6 +677,7 @@ test('exact release publication verifies from publish-time workflow proof even a
           return { status: 200, headers: new Map([['x-ratelimit-remaining', '4000'], ['etag', '"tags"']]), body: JSON.stringify(tags) }
         }
         runCalls++
+        workflowAbort?.abort()
         if (workflowStatus !== 200) return { status: workflowStatus, headers: new Map([['x-ratelimit-remaining', '4000']]), body: '{}' }
         if (!revalidateRuns && etag === '"runs"') return { status: 304, headers: new Map([['x-ratelimit-remaining', '4000'], ['etag', '"runs"']]), body: '' }
         return {
@@ -682,13 +687,18 @@ test('exact release publication verifies from publish-time workflow proof even a
         }
       },
     }),
-    fetchEndpoint: async () => Response.json({
-      ok: true,
-      data: {
-        releaseSource: { status: 'fresh', observedAt: iso(now - catalogAgeMs) },
-        releases: releaseRecord ? [releaseRecord] : [],
-      },
-    }),
+    fetchEndpoint: async url => {
+      const refreshing = url.searchParams.has('refreshCatalog')
+      if (refreshing) beforeCatalogRefresh?.()
+      const record = catalogConflictSha && !refreshing ? { ...releaseRecord, sourceSha: catalogConflictSha } : releaseRecord
+      return Response.json({
+        ok: true,
+        data: {
+          releaseSource: { status: 'fresh', observedAt: iso(now - catalogAgeMs) },
+          releases: record ? [record] : [],
+        },
+      })
+    },
   })
 
   const releaseSource = () => journal.sources().find(source => source.source_id === releaseStateSource.source_id)
@@ -700,6 +710,7 @@ test('exact release publication verifies from publish-time workflow proof even a
   deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'published', publishedRevision: sha })
   equal(latestReleaseState().evidence.source_reference.workflow_run_id, 45431717731)
   equal(latestReleaseState().evidence.source_reference.workflow_run_url, runUrl)
+  equal(latestReleaseState().fresh_until, iso(now - catalogAgeMs + 120_000))
 
   // Conditional GET 304 reconfirms publication on subsequent polls without invalidation.
   now += 90_000
@@ -856,4 +867,40 @@ test('exact release publication verifies from publish-time workflow proof even a
   equal(journal.hasReleaseTagMoved(restoredTag), true)
   match(releaseSource().reason, /tag moved/)
   deepEqual(latestReleaseState().state, { tag: restoredTag, revision: sha, status: 'tagged' })
+
+  const catalogTag = 'v1.29.0'
+  tags = [{ name: catalogTag, commit: { sha } }]
+  releaseRecord = { ...releaseRecord, version: catalogTag }
+  workflowRuns = [{ ...pushRun, head_branch: catalogTag }]
+  now += 90_000
+  equal(await observe(journal), true)
+  catalogConflictSha = otherSha
+  catalogAgeMs = 500
+  let stateAtRefresh
+  beforeCatalogRefresh = () => {
+    stateAtRefresh = { moved: journal.hasReleaseTagMoved(catalogTag), state: latestReleaseState().state }
+  }
+  now += 90_000
+  equal(await observe(journal), false)
+  deepEqual(stateAtRefresh, { moved: true, state: null })
+  deepEqual(latestReleaseState().state, { tag: catalogTag, revision: sha, status: 'tagged' })
+
+  const workflowTag = 'v1.30.0'
+  tags = [{ name: workflowTag, commit: { sha } }]
+  releaseRecord = { ...releaseRecord, version: workflowTag }
+  workflowRuns = [{ ...pushRun, head_branch: workflowTag }]
+  catalogConflictSha = undefined
+  beforeCatalogRefresh = undefined
+  now += 90_000
+  equal(await observe(journal), true)
+
+  now += 90_000
+  workflowRuns.push({ ...workflowRuns[0], id: 103, head_sha: otherSha })
+  revalidateRuns = true
+  workflowAbort = new AbortController()
+  await observe(journal, workflowAbort.signal)
+  journal.close()
+  journal = new Journal(path)
+  equal(journal.hasReleaseTagMoved(workflowTag), true)
+  equal(latestReleaseState().state, null)
 })
