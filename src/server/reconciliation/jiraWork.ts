@@ -992,7 +992,8 @@ export class JiraWork extends JiraClient {
       if (property?.key !== followOnProperty || !isDeepStrictEqual(followOnReceipt.safeParse(property.value).data, receipt)) {
         return { result: 'follow-on-unconfirmed', operationId, detail: 'Jira did not confirm the issue property before automatic Queue' }
       }
-      if ((await this.statusHistory(initial.id, cursor, undefined, author, request)).changes.length) return withheld('Successor status or assignment changed before Queue')
+      const dispatchHistory = await this.statusHistory(initial.id, cursor, undefined, author, request)
+      if (dispatchHistory.changes.some(change => change.field !== 'assignee')) return withheld('Successor status or Owner changed before Queue')
       const currentPrerequisite = await this.prerequisite(current, undefined, true)
       const final = await read()
       if (!sameSuccessor(final, receipt)) return withheld('Successor status, preparation, ownership or blocker changed before Queue')

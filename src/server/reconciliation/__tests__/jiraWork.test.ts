@@ -2258,7 +2258,7 @@ it('preserves the native blocker for Fast-track even after the prerequisite is D
   expect(f.queueWrites()).toHaveLength(0)
 })
 
-it('queues a link added after Done and recovers a transition request that did not reach Jira', async () => {
+it('recovers an interrupted Queue after an Assignee change on a link added after Done', async () => {
   const f = await followOnFixture('To Do', 'Done')
   await f.sync()
   expect(f.queueWrites()).toHaveLength(0)
@@ -2267,14 +2267,32 @@ it('queues a link added after Done and recovers a transition request that did no
   expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-unconfirmed' }))
   const receipt = f.successor.properties[followOnProperty]
   expect(receipt).toMatchObject({ operation_id: expect.any(String) })
+  const assignee = 'will-account'
+  const previousAssignee = f.successor.fields.assignee?.accountId ?? null
+  f.successor.fields.assignee = { accountId: assignee, displayName: assignee }
+  f.appendHistory(f.successor.id, [{ field: 'assignee', from: previousAssignee, to: assignee }], 'owner-account')
   const prepared = (await f.read()).card
   expect(prepared).toMatchObject({ status: 'To Do', follow_on_hold: null })
   expect(prepared).not.toHaveProperty('follow_on')
-  expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-queued', operationId: expect.any(String) }))
-  expect((await f.read()).card.status).toBe('Queued')
+  expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-queued', operationId: receipt.operation_id }))
+  expect((await f.read()).card).toMatchObject({ status: 'Queued', follow_on: { operation_id: receipt.operation_id } })
   expect(f.successor.properties[followOnProperty]).toEqual(receipt)
   expect(f.requests.filter(request => request.method === 'PUT' && request.path.endsWith(followOnProperty))).toHaveLength(1)
-  expect(f.history.get(f.successor.id)).toHaveLength(1)
+  await f.sync()
+  expect(f.queueWrites()).toHaveLength(2)
+  const history = f.history.get(f.successor.id)
+  expect(history).toHaveLength(2)
+  expect(history?.at(-1)).toMatchObject({
+    items: [expect.objectContaining({ fieldId: 'status', fromString: 'To Do', toString: 'Queued' })],
+    historyMetadata: { extraData: { operationId: receipt.operation_id } },
+  })
+  const bridge = f.bridge()
+  await bridge.sweep(true)
+  f.advance()
+  await bridge.sweep(true)
+  const { pending } = await bridge.bridgeWork()
+  expect(pending).toHaveLength(1)
+  expect(pending[0]!.body).toContain(receipt.operation_id)
 })
 
 it('leaves the successor To Do when Jira does not confirm the prepared receipt', async () => {
