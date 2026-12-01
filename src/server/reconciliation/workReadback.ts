@@ -32,8 +32,94 @@ const quotedValue = (quote: string) => String.raw`${quote}(?:(?:\\[\s\S]|(?!${ne
 const quotedCredential = String.raw`${quotedValue('"')}|${quotedValue("'")}`
 const credentialAssignment = new RegExp(String.raw`((?:(["'])${credentialKey}\2|\b${credentialKey})\s*[:=]\s*)(?:${quotedCredential}|(?!\[credential omitted\])((?:(?![,;][ \t]*(?:[a-z_][\w-]*[ \t]*=|(?:"${credentialKey}"|'${credentialKey}'|${credentialKey})[ \t]*[:=]))[^\s"'])+))`, 'gi')
 
-function redactJiraText(input: string): string {
-  return input
+const signedUrlParameter = /^(?:x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential)|googleaccessid|awsaccesskeyid|signature|sig|key-pair-id)$/i
+const urlCredentialParameter = new RegExp(`^(?:${credentialKey})$`, 'i')
+
+function redactUrlParameters(component: string | undefined, separator: '?' | '#', depth: number): string {
+  if (component === undefined) return ''
+  const parameters = component.split('&').map(value => {
+    const key = value.split('=', 1)[0]!
+    try { return { value, key: decodeURIComponent(key.replace(/\+/g, ' ')) } }
+    catch { return { value, key } }
+  })
+  const signed = parameters.some(({ key }) => signedUrlParameter.test(key))
+  const safe = parameters.filter(({ key }) => !signedUrlParameter.test(key) && !urlCredentialParameter.test(key) &&
+    !(signed && key.toLowerCase() === 'policy'))
+  const values = safe.flatMap(({ value }) => {
+    const assignment = value.indexOf('=')
+    if (assignment === -1) return [value]
+    let nested: string
+    try { nested = decodeURIComponent(value.slice(assignment + 1).replace(/\+/g, ' ')) }
+    catch { return [value] }
+    const parsed = URL.parse(nested)
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return [value]
+    if (depth >= 8) return []
+    const redacted = redactUrl(parsed.href, depth + 1)
+    return [redacted === parsed.href ? value : value.slice(0, assignment + 1) + encodeURIComponent(redacted)]
+  })
+  return values.length ? separator + values.join('&') : ''
+}
+
+function redactUrlFragment(fragment: string | undefined, depth: number): string {
+  if (fragment === undefined) return ''
+  const assignment = fragment.indexOf('=')
+  if (assignment === -1) return `#${fragment}`
+  const delimiter = fragment.indexOf('?')
+  if (delimiter === -1 || (delimiter > assignment && !fragment.startsWith('/'))) return redactUrlParameters(fragment, '#', depth)
+  const route = fragment.slice(0, delimiter)
+  const parameters = redactUrlParameters(fragment.slice(delimiter + 1), '?', depth)
+  return route || parameters ? `#${route}${parameters}` : ''
+}
+
+export function redactJiraLink(url: string): string {
+  return redactUrl(url, 0)
+}
+
+function redactUrl(url: string, depth: number): string {
+  const match = /^(https?:\/\/[^?#]+)(?:\?([^#]*))?(?:#(.*))?$/i.exec(url)
+  if (!match) return url
+  const [, destination = '', query, fragment] = match
+  const address = destination.replace(/^(https?:\/\/)[^/\\\s]*@/i, '$1')
+  return address + redactUrlParameters(query, '?', depth) + redactUrlFragment(fragment, depth)
+}
+
+function redactSignedUrls(text: string): string {
+  const urls = /https?:\/\/(?:(?!(?:[),;]+\(?|\()'?https?:\/\/)[^\s<>"])+/gi
+  let output = '', previous = 0
+  for (let match = urls.exec(text); match; match = urls.exec(text)) {
+    const [candidate] = match, offset = match.index
+    if (text.slice(offset - 2, offset) === '](') {
+      let depth = 0
+      let end = offset
+      for (; end < text.length && !/[\s<>"]/.test(text[end]!); end++) {
+        const character = text[end]
+        if (character === ')' && depth === 0) break
+        if (character === '(') depth++
+        if (character === ')') depth--
+      }
+      if (text[end] === ')' && depth === 0) {
+        output += text.slice(previous, offset) + redactJiraLink(text.slice(offset, end))
+        previous = urls.lastIndex = end
+        continue
+      }
+    }
+    let quoted = /'\(*$/.test(text.slice(0, offset))
+    let url = candidate.replace(/[.,;!]+$/, '')
+    let excess = (url.match(/\)/g)?.length ?? 0) - (url.match(/\(/g)?.length ?? 0)
+    while (url.length) {
+      if (excess > 0 && url.endsWith(')')) excess--
+      else if (quoted && url.endsWith("'")) quoted = false
+      else break
+      url = url.slice(0, -1)
+    }
+    output += text.slice(previous, offset) + redactJiraLink(url) + candidate.slice(url.length)
+    previous = urls.lastIndex
+  }
+  return output + text.slice(previous)
+}
+
+export function redactJiraText(input: string): string {
+  return redactSignedUrls(input)
     .replace(/\b(?:ATATT|ATCTT|secret_|ntn_|sk-|github_pat_|gh[pousr]_)[A-Za-z0-9_.~-]{16,}\b/g, '[credential omitted]')
     .replace(/((?:\bauthorization|"authorization"|'authorization')[ \t]*[:=][ \t]*(?:\r?\n[ \t]+)?)(?:basic|bearer)(?:[ \t]*\r?\n[ \t]+|[ \t]+)[a-z0-9._~+\/=-]+/gi, '$1[credential omitted]')
     .replace(/\bbearer\s+[A-Za-z0-9._~+\/=-]{12,}/gi, '[credential omitted]')
@@ -60,7 +146,6 @@ function redactJiraText(input: string): string {
       }
       return keyQuote ? `${prefix}"[credential omitted]"${suffix}` : `${prefix}[credential omitted]${suffix}`
     })
-    .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[credential omitted]@')
 
 }
 

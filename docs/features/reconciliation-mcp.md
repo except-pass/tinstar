@@ -82,12 +82,8 @@ The mate policy exposes three Tin Star work tools:
   and Decision Questions require the Jira Owner to match the mate's caller label.
   Notes are optional for those edits. A mate can set a typed external blocker
   when there is no primary blocker. See [Jira check-in edits](jira-work.md#jira-check-in-edits)
-  for `next_check_in`. For requests to Will, use
-  `add_questions` for Decision Questions. Tin Star saves the questions,
-  prioritizes Backlog cards, and requests Decision through Jira's native
-  transitions. A saved result confirms the open questions and Decision status.
-  Reusing an operation ID after the questions were written only checks Jira
-  readback. A partial result reports the current status when Jira confirms it.
+  for `next_check_in`. For `add_questions`, see the
+  [Jira Decision workflow](jira-work.md#answer-decision).
   Owner and assignee changes, decision answers, and other status moves retain
   their existing authority.
 - `check_write_access` checks Tin Star's Browse Projects, Edit Issues, Add
@@ -271,7 +267,7 @@ The table describes the standard catalog. See [Tin Star work tools for mates](#t
 | `search_work(...)` | Scoped, paginated work properties, UI search predicates, links, evidence and coverage without a browser |
 | `get_work(...)` | Exact configured-board card, bounded body/comments, linked worker/PR evidence and freshness without a browser |
 | `get_workflow_rules()` | Current code-enforced [workflow rules and operation contracts](workflow.md) |
-| `get_work_views()` | Shared [Needs Will and advisory execution warnings](workflow.md#slice-3-shared-operational-views-and-normal-use), without a browser, plus the [owner-ready request grouping](reconciliation-queue.md#owner-ready-by-repository); PR details retain the existing owner authorization boundary |
+| `get_work_views()` | Shared [Needs Will and advisory execution warnings](workflow.md#slice-3-shared-operational-views-and-normal-use), including [native Jira requests](reconciliation-queue.md#source-limits-and-prerequisites), and the [owner-ready request grouping](reconciliation-queue.md#owner-ready-by-repository). PR details retain the existing owner authorization boundary. |
 | `start_work(...)`, `update_work(...)` | [Shared workflow operations](workflow.md): contracts, enforced rules and partial-save handling |
 | `create_work(...)`, `transition_work(...)`, `link_work(...)` | [Native Jira work operations](jira-work.md#mcp-calls). See the same reference for Jira-specific `get_work` and `update_work` inputs. |
 | `submit_handoff(...)` | [Approved implementation handoffs](workflow.md#one-call-approved-implementation-handoffs): recording, assignment outcomes, full-contract retrieval and rollout requirements. |

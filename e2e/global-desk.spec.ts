@@ -494,6 +494,35 @@ test('retained worker note exposes targeted retry and reply after its worker lea
   await page.screenshot({ path: testInfo.outputPath('retained-worker-note.png') })
 })
 
+test('Decisions shows the Jira request and links to its source card', async ({ page }) => {
+  const queue = fixtureQueue()
+  const template = queue.items[0]!
+  const id = 'jira:sample.atlassian.net:10001:101'
+  const url = 'https://sample.atlassian.net/browse/WORK-101'
+  const ask = 'Upload a sample at https://example.test/samples so analysis can resume.'
+  const request = `${ask}\nOption: Upload a fresh sample (recommended)`
+  queue.items = [{ ...template, id, kind: 'decision', title: 'Owner calls via sample portal', action: request, cardIds: [id],
+    readiness: 'needs-readiness-verification', oneTouch: false,
+    sources: [{ ...template.sources[0]!, kind: 'jira', id, url, field: 'Decision Questions',
+      request: { home: null, taskId: null, id, kind: 'jira-card' } }],
+    evidence: [{ kind: 'card', url }],
+  }]
+  await page.route('**/api/reconciliation/queue', route => route.fulfill({ json: { ok: true, data: queue } }))
+  await page.goto(base)
+  await page.getByRole('navigation', { name: 'Activity' }).getByRole('button', { name: 'Decisions', exact: true }).click()
+  const list = page.getByRole('region', { name: 'Decision queue' })
+  await expect(list.getByText('1 shown', { exact: true })).toBeVisible()
+  const decision = list.getByRole('button', { name: /Owner calls via sample portal/ })
+  await expect(decision.getByText(ask)).toBeVisible()
+  await decision.click()
+  const detail = page.getByRole('complementary', { name: 'Selected decision' })
+  const question = detail.locator('.jira-question')
+  await expect(question).toBeVisible()
+  await expect(question).toHaveText(request, { useInnerText: true })
+  await expect(detail.getByRole('link', { name: 'Read Jira card ↗' }))
+    .toHaveAttribute('href', url)
+})
+
 test('formal decisions remain in Decisions and never enter conversation tab counts', async ({ page }, testInfo) => {
   let queue = fixtureQueue()
   const prepared = await installDecisionDesk(page)

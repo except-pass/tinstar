@@ -12,7 +12,7 @@ export interface Observation<T> extends ObservationMetadata {
   sources?: Array<ObservationMetadata & { source: string; hasMore?: boolean }>
 }
 
-export interface ReadResult<T> { data: T; observedAt: string; coverage: 'complete' | 'partial' }
+export interface ReadResult<T> { data: T; observedAt: string; coverage: 'complete' | 'partial'; retainPrevious?: boolean }
 
 export function ageObservation<T>(value: Observation<T>, now = Date.now()): Observation<T> {
   return value.expiresAt && now >= Date.parse(value.expiresAt)
@@ -39,8 +39,15 @@ export class CachedObservation<T> {
     this.changes = []
   }
 
-  updateData(change: (data: T) => T, includePending = true) {
-    if (this.cached?.data) this.cached = { ...this.cached, data: change(this.cached.data) }
+  updateData(change: (data: T) => T, includePending = true, coverage?: 'partial' | 'recheck-partial') {
+    if (this.cached?.data) {
+      const data = change(this.cached.data)
+      if (data !== this.cached.data) {
+        if (coverage === 'recheck-partial' && this.cached.coverage === 'partial') this.retryAt = 0
+        const partial = coverage === 'partial' && this.cached.coverage === 'complete'
+        this.cached = { ...this.cached, data, ...(partial ? { status: this.cached.status === 'fresh' ? 'partial' : this.cached.status, coverage: 'partial' } : {}) }
+      }
+    }
     if (includePending && this.pending) this.changes.push(change)
   }
 
@@ -67,13 +74,13 @@ export class CachedObservation<T> {
   private async refresh(background: boolean, request: Promise<Observation<T>>): Promise<Observation<T>> {
     const attemptedAt = new Date(this.now()).toISOString()
     try {
-      const result = await this.read(background)
+      const { retainPrevious, ...result } = await this.read(background)
       if (this.pending?.value !== request) return this.pending?.value ?? this.current()
       for (const change of this.changes) result.data = change(result.data)
       const observed = Date.parse(result.observedAt)
       if (!Number.isFinite(observed) || observed > this.now() + 60_000) throw new Error('invalid source timestamp')
       const previous = this.cached
-      const merged = result.coverage === 'partial' && previous?.data != null && !!this.mergePartial
+      const merged = retainPrevious !== false && result.coverage === 'partial' && previous?.data != null && !!this.mergePartial
       const data = this.acceptData ? this.acceptData(previous?.data ?? null, result.data, result.coverage) : result.data
       this.cached = {
         ...result, data: merged ? this.mergePartial!(previous.data!, data) : data,

@@ -31,7 +31,7 @@ describe('Decisions', () => {
     const url = 'https://github.com/owner/repo/pull/1', ticket = 'https://example.atlassian.net/browse/TSW-10'
     const source = { kind: 'jira' as const, id: 'jira-d1', label: 'TSW-10 D1', url: ticket }
     queue.ownerReady = { observedAt: '2026-11-24T01:00:00Z', warnings: [], repositories: [{ repository: 'owner/repo',
-      decisions: [{ id: 'jira-d1', question: 'Choose launch wording', fresh: true, sources: [source] }],
+      decisions: [{ id: 'jira-d1', question: 'Choose a sample\nOption: Read /srv/samples/latest.csv', fresh: true, sources: [source] }],
       merges: [{ url, requestedHeads: [requested], unverifiedRequest: false, fresh: true, sources: [{
         ...source, id: 'jira-merge', label: 'TSW-10 merge note', url: ticket + '?focusedCommentId=21', requestedHead: requested,
       }],
@@ -47,6 +47,7 @@ describe('Decisions', () => {
     expect(screen.getAllByRole('heading', { name: 'owner/repo' })).toHaveLength(1)
     expect(screen.getByRole('link', { name: url })).toHaveAttribute('href', url)
     expect(screen.getByRole('link', { name: 'TSW-10 D1' })).toHaveAttribute('href', ticket)
+    expect(screen.getByText('Choose a sample Option: Read /srv/samples/latest.csv')).toBeVisible()
     expect(screen.getByText('Ready at requested head')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Recheck current requests' }))
     expect(await screen.findByText('Requested head changed')).toBeVisible()
@@ -642,6 +643,47 @@ it('keeps legacy published options read-only while their retained source is stal
   expect(screen.getByRole('button', { name: 'Legacy published route' })).toBeDisabled()
 })
 
+
+it('preserves the Jira draft while filtering recommendations by the current revision', async () => {
+  const queue = fixtureQueue(), item = queue.items[0]!
+  const cardId = 'jira:sample.atlassian.net:10001:101'
+  const answerId = '11111111-1111-4111-a111-111111111111'
+  item.cardIds = [cardId]
+  item.action = 'Choose the first sample.'
+  item.sources = [{ ...item.sources[0]!, kind: 'jira', field: 'Decision Questions', id: cardId, generation: '["D1"]' }]
+  queue.items = [item]
+  const proposal = { ...fixtureProposal(item.id), question: 'Old recommendation question',
+    source: { kind: 'ask-reply', id: answerId, revision: 'reply-one' } }
+  const context = { anchor: { kind: 'decision', page_id: cardId, label: 'First request', url: null, observed_at: null },
+    target: { kind: 'decision', id: item.id }, view: { scene: 'decisions' },
+    decision: { request_key: item.id, revision: decisionRequestRevision(item) } }
+  const record = { request_id: answerId, conversation_id: answerId, question: 'Recommend a sample', input_mode: 'text',
+    context, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), status: 'answered',
+    reply: { summary: 'First sample recommendation', detail: '', references: [], suggested_actions: [], decision_proposal: proposal },
+    error: null, read_at: null, dismissed_at: null }
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: true, data: [record] }))))
+  workspace.value.queue = queue
+  const component = () => <AskProvider scene={fixtureScene()} state={state} send={vi.fn()} onReturn={vi.fn()}><Decisions /></AskProvider>
+  const view = render(component())
+  await act(async () => {})
+  const detail = () => within(screen.getByRole('complementary', { name: 'Selected decision' }))
+  expect(detail().getByTitle('Choose the first sample.')).toBeVisible()
+  expect(await detail().findByText('First sample recommendation')).toBeVisible()
+  expect(detail().queryByText('Old recommendation question')).toBeNull()
+  fireEvent.change(detail().getByRole('textbox'), { target: { value: 'Check the sample before continuing.' } })
+  workspace.value.queue = { ...queue, items: [{ ...item, action: 'Verify the recorded answers in Jira.',
+    sources: [{ ...item.sources[0]!, generation: '["D1","D2"]', coverage: 'partial' }] }] }
+  view.rerender(component())
+  expect(detail().getByRole('textbox')).toHaveValue('Check the sample before continuing.')
+  expect(detail().queryByText('First sample recommendation')).toBeNull()
+  workspace.value.queue = { ...queue, items: [{ ...item, sources: [{ ...item.sources[0]!, generation: '["D2"]' }] }] }
+  view.rerender(component())
+  expect(detail().getByTitle('Choose the first sample.')).toBeVisible()
+  expect(detail().getByRole('button', { name: 'Ask for a recommendation →' })).toBeVisible()
+  expect(detail().queryByText('First sample recommendation')).toBeNull()
+  expect(detail().getByRole('textbox')).toHaveValue('Check the sample before continuing.')
+  expect(detail().queryByRole('button', { name: 'Full conversation ↗' })).toBeNull()
+})
 
 it('keeps an Ask publication read-only until its source snapshot matches the refreshed request', async () => {
   vi.useFakeTimers()

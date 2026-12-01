@@ -14,7 +14,6 @@ import { declaredRepository, mergePublication, workerReviewPublication } from '.
 import { buildQueue } from './queue'
 import type { PullReadiness } from './queuePulls'
 import { tswEvidence } from './tswSnapshot'
-import { jiraWorkReadback } from './workReadback'
 
 type JiraRead = Awaited<ReturnType<JiraWork['ownerRequests']['get']>>
 type Bundle = OwnerReadyRead['repositories'][number]
@@ -125,7 +124,7 @@ export function ownerReadyRequests(snapshot: SourceSnapshot, histories: Map<stri
     const repository = first([...issue.merges.map(merge => merge.repository), ...(repositoriesByDispatch.get(issue.key) ?? [])])
     for (const decision of issue.decisions) {
       const id = JSON.stringify(['jira', issue.id, decision.id])
-      addDecision(id, jiraWorkReadback(decision.question), repository, fresh, { kind: 'jira', id, label: `${issue.key} ${decision.id}`, url: issue.url })
+      addDecision(id, decision.question, repository, fresh, { kind: 'jira', id, label: `${issue.key} ${decision.id}`, url: issue.url })
     }
     for (const merge of issue.merges) {
       if (merge.id !== active?.id) continue

@@ -53,7 +53,8 @@ export function OwnerReady({ read }: { read: OwnerReadyRead }) {
         {merge.live?.head && <div>Live <code>{merge.live.head}</code></div>}
         <Sources sources={merge.sources} />
       </li>)}
-      {group.decisions.map(decision => <li key={decision.id}>{displayRequestText(decision.question)}
+      {group.decisions.map(decision => <li key={decision.id}>{decision.sources.some(source => source.kind === 'jira')
+        ? <div className="jira-question">{decision.question}</div> : displayRequestText(decision.question)}
         {!decision.fresh && <div>Needs verification</div>}
         <Sources sources={decision.sources} />
       </li>)}</ul>

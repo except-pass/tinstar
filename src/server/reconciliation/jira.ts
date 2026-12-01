@@ -9,6 +9,7 @@ import { CachedObservation, retainMissing } from './observation'
 import { jiraCardPrefix, isJiraCard } from '../../shared/workIdentity'
 import { FIRST_MATE_TASKS, readWorkerLinks } from './workerLinks'
 import { record } from './values'
+import { redactJiraLink, redactJiraText } from './workReadback'
 
 export const JIRA_SYNTHETIC_LABEL = 'tinstar-synthetic'
 const fieldTypes: Record<string, string> = {
@@ -32,22 +33,89 @@ export class JiraMappingError extends Error {}
 export class JiraConflictError extends Error {}
 export interface JiraSection { id: string; type: string; text: string }
 export const jiraText = (text: string) => ({ type: 'doc', version: 1, content: text.split('\n').map(line => ({ type: 'paragraph', content: line ? [{ type: 'text', text: line }] : [] })) })
+function adfLinkHref(node: Record<string, unknown>) {
+  const link = Array.isArray(node.marks) ? node.marks.find(mark => record(mark).type === 'link') : null
+  return record(record(link).attrs).href
+}
+
+function coalesceAdfLinks(content: unknown[]): unknown[] {
+  const merged: unknown[] = []
+  for (let index = 0; index < content.length; index++) {
+    const node = record(content[index])
+    const href = node.type === 'text' ? adfLinkHref(node) : undefined
+    if (typeof href !== 'string' || !href || typeof node.text !== 'string') {
+      merged.push(content[index])
+      continue
+    }
+    const parts = [node.text]
+    while (index + 1 < content.length) {
+      const next = record(content[index + 1])
+      if (next.type !== 'text' || typeof next.text !== 'string' || adfLinkHref(next) !== href) break
+      parts.push(next.text)
+      index++
+    }
+    merged.push({ ...node, text: parts.join('') })
+  }
+  return merged
+}
+
+function renderAdfInline(content: unknown[], render: (node: unknown) => string): string {
+  const nodes = coalesceAdfLinks(content)
+  const rendered: string[] = []
+  for (let index = 0; index < nodes.length;) {
+    if (record(nodes[index]).type !== 'text') {
+      rendered.push(render(nodes[index++]))
+      continue
+    }
+    const start = index
+    const labels: string[] = []
+    while (index < nodes.length && record(nodes[index]).type === 'text') {
+      labels.push(String(record(nodes[index++]).text ?? ''))
+    }
+    const visible = redactJiraText(labels.join(''))
+    rendered.push(visible === labels.map(redactJiraText).join('')
+      ? nodes.slice(start, index).map(render).join('')
+      : visible)
+  }
+  return rendered.join('')
+}
+
 /** Read plain ADF without treating ordinary prose as workflow evidence. Unknown
  * structures make the read fail rather than proving a receipt is absent. */
-export function adfText(value: unknown, allowUnsupported: boolean | 'omit' = false): string {
+export function adfText(value: unknown, allowUnsupported: boolean | 'omit' = false, linkDestinations = false, decisionContinuations = false): string {
   if (value == null) return ''
   const node = record(value), type = node.type
-  if (type === 'text') return String(node.text ?? '')
+  if (type === 'text') {
+    const label = String(node.text ?? '')
+    const href = linkDestinations ? adfLinkHref(node) : undefined
+    const visible = linkDestinations ? redactJiraText(label) : label
+    if (typeof href !== 'string' || !href) return visible
+    const destination = redactJiraLink(href)
+    return visible === destination ? destination : `${visible} (${destination})`
+  }
   if (type === 'hardBreak') return '\n'
   if (type === 'mention') return allowUnsupported === 'omit' ? '' : String(record(node.attrs).text ?? record(node.attrs).id ?? '')
   if (type === 'emoji') return allowUnsupported === 'omit' ? '' : String(record(node.attrs).text ?? record(node.attrs).shortName ?? '')
-  if (type === 'inlineCard') return allowUnsupported === 'omit' ? '' : String(record(node.attrs).url ?? '')
+  if (type === 'inlineCard' || decisionContinuations && (type === 'blockCard' || type === 'embedCard')) {
+    if (allowUnsupported === 'omit') return ''
+    const url = String(record(node.attrs).url ?? '')
+    return (decisionContinuations && type !== 'inlineCard' ? '    ' : '') + (linkDestinations ? redactJiraLink(url) : url)
+  }
   if (!['doc', 'paragraph', 'heading', 'codeBlock', 'blockquote', 'bulletList', 'orderedList', 'listItem', 'panel', 'table', 'tableRow', 'tableCell', 'tableHeader', 'rule'].includes(String(type))) {
     if (allowUnsupported) return allowUnsupported === 'omit' ? '' : '[Rich content in Jira]'
     throw new Error(`Unsupported Jira document node: ${String(type)}`)
   }
   if (node.content !== undefined && !Array.isArray(node.content)) throw new Error('Malformed Jira document')
-  return (node.content as unknown[] | undefined ?? []).map(item => adfText(item, allowUnsupported)).join(['paragraph', 'heading', 'codeBlock'].includes(String(type)) ? '' : '\n')
+  const content = node.content as unknown[] | undefined ?? []
+  const only = record(content[0])
+  const autoLink = only.type === 'text' && typeof only.text === 'string' && /^https?:\/\/\S+$/i.test(only.text) &&
+    Array.isArray(only.marks) && only.marks.some(mark => record(mark).type === 'link' && record(record(mark).attrs).href === only.text)
+  const indent = decisionContinuations && type === 'paragraph' && content.length === 1 && (only.type === 'inlineCard' || autoLink)
+  const inline = ['paragraph', 'heading', 'codeBlock'].includes(String(type))
+  const render = (item: unknown) => adfText(item, allowUnsupported, linkDestinations, decisionContinuations)
+  return (indent ? '    ' : '') + (inline && linkDestinations
+    ? renderAdfInline(content, render)
+    : content.map(render).join(inline ? '' : '\n'))
 }
 const decodeProperty = (wire: unknown, type: string): unknown => {
   const p = record(wire)

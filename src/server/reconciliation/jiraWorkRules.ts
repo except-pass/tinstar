@@ -31,7 +31,7 @@ export const jiraTransitions: Record<Verb, [from: JiraStatus[], to: readonly Jir
   Deployed: [['Waiting for Prod Release'], ['Verify in Prod']],
   'Verify Passed': [['Verify in Prod'], ['Done']],
   'Complete Directly': [['In Progress'], ['Done']],
-  'Request Decision': [nonterminal.filter(value => value !== 'Decision'), ['Decision']],
+  'Request Decision': [nonterminal.filter(value => value !== 'Decision' && value !== 'Ready for Review'), ['Decision']],
   Block: [nonterminal.filter(value => value !== 'Waiting For'), ['Waiting For']],
   'Answer Decision': [['Decision'], [...decisionExits, 'Verify in Prod']],
   'Resolve Wait': [['Waiting For'], [...waitExits, 'Verify in Prod']],

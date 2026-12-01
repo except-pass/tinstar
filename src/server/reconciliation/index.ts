@@ -1,3 +1,4 @@
+import { hasCurrentExecution } from '../../shared/workerEvidence'
 import { authority } from '../../coordinator/tswStatusEvents'
 import { legacyWorkObservation } from './workReader'
 import { JiraWork } from './jiraWork'
@@ -105,7 +106,7 @@ export class ReconciliationSources {
     if (config.jiraWork) this.jiraWork = new JiraWork(config.jiraWork, receiptRoot, fetcher, () => {
       this.ownerPullStates.clear()
       this.invalidateQueueDisplays()
-    })
+    }, (cardId, key) => this.hasLiveDecisionWorker(cardId, key), () => this.invalidateQueueDisplays())
     this.workReader = new WorkReader(config.notion, this.notionApi, config.jira, this.jiraWork)
     this.workReader.leases = this.leases
     this.associations = new AssociationStore(receiptRoot)
@@ -160,6 +161,24 @@ export class ReconciliationSources {
       }))))
     }
     return homes.map(row => ({ ...row, observation: ageObservation(row.observation) }))
+  }
+
+  private async hasLiveDecisionWorker(cardId: string, key: string): Promise<boolean> {
+    if (this.config.jiraWork?.projectId !== tswProjectId || !tswKey(key) || !this.jiraWork?.owns(cardId)) return false
+    const fleet = await this.fleetSnapshot(true)
+    const now = Date.now()
+    const matches = fleet.flatMap(({ observation: read }) => {
+      const observation = ageObservation(read, now)
+      return (observation.data?.tasks ?? []).flatMap(task => {
+        const backlog = observation.data?.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
+        const dispatch = dispatchForTask(task, backlog)
+        if (task.kind === 'secondmate' || dispatch.status !== 'card' || dispatch.cardId !== key) return []
+        return [observation.status === 'fresh' && observation.coverage === 'complete' &&
+          !!task.identity.task_id && !!task.identity.spawn_gen && task.endpoint.exists === true && !['parked', 'held', 'finished'].includes(String(task.endpoint.status)) &&
+          hasCurrentExecution(task, now)]
+      })
+    })
+    return matches.length === 1 && matches[0] === true
   }
 
   get workWaitSettings() { return this.config.workWaits }
@@ -723,8 +742,10 @@ export class ReconciliationSources {
     const authorized = displayGrant ?? !!await this.authorizePulls?.(req)
     const accessRevision = this.jiraWork?.accessRevision
     const jiraOwnerRead = ownerReady ? this.jiraWork?.ownerRequests.get(force) : undefined
-    // The native project is private. Desk reads use the existing owner grant.
-    const [snapshot, pullRead] = await Promise.all([this.snapshot(force || mode !== 'reconcile', {}, false, authorized), authorized ? this.readPulls?.(req).catch(() => null) : null])
+    // Browser reads use the existing owner grant. The authenticated MCP work
+    // views have the same native Jira access as search_work and get_work.
+    const includeNative = authorized || ownerReady === 'summary' && !!this.jiraWork
+    const [snapshot, pullRead] = await Promise.all([this.snapshot(force || mode !== 'reconcile', {}, false, includeNative), authorized ? this.readPulls?.(req).catch(() => null) : null])
     const candidates = buildQueue(snapshot, new Map(), Date.now(), pullRead ?? null)
     const urls = candidates.items.filter(item => (!requestKey || item.id === requestKey) && item.kind === 'merge')
       .flatMap(item => item.evidence.filter(link => link.kind === 'pull-request').map(link => link.url))

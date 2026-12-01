@@ -23,3 +23,5 @@
 .owner-ready section>ul>li{margin-bottom:8px}
 .owner-ready .owner-ready-sources{color:var(--muted)}
 .owner-ready a{color:var(--aqua)}
+
+.decisions .jira-question{display:block;white-space:pre-wrap;overflow-wrap:anywhere}

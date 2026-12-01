@@ -7,7 +7,7 @@ import { useDeskWorkspace } from '../ask/DeskWorkspace'
 import { useViewSnapshot } from '../ask/workspaceHistory'
 import { AskContextComposer, useAskControls } from '../ask/Ask'
 import { AskActions, actionDeliveryLabel } from '../ask/AskActions'
-import { decisionProposalReady, currentDecisionProposal } from '../shared/decisionProposal'
+import { decisionProposalReady, currentDecisionProposal, decisionRequestRevision } from '../shared/decisionProposal'
 import { mostRecentAnswer } from '../ask/deskInbox'
 import { AskSurface } from '../ask/AskSurface'
 import { apiFetch } from '../apiClient'
@@ -15,7 +15,7 @@ import type { QueueItem } from '../server/reconciliation/queue'
 import type { NeedsWillItem } from '../server/reconciliation/needsWill'
 import { cardTitle } from './overviewModel'
 import { decodeRequestText, displayRequestText } from './requestText'
-import { isCoordinationRequest } from '../shared/requestText'
+import { isDecisionQueueItem, isJiraDecisionItem } from '../shared/reconciliationQueue'
 import { SourceActions } from './QueuePanel'
 import { useWorkSave, WorkActions } from './WorkActions'
 import { WorkerNotes, ResponseRetry } from '../cockpit/shell/present'
@@ -33,6 +33,7 @@ export const readinessLabels = {
 const sourceStale = (item: QueueItem, now: number) => item.sources.some(source => !['fresh', 'partial'].includes(source.status) || !!source.expiresAt && Date.parse(source.expiresAt) <= now)
 interface DecisionEntry { key: string; item: QueueItem; id: string | null; title: string; question: string | null }
 function decisionCopy(item: QueueItem, title: string) {
+  if (isJiraDecisionItem(item)) return { title, question: item.action }
   const request = item as Partial<NeedsWillItem>
   const action = request.requests?.find(request => request.question)?.question ?? item.action
   const prose = displayRequestText(action ?? title, 'Read the source to verify this request.')
@@ -58,8 +59,8 @@ export function Decisions() {
   const flash = state.flash && state.flash.until > Date.now() && state.flash.until !== expiredFlash ? state.flash : null
   useViewSnapshot(views, 'decisions', () => ({ query, filter: { request: openedId, detailOpen } }), saved => { setQuery(saved.query); setOpenedId(saved.filter.request); setDetailOpen(saved.filter.detailOpen) })
 
-  const coordination = (queue?.needsWill ?? queue?.items ?? []).filter(item => isCoordinationRequest(item.title))
-  const entries: DecisionEntry[] = (queue?.needsWill ?? queue?.items ?? []).filter(item => !isCoordinationRequest(item.title)).map(item => {
+  const coordination = (queue?.needsWill ?? queue?.items ?? []).filter(item => !isDecisionQueueItem(item))
+  const entries: DecisionEntry[] = (queue?.needsWill ?? queue?.items ?? []).filter(isDecisionQueueItem).map(item => {
     const id = item.cardIds[0] ?? null, card = scene?.cards.find(card => card.id === id)
     return { key: item.id, item, id, ...decisionCopy(item, card ? cardTitle(card) : item.title) }
   })
@@ -154,6 +155,7 @@ export function Decisions() {
     if (entry.id && canFocus(entry.id)) send({ type: 'focus', target: { kind: 'card', id: entry.id }, origin: 'manual' })
     setOpenedId(entry.key); setDetailOpen(true)
   }
+  const jiraRevision = preview && isJiraDecisionItem(preview.item) ? decisionRequestRevision(preview.item) : undefined
   return <section className={`decisions${(detailOpen || state.queueOpen) && (preview || contextCardId || missingOrigin || pendingSelection) ? ' detail-open' : ''}`} aria-label="Decisions" data-presentation-scene data-scene-id={connection?.scene_id} data-revision={state.revision}>
     <header className="decisions-top"><SessionConnection /><div className="decisions-brand"><h1>Decisions</h1><span>Choose a decision to resolve</span></div>
       <details className="decisions-source"><summary>{needsVerification ? 'Some sources need verification' : 'Source status'}</summary><div className="decisions-warnings">
@@ -181,15 +183,16 @@ export function Decisions() {
         {queue && !visible.length && <p role="status">{unavailable || incomplete ? 'No matching requests in available records. Some evidence needs verification.' : query ? 'No matching requests.' : 'No decisions in the current queue.'}</p>}
         {visible.map(entry => {
           const { item, id } = entry, stale = sourceStale(item, now)
+          const nativeQuestion = isJiraDecisionItem(item) ? entry.question : null
           const flashed = item.cardIds.some(id => flash?.ids.includes(`card:${id}`))
           const row = <button type="button" title={[item.title, item.action].filter(Boolean).join(' · ')} className={`decisions-row${selected?.key === entry.key ? ' selected' : ''}${flashed ? ' flashed' : ''}`} data-card-id={id ?? undefined} data-decision-id={item.id} aria-pressed={selected?.key === entry.key} onClick={() => openEntry(entry)}>
             <div className="one-line"><span className="title">{entry.title}</span><span className="chev">›</span></div>
-            <div className="one-line"><span className={`subtitle${stale ? ' stale' : ''}`}>{stale ? 'Needs verification' : item.proposal ? `Recommendation: ${item.proposal.value.actions.find(action => action.id === item.proposal!.value.recommended_action_id)?.label}` : item.readiness !== 'ready-now' ? readinessLabels[item.readiness] : entry.question ?? 'Question and evidence inside'}</span><span className="type">{item.kind === 'blocked' ? 'Intervention' : item.kind === 'merge' ? 'Review' : 'Decision'}</span></div>
+            <div className="one-line"><span className={`subtitle${stale ? ' stale' : ''}`}>{nativeQuestion ?? (stale ? 'Needs verification' : item.proposal ? `Recommendation: ${item.proposal.value.actions.find(action => action.id === item.proposal!.value.recommended_action_id)?.label}` : item.readiness !== 'ready-now' ? readinessLabels[item.readiness] : entry.question ?? 'Question and evidence inside')}</span><span className="type">{item.kind === 'blocked' ? 'Intervention' : item.kind === 'merge' ? 'Review' : 'Decision'}</span></div>
           </button>
           return id ? <AskSurface as="div" subject={{ target: { kind: 'decision', id: entry.key }, view: { scene: 'decisions', request_key: entry.key, query } }} key={entry.key}>{row}</AskSurface> : <div key={entry.key}>{row}</div>
         })}
       </div></section>
-      {preview && <DecisionDetail key={preview.key} entry={preview} items={queue?.needsWill ?? queue?.items ?? []} unavailable={unavailable} onClose={closeDetail} query={query} position={position} total={visible.length}
+      {preview && <DecisionDetail key={preview.key} jiraRevision={jiraRevision} entry={preview} items={queue?.needsWill ?? queue?.items ?? []} unavailable={unavailable} onClose={closeDetail} query={query} position={position} total={visible.length}
         previous={() => openEntry(visible[(position - 1 + visible.length) % visible.length]!)} next={() => openEntry(visible[(position + 1) % visible.length]!)} />}
       {(missingOrigin || pendingSelection) && <MissingDecision requestKey={openedId!} pending={!!queue?.refreshing} onClose={closeDetail} />}
       {contextCardId && !missingOrigin && <aside className="decisions-summary" aria-label="Card context"><button type="button" onClick={closeDetail}>← All decisions</button><h2>Card context</h2><DecisionCardContext key={contextCardId} id={contextCardId} /></aside>}
@@ -208,19 +211,24 @@ function MissingDecision({ requestKey, pending = false, onClose }: { requestKey:
   </aside>
 }
 
-function DecisionDetail({ entry, items, unavailable, onClose, query, position, total, previous, next }: { entry: DecisionEntry; items: QueueItem[]; unavailable: boolean; onClose: () => void; query: string; position: number; total: number; previous: () => void; next: () => void }) {
+function DecisionDetail({ jiraRevision, entry, items, unavailable, onClose, query, position, total, previous, next }: { jiraRevision?: string; entry: DecisionEntry; items: QueueItem[]; unavailable: boolean; onClose: () => void; query: string; position: number; total: number; previous: () => void; next: () => void }) {
   const { now, submit, messages = [], workers = [], openDesk, scene } = useDeskWorkspace()
   const controls = useAskControls()
   const { item } = entry
   const ready = !unavailable && item.readiness === 'ready-now' && !sourceStale(item, now)
   const request = item as Partial<NeedsWillItem>
-  const turns = (controls?.items ?? []).filter(turn => turn.context.target?.kind === 'decision' && turn.context.target.id === item.id)
+  const turns = (controls?.items ?? []).filter(turn => turn.context.target?.kind === 'decision' && turn.context.target.id === item.id &&
+    (jiraRevision === undefined || turn.context.decision?.revision === jiraRevision))
   const latest = turns.at(-1), answer = mostRecentAnswer(turns)
+  const discussionOpen = controls?.deskVisible && controls.expanded &&
+    (jiraRevision === undefined || turns.some(turn => turn.conversation_id === controls.expanded))
   const replyProposals = turns.flatMap(turn => {
     const value = turn.reply?.decision_proposal
     return value && value.request_key === item.id && value.source.kind === 'ask-reply' && value.source.id === turn.request_id && (!value.card_id || item.cardIds.includes(value.card_id)) ? [{ answer_id: turn.request_id, value }] : []
   })
-  const proposal = currentDecisionProposal([...replyProposals, ...(item.proposals ?? (item.proposal ? [item.proposal] : []))])
+  const published = item.proposals ?? (item.proposal ? [item.proposal] : [])
+  const proposal = currentDecisionProposal([...replyProposals, ...published.filter(candidate =>
+    jiraRevision === undefined || candidate.value.source.kind !== 'ask-reply' || replyProposals.some(reply => reply.answer_id === candidate.answer_id))])
   const proposalReply = turns.find(turn => turn.request_id === proposal?.answer_id && !turn.published_proposal)
   const proposalReady = !unavailable && !controls?.error && decisionProposalReady(item, proposal, proposalReply, now)
   const recommended = proposal?.value.actions.find(action => action.id === proposal.value.recommended_action_id)
@@ -229,12 +237,13 @@ function DecisionDetail({ entry, items, unavailable, onClose, query, position, t
   const seed = (question: string) => { controls?.collapse(); setDraft({ question, key: Date.now() }); setChallenge(false) }
   const selection = proposal && turns.filter(turn => turn.action_selection?.answer_id === proposal.answer_id).at(-1)
   const card = scene?.cards.find(card => card.id === entry.id)
-  const question = proposal?.value.question ?? entry.question ?? displayRequestText(item.action ?? '', '').replace(/^owner\s*:\s*/i, '').trim()
+  const question = jiraRevision !== undefined ? entry.question :
+    proposal?.value.question ?? entry.question ?? displayRequestText(item.action ?? '', '').replace(/^owner\s*:\s*/i, '').trim()
   const sourceStatus = card ? [card.source.properties.Owner?.value, card.source.properties.Status?.value].filter(Boolean).join(' · ') : `Owner/status not published · ${readinessLabels[item.readiness]}`
   return <aside className="decisions-summary" aria-label="Selected decision" data-decision-id={item.id}>
     <button type="button" className="mobile-back" onClick={onClose}>← All decisions</button>
     <div className="decisions-detail-main"><div className="detail-eyebrow"><span className="section-label">{item.kind === 'blocked' ? 'Intervention' : 'Decision'} · {Math.max(1, position + 1)} of {total}</span><span className="state-label">{selection ? actionDeliveryLabel(selection) : !ready || !!proposal && !proposalReady ? 'Needs verification' : proposal ? 'Awaiting your choice' : 'Recommendation needed'}</span></div>
-      <h2 className="detail-heading" title={item.title}>{entry.title}</h2>{question && question !== entry.title && <p className="lede" title={question}>{question}</p>}<div className="divider" />
+      <h2 className="detail-heading" title={item.title}>{entry.title}</h2>{question && question !== entry.title && <p className={isJiraDecisionItem(item) ? "lede jira-question" : "lede"} title={question}>{question}</p>}<div className="divider" />
       <section className="rec-panel" aria-label="Recommendation and choices"><h3 className="small-cap">First Mate recommends</h3>
         <div className="rec-title">{recommended?.label ?? 'Recommendation not yet published'}</div>
         {proposal ? <><p className="rec-basis">{proposal.value.rationale}</p>
@@ -252,7 +261,10 @@ function DecisionDetail({ entry, items, unavailable, onClose, query, position, t
       </section>
       <section className="discussion" aria-label="Decision discussion"><div className="discuss-head"><h3 className="small-cap">Discussion</h3>{latest && <button type="button" className="full-link" onClick={() => { controls!.setDeskVisible(true); controls!.showThread(latest); openDesk() }}>Full conversation ↗</button>}</div>
         <div className="thread-preview">{answer?.reply ? <><b>First Mate · recent answer</b><span>{displayRequestText(answer.reply.summary)}</span></> : <span>No First Mate exchange published for this request yet.</span>}</div>
-        {controls?.deskVisible && controls.expanded ? <p className="rec-basis">Continue in the open Discuss conversation.</p> : <AskContextComposer key={draft?.key ?? item.id} compact subject={{ ...subject, ...(draft ? { question: draft.question } : {}) }} />}
+        {discussionOpen && <p className="rec-basis">Continue in the open Discuss conversation.</p>}
+        {(!discussionOpen || jiraRevision !== undefined) && <div hidden={!!discussionOpen}>
+          <AskContextComposer key={draft?.key ?? item.id} compact preserveDraft={jiraRevision !== undefined} subject={{ ...subject, ...(draft ? { question: draft.question } : {}) }} />
+        </div>}
       </section>
       <section className="evidence"><h3 className="small-cap">Sources and evidence</h3><div className="evidence-links">
         {item.cardIds.map(id => {

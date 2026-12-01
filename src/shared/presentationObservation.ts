@@ -1,7 +1,6 @@
 import { z } from 'zod'
 import type { PresentationAction, PresentationState, Target } from './reconciliationPresentation'
-import type { DeskQueue } from './reconciliationQueue'
-import { isCoordinationRequest } from './requestText'
+import { isDecisionQueueItem, type DeskQueue } from './reconciliationQueue'
 
 export const semanticIdSchema = z.string().max(2060)
 
@@ -26,7 +25,7 @@ export const deliverySchema = z.object({
 export type PresentationDelivery = z.infer<typeof deliverySchema>
 export function presentationTargets(action: PresentationAction, state?: PresentationState, queue?: DeskQueue | null): Target[] {
   if (action.type === 'open-queue' || action.type === 'navigate-queue') {
-    const entries = (queue?.needsWill ?? queue?.items ?? []).filter(item => !isCoordinationRequest(item.title))
+    const entries = (queue?.needsWill ?? queue?.items ?? []).filter(isDecisionQueueItem)
     const item = state?.queueCardId ? entries.find(item => item.cardIds.includes(state.queueCardId!)) : entries.find(item => item.id === state?.queueItemId)
     return item?.cardIds[0] ? [{ kind: 'card', id: item.cardIds[0] }] : []
   }

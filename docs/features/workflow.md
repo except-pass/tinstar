@@ -411,6 +411,9 @@ owner's merge, record the ask through `request_decision` with the Merge action o
 an existing owner-routed worker request and the canonical PR link. No merge,
 deploy or dispatch action is exposed by this read.
 
+For native Jira, see [Jira requests in the queue](reconciliation-queue.md#source-limits-and-prerequisites)
+for the source questions, options and continuation state included in this view.
+
 Answered tracked requests are omitted from request-history evidence. Historical
 answers never resolve a current action tag: a later explicit ask remains listed
 even when its relationship to an earlier request is unknown. Only the explicitly

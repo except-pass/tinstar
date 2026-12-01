@@ -233,12 +233,12 @@ function AskComposer({ scene, state, seed, parent, clientKey, submit, close, inl
 }
 /** Hosts supply the same canonical subject used by right-click and swipe Ask.
  * Freshness is resolved by the authenticated server, never trusted from text. */
-export function AskContextComposer({ subject, compact = false }: { subject: AskSeed; compact?: boolean }) {
+export function AskContextComposer({ subject, compact = false, preserveDraft = false }: { subject: AskSeed; compact?: boolean; preserveDraft?: boolean }) {
   const controls = useAskControls()
   const [clientKey] = useState(() => crypto.randomUUID())
   if (!controls) return null
   const parent = subject.followUpTo ? controls.items.find(item => item.request_id === subject.followUpTo) : undefined
-  return <div className="ask-context-composer"><AskComposer key={JSON.stringify(subject)} embedded compact={compact} scene={controls.scene} state={controls.state}
+  return <div className="ask-context-composer"><AskComposer key={preserveDraft ? undefined : JSON.stringify(subject)} embedded compact={compact} scene={controls.scene} state={controls.state}
     seed={subject} parent={parent} clientKey={clientKey} submit={controls.submit} close={() => undefined} /></div>
 }
 /** Resolve the fleet terminal against the same canonical scene used by Ask.
