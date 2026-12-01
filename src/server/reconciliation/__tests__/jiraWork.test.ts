@@ -1827,15 +1827,17 @@ it('checks current Jira evidence for native Queue, Start and pickup while retain
   const linked = await f.link()
   const linkId = linked.card.links[0].id
   expect(await f.transition('Queue', 'blocked')).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
-  expect(await f.searchCards('To Do')).toMatchObject({ prerequisite: { state: 'blocking', status: 'In Progress' } })
+  expect((await f.read()).card).toMatchObject({ prerequisite: { state: 'blocking', status: 'In Progress' } })
   f.predecessor.fields.status.name = 'Done'
   expect(await f.transition('Queue', 'manual-queue')).toMatchObject({ outcome: 'saved', card: {
-    status: 'Queued', blocker: null, links: [expect.objectContaining({ id: linkId })],
+    status: 'Queued', blocker: { type: 'Jira' }, links: [expect.objectContaining({ id: linkId })],
   } })
-  expect(await f.searchCards('Queued')).toMatchObject({ pickup_ready: true, prerequisite: { state: 'satisfied', status: 'Done' } })
+  expect(await f.searchCards('Queued')).toBeDefined()
+  expect(await f.searchCards('Queued')).not.toHaveProperty('pickup_ready')
+  expect(await f.searchCards('Queued')).not.toHaveProperty('prerequisite')
 
   f.predecessor.fields.status.name = 'To Do'
-  expect(await f.searchCards('Queued')).toMatchObject({ pickup_ready: false, prerequisite: { state: 'blocking', status: 'To Do' } })
+  expect((await f.read()).card).toMatchObject({ prerequisite: { state: 'blocking', status: 'To Do' } })
   expect(await f.transition('Start', 'reopened-early', 'Exact executing fixture worker')).toMatchObject({ outcome: 'not-saved' })
   expect(f.successor.fields.status.name).toBe('Queued')
   f.predecessor.fields.status.name = 'Done'
@@ -1861,7 +1863,7 @@ it('reconciles a completion and lost Jira response through one durable pickup ac
   expect(applied.audits).toContainEqual(expect.objectContaining({ result: 'follow-on-read-or-write-unavailable' }))
   const result = await f.read()
   const receipt = result.card.follow_on
-  expect(result.card).toMatchObject({ status: 'Queued', owner: 'Avery', blocker: null, prerequisite: { state: 'satisfied', status: 'Done' }, follow_on: {
+  expect(result.card).toMatchObject({ status: 'Queued', owner: 'Avery', blocker: { type: 'Jira' }, prerequisite: { state: 'satisfied', status: 'Done' }, follow_on: {
     operation_id: expect.any(String), predecessor_key: f.predecessor.key, link_id: result.card.links[0].id, queued_at: expect.any(String),
   } })
   await f.sync()
@@ -1886,8 +1888,8 @@ it('reconciles a completion and lost Jira response through one durable pickup ac
 
   await restarted.ingest({ request_id: notice!.request_id, note: { schema: 'fm-inbox-note.v1', outcome: 'created', saved: true, acknowledged: false,
     id: '42', request_id: inboxRequestId(notice!.request_id), announced: true } })
-  f.sources.workflow.deliveryStatus = (id, op) => restarted.deliveryStatus(id, op)
-  expect((await f.read()).follow_on_pickup).toMatchObject({ state: 'confirmed', request_id: notice!.request_id, note_id: '42' })
+  expect(await restarted.deliveryStatus(f.cardId, receipt.operation_id)).toMatchObject({ state: 'confirmed', request_id: notice!.request_id, note_id: '42' })
+  expect(await f.read()).not.toHaveProperty('follow_on_pickup')
   await f.bridge().sweep(true)
   expect((await f.bridge().bridgeWork()).pending).toEqual([])
 
@@ -1895,6 +1897,73 @@ it('reconciles a completion and lost Jira response through one durable pickup ac
   expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-withheld', detail: expect.stringContaining('return to To Do') }))
   expect((await f.read()).card.status).toBe('To Do')
   expect(f.queueWrites()).toHaveLength(2)
+})
+
+it('honors a Dequeue for the same Done episode and queues after a later completion and Prioritize', async () => {
+  const f = await followOnFixture()
+  const movePredecessor = (to: string) => {
+    const from = f.predecessor.fields.status.name
+    f.predecessor.fields.status.name = to
+    f.appendHistory(f.predecessor.id, [{ field: 'status', fromString: from, toString: to }])
+  }
+  await f.link()
+  movePredecessor('Done')
+  await f.sync()
+  const first = (await f.read()).card.follow_on.operation_id
+
+  expect(await f.transition('Dequeue', 'dequeue-first')).toMatchObject({ outcome: 'saved' })
+  await f.sync()
+  expect((await f.read()).card).toMatchObject({ status: 'To Do', follow_on_hold: expect.stringContaining('Done episode') })
+  expect(await f.transition('Deprioritize', 'park-successor')).toMatchObject({ outcome: 'saved' })
+  movePredecessor('In Progress')
+  movePredecessor('Done')
+  await f.sync()
+  expect((await f.read()).card.status).toBe('Backlog')
+
+  expect(await f.transition('Prioritize', 'prioritize-again')).toMatchObject({ outcome: 'saved' })
+  expect((await f.read()).card.follow_on_hold).toBeNull()
+  await f.sync()
+  const second = (await f.read()).card
+  expect(second.status).toBe('Queued')
+  expect(second.follow_on.operation_id).not.toBe(first)
+})
+
+it('offers a follow-on after Jira changes its assignee and retains eligibility after another change', async () => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  await f.sync()
+  const assign = (to: string) => {
+    const from = f.successor.fields.assignee?.accountId ?? null
+    f.successor.fields.assignee = { accountId: to, displayName: to }
+    f.appendHistory(f.successor.id, [{ field: 'assignee', from, to }])
+  }
+  assign('will-account')
+  const bridge = f.bridge()
+  await bridge.sweep(true)
+  assign('rob-a')
+  f.advance()
+  await bridge.sweep(true)
+  assign('rob-b')
+  expect((await bridge.bridgeWork()).pending).toHaveLength(1)
+})
+
+it.each(['manual', 'automatic'])('supports %s Queue with a readable Done prerequisite in another project', async mode => {
+  const f = await followOnFixture('To Do', 'Done')
+  f.predecessor.key = 'OTHER-100'
+  f.predecessor.fields.project = { id: '10002' }
+  await f.link()
+  if (mode === 'manual') expect(await f.transition('Queue', 'cross-project-queue')).toMatchObject({ outcome: 'saved' })
+  else await f.sync()
+  expect((await f.read()).card).toMatchObject({ status: 'Queued', prerequisite: { state: 'satisfied' } })
+  expect(await f.transition('Start', 'cross-project-start', 'Exact executing fixture worker')).toMatchObject({ outcome: 'saved' })
+  expect(await f.transition('Submit for Review', 'cross-project-review', 'Review evidence')).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
+})
+
+it('preserves the native blocker for Fast-track even after the prerequisite is Done', async () => {
+  const f = await followOnFixture('Backlog', 'Done')
+  await f.link()
+  expect(await f.transition('Fast-track', 'blocked-fast-track', 'Expedite fixture')).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
+  expect(f.queueWrites()).toHaveLength(0)
 })
 
 it('queues a link added after Done and recovers a transition request that did not reach Jira', async () => {
@@ -1925,7 +1994,7 @@ it('retires an offered follow-on when an owner starts a different Queue cycle be
   expect((await f.bridge().bridgeWork()).pending).toEqual([])
   await f.bridge().sweep(true)
   expect((await f.bridge().bridgeWork()).pending).toEqual([])
-  expect((await f.read()).card).toMatchObject({ status: 'Queued', pickup_ready: true })
+  expect((await f.read()).card).toMatchObject({ status: 'Queued', prerequisite: { state: 'satisfied' } })
   await f.sync()
   expect(f.queueWrites()).toHaveLength(3)
 })

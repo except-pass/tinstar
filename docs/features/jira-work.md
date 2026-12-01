@@ -99,10 +99,6 @@ includes the configured work sources. An unread Jira result page or incomplete
 issue record can prevent complete coverage. Card-level Decision verification
 warnings leave complete, fresh Jira census coverage intact.
 
-For native Queued results, require `pickup_ready: true` and verify the current
-card with `get_work` before dispatch. A reopen can make a previously satisfied
-prerequisite block Start. Cards already In Progress keep their status.
-
 <a id="jira-check-in-edits"></a>
 
 To set or move the Jira due date while the ticket is in Waiting For, send
@@ -161,20 +157,20 @@ Tin Star captures the Jira history position before dispatch. It verifies that th
 
 The scheduled status sync also looks for To Do tickets with an inward Blocks
 link. It queues a prepared successor when a fresh read confirms the single
-prerequisite is Done in the configured work project. It rechecks the
+prerequisite is Done in Jira, including a readable prerequisite in another project. It rechecks the
 successor's status, owner, instructions, decision questions and blockers before
 calling Jira's source-status-specific Queue transition. The apply limit is
 shared with worker status sync. The next pass can discover a link added after
 completion and recover from a missed observation. An owner who returns an
-automatically queued ticket to To Do can queue it again manually.
+automatically queued ticket to To Do can queue it again manually. Automatic
+Queue can run again after a new Done transition while the successor is To Do.
 
-`get_work` and `search_work` show `prerequisite` with the link, current
+`get_work` shows `prerequisite` with the link, current
 status and any withholding reason. A missing, unreadable or conflicting
 target remains unresolved. The Queue transition records the predecessor,
 time and operation ID on the native issue as `follow_on` and in the
 coordinator audit. The existing First Mate inbox bridge checks the live
-prerequisite and Queue cycle before offering the receipt. `get_work` shows
-the retained bridge receipt as `follow_on_pickup`. Confirmed delivery means
+prerequisite and Queue cycle before offering the receipt. Confirmed delivery means
 the inbox notice was announced. First Mate records worker acceptance and
 execution separately.
 

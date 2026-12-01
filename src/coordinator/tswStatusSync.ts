@@ -58,7 +58,9 @@ function plan(event: StatusEvent, card: JiraWorkCard, existing: ReviewNote | und
     return 'missing-queue-or-start-instructions'
   }
   if (card.blocker === undefined) return 'current-blocker-unreadable'
-  if (card.blocker) return 'preserve-current-blocker'
+  const followOnStart = card.status === 'Queued' && event.target === 'In Progress' &&
+    card.follow_on && card.prerequisite?.state === 'satisfied'
+  if (card.blocker && !followOnStart) return 'preserve-current-blocker'
 
   const steps: Step[] = []
   const base = { card_id: card.id }

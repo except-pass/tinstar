@@ -393,9 +393,6 @@ export class ReconciliationSources {
   }
 
   async currentCard(id: string) { return this.workReader.card(id, true) }
-  async followOnDelivery(id: string, operationId: string) {
-    return this.workflow.deliveryStatus?.(id, operationId).catch(() => undefined)
-  }
   mainWaitNotionConfig() { return this.config.notion }
   releaseTransport() { return notionReleaseTransport(this.workReader) }
   async currentCardContext(id: string) { return this.context.checkpoints(id) }
@@ -435,14 +432,6 @@ export class ReconciliationSources {
       (!cardScoped || links.some(link => link.executionId === worker.id && filteredCards.has(link.cardId))))
     const work = await this.workReader.waitingForWork(page.map(card => card.source).filter(card => card.source?.synthetic !== false).map(waitState),
       intentions.status === 'stale' ? [] : scene.cards.map(card => card.source).filter(card => card.source?.synthetic !== false), { refresh: args.refresh })
-    const records = []
-    const deadline = AbortSignal.timeout(8000)
-    for (let offset = 0; offset < page.length; offset += 4) {
-      records.push(...await Promise.all(page.slice(offset, offset + 4).map(async card => ({
-        ...this.workRecord(scene, card, work),
-        ...await this.jiraWork?.searchPrerequisite(card.source, deadline),
-      }))))
-    }
     if (accessRevision !== this.jiraWork?.accessRevision && scene.cards.some(card => card.source.source?.synthetic === false)) {
       throw new Error('Jira access changed while searching work')
     }
@@ -451,7 +440,7 @@ export class ReconciliationSources {
       worker_total: workers.length, workers: workReadback(workers.slice(args.offset, args.offset + args.limit).map(worker => ({ ...worker,
         links: links.filter(link => link.executionId === worker.id),
         relationship_scope: 'Observed links only; unlinked is not proof of no assignment' }))),
-      records, diagnostics: { notion: this.notionApi.diagnostics } }
+      records: page.map(card => this.workRecord(scene, card, work)), diagnostics: { notion: this.notionApi.diagnostics } }
   }
   private workRecord(scene: ReturnType<SceneReconciler['reconcile']>, card: SceneCard, work: ReadonlyMap<string, WorkBlocker>) {
     const { id } = card
