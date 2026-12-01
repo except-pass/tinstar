@@ -31,6 +31,16 @@ This is the transport configuration, not a universal client configuration-file f
 
 Localhost is the default. For a remote client, the operator must explicitly bind the existing backend to its Tailscale address and permit the intended tailnet client under the tailnet ACLs; set the URL to that private address. Both MCP and its UI bridge reject peers outside loopback/Tailscale IPv4/IPv6 ranges, ignore forwarded headers, and enforce the application origin policy for browser requests. Do not publish, forward or reverse-proxy this route publicly: a proxy running on localhost would itself be a trusted network peer. For an outbound ChatGPT tunnel, use the separately authenticated scoped facade below; never target this private route directly. Remote web/desktop UI origins must also be in the existing application origin allowlist. No network configuration is silently changed.
 
+## Watchdog inbox tool
+
+In the backend’s private `config.json`, set `mcp.watchdogLabel` to the watchdog’s
+`X-Tinstar-Caller` value and restart the backend. Use a label distinct from every
+entry in `mcp.mateLabels`. The private endpoint uses the shared installation
+token and the caller label selects the catalog that exposes
+`deliver_watchdog_finding`. The scoped tunnel facade exposes its own tool
+catalog. See the [watchdog delivery setup](watchdog.md#recovery-deduplication--independent-heartbeat)
+for routing and inbox requirements.
+
 ## Tin Star work tools for mates
 
 Mates read and write cards through Tin Star work tools. They use the shared Tin

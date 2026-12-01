@@ -14,7 +14,7 @@ import { ReconciliationSources, handleReconciliationRequest } from './reconcilia
 import { DecisionDeskApi } from './reconciliation/decisionDeskApi'
 import { FirstmateUpdates } from './reconciliation/firstmateUpdates'
 import { WaitingOnMain, mainWaitNotifier } from './reconciliation/waitingOnMain'
-import { startWorkWaits } from './reconciliation/workWaitRuntime'
+import { homeInboxTransport, startWorkWaits } from './reconciliation/workWaitRuntime'
 import { CheckInWatchdog } from './reconciliation/checkInWatchdog'
 import { ReleasesApi } from './releases/routes'
 import { ReleaseAutomationWriter } from './releases/writer'
@@ -81,7 +81,9 @@ export function startServer(opts: ServerOptions) {
   process.on('exit', () => { try { rmSync(`${lockPath}.mark`, { recursive: true, force: true }) } catch { /* gone */ } })
 
   const reconciliation = new ReconciliationSources()
-  const stopWorkWaits = startWorkWaits(reconciliation)
+  const waitBrokerSeed = process.env.TINSTAR_WAIT_NKEY_SEED?.trim()
+  delete process.env.TINSTAR_WAIT_NKEY_SEED
+  const stopWorkWaits = startWorkWaits(reconciliation, waitBrokerSeed)
   const recoverSourceWrites = () => { void reconciliation.recoverSourceWrites().catch(() => log.warn('workflow', 'Source write recovery unavailable; reservations retained for the next pass')) }
   const sourceWriteRecoveryTimer = setInterval(recoverSourceWrites, 60_000)
   sourceWriteRecoveryTimer.unref()
@@ -103,7 +105,7 @@ export function startServer(opts: ServerOptions) {
     void reconciliation.reconcileReviewHandoffs?.().catch(() => log.warn('review', 'Review handoff reconciliation unavailable; retained audit exceptions remain unresolved'))
     void workUpdates.sweep().catch(() => log.warn('workflow', 'Firstmate pickup/update scan unavailable; current-state reconciliation will retry'))
     void checkIns.sweep().catch(() => log.warn('check-in', 'Check-in sweep unavailable; retained requests will retry on the next source refresh'))
-  })
+  }, homeInboxTransport(reconciliation.workWaitSettings, waitBrokerSeed))
   const releases = new ReleasesApi(reconciliation)
   const releaseWriter = new ReleaseAutomationWriter(getConfigRoot(), reconciliation.releaseTransport(), () => releases.read(false, true))
   reconciliation.releaseDesk = () => releaseWriter.desk()
@@ -122,7 +124,8 @@ export function startServer(opts: ServerOptions) {
   reconciliation.reconcileReviewHandoffs = force => reviewHandoffs.run(force)
   const actions = new ActionsApi()
   const reconciliationMcp = new ReconciliationMcp(reconciliation, configDir, new DomainReadTools(pulls, releases,
-    req => authorizePrReadGrant(req, configDir), recheck => reconciliation.ownerReadyWithPulls(recheck)))
+    req => authorizePrReadGrant(req, configDir), recheck => reconciliation.ownerReadyWithPulls(recheck)),
+    (finding, caller) => fleet.deliverWatchdogFinding(finding, caller))
   const asks = new AskApi(reconciliation, undefined, undefined, { sendMerge: (input, actor) => pulls.sendMerge(input, actor), actionReceipt: id => actions.receipt(id), pulls: () => pulls.read(), pullOrigin: url => pulls.origin(url), pullRelationships: id => pulls.relationships(id), releases: () => releases.read() }, checkIns, workUpdates)
   asks.mainWaits = mainWaits
   reconciliation.workflow.decisionDelivery = fleet

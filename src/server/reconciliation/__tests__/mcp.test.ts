@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
@@ -16,11 +16,108 @@ import { queueSignals } from '../queueInputs'
 import { applyPresentationAction, initialPresentation } from '../../../shared/reconciliationPresentation'
 import { presentationTargets } from '../../../shared/presentationObservation'
 import { seedOriginAllowlist } from '../../api/originAllowlist'
+import { CockpitFleet } from '../../fleet/cockpit'
+import type { HomeInboxTransport } from '../workWaitRuntime'
 let root = '', server: Server | undefined, client: Client | undefined
 const parse = (value: unknown) => JSON.parse((value as { content: Array<{ text: string }> }).content[0]!.text)
 afterEach(async () => { await client?.close(); await new Promise<void>(resolve => server ? server.close(() => resolve()) : resolve()); if (root) await rm(root, { recursive: true, force: true }) })
 // Real MCP client over loopback. Handshake and tool calls exceed 5s beside another suite.
 describe('authenticated real MCP transport', () => {
+  it('authenticates watchdog delivery and replays a finding in its original home across restarts', async () => {
+    root = await mkdtemp(join(tmpdir(), 'tinstar-watchdog-mcp-'))
+    vi.stubEnv('TINSTAR_CONFIG_HOME', root)
+    try {
+      const main = join(root, 'fm-main'), mate = join(root, 'fm-team-a'), other = join(root, 'firstmate')
+      await writeFile(join(root, 'config.json'), JSON.stringify({
+        mcp: { watchdogLabel: 'watchdog' },
+        reconciliation: { fleet: [main, mate, other].map(home => ({ home, snapshotFile: join(root, 'snapshot.json') })) },
+      }))
+      const published: Array<{ home: string; id: string; body: string }> = []
+      const confirmed = new Set<number>()
+      const transport: HomeInboxTransport = {
+        async publish(home, id, body) {
+          if (home === other) throw new Error('broker unavailable')
+          const sequence = published.push({ home, id, body })
+          return { mate: home, receipt: { sequence, streamCreated: 'stream', consumerCreated: 'consumer' } }
+        },
+        async receipt(home, receipt) {
+          expect(published[receipt.sequence - 1]?.home).toBe(home)
+          return confirmed.has(receipt.sequence) ? 'acknowledged' : 'pending'
+        },
+      }
+      let fleet = new CockpitFleet(undefined, transport)
+      const mcp = new ReconciliationMcp({
+        scene: async () => fixtureScene(), queue: async () => fixtureQueue(),
+        card: async () => ({}), workerLinkReport: async () => buildWorkerLinkReport(fixtureSources()),
+      }, root, undefined, (note, caller) => fleet.deliverWatchdogFinding(note, caller))
+      server = createServer((req, res) => { void mcp.handle(req, res) })
+      await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+      const port = (server.address() as { port: number }).port
+      const url = new URL(`http://127.0.0.1:${port}/api/reconciliation/mcp`)
+      const note = { finding_key: 'waiting:example', first_seen_at: 100, worker_homes: [join(root, 'removed')], owner: 'tEaM-A', subject: 'Example finding', body: 'Review the next check-in.' }
+      const tool = 'deliver_watchdog_finding'
+      const denied = await fetch(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: note } }),
+      })
+      expect(denied.status).toBe(401)
+      expect(published).toEqual([])
+      const token = (await readFile(join(root, 'mcp-token'), 'utf8')).trim()
+      const connect = async (caller?: string) => {
+        client = new Client({ name: 'watchdog-test', version: '1' })
+        await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: {
+          Authorization: `Bearer ${token}`, ...(caller ? { 'X-Tinstar-Caller': caller } : {}),
+        } } }))
+      }
+      for (const caller of [undefined, 'another-caller']) {
+        await connect(caller)
+        expect((await client!.listTools()).tools.map(entry => entry.name)).not.toContain(tool)
+        const deniedCall = await client!.callTool({ name: tool, arguments: note }).catch(() => ({ isError: true }))
+        expect(deniedCall.isError).toBe(true)
+        expect(published).toEqual([])
+        await client!.close()
+      }
+      await connect('watchdog')
+      expect((await client!.listTools()).tools.map(entry => entry.name)).toContain(tool)
+      const deliver = async (args: Record<string, unknown>) => parse(await client!.callTool({ name: tool, arguments: args }))
+      const pending = { saved: false, error: null, home: null, pending: true }
+      expect(await deliver(note)).toEqual(pending)
+      expect(published).toEqual([{ home: mate, id: expect.any(String), body: 'watchdog:\nExample finding\n\nReview the next check-in.' }])
+      expect(await fleet.messages()).toEqual([])
+
+      fleet = new CockpitFleet(undefined, transport)
+      const reassigned = { ...note, owner: 'Unknown', body: 'New wording.' }
+      expect(await deliver(reassigned)).toEqual(pending)
+      expect(published).toHaveLength(1)
+      confirmed.add(1)
+      expect(await deliver(reassigned)).toEqual({ saved: true, error: null, home: mate })
+      fleet = new CockpitFleet(undefined, transport)
+      expect(await deliver(reassigned)).toEqual({ saved: true, error: null, home: mate })
+      expect(published).toHaveLength(1)
+
+      expect(await deliver({ ...reassigned, first_seen_at: 200 })).toEqual(pending)
+      expect(published[1]).toMatchObject({ home: main })
+      expect(published[1]?.id).not.toBe(published[0]?.id)
+      expect(await deliver({ ...note, finding_key: 'waiting:mapped', worker_homes: [mate, main], owner: mate })).toEqual(pending)
+      expect(published[2]).toMatchObject({ home: mate })
+      expect(await deliver({ ...note, finding_key: 'waiting:sorted', worker_homes: [mate, main], owner: 'Unknown' })).toEqual(pending)
+      expect(published[3]).toMatchObject({ home: main })
+      const labelCall = await client!.callTool({ name: tool, arguments: { ...note, worker_homes: ['team-a'] } })
+      expect(labelCall.isError).toBe(true)
+      expect(published).toHaveLength(4)
+
+      const retry = { ...note, finding_key: 'waiting:retry', worker_homes: [other, join(root, 'removed')] }
+      expect(await deliver(retry)).toMatchObject({ saved: false, home: null })
+      expect(published).toHaveLength(4)
+      fleet = new CockpitFleet(undefined, transport)
+      expect(await deliver({ ...retry, worker_homes: [mate], owner: 'Main' })).toEqual(pending)
+      expect(published[4]).toMatchObject({ home: mate })
+      expect(await fleet.messages()).toEqual([])
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('uses private per-install auth and exposes only scoped reads/presentation', async () => {
     root = await mkdtemp(join(tmpdir(), 'tinstar-mcp-'))
     const scene = fixtureScene()
