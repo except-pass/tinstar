@@ -655,6 +655,19 @@ it('includes matching Jira and legacy Notion cards with independent search cover
   ] })
 })
 
+it('redacts nested Jira URL credentials while preserving safe redirect encoding', () => {
+  const inner = 'https://files.example.test/sample?view=full'
+  const signed = encodeURIComponent(`${inner}&X-Amz-Signature=fixture-signature`)
+  const safe = 'https%3a%2f%2fexample.test%2fguide'
+  const portal = 'https://example.test/portal'
+  for (const separator of ['?', '#/download?']) {
+    const prefix = portal + separator
+    const url = `${prefix}redirect=${signed}&guide=${safe}&view=full`
+    expect(adfText({ type: 'inlineCard', attrs: { url } }, false, true))
+      .toBe(`${prefix}redirect=${encodeURIComponent(inner)}&guide=${safe}&view=full`)
+  }
+})
+
 it('redacts complete visible Jira URLs before expanding link destinations', () => {
   const first = 'https://example.test/first'
   const second = 'https://example.test/second'

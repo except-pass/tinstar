@@ -35,7 +35,7 @@ const credentialAssignment = new RegExp(String.raw`((?:(["'])${credentialKey}\2|
 const signedUrlParameter = /^(?:x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential)|googleaccessid|awsaccesskeyid|signature|sig|key-pair-id)$/i
 const urlCredentialParameter = new RegExp(`^(?:${credentialKey})$`, 'i')
 
-function redactUrlParameters(component: string | undefined, separator: '?' | '#'): string {
+function redactUrlParameters(component: string | undefined, separator: '?' | '#', depth: number): string {
   if (component === undefined) return ''
   const parameters = component.split('&').map(value => {
     const key = value.split('=', 1)[0]!
@@ -45,26 +45,41 @@ function redactUrlParameters(component: string | undefined, separator: '?' | '#'
   const signed = parameters.some(({ key }) => signedUrlParameter.test(key))
   const safe = parameters.filter(({ key }) => !signedUrlParameter.test(key) && !urlCredentialParameter.test(key) &&
     !(signed && key.toLowerCase() === 'policy'))
-  return safe.length ? separator + safe.map(({ value }) => value).join('&') : ''
+  const values = safe.flatMap(({ value }) => {
+    const assignment = value.indexOf('=')
+    if (assignment === -1) return [value]
+    let nested: string
+    try { nested = decodeURIComponent(value.slice(assignment + 1).replace(/\+/g, ' ')) }
+    catch { return [value] }
+    if (!/^https?:\/\/\S+$/i.test(nested) || !URL.canParse(nested)) return [value]
+    if (depth >= 8) return []
+    const redacted = redactUrl(nested, depth + 1)
+    return [redacted === nested ? value : value.slice(0, assignment + 1) + encodeURIComponent(redacted)]
+  })
+  return values.length ? separator + values.join('&') : ''
 }
 
-function redactUrlFragment(fragment: string | undefined): string {
+function redactUrlFragment(fragment: string | undefined, depth: number): string {
   if (fragment === undefined) return ''
   const assignment = fragment.indexOf('=')
   if (assignment === -1) return `#${fragment}`
   const delimiter = fragment.indexOf('?')
-  if (delimiter === -1 || (delimiter > assignment && !fragment.startsWith('/'))) return redactUrlParameters(fragment, '#')
+  if (delimiter === -1 || (delimiter > assignment && !fragment.startsWith('/'))) return redactUrlParameters(fragment, '#', depth)
   const route = fragment.slice(0, delimiter)
-  const parameters = redactUrlParameters(fragment.slice(delimiter + 1), '?')
+  const parameters = redactUrlParameters(fragment.slice(delimiter + 1), '?', depth)
   return route || parameters ? `#${route}${parameters}` : ''
 }
 
 export function redactJiraLink(url: string): string {
+  return redactUrl(url, 0)
+}
+
+function redactUrl(url: string, depth: number): string {
   const match = /^(https?:\/\/[^?#]+)(?:\?([^#]*))?(?:#(.*))?$/i.exec(url)
   if (!match) return url
   const [, destination = '', query, fragment] = match
   const address = destination.replace(/^(https?:\/\/)[^/\\\s]*@/i, '$1')
-  return address + redactUrlParameters(query, '?') + redactUrlFragment(fragment)
+  return address + redactUrlParameters(query, '?', depth) + redactUrlFragment(fragment, depth)
 }
 
 function redactSignedUrls(text: string): string {
