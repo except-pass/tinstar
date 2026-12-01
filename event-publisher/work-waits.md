@@ -75,10 +75,8 @@ with a durable named for its `mate` token.
 ```
 
 Set `TINSTAR_WAIT_NKEY_SEED` from the engineering Clavis bundle in the coordinator's
-service environment. The [watchdog](../docs/features/watchdog.md#recovery-deduplication--independent-heartbeat)
-shares these inbox routes and credentials. For watchdog delivery, grant the
-`TINSTAR_INBOX` and `inbox.mate.<mate>` publish permissions and the
-`_INBOX.tinstar_work_waits.>` subscription below.
+service environment. See the [watchdog delivery setup](../docs/features/watchdog.md#recovery-deduplication--independent-heartbeat)
+for watchdog findings.
 
 Use the [Mate inbox setup](subscribers.md#broker-and-bridge-setup) with no
 message age limit and unlimited delivery attempts.
