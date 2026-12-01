@@ -45,7 +45,7 @@ export function authority(label: string) {
   return mateAuthority.get(label) ?? { actor: `Firstmate ${label}`, owner: `Firstmate ${label}` }
 }
 
-function* classify(id: string, task: Task | undefined, row: Backlog | undefined, now: number) {
+function* classify(id: string, task: Task | undefined, now: number) {
   function event(details: EventDetails, witness: unknown, evidence: string) {
     return { details, witness, evidence }
   }
@@ -54,15 +54,12 @@ function* classify(id: string, task: Task | undefined, row: Backlog | undefined,
   const last = task?.lastEventText ?? (typeof task?.last_event.raw === 'string' ? task.last_event.raw : null)
   const verb = eventVerb(last)
   const summary = last?.replace(/^[^:]*:\s*/, '').trim()
-  const source = row?.[tswEvidence]
   const attempt = task?.[tswEvidence]
-  const terminal = [source, attempt].find(s => s?.merged || s?.completion === 'merged' || s?.completion === 'done')
   const pull = pullUrl(task?.pr.url)
   const mergedState = detail === 'PR merged' || detail === 'run passed: PR merged' ||
     detail === 'checks green: PR merged (ci monitor ended)'
   const mergedEvent = verb === 'merged' || verb === 'landed' || verb === 'done' &&
     /^(?:merged\b|landed\b|PR https:\/\/github\.com\/\S+\/pull\/\d+ merged\b)/i.test(summary ?? '')
-  const completed = terminal || mergedState || mergedEvent
   const publication = task && workerReviewPublication(task)
   if (isPublishedReviewDetail(detail) && attempt?.yolo !== 'on') {
     if (!pull) yield 'review-without-pull-evidence'
@@ -71,7 +68,7 @@ function* classify(id: string, task: Task | undefined, row: Backlog | undefined,
       yield event({ target: 'Ready for Review', pull, head }, pull, `First Mate reported checks green. ${pull}`)
     } else yield 'merge-authority-unavailable'
   }
-  if (!completed && task?.identity.spawn_gen && task.endpoint.exists !== false && task.endpoint.agent_alive !== 'dead' &&
+  if (!mergedState && !mergedEvent && task?.identity.spawn_gen && task.endpoint.exists !== false && task.endpoint.agent_alive !== 'dead' &&
     task.endpoint.status !== 'dead') {
     const liveness = retainedExecutionLiveness(task, now)
     if (codexTurn(task, now) === true || state && liveness === 'running') {
@@ -115,7 +112,7 @@ export function collectTswEvents(fleet: SourceSnapshot['fleet'], now: number) {
         continue
       }
       const events: StatusEvent[] = []
-      for (const signal of classify(id, task, row, now)) {
+      for (const signal of classify(id, task, now)) {
         if (typeof signal === 'string') {
           findings.push({ home, key, task: id, reason: signal })
           continue

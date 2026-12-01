@@ -1745,6 +1745,23 @@ it.each([[false, false], [true, false], [false, true], [true, true]])(
   expect((await f.jira().readTswCard(key)).status).toBe(staged && !conflictingReview ? 'Ready for Review' : 'In Progress')
 })
 
+it('starts a replacement worker despite retained completion metadata', async () => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('replacement worker')
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: 'Queued' }
+  issue.fields[config.fields.owner] = { value: 'Firstmate fleet' }
+  const row = { id: `task-${key}`, body_lines: [`card: ${key}`], completion: { verb: 'merged' },
+    pr_url: 'https://github.com/fixture/project/pull/122' }
+  await f.publish([tswTask(key, '', 'off', {
+    spawn_gen: 'replacement-attempt', harness: 'codex',
+    backlog: row, current_state: { state: 'unknown', freshness: 'fresh' },
+    codex: { observed_at: new Date().toISOString(), turn_open: true },
+  })], [row])
+  expect(await f.run(true, 1)).toMatchObject({ stopped: false, plans: [{ steps: [{ verb: 'Start' }] }] })
+  expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
+})
+
 it.each([false, true])('preserves an explicit Owner clear after a dispatched edit (confirmed: %s)', async confirmed => {
   const f = await tswFixture()
   const { card: { key, id: card_id } } = await f.create('cleared dispatched owner edit')
