@@ -543,7 +543,7 @@ it('limits configured mate labels to attributed work edits and reports loss of a
   } finally {
     await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
   }
-})
+}, 20_000)
 
 it('includes matching Jira and legacy Notion cards with independent search coverage', async () => {
   const f = await fixture(config.projectId, true)

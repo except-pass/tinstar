@@ -33,9 +33,9 @@ Localhost is the default. For a remote client, the operator must explicitly bind
 
 ## Tin Star work tools for mates
 
-Mates use the shared Tin Star MCP installation token and send their mate label
-as `X-Tinstar-Caller` on each request to `/api/reconciliation/mcp`. Only Tin Star
-talks to Jira. Mates never need Jira credentials.
+Mates read and write cards through Tin Star work tools. They use the shared Tin
+Star MCP installation token and send their mate label as `X-Tinstar-Caller` on
+each request to `/api/reconciliation/mcp`. Only Tin Star talks to Jira.
 
 In the backend's private `config.json`, list the exact mate labels in
 `mcp.mateLabels`, then restart the backend. Tin Star needs a configured work
@@ -58,6 +58,11 @@ Load the shared token from the client's secret store.
   "X-Tinstar-Caller": "Mate A"
 }
 ```
+
+When upgrading from per-mate grants, replace `mcp.mateJiraGrants` with
+`mcp.mateLabels` and replace the old bearer in each mate client's secret store.
+Refresh the client's tool catalog for `check_write_access`, which replaces
+`check_jira_write_access`.
 
 The shared installation token grants access to the standard MCP catalog. A
 request with a missing or unlisted `X-Tinstar-Caller` label receives that catalog.
