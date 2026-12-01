@@ -242,14 +242,14 @@ export class ReconciliationMcp {
     const deliverFinding = this.deliverWatchdogFinding
     const watchdogCaller = actor === this.watchdogLabel && request?.headers['x-tinstar-caller'] === actor
     if (deliverFinding && watchdogCaller) catalog.registerTool('deliver_watchdog_finding', {
-      description: 'Save a watchdog finding in the configured home inbox. Supply current confirmed linked home paths and the card Owner when available. Reuse the finding key and first-seen timestamp on retries.',
+      description: 'Send a watchdog finding to the coordinator inbox. Supply current confirmed linked home paths and the card Owner to identify the owning home. Reuse the finding key and first-seen timestamp on retries.',
       inputSchema: {
         finding_key: z.string().trim().min(1),
         first_seen_at: z.number().finite(),
         worker_homes: z.array(z.string().refine(isAbsolute, 'Expected an absolute home path')).optional(),
         owner: z.string().optional(),
-        subject: z.string().trim().min(1),
-        body: z.string().trim().min(1),
+        subject: z.string().trim().min(1).max(1000),
+        body: z.string().trim().min(1).max(32_000),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true },
     }, async input => result(await deliverFinding(input, actor)))

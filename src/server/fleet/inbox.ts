@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { getConfigRoot } from '../configRoot'
 import { log } from '../logger'
-import type { HomeInboxTransport } from '../reconciliation/workWaitRuntime'
+import { inboxRequestId, jsonBytes, type BridgeUpdate } from '../../shared/ask'
 import type { AttentionType } from './attention'
 
 export interface OutboxMessage {
@@ -22,11 +22,18 @@ export interface OutboxMessage {
   sentAt?: number
 }
 
-type WatchdogReceipt = { requestId: string; home: string; watchdogFinding: true; pending?: Awaited<ReturnType<HomeInboxTransport['publish']>> }
+type WatchdogReceipt = {
+  requestId: string
+  home: string
+  watchdogFinding: true
+  body?: string
+  noteId?: string
+  pending?: unknown // Legacy broker entries can be resubmitted through the bridge.
+}
 type OutboxEntry = OutboxMessage | WatchdogReceipt
 
 export type SubmitResult = { saved: boolean; error: string | null; canReceive: boolean | 'unknown' }
-export type WatchdogDelivery = { saved: boolean; error: string | null; home: string | null; pending?: true }
+export type WatchdogDelivery = { saved: boolean; error: string | null; home: string | null; pending?: true; receipt?: string }
 
 export type ListedMessage = OutboxMessage & {
   state: 'unknown' | 'sending' | 'saved' | 'acknowledged' | 'done'
@@ -91,18 +98,19 @@ async function observe(home: string): Promise<{ receipts: Receipt[]; canReceive:
 export class FleetOutbox {
   private readonly path = join(getConfigRoot(), 'fleet-outbox.json')
   private messages: OutboxEntry[] | null = null
+  private loading?: Promise<OutboxEntry[]>
   private writing: Promise<unknown> = Promise.resolve()
 
-  private async load(): Promise<OutboxEntry[]> {
-    if (this.messages) return this.messages
-    try {
-      const data = JSON.parse(await readFile(this.path, 'utf8')) as unknown
-      this.messages = Array.isArray(data) ? data as OutboxEntry[] : []
-    } catch (error) {
+  private load(): Promise<OutboxEntry[]> {
+    if (this.messages) return Promise.resolve(this.messages)
+    // Coalesce the first read so a simultaneous pull cannot replace a newer in-memory write.
+    return this.loading ??= readFile(this.path, 'utf8').then(raw => {
+      const data = JSON.parse(raw) as unknown
+      return this.messages = Array.isArray(data) ? data as OutboxEntry[] : []
+    }, error => {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      this.messages = []
-    }
-    return this.messages
+      return this.messages = []
+    }).finally(() => { this.loading = undefined })
   }
 
   private async write(messages: OutboxEntry[]): Promise<void> {
@@ -168,27 +176,52 @@ export class FleetOutbox {
     })
   }
 
-  submitWatchdogFinding(requestId: string, home: string | null, text: string, transport?: HomeInboxTransport): Promise<WatchdogDelivery> {
+  submitWatchdogFinding(requestId: string, home: string | null, body: string): Promise<WatchdogDelivery> {
     return this.queue(async () => {
       const messages = await this.load()
       const prior = messages.find(item => item.requestId === requestId)
       if (prior && !prior.watchdogFinding) throw new Error('Request ID belongs to a different message')
-      if (prior && !prior.pending) return { saved: true, error: null, home: prior.home }
-      if (!transport) return { saved: false, error: 'Home inbox broker is not configured', home: null }
-      const remaining = prior ? messages.filter(item => item !== prior) : messages
-      const awaitingInbox = { saved: false, error: null, home: null, pending: true } as const
-      if (prior?.pending) {
-        const status = await transport.receipt(prior.pending.mate, prior.pending.receipt)
-        if (status === 'pending') return awaitingInbox
-        if (status === 'acknowledged') {
-          await this.remember(remaining, { requestId, home: prior.home, watchdogFinding: true })
-          return { saved: true, error: null, home: prior.home }
-        }
+      if (prior && prior.body === undefined && !prior.pending) {
+        return { saved: true, error: null, home: prior.home, ...(prior.noteId && { receipt: prior.noteId }) }
       }
       if (!home) return { saved: false, error: 'Main coordinator home is not configured or is ambiguous', home: null }
-      const pending = await transport.publish(home, requestId, text)
-      await this.remember(remaining, { requestId, home, watchdogFinding: true, pending })
-      return awaitingInbox
+      if (!prior?.body) {
+        await this.remember(messages.filter(item => item !== prior), { requestId, home, watchdogFinding: true, body })
+      }
+      return { saved: false, error: null, home: null, pending: true }
+    })
+  }
+
+  async watchdogBridgeWork() {
+    const pending: { request_id: string; inbox_request_id: string; body: string }[] = []
+    let bytes = 2
+    for (const item of await this.load()) {
+      if (!item.watchdogFinding || item.body === undefined) continue
+      const entry = { request_id: item.requestId, inbox_request_id: inboxRequestId(item.requestId), body: item.body }
+      bytes += jsonBytes(entry) + 1
+      if (bytes > 256 * 1024) break
+      pending.push(entry)
+    }
+    return pending
+  }
+
+  async ownsWatchdogFinding(requestId: string): Promise<boolean> {
+    return (await this.load()).some(item => item.watchdogFinding && item.requestId === requestId)
+  }
+
+  acknowledgeWatchdogFinding(home: string, update: BridgeUpdate): Promise<boolean> {
+    return this.queue(async () => {
+      const messages = await this.load()
+      const message = messages.find((item): item is WatchdogReceipt => item.watchdogFinding === true && item.requestId === update.request_id)
+      const note = update.note
+      if (!message || !note) return true // An inbox error leaves the same note pending for the next poll.
+      if (note.request_id !== inboxRequestId(message.requestId) || message.noteId && message.noteId !== note.id) return false
+      if (message.body !== undefined && (note.announced || note.acknowledged)) {
+        await this.remember(messages.filter(item => item !== message), {
+          requestId: message.requestId, home, watchdogFinding: true, noteId: note.id,
+        })
+      }
+      return true
     })
   }
 

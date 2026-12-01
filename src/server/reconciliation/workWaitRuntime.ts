@@ -16,10 +16,6 @@ const attemptEpoch = /^[0-9a-f-]{36}$/
 
 type InboxEvent = { schema: string; event_id: string; topic: string; body: string }
 type InboxReceipt = { sequence: number; streamCreated: string; consumerCreated: string }
-export type HomeInboxTransport = {
-  publish(home: string, requestId: string, body: string): Promise<{ mate: string; receipt: InboxReceipt }>
-  receipt(mate: string, receipt: InboxReceipt): Promise<'pending' | 'acknowledged' | 'replaced'>
-}
 
 function connectWaitBroker(server: string, seed: string) {
   const tls = new URL(server).protocol === 'tls:' ? { rejectUnauthorized: true } : undefined
@@ -47,32 +43,12 @@ function inboxBroker(nc: Awaited<ReturnType<typeof connect>>) {
       const ack = await js.publish(event.topic, Buffer.from(JSON.stringify(event)), { msgID, expect: { streamName: inboxStream } })
       return { sequence: ack.seq, streamCreated: stream.created, consumerCreated: consumer.created }
     },
-    receipt: async (mate: string, receipt: InboxReceipt): ReturnType<HomeInboxTransport['receipt']> => {
+    receipt: async (mate: string, receipt: InboxReceipt): Promise<'pending' | 'acknowledged' | 'replaced'> => {
       const [stream, consumer] = await info(mate)
       if (consumer.created !== receipt.consumerCreated || stream.created !== receipt.streamCreated) return 'replaced'
       return consumer.ack_floor.stream_seq >= receipt.sequence ? 'acknowledged' : 'pending'
     },
   } as const
-}
-
-export function homeInboxTransport(settings: ReconciliationSources['workWaitSettings'], seed?: string): HomeInboxTransport | undefined {
-  if (!settings || !seed) return
-  const use = async <T>(run: (broker: ReturnType<typeof inboxBroker>) => Promise<T>) => {
-    const nc = await connectWaitBroker(settings.server, seed)
-    try { return await run(inboxBroker(nc)) }
-    finally { await nc.close() }
-  }
-  return {
-    async publish(home, requestId, body) {
-      const route = settings.routes.find(entry => entry.home === home)
-      if (!route) throw new Error('No broker inbox route is configured for the selected home')
-      const { mate } = route
-      const event: InboxEvent = { schema: 'tinstar.inbox.v1', event_id: `event:watchdog-${requestId}`, topic: `inbox.mate.${mate}`, body }
-      const receipt = await use(broker => broker.publish(mate, event, `${event.event_id}:${mate}`))
-      return { mate, receipt }
-    },
-    receipt: (mate, receipt) => use(broker => broker.receipt(mate, receipt)),
-  }
 }
 
 export function startWorkWaits(sources: ReconciliationSources, seed?: string) {

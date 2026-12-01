@@ -179,7 +179,7 @@ def read_token(spec: dict | None, *, deadline: float | None = None) -> str | Non
     return None
 
 
-def run_cmd(cmd: list[str], timeout: float = 20.0, stdin_text: str | None = None) -> tuple[int, str, str]:
+def run_cmd(cmd: list[str], timeout: float = 20.0, stdin_text: str | None = None, *, env: dict[str, str] | None = None) -> tuple[int, str, str]:
     try:
         res = subprocess.run(
             cmd,
@@ -187,6 +187,7 @@ def run_cmd(cmd: list[str], timeout: float = 20.0, stdin_text: str | None = None
             text=True,
             capture_output=True,
             timeout=timeout,
+            env=env,
             check=False,
         )
         return res.returncode, res.stdout, res.stderr
@@ -294,6 +295,7 @@ def finding(
     preserves: list[str] | None = None,
     routing_owner: str | None = None,
     routing_worker_homes: list[str] | None = None,
+    routing_card: tuple[str, str] | None = None,
 ) -> dict:
     return {
         "key": incident_key,
@@ -305,6 +307,7 @@ def finding(
         **({"preserves": preserves} if preserves is not None else {}),
         **({"routing_owner": routing_owner} if routing_owner else {}),
         **({"routing_worker_homes": routing_worker_homes} if routing_worker_homes else {}),
+        **({"routing_card": [redact_text(part) for part in routing_card]} if routing_card else {}),
     }
 
 
@@ -666,15 +669,68 @@ def _read_mcp_token(cfg: dict, token_fn=read_token) -> str | None:
     return None
 
 
+def _watchdog_owner_selector(cfg: dict, f: dict) -> str:
+    owner = f.get("routing_owner") or ""
+    return _owner_home_map(cfg).get(owner.lower()) or owner
+
+
+def _watchdog_owner_home(cfg: dict, f: dict, homes: dict[str, str]) -> str | None:
+    owner = _watchdog_owner_selector(cfg, f)
+    absolute = Path(owner).is_absolute()
+    matches = [home for home, label in homes.items() if (
+        home == owner if absolute else label.lower() == owner.lower()
+    )]
+    owner_home = matches[0] if len(matches) == 1 else None
+    linked = sorted({home for home in f.get("routing_worker_homes", []) if home in homes})
+    if linked:
+        return owner_home if owner_home in linked else linked[0]
+    return owner_home
+
+
+def _watchdog_finding_body(f: dict, body: str) -> str:
+    card = f.get("routing_card")
+    if card:
+        key, url = card
+        body = f"Card: {key} {url}\n{body}"
+    return body[:32_000]
+
+
+def _deliver_local_watchdog_finding(home: str, label: str, f: dict, first_seen_at: float, subject: str, body: str, *,
+                                    cmd_fn, deadline: float, dry_run: bool) -> dict:
+    if dry_run:
+        return {"sent": True, "detail": f"dry-run: {subject}"}
+    identity = json.dumps([f["key"], first_seen_at], separators=(",", ":")).encode()
+    request_id = "tinstar-watchdog-" + sha256(identity).hexdigest()
+    command = [str(Path(home) / "bin" / "fm-inbox.sh"), "note", "--request-id", request_id, "--json", "-"]
+    try:
+        code, stdout, stderr = cmd_fn(
+            command, timeout=remaining_timeout(15, deadline),
+            stdin_text=f"Owning home: {label}\n{subject}\n\n{_watchdog_finding_body(f, body)}",
+            env={**os.environ, "FM_HOME": home},
+        )
+        if code not in (0, 3):
+            return {"sent": False, "detail": redact_text(stderr.strip())[:300] or f"local inbox exited {code}"}
+        note = json.loads(stdout)
+        if note.get("saved") is True and note.get("request_id") == request_id and isinstance(note.get("id"), str):
+            detail = "saved to local home inbox" if code == 0 else "saved to local home inbox, wake failed"
+            return {"sent": True, "detail": detail, "home": home, "receipt": note["id"]}
+        return {"sent": False, "detail": "local inbox save not confirmed"}
+    except PassBudgetExhausted:
+        return {"sent": False, "detail": "pass budget exhausted"}
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+        return {"sent": False, "detail": f"local inbox delivery failed ({type(exc).__name__})"}
+
+
 def deliver_watchdog_finding(cfg: dict, f: dict, first_seen_at: float, subject: str, body: str, *, mcp_fn, token_fn, deadline: float, dry_run: bool) -> dict:
     if dry_run:
         return {"sent": True, "detail": f"dry-run: {subject}"}
-    arguments = {"finding_key": f["key"], "first_seen_at": first_seen_at, "subject": subject, "body": body}
+    arguments = {"finding_key": f["key"], "first_seen_at": first_seen_at, "subject": subject[:1000],
+                 "body": _watchdog_finding_body(f, body)}
     if f.get("routing_worker_homes"):
         arguments["worker_homes"] = f["routing_worker_homes"]
-    if f.get("routing_owner"):
-        owner = f["routing_owner"]
-        arguments["owner"] = _owner_home_map(cfg).get(owner.lower()) or owner
+    owner = _watchdog_owner_selector(cfg, f)
+    if owner:
+        arguments["owner"] = owner
     try:
         token = _read_mcp_token(cfg, token_fn=token_fn)
         status, reply = mcp_fn(
@@ -685,9 +741,12 @@ def deliver_watchdog_finding(cfg: dict, f: dict, first_seen_at: float, subject: 
             return {"sent": False, "detail": f"watchdog inbox MCP returned HTTP {status}"}
         home = reply.get("home")
         if reply.get("saved") is True and isinstance(home, str) and home:
-            return {"sent": True, "detail": redact_text(str(reply.get("error") or "saved to home inbox")), "home": home}
+            delivery = {"sent": True, "detail": redact_text(str(reply.get("error") or "saved to home inbox")), "home": home}
+            if isinstance(reply.get("receipt"), str):
+                delivery["receipt"] = reply["receipt"]
+            return delivery
         if reply.get("pending") is True:
-            return {"sent": False, "detail": "queued for home inbox confirmation"}
+            return {"sent": False, "detail": "queued for coordinator inbox confirmation", "pending": True}
         detail = redact_text(str(reply.get("error") or reply.get("_tool_error") or reply.get("_rpc_error") or "home inbox save not confirmed"))
         return {"sent": False, "detail": detail[:300]}
     except PassBudgetExhausted:
@@ -930,6 +989,7 @@ def check_clawson_pickup(cfg: dict, now: float, *, http_fn=http_json, mcp_fn=mcp
                 evidence=f"url={card.get('url')} owner={owner} last_edited_time={card.get('last_edited_time')}",
                 routing_worker_homes=_current_link_homes(rec.get("links") or []),
                 routing_owner=str((props.get("Owner") or {}).get("value") or "").strip(),
+                routing_card=(str(key), str(card.get("url") or "")),
             ))
 
     return results
@@ -1166,7 +1226,10 @@ def check_card_worker_reconciliation(
     token_fn=read_token,
     deadline: float | None = None,
     prior_incidents=(),
+    routing_homes: dict[str, str] | None = None,
 ) -> list[dict]:
+    if routing_homes is not None:
+        routing_homes.clear()
     if not cfg.get("enabled", True):
         return []
     check = "card_worker_reconciliation"
@@ -1209,6 +1272,12 @@ def check_card_worker_reconciliation(
 
     search_ok = finding("card_reconciliation:search_work", "ok", "Tin Star search_work completed", check=check)
     coverage = data.get("coverage") or {}
+    if routing_homes is not None:
+        for entry in coverage.get("homes") or []:
+            source = entry.get("source") or {}
+            home = str(source.get("home") or "")
+            if Path(home).is_absolute():
+                routing_homes[home] = str(source.get("label") or "").strip() or Path(home).name.removeprefix("fm-")
     intentions = coverage.get("intentions") or {}
     if not _is_observation_fresh_and_complete(intentions):
         return [search_ok, finding(
@@ -1264,7 +1333,8 @@ def check_card_worker_reconciliation(
         status = str((props.get("Status") or {}).get("value") or "")
         owner = str((props.get("Owner") or {}).get("value") or "")
         links = rec.get("links") or []
-        routing = {"routing_worker_homes": _current_link_homes(links), "routing_owner": owner.strip()}
+        routing = {"routing_worker_homes": _current_link_homes(links), "routing_owner": owner.strip(),
+                   "routing_card": (str(card_key), card_url)}
         findings_list = rec.get("findings") or []
 
         # 1. Execution gaps and untracked-worker findings from Tin Star scene.
@@ -1831,12 +1901,13 @@ def evaluate_once(
         return read_token(spec, deadline=deadline) if token_fn is read_token else token_fn(spec)
 
     checks_cfg = config.get("checks") or {}
+    routing_homes: dict[str, str] = {}
     runners = [
         ("discuss_delivery", lambda c: check_discuss_delivery(c, now, http_fn=http_fn, token_fn=read_credential, sleep_fn=sleep_fn, deadline=probe_deadline)),
         ("jira_watcher", lambda c: check_jira_watcher(c, now, cmd_fn=cmd_fn, deadline=probe_deadline)),
         ("clawson_pickup", lambda c: check_clawson_pickup(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
         ("mate_connectivity", lambda c: check_mate_connectivity(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
-        ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline, prior_incidents=prior_incidents)),
+        ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline, prior_incidents=prior_incidents, routing_homes=routing_homes)),
         ("ci_provider_capacity", lambda c: check_ci_provider_capacity(c, now, cmd_fn=cmd_fn, deadline=probe_deadline)),
     ]
 
@@ -1966,6 +2037,8 @@ def evaluate_once(
             routed = {"key": key, "first_seen": first_seen}
             if rec.get("operator_home"):
                 routed["home"] = rec["operator_home"]
+            if rec.get("operator_receipt"):
+                routed["receipt"] = rec["operator_receipt"]
             routed_findings.append(routed)
             if not inbox_configured:
                 continue
@@ -1988,13 +2061,25 @@ def evaluate_once(
                 recovery_line,
             ])
             if routed is not None:
-                delivery = deliver_watchdog_finding(
-                    delivery_cfg, f, float(rec["first_seen_at"]), subject, body, mcp_fn=mcp_fn,
-                    token_fn=lambda spec: read_credential(spec, alert_deadline), deadline=alert_deadline, dry_run=dry_run_alert,
-                )
+                local_home = delivery_cfg.get("local_home")
+                if local_home and not rec.get("coordinator_pending") and _watchdog_owner_home(delivery_cfg, f, routing_homes) == local_home:
+                    delivery = _deliver_local_watchdog_finding(
+                        local_home, routing_homes[local_home], f, float(rec["first_seen_at"]), subject, body,
+                        cmd_fn=cmd_fn, deadline=alert_deadline, dry_run=dry_run_alert,
+                    )
+                else:
+                    delivery = deliver_watchdog_finding(
+                        delivery_cfg, f, float(rec["first_seen_at"]), subject, body, mcp_fn=mcp_fn,
+                        token_fn=lambda spec: read_credential(spec, alert_deadline), deadline=alert_deadline, dry_run=dry_run_alert,
+                    )
+                if delivery.pop("pending", False):
+                    rec["coordinator_pending"] = True
                 home = delivery.pop("home", None)
                 if home:
                     rec["operator_home"] = routed["home"] = home
+                receipt = delivery.pop("receipt", None)
+                if receipt:
+                    rec["operator_receipt"] = routed["receipt"] = receipt
             else:
                 sent, detail = send_alert(alert_cfg, subject, body, dry_run=dry_run_alert, deadline=alert_deadline)
                 delivery = {"sent": sent, "detail": detail}

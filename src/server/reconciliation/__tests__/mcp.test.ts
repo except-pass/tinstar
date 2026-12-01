@@ -17,51 +17,51 @@ import { applyPresentationAction, initialPresentation } from '../../../shared/re
 import { presentationTargets } from '../../../shared/presentationObservation'
 import { seedOriginAllowlist } from '../../api/originAllowlist'
 import { CockpitFleet } from '../../fleet/cockpit'
-import type { HomeInboxTransport } from '../workWaitRuntime'
+import { AskApi } from '../../ask/routes'
 let root = '', server: Server | undefined, client: Client | undefined
 const parse = (value: unknown) => JSON.parse((value as { content: Array<{ text: string }> }).content[0]!.text)
 afterEach(async () => { await client?.close(); await new Promise<void>(resolve => server ? server.close(() => resolve()) : resolve()); if (root) await rm(root, { recursive: true, force: true }) })
 // Real MCP client over loopback. Handshake and tool calls exceed 5s beside another suite.
 describe('authenticated real MCP transport', () => {
-  it('authenticates watchdog delivery and replays a finding in its original home across restarts', async () => {
+  it('authenticates watchdog delivery and uses one coordinator bridge note per occurrence across a move and restart', async () => {
     root = await mkdtemp(join(tmpdir(), 'tinstar-watchdog-mcp-'))
     vi.stubEnv('TINSTAR_CONFIG_HOME', root)
     try {
-      const main = join(root, 'fm-main'), mate = join(root, 'fm-team-a'), other = join(root, 'firstmate')
-      await writeFile(join(root, 'config.json'), JSON.stringify({
+      const main = join(root, 'original-main'), movedMain = join(root, 'moved-main')
+      const mate = join(root, 'fm-team-a'), other = join(root, 'fm-team-b')
+      const configure = (coordinator: string) => writeFile(join(root, 'config.json'), JSON.stringify({
         mcp: { watchdogLabel: 'watchdog' },
-        reconciliation: { fleet: [main, mate, other].map(home => ({ home, snapshotFile: join(root, 'snapshot.json') })) },
+        reconciliation: { fleet: [{ home: coordinator, label: 'Main' }, { home: mate }, { home: other, label: 'Team B' }] },
       }))
-      const published: Array<{ home: string; id: string; body: string }> = []
-      const confirmed = new Set<number>()
-      const transport: HomeInboxTransport = {
-        async publish(home, id, body) {
-          if (home === other) throw new Error('broker unavailable')
-          const sequence = published.push({ home, id, body })
-          return { mate: home, receipt: { sequence, streamCreated: 'stream', consumerCreated: 'consumer' } }
-        },
-        async receipt(home, receipt) {
-          expect(published[receipt.sequence - 1]?.home).toBe(home)
-          return confirmed.has(receipt.sequence) ? 'acknowledged' : 'pending'
-        },
-      }
-      let fleet = new CockpitFleet(undefined, transport)
+      await configure(main)
+      let fleet = new CockpitFleet()
+      const bridgeToken = 'fixture-bridge-token-with-enough-characters'
+      const asks = new AskApi({ scene: async () => { throw new Error('Unexpected scene read from inbox bridge') } }, root,
+        async () => ({ ownerLogins: ['example'], bridgeToken }))
+      asks.watchdogFindings = fleet
       const mcp = new ReconciliationMcp({
         scene: async () => fixtureScene(), queue: async () => fixtureQueue(),
         card: async () => ({}), workerLinkReport: async () => buildWorkerLinkReport(fixtureSources()),
       }, root, undefined, (note, caller) => fleet.deliverWatchdogFinding(note, caller))
-      server = createServer((req, res) => { void mcp.handle(req, res) })
+      server = createServer(async (req, res) => { if (!await mcp.handle(req, res)) await asks.handle(req, res) })
       await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
       const port = (server.address() as { port: number }).port
       const url = new URL(`http://127.0.0.1:${port}/api/reconciliation/mcp`)
-      const note = { finding_key: 'waiting:example', first_seen_at: 100, worker_homes: [join(root, 'removed')], owner: 'tEaM-A', subject: 'Example finding', body: 'Review the next check-in.' }
+      const bridgeUrl = new URL('/api/ask/bridge', url)
+      const bridge = (update?: unknown) => fetch(bridgeUrl, {
+        method: update ? 'POST' : 'GET',
+        headers: { Authorization: `Bearer ${bridgeToken}`, 'Content-Type': 'application/json', 'X-Tinstar-Puller-Version': '6.0.1' },
+        ...(update ? { body: JSON.stringify(update) } : {}),
+      })
+      const readPending = async () => ((await (await bridge()).json()).data.pending) as { request_id: string; inbox_request_id: string; body: string }[]
+      const note = { finding_key: 'waiting:example', first_seen_at: 100, worker_homes: [join(root, 'removed')], owner: 'tEaM-A', subject: 'Example finding', body: 'Card: Example https://tracker.example.invalid/example\nReview the next check-in.' }
       const tool = 'deliver_watchdog_finding'
       const denied = await fetch(url, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: note } }),
       })
       expect(denied.status).toBe(401)
-      expect(published).toEqual([])
+      expect(await readPending()).toEqual([])
       const token = (await readFile(join(root, 'mcp-token'), 'utf8')).trim()
       const connect = async (caller?: string) => {
         client = new Client({ name: 'watchdog-test', version: '1' })
@@ -74,7 +74,7 @@ describe('authenticated real MCP transport', () => {
         expect((await client!.listTools()).tools.map(entry => entry.name)).not.toContain(tool)
         const deniedCall = await client!.callTool({ name: tool, arguments: note }).catch(() => ({ isError: true }))
         expect(deniedCall.isError).toBe(true)
-        expect(published).toEqual([])
+        expect(await readPending()).toEqual([])
         await client!.close()
       }
       await connect('watchdog')
@@ -82,36 +82,42 @@ describe('authenticated real MCP transport', () => {
       const deliver = async (args: Record<string, unknown>) => parse(await client!.callTool({ name: tool, arguments: args }))
       const pending = { saved: false, error: null, home: null, pending: true }
       expect(await deliver(note)).toEqual(pending)
-      expect(published).toEqual([{ home: mate, id: expect.any(String), body: 'watchdog:\nExample finding\n\nReview the next check-in.' }])
+      const original = await readPending()
+      expect(original).toEqual([{ request_id: expect.any(String), inbox_request_id: expect.any(String), body: `watchdog:\nOwning home: team-a\nExample finding\n\n${note.body}` }])
       expect(await fleet.messages()).toEqual([])
+      expect((await fetch(bridgeUrl)).status).toBe(401)
+      const probe = await fetch(bridgeUrl, { headers: { Authorization: `Bearer ${bridgeToken}`, 'X-Tinstar-Synthetic-Check': '1' } })
+      expect((await probe.json()).data.pending).toEqual([])
 
-      fleet = new CockpitFleet(undefined, transport)
+      await configure(movedMain)
+      fleet = new CockpitFleet()
+      asks.watchdogFindings = fleet
       const reassigned = { ...note, owner: 'Unknown', body: 'New wording.' }
       expect(await deliver(reassigned)).toEqual(pending)
-      expect(published).toHaveLength(1)
-      confirmed.add(1)
-      expect(await deliver(reassigned)).toEqual({ saved: true, error: null, home: mate })
-      fleet = new CockpitFleet(undefined, transport)
-      expect(await deliver(reassigned)).toEqual({ saved: true, error: null, home: mate })
-      expect(published).toHaveLength(1)
+      expect(await readPending()).toEqual(original)
+      const request = original[0]!
+      const update = { request_id: request.request_id, note: {
+        schema: 'fm-inbox-note.v1', outcome: 'created', id: 'example-note', request_id: request.inbox_request_id,
+        saved: true, announced: true, acknowledged: false,
+      } }
+      expect((await bridge({ request_id: request.request_id, error: 'capture-failed' })).status).toBe(200)
+      expect((await bridge({ ...update, note: { ...update.note, request_id: 'unrelated' } })).status).toBe(409)
+      expect((await bridge({ ...update, note: { ...update.note, announced: false } })).status).toBe(200)
+      expect(await readPending()).toEqual(original)
+      expect((await bridge(update)).status).toBe(200)
+      expect((await bridge(update)).status).toBe(200)
+      expect(await deliver(reassigned)).toEqual({ saved: true, error: null, home: movedMain, receipt: 'example-note' })
+      expect(await readPending()).toEqual([])
 
       expect(await deliver({ ...reassigned, first_seen_at: 200 })).toEqual(pending)
-      expect(published[1]).toMatchObject({ home: main })
-      expect(published[1]?.id).not.toBe(published[0]?.id)
-      expect(await deliver({ ...note, finding_key: 'waiting:mapped', worker_homes: [mate, main], owner: mate })).toEqual(pending)
-      expect(published[2]).toMatchObject({ home: mate })
-      expect(await deliver({ ...note, finding_key: 'waiting:sorted', worker_homes: [mate, main], owner: 'Unknown' })).toEqual(pending)
-      expect(published[3]).toMatchObject({ home: main })
+      expect(await deliver({ ...note, finding_key: 'waiting:preferred', worker_homes: [mate, other], owner: other })).toEqual(pending)
+      expect(await deliver({ ...note, finding_key: 'waiting:linked', worker_homes: [mate], owner: other })).toEqual(pending)
       const labelCall = await client!.callTool({ name: tool, arguments: { ...note, worker_homes: ['team-a'] } })
       expect(labelCall.isError).toBe(true)
-      expect(published).toHaveLength(4)
-
-      const retry = { ...note, finding_key: 'waiting:retry', worker_homes: [other, join(root, 'removed')] }
-      expect(await deliver(retry)).toMatchObject({ saved: false, home: null })
-      expect(published).toHaveLength(4)
-      fleet = new CockpitFleet(undefined, transport)
-      expect(await deliver({ ...retry, worker_homes: [mate], owner: 'Main' })).toEqual(pending)
-      expect(published[4]).toMatchObject({ home: mate })
+      const queued = await readPending()
+      expect(queued).toHaveLength(3)
+      expect(queued[0]!.request_id).not.toBe(request.request_id)
+      expect(queued.map(entry => entry.body.split('\n')[1])).toEqual(['Owning home: Main', 'Owning home: Team B', 'Owning home: team-a'])
       expect(await fleet.messages()).toEqual([])
     } finally {
       vi.unstubAllEnvs()
