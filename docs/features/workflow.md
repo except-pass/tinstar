@@ -889,8 +889,8 @@ delivery from a preview.
 ## Deployed feature review
 
 `get_work_views.reviews` is a separate projection from `needsWill`/Decisions.
-The MCP list and the Review Ready drawer include native Jira work cards in the
-configured project with status `Ready for Review`. Cards using the shared review
+The MCP list and the Review Ready drawer include native Jira work cards on the
+configured work board with status `Ready for Review`. Cards using the shared review
 workflow appear with status `Ready for Review` or `In review`. Each card appears
 once by canonical card ID, regardless of assignee, action tags, waits or worker
 holds. PR reviews remain separate. Partial or stale reads can retain known cards
