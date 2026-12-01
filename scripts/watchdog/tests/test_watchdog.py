@@ -437,7 +437,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         }))
         self.assertEqual(set(state["incidents"]), keep)
 
-    def test_waiting_for_missing_checkin_warns_without_paging(self):
+    def test_card_findings_route_without_paging_even_after_persistence(self):
         now = 1_796_084_000.0
         cov = make_coverage(now)
         records = [
@@ -446,6 +446,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         ]
         cfg = {
             "persistence_seconds": 900,
+            "alert": {"command": ["page"], "fallback_command": ["fallback"]},
             "checks": {
                 "card_worker_reconciliation": {
                     "enabled": True,
@@ -455,13 +456,38 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             },
         }
         state = {}
-        ev0 = wd.evaluate_once(cfg, state, now, mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": records, "total": len(records), "workers": [], "worker_total": 0, "next_offset": None}), token_fn=lambda _: "tok", dry_run_alert=True)
-        ev20 = wd.evaluate_once(cfg, state, now + 1200, mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": records, "total": len(records), "workers": [], "worker_total": 0, "next_offset": None}), token_fn=lambda _: "tok", dry_run_alert=True)
-        warns = [f for f in ev0["findings"] if f["status"] == "warn"]
-        self.assertEqual([w["key"] for w in warns], ["waiting_no_checkin:c-noci"])
-        self.assertIn("Waiting For with no check-in date", warns[0]["summary"])
-        # Hidden actor alert fired once, missing check-in warning never paged.
-        self.assertEqual([a["key"] for a in ev20["alerts_sent"]], ["hidden_request_wait:c-okci"])
+
+        def evaluate(at, **kwargs):
+            payload = {"coverage": cov, "records": records, "total": len(records),
+                       "workers": [], "worker_total": 0, "next_offset": None}
+            return wd.evaluate_once(cfg, state, at, mcp_fn=lambda *a, **k: (200, payload),
+                                    token_fn=lambda _: "tok", **kwargs)
+
+        with patch.object(wd, "run_cmd", return_value=(0, "", "")) as command:
+            results = [evaluate(now), evaluate(now + 1200)]
+            command.assert_not_called()
+            for result in results:
+                self.assertEqual(result["alerts_sent"], [])
+                self.assertEqual(
+                    {entry["key"]: entry["first_seen"] for entry in result["routed_findings"]},
+                    {key: wd.iso_utc(now) for key in ("waiting_no_checkin:c-noci", "hidden_request_wait:c-okci")},
+                )
+
+            state["incidents"]["hidden_request_wait:c-okci"]["alerted_at"] = now
+            cfg["alert"]["page_checks"] = ["card_worker_reconciliation"]
+            cfg["alert"]["operator_command"] = ["operator"]
+            evaluate(now + 1300, dry_run_alert=True)
+            command.assert_not_called()
+            evaluate(now + 1301)
+            self.assertEqual([call.args[0][0] for call in command.call_args_list], ["operator", "operator"])
+            evaluate(now + 1302)
+            self.assertEqual(command.call_count, 2)
+            resolved = records.copy()
+            records.clear()
+            evaluate(now + 1303)
+            records.extend(resolved)
+            evaluate(now + 1304)
+            self.assertEqual([call.args[0][0] for call in command.call_args_list], ["operator"] * 4)
 
     def test_acceptance_6_no_false_alerts_on_idle_long_running_waiting_or_unknown(self):
         now = 1_796_084_000.0
@@ -469,7 +495,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         worker = make_worker("w-long", "t-long", links=[claim], activity="waiting", last_state="paused",
                              cur_state="unknown", last_note="waiting for build until 01:00Z", age_seconds=1800)
         records = [
-            make_card("idle1", "WORK-10", "Backlog"),
+            make_card("idle1", "WORK-10", "Backlog", open_decisions="D1"),
             make_card("idle2", "WORK-11", "To Do"),
             make_card("idle3", "WORK-12", "Queued"),
             make_card("long1", "WORK-13", "In Progress", synthetic=False, workers=[worker], links=[claim]),
@@ -707,6 +733,32 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
             command.side_effect = fail_primary
             wd.send_alert({"command": ["primary"], "fallback_command": ["fallback"]}, "sub", "body", deadline=10)
         self.assertEqual(command.call_count, 1)
+
+    def test_page_allowlist_can_route_a_plumbing_failure_to_the_operator(self):
+        now = 1_796_084_000.0
+        cfg = {
+            "alert": {"page_checks": [], "command": ["page"], "fallback_command": ["fallback"],
+                      "operator_command": ["operator"]},
+            "checks": {"jira_watcher": {"sources_command": ["sources"]}},
+        }
+        state = {}
+
+        with patch.object(wd, "run_cmd", side_effect=[(1, "", "unavailable"), (0, "", "")]) as command:
+            for at in (now, now + 1200, now + 1201):
+                result = wd.evaluate_once(cfg, state, at, cmd_fn=lambda *a, **k: (1, "", "unavailable"))
+                self.assertEqual(result["alerts_sent"], [])
+                self.assertEqual([f["key"] for f in result["routed_findings"]], ["jira_watcher:sources"])
+            self.assertEqual([call.args[0][0] for call in command.call_args_list], ["operator", "operator"])
+
+        cfg["alert"]["page_checks"] = ["jira_watcher"]
+        state.clear()
+        with patch.object(wd, "run_cmd", return_value=(0, "", "")) as command:
+            for at in (now, now + 1200, now + 1201):
+                result = wd.evaluate_once(cfg, state, at, cmd_fn=lambda *a, **k: (1, "", "unavailable"))
+                self.assertEqual(result["routed_findings"], [])
+                self.assertEqual([f["key"] for f in result["alerts_sent"]],
+                                 ["jira_watcher:sources"] if at == now + 1200 else [])
+            self.assertEqual([call.args[0][0] for call in command.call_args_list], ["page"])
 
     def test_alert_fallback_when_primary_fails(self):
         calls = []

@@ -34,6 +34,9 @@ PASS_ALERT_RESERVE_SECONDS = 30.0
 SERVICE_TIMEOUT_SECONDS = 240.0
 WORKER_INCIDENT_TYPES = ("worker_blocked", "worker_failed", "worker_stalled", "orphan_worker")
 DEFAULT_MAX_PAGES = 50
+PLUMBING_PAGE_CHECKS = frozenset({
+    "discuss_delivery", "jira_watcher", "clawson_pickup", "mate_connectivity", "ci_provider_capacity",
+})
 
 
 _SECRET_PATTERNS = [
@@ -295,7 +298,7 @@ def finding(
     return {
         "key": incident_key,
         "check": check,
-        "status": status,  # "ok" | "fail" | "unknown"
+        "status": status,  # "ok" | "fail" | "warn" | "unknown"
         "summary": summary,
         "evidence": redact_text(evidence),
         "recoverable": recoverable,
@@ -1303,13 +1306,13 @@ def check_card_worker_reconciliation(
                     evidence=f"url={card_url} owner={owner or 'unowned'}",
                 ))
 
-        # 3. Decision Questions outside Decision (including Ready for Review; only Done/Canceled excluded).
+        # 3. Decision Questions outside Decision on cards that are still in play.
         has_decision_props = any(k in props for k in ("Open Decisions", "Answered Decisions", "Decisions Error"))
         open_decisions = str((props.get("Open Decisions") or {}).get("value") or "").strip()
         answered_decisions = str((props.get("Answered Decisions") or {}).get("value") or "").strip()
         decisions_error = str((props.get("Decisions Error") or {}).get("value") or "").strip()
 
-        if status not in ("Done", "Canceled"):
+        if status not in ("Backlog", "Done", "Canceled"):
             if decisions_error in ("unreadable", "unavailable") or (card_source.get("synthetic") is False and not has_decision_props):
                 unavailable_decisions.append(str(card_key))
                 uncertain_decisions.extend(f"{kind}:{card_id}" for kind in
@@ -1807,8 +1810,20 @@ def evaluate_once(
             findings = after
         all_findings.extend(findings)
 
+    alert_cfg = config.get("alert") or {}
+    configured_page_checks = alert_cfg.get("page_checks")
+    page_checks = (PLUMBING_PAGE_CHECKS if configured_page_checks is None
+                   else PLUMBING_PAGE_CHECKS.intersection(configured_page_checks))
+    operator_command = alert_cfg.get("operator_command")
+    operator_alert_cfg = {
+        "command": operator_command,
+        "severity": "warning",
+        "quote_remote_args": alert_cfg.get("quote_remote_args"),
+        "timeout_seconds": alert_cfg.get("timeout_seconds", 30),
+    }
+    active_findings = [f for f in all_findings if f["status"] in ("fail", "warn")]
+    active_keys = {f["key"] for f in active_findings}
     incidents = state.setdefault("incidents", {})
-    active_keys = {f["key"] for f in all_findings if f["status"] == "fail"}
     unverified_findings = [f for f in all_findings if f["status"] in ("unknown", "fail")]
     for key, rec in list(incidents.items()):
         rec_check = rec.get("check") or key.split(":", 1)[0]
@@ -1817,12 +1832,15 @@ def evaluate_once(
         del incidents[key]
 
     alerts_sent: list[dict] = []
-    alert_cfg = config.get("alert") or {}
+    routed_findings: list[dict] = []
     responsible_owner = str(config.get("responsible_owner") or "configured-operator")
 
-    for f in all_findings:
-        if f["status"] != "fail":
-            continue
+    # Use the shared delivery budget for eligible owner pages first.
+    def should_page(f: dict) -> bool:
+        return f["status"] == "fail" and f["check"] in page_checks
+
+    for f in sorted(active_findings, key=should_page, reverse=True):
+        page_owner = should_page(f)
         key = f["key"]
         rec = incidents.get(key)
         if not rec:
@@ -1841,8 +1859,20 @@ def evaluate_once(
             rec["summary"] = f["summary"]
             rec["evidence"] = f.get("evidence", "")
 
+        first_seen = iso_utc(float(rec["first_seen_at"]))
         age = now - float(rec["first_seen_at"])
-        if age >= persistence and rec.get("alerted_at") is None and time.monotonic() < alert_deadline:
+        routed = None
+        if not page_owner:
+            routed = {
+                "key": key, "check": f["check"], "status": f["status"], "summary": f["summary"],
+                "first_seen": first_seen, "evidence": f.get("evidence", ""),
+            }
+            routed_findings.append(routed)
+            if not operator_command:
+                continue
+
+        sent_at = "alerted_at" if page_owner else "operator_notified_at"
+        if (not page_owner or age >= persistence) and rec.get(sent_at) is None and time.monotonic() < alert_deadline:
             rec_info = recoveries.get(f["check"])
             if rec_info:
                 recovery_line = f"Recovery: {redact_text(str(rec_info['note']))} (verified_recovered={rec_info['verified_recovered']})"
@@ -1851,17 +1881,21 @@ def evaluate_once(
             subject_prefix = str(alert_cfg.get("subject_prefix") or "")
             subject = f"{subject_prefix}Tin Star watchdog: {f['check']} ({key})"
             body = "\n".join([
-                f"Failure: {f['summary']}",
+                f"{'Warning' if f['status'] == 'warn' else 'Failure'}: {f['summary']}",
                 f"Key: {key}",
                 f"Owner: {responsible_owner}",
-                f"First seen: {iso_utc(float(rec['first_seen_at']))} (persisted {int(age)}s)",
+                f"First seen: {first_seen} (persisted {int(age)}s)",
                 f"Evidence: {f.get('evidence') or 'none'}",
                 recovery_line,
             ])
-            sent, detail = send_alert(alert_cfg, subject, body, dry_run=dry_run_alert, deadline=alert_deadline)
+            delivery_cfg = alert_cfg if page_owner else operator_alert_cfg
+            sent, detail = send_alert(delivery_cfg, subject, body, dry_run=dry_run_alert, deadline=alert_deadline)
             if sent and not dry_run_alert:
-                rec["alerted_at"] = now
-            alerts_sent.append({"key": key, "sent": sent, "detail": detail, "subject": subject})
+                rec[sent_at] = now
+            if routed is None:
+                alerts_sent.append({"key": key, "sent": sent, "detail": detail, "subject": subject})
+            else:
+                routed["operator_delivery"] = {"sent": sent, "detail": detail}
 
     state["last_run_at"] = now
     state["last_run_iso"] = iso_utc(now)
@@ -1872,6 +1906,7 @@ def evaluate_once(
         "recoveries": recoveries,
         "alerts_sent": alerts_sent,
         "active_incident_count": len(incidents),
+        "routed_findings": routed_findings,
     }
 
 
