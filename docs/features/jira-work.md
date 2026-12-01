@@ -155,15 +155,17 @@ Tin Star captures the Jira history position before dispatch. It verifies that th
 
 ### Prioritized follow-ons
 
-The scheduled status sync also looks for To Do tickets with an inward Blocks
+The TSW status sync also looks for To Do tickets with an inward Blocks
 link. It queues a prepared successor when fresh Jira evidence confirms the
 single prerequisite is Done, subject to the cross-project access policy above.
 It rechecks the successor's status, owner, instructions, decision questions
 and blockers before calling Jira's source-status-specific Queue transition.
-The apply limit is shared with worker status sync. The next pass can discover a link added after
-completion and recover from a missed observation. An owner who returns an
-automatically queued ticket to To Do can queue it again manually. Automatic
-Queue can run again after a new Done transition while the successor is To Do.
+Report-only runs audit eligible Queue plans without moving tickets. Apply runs
+share the card limit with worker status sync. A later pass can discover a link
+added after completion or recover from a missed observation. An owner who
+returns an automatically queued ticket to To Do can queue it again manually.
+For the same link, automatic Queue can run again when Jira identifies a new
+Done episode and the successor is in To Do.
 
 `get_work` shows `prerequisite` with the links, current status and evidence
 reason, and `follow_on_hold` with any hold identified from the card and
@@ -175,9 +177,10 @@ and link ID. The coordinator audit records the operation ID and the
 prerequisite evidence used to Queue.
 
 The First Mate inbox bridge rechecks the live prerequisite and Queue cycle
-before offering pickup. Unreadable pickup evidence holds the affected card and
-logs a warning while preserving board coverage. Confirmed delivery means the
-inbox notice was announced. The status coordinator can Start an automatically
+before offering pickup and when the bridge polls pending offers. Unreadable
+pickup evidence holds the affected card while preserving board coverage. Failed
+reads and unavailable prerequisite evidence are logged. Confirmed delivery means
+the inbox notice was announced. The status coordinator can Start an automatically
 queued follow-on with its link intact when it verifies the pickup cycle and
 observes current execution for the linked worker attempt.
 
