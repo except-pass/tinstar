@@ -31,6 +31,8 @@ The [Next check-in watchdog](docs/features/check-in-watchdog.md) evaluates overd
 
 Open **Decisions** to review source requests in the **Workbench**. Select **Decision Desk** for prepared review and queue status. See the [Decision Desk guide](docs/features/decision-desk-foundation.md#review-and-preparation-ui) for submission, recovery and the preparation runner boundary.
 
+For Jira decision review from a conversational client, use the [Jira decision-review tools](docs/features/jira-work.md#jira-decision-review-tools).
+
 Use the speech-bubble **Ask** icon on a task, worker, PR, deployment target or receipt to open a blank question, or right-click a supported field or relationship for an editable draft. Review the question, then send. Questions and answers appear in **Discuss**, under **Needs you**, **Waiting** or **History**; opening an item returns to its originating context. The [Ask reference](docs/features/ask.md) covers gestures, semantic targeting, answer return, and the required owner-authenticated setup and outbound puller.
 
 Expand a Discuss conversation and use **Reply to First Mate** to continue inline with its prior questions and answers. Enter sends; Shift+Enter adds a line. The same composer is embedded in expanded Inspectors, PR details and Releases. Hold **Talk** and release to transcribe and send, or tap to start/stop; Cancel never sends. See the [local voice runbook](docs/features/voice.md) for setup, limits and text fallback.
