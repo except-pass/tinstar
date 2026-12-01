@@ -82,13 +82,8 @@ The mate policy exposes three Tin Star work tools:
   and Decision Questions require the Jira Owner to match the mate's caller label.
   Notes are optional for those edits. A mate can set a typed external blocker
   when there is no primary blocker. See [Jira check-in edits](jira-work.md#jira-check-in-edits)
-  for `next_check_in`. For requests to Will, use
-  `add_questions` for Decision Questions, subject to the
-  [Jira acceptance review restriction](jira-work.md#answer-decision). Tin Star
-  saves the questions, prioritizes Backlog cards, and requests Decision through Jira's native
-  transitions. A saved result confirms the open questions and Decision status.
-  Reusing an operation ID after the questions were written only checks Jira
-  readback. A partial result reports the current status when Jira confirms it.
+  for `next_check_in`. For `add_questions`, see the
+  [Jira Decision workflow](jira-work.md#answer-decision).
   Owner and assignee changes, decision answers, and other status moves retain
   their existing authority.
 - `check_write_access` checks Tin Star's Browse Projects, Edit Issues, Add

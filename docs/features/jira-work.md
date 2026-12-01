@@ -130,6 +130,15 @@ A pending acceptance review stays in Ready for Review. Tin Star disallows
 `Request Decision` from that status and rejects a mate's attempt to add a
 Decision Question there. Put a separate blocking decision on its own ticket.
 
+To submit a request to Will as a mate, use `add_questions`.
+Tin Star saves the questions, prioritizes Backlog tickets, and uses Jira's
+native Request Decision transition. It rechecks the ticket's status and the
+submitted open questions and options before moving it. A saved result confirms
+both the submitted requests and Decision status. Once the question edit has
+been dispatched, retrying with the same operation ID and arguments checks Jira
+readback. If a retry confirms the submitted open requests and finds the ticket
+outside Decision, Tin Star reports `decision-unconfirmed` with the current status.
+
 Decision Questions uses headings such as `D1 [Open]: Which option should we adopt?` with indented `Option:` and `Answer:` lines. Record answers with `update_work` or edit the field in Jira and change the corresponding headings to `[Answered]`. MCP edits reread the field, preserve untouched ADF content, and leave field history in Jira. Jira has no conditional field write, so a native edit between the reread and the write can still race with the MCP edit.
 
 Answer every question before calling `transition_work` with `verb: "Answer Decision"` and a destination. When the requested destination is In Progress, Tin Star uses Queued unless it can verify a single live TSW worker for the ticket from fresh fleet evidence. Jira must offer the named transition to the effective destination, and the destination's normal prerequisites apply.
