@@ -1346,7 +1346,7 @@ it('includes a native Ready for Review issue in the owner drawer feed and MCP wi
   }
 })
 
-it.each(['drawer', 'MCP', 'Desk'])('omits a Jira review evicted during the %s read', async surface => {
+it.each(['drawer', 'MCP', 'Desk'])('omits a Jira review evicted during and after the %s read', async surface => {
   const f = await fixture()
   const { call, sources } = await f.connect()
   const owner = new IncomingMessage(new Socket())
@@ -1377,7 +1377,15 @@ it.each(['drawer', 'MCP', 'Desk'])('omits a Jira review evicted during the %s re
   } finally {
     audit.mockRestore()
   }
-})
+  f.search.indexed.set(moved.id, { ...moved.fields, project: { id: config.projectId } })
+  expect((await read()).reviews).toMatchObject(expected)
+  f.search.deniedRead = `issue/${moved.id}`
+  expect((await read()).reviews).toMatchObject(expected)
+  f.search.deniedRead = ''
+  moved.fields.project = { id: config.projectId }
+  expect((await read()).reviews).toMatchObject({ complete: true, warning: null, items: [moved, kept].map(issue =>
+    expect.objectContaining({ cardUrl: `${config.url}/browse/${issue.key}` })) })
+}, 10_000)
 
 it('leaves native Jira pickup and Waiting For cards in their work views', async () => {
   const f = await fixture('10639', true)
