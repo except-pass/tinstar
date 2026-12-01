@@ -20,11 +20,15 @@ boolean, finite number, or string without type coercion.
 | Guardian online | `tinstar.state.guardian.<canonical-device-id>` | `{"field":"online","equals":true}` |
 | Another Jira card Done | `tinstar.state.jira.ticket.<encoded-id>` | `{"field":"status","equals":"Done"}` |
 | A component deployed in PROD | `tinstar.state.deployment.cmsandbox.prod.<component>` | `{"field":"revision","equals":"<exact-runtime-revision>"}` |
-| The latest published release at an exact SHA | `tinstar.state.release.cmsandbox.prod` | `{"field":"publishedRevision","equals":"<tag-commit-sha>"}` |
+| The latest published release at an exact SHA | `tinstar.state.release.cmsandbox.prod` | `{"field":"publishedRevision","equals":"<published-commit-sha>"}` |
 
 See [state publishers](state-publishers.md) for canonical topic identities,
 runtime revision and artifact digest fields, and
 [current exact publication coverage](state-publishers.md#release-and-deployment).
+For an exact-release wait, the coordinator requires fresh state with
+`status: "published"` and a lowercase hexadecimal `publishedRevision` of
+40 to 64 characters that equals both the requested SHA and the state's
+`revision`.
 
 The coordinator keeps the latest observation for each subject. Publishers send
 periodic `tinstar.state.v1` messages with `kind: "state"`, exact `topic`, stable

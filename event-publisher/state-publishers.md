@@ -79,10 +79,11 @@ ambiguous or stale data stays unknown. Confirm current equipment state before ac
 Enable both `cmsandboxTags` and `cmsandboxReleaseState` to extend the existing
 [tag observer](README.md#observe-cmsandbox-production-tags) with release state.
 The release-state option requires the shared tag observer to be enabled explicitly.
-The shared release subject reports the latest verified version tag and its SHA
-with status `tagged`. A higher tag supersedes the previous tag. A move or an
-unconfirmed missing tag invalidates the preceding state as soon as the
-coordinator receives the observation or the cached state expires.
+The shared release subject reports the latest observed version tag and its SHA
+unless an inventory or catalog conflict makes the state unknown. A higher tag
+supersedes the previous tag. A move or an unconfirmed missing tag invalidates
+the preceding state as soon as the coordinator receives the observation or
+the cached state expires.
 A catalog that reports a higher version or a different SHA for the same
 version disputes the tag and SHA from the inventory. The publisher journals
 the dispute and unknown release state before refreshing an older
@@ -93,22 +94,24 @@ tag and SHA with `tagFreshness: 'fresh'`.
 When a writable journal first creates the dispute table, it seeds disputes for
 retained tag candidates if the legacy release source was unavailable for any
 reason.
-The Releases API exposes the editable release body, the non-draft
-`targetCommitish`, and `publishedAt`. The event publisher derives the publication
-SHA from the `head_sha` of a single completed, successful `push` run of
-`.github/workflows/release-production.yml` for the exact tag. The production
-Release's `targetCommitish` and the current tag must both match that SHA.
+The publisher uses the catalog's GitHub Release metadata and reads workflow
+runs through the tag observer's GitHub credentials, which need Actions read
+access. It requires a complete workflow-run response containing exactly one
+`push` run of `.github/workflows/release-production.yml` for the exact tag.
+That run must have completed successfully. The production Release's
+`targetCommitish` and the current tag SHA must both match the run's `head_sha`.
 `publishedAt` must fall between run creation and the earlier of the run's
-update time and 15 minutes after creation, inclusive. Conflicting workflow SHAs
-or any observed tag move, deletion, or restoration permanently disqualify the
-tag in the journal, even if a conflicting workflow run later disappears. A
-catalog observation of the same tag at a different SHA also disqualifies it.
+update time and 15 minutes after creation, inclusive. This check correlates
+the Release metadata with the workflow run's SHA and timestamps.
+The journal disqualifies tags with a recorded move, deletion, restoration,
+conflicting workflow SHA, or catalog SHA mismatch. Catalog comparisons cover
+all version tags in the accepted inventory, including tags below the latest.
 Published state expires 120 seconds after the catalog observation.
-Verified releases emit `status: "published"` and `publishedRevision`. Tag-only,
-moved-tag, draft/prerelease, branch-targeted, and unverifiable records emit
-`status: "tagged"` without `publishedRevision`, report partial source coverage
-and its reason in `events sources`, and never satisfy an exact-release wait.
-Runtime and verification evidence stay separate.
+Records that pass these checks emit `status: "published"` and
+`publishedRevision`. When a current tag and SHA can be reported but publication
+is unverified, the publisher emits `status: "tagged"`, omits
+`publishedRevision`, and reports partial coverage and its reason in
+`events sources`. Runtime and verification evidence stay separate.
 
 For runtime state, point `snapshotFile` at an atomically refreshed native
 `cmsandbox.release.prod-snapshot` (schema version 1, `mode: "live"`). The trusted

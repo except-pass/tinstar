@@ -851,7 +851,7 @@ test('exact release publication verifies from publish-time workflow proof even a
   const restored = { name: restoredTag, commit: { sha } }
   tags = [restored]
   releaseRecord = {
-    repository: tagRepository, version: restoredTag, sourceSha: sha, kind: 'production',
+    repository: tagRepository, version: restoredTag, sourceSha: sha, tagFreshness: 'fresh', kind: 'production',
     github: { record: 'available', publishedAt, targetCommitish: sha },
   }
   workflowRuns = [{ ...pushRun, head_branch: restoredTag }]
