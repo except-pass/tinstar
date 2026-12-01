@@ -28,7 +28,6 @@ import type { WorkerLinkReport } from './workerLinkReport'
 import { registerDomainReadTools, type DomainReadTools } from './domainReads'
 import { createToolCatalog } from './toolCatalog'
 import { SessionProbe } from './sessionProbe'
-import { mateJiraCaller } from './mateJiraGrant'
 
 export function installToken(root = getConfigRoot()) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
@@ -85,8 +84,9 @@ export interface PresentationReaders {
 }
 type CardInput<T> = T extends unknown ? Omit<T, 'lease_token'> : never
 const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] })
-const mateJiraRead = getWorkSchema.pick({ details: true }).extend({ card_id: jiraWorkIdSchema }).strict()
-const mateJiraEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true })
+const callerLabel = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,99}$/)
+const mateWorkRead = getWorkSchema.pick({ details: true }).extend({ card_id: jiraWorkIdSchema }).strict()
+const mateWorkEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true })
   .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
 const renderedSchema = renderedObservationSchema
 const ackSchema = z.object({ command_id: z.string().max(128), scene_id: z.string().uuid(), outcome: z.enum(['applied', 'unknown-id', 'stale-revision', 'expired', 'queue-source-unavailable']), revision: z.number().int().nonnegative().optional(), applied_at: z.number().optional(), delivery: deliverySchema.optional(), state: stateSchema.optional() }).strict()
@@ -96,26 +96,37 @@ export class ReconciliationMcp {
   private token: string | null
   readonly leases: CardLeases
   private sessionProbe: SessionProbe
-  constructor(private readers: PresentationReaders, private root = getConfigRoot(), private domainReads?: DomainReadTools) {
+  private readonly mateLabels: readonly string[]
+  constructor(private readers: PresentationReaders, root = getConfigRoot(), private domainReads?: DomainReadTools) {
     this.leases = readers.leases ?? new CardLeases(root)
     this.sessionProbe = new SessionProbe(root)
+    let mateLabels: string[] = []
+    try {
+      const config = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'))
+      const labels: unknown = config.mcp?.mateLabels ?? []
+      if (Array.isArray(labels)) mateLabels = labels.filter((label): label is string => callerLabel.safeParse(label).success)
+      if (!Array.isArray(labels) || mateLabels.length !== labels.length) {
+        console.warn('Tin Star ignored invalid entries in mcp.mateLabels')
+      }
+    } catch { /* Existing installations can run without a config file. */ }
+    this.mateLabels = mateLabels
     // MCP config trouble degrades this interface only; source viewing still works.
     try { this.token = installToken(root) } catch { this.token = null }
   }
-  private createMateJiraServer(actor: string, jira: JiraWork) {
-    const server = new McpServer({ name: 'tinstar-jira-mate', version: '6.0.0' })
+  private createMateServer(actor: string, jira: JiraWork) {
+    const server = new McpServer({ name: 'tinstar-mate', version: '6.0.0' })
     const catalog = createToolCatalog(server)
     catalog.registerTool('get_work', {
-      description: 'Read one configured Jira card and its recent comments.',
-      inputSchema: mateJiraRead, annotations: { readOnlyHint: true, idempotentHint: true },
+      description: 'Read one work card and its recent comments through Tin Star.',
+      inputSchema: mateWorkRead, annotations: { readOnlyHint: true, idempotentHint: true },
     }, async input => result(jiraWorkReadback(await jira.get(input.card_id, input.details))))
-    catalog.registerTool('check_jira_write_access', {
-      description: 'Verify the caller credential and read Jira project permissions for mate writes. Makes no Jira writes.',
+    catalog.registerTool('check_write_access', {
+      description: 'Check whether Tin Star work tools have project write access for the supplied mate label. Makes no writes.',
       inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, idempotentHint: true },
     }, async () => result({ caller: actor, ...await jira.checkMateWriteAccess() }))
     catalog.registerTool('update_work', {
-      description: 'Record an attributed note on a configured Jira Task or Epic. On a card you own, you can set an external blocker when none exists or submit Decision Questions for Will. Notes are optional for blocker and question edits. Use kind:jira_edit. Reusing the same operation_id and inputs can confirm a Decision write.',
-      inputSchema: mateJiraEdit, annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
+      description: 'Record a note on a Task or Epic through Tin Star, attributed to the supplied mate label. On a card you own, you can set an external blocker when none exists or submit Decision Questions for Will. Notes are optional for blocker and question edits. Use kind:jira_edit. Reusing the same operation_id and inputs can confirm a Decision write.',
+      inputSchema: mateWorkEdit, annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
     }, async input => {
       // Jira readers recognize control lines such as "Will: merge". Keep every
       // line of a mate's free-form note visibly quoted as reported content.
@@ -323,7 +334,7 @@ export class ReconciliationMcp {
     const report = path === '/api/reconciliation/worker-links/report'
     if (!report && path !== '/api/reconciliation/mcp' && path !== '/api/reconciliation/ui' && path !== '/api/reconciliation/workflow') return false
     const allowlist = currentOriginAllowlist()
-    const headers = { ...resolveCorsHeaders({ origin: req.headers.origin, allowlist }), 'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Tinstar-UI, MCP-Protocol-Version', 'Cache-Control': 'no-store' }
+    const headers = { ...resolveCorsHeaders({ origin: req.headers.origin, allowlist }), 'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Tinstar-UI, X-Tinstar-Caller, MCP-Protocol-Version', 'Cache-Control': 'no-store' }
     if (!privatePeer(req.socket.remoteAddress) || req.headers.origin && !allowlist.includes(req.headers.origin)) return fail(res, 'FORBIDDEN', 'Unauthorized private interface', { headers })
     if (req.method === 'OPTIONS') { res.writeHead(204, headers); res.end(); return true }
     if (report) {
@@ -336,16 +347,16 @@ export class ReconciliationMcp {
     if (path.endsWith('/mcp')) {
       if (!this.token) return fail(res, 'CONFIG_UNAVAILABLE', 'MCP token unavailable; check private config permissions', { headers })
       const authorization = String(req.headers.authorization ?? '')
-      const install = secretEquals(authorization, `Bearer ${this.token}`)
-      const jira = this.readers.jiraWork
-      const mate = !install && jira ? await mateJiraCaller(this.root, authorization) : undefined
-      if (!install && !mate) return fail(res, 'FORBIDDEN', 'unauthorized', { headers, status: 401 })
+      if (!secretEquals(authorization, `Bearer ${this.token}`)) return fail(res, 'FORBIDDEN', 'unauthorized', { headers, status: 401 })
       let parsed: unknown
       try { parsed = await body(req) } catch { return fail(res, 'BAD_REQUEST', 'Invalid bounded JSON request', { headers }) }
-      // Only the install-token authority may assert a forwarded identity.
-      const forwarded = req.headers['x-tinstar-caller']
-      const actor = typeof forwarded === 'string' && /^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,99}$/.test(forwarded) ? forwarded : 'Tin Star MCP'
-      const server = mate && jira ? this.createMateJiraServer(mate, jira) : this.createServer(actor, req)
+      // Installation-token holders supply labels for attribution and catalog selection.
+      const forwarded = callerLabel.safeParse(req.headers['x-tinstar-caller'])
+      const actor = forwarded.success ? forwarded.data : 'Tin Star MCP'
+      const mate = forwarded.success && this.mateLabels.includes(actor)
+      const jira = this.readers.jiraWork
+      if (mate && !jira) return fail(res, 'CONFIG_UNAVAILABLE', 'Tin Star mate work tools require a configured work project', { headers })
+      const server = mate && jira ? this.createMateServer(actor, jira) : this.createServer(actor, req)
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
       for (const [key, value] of Object.entries(headers)) res.setHeader(key, value)
       res.on('close', () => { void transport.close(); void server.close() })

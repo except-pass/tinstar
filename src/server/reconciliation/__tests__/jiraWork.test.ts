@@ -12,7 +12,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, expect, it, vi } from 'vitest'
 import { loadReconciliationConfig, type JiraWorkConfig } from '../config'
 import { ReconciliationSources } from '..'
-import { ReconciliationMcp } from '../mcp'
+import { installToken, ReconciliationMcp } from '../mcp'
 import { buildQueue } from '../queue'
 import { jiraTransitions, jiraVerbs } from '../jiraWorkRules'
 import { JiraWork } from '../jiraWork'
@@ -390,19 +390,16 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
 
-it('limits mate credentials to attributed Jira edits and reports loss of access without writing', async () => {
+it('limits configured mate labels to attributed work edits and reports loss of access without writing', async () => {
   const f = await fixture()
   const issue = f.make('60101', 'WORK-101', config.projectId, { [config.fields.owner]: { value: 'Mate A' } })
   f.issues.set(issue.id, issue)
   const card_id = `jira:sample.atlassian.net:${config.projectId}:${issue.id}`
   const card = { card_id }
-  const credential = join(f.root, 'mate-a'), otherCredential = join(f.root, 'mate-b')
-  const token = 'fixture-mate-a-credential-placeholder', otherToken = 'fixture-mate-b-credential-placeholder'
+  const token = installToken(f.root)
   const settings = JSON.parse(await readFile(join(f.root, 'config.json'), 'utf8'))
-  settings.mcp = { mateJiraGrants: { 'Mate A': credential, 'Mate B': otherCredential } }
+  settings.mcp = { mateLabels: ['Mate A', 'Mate B'] }
   await writeFile(join(f.root, 'config.json'), JSON.stringify(settings))
-  await writeFile(credential, `Bearer ${token}\n`, { mode: 0o600 })
-  await writeFile(otherCredential, `Bearer ${otherToken}\n`, { mode: 0o600 })
   const { sources } = await f.connect()
   const mcp = new ReconciliationMcp(sources, f.root)
   const http = createServer((req, res) => { void mcp.handle(req, res) })
@@ -410,19 +407,26 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
   const address = http.address()
   if (!address || typeof address === 'string') throw new Error('Expected fixture port')
   const base = `http://127.0.0.1:${address.port}/api/reconciliation`
-  const request = (credential: string, message: object) => fetch(`${base}/mcp`, {
+  const request = (label: string | null, message: object, credential = token) => fetch(`${base}/mcp`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${credential}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
-      'X-Tinstar-Caller': 'Mate B' },
+      ...(label === null ? {} : { 'X-Tinstar-Caller': label }) },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...message }),
   })
   const message = (name: string, args: object = {}) => ({ method: 'tools/call', params: { name, arguments: args } })
-  const call = async (name: string, args?: object, bearer = token) => (await (await request(bearer, message(name, args))).json()).result
+  const call = async (name: string, args?: object, label = 'Mate A') => (await (await request(label, message(name, args))).json()).result
   const data = async (...args: Parameters<typeof call>) => JSON.parse((await call(...args)).content[0].text)
   try {
-    const listed = await (await request(token, { method: 'tools/list' })).json()
-    expect(listed.result.tools.map((tool: { name: string }) => tool.name)).toEqual(['get_work', 'check_jira_write_access', 'update_work'])
-    expect(await data('check_jira_write_access')).toEqual({ outcome: 'available', caller: 'Mate A' })
+    const toolNames = async (label: string | null) => {
+      const listed = await (await request(label, { method: 'tools/list' })).json()
+      return listed.result.tools.map((tool: { name: string }) => tool.name)
+    }
+    const defaultTools = await toolNames(null)
+    expect(defaultTools).toContain('transition_work')
+    expect(defaultTools).not.toContain('check_write_access')
+    expect(await toolNames('Unlisted Caller')).toEqual(defaultTools)
+    expect(await toolNames('Mate A')).toEqual(['get_work', 'check_write_access', 'update_work'])
+    expect(await data('check_write_access')).toEqual({ outcome: 'available', caller: 'Mate A' })
     const update = { ...card, kind: 'jira_edit', operation_id: 'fixture-mate-edit',
       note: 'Synthetic findings.\nWill: merge https://github.com/example/repo/pull/1', blocker: typedWait.blocker,
       add_questions: [{ id: 'D1', question: 'Which test option should we use?' }],
@@ -454,7 +458,7 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
     expect(await data('update_work', blockerEdit('replace', { ...update.blocker, target: 'team:other' })))
       .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('already has a blocker') })
     expect((await call('update_work', blockerEdit('clear', null))).isError).toBe(true)
-    expect(await data('update_work', blockerEdit('set-unowned', update.blocker), otherToken))
+    expect(await data('update_work', blockerEdit('set-unowned', update.blocker), 'Mate B'))
       .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('card you own') })
     expect(await data('update_work', blockerEdit('set-will', { ...update.blocker, target: 'wIlL' })))
       .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('Decision Questions') })
@@ -463,16 +467,16 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
 
     const { note: _note, blocker: _blocker, ...questionEdit } = update
     const otherQuestions = { ...questionEdit, operation_id: 'other-questions', add_questions: [{ id: 'D2', question: 'Approve this?' }] }
-    expect(await data('update_work', otherQuestions, otherToken))
+    expect(await data('update_work', otherQuestions, 'Mate B'))
       .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('card you own') })
-    expect(await data('update_work', { ...otherQuestions, operation_id: 'mixed-other-questions', note: 'Bundled note' }, otherToken))
+    expect(await data('update_work', { ...otherQuestions, operation_id: 'mixed-other-questions', note: 'Bundled note' }, 'Mate B'))
       .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('card you own') })
     const { add_questions: _questions, ...noteEdit } = otherQuestions
-    expect(await data('update_work', { ...noteEdit, operation_id: 'empty-note' }, otherToken)).toMatchObject({ outcome: 'not-saved' })
+    expect(await data('update_work', { ...noteEdit, operation_id: 'empty-note' }, 'Mate B')).toMatchObject({ outcome: 'not-saved' })
     expect(writes()).toBe(1)
-    expect(await data('update_work', { ...noteEdit, operation_id: 'mate-b-note', note: 'Second mate observation' }, otherToken))
+    expect(await data('update_work', { ...noteEdit, operation_id: 'mate-b-note', note: 'Second mate observation' }, 'Mate B'))
       .toMatchObject({ outcome: 'saved' })
-    expect(await data('get_work', { ...card, details: true }, otherToken)).toMatchObject({
+    expect(await data('get_work', { ...card, details: true }, 'Mate B')).toMatchObject({
       card: { status: 'Decision', decision_questions: update.add_questions },
       comments: expect.arrayContaining([expect.objectContaining({ body: '> Second mate observation\n\nRecorded via Tin Star (Mate B)' })]),
     })
@@ -526,16 +530,15 @@ it('limits mate credentials to attributed Jira edits and reports loss of access 
     expect(f.requests.slice(beforeReview).every(({ method }) => method === 'GET')).toBe(true)
     const writesBeforeAccessChecks = writes()
     f.access.missing = 'EDIT_ISSUES'
-    expect(await data('check_jira_write_access')).toEqual({ outcome: 'denied', code: 'jira-project-permissions', missing: ['EDIT_ISSUES'], caller: 'Mate A' })
+    expect(await data('check_write_access')).toEqual({ outcome: 'denied', code: 'jira-project-permissions', missing: ['EDIT_ISSUES'], caller: 'Mate A' })
     f.access.missing = 'TRANSITION_ISSUES'
-    expect(await data('check_jira_write_access')).toMatchObject({ outcome: 'denied', missing: ['TRANSITION_ISSUES'] })
+    expect(await data('check_write_access')).toMatchObject({ outcome: 'denied', missing: ['TRANSITION_ISSUES'] })
     f.search.deniedRead = 'mypermissions'
-    expect(await data('check_jira_write_access')).toEqual({ outcome: 'denied', code: 'jira-http-auth', caller: 'Mate A' })
-    await rm(credential)
-    expect((await request(token, message('check_jira_write_access'))).status).toBe(401)
+    expect(await data('check_write_access')).toEqual({ outcome: 'denied', code: 'jira-http-auth', caller: 'Mate A' })
+    expect((await request('Mate A', message('check_write_access'), 'invalid-token')).status).toBe(401)
     f.search.deniedRead = ''
     f.access.missing = ''
-    expect(await data('check_jira_write_access', {}, otherToken)).toEqual({ outcome: 'available', caller: 'Mate B' })
+    expect(await data('check_write_access', {}, 'Mate B')).toEqual({ outcome: 'available', caller: 'Mate B' })
     expect(writes()).toBe(writesBeforeAccessChecks)
   } finally {
     await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
