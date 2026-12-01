@@ -477,7 +477,10 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             cfg["alert"]["operator_command"] = ["operator"]
             evaluate(now + 1300, dry_run_alert=True)
             command.assert_not_called()
-            evaluate(now + 1301)
+            result = evaluate(now + 1301)
+            for entry in result["routed_findings"]:
+                self.assertEqual(set(entry), {"key", "first_seen", "operator_delivery"})
+                self.assertTrue(entry["operator_delivery"]["sent"])
             self.assertEqual([call.args[0][0] for call in command.call_args_list], ["operator", "operator"])
             evaluate(now + 1302)
             self.assertEqual(command.call_count, 2)
@@ -553,6 +556,7 @@ class CiProviderCapacityTests(unittest.TestCase):
             {"provider": "codex", "state": {"status": "fresh", "stale": False}, "quotaSemantics": {"effectiveAvailability": [{"scope": "all_models", "status": "known", "effectivePercentRemaining": 77}]}},
         ]})
         quota_empty = json.dumps({"providers": [
+            {"provider": "cursor", "notSetUp": True, "state": {"status": "fresh"}, "windows": []},
             {"provider": "codex", "state": {"status": "fresh", "stale": False}, "quotaSemantics": {"effectiveAvailability": [{"scope": "all_models", "status": "known", "effectivePercentRemaining": 0}]}},
         ]})
 
@@ -589,7 +593,7 @@ class CiProviderCapacityTests(unittest.TestCase):
         self.assertEqual(result[0]["status"], "unknown")
         self.assertIn("exhausted=[], unknown=['claude', 'codex']", result[0]["summary"])
         result = wd.check_ci_provider_capacity(
-            {"quota_command": ["quota"], "quota_providers": ["claude", "codex"]}, now,
+            {"quota_command": ["quota"], "quota_providers": ["cursor", "codex"]}, now,
             cmd_fn=lambda cmd, timeout=20: (0, quota_empty, ""),
         )
         self.assertEqual((result[0]["key"], result[0]["status"]), ("ci_provider:quota", "unknown"))
@@ -685,7 +689,8 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
 
                 wd.evaluate_once({"checks": {check: settings}}, state, now, http_fn=lambda *a, **k: (http_status, {}),
                                  mcp_fn=lambda *a, **k: (503, {}), token_fn=no_credential, dry_run_alert=True)
-                self.assertEqual(set(state["incidents"]), {dependency, downstream})
+                self.assertEqual(len(state["incidents"]), 2)
+                self.assertNotIn("unrelated", state["incidents"])
                 self.assertEqual(state["incidents"][downstream], prior)
 
     def test_pass_budget_defers_additional_pages_and_alerts(self):
@@ -775,6 +780,41 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
                 ["page", "--subject", f"'Tin Star watchdog: card_worker_reconciliation ({outage_key})'",
                  "--severity", "page"],
             ])
+
+    def test_search_outages_deduplicate_by_endpoint_across_checks(self):
+        now = 1_796_084_000.0
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                pickup_url = "http://pickup/mcp"
+                reconciliation_url = pickup_url if shared else "http://reconciliation/mcp"
+                pickup = {"owner": "mate-a", "mcp_url": pickup_url}
+                checks = {"clawson_pickup": pickup,
+                          "card_worker_reconciliation": {"mcp_url": reconciliation_url}}
+                cfg = {"checks": checks, "alert": {"command": ["page"]}}
+                state = {}
+
+                def evaluate(at, mcp_fn=lambda *a, **k: (503, {})):
+                    return wd.evaluate_once(cfg, state, at, mcp_fn=mcp_fn, token_fn=lambda _: "tok")
+
+                with patch.object(wd, "run_cmd", return_value=(0, "", "")) as command:
+                    self.assertEqual(evaluate(now)["alerts_sent"], [])
+                    result = evaluate(now + 900)
+                    expected = 1 if shared else 2
+                    self.assertEqual(result["active_incident_count"], expected)
+                    self.assertEqual(len(result["alerts_sent"]), expected)
+
+                    pickup["enabled"] = False
+                    self.assertEqual(evaluate(now + 901)["alerts_sent"], [])
+                    self.assertEqual(command.call_count, expected)
+
+                    def healthy(*args, **kwargs):
+                        return 200, {"coverage": make_coverage(now + 902), "records": [], "total": 0,
+                                     "workers": [], "worker_total": 0, "next_offset": None}
+
+                    self.assertEqual(evaluate(now + 902, healthy)["active_incident_count"], 0)
+                    self.assertEqual(evaluate(now + 903)["alerts_sent"], [])
+                    self.assertEqual(len(evaluate(now + 1803)["alerts_sent"]), 1)
+                    self.assertEqual(command.call_count, expected + 1)
 
     def test_alert_fallback_when_primary_fails(self):
         calls = []

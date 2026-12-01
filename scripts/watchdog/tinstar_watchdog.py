@@ -12,6 +12,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -1522,7 +1523,7 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
                     name = str(p.get("provider") or "").strip()
                     if not name:
                         continue
-                    if p.get("notSetUp") is True and name != "cursor":
+                    if p.get("notSetUp") is True:
                         continue
                     if tracked_names and name not in tracked_names:
                         continue
@@ -1821,13 +1822,40 @@ def evaluate_once(
         "severity": "warning",
         "timeout_seconds": alert_cfg.get("timeout_seconds", 30),
     }
-    active_findings = [f for f in all_findings if f["status"] in ("fail", "warn")]
-    active_keys = {f["key"] for f in active_findings}
     incidents = state.setdefault("incidents", {})
+    incident_keys: dict[str, str] = {}
+    incident_scopes: dict[str, list[tuple[str, str]]] = {}
+    for check, probe_key in (
+        ("clawson_pickup", "clawson_pickup:mcp"),
+        ("card_worker_reconciliation", "card_reconciliation:search_work"),
+    ):
+        settings = checks_cfg.get(check) or {}
+        url = settings.get("mcp_url")
+        if not url or not settings.get("enabled", True):
+            continue
+        key = "mcp:search_work:" + sha256(str(url).encode()).hexdigest()
+        incident_keys[probe_key] = key
+        incident_scopes.setdefault(key, []).append((probe_key, check))
+        previous = incidents.pop(probe_key, None)
+        if previous is not None:
+            rec = incidents.setdefault(key, previous)
+            rec["first_seen_at"] = min(rec["first_seen_at"], previous["first_seen_at"])
+            if rec.get("alerted_at") is None:
+                rec["alerted_at"] = previous.get("alerted_at")
+
+    active_findings: dict[str, dict] = {}
+    for f in all_findings:
+        if f["status"] in ("fail", "warn"):
+            active_findings.setdefault(incident_keys.get(f["key"], f["key"]), f)
     unverified_findings = [f for f in all_findings if f["status"] in ("unknown", "fail")]
     for key, rec in list(incidents.items()):
         rec_check = rec.get("check") or key.split(":", 1)[0]
-        if key in active_keys or any(_unverified_covers_incident(f, key, rec_check) for f in unverified_findings):
+        scopes = incident_scopes.get(key, [(key, rec_check)])
+        if key in active_findings or any(
+            _unverified_covers_incident(f, probe_key, check)
+            for probe_key, check in scopes
+            for f in unverified_findings
+        ):
             continue
         del incidents[key]
 
@@ -1849,10 +1877,10 @@ def evaluate_once(
             )
         )
 
-    for f in sorted(active_findings, key=should_page, reverse=True):
+    for incident_key, f in sorted(active_findings.items(), key=lambda entry: should_page(entry[1]), reverse=True):
         page_owner = should_page(f)
         key = f["key"]
-        rec = incidents.get(key)
+        rec = incidents.get(incident_key)
         if not rec:
             rec = {
                 "check": f["check"],
@@ -1862,7 +1890,7 @@ def evaluate_once(
                 "summary": f["summary"],
                 "evidence": f.get("evidence", ""),
             }
-            incidents[key] = rec
+            incidents[incident_key] = rec
         else:
             rec["check"] = f["check"]
             rec["last_seen_at"] = now
@@ -1873,10 +1901,7 @@ def evaluate_once(
         age = now - float(rec["first_seen_at"])
         routed = None
         if not page_owner:
-            routed = {
-                "key": key, "check": f["check"], "status": f["status"], "summary": f["summary"],
-                "first_seen": first_seen, "evidence": f.get("evidence", ""),
-            }
+            routed = {"key": key, "first_seen": first_seen}
             routed_findings.append(routed)
             if not operator_command:
                 continue
