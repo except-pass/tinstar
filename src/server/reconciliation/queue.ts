@@ -18,6 +18,7 @@ import type { ExecutionWarning } from './workflowViews'
 import { cardWaitsForWill } from './claimPolicy'
 import { parseWaitLine } from '../../shared/waitingForPolicy'
 import { requestText, isCoordinationRequest, displayRequestText } from '../../shared/requestText'
+import { jiraWorkReadback } from './workReadback'
 
 export type QueueReadiness = 'ready-now' | 'needs-readiness-verification' | 'future-or-conditional'
 export interface QueueSource {
@@ -239,6 +240,7 @@ export function buildQueue(input: SourceSnapshot, pullStates: ReadonlyMap<string
     let tags = (Array.isArray(actions) ? actions : [actions]).filter((a): a is string => typeof a === 'string' && !!a.trim() && !/^(none|no|false|n\/a|answered|resolved)$/i.test(a.trim()))
     const owner = normalize(word(card, 'Owner') ?? '')
     const waitingForWill = provider === 'jira' ? cardWaitsForWill(card) : /\bWill\b/.test(word(card, 'Waiting For') ?? '')
+    const jiraQuestions = provider === 'jira' && word(card, 'Status') === 'Decision' ? word(card, 'Decision Questions') : null
     const linkedPulls = queuePulls({ cardIds: [card.id], evidence: [word(card, 'Link'), word(card, 'Evidence')].flatMap(url => url ? [{ kind: 'pull-request', url }] : []) }, inventory)
     const pr = linkedPulls.length === 1 ? pullStates.get(linkedPulls[0]!.url) : undefined
     const resolvedMerge = tags.some(tag => normalize(tag) === 'merge') && linkedPulls.length === 1 &&
@@ -248,9 +250,9 @@ export function buildQueue(input: SourceSnapshot, pullStates: ReadonlyMap<string
       tags = tags.filter(tag => normalize(tag) !== 'merge')
       if (!tags.length && !waitingForWill) continue
     }
-    if ((owner !== 'will' || isReviewStatus(word(card, 'Status'))) && !tags.length && !waitingForWill) continue
+    if ((owner !== 'will' || isReviewStatus(word(card, 'Status'))) && !tags.length && !waitingForWill && !jiraQuestions) continue
     const nativeRequest = card.source?.synthetic === false && waitingForWill
-    const action = word(card, 'Next action') ?? word(card, 'Next Action')
+    const action = jiraQuestions ? jiraWorkReadback(jiraQuestions) : word(card, 'Next action') ?? word(card, 'Next Action')
     const merge = tags.some(tag => normalize(tag) === 'merge')
     const remainingAction = resolvedMerge && (!action || /^(?:please\s+)?merge\b/i.test(action))
       ? [tags.join(', '), waitingForWill ? word(card, 'Waiting For') : null].filter(Boolean).join('; ') : action
@@ -258,15 +260,16 @@ export function buildQueue(input: SourceSnapshot, pullStates: ReadonlyMap<string
     if (resolvedMerge) resolvedMerges.add(item)
     context(item, card, cardObservation, now, ownerDecisions.has(card.id), cardWaitsForWill(card))
     if (resolvedMerge && remainingAction !== action) lower(item, 'needs-readiness-verification', 'Merge request resolved; verify the concrete next action for the remaining asks')
-    item.sources.push({ ...source(card.id.startsWith('jira:') ? 'jira' : 'notion', card.id, 'Owner/Status/Will action/Waiting For/Next action/Start Date/Next check-in/Link/Evidence', cardObservation),
+    item.sources.push({ ...source(card.id.startsWith('jira:') ? 'jira' : 'notion', card.id, jiraQuestions ? 'Decision Questions' : 'Owner/Status/Will action/Waiting For/Next action/Start Date/Next check-in/Link/Evidence', cardObservation),
+      ...(jiraQuestions ? { generation: word(card, 'Decision Question IDs') } : {}),
       url: safeUrl(card.url) ?? undefined, actions: tags, request: { home: null, taskId: null, id: card.id, kind: card.id.startsWith('jira:') ? 'jira-card' : 'notion-card' } })
     identities.set(item, [item.id, ...(ownerDecisions.has(card.id) ? [ownerDecisions.get(card.id)!.queueId] : [])])
     explicitPulls.set(item, pullIds([word(card, 'Link'), word(card, 'Evidence')]))
     if (ownerDecisions.has(card.id)) tagOnlyCandidates.add(item)
     // Workbench executes only actions for which the source published text.
-    if (nativeRequest || !action && !ownerDecisions.has(card.id)) {
+    if (nativeRequest || jiraQuestions || !action && !ownerDecisions.has(card.id)) {
       tagOnlyCandidates.add(item)
-      lower(item, 'needs-readiness-verification', nativeRequest ? 'Verify the owner request in Jira' : 'The source has no action text to review in Workbench')
+      lower(item, 'needs-readiness-verification', nativeRequest || jiraQuestions ? 'Verify the owner request in Jira' : 'The source has no action text to review in Workbench')
     }
     if (!merge && !cardWaitsForWill(card) && tags.some(tag => !['decision'].includes(normalize(tag)))) {
       tagOnlyCandidates.delete(item)

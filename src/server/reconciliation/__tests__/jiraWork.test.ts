@@ -136,11 +136,12 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   expect(parsed.jiraWork).toMatchObject({ ...settings, projectId })
   expect(parsed.jira).toBeUndefined()
   const historicalKeys = new Map<string, string>()
+  const historyPages: Array<{ startAt: number; maxResults: number }> = []
   const requests: { method: string; path: string; fields: string | null }[] = []
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
-  const controls = { reassignDuringCommentRead: false, supersedeOwnerEdit: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
+  const controls = { reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   const issues = new Map<string, { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }>()
   const links = new Map<string, { type: typeof types[number]; inwardIssue: string; outwardIssue: string }>()
   const attachments = new Map<string, unknown>()
@@ -265,12 +266,29 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     if (!issue) return response({}, 404)
     const part = match[2]
     if (part === 'changelog' && method === 'GET') {
+      if (controls.decisionHistoryUnavailable) return response({}, 503)
+      if (controls.slowDecisionHistory === issue.id && init?.signal) {
+        const signal = init.signal
+        await new Promise<never>((_, reject) => {
+          if (signal.aborted) reject(signal.reason)
+          else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      }
+      if (controls.delayedDecisionHistory === 'all' || controls.delayedDecisionHistory === issue.id) {
+        await new Promise(resolve => setTimeout(resolve, 650))
+        init?.signal?.throwIfAborted()
+      }
       const startAt = Number(url.searchParams.get('startAt'))
       const maxResults = Number(url.searchParams.get('maxResults'))
+      historyPages.push({ startAt, maxResults })
       const entries = history.get(issue.id) ?? []
       return response({ startAt, total: entries.length, values: entries.slice(startAt, startAt + maxResults) })
     }
     if (!part && method === 'GET') {
+      if (controls.loseDecisionConfirmation && issue.comments.length) {
+        controls.loseDecisionConfirmation = false
+        return response({}, 503)
+      }
       if (url.searchParams.get('fields') === 'project') return response({ id: issue.id, key: issue.key, fields: { project: issue.fields.project } })
       const issuelinks = [...links].filter(([, link]) => [link.inwardIssue, link.outwardIssue].includes(issue.id)).map(([id, link]) => {
         const inward = issue.id === link.outwardIssue
@@ -298,7 +316,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         issue.comments.push({ id: 'foreign', body: 'Destination project comment' })
       }
       if (controls.statusDuringCommentRead && requests.some(request => request.method === 'POST' && request.path === `issue/${issue.id}/comment`)) {
-        issue.fields.status = { name: controls.statusDuringCommentRead }
+        if (issue.fields.status.name !== controls.statusDuringCommentRead) {
+          appendHistory(issue.id, [{ fieldId: 'status', fromString: issue.fields.status.name, toString: controls.statusDuringCommentRead }])
+          issue.fields.status = { name: controls.statusDuringCommentRead }
+        }
       }
       if (commentId) {
         const comment = issue.comments.find(comment => comment.id === commentId)
@@ -346,14 +367,21 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       if (part) {
         controls.lastTransitionId = body.transition.id
         const to = (controls.transitionList ?? transitions).find(transition => transition.id === body.transition.id)!.to
-        appendHistory(issue.id, [{ fieldId: 'status', fromString: issue.fields.status.name, toString: to.name }])
+        appendHistory(issue.id, [{ fieldId: 'status', fromString: issue.fields.status.name, toString: to.name }],
+          controls.manualDecisionExit ? 'fixture-owner' : undefined)
         issue.fields.status = to
+        if (controls.manualDecisionExit) throw new Error('Jira did not receive the transition; owner moved the card')
       }
       if (body.fields && Object.hasOwn(body.fields, 'assignee')) {
         const accountId = body.fields.assignee?.accountId ?? null
         const from = issue.fields.assignee?.accountId ?? null
         if (accountId !== from) appendHistory(issue.id, [{ fieldId: 'assignee', from, to: accountId }])
         body.fields.assignee = assignees.find(user => user.accountId === accountId) ?? null
+      }
+      if (controls.trackDecisionChanges && body.fields && Object.hasOwn(body.fields, config.fields.decisions)) {
+        const plain = (document: unknown) => typeof document === 'string' ? document : adfText(document, false, false, true)
+        appendHistory(issue.id, [{ fieldId: config.fields.decisions,
+          fromString: plain(issue.fields[config.fields.decisions]), toString: plain(body.fields[config.fields.decisions]) }])
       }
       Object.assign(issue.fields, body.fields)
       for (const property of body.properties ?? []) issue.properties[property.key] = property.value
@@ -400,7 +428,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     return { client, call, sources }
   }
   const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
-  return { root, connect, make, requests, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access,
+  return { root, connect, make, requests, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access,
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
 
@@ -624,7 +652,504 @@ it('includes matching Jira and legacy Notion cards with independent search cover
   ] })
 })
 
-it('shows native Jira owner requests on Desk and leaves ordinary Clawson pickup to search', async () => {
+it('redacts complete visible Jira URLs before expanding link destinations', () => {
+  const first = 'https://example.test/first'
+  const second = 'https://example.test/second'
+  const prefix = `${first}?X-Amz-Sig`
+  const suffix = 'nature=fixture-signature'
+  const mark = { type: 'link', attrs: { href: prefix + suffix } }
+  const paragraph = (content: unknown[]) => ({ type: 'paragraph', content })
+  expect(adfText(paragraph([
+    { type: 'text', text: prefix, marks: [mark] },
+    { type: 'text', text: suffix },
+    { type: 'text', text: `,${second}` },
+  ]), false, true)).toBe(`${first},${second}`)
+  expect(adfText(paragraph([
+    { type: 'text', text: `${prefix}${suffix},${second}`, marks: [mark] },
+  ]), false, true)).toBe(`${first},${second} (${first})`)
+  expect(adfText(paragraph([
+    { type: 'text', text: `${first}?api_`, marks: [{ type: 'link', attrs: { href: first } }] },
+    { type: 'text', text: 'key=fixture-api-value' },
+  ]), false, true)).toBe(first)
+  expect(adfText({
+    type: 'text', text: 'Open the portal', marks: [
+      { type: 'link', attrs: { href: `${first}#?access%5Ftoken=fixture-token&view=full` } },
+    ],
+  }, false, true)).toBe(`Open the portal (${first}#?view=full)`)
+  expect(adfText({
+    type: 'inlineCard', attrs: { url: `${first}?mode=sample#/portal;mode=sample?api%5Fkey=fixture-key&view=full` },
+  }, false, true)).toBe(`${first}?mode=sample#/portal;mode=sample?view=full`)
+  expect(adfText({
+    type: 'inlineCard', attrs: { url: `${first}#/portal?api%5Fkey=fixture-key` },
+  }, false, true)).toBe(`${first}#/portal`)
+  const portal = 'https://example.test:8443/portal?view=full#details'
+  for (const userinfo of [':fixture-secret', 'fixture-user', 'fixture-user:', 'fixture-user:fixture-secret']) {
+    const url = portal.replace('https://', `https://${userinfo}@`)
+    expect(adfText({
+      type: 'text', text: 'Open the portal', marks: [{ type: 'link', attrs: { href: url } }],
+    }, false, true)).toBe(`Open the portal (${portal})`)
+    expect(adfText({ type: 'inlineCard', attrs: { url } }, false, true)).toBe(portal)
+    expect(adfText({ type: 'text', text: `See ${url}.` }, false, true)).toBe(`See ${portal}.`)
+  }
+})
+
+it('shows native Jira Decisions and preserves existing Will waits in browser and MCP views', async () => {
+  const f = await fixture(config.projectId)
+  const { call, sources } = await f.connect()
+  const owner = new IncomingMessage(new Socket())
+  sources.authorizePulls = async request => request === owner
+  const token = 'ATATT' + 'a'.repeat(24)
+  const upload = 'https://example.test/upload?mode=sample'
+  const guide = 'https://example.test/guide?name=sample(1)&view=full'
+  const consoleUrl = 'https://example.test/console?policy=readonly'
+  const help = 'https://example.test/help'
+  const paste = "https://example.test/O'Brien/report?name=sample(1)"
+  const markdown = '[guide](https://docs.example.test/guide#upload),[upload](https://files.example.test/report?name=sample(1)&view=full)'
+  const signedMarkdown = markdown.replace('&view=full', '&X-Amz-Signature=fixture-markdown-signature&view=full')
+  const sampleUrl = 'https://example.test/sample?view=full'
+  const signedSamplePrefix = `${sampleUrl}&X-Amz-Sig`
+  const signedSampleSuffix = 'nature=fixture-split-signature'
+  const sampleLink = { type: 'link', attrs: { href: signedSamplePrefix + signedSampleSuffix } }
+  const visibleSampleUrl = sampleUrl.replace('example.test', 'EXAMPLE.test')
+  const visibleSamplePrefix = `${visibleSampleUrl}&X-Amz-Sig`
+  const sampleDisplay = `${sampleUrl} and ${visibleSampleUrl} (${sampleUrl})`
+  const decision = f.make('80101', 'WORK-101', config.projectId, { status: { name: 'Decision' },
+    [config.fields.decisions]: { type: 'doc', version: 1, content: [
+      { type: 'paragraph', content: [
+        { type: 'text', text: 'D1 [Open]: ' },
+        { type: 'status', attrs: { text: 'Sample ready', color: 'neutral' } },
+        { type: 'text', text: ' Upload the sample at ' },
+        { type: 'inlineCard', attrs: { url: `${upload}&x-amz-security-token=fixture-token&api%5Fkey=fixture-inline-key` } },
+        { type: 'text', text: ' using the ' },
+        { type: 'text', text: 'sample guide', marks: [{ type: 'link', attrs: { href: 'https://example.test/guide?name=sample(1)&X-Amz-Signature=fixture-signature&Policy=fixture-policy&api%5Fkey=fixture-guide-key&view=full#access%5Ftoken=fixture-fragment' } }] },
+        { type: 'text', text: '. Sample: ' },
+        { type: 'text', text: signedSamplePrefix, marks: [sampleLink, { type: 'strong' }] },
+        { type: 'text', text: signedSampleSuffix, marks: [sampleLink] },
+        { type: 'text', text: ' and ' },
+        { type: 'text', text: visibleSamplePrefix, marks: [sampleLink, { type: 'strong' }] },
+        { type: 'text', text: signedSampleSuffix, marks: [sampleLink] },
+        { type: 'text', text: `. Reference: ${token}. See (https://example.test/guide#upload),('${paste}&sig=fixture-signed'). ${signedMarkdown}` },
+      ] },
+      { type: 'blockCard', attrs: { url: `${consoleUrl}&api+key=fixture-console-key` } },
+      { type: 'embedCard', attrs: { url: `${help}#access%5Ftoken=fixture-embed-token&state=sample%20state` } },
+      ...jiraText('  Option: Use the sample portal').content,
+      { type: 'paragraph', content: [
+        { type: 'text', text: 'https://example.test/samples', marks: [
+          { type: 'link', attrs: { href: 'https://example.test/samples' } },
+        ] },
+      ] },
+    ] },
+  })
+  const wait = f.make('80102', 'WORK-102', config.projectId, { status: { name: 'Waiting For' },
+    [config.fields.blockerType]: { value: 'Actor' }, [config.fields.blockerTarget]: 'Will',
+    [config.fields.blockerCondition]: `Upload the sample at ${upload}&X-Amz-Signature=fixture-wait-signature` })
+  for (const issue of [decision, wait]) f.issues.set(issue.id, issue)
+
+  const question = `[Rich content in Jira] Upload the sample at ${upload} using the sample guide (${guide}). Sample: ${sampleDisplay}. Reference: [credential omitted]. See (https://example.test/guide#upload),('${paste}'). ${markdown}\n${consoleUrl}\n${help}#state=sample%20state\nOption: Use the sample portal\nhttps://example.test/samples`
+  const cardUrl = `${config.url}/browse/${decision.key}`
+  const expected = [
+    expect.objectContaining({ kind: 'decision', action: question, evidence: [{ kind: 'card', url: cardUrl }],
+      sources: [expect.objectContaining({ generation: '["D1"]' })] }),
+    expect.objectContaining({ kind: 'decision', action: `Upload the sample at ${upload}`,
+      sources: [expect.objectContaining({ action: `Upload the sample at ${upload}` })],
+      evidence: [{ kind: 'card', url: `${config.url}/browse/${wait.key}` }] }),
+  ]
+  expect((await sources.queue(owner, undefined, false, 'read', 'full')).needsWill).toEqual(expect.arrayContaining(expected))
+  expect((await call('get_work_views', {})).needsWill).toEqual(expect.arrayContaining(expected))
+  expect(await call('get_work', { card_id: `jira:sample.atlassian.net:${config.projectId}:${decision.id}` }))
+    .toMatchObject({ card: { decision_text: expect.stringContaining(`Sample: ${sampleDisplay}. Reference:`),
+      decision_questions: [{ id: 'D1', question: expect.stringContaining(`sample guide (${guide}). Sample: ${sampleDisplay}. Reference:`),
+        options: ['Use the sample portal\nhttps://example.test/samples'] }] } })
+  const search = await call('search_work', { statuses: ['Decision'] })
+  expect(search.records).toMatchObject([{ card: { source: { url: cardUrl, properties: {
+    'Decision Questions': { value: question },
+  } } } }])
+  expect(await call('search_work', { statuses: ['Waiting For'] })).toMatchObject({
+    records: [{ card: { source: { properties: { 'Next action': { value: `Upload the sample at ${upload}` } } } } }],
+  })
+  expect(await call('update_work', { card_id: `jira:sample.atlassian.net:${config.projectId}:${decision.id}`,
+    operation_id: 'answer-linked-option', kind: 'jira_edit', answers: [{ id: 'D1', answer: 'Use the portal.' }],
+  })).toMatchObject({ outcome: 'saved', card: { decision_questions: [
+    { id: 'D1', question: expect.stringContaining('[Rich content in Jira] Upload the sample'), answer: 'Use the portal.', options: ['Use the sample portal\nhttps://example.test/samples'] },
+  ] } })
+  const groupedDecisions = async () => (await sources.queue(owner, undefined, true, 'read', 'full'))
+    .ownerReady?.repositories.flatMap(group => group.decisions)
+  expect(await groupedDecisions()).toEqual([expect.objectContaining({
+    question: `${question}\nAnswer recorded. Awaiting the Jira transition.`,
+  })])
+  const card_id = `jira:sample.atlassian.net:${config.projectId}:${decision.id}`
+  expect(await call('update_work', { card_id, operation_id: 'assign-linked-decision', kind: 'jira_edit', owner: 'Avery' }))
+    .toMatchObject({ outcome: 'saved' })
+  expect(await call('transition_work', { card_id, operation_id: 'resolve-linked-decision', verb: 'Answer Decision', to: 'To Do' }))
+    .toMatchObject({ outcome: 'saved', card: { status: 'To Do' } })
+  expect(await groupedDecisions()).toEqual([])
+  expect((await sources.queueDisplay()).needsWill).toEqual([])
+})
+
+it('keeps canonical Jira Decisions when links overlap workflow markers', async () => {
+  const f = await fixture()
+  const { call, sources } = await f.connect()
+  const issue = f.make('80101', 'WORK-101', config.projectId, { status: { name: 'Decision' },
+    [config.fields.decisions]: { type: 'doc', content: [
+      ...jiraText('D1 [Open]: Choose a sample').content,
+      { type: 'paragraph', content: [
+        { type: 'text', text: '  Opt', marks: [{ type: 'link', attrs: { href: 'https://example.test/sample' } }] },
+        { type: 'text', text: 'ion: Use the portal' },
+      ] },
+    ] },
+  })
+  f.issues.set(issue.id, issue)
+  const card_id = `jira:sample.atlassian.net:${config.projectId}:${issue.id}`
+  const question = { id: 'D1', question: 'Choose a sample', options: ['Use the portal'] }
+  const prose = 'Choose a sample\nOption: Use the portal'
+  expect(await call('get_work', { card_id })).toMatchObject({ outcome: 'available', card: {
+    decision_questions: [question], decision_text: 'D1 [Open]: Choose a sample\n  Option: Use the portal',
+  } })
+  expect(await call('search_work', { statuses: ['Decision'] })).toMatchObject({ records: [{ card: { source: {
+    properties: { 'Decision Questions': { value: prose } },
+  } } }] })
+  expect(await call('get_work_views', {})).toMatchObject({ needsWill: [{ action: prose }] })
+  const ownerRead = await sources.jiraWork!.ownerRequests.get(true)
+  expect(ownerRead.data).toMatchObject([{ decisions: [{ id: 'D1', question: prose }] }])
+  const answer = { kind: 'jira_edit', card_id, operation_id: 'answer-marked-option', answers: [{ id: 'D1', answer: 'Use the portal.' }] }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(await call('update_work', answer)).toMatchObject({ outcome: 'saved', card: {
+      decision_questions: [{ ...question, answer: 'Use the portal.' }],
+    } })
+  }
+})
+
+it.each([
+  ['answer', 'In Progress', 'Avery', 'The owner approved the sample.'],
+  ['delegate', 'Queued', 'Taylor', 'Taylor is assigned to process the sample.'],
+])('records a native Jira Decision %s and advances it exactly once', async (_resolution, to, nextOwner, answer) => {
+  const f = await fixture(config.projectId)
+  const { call } = await f.connect()
+  f.controls.trackDecisionChanges = true
+  const { card: { id: cardId } } = await call('create_work', {
+    operation_id: 'create-request', name: 'Process a sample', owner: 'Avery', description: 'Process the sample and record the result.',
+  })
+  const review = f.make('80103', 'WORK-103', config.projectId, { status: { name: 'In Progress' },
+    [config.fields.owner]: { value: 'Avery' } })
+  f.issues.set(review.id, review)
+  const reviewId = `jira:${new URL(config.url).hostname}:${config.projectId}:${review.id}`
+  expect(await call('transition_work', { card_id: reviewId, operation_id: 'submit-review', verb: 'Submit for Review',
+    evidence: 'The completed work and test results are attached for review.',
+  })).toMatchObject({ outcome: 'saved', card: { status: 'Ready for Review' } })
+  expect(await call('update_work', { card_id: reviewId, operation_id: 'stage-review-question', kind: 'jira_edit',
+    add_questions: [{ id: 'D1', question: 'Approve the alternate sample?' }],
+  })).toMatchObject({ outcome: 'saved' })
+  expect(await call('transition_work', { card_id: reviewId, operation_id: 'move-review-to-decision', verb: 'Request Decision' }))
+    .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('unavailable from Ready for Review') })
+  const question = 'Confirm the sample to unblock processing. The worker will record the result.'
+  expect(await call('update_work', { card_id: cardId, operation_id: 'stage-question', kind: 'jira_edit',
+    add_questions: [{ id: 'D1', question, options: ['Use the current sample (recommended)', 'Delegate processing'] }],
+  })).toMatchObject({ outcome: 'saved' })
+  expect(await call('transition_work', { card_id: cardId, operation_id: 'request-decision', verb: 'Request Decision' }))
+    .toMatchObject({ outcome: 'saved', card: { status: 'Decision' } })
+  const decisionAction = `${question}\nOption: Use the current sample (recommended)\nOption: Delegate processing`
+  expect((await call('get_work_views', {})).needsWill).toEqual([
+    expect.objectContaining({ kind: 'decision', action: decisionAction, cardIds: [cardId],
+      evidence: [{ kind: 'card', url: `${config.url}/browse/WORK-1` }] }),
+  ])
+
+  const edit = { card_id: cardId, operation_id: 'record-answer', kind: 'jira_edit', owner: nextOwner, answers: [{ id: 'D1', answer }] }
+  const transition = { card_id: cardId, operation_id: 'advance-decision', verb: 'Answer Decision', to, evidence: answer }
+  expect(await call('update_work', edit)).toMatchObject({ outcome: 'saved' })
+  const pending = [expect.objectContaining({ cardIds: [cardId],
+    action: `${decisionAction}\nAnswer recorded. Awaiting the Jira transition.` })]
+  expect((await call('get_work_views', {})).needsWill).toEqual(pending)
+  const interrupted = await f.connect()
+  expect((await interrupted.call('get_work_views', {})).needsWill).toEqual(pending)
+  f.controls.refuseTransition = true
+  expect(await interrupted.call('transition_work', { ...transition, operation_id: 'rejected-decision' }))
+    .toMatchObject({ outcome: 'not-saved' })
+  expect((await interrupted.call('get_work_views', {})).needsWill).toEqual(pending)
+  f.controls.refuseTransition = false
+  expect(await call('transition_work', transition)).toMatchObject({ outcome: 'saved', card: { status: 'Queued', owner: nextOwner } })
+  expect((await call('get_work_views', {})).needsWill).toEqual([])
+  const resumed = await f.connect()
+  const writes = () => f.requests.filter(({ method, path }) => method !== 'GET' && path !== 'search/jql').map(({ method, path }) => [method, path])
+  const beforeReplay = writes()
+  expect(await resumed.call('update_work', edit)).toMatchObject({ outcome: 'saved', code: 'already-saved' })
+  expect(await resumed.call('transition_work', transition)).toMatchObject({ outcome: 'saved', code: 'already-saved' })
+  expect(writes()).toEqual(beforeReplay)
+  expect((await resumed.call('search_work', { owner: nextOwner, statuses: ['Queued'] })).records)
+    .toEqual([expect.objectContaining({ card: expect.objectContaining({ id: cardId }) })])
+  const saved = await resumed.call('get_work', { card_id: cardId })
+  expect(saved.card).toMatchObject({ status: 'Queued', owner: nextOwner, decision_questions: [{ id: 'D1', answer }] })
+  expect((await resumed.call('get_work', { card_id: reviewId })).card.status).toBe('Ready for Review')
+
+  if (to === 'In Progress') {
+    expect(await resumed.call('transition_work', { card_id: cardId, operation_id: 'worker-pickup',
+      verb: 'Start', evidence: 'The worker picked up the queued sample.' },
+    )).toMatchObject({ outcome: 'saved', card: { status: 'In Progress' } })
+    const afterPickup = writes()
+    expect(await resumed.call('transition_work', transition))
+      .toMatchObject({ outcome: 'saved', code: 'already-saved', card: { status: 'In Progress' } })
+    expect(writes()).toEqual(afterPickup)
+    const second = 'Which report format should be used?'
+    expect(await call('update_work', { card_id: cardId, operation_id: 'second-question', kind: 'jira_edit',
+      add_questions: [{ id: 'D2', question: second }],
+    })).toMatchObject({ outcome: 'saved' })
+    expect(await call('transition_work', { card_id: cardId, operation_id: 'second-decision', verb: 'Request Decision' }))
+      .toMatchObject({ outcome: 'saved' })
+    const reopened = await f.connect()
+    expect((await reopened.call('get_work_views', {})).needsWill).toEqual([
+      expect.objectContaining({ cardIds: [cardId], action: second }),
+    ])
+    f.controls.decisionHistoryUnavailable = true
+    expect(await call('update_work', { card_id: cardId, operation_id: 'second-answer', kind: 'jira_edit',
+      answers: [{ id: 'D2', answer: 'Use the sample format.' }],
+    })).toMatchObject({ outcome: 'saved' })
+    const verification = 'Verify the recorded answers and continuation in Jira. Decision history could not be confirmed.'
+    const pendingVerification = [expect.objectContaining({ action: verification, cardIds: [cardId],
+      evidence: [{ kind: 'card', url: `${config.url}/browse/WORK-1` }], readiness: 'needs-readiness-verification' })]
+    expect((await call('get_work_views', {})).needsWill).toEqual(pendingVerification)
+    const owner = new IncomingMessage(new Socket())
+    reopened.sources.authorizePulls = async request => request === owner
+    expect(await reopened.sources.queue(owner, undefined, true, 'read', 'full')).toMatchObject({
+      needsWill: pendingVerification, coverage: { intentions: { coverage: 'partial' } },
+    })
+    expect(await reopened.call('search_work', { statuses: ['Decision'], refresh: true })).toMatchObject({
+      records: [{ card: { source: { properties: { 'Decision Questions': { value: verification } } } } }],
+      coverage: { intentions: { coverage: 'partial' } },
+    })
+    f.controls.decisionHistoryUnavailable = false
+    const pendingSecond = second + '\nAnswer recorded. Awaiting the Jira transition.'
+    expect((await call('get_work_views', {})).needsWill).toEqual([expect.objectContaining({ action: pendingSecond })])
+    expect((await reopened.call('search_work', { statuses: ['Decision'], refresh: true })).records)
+      .toMatchObject([{ card: { source: { properties: { 'Decision Questions': { value: pendingSecond } } } } }])
+    const changes = f.history.get('60001')!.flatMap(entry => entry.items) as Array<{ fieldId: string; fromString: string; toString: string }>
+    const secondQuestionEdit = changes.find(change => change.fieldId === config.fields.decisions && change.toString.includes('D2 [Open]'))!
+    secondQuestionEdit.fromString += '\nhttps://example.test/previous-answer'
+    expect((await reopened.call('search_work', { statuses: ['Decision'], refresh: true })).records)
+      .toMatchObject([{ card: { source: { properties: { 'Decision Questions': { value: verification } } } } }])
+  }
+}, 30_000)
+
+it('does not confirm Answer Decision when an owner moved the card after a lost dispatch', async () => {
+  const f = await fixture(config.projectId)
+  const { call } = await f.connect()
+  const { card: { id: card_id } } = await call('create_work', {
+    operation_id: 'create-manual-exit', name: 'Manual exit', owner: 'Avery', description: 'Process the sample.',
+  })
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: 'Decision' }
+  issue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.')
+  f.controls.manualDecisionExit = true
+  const input = { card_id, operation_id: 'ambiguous-answer', verb: 'Answer Decision', to: 'Queued', evidence: 'The sample was approved.' }
+  expect(await call('transition_work', input)).toMatchObject({ outcome: 'partially-saved', code: 'unconfirmed' })
+  expect(issue.fields.status.name).toBe('Queued')
+  expect(issue.comments).toEqual([])
+  const beforeReplay = f.requests.length
+  expect(await (await f.connect()).call('transition_work', input))
+    .toMatchObject({ outcome: 'partially-saved', code: 'unconfirmed' })
+  expect(f.requests.slice(beforeReplay).every(({ method }) => method === 'GET')).toBe(true)
+})
+
+it.each(['before receipt', 'during audit', 'without audit'])('confirms Answer Decision after pickup %s', async timing => {
+  const f = await fixture(config.projectId)
+  const { call } = await f.connect()
+  const { card: { id: card_id } } = await call('create_work', {
+    operation_id: 'create-answer-race', name: 'Answer race', owner: 'Avery', description: 'Process the sample.',
+  })
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: 'Decision' }
+  issue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.')
+  const input = { card_id, operation_id: 'answer-race', verb: 'Answer Decision', to: 'In Progress', evidence: 'The sample was approved.' }
+  if (timing === 'before receipt') {
+    f.controls.decisionHistoryUnavailable = true
+    const before = f.requests.length
+    expect(await call('transition_work', input)).toMatchObject({ outcome: 'not-saved', code: 'jira-unavailable' })
+    expect(f.requests.slice(before).every(({ method }) => method === 'GET')).toBe(true)
+    expect(issue.fields.status.name).toBe('Decision')
+    f.controls.decisionHistoryUnavailable = false
+  }
+  if (timing !== 'during audit') {
+    f.controls.loseDecisionConfirmation = timing === 'before receipt'
+    if (timing === 'without audit') f.controls.commentResponse = 'unavailable'
+    expect(await call('transition_work', input)).toMatchObject({ outcome: 'partially-saved' })
+    f.controls.commentResponse = undefined
+    expect(await call('transition_work', { card_id, operation_id: 'pickup-race', verb: 'Start', evidence: 'Worker picked up the sample.' }))
+      .toMatchObject({ outcome: 'saved' })
+  } else {
+    f.controls.statusDuringCommentRead = 'In Progress'
+    expect(await call('transition_work', input)).toMatchObject({ outcome: 'saved', card: { status: 'In Progress' } })
+  }
+  const resumed = await f.connect()
+  const writes = () => f.requests.filter(({ method, path }) => method === 'POST' && path.startsWith('issue/60001/')).length
+  const before = writes()
+  const warning = timing === 'without audit' ? 'The audit note may be missing from Jira.' : ''
+  for (let replay = 0; replay < 2; replay++) {
+    expect(await resumed.call('transition_work', input)).toMatchObject({
+      outcome: 'saved', code: 'already-saved', card: { status: 'In Progress' }, ...(warning ? { message: warning } : {}),
+    })
+  }
+  for (const unavailable of ['transient', 'access-denied']) {
+    if (unavailable === 'transient') f.controls.loseDecisionConfirmation = true
+    else f.search.deniedRead = 'issue/60001'
+    const result = await resumed.call('transition_work', input)
+    expect(result).toMatchObject({ outcome: 'saved', code: 'already-saved', message: [warning, 'Current Jira card unavailable.'].filter(Boolean).join(' ') })
+    expect(result).not.toHaveProperty('card')
+  }
+  expect(writes()).toBe(before)
+})
+
+it.each(['blockCard', 'embedCard'])('limits standalone %s handling to Decision ADF', type => {
+  const document = { type: 'doc', content: [{ type, attrs: { url: 'https://example.test/sample' } }] }
+  expect(() => adfText(document)).toThrow('Unsupported Jira document node')
+  expect(adfText(document, true)).toBe('[Rich content in Jira]')
+  expect(adfText(document, false, false, true)).toBe('    https://example.test/sample')
+})
+
+it('finishes Jira census pages and confirmed-card reads before slow Decision history', async () => {
+  const f = await fixture(config.projectId)
+  const { call } = await f.connect()
+  const confirmed = await call('create_work', { operation_id: 'confirm-sample', name: 'Confirmed sample' })
+  const first = f.make('59001', 'WORK-101', config.projectId, { status: { name: 'Decision' },
+    [config.fields.decisions]: jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.') })
+  const last = f.make('60101', 'WORK-102', config.projectId, { status: { name: 'Decision' },
+    [config.fields.decisions]: jiraText('D1 [Answered]: Use the later sample?\n  Answer: Yes.') })
+  for (const issue of [first, last]) f.issues.set(issue.id, issue)
+  f.search.pageSize = 1
+  f.controls.slowDecisionHistory = first.id
+  const before = f.requests.length
+  const search = await call('search_work', { refresh: true })
+  expect(search).toMatchObject({ total: 3, coverage: { intentions: { coverage: 'partial' } } })
+  expect(search.records).toEqual(expect.arrayContaining([
+    expect.objectContaining({ card: expect.objectContaining({ id: confirmed.card.id }) }),
+    expect.objectContaining({ card: expect.objectContaining({ source: expect.objectContaining({
+      url: `${config.url}/browse/${first.key}`,
+      properties: expect.objectContaining({ 'Decision Questions': { id: config.fields.decisions, type: 'rich_text', hasMore: false,
+        value: 'Verify the recorded answers and continuation in Jira. Decision history could not be confirmed.' } }),
+    }) }) }),
+    expect.objectContaining({ card: expect.objectContaining({ id: `jira:sample.atlassian.net:${config.projectId}:${last.id}`,
+      source: expect.objectContaining({ properties: expect.objectContaining({
+        'Decision Questions': expect.objectContaining({ value: 'Use the later sample?\nAnswer recorded. Awaiting the Jira transition.' }),
+      }) }),
+    }) }),
+  ]))
+  const requests = f.requests.slice(before)
+  const historyAt = requests.findIndex(({ path }) => path === `issue/${first.id}/changelog`)
+  expect(requests.slice(0, historyAt).filter(({ path }) => path === 'search/jql')).toHaveLength(3)
+  expect(requests.slice(0, historyAt)).toContainEqual(expect.objectContaining({
+    method: 'GET', path: 'issue/60001', fields: expect.stringContaining(config.fields.decisions),
+  }))
+}, 10_000)
+
+it('evicts Jira cards omitted from a complete census despite incomplete Decision history', async () => {
+  const f = await fixture(config.projectId)
+  const { call, sources } = await f.connect()
+  const owner = new IncomingMessage(new Socket())
+  sources.authorizePulls = async request => request === owner
+  const moved = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Decision' },
+    [config.fields.decisions]: jiraText('D1 [Open]: Removed project question?') })
+  const kept = f.make('61002', 'WORK-2', config.projectId, { status: { name: 'Decision' },
+    [config.fields.decisions]: jiraText('D1 [Answered]: Kept project question?\n  Answer: Yes.') })
+  for (const issue of [moved, kept]) f.issues.set(issue.id, issue)
+  expect((await call('search_work', { refresh: true })).total).toBe(2)
+  moved.fields.project = { id: '10002' }
+  f.controls.decisionHistoryUnavailable = true
+  const result = await call('search_work', { refresh: true })
+  expect(result).toMatchObject({ total: 1, coverage: { intentions: { status: 'partial', coverage: 'partial' } },
+    records: [{ card: { source: { url: `${config.url}/browse/WORK-2` } } }] })
+  const pending = [expect.objectContaining({ evidence: [{ kind: 'card', url: `${config.url}/browse/WORK-2` }],
+    action: expect.stringContaining('Decision history could not be confirmed') })]
+  expect((await call('get_work_views', {})).needsWill).toEqual(pending)
+  const queue = await sources.queue(owner, undefined, false, 'read', 'full')
+  expect(queue.needsWill).toEqual(pending)
+  expect(queue.ownerReady?.repositories.flatMap(group => group.decisions)).toEqual([])
+  expect(queue.ownerReady?.warnings).toContain('WORK-2 · Decision Questions could not be verified.')
+})
+
+it('captures only the Jira history tail before dispatching Answer Decision', async () => {
+  const f = await fixture(config.projectId)
+  const { call } = await f.connect()
+  const { card: { id: card_id } } = await call('create_work', {
+    operation_id: 'create-history-tail', name: 'History tail', owner: 'Avery', description: 'Process the sample.',
+  })
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: 'Decision' }
+  issue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.')
+  for (let index = 0; index < 600; index++) f.appendHistory(issue.id, [])
+  expect(await call('transition_work', { card_id, operation_id: 'answer-history-tail', verb: 'Answer Decision', to: 'Queued' }))
+    .toMatchObject({ outcome: 'saved', card: { status: 'Queued' } })
+  expect(f.historyPages).toEqual([
+    { startAt: 0, maxResults: 1 }, { startAt: 599, maxResults: 1 }, { startAt: 599, maxResults: 100 },
+  ])
+})
+
+it.each([5, 16])('shares the Jira history budget across %s slow cards', async count => {
+  const f = await fixture(config.projectId)
+  const { call } = await f.connect()
+  for (let index = 1; index <= count; index++) {
+    const id = String(61000 + index)
+    f.issues.set(id, f.make(id, `WORK-${index}`, config.projectId, { status: { name: 'Decision' },
+      [config.fields.decisions]: jiraText(`D1 [Answered]: Use sample ${index}?\n  Answer: Yes.`) }))
+  }
+  f.controls.delayedDecisionHistory = 'all'
+  const search = { statuses: ['Decision'], refresh: true }
+  const projected = new Set<string>()
+  for (let refresh = 0; refresh < 2; refresh++) {
+    const result = await call('search_work', search)
+    expect(result).toMatchObject({ total: count, coverage: { intentions: { coverage: count === 5 ? 'complete' : 'partial' } } })
+    const verified = result.records.map(({ card }: { card: { source: { properties: Record<string, { value: string }> } } }) =>
+      card.source.properties['Decision Questions']?.value).filter((value: string) => value.endsWith('Awaiting the Jira transition.'))
+    expect(verified.length).toBeGreaterThanOrEqual(count === 5 ? 5 : 4)
+    for (const value of verified) projected.add(value)
+  }
+  expect(projected.size).toBeGreaterThanOrEqual(count === 5 ? 5 : 8)
+}, 10_000)
+
+it('rotates the grouped Jira history budget to later Decision cards', async () => {
+  const f = await fixture(config.projectId)
+  for (let index = 1; index <= 16; index++) {
+    const id = String(61000 + index)
+    f.issues.set(id, f.make(id, `WORK-${index}`, config.projectId, { status: { name: 'Decision' },
+      [config.fields.decisions]: jiraText(`D1 [Answered]: Use sample ${index}?\n  Answer: Yes.`) }))
+  }
+  f.controls.delayedDecisionHistory = 'all'
+  const jira = f.jira()
+  const verified = async () => (await jira.ownerRequests.get(true)).data?.flatMap(issue =>
+    issue.decisions.some(decision => decision.question.endsWith('Awaiting the Jira transition.')) ? [issue.key] : []) ?? []
+  const first = await verified()
+  expect(first).toContain('WORK-1')
+  const second = await verified()
+  expect(second).toContain('WORK-5')
+  expect(second.some(key => !first.includes(key))).toBe(true)
+}, 10_000)
+
+it.each(['missing', 'malformed', 'unindented URL'])('reports partial Jira coverage and keeps cards when Decision Questions are %s', async invalid => {
+  const f = await fixture(config.projectId)
+  const { call, sources } = await f.connect('Clawson')
+  const owner = new IncomingMessage(new Socket())
+  sources.authorizePulls = async request => request === owner
+  const status = { name: 'Decision' }
+  const broken = f.make('80101', 'WORK-101', config.projectId, { status })
+  const fields: Record<string, unknown> = broken.fields
+  if (invalid === 'missing') delete fields[config.fields.decisions]
+  else fields[config.fields.decisions] = invalid === 'malformed' ? jiraText('D1 [Open]:')
+    : 'D1 [Open]: Which sample?\n  Option: Use the portal\nhttps://example.test/samples'
+  const valid = f.make('80102', 'WORK-102', config.projectId, { status,
+    [config.fields.decisions]: jiraText('D1 [Open]: Which sample should we use?') })
+  for (const issue of [broken, valid]) f.issues.set(issue.id, issue)
+
+  const browser = await sources.queue(owner, undefined, false, 'read', 'full')
+  const mcp = await call('get_work_views', {})
+  for (const view of [browser, mcp]) {
+    expect(view.coverage.intentions).toMatchObject({ coverage: 'partial' })
+    expect(view.needsWill).toEqual([expect.objectContaining({ action: 'Which sample should we use?' })])
+  }
+  const search = await call('search_work', { statuses: ['Decision'] })
+  expect(search).toMatchObject({ total: 2, coverage: { intentions: { coverage: 'partial' } } })
+
+  fields[config.fields.decisions] = null
+  expect(await call('search_work', { statuses: ['Decision'], refresh: true }))
+    .toMatchObject({ total: 2, coverage: { intentions: { coverage: 'complete' } } })
+})
+
+it('leaves native Jira pickup and Waiting For cards in their work views', async () => {
   const f = await fixture('10639', true)
   const { call, sources } = await f.connect('Clawson')
   const owner = new IncomingMessage(new Socket())
@@ -655,14 +1180,11 @@ it('shows native Jira owner requests on Desk and leaves ordinary Clawson pickup 
     waiting_for_exception: null, waiting_for_issues: [], waiting_for_work: [],
   })
   const authorized = await sources.queue(owner, undefined, false, 'read')
-  const ownerUrls = [waiting].map(card => `${config.url}/browse/${card.key}`).sort()
-  const urls = (items: typeof authorized.items) => items.flatMap(item => item.evidence.map(link => link.url)).sort()
-  expect(urls(authorized.items)).toEqual(ownerUrls)
-  expect(urls(authorized.needsWill!)).toEqual(ownerUrls)
+  const ownerWait = expect.objectContaining({ action: 'Approve the proposed change', oneTouch: false,
+    evidence: [{ kind: 'card', url: `${config.url}/browse/${waiting.key}` }] })
+  expect(authorized.items).toEqual([ownerWait])
+  expect(authorized.needsWill).toEqual([ownerWait])
   expect(authorized.reviews.items).toEqual([])
-  expect(authorized.needsWill?.find(item => item.evidence.some(link => link.url.endsWith('/TSW-103')))).toMatchObject({
-    action: 'Approve the proposed change', oneTouch: false,
-  })
   expect(f.requests.some(request => request.path === 'user/assignable/search')).toBe(false)
   expect(authorized.coverage.intentions).toMatchObject({ status: 'fresh', coverage: 'complete', sources: [{ source: 'notion' }, { source: 'jira', coverage: 'complete' }] })
   f.search.directoryUnavailable = true
@@ -675,6 +1197,7 @@ it('shows native Jira owner requests on Desk and leaves ordinary Clawson pickup 
   const partial = await sources.queue(owner, undefined, false, 'read')
   expect(partial.coverage.intentions).toMatchObject({ status: 'partial', coverage: 'partial' })
   expect(partial.reviews).toMatchObject({ complete: true, warning: null })
+  expect(partial.needsWill).toEqual([ownerWait])
   expect(partial.needsWill?.[0]).toMatchObject({ readiness: 'needs-readiness-verification', sources: [{ status: 'stale' }] })
   f.controls.rejectSearch = false
   f.search.pageSize = 1
@@ -1092,10 +1615,11 @@ async function tswFixture() {
   const f = await fixture('10639')
   const home = '/fixture/fm-unrelated-basename'
   const file = join(f.root, 'snapshot.json')
-  const sources = new ReconciliationSources({ warnings: [], fleet: [
+  const fleet = [
     { home, label: 'fleet', snapshotFile: file }, { home: '/fixture/fm-offline', label: 'backup', snapshotFile: join(f.root, 'missing.json') },
-  ] })
-  const { call } = await f.connect()
+  ]
+  const sources = new ReconciliationSources({ warnings: [], fleet })
+  const { call } = await f.connect(undefined, fleet)
   const create = (type: string) => call('create_work', {
     provider: 'jira', operation_id: 'create-' + type, name: `Synthetic ${type}`, description: 'Complete this workflow test.',
   })
@@ -1128,6 +1652,21 @@ const tswTask = (key: string, detail = '', yolo = 'off', overrides: Record<strin
   pr: { url: detail ? fixturePull : null, head: fixtureHead },
   hints: { last_event_text: detail && yolo === 'off' ? `done: PR ${fixturePull} checks green at head ${fixtureHead}` : '' },
   ...overrides,
+})
+
+it('queues an answered Decision when the linked worker only reports working in its status log', async () => {
+  const f = await tswFixture()
+  const { card: { id: card_id, key } } = await f.create('status log only')
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: 'Decision' }
+  issue.fields[config.fields.owner] = { value: 'Avery' }
+  issue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.')
+  await f.publish([tswTask(key, '', 'off', {
+    current_state: { state: 'working', source: 'status-log', freshness: 'fresh' },
+  })])
+  expect(await f.call('transition_work', {
+    card_id, operation_id: 'answer-status-log', verb: 'Answer Decision', to: 'In Progress', evidence: 'The sample was approved.',
+  })).toMatchObject({ outcome: 'saved', card: { status: 'Queued' } })
 })
 
 it.each([
@@ -2253,13 +2792,26 @@ it('uses the existing MCP tools for native ticket edits, decision history, block
   expect(await move('premature-answer', 'Answer Decision', { to: 'In Progress' })).toMatchObject({ outcome: 'not-saved' })
   const firstAnswer = issue.fields[config.fields.decisions].content.find((node: any) => node.content[0]?.text.startsWith('  Answer:'))!
   firstAnswer.content[0].marks = [{ type: 'link', attrs: { href: 'https://example.test/evidence' } }]
+  const answerLink = { type: 'blockCard', attrs: { url: 'https://example.test/answer' } }
+  const decisionContent = issue.fields[config.fields.decisions].content
+  decisionContent.splice(decisionContent.indexOf(firstAnswer) + 2, 0, answerLink)
   const nativeNode = structuredClone(firstAnswer)
   expect(await edit('answer-two', { answers: [{ id: 'D2', answer: 'Keep the current label.' }] })).toMatchObject({ outcome: 'saved' })
   expect(issue.fields[config.fields.decisions].content).toContainEqual(nativeNode)
+  expect(issue.fields[config.fields.decisions].content).toContainEqual(answerLink)
+  expect(await call('get_work', { card_id })).toMatchObject({
+    card: { decision_questions: [
+      { id: 'D1', answer: 'East. (https://example.test/evidence)\nUse the nearest site.\nhttps://example.test/answer' },
+      { id: 'D2', answer: 'Keep the current label.' },
+    ] },
+  })
   expect(await move('answer-no-evidence', 'Answer Decision', { to: 'In Progress' })).toMatchObject({
     outcome: 'not-saved', message: expect.stringContaining('requires evidence'),
   })
-  expect(await move('answer-status', 'Answer Decision', { to: 'In Progress', evidence: 'The worker resumed execution.' })).toMatchObject({ outcome: 'saved' })
+  expect(await move('answer-status', 'Answer Decision', { to: 'In Progress', evidence: 'The owner approved the label.' }))
+    .toMatchObject({ outcome: 'saved', card: { status: 'Queued' } })
+  expect(await move('resume-queued', 'Start', { evidence: 'The worker picked up the queued card.' }))
+    .toMatchObject({ outcome: 'saved', card: { status: 'In Progress' } })
   expect(await edit('external', { blocker: { type: 'Actor', target: 'team:reviewers', unblocks_when: 'A reviewer grants access.' } })).toMatchObject({ outcome: 'saved', card: { blocker: { type: 'Actor' } } })
   expect(await move('wait', 'Block', typedWait)).toMatchObject({ outcome: 'saved', card: {
     status: 'Waiting For', blocker: typedWait.blocker, due_date: typedWait.next_check_in,
@@ -2486,7 +3038,7 @@ it.each([false, true])('answers a Jira decision with native soft breaks=%s and p
   const result = await call('update_work', { card_id: created.card.id, operation_id: 'answer', kind: 'jira_edit',
     answers: [{ id: 'D1', answer: 'East' }] })
   expect(result).toMatchObject({ outcome: 'saved', card: { decision_questions: [
-    { id: 'D1', question: 'Choose a region?', options: ['East'], answer: 'East' }, { id: 'D2', question: 'Choose a label?' },
+    { id: 'D1', question: 'Choose a region?', options: ['East  (https://example.test/east)'], answer: 'East' }, { id: 'D2', question: 'Choose a label?' },
   ] } })
   expect(issue.fields[config.fields.decisions].content.flatMap((node: { content: unknown[] }) => node.content))
     .toEqual(expect.arrayContaining([option, d2]))

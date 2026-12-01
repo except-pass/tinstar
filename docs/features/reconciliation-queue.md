@@ -82,7 +82,9 @@ continue to use the operational queue rather than this progressive HTTP display.
 
 ## Source limits and prerequisites
 
-The owner-authorized Desk includes native Jira requests for Will. A Jira ticket in Waiting For with an Actor blocker targeting Will contributes the blocker condition as its proposed action and requires verification in Jira. When present, `sources[].url` supplies the link for opening the native Jira issue from Desk.
+The owner-authorized Desk and authenticated MCP `get_work_views` include native Jira requests. A ticket in Decision contributes its current Decision Questions and recorded options regardless of the Jira Owner. The queue groups the questions by ticket and marks the item for verification in Jira. An answered question remains visible while the ticket is still in Decision and its answer belongs to the current Decision cycle. Jira history distinguishes earlier completed cycles. If that history cannot be verified, the queue shows a verification message and retains any open questions. The [Jira workflow](jira-work.md#answer-decision) covers recording answers and continuing work.
+
+A Jira ticket in Waiting For with an Actor blocker targeting Will contributes the blocker condition as its proposed action and requires verification in Jira. When present, `sources[].url` supplies the link for opening the native Jira issue from Desk.
 
 The queue retains only the snapshot's published open-decision keys/summaries, hold kind/completion and task-origin ID. It does not return raw backlog bodies, briefs, pane transcripts or operator command suggestions. Existing worker/message/terminal controls and receipt delivery remain unchanged; Decisions binds to them per source.
 
@@ -130,7 +132,9 @@ one pane at a time, with **All decisions** returning to the list. The persistent
 including verification and conditional requests, and shows the current position.
 This differs from the ready-only MCP queue navigation.
 
-The detail shows one recommended action, its rationale and up to two alternatives;
+The detail shows Jira's source questions and recorded options above any First Mate
+recommendation. Jira options are reference text. The recommendation panel shows
+one recommended action, its rationale and up to two alternatives.
 **More options** appears only for additional published actions. The
 [typed proposal contract](workflow.md#decisions-workbench-proposals) owns publication,
 currentness and selection checks. Stale or unknown evidence keeps the last-known
@@ -144,7 +148,9 @@ more information**. Each seeds a verification question for the exact request;
 it does not dismiss the request or mutate source status.
 
 **Discussion** previews the latest relevant First Mate answer and embeds the
-existing Ask text/voice composer. Context and return navigation retain the exact
+existing Ask text/voice composer. For Jira Decisions, previews and Ask proposals
+are scoped to the current request revision. Refreshing the same selected row
+keeps the inline draft. Context and return navigation retain the exact
 request key even without a linked card. **Full conversation** opens the same
 persistent Discuss thread. **Return to source** restores Decisions and its search,
 closing the mobile Discuss sheet. An expanded visible Discuss conversation replaces
@@ -189,9 +195,12 @@ notes, card-native requests, and worker publications. Source records remain
 in their original systems. Existing delivery rules continue to apply.
 The explicit recheck only reads current state.
 
-Jira questions use the native issue identity and D-question ID. See
-[Jira owner review merge notes](jira-work.md#owner-review-merge-notes) for the
-exact-head request format. A current Jira request without a bound head is
+Jira questions use the native issue identity and D-question ID and show the same
+source text as the [queue projection](#source-limits-and-prerequisites). The
+bundle also includes open questions on Jira tickets outside Decision, excluding
+Done and Canceled tickets. The bundle warns when it cannot verify Decision
+history. See [Jira owner review merge notes](jira-work.md#owner-review-merge-notes)
+for the exact-head request format. A current Jira request without a bound head is
 shown as **Requested head unverified**. Decisions without an exact repository
 stay under **Repository unspecified**.
 

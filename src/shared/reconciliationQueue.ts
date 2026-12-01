@@ -1,4 +1,10 @@
-import type { buildQueue } from '../server/reconciliation/queue'
+import type { buildQueue, QueueItem } from '../server/reconciliation/queue'
+import { isCoordinationRequest } from './requestText'
+
+export const isJiraDecisionItem = (item: QueueItem) =>
+  item.sources.some(source => source.kind === 'jira' && source.field === 'Decision Questions')
+
+export const isDecisionQueueItem = (item: QueueItem) => isJiraDecisionItem(item) || !isCoordinationRequest(item.title)
 export type DeskQueue = ReturnType<typeof buildQueue> & { refreshing?: boolean }
 export interface QueueUnavailable { outcome: 'queue-source-unavailable'; message: string }
 export type QueueRead = DeskQueue | QueueUnavailable

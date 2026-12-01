@@ -9,6 +9,7 @@ import { releasePull } from '../../shared/releases'
 import type { PullReadiness } from './queuePulls'
 import { cardWaitsForWill, currentWillRequests, deferredDecisionCard, oldestOpenRequestSince } from './claimPolicy'
 import { decisionRequests } from '../../shared/workflowRequests'
+import { isJiraDecisionItem } from '../../shared/reconciliationQueue'
 
 export interface NeedsWillItem extends QueueItem {
   requestReadiness?: QueueItem['readiness']
@@ -28,7 +29,8 @@ export function needsWill(queue: ReturnType<typeof buildQueue>, scene: FloorScen
   const deferred = new Set(scene.cards.filter(card => deferredDecisionCard(card.source)).map(card => card.id))
   return queue.items.flatMap(item => {
     if (item.cardIds.length && item.cardIds.every(id => deferred.has(id))) return []
-    let real = !!item.decisionResolution && item.decisionResolution.state !== 'resolved' || item.sources.some(source => source.kind === 'firstmate' && !!source.responseAnchor && !!source.action)
+    let real = isJiraDecisionItem(item) || !!item.decisionResolution && item.decisionResolution.state !== 'resolved' ||
+      item.sources.some(source => source.kind === 'firstmate' && !!source.responseAnchor && !!source.action)
     const requests: Array<ReturnType<typeof decisionRequests>[number] & { cardId: string }> = []
     for (const id of item.cardIds) {
       const card = cards.get(id)
