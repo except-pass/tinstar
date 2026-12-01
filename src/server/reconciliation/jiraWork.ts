@@ -148,7 +148,7 @@ export class JiraWork extends JiraClient {
     })
   })
   constructor(private readonly config: JiraWorkConfig, private readonly root: string, fetcher?: (input: string, init?: RequestInit) => Promise<Response>, private readonly onAccessDenied?: () => void,
-    private readonly hasLiveWorker?: (cardId: string, key: string) => Promise<boolean>) {
+    private readonly hasLiveWorker?: (cardId: string, key: string) => Promise<boolean>, private readonly onProjectMoved?: () => void) {
     super(`https://api.atlassian.com/ex/jira/${config.cloudId}`, `Bearer ${config.token}`, fetcher)
     this.site = new URL(config.url).hostname
     this.receipts = new CreationReceipts(root)
@@ -806,8 +806,12 @@ export class JiraWork extends JiraClient {
 
   private async scopedChangelogPage(id: string, offset: number, count: number, signal?: AbortSignal) {
     signal?.throwIfAborted()
-    try { await this.checkProject(id, signal) }
-    catch (error) {
+    try {
+      await this.checkProject(id, signal)
+      const history = await this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal)
+      await this.checkProject(id, signal)
+      return history
+    } catch (error) {
       if (error instanceof JiraWorkProjectMoved) {
         const cardId = this.qualified(id)
         this.confirmed.delete(cardId)
@@ -815,10 +819,10 @@ export class JiraWork extends JiraClient {
         this.observation.updateData(remove)
         for (const { observation } of this.scoped.values()) observation.updateData(remove)
         this.ownerRequests.updateData(issues => issues.filter(issue => issue.id !== cardId))
+        this.onProjectMoved?.()
       }
       throw error
     }
-    return this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal)
   }
 
   private async statusHistoryPage(id: string, offset: number, count: number, signal?: AbortSignal) {

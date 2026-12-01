@@ -1044,6 +1044,8 @@ it('finishes Jira census pages and confirmed-card reads before slow Decision his
 it('discards a moved Jira Decision before reading its history', async () => {
   const f = await fixture(config.projectId)
   const { call, sources } = await f.connect()
+  const owner = new IncomingMessage(new Socket())
+  sources.authorizePulls = async request => request === owner
   const issue = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Decision' },
     [config.fields.decisions]: jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.') })
   f.issues.set(issue.id, issue)
@@ -1051,6 +1053,9 @@ it('discards a moved Jira Decision before reading its history', async () => {
 
   const grouped = sources.jiraWork!.ownerRequests
   expect((await grouped.get(true)).data?.flatMap(row => row.decisions)).toMatchObject([{ id: 'D1' }])
+  await expect.poll(() => sources.queueDisplay(owner)).toMatchObject({
+    refreshing: false, needsWill: [expect.objectContaining({ action: expect.stringContaining('Use the sample?') })],
+  })
 
   f.search.indexed.set(issue.id, { ...issue.fields })
   issue.fields.project = { id: '10002' }
@@ -1058,7 +1063,7 @@ it('discards a moved Jira Decision before reading its history', async () => {
   expect(await call('search_work', { refresh: true })).toMatchObject({ total: 0, records: [] })
   expect(f.requests.slice(before)).toContainEqual({ method: 'GET', path: `issue/${issue.id}`, fields: 'project' })
   expect(f.requests.slice(before)).not.toContainEqual(expect.objectContaining({ path: `issue/${issue.id}/changelog` }))
-  expect((await call('get_work_views', {})).needsWill).toEqual([])
+  expect((await sources.queueDisplay(owner)).needsWill).toEqual([])
   expect((await grouped.get()).data).toEqual([])
 })
 
@@ -1087,7 +1092,7 @@ it('evicts Jira cards omitted from a complete census despite incomplete Decision
   expect(queue.ownerReady?.warnings).toContain('WORK-2 · Decision Questions could not be verified.')
 })
 
-it('rechecks project scope before reading the Answer Decision history tail', async () => {
+it.each([0, 1, 2])('rechecks project scope after the Answer Decision history head with %s entries', async count => {
   const f = await fixture(config.projectId)
   const { call } = await f.connect()
   const { card: { id: card_id } } = await call('create_work', {
@@ -1096,8 +1101,7 @@ it('rechecks project scope before reading the Answer Decision history tail', asy
   const issue = f.issues.get('60001')!
   issue.fields.status = { name: 'Decision' }
   issue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.')
-  f.appendHistory(issue.id, [])
-  f.appendHistory(issue.id, [])
+  for (let index = 0; index < count; index++) f.appendHistory(issue.id, [])
   f.controls.moveAfterHistoryHead = issue.id
   expect(await call('transition_work', { card_id, operation_id: 'answer-moved', verb: 'Answer Decision', to: 'Queued' }))
     .toMatchObject({ outcome: 'not-saved' })

@@ -106,7 +106,7 @@ export class ReconciliationSources {
     if (config.jiraWork) this.jiraWork = new JiraWork(config.jiraWork, receiptRoot, fetcher, () => {
       this.ownerPullStates.clear()
       this.invalidateQueueDisplays()
-    }, (cardId, key) => this.hasLiveDecisionWorker(cardId, key))
+    }, (cardId, key) => this.hasLiveDecisionWorker(cardId, key), () => this.invalidateQueueDisplays())
     this.workReader = new WorkReader(config.notion, this.notionApi, config.jira, this.jiraWork)
     this.workReader.leases = this.leases
     this.associations = new AssociationStore(receiptRoot)
