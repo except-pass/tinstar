@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { CHECK_IN_ZONE } from '../../shared/checkIn'
+import { waitLine } from '../../shared/waitingForPolicy'
 import { acquireLock } from '../infra/lock'
 import type { JiraWorkConfig } from './config'
 import { adfText, JiraAttachmentPreflightError, JiraClient, JiraWriteError, jiraText, type JiraSection } from './jira'
@@ -15,6 +17,7 @@ import {
 import { CreationReceipts } from './workflowReceipts'
 import { tswKey, tswProjectId } from './tswSnapshot'
 import { scopeMatches, type WorkCard, type WorkData } from './workReader'
+import { jiraWorkReadback } from './workReadback'
 import type { WorkScope } from './notion'
 import { parseWaitCondition, sameWaitComparison, type JiraEventWait } from './waitProtocol'
 
@@ -25,6 +28,8 @@ const nonempty = (value: unknown): value is string => typeof value === 'string' 
 const calendarDate = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
   Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value
 const nativeId = (id: unknown): id is string => typeof id === 'string' && /^[1-9]\d*$/.test(id)
+const checkInDay = new Intl.DateTimeFormat('en-CA', { timeZone: CHECK_IN_ZONE, dateStyle: 'short' })
+const property = (id: string | null, type: string, value: unknown) => ({ id, type, value, hasMore: false })
 const reviewStatus = 'Ready for Review'
 type OwnerIssue = {
   id: string; key: string; url: string
@@ -55,6 +60,10 @@ type Issue = {
   assignee: string | null; assignee_id: string | null;
   externalBlocker: { type: string | null; target: string; unblocks_when: string };
 }
+type BlockerFields = Pick<Issue, 'externalBlocker' | 'blockerConditionText'>
+const validExternalBlocker = ({ externalBlocker, blockerConditionText }: BlockerFields) =>
+  (externalBlocker.type === 'Actor' || externalBlocker.type === 'Event') && /^\S+$/.test(externalBlocker.target) && !!blockerConditionText.trim()
+
 type Attempt = {
   marker: string
   dispatched: boolean
@@ -118,7 +127,7 @@ export class JiraWork extends JiraClient {
     return ['project', 'issuetype', 'summary', 'status', 'updated', 'duedate', owner, blockerType, blockerTarget, blockerCondition]
   }
 
-  private boardFieldsFrom(raw: Record<string, any>) {
+  private boardFieldsFrom(raw: Record<string, any>, boardOnly = false) {
     const fields = raw.fields, { owner, blockerType, blockerTarget, blockerCondition } = this.config.fields
     if (!nativeId(raw.id) || !nonempty(raw.key) || !/^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(raw.key) ||
       fields?.project?.id !== this.config.projectId || !nativeId(fields.issuetype?.id) ||
@@ -126,21 +135,32 @@ export class JiraWork extends JiraClient {
       !calendarDate(fields.updated.slice(0, 10)) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(fields.updated) ||
       !Number.isFinite(Date.parse(fields.updated)) ||
       (fields.duedate !== null && !calendarDate(fields.duedate)) ||
-      (fields[owner] !== null && !nonempty(fields[owner]?.value)) ||
-      (fields[blockerType] !== null && !['Actor', 'Event'].includes(fields[blockerType]?.value)) ||
-      (fields[blockerTarget] !== null && typeof fields[blockerTarget] !== 'string') ||
-      (fields[blockerCondition] !== null && typeof fields[blockerCondition] !== 'string' && fields[blockerCondition]?.type !== 'doc')) {
+      (fields[owner] !== null && !nonempty(fields[owner]?.value))) {
       throw new Error('Incomplete Jira work issue')
     }
-    return { issue_id: raw.id, key: raw.key, name: fields.summary as string, status: fields.status.name as string, updated_at: fields.updated as string,
-      owner: fields[owner]?.value as string ?? null, due_date: fields.duedate as string | null,
-      externalBlocker: { type: fields[blockerType]?.value as string ?? null, target: text(fields[blockerTarget]), unblocks_when: text(fields[blockerCondition], 'omit') } }
+    const card = { issue_id: raw.id, key: raw.key, name: fields.summary as string, status: fields.status.name as string, updated_at: fields.updated as string,
+      owner: fields[owner]?.value as string ?? null, due_date: fields.duedate as string | null }
+    try {
+      if ((fields[blockerType] !== null && !['Actor', 'Event'].includes(fields[blockerType]?.value)) ||
+        (fields[blockerTarget] !== null && typeof fields[blockerTarget] !== 'string') ||
+        (fields[blockerCondition] !== null && typeof fields[blockerCondition] !== 'string' && fields[blockerCondition]?.type !== 'doc')) {
+        throw new Error('Incomplete Jira work issue')
+      }
+      return { ...card, blockerConditionText: text(fields[blockerCondition], 'omit'),
+        externalBlocker: { type: fields[blockerType]?.value as string ?? null, target: text(fields[blockerTarget]), unblocks_when: text(fields[blockerCondition]) } }
+    } catch (error) {
+      if (!boardOnly) throw error
+      return { ...card, blockerConditionText: '', externalBlocker: { type: null, target: '', unblocks_when: '' }, malformedBlockerFields: true }
+    }
   }
 
-  private projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'externalBlocker'>): WorkCard {
-    const property = (id: string | null, type: string, value: unknown) => ({ id, type, value, hasMore: false })
-    const request = issue.status === 'Waiting For' && issue.externalBlocker.type === 'Actor' &&
-      issue.externalBlocker.target.trim().toLowerCase() === 'will'
+  private projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'externalBlocker' | 'blockerConditionText'> & { malformedBlockerFields?: boolean }) {
+    const { status, due_date, externalBlocker } = issue
+    const { type, target, unblocks_when } = jiraWorkReadback(externalBlocker)
+    const valid = validExternalBlocker(issue)
+    const malformedBlocker = !!issue.malformedBlockerFields || (this.externalPresent(issue) && !valid)
+    const wait = status === 'Waiting For' && valid && type ? waitLine({ type, id: target, dependency: target, unblocks_when }) : null
+    const request = wait !== null && type === 'Actor' && externalBlocker.target.trim().toLowerCase() === 'will'
     const id = this.qualified(issue.issue_id)
     const card: WorkCard = {
       id, url: `${this.config.url}/browse/${encodeURIComponent(issue.key)}`,
@@ -149,13 +169,13 @@ export class JiraWork extends JiraClient {
       properties: {
         Name: property('summary', 'title', issue.name), Status: property('status', 'status', issue.status),
         Owner: property(this.config.fields.owner, 'select', issue.owner),
-        'Waiting For': property(this.config.fields.blockerTarget, 'rich_text', request ? 'Will' : null),
-        'Next action': property(this.config.fields.blockerCondition, 'rich_text', request ? issue.externalBlocker.unblocks_when : null),
-        'Next check-in': property('duedate', 'date', issue.due_date ? { start: issue.due_date, end: null, time_zone: null } : null),
+        'Waiting For': property(this.config.fields.blockerTarget, 'rich_text', wait),
+        'Next check-in': property('duedate', 'date', due_date ? { start: due_date, end: null, time_zone: null } : null),
+        'Next action': property(this.config.fields.blockerCondition, 'rich_text', request ? issue.blockerConditionText : null),
         'Last touched by': property(null, 'rich_text', null),
       },
     }
-    return card
+    return { card, malformedBlocker }
   }
 
   private discardObservations() {
@@ -184,7 +204,7 @@ export class JiraWork extends JiraClient {
 
   private observeProject(filter = '', scope?: WorkScope) {
     return new CachedObservation<WorkData>(async () => {
-      const cards = new Map<string, WorkCard>(), seen = new Set<string>()
+      const cards = new Map<string, ReturnType<JiraWork['projectCard']>>(), seen = new Set<string>()
       const signal = AbortSignal.timeout(20_000)
       let cursor: string | undefined, complete = false, invalidRow = false
       // Bound the project census and preserve pages already read if a later request fails.
@@ -197,10 +217,10 @@ export class JiraWork extends JiraClient {
           if (!Array.isArray(result.issues)) throw new Error('Incomplete Jira work search page')
           for (const row of result.issues) {
             try {
-              const projected = this.boardFieldsFrom(row)
+              const projected = this.boardFieldsFrom(row, true)
               if (!Object.values(this.config.issueTypes).includes(row.fields.issuetype.id)) throw new Error('Unexpected Jira issue type in search')
-              const card = this.projectCard(projected)
-              cards.set(card.id, card)
+              const entry = this.projectCard(projected)
+              cards.set(entry.card.id, entry)
             } catch { invalidRow = true }
           }
           if (result.isLast === true) { complete = !invalidRow; break }
@@ -216,21 +236,23 @@ export class JiraWork extends JiraClient {
       for (const [id, { card, until }] of this.confirmed) {
         if (until <= Date.now()) { this.confirmed.delete(id); continue }
         const indexed = cards.get(id)
-        if (indexed && Date.parse(indexed.last_edited_time) > Date.parse(card.last_edited_time)) continue
+        if (indexed && Date.parse(indexed.card.last_edited_time) > Date.parse(card.last_edited_time)) continue
         cards.delete(id)
         try {
           const raw = await this.request(`issue/${this.id(id)}?fields=${this.boardFields().join(',')}`, 'GET', undefined, signal)
           if (raw.id !== this.id(id) || !nativeId(raw.fields?.project?.id) || !nativeId(raw.fields?.issuetype?.id)) throw new Error('Jira issue identity could not be confirmed')
           if (raw.fields?.project?.id !== this.config.projectId || !Object.values(this.config.issueTypes).includes(raw.fields?.issuetype?.id)) continue
-          const current = this.projectCard(this.boardFieldsFrom(raw))
-          if (!scope || scopeMatches(current, scope)) cards.set(id, current)
+          const current = this.projectCard(this.boardFieldsFrom(raw, true))
+          if (!scope || scopeMatches(current.card, scope)) cards.set(id, current)
         } catch (error) {
           if (accessDenied(error)) throw error
           if (!(error instanceof JiraWriteError && error.status === 404)) complete = false
         }
       }
+      const entries = [...cards.values()]
+      complete &&= !entries.some(entry => entry.malformedBlocker)
       return { observedAt: new Date().toISOString(), coverage: complete ? 'complete' : 'partial',
-        data: { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards: [...cards.values()], hasMore: !complete,
+        data: { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards: entries.map(entry => entry.card), hasMore: !complete,
           truncatedRelations: [], missingSchemaProperties: [], scope: 'Configured Jira work project' } }
     }, 60_000, 120_000, 'Jira work project read failed; verify project access', Date.now,
       (previous, current) => ({ ...current, cards: retainMissing(previous.cards.filter(card => !this.confirmed.has(card.id)), current.cards, card => card.id) }))
@@ -269,14 +291,12 @@ export class JiraWork extends JiraClient {
       if (!nativeId(link.id) || !nativeId(link.type?.id) || !nativeId(target?.id) || typeof target.key !== 'string') throw new Error('Incomplete Jira issue link readback')
       return { id: link.id, type_id: link.type.id, type: link.type.name, label: link.type[direction], direction, target_key: target.key, target_id: target.id }
     })
-    const { decisions, blockerCondition } = this.config.fields
+    const { decisions } = this.config.fields
     return {
       ...projection, id: this.qualified(id), url: `${this.config.url}/browse/${encodeURIComponent(raw.key)}`,
       assignee: f.assignee?.displayName ?? null, assignee_id: f.assignee?.accountId ?? null,
       project_id: this.config.projectId, issue_type: issueType ?? f.issuetype.name ?? f.issuetype.id,
       description: text(f.description), instructionText: text(f.description, 'omit'), decisions: text(f[decisions]), decisionDocument: f[decisions], links,
-      blockerConditionText: text(f[blockerCondition], 'omit'),
-      externalBlocker: { ...projection.externalBlocker, unblocks_when: text(f[blockerCondition]) },
     }
   }
 
@@ -284,7 +304,7 @@ export class JiraWork extends JiraClient {
     return issue.links.filter(link => link.direction === 'inward' && link.type_id === this.config.blocksLinkTypeId)
   }
 
-  private externalPresent(issue: Issue) {
+  private externalPresent(issue: Pick<Issue, 'externalBlocker'>) {
     return Object.values(issue.externalBlocker).some(Boolean)
   }
 
@@ -306,7 +326,7 @@ export class JiraWork extends JiraClient {
     if (count > 1) throw new JiraWorkInputError('Jira has multiple primary blockers; choose one before transitioning')
     if (native.length) return { type: 'Jira' as const, link: this.linkView(native[0]!) }
     if (!count) return null
-    if ((external.type !== 'Actor' && external.type !== 'Event') || !/^\S+$/.test(external.target) || !issue.blockerConditionText.trim()) {
+    if (!validExternalBlocker(issue)) {
       throw new JiraWorkInputError('Correct the external blocker type, identifier and unblock condition')
     }
     return external as JiraExternalBlocker
@@ -454,7 +474,8 @@ export class JiraWork extends JiraClient {
 
   async get(cardId: string, details: boolean) {
     try {
-      const card = this.view(await this.read(this.id(cardId)))
+      const issue = await this.read(this.id(cardId))
+      const card = this.view(issue)
       if (!details) return { outcome: 'available', card }
       try {
         const page = await this.notes(card.issue_id)
@@ -563,7 +584,7 @@ export class JiraWork extends JiraClient {
       for (let offset = 0; offset < keys.length; offset += 4) {
         signal.throwIfAborted()
         const batch = await Promise.all(keys.slice(offset, offset + 4).map(async key => {
-          try { return this.projectCard(await this.readTswIssue(key, signal)) }
+          try { return this.projectCard(await this.readTswIssue(key, signal)).card }
           catch (error) {
             if (accessDenied(error)) throw error
             if (!(error instanceof JiraWriteError && error.status === 404)) complete = false
@@ -740,16 +761,21 @@ export class JiraWork extends JiraClient {
           sent = true
         },
         confirm: issue => {
-          const card = this.projectCard(issue)
+          const { card, malformedBlocker } = this.projectCard(issue)
           if (revision !== this.accessRevision) throw new JiraWorkUnconfirmed('Jira access changed during the operation')
           if (this.confirmed.size >= 100) this.confirmed.delete(this.confirmed.keys().next().value!)
           this.confirmed.set(card.id, { card, until: Date.now() + 120_000 })
-          const newer = (prior: WorkCard) => Date.parse(prior.last_edited_time) > Date.parse(card.last_edited_time)
-          const update = (data: WorkData, current?: WorkCard) => data.cards.some(prior => prior.id === card.id && newer(prior))
-            ? data : { ...data, cards: [...data.cards.filter(prior => prior.id !== card.id), ...(current ? [current] : [])] }
-          this.observation.updateData(data => update(data, card), false)
+          const update = (observation: CachedObservation<WorkData>, current?: WorkCard) => {
+            observation.updateData(data => {
+              const prior = data.cards.find(item => item.id === card.id)
+              if (prior ? Date.parse(prior.last_edited_time) > Date.parse(card.last_edited_time) : !current) return data
+              return { ...data, cards: [...data.cards.filter(item => item.id !== card.id), ...(current ? [current] : [])],
+                hasMore: data.hasMore || (!!current && malformedBlocker) }
+            }, false, current && malformedBlocker ? 'partial' : 'recheck-partial')
+          }
+          update(this.observation, card)
           for (const { scope, observation } of this.scoped.values()) {
-            observation.updateData(data => update(data, scopeMatches(card, scope) ? card : undefined), false)
+            update(observation, scopeMatches(card, scope) ? card : undefined)
           }
           return this.saved(issue, dispatched)
         },
@@ -914,6 +940,7 @@ export class JiraWork extends JiraClient {
     const blocker = input.blocker === undefined ? undefined : input.blocker ?? { type: null, target: '', unblocks_when: '' }
     if (!equal(issue.name, input.name) || !equal(issue.description, input.description === null ? '' : input.description) ||
       !equal(issue.owner, input.owner) || !equal(issue.assignee_id, assigneeId) || !equal(issue.externalBlocker, blocker) ||
+      !equal(issue.due_date, input.next_check_in) ||
       input.add_questions?.some(question => {
         const saved = questions.find(item => item.id === question.id)
         return saved?.question !== question.question || !isDeepStrictEqual(saved.options ?? [], question.options ?? [])
@@ -1049,14 +1076,14 @@ export class JiraWork extends JiraClient {
     throw new Error('Jira comments exceed the read budget')
   }
 
-  async editAsMate(input: Pick<JiraEdit, 'kind' | 'card_id' | 'operation_id' | 'add_questions' | 'note'> & { blocker?: JiraExternalBlocker }, actor: string) {
-    const { blocker, card_id, operation_id, add_questions, note } = input
+  async editAsMate(input: Pick<JiraEdit, 'kind' | 'card_id' | 'operation_id' | 'add_questions' | 'note' | 'next_check_in'> & { blocker?: JiraExternalBlocker }, actor: string) {
+    const { blocker, card_id, operation_id, add_questions, note, next_check_in } = input
     const operation = `mate-${digest(operation_id)}`
     const requireOwner = (current: JiraWorkCard) => {
       if (!current.owner) {
         throw new JiraWorkInputError('Set Owner first')
       }
-      if (current.owner !== actor) throw new JiraWorkInputError('You may only submit questions or change blockers on a card you own')
+      if (current.owner !== actor) throw new JiraWorkInputError('You may only submit questions or change blockers or check-ins on a card you own')
     }
     let sourceStatus: string | undefined
     const authorize: BeforeWrite = current => {
@@ -1076,8 +1103,8 @@ export class JiraWork extends JiraClient {
         if (current.blocker !== null) throw new JiraWorkInputError('The card already has a blocker or its blocker could not be verified')
       }
     }
-    const edit = await this.edit({ kind: 'jira_edit', card_id, operation_id: `${operation}-edit`, note, add_questions, blocker,
-    }, actor, blocker !== undefined || add_questions ? authorize : undefined, true)
+    const edit = await this.edit({ kind: 'jira_edit', card_id, operation_id: `${operation}-edit`, note, add_questions, blocker, next_check_in,
+    }, actor, blocker !== undefined || add_questions || next_check_in !== undefined ? authorize : undefined, true)
     if (edit.outcome !== 'saved') return { ...edit, operation_id }
     if (!add_questions) return edit
 
@@ -1124,7 +1151,7 @@ export class JiraWork extends JiraClient {
     return this.mutate(mate ? `mate-edit:${digest(JSON.stringify(input))}` : 'edit', input, actor, async attempt => {
       const id = this.id(input.card_id)
       const note = input.note ? `${input.note}\n\nRecorded via Tin Star (${actor})` : undefined
-      if (!note && [input.name, input.owner, input.assignee, input.description, input.blocker, input.add_questions, input.answers].every(value => value === undefined)) {
+      if (!note && [input.name, input.owner, input.assignee, input.description, input.blocker, input.add_questions, input.answers, input.next_check_in].every(value => value === undefined)) {
         throw new JiraWorkInputError('Supply a ticket edit or comment')
       }
       const baseline = !attempt.dispatched && note ? await this.commentBaseline(id) : undefined
@@ -1139,6 +1166,12 @@ export class JiraWork extends JiraClient {
         return attempt.confirm(current)
       }
       if (mate && beforeWrite) await beforeWrite(this.view(current))
+      if (input.next_check_in !== undefined) {
+        if (current.status !== 'Waiting For') throw new JiraWorkInputError('Change the next check-in date only while the ticket is in Waiting For')
+        if (!calendarDate(input.next_check_in) || input.next_check_in < checkInDay.format()) {
+          throw new JiraWorkInputError('Choose today or a later date (YYYY-MM-DD) for the next check-in')
+        }
+      }
       if (input.description !== undefined && !input.description?.trim() && current.status === 'Queued') {
         throw new JiraWorkInputError('Return this ticket to To Do before clearing its instructions and success condition')
       }
@@ -1151,6 +1184,7 @@ export class JiraWork extends JiraClient {
       if (assigneeId !== undefined) fields.assignee = { accountId: assigneeId }
       if (input.description !== undefined) fields.description = input.description === null ? null : jiraText(input.description)
       if (input.blocker !== undefined) Object.assign(fields, this.blockerFields(input.blocker))
+      if (input.next_check_in !== undefined) fields.duedate = input.next_check_in
       if (input.add_questions || input.answers) fields[mapping.decisions] = this.editDecisionDocument(current, input)
       if (!mate && beforeWrite) await beforeWrite(this.view(await this.read(id)))
       await attempt.dispatch()

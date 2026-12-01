@@ -69,12 +69,26 @@ Tin Star requests English status names from Jira Cloud for transition matching a
 In each Jira search record, `records[].card.source` contains the qualified Jira
 `id`, browser `url` and Jira update timestamp in `last_edited_time`. The
 `archived` flag is true for Canceled tickets, and `in_trash` is false.
-Read Owner, Status, Name, Next check-in and Last touched by from
-`properties[<name>].value`. Next check-in holds the Jira due date in its
-date-only `start` field, or is null when no due date is set. Last touched by
-is null. Require fresh, complete `coverage.intentions` before pickup. The verdict
-includes the configured work sources. An unread Jira result page or incomplete
-issue record prevents complete coverage.
+Read Owner, Status, Name, Waiting For, Next check-in and Last touched by from
+`properties[<name>].value`. On a ticket in Waiting For, a valid Actor or Event
+blocker is rendered as shared wait text with the Jira target as both Dependency
+and ID, along with the unblock condition and type. Waiting For is null outside
+that status and when the external blocker is absent or malformed. An absent
+blocker leaves search coverage intact. A malformed blocker keeps the readable
+card in the results and makes search coverage partial. After a confirmed repair,
+affected partial search observations can re-read Jira to determine coverage.
+Next check-in holds the Jira due date in its date-only `start` field, or is null
+when no due date is set. Last touched by is null. Require fresh, complete
+`coverage.intentions` before pickup. The verdict includes the configured work
+sources. An unread Jira result page or incomplete issue record prevents complete
+coverage.
+
+<a id="jira-check-in-edits"></a>
+
+To set or move the Jira due date while the ticket is in Waiting For, send
+`next_check_in` with `kind: "jira_edit"`. Use `YYYY-MM-DD` for today or later
+in the work board's check-in time zone (America/New_York). The confirmed edit
+returns the resulting `due_date`.
 
 Direct Jira mutations use an `operation_id`. Retry with the same arguments and authenticated caller. The receipt records the operation ID, kind, dispatch state, and any definitive Jira write rejection or initial create readback contradiction. An identical retry returns a recorded failure unchanged. An undispatched retry re-evaluates preconditions and can send a write once they pass. A dispatched retry without a recorded failure only checks Jira. That check confirms the requested fields, destination status, link, or comment as they exist now, even if a different writer or an earlier comment accounts for the match, and does not reconstruct the original transition path. Create retries check the operation property in the configured project. If the requested state cannot be confirmed, the result is `unconfirmed`. Check Jira before using a new operation ID. Keep Tin Star's private config directory across restarts so it retains caller-scoped receipts. Authenticated Tin Star tunnel callers share read and write access to the configured Jira project. Cross-project issues are used only as link targets by key and are represented only by the key Jira returns. TSW is the owner's private project. Authenticated MCP callers inherit the service account's TSW visibility. They may receive restricted comment IDs, creation times and author account IDs. Restricted comment bodies are omitted.
 

@@ -186,7 +186,7 @@ it.each(['', 'dEpEnDeNcY: '])('accepts a case-insensitive authored unblock condi
 describe('wait text round trips', () => {
   const original = { type: 'Actor' as const, id: 'Security', dependency: 'Security approval', unblocks_when: 'Approval is recorded', follow_up_by: 'Consumer' }
   it.each(['dependency', 'unblocks_when', 'follow_up_by', 'id'] as const)('preserves quoted %s through serialization and diagnostics', field => {
-    for (const text of ['A | Type: Work | ID: ambiguous | Follow-up: preserve', '"Security approval" must be recorded', '"Security approval"', 'Security "approval" is required', '"Security"\nLegal approval', '"Security \\"approval\\""']) {
+    for (const text of ['A | Type: Work | ID: ambiguous | Follow-up: preserve', '"Security approval" must be recorded', '"Security approval"', 'Security "approval" is required', 'Security\u2028approval', 'Security\u2029approval', '"Security"\nLegal approval', '"Security \\"approval\\""']) {
       const wait = { ...original, [field]: text }
       const line = waitLine(wait)
       expect(parseWaitLine(line)).toEqual(wait)

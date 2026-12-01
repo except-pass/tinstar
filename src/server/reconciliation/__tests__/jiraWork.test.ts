@@ -551,6 +551,19 @@ it('limits configured mate labels to attributed work edits and reports loss of a
     f.access.missing = ''
     expect(await data('check_write_access', {}, 'Mate B')).toEqual({ outcome: 'available', caller: 'Mate B' })
     expect(writes()).toBe(writesBeforeAccessChecks)
+
+    const checkIn = { ...card, kind: 'jira_edit', operation_id: 'set-check-in', next_check_in: '2099-01-04' }
+    expect(await data('update_work', checkIn)).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('Waiting For') })
+    issue.fields.status = { name: 'Waiting For' }
+    expect(await data('update_work', checkIn, 'Mate B')).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('card you own') })
+    expect(await data('update_work', { ...checkIn, operation_id: 'past-check-in', next_check_in: '2000-01-04' }))
+      .toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('today or a later date') })
+    expect(writes()).toBe(writesBeforeAccessChecks)
+    expect(await data('update_work', checkIn)).toMatchObject({ outcome: 'saved', card: { status: 'Waiting For', blocker, due_date: '2099-01-04' } })
+    const moved = { ...checkIn, operation_id: 'move-check-in', next_check_in: '2099-01-05' }
+    expect(await data('update_work', moved)).toMatchObject({ outcome: 'saved', card: { status: 'Waiting For', blocker, due_date: '2099-01-05' } })
+    expect(await data('get_work', card)).toMatchObject({ outcome: 'available', card: { status: 'Waiting For', blocker, due_date: '2099-01-05' } })
+    expect(writes()).toBe(writesBeforeAccessChecks + 2)
   } finally {
     await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
   }
@@ -621,13 +634,15 @@ it('shows native Jira owner requests on Desk and leaves ordinary Clawson pickup 
     [config.fields.blockerType]: { value: 'Actor' }, [config.fields.blockerTarget]: 'Will', [config.fields.blockerCondition]: 'Approve the proposed change' })
   const review = f.make('60104', 'TSW-104', '10639', { status: { name: 'Ready for Review' }, [config.fields.owner]: { value: 'Clawson' },
     assignee: { displayName: 'Will', accountId: 'other-account' } })
-  for (const card of [issue, queued, waiting, review]) f.issues.set(card.id, card)
+  const event = f.make('60105', 'TSW-105', '10639', { status: { name: 'Waiting For' }, [config.fields.owner]: { value: 'Clawson' },
+    [config.fields.blockerType]: { value: 'Event' }, [config.fields.blockerTarget]: 'deployment:complete', [config.fields.blockerCondition]: 'Will receives the deployment notification' })
+  for (const card of [issue, queued, waiting, review, event]) f.issues.set(card.id, card)
   f.search.directoryUnavailable = true
   const pickup = await call('search_work', { owner: 'Clawson', statuses: ['Queued', 'In Progress'] })
   expect(pickup.records.map((record: any) => record.card.source.url)).toEqual([f.notionCard.url, `${config.url}/browse/${issue.key}`, `${config.url}/browse/${queued.key}`])
   expect(buildQueue(await sources.snapshot(false, {}, false, true)).reviews.items).toEqual([])
   expect(pickup.coverage.intentions).toMatchObject({ status: 'fresh', coverage: 'complete' })
-  expect((await call('search_work', { refresh: true })).total).toBe(5)
+  expect((await call('search_work', { refresh: true })).total).toBe(6)
   expect(f.requests.some(request => request.path === 'user/assignable/search')).toBe(false)
   expect(pickup.records[1].card.source.properties).not.toHaveProperty('Assignee')
   const requests = await call('search_work', { owner: 'Clawson', statuses: ['Waiting For'] })
@@ -667,6 +682,84 @@ it('shows native Jira owner requests on Desk and leaves ordinary Clawson pickup 
   const anonymous = await sources.queue(undefined, undefined, false, 'read')
   expect(anonymous.items).toEqual([])
   expect(anonymous.needsWill).toEqual([])
+})
+
+it.each([
+  { type: 'Actor', target: 'team:reviewers', condition: 'Review has been submitted', date: '2026-01-04' },
+  { type: 'Event', target: 'deployment:complete', condition: 'Deployment has finished', date: '2026-01-04' },
+  { type: null, target: null, condition: null, date: '2026-01-04' },
+])('projects a native Waiting For card with blocker type $type in search', async ({ type, target, condition, date }) => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const issue = f.make('60101', 'WORK-101', config.projectId, {
+    status: { name: 'Waiting For' }, duedate: date,
+    [config.fields.blockerType]: type ? { value: type } : null,
+    [config.fields.blockerTarget]: target,
+    [config.fields.blockerCondition]: condition ? jiraText(condition) : null,
+  })
+  f.issues.set(issue.id, issue)
+  const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${issue.id}`
+  const properties = {
+    'Waiting For': { type: 'rich_text', value: type ? `Dependency: ${target} | Unblocks when: ${condition} | Type: ${type} | ID: ${target}` : null },
+    'Next check-in': { type: 'date', value: { start: date, end: null, time_zone: null } },
+  }
+  const search = await call('search_work', { statuses: ['Waiting For'] })
+  expect(search).toMatchObject({ total: 1, coverage: { intentions: { coverage: 'complete' } }, records: [{ card: { source: { id: card_id, properties } } }] })
+})
+
+it('keeps partially populated native blockers readable across search and confirmed edits', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const issue = f.make('60101', 'WORK-101', config.projectId, {
+    status: { name: 'Waiting For' }, [config.fields.owner]: { value: 'Clawson' },
+    [config.fields.blockerType]: { value: 'Event' },
+    [config.fields.blockerTarget]: 'deployment:complete',
+    [config.fields.blockerCondition]: jiraText('Deployment has finished'),
+  })
+  f.issues.set(issue.id, issue)
+  const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${issue.id}`
+  const search = { statuses: ['Waiting For'] }
+  const scoped = { ...search, owner: 'Clawson' }
+  const partial = {
+    total: 1, coverage: { intentions: { coverage: 'partial' } },
+    records: [{ card: { source: { id: card_id, properties: { 'Waiting For': { value: null } } } } }],
+  }
+  expect(await call('search_work', search)).toMatchObject({ coverage: { intentions: { coverage: 'complete' } } })
+  expect(await call('search_work', scoped)).toMatchObject({ coverage: { intentions: { coverage: 'complete' } } })
+  const fields: Record<string, unknown> = issue.fields
+  fields[config.fields.blockerCondition] = null
+  const { call: callCold } = await f.connect()
+  expect(await callCold('search_work', search)).toMatchObject(partial)
+  expect(await call('get_work', { card_id })).toMatchObject({
+    outcome: 'available', card: { external_blocker_fields: { type: 'Event', target: 'deployment:complete', unblocks_when: '' } },
+  })
+  expect(await call('update_work', { kind: 'jira_edit', card_id, operation_id: 'acknowledge-blocker', note: 'Checking deployment status.' }))
+    .toMatchObject({ outcome: 'saved' })
+  expect(await call('search_work', search)).toMatchObject(partial)
+  expect(await call('search_work', scoped)).toMatchObject(partial)
+  expect(await call('search_work', { ...search, refresh: true })).toMatchObject(partial)
+  expect(await call('update_work', { kind: 'jira_edit', card_id, operation_id: 'clear-blocker', blocker: null }))
+    .toMatchObject({ outcome: 'saved' })
+  for (const query of [search, scoped]) {
+    expect(await call('search_work', query)).toMatchObject({
+      ...partial, coverage: { intentions: { coverage: 'complete' } },
+    })
+  }
+})
+
+it('keeps declared TSW target coverage complete with a partial external blocker', async () => {
+  const f = await fixture('10639', true)
+  const { sources } = await f.connect()
+  const issue = f.make('60101', 'TSW-101', '10639', {
+    status: { name: 'Waiting For' },
+    [config.fields.blockerType]: { value: 'Event' },
+    [config.fields.blockerTarget]: 'deployment:complete',
+    [config.fields.blockerCondition]: null,
+  })
+  f.issues.set(issue.id, issue)
+  expect(await sources.jiraWork!.readTswTargets([issue.key])).toMatchObject({
+    coverage: 'complete', data: { hasMore: false, cards: [{ source: { displayKey: issue.key } }] },
+  })
 })
 
 const mergeSelection = { operation_id: '39f71a89-d20e-4846-bd37-590d69f25348', targets: Array.from({ length: 10 }, (_, i) => ({
@@ -888,6 +981,8 @@ it('publishes Jira IDs supported by each workflow handler in Jira work mode', as
   }
   const jiraEdit = { kind: 'jira_edit', operation_id, note: 'Fixture' }
   expect(update({ ...jiraEdit, card_id: jira })).toBe(true)
+  expect(update({ ...jiraEdit, card_id: jira, next_check_in: '2026-11-23' }), ajv.errorsText(update.errors)).toBe(true)
+  expect(update({ ...jiraEdit, card_id: jira, next_check_in: observed_at })).toBe(false)
   expect(update({ ...jiraEdit, card_id: jira, assignee: null })).toBe(false)
   expect(update({ ...jiraEdit, card_id: notion })).toBe(false)
   const before = f.requests.length

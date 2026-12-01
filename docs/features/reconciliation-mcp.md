@@ -78,10 +78,11 @@ The mate policy exposes three Tin Star work tools:
 - `get_work` reads a known card in the configured Jira project by immutable ID.
 - `update_work` accepts `kind: "jira_edit"`, the card ID and an operation ID.
   Mates can leave notes on configured Jira Tasks and Epics. Tin Star
-  quotes notes and records the supplied mate label in Jira. Blockers and
-  Decision Questions require the Jira Owner to match the mate's caller label.
+  quotes notes and records the supplied mate label in Jira. Blockers, check-ins
+  and Decision Questions require the Jira Owner to match the mate's caller label.
   Notes are optional for those edits. A mate can set a typed external blocker
-  when there is no primary blocker. For requests to Will, use
+  when there is no primary blocker. See [Jira check-in edits](jira-work.md#jira-check-in-edits)
+  for `next_check_in`. For requests to Will, use
   `add_questions` for Decision Questions. Tin Star saves the questions,
   prioritizes Backlog cards, and requests Decision through Jira's native
   transitions. A saved result confirms the open questions and Decision status.
@@ -138,7 +139,9 @@ all operation kinds and their required fields as discriminated `oneOf` branches.
 For clients that inspect only root properties, the root exposes the
 [wait inputs](workflow.md#waiting-for-writes) in shared workflow mode or the
 `jira_edit` inputs when native Jira is configured. In both cases, the root
-`card_id` accepts every ID supported by the registered branches. In Jira work mode,
+`card_id` accepts every ID supported by the registered branches. When native Jira
+is configured, the root `next_check_in` also accepts the formats published by the
+registered branches. In Jira work mode,
 `get_work` and the `jira_edit` branch use native Jira IDs. Shared `update_work`
 branches, `start_work`, exact prepared claims, `not_for_me`, and
 `get_card_context` use [Jira pilot IDs](jira-adapter.md#field-mapping).
