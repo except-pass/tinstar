@@ -470,9 +470,10 @@ test('a disputed tag stays ineligible across restart during catalog 503 until he
       return Response.json({
         ok: true,
         data: {
-          releaseSource: { status: catalogMode === 'partial' ? 'partial' : 'fresh',
+          releaseSource: { status: 'partial',
             observedAt: new Date(now - 1000).toISOString() },
-          releases: [{ repository: tagRepository, version: tag, sourceSha, kind: 'production' }],
+          releases: [{ repository: tagRepository, version: tag, sourceSha, kind: 'production',
+            tagFreshness: catalogMode === 'partial' ? undefined : 'fresh' }],
         },
       })
     },

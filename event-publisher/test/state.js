@@ -198,7 +198,7 @@ test('edited release bodies cannot prove publication and runtime state stays ind
       if (forced && refreshUnavailable) return new Response(null, { status: 503 })
       return Response.json({ ok: true, data: {
         releaseSource: { status: 'fresh', observedAt: iso(baseTime) },
-        releases: [...(catalogOmitted ? [] : [{ repository: tagRepository, version: tag, sourceSha: catalogSha ?? currentSha,
+        releases: [...(catalogOmitted ? [] : [{ repository: tagRepository, version: tag, sourceSha: catalogSha ?? currentSha, tagFreshness: 'fresh',
           kind: forced && restoredCatalog ? 'candidate' : 'production',
           github: { record: 'available', body: releaseBody, publishedAt: iso(baseTime), url: 'https://example.test/release' } }]),
         ...(forced && restoredCatalog ? [] : catalogHigher)],

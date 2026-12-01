@@ -193,8 +193,8 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
         }
       }
       if (signal?.aborted) return
-      if (disputed && data?.releaseSource?.status === 'fresh' &&
-          exactRelease(data, latest) && !conflictsWithInventory(data, latest)) {
+      if (disputed && exactRelease(data, latest)?.tagFreshness === 'fresh' &&
+          !conflictsWithInventory(data, latest)) {
         journal.clearReleaseTagConflict(candidateKey)
         disputed = false
       }
