@@ -84,6 +84,7 @@ async function createDecisionFixture() {
   const requests: Array<{ method: string; path: string; body?: any }> = []
   const controls = { dropBeforePut: false, dropBeforeTransition: false, changedOwner: false, dropAfterPut: false, dropBeforeComment: false, staleSearchIds: new Set<string>() }
   let nextCommentId = 1
+  let onHistoryRead: (() => void) | undefined
 
   const now = () => new Date().toISOString()
   const appendHistory = (id: string, items: unknown[]) => {
@@ -207,6 +208,8 @@ async function createDecisionFixture() {
       return comment ? response(comment) : response({}, 404)
     }
     if (part === 'changelog' && method === 'GET') {
+      onHistoryRead?.()
+      onHistoryRead = undefined
       const startAt = Number(url.searchParams.get('startAt') ?? 0)
       const maxResults = Number(url.searchParams.get('maxResults') ?? 100)
       const entries = history.get(issue.id) ?? []
@@ -215,9 +218,8 @@ async function createDecisionFixture() {
     throw new Error(`Unexpected Jira fixture part ${method} ${path}`)
   }
 
-  async function connect(actor = 'Decision reviewer') {
+  async function connect(actor = 'Decision reviewer', fleet = new CockpitFleet()) {
     const parsed = loadReconciliationConfig(root)
-    const fleet = new CockpitFleet()
     const asks = new AskApi({ scene: async () => { throw new Error('No scene required') } }, root, async () => ({ ownerLogins: ['owner'], bridgeToken }))
     asks.watchdogFindings = fleet
     const sources = new ReconciliationSources(parsed, fetcher, undefined, root)
@@ -252,7 +254,7 @@ async function createDecisionFixture() {
     return { client, call, sources, mcp, fleet, asks, readBridge }
   }
 
-  return { root, issues, make, appendHistory, requests, controls, connect }
+  return { root, issues, make, appendHistory, requests, controls, connect, onHistoryRead: (action: () => void) => { onHistoryRead = action } }
 }
 
 it('serves Decision cards by live status, flags missing questions, and exposes the tunnel catalog', async () => {
@@ -401,7 +403,7 @@ it('handles answer_decision single/cancel path, audit, Queued move, coordinator 
   const issue = f.issues.get('60010')!
   expect(issue.comments).toHaveLength(1)
   expect(adfText(issue.comments[0]!.body)).toContain('Cancel the rollout and clean up temporary state.')
-  expect(adfText(issue.comments[0]!.body)).toContain('Decision -> Queued')
+  expect(adfText(issue.comments[0]!.body)).toContain('Chosen option: Cancel')
 
   // Coordinator inbox note queued on existing Ask bridge and acknowledged
   const pending = await bridge.pending()
@@ -668,13 +670,18 @@ it('preserves an empty Owner on both decision write paths', async () => {
   expect(await call('update_work', {
     kind: 'jira_edit', card_id: cardId('60050'), operation_id: 'decision-tool:answer:shared', name: 'Updated title',
   })).toMatchObject({ outcome: 'saved' })
-  expect(await call('answer_decision', {
-    card_id: cardId('60050'), operation_id: 'shared', question_id: 'D1', answer: 'Approved.',
-  })).toMatchObject({ outcome: 'saved', card: { status: 'Queued', owner: null } })
+  delete f.issues.get('60050')!.fields[config.fields.owner]
+  delete misfiled.fields[config.fields.owner]
+  expect(await call('next_decision')).toMatchObject({ outcome: 'available', card: { card_id: cardId('60050'), owner: null } })
+  const answer = { card_id: cardId('60050'), operation_id: 'shared', question_id: 'D1', answer: 'Approved.' }
+  expect(await call('answer_decision', answer)).toMatchObject({ outcome: 'saved', card: { status: 'Queued', owner: null } })
+  expect(await call('answer_decision', answer)).toMatchObject({ code: 'already-saved', card: { owner: null } })
+  expect(await call('next_decision')).toMatchObject({ outcome: 'available', card: { card_id: cardId('60051'), owner: null } })
   const input = { card_id: cardId('60051'), operation_id: 'shared', reason: 'No decision needed.' }
   f.controls.dropBeforeTransition = true
   expect(await call('return_to_mate', input)).toMatchObject({ outcome: 'not-saved' })
   expect(await call('return_to_mate', input)).toMatchObject({ outcome: 'saved', card: { status: 'Queued', owner: null } })
+  expect(await call('return_to_mate', input)).toMatchObject({ code: 'already-saved', reason: input.reason, card: { owner: null } })
 })
 
 it.each(['answer_decision', 'return_to_mate'])('rejects confirmation when Jira changes Owner during %s', async tool => {
@@ -697,3 +704,64 @@ it.each(['answer_decision', 'return_to_mate'])('rejects confirmation when Jira c
   expect(sources.leases.events().filter(row => ['decision-answered', 'decision-returned'].includes(row.type))).toHaveLength(0)
   expect(await (await readBridge()).pending()).toEqual([])
 })
+
+it.each(['before retry', 'during transition preflight'])('keeps a newly opened question in Decision when added %s', async when => {
+  const f = await createDecisionFixture()
+  const issue = f.make('60070', 'WORK-70', {
+    [config.fields.decisions]: jiraText('D1 [Open]: Approve?'),
+  })
+  f.issues.set(issue.id, issue)
+  const { call, readBridge, sources } = await f.connect()
+  const addQuestion = () => {
+    issue.fields[config.fields.decisions] = jiraText(adfText(issue.fields[config.fields.decisions]) + '\n\nD2 [Open]: When?')
+  }
+  const input = { card_id: cardId(issue.id), operation_id: 'changed-questions', question_id: 'D1', answer: 'Yes.' }
+  if (when === 'before retry') {
+    f.controls.dropBeforePut = true
+    expect(await call('answer_decision', input)).toMatchObject({ outcome: 'not-saved' })
+    await call('update_work', {
+      kind: 'jira_edit', card_id: input.card_id, operation_id: 'add-question',
+      add_questions: [{ id: 'D2', question: 'When?' }],
+    })
+  } else {
+    f.onHistoryRead(addQuestion)
+  }
+  expect(await call('answer_decision', input)).toMatchObject({
+    outcome: 'saved', moved_to_queued: false, remaining_open_questions: ['D2'],
+    card: { status: 'Decision', decision_questions: [{ id: 'D1', answer: 'Yes.' }, { id: 'D2', question: 'When?' }] },
+  })
+  expect(f.requests.filter(r => r.method === 'POST' && r.path.endsWith('/transitions'))).toHaveLength(0)
+  expect(issue.comments).toHaveLength(1)
+  expect(await (await readBridge()).pending()).toEqual([])
+  const event = sources.leases.events().find(row => row.type === 'decision-answered')!
+  expect(JSON.parse(event.detail as string)).toMatchObject({ what: { moved_to_queued: false } })
+}, 15_000)
+
+it.each(['answer_decision', 'return_to_mate'])('scopes %s notifications to the caller and persists only replay metadata', async tool => {
+  const f = await createDecisionFixture()
+  const issue = f.make('60071', 'WORK-71', { description: jiraText('Private card description') })
+  f.issues.set(issue.id, issue)
+  const first = await f.connect('First reviewer')
+  const second = await f.connect('Second reviewer', first.fleet)
+  const bridge = await first.readBridge()
+  for (const [reviewer, words] of [[first, 'First private reply'], [second, 'Second private reply']] as const) {
+    issue.fields.status = { name: 'Decision' }
+    issue.fields[config.fields.decisions] = jiraText('D1 [Open]: Approve?')
+    const input = {
+      card_id: cardId(issue.id), operation_id: 'reused-id',
+      ...(tool === 'answer_decision' ? { question_id: 'D1', answer: words } : { reason: words }),
+    }
+    expect(await reviewer.call(tool, input)).toMatchObject({ outcome: 'saved', notification: { state: 'queued' } })
+    expect(await reviewer.call(tool, input)).toMatchObject({ code: 'already-saved' })
+  }
+  const pending = await bridge.pending()
+  expect(pending).toHaveLength(2)
+  expect(new Set(pending.map(item => item.request_id)).size).toBe(2)
+  expect(pending.map(item => item.body)).toEqual(expect.arrayContaining([
+    expect.stringContaining('First private reply'), expect.stringContaining('Second private reply'),
+  ]))
+  const receipts = JSON.parse(await readFile(join(f.root, 'workflow-create-receipts.json'), 'utf8'))
+  expect(Object.values(receipts).map((receipt: any) => receipt.decisionTool.outcome)).toEqual(
+    tool === 'answer_decision' ? [{ remaining_open_questions: [] }, { remaining_open_questions: [] }] : [{}, {}],
+  )
+}, 15_000)

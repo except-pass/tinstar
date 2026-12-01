@@ -35,7 +35,6 @@ export interface DecisionToolReceiptState {
   signature: string
   owner: string | null
   when: string
-  remaining_open?: string[]
   edit_dispatched?: boolean
   transition_dispatched?: boolean
   history?: { total: number; last: string | null }
@@ -43,7 +42,9 @@ export interface DecisionToolReceiptState {
   notified?: boolean
   notification?: { state: 'delivered' | 'queued' | 'unavailable'; home?: string | null; detail?: string; error?: string }
   audited?: boolean
-  outcome?: Record<string, unknown>
+  outcome?: {
+    remaining_open_questions?: string[]
+  }
 }
 interface Receipt { input: string; cardId?: string; handoff?: HandoffReceiptState; review?: ReviewReceiptState; jiraWork?: { dispatched: boolean; staged?: boolean; destination?: string; history?: { total: number; last: string | null }; outcome?: JiraWorkOutcome }; decisionTool?: DecisionToolReceiptState; clawsonMerge?: { plan: ClawsonMergePlan; stagedCardId?: string } }
 const writers = new Map<string, Promise<unknown>>()
