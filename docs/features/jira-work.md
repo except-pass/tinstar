@@ -52,7 +52,7 @@ Block moves and admin-merge handoffs set Due date. Enable that field on the appl
 
 ## MCP calls
 
-For the restricted mate credential and tool catalog, see [private Jira grants for mates](reconciliation-mcp.md#private-jira-grants-for-mates).
+For the restricted mate tool catalog, see [Tin Star work tools for mates](reconciliation-mcp.md#tin-star-work-tools-for-mates).
 
 Tin Star requests English status names from Jira Cloud for transition matching and readback, regardless of the service account's language preference.
 

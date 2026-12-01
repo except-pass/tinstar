@@ -141,7 +141,7 @@ the existing authenticated interface: the local UI authority is `Tin Star UI`, d
 existing facade supplies its authenticated configured caller ID. Tool arguments
 cannot choose their actor. The facade’s network/credential boundary and explicit
 presentation permission remain. For the restricted mate catalog, see
-[private Jira grants for mates](reconciliation-mcp.md#private-jira-grants-for-mates).
+[Tin Star work tools for mates](reconciliation-mcp.md#tin-star-work-tools-for-mates).
 No shell, dispatch, merge, deployment or production permission is granted.
 
 Readback confirms each saved property and updates exact-card/scoped-query caches,
