@@ -301,4 +301,53 @@ describe('Jira work wait subscriptions', () => {
     expect(transport.publish.mock.calls[1]![1]).toEqual(first)
     await expect(restarted.verify(first.event_id, route.mate, first.route_key, false, defaultAttempt)).resolves.toMatchObject({ status: 'verified' })
   })
+
+  it('requires verified publishedRevision proof for exact-release waits and rejects tag-only, moved-tag, and unverifiable states', async () => {
+    const releaseTopic = 'tinstar.state.release.cmsandbox.prod'
+    const sha = 'a'.repeat(40)
+    const movedSha = 'b'.repeat(40)
+    const card: JiraEventWait = {
+      ...jira('104'),
+      condition: parseWaitCondition('Event', releaseTopic, `tinstar-wait-v1 {"field":"publishedRevision","equals":"${sha}"}\nProceed after exact release proof`)!,
+    }
+    const { waits, current, transport, statuses } = await fixture([card])
+    const emit = (revision: number, state: WaitState['state']) => waits.observe(releaseTopic, {
+      schema: 'tinstar.state.v1', kind: 'state', event_id: `state:rel:${revision}`, source_id: 'github:cmsandbox-release-state',
+      topic: releaseTopic, observed_at: new Date(current.now).toISOString(),
+      fresh_until: new Date(current.now + 120_000).toISOString(), state,
+    })
+
+    // Tag-only state does not satisfy exact-release wait.
+    await emit(1, { tag: 'v1.27.0', revision: sha, status: 'tagged' })
+    await waits.reconcile()
+    expect(transport.publish).not.toHaveBeenCalled()
+
+    // Forged/unverifiable payload with status='tagged' or mismatched revision never satisfies it.
+    current.now += 1_000
+    await emit(2, { tag: 'v1.27.0', revision: sha, status: 'tagged', publishedRevision: sha })
+    await waits.reconcile()
+    expect(transport.publish).not.toHaveBeenCalled()
+
+    current.now += 1_000
+    await emit(3, { tag: 'v1.27.0', revision: movedSha, status: 'published', publishedRevision: sha })
+    await waits.reconcile()
+    expect(transport.publish).not.toHaveBeenCalled()
+
+    // Moved tag (unknown -> tagged at moved SHA) does not satisfy it.
+    current.now += 1_000
+    await emit(4, null)
+    current.now += 1_000
+    await emit(5, { tag: 'v1.27.0', revision: movedSha, status: 'tagged' })
+    await waits.reconcile()
+    expect(transport.publish).not.toHaveBeenCalled()
+
+    // Authoritative verified publication satisfies it cleanly.
+    current.now += 1_000
+    await emit(6, { tag: 'v1.27.0', revision: sha, status: 'published', publishedRevision: sha })
+    await waits.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(1)
+    expect(statuses()).toEqual([{ status: 'queued', generation: '8' }])
+    const wake = transport.publish.mock.calls[0]![1]
+    await expect(waits.verify(wake.event_id, route.mate, wake.route_key, false, defaultAttempt)).resolves.toMatchObject({ status: 'verified' })
+  })
 })

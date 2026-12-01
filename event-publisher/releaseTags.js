@@ -19,12 +19,40 @@ export const pendingTagEvidence = {
 
 const releaseReadTimeoutMs = 8000
 const machineCatalogTimeoutMs = 30_000
+const catalogFreshnessMs = 120_000
+const publicationWindowPostMs = 15 * 60_000
+const publicationWorkflow = '.github/workflows/release-production.yml'
 const releasesEndpoint = 'http://127.0.0.1:5281/api/releases'
 const tagPattern = /^v\d+\.\d+\.\d+$/
 export const compareReleaseVersions = (a, b) => a.localeCompare(b, 'en', { numeric: true })
 const isSha = value => typeof value === 'string' && /^[a-f0-9]{40,64}$/.test(value)
 const isPullUrl = url => typeof url === 'string' && /^https:\/\/github\.com\/fortresspower\/cmsandbox\/pull\/[1-9]\d*$/.test(url)
 const verifiedPull = pull => isPullUrl(pull.url) && isSha(pull.mergeSha) && pull.state === 'merged' && pull.freshness === 'fresh'
+const publicationRunsPath = tag => `repos/${tagRepository}/actions/workflows/release-production.yml/runs?event=push&branch=${encodeURIComponent(tag)}&per_page=100`
+
+function publishRunPage(body, tag) {
+  if (!body || !Number.isInteger(body.total_count) || !Array.isArray(body.workflow_runs) ||
+      body.total_count !== body.workflow_runs.length || body.workflow_runs.length > 100) {
+    throw new GitHubReadError('publish-time workflow verification is unavailable')
+  }
+  return body.workflow_runs.map(run => {
+    if (!Number.isSafeInteger(run?.id) || run.id < 1 || typeof run.path !== 'string' ||
+        run.path.split('@')[0] !== publicationWorkflow || run.event !== 'push' ||
+        run.head_branch !== tag || !isSha(run.head_sha) || typeof run.status !== 'string' ||
+        !(run.conclusion === null || typeof run.conclusion === 'string') ||
+        !Number.isFinite(Date.parse(run.created_at)) || !Number.isFinite(Date.parse(run.updated_at))) {
+      throw new GitHubReadError('publish-time workflow run response is unreadable')
+    }
+    return {
+      id: run.id,
+      sha: run.head_sha,
+      status: run.status,
+      conclusion: run.conclusion,
+      createdAt: run.created_at,
+      updatedAt: run.updated_at,
+    }
+  })
+}
 
 function tagPage(rows) {
   if (!Array.isArray(rows) || rows.length > 100 || rows.some(row => typeof row?.name !== 'string' || !isSha(row.commit?.sha))) {
@@ -47,12 +75,15 @@ function exactRelease(data, { tag, sha }, kind) {
     (kind === undefined || record.kind === kind))
 }
 
+function catalogRefs(data) {
+  if (!['fresh', 'partial'].includes(data?.releaseSource?.status) || !Array.isArray(data.releases)) return []
+  return data.releases.filter(record => record?.repository === tagRepository && typeof record.version === 'string' &&
+    tagPattern.test(record.version) && isSha(record.sourceSha))
+}
+
 function conflictsWithInventory(data, latest) {
-  return ['fresh', 'partial'].includes(data?.releaseSource?.status) && Array.isArray(data.releases) &&
-    data.releases.some(record => record?.repository === tagRepository && typeof record.version === 'string' &&
-      tagPattern.test(record.version) && isSha(record.sourceSha) &&
-      (compareReleaseVersions(record.version, latest.tag) > 0 ||
-        record.version === latest.tag && record.sourceSha !== latest.sha))
+  return catalogRefs(data).some(record => compareReleaseVersions(record.version, latest.tag) > 0 ||
+    record.version === latest.tag && record.sourceSha !== latest.sha)
 }
 
 function releaseEvidence(data, target) {
@@ -105,20 +136,98 @@ function releaseEvidence(data, target) {
 const releaseId = `release:${tagRepository}:prod`
 const releaseTagConflictReason = 'release catalog conflicts with the latest tag inventory'
 
-function recordReleaseState(journal, { startedAt, observedAt, latest, reason }, options) {
-  const state = latest && { tag: latest.tag, revision: latest.sha, status: 'tagged' }
+function catalogPublicationError(latest, data, observedAt, movedInJournal) {
+  if (movedInJournal) return 'tag moved; exact release publication cannot be verified'
+  if (!data || !['fresh', 'partial'].includes(data?.releaseSource?.status)) {
+    return 'Tin Star Releases catalog is unavailable'
+  }
+  const catalogMs = Date.parse(data.releaseSource.observedAt)
+  const observedMs = Date.parse(observedAt)
+  if (!Number.isFinite(catalogMs) || catalogMs > observedMs || observedMs - catalogMs >= catalogFreshnessMs) {
+    return 'release catalog observation is stale'
+  }
+  const release = exactRelease(data, latest)
+  if (!release) return 'release record is missing or does not match the tag commit'
+  if (release.kind !== 'production') return 'release is a draft or prerelease'
+  if (release.github?.record !== 'available') return 'release record is unavailable'
+  if (release.github?.targetCommitish !== latest.sha) return 'release target_commitish does not match the tag commit'
+  if (!Number.isFinite(Date.parse(release.github?.publishedAt))) return 'release publication time is unavailable'
+  return null
+}
+
+function verifyPublishedRevision(latest, data, observedAt, movedInJournal, publishRuns, publishRunError) {
+  const catalogError = catalogPublicationError(latest, data, observedAt, movedInJournal)
+  if (catalogError) return { publishedRevision: null, reason: catalogError, evidence: null }
+  if (publishRunError) return { publishedRevision: null, reason: publishRunError, evidence: null }
+  if (!Array.isArray(publishRuns)) return { publishedRevision: null, reason: 'publish-time workflow verification is unavailable', evidence: null }
+  if (publishRuns.length !== 1) {
+    return {
+      publishedRevision: null,
+      reason: publishRuns.length === 0 ? 'no publish-time workflow run proves this release' : 'multiple publish-time workflow runs exist for this tag',
+      evidence: null,
+    }
+  }
+  const run = publishRuns[0]
+  if (run.status !== 'completed' || run.conclusion !== 'success') {
+    return { publishedRevision: null, reason: 'publish-time workflow run has not succeeded', evidence: null }
+  }
+  const release = exactRelease(data, latest, 'production')
+  const publishedMs = Date.parse(release.github.publishedAt)
+  const createdMs = Date.parse(run.createdAt), updatedMs = Date.parse(run.updatedAt)
+  if (publishedMs < createdMs || publishedMs > Math.min(updatedMs, createdMs + publicationWindowPostMs)) {
+    return { publishedRevision: null, reason: 'release publication time does not match the publish-time workflow run', evidence: null }
+  }
+  return {
+    publishedRevision: run.sha,
+    reason: null,
+    evidence: {
+      catalogAt: data.releaseSource.observedAt,
+      publishedAt: release.github.publishedAt,
+      releaseUrl: release.github.url ?? null,
+      targetCommitish: release.github.targetCommitish,
+      runId: run.id,
+      runUrl: `https://github.com/${tagRepository}/actions/runs/${run.id}`,
+      runCreatedAt: run.createdAt,
+    },
+  }
+}
+
+function recordReleaseState(journal, { startedAt, observedAt, latest, publication, reason }, options) {
+  const published = latest && publication?.publishedRevision === latest.sha ? publication : null
+  const state = latest && {
+    tag: latest.tag, revision: latest.sha, status: published ? 'published' : 'tagged',
+    ...(published ? { publishedRevision: published.publishedRevision } : {}),
+  }
   return recordStatePoll(journal, releaseStateSource, { startedAt, observedAt,
-    maxAgeMs: 3 * tagInterval * 1000,
-    partial: latest !== null,
-    reason: reason ?? (latest ? 'exact release publication revision is unverified' : null),
+    maxAgeMs: published ? catalogFreshnessMs : 3 * tagInterval * 1000,
+    partial: latest !== null && !published,
+    reason: reason ?? (latest && !published ? publication?.reason ?? 'exact release publication revision is unverified' : null),
     samples: [{ id: releaseId, topic: 'tinstar.state.release.cmsandbox.prod', state,
-      evidence: { source_reference: { repository: tagRepository, environment: 'prod', tag: latest?.tag, sha: latest?.sha },
-        confidence_basis: latest ? 'GitHub version tag inventory' : 'unknown' } }],
+      ...(published ? { measuredAt: published.evidence.catalogAt } : {}),
+      evidence: {
+        source_reference: {
+          repository: tagRepository, environment: 'prod', tag: latest?.tag, sha: latest?.sha,
+          ...(published ? {
+            target_commitish: published.evidence.targetCommitish,
+            published_at: published.evidence.publishedAt,
+            release_url: published.evidence.releaseUrl,
+            workflow_run_id: published.evidence.runId,
+            workflow_run_url: published.evidence.runUrl,
+            workflow_run_created_at: published.evidence.runCreatedAt,
+            catalog_observed_at: published.evidence.catalogAt,
+          } : {}),
+        },
+        confidence_basis: published
+          ? 'immutable publish-time GitHub Actions tag-push workflow run matching published GitHub Release and unmoved version tag'
+          : latest ? 'GitHub version tag inventory' : 'unknown',
+      } }],
   }, options)
 }
 
 export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fetch, now = () => new Date(), publishState = false } = {}) {
   let pages = []
+  let publishRunTag = null
+  let publishRunCache = null
   async function readRelease(tag, signal, awaitCatalog = false, refreshCatalog = false) {
     try {
       const url = new URL(releasesEndpoint)
@@ -157,7 +266,28 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     }
     if (signal?.aborted) return
     const inventoryAt = now().toISOString()
-    let latest = null, candidateKey, disputed, stateAt
+    let latest = null, candidateKey, disputed
+    let stateStartedAt = inventoryAt
+    let invalidated = false
+    const stateObservedAt = () =>
+      new Date(Math.max(now().getTime(), Date.parse(stateStartedAt) + Number(invalidated))).toISOString()
+    function recordConflict({ tag, sha }, conflictingSha, workflowRunId) {
+      const observedAt = stateObservedAt()
+      journal.recordReleaseTagConflict({ tag, sha, conflictingSha, workflowRunId, observedAt }, () => {
+        const prior = journal.providerFields(releaseStateSource.source_id, releaseId)?.state
+        if (prior?.tag !== tag || prior.status !== 'published') return
+        recordReleaseState(journal, { startedAt: observedAt, observedAt, latest: null,
+          reason: 'tag moved; exact release publication cannot be verified' }, { inTransaction: true })
+        stateStartedAt = observedAt
+        invalidated = true
+      })
+    }
+    function recordCatalogConflicts(data) {
+      for (const { version: tag, sourceSha } of catalogRefs(data)) {
+        const sha = tags.get(tag)
+        if (sha && sourceSha !== sha) recordConflict({ tag, sha }, sourceSha)
+      }
+    }
     const accepted = journal.recordReleaseTags({ startedAt, observedAt: inventoryAt, tags, reason },
       publishState ? candidate => {
         latest = candidate?.missing === 0 ? candidate : null
@@ -165,31 +295,32 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
         disputed = candidateKey && journal.hasReleaseTagConflict(candidateKey)
         const prior = journal.providerFields(releaseStateSource.source_id, releaseId)?.state
         const sameTag = latest && prior?.tag === latest.tag && prior.revision === latest.sha
-        if (!disputed && latest && (!prior || sameTag && prior.status === 'tagged')) return
+        if (!disputed && latest && (!prior || sameTag)) return
         const why = disputed ? releaseTagConflictReason : reason ?? (!latest ? candidate ? 'highest version tag is unconfirmed missing' :
-          'no current release version could be verified' : sameTag ?
-          'exact release publication revision is unverified' : 'latest version tag changed')
+          'no current release version could be verified' : 'latest version tag changed')
         recordReleaseState(journal, { startedAt: inventoryAt, observedAt: inventoryAt, latest: null, reason: why }, { inTransaction: true })
-        stateAt = inventoryAt
+        invalidated = true
       } : undefined)
     const target = journal.nextReleaseTagEvidence(now().toISOString())
     let healthy = accepted && !publishState
+    let data
     if (latest) {
-      const nextStateAt = () => new Date(Math.max(now().getTime(),
-        stateAt ? Date.parse(stateAt) + 1 : Date.parse(inventoryAt))).toISOString()
-      let data = await readRelease(latest.tag, signal, true)
+      data = await readRelease(latest.tag, signal, true)
+      recordCatalogConflicts(data)
       if (signal?.aborted) return
       if (conflictsWithInventory(data, latest)) {
         if (!disputed) {
-          const observedAt = nextStateAt()
+          const observedAt = stateObservedAt()
           journal.markReleaseTagConflict(candidateKey, () => recordReleaseState(journal, {
-            startedAt: stateAt ?? inventoryAt, observedAt, latest: null, reason: releaseTagConflictReason,
+            startedAt: stateStartedAt, observedAt, latest: null, reason: releaseTagConflictReason,
           }, { inTransaction: true }))
-          stateAt = observedAt
+          stateStartedAt = observedAt
+          invalidated = true
           disputed = true
         }
         if (Date.parse(data.releaseSource.observedAt) < Date.parse(inventoryAt)) {
           data = await readRelease(latest.tag, signal, true, true)
+          recordCatalogConflicts(data)
         }
       }
       if (signal?.aborted) return
@@ -198,12 +329,37 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
         journal.clearReleaseTagConflict(candidateKey)
         disputed = false
       }
-      if (!disputed) {
-        healthy = recordReleaseState(journal, { startedAt: stateAt ?? inventoryAt, observedAt: nextStateAt(), latest })
+    }
+    const enrichment = target ? await readRelease(target.tag, signal) : null
+    if (accepted && target) recordCatalogConflicts(enrichment)
+    if (signal?.aborted) return
+    if (latest && !disputed) {
+      const movedInJournal = journal.hasReleaseTagMoved(latest.tag)
+      const precheckAt = stateObservedAt()
+      let publishRuns = null, publishRunError = null
+      if (!catalogPublicationError(latest, data, precheckAt, movedInJournal)) {
+        if (publishRunTag !== latest.tag) {
+          publishRunTag = latest.tag
+          publishRunCache = null
+        }
+        try {
+          const sampledRuns = await reader.sample(publicationRunsPath(latest.tag), publishRunCache,
+            body => publishRunPage(body, latest.tag), signal)
+          publishRunCache = sampledRuns
+          publishRuns = sampledRuns.value
+        } catch (error) {
+          publishRunError = error instanceof GitHubReadError ? error.message : 'publish-time workflow verification is unavailable'
+        }
+        const conflictingRun = publishRuns?.find(run => run.sha !== latest.sha)
+        if (conflictingRun) recordConflict(latest, conflictingRun.sha, conflictingRun.id)
+        if (signal?.aborted) return
       }
+      const observedAt = stateObservedAt()
+      const publication = verifyPublishedRevision(latest, data, observedAt, journal.hasReleaseTagMoved(latest.tag), publishRuns, publishRunError)
+      healthy = recordReleaseState(journal, { startedAt: stateStartedAt, observedAt, latest, publication })
     }
     if (!target) return healthy
-    return finishEvidence(target, await readRelease(target.tag, signal), signal, journal, healthy)
+    return finishEvidence(target, enrichment, signal, journal, healthy)
   }
 
   function finishEvidence(target, data, signal, journal, healthy) {

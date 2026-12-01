@@ -543,3 +543,16 @@ it('refreshes a merged association first observed outside main', async () => {
   }
   expect(read.mock.calls.filter(([path]) => path.includes(`/commits/${first}/pulls`))).toHaveLength(2)
 })
+
+it('projects published release metadata and hides draft targets', async () => {
+  const record = { ...nativeRecord, target_commitish: nativeHead }
+  for (const draft of [false, true]) {
+    const records = [{ ...record, draft, published_at: draft ? null : record.published_at }]
+    const result = await new GithubReleaseReader(nativeFixtureRead({ records }), () => now).get(data())
+    expect(result.releases[0]?.github).toMatchObject({
+      record: 'available',
+      targetCommitish: draft ? null : nativeHead,
+      publishedAt: records[0]!.published_at,
+    })
+  }
+})

@@ -6,6 +6,7 @@ import type { ReleasePull } from './releases'
 export interface NativeReleaseEvidence {
   record: 'available' | 'missing' | 'unknown'
   url: string | null; body: string | null; publishedAt: string | null; snapshotAt: string | null
+  targetCommitish?: string | null
   componentResults: Array<{ component: string; result: string; url: string }>
   runsStatus: 'fresh' | 'unknown'
   runs: Array<{ id: number; name: string; workflow: string; url: string; sha: string; status: string; conclusion: string | null; attempt: number; createdAt: string; updatedAt: string; startedAt: string | null }>

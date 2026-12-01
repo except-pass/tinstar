@@ -435,13 +435,17 @@ export class Journal {
           const id = `github:tag:${tagRepository}:${tag}`
           const prior = baseline.get(id)
           baseline.delete(id)
-          if (prior?.sha === sha && prior.missing < 2) {
-            if (prior.missing) write(id, { ...prior, missing: 0 })
+          if (prior?.sha === sha) {
+            if (prior.missing > 0) {
+              publish(id, releaseTagEvent(id, tag, sha, observedAt, 'tag.ref.changed', 'tag ref changed',
+                { field: 'sha', before: sha, after: sha }, { action: 'restored', push_event_id: prior.push_event_id }))
+              write(id, { ...prior, missing: 0 })
+            }
             continue
           }
           let push_event_id = null
           if (!seed) {
-            const action = !prior ? 'created' : prior.sha === sha ? 'restored' : 'moved'
+            const action = prior ? 'moved' : 'created'
             const change = { field: 'sha', before: prior?.sha ?? null, after: sha }
             push_event_id = `event:github:tag:${tagRepository}:${tag}:${sha}`
             const entry = releaseTagEvent(id, tag, sha, observedAt, 'tag.pushed', 'tag pushed', change,
@@ -510,6 +514,38 @@ export class Journal {
 
   clearReleaseTagConflict(candidate) {
     this.db.prepare('DELETE FROM release_tag_conflicts WHERE candidate = ?').run(candidate)
+  }
+
+  recordReleaseTagConflict({ tag, sha, conflictingSha, workflowRunId, observedAt }, beforeCommit) {
+    const id = `github:tag:${tagRepository}:${tag}`
+    const source = workflowRunId ? 'workflow' : 'catalog'
+    const event_id = `event:${id}:${source}-conflict`
+    const event = releaseTagEvent(id, tag, sha, observedAt, `tag.${source}.conflict`, `tag ${source} SHA conflicts with inventory`,
+      { field: `${source}_sha`, after: conflictingSha },
+      { action: 'moved', ...(workflowRunId ? { workflow_run_id: workflowRunId } : {}) })
+    event.observation = { method: 'comparison', coverage: tagSource.coverage,
+      read_method: workflowRunId ? 'GitHub REST GET workflow runs and tags' : 'loopback GET /api/releases and GitHub REST GET tags' }
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.prepare(insertEvent + ' ON CONFLICT(event_id) DO NOTHING')
+        .run(event_id, tagSource.source_id, tagSource.type, id, JSON.stringify({ ...event, event_id }))
+      beforeCommit()
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  hasReleaseTagMoved(tag) {
+    const id = `github:tag:${tagRepository}:${tag}`
+    return this.db.prepare(`
+      SELECT 1 FROM events
+      WHERE source_id = ? AND subject_id = ?
+        AND json_extract(envelope, '$.event_type') IN ('tag.pushed', 'tag.ref.changed', 'tag.deleted', 'tag.workflow.conflict', 'tag.catalog.conflict')
+        AND json_extract(envelope, '$.evidence.action') IN ('moved', 'deleted', 'restored')
+      LIMIT 1
+    `).get(tagSource.source_id, id) !== undefined
   }
 
   nextReleaseTagEvidence(now) {

@@ -33,7 +33,11 @@ preserving its intended-target/result/native-link rows, snapshot timestamp and
 full Release body. It also reads component workflow names, conclusions, attempts,
 start/update times and direct run links. The newest run per workflow determines
 the activity summary; earlier runs remain available for audit. Operator prose
-outside the generated block never becomes deployment proof.
+outside the generated block never becomes deployment proof. The catalog exposes
+`github.publishedAt` and `github.targetCommitish` as GitHub Release metadata.
+`targetCommitish` is null for drafts and when GitHub supplies no value.
+See [release state](../../event-publisher/state-publishers.md#release-and-deployment)
+for how the event publisher uses those fields.
 
 Changes and source-file scope come from the Git compare between consecutive
 version tags. Effective merged PR identities are read from those commits and

@@ -112,6 +112,31 @@ test('cmsandbox poll baselines existing tags silently, keeps ref transitions and
   equal(fixture.events().filter(event => event.event_type === 'tag.pushed').length, 3)
 })
 
+test('same-SHA return of a seeded tag journals only a ref transition', async t => {
+  const fixture = await setup(t)
+  fixture.register()
+  const tag = row('v1.10.0')
+  let tags = [tag]
+  let enrichmentReads = 0
+  const observe = releaseTagObserver({
+    reader: githubReader({ get: async () => github(tags), now: fixture.now }),
+    now: fixture.now,
+    fetchEndpoint: async () => {
+      enrichmentReads++
+      return new Response(null, { status: 503 })
+    },
+  })
+  await fixture.poll(observe)
+  tags = []
+  await fixture.poll(observe)
+  tags = [tag]
+  await fixture.poll(observe)
+  const [restored] = fixture.events()
+  deepEqual(fixture.events().map(event => event.event_type), ['tag.ref.changed'])
+  equal(restored.evidence.action, 'restored')
+  equal(enrichmentReads, 0)
+})
+
 test('a limited or overlapping inventory cannot establish a baseline or delete tags', async t => {
   const fixture = await setup(t)
   fixture.register()
@@ -192,7 +217,8 @@ eval "run_remote \${@: -1}"
   const [push] = fixture.events()
   equal(push.occurred_at, null)
   equal(push.observed_at, fixture.now().toISOString())
-  equal(fixture.events().length, 1)
+  const conflict = fixture.events().at(-1)
+  deepEqual(fixture.events().map(event => event.event_type), ['tag.pushed', 'tag.catalog.conflict'])
   release.sourceSha = head
   inventoryUnavailable = true
   equal(await fixture.poll(observer), false)
@@ -213,7 +239,7 @@ eval "run_remote \${@: -1}"
     [[4, 'in_progress', 'last_known']])
   fixture.reopen()
   await fixture.poll(observer)
-  deepEqual(fixture.events(), [push, evidence])
+  deepEqual(fixture.events(), [push, conflict, evidence])
 
   associationsComplete = false
   release.membership.status = 'pending'

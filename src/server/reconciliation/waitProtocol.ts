@@ -82,10 +82,20 @@ export function newerWaitState(previous: WaitState | undefined, next: WaitState)
   return next.revision === undefined && watermark !== undefined ? { ...next, revisionWatermark: watermark } : next
 }
 
+const releaseTopic = 'tinstar.state.release.cmsandbox.prod'
+const shaPattern = /^[a-f0-9]{40,64}$/
+
 export function matchesWait(condition: WaitCondition, state: WaitState | undefined, now = Date.now()) {
-  return !!state?.state && state.topic === condition.topic && Date.parse(state.observed_at) <= now &&
-    now < Date.parse(state.fresh_until) && Object.hasOwn(state.state, condition.field) &&
-    state.state[condition.field] === condition.equals
+  if (!state?.state || state.topic !== condition.topic || Date.parse(state.observed_at) > now ||
+      now >= Date.parse(state.fresh_until) || !Object.hasOwn(state.state, condition.field) ||
+      state.state[condition.field] !== condition.equals) return false
+  if (state.topic === releaseTopic && condition.field === 'publishedRevision') {
+    return state.state.status === 'published' &&
+      typeof state.state.publishedRevision === 'string' &&
+      shaPattern.test(state.state.publishedRevision) &&
+      state.state.revision === state.state.publishedRevision
+  }
+  return true
 }
 
 export type JiraEventWait = {

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { entityId } from '../firstmate.js'
+import { githubReader } from '../github.js'
 import { guardianObserver, guardianSource } from '../guardian.js'
 import { readRelayConfig, publishPage } from '../jetstream.js'
 import { jiraStateObserver, jiraStateSource } from '../jira.js'
@@ -233,6 +234,7 @@ test('edited release bodies cannot prove publication and runtime state stays ind
   equal(journal.latestReleaseTag().tag, tag)
   equal(releaseHealth(), 'unavailable')
   equal(stateEvents(journal).at(-1).stateObservation.state, null)
+  equal(journal.hasReleaseTagMoved(tag), false)
   now += 100
   refreshUnavailable = true
   equal(await observe(journal), false)
@@ -623,4 +625,306 @@ test('First Mate recovers legacy terminal evidence and fences legacy Jira identi
   await local(journal)
   deepEqual(latest('finished'), last)
   equal(journal.events().filter(event => event.event_type === 'worker.finished').length, 2)
+})
+
+test('exact release publication verifies from publish-time workflow proof even after body refresh and rejects tag-only, moved, and unverifiable tags', async t => {
+  const { path } = await store(t)
+  let journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources([tagSource, releaseStateSource, productionSource])
+  let now = baseTime
+  const tag = 'v1.26.1'
+  const sha = '5'.repeat(40)
+  const otherSha = '6'.repeat(40)
+  const publishedAt = iso(baseTime - 3_600_000)
+  const runCreatedAt = iso(baseTime - 3_600_000 - 17_000)
+  const runUpdatedAt = iso(baseTime - 3_600_000 + 4_000)
+  const releaseUrl = `https://github.com/${tagRepository}/releases/tag/${tag}`
+  const runUrl = `https://github.com/${tagRepository}/actions/runs/45431717731`
+  const refreshedBody = [
+    '<!-- native-production-release:start -->',
+    `Tag [${tag}](https://github.com/${tagRepository}/tree/${tag}) · selected commit [${sha}](https://github.com/${tagRepository}/commit/${sha})`,
+    `Snapshot: ${iso(baseTime - 600_000)} · [refresh run](https://github.com/${tagRepository}/actions/runs/45441153555)`,
+    '<!-- native-production-release:end -->',
+    '> Warning: Tag moved since this event',
+  ].join('\n')
+
+  let tags = [{ name: tag, commit: { sha } }]
+  let releaseRecord = {
+    repository: tagRepository, version: tag, sourceSha: sha, kind: 'production',
+    github: { record: 'available', url: releaseUrl, body: refreshedBody, publishedAt, targetCommitish: sha, runsStatus: 'fresh' },
+  }
+  let workflowRuns = [{
+    id: 45431717731, path: '.github/workflows/release-production.yml@refs/tags/v1.26.1',
+    html_url: 'https://example.invalid/run', event: 'push', head_branch: tag, head_sha: sha,
+    status: 'completed', conclusion: 'success', created_at: runCreatedAt, updated_at: runUpdatedAt,
+  }]
+  let workflowStatus = 200
+  let runCalls = 0
+  let revalidateRuns = false
+  let catalogAgeMs = 1000
+  let olderCatalogRefs = []
+  let catalogConflictSha
+  let beforeCatalogRefresh
+  let workflowAbort
+
+  const observe = releaseTagObserver({
+    publishState: true,
+    now: () => new Date(now),
+    reader: githubReader({
+      now: () => new Date(now),
+      get: async (endpoint, etag) => {
+        if (endpoint.startsWith(`repos/${tagRepository}/tags`)) {
+          return { status: 200, headers: new Map([['x-ratelimit-remaining', '4000'], ['etag', '"tags"']]), body: JSON.stringify(tags) }
+        }
+        runCalls++
+        workflowAbort?.abort()
+        if (workflowStatus !== 200) return { status: workflowStatus, headers: new Map([['x-ratelimit-remaining', '4000']]), body: '{}' }
+        if (!revalidateRuns && etag === '"runs"') return { status: 304, headers: new Map([['x-ratelimit-remaining', '4000'], ['etag', '"runs"']]), body: '' }
+        return {
+          status: 200,
+          headers: new Map([['x-ratelimit-remaining', '4000'], ['etag', '"runs"']]),
+          body: JSON.stringify({ total_count: workflowRuns.length, workflow_runs: workflowRuns }),
+        }
+      },
+    }),
+    fetchEndpoint: async url => {
+      const refreshing = url.searchParams.has('refreshCatalog')
+      if (refreshing) beforeCatalogRefresh?.()
+      const record = catalogConflictSha && !refreshing ? { ...releaseRecord, sourceSha: catalogConflictSha } : releaseRecord
+      return Response.json({
+        ok: true,
+        data: {
+          releaseSource: { status: 'fresh', observedAt: iso(now - catalogAgeMs) },
+          releases: record ? [record, ...olderCatalogRefs] : olderCatalogRefs,
+        },
+      })
+    },
+  })
+
+  const releaseSource = () => journal.sources().find(source => source.source_id === releaseStateSource.source_id)
+  const latestReleaseState = () => stateEvents(journal).findLast(event => event.stateObservation.topic === 'tinstar.state.release.cmsandbox.prod').stateObservation
+
+  equal(await observe(journal), true)
+  equal(releaseSource().health, 'ok')
+  equal(releaseSource().reason, null)
+  deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'published', publishedRevision: sha })
+  equal(latestReleaseState().evidence.source_reference.workflow_run_id, 45431717731)
+  equal(latestReleaseState().evidence.source_reference.workflow_run_url, runUrl)
+  equal(latestReleaseState().fresh_until, iso(now - catalogAgeMs + 120_000))
+
+  // Conditional GET 304 reconfirms publication on subsequent polls without invalidation.
+  now += 90_000
+  equal(await observe(journal), true)
+  equal(runCalls, 2)
+  deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'published', publishedRevision: sha })
+
+  for (const time of [iso(Date.parse(runCreatedAt) - 1), iso(Date.parse(runUpdatedAt) + 1)]) {
+    now += 90_000
+    releaseRecord.github.publishedAt = time
+    equal(await observe(journal), false)
+    match(releaseSource().reason, /publication time/)
+    deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'tagged' })
+  }
+  now += 90_000
+  releaseRecord.github.publishedAt = runCreatedAt
+  equal(await observe(journal), true)
+  deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'published', publishedRevision: sha })
+  releaseRecord.github.publishedAt = publishedAt
+
+  const [pushRun] = workflowRuns
+  revalidateRuns = true
+  for (const changes of [{ event: 'workflow_run' }, { event: 'workflow_dispatch' }, { head_branch: 'main' }]) {
+    workflowRuns = [{ ...pushRun, ...changes }]
+    now += 90_000
+    equal(await observe(journal), false)
+    match(releaseSource().reason, /workflow run response is unreadable/)
+    deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'tagged' })
+  }
+  workflowRuns = [pushRun]
+  revalidateRuns = false
+  now += 90_000
+  equal(await observe(journal), true)
+
+  // Runtime state remains independent of release publication.
+  const runtimeObserver = productionObserver({ snapshotFile: '/configured/readback.json', components: ['api'] }, {
+    readSnapshot: async () => JSON.stringify({
+      schema: 'cmsandbox.release.prod-snapshot', schema_version: 1, mode: 'live', captured_at: iso(now),
+      components: { api: { status: 'observed', artifact_digest: `sha256:${'c'.repeat(64)}`, drift: [], drift_gaps: [],
+        task_definition: 'arn:aws:ecs:us-east-1:000000000000:task-definition/example:9' } },
+    }),
+    now: () => new Date(now),
+  })
+  await runtimeObserver(journal)
+  equal(stateEvents(journal).at(-1).stateObservation.topic, 'tinstar.state.deployment.cmsandbox.prod.api')
+  deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'published', publishedRevision: sha })
+
+  // Branch target_commitish cannot satisfy exact publication.
+  now += 90_000
+  releaseRecord = { ...releaseRecord, github: { ...releaseRecord.github, targetCommitish: 'main' } }
+  equal(await observe(journal), false)
+  equal(releaseSource().health, 'partial')
+  match(releaseSource().reason, /target_commitish/)
+  deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'tagged' })
+
+  // Draft/prerelease, missing release, and stale catalog cannot satisfy exact publication.
+  now += 90_000
+  releaseRecord = { ...releaseRecord, kind: 'candidate', github: { ...releaseRecord.github, targetCommitish: sha } }
+  equal(await observe(journal), false)
+  match(releaseSource().reason, /draft or prerelease/)
+  equal(latestReleaseState().state.publishedRevision, undefined)
+
+  now += 90_000
+  releaseRecord = null
+  equal(await observe(journal), false)
+  match(releaseSource().reason, /missing/)
+  equal(latestReleaseState().state.publishedRevision, undefined)
+
+  // Unavailable Actions proof exposes partial coverage and reason.
+  now += 90_000
+  releaseRecord = {
+    repository: tagRepository, version: tag, sourceSha: sha, kind: 'production',
+    github: { record: 'available', url: releaseUrl, body: refreshedBody, publishedAt, targetCommitish: sha },
+  }
+  workflowStatus = 503
+  equal(await observe(journal), false)
+  equal(releaseSource().health, 'partial')
+  match(releaseSource().reason, /503/)
+  equal(latestReleaseState().state.publishedRevision, undefined)
+
+  // Stale catalog cannot verify publication.
+  now += 90_000
+  workflowStatus = 200
+  catalogAgeMs = 130_000
+  equal(await observe(journal), false)
+  match(releaseSource().reason, /stale/)
+  equal(latestReleaseState().state.publishedRevision, undefined)
+  catalogAgeMs = 0
+
+  // Moving the tag in the journal or across workflow runs permanently prevents verification for that tag.
+  now += 90_000
+  tags = [{ name: tag, commit: { sha: otherSha } }]
+  releaseRecord = {
+    repository: tagRepository, version: tag, sourceSha: otherSha, kind: 'production',
+    github: { record: 'available', url: releaseUrl, body: refreshedBody, publishedAt, targetCommitish: otherSha },
+  }
+  workflowRuns = [{
+    id: 45431717732, path: '.github/workflows/release-production.yml@refs/tags/v1.26.1',
+    html_url: runUrl, event: 'push', head_branch: tag, head_sha: otherSha,
+    status: 'completed', conclusion: 'success', created_at: runCreatedAt, updated_at: runUpdatedAt,
+  }]
+  equal(await observe(journal), false)
+  equal(releaseSource().health, 'partial')
+  match(releaseSource().reason, /tag moved/)
+  deepEqual(latestReleaseState().state, { tag, revision: otherSha, status: 'tagged' })
+
+  // Even a fresh tag with multiple workflow SHAs in Actions is rejected as moved.
+  now += 90_000
+  const nextTag = 'v1.27.0'
+  tags = [{ name: tag, commit: { sha: otherSha } }, { name: nextTag, commit: { sha: otherSha } }]
+  releaseRecord = {
+    repository: tagRepository, version: nextTag, sourceSha: otherSha, kind: 'production',
+    github: { record: 'available', url: `https://github.com/${tagRepository}/releases/tag/${nextTag}`,
+      body: refreshedBody, publishedAt, targetCommitish: otherSha },
+  }
+  workflowRuns = [
+    { id: 101, path: '.github/workflows/release-production.yml', event: 'push', head_branch: nextTag, head_sha: sha,
+      status: 'completed', conclusion: 'success', created_at: runCreatedAt, updated_at: runUpdatedAt },
+    { id: 102, path: '.github/workflows/release-production.yml', event: 'push', head_branch: nextTag, head_sha: otherSha,
+      status: 'completed', conclusion: 'success', created_at: runCreatedAt, updated_at: runUpdatedAt },
+  ]
+  equal(await observe(journal), false)
+  match(releaseSource().reason, /tag moved/)
+  deepEqual(latestReleaseState().state, { tag: nextTag, revision: otherSha, status: 'tagged' })
+
+  workflowRuns = [workflowRuns[1]]
+  revalidateRuns = true
+  journal.close()
+  journal = new Journal(path)
+  equal(journal.hasReleaseTagMoved(nextTag), true)
+  now += 90_000
+  equal(await observe(journal), false)
+  deepEqual(latestReleaseState().state, { tag: nextTag, revision: otherSha, status: 'tagged' })
+
+  revalidateRuns = false
+  const restoredTag = 'v1.28.0'
+  const restored = { name: restoredTag, commit: { sha } }
+  tags = [restored]
+  releaseRecord = {
+    repository: tagRepository, version: restoredTag, sourceSha: sha, tagFreshness: 'fresh', kind: 'production',
+    github: { record: 'available', publishedAt, targetCommitish: sha },
+  }
+  workflowRuns = [{ ...pushRun, head_branch: restoredTag }]
+  now += 90_000
+  equal(await observe(journal), true)
+  deepEqual(latestReleaseState().state, { tag: restoredTag, revision: sha, status: 'published', publishedRevision: sha })
+
+  tags = []
+  now += 90_000
+  equal(await observe(journal), false)
+  tags = [restored]
+  now += 90_000
+  equal(await observe(journal), false)
+  equal(journal.hasReleaseTagMoved(restoredTag), true)
+  match(releaseSource().reason, /tag moved/)
+  deepEqual(latestReleaseState().state, { tag: restoredTag, revision: sha, status: 'tagged' })
+
+  const catalogTag = 'v1.29.0'
+  tags = [{ name: catalogTag, commit: { sha } }]
+  releaseRecord = { ...releaseRecord, version: catalogTag }
+  workflowRuns = [{ ...pushRun, head_branch: catalogTag }]
+  now += 90_000
+  equal(await observe(journal), true)
+  catalogConflictSha = otherSha
+  catalogAgeMs = 500
+  let stateAtRefresh
+  beforeCatalogRefresh = () => {
+    stateAtRefresh = { moved: journal.hasReleaseTagMoved(catalogTag), state: latestReleaseState().state }
+  }
+  now += 90_000
+  equal(await observe(journal), false)
+  deepEqual(stateAtRefresh, { moved: true, state: null })
+  deepEqual(latestReleaseState().state, { tag: catalogTag, revision: sha, status: 'tagged' })
+
+  const highestTag = 'v1.29.2'
+  const olderTag = 'v1.29.1'
+  tags = [highestTag, olderTag].map(name => ({ name, commit: { sha } }))
+  releaseRecord = { ...releaseRecord, version: highestTag }
+  workflowRuns = [{ ...pushRun, head_branch: highestTag }]
+  catalogConflictSha = undefined
+  beforeCatalogRefresh = undefined
+  olderCatalogRefs = [{ repository: tagRepository, version: olderTag, sourceSha: otherSha }]
+  now += 90_000
+  equal(await observe(journal), true)
+  equal(journal.hasReleaseTagMoved(highestTag), false)
+  equal(journal.hasReleaseTagMoved(olderTag), true)
+
+  olderCatalogRefs = []
+  tags = [tags[1]]
+  releaseRecord = { ...releaseRecord, version: olderTag }
+  workflowRuns = [{ ...pushRun, head_branch: olderTag }]
+  now += 90_000
+  equal(await observe(journal), false)
+  now += 90_000
+  equal(await observe(journal), false)
+  deepEqual(latestReleaseState().state, { tag: olderTag, revision: sha, status: 'tagged' })
+
+  const workflowTag = 'v1.30.0'
+  tags = [{ name: workflowTag, commit: { sha } }]
+  releaseRecord = { ...releaseRecord, version: workflowTag }
+  workflowRuns = [{ ...pushRun, head_branch: workflowTag }]
+  catalogConflictSha = undefined
+  beforeCatalogRefresh = undefined
+  now += 90_000
+  equal(await observe(journal), true)
+
+  now += 90_000
+  workflowRuns.push({ ...workflowRuns[0], id: 103, head_sha: otherSha })
+  revalidateRuns = true
+  workflowAbort = new AbortController()
+  await observe(journal, workflowAbort.signal)
+  journal.close()
+  journal = new Journal(path)
+  equal(journal.hasReleaseTagMoved(workflowTag), true)
+  equal(latestReleaseState().state, null)
 })

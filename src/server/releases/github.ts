@@ -11,7 +11,7 @@ const actionsTtl = 60_000
 const actionsInterval = (open: boolean | undefined) => open ? actionsTtl : catalogTtl
 const sha = z.string().regex(/^[a-f0-9]{40,64}$/)
 const tagSchema = z.object({ name: z.string(), commit: z.object({ sha }) })
-const recordSchema = z.object({ tag_name: z.string(), html_url: z.string(), body: z.string().nullable(), published_at: z.string().nullable(), draft: z.boolean(), prerelease: z.boolean().default(false) })
+const recordSchema = z.object({ tag_name: z.string(), html_url: z.string(), body: z.string().nullable(), published_at: z.string().nullable(), target_commitish: z.string().optional(), draft: z.boolean(), prerelease: z.boolean().default(false) })
 const runSchema = z.object({ id: z.number(), name: z.string(), path: z.string(), html_url: z.string(), head_sha: sha, head_branch: z.string().nullable(), event: z.string(), status: z.string(), conclusion: z.string().nullable(), run_attempt: z.number(), created_at: z.string(), updated_at: z.string(), run_started_at: z.string().nullable().optional() })
 const version = (name: string) => /^v\d+\.\d+\.\d+$/.test(name)
 const compareTags = (a: { name: string }, b: { name: string }) => {
@@ -238,7 +238,7 @@ export class GithubReleaseReader {
           evidenceUrl: record?.html_url ?? `https://github.com/${repository}/tree/${tag.name}`,
           membership: range?.membership ?? previous?.membership ?? { status: 'pending', baseline: null, baselineSha: null, observedAt: null, reason: 'Git release comparison pending; Changes are unknown.' },
           pulls: range ? [...range.pulls.values()] : previous?.pulls ?? [], gaps,
-          github: { record: record ? 'available' : recordsKnown ? 'missing' : 'unknown', url: record?.html_url ?? null, body: record?.body ?? null, publishedAt: record?.published_at ?? null, ...summary, runs: [], runsStatus: 'unknown' },
+          github: { record: record ? 'available' : recordsKnown ? 'missing' : 'unknown', url: record?.html_url ?? null, body: record?.body ?? null, publishedAt: record?.published_at ?? null, targetCommitish: record?.draft ? null : record?.target_commitish ?? null, ...summary, runs: [], runsStatus: 'unknown' },
         }
       })
       if (tags[0] && mainSha !== tags[0].commit.sha) {
@@ -251,7 +251,7 @@ export class GithubReleaseReader {
           membership: range ? { ...range.membership } : previous?.membership ?? { status: mainSha ? 'pending' : 'unknown', baseline: baseline.name, baselineSha: baseline.commit.sha, observedAt: null, reason: mainSha ? 'Reading untagged main changes.' : 'Main HEAD unavailable; untagged changes are unknown.' },
           pulls: range ? [...range.pulls.values()] : previous?.pulls ?? [],
           gaps: [`Main work since ${baseline.name} has no version tag; it is not a released version.`],
-          github: { record: 'missing', url: null, body: null, publishedAt: null, snapshotAt: null, componentResults: [], runs: [], runsStatus: 'unknown' },
+          github: { record: 'missing', url: null, body: null, publishedAt: null, targetCommitish: null, snapshotAt: null, componentResults: [], runs: [], runsStatus: 'unknown' },
         })
       }
       return { releases, observedAt, status: warnings.length ? 'partial' as const : 'fresh' as const, warnings: [...warnings] }
