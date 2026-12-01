@@ -1407,16 +1407,21 @@ it.each(['drawer', 'MCP', 'Desk'])('omits a Jira review evicted during and after
   }
 }, 10_000)
 
-it('rejects a delayed positive readmission after the owner census confirms another move', async () => {
+it.each(['another move', 'a card denial'])('rejects a delayed positive readmission after %s', async reason => {
   const f = await fixture()
   const jira = f.jira()
   const review = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Ready for Review' } })
+  const kept = f.make('61002', 'WORK-2', config.projectId, { status: { name: 'Ready for Review' } })
   f.issues.set(review.id, review)
+  f.issues.set(kept.id, kept)
   f.search.indexed.set(review.id, { ...review.fields })
   const cardId = `jira:${new URL(config.url).hostname}:${config.projectId}:${review.id}`
   review.fields.project = { id: '10002' }
   expect(await jira.get(cardId, false)).toMatchObject({ outcome: 'unavailable' })
   review.fields.project = { id: config.projectId }
+  if (reason === 'a card denial') {
+    expect((await jira.observation.get(true)).data?.cards.map(card => card.id)).toContain(cardId)
+  }
   let entered!: () => void, resume!: () => void
   const started = new Promise<void>(resolve => { entered = resolve })
   const release = new Promise<void>(resolve => { resume = resolve })
@@ -1430,12 +1435,59 @@ it('rejects a delayed positive readmission after the owner census confirms anoth
   const board = jira.observation.get(true)
   try {
     await started
-    review.fields.project = { id: '10002' }
-    expect((await jira.ownerRequests.get(true)).data).toEqual([])
+    if (reason === 'a card denial') f.search.deniedRead = `issue/${review.id}`
+    else review.fields.project = { id: '10002' }
+    expect((await jira.ownerRequests.get(true)).data?.map(issue => issue.key)).toEqual([kept.key])
+    if (reason === 'a card denial') {
+      expect(jira.observation.peek()).toMatchObject({ coverage: 'complete', data: { cards: [
+        expect.objectContaining({ url: `${config.url}/browse/${kept.key}` }),
+      ] } })
+    }
   } finally {
     resume()
   }
-  expect(await board).toMatchObject({ coverage: 'complete', data: { cards: [] } })
+  expect(await board).toMatchObject({ coverage: 'complete', data: { cards: [
+    expect.objectContaining({ url: `${config.url}/browse/${kept.key}` }),
+  ] } })
+})
+
+it('reports a saved Jira review transition without caching an evicted readback', async () => {
+  const f = await fixture()
+  const { sources } = await f.connect()
+  const jira = sources.jiraWork!
+  const owner = new IncomingMessage(new Socket())
+  sources.authorizePulls = async request => request === owner
+  const review = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'In Progress' },
+    [config.fields.owner]: { value: 'Avery' } })
+  const kept = f.make('61002', 'WORK-2', config.projectId, { status: { name: 'Ready for Review' } })
+  for (const issue of [review, kept]) f.issues.set(issue.id, issue)
+  const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${review.id}`
+  const expected = { complete: true, items: [expect.objectContaining({ cardUrl: `${config.url}/browse/${kept.key}` })] }
+  expect((await sources.reviews(true, owner)).reviews).toMatchObject(expected)
+  const scoped = jira.observationFor({ owner: 'Avery', statuses: ['Ready for Review'] })
+  await scoped.get(true)
+  let entered!: () => void, resume!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const release = new Promise<void>(resolve => { resume = resolve })
+  f.holdIssueRead(async (id, result) => {
+    if (id !== review.id || !review.comments.length) return result
+    f.holdIssueRead(undefined)
+    entered()
+    await release
+    return result
+  })
+  const write = jira.transition({ card_id, operation_id: 'review-move', verb: 'Submit for Review',
+    evidence: 'The sample is ready.' }, 'Firstmate')
+  try {
+    await started
+    review.fields.project = { id: '10002' }
+    expect(await jira.get(card_id, false)).toMatchObject({ outcome: 'unavailable' })
+  } finally {
+    resume()
+  }
+  expect(await write).toMatchObject({ outcome: 'saved', card: { status: 'Ready for Review' } })
+  expect((await sources.reviews(false, owner)).reviews).toMatchObject(expected)
+  expect(scoped.peek()).toMatchObject({ coverage: 'complete', data: { cards: [] } })
 })
 
 it('leaves native Jira pickup and Waiting For cards in their work views', async () => {

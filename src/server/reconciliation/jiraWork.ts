@@ -524,6 +524,7 @@ export class JiraWork extends JiraClient {
       return raw
     } catch (error) {
       if (revision !== this.accessRevision) throw error
+      if (error instanceof JiraWriteError && error.status === 403) this.evictIssue(id, true)
     }
   }
 
@@ -1248,6 +1249,7 @@ export class JiraWork extends JiraClient {
       // conflicting primaries or overwrite an answer derived from the same read.
       unlock = await acquireLock(join(this.root, 'jira-work-writes.lock'))
       const revision = this.accessRevision
+      const evictionRevision = this.issueEvictionRevision
       const prior = await this.receipts.get(key)
       if (prior && prior.input !== verb) throw new JiraWorkInputError('Operation ID was used for another operation kind')
       const outcome = prior?.jiraWork?.outcome
@@ -1292,6 +1294,8 @@ export class JiraWork extends JiraClient {
             await this.receipts.putJiraWork(key, verb, true, { outcome: 'saved', card_id: issue.id, ...(warning ? { message: warning } : {}) })
             if (revision !== this.accessRevision) throw new JiraWorkUnconfirmed('Jira access changed during the operation')
           }
+          const result = { ...this.saved(issue, dispatched), ...(warning ? { message: warning } : {}) }
+          if (this.issueEvictedSince(card.id, evictionRevision)) return result
           if (this.confirmed.size >= 100) this.confirmed.delete(this.confirmed.keys().next().value!)
           this.confirmed.set(card.id, { card, until: Date.now() + 120_000 })
           const eviction = this.issueEvictions.get(card.id)
@@ -1307,7 +1311,7 @@ export class JiraWork extends JiraClient {
           for (const { scope, observation } of this.scoped.values()) {
             update(observation, scopeMatches(card, scope) ? card : undefined)
           }
-          return { ...this.saved(issue, dispatched), ...(warning ? { message: warning } : {}) }
+          return result
         },
       })
     } catch (error) {
