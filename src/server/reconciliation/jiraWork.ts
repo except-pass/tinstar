@@ -859,7 +859,9 @@ export class JiraWork extends JiraClient {
       let hold: string | undefined
       if (receipt) {
         const history = await this.statusHistory(issue.id, receipt.history, undefined, receipt.author, super.request.bind(this)).catch(() => undefined)
-        const change = history?.changes.find(change => isFollowOnQueue(change, receipt))
+        const change = history && (issue.status === 'Queued'
+          ? followOnQueueCycle(history.changes, receipt)
+          : history.changes.find(change => isFollowOnQueue(change, receipt)))
         if (change) followOn = this.publicFollowOn(receipt, change)
         if (!history) hold = 'Jira could not confirm the prior automatic Queue history'
         else if (issue.status === 'To Do' && this.sameFollowOnEpisode(receipt, prerequisite)) {
