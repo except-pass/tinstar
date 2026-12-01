@@ -84,8 +84,9 @@ return `Decision Questions` with the
 Use exact `get_work` for the ticket's Decision field, including recorded
 answers, in `decision_text` and, when parsing succeeds, `decision_questions`.
 Readback can show Jira link destinations alongside their labels. Tin Star
-redacts credentials from those destinations and uses the canonical field text
-when link expansion would invalidate the Decision structure.
+redacts credentials from those destinations, including credentials in nested
+HTTP(S) redirect URLs, and uses the canonical field text when link expansion
+would invalidate the Decision structure.
 
 Require fresh, complete `coverage.intentions` before pickup. The verdict
 includes the configured work sources. An unread Jira result page, incomplete
