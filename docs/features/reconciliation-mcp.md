@@ -59,12 +59,16 @@ Load the shared token from the client's secret store.
 }
 ```
 
-Tin Star uses the exact label for attribution and Owner matching. The header
-is a caller-supplied label. Anyone with the shared installation token can
-choose a label. Missing and unlisted labels receive the standard installation-token
-catalog, so share the token only with clients trusted for that catalog.
+The shared installation token grants access to the standard MCP catalog. A
+request with a missing or unlisted `X-Tinstar-Caller` label receives that catalog.
+Share the token only with clients trusted to use the standard catalog.
 
-A configured mate label selects three Tin Star work tools:
+A configured mate label selects the mate policy so clients can attribute work
+and avoid accidental edits outside that policy. `X-Tinstar-Caller` carries a
+self-reported label that any holder of the shared token can choose. Tin Star
+uses the label for attribution and Owner matching.
+
+The mate policy exposes three Tin Star work tools:
 
 - `get_work` reads a known card in the configured Jira project by immutable ID.
 - `update_work` accepts `kind: "jira_edit"`, the card ID and an operation ID.
@@ -252,7 +256,7 @@ If a thread loses its token, record the failure. Restart/eviction yields unknown
 by design; do not restart the backend between the live continuity calls.
 Durable claims use the separate [session-scoped card lease contract](#session-scoped-card-leases).
 
-The table describes the installation-token catalog. See [Tin Star work tools for mates](#tin-star-work-tools-for-mates) for the restricted catalog.
+The table describes the standard catalog. See [Tin Star work tools for mates](#tin-star-work-tools-for-mates) for the catalog selected by a configured mate label.
 
 | Tool | Result |
 | --- | --- |
