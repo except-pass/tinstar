@@ -271,21 +271,22 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     let invalidated = false
     const stateObservedAt = () =>
       new Date(Math.max(now().getTime(), Date.parse(stateStartedAt) + Number(invalidated))).toISOString()
-    function recordConflict(conflictingSha, workflowRunId) {
+    function recordConflict({ tag, sha }, conflictingSha, workflowRunId) {
       const observedAt = stateObservedAt()
-      journal.recordReleaseTagConflict({ tag: latest.tag, sha: latest.sha, conflictingSha, workflowRunId, observedAt }, () => {
+      journal.recordReleaseTagConflict({ tag, sha, conflictingSha, workflowRunId, observedAt }, () => {
         const prior = journal.providerFields(releaseStateSource.source_id, releaseId)?.state
-        if (prior?.tag !== latest.tag || prior.status !== 'published') return
+        if (prior?.tag !== tag || prior.status !== 'published') return
         recordReleaseState(journal, { startedAt: observedAt, observedAt, latest: null,
           reason: 'tag moved; exact release publication cannot be verified' }, { inTransaction: true })
         stateStartedAt = observedAt
         invalidated = true
       })
     }
-    function recordCatalogConflict(data) {
-      const conflicting = catalogRefs(data).find(record => record.version === latest.tag && record.sourceSha !== latest.sha)
-      if (conflicting) recordConflict(conflicting.sourceSha)
-      return !!conflicting
+    function recordCatalogConflicts(data) {
+      for (const { version: tag, sourceSha } of catalogRefs(data)) {
+        const sha = tags.get(tag)
+        if (sha && sourceSha !== sha) recordConflict({ tag, sha }, sourceSha)
+      }
     }
     const accepted = journal.recordReleaseTags({ startedAt, observedAt: inventoryAt, tags, reason },
       publishState ? candidate => {
@@ -302,9 +303,10 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       } : undefined)
     const target = journal.nextReleaseTagEvidence(now().toISOString())
     let healthy = accepted && !publishState
+    let data
     if (latest) {
-      let data = await readRelease(latest.tag, signal, true)
-      recordCatalogConflict(data)
+      data = await readRelease(latest.tag, signal, true)
+      recordCatalogConflicts(data)
       if (signal?.aborted) return
       if (conflictsWithInventory(data, latest)) {
         if (!disputed) {
@@ -318,7 +320,7 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
         }
         if (Date.parse(data.releaseSource.observedAt) < Date.parse(inventoryAt)) {
           data = await readRelease(latest.tag, signal, true, true)
-          recordCatalogConflict(data)
+          recordCatalogConflicts(data)
         }
       }
       if (signal?.aborted) return
@@ -327,38 +329,37 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
         journal.clearReleaseTagConflict(candidateKey)
         disputed = false
       }
-      if (!disputed) {
-        const movedInJournal = journal.hasReleaseTagMoved(latest.tag)
-        const precheckAt = stateObservedAt()
-        let publishRuns = null, publishRunError = null
-        if (!catalogPublicationError(latest, data, precheckAt, movedInJournal)) {
-          if (publishRunTag !== latest.tag) {
-            publishRunTag = latest.tag
-            publishRunCache = null
-          }
-          try {
-            const sampledRuns = await reader.sample(publicationRunsPath(latest.tag), publishRunCache,
-              body => publishRunPage(body, latest.tag), signal)
-            publishRunCache = sampledRuns
-            publishRuns = sampledRuns.value
-          } catch (error) {
-            publishRunError = error instanceof GitHubReadError ? error.message : 'publish-time workflow verification is unavailable'
-          }
-          const conflictingRun = publishRuns?.find(run => run.sha !== latest.sha)
-          if (conflictingRun) recordConflict(conflictingRun.sha, conflictingRun.id)
-          if (signal?.aborted) return
+    }
+    const enrichment = target ? await readRelease(target.tag, signal) : null
+    if (accepted && target) recordCatalogConflicts(enrichment)
+    if (signal?.aborted) return
+    if (latest && !disputed) {
+      const movedInJournal = journal.hasReleaseTagMoved(latest.tag)
+      const precheckAt = stateObservedAt()
+      let publishRuns = null, publishRunError = null
+      if (!catalogPublicationError(latest, data, precheckAt, movedInJournal)) {
+        if (publishRunTag !== latest.tag) {
+          publishRunTag = latest.tag
+          publishRunCache = null
         }
-        const observedAt = stateObservedAt()
-        const publication = verifyPublishedRevision(latest, data, observedAt, journal.hasReleaseTagMoved(latest.tag), publishRuns, publishRunError)
-        healthy = recordReleaseState(journal, { startedAt: stateStartedAt, observedAt, latest, publication })
-        stateStartedAt = observedAt
-        invalidated = true
+        try {
+          const sampledRuns = await reader.sample(publicationRunsPath(latest.tag), publishRunCache,
+            body => publishRunPage(body, latest.tag), signal)
+          publishRunCache = sampledRuns
+          publishRuns = sampledRuns.value
+        } catch (error) {
+          publishRunError = error instanceof GitHubReadError ? error.message : 'publish-time workflow verification is unavailable'
+        }
+        const conflictingRun = publishRuns?.find(run => run.sha !== latest.sha)
+        if (conflictingRun) recordConflict(latest, conflictingRun.sha, conflictingRun.id)
+        if (signal?.aborted) return
       }
+      const observedAt = stateObservedAt()
+      const publication = verifyPublishedRevision(latest, data, observedAt, journal.hasReleaseTagMoved(latest.tag), publishRuns, publishRunError)
+      healthy = recordReleaseState(journal, { startedAt: stateStartedAt, observedAt, latest, publication })
     }
     if (!target) return healthy
-    const data = await readRelease(target.tag, signal)
-    if (latest && recordCatalogConflict(data)) healthy = false
-    return finishEvidence(target, data, signal, journal, healthy)
+    return finishEvidence(target, enrichment, signal, journal, healthy)
   }
 
   function finishEvidence(target, data, signal, journal, healthy) {

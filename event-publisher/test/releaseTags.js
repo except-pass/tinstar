@@ -217,7 +217,8 @@ eval "run_remote \${@: -1}"
   const [push] = fixture.events()
   equal(push.occurred_at, null)
   equal(push.observed_at, fixture.now().toISOString())
-  equal(fixture.events().length, 1)
+  const conflict = fixture.events().at(-1)
+  deepEqual(fixture.events().map(event => event.event_type), ['tag.pushed', 'tag.catalog.conflict'])
   release.sourceSha = head
   inventoryUnavailable = true
   equal(await fixture.poll(observer), false)
@@ -238,7 +239,7 @@ eval "run_remote \${@: -1}"
     [[4, 'in_progress', 'last_known']])
   fixture.reopen()
   await fixture.poll(observer)
-  deepEqual(fixture.events(), [push, evidence])
+  deepEqual(fixture.events(), [push, conflict, evidence])
 
   associationsComplete = false
   release.membership.status = 'pending'

@@ -663,6 +663,7 @@ test('exact release publication verifies from publish-time workflow proof even a
   let runCalls = 0
   let revalidateRuns = false
   let catalogAgeMs = 1000
+  let olderCatalogRefs = []
   let catalogConflictSha
   let beforeCatalogRefresh
   let workflowAbort
@@ -695,7 +696,7 @@ test('exact release publication verifies from publish-time workflow proof even a
         ok: true,
         data: {
           releaseSource: { status: 'fresh', observedAt: iso(now - catalogAgeMs) },
-          releases: record ? [record] : [],
+          releases: record ? [record, ...olderCatalogRefs] : olderCatalogRefs,
         },
       })
     },
@@ -884,6 +885,29 @@ test('exact release publication verifies from publish-time workflow proof even a
   equal(await observe(journal), false)
   deepEqual(stateAtRefresh, { moved: true, state: null })
   deepEqual(latestReleaseState().state, { tag: catalogTag, revision: sha, status: 'tagged' })
+
+  const highestTag = 'v1.29.2'
+  const olderTag = 'v1.29.1'
+  tags = [highestTag, olderTag].map(name => ({ name, commit: { sha } }))
+  releaseRecord = { ...releaseRecord, version: highestTag }
+  workflowRuns = [{ ...pushRun, head_branch: highestTag }]
+  catalogConflictSha = undefined
+  beforeCatalogRefresh = undefined
+  olderCatalogRefs = [{ repository: tagRepository, version: olderTag, sourceSha: otherSha }]
+  now += 90_000
+  equal(await observe(journal), true)
+  equal(journal.hasReleaseTagMoved(highestTag), false)
+  equal(journal.hasReleaseTagMoved(olderTag), true)
+
+  olderCatalogRefs = []
+  tags = [tags[1]]
+  releaseRecord = { ...releaseRecord, version: olderTag }
+  workflowRuns = [{ ...pushRun, head_branch: olderTag }]
+  now += 90_000
+  equal(await observe(journal), false)
+  now += 90_000
+  equal(await observe(journal), false)
+  deepEqual(latestReleaseState().state, { tag: olderTag, revision: sha, status: 'tagged' })
 
   const workflowTag = 'v1.30.0'
   tags = [{ name: workflowTag, commit: { sha } }]
