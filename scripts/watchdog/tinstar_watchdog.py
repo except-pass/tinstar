@@ -1895,7 +1895,8 @@ def evaluate_once(
 ) -> dict:
     persistence = float(config.get("persistence_seconds", DEFAULT_PERSISTENCE_SECONDS))
     budget, alert_reserve, persistence_reserve = _pass_budget(config)
-    alert_deadline = time.monotonic() + budget - persistence_reserve
+    pass_started = time.monotonic()
+    alert_deadline = pass_started + budget - persistence_reserve
     probe_deadline = alert_deadline - alert_reserve
     prior_incidents = state.get("incidents", {})
     def read_credential(spec, deadline=probe_deadline):
@@ -1909,7 +1910,7 @@ def evaluate_once(
         ("clawson_pickup", lambda c: check_clawson_pickup(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
         ("mate_connectivity", lambda c: check_mate_connectivity(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
         ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline, prior_incidents=prior_incidents, routing_homes=routing_homes)),
-        ("ci_provider_capacity", lambda c: check_ci_provider_capacity(c, now, cmd_fn=cmd_fn, deadline=probe_deadline)),
+        ("ci_provider_capacity", lambda c, observed_at=now: check_ci_provider_capacity(c, observed_at, cmd_fn=cmd_fn, deadline=probe_deadline)),
     ]
 
     all_findings: list[dict] = []
@@ -1937,7 +1938,11 @@ def evaluate_once(
                 if delay > 0 and cmd_fn is run_cmd:
                     sleep_fn(remaining_timeout(delay, probe_deadline))
                 remaining_timeout(1.0, probe_deadline)
-                after = fn(c_cfg)
+                if name == "ci_provider_capacity":
+                    recheck_now = now + (time.monotonic() - pass_started)
+                    after = fn(c_cfg, recheck_now)
+                else:
+                    after = fn(c_cfg)
                 if time.monotonic() >= probe_deadline:
                     raise PassBudgetExhausted
             except PassBudgetExhausted:
@@ -2010,7 +2015,7 @@ def evaluate_once(
         return f["status"] == "fail" and (
             f["check"] in ("discuss_delivery", "jira_watcher", "mate_connectivity")
             or (f["check"] == "ci_provider_capacity"
-                and (f["key"] == "ci_capacity:pool_down" or f["key"].startswith("ci_provider:quota")))
+                and f["key"] in ("ci_capacity:pool_down", "ci_provider:quota"))
             or f["key"] in (
                 "clawson_pickup:config",
                 "clawson_pickup:tunnel_readyz",
@@ -2041,7 +2046,8 @@ def evaluate_once(
             rec["summary"] = f["summary"]
             rec["evidence"] = f.get("evidence", "")
 
-        rec_info = recoveries.get(f["check"])
+        include_recovery = f["check"] != "ci_provider_capacity" or key == "ci_capacity:pool_down"
+        rec_info = recoveries.get(f["check"]) if include_recovery else None
         if key == "ci_capacity:pool_down" and rec_info and rec_info["verified_recovered"] is None:
             continue
         first_seen = iso_utc(float(rec["first_seen_at"]))
@@ -2059,8 +2065,10 @@ def evaluate_once(
         if (not page_owner or age >= persistence) and rec.get(sent_at) is None and time.monotonic() < alert_deadline:
             if rec_info:
                 recovery_line = f"Recovery: {redact_text(str(rec_info['note']))} (verified_recovered={rec_info['verified_recovered']})"
-            else:
+            elif include_recovery:
                 recovery_line = f"Recovery: not attempted; owner={responsible_owner}"
+            else:
+                recovery_line = None
             subject_prefix = str(alert_cfg.get("subject_prefix") or "")
             subject = f"{subject_prefix}Tin Star watchdog: {f['check']} ({key})"
             body = "\n".join([
@@ -2069,7 +2077,7 @@ def evaluate_once(
                 f"Owner: {responsible_owner}",
                 f"First seen: {first_seen} (persisted {int(age)}s)",
                 f"Evidence: {f.get('evidence') or 'none'}",
-                recovery_line,
+                *([recovery_line] if recovery_line is not None else []),
             ])
             if routed is not None:
                 local_home = delivery_cfg.get("local_home")

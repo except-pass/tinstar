@@ -834,11 +834,14 @@ class CiProviderCapacityTests(unittest.TestCase):
         ]})
         empty_hosts = json.dumps({"Items": []})
 
-        def run_case(*, recovery_succeeds: bool, queue_clears=False, budget_exhausted=False, quota_empty=False):
+        def run_case(*, recovery_succeeds: bool, queue_clears=False, budget_exhausted=False, quota_empty=False, recovery_elapsed=0):
             pool = {"live": False, "at": now}
             recoveries_run = []
+            elapsed = 0
+            inbox_bodies = []
 
             def fake_cmd(cmd, timeout=20, stdin_text=None):
+                nonlocal elapsed
                 if cmd == ["hosts"]:
                     live_hosts = json.dumps({"Items": [
                         {"kind": {"S": "host"}, "sk": {"S": "h1"}, "seen": {"N": str(int(pool["at"] - 10))}, "sizes": {"L": [{"S": "plain"}]}},
@@ -861,8 +864,15 @@ class CiProviderCapacityTests(unittest.TestCase):
                     recoveries_run.append(cmd)
                     if recovery_succeeds:
                         pool["live"] = True
+                    elapsed += recovery_elapsed
                     return 0, "", ""
                 raise AssertionError(cmd)
+
+            def fake_mcp(url, token, method, arguments, *, caller=None, timeout=20):
+                if method == "deliver_watchdog_finding":
+                    inbox_bodies.append(arguments["body"])
+                    return 200, {"saved": True, "home": "/srv/coordinator"}
+                return 200, {"coverage": make_coverage(pool["at"]), "records": [], "total": 0, "workers": [], "worker_total": 0, "next_offset": None}
 
             cfg = {
                 "persistence_seconds": 900,
@@ -879,13 +889,24 @@ class CiProviderCapacityTests(unittest.TestCase):
             }
             if quota_empty:
                 cfg["checks"]["ci_provider_capacity"]["quota_command"] = ["quota"]
+                cfg["checks"]["card_worker_reconciliation"] = {"mcp_url": "http://reconciliation/mcp"}
             state = {}
-            with patch.object(wd, "run_cmd", return_value=(0, "", "")) as page_cmd:
-                res0 = wd.evaluate_once(cfg, state, now, cmd_fn=fake_cmd, sleep_fn=lambda _: None)
+            probe_args = {"cmd_fn": fake_cmd, "mcp_fn": fake_mcp, "token_fn": lambda _: "tok"}
+            with patch.object(wd, "run_cmd", return_value=(0, "", "")) as page_cmd, patch.object(wd.time, "monotonic", side_effect=lambda: elapsed):
+                res0 = wd.evaluate_once(cfg, state, now, **probe_args)
                 pool["at"] = now + 900
-                res900 = wd.evaluate_once(cfg, state, pool["at"], cmd_fn=fake_cmd, sleep_fn=lambda _: None)
+                res900 = wd.evaluate_once(cfg, state, pool["at"], **probe_args)
                 pool["at"] = now + 901
-                res901 = wd.evaluate_once(cfg, state, pool["at"], cmd_fn=fake_cmd, sleep_fn=lambda _: None)
+                res901 = wd.evaluate_once(cfg, state, pool["at"], **probe_args)
+            if quota_empty:
+                self.assertEqual(len(inbox_bodies), 1)
+                self.assertNotIn("Recovery:", inbox_bodies[0])
+                page_bodies = [call.kwargs["stdin_text"] for call in page_cmd.call_args_list]
+                quota_body = next(body for body in page_bodies if "Key: ci_provider:quota" in body)
+                self.assertNotIn("Recovery:", quota_body)
+                if not recovery_succeeds:
+                    pool_body = next(body for body in page_bodies if "Key: ci_capacity:pool_down" in body)
+                    self.assertIn("recover-pool -> exit 0 (verified_recovered=False)", pool_body)
             return res0, res900, res901, page_cmd.call_count, recoveries_run
 
         rec_res0, rec_res900, _, rec_pages, rec_runs = run_case(recovery_succeeds=True)
@@ -916,6 +937,11 @@ class CiProviderCapacityTests(unittest.TestCase):
         restored, _, _, quota_pages, _ = run_case(recovery_succeeds=True, quota_empty=True)
         self.assertTrue(restored["recoveries"]["ci_provider_capacity"]["verified_recovered"])
         self.assertEqual(quota_pages, 1)
+        run_case(recovery_succeeds=False, quota_empty=True)
+
+        stale, _, _, _, _ = run_case(recovery_succeeds=True, recovery_elapsed=121)
+        self.assertFalse(stale["recoveries"]["ci_provider_capacity"]["verified_recovered"])
+        self.assertIn("ci_capacity:pool_down", [f["key"] for f in stale["findings"]])
 
     def test_quota_exhaustion_paging_unchanged(self):
         now = 1_796_084_000.0
