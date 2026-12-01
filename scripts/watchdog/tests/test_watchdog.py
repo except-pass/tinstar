@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -193,9 +194,11 @@ class JiraWatcherTests(unittest.TestCase):
             return wd.check_jira_watcher({**cfg, **overrides}, now,
                                         cmd_fn=lambda cmd, timeout=15: (0, old_event if "replay" in cmd else sources, ""))
 
-        for output in (relay, webhook + "\n" + relay, live + "\n" + relay):
+        for output in (relay, webhook + "\n" + relay, live):
             self.assertEqual([f["status"] for f in check(output)], ["unknown"])
-        self.assertEqual([f["status"] for f in check(live + "\n" + webhook, required_source_prefixes=["jira:"])], ["ok", "ok"])
+        for healthy_relay in (relay, "jetstream:relay ok"):
+            self.assertEqual([f["status"] for f in check(live + "\n" + webhook + "\n" + healthy_relay)], ["ok", "ok"])
+        self.assertEqual([f["status"] for f in check("jira:fixture ok · last attempt 1m\n" + relay)], ["ok", "ok"])
         for output in (live.replace("1m", "30m"), relay.replace("connected", "retrying"), relay.replace("connected", "stopped")):
             self.assertEqual([f["status"] for f in check(output)], ["fail"])
 
@@ -286,6 +289,26 @@ class MateAndSharedWriteAccessTests(unittest.TestCase):
                                                     mcp_fn=lambda *a, **k: (status, body), token_fn=lambda _: "tok")
                 self.assertEqual(next(f["status"] for f in result if f["key"] == "jira_access:shared"), expected)
 
+
+
+    def test_sources_outage_preserves_mate_incident_and_runs_write_probe(self):
+        now = 1_796_084_000.0
+        check = "mate_connectivity"
+        mate_key = check + ":mate:clawson"
+        cfg = {"checks": {check: {"sources_url": "fixture", "expected_mates": ["Clawson"],
+                                  "mcp_url": "fixture", "jira_write_caller": "clawson"}}}
+        state = {"incidents": {key: {"check": check, "first_seen_at": now, "alerted_at": now}
+                               for key in (mate_key, "jira_access:shared")}}
+        calls = []
+
+        def mcp(url, token, method, arguments, **kwargs):
+            calls.append(method)
+            return 200, {"caller": "clawson", "outcome": "available"}
+
+        result = wd.evaluate_once(cfg, state, now, http_fn=lambda *a, **k: (503, {}), mcp_fn=mcp, dry_run_alert=True)
+        self.assertEqual(calls, ["check_write_access"])
+        self.assertEqual(set(state["incidents"]), {mate_key, check + ":sources_api"})
+        self.assertIn(("jira_access:shared", "ok"), {(f["key"], f["status"]) for f in result["findings"]})
 
 
 class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
@@ -381,6 +404,34 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         wd.evaluate_once(cfg, state, now, mcp_fn=lambda *a, **k: (200, {
             "coverage": make_coverage(now), "records": records, "total": len(records),
             "workers": [], "worker_total": 0, "next_offset": None,
+        }))
+        self.assertEqual(set(state["incidents"]), keep)
+
+    def test_worker_incidents_survive_only_affected_coverage_loss(self):
+        now = 1_796_084_000.0
+        check = "card_worker_reconciliation"
+        healthy = {"status": "fresh", "coverage": "complete", "observedAt": wd.iso_utc(now)}
+        stale_id = '["/stale","task","1"]'
+        unknown_id = '["/healthy","unknown","1"]'
+        missing_id = '["/stale","missing","1"]'
+        clean_id = '["/healthy","clean","1"]'
+        workers = [
+            make_worker(stale_id, "task", home="/stale"),
+            make_worker(unknown_id, "unknown", home="/healthy", activity="unknown"),
+            make_worker(clean_id, "clean", home="/healthy"),
+        ]
+        cov = make_coverage(now, homes=[
+            {"source": {"home": "/healthy"}, "observation": healthy},
+            {"source": {"home": "/stale"}, "observation": {**healthy, "status": "stale"}},
+        ])
+        cfg = {"checks": {check: {"mcp_url": "fixture"}}}
+        kinds = ("worker_blocked", "worker_failed", "worker_stalled", "orphan_worker")
+        keep = {f"{kind}:{wid}" for kind in kinds for wid in (stale_id, unknown_id, missing_id)}
+        clear = {f"{kind}:{clean_id}" for kind in kinds} | {'worker_failed:["/healthy","missing","1"]'}
+        state = {"incidents": {key: {"check": check} for key in keep | clear}}
+        wd.evaluate_once(cfg, state, now, mcp_fn=lambda *a, **k: (200, {
+            "coverage": cov, "records": [], "total": 0, "workers": workers,
+            "worker_total": len(workers), "next_offset": None,
         }))
         self.assertEqual(set(state["incidents"]), keep)
 
@@ -576,6 +627,47 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
             wd.main(["--config", str(cfg_path), "--state-dir", str(state_dir), "--dry-run-alert"])
             self.assertFalse(hb_path.exists())
             self.assertEqual(json.loads((state_dir / "state.json").read_text(encoding="utf-8"))["incidents"]["k"]["alerted_at"], None)
+
+    def test_pass_budget_defers_additional_pages_and_alerts(self):
+        ticks = [0]
+        pages = []
+
+        def page(url, token, method, args, **kw):
+            pages.append(args["offset"])
+            ticks[0] = 10
+            return 200, {"coverage": {}, "records": [make_card("c", "WORK-1", "Queued")],
+                         "workers": [], "total": 2, "worker_total": 0, "next_offset": 1}
+
+        with patch.object(wd.time, "monotonic", side_effect=lambda: ticks[0]):
+            result = wd._paginate_search_work("fixture", None, {"limit": 1}, mcp_fn=page, deadline=30)
+        self.assertFalse(result["complete"])
+        self.assertEqual(pages, [0])
+
+        ticks[0] = 0
+        sent = []
+
+        def send(cmd, *, timeout, stdin_text):
+            sent.append((cmd[0], timeout))
+            ticks[0] = 10
+            return 0, "", ""
+
+        cfg = {"pass_budget_seconds": 30, "persistence_seconds": 0, "alert": {"command": ["page"]},
+               "checks": {"jira_watcher": {"sources_command": ["sources"], "replay_command": ["replay"]}}}
+        state = {}
+        with patch.object(wd.time, "monotonic", side_effect=lambda: ticks[0]), patch.object(wd, "run_cmd", side_effect=send):
+            wd.evaluate_once(cfg, state, 100, cmd_fn=lambda *a, **k: (1, "", "unavailable"))
+        self.assertEqual(sent, [("page", 10)])
+        self.assertEqual(state["incidents"]["jira_watcher:sources"]["alerted_at"], 100)
+        self.assertIsNone(state["incidents"]["jira_watcher:replay"]["alerted_at"])
+
+        ticks[0] = 0
+        with patch.object(wd.time, "monotonic", side_effect=lambda: ticks[0]), patch.object(wd, "run_cmd") as command:
+            def fail_primary(cmd, **kwargs):
+                ticks[0] = 10
+                return 1, "", "failed"
+            command.side_effect = fail_primary
+            wd.send_alert({"command": ["primary"], "fallback_command": ["fallback"]}, "sub", "body", deadline=30)
+        self.assertEqual(command.call_count, 1)
 
     def test_alert_fallback_when_primary_fails(self):
         calls = []

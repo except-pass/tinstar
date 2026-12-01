@@ -29,6 +29,9 @@ import uuid
 DEFAULT_PERSISTENCE_SECONDS = 900
 DEFAULT_RECOVERY_COOLDOWN_SECONDS = 300
 DEFAULT_PASS_BUDGET_SECONDS = 190.0
+PASS_PERSISTENCE_RESERVE_SECONDS = 20.0
+SERVICE_TIMEOUT_SECONDS = 240.0
+WORKER_INCIDENT_TYPES = ("worker_blocked", "worker_failed", "worker_stalled", "orphan_worker")
 DEFAULT_MAX_PAGES = 50
 
 
@@ -78,10 +81,17 @@ def parse_relative_age(text: str) -> float | None:
     return num * scale
 
 
-def remaining_timeout(requested: float, deadline: float | None, *, minimum: float = 1.0) -> float:
+class PassBudgetExhausted(Exception):
+    pass
+
+
+def remaining_timeout(requested: float, deadline: float | None) -> float:
     if deadline is None:
-        return max(minimum, requested)
-    return max(minimum, min(requested, deadline - time.monotonic()))
+        return requested
+    remaining = deadline - time.monotonic() - PASS_PERSISTENCE_RESERVE_SECONDS
+    if remaining <= 0:
+        raise PassBudgetExhausted
+    return min(requested, remaining)
 
 
 @contextmanager
@@ -140,7 +150,7 @@ def http_json(
         return err.code, parsed
 
 
-def read_token(spec: dict | None) -> str | None:
+def read_token(spec: dict | None, *, deadline: float | None = None) -> str | None:
     if not spec:
         return None
     if spec.get("token_command"):
@@ -148,7 +158,7 @@ def read_token(spec: dict | None) -> str | None:
             spec["token_command"],
             text=True,
             capture_output=True,
-            timeout=float(spec.get("timeout_seconds", 10)),
+            timeout=remaining_timeout(float(spec.get("timeout_seconds", 10)), deadline),
             check=False,
         )
         if res.returncode != 0 or not res.stdout.strip():
@@ -224,7 +234,7 @@ def mcp_call(
         return err.code, {"_http_error": err.code}
 
 
-def send_alert(alert_cfg: dict, subject: str, body: str, *, dry_run: bool = False) -> tuple[bool, str]:
+def send_alert(alert_cfg: dict, subject: str, body: str, *, dry_run: bool = False, deadline: float | None = None) -> tuple[bool, str]:
     """Send an alert using the configured primary command, then fallback command."""
     if dry_run:
         return True, f"dry-run: {subject}"
@@ -239,10 +249,12 @@ def send_alert(alert_cfg: dict, subject: str, body: str, *, dry_run: bool = Fals
             extra = [shlex.quote(arg) for arg in extra]
         full_cmd = [*cmd, *extra]
         try:
-            rc, _out, err = run_cmd(full_cmd, timeout=float(alert_cfg.get("timeout_seconds", 30)), stdin_text=body)
+            rc, _out, err = run_cmd(full_cmd, timeout=remaining_timeout(float(alert_cfg.get("timeout_seconds", 30)), deadline), stdin_text=body)
             if rc == 0:
                 return True, f"sent via {key}"
             errors.append(f"{key} exited {rc}: {redact_text(err.strip())[:200]}")
+        except PassBudgetExhausted:
+            return False, "pass budget exhausted"
         except (OSError, subprocess.SubprocessError) as exc:
             errors.append(f"{key} failed: {type(exc).__name__}")
     if not errors:
@@ -313,6 +325,8 @@ def check_discuss_delivery(
 
     try:
         token = token_fn(cfg.get("token"))
+    except PassBudgetExhausted:
+        raise
     except Exception as exc:
         return [finding("discuss_delivery:credential", "fail", f"Ask bridge credential unavailable ({type(exc).__name__})", check=check)]
     if not token:
@@ -326,8 +340,9 @@ def check_discuss_delivery(
     results: list[dict] = []
 
     bridge_ok = False
+    poll_deadline = deadline - 10.0 if deadline is not None else None
     try:
-        req_timeout = remaining_timeout(timeout, deadline)
+        req_timeout = remaining_timeout(timeout, poll_deadline)
         st, created = http_fn(
             f"{owner_base}/api/ask/requests",
             method="POST",
@@ -347,8 +362,6 @@ def check_discuss_delivery(
         req_id = created["data"]["request_id"]
 
         wait_until = time.monotonic() + delivery_wait
-        if deadline is not None:
-            wait_until = min(wait_until, max(time.monotonic(), deadline - 10.0))
 
         delivered_row: dict | None = None
         last_status = "sent"
@@ -357,7 +370,7 @@ def check_discuss_delivery(
             st, listed = http_fn(
                 f"{owner_base}/api/ask/requests?synthetic_id={synthetic_id}",
                 headers=owner_headers,
-                timeout=remaining_timeout(timeout, deadline),
+                timeout=remaining_timeout(timeout, poll_deadline),
             )
             if st == 200 and listed.get("ok") is True:
                 match = next((r for r in (listed.get("data") or []) if r.get("request_id") == req_id), None)
@@ -371,7 +384,7 @@ def check_discuss_delivery(
                         raise RuntimeError(f"puller inbox delivery error ({last_error or last_status})")
             if time.monotonic() >= wait_until:
                 raise RuntimeError(f"puller did not deliver probe within {int(delivery_wait)}s (status={last_status})")
-            sleep_fn(min(poll_interval, max(0.05, wait_until - time.monotonic())))
+            sleep_fn(remaining_timeout(min(poll_interval, wait_until - time.monotonic()), poll_deadline))
 
         st, del_res = http_fn(bridge_url, method="DELETE", headers=auth_headers, timeout=remaining_timeout(timeout, deadline))
         if st != 200 or del_res.get("ok") is not True:
@@ -386,16 +399,16 @@ def check_discuss_delivery(
         ))
     except Exception as exc:
         try:
-            http_fn(bridge_url, method="DELETE", headers=auth_headers, timeout=5.0)
+            http_fn(bridge_url, method="DELETE", headers=auth_headers, timeout=remaining_timeout(5.0, deadline))
         except Exception:
             pass
         results.append(finding(
             "discuss_delivery:bridge",
-            "fail",
+            "unknown" if isinstance(exc, PassBudgetExhausted) else "fail",
             f"Discuss/Ask end-to-end delivery check failed: {exc}",
             check=check,
             evidence=f"owner_base={owner_base} bridge_base={bridge_base} err={exc}",
-            recoverable=True,
+            recoverable=not isinstance(exc, PassBudgetExhausted),
         ))
 
     if cfg.get("check_puller_health", True):
@@ -474,10 +487,11 @@ def check_discuss_delivery(
     return results
 
 
-def _parse_event_publisher_sources(src_out: str, prefix: str) -> tuple[list[str], list[float]]:
+def _parse_event_publisher_sources(src_out: str, prefix: str) -> tuple[list[str], list[float], bool]:
     """Parse status words and transport/receiver liveness ages from `events sources`."""
     bad: list[str] = []
     liveness_ages: list[float] = []
+    relay_connected = False
     age_pat = re.compile(r"last (attempt|accepted observation) (\d+(?:\.\d+)?(?:ms|s|m|h|d))\b", re.I)
     for raw_line in src_out.splitlines():
         line = raw_line.strip()
@@ -491,16 +505,17 @@ def _parse_event_publisher_sources(src_out: str, prefix: str) -> tuple[list[str]
         if health in ("retrying", "stopped", "stale", "error", "failed", "unconnected", "unavailable"):
             bad.append(line[:160])
             continue
-        if health not in ("ok", "partial", "connected") or source.startswith(("jetstream:", "jetstream-subscriber:")):
+        if source.startswith(("jetstream:", "jetstream-subscriber:")):
+            relay_connected |= health in ("ok", "connected")
             continue
-        if source.startswith("jira:") and not source.endswith(":state") and "[live]" not in status:
+        if health != "ok" or source.startswith("jira:") and "last signed delivery" in details and "[live]" not in status:
             continue
         ages = [age for field in details.split(" · ")
                 if (match := age_pat.fullmatch(field)) and (match.group(1).lower() == "attempt" or "[live]" in status)
                 and (age := parse_relative_age(match.group(2))) is not None]
         if ages:
             liveness_ages.append(min(ages))
-    return bad, liveness_ages
+    return bad, liveness_ages, relay_connected
 
 
 def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float | None = None) -> list[dict]:
@@ -530,9 +545,9 @@ def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float
         else:
             prefixes = tuple(cfg.get("required_source_prefixes") or ["jira:", "jetstream:"])
             sources = {prefix: _parse_event_publisher_sources(src_out, prefix) for prefix in prefixes}
-            bad = [line for failures, _ in sources.values() for line in failures]
-            ages = [age for _, group_ages in sources.values() for age in group_ages]
-            missing = [prefix for prefix, (_, group_ages) in sources.items() if not group_ages]
+            bad = [line for failures, _, _ in sources.values() for line in failures]
+            ages = [age for _, group_ages, _ in sources.values() for age in group_ages]
+            missing = [prefix for prefix, (_, group_ages, connected) in sources.items() if not group_ages and not connected]
             if bad:
                 results.append(finding(
                     "jira_watcher:sources",
@@ -560,11 +575,11 @@ def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float
                 ))
             else:
                 sources_healthy = True
-                sources_liveness_age = max(ages)
+                sources_liveness_age = max(ages) if ages else None
                 results.append(finding(
                     "jira_watcher:sources",
                     "ok",
-                    f"All {len(sources)} required watcher/relay source groups healthy (liveness {int(sources_liveness_age)}s ago)",
+                    f"All {len(sources)} required watcher/relay source groups healthy",
                     check=check,
                 ))
 
@@ -616,10 +631,11 @@ def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float
         elif sources_healthy:
             # Quiet project with healthy signed-webhook / periodic-read receiver is idle, not broken.
             age_note = f"{int(now - newest_ts)}s since last business event" if newest_ts is not None else "no recent business events"
+            health_note = f"receiver liveness {int(sources_liveness_age)}s ago" if sources_liveness_age is not None else "required relays connected"
             results.append(finding(
                 "jira_watcher:freshness",
                 "ok",
-                f"Jira project idle ({age_note}; receiver liveness {int(sources_liveness_age or 0)}s ago)",
+                f"Jira project idle ({age_note}; {health_note})",
                 check=check,
             ))
         elif not sources_cmd:
@@ -682,7 +698,11 @@ def _paginate_search_work(
     totals = None
 
     for _ in range(max_pages):
-        call_timeout = remaining_timeout(timeout, deadline)
+        try:
+            call_timeout = remaining_timeout(timeout, deadline)
+        except PassBudgetExhausted:
+            complete = False
+            break
         st, page = mcp_fn(
             mcp_url,
             token,
@@ -780,6 +800,8 @@ def check_clawson_pickup(cfg: dict, now: float, *, http_fn=http_json, mcp_fn=mcp
                     recoverable=True,
                 )]
             results.append(finding("clawson_pickup:tunnel_readyz", "ok", "MCP tunnel readyz healthy", check=check))
+        except PassBudgetExhausted:
+            raise
         except Exception as exc:
             return [finding(
                 "clawson_pickup:tunnel_readyz",
@@ -792,6 +814,8 @@ def check_clawson_pickup(cfg: dict, now: float, *, http_fn=http_json, mcp_fn=mcp
 
     try:
         token = _read_mcp_token(cfg, token_fn=token_fn)
+    except PassBudgetExhausted:
+        raise
     except Exception as exc:
         return [finding("clawson_pickup:credential", "fail", f"MCP credential unavailable ({type(exc).__name__})", check=check)]
 
@@ -886,20 +910,23 @@ def check_mate_connectivity(
     expected_mates = [str(m).lower() for m in (cfg.get("expected_mates") or [])]
 
     results: list[dict] = []
+    fleet = []
     try:
         st, payload = http_fn(str(cfg["sources_url"]), timeout=remaining_timeout(timeout, deadline))
         if st != 200 or payload.get("ok") is not True:
             raise RuntimeError(f"HTTP {st}")
+        fleet = (payload.get("data") or {}).get("fleet") or []
+    except PassBudgetExhausted:
+        raise
     except Exception as exc:
-        return [finding(
+        results.append(finding(
             "mate_connectivity:sources_api",
             "fail",
             f"Tin Star /api/reconciliation/sources unreachable: {exc}",
             check=check,
             recoverable=True,
-        )]
+        ))
 
-    fleet = (payload.get("data") or {}).get("fleet") or []
     by_label = {str((row.get("source") or {}).get("label", "")).lower(): row for row in fleet}
 
     for mate in expected_mates:
@@ -948,6 +975,8 @@ def check_mate_connectivity(
         write_caller = str(write_probe_caller)
         try:
             token = _read_mcp_token(cfg, token_fn=token_fn)
+        except PassBudgetExhausted:
+            return [*results, finding("jira_access:shared", "unknown", "Shared Jira write probe skipped: pass budget exhausted", check=check)]
         except Exception as exc:
             return [*results, finding("jira_access:shared", "unknown", f"MCP credential unavailable ({type(exc).__name__})", check=check)]
         try:
@@ -1067,6 +1096,14 @@ def _has_future_checkin(card_rec: dict, props: dict, now: float) -> str:
     return "future" if ts > now else "missing_or_past"
 
 
+def _execution_home(worker_id: str) -> str | None:
+    try:
+        parts = json.loads(worker_id)
+    except ValueError:
+        return None
+    return parts[0] if isinstance(parts, list) and len(parts) == 3 and isinstance(parts[0], str) else None
+
+
 def _is_home_entry_covered(home_entry: dict, now: float, max_age: float | None) -> bool:
     return _is_observation_fresh_and_complete(home_entry.get("observation"), now=now, max_age=max_age)
 
@@ -1078,6 +1115,7 @@ def check_card_worker_reconciliation(
     mcp_fn=mcp_call,
     token_fn=read_token,
     deadline: float | None = None,
+    prior_incidents=(),
 ) -> list[dict]:
     if not cfg.get("enabled", True):
         return []
@@ -1087,7 +1125,6 @@ def check_card_worker_reconciliation(
     stalled_worker_seconds = float(cfg.get("stalled_worker_seconds", 3600))
     hidden_actors = {str(a).strip().lower() for a in (cfg.get("hidden_request_actors") or []) if str(a).strip()}
     owner_home_map = {str(k).strip().lower(): str(v).strip() for k, v in (cfg.get("owner_home_map") or {}).items()}
-    ignore_orphan_tasks = {str(t) for t in (cfg.get("ignore_orphan_tasks") or [])}
 
     try:
         token = _read_mcp_token(cfg, token_fn=token_fn)
@@ -1101,6 +1138,8 @@ def check_card_worker_reconciliation(
             mcp_fn=mcp_fn,
             deadline=deadline,
         )
+    except PassBudgetExhausted:
+        raise
     except Exception as exc:
         return [finding(
             "card_reconciliation:search_work",
@@ -1145,6 +1184,24 @@ def check_card_worker_reconciliation(
     uncertain_decisions: list[str] = []
     workers = [w for w in data.get("workers") or [] if w.get("kind") != "secondmate"]
     unknown_runtime_homes = {w.get("home") for w in workers if w.get("activity") == "unknown"}
+    covered_homes = {home for home, entry in home_by_id.items() if _is_home_entry_covered(entry, now, home_max_age)}
+    observed_workers = {w["id"]: w for w in workers}
+    uncertain_workers = {wid for wid, worker in observed_workers.items()
+                         if worker.get("home") not in covered_homes or worker.get("activity") == "unknown"
+                         or (worker.get("observation") is not None
+                             and not _is_observation_fresh_and_complete(worker["observation"], now=now, max_age=home_max_age))}
+    worker_incidents = []
+    for key in prior_incidents:
+        kind, _, wid = key.partition(":")
+        if kind not in WORKER_INCIDENT_TYPES:
+            continue
+        home = _execution_home(wid) if wid not in observed_workers else None
+        if wid in uncertain_workers or home is not None and home not in covered_homes:
+            worker_incidents.append(key)
+    if worker_incidents:
+        results.append(finding("card_reconciliation:worker_coverage", "unknown", "Worker evidence unavailable",
+                               check=check, preserves=worker_incidents))
+    scene_orphans = set()
 
     for rec in data.get("records") or []:
         card = (rec.get("card") or {}).get("source") or {}
@@ -1172,14 +1229,17 @@ def check_card_worker_reconciliation(
                     evidence=f"url={card_url} owner={owner or 'unowned'} reason={f.get('reason', '')[:200]}",
                 ))
             elif kind == "untracked-worker":
-                exec_ids = ",".join(str(x) for x in (f.get("executionIds") or [])) or card_id
-                results.append(finding(
-                    f"orphan_worker:{exec_ids}",
-                    "fail",
-                    f"Orphan worker execution ({exec_ids}) not declared on card {card_key}",
-                    check=check,
-                    evidence=f"url={card_url} owner={owner or 'unowned'}",
-                ))
+                for wid in f.get("executionIds") or []:
+                    if wid not in observed_workers or wid in uncertain_workers or wid in scene_orphans:
+                        continue
+                    scene_orphans.add(wid)
+                    results.append(finding(
+                        f"orphan_worker:{wid}",
+                        "fail",
+                        f"Orphan worker execution ({wid}) not declared on card {card_key}",
+                        check=check,
+                        evidence=f"url={card_url} owner={owner or 'unowned'}",
+                    ))
 
         if status == "In Progress" and kinds & {"unknown-stale-source", "unverified-conflicting"} and not kinds & {"legitimate-wait-planned", "outside-coverage"}:
             uncovered_in_progress.append(str(card_key))
@@ -1272,12 +1332,10 @@ def check_card_worker_reconciliation(
             ))
 
     # 5. Unlinked orphan workers & stalled/blocked workers without declared reason from unscoped workers list.
-    seen_orphan_keys = {r["key"] for r in results if r["key"].startswith("orphan_worker:")}
     for worker in workers:
         activity = worker.get("activity")
         home_path = str(worker.get("home") or "")
-        home_entry = home_by_id.get(home_path)
-        if not home_entry or not _is_home_entry_covered(home_entry, now, home_max_age):
+        if home_path not in covered_homes:
             continue
         wid = str(worker.get("id") or "")
         ident = worker.get("identity") or {}
@@ -1306,10 +1364,10 @@ def check_card_worker_reconciliation(
             ))
             continue
 
-        if activity not in ("executing", "waiting"):
+        if wid in uncertain_workers or activity not in ("executing", "waiting"):
             continue
         refs = src.get("cardReferences") or backlog.get("cardReferences")
-        if not links and refs and task_id not in ignore_orphan_tasks and f"orphan_worker:{wid}" not in seen_orphan_keys:
+        if not links and refs and wid not in scene_orphans:
             results.append(finding(
                 f"orphan_worker:{wid}",
                 "fail",
@@ -1638,9 +1696,12 @@ def attempt_recovery(check_name: str, commands: list, c_cfg: dict, state: dict, 
     for cmd in commands:
         safe_cmd = redact_text(" ".join(str(x) for x in cmd))
         try:
-            rc, _out, err = cmd_fn(cmd, timeout=remaining_timeout(float(c_cfg.get("recovery_timeout_seconds", 30)), deadline))
+            timeout = remaining_timeout(float(c_cfg.get("recovery_timeout_seconds", 30)), deadline)
+            rc, _out, err = cmd_fn(cmd, timeout=timeout)
             err_clean = redact_text(err.strip())[:120]
             outputs.append(f"{safe_cmd} -> exit {rc}" + (f" ({err_clean})" if rc and err_clean else ""))
+        except PassBudgetExhausted:
+            break
         except (OSError, subprocess.SubprocessError) as exc:
             outputs.append(f"{safe_cmd} -> {type(exc).__name__}")
     return "; ".join(outputs)
@@ -1679,14 +1740,19 @@ def evaluate_once(
 ) -> dict:
     persistence = float(config.get("persistence_seconds", DEFAULT_PERSISTENCE_SECONDS))
     budget_seconds = float(config.get("pass_budget_seconds", DEFAULT_PASS_BUDGET_SECONDS))
-    deadline = time.monotonic() + budget_seconds if budget_seconds > 0 else None
+    deadline = time.monotonic() + min(budget_seconds if budget_seconds > 0 else DEFAULT_PASS_BUDGET_SECONDS, SERVICE_TIMEOUT_SECONDS)
+    work_cutoff = deadline - PASS_PERSISTENCE_RESERVE_SECONDS
+    prior_incidents = state.get("incidents", {})
+    def read_credential(spec):
+        return read_token(spec, deadline=deadline) if token_fn is read_token else token_fn(spec)
+
     checks_cfg = config.get("checks") or {}
     runners = [
-        ("discuss_delivery", lambda c: check_discuss_delivery(c, now, http_fn=http_fn, token_fn=token_fn, sleep_fn=sleep_fn, deadline=deadline)),
+        ("discuss_delivery", lambda c: check_discuss_delivery(c, now, http_fn=http_fn, token_fn=read_credential, sleep_fn=sleep_fn, deadline=deadline)),
         ("jira_watcher", lambda c: check_jira_watcher(c, now, cmd_fn=cmd_fn, deadline=deadline)),
-        ("clawson_pickup", lambda c: check_clawson_pickup(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=token_fn, deadline=deadline)),
-        ("mate_connectivity", lambda c: check_mate_connectivity(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=token_fn, deadline=deadline)),
-        ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, mcp_fn=mcp_fn, token_fn=token_fn, deadline=deadline)),
+        ("clawson_pickup", lambda c: check_clawson_pickup(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=deadline)),
+        ("mate_connectivity", lambda c: check_mate_connectivity(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=deadline)),
+        ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, mcp_fn=mcp_fn, token_fn=read_credential, deadline=deadline, prior_incidents=prior_incidents)),
         ("ci_provider_capacity", lambda c: check_ci_provider_capacity(c, now, cmd_fn=cmd_fn, deadline=deadline)),
     ]
 
@@ -1698,19 +1764,25 @@ def evaluate_once(
         c_cfg = checks_cfg.get(name) or {}
         if not c_cfg.get("enabled", True):
             continue
-        if deadline is not None and time.monotonic() >= deadline:
+        try:
+            remaining_timeout(1.0, deadline)
+            findings = fn(c_cfg)
+        except PassBudgetExhausted:
             all_findings.append(finding(f"{name}:budget_exhausted", "unknown", f"Check '{name}' skipped: pass budget exhausted", check=name))
             continue
 
-        findings = fn(c_cfg)
         recoverable_fails = [f for f in findings if f["status"] == "fail" and f.get("recoverable")]
         commands = _select_recovery_commands(c_cfg, recoverable_fails) if recoverable_fails and not dry_run_alert else []
-        if commands and (deadline is None or time.monotonic() < deadline):
+        if commands and time.monotonic() < work_cutoff:
             rec_note = attempt_recovery(name, commands, c_cfg, state, now, cmd_fn=cmd_fn, deadline=deadline)
             delay = float(c_cfg.get("post_recovery_delay_seconds", 3.0))
-            if delay > 0 and cmd_fn is run_cmd:
-                sleep_fn(delay)
-            after = fn(c_cfg)
+            try:
+                if delay > 0 and cmd_fn is run_cmd:
+                    sleep_fn(remaining_timeout(delay, deadline))
+                remaining_timeout(1.0, deadline)
+                after = fn(c_cfg)
+            except PassBudgetExhausted:
+                after = findings
             after_by_key = {f["key"]: f["status"] for f in after}
             # Require affirmative "ok" status for every previously failed recoverable key.
             recovered = all(after_by_key.get(f["key"]) == "ok" for f in recoverable_fails) and not any(f["status"] == "fail" for f in after)
@@ -1753,7 +1825,7 @@ def evaluate_once(
             rec["evidence"] = f.get("evidence", "")
 
         age = now - float(rec["first_seen_at"])
-        if age >= persistence and rec.get("alerted_at") is None:
+        if age >= persistence and rec.get("alerted_at") is None and time.monotonic() < work_cutoff:
             rec_info = recoveries.get(f["check"])
             if rec_info:
                 recovery_line = f"Recovery: {redact_text(str(rec_info['note']))} (verified_recovered={rec_info['verified_recovered']})"
@@ -1769,7 +1841,7 @@ def evaluate_once(
                 f"Evidence: {f.get('evidence') or 'none'}",
                 recovery_line,
             ])
-            sent, detail = send_alert(alert_cfg, subject, body, dry_run=dry_run_alert)
+            sent, detail = send_alert(alert_cfg, subject, body, dry_run=dry_run_alert, deadline=deadline)
             if sent and not dry_run_alert:
                 rec["alerted_at"] = now
             alerts_sent.append({"key": key, "sent": sent, "detail": detail, "subject": subject})
@@ -1801,7 +1873,7 @@ def write_heartbeat(config: dict, result: dict, *, cmd_fn=run_cmd) -> None:
     if hb.get("publish_command"):
         rc, _out, err = cmd_fn(
             list(hb["publish_command"]),
-            timeout=float(hb.get("timeout_seconds", 15)),
+            timeout=min(float(hb.get("timeout_seconds", 15)), PASS_PERSISTENCE_RESERVE_SECONDS - 5.0),
             stdin_text=json.dumps(payload) + "\n",
         )
         if rc != 0:

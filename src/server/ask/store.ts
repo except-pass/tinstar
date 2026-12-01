@@ -207,16 +207,18 @@ export class AskStore {
       return row.status === 'sent' || row.status === 'delivered' && row.announced === false && !row.error
     }
     const collect = (rows: AskRecord[]) => {
-      const pending: { request_id: string; inbox_request_id: string; body: string; synthetic_probe?: true }[] = []
+      const probe = rows.find(row => row.deliver_via_bridge && eligible(row))
+      const pending: { request_id: string; inbox_request_id: string; body: string }[] = []
       for (const row of rows) {
-        if (!eligible(row)) continue
+        if (row.deliver_via_bridge || !eligible(row)) continue
         row.dispatch_body ??= askBody(row, conversationTurns(rows.slice(0, rows.indexOf(row)).filter(previous => previous.owner === row.owner && previous.conversation_id === row.conversation_id)))
-        const entry = { request_id: row.request_id, inbox_request_id: inboxRequestId(row.request_id), body: row.dispatch_body, ...(row.deliver_via_bridge && { synthetic_probe: true as const }) }
+        const entry = { request_id: row.request_id, inbox_request_id: inboxRequestId(row.request_id), body: row.dispatch_body }
         // Includes outer JSON escaping. The old Mac puller reads at most 2 MiB.
         if (pending.length && (pending.length >= 50 || jsonBytes(pending) + jsonBytes(entry) > 1024 * 1024)) break
         pending.push(entry)
       }
-      return { pending, tracked: rows.filter(row => row.synthetic_id === syntheticId && !row.deliver_via_bridge && (!row.voice_outage || systemDeliveryEnabled && row.voice_outage.resolved_at === null) && row.note_id && !row.reply).map(row => ({ request_id: row.request_id, note_id: row.note_id })) }
+      const probePending = probe ? [{ request_id: probe.request_id, inbox_request_id: inboxRequestId(probe.request_id), body: '', synthetic_probe: true as const }] : []
+      return { pending: [...probePending, ...pending], tracked: rows.filter(row => row.synthetic_id === syntheticId && !row.deliver_via_bridge && (!row.voice_outage || systemDeliveryEnabled && row.voice_outage.resolved_at === null) && row.note_id && !row.reply).map(row => ({ request_id: row.request_id, note_id: row.note_id })) }
     }
     await this.writing
     if (recoverMerge) for (const row of await this.load()) {
@@ -225,7 +227,7 @@ export class AskStore {
       }
     }
     const rows = await this.load()
-    return rows.some(row => eligible(row) && row.dispatch_body === undefined) ? this.change(collect) : collect(rows)
+    return rows.some(row => !row.deliver_via_bridge && eligible(row) && row.dispatch_body === undefined) ? this.change(collect) : collect(rows)
   }
   removeSynthetic(syntheticId: string) {
     return this.change(rows => {
