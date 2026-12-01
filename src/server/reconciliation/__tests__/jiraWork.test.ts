@@ -942,8 +942,10 @@ async function tswFixture() {
       fm_home: '/fixture/fm-offline', generated: new Date().toISOString(),
       main_inventory: { valid: true }, tasks, backlog: { present: true, records: [] } }))
   }
-  const run = async (apply: boolean, maxCards = 5, interruptSubmit: boolean | string = false) => runTswStatusSync(await sources.fleetSnapshot(true), {
-    jira: f.jira(), stateFile: join(f.root, 'status-checkpoints.json'), apply, maxCards, audit: async entry => {
+  const run = async (apply: boolean, maxCards = 5, interruptSubmit: boolean | string = false,
+    timing?: { now: () => number; beforeWrite: () => void }) => runTswStatusSync(await sources.fleetSnapshot(true), {
+    jira: f.jira(), stateFile: join(f.root, 'status-checkpoints.json'), apply, maxCards, now: timing?.now, audit: async entry => {
+      if (entry.result === 'write-planned') timing?.beforeWrite()
       if (interruptSubmit && entry.result === 'write-planned' && entry.operationId?.slice('tsw-'.length + 64) === (typeof interruptSubmit === 'string' ? interruptSubmit : '-ready-for-review')) throw new Error('Interrupted before write')
     },
   })
@@ -1760,6 +1762,25 @@ it('starts a replacement worker despite retained completion metadata', async () 
   })], [row])
   expect(await f.run(true, 1)).toMatchObject({ stopped: false, plans: [{ steps: [{ verb: 'Start' }] }] })
   expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
+})
+
+it('holds Start when its Codex evidence expires before dispatch', async () => {
+  const f = await tswFixture()
+  const { card: { key } } = await f.create('expiring Codex evidence')
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: 'Queued' }
+  issue.fields[config.fields.owner] = { value: 'Firstmate fleet' }
+  let time = Date.now()
+  await f.publish([tswTask(key, '', 'off', {
+    harness: 'codex', current_state: { state: 'unknown', freshness: 'fresh' },
+    codex: { observed_at: new Date(time - 299_000).toISOString(), turn_open: true },
+  })])
+  time = Date.now()
+  const result = await f.run(true, 1, false, { now: () => time, beforeWrite: () => { time += 2_000 } })
+  expect(result.plans).toMatchObject([{ steps: [{ verb: 'Start' }] }])
+  expect(result.audits).toContainEqual(expect.objectContaining({ result: 'start-worker-evidence-missing' }))
+  expect((await f.jira().readTswCard(key)).status).toBe('Queued')
+  expect(f.requests.filter(request => request.method === 'POST' && request.path === 'issue/60001/transitions')).toHaveLength(0)
 })
 
 it.each([false, true])('preserves an explicit Owner clear after a dispatched edit (confirmed: %s)', async confirmed => {

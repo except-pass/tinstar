@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { codexTurn } from '../shared/codexActivity'
+import { CODEX_ACTIVITY_FRESH_MS, codexTurn } from '../shared/codexActivity'
 import { retainedExecutionLiveness } from '../shared/executionLiveness'
 import { releasePull } from '../shared/pullIdentity'
 import { parsePullUrl } from '../server/fleet/attention'
@@ -46,8 +46,8 @@ export function authority(label: string) {
 }
 
 function* classify(id: string, task: Task | undefined, now: number) {
-  function event(details: EventDetails, witness: unknown, evidence: string) {
-    return { details, witness, evidence }
+  function event(details: EventDetails, witness: unknown, evidence: string, expiresAt?: number) {
+    return { details, witness, evidence, expiresAt }
   }
   const state = task?.current_state.freshness === 'fresh' ? task.current_state : null
   const detail = typeof state?.detail === 'string' ? state.detail : ''
@@ -70,9 +70,10 @@ function* classify(id: string, task: Task | undefined, now: number) {
   }
   if (!mergedState && !mergedEvent && task?.identity.spawn_gen && task.endpoint.exists !== false && task.endpoint.agent_alive !== 'dead' &&
     task.endpoint.status !== 'dead') {
-    const liveness = retainedExecutionLiveness(task, now)
-    if (codexTurn(task, now) === true || state && liveness === 'running') {
-      yield event({ target: 'In Progress' }, 'spawned', `First Mate worker ${id} is active (attempt ${task.identity.spawn_gen}).`)
+    const openTurn = codexTurn(task, now) === true
+    if (openTurn || state && retainedExecutionLiveness(task, now) === 'running') {
+      yield event({ target: 'In Progress' }, 'spawned', `First Mate worker ${id} is active (attempt ${task.identity.spawn_gen}).`,
+        openTurn ? Date.parse(task.codex!.observed_at!) + CODEX_ACTIVITY_FRESH_MS : undefined)
     }
   }
 }
@@ -119,8 +120,10 @@ export function collectTswEvents(fleet: SourceSnapshot['fleet'], now: number) {
         }
         const generation = task?.identity.spawn_gen ?? null
         const spawnSeconds = /^s(\d+\.\d+)\.\d+$/.exec(generation ?? '')?.[1]
+        const expiresAt = signal.expiresAt === undefined ? observation.expiresAt
+          : new Date(Math.min(signal.expiresAt, observation.expiresAt ? Date.parse(observation.expiresAt) : Infinity)).toISOString()
         events.push({
-          ...signal.details, ...authority(label), key, home, task: id, expiresAt: observation.expiresAt,
+          ...signal.details, ...authority(label), key, home, task: id, expiresAt,
           id: eventId([home, id, generation, signal.details.target, signal.witness]),
           evidence: signal.evidence,
           ...(signal.details.target === 'Ready for Review' && { startIds: [eventId([home, id, generation, 'In Progress', 'spawned'])] }),
