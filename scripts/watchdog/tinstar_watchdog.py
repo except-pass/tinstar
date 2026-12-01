@@ -1750,6 +1750,7 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
                 idle_sizes.update(sizes)
 
         pool_issue = False
+        waiting: dict[str, list[str]] = {"queued_with_idle": [], "no_eligible_hosts": [], "stuck_lease": []}
         for item in active_items:
             if _ddb_val(item.get("kind")) != "request":
                 continue
@@ -1765,37 +1766,44 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
             if state == "QUEUED" and isinstance(created, (int, float)):
                 age = now - float(created)
                 if age >= stall_seconds:
-                    eligible_hosts = [h for h in live_hosts if not size or size in h["sizes"]]
+                    # Hosts advertising an empty sizes list can accept jobs of unknown/unlisted size.
+                    eligible_hosts = [h for h in live_hosts if not size or not h["sizes"] or size in h["sizes"]]
                     idle_eligible = [h for h in eligible_hosts if h["free_slots"] > 0]
                     if idle_eligible:
                         pool_issue = True
-                        results.append(finding(
-                            f"ci_capacity:queued_with_idle:{job_id}",
-                            "fail",
-                            f"Queued CI job {repo}:{job} ({size}) stalled {int(age)}s with {len(idle_eligible)} idle eligible host(s)",
-                            check=check,
-                            evidence=f"job={job_id} size={size} age={int(age)}s idle_hosts={len(idle_eligible)}",
-                        ))
+                        waiting["queued_with_idle"].append(f"{repo}:{job} ({size}) {int(age)}s")
                     elif not eligible_hosts:
                         pool_issue = True
-                        results.append(finding(
-                            f"ci_capacity:no_eligible_hosts:{job_id}",
-                            "fail",
-                            f"Queued CI job {repo}:{job} ({size}) has no live eligible AWS CI hosts",
-                            check=check,
-                            evidence=f"job={job_id} size={size} age={int(age)}s total_live_hosts={len(live_hosts)}",
-                        ))
+                        waiting["no_eligible_hosts"].append(f"{repo}:{job} ({size}) {int(age)}s")
             elif state in ("CLAIMED", "REGISTERING") and isinstance(claim_until, (int, float)):
                 if now > float(claim_until) + lease_grace:
                     pool_issue = True
-                    results.append(finding(
-                        f"ci_capacity:stuck_lease:{job_id}",
-                        "fail",
-                        f"AWS CI pool lease {job_id} stuck in {state} past claim_until",
-                        check=check,
-                        evidence=f"lease={job_id} state={state}",
-                    ))
+                    waiting["stuck_lease"].append(f"{job_id} {state}")
 
+        # One finding per incident class, never one per job. Only a pool with no
+        # live hosts at all while jobs wait is an outage that may page the owner.
+        waiting_jobs = sum(len(v) for v in waiting.values())
+        if waiting_jobs and not live_hosts:
+            results.append(finding(
+                "ci_capacity:pool_down",
+                "fail",
+                f"AWS CI pool has no live hosts while {waiting_jobs} job(s) wait",
+                check=check,
+                evidence="; ".join(f"{k}={len(v)}" for k, v in waiting.items() if v),
+                recoverable=True,
+            ))
+        elif waiting_jobs:
+            parts = [
+                f"{k}={len(v)} [" + ", ".join(v[:6]) + (" ..." if len(v) > 6 else "") + "]"
+                for k, v in waiting.items() if v
+            ]
+            results.append(finding(
+                "ci_capacity:jobs_waiting",
+                "warn",
+                f"{waiting_jobs} CI job(s) waiting on the AWS CI pool (live_hosts={len(live_hosts)})",
+                check=check,
+                evidence="; ".join(parts)[:900],
+            ))
         if not pool_issue:
             results.append(finding(
                 "ci_capacity:pool",
@@ -1938,8 +1946,14 @@ def evaluate_once(
             except PassBudgetExhausted:
                 after = findings
             after_by_key = {f["key"]: f["status"] for f in after}
-            # Require affirmative "ok" status for every previously failed recoverable key.
-            recovered = all(after_by_key.get(f["key"]) == "ok" for f in recoverable_fails) and not any(f["status"] == "fail" for f in after)
+
+            def _recovered_key(key: str) -> bool:
+                if key == "ci_capacity:pool_down":
+                    return after_by_key.get("ci_capacity:pool") == "ok" or after_by_key.get("ci_capacity:jobs_waiting") == "warn"
+                return after_by_key.get(key) == "ok"
+
+            # Require affirmative recovery status for every previously failed recoverable key.
+            recovered = all(_recovered_key(f["key"]) for f in recoverable_fails) and not any(f["status"] == "fail" for f in after)
             recoveries[name] = {"note": rec_note, "verified_recovered": recovered}
             findings = after
         all_findings.extend(findings)
@@ -1996,7 +2010,10 @@ def evaluate_once(
     # Use the shared delivery budget for eligible owner pages first.
     def should_page(f: dict) -> bool:
         return f["status"] == "fail" and (
-            f["check"] in ("discuss_delivery", "jira_watcher", "mate_connectivity", "ci_provider_capacity")
+            f["check"] in ("discuss_delivery", "jira_watcher", "mate_connectivity")
+            or (f["check"] == "ci_provider_capacity"
+                and (f["key"] == "ci_capacity:pool_down" or f["key"].startswith("ci_provider:quota"))
+                and not (recoveries.get("ci_provider_capacity") or {}).get("verified_recovered"))
             or f["key"] in (
                 "clawson_pickup:config",
                 "clawson_pickup:tunnel_readyz",

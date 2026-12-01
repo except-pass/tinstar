@@ -703,13 +703,13 @@ class CiProviderCapacityTests(unittest.TestCase):
         cfg = {"quota_command": ["quota"], "ci_pool_hosts_command": ["hosts"], "ci_pool_active_command": ["active"], "ci_queue_stall_seconds": 180}
 
         res_idle = wd.check_ci_provider_capacity(cfg, now, cmd_fn=lambda cmd, timeout=20: (0, quota_ok if cmd == ["quota"] else hosts_single if cmd == ["hosts"] else queued_with_idle, ""))
-        self.assertTrue(any(f["key"] == "ci_capacity:queued_with_idle:req-1" and f["status"] == "fail" for f in res_idle))
+        self.assertTrue(any(f["key"] == "ci_capacity:jobs_waiting" and f["status"] == "warn" and "queued_with_idle=1" in f["evidence"] for f in res_idle))
 
         res_busy = wd.check_ci_provider_capacity(cfg, now, cmd_fn=lambda cmd, timeout=20: (0, quota_ok if cmd == ["quota"] else hosts_single if cmd == ["hosts"] else queued_while_host_busy, ""))
-        self.assertFalse(any(f["status"] == "fail" for f in res_busy))
+        self.assertFalse(any(f["status"] in ("fail", "warn") for f in res_busy))
 
         res_incompat = wd.check_ci_provider_capacity(cfg, now, cmd_fn=lambda cmd, timeout=20: (0, quota_ok if cmd == ["quota"] else hosts_single if cmd == ["hosts"] else queued_incompatible, ""))
-        self.assertTrue(any(f["key"] == "ci_capacity:no_eligible_hosts:req-3" and f["status"] == "fail" for f in res_incompat))
+        self.assertTrue(any(f["key"] == "ci_capacity:jobs_waiting" and f["status"] == "warn" and "no_eligible_hosts=1" in f["evidence"] for f in res_incompat))
 
         res_empty = wd.check_ci_provider_capacity(cfg, now, cmd_fn=lambda cmd, timeout=20: (0, quota_empty if cmd == ["quota"] else hosts_single if cmd == ["hosts"] else json.dumps({"Items": []}), ""))
         self.assertEqual([(f["key"], f["status"]) for f in res_empty if f["key"] == "ci_provider:quota"],
@@ -726,6 +726,191 @@ class CiProviderCapacityTests(unittest.TestCase):
             cmd_fn=lambda cmd, timeout=20: (0, quota_empty, ""),
         )
         self.assertEqual((result[0]["key"], result[0]["status"]), ("ci_provider:quota", "unknown"))
+
+    def test_empty_sizes_host_counts_as_possibly_eligible(self):
+        now = 1_796_084_000.0
+        cfg = {"ci_pool_hosts_command": ["hosts"], "ci_pool_active_command": ["active"], "ci_queue_stall_seconds": 180}
+        hosts_empty_sizes = json.dumps({"Items": [
+            {"kind": {"S": "host"}, "sk": {"S": "h1"}, "seen": {"N": str(int(now - 20))}, "sizes": {"L": []}},
+        ]})
+        hosts_no_sizes_attr = json.dumps({"Items": [
+            {"kind": {"S": "host"}, "sk": {"S": "h1"}, "seen": {"N": str(int(now - 20))}},
+        ]})
+        busy_active = json.dumps({"Items": [
+            {"kind": {"S": "router"}, "owner": {"S": "h1"}, "state": {"S": "REGISTERED"}},
+            {"kind": {"S": "request"}, "sk": {"S": "req-1"}, "state": {"S": "QUEUED"}, "size": {"S": "large"}, "repo": {"S": "org/repo"}, "job": {"S": "build"}, "created": {"N": str(int(now - 1200))}},
+        ]})
+        idle_active = json.dumps({"Items": [
+            {"kind": {"S": "request"}, "sk": {"S": "req-2"}, "state": {"S": "QUEUED"}, "size": {"S": "large"}, "repo": {"S": "org/repo"}, "job": {"S": "build"}, "created": {"N": str(int(now - 1200))}},
+        ]})
+
+        for hosts_payload in (hosts_empty_sizes, hosts_no_sizes_attr):
+            res_busy = wd.check_ci_provider_capacity(cfg, now, cmd_fn=lambda cmd, timeout=20, h=hosts_payload: (0, h if cmd == ["hosts"] else busy_active, ""))
+            self.assertEqual([(f["key"], f["status"]) for f in res_busy], [("ci_capacity:pool", "ok")])
+
+            res_idle = wd.check_ci_provider_capacity(cfg, now, cmd_fn=lambda cmd, timeout=20, h=hosts_payload: (0, h if cmd == ["hosts"] else idle_active, ""))
+            self.assertEqual([(f["key"], f["status"]) for f in res_idle], [("ci_capacity:jobs_waiting", "warn")])
+            self.assertIn("queued_with_idle=1", res_idle[0]["evidence"])
+            self.assertNotIn("no_eligible_hosts", res_idle[0]["evidence"])
+
+    def test_many_waiting_jobs_route_as_single_finding_with_zero_pages(self):
+        now = 1_796_084_000.0
+        current = {"at": now}
+        items = []
+        for i in range(8):
+            items.append({
+                "kind": {"S": "request"}, "sk": {"S": f"req-idle-{i}"}, "state": {"S": "QUEUED"},
+                "size": {"S": "plain"}, "repo": {"S": "org/repo"}, "job": {"S": f"j{i}"}, "created": {"N": str(int(now - 600))},
+            })
+        for i in range(2):
+            items.append({
+                "kind": {"S": "request"}, "sk": {"S": f"req-gpu-{i}"}, "state": {"S": "QUEUED"},
+                "size": {"S": "gpu"}, "repo": {"S": "org/repo"}, "job": {"S": f"g{i}"}, "created": {"N": str(int(now - 600))},
+            })
+        items.append({
+            "kind": {"S": "request"}, "sk": {"S": "req-lease"}, "state": {"S": "CLAIMED"},
+            "size": {"S": "plain"}, "repo": {"S": "org/repo"}, "job": {"S": "lease"}, "claim_until": {"N": str(int(now - 300))},
+        })
+        active_payload = json.dumps({"Items": items})
+
+        cfg = {
+            "persistence_seconds": 900,
+            "alert": {"command": ["page"]},
+            "checks": {
+                "ci_provider_capacity": {
+                    "ci_pool_hosts_command": ["hosts"],
+                    "ci_pool_active_command": ["active"],
+                    "ci_queue_stall_seconds": 180,
+                },
+                "card_worker_reconciliation": {"mcp_url": "http://reconciliation/mcp"},
+            },
+        }
+        deliveries = []
+
+        def fake_cmd(cmd, timeout=20, stdin_text=None):
+            if cmd == ["hosts"]:
+                return 0, json.dumps({"Items": [
+                    {"kind": {"S": "host"}, "sk": {"S": "h1"}, "seen": {"N": str(int(current["at"] - 10))}, "sizes": {"L": [{"S": "plain"}]}},
+                ]}), ""
+            if cmd == ["active"]:
+                return 0, active_payload, ""
+            raise AssertionError(cmd)
+
+        def fake_mcp(url, token, method, arguments, *, caller=None, timeout=20):
+            if method == "deliver_watchdog_finding":
+                deliveries.append(arguments)
+                return 200, {"saved": True, "home": "/srv/coordinator"}
+            return 200, {"coverage": make_coverage(current["at"]), "records": [], "total": 0, "workers": [], "worker_total": 0, "next_offset": None}
+
+        state = {}
+        with patch.object(wd, "run_cmd", return_value=(0, "", "")) as page_cmd:
+            first = wd.evaluate_once(cfg, state, now, cmd_fn=fake_cmd, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
+            current["at"] = now + 1200
+            second = wd.evaluate_once(cfg, state, current["at"], cmd_fn=fake_cmd, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
+
+        self.assertEqual(page_cmd.call_count, 0)
+        self.assertEqual(first["alerts_sent"], [])
+        self.assertEqual(second["alerts_sent"], [])
+        self.assertEqual([f["key"] for f in first["routed_findings"]], ["ci_capacity:jobs_waiting"])
+        self.assertEqual([f["key"] for f in second["routed_findings"]], ["ci_capacity:jobs_waiting"])
+        self.assertEqual(len(deliveries), 1)
+        self.assertEqual(deliveries[0]["finding_key"], "ci_capacity:jobs_waiting")
+        self.assertNotIn("owner", deliveries[0])
+        self.assertIn("queued_with_idle=8", deliveries[0]["body"])
+        self.assertIn("no_eligible_hosts=2", deliveries[0]["body"])
+        self.assertIn("stuck_lease=1", deliveries[0]["body"])
+        self.assertIn("...", deliveries[0]["body"])
+
+    def test_pool_down_pages_only_after_persistence_and_failed_recovery(self):
+        now = 1_796_084_000.0
+        waiting_active = json.dumps({"Items": [
+            {"kind": {"S": "request"}, "sk": {"S": "req-1"}, "state": {"S": "QUEUED"}, "size": {"S": "plain"}, "repo": {"S": "org/repo"}, "job": {"S": "unit"}, "created": {"N": str(int(now - 300))}},
+        ]})
+        empty_hosts = json.dumps({"Items": []})
+
+        def run_case(*, recovery_succeeds: bool):
+            pool = {"live": False, "at": now}
+            recoveries_run = []
+
+            def fake_cmd(cmd, timeout=20, stdin_text=None):
+                if cmd == ["hosts"]:
+                    live_hosts = json.dumps({"Items": [
+                        {"kind": {"S": "host"}, "sk": {"S": "h1"}, "seen": {"N": str(int(pool["at"] - 10))}, "sizes": {"L": [{"S": "plain"}]}},
+                    ]})
+                    return 0, (live_hosts if pool["live"] else empty_hosts), ""
+                if cmd == ["active"]:
+                    return 0, waiting_active, ""
+                if cmd == ["recover-pool"]:
+                    recoveries_run.append(cmd)
+                    if recovery_succeeds:
+                        pool["live"] = True
+                    return 0, "", ""
+                raise AssertionError(cmd)
+
+            cfg = {
+                "persistence_seconds": 900,
+                "alert": {"command": ["page"]},
+                "checks": {
+                    "ci_provider_capacity": {
+                        "ci_pool_hosts_command": ["hosts"],
+                        "ci_pool_active_command": ["active"],
+                        "ci_queue_stall_seconds": 180,
+                        "recovery_commands": [["recover-pool"]],
+                        "recovery_cooldown_seconds": 300,
+                    },
+                },
+            }
+            state = {}
+            with patch.object(wd, "run_cmd", return_value=(0, "", "")) as page_cmd:
+                res0 = wd.evaluate_once(cfg, state, now, cmd_fn=fake_cmd, sleep_fn=lambda _: None)
+                pool["at"] = now + 900
+                res900 = wd.evaluate_once(cfg, state, pool["at"], cmd_fn=fake_cmd, sleep_fn=lambda _: None)
+                pool["at"] = now + 901
+                res901 = wd.evaluate_once(cfg, state, pool["at"], cmd_fn=fake_cmd, sleep_fn=lambda _: None)
+            return res0, res900, res901, page_cmd.call_count, recoveries_run
+
+        rec_res0, rec_res900, _, rec_pages, rec_runs = run_case(recovery_succeeds=True)
+        self.assertEqual(rec_runs, [["recover-pool"]])
+        self.assertTrue(rec_res0["recoveries"]["ci_provider_capacity"]["verified_recovered"])
+        self.assertEqual(rec_res0["alerts_sent"], [])
+        self.assertEqual(rec_res900["alerts_sent"], [])
+        self.assertEqual(rec_pages, 0)
+        self.assertEqual([f["key"] for f in rec_res0["routed_findings"]], ["ci_capacity:jobs_waiting"])
+
+        fail_res0, fail_res900, fail_res901, fail_pages, fail_runs = run_case(recovery_succeeds=False)
+        self.assertGreaterEqual(len(fail_runs), 1)
+        self.assertFalse(fail_res0["recoveries"]["ci_provider_capacity"]["verified_recovered"])
+        self.assertEqual(fail_res0["alerts_sent"], [])
+        self.assertEqual([a["key"] for a in fail_res900["alerts_sent"]], ["ci_capacity:pool_down"])
+        self.assertEqual(fail_res901["alerts_sent"], [])
+        self.assertEqual(fail_pages, 1)
+
+    def test_quota_exhaustion_paging_unchanged(self):
+        now = 1_796_084_000.0
+        quota_empty = json.dumps({"providers": [
+            {"provider": "codex", "state": {"status": "fresh", "stale": False}, "quotaSemantics": {"effectiveAvailability": [{"scope": "all_models", "status": "known", "effectivePercentRemaining": 0}]}},
+        ]})
+
+        def fake_cmd(cmd, timeout=20, stdin_text=None):
+            if cmd == ["quota"]:
+                return 0, quota_empty, ""
+            raise AssertionError(cmd)
+
+        cfg = {
+            "persistence_seconds": 900,
+            "alert": {"command": ["page"]},
+            "checks": {"ci_provider_capacity": {"quota_command": ["quota"]}},
+        }
+        state = {}
+        with patch.object(wd, "run_cmd", return_value=(0, "", "")) as page_cmd:
+            res0 = wd.evaluate_once(cfg, state, now, cmd_fn=fake_cmd)
+            res900 = wd.evaluate_once(cfg, state, now + 900, cmd_fn=fake_cmd)
+            res901 = wd.evaluate_once(cfg, state, now + 901, cmd_fn=fake_cmd)
+
+        self.assertEqual(res0["alerts_sent"], [])
+        self.assertEqual([a["key"] for a in res900["alerts_sent"]], ["ci_provider:quota"])
+        self.assertEqual(res901["alerts_sent"], [])
+        self.assertEqual(page_cmd.call_count, 1)
 
 
 class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
