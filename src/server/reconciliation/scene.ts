@@ -346,7 +346,9 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
     const external = externalWorkers(property(card.source, 'Delegated To'), now).filter(worker => worker.card_id === card.id)
     const related = claims.filter(claim => claim.cardId === card.id)
     const linked = workers.filter(execution => related.some(claim => claim.executionId === execution.id))
-    const live = linked.filter(execution => execution.activity === 'executing' || execution.activity === 'waiting')
+    const native = card.source.source?.synthetic === false
+    const live = linked.filter(execution => (execution.activity === 'executing' || execution.activity === 'waiting') &&
+      (!native || related.some(claim => claim.executionId === execution.id && claim.verification === 'confirmed' && claim.state === 'current')))
     const confirmedWaiting = linked.filter(execution => execution.activity === 'waiting' &&
       related.some(claim => claim.executionId === execution.id && claim.verification === 'confirmed' && claim.state === 'current'))
     // The configured set is not a census of the farm. A card with no known
@@ -376,9 +378,9 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
         explicit ? 'First Mate backlog accounts for queued/held work; retain hold reason, blocker and checkpoint in source data'
           : 'Textual backlog card reference suggests queued/held work; execution-gap conclusion suppressed pending verification')
     } else if ((!related.length || !live.length) && !external.some(worker => worker.freshness === 'current-report')) {
-      if (!external.length && card.source.source?.synthetic !== false && absenceCoveredForCard && related.every(claim => claim.verification === 'confirmed') && !card.source.archived && !card.source.in_trash) {
+      if (!external.length && !native && absenceCoveredForCard && related.every(claim => claim.verification === 'confirmed') && !card.source.archived && !card.source.in_trash) {
         add('task-execution-gap', [card.id], linked.map(e => e.id), `${card.expectationReason}; explicit accountability in ${accountableHomes.join(', ')} and complete fresh configured coverage contain no execution or legitimate wait`, accountableHomes)
-      } else add('unknown-stale-source', [card.id], linked.map(e => e.id), 'Expected execution cannot be accounted for; insufficient coverage, unverified claims or missing explicit home accountability suppress an execution-gap conclusion')
+      } else if (!native || external.length) add('unknown-stale-source', [card.id], linked.map(e => e.id), 'Expected execution cannot be accounted for; insufficient coverage, unverified claims or missing explicit home accountability suppress an execution-gap conclusion')
     } else if (confirmedWaiting.length) {
       add('legitimate-wait-planned', [card.id], confirmedWaiting.map(e => e.id), 'Observed worker wait; retain worker state/detail and card next action/checkpoint')
     }

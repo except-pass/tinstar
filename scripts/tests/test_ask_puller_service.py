@@ -65,6 +65,20 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(self.health()['queued'], len(tracked))
         self.assertEqual(len(calls), 33)  # 22 credential reads + 11 receipt reads
 
+    def test_synthetic_probe_is_acknowledged_without_inbox_access(self):
+        work = {'pending': [{'request_id': 'probe', 'inbox_request_id': 'tinstar-ask-probe',
+                             'synthetic_probe': True}], 'tracked': []}
+        with patch.object(service.puller, 'read_token', return_value='token'), \
+             patch.object(service.puller, 'api', side_effect=[work, {'accepted': True}]) as api, \
+             patch.object(service.puller, 'inbox', side_effect=AssertionError('probe touched inbox')):
+            self.assertEqual(service.tick(self.root, now=0), 'noop')
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(api.call_args.args[2], {'request_id': 'probe', 'note': {
+            'schema': 'fm-inbox-note.v1', 'outcome': 'created', 'id': 'probe-probe',
+            'request_id': 'tinstar-ask-probe', 'saved': True, 'announced': True, 'acknowledged': False,
+        }})
+        self.assertEqual(self.health()['queued'], 0)
+
     def test_bounded_backoff_survives_restart_and_recovers(self):
         for code in ('network', 'credential-expired', 'credential-store', 'timeout'):
             service.write_json(self.root / 'ask-puller-health.json', {})

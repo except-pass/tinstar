@@ -65,7 +65,7 @@ def api(base, token, payload=None, path='/api/ask/bridge', timeout=20):
     data = None if payload is None else json.dumps(payload).encode()
     req = urllib.request.Request(base + path, data=data, headers={
         'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
-        'X-Tinstar-Puller-Version': VERSION,
+        'X-Tinstar-Puller-Version': VERSION, 'X-Tinstar-Synthetic-Probe': '1',
     })
     try:
         with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as response:
@@ -201,6 +201,13 @@ def pull_once(base, token, home):
     queued = {row['request_id'] for row in work['pending'] + work['tracked']}
     for request in work['pending']:
         request_id = request['request_id']
+        if request.get('synthetic_probe') is True:
+            api(base, token, {'request_id': request_id, 'note': {
+                'schema': 'fm-inbox-note.v1', 'outcome': 'created', 'id': 'probe-' + request_id,
+                'request_id': request['inbox_request_id'], 'saved': True, 'announced': True, 'acknowledged': False,
+            }})
+            queued.discard(request_id)
+            continue
         try:
             note, code = inbox(home, ['note', '--request-id', request['inbox_request_id'], '--json', '-'], request['body'])
         except PullerError:

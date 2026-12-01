@@ -184,7 +184,14 @@ class JiraWatcherTests(unittest.TestCase):
     def test_quiet_project_passes_on_source_liveness_and_fails_on_unhealthy_source(self):
         now = 1_796_084_000.0
         old_event = json.dumps({"observed_at": wd.iso_utc(now - 7200), "source": {"provider": "jira"}})
-        sources_ok = "jira:cloud:123:project:1 ok · signed-project-webhooks · last attempt 1m · last signed delivery 1m\njetstream:relay ok · last status update 16s\n"
+        sources_ok = "jira:cloud:123:project:1 ok · signed-project-webhooks · last attempt 1m · last signed delivery 1m\njetstream:relay last recorded state connected · last status update 16s\n"
+        for incomplete in ("", "jira:cloud:123 ok · no timestamp\n"):
+            with self.subTest(incomplete=incomplete):
+                source_output = incomplete + sources_ok.splitlines()[1]
+                result = wd.check_jira_watcher({"sources_command": ["sources"]}, now,
+                                               cmd_fn=lambda cmd, timeout=15: (0, source_output, ""))
+                self.assertEqual(result[0]["status"], "unknown")
+
         sources_stale = "jira:cloud:123:project:1 stale · last attempt 30m\n"
 
         cfg = {"replay_command": ["events", "replay"], "sources_command": ["events", "sources"], "max_age_seconds": 600}
@@ -216,7 +223,9 @@ class PickupTests(unittest.TestCase):
                 {
                     "coverage": {"intentions": {"status": "fresh", "coverage": "complete", "observedAt": wd.iso_utc(now - 10)}},
                     "total": 0,
+                    "worker_total": 0,
                     "records": [],
+                    "workers": [],
                     "next_offset": None,
                 },
             ),
@@ -226,7 +235,7 @@ class PickupTests(unittest.TestCase):
 
 
 class MateAndSharedWriteAccessTests(unittest.TestCase):
-    def test_snapshot_completeness_inbox_probe_and_shared_write_check(self):
+    def test_snapshot_completeness_and_shared_write_check(self):
         now = 1_796_084_000.0
 
         def fake_http(url, **kwargs):
@@ -237,6 +246,8 @@ class MateAndSharedWriteAccessTests(unittest.TestCase):
                         {"source": {"label": "mate-a"}, "observation": {"status": "fresh", "coverage": "complete", "observedAt": wd.iso_utc(now - 40)}},
                         {"source": {"label": "mate-b"}, "observation": {"status": "fresh", "coverage": "partial", "observedAt": wd.iso_utc(now - 20)}},
                         {"source": {"label": "retired"}, "observation": {"status": "stale", "coverage": "unknown", "observedAt": wd.iso_utc(now - 5000)}},
+                        {"source": {"label": "unknown"}, "observation": {"status": "unknown", "coverage": "complete", "observedAt": wd.iso_utc(now - 20)}},
+                        {"source": {"label": "no-time"}, "observation": {"status": "fresh", "coverage": "complete"}},
                     ]
                 },
             }
@@ -248,16 +259,16 @@ class MateAndSharedWriteAccessTests(unittest.TestCase):
         cfg = {
             "sources_url": "http://127.0.0.1:5281/api/reconciliation/sources",
             "mcp_url": "http://127.0.0.1:5281/api/reconciliation/mcp",
-            "expected_mates": ["mate-a", "mate-b"],
+            "expected_mates": ["mate-a", "mate-b", "unknown", "no-time", "missing"],
             "jira_write_caller": "mate-a",
-            "inbox_probes": [{"mate": "mate-a", "command": ["check-inbox-a"]}],
         }
-        res = wd.check_mate_connectivity(cfg, now, http_fn=fake_http, mcp_fn=fake_mcp, cmd_fn=lambda cmd, timeout=10: (0, "ok", ""), token_fn=lambda _: "tok")
+        res = wd.check_mate_connectivity(cfg, now, http_fn=fake_http, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
         by_key = {f["key"]: f["status"] for f in res}
         self.assertEqual(by_key["mate_connectivity:mate:mate-a"], "ok")
         self.assertEqual(by_key["mate_connectivity:mate:mate-b"], "fail")
         self.assertNotIn("mate_connectivity:mate:retired", by_key)
-        self.assertEqual(by_key["mate_connectivity:inbox:mate-a"], "ok")
+        for mate in ("unknown", "no-time", "missing"):
+            self.assertEqual(by_key[f"mate_connectivity:mate:{mate}"], "unknown")
         self.assertEqual(by_key["jira_access:shared"], "ok")
 
         # Caller mismatch must fail rather than accepting spoofed permissions.
@@ -266,7 +277,6 @@ class MateAndSharedWriteAccessTests(unittest.TestCase):
             now,
             http_fn=fake_http,
             mcp_fn=lambda *a, **k: (200, {"outcome": "available", "caller": "wrong-mate"}),
-            cmd_fn=lambda cmd, timeout=10: (0, "ok", ""),
             token_fn=lambda _: "tok",
         )
         self.assertEqual(next(f["status"] for f in res_mismatch if f["key"] == "jira_access:shared"), "fail")
@@ -276,19 +286,38 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
     def test_detects_native_gap_orphans_stalled_workers_hidden_requests_and_decisions(self):
         now = 1_796_084_000.0
         records = [
-            make_card("c-native-gap", "WORK-1", "In Progress", owner="mate-a", synthetic=False),
+            make_card("c-native-gap", "WORK-1", "In Progress", owner="mate-a", synthetic=False,
+                      workers=[make_worker("w-old", "t-old")],
+                      links=[{"executionId": "w-old", "verification": "confirmed", "state": "historical"}]),
             make_card("c-uncovered-gap", "WORK-2", "In Progress", owner="mate-stale", synthetic=False),
             make_card("c-wait", "WORK-3", "Waiting For", waiting_for="Reviewer-1", next_action="Approve key"),
             make_card("c-review-dec", "WORK-4", "Ready for Review", open_decisions="D1"),
             make_card("c-ans-dec", "WORK-5", "Decision", answered_decisions="D1"),
-            make_card("c-unavail-dec", "WORK-6", "In Progress", owner="mate-a", synthetic=False, include_decision_props=False, workers=[make_worker("w-ok", "t-ok")]),
+            make_card("c-unavail-dec", "WORK-6", "In Progress", owner="mate-a", synthetic=False,
+                      include_decision_props=False, workers=[make_worker("w-ok", "t-ok")],
+                      links=[{"executionId": "w-ok", "verification": "confirmed", "state": "current"}]),
+            make_card("c-unreadable", "WORK-7", "Decision", answered_decisions="D2", decisions_error="unreadable"),
+            make_card("c-native-wait", "WORK-8", "In Progress", owner="mate-a", synthetic=False,
+                      findings=[{"kind": "legitimate-wait-planned"}]),
         ]
+        held = make_worker("w-held", "t-held", links=[{"cardId": "c-native-wait"}], activity="waiting",
+                           last_state="blocked", cur_state="blocked", last_note="")
+        held["source"]["current_state"]["detail"] = "Awaiting review"
+        stalled = make_worker("w-paused", "t-paused", links=[{"cardId": "c-native-wait"}], last_state="started",
+                              cur_state="unknown", last_note="", age_seconds=7200)
+        stalled["source"]["backlog"] = {"hold_reason": "Waiting for CI"}
         workers = [
             make_worker("w-ok", "t-ok", links=[{"cardId": "c-unavail-dec"}]),
             make_worker("w-orphan", "t-orphan", links=[], refs=[]),
+            {**make_worker("w-mate", "t-mate", cur_state="failed"), "kind": "secondmate"},
+            {**make_worker("w-unknown", "t-unknown", home="/srv/home-b", activity="unknown")},
+            held,
+            stalled,
             make_worker("w-blocked", "t-blocked", links=[{"cardId": "c-wait"}], last_state="blocked", cur_state="blocked", last_note=""),
         ]
+        records.append(make_card("c-unknown-runtime", "WORK-9", "In Progress", owner="mate-b", synthetic=False))
         cov = make_coverage(now, homes=[
+            {"source": {"home": "/srv/home-b", "label": "mate-b"}, "observation": {"status": "fresh", "coverage": "complete", "observedAt": wd.iso_utc(now - 20)}},
             {"source": {"home": "/srv/home-a", "label": "mate-a"}, "observation": {"status": "fresh", "coverage": "complete", "observedAt": wd.iso_utc(now - 20)}},
             {"source": {"home": "/srv/home-stale", "label": "mate-stale"}, "observation": {"status": "stale", "coverage": "unknown", "observedAt": wd.iso_utc(now - 900)}},
         ])
@@ -298,7 +327,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             "hidden_request_actors": ["Reviewer-1"],
             "owner_home_map": {"mate-a": "/srv/home-a", "mate-stale": "/srv/home-stale"},
         }
-        res = wd.check_card_worker_reconciliation(cfg, now, mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": records, "workers": workers, "next_offset": None}), token_fn=lambda _: "tok")
+        res = wd.check_card_worker_reconciliation(cfg, now, mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": records, "total": len(records), "workers": workers, "worker_total": len(workers), "next_offset": None}), token_fn=lambda _: "tok")
         fail_keys = {f["key"] for f in res if f["status"] == "fail"}
         unknown_keys = {f["key"] for f in res if f["status"] == "unknown"}
         self.assertEqual(fail_keys, {
@@ -331,8 +360,8 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             },
         }
         state = {}
-        ev0 = wd.evaluate_once(cfg, state, now, mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": records, "workers": [], "next_offset": None}), token_fn=lambda _: "tok", dry_run_alert=True)
-        ev20 = wd.evaluate_once(cfg, state, now + 1200, mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": records, "workers": [], "next_offset": None}), token_fn=lambda _: "tok", dry_run_alert=True)
+        ev0 = wd.evaluate_once(cfg, state, now, mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": records, "total": len(records), "workers": [], "worker_total": 0, "next_offset": None}), token_fn=lambda _: "tok", dry_run_alert=True)
+        ev20 = wd.evaluate_once(cfg, state, now + 1200, mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": records, "total": len(records), "workers": [], "worker_total": 0, "next_offset": None}), token_fn=lambda _: "tok", dry_run_alert=True)
         warns = [f for f in ev0["findings"] if f["status"] == "warn"]
         self.assertEqual([w["key"] for w in warns], ["waiting_no_checkin:c-noci"])
         self.assertIn("Waiting For with no check-in date", warns[0]["summary"])
@@ -356,10 +385,29 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         res = wd.check_card_worker_reconciliation(
             {"mcp_url": "http://127.0.0.1:5297/mcp", "hidden_request_actors": ["Reviewer-1"]},
             now,
-            mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": records, "workers": workers, "next_offset": None}),
+            mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": records, "total": len(records), "workers": workers, "worker_total": len(workers), "next_offset": None}),
             token_fn=lambda _: "tok",
         )
         self.assertFalse(any(f["status"] == "fail" for f in res), res)
+
+    def test_pagination_reconciles_both_streams_across_offsets(self):
+        card = make_card("c1", "WORK-1", "Queued")
+        workers = [make_worker("w1", "t1"), make_worker("w2", "t2")]
+        first = {"total": 1, "worker_total": 2, "records": [card], "workers": workers[:1], "next_offset": 1}
+        last = {**first, "records": [], "workers": workers[1:], "next_offset": None}
+
+        def paginate(*pages):
+            return wd._paginate_search_work(
+                "mcp", None, {"limit": 1}, mcp_fn=lambda url, token, tool, args, **kw: (200, pages[args["offset"]]),
+            )
+
+        result = paginate(first, last)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["records"], [card])
+        self.assertEqual(result["workers"], workers)
+        for bad in ({**last, "workers": workers[:1]}, {**last, "worker_total": 1}, {**last, "records": [card]}):
+            with self.subTest(bad=bad):
+                self.assertFalse(paginate(first, bad)["complete"])
 
     def test_incomplete_pagination_returns_unknown(self):
         now = 1_796_084_000.0
@@ -367,7 +415,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         res = wd.check_card_worker_reconciliation(
             {"mcp_url": "http://127.0.0.1:5297/mcp", "max_pages": 1},
             now,
-            mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": [], "workers": [], "next_offset": 50}),
+            mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": [], "total": 0, "workers": [], "worker_total": 0, "next_offset": 50}),
             token_fn=lambda _: "tok",
         )
         self.assertEqual([f["status"] for f in res], ["unknown"])
@@ -410,7 +458,14 @@ class CiProviderCapacityTests(unittest.TestCase):
         self.assertTrue(any(f["key"] == "ci_capacity:no_eligible_hosts:req-3" and f["status"] == "fail" for f in res_incompat))
 
         res_empty = wd.check_ci_provider_capacity(cfg, now, cmd_fn=lambda cmd, timeout=20: (0, quota_empty if cmd == ["quota"] else hosts_single if cmd == ["hosts"] else json.dumps({"Items": []}), ""))
-        self.assertEqual({f["key"] for f in res_empty if f["status"] == "fail"}, {"ci_provider:all_exhausted"})
+        self.assertFalse(any(f["status"] == "fail" for f in res_empty))
+        self.assertTrue(any(f["key"] == "ci_provider:quota_unknown" and "exhausted=['codex']" in f["summary"] for f in res_empty))
+        quota_stale = quota_empty.replace('"fresh"', '"stale"')
+        result = wd.check_ci_provider_capacity(
+            {"quota_command": ["quota"], "quota_providers": ["claude", "codex"]}, now,
+            cmd_fn=lambda cmd, timeout=20: (0, quota_stale, ""),
+        )
+        self.assertIn("exhausted=[], unknown=['claude', 'codex']", result[0]["summary"])
 
 
 class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
@@ -456,6 +511,10 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
                 }
             },
         }
+        dry_result = wd.evaluate_once(cfg, {}, now, http_fn=fake_http,
+                                      cmd_fn=lambda *a, **kw: self.fail("dry run attempted recovery"),
+                                      token_fn=lambda _: "tok", dry_run_alert=True)
+        self.assertEqual(dry_result["recoveries"], {})
         state = {}
         res = wd.evaluate_once(cfg, state, now, http_fn=fake_http, cmd_fn=fake_cmd, token_fn=lambda _: "tok", sleep_fn=lambda _: None, dry_run_alert=False)
         self.assertTrue(res["recoveries"]["discuss_delivery"]["verified_recovered"])

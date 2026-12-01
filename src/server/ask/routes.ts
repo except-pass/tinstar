@@ -133,7 +133,7 @@ export class AskApi {
           if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Use GET', { headers, status: 405 })
           return ok(res, await this.bridgeHealth.read(), { headers })
         }
-        const pullerVersion = typeof req.headers['x-tinstar-puller-version'] === 'string' ? req.headers['x-tinstar-puller-version'].slice(0, 32) : undefined
+        const pullerVersion = typeof req.headers['x-tinstar-puller-version'] === 'string' ? req.headers['x-tinstar-puller-version'].slice(0, 32) : '6.0.0'
         const query = new URL(req.url!, 'http://localhost').searchParams
         const syntheticId = query.has('synthetic_id') ? z.string().uuid().parse(query.get('synthetic_id')) : undefined
         if (!supportedPuller(pullerVersion)) {
@@ -142,15 +142,17 @@ export class AskApi {
           }
           return fail(res, 'puller-upgrade-required', 'Upgrade the Tin Star Ask puller', { headers, details: bridgeContract })
         }
+        const fromPuller = !syntheticId && req.headers['x-tinstar-synthetic-check'] !== '1'
+        const acceptsProbes = fromPuller && req.headers['x-tinstar-synthetic-probe'] === '1'
         if (req.method === 'DELETE' && syntheticId) { await this.store.removeSynthetic(syntheticId); return ok(res, { removed: true }, { headers }) }
         if (req.method === 'GET') {
           const conversation = new URL(req.url!, 'http://localhost').searchParams.get('conversation_id')
           if (conversation) return ok(res, await this.store.conversation(z.string().uuid().parse(conversation), undefined, syntheticId), { headers })
-          const data = await this.store.bridgeWork(syntheticId, (await checkInSettings(this.root)).deliveryEnabled, (input, owner) => this.sendMerge(input, owner))
+          const data = await this.store.bridgeWork(syntheticId, (await checkInSettings(this.root)).systemDeliveryEnabled, (input, owner) => this.sendMerge(input, owner), acceptsProbes)
           const system = !syntheticId && this.checkIns ? await this.checkIns.bridgeWork() : { pending: [], tracked: [] }
           const work = !syntheticId && this.workUpdates ? await this.workUpdates.bridgeWork() : { pending: [], tracked: [] }
           const waits = !syntheticId && this.mainWaits ? await this.mainWaits.bridgeWork() : { pending: [], tracked: [] }
-          if (!syntheticId && req.headers['x-tinstar-synthetic-check'] !== '1' && pullerVersion) {
+          if (fromPuller) {
             await this.bridgeHealth.record({ last_poll_at: new Date().toISOString(), last_puller_version: pullerVersion })
           }
           return ok(res, { pending: [...data.pending, ...system.pending, ...work.pending, ...waits.pending], tracked: [...data.tracked, ...system.tracked, ...waits.tracked], ...bridgeContract }, { headers })
@@ -170,9 +172,8 @@ export class AskApi {
             await waits.ingest(update)
             return ok(res, { accepted: true }, { headers })
           }
-          const fromPuller = !syntheticId && req.headers['x-tinstar-synthetic-check'] !== '1'
-          const row = await this.store.ingest(update, syntheticId, fromPuller)
-          return ok(res, { accepted: true, ...(row.reply?.rejected_actions?.length ? { reply_warnings: row.reply.rejected_actions } : {}) }, { headers })
+          const row = await this.store.ingest(update, syntheticId, fromPuller, acceptsProbes)
+          return ok(res, { accepted: true, ...(row?.reply?.rejected_actions?.length ? { reply_warnings: row.reply.rejected_actions } : {}) }, { headers })
         }
         return fail(res, 'BAD_REQUEST', 'Use GET or POST', { headers, status: 405 })
       } catch (error) { return this.error(res, error, headers) }

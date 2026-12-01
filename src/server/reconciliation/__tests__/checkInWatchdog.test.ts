@@ -573,6 +573,8 @@ describe('durable lifecycle on the existing bridge', () => {
     expect((await checkInSettings(join(h.root, 'tinstar-preview-config-3'))).deliveryEnabled).toBe(false)
     expect((await checkInSettings(h.root)).deliveryEnabled).toBe(false) // NODE_ENV=test
     await writeFile(join(h.root, 'config.json'), JSON.stringify({ checkInWatchdog: { previewDeliveryEnabled: true } }))
+    expect((await checkInSettings(h.root)).deliveryEnabled).toBe(false)
+    await writeFile(join(h.root, 'config.json'), JSON.stringify({ checkInWatchdog: { previewDeliveryEnabled: true, deliveryEnabled: true } }))
     expect((await checkInSettings(h.root)).deliveryEnabled).toBe(true)
     expect((await h.watchdog.rows())[0]!.request.offeredAt).toBeNull()
 

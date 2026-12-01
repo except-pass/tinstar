@@ -48,7 +48,7 @@ export class FirstmateUpdates {
   private version = 0
   private mutations = new Map<string, number>()
   private baselines = new Map<string, { properties: Record<string, unknown>; details?: CardContextRead['blocks']; bodyComplete?: boolean; comments?: CardContextRead['blocks'] }>()
-  constructor(private sources: Sources, private root = getConfigRoot(), private settings = () => checkInSettings(root), private now = Date.now) {
+  constructor(private sources: Sources, private root = getConfigRoot(), private settings: () => Promise<{ deliveryEnabled: boolean }> = async () => ({ deliveryEnabled: (await checkInSettings(root)).systemDeliveryEnabled }), private now = Date.now) {
     this.root = resolve(root); this.path = join(this.root, 'firstmate-work-updates.json')
   }
   private async load(): Promise<State> {

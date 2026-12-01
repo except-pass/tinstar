@@ -3110,5 +3110,6 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
   expect(ansRec.card.source.properties['Open Decisions'].value).toBeNull()
   expect(ansRec.card.source.properties['Answered Decisions'].value).toBe('D1')
   expect(actorRec.card.source.properties['Waiting For'].value).toBe('Reviewer-2')
+  expect(actorRec.card.source.properties['Next action'].value).toBeNull()
   expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
 })

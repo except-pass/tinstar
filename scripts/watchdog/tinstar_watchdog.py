@@ -472,23 +472,20 @@ def check_discuss_delivery(
     return results
 
 
-def _parse_event_publisher_sources(src_out: str, prefixes: tuple[str, ...]) -> tuple[int, list[str], list[float], list[str]]:
+def _parse_event_publisher_sources(src_out: str, prefix: str) -> tuple[list[str], list[float]]:
     """Parse status words and transport/receiver liveness ages from `events sources`."""
-    matched = 0
     bad: list[str] = []
     liveness_ages: list[float] = []
-    source_summaries: list[str] = []
     age_pat = re.compile(
         r"last\s+(?:attempt|signed\s+delivery|accepted\s+(?:observation|inventory)|status\s+update)\s+(never|\d+(?:\.\d+)?(?:ms|s|m|h|d))\b",
         re.I,
     )
     for raw_line in src_out.splitlines():
         s = raw_line.strip()
-        if not s or not s.startswith(prefixes):
+        if not s.startswith(prefix):
             continue
-        matched += 1
         tokens = s.split()
-        status_words = [t for t in tokens[1:6] if t in ("ok", "partial", "stale", "error", "failed", "unconnected", "unavailable")]
+        status_words = [t for t in tokens[1:6] if t in ("ok", "partial", "connected", "stale", "error", "failed", "unconnected", "unavailable")]
         ages_for_line: list[float] = []
         never_seen = False
         for m in age_pat.finditer(s):
@@ -503,10 +500,9 @@ def _parse_event_publisher_sources(src_out: str, prefixes: tuple[str, ...]) -> t
             bad.append(s[:160])
         elif never_seen and not ages_for_line:
             bad.append(s[:160])
-        elif ages_for_line:
+        elif ages_for_line and any(w in ("ok", "partial", "connected") for w in status_words):
             liveness_ages.append(min(ages_for_line))
-        source_summaries.append(tokens[0])
-    return matched, bad, liveness_ages, source_summaries
+    return bad, liveness_ages
 
 
 def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float | None = None) -> list[dict]:
@@ -535,10 +531,11 @@ def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float
             ))
         else:
             prefixes = tuple(cfg.get("required_source_prefixes") or ["jira:", "jetstream:"])
-            matched, bad, ages, _names = _parse_event_publisher_sources(src_out, prefixes)
-            if matched == 0:
-                results.append(finding("jira_watcher:sources", "unknown", "No matching watcher sources in publisher output", check=check))
-            elif bad:
+            sources = {prefix: _parse_event_publisher_sources(src_out, prefix) for prefix in prefixes}
+            bad = [line for failures, _ in sources.values() for line in failures]
+            ages = [age for _, group_ages in sources.values() for age in group_ages]
+            missing = [prefix for prefix, (_, group_ages) in sources.items() if not group_ages]
+            if bad:
                 results.append(finding(
                     "jira_watcher:sources",
                     "fail",
@@ -553,14 +550,14 @@ def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float
                     "fail",
                     f"Watcher/relay source liveness stale ({int(max(ages))}s > {int(max_age)}s)",
                     check=check,
-                    evidence=f"max_attempt_age={int(max(ages))}s matched={matched}",
+                    evidence=f"max_attempt_age={int(max(ages))}s required_groups={len(sources)}",
                     recoverable=True,
                 ))
-            elif not ages:
+            elif missing:
                 results.append(finding(
                     "jira_watcher:sources",
                     "unknown",
-                    f"Matched {matched} source(s) with no parseable attempt/delivery timestamps",
+                    f"No verified liveness for required source groups: {', '.join(missing)}",
                     check=check,
                 ))
             else:
@@ -569,7 +566,7 @@ def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float
                 results.append(finding(
                     "jira_watcher:sources",
                     "ok",
-                    f"All {matched} required watcher/relay sources healthy (liveness {int(sources_liveness_age)}s ago)",
+                    f"All {len(sources)} required watcher/relay source groups healthy (liveness {int(sources_liveness_age)}s ago)",
                     check=check,
                 ))
 
@@ -650,11 +647,8 @@ def _read_mcp_token(cfg: dict, token_fn=read_token) -> str | None:
 def _is_observation_fresh_and_complete(obs: dict | None, now: float | None = None, max_age: float | None = None) -> bool:
     if not obs or obs.get("status") != "fresh" or obs.get("coverage") != "complete":
         return False
-    if now is not None and max_age is not None:
-        obs_ts = parse_iso(obs.get("observedAt"))
-        if obs_ts is None or (now - obs_ts) > max_age:
-            return False
-    return True
+    obs_ts = parse_iso(obs.get("observedAt"))
+    return obs_ts is not None and (now is None or max_age is None or now - obs_ts <= max_age)
 
 
 def _merge_worst_observation(prev: dict | None, curr: dict | None) -> dict | None:
@@ -678,14 +672,16 @@ def _paginate_search_work(
     mcp_fn=mcp_call,
     deadline: float | None = None,
 ) -> dict:
-    offset = int(arguments.get("offset") or 0)
+    start_offset = offset = int(arguments.get("offset") or 0)
+    limit = int(arguments.get("limit") or 50)
     all_records: list[dict] = []
     all_workers: list[dict] = []
+    seen_cards: set[str] = set()
     seen_workers: set[str] = set()
     merged_intentions: dict | None = None
     merged_homes_by_key: dict[str, dict] = {}
     complete = True
-    total = 0
+    totals = None
 
     for _ in range(max_pages):
         call_timeout = remaining_timeout(timeout, deadline)
@@ -693,14 +689,34 @@ def _paginate_search_work(
             mcp_url,
             token,
             "search_work",
-            {**arguments, "limit": int(arguments.get("limit") or 50), "offset": offset},
+            {**arguments, "limit": limit, "offset": offset},
             caller=caller,
             timeout=call_timeout,
         )
         if st != 200 or "_rpc_error" in page or "_tool_error" in page or "_http_error" in page:
             raise RuntimeError(f"search_work failed (status={st})")
-        if "total" in page:
-            total = int(page["total"])
+        page_totals = (page.get("total"), page.get("worker_total"))
+        if any(type(count) is not int or count < 0 for count in page_totals) or (totals is not None and page_totals != totals):
+            complete = False
+            break
+        totals = page_totals
+        records, workers = page.get("records"), page.get("workers")
+        if any(not isinstance(rows, list) or len(rows) != min(limit, max(0, count - offset))
+               for rows, count in zip((records, workers), totals)):
+            complete = False
+            break
+        card_ids = [((rec.get("card") or {}).get("source") or {}).get("id") for rec in records]
+        worker_ids = [worker.get("id") for worker in workers]
+        if any(not isinstance(key, str) or not key for key in card_ids + worker_ids):
+            complete = False
+            break
+        seen_cards.update(card_ids)
+        seen_workers.update(worker_ids)
+        all_records.extend(records)
+        all_workers.extend(workers)
+        if len(seen_cards) != len(all_records) or len(seen_workers) != len(all_workers):
+            complete = False
+            break
 
         cov = page.get("coverage") or {}
         merged_intentions = _merge_worst_observation(merged_intentions, cov.get("intentions"))
@@ -716,27 +732,22 @@ def _paginate_search_work(
                 worst = _merge_worst_observation(prev_entry.get("observation"), home_entry.get("observation"))
                 merged_homes_by_key[hkey] = {**home_entry, "observation": worst}
 
-        all_records.extend(page.get("records") or [])
-        for w in page.get("workers") or []:
-            wid = str(w.get("id") or "")
-            if wid and wid not in seen_workers:
-                seen_workers.add(wid)
-                all_workers.append(w)
-
+        expected_next = offset + limit if offset + limit < max(totals) else None
         nxt = page.get("next_offset")
-        if nxt is None:
-            break
-        nxt_int = int(nxt)
-        if nxt_int <= offset:
+        if "next_offset" not in page or type(nxt) is not type(expected_next) or nxt != expected_next:
             complete = False
             break
-        offset = nxt_int
+        if nxt is None:
+            complete = all(len(rows) == max(0, count - start_offset)
+                           for rows, count in zip((all_records, all_workers), totals))
+            break
+        offset = nxt
     else:
         complete = False
 
     return {
         "complete": complete,
-        "total": total,
+        "total": totals[0] if totals else 0,
         "coverage": {
             "intentions": merged_intentions or {},
             "homes": list(merged_homes_by_key.values()),
@@ -822,13 +833,14 @@ def check_clawson_pickup(cfg: dict, now: float, *, http_fn=http_json, mcp_fn=mcp
     intentions = (data.get("coverage") or {}).get("intentions") or {}
     obs_ts = parse_iso(intentions.get("observedAt"))
     if not _is_observation_fresh_and_complete(intentions, now=now, max_age=max_age) or obs_ts is None:
+        unknown = intentions.get("status") in (None, "unknown") or intentions.get("coverage") in (None, "unknown") or obs_ts is None
         results.append(finding(
             "clawson_pickup:freshness",
-            "fail",
+            "unknown" if unknown else "fail",
             f"Pickup search coverage not fresh/complete (status={intentions.get('status')}, coverage={intentions.get('coverage')})",
             check=check,
             evidence=f"observedAt={intentions.get('observedAt')} error={intentions.get('error')}",
-            recoverable=True,
+            recoverable=not unknown,
         ))
         return results
 
@@ -865,7 +877,6 @@ def check_mate_connectivity(
     *,
     http_fn=http_json,
     mcp_fn=mcp_call,
-    cmd_fn=run_cmd,
     token_fn=read_token,
     deadline: float | None = None,
 ) -> list[dict]:
@@ -898,24 +909,23 @@ def check_mate_connectivity(
         if not row:
             results.append(finding(
                 f"mate_connectivity:mate:{mate}",
-                "fail",
+                "unknown",
                 f"Expected mate '{mate}' missing from Tin Star fleet sources",
                 check=check,
-                recoverable=True,
             ))
             continue
         obs = row.get("observation") or {}
         obs_ts = parse_iso(obs.get("observedAt"))
         status = obs.get("status")
         coverage = obs.get("coverage")
-        if _is_observation_fresh_and_complete(obs, now=now, max_age=max_age):
+        if obs_ts is not None and _is_observation_fresh_and_complete(obs, now=now, max_age=max_age):
             results.append(finding(
                 f"mate_connectivity:mate:{mate}",
                 "ok",
                 f"Mate '{mate}' snapshot fresh and complete ({int(now - obs_ts)}s ago)",
                 check=check,
             ))
-        elif status == "unknown" and obs_ts is None:
+        elif status in (None, "unknown") or coverage in (None, "unknown") or obs_ts is None:
             results.append(finding(
                 f"mate_connectivity:mate:{mate}",
                 "unknown",
@@ -924,7 +934,7 @@ def check_mate_connectivity(
                 evidence=f"error={obs.get('error')}",
             ))
         else:
-            age_desc = f"{int(now - obs_ts)}s ago" if obs_ts is not None else "unknown age"
+            age_desc = f"{int(now - obs_ts)}s ago"
             results.append(finding(
                 f"mate_connectivity:mate:{mate}",
                 "fail",
@@ -933,24 +943,6 @@ def check_mate_connectivity(
                 evidence=f"observedAt={obs.get('observedAt')} coverage={coverage} error={obs.get('error')}",
                 recoverable=True,
             ))
-
-    # Optional cheap inbox-delivery probe per configured mate if configured externally.
-    for probe in (cfg.get("inbox_probes") or []):
-        mate_label = str(probe.get("mate") or probe.get("label") or "").lower()
-        if not mate_label:
-            continue
-        if probe.get("command"):
-            rc, out, err = cmd_fn(list(probe["command"]), timeout=remaining_timeout(min(timeout, 10.0), deadline))
-            if rc == 0:
-                results.append(finding(f"mate_connectivity:inbox:{mate_label}", "ok", f"Mate '{mate_label}' inbox probe ok ({out.strip()[:80]})", check=check))
-            else:
-                results.append(finding(f"mate_connectivity:inbox:{mate_label}", "fail", f"Mate '{mate_label}' inbox probe failed (exit {rc})", check=check, evidence=redact_text(err.strip()[:200])))
-        elif probe.get("url"):
-            try:
-                st, _ = http_fn(str(probe["url"]), timeout=remaining_timeout(min(timeout, 8.0), deadline))
-                results.append(finding(f"mate_connectivity:inbox:{mate_label}", "ok" if st == 200 else "fail", f"Mate '{mate_label}' inbox probe HTTP {st}", check=check))
-            except Exception as exc:
-                results.append(finding(f"mate_connectivity:inbox:{mate_label}", "unknown", f"Mate '{mate_label}' inbox probe unreadable ({type(exc).__name__})", check=check))
 
     # Shared-access Jira write check via `check_write_access` (single call per shared MCP model).
     write_probe_caller = cfg.get("jira_write_caller")
@@ -1027,19 +1019,18 @@ def _resolve_accountable_homes(
     """Identify fresh/stale observation entries responsible for a card's owner or confirmed claims."""
     matched: dict[str, dict] = {}
     for link in links:
-        if link.get("verification") == "confirmed":
+        if link.get("verification") == "confirmed" and link.get("state") == "current":
             home_path = str((link.get("identity") or {}).get("fm_home") or "")
-            if home_path and home_path in home_by_id:
-                matched[home_path] = home_by_id[home_path]
+            if home_path:
+                matched[home_path] = home_by_id.get(home_path, {})
     owner_norm = owner.strip().lower()
     if owner_norm:
         mapped = owner_home_map.get(owner_norm)
         if mapped:
             mapped_l = mapped.lower()
             entry = home_by_id.get(mapped) or home_by_label.get(mapped_l)
-            if entry:
-                key = str((entry.get("source") or {}).get("home") or mapped_l)
-                matched[key] = entry
+            key = str(((entry or {}).get("source") or {}).get("home") or mapped_l)
+            matched[key] = entry or {}
         for token in re.split(r"[\s_/:-]+", owner_norm):
             if token in home_by_label:
                 entry = home_by_label[token]
@@ -1167,6 +1158,8 @@ def check_card_worker_reconciliation(
     results: list[dict] = []
     uncovered_in_progress: list[str] = []
     unavailable_decisions: list[str] = []
+    workers = [w for w in data.get("workers") or [] if w.get("kind") != "secondmate"]
+    unknown_runtime_homes = {w.get("home") for w in workers if w.get("activity") == "unknown"}
 
     for rec in data.get("records") or []:
         card = (rec.get("card") or {}).get("source") or {}
@@ -1180,11 +1173,12 @@ def check_card_worker_reconciliation(
         findings_list = rec.get("findings") or []
 
         # 1. Execution gaps and untracked-worker findings from Tin Star scene.
-        scene_gap_emitted = False
+        suppress_gap = any(f.get("kind") in ("legitimate-wait-planned", "unknown-stale-source", "unverified-conflicting", "outside-coverage")
+                           for f in findings_list)
+        native = card_source.get("synthetic") is False
         for f in findings_list:
             kind = f.get("kind")
-            if kind == "task-execution-gap" and status == "In Progress":
-                scene_gap_emitted = True
+            if kind == "task-execution-gap" and status == "In Progress" and not native and not suppress_gap:
                 results.append(finding(
                     f"card_gap:{card_id}",
                     "fail",
@@ -1203,11 +1197,19 @@ def check_card_worker_reconciliation(
                 ))
 
         # Native Jira In Progress coverage check when scene suppresses task-execution-gap.
-        if not scene_gap_emitted and status == "In Progress" and card_source.get("synthetic") is False:
-            live_linked = [w for w in (rec.get("workers") or []) if w.get("activity") in ("executing", "waiting")]
-            if not live_linked:
-                acc_homes = _resolve_accountable_homes(owner, rec.get("links") or [], owner_home_map, home_by_id, home_by_label)
-                if acc_homes and all(_is_home_entry_covered(h, now, home_max_age) for h in acc_homes):
+        if native and not suppress_gap and status == "In Progress":
+            links = rec.get("links") or []
+            confirmed_ids = {link.get("executionId") for link in links
+                             if link.get("verification") == "confirmed" and link.get("state") == "current"}
+            linked_workers = [w for w in rec.get("workers") or [] if w.get("kind") != "secondmate"]
+            if not any(w.get("id") in confirmed_ids and w.get("activity") in ("executing", "waiting") for w in linked_workers):
+                acc_homes = _resolve_accountable_homes(owner, links, owner_home_map, home_by_id, home_by_label)
+                if (
+                    acc_homes
+                    and not any(w.get("activity") == "unknown" for w in linked_workers)
+                    and all(_is_home_entry_covered(h, now, home_max_age)
+                            and (h.get("source") or {}).get("home") not in unknown_runtime_homes for h in acc_homes)
+                ):
                     results.append(finding(
                         f"card_gap:{card_id}",
                         "fail",
@@ -1256,15 +1258,7 @@ def check_card_worker_reconciliation(
         decisions_error = str((props.get("Decisions Error") or {}).get("value") or "").strip()
 
         if status not in ("Done", "Canceled"):
-            if decisions_error == "unreadable":
-                results.append(finding(
-                    f"decision_unreadable:{card_id}",
-                    "fail",
-                    f"Unreadable Decision Questions on {card_key} (status={status})",
-                    check=check,
-                    evidence=f"url={card_url} owner={owner or 'unowned'}",
-                ))
-            elif (decisions_error == "unavailable" or (card_source.get("synthetic") is False and not has_decision_props)):
+            if decisions_error in ("unreadable", "unavailable") or (card_source.get("synthetic") is False and not has_decision_props):
                 unavailable_decisions.append(str(card_key))
             elif open_decisions and status != "Decision":
                 results.append(finding(
@@ -1287,7 +1281,7 @@ def check_card_worker_reconciliation(
 
     # 5. Unlinked orphan workers & stalled/blocked workers without declared reason from unscoped workers list.
     seen_orphan_keys = {r["key"] for r in results if r["key"].startswith("orphan_worker:")}
-    for worker in data.get("workers") or []:
+    for worker in workers:
         activity = worker.get("activity")
         if activity not in ("executing", "waiting"):
             continue
@@ -1318,7 +1312,12 @@ def check_card_worker_reconciliation(
         le_state = str(le.get("state") or "")
         le_note = str(le.get("note") or "").strip()
         le_age = le.get("age_seconds")
-        has_reason = bool(le_note or src.get("blocked_by") or src.get("hold_reason") or src.get("hold_until"))
+        backlog = src.get("backlog") or {}
+        has_reason = bool(
+            le_note or cur_state in ("waiting", "parked", "blocked") and str(cur.get("detail") or "").strip()
+            or any(str(entry.get(key) or "").strip()
+                   for entry in (src, backlog) for key in ("blocked_by", "hold_reason", "hold_until"))
+        )
 
         if (cur_state == "blocked" or le_state == "blocked") and not has_reason:
             results.append(finding(
@@ -1349,7 +1348,7 @@ def check_card_worker_reconciliation(
             and isinstance(le_age, (int, float))
             and float(le_age) > stalled_worker_seconds
             and cur_state not in ("working", "running", "parked")
-            and not (le_state == "paused" and has_reason)
+            and not has_reason
         ):
             results.append(finding(
                 f"worker_stalled:{wid}",
@@ -1455,7 +1454,7 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
                 tracked_names = set(cfg.get("quota_providers") or [])
                 available: list[str] = []
                 exhausted: list[str] = []
-                unknown_providers: list[str] = []
+                unknown_providers: set[str] = set()
                 for p in providers:
                     if not isinstance(p, dict):
                         continue
@@ -1467,24 +1466,19 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
                     if tracked_names and name not in tracked_names:
                         continue
                     state = p.get("state") or {}
-                    state_status = str(state.get("status") or "")
+                    if state.get("status") != "fresh" or state.get("stale") is True:
+                        unknown_providers.add(name)
+                        continue
                     rem = _provider_effective_remaining(p)
-                    if rem is not None and rem <= 0:
+                    if rem is None:
+                        unknown_providers.add(name)
+                    elif rem <= 0:
                         exhausted.append(name)
-                    elif state_status in ("unavailable", "error") or state.get("stale") is True or rem is None:
-                        unknown_providers.append(name)
-                    elif rem > 0:
+                    else:
                         available.append(name)
+                unknown_providers.update(tracked_names.difference(available, exhausted))
                 if not available and not exhausted and not unknown_providers:
                     results.append(finding("ci_provider:quota", "unknown", "No configured quota providers reported", check=check))
-                elif not available and exhausted and not unknown_providers:
-                    results.append(finding(
-                        "ci_provider:all_exhausted",
-                        "fail",
-                        f"All configured provider quotas exhausted ({', '.join(sorted(exhausted))})",
-                        check=check,
-                        evidence=f"exhausted={sorted(exhausted)}",
-                    ))
                 elif not available:
                     results.append(finding(
                         "ci_provider:quota_unknown",
@@ -1671,7 +1665,7 @@ def evaluate_once(
         ("discuss_delivery", lambda c: check_discuss_delivery(c, now, http_fn=http_fn, token_fn=token_fn, sleep_fn=sleep_fn, deadline=deadline)),
         ("jira_watcher", lambda c: check_jira_watcher(c, now, cmd_fn=cmd_fn, deadline=deadline)),
         ("clawson_pickup", lambda c: check_clawson_pickup(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=token_fn, deadline=deadline)),
-        ("mate_connectivity", lambda c: check_mate_connectivity(c, now, http_fn=http_fn, mcp_fn=mcp_fn, cmd_fn=cmd_fn, token_fn=token_fn, deadline=deadline)),
+        ("mate_connectivity", lambda c: check_mate_connectivity(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=token_fn, deadline=deadline)),
         ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, mcp_fn=mcp_fn, token_fn=token_fn, deadline=deadline)),
         ("ci_provider_capacity", lambda c: check_ci_provider_capacity(c, now, cmd_fn=cmd_fn, deadline=deadline)),
     ]
@@ -1690,8 +1684,8 @@ def evaluate_once(
 
         findings = fn(c_cfg)
         recoverable_fails = [f for f in findings if f["status"] == "fail" and f.get("recoverable")]
-        commands = _select_recovery_commands(c_cfg, recoverable_fails) if recoverable_fails else []
-        if recoverable_fails and commands and (deadline is None or time.monotonic() < deadline):
+        commands = _select_recovery_commands(c_cfg, recoverable_fails) if recoverable_fails and not dry_run_alert else []
+        if commands and (deadline is None or time.monotonic() < deadline):
             rec_note = attempt_recovery(name, commands, c_cfg, state, now, cmd_fn=cmd_fn, deadline=deadline)
             delay = float(c_cfg.get("post_recovery_delay_seconds", 3.0))
             if delay > 0 and cmd_fn is run_cmd:

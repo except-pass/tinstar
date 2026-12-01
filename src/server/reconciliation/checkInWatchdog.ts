@@ -88,11 +88,13 @@ type Sources = Pick<ReconciliationSources, 'checkInSnapshot' | 'currentCard' | '
 type Settings = { deliveryEnabled: boolean; graceMs?: number }
 
 /** Preview/test bridge credentials must never cause real inbox delivery. */
-export async function checkInSettings(root = getConfigRoot()): Promise<Settings> {
+export async function checkInSettings(root = getConfigRoot()): Promise<Settings & { systemDeliveryEnabled: boolean }> {
   const preview = /preview/i.test(basename(root)) || process.env.NODE_ENV === 'test'
   let settings: Record<string, unknown> = {}
   try { settings = record(record(JSON.parse(await readFile(join(root, 'config.json'), 'utf8'))).checkInWatchdog) } catch { /* optional settings */ }
-  return { deliveryEnabled: (!preview || settings.previewDeliveryEnabled === true) && settings.deliveryEnabled !== false,
+  const allowed = !preview || settings.previewDeliveryEnabled === true
+  return { deliveryEnabled: allowed && settings.deliveryEnabled === true,
+    systemDeliveryEnabled: allowed && settings.deliveryEnabled !== false,
     graceMs: typeof settings.graceMs === 'number' && Number.isFinite(settings.graceMs) && settings.graceMs > 0 ? settings.graceMs : CHECK_IN_GRACE_MS }
 }
 

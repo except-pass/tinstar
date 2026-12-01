@@ -98,21 +98,27 @@ describe('versioned bridge negotiation', () => {
     const afterSynth = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
     expect(afterSynth.data.last_poll_at).toBeNull()
 
-    // Real versioned puller poll updates last_poll_at and delivers deliver_via_bridge probe cleanly.
     const created = await call('requests', { ...input(), card_id: '00000000000000000000000000000000', synthetic_id: synthId, deliver_via_bridge: true }, { 'Tailscale-User-Login': owner, 'X-Tinstar-UI': '1', Authorization: `Bearer ${token}` })
     expect(created.status).toBe(200)
-    const pull = await (await fetch(base + '/api/ask/bridge', { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.1' } })).json()
-    expect(pull.data.pending.some((item: any) => item.request_id === created.data.data.request_id)).toBe(true)
-    const post = await fetch(base + '/api/ask/bridge', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.1', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ request_id: created.data.data.request_id, note: note(created.data.data.request_id) }),
-    })
-    expect(post.status).toBe(200)
+    const auth = { Authorization: `Bearer ${token}` }
+    const legacy = await call('bridge', undefined, auth)
+    expect(legacy.data.data.pending).toEqual([])
+    const afterLegacy = await call('bridge/health', undefined, auth)
+    expect(afterLegacy.data.data).toMatchObject({ last_poll_at: expect.any(String), last_puller_version: '6.0.0' })
+    const capable = { ...auth, 'X-Tinstar-Puller-Version': '6.0.1', 'X-Tinstar-Synthetic-Probe': '1' }
+    const requestId = created.data.data.request_id
+    const pull = await call('bridge', undefined, capable)
+    expect(pull.data.data.pending).toMatchObject([{ request_id: requestId, synthetic_probe: true }])
+    const receipt = { request_id: requestId, note: note(requestId, 'probe-' + requestId) }
+    expect((await call('bridge', { ...receipt, note: { ...receipt.note, announced: null } }, capable)).status).toBe(409)
+    expect((await call('bridge', receipt, capable)).status).toBe(200)
     const rows = await (await fetch(`${base}/api/ask/requests?synthetic_id=${synthId}`, {
       headers: { Authorization: `Bearer ${token}`, 'Tailscale-User-Login': owner, 'X-Tinstar-UI': '1' },
     })).json()
     expect(rows.data[0]).toMatchObject({ status: 'delivered', error: null, puller_delivered_at: expect.any(String) })
+    expect((await call('bridge', undefined, capable)).data.data.tracked).toEqual([])
+    expect((await fetch(`${base}/api/ask/bridge?synthetic_id=${synthId}`, { method: 'DELETE', headers: auth })).status).toBe(200)
+    expect((await call('bridge', receipt, capable)).status).toBe(200)
 
     const afterPoll = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
     expect(afterPoll.data.last_poll_at).toEqual(expect.any(String))

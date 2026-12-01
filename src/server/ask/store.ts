@@ -195,23 +195,23 @@ export class AskStore {
       }
     })
   }
-  async bridgeWork(syntheticId?: string, systemDeliveryEnabled = true, recoverMerge?: (input: ClawsonMergeInput, owner: string) => Promise<{ url: string; message: string } | { blocked: string }>) {
+  async bridgeWork(syntheticId?: string, systemDeliveryEnabled = true, recoverMerge?: (input: ClawsonMergeInput, owner: string) => Promise<{ url: string; message: string } | { blocked: string }>, acceptsProbes = false) {
     // Persist legacy payloads on first dispatch too. Capturing under the writer
     // lock freezes each note body before a puller can save it and lose its ack.
     const visibleOnBridge = (row: AskRecord) => syntheticId === undefined ? (!row.synthetic_id || row.deliver_via_bridge === true) : row.synthetic_id === syntheticId
     const eligible = (row: AskRecord) => {
-      if (!visibleOnBridge(row) || row.merge_selection) return false
+      if (!visibleOnBridge(row) || row.merge_selection || row.deliver_via_bridge && !acceptsProbes) return false
       // System notices have no owner Retry button. Reoffer failed capture/wake
       // on the normal bridge poll with the same idempotent inbox request ID.
       if (row.voice_outage) return systemDeliveryEnabled && row.voice_outage.resolved_at === null && !row.reply && row.announced !== true
       return row.status === 'sent' || row.status === 'delivered' && row.announced === false && !row.error
     }
     const collect = (rows: AskRecord[]) => {
-      const pending: { request_id: string; inbox_request_id: string; body: string }[] = []
+      const pending: { request_id: string; inbox_request_id: string; body: string; synthetic_probe?: true }[] = []
       for (const row of rows) {
         if (!eligible(row)) continue
         row.dispatch_body ??= askBody(row, conversationTurns(rows.slice(0, rows.indexOf(row)).filter(previous => previous.owner === row.owner && previous.conversation_id === row.conversation_id)))
-        const entry = { request_id: row.request_id, inbox_request_id: inboxRequestId(row.request_id), body: row.dispatch_body }
+        const entry = { request_id: row.request_id, inbox_request_id: inboxRequestId(row.request_id), body: row.dispatch_body, ...(row.deliver_via_bridge && { synthetic_probe: true as const }) }
         // Includes outer JSON escaping. The old Mac puller reads at most 2 MiB.
         if (pending.length && (pending.length >= 50 || jsonBytes(pending) + jsonBytes(entry) > 1024 * 1024)) break
         pending.push(entry)
@@ -232,17 +232,21 @@ export class AskStore {
       for (let i = rows.length - 1; i >= 0; i--) if (rows[i]!.synthetic_id === syntheticId) rows.splice(i, 1)
     })
   }
-  ingest(update: BridgeUpdate, syntheticId?: string, fromPuller = false) {
+  ingest(update: BridgeUpdate, syntheticId?: string, fromPuller = false, acceptsProbes = false) {
     return this.change(rows => {
       const row = rows.find(row => row.request_id === update.request_id && (syntheticId === undefined ? (!row.synthetic_id || row.deliver_via_bridge === true) : row.synthetic_id === syntheticId))
+      const probeReceipt = acceptsProbes && update.note?.id === 'probe-' + update.request_id &&
+        update.note.request_id === inboxRequestId(update.request_id) && update.note.announced === true && !update.reply && !update.error
+      if (!row && probeReceipt) return undefined
       if (!row) throw new AskNotFound('Unknown request')
+      if (Boolean(row.deliver_via_bridge) !== probeReceipt) throw new AskConflict('Receipt does not match delivery mode')
       if (update.note) {
         if (update.note.request_id !== inboxRequestId(row.request_id) || row.note_id && row.note_id !== update.note.id ||
           rows.some(other => other.request_id !== row.request_id && other.note_id === update.note!.id)) throw new AskConflict('Note does not match request')
         row.note_id = update.note.id
         // A delayed capture result may not overwrite a repaired wake or an answer.
         row.announced = row.announced === true || update.note.announced === true ? true : update.note.announced
-        if (fromPuller) row.puller_delivered_at = this.now()
+        if (fromPuller && update.note.announced === true) row.puller_delivered_at = this.now()
         if (!row.reply) { row.status = 'delivered'; row.error = row.announced === false ? 'First Mate saved the question but was not woken. Retry delivery.' : null }
       }
       if (update.reply) {

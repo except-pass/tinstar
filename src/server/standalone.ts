@@ -15,7 +15,7 @@ import { DecisionDeskApi } from './reconciliation/decisionDeskApi'
 import { FirstmateUpdates } from './reconciliation/firstmateUpdates'
 import { WaitingOnMain, mainWaitNotifier } from './reconciliation/waitingOnMain'
 import { startWorkWaits } from './reconciliation/workWaitRuntime'
-import { CheckInWatchdog, checkInSettings } from './reconciliation/checkInWatchdog'
+import { CheckInWatchdog } from './reconciliation/checkInWatchdog'
 import { ReleasesApi } from './releases/routes'
 import { ReleaseAutomationWriter } from './releases/writer'
 import { PullsApi } from './pulls/routes'
@@ -93,9 +93,7 @@ export function startServer(opts: ServerOptions) {
   const mainWaitTimer = setInterval(sweepMainWaits, 60_000)
   mainWaitTimer.unref()
   sweepMainWaits()
-  // Disable generic stale-card check-in nag offers while preserving threshold
-  // evaluation and readback reconciliation of previously offered requests.
-  const checkIns = new CheckInWatchdog(reconciliation, configDir, async () => ({ ...(await checkInSettings(configDir)), deliveryEnabled: false }))
+  const checkIns = new CheckInWatchdog(reconciliation, configDir)
   const workUpdates = new FirstmateUpdates(reconciliation)
   reconciliation.onWorkRefresh = async cards => { for (const card of cards) await workUpdates.refreshComments(card) }
   reconciliation.workflow.onChange = change => workUpdates.confirmed(change)
