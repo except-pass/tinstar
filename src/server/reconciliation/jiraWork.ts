@@ -377,9 +377,11 @@ export class JiraWork extends JiraClient {
         if (indexed && Date.parse(indexed.updated_at) > Date.parse(card.last_edited_time)) continue
         rows.delete(id)
         try {
-          const raw = await this.request(`issue/${this.id(id)}?fields=${this.boardFields().join(',')}`, 'GET', undefined, signal)
-          if (raw.id !== this.id(id) || !nativeId(raw.fields?.project?.id) || !nativeId(raw.fields?.issuetype?.id)) throw new Error('Jira issue identity could not be confirmed')
-          if (raw.fields?.project?.id !== this.config.projectId || !Object.values(this.config.issueTypes).includes(raw.fields?.issuetype?.id)) continue
+          const issueId = this.id(id)
+          const raw = await this.request(`issue/${issueId}?fields=${this.boardFields().join(',')}`, 'GET', undefined, signal)
+          if (this.evictIfProjectMoved(issueId, raw)) continue
+          if (raw.id !== issueId || !nativeId(raw.fields?.project?.id) || !nativeId(raw.fields?.issuetype?.id)) throw new Error('Jira issue identity could not be confirmed')
+          if (!Object.values(this.config.issueTypes).includes(raw.fields.issuetype.id)) continue
           rows.set(id, this.boardFieldsFrom(raw, true))
           confirmedRows.add(id)
         } catch (error) {
@@ -434,9 +436,22 @@ export class JiraWork extends JiraClient {
     return id.issueId
   }
 
+  private evictIfProjectMoved(id: string, issue: Record<string, any>): boolean {
+    const project = issue.fields?.project?.id
+    if (issue.id !== id || !nativeId(project) || project === this.config.projectId) return false
+    const cardId = this.qualified(id)
+    this.confirmed.delete(cardId)
+    const remove = (data: WorkData) => ({ ...data, cards: data.cards.filter(card => card.id !== cardId) })
+    this.observation.updateData(remove)
+    for (const { observation } of this.scoped.values()) observation.updateData(remove)
+    this.ownerRequests.updateData(issues => issues.filter(issue => issue.id !== cardId))
+    this.onProjectMoved?.()
+    return true
+  }
+
   private async checkProject(id: string, signal?: AbortSignal) {
     const issue = await this.request(`issue/${id}?fields=project`, 'GET', undefined, signal)
-    if (issue.id === id && nativeId(issue.fields?.project?.id) && issue.fields.project.id !== this.config.projectId) {
+    if (this.evictIfProjectMoved(id, issue)) {
       throw new JiraWorkProjectMoved('Ticket is outside the configured Jira project')
     }
     if (issue.id !== id || issue.fields?.project?.id !== this.config.projectId) {
@@ -449,7 +464,7 @@ export class JiraWork extends JiraClient {
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
     const raw = await this.request(`issue/${id}?fields=${fields.join(',')}`, 'GET', undefined, signal)
     const f = raw.fields
-    if (raw.id !== id || f?.project?.id !== this.config.projectId) {
+    if (this.evictIfProjectMoved(id, raw) || raw.id !== id || f?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Jira readback did not confirm the configured issue identity and project')
     }
     const projection = this.boardFieldsFrom(raw, boardOnly)
@@ -730,7 +745,7 @@ export class JiraWork extends JiraClient {
     const readIssue = async () => {
       const raw = await this.request(path, 'GET', undefined, signal)
       if (raw.id !== id) throw new Error('Jira wait issue identity changed')
-      if (raw.fields?.project?.id !== this.config.projectId ||
+      if (this.evictIfProjectMoved(id, raw) || raw.fields?.project?.id !== this.config.projectId ||
           !Object.values(this.config.issueTypes).includes(raw.fields?.issuetype?.id)) return null
       return this.boardFieldsFrom(raw)
     }
@@ -806,23 +821,10 @@ export class JiraWork extends JiraClient {
 
   private async scopedChangelogPage(id: string, offset: number, count: number, signal?: AbortSignal) {
     signal?.throwIfAborted()
-    try {
-      await this.checkProject(id, signal)
-      const history = await this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal)
-      await this.checkProject(id, signal)
-      return history
-    } catch (error) {
-      if (error instanceof JiraWorkProjectMoved) {
-        const cardId = this.qualified(id)
-        this.confirmed.delete(cardId)
-        const remove = (data: WorkData) => ({ ...data, cards: data.cards.filter(card => card.id !== cardId) })
-        this.observation.updateData(remove)
-        for (const { observation } of this.scoped.values()) observation.updateData(remove)
-        this.ownerRequests.updateData(issues => issues.filter(issue => issue.id !== cardId))
-        this.onProjectMoved?.()
-      }
-      throw error
-    }
+    await this.checkProject(id, signal)
+    const history = await this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal)
+    await this.checkProject(id, signal)
+    return history
   }
 
   private async statusHistoryPage(id: string, offset: number, count: number, signal?: AbortSignal) {
@@ -900,7 +902,7 @@ export class JiraWork extends JiraClient {
   async handoffSections(cardId: string) {
     const id = this.id(cardId)
     const issue = await this.request(`issue/${id}?fields=project,attachment`)
-    if (issue.id !== id || issue.fields?.project?.id !== this.config.projectId) {
+    if (this.evictIfProjectMoved(id, issue) || issue.id !== id || issue.fields?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Ticket is outside the configured Jira project')
     }
     const sections = await this.contractSections(cardId, issue.fields.attachment, undefined, this.fetcher, this.handoffAttachments.getStore())

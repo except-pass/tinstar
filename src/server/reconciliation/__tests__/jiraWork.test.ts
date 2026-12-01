@@ -1041,7 +1041,7 @@ it('finishes Jira census pages and confirmed-card reads before slow Decision his
   }))
 }, 10_000)
 
-it('discards a moved Jira Decision before reading its history', async () => {
+it.each(['search_work', 'get_work'])('discards a moved Jira Decision detected by %s', async tool => {
   const f = await fixture(config.projectId)
   const { call, sources } = await f.connect()
   const owner = new IncomingMessage(new Socket())
@@ -1060,7 +1060,12 @@ it('discards a moved Jira Decision before reading its history', async () => {
   f.search.indexed.set(issue.id, { ...issue.fields })
   issue.fields.project = { id: '10002' }
   const before = f.requests.length
-  expect(await call('search_work', { refresh: true })).toMatchObject({ total: 0, records: [] })
+  if (tool === 'get_work') {
+    const card_id = `jira:sample.atlassian.net:${config.projectId}:${issue.id}`
+    expect(await call('get_work', { card_id })).toMatchObject({ outcome: 'unavailable' })
+  } else {
+    expect(await call('search_work', { refresh: true })).toMatchObject({ total: 0, records: [] })
+  }
   expect(f.requests.slice(before)).toContainEqual({ method: 'GET', path: `issue/${issue.id}`, fields: 'project' })
   expect(f.requests.slice(before)).not.toContainEqual(expect.objectContaining({ path: `issue/${issue.id}/changelog` }))
   expect((await sources.queueDisplay(owner)).needsWill).toEqual([])
