@@ -165,8 +165,6 @@ export class JiraWork extends JiraClient {
           await this.checkProject(optionalDecisionIssueId, signal)
         } catch (scopeError) {
           if (accessDenied(scopeError) || scopeError instanceof JiraWorkProjectMoved) throw scopeError
-          if (revision === this.accessRevision) this.discardObservations()
-          throw error
         }
         throw new Error('Jira did not grant access to this Decision history', { cause: error })
       }

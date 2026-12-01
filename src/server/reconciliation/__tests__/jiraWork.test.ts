@@ -141,7 +141,8 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
-  const decisionHistory = { moveOnForbidden: '', firstPageTotal: undefined as number | undefined }
+  const decisionHistory = { moveOnForbidden: '', timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
+  let pendingScopeTimeout = ''
   const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   const issues = new Map<string, { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }>()
   const links = new Map<string, { type: typeof types[number]; inwardIssue: string; outwardIssue: string }>()
@@ -271,6 +272,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         issue.fields.project = { id: '10002' }
         return response({}, 403)
       }
+      if (decisionHistory.timeoutAfterForbidden === issue.id) {
+        pendingScopeTimeout = issue.id
+        return response({}, 403)
+      }
       if (controls.decisionHistoryUnavailable) return response({}, 503)
       if (controls.decisionHistoryForbidden) return response({}, 403)
       if (controls.slowDecisionHistory === issue.id && init?.signal) {
@@ -299,7 +304,15 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         controls.loseDecisionConfirmation = false
         return response({}, 503)
       }
-      if (url.searchParams.get('fields') === 'project') return response({ id: issue.id, key: issue.key, fields: { project: issue.fields.project } })
+      if (url.searchParams.get('fields') === 'project') {
+        if (pendingScopeTimeout === issue.id && init?.signal) {
+          pendingScopeTimeout = ''
+          const signal = init.signal
+          signal.throwIfAborted()
+          await new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+        }
+        return response({ id: issue.id, key: issue.key, fields: { project: issue.fields.project } })
+      }
       const issuelinks = [...links].filter(([, link]) => [link.inwardIssue, link.outwardIssue].includes(issue.id)).map(([id, link]) => {
         const inward = issue.id === link.outwardIssue
         const target = issues.get(inward ? link.inwardIssue : link.outwardIssue)!
@@ -1122,6 +1135,33 @@ it.each(['decisionHistoryUnavailable', 'decisionHistoryForbidden', 'changing tot
   expect(queue.ownerReady?.repositories.flatMap(group => group.decisions)).toEqual([])
   expect(queue.ownerReady?.warnings).toContain('WORK-2 · Verify the recorded answers and continuation in Jira. Decision history could not be confirmed.')
 })
+
+it('keeps full and scoped census coverage fresh when a Decision scope recheck times out', async () => {
+  const f = await fixture(config.projectId)
+  const { call } = await f.connect()
+  const owner = { [config.fields.owner]: { value: 'Clawson' } }
+  const issue = f.make('61001', 'WORK-1', config.projectId, { ...owner, status: { name: 'Decision' },
+    [config.fields.decisions]: jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.\nD2 [Open]: Continue?') })
+  const other = f.make('61002', 'WORK-2', config.projectId, owner)
+  for (const row of [issue, other]) f.issues.set(row.id, row)
+  f.decisionHistory.timeoutAfterForbidden = issue.id
+
+  for (const scope of [{}, { owner: 'Clawson' }]) {
+    expect(await call('search_work', { ...scope, refresh: true })).toMatchObject({
+      total: 2, coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
+      records: expect.arrayContaining([expect.objectContaining({
+        card: expect.objectContaining({ source: expect.objectContaining({
+          url: `${config.url}/browse/WORK-1`,
+          properties: expect.objectContaining({
+            'Decision Questions': expect.objectContaining({
+              value: 'Continue?\n\nVerify the recorded answers and continuation in Jira. Decision history could not be confirmed.',
+            }),
+          }),
+        }) }),
+      })]),
+    })
+  }
+}, 10_000)
 
 it('excludes a Decision that moves when its changelog is denied', async () => {
   const f = await fixture(config.projectId)
