@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -15,12 +15,13 @@ import { currentOriginAllowlist } from '../api/originAllowlist'
 import { buildAttentionCards, parsePullUrl, type AttentionBacklogRow, type AttentionCard, type AttentionTask, type FinishedPullStatus, type ReviewStatus } from './attention'
 import { sourceRequests } from './requests'
 import { dismissDirect } from './dismiss'
-import { FleetOutbox, type OutboxMessage, type SubmitResult } from './inbox'
+import { FleetOutbox, type OutboxMessage, type SubmitResult, type WatchdogDelivery } from './inbox'
 import { directKey, directSet, WorkerMarks, WorkerMarksUnreadable } from './marks'
 import { deliverKeys, deliverPrompt, PromptDeliveryError } from './promptInput'
 import { displayedWorkerState, secondmateActivityById, type MateSnapshot } from './workerState'
 import { readFleetSnapshot } from './snapshot'
 import { loadReviewHomes, resolveReviewHome } from './reviewHomes.mjs'
+import { mainHomeLabel } from '../../shared/waitingOnMain'
 
 interface SnapshotTask extends AttentionTask {
   id?: unknown
@@ -53,6 +54,14 @@ export interface CockpitWorker {
 }
 
 const str = (value: unknown, fallback = 'unknown'): string => typeof value === 'string' && value.trim() ? value : fallback
+const homeNoteId = (identity: string) => `${identity.slice(0, 8)}-${identity.slice(8, 12)}-5${identity.slice(13, 16)}-a${identity.slice(17, 20)}-${identity.slice(20, 32)}`
+
+export interface WatchdogFindingNote {
+  finding_key: string
+  owner?: string
+  subject: string
+  body: string
+}
 
 /** First Mate owns the objective. Its documented brief heading is the only source we read. */
 export function objectiveFromBrief(text: string): string | null {
@@ -176,9 +185,24 @@ export class CockpitFleet {
   async deliverReviewException(home: string, identity: string, text: string): Promise<SubmitResult> {
     const ownerHome = resolveReviewHome(loadReviewHomes(getConfigRoot()), home)
     if (!ownerHome) return { saved: false, error: 'Firstmate home is not configured or its label is ambiguous', canReceive: 'unknown' }
-    const requestId = `${identity.slice(0, 8)}-${identity.slice(8, 12)}-5${identity.slice(13, 16)}-a${identity.slice(17, 20)}-${identity.slice(20, 32)}`
+    const requestId = homeNoteId(identity)
     const prior = await this.outbox.get(requestId)
     return this.outbox.submit(prior ?? { requestId, home: ownerHome, kind: 'message', taskId: null, decisionKey: null, holdId: null, cardType: null, text }, 'Tin Star guarded deployment')
+  }
+
+  async deliverWatchdogFinding({ finding_key, owner, subject, body }: WatchdogFindingNote): Promise<WatchdogDelivery> {
+    const requestId = homeNoteId(createHash('sha256').update(`watchdog-finding:${finding_key}`).digest('hex'))
+    const homes = loadReviewHomes(getConfigRoot()).map(row => ({ ...row, label: row.label?.trim().toLowerCase() }))
+    const selector = owner?.trim()
+    const ownerHome = selector
+      ? resolveReviewHome(homes, selector.startsWith('/') ? selector : selector.toLowerCase())
+      : null
+    const home = ownerHome ?? resolveReviewHome(homes.filter(row => mainHomeLabel(row.label) || row.label === 'firstmate'), undefined)
+    try {
+      return await this.outbox.submitWatchdogFinding(requestId, home, `${subject}\n\n${body}`, homes.map(row => row.home))
+    } catch (error) {
+      return { saved: false, error: (error as Error).message, home: null }
+    }
   }
 
   /** Closes a classified decision here. An unclassified decision stays on the inbox-note path. */

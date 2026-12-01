@@ -10,6 +10,7 @@ export interface OutboxMessage {
   requestId: string
   sourceAnchor?: string
   decisionResolution?: { cardId: string; requestId: string; answerId: string }
+  watchdogFinding?: true
   home: string
   kind: 'answer' | 'message'
   taskId: string | null
@@ -21,6 +22,7 @@ export interface OutboxMessage {
 }
 
 export type SubmitResult = { saved: boolean; error: string | null; canReceive: boolean | 'unknown' }
+export type WatchdogDelivery = { saved: boolean; error: string | null; home: string | null }
 
 export type ListedMessage = OutboxMessage & {
   state: 'unknown' | 'sending' | 'saved' | 'acknowledged' | 'done'
@@ -117,7 +119,9 @@ export class FleetOutbox {
   }
 
   async list(homes: string[], callOpen: (message: OutboxMessage) => boolean, snapshotReady = true): Promise<ListedMessage[]> {
-    const messages = await this.load()
+    const expiry = Date.now() - 86_400_000
+    // Retain the original home for watchdog retries after the message ages out of the delivery list.
+    const messages = (await this.load()).filter(message => !message.watchdogFinding || (message.sentAt ?? 0) >= expiry)
     if (!messages.length) return []
     const wanted = [...new Set(messages.map(message => message.home))].filter(home => homes.includes(home))
     const observations = new Map(await Promise.all(wanted.map(async home => [home, await observe(home)] as const)))
@@ -130,7 +134,7 @@ export class FleetOutbox {
         : snapshotReady && message.kind === 'answer' && !callOpen(message) && (!message.decisionResolution || receipt.acknowledged === true) ? 'done'
         : receipt.acknowledged ? 'acknowledged' : 'saved'
       const reply = receipt?.reply?.body ?? null
-      if (!message.decisionResolution && (state === 'done' || message.kind === 'answer' && reply !== null || Date.now() - (message.sentAt ?? 0) > 86_400_000)) finished.add(message.requestId)
+      if (!message.watchdogFinding && !message.decisionResolution && (state === 'done' || message.kind === 'answer' && reply !== null || (message.sentAt ?? 0) < expiry)) finished.add(message.requestId)
       return { ...message, state, announced: receipt?.announced ?? null, reply, canReceive: observation?.canReceive ?? 'unknown' }
     })
     if (finished.size) {
@@ -157,19 +161,39 @@ export class FleetOutbox {
       const messages = await this.load()
       const old = messages.find(item => item.requestId === message.requestId)
       if (old && JSON.stringify({ ...old, sentAt: undefined }) !== JSON.stringify({ ...message, sentAt: undefined })) throw new Error('Request ID belongs to a different message')
-      if (!old) {
-        const next = [...messages, { ...message, sentAt: Date.now() }]
-        await this.write(next)
-        this.messages = next
-      }
-      try {
-        const result = await inbox(message.home, ['note', '--request-id', message.requestId, '--json', '-'], `${target}:${message.sourceAnchor ? `\nSource: ${message.sourceAnchor}` : ''}\n${message.text}`)
-        if (result.code !== 0 && result.code !== 3) return { saved: false, error: result.stderr.trim() || 'First Mate did not save the message', canReceive: 'unknown' }
-        const note = JSON.parse(result.stdout) as { saved?: boolean }
-        if (!note.saved) return { saved: false, error: result.stderr.trim() || 'First Mate did not save the message', canReceive: 'unknown' }
-        const canReceive = await readiness(message.home).catch(() => 'unknown' as const)
-        return { saved: true, error: result.code === 3 ? 'Saved, but First Mate was not woken. Use Retry delivery in the delivery details to wake it.' : null, canReceive }
-      } catch (error) { return { saved: false, error: (error as Error).message, canReceive: 'unknown' } }
+      return this.deliver(message, target, messages, !!old)
     })
+  }
+
+  submitWatchdogFinding(requestId: string, destination: string | null, text: string, configuredHomes: readonly string[]): Promise<WatchdogDelivery> {
+    return this.queue(async () => {
+      const messages = await this.load()
+      const prior = messages.find(item => item.requestId === requestId)
+      const home = prior?.home ?? destination
+      if (!home) return { saved: false, error: 'Main coordinator home is not configured or is ambiguous', home: null }
+      // A retained delivery must still be authorized to run the home's inbox script.
+      if (!configuredHomes.includes(home)) return { saved: false, error: 'Original watchdog home is no longer configured', home: null }
+      const message: OutboxMessage = prior ?? {
+        requestId, home, kind: 'message', taskId: null, decisionKey: null, holdId: null, cardType: null, text, watchdogFinding: true,
+      }
+      const { saved, error } = await this.deliver(message, 'Tin Star watchdog', messages, !!prior)
+      return { saved, error, home: saved ? home : null }
+    })
+  }
+
+  private async deliver(message: OutboxMessage, target: string, messages: OutboxMessage[], replay: boolean): Promise<SubmitResult> {
+    if (!replay) {
+      const next = [...messages, { ...message, sentAt: Date.now() }]
+      await this.write(next)
+      this.messages = next
+    }
+    try {
+      const result = await inbox(message.home, ['note', '--request-id', message.requestId, '--json', '-'], `${target}:${message.sourceAnchor ? `\nSource: ${message.sourceAnchor}` : ''}\n${message.text}`)
+      if (result.code !== 0 && result.code !== 3) return { saved: false, error: result.stderr.trim() || 'First Mate did not save the message', canReceive: 'unknown' }
+      const note = JSON.parse(result.stdout) as { saved?: boolean }
+      if (!note.saved) return { saved: false, error: result.stderr.trim() || 'First Mate did not save the message', canReceive: 'unknown' }
+      const canReceive = message.watchdogFinding ? 'unknown' : await readiness(message.home).catch(() => 'unknown' as const)
+      return { saved: true, error: result.code === 3 ? 'Saved, but First Mate was not woken. Use Retry delivery in the delivery details to wake it.' : null, canReceive }
+    } catch (error) { return { saved: false, error: (error as Error).message, canReceive: 'unknown' } }
   }
 }

@@ -122,7 +122,8 @@ export function startServer(opts: ServerOptions) {
   reconciliation.reconcileReviewHandoffs = force => reviewHandoffs.run(force)
   const actions = new ActionsApi()
   const reconciliationMcp = new ReconciliationMcp(reconciliation, configDir, new DomainReadTools(pulls, releases,
-    req => authorizePrReadGrant(req, configDir), recheck => reconciliation.ownerReadyWithPulls(recheck)))
+    req => authorizePrReadGrant(req, configDir), recheck => reconciliation.ownerReadyWithPulls(recheck)),
+    finding => fleet.deliverWatchdogFinding(finding))
   const asks = new AskApi(reconciliation, undefined, undefined, { sendMerge: (input, actor) => pulls.sendMerge(input, actor), actionReceipt: id => actions.receipt(id), pulls: () => pulls.read(), pullOrigin: url => pulls.origin(url), pullRelationships: id => pulls.relationships(id), releases: () => releases.read() }, checkIns, workUpdates)
   asks.mainWaits = mainWaits
   reconciliation.workflow.decisionDelivery = fleet

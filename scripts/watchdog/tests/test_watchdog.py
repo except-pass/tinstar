@@ -312,6 +312,71 @@ class MateAndSharedWriteAccessTests(unittest.TestCase):
 
 
 class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
+    def test_home_routes_use_worker_then_owner_and_retry_only_unsaved_findings(self):
+        now = 1_796_084_000.0
+        linked_home = "/srv/home-linked"
+        worker_link = {"verification": "confirmed", "state": "current", "identity": {"fm_home": linked_home}}
+        historic_link = {**worker_link, "state": "historical"}
+        records = [
+            make_card("linked", "Linked", "Waiting For", owner="Team A", next_check_in=None, links=[worker_link]),
+            make_card("owned", "Owned", "Waiting For", owner="Team A", next_check_in=None, links=[historic_link]),
+            make_card("unknown", "Unknown", "Waiting For", owner="External", next_check_in=None),
+            make_card("unowned", "Unowned", "Waiting For", owner="", next_check_in=None),
+        ]
+        reconciliation = {"mcp_url": "fixture", "token": {"file": "fixture"}, "caller": "watchdog"}
+        cfg = {
+            "persistence_seconds": 0,
+            "alert": {"command": ["page"], "fallback_command": ["fallback"]},
+            "checks": {"card_worker_reconciliation": reconciliation, "jira_watcher": {"sources_command": ["probe"]}},
+        }
+        state = {}
+        deliveries = []
+
+        def mcp(url, token, method, arguments, *, caller, timeout):
+            self.assertEqual((url, token, caller), ("fixture", "bearer", "watchdog"))
+            if method == "search_work":
+                return 200, {"coverage": make_coverage(now), "records": records, "total": len(records),
+                             "workers": [], "worker_total": 0, "next_offset": None}
+            self.assertEqual(method, "deliver_watchdog_finding")
+            deliveries.append(arguments)
+            if len(deliveries) == 1:
+                return 200, {"saved": False, "error": "inbox unavailable", "home": None}
+            selector = arguments.get("owner")
+            home = {linked_home: linked_home, "Team A": "/srv/home-a"}.get(selector, "/srv/main")
+            return 200, {"saved": True, "home": home}
+
+        def evaluate(at, **kwargs):
+            return wd.evaluate_once(cfg, state, at, mcp_fn=mcp, token_fn=lambda _: "bearer",
+                                    cmd_fn=lambda *a, **k: (1, "", "unavailable"), **kwargs)
+
+        with patch.object(wd, "run_cmd", return_value=(0, "", "")) as command:
+            evaluate(now, dry_run_alert=True)
+            self.assertEqual(deliveries, [])
+            command.assert_not_called()
+            state.clear()
+            first = evaluate(now)
+            self.assertEqual([d.get("owner") for d in deliveries], [linked_home, "Team A", "External", None])
+            self.assertNotIn("operator_notified_at", state["incidents"]["waiting_no_checkin:linked"])
+            self.assertEqual(first["routed_findings"][0]["operator_delivery"], {"sent": False, "detail": "inbox unavailable"})
+            self.assertEqual([a["key"] for a in first["alerts_sent"]], ["jira_watcher:sources"])
+            command.assert_called_once()
+            self.assertEqual(command.call_args.args[0][0], "page")
+
+            second = evaluate(now + 300)
+            self.assertEqual(len(deliveries), 5)
+            self.assertEqual(deliveries[0]["finding_key"], deliveries[-1]["finding_key"])
+            third = evaluate(now + 600)
+            self.assertEqual(len(deliveries), 5)
+            for result in (second, third):
+                self.assertEqual(result["alerts_sent"], [])
+                self.assertEqual({row["key"]: row["home"] for row in result["routed_findings"]}, {
+                    "waiting_no_checkin:linked": linked_home,
+                    "waiting_no_checkin:owned": "/srv/home-a",
+                    "waiting_no_checkin:unknown": "/srv/main",
+                    "waiting_no_checkin:unowned": "/srv/main",
+                })
+            command.assert_called_once()
+
     def test_detects_native_gap_orphans_stalled_workers_hidden_requests_and_decisions(self):
         now = 1_796_084_000.0
         records = [

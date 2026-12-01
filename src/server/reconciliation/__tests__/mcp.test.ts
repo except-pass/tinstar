@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
@@ -16,11 +16,78 @@ import { queueSignals } from '../queueInputs'
 import { applyPresentationAction, initialPresentation } from '../../../shared/reconciliationPresentation'
 import { presentationTargets } from '../../../shared/presentationObservation'
 import { seedOriginAllowlist } from '../../api/originAllowlist'
+import { CockpitFleet } from '../../fleet/cockpit'
 let root = '', server: Server | undefined, client: Client | undefined
 const parse = (value: unknown) => JSON.parse((value as { content: Array<{ text: string }> }).content[0]!.text)
 afterEach(async () => { await client?.close(); await new Promise<void>(resolve => server ? server.close(() => resolve()) : resolve()); if (root) await rm(root, { recursive: true, force: true }) })
 // Real MCP client over loopback. Handshake and tool calls exceed 5s beside another suite.
 describe('authenticated real MCP transport', () => {
+  it('authenticates watchdog delivery and replays a finding in its original home across restarts', async () => {
+    root = await mkdtemp(join(tmpdir(), 'tinstar-watchdog-mcp-'))
+    vi.stubEnv('TINSTAR_CONFIG_HOME', root)
+    try {
+      const main = join(root, 'main'), mate = join(root, 'team-a')
+      await writeFile(join(root, 'config.json'), JSON.stringify({
+        reconciliation: { fleet: [{ home: main, label: 'Main' }, { home: mate, label: 'Team A' }] },
+      }))
+      for (const home of [main, mate]) {
+        await mkdir(join(home, 'bin'), { recursive: true })
+        await mkdir(join(home, 'state'))
+        await writeFile(join(home, 'bin', 'fm-inbox.sh'), `#!/bin/sh
+case "$1" in
+  note)
+    note="$FM_HOME/state/$3"
+    if [ ! -f "$note" ]; then cat > "$note"; fi
+    printf '%s\\n' '{"saved":true}'
+    ;;
+  ready) printf '%s\\n' '{"can_receive":true}' ;;
+  receipts) printf '%s\\n' '{"pending":[],"handled":[]}' ;;
+esac
+`, { mode: 0o755 })
+      }
+      let fleet = new CockpitFleet()
+      const mcp = new ReconciliationMcp({
+        scene: async () => fixtureScene(), queue: async () => fixtureQueue(),
+        card: async () => ({}), workerLinkReport: async () => buildWorkerLinkReport(fixtureSources()),
+      }, root, undefined, note => fleet.deliverWatchdogFinding(note))
+      server = createServer((req, res) => { void mcp.handle(req, res) })
+      await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+      const port = (server.address() as { port: number }).port
+      const url = new URL(`http://127.0.0.1:${port}/api/reconciliation/mcp`)
+      const note = { finding_key: 'waiting:example', owner: 'tEaM a', subject: 'Example finding', body: 'Review the next check-in.' }
+      const tool = 'deliver_watchdog_finding'
+      const denied = await fetch(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: note } }),
+      })
+      expect(denied.status).toBe(401)
+      expect(await readdir(join(mate, 'state'))).toEqual([])
+      const token = (await readFile(join(root, 'mcp-token'), 'utf8')).trim()
+      client = new Client({ name: 'watchdog-test', version: '1' })
+      await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }))
+      const deliver = async (args: Record<string, unknown>) => parse(await client!.callTool({ name: tool, arguments: args }))
+      expect(await deliver(note)).toEqual({ saved: true, error: null, home: mate })
+      const original = await readdir(join(mate, 'state'))
+      expect(original).toHaveLength(1)
+      expect(await readFile(join(mate, 'state', original[0]!), 'utf8')).toBe('Tin Star watchdog:\nExample finding\n\nReview the next check-in.')
+
+      const later = Date.now() + 86_400_001
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(later)
+      try { expect(await fleet.messages()).toEqual([]) }
+      finally { clock.mockRestore() }
+      fleet = new CockpitFleet()
+      expect(await deliver({ ...note, owner: 'Unknown', body: 'New wording.' })).toEqual({ saved: true, error: null, home: mate })
+      expect(await readdir(join(mate, 'state'))).toEqual(original)
+      expect(await readdir(join(main, 'state'))).toEqual([])
+
+      expect(await deliver({ ...note, finding_key: 'waiting:another', owner: 'Unknown' })).toEqual({ saved: true, error: null, home: main })
+      expect(await deliver({ ...note, finding_key: 'waiting:unowned', owner: undefined })).toEqual({ saved: true, error: null, home: main })
+      expect(await readdir(join(main, 'state'))).toHaveLength(2)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('uses private per-install auth and exposes only scoped reads/presentation', async () => {
     root = await mkdtemp(join(tmpdir(), 'tinstar-mcp-'))
     const scene = fixtureScene()
