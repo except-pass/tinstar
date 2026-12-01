@@ -509,7 +509,7 @@ export class JiraWork extends JiraClient {
   }
 
   private async readProjectFields(id: string, fields: string[], signal?: AbortSignal, evictionRecheck = false) {
-    const raw = await this.request(`issue/${id}?fields=${fields.join(',')}`, 'GET', undefined, signal, undefined, undefined, evictionRecheck)
+    const raw = await this.readExactIssue(id, fields.join(','), signal, { evictionRecheck })
     if (this.evictIfProjectMoved(id, raw, evictionRecheck)) return
     if (raw.id !== id || raw.fields?.project?.id !== this.config.projectId || !nativeId(raw.fields?.issuetype?.id)) {
       throw new JiraWorkInputError('Jira issue identity or project could not be confirmed')
@@ -529,16 +529,18 @@ export class JiraWork extends JiraClient {
     } catch (error) {
       if (revision !== this.accessRevision) throw error
       if (error instanceof JiraWriteError && (error.status === 403 || error.status === 404)) {
-        this.evictIssue(id, true)
+        if (error.status === 403) this.evictIssue(id, true)
         return
       }
       return null
     }
   }
 
-  private async readExactIssue(id: string, fields: string, signal?: AbortSignal, request = this.request.bind(this), properties?: string) {
+  private async readExactIssue(id: string, fields: string, signal?: AbortSignal, {
+    request = this.request.bind(this), properties, evictionRecheck = false,
+  }: { request?: JiraWork['request']; properties?: string; evictionRecheck?: boolean } = {}) {
     try {
-      return await request(`issue/${id}?fields=${fields}${properties ? `&properties=${properties}` : ''}`, 'GET', undefined, signal)
+      return await request(`issue/${id}?fields=${fields}${properties ? `&properties=${properties}` : ''}`, 'GET', undefined, signal, undefined, undefined, evictionRecheck)
     } catch (error) {
       if (error instanceof JiraWriteError && error.status === 404) this.evictIssue(id, true)
       throw error
@@ -546,7 +548,7 @@ export class JiraWork extends JiraClient {
   }
 
   private async checkProject(id: string, signal?: AbortSignal, request = this.request.bind(this), optionalDecisionHistory = false) {
-    const issue = await this.readExactIssue(id, 'project', signal, request).catch(error => {
+    const issue = await this.readExactIssue(id, 'project', signal, { request }).catch(error => {
       if (optionalDecisionHistory && error instanceof JiraWriteError && error.status === 404) {
         throw new JiraWorkIssueUnavailable('Ticket is no longer available', { cause: error })
       }
@@ -563,7 +565,7 @@ export class JiraWork extends JiraClient {
   private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false, request = this.request.bind(this)): Promise<Issue> {
     await this.checkProject(id, signal, request)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
-    const raw = await this.readExactIssue(id, fields.join(','), signal, request, followOnProperty)
+    const raw = await this.readExactIssue(id, fields.join(','), signal, { request, properties: followOnProperty })
     const f = raw.fields
     if (this.evictIfProjectMoved(id, raw) || raw.id !== id || f?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Jira readback did not confirm the configured issue identity and project')

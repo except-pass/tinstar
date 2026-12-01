@@ -1485,6 +1485,37 @@ it.each(['project', 'full fields'])('evicts a cached review after get_work retur
   ] })
 })
 
+it.each(['board', 'scoped'])('evicts a recently written review from both caches after a %s census 404', async refresh => {
+  const f = await fixture()
+  const { sources } = await f.connect()
+  const jira = sources.jiraWork!
+  const owner = new IncomingMessage(new Socket())
+  sources.authorizePulls = async request => request === owner
+  const assignment = { [config.fields.owner]: { value: 'Avery' } }
+  const review = f.make('61001', 'WORK-1', config.projectId, { ...assignment, status: { name: 'In Progress' } })
+  const kept = f.make('61002', 'WORK-2', config.projectId, { ...assignment, status: { name: 'Ready for Review' } })
+  for (const issue of [review, kept]) f.issues.set(issue.id, issue)
+  const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${review.id}`
+  const scoped = jira.observationFor({ owner: 'Avery', statuses: ['Ready for Review'] })
+  await sources.reviews(true, owner)
+  await scoped.get(true)
+  f.search.indexed.set(review.id, { ...review.fields })
+  expect(await jira.transition({ card_id, operation_id: 'review-before-delete', verb: 'Submit for Review',
+    evidence: 'The sample is ready.' }, 'Firstmate')).toMatchObject({ outcome: 'saved' })
+  expect((await sources.reviews(false, owner)).reviews.items.map(item => item.cardId)).toContain(card_id)
+  expect(scoped.peek()?.data?.cards.map(card => card.id)).toContain(card_id)
+
+  f.issues.delete(review.id)
+  const started = f.requests.length
+  await (refresh === 'board' ? jira.observation : scoped).get(true)
+  expect(f.requests.slice(started)).toContainEqual(expect.objectContaining({ method: 'GET', path: `issue/${review.id}` }))
+  const remaining = `${config.url}/browse/${kept.key}`
+  expect((await sources.reviews(false, owner)).reviews).toMatchObject({ complete: true, warning: null, items: [
+    expect.objectContaining({ cardUrl: remaining }),
+  ] })
+  expect(scoped.peek()).toMatchObject({ coverage: 'complete', data: { cards: [expect.objectContaining({ url: remaining })] } })
+})
+
 it('reports a saved Jira review transition without caching an evicted readback', async () => {
   const f = await fixture()
   const { sources } = await f.connect()
