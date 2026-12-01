@@ -889,20 +889,21 @@ delivery from a preview.
 ## Deployed feature review
 
 `get_work_views.reviews` is a separate projection from `needsWill`/Decisions.
-Every current configured-board card with Status `Ready for Review` or `In review`
-appears once by canonical card ID, regardless of owner, action tags, waits or
-worker holds. Existing PR reviews remain separate. Partial/stale source reads
-retain known cards with a coverage warning; an empty incomplete result is not an
-all-clear. The Review Ready button opens the existing context panel, including
-its mobile drawer and keyboard controls; it creates no new page or Discuss item.
+The MCP list and the Review Ready drawer include native Jira work cards in the
+configured project with status `Ready for Review`. Cards using the shared review
+workflow appear with status `Ready for Review` or `In review`. Each card appears
+once by canonical card ID, regardless of assignee, action tags, waits or worker
+holds. PR reviews remain separate. Partial or stale reads can retain known cards
+with a coverage warning. The Review Ready button opens the existing context
+panel, including its mobile drawer and keyboard controls.
 
-The drawer reads `GET /api/reconciliation/queue?view=reviews`: the same canonical
-card census and Review projection, with native Jira cards available to authorized
-owners. Native cards link to Jira for review evidence and follow-up. The drawer
-does not wait for operational recovery, PR readiness, remote fleet snapshots or
-network comment reads. Cached comment evidence is included when available.
-**Load current review evidence** retrieves exact history on demand for cards
-using the shared review workflow.
+The drawer reads `GET /api/reconciliation/queue?view=reviews` and requires owner
+authorization to show native Jira cards. **Open card** takes you to Jira for
+their review evidence and follow-up. Cards using the shared review workflow offer
+approval and change requests in the drawer, with cached comment evidence when
+available and **Load current review evidence** to retrieve exact history on demand.
+The drawer skips operational recovery, PR readiness, remote fleet snapshot reads
+and network comment reads on its initial display path.
 Local pending-write and handoff warnings remain visible. Initial or failed source
 reads show unknown coverage and an unknown count, never an empty all-clear. The
 full queue and normal refresh retain operational reconciliation.
