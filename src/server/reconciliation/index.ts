@@ -557,6 +557,7 @@ export class ReconciliationSources {
   async reviews(force = false, req?: IncomingMessage): Promise<ReviewQueueRead> {
     const includeNative = !!this.jiraWork && !!await this.authorizePulls?.(req)
     const accessRevision = this.jiraWork?.accessRevision
+    const evictionRevision = this.jiraWork?.issueEvictionRevision ?? 0
     const intentions = await this.workReader.query({}, force, false, includeNative)
     const notes = new Map<string, Array<{ text: string }>>()
     for (const item of reviewView(intentions).items) {
@@ -588,6 +589,8 @@ export class ReconciliationSources {
     if (accessRevision !== this.jiraWork?.accessRevision && intentions.data?.cards.some(card => card.source?.synthetic === false)) {
       throw new Error('Jira access changed while reading reviews')
     }
+    reviews.items = reviews.items.filter(item => !this.jiraWork?.issueEvictedSince(item.cardId, evictionRevision))
+    if (this.jiraWork && !includeNative && reviews.complete && !reviews.items.length) Object.assign(reviews, { complete: false, warning: 'Private Jira reviews require owner authorization.' })
     return workReadback({ reviews, warnings })
   }
 
@@ -746,6 +749,7 @@ export class ReconciliationSources {
     if (mode === 'reconcile') try { await this.reconcileReviewHandoffs?.(!!req && new URL(req.url ?? '/', 'http://localhost').searchParams.get('refresh') === '1') } catch { reviewWarning = 'Review handoff audit/reconciliation unavailable; retained handoffs remain unconfirmed.' }
     const authorized = displayGrant ?? !!await this.authorizePulls?.(req)
     const accessRevision = this.jiraWork?.accessRevision
+    const evictionRevision = this.jiraWork?.issueEvictionRevision ?? 0
     const jiraOwnerRead = ownerReady ? this.jiraWork?.ownerRequests.get(force) : undefined
     // Browser reads use the existing owner grant. The authenticated MCP work
     // views have the same native Jira access as search_work and get_work.
@@ -882,6 +886,7 @@ export class ReconciliationSources {
     else if (!authorized) queue.warnings.push('PR details require owner authorization')
     else queue.warnings.push('PR state unverified: inventory unavailable; explicit asks are retained without a verified waiting-on-merge conclusion.')
     if ((nativeIds.size || jiraOwnerRead) && accessRevision !== this.jiraWork?.accessRevision) throw new Error('Jira access changed while reading the Desk')
+    queue.reviews.items = queue.reviews.items.filter(item => !this.jiraWork?.issueEvictedSince(item.cardId, evictionRevision))
     return workReadback(queue)
   }
 }

@@ -1313,14 +1313,15 @@ it.each(['missing', 'malformed', 'unindented URL'])('reports a card-level error 
 })
 
 it('includes a native Ready for Review issue in the owner drawer feed and MCP with fresh coverage', async () => {
-  const f = await fixture()
+  const f = await fixture(config.projectId, true)
   const { call, sources } = await f.connect()
   sources.authorizePulls = async req => req?.headers['x-fixture-owner'] === '1'
   const status = 'Ready for Review', title = 'Review the sample deliverable'
   const review = f.make('61001', 'WORK-1', config.projectId, { summary: title, status: { name: status } })
   const other = f.make('61002', 'WORK-2', config.projectId, { status: { name: 'Decision' },
     [config.fields.decisions]: jiraText('D1 [Answered]: Continue?\n  Answer: Yes.') })
-  for (const issue of [review, other]) f.issues.set(issue.id, issue)
+  const alias = f.make('61003', 'WORK-3', config.projectId, { status: { name: 'In review' } })
+  for (const issue of [review, other, alias]) f.issues.set(issue.id, issue)
   f.controls.decisionHistoryUnavailable = true
 
   const server = createServer((req, res) => { void handleReconciliationRequest(sources, req, res) })
@@ -1337,11 +1338,44 @@ it('includes a native Ready for Review issue in the owner drawer feed and MCP wi
         cardId, title, status, cardUrl: `${config.url}/browse/${review.key}`, evidenceWarning: expect.any(String),
       }] })
     }
-    expect(anonymous.data.reviews.items).toEqual([])
+    expect(anonymous.data.reviews).toMatchObject({ items: [], complete: false, warning: 'Private Jira reviews require owner authorization.' })
     expect(f.requests.some(request => request.path === `issue/${review.id}/comment`)).toBe(false)
     expect(f.requests.every(request => request.method !== 'PUT' && request.path !== `issue/${review.id}/transitions`)).toBe(true)
   } finally {
     server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+it.each(['drawer', 'MCP', 'Desk'])('omits a Jira review evicted during the %s read', async surface => {
+  const f = await fixture()
+  const { call, sources } = await f.connect()
+  const owner = new IncomingMessage(new Socket())
+  sources.authorizePulls = async request => request === owner
+  const status = { name: 'Ready for Review' }
+  const moved = f.make('61001', 'WORK-1', config.projectId, { status })
+  const kept = f.make('61002', 'WORK-2', config.projectId, { status })
+  for (const issue of [moved, kept]) f.issues.set(issue.id, issue)
+  const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${moved.id}`
+  const read = () => surface === 'drawer' ? sources.reviews(true, owner)
+    : surface === 'MCP' ? call('get_work_views', {}) : sources.queue(owner, undefined, true, 'read', 'full')
+  const expected = { complete: true, warning: null, items: [
+    expect.objectContaining({ cardUrl: `${config.url}/browse/${kept.key}` }),
+  ] }
+  expect((await sources.reviews(true, owner)).reviews.items.map(item => item.cardUrl))
+    .toEqual([moved, kept].map(issue => `${config.url}/browse/${issue.key}`))
+  let exactOutcome: string | undefined
+  const audit = vi.spyOn(sources.reviewAudit, 'exceptions').mockImplementationOnce(async () => {
+    moved.fields.project = { id: '10002' }
+    exactOutcome = (await call('get_work', { card_id })).outcome
+    throw new Error('Fixture audit unavailable')
+  })
+  try {
+    const response = await read()
+    expect(exactOutcome).toBe('unavailable')
+    expect(response.reviews).toMatchObject(expected)
+    expect(response.warnings).toContainEqual(expect.stringMatching(/audit could not be read|recovery evidence is unavailable/))
+  } finally {
+    audit.mockRestore()
   }
 })
 

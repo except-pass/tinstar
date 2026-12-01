@@ -143,6 +143,8 @@ export class JiraWork extends JiraClient {
   private readonly blockerErrors = new WeakMap<WorkCard, string>()
   private readonly confirmed = new Map<string, { card: WorkCard; until: number }>()
   accessRevision = 0
+  issueEvictionRevision = 0
+  private readonly issueEvictions = new Map<string, number>()
   private readonly scoped = new Map<string, { scope: WorkScope; observation: CachedObservation<WorkData> }>()
   private reviewHistoryCursor?: string
   private ownerDecisionHistoryOffset = 0
@@ -471,12 +473,17 @@ export class JiraWork extends JiraClient {
 
   private evictIssue(id: string) {
     const cardId = this.qualified(id)
+    this.issueEvictions.set(cardId, ++this.issueEvictionRevision)
     this.confirmed.delete(cardId)
     const remove = (data: WorkData) => ({ ...data, cards: data.cards.filter(card => card.id !== cardId) })
     this.observation.updateData(remove)
     for (const { observation } of this.scoped.values()) observation.updateData(remove)
     this.ownerRequests.updateData(issues => issues.filter(issue => issue.id !== cardId))
     this.onIssueEvicted?.()
+  }
+
+  issueEvictedSince(cardId: string, revision: number) {
+    return (this.issueEvictions.get(cardId) ?? 0) > revision
   }
 
   private async checkProject(id: string, signal?: AbortSignal, request = this.request.bind(this), optionalDecisionHistory = false) {

@@ -11,7 +11,8 @@ export function reviewView(source: SourceSnapshot['intentions'], notes = new Map
   return { complete, observedAt: observation.observedAt,
     warning: complete ? null : 'Review coverage is incomplete or stale; an empty list does not establish that nothing needs review.',
     items: [...new Map((observation.data?.cards ?? []).map(card => [card.id, card])).values()]
-      .filter(card => !card.archived && !card.in_trash && isReviewStatus(card.properties.Status?.value))
+      .filter(card => !card.archived && !card.in_trash && (card.source?.synthetic === false
+        ? card.properties.Status?.value === 'Ready for Review' : isReviewStatus(card.properties.Status?.value)))
       .map(card => {
         const submission = reviewSubmissions(notes.get(card.id) ?? []).at(-1) ?? null
         return { id: `review:${card.id}`, cardId: card.id, submissionKey: submission?.submission_key ?? legacyReviewKey(card.id, card.last_edited_time), title: String(card.properties.Name?.value ?? card.id),

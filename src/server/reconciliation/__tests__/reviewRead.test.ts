@@ -15,7 +15,7 @@ it('serves canonical review rows through HTTP without waiting on the full operat
   const source = fixtureSources().intentions
   source.observedAt = new Date().toISOString(); source.expiresAt = new Date(Date.now() + 120_000).toISOString()
   const card = source.data!.cards[0]!
-  card.properties.Status!.value = 'Ready for Review'; card.properties.Owner!.value = 'Firstmate'
+  card.properties.Status!.value = 'In review'; card.properties.Owner!.value = 'Firstmate'
   source.data!.cards = [card, card]
   const query = vi.spyOn(WorkReader.prototype, 'query').mockResolvedValue(source)
   const network = vi.fn<typeof fetch>(() => { throw new Error('Display must not fetch history') })
