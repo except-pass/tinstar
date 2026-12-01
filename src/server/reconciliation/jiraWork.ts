@@ -72,7 +72,7 @@ type Issue = {
   id: string; issue_id: string; key: string; url: string; project_id: string; issue_type: string; status: string; name: string;
   description: string; instructionText: string; owner: string | null; decisions: string; decisionDocument: any; updated_at: string; due_date: string | null; links: Link[];
   blockerConditionText: string;
-  decisionSummary?: { open: string[]; answered: string[]; error: boolean };
+  decisionSummary: { open: string[]; answered: string[]; error: string | null };
   assignee: string | null; assignee_id: string | null;
   externalBlocker: { type: string | null; target: string; unblocks_when: string };
 }
@@ -154,15 +154,17 @@ export class JiraWork extends JiraClient {
       (fields[owner] !== null && !nonempty(fields[owner]?.value))) {
       throw new Error('Incomplete Jira work issue')
     }
-    let decisionSummary: { open: string[]; answered: string[]; error: boolean } | undefined
-    if (Object.hasOwn(fields, decisions)) {
+    let decisionSummary: { open: string[]; answered: string[]; error: string | null }
+    if (!Object.hasOwn(fields, decisions)) {
+      decisionSummary = { open: [], answered: [], error: 'unavailable' }
+    } else {
       try {
         const items = readJiraDecisions(text(fields[decisions]))
         const open = items.filter(item => item.answer === undefined).map(item => item.id)
         const answered = items.length > 0 && open.length === 0 ? items.map(item => item.id) : []
-        decisionSummary = { open, answered, error: false }
+        decisionSummary = { open, answered, error: null }
       } catch {
-        decisionSummary = { open: [], answered: [], error: true }
+        decisionSummary = { open: [], answered: [], error: 'unreadable' }
       }
     }
     const card = { issue_id: raw.id, key: raw.key, name: fields.summary as string, status: fields.status.name as string, updated_at: fields.updated as string,
@@ -202,11 +204,9 @@ export class JiraWork extends JiraClient {
         'Next check-in': property('duedate', 'date', due_date ? { start: due_date, end: null, time_zone: null } : null),
         'Next action': property(this.config.fields.blockerCondition, 'rich_text', request ? issue.blockerConditionText : null),
         'Last touched by': property(null, 'rich_text', null),
-        ...(issue.decisionSummary ? {
-          'Open Decisions': property(this.config.fields.decisions, 'rich_text', issue.decisionSummary.open.join(', ') || null),
-          'Answered Decisions': property(this.config.fields.decisions, 'rich_text', issue.decisionSummary.answered.join(', ') || null),
-          'Decisions Error': property(this.config.fields.decisions, 'rich_text', issue.decisionSummary.error ? 'unreadable' : null),
-        } : {}),
+        'Open Decisions': property(this.config.fields.decisions, 'rich_text', issue.decisionSummary ? issue.decisionSummary.open.join(', ') || null : null),
+        'Answered Decisions': property(this.config.fields.decisions, 'rich_text', issue.decisionSummary ? issue.decisionSummary.answered.join(', ') || null : null),
+        'Decisions Error': property(this.config.fields.decisions, 'rich_text', issue.decisionSummary ? issue.decisionSummary.error : 'unavailable'),
       },
     }
     return { card, malformedBlocker }

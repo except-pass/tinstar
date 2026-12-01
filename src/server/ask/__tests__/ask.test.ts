@@ -84,29 +84,55 @@ describe('versioned bridge negotiation', () => {
     expect((await call('requests')).data.data[0].status).toBe('sent')
   })
 
-  it('tracks non-synthetic puller polls and 426 rejections on /api/ask/bridge/health without synthetic spoofing', async () => {
-    const { base } = await setup()
+  it('tracks non-synthetic puller polls and 426 rejections on /api/ask/bridge/health without breaking bridge delivery', async () => {
+    const { base, call } = await setup()
     expect((await fetch(base + '/api/ask/bridge/health')).status).toBe(401)
     expect((await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}`, Origin: base } })).status).toBe(401)
     const initial = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
-    expect(initial.data).toMatchObject({ last_poll_at: null, last_post_at: null, last_puller_version: null, last_upgrade_rejected_at: null })
+    expect(initial.data).toEqual({ started_at: expect.any(String), last_poll_at: null, last_puller_version: null, last_upgrade_rejected_at: null })
 
-    // Synthetic probe must not populate last_poll_at.
+    // Synthetic probe must not populate last_poll_at or puller_delivered_at.
     const synthId = randomUUID()
     await fetch(`${base}/api/ask/bridge?synthetic_id=${synthId}`, { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.1' } })
+    await fetch(`${base}/api/ask/bridge`, { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.1', 'X-Tinstar-Synthetic-Check': '1' } })
     const afterSynth = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
     expect(afterSynth.data.last_poll_at).toBeNull()
 
-    // Real versioned puller poll updates last_poll_at and version.
-    await fetch(base + '/api/ask/bridge', { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.1' } })
+    // Real versioned puller poll updates last_poll_at and delivers deliver_via_bridge probe cleanly.
+    const created = await call('requests', { ...input(), card_id: '00000000000000000000000000000000', synthetic_id: synthId, deliver_via_bridge: true }, { 'Tailscale-User-Login': owner, 'X-Tinstar-UI': '1', Authorization: `Bearer ${token}` })
+    expect(created.status).toBe(200)
+    const pull = await (await fetch(base + '/api/ask/bridge', { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.1' } })).json()
+    expect(pull.data.pending.some((item: any) => item.request_id === created.data.data.request_id)).toBe(true)
+    const post = await fetch(base + '/api/ask/bridge', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request_id: created.data.data.request_id, note: note(created.data.data.request_id) }),
+    })
+    expect(post.status).toBe(200)
+    const rows = await (await fetch(`${base}/api/ask/requests?synthetic_id=${synthId}`, {
+      headers: { Authorization: `Bearer ${token}`, 'Tailscale-User-Login': owner, 'X-Tinstar-UI': '1' },
+    })).json()
+    expect(rows.data[0]).toMatchObject({ status: 'delivered', error: null, puller_delivered_at: expect.any(String) })
+
     const afterPoll = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
     expect(afterPoll.data.last_poll_at).toEqual(expect.any(String))
     expect(afterPoll.data.last_puller_version).toBe('6.0.1')
 
-    // Rejected obsolete puller records last_upgrade_rejected_at.
-    await fetch(base + '/api/ask/bridge', { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '5.0.0' } })
+    // Rejected obsolete puller records last_upgrade_rejected_at without blocking 426.
+    const rejected = await fetch(base + '/api/ask/bridge', { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '5.0.0' } })
+    expect(rejected.status).toBe(426)
+    await new Promise(resolve => setTimeout(resolve, 25))
     const afterReject = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
     expect(afterReject.data.last_upgrade_rejected_at).toEqual(expect.any(String))
+
+    // A telemetry write failure must never stop bridge GET/POST delivery.
+    await chmod(root, 0o500)
+    try {
+      const stillWorks = await fetch(base + '/api/ask/bridge', { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.2' } })
+      expect(stillWorks.status).toBe(200)
+    } finally {
+      await chmod(root, 0o700)
+    }
   })
 
   it('serves packaged code and its digest only to authenticated pullers, including obsolete ones', async () => {

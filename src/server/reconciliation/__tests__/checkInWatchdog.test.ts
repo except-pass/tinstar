@@ -574,10 +574,13 @@ describe('durable lifecycle on the existing bridge', () => {
     expect((await checkInSettings(h.root)).deliveryEnabled).toBe(false) // NODE_ENV=test
     await writeFile(join(h.root, 'config.json'), JSON.stringify({ checkInWatchdog: { previewDeliveryEnabled: true } }))
     expect((await checkInSettings(h.root)).deliveryEnabled).toBe(true)
-    expect((await checkInSettings(h.root)).nagsEnabled).toBe(false)
-    await writeFile(join(h.root, 'config.json'), JSON.stringify({ checkInWatchdog: { previewDeliveryEnabled: true, nagsEnabled: true } }))
-    expect((await checkInSettings(h.root)).nagsEnabled).toBe(true)
     expect((await h.watchdog.rows())[0]!.request.offeredAt).toBeNull()
+
+    // Previously offered requests keep tracked readbacks active even when new offers are disabled.
+    await h.watchdog.sweep(true)
+    const offeredId = (await h.watchdog.bridgeWork()).pending[0]!.request_id
+    await h.note(offeredId)
+    expect((await h.make(false).bridgeWork())).toEqual({ pending: [], tracked: [{ request_id: offeredId, note_id: 'note-' + offeredId }] })
   })
   it('does not send after a failed preflight read or lose unresolved state on readback failure', async () => {
     const h = await harness()

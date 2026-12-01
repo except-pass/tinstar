@@ -1,20 +1,24 @@
 # Tin Star Deterministic Watchdog
 
-The watchdog (`scripts/watchdog/tinstar_watchdog.py`) runs every 5 minutes under systemd (`services/watchdog/tinstar-watchdog.timer`) with a non-blocking kernel `flock` single-run lock and zero AI calls.
-All host-specific endpoints, credentials, expected mate labels, and alert commands are configured outside the repository in `~/.config/tinstar/watchdog.json`.
+The watchdog (`scripts/watchdog/tinstar_watchdog.py`) runs every 5 minutes under systemd (`services/watchdog/tinstar-watchdog.timer`) with a non-blocking kernel `flock` single-run lock, bounded pass execution budget, and zero AI calls.
+All host-specific endpoints, credentials, expected home labels, accountable owner mappings, and alert commands live outside the repository in `~/.config/tinstar/watchdog.json`.
 
 ## Checks
 
-1. **Discuss/Ask delivery (`discuss_delivery`):** Runs a synthetic round-trip against `/api/ask/requests` and `/api/ask/bridge?synthetic_id=...` (cleaning up via `DELETE`) and reads `/api/ask/bridge/health` to verify real puller polls stay fresh without spoofing `last_poll_at`.
-2. **Jira watcher freshness (`jira_watcher`):** Reads the local event-publisher journal (`events replay --source jira --json` and `events sources`) and checks event freshness and source health.
-3. **Work pickup (`clawson_pickup`):** Verifies MCP tunnel readiness and calls `search_work` for the configured assignee, ensuring intentions coverage is fresh and queued cards are not stuck unclaimed past SLA.
-4. **Mate connectivity & write access (`mate_connectivity`):** Reads `/api/reconciliation/sources` for configured expected mates (separating unconfigured/unknown mates from stale active mates) and optionally probes `check_write_access` / `check_jira_write_access`.
-5. **Card/worker reconciliation (`card_worker_reconciliation`):** Paginates `search_work` when intentions coverage is fresh/complete, flagging `task-execution-gap`, `untracked-worker`, `Waiting For` requests targeting configured owner actors, open Decision Questions outside `Decision`, and answered decisions still stuck in `Decision`. Unknown/stale coverage, idle `Backlog`/`To Do`/`Queued`, legitimate waits, long-running active workers, and `Ready for Review` never trigger false alerts.
-6. **CI/provider capacity (`ci_provider_capacity`):** Checks `quota-axi --json` availability and AWS CI pool DynamoDB host heartbeats/active leases, flagging queued eligible work with idle capacity or stuck claims.
+1. **Discuss/Ask delivery (`discuss_delivery`):** Posts a `deliver_via_bridge` synthetic request to `/api/ask/requests` and polls `/api/ask/requests?synthetic_id=...` until the installed puller posts a real saved+announced delivery receipt (`puller_delivered_at`), then cleans up via `DELETE`. Never self-submits puller receipts. Also inspects the read-only `/api/ask/bridge/health` poll freshness and 426 rejection status.
+2. **Jira watcher freshness (`jira_watcher`):** Reads `events sources` to verify watcher/relay source health and receiver/attempt liveness (so quiet projects with healthy webhooks/reads do not false-alert) and verifies the local `events replay --source jira --json` journal DB is healthy.
+3. **Work pickup (`clawson_pickup`):** Verifies MCP tunnel readiness and paginates `search_work` completely for the configured pickup assignee (`owner`), ensuring intentions coverage is fresh/complete and queued cards are not stuck unclaimed past SLA.
+4. **Mate connectivity & shared Jira write check (`mate_connectivity`):** Reads `/api/reconciliation/sources` to confirm each expected home's snapshot is `fresh` and `complete` (distinguishing unconfigured/unknown homes), optionally runs lightweight configured `inbox_probes` per home, and issues a single `check_write_access` probe through Tin Star's shared MCP interface verifying both caller identity match and Jira permission outcome (`available`, `denied`, or `unknown`).
+5. **Card/worker reconciliation (`card_worker_reconciliation`):** Paginates unscoped `search_work` across all records and workers (`limit=50`, checking pagination completeness across every page). Flags:
+   - `task-execution-gap` on legacy cards and missing live linked workers on native Jira `In Progress` cards only when `intentions` and the accountable home's snapshot are `fresh` and `complete` (reporting `unknown`, never failure, when coverage is missing/stale).
+   - Unlinked/orphan live workers (`executing` or `waiting`) and stalled/blocked/failed workers lacking a declared status-line reason in `last_event` / `current_state`.
+   - Hidden human requests (`Waiting For` matching configured `hidden_request_actors`, and open Decision Questions on any non-terminal card outside `Decision`, including `Ready for Review`), unavailable/unreadable Decision fields, and answered decisions stuck in `Decision`.
+   - `Waiting For` cards lacking a future `Next check-in` date are emitted as non-paging `"warn"` summary findings (`waiting_no_checkin:<card_id>`) without raising a phone alert.
+6. **CI/provider capacity (`ci_provider_capacity`):** Parses `quota-axi --json` (`quotaSemantics.effectiveAvailability`, `windows`, and `state`), keeping `unknown` providers separate from exhausted capacity, and evaluates AWS CI pool hosts vs active leases (`free_slots` per host size), flagging queued jobs with idle eligible hosts, queued jobs with zero eligible live hosts, and stuck leases.
 
 ## Recovery, Deduplication & Independent Heartbeat
 
-- Safe automatic recovery runs configured service restart commands (cooldown-bounded) and immediately re-verifies the check before returning. It never modifies work-board business state.
-- Persistent failures alert once after `persistence_seconds` (default 900s = 15 minutes) via the configured alert command (with optional fallback command), deduplicated until cleared.
-- `scripts/watchdog/tinstar_watchdog_heartbeat.py` (`services/watchdog/tinstar-watchdog-heartbeat.timer`) runs on a separate host to alert if the watchdog's published heartbeat goes stale or disappears.
-- Generic 2h/4h stale-card check-in and wait nags (`CheckInWatchdog` and `WaitingOnMain`) are disabled by default unless explicitly opted in via `config.json`.
+- Safe automatic recovery runs configured service restart commands (`recovery_commands` or `puller_recovery_commands`, cooldown-bounded) with credentials redacted from logs/alerts and requires affirmative `ok` re-verification on failed keys before clearing. It never modifies work-board business state.
+- Persistent failures alert once per underlying resource after `persistence_seconds` (default 900s = 15 minutes), preserving incident age across `unknown` observations and deduplicating until confirmed resolved. Running with `--dry-run-alert` leaves live state and heartbeats untouched.
+- `scripts/watchdog/tinstar_watchdog_heartbeat.py` (`services/watchdog/tinstar-watchdog-heartbeat.timer`) runs on a separate host with startup grace and 15-minute persistence before paging with observed host, last heartbeat time, and configured owner evidence.
+- In `src/server/standalone.ts`, generic stale-card check-in nag offers are disabled while keeping threshold/due-appointment evaluation and readback of previously offered requests active; `WaitingOnMain` remains opt-in (`deliveryEnabled === true`).

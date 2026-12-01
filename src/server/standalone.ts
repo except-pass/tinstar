@@ -93,7 +93,9 @@ export function startServer(opts: ServerOptions) {
   const mainWaitTimer = setInterval(sweepMainWaits, 60_000)
   mainWaitTimer.unref()
   sweepMainWaits()
-  const checkIns = new CheckInWatchdog(reconciliation)
+  // Disable generic stale-card check-in nag offers while preserving threshold
+  // evaluation and readback reconciliation of previously offered requests.
+  const checkIns = new CheckInWatchdog(reconciliation, configDir, async () => ({ ...(await checkInSettings(configDir)), deliveryEnabled: false }))
   const workUpdates = new FirstmateUpdates(reconciliation)
   reconciliation.onWorkRefresh = async cards => { for (const card of cards) await workUpdates.refreshComments(card) }
   reconciliation.workflow.onChange = change => workUpdates.confirmed(change)
@@ -102,7 +104,7 @@ export function startServer(opts: ServerOptions) {
   const fleet = new CockpitFleet(() => {
     void reconciliation.reconcileReviewHandoffs?.().catch(() => log.warn('review', 'Review handoff reconciliation unavailable; retained audit exceptions remain unresolved'))
     void workUpdates.sweep().catch(() => log.warn('workflow', 'Firstmate pickup/update scan unavailable; current-state reconciliation will retry'))
-    void checkInSettings(configDir).then(settings => settings.nagsEnabled ? checkIns.sweep() : undefined).catch(() => log.warn('check-in', 'Check-in sweep unavailable; retained requests will retry on the next source refresh'))
+    void checkIns.sweep().catch(() => log.warn('check-in', 'Check-in sweep unavailable; retained requests will retry on the next source refresh'))
   })
   const releases = new ReleasesApi(reconciliation)
   const releaseWriter = new ReleaseAutomationWriter(getConfigRoot(), reconciliation.releaseTransport(), () => releases.read(false, true))

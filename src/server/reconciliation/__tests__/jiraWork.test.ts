@@ -3090,11 +3090,25 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
     answers: [{ id: 'D1', answer: 'Option A' }],
   })
 
+  const { card: { id: actorId } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-actor-wait', name: 'Actor wait card', owner: 'Avery', description: 'Work',
+  })
+  const actorIssue = f.issues.get(actorId.split(':').at(-1)!)!
+  actorIssue.fields.status = { name: 'Waiting For' }
+  actorIssue.fields[config.fields.blockerType] = { value: 'Actor' }
+  actorIssue.fields[config.fields.blockerTarget] = 'Reviewer-2'
+  actorIssue.fields[config.fields.blockerCondition] = 'Awaiting sign-off'
+  delete actorIssue.fields[config.fields.decisions]
+
   const search = await call('search_work', { limit: 50, refresh: true })
   const openRec = search.records.find((r: any) => r.card.id === openId)
   const ansRec = search.records.find((r: any) => r.card.id === answeredId)
+  const actorRec = search.records.find((r: any) => r.card.id === actorId)
   expect(openRec.card.source.properties['Open Decisions'].value).toBe('D1')
   expect(openRec.card.source.properties['Answered Decisions'].value).toBeNull()
+  expect(openRec.card.source.properties['Decisions Error'].value).toBeNull()
   expect(ansRec.card.source.properties['Open Decisions'].value).toBeNull()
   expect(ansRec.card.source.properties['Answered Decisions'].value).toBe('D1')
+  expect(actorRec.card.source.properties['Waiting For'].value).toBe('Reviewer-2')
+  expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
 })

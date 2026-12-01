@@ -49,7 +49,6 @@ async function readBody(req: IncomingMessage) {
 
 const bridgeHealthSchema = z.object({
   last_poll_at: z.string().nullable().default(null),
-  last_post_at: z.string().nullable().default(null),
   last_puller_version: z.string().nullable().default(null),
   last_upgrade_rejected_at: z.string().nullable().default(null),
 })
@@ -67,11 +66,12 @@ class BridgeHealthTracker {
   private async load(): Promise<BridgeHealthRecord> {
     if (!this.state) {
       try { this.state = bridgeHealthSchema.parse(JSON.parse(await readFile(this.path, 'utf8'))) }
-      catch { this.state = { last_poll_at: null, last_post_at: null, last_puller_version: null, last_upgrade_rejected_at: null } }
+      catch { this.state = { last_poll_at: null, last_puller_version: null, last_upgrade_rejected_at: null } }
     }
     return this.state
   }
   record(update: Partial<BridgeHealthRecord>) {
+    // Isolate telemetry persistence failures from Ask bridge delivery and negotiation.
     const task = this.writing.then(async () => {
       const current = await this.load()
       const next = { ...current, ...update }
@@ -80,8 +80,8 @@ class BridgeHealthTracker {
       const temp = `${this.path}.${randomUUID()}.tmp`
       await writeFile(temp, JSON.stringify(next), { mode: 0o600 })
       await rename(temp, this.path)
-    })
-    this.writing = task.catch(() => undefined)
+    }).catch(() => undefined)
+    this.writing = task
     return task
   }
   async read() {
@@ -131,26 +131,15 @@ export class AskApi {
         }
         if (path === '/api/ask/bridge/health') {
           if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Use GET', { headers, status: 405 })
-          const deliveryEnabled = (await checkInSettings(this.root)).deliveryEnabled
-          const [health, data, system, work, waits] = await Promise.all([
-            this.bridgeHealth.read(),
-            this.store.bridgeWork(undefined, deliveryEnabled),
-            this.checkIns ? this.checkIns.bridgeWork() : Promise.resolve({ pending: [], tracked: [] }),
-            this.workUpdates ? this.workUpdates.bridgeWork() : Promise.resolve({ pending: [], tracked: [] }),
-            this.mainWaits ? this.mainWaits.bridgeWork() : Promise.resolve({ pending: [], tracked: [] }),
-          ])
-          return ok(res, {
-            ...health,
-            pending_count: data.pending.length + system.pending.length + work.pending.length + waits.pending.length,
-            tracked_count: data.tracked.length + system.tracked.length + waits.tracked.length,
-            ...bridgeContract,
-          }, { headers })
+          return ok(res, await this.bridgeHealth.read(), { headers })
         }
         const pullerVersion = typeof req.headers['x-tinstar-puller-version'] === 'string' ? req.headers['x-tinstar-puller-version'].slice(0, 32) : undefined
         const query = new URL(req.url!, 'http://localhost').searchParams
         const syntheticId = query.has('synthetic_id') ? z.string().uuid().parse(query.get('synthetic_id')) : undefined
         if (!supportedPuller(pullerVersion)) {
-          if (!syntheticId) await this.bridgeHealth.record({ last_upgrade_rejected_at: new Date().toISOString(), ...(pullerVersion ? { last_puller_version: pullerVersion } : {}) })
+          if (!syntheticId && req.headers['x-tinstar-synthetic-check'] !== '1') {
+            await this.bridgeHealth.record({ last_upgrade_rejected_at: new Date().toISOString(), ...(pullerVersion ? { last_puller_version: pullerVersion } : {}) })
+          }
           return fail(res, 'puller-upgrade-required', 'Upgrade the Tin Star Ask puller', { headers, details: bridgeContract })
         }
         if (req.method === 'DELETE' && syntheticId) { await this.store.removeSynthetic(syntheticId); return ok(res, { removed: true }, { headers }) }
@@ -161,16 +150,13 @@ export class AskApi {
           const system = !syntheticId && this.checkIns ? await this.checkIns.bridgeWork() : { pending: [], tracked: [] }
           const work = !syntheticId && this.workUpdates ? await this.workUpdates.bridgeWork() : { pending: [], tracked: [] }
           const waits = !syntheticId && this.mainWaits ? await this.mainWaits.bridgeWork() : { pending: [], tracked: [] }
-          if (!syntheticId && pullerVersion) {
+          if (!syntheticId && req.headers['x-tinstar-synthetic-check'] !== '1' && pullerVersion) {
             await this.bridgeHealth.record({ last_poll_at: new Date().toISOString(), last_puller_version: pullerVersion })
           }
           return ok(res, { pending: [...data.pending, ...system.pending, ...work.pending, ...waits.pending], tracked: [...data.tracked, ...system.tracked, ...waits.tracked], ...bridgeContract }, { headers })
         }
         if (req.method === 'POST') {
           const update = bridgeUpdateSchema.parse(await readBody(req))
-          if (!syntheticId && pullerVersion) {
-            await this.bridgeHealth.record({ last_post_at: new Date().toISOString(), last_puller_version: pullerVersion })
-          }
           if (!syntheticId && await this.checkIns?.owns(update.request_id)) {
             await this.checkIns!.ingest(update)
             return ok(res, { accepted: true }, { headers })
@@ -184,7 +170,8 @@ export class AskApi {
             await waits.ingest(update)
             return ok(res, { accepted: true }, { headers })
           }
-          const row = await this.store.ingest(update, syntheticId)
+          const fromPuller = !syntheticId && req.headers['x-tinstar-synthetic-check'] !== '1'
+          const row = await this.store.ingest(update, syntheticId, fromPuller)
           return ok(res, { accepted: true, ...(row.reply?.rejected_actions?.length ? { reply_warnings: row.reply.rejected_actions } : {}) }, { headers })
         }
         return fail(res, 'BAD_REQUEST', 'Use GET or POST', { headers, status: 405 })
@@ -212,7 +199,12 @@ export class AskApi {
         }
         finally { req.off('aborted', abort); res.off('close', abort) }
       }
-      if (path === '/api/ask/requests' && req.method === 'GET') return ok(res, (await this.store.list(login)).map(publicAsk), { headers })
+      if (path === '/api/ask/requests' && req.method === 'GET') {
+        const query = new URL(req.url!, 'http://localhost').searchParams
+        const syntheticId = query.has('synthetic_id') ? z.string().uuid().parse(query.get('synthetic_id')) : undefined
+        if (syntheticId && !secretEquals(String(req.headers.authorization ?? ''), `Bearer ${settings.bridgeToken}`)) return fail(res, 'FORBIDDEN', 'Synthetic Ask requires bridge authorization', { headers })
+        return ok(res, (await this.store.list(login, syntheticId)).map(publicAsk), { headers })
+      }
       if (path === '/api/ask/selections' && req.method === 'POST') {
         const input = askSelectionInputSchema.parse(await readBody(req))
         const current = async (key: string) => {
@@ -254,7 +246,7 @@ export class AskApi {
         // A smoke still traverses owner authentication and the normal create/ingest
         // path, but cannot be picked up by the installed Mac puller. The random
         // partition also lets a lost create response be cleaned up safely.
-        if (input.synthetic_id && (!secretEquals(String(req.headers.authorization ?? ''), `Bearer ${settings.bridgeToken}`) || input.follow_up_to)) return fail(res, 'FORBIDDEN', 'Synthetic Ask requires bridge authorization and a new conversation', { headers })
+        if ((input.synthetic_id || input.deliver_via_bridge) && (!input.synthetic_id || !secretEquals(String(req.headers.authorization ?? ''), `Bearer ${settings.bridgeToken}`) || input.follow_up_to)) return fail(res, 'FORBIDDEN', 'Synthetic Ask requires bridge authorization and a new conversation', { headers })
         // A retry remains valid if its card was removed since capture.
         const existing = (await this.store.list(login, input.synthetic_id)).find(row => row.client_key === input.client_key)
         const parent = input.follow_up_to ? await this.store.find(login, input.follow_up_to) : undefined
@@ -307,7 +299,7 @@ export class AskApi {
         }
         if (existing && !parent && (input.field_key !== context.field_key || input.field_value !== context.field_value || JSON.stringify(input.element) !== JSON.stringify(context.element))) throw new AskConflict('Question field differs from the original')
         if (input.target ? JSON.stringify(input.target) !== JSON.stringify(context.target) : context.target || input.card_id !== context.anchor.page_id) throw new AskConflict('Question context differs from the original')
-        return ok(res, publicAsk(await this.store.create(login, input.client_key, input.question, context, input.follow_up_to, input.follow_up_to && (input.element || input.field_key || input.field_value !== undefined) ? { ...(input.element ? { element: input.element } : {}), ...(input.field_key ? { field_key: input.field_key } : {}), ...(input.field_value !== undefined ? { field_value: input.field_value } : {}) } : undefined, input.synthetic_id)), { headers })
+        return ok(res, publicAsk(await this.store.create(login, input.client_key, input.question, context, input.follow_up_to, input.follow_up_to && (input.element || input.field_key || input.field_value !== undefined) ? { ...(input.element ? { element: input.element } : {}), ...(input.field_key ? { field_key: input.field_key } : {}), ...(input.field_value !== undefined ? { field_value: input.field_value } : {}) } : undefined, input.synthetic_id, input.deliver_via_bridge)), { headers })
       }
       const conversation = /^\/api\/ask\/conversations\/([a-f0-9-]{36})$/.exec(path)
       if (conversation && req.method === 'GET') {

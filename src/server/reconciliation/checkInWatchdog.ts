@@ -85,16 +85,14 @@ const rowSchema = z.object({
 })
 export type CheckInRow = z.infer<typeof rowSchema>
 type Sources = Pick<ReconciliationSources, 'checkInSnapshot' | 'currentCard' | 'currentCardContext'>
-type Settings = { deliveryEnabled: boolean; nagsEnabled?: boolean; graceMs?: number }
+type Settings = { deliveryEnabled: boolean; graceMs?: number }
 
-/** Preview/test bridge credentials must never cause real inbox delivery.
- * Generic stale-card check-in nags stay off by default unless nagsEnabled is true. */
+/** Preview/test bridge credentials must never cause real inbox delivery. */
 export async function checkInSettings(root = getConfigRoot()): Promise<Settings> {
   const preview = /preview/i.test(basename(root)) || process.env.NODE_ENV === 'test'
   let settings: Record<string, unknown> = {}
   try { settings = record(record(JSON.parse(await readFile(join(root, 'config.json'), 'utf8'))).checkInWatchdog) } catch { /* optional settings */ }
-  const deliveryEnabled = (!preview || settings.previewDeliveryEnabled === true) && settings.deliveryEnabled !== false
-  return { deliveryEnabled, nagsEnabled: deliveryEnabled && settings.nagsEnabled === true,
+  return { deliveryEnabled: (!preview || settings.previewDeliveryEnabled === true) && settings.deliveryEnabled !== false,
     graceMs: typeof settings.graceMs === 'number' && Number.isFinite(settings.graceMs) && settings.graceMs > 0 ? settings.graceMs : CHECK_IN_GRACE_MS }
 }
 
@@ -306,13 +304,12 @@ export class CheckInWatchdog {
   }
   async bridgeWork() {
     const settings = await this.settings()
-    if (!(settings.nagsEnabled ?? settings.deliveryEnabled)) return { pending: [], tracked: [] }
     const rows = await this.load()
     return {
-      pending: rows.filter(row => !['resolved', 'superseded', 'answered-needs-correction'].includes(row.state))
+      pending: settings.deliveryEnabled ? rows.filter(row => !['resolved', 'superseded', 'answered-needs-correction'].includes(row.state))
         .flatMap(row => [row.request, row.followUp].flatMap(item => item?.pending && !item.reply &&
           (!item.noteId || item.announced === false || !!item.error)
-          ? [{ request_id: item.requestId, inbox_request_id: inboxRequestId(item.requestId), body: item.body }] : [])),
+          ? [{ request_id: item.requestId, inbox_request_id: inboxRequestId(item.requestId), body: item.body }] : [])) : [],
       tracked: rows.flatMap(row => [row.request, row.followUp].flatMap(item => item?.noteId && !item.reply
         ? [{ request_id: item.requestId, note_id: item.noteId }] : [])),
     }
@@ -321,7 +318,7 @@ export class CheckInWatchdog {
    * writer; the last persisted offers remain available while a read is in flight. */
   private async prepareOffers() {
     const settings = await this.settings()
-    if (!(settings.nagsEnabled ?? settings.deliveryEnabled)) return
+    if (!settings.deliveryEnabled) return
     const observed = await this.rows()
     const start = this.deliveryCursor % Math.max(observed.length, 1)
     const ordered = [...observed.slice(start), ...observed.slice(0, start)]
