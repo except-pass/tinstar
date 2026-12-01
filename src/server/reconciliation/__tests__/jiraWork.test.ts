@@ -11,7 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, expect, it, vi } from 'vitest'
 import { loadReconciliationConfig, type JiraWorkConfig } from '../config'
-import { ReconciliationSources } from '..'
+import { ReconciliationSources, handleReconciliationRequest } from '..'
 import { installToken, ReconciliationMcp } from '../mcp'
 import { buildQueue } from '../queue'
 import { jiraTransitions, jiraVerbs } from '../jiraWorkRules'
@@ -144,6 +144,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', deniedReadStatus: 403, pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
+  let holdIssueRead: ((id: string, result: Response) => Promise<Response>) | undefined
   const decisionHistory = { moveOnForbidden: '', deleteBeforeHistory: '', deleteOnForbidden: '', deleteAfterHistory: '',
     timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
   let pendingScopeTimeout = ''
@@ -173,7 +174,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   let nextIssue = 60001, nextLink = 8001
   const make = (id: string, key: string, project: string, fields: Record<string, any> = {}): FixtureIssue => ({
     id, key, fields: { summary: 'Fixture', status: { name: 'Backlog' }, updated: '2026-01-01T12:00:00Z',
-      issuetype: { id: config.issueTypes.Task }, description: null, attachment: [], duedate: null, project: { id: project }, assignee: null,
+      issuetype: { id: config.issueTypes.Task } as { id: string; name?: string }, description: null, attachment: [], duedate: null, project: { id: project }, assignee: null,
       ...Object.fromEntries(Object.values(config.fields).map(field => [field, null])), ...fields },
     properties: Object.create(null) as Record<string, unknown>, comments: [] as any[],
   })
@@ -207,8 +208,9 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     if (path === 'myself') return response({ accountId: 'fixture-service' })
     if (path === 'mypermissions') {
       expect(url.searchParams.get('projectId')).toBe(projectId)
-      expect(url.searchParams.get('permissions')).toBe(permissionKeys.join(','))
-      return response({ permissions: Object.fromEntries(permissionKeys.map(key => [key, { havePermission: key !== access.missing }])) })
+      const requested = url.searchParams.get('permissions')!.split(',')
+      expect(requested).toEqual(requested.length === 1 ? ['BROWSE_PROJECTS'] : permissionKeys)
+      return response({ permissions: Object.fromEntries(requested.map(key => [key, { havePermission: key !== access.missing }])) })
     }
     if (path === 'user/assignable/search') {
       if (search.directoryUnavailable) return response({}, 503)
@@ -347,7 +349,8 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       }
       const issuelinks = issueLinks(issue.id)
       const status = { ...issue.fields.status, name: statusName(issue.fields.status.name) }
-      return response({ ...issue, fields: { ...issue.fields, status, issuelinks } })
+      const result = response({ ...issue, fields: { ...issue.fields, status, issuelinks } })
+      return holdIssueRead?.(issue.id, result) ?? result
     }
     if (part === 'attachments' && method === 'POST') {
       const file = (init?.body as FormData).get('file') as File
@@ -482,6 +485,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
   const mutations = () => requests.filter(request => request.method !== 'GET' && request.path !== 'search/jql')
   return { root, connect, make, requests, mutations, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory,
+    holdIssueRead: (hold: typeof holdIssueRead) => { holdIssueRead = hold },
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
 
@@ -1133,6 +1137,11 @@ it.each(['search_work', 'get_work'])('discards a moved Jira Decision detected by
   expect(f.requests.slice(before)).not.toContainEqual(expect.objectContaining({ path: `issue/${issue.id}/changelog` }))
   expect((await sources.queueDisplay(owner)).needsWill).toEqual([])
   expect((await grouped.get()).data).toEqual([])
+  issue.fields.project = { id: config.projectId }
+  issue.fields.issuetype = { id: '99999' }
+  issue.fields[config.fields.decisions] = jiraText('D1 [Open]: Use the returned sample?')
+  expect((await grouped.get(true)).data).toMatchObject([{ key: issue.key, decisions: [{ id: 'D1', question: 'Use the returned sample?' }] }])
+  expect(await call('search_work', { refresh: true })).toMatchObject({ total: 0, records: [] })
 })
 
 it.each(['decisionHistoryUnavailable', 'decisionHistoryForbidden', 'changing total', 'overfull history'] as const)('keeps census coverage fresh and reports a per-card warning for %s', async failure => {
@@ -1312,6 +1321,245 @@ it.each(['missing', 'malformed', 'unindented URL'])('reports a card-level error 
     .toMatchObject({ total: 2, coverage: { intentions: { coverage: 'complete' } } })
 })
 
+it('includes a native Ready for Review issue in the owner drawer feed and MCP with fresh coverage', async () => {
+  const f = await fixture(config.projectId, true)
+  const { call, sources } = await f.connect()
+  sources.authorizePulls = async req => req?.headers['x-fixture-owner'] === '1'
+  const status = 'Ready for Review', title = 'Review the sample deliverable'
+  const review = f.make('61001', 'WORK-1', config.projectId, { summary: title, status: { name: status } })
+  const other = f.make('61002', 'WORK-2', config.projectId, { status: { name: 'Decision' },
+    [config.fields.decisions]: jiraText('D1 [Answered]: Continue?\n  Answer: Yes.') })
+  const alias = f.make('61003', 'WORK-3', config.projectId, { status: { name: 'In review' } })
+  for (const issue of [review, other, alias]) f.issues.set(issue.id, issue)
+  f.controls.decisionHistoryUnavailable = true
+
+  const server = createServer((req, res) => { void handleReconciliationRequest(sources, req, res) })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/reconciliation/queue?view=reviews&refresh=1`
+    const mcp = await call('get_work_views', {})
+    const drawer = await (await fetch(endpoint, { headers: { 'X-Fixture-Owner': '1' } })).json()
+    const anonymous = await (await fetch(endpoint)).json()
+    expect(mcp.needsWill).toEqual([expect.objectContaining({ action: expect.stringContaining('Decision history could not be confirmed') })])
+    const cardId = `jira:${new URL(config.url).hostname}:${config.projectId}:${review.id}`
+    for (const { reviews } of [drawer.data, mcp]) {
+      expect(reviews).toMatchObject({ complete: true, warning: null, items: [{
+        cardId, title, status, cardUrl: `${config.url}/browse/${review.key}`, evidenceWarning: expect.any(String),
+      }] })
+    }
+    expect(anonymous.data.reviews).toMatchObject({ items: [], complete: false, warning: 'Private Jira reviews require owner authorization.' })
+    expect(f.requests.some(request => request.path === `issue/${review.id}/comment`)).toBe(false)
+    expect(f.requests.every(request => request.method !== 'PUT' && request.path !== `issue/${review.id}/transitions`)).toBe(true)
+  } finally {
+    server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+it.each(['drawer', 'MCP', 'Desk'])('omits a Jira review evicted during and after the %s read', async surface => {
+  const f = await fixture()
+  const { call, sources } = await f.connect()
+  const owner = new IncomingMessage(new Socket())
+  sources.authorizePulls = async request => request === owner
+  const status = { name: 'Ready for Review' }
+  const moved = f.make('61001', 'WORK-1', config.projectId, { status })
+  const kept = f.make('61002', 'WORK-2', config.projectId, { status })
+  for (const issue of [moved, kept]) f.issues.set(issue.id, issue)
+  const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${moved.id}`
+  const read = () => surface === 'drawer' ? sources.reviews(true, owner)
+    : surface === 'MCP' ? call('get_work_views', {}) : sources.queue(owner, undefined, true, 'read', 'full')
+  const expected = { complete: true, warning: null, items: [
+    expect.objectContaining({ cardUrl: `${config.url}/browse/${kept.key}` }),
+  ] }
+  expect((await sources.reviews(true, owner)).reviews.items.map(item => item.cardUrl))
+    .toEqual([moved, kept].map(issue => `${config.url}/browse/${issue.key}`))
+  let exactOutcome: string | undefined
+  const audit = vi.spyOn(sources.reviewAudit, 'exceptions').mockImplementationOnce(async () => {
+    moved.fields.project = { id: '10002' }
+    exactOutcome = (await call('get_work', { card_id })).outcome
+    throw new Error('Fixture audit unavailable')
+  })
+  try {
+    const response = await read()
+    expect(exactOutcome).toBe('unavailable')
+    expect(response.reviews).toMatchObject(expected)
+    expect(response.warnings).toContainEqual(expect.stringMatching(/audit could not be read|recovery evidence is unavailable/))
+  } finally {
+    audit.mockRestore()
+  }
+  f.search.indexed.set(moved.id, { ...moved.fields, project: { id: config.projectId } })
+  expect((await read()).reviews).toMatchObject(expected)
+  f.search.deniedRead = `issue/${moved.id}`
+  expect((await read()).reviews).toMatchObject(expected)
+  f.search.deniedRead = ''
+  moved.fields.project = { id: config.projectId }
+  for (const failed of [() => Response.json({}, { status: 503 }), () => Response.json({ id: moved.id, fields: { project: moved.fields.project, issuetype: moved.fields.issuetype } })]) {
+    f.holdIssueRead(async (id, result) => id === moved.id ? failed() : result)
+    try {
+      const response = await read()
+      expect(response.reviews).toMatchObject({ ...expected, complete: false, warning: 'Could not confirm the review status of 1 Jira card.' })
+      if (surface !== 'drawer') expect(response.coverage.intentions.coverage).toBe('complete')
+    } finally {
+      f.holdIssueRead(undefined)
+    }
+  }
+  moved.fields.status = { name: 'Done' }
+  expect((await read()).reviews).toMatchObject(expected)
+  expect((await sources.jiraWork!.ownerRequests.get(true)).data?.map(issue => issue.key)).toEqual([kept.key])
+  moved.fields.status = status
+  moved.fields.issuetype = { id: '99999', name: 'Unsupported' }
+  expect((await read()).reviews).toMatchObject(expected)
+  moved.fields.issuetype = { id: config.issueTypes.Task, name: 'Task' }
+  moved.fields.summary = 'Current sample review title'
+  expect((await read()).reviews).toMatchObject({ complete: true, warning: null, items: [
+    expect.objectContaining({ title: moved.fields.summary, cardUrl: `${config.url}/browse/${moved.key}` }),
+    expect.objectContaining({ cardUrl: `${config.url}/browse/${kept.key}` }),
+  ] })
+  if (surface === 'drawer') {
+    f.search.deniedRead = `issue/${moved.id}`
+    f.access.missing = 'BROWSE_PROJECTS'
+    expect((await read()).reviews).toMatchObject({ complete: false, items: [] })
+    expect(sources.jiraWork!.ownerRequests.peek()?.data).toBeNull()
+  }
+}, 10_000)
+
+it.each(['another move', 'a card denial', 'a missing issue'])('rejects a delayed positive readmission after %s', async reason => {
+  const f = await fixture()
+  const jira = f.jira()
+  const review = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Ready for Review' } })
+  const kept = f.make('61002', 'WORK-2', config.projectId, { status: { name: 'Ready for Review' } })
+  f.issues.set(review.id, review)
+  f.issues.set(kept.id, kept)
+  f.search.indexed.set(review.id, { ...review.fields })
+  const cardId = `jira:${new URL(config.url).hostname}:${config.projectId}:${review.id}`
+  review.fields.project = { id: '10002' }
+  expect(await jira.get(cardId, false)).toMatchObject({ outcome: 'unavailable' })
+  review.fields.project = { id: config.projectId }
+  if (reason !== 'another move') {
+    expect((await jira.observation.get(true)).data?.cards.map(card => card.id)).toContain(cardId)
+  }
+  let entered!: () => void, resume!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const release = new Promise<void>(resolve => { resume = resolve })
+  f.holdIssueRead(async (id, result) => {
+    if (id !== review.id) return result
+    f.holdIssueRead(undefined)
+    entered()
+    await release
+    return result
+  })
+  const board = jira.observation.get(true)
+  try {
+    await started
+    if (reason === 'a card denial') f.search.deniedRead = `issue/${review.id}`
+    else if (reason === 'a missing issue') f.holdIssueRead(async (id, result) =>
+      id === review.id ? Response.json({}, { status: 404 }) : result)
+    else review.fields.project = { id: '10002' }
+    expect((await jira.ownerRequests.get(true)).data?.map(issue => issue.key)).toEqual([kept.key])
+    if (reason !== 'another move') {
+      expect(jira.observation.peek()).toMatchObject({ coverage: 'complete', data: { cards: [
+        expect.objectContaining({ url: `${config.url}/browse/${kept.key}` }),
+      ] } })
+    }
+  } finally {
+    resume()
+  }
+  expect(await board).toMatchObject({ coverage: 'complete', data: { cards: [
+    expect.objectContaining({ url: `${config.url}/browse/${kept.key}` }),
+  ] } })
+})
+
+it.each(['project', 'full fields'])('evicts a cached review after get_work returns a 404 for %s', async fields => {
+  const f = await fixture()
+  const { call, sources } = await f.connect()
+  const owner = new IncomingMessage(new Socket())
+  sources.authorizePulls = async request => request === owner
+  const review = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Ready for Review' } })
+  const kept = f.make('61002', 'WORK-2', config.projectId, { status: { name: 'Ready for Review' } })
+  for (const issue of [review, kept]) f.issues.set(issue.id, issue)
+  const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${review.id}`
+  review.fields.project = { id: '10002' }
+  expect(await call('get_work', { card_id })).toMatchObject({ outcome: 'unavailable' })
+  review.fields.project = { id: config.projectId }
+  expect((await sources.reviews(true, owner)).reviews.items.map(item => item.cardId)).toContain(card_id)
+
+  if (fields === 'project') f.issues.delete(review.id)
+  else f.holdIssueRead(async (id, result) => id === review.id ? Response.json({}, { status: 404 }) : result)
+  expect(await call('get_work', { card_id })).toMatchObject({ outcome: 'unavailable' })
+  expect((await sources.reviews(false, owner)).reviews).toMatchObject({ complete: true, warning: null, items: [
+    expect.objectContaining({ cardUrl: `${config.url}/browse/${kept.key}` }),
+  ] })
+})
+
+it.each(['board', 'scoped'])('evicts a recently written review from both caches after a %s census 404', async refresh => {
+  const f = await fixture()
+  const { sources } = await f.connect()
+  const jira = sources.jiraWork!
+  const owner = new IncomingMessage(new Socket())
+  sources.authorizePulls = async request => request === owner
+  const assignment = { [config.fields.owner]: { value: 'Avery' } }
+  const review = f.make('61001', 'WORK-1', config.projectId, { ...assignment, status: { name: 'In Progress' } })
+  const kept = f.make('61002', 'WORK-2', config.projectId, { ...assignment, status: { name: 'Ready for Review' } })
+  for (const issue of [review, kept]) f.issues.set(issue.id, issue)
+  const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${review.id}`
+  const scoped = jira.observationFor({ owner: 'Avery', statuses: ['Ready for Review'] })
+  await sources.reviews(true, owner)
+  await scoped.get(true)
+  f.search.indexed.set(review.id, { ...review.fields })
+  expect(await jira.transition({ card_id, operation_id: 'review-before-delete', verb: 'Submit for Review',
+    evidence: 'The sample is ready.' }, 'Firstmate')).toMatchObject({ outcome: 'saved' })
+  expect((await sources.reviews(false, owner)).reviews.items.map(item => item.cardId)).toContain(card_id)
+  expect(scoped.peek()?.data?.cards.map(card => card.id)).toContain(card_id)
+
+  f.issues.delete(review.id)
+  const started = f.requests.length
+  await (refresh === 'board' ? jira.observation : scoped).get(true)
+  expect(f.requests.slice(started)).toContainEqual(expect.objectContaining({ method: 'GET', path: `issue/${review.id}` }))
+  const remaining = `${config.url}/browse/${kept.key}`
+  expect((await sources.reviews(false, owner)).reviews).toMatchObject({ complete: true, warning: null, items: [
+    expect.objectContaining({ cardUrl: remaining }),
+  ] })
+  expect(scoped.peek()).toMatchObject({ coverage: 'complete', data: { cards: [expect.objectContaining({ url: remaining })] } })
+})
+
+it('reports a saved Jira review transition without caching an evicted readback', async () => {
+  const f = await fixture()
+  const { sources } = await f.connect()
+  const jira = sources.jiraWork!
+  const owner = new IncomingMessage(new Socket())
+  sources.authorizePulls = async request => request === owner
+  const review = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'In Progress' },
+    [config.fields.owner]: { value: 'Avery' } })
+  const kept = f.make('61002', 'WORK-2', config.projectId, { status: { name: 'Ready for Review' } })
+  for (const issue of [review, kept]) f.issues.set(issue.id, issue)
+  const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${review.id}`
+  const expected = { complete: true, items: [expect.objectContaining({ cardUrl: `${config.url}/browse/${kept.key}` })] }
+  expect((await sources.reviews(true, owner)).reviews).toMatchObject(expected)
+  const scoped = jira.observationFor({ owner: 'Avery', statuses: ['Ready for Review'] })
+  await scoped.get(true)
+  let entered!: () => void, resume!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const release = new Promise<void>(resolve => { resume = resolve })
+  f.holdIssueRead(async (id, result) => {
+    if (id !== review.id || !review.comments.length) return result
+    f.holdIssueRead(undefined)
+    entered()
+    await release
+    return result
+  })
+  const write = jira.transition({ card_id, operation_id: 'review-move', verb: 'Submit for Review',
+    evidence: 'The sample is ready.' }, 'Firstmate')
+  try {
+    await started
+    review.fields.project = { id: '10002' }
+    expect(await jira.get(card_id, false)).toMatchObject({ outcome: 'unavailable' })
+  } finally {
+    resume()
+  }
+  expect(await write).toMatchObject({ outcome: 'saved', card: { status: 'Ready for Review' } })
+  expect((await sources.reviews(false, owner)).reviews).toMatchObject(expected)
+  expect(scoped.peek()).toMatchObject({ coverage: 'complete', data: { cards: [] } })
+})
+
 it('leaves native Jira pickup and Waiting For cards in their work views', async () => {
   const f = await fixture('10639', true)
   const { call, sources } = await f.connect('Clawson')
@@ -1333,7 +1581,8 @@ it('leaves native Jira pickup and Waiting For cards in their work views', async 
   f.search.directoryUnavailable = true
   const pickup = await call('search_work', { owner: 'Clawson', statuses: ['Queued', 'In Progress'] })
   expect(pickup.records.map((record: any) => record.card.source.url)).toEqual([f.notionCard.url, `${config.url}/browse/${issue.key}`, `${config.url}/browse/${queued.key}`])
-  expect(buildQueue(await sources.snapshot(false, {}, false, true)).reviews.items).toEqual([])
+  const reviewRow = expect.objectContaining({ cardUrl: `${config.url}/browse/${review.key}`, status: review.fields.status.name })
+  expect(buildQueue(await sources.snapshot(false, {}, false, true)).reviews.items).toEqual([reviewRow])
   expect(pickup.coverage.intentions).toMatchObject({ status: 'fresh', coverage: 'complete' })
   expect((await call('search_work', { refresh: true })).total).toBe(7)
   expect(f.requests.some(request => request.path === 'user/assignable/search')).toBe(false)
@@ -1347,7 +1596,7 @@ it('leaves native Jira pickup and Waiting For cards in their work views', async 
     evidence: [{ kind: 'card', url: `${config.url}/browse/${waiting.key}` }] })
   expect(authorized.items).toEqual([ownerWait])
   expect(authorized.needsWill).toEqual([ownerWait])
-  expect(authorized.reviews.items).toEqual([])
+  expect(authorized.reviews.items).toEqual([reviewRow])
   expect(f.requests.some(request => request.path === 'user/assignable/search')).toBe(false)
   expect(authorized.coverage.intentions).toMatchObject({ status: 'fresh', coverage: 'complete', sources: [{ source: 'notion' }, { source: 'jira', coverage: 'complete' }] })
   f.search.directoryUnavailable = true
@@ -1359,7 +1608,7 @@ it('leaves native Jira pickup and Waiting For cards in their work views', async 
   f.controls.rejectSearch = true
   const partial = await sources.queue(owner, undefined, false, 'read')
   expect(partial.coverage.intentions).toMatchObject({ status: 'partial', coverage: 'partial' })
-  expect(partial.reviews).toMatchObject({ complete: true, warning: null })
+  expect(partial.reviews).toMatchObject({ complete: false, warning: expect.any(String), items: [reviewRow] })
   expect(partial.needsWill).toEqual([ownerWait])
   expect(partial.needsWill?.[0]).toMatchObject({ readiness: 'needs-readiness-verification', sources: [{ status: 'stale' }] })
   f.controls.rejectSearch = false
@@ -1373,6 +1622,7 @@ it('leaves native Jira pickup and Waiting For cards in their work views', async 
   const anonymous = await sources.queue(undefined, undefined, false, 'read')
   expect(anonymous.items).toEqual([])
   expect(anonymous.needsWill).toEqual([])
+  expect(anonymous.reviews).toMatchObject({ complete: true, warning: null, items: [] })
 })
 
 it.each([

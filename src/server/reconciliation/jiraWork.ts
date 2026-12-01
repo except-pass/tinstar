@@ -143,12 +143,14 @@ export class JiraWork extends JiraClient {
   private readonly blockerErrors = new WeakMap<WorkCard, string>()
   private readonly confirmed = new Map<string, { card: WorkCard; until: number }>()
   accessRevision = 0
+  issueEvictionRevision = 0
+  private readonly issueEvictions = new Map<string, { revision: number; readmitted: boolean }>()
   private readonly scoped = new Map<string, { scope: WorkScope; observation: CachedObservation<WorkData> }>()
   private reviewHistoryCursor?: string
   private ownerDecisionHistoryOffset = 0
   readonly ownerRequests = new CachedObservation(() => this.readOwnerRequests(), 20_000, 60_000,
     'Jira owner requests unavailable; retained records require verification.', Date.now, (previous: OwnerIssue[], current: OwnerIssue[]) =>
-      retainMissing(previous, current, issue => issue.id), (previous, current) => {
+      retainMissing(previous.filter(issue => !this.issueEvictions.has(issue.id)), current, issue => issue.id), (previous, current) => {
     const known = new Map(previous?.map(issue => [issue.id, issue]))
     return current.map(issue => {
       if (!issue.notesUnavailable) return issue
@@ -165,7 +167,7 @@ export class JiraWork extends JiraClient {
   }
 
   protected override async request(path: string, method = 'GET', body?: unknown, signal?: AbortSignal,
-    fetcher?: (input: string, init?: RequestInit) => Promise<Response>, optionalDecisionIssueId?: string) {
+    fetcher?: (input: string, init?: RequestInit) => Promise<Response>, optionalDecisionIssueId?: string, evictionRecheck = false) {
     const revision = this.accessRevision
     try { return await super.request(path, method, body, signal, fetcher) }
     catch (error) {
@@ -177,7 +179,11 @@ export class JiraWork extends JiraClient {
         }
         throw new Error('Jira did not grant access to this Decision history', { cause: error })
       }
-      if ((method === 'GET' && path.startsWith('issue/') || path === 'search/jql') && accessDenied(error) && revision === this.accessRevision) this.discardObservations()
+      if ((method === 'GET' && path.startsWith('issue/') || path === 'search/jql') && accessDenied(error) && revision === this.accessRevision) {
+        const browse = evictionRecheck && error instanceof JiraWriteError && error.status === 403 &&
+          await this.projectPermissions(['BROWSE_PROJECTS'], signal).then(permissions => permissions?.BROWSE_PROJECTS?.havePermission === true, () => false)
+        if (!browse && revision === this.accessRevision) this.discardObservations()
+      }
       throw error
     }
   }
@@ -400,23 +406,39 @@ export class JiraWork extends JiraClient {
           break
         }
       }
+      let unverifiedReviewCount = 0
       for (const [id, { card, until }] of this.confirmed) {
         if (until <= Date.now()) { this.confirmed.delete(id); continue }
         const indexed = rows.get(id)
         if (indexed && Date.parse(indexed.updated_at) > Date.parse(card.last_edited_time)) continue
         rows.delete(id)
+        const eviction = this.issueEvictions.get(id)
         try {
           const issueId = this.id(id)
-          const raw = await this.request(`issue/${issueId}?fields=${this.boardFields().join(',')}`, 'GET', undefined, signal)
-          if (this.evictIfProjectMoved(issueId, raw)) continue
-          if (raw.id !== issueId || !nativeId(raw.fields?.project?.id) || !nativeId(raw.fields?.issuetype?.id)) throw new Error('Jira issue identity could not be confirmed')
-          if (!Object.values(this.config.issueTypes).includes(raw.fields.issuetype.id)) continue
+          const raw = eviction ? await this.readEvictedProjectFields(issueId, this.boardFields(), signal)
+            : await this.readProjectFields(issueId, this.boardFields(), signal)
+          if (raw === null) unverifiedReviewCount++
+          if (!raw || this.issueEvictions.get(id) !== eviction) continue
           rows.set(id, this.boardFieldsFrom(raw, true))
           confirmedRows.add(id)
         } catch (error) {
           if (accessDenied(error)) throw error
-          if (!(error instanceof JiraWriteError && error.status === 404)) censusComplete = false
+          if (eviction) unverifiedReviewCount++
+          else if (!(error instanceof JiraWriteError && error.status === 404)) censusComplete = false
         }
+      }
+      for (const [id, row] of rows) {
+        if (confirmedRows.has(id) || !this.issueEvictions.has(id)) continue
+        const raw = await this.readEvictedProjectFields(row.issue_id, this.boardFields(), signal)
+        if (raw) {
+          try {
+            rows.set(id, this.boardFieldsFrom(raw, true))
+            confirmedRows.add(id)
+            continue
+          } catch { unverifiedReviewCount++ }
+        }
+        if (raw === null) unverifiedReviewCount++
+        rows.delete(id)
       }
       const entries = [...rows]
       const projected = new Map<string, WorkCard>()
@@ -434,9 +456,9 @@ export class JiraWork extends JiraClient {
       return { observedAt: new Date().toISOString(), coverage: censusComplete ? 'complete' : 'partial',
         retainPrevious: !censusComplete,
         data: { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards, hasMore: !censusComplete,
-          truncatedRelations: [], missingSchemaProperties: [], scope: 'Configured Jira work project' } }
+          truncatedRelations: [], missingSchemaProperties: [], scope: 'Configured Jira work project', unverifiedReviewCount } }
     }, 60_000, 120_000, 'Jira work project read failed; verify project access', Date.now,
-      (previous, current) => ({ ...current, cards: retainMissing(previous.cards.filter(card => !this.confirmed.has(card.id)), current.cards, card => card.id) }))
+      (previous, current) => ({ ...current, cards: retainMissing(previous.cards.filter(card => !this.confirmed.has(card.id) && !this.issueEvictions.has(card.id)), current.cards, card => card.id) }))
   }
 
   private nextDecisionHistoryOffset(offset: number, count: number) {
@@ -462,15 +484,18 @@ export class JiraWork extends JiraClient {
     return id.issueId
   }
 
-  private evictIfProjectMoved(id: string, issue: Record<string, any>): boolean {
+  private evictIfProjectMoved(id: string, issue: Record<string, any>, evictionRecheck = false): boolean {
     const project = issue.fields?.project?.id
     if (issue.id !== id || !nativeId(project) || project === this.config.projectId) return false
-    this.evictIssue(id)
+    this.evictIssue(id, evictionRecheck)
     return true
   }
 
-  private evictIssue(id: string) {
+  private evictIssue(id: string, evictionRecheck = false) {
     const cardId = this.qualified(id)
+    const alreadyExcluded = evictionRecheck && this.issueEvictions.get(cardId)?.readmitted === false
+    this.issueEvictions.set(cardId, { revision: ++this.issueEvictionRevision, readmitted: false })
+    if (alreadyExcluded) return
     this.confirmed.delete(cardId)
     const remove = (data: WorkData) => ({ ...data, cards: data.cards.filter(card => card.id !== cardId) })
     this.observation.updateData(remove)
@@ -479,10 +504,57 @@ export class JiraWork extends JiraClient {
     this.onIssueEvicted?.()
   }
 
-  private async checkProject(id: string, signal?: AbortSignal, request = this.request.bind(this), optionalDecisionHistory = false) {
-    const issue = await request(`issue/${id}?fields=project`, 'GET', undefined, signal).catch(error => {
+  issueEvictedSince(cardId: string, revision: number) {
+    return (this.issueEvictions.get(cardId)?.revision ?? 0) > revision
+  }
+
+  private async readProjectFields(id: string, fields: string[], signal?: AbortSignal, { evictionRecheck = false, allowOtherTypes = false } = {}) {
+    const raw = await this.readExactIssue(id, fields.join(','), signal, { evictionRecheck })
+    if (this.evictIfProjectMoved(id, raw, evictionRecheck)) return
+    if (raw.id !== id || raw.fields?.project?.id !== this.config.projectId || !allowOtherTypes && !nativeId(raw.fields?.issuetype?.id)) {
+      throw new JiraWorkInputError('Jira issue identity or project could not be confirmed')
+    }
+    if (allowOtherTypes || Object.values(this.config.issueTypes).includes(raw.fields.issuetype.id)) return raw
+  }
+
+  private async readEvictedProjectFields(id: string, fields: string[], signal: AbortSignal, allowOtherTypes = false) {
+    const cardId = this.qualified(id)
+    const eviction = this.issueEvictions.get(cardId)
+    const revision = this.accessRevision
+    try {
+      const raw = await this.readProjectFields(id, fields, signal, { evictionRecheck: true, allowOtherTypes })
+      if (!raw || !eviction || revision !== this.accessRevision || this.issueEvictions.get(cardId) !== eviction) return
+      eviction.readmitted = true
+      return raw
+    } catch (error) {
+      if (revision !== this.accessRevision) throw error
+      if (error instanceof JiraWriteError && (error.status === 403 || error.status === 404)) {
+        if (error.status === 403) this.evictIssue(id, true)
+        return
+      }
+      return null
+    }
+  }
+
+  private readonly observationRequest = this.request.bind(this)
+
+  private async readExactIssue(id: string, fields: string, signal?: AbortSignal, {
+    request = this.observationRequest, properties, evictionRecheck = false,
+  }: { request?: JiraWork['request']; properties?: string; evictionRecheck?: boolean } = {}) {
+    try {
+      return await request(`issue/${id}?fields=${fields}${properties ? `&properties=${properties}` : ''}`, 'GET', undefined, signal, undefined, undefined, evictionRecheck)
+    } catch (error) {
+      // Follow-on evidence reads use the base request and leave observations intact on failure.
+      if (request === this.observationRequest && error instanceof JiraWriteError && error.status === 404) {
+        this.evictIssue(id, true)
+      }
+      throw error
+    }
+  }
+
+  private async checkProject(id: string, signal?: AbortSignal, request = this.observationRequest, optionalDecisionHistory = false) {
+    const issue = await this.readExactIssue(id, 'project', signal, { request }).catch(error => {
       if (optionalDecisionHistory && error instanceof JiraWriteError && error.status === 404) {
-        this.evictIssue(id)
         throw new JiraWorkIssueUnavailable('Ticket is no longer available', { cause: error })
       }
       throw error
@@ -495,10 +567,10 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false, request = this.request.bind(this)): Promise<Issue> {
+  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false, request = this.observationRequest): Promise<Issue> {
     await this.checkProject(id, signal, request)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
-    const raw = await request(`issue/${id}?fields=${fields.join(',')}&properties=${followOnProperty}`, 'GET', undefined, signal)
+    const raw = await this.readExactIssue(id, fields.join(','), signal, { request, properties: followOnProperty })
     const f = raw.fields
     if (this.evictIfProjectMoved(id, raw) || raw.id !== id || f?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Jira readback did not confirm the configured issue identity and project')
@@ -661,6 +733,7 @@ export class JiraWork extends JiraClient {
     const reviewer = await this.assignableAccount({ project: this.config.projectId }, tswReviewer, AbortSignal.timeout(4_000))
       .then(account => account ?? undefined, () => undefined)
     const signal = AbortSignal.timeout(12_000)
+    const indexed = new Map<string, Record<string, any>>()
     const issues = new Map<string, OwnerIssue>()
     const decisionRows = new Map<string, { status: string; document: unknown }>()
     const decisions = this.config.fields.decisions
@@ -680,18 +753,7 @@ export class JiraWork extends JiraClient {
               typeof f.status?.name !== 'string' || !Object.hasOwn(f, decisions) || !Object.hasOwn(f, 'assignee')) {
             throw new Error('Jira search did not confirm issue identity, project and request fields')
           }
-          if (['Done', 'Canceled'].includes(f.status.name)) continue
-          const reviewAssigned = f.status.name === reviewStatus && f.assignee?.displayName === tswReviewer &&
-            !!f.assignee?.accountId && (!reviewer || f.assignee.accountId === reviewer) && f.assignee.active !== false
-          const issue: OwnerIssue = { id: this.qualified(raw.id), key: raw.key, url: `${this.config.url}/browse/${raw.key}`,
-            decisions: [], merges: [], reviewAssigned }
-          if (reviewAssigned || f.status.name === 'In Progress' && reviewer && f.assignee?.accountId === reviewer && f.assignee.active !== false) {
-            noteCandidates.add(raw.id)
-          } else if (f.status.name === 'In Progress' && reviewer === undefined) {
-            issue.notesUnavailable = true
-          }
-          decisionRows.set(raw.id, { status: f.status.name, document: f[decisions] })
-          issues.set(raw.id, issue)
+          indexed.set(raw.id, raw)
         }
         last = body.isLast
         if (!last) {
@@ -700,9 +762,28 @@ export class JiraWork extends JiraClient {
           cursors.add(body.nextPageToken)
         }
       } catch (error) {
-        if (!issues.size) throw error
+        if (!indexed.size || accessDenied(error)) throw error
         break
       }
+    }
+    for (const [id, row] of indexed) {
+      const raw = this.issueEvictions.has(this.qualified(id))
+        ? await this.readEvictedProjectFields(id, fields, signal, true) : row
+      const f = raw?.fields
+      if (!raw || typeof f?.status?.name !== 'string' || !/^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(raw.key) ||
+          !Object.hasOwn(f, decisions) || !Object.hasOwn(f, 'assignee')) continue
+      if (['Done', 'Canceled'].includes(f.status.name)) continue
+      const reviewAssigned = f.status.name === reviewStatus && f.assignee?.displayName === tswReviewer &&
+        !!f.assignee?.accountId && (!reviewer || f.assignee.accountId === reviewer) && f.assignee.active !== false
+      const issue: OwnerIssue = { id: this.qualified(raw.id), key: raw.key, url: `${this.config.url}/browse/${raw.key}`,
+        decisions: [], merges: [], reviewAssigned }
+      if (reviewAssigned || f.status.name === 'In Progress' && reviewer && f.assignee?.accountId === reviewer && f.assignee.active !== false) {
+        noteCandidates.add(raw.id)
+      } else if (f.status.name === 'In Progress' && reviewer === undefined) {
+        issue.notesUnavailable = true
+      }
+      decisionRows.set(raw.id, { status: f.status.name, document: f[decisions] })
+      issues.set(raw.id, issue)
     }
     const candidates = [...issues].filter(([id]) => noteCandidates.has(id))
     const start = candidates.findIndex(([id]) => id === this.reviewHistoryCursor) + 1
@@ -924,7 +1005,7 @@ export class JiraWork extends JiraClient {
   async checkMateWriteAccess() {
     const required = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
     try {
-      const { permissions } = await this.request(`mypermissions?projectId=${this.config.projectId}&permissions=${required.join(',')}`)
+      const permissions = await this.projectPermissions(required)
       const missing = required.filter(key => permissions?.[key]?.havePermission === false)
       if (missing.length) return { outcome: 'denied', code: 'jira-project-permissions', missing }
       if (required.every(key => permissions?.[key]?.havePermission === true)) return { outcome: 'available' }
@@ -932,6 +1013,11 @@ export class JiraWork extends JiraClient {
       if (accessDenied(error)) return { outcome: 'denied', code: 'jira-http-auth' }
     }
     return { outcome: 'unknown', code: 'jira-permissions-unconfirmed' }
+  }
+
+  private async projectPermissions(required: string[], signal?: AbortSignal) {
+    const { permissions } = await this.request(`mypermissions?projectId=${this.config.projectId}&permissions=${required.join(',')}`, 'GET', undefined, signal)
+    return permissions
   }
 
   async eventWaitCards() {
@@ -1041,7 +1127,7 @@ export class JiraWork extends JiraClient {
     return issue
   }
 
-  private async scopedChangelogPage(id: string, offset: number, count: number, signal?: AbortSignal, request = this.request.bind(this), optionalDecisionHistory = false) {
+  private async scopedChangelogPage(id: string, offset: number, count: number, signal?: AbortSignal, request = this.observationRequest, optionalDecisionHistory = false) {
     signal?.throwIfAborted()
     await this.checkProject(id, signal, request, optionalDecisionHistory)
     const history = await request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal, undefined, optionalDecisionHistory ? id : undefined)
@@ -1049,7 +1135,7 @@ export class JiraWork extends JiraClient {
     return history
   }
 
-  private async statusHistoryPage(id: string, offset: number, count: number, signal?: AbortSignal, request = this.request.bind(this)) {
+  private async statusHistoryPage(id: string, offset: number, count: number, signal?: AbortSignal, request = this.observationRequest) {
     return this.historyPage(await this.scopedChangelogPage(id, offset, count, signal, request), offset)
   }
 
@@ -1069,7 +1155,7 @@ export class JiraWork extends JiraClient {
     return { total: result.total as number, values: result.values as Array<{ id: string; created?: string; author?: { accountId?: string }; items: Array<Record<string, any>> }> }
   }
 
-  async statusHistory(cardId: string, after: JiraHistoryCursor = { total: 0, last: null }, signal?: AbortSignal, accountId?: string, request = this.request.bind(this)) {
+  async statusHistory(cardId: string, after: JiraHistoryCursor = { total: 0, last: null }, signal?: AbortSignal, accountId?: string, request = this.observationRequest) {
     const id = this.id(cardId)
     const changes: JiraTrackedChange[] = []
     let offset = Math.max(0, after.total - 1)
@@ -1186,6 +1272,7 @@ export class JiraWork extends JiraClient {
       // conflicting primaries or overwrite an answer derived from the same read.
       unlock = await acquireLock(join(this.root, 'jira-work-writes.lock'))
       const revision = this.accessRevision
+      const evictionRevision = this.issueEvictionRevision
       const prior = await this.receipts.get(key)
       if (prior && prior.input !== verb) throw new JiraWorkInputError('Operation ID was used for another operation kind')
       const outcome = prior?.jiraWork?.outcome
@@ -1230,8 +1317,12 @@ export class JiraWork extends JiraClient {
             await this.receipts.putJiraWork(key, verb, true, { outcome: 'saved', card_id: issue.id, ...(warning ? { message: warning } : {}) })
             if (revision !== this.accessRevision) throw new JiraWorkUnconfirmed('Jira access changed during the operation')
           }
+          const result = { ...this.saved(issue, dispatched), ...(warning ? { message: warning } : {}) }
+          if (this.issueEvictedSince(card.id, evictionRevision)) return result
           if (this.confirmed.size >= 100) this.confirmed.delete(this.confirmed.keys().next().value!)
           this.confirmed.set(card.id, { card, until: Date.now() + 120_000 })
+          const eviction = this.issueEvictions.get(card.id)
+          if (eviction) eviction.readmitted = true
           const update = (observation: CachedObservation<WorkData>, current?: WorkCard) => {
             observation.updateData(data => {
               const prior = data.cards.find(item => item.id === card.id)
@@ -1243,7 +1334,7 @@ export class JiraWork extends JiraClient {
           for (const { scope, observation } of this.scoped.values()) {
             update(observation, scopeMatches(card, scope) ? card : undefined)
           }
-          return { ...this.saved(issue, dispatched), ...(warning ? { message: warning } : {}) }
+          return result
         },
       })
     } catch (error) {

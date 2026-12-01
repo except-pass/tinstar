@@ -1,18 +1,20 @@
 import { legacyReviewKey, isReviewStatus, reviewSubmissions, type ReviewView } from '../../shared/reviews'
 import type { SourceSnapshot } from './index'
-import { legacyWorkObservation } from './workReader'
 import { ageObservation } from './observation'
 
 export function reviewView(source: SourceSnapshot['intentions'], notes = new Map<string, Array<{ text: string }>>(), now = Date.now()): ReviewView {
-  const observation = ageObservation(legacyWorkObservation(source), now)
-  const complete = observation.status === 'fresh' && observation.coverage === 'complete' && !!observation.data
+  const observation = ageObservation(source, now)
+  const unverified = observation.data?.unverifiedReviewCount ?? 0
+  const complete = observation.status === 'fresh' && observation.coverage === 'complete' && !!observation.data && !unverified
   const safeUrl = (value: unknown) => {
     try { const url = new URL(String(value)); return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.href : null } catch { return null }
   }
   return { complete, observedAt: observation.observedAt,
-    warning: complete ? null : 'Review coverage is incomplete or stale; an empty list does not establish that nothing needs review.',
+    warning: unverified ? `Could not confirm the review status of ${unverified} Jira ${unverified === 1 ? 'card' : 'cards'}.`
+      : complete ? null : 'Review coverage is incomplete or stale; an empty list does not establish that nothing needs review.',
     items: [...new Map((observation.data?.cards ?? []).map(card => [card.id, card])).values()]
-      .filter(card => card.source?.synthetic !== false && !card.archived && !card.in_trash && isReviewStatus(card.properties.Status?.value))
+      .filter(card => !card.archived && !card.in_trash && (card.source?.synthetic === false
+        ? card.properties.Status?.value === 'Ready for Review' : isReviewStatus(card.properties.Status?.value)))
       .map(card => {
         const submission = reviewSubmissions(notes.get(card.id) ?? []).at(-1) ?? null
         return { id: `review:${card.id}`, cardId: card.id, submissionKey: submission?.submission_key ?? legacyReviewKey(card.id, card.last_edited_time), title: String(card.properties.Name?.value ?? card.id),

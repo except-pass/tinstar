@@ -21,9 +21,19 @@ afterEach(() => { cleanup(); vi.resetAllMocks() })
 const view: ReviewView = { complete: true, warning: null, observedAt: new Date().toISOString(), items: [{ id: 'review:one', cardId: 'a'.repeat(32), submissionKey: 'one',
   title: 'Delivered PRs UI', status: 'Ready for Review', cardUrl: 'https://notion.so/card', liveUrl: 'https://example.test/?page=pulls', evidenceUrls: ['https://example.test/proof'],
   instructions: 'Inspect the compact PR list', submission: null, evidenceWarning: null }] }
-function show(reviews = view, cards: AttentionCard[] = []) {
-  return render(<NeedsYouPanel reviews={reviews} cards={cards} workers={[]} errors={[]} waiting={false} submit={vi.fn()} dismissing={() => false} dismissed={() => false} dismissError={() => null} onOpen={vi.fn()} onDismiss={vi.fn()} />)
+function show(reviews = view, cards: AttentionCard[] = [], onCardOpen?: (id: string) => void) {
+  return render(<NeedsYouPanel reviews={reviews} cards={cards} workers={[]} errors={[]} waiting={false} submit={vi.fn()} dismissing={() => false} dismissed={() => false} dismissError={() => null} onOpen={vi.fn()} onDismiss={vi.fn()} onCardOpen={onCardOpen} />)
 }
+
+it('renders native Jira reviews in the drawer with a direct source link', () => {
+  const title = 'Review the sample deliverable', cardUrl = 'https://example.atlassian.net/browse/WORK-1'
+  const card = { ...view.items[0]!, cardId: 'jira:example.atlassian.net:1:2', title, cardUrl }
+  show({ ...view, items: [card] }, [], vi.fn())
+  const row = within(screen.getByRole('article', { name: title }))
+  expect(row.getByText('Ready for Review')).toBeVisible()
+  expect(row.getByRole('link', { name: 'Open card ↗' })).toHaveAttribute('href', cardUrl)
+  expect(row.queryByRole('button', { name: 'Approve deliverable' })).toBeNull()
+})
 it('uses the shared workflow for explicit approval and feedback with usable feature/evidence links', async () => {
   vi.mocked(apiFetch).mockResolvedValue(new Response(JSON.stringify({ ok: true, data: { outcome: 'saved', message: 'Explicit acceptance recorded', saved_fields: ['note'] } })))
   show()
