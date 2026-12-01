@@ -31,7 +31,7 @@ it('serves canonical review rows through HTTP without waiting on the full operat
     expect(body.data.reviews.items.map((item: { cardId: string }) => item.cardId)).toEqual([card.id])
     expect(body.data.reviews.complete).toBe(true)
     expect(body.data.warnings).toEqual([expect.stringContaining('unconfirmed')])
-    expect(query).toHaveBeenCalledWith({}, true)
+    expect(query).toHaveBeenCalledWith({}, true, false, false)
     expect(heavy).not.toHaveBeenCalled(); expect(recovery).not.toHaveBeenCalled(); expect(network).not.toHaveBeenCalled()
     source.status = 'stale'; source.coverage = 'partial'
     expect((await sources.reviews()).reviews).toMatchObject({ complete: false, warning: expect.any(String) })

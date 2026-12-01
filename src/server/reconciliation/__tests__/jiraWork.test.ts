@@ -11,7 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, expect, it, vi } from 'vitest'
 import { loadReconciliationConfig, type JiraWorkConfig } from '../config'
-import { ReconciliationSources } from '..'
+import { ReconciliationSources, handleReconciliationRequest } from '..'
 import { installToken, ReconciliationMcp } from '../mcp'
 import { buildQueue } from '../queue'
 import { jiraTransitions, jiraVerbs } from '../jiraWorkRules'
@@ -1312,6 +1312,39 @@ it.each(['missing', 'malformed', 'unindented URL'])('reports a card-level error 
     .toMatchObject({ total: 2, coverage: { intentions: { coverage: 'complete' } } })
 })
 
+it('includes a native Ready for Review issue in the owner drawer feed and MCP with fresh coverage', async () => {
+  const f = await fixture()
+  const { call, sources } = await f.connect()
+  sources.authorizePulls = async req => req?.headers['x-fixture-owner'] === '1'
+  const status = 'Ready for Review', title = 'Review the sample deliverable'
+  const review = f.make('61001', 'WORK-1', config.projectId, { summary: title, status: { name: status } })
+  const other = f.make('61002', 'WORK-2', config.projectId, { status: { name: 'Decision' },
+    [config.fields.decisions]: jiraText('D1 [Answered]: Continue?\n  Answer: Yes.') })
+  for (const issue of [review, other]) f.issues.set(issue.id, issue)
+  f.controls.decisionHistoryUnavailable = true
+
+  const server = createServer((req, res) => { void handleReconciliationRequest(sources, req, res) })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/reconciliation/queue?view=reviews&refresh=1`
+    const mcp = await call('get_work_views', {})
+    const drawer = await (await fetch(endpoint, { headers: { 'X-Fixture-Owner': '1' } })).json()
+    const anonymous = await (await fetch(endpoint)).json()
+    expect(mcp.needsWill).toEqual([expect.objectContaining({ action: expect.stringContaining('Decision history could not be confirmed') })])
+    const cardId = `jira:${new URL(config.url).hostname}:${config.projectId}:${review.id}`
+    for (const { reviews } of [drawer.data, mcp]) {
+      expect(reviews).toMatchObject({ complete: true, warning: null, items: [{
+        cardId, title, status, cardUrl: `${config.url}/browse/${review.key}`, evidenceWarning: expect.any(String),
+      }] })
+    }
+    expect(anonymous.data.reviews.items).toEqual([])
+    expect(f.requests.some(request => request.path === `issue/${review.id}/comment`)).toBe(false)
+    expect(f.requests.every(request => request.method !== 'PUT' && request.path !== `issue/${review.id}/transitions`)).toBe(true)
+  } finally {
+    server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
 it('leaves native Jira pickup and Waiting For cards in their work views', async () => {
   const f = await fixture('10639', true)
   const { call, sources } = await f.connect('Clawson')
@@ -1333,7 +1366,8 @@ it('leaves native Jira pickup and Waiting For cards in their work views', async 
   f.search.directoryUnavailable = true
   const pickup = await call('search_work', { owner: 'Clawson', statuses: ['Queued', 'In Progress'] })
   expect(pickup.records.map((record: any) => record.card.source.url)).toEqual([f.notionCard.url, `${config.url}/browse/${issue.key}`, `${config.url}/browse/${queued.key}`])
-  expect(buildQueue(await sources.snapshot(false, {}, false, true)).reviews.items).toEqual([])
+  const reviewRow = expect.objectContaining({ cardUrl: `${config.url}/browse/${review.key}`, status: review.fields.status.name })
+  expect(buildQueue(await sources.snapshot(false, {}, false, true)).reviews.items).toEqual([reviewRow])
   expect(pickup.coverage.intentions).toMatchObject({ status: 'fresh', coverage: 'complete' })
   expect((await call('search_work', { refresh: true })).total).toBe(7)
   expect(f.requests.some(request => request.path === 'user/assignable/search')).toBe(false)
@@ -1347,7 +1381,7 @@ it('leaves native Jira pickup and Waiting For cards in their work views', async 
     evidence: [{ kind: 'card', url: `${config.url}/browse/${waiting.key}` }] })
   expect(authorized.items).toEqual([ownerWait])
   expect(authorized.needsWill).toEqual([ownerWait])
-  expect(authorized.reviews.items).toEqual([])
+  expect(authorized.reviews.items).toEqual([reviewRow])
   expect(f.requests.some(request => request.path === 'user/assignable/search')).toBe(false)
   expect(authorized.coverage.intentions).toMatchObject({ status: 'fresh', coverage: 'complete', sources: [{ source: 'notion' }, { source: 'jira', coverage: 'complete' }] })
   f.search.directoryUnavailable = true
@@ -1359,7 +1393,7 @@ it('leaves native Jira pickup and Waiting For cards in their work views', async 
   f.controls.rejectSearch = true
   const partial = await sources.queue(owner, undefined, false, 'read')
   expect(partial.coverage.intentions).toMatchObject({ status: 'partial', coverage: 'partial' })
-  expect(partial.reviews).toMatchObject({ complete: true, warning: null })
+  expect(partial.reviews).toMatchObject({ complete: false, warning: expect.any(String), items: [reviewRow] })
   expect(partial.needsWill).toEqual([ownerWait])
   expect(partial.needsWill?.[0]).toMatchObject({ readiness: 'needs-readiness-verification', sources: [{ status: 'stale' }] })
   f.controls.rejectSearch = false
@@ -1373,6 +1407,7 @@ it('leaves native Jira pickup and Waiting For cards in their work views', async 
   const anonymous = await sources.queue(undefined, undefined, false, 'read')
   expect(anonymous.items).toEqual([])
   expect(anonymous.needsWill).toEqual([])
+  expect(anonymous.reviews).toMatchObject({ complete: true, warning: null, items: [] })
 })
 
 it.each([

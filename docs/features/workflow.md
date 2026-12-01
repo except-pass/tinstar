@@ -897,10 +897,12 @@ all-clear. The Review Ready button opens the existing context panel, including
 its mobile drawer and keyboard controls; it creates no new page or Discuss item.
 
 The drawer reads `GET /api/reconciliation/queue?view=reviews`: the same canonical
-card census and Review projection, without waiting for operational recovery, PR
-readiness, remote fleet snapshots or network comment reads. Cached comment
-evidence is included when available; **Load current review evidence** retrieves
-exact history on demand.
+card census and Review projection, with native Jira cards available to authorized
+owners. Native cards link to Jira for review evidence and follow-up. The drawer
+does not wait for operational recovery, PR readiness, remote fleet snapshots or
+network comment reads. Cached comment evidence is included when available.
+**Load current review evidence** retrieves exact history on demand for cards
+using the shared review workflow.
 Local pending-write and handoff warnings remain visible. Initial or failed source
 reads show unknown coverage and an unknown count, never an empty all-clear. The
 full queue and normal refresh retain operational reconciliation.

@@ -553,9 +553,11 @@ export class ReconciliationSources {
   async workerLinkReport() { return buildWorkerLinkReport(await this.workerLinkSnapshot()) }
 
   /** Same canonical census/projection as get_work_views, without operational
-   * reconciliation, PR readiness or network history reads on the display path. */
-  async reviews(force = false): Promise<ReviewQueueRead> {
-    const intentions = await this.workReader.query({}, force)
+   * reconciliation, PR readiness or uncached review history reads on the display path. */
+  async reviews(force = false, req?: IncomingMessage): Promise<ReviewQueueRead> {
+    const includeNative = !!this.jiraWork && !!await this.authorizePulls?.(req)
+    const accessRevision = this.jiraWork?.accessRevision
+    const intentions = await this.workReader.query({}, force, false, includeNative)
     const notes = new Map<string, Array<{ text: string }>>()
     for (const item of reviewView(intentions).items) {
       const context = this.context.cachedComments(item.cardId)
@@ -583,6 +585,9 @@ export class ReconciliationSources {
       if (await this.workflow.pendingReviewCount()) warnings.push('Some review writes remain unconfirmed; Firstmate must reconcile their saved receipts.')
       if ((await this.reviewAudit.exceptions()).length) warnings.push('Deployment review handoffs remain unresolved; Firstmate must inspect the deployment audit.')
     } catch { warnings.push('Review recovery evidence is unavailable; handoff completeness is unknown.') }
+    if (accessRevision !== this.jiraWork?.accessRevision && intentions.data?.cards.some(card => card.source?.synthetic === false)) {
+      throw new Error('Jira access changed while reading reviews')
+    }
     return workReadback({ reviews, warnings })
   }
 
@@ -836,7 +841,7 @@ export class ReconciliationSources {
     if ([...contexts.values()].some(context => context.outcome !== 'available')) queue.warnings.push('Some request history is unavailable or partial; retained property asks require verification and their ages may be unknown.')
     const scene = this.reconciler.project(snapshot)
     const reviewNotes = new Map<string, Array<{ text: string }>>()
-    for (const item of queue.reviews.items.slice(0, 20)) {
+    for (const item of queue.reviews.items.filter(item => !nativeIds.has(item.cardId)).slice(0, 20)) {
       const context = contexts.get(item.cardId) ?? (mode === 'reconcile' ? await this.context.commentDetails(item.cardId) : this.context.cachedComments(item.cardId))
       if (context?.outcome === 'available') reviewNotes.set(item.cardId, context.blocks)
     }
@@ -890,7 +895,7 @@ export async function handleReconciliationRequest(sources: ReconciliationSources
   if (req.method === 'OPTIONS') { res.writeHead(204, headers); res.end(); return true }
   if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Read-only endpoint; use GET', { headers })
   if (path === '/api/reconciliation/queue' && new URL(req.url!, 'http://localhost').searchParams.get('view') === 'reviews') {
-    return ok(res, await sources.reviews(new URL(req.url!, 'http://localhost').searchParams.get('refresh') === '1'), { headers })
+    return ok(res, await sources.reviews(new URL(req.url!, 'http://localhost').searchParams.get('refresh') === '1', req), { headers })
   }
   if (path === '/api/reconciliation/card-context') {
     const id = new URL(req.url!, 'http://localhost').searchParams.get('id')
