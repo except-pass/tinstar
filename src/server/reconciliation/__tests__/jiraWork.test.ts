@@ -141,7 +141,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
-  const decisionHistory = { moveOnForbidden: '', timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
+  const decisionHistory = { moveOnForbidden: '', deleteOnForbidden: '', timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
   let pendingScopeTimeout = ''
   const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   const issues = new Map<string, { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }>()
@@ -270,6 +270,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     if (part === 'changelog' && method === 'GET') {
       if (decisionHistory.moveOnForbidden === issue.id) {
         issue.fields.project = { id: '10002' }
+        return response({}, 403)
+      }
+      if (decisionHistory.deleteOnForbidden === issue.id) {
+        issues.delete(issue.id)
         return response({}, 403)
       }
       if (decisionHistory.timeoutAfterForbidden === issue.id) {
@@ -1146,7 +1150,7 @@ it('keeps full and scoped census coverage fresh when a Decision scope recheck ti
   for (const row of [issue, other]) f.issues.set(row.id, row)
   f.decisionHistory.timeoutAfterForbidden = issue.id
 
-  for (const scope of [{}, { owner: 'Clawson' }]) {
+  for (const scope of [{}, { owner: 'Clawson', statuses: ['Decision', 'Backlog'] }]) {
     expect(await call('search_work', { ...scope, refresh: true })).toMatchObject({
       total: 2, coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
       records: expect.arrayContaining([expect.objectContaining({
@@ -1163,14 +1167,14 @@ it('keeps full and scoped census coverage fresh when a Decision scope recheck ti
   }
 }, 10_000)
 
-it('excludes a Decision that moves when its changelog is denied', async () => {
+it.each(['moveOnForbidden', 'deleteOnForbidden'] as const)('excludes an unavailable Decision after a forbidden changelog (%s)', async failure => {
   const f = await fixture(config.projectId)
   const { call } = await f.connect()
   const issue = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Decision' },
     [config.fields.decisions]: jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.\nD2 [Open]: Continue?') })
   f.issues.set(issue.id, issue)
   expect((await call('search_work', { refresh: true })).total).toBe(1)
-  f.decisionHistory.moveOnForbidden = issue.id
+  f.decisionHistory[failure] = issue.id
   expect(await call('search_work', { refresh: true })).toMatchObject({ total: 0, records: [],
     coverage: { intentions: { status: 'fresh', coverage: 'complete' } } })
 })

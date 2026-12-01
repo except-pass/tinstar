@@ -84,7 +84,7 @@ function displayDecisions(document: unknown, canonical = decisionText(document))
   return { text: canonical, items }
 }
 class JiraWorkUnconfirmed extends Error {}
-class JiraWorkProjectMoved extends JiraWorkInputError {}
+class JiraWorkIssueUnavailable extends JiraWorkInputError {}
 class JiraCreateContradiction extends JiraWorkUnconfirmed {}
 class JiraAuditRejected extends JiraWorkUnconfirmed {}
 const isWriteRejection = (error: unknown): error is JiraWriteError =>
@@ -149,7 +149,7 @@ export class JiraWork extends JiraClient {
     })
   })
   constructor(private readonly config: JiraWorkConfig, private readonly root: string, fetcher?: (input: string, init?: RequestInit) => Promise<Response>, private readonly onAccessDenied?: () => void,
-    private readonly hasLiveWorker?: (cardId: string, key: string) => Promise<boolean>, private readonly onProjectMoved?: () => void) {
+    private readonly hasLiveWorker?: (cardId: string, key: string) => Promise<boolean>, private readonly onIssueEvicted?: () => void) {
     super(`https://api.atlassian.com/ex/jira/${config.cloudId}`, `Bearer ${config.token}`, fetcher)
     this.site = new URL(config.url).hostname
     this.receipts = new CreationReceipts(root)
@@ -164,7 +164,11 @@ export class JiraWork extends JiraClient {
         try {
           await this.checkProject(optionalDecisionIssueId, signal)
         } catch (scopeError) {
-          if (accessDenied(scopeError) || scopeError instanceof JiraWorkProjectMoved) throw scopeError
+          if (accessDenied(scopeError) || scopeError instanceof JiraWorkIssueUnavailable) throw scopeError
+          if (scopeError instanceof JiraWriteError && scopeError.status === 404) {
+            this.evictIssue(optionalDecisionIssueId)
+            throw new JiraWorkIssueUnavailable('Ticket is no longer available', { cause: scopeError })
+          }
         }
         throw new Error('Jira did not grant access to this Decision history', { cause: error })
       }
@@ -270,7 +274,7 @@ export class JiraWork extends JiraClient {
       if (status === 'Decision' && items.some(item => item.answer !== undefined)) {
         try { completed = await this.completedDecisionQuestions(id, document, signal) }
         catch (error) {
-          if (accessDenied(error) || error instanceof JiraWorkProjectMoved) throw error
+          if (accessDenied(error) || error instanceof JiraWorkIssueUnavailable) throw error
           questionsComplete = false
           historyUnavailable = true
           completed = undefined
@@ -286,7 +290,7 @@ export class JiraWork extends JiraClient {
         ].join('\n')),
       }))
     } catch (error) {
-      if (accessDenied(error) || error instanceof JiraWorkProjectMoved) throw error
+      if (accessDenied(error) || error instanceof JiraWorkIssueUnavailable) throw error
       questionsComplete = false
     }
     return { questions, questionIds, questionsComplete, historyUnavailable }
@@ -409,7 +413,7 @@ export class JiraWork extends JiraClient {
       historyOffset = this.nextDecisionHistoryOffset(offset, entries.length)
       await this.withDecisionHistoryBudget(entries, offset, async ([id, row], budget) => {
         const card = await this.projectCard(row, budget).catch(error => {
-          if (!(error instanceof JiraWorkProjectMoved)) throw error
+          if (!(error instanceof JiraWorkIssueUnavailable)) throw error
         })
         if (!card) return
         if (confirmedRows.has(id) && scope && !scopeMatches(card, scope)) return
@@ -450,20 +454,24 @@ export class JiraWork extends JiraClient {
   private evictIfProjectMoved(id: string, issue: Record<string, any>): boolean {
     const project = issue.fields?.project?.id
     if (issue.id !== id || !nativeId(project) || project === this.config.projectId) return false
+    this.evictIssue(id)
+    return true
+  }
+
+  private evictIssue(id: string) {
     const cardId = this.qualified(id)
     this.confirmed.delete(cardId)
     const remove = (data: WorkData) => ({ ...data, cards: data.cards.filter(card => card.id !== cardId) })
     this.observation.updateData(remove)
     for (const { observation } of this.scoped.values()) observation.updateData(remove)
     this.ownerRequests.updateData(issues => issues.filter(issue => issue.id !== cardId))
-    this.onProjectMoved?.()
-    return true
+    this.onIssueEvicted?.()
   }
 
   private async checkProject(id: string, signal?: AbortSignal) {
     const issue = await this.request(`issue/${id}?fields=project`, 'GET', undefined, signal)
     if (this.evictIfProjectMoved(id, issue)) {
-      throw new JiraWorkProjectMoved('Ticket is outside the configured Jira project')
+      throw new JiraWorkIssueUnavailable('Ticket is outside the configured Jira project')
     }
     if (issue.id !== id || issue.fields?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Ticket is outside the configured Jira project')
@@ -683,7 +691,7 @@ export class JiraWork extends JiraClient {
     await this.withDecisionHistoryBudget(rows, offset, async ([id, { status, document }], budget) => {
       const issue = issues.get(id)!
       const projection = await this.currentQuestions(id, status, document, budget).catch(error => {
-        if (!(error instanceof JiraWorkProjectMoved)) throw error
+        if (!(error instanceof JiraWorkIssueUnavailable)) throw error
         issues.delete(id)
       })
       if (!projection) return
