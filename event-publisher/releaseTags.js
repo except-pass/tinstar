@@ -118,7 +118,7 @@ function recordReleaseState(journal, { startedAt, observedAt, latest, reason }, 
 
 export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fetch, now = () => new Date(), publishState = false } = {}) {
   let pages = []
-  const unresolvedConflicts = new Set()
+  let unresolvedConflicts
   async function readRelease(tag, signal, awaitCatalog = false, refreshCatalog = false) {
     try {
       const url = new URL(releasesEndpoint)
@@ -135,6 +135,7 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     } catch { return null }
   }
   return async (journal, signal) => {
+    unresolvedConflicts ??= new Set(journal.releaseTagConflicts())
     const startedAt = now().toISOString()
     let tags, reason = null
     try {
@@ -177,7 +178,10 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       let data = await readRelease(latest.tag, signal, true)
       if (signal?.aborted) return
       if (conflictsWithInventory(data, latest)) {
-        unresolvedConflicts.add(candidate)
+        if (!unresolvedConflicts.has(candidate)) {
+          unresolvedConflicts.add(candidate)
+          journal.markReleaseTagConflict(candidate)
+        }
         if (Date.parse(data.releaseSource.observedAt) < Date.parse(inventoryAt)) {
           data = await readRelease(latest.tag, signal, true, true)
         }
@@ -185,7 +189,9 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       if (signal?.aborted) return
       if (['fresh', 'partial'].includes(data?.releaseSource?.status) &&
           exactRelease(data, latest) && !conflictsWithInventory(data, latest)) {
-        unresolvedConflicts.delete(candidate)
+        if (unresolvedConflicts.delete(candidate)) {
+          journal.clearReleaseTagConflict(candidate)
+        }
       }
       const catalogConflict = unresolvedConflicts.has(candidate)
       const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()

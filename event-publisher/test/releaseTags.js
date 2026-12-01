@@ -446,3 +446,56 @@ test('a successful nine-second machine catalog read preserves tag freshness', as
   equal(state.observed_at, new Date(observed + 9000).toISOString())
   equal(state.fresh_until, new Date(observed + 9000 + 270_000).toISOString())
 })
+
+test('a disputed tag stays ineligible across restart during catalog 503 until healthy exact confirmation', async t => {
+  const { path } = await setup(t)
+  const tag = 'v1.0.0'
+  const topic = 'tinstar.state.release.cmsandbox.prod'
+  let now = Date.UTC(2026, 5, 1)
+  let catalogMode = 'conflict'
+  const makeObserver = () => releaseTagObserver({
+    publishState: true,
+    now: () => new Date(now),
+    reader: { sample: async () => ({ value: [[tag, head]] }) },
+    fetchEndpoint: async () => {
+      if (catalogMode === '503') return new Response(null, { status: 503 })
+      const sourceSha = catalogMode === 'conflict' ? moved : head
+      return Response.json({
+        ok: true,
+        data: {
+          releaseSource: { status: 'fresh', observedAt: new Date(now).toISOString() },
+          releases: [{ repository: tagRepository, version: tag, sourceSha, kind: 'production' }],
+        },
+      })
+    },
+  })
+  const latestState = db => db.events({ after: db.latestLiveStateSequence(topic) - 1, limit: 1 })[0].stateObservation
+  const releaseHealth = db => db.sources().find(source => source.source_id === releaseStateSource.source_id)
+
+  const firstJournal = new Journal(path)
+  firstJournal.registerSources([tagSource, releaseStateSource])
+  const firstObserver = makeObserver()
+  await firstObserver(firstJournal)
+  equal(latestState(firstJournal).state, null)
+  equal(releaseHealth(firstJournal).health, 'unavailable')
+  equal(releaseHealth(firstJournal).reason, 'release catalog conflicts with the latest tag inventory')
+  deepEqual(firstJournal.releaseTagConflicts(), [`${tag}/${head}`])
+  firstJournal.close()
+
+  catalogMode = '503'
+  now += 75_000
+  const restartedJournal = new Journal(path)
+  t.after(() => restartedJournal.close())
+  const restartedObserver = makeObserver()
+  await restartedObserver(restartedJournal)
+  equal(latestState(restartedJournal).state, null)
+  equal(releaseHealth(restartedJournal).health, 'unavailable')
+  equal(releaseHealth(restartedJournal).reason, 'release catalog conflicts with the latest tag inventory')
+  equal(restartedJournal.events({ type: 'release' }).some(event => event.stateObservation.state !== null), false)
+
+  catalogMode = 'confirmed'
+  now += 75_000
+  await restartedObserver(restartedJournal)
+  deepEqual(latestState(restartedJournal).state, { tag, revision: head, status: 'tagged' })
+  deepEqual(restartedJournal.releaseTagConflicts(), [])
+})

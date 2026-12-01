@@ -97,6 +97,9 @@ CREATE TABLE IF NOT EXISTS release_tag_evidence (
   next_attempt_at TEXT NOT NULL,
   detail TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS release_tag_conflicts (
+  candidate TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS jetstream_relays (
   name TEXT PRIMARY KEY,
   stream TEXT NOT NULL,
@@ -475,6 +478,18 @@ export class Journal {
       WHERE source_id = ? AND json_extract(fields, '$.missing') < 2
     `).all(tagSource.source_id).map(row => JSON.parse(row.fields))
       .sort((a, b) => compareReleaseVersions(b.tag, a.tag))[0]
+  }
+
+  releaseTagConflicts() {
+    return this.db.prepare('SELECT candidate FROM release_tag_conflicts').all().map(row => row.candidate)
+  }
+
+  markReleaseTagConflict(candidate) {
+    this.db.prepare('INSERT OR IGNORE INTO release_tag_conflicts (candidate) VALUES (?)').run(candidate)
+  }
+
+  clearReleaseTagConflict(candidate) {
+    this.db.prepare('DELETE FROM release_tag_conflicts WHERE candidate = ?').run(candidate)
   }
 
   nextReleaseTagEvidence(now) {
