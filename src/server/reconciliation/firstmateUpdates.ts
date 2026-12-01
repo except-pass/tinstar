@@ -104,11 +104,11 @@ export class FirstmateUpdates {
     const selected = Array.from({ length: count }, (_, offset) => unseen[(this.followOnCursor + offset) % unseen.length]!)
     this.followOnCursor = unseen.length ? (this.followOnCursor + count) % unseen.length : 0
     const signal = AbortSignal.timeout(5000)
-    const reads = await Promise.allSettled(selected.map(({ id, operationId }) => jira.followOnPickup(id, operationId!, signal)))
+    const reads = await Promise.all(selected.map(({ id, operationId }) => jira.followOnPickup(id, operationId!, signal)))
     await this.change(state => {
       for (const result of reads) {
-        if (result.status !== 'fulfilled' || result.value.state !== 'ready') continue
-        const { card, receipt, actor } = result.value
+        if (result.state !== 'ready') continue
+        const { card, receipt, actor } = result
         if (state.followOns[card.id] === receipt.operation_id) continue
         this.retirePickup(state, card.id)
         this.add(state, actor, boundedItem({
@@ -260,7 +260,7 @@ export class FirstmateUpdates {
     const checked = await Promise.all(proposed.map(async batch => {
       const item = batch.items.find(item => item.follow_on)
       if (!item) return batch
-      const live = await this.sources.jiraWork?.followOnPickup(item.card_id, item.follow_on!, signal).catch(() => undefined)
+      const live = await this.sources.jiraWork?.followOnPickup(item.card_id, item.follow_on!, signal)
       return live?.state === 'ready' ? batch : null
     }))
     return { pending: checked.filter(batch => batch !== null)

@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { CHECK_IN_ZONE } from '../../shared/checkIn'
 import { waitLine } from '../../shared/waitingForPolicy'
 import { acquireLock } from '../infra/lock'
+import { log } from '../logger'
 import type { JiraWorkConfig } from './config'
 import { adfText, JiraAttachmentPreflightError, JiraClient, JiraWriteError, jiraText, type JiraSection } from './jira'
 import { CachedObservation, retainMissing } from './observation'
@@ -170,7 +171,7 @@ export class JiraWork extends JiraClient {
     catch (error) {
       if (optionalDecisionIssueId && error instanceof JiraWriteError && error.status === 403) {
         try {
-          await this.checkProject(optionalDecisionIssueId, signal, true)
+          await this.checkProject(optionalDecisionIssueId, signal, undefined, true)
         } catch (scopeError) {
           if (accessDenied(scopeError) || scopeError instanceof JiraWorkIssueUnavailable) throw scopeError
         }
@@ -306,7 +307,7 @@ export class JiraWork extends JiraClient {
     let exited = false
     let baseline: ReviewChange | undefined
     for (let page = 0; page < 20; page++) {
-      const history = await this.scopedChangelogPage(id, offset, 100, signal, true)
+      const history = await this.scopedChangelogPage(id, offset, 100, signal, undefined, true)
       if (history.startAt !== offset || !Number.isSafeInteger(history.total) || history.total < 0 ||
         (total !== undefined && history.total !== total) || !Array.isArray(history.values) ||
         offset + history.values.length > history.total) {
@@ -478,8 +479,8 @@ export class JiraWork extends JiraClient {
     this.onIssueEvicted?.()
   }
 
-  private async checkProject(id: string, signal?: AbortSignal, optionalDecisionHistory = false) {
-    const issue = await this.request(`issue/${id}?fields=project`, 'GET', undefined, signal).catch(error => {
+  private async checkProject(id: string, signal?: AbortSignal, request = this.request.bind(this), optionalDecisionHistory = false) {
+    const issue = await request(`issue/${id}?fields=project`, 'GET', undefined, signal).catch(error => {
       if (optionalDecisionHistory && error instanceof JiraWriteError && error.status === 404) {
         this.evictIssue(id)
         throw new JiraWorkIssueUnavailable('Ticket is no longer available', { cause: error })
@@ -494,10 +495,10 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false): Promise<Issue> {
-    await this.checkProject(id, signal)
+  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false, request = this.request.bind(this)): Promise<Issue> {
+    await this.checkProject(id, signal, request)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
-    const raw = await this.request(`issue/${id}?fields=${fields.join(',')}&properties=${followOnProperty}`, 'GET', undefined, signal)
+    const raw = await request(`issue/${id}?fields=${fields.join(',')}&properties=${followOnProperty}`, 'GET', undefined, signal)
     const f = raw.fields
     if (this.evictIfProjectMoved(id, raw) || raw.id !== id || f?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Jira readback did not confirm the configured issue identity and project')
@@ -828,7 +829,8 @@ export class JiraWork extends JiraClient {
 
   async queueFollowOn(candidate: FollowOnCandidate, apply: boolean): Promise<FollowOnQueueResult> {
     const id = this.id(candidate.id)
-    const read = () => this.read(id, false, undefined, true)
+    const request = super.request.bind(this)
+    const read = () => this.read(id, false, undefined, true, request)
     const initial = await read()
     const withheld = (detail: string) => ({ result: 'follow-on-withheld' as const, detail })
     if (initial.key !== candidate.key || initial.status !== 'To Do') return withheld('Successor identity or To Do status changed')
@@ -838,14 +840,14 @@ export class JiraWork extends JiraClient {
     if (hold || !link) return withheld(hold ?? 'No inward Jira Blocks link')
     if (!apply) return { result: 'follow-on-planned', detail: prerequisite!.reason }
 
-    const { cursor } = await this.statusHistory(initial.id)
+    const { cursor } = await this.statusHistory(initial.id, undefined, undefined, undefined, request)
     const author = await this.serviceAccountId()
     const unlock = await acquireLock(join(this.root, 'jira-work-writes.lock'))
     try {
-      const offers = await this.request(`issue/${id}/transitions`)
+      const offers = await request(`issue/${id}/transitions`)
       const transitionId = offeredTransition(offers.transitions, 'Queue', 'Queued')
       if (!transitionId) return withheld('Jira did not offer Queue from To Do')
-      if ((await this.statusHistory(initial.id, cursor)).changes.length) return withheld('Successor status or assignment changed before Queue')
+      if ((await this.statusHistory(initial.id, cursor, undefined, author, request)).changes.length) return withheld('Successor status or assignment changed before Queue')
       const current = await read()
       const currentPrerequisite = await this.prerequisite(current, undefined, true)
       const final = await read()
@@ -882,31 +884,41 @@ export class JiraWork extends JiraClient {
   }
 
   async followOnPickup(cardId: string, operationId: string, signal?: AbortSignal) {
-    const read = () => this.read(this.id(cardId), false, signal, true)
-    const current = await read()
-    const receipt = current.followOn
-    if (current.status !== 'Queued' || receipt?.operation_id !== operationId || current.owner !== receipt.owner) {
-      return { state: 'ended' as const }
+    const unverified = () => {
+      log.warn('workflow', 'Jira follow-on pickup evidence is unavailable', { cardId })
+      return { state: 'held' as const }
     }
-    const { changes } = await this.statusHistory(cardId, receipt.history, signal, receipt.author)
-    const cycle = changes.filter(change => change.field !== 'assignee')
-    const [change] = cycle
-    if (!change) return { state: 'held' as const }
-    if (cycle.length !== 1 || change.field !== 'status' || !change.byService || change.from !== 'To Do' || change.to !== 'Queued') {
-      return { state: 'ended' as const }
+    try {
+      const request = super.request.bind(this)
+      const read = () => this.read(this.id(cardId), false, signal, true, request)
+      const current = await read()
+      const receipt = current.followOn
+      if (current.status !== 'Queued' || receipt?.operation_id !== operationId || current.owner !== receipt.owner) {
+        return { state: 'ended' as const }
+      }
+      const { changes } = await this.statusHistory(cardId, receipt.history, signal, receipt.author, request)
+      const cycle = changes.filter(change => change.field !== 'assignee')
+      const [change] = cycle
+      if (!change) return { state: 'held' as const }
+      if (cycle.length !== 1 || change.field !== 'status' || !change.byService || change.from !== 'To Do' || change.to !== 'Queued') {
+        return { state: 'ended' as const }
+      }
+      const link = this.nativeBlockers(current)[0]
+      if (link?.id !== receipt.link_id || link.target_id !== receipt.predecessor_id || link.target_key !== receipt.predecessor_key) {
+        return { state: 'ended' as const }
+      }
+      const prerequisite = await this.prerequisite(current, signal)
+      if (prerequisite?.state === 'unknown') return unverified()
+      const latest = await read()
+      if (latest.followOn?.operation_id !== operationId || latest.status !== 'Queued' || latest.owner !== receipt.owner) {
+        return { state: 'ended' as const }
+      }
+      if (this.followOnHold(latest, prerequisite) ||
+          this.externalPresent(latest) || latest.malformedBlockerFields || !isDeepStrictEqual(this.nativeBlockers(latest), [link])) return { state: 'held' as const }
+      return { state: 'ready' as const, card: (await this.projectCard(latest, signal, false)).card, receipt: this.publicFollowOn(receipt), actor: followOnActor }
+    } catch {
+      return unverified()
     }
-    const link = this.nativeBlockers(current)[0]
-    if (link?.id !== receipt.link_id || link.target_id !== receipt.predecessor_id || link.target_key !== receipt.predecessor_key) {
-      return { state: 'ended' as const }
-    }
-    const prerequisite = await this.prerequisite(current, signal)
-    const latest = await read()
-    if (latest.followOn?.operation_id !== operationId || latest.status !== 'Queued' || latest.owner !== receipt.owner) {
-      return { state: 'ended' as const }
-    }
-    if (this.followOnHold(latest, prerequisite) ||
-        this.externalPresent(latest) || latest.malformedBlockerFields || !isDeepStrictEqual(this.nativeBlockers(latest), [link])) return { state: 'held' as const }
-    return { state: 'ready' as const, card: (await this.projectCard(latest, signal, false)).card, receipt: this.publicFollowOn(receipt), actor: followOnActor }
   }
 
   async checkMateWriteAccess() {
@@ -1029,16 +1041,16 @@ export class JiraWork extends JiraClient {
     return issue
   }
 
-  private async scopedChangelogPage(id: string, offset: number, count: number, signal?: AbortSignal, optionalDecisionHistory = false) {
+  private async scopedChangelogPage(id: string, offset: number, count: number, signal?: AbortSignal, request = this.request.bind(this), optionalDecisionHistory = false) {
     signal?.throwIfAborted()
-    await this.checkProject(id, signal, optionalDecisionHistory)
-    const history = await this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal, undefined, optionalDecisionHistory ? id : undefined)
-    await this.checkProject(id, signal, optionalDecisionHistory)
+    await this.checkProject(id, signal, request, optionalDecisionHistory)
+    const history = await request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal, undefined, optionalDecisionHistory ? id : undefined)
+    await this.checkProject(id, signal, request, optionalDecisionHistory)
     return history
   }
 
-  private async statusHistoryPage(id: string, offset: number, count: number, signal?: AbortSignal) {
-    return this.historyPage(await this.scopedChangelogPage(id, offset, count, signal), offset)
+  private async statusHistoryPage(id: string, offset: number, count: number, signal?: AbortSignal, request = this.request.bind(this)) {
+    return this.historyPage(await this.scopedChangelogPage(id, offset, count, signal, request), offset)
   }
 
   private async statusHistoryCursor(cardId: string, signal: AbortSignal): Promise<JiraHistoryCursor> {
@@ -1057,14 +1069,14 @@ export class JiraWork extends JiraClient {
     return { total: result.total as number, values: result.values as Array<{ id: string; created?: string; author?: { accountId?: string }; items: Array<Record<string, any>> }> }
   }
 
-  async statusHistory(cardId: string, after: JiraHistoryCursor = { total: 0, last: null }, signal?: AbortSignal, accountId?: string) {
+  async statusHistory(cardId: string, after: JiraHistoryCursor = { total: 0, last: null }, signal?: AbortSignal, accountId?: string, request = this.request.bind(this)) {
     const id = this.id(cardId)
     const changes: JiraTrackedChange[] = []
     let offset = Math.max(0, after.total - 1)
     let last = after.last
     let service = accountId
     for (;;) {
-      const result = await this.statusHistoryPage(id, offset, 100, signal)
+      const result = await this.statusHistoryPage(id, offset, 100, signal, request)
       if (result.total < after.total || offset < result.total && !result.values.length ||
           after.total > 0 && offset === after.total - 1 && result.values[0]?.id !== after.last) {
         throw new Error('Jira change history no longer contains the saved baseline')

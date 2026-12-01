@@ -222,8 +222,8 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
     }
     const canStartFollowOn = async (card: JiraWorkCard) => {
       if (card.status !== 'Queued' || card.blocker?.type !== 'Jira' || !card.follow_on || !jira.followOnPickup) return false
-      const pickup = await jira.followOnPickup(card.id, card.follow_on.operation_id).catch(() => undefined)
-      return pickup?.state === 'ready'
+      const pickup = await jira.followOnPickup(card.id, card.follow_on.operation_id)
+      return pickup.state === 'ready'
     }
     for (const [key, subjects] of events) {
       const candidates = subjects.flat()
@@ -347,9 +347,16 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               ['Done', 'Canceled'].includes(current.status) || !cardIsCurrent(current)) {
               throw new JiraWorkInputError('TSW source or Jira ticket changed before the planned write')
             }
-            if (!isEdit(input) && input.verb === 'Start' && current.blocker && !await canStartFollowOn(current)) {
-              missingEvidence = 'preserve-current-blocker'
-              throw new JiraWorkInputError('The current automatic Jira Queue cycle could not be verified')
+            if (!isEdit(input) && input.verb === 'Start' && current.blocker) {
+              const verified = await canStartFollowOn(current)
+              if (!liveStart()) {
+                missingEvidence = 'start-worker-evidence-missing'
+                throw new JiraWorkInputError('Start requires current activity for the linked worker')
+              }
+              if (!verified) {
+                missingEvidence = 'preserve-current-blocker'
+                throw new JiraWorkInputError('The current automatic Jira Queue cycle could not be verified')
+              }
             }
             if (preservesClearedOwner(event, current)) {
               missingEvidence = 'preserve-current-owner'

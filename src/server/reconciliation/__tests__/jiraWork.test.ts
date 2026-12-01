@@ -22,6 +22,7 @@ import { prepareClawsonMerge } from '../../pulls/clawsonMerge'
 import { tswProjectId } from '../tswIdentity'
 import { FirstmateUpdates } from '../firstmateUpdates'
 import { inboxRequestId } from '../../../shared/ask'
+import { log } from '../../logger'
 
 const cloudId = '5bac40b8-c168-4931-90d1-2c8dfe15c6ea'
 const config = {
@@ -140,7 +141,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const historicalKeys = new Map<string, string>()
   const historyPages: Array<{ startAt: number; maxResults: number }> = []
   const requests: { method: string; path: string; fields: string | null }[] = []
-  const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
+  const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', deniedReadStatus: 403, pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
   const decisionHistory = { moveOnForbidden: '', deleteBeforeHistory: '', deleteOnForbidden: '', deleteAfterHistory: '',
@@ -194,7 +195,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     const method = init?.method ?? 'GET'
     const body = init?.body && !(init.body instanceof FormData) ? JSON.parse(String(init.body)) : undefined
     requests.push({ method, path, fields: url.searchParams.get('fields') })
-    if (method === 'GET' && search.deniedRead === path) return response({}, 403)
+    if (method === 'GET' && search.deniedRead === path) return response({}, search.deniedReadStatus)
     if (controls.beforeWrite === `${method} ${path}`) {
       controls.beforeWrite = ''
       throw new Error('Process stopped before Jira received the write')
@@ -1823,12 +1824,12 @@ async function followOnFixture(successorStatus = 'To Do', predecessorStatus = 'I
   const sync = (apply = true, audit: Parameters<typeof runTswStatusSync>[1]['audit'] = async () => {}) => runTswStatusSync([], {
     jira: f.jira(), stateFile: join(f.root, 'follow-on-checkpoint.json'), apply, maxCards: 1, audit,
   })
-  const workerSync = async () => {
+  const workerSync = async (jira = f.jira(), now = Date.now) => {
     const spawn_gen = `s${((Date.now() - 100) / 1000).toFixed(3)}.1`
     await writeFile(snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home, generated: new Date().toISOString(),
       main_inventory: { valid: true }, tasks: [tswTask(successor.key, '', 'off', { spawn_gen })], backlog: { present: true, records: [] } }))
     return runTswStatusSync(await sources.fleetSnapshot(true), {
-      jira: f.jira(), stateFile: join(f.root, 'follow-on-worker-checkpoint.json'), apply: true, maxCards: 1, audit: async () => {},
+      jira, now, stateFile: join(f.root, 'follow-on-worker-checkpoint.json'), apply: true, maxCards: 1, audit: async () => {},
     })
   }
   const read = () => call('get_work', { card_id: cardId })
@@ -2028,6 +2029,62 @@ it('starts a follow-on when current worker activity matches its automatic Queue 
   await f.sync()
   await f.workerSync()
   expect(f.successor.fields.status.name).toBe('In Progress')
+})
+
+it('withholds Start when worker evidence expires during final pickup verification', async () => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  await f.sync()
+  const jira = f.jira()
+  const verify = jira.followOnPickup.bind(jira)
+  let verifications = 0
+  let now = Date.now()
+  vi.spyOn(jira, 'followOnPickup').mockImplementation(async (...args) => {
+    const pickup = await verify(...args)
+    if (++verifications === 2) now += 10 * 60_000
+    return pickup
+  })
+
+  expect((await f.workerSync(jira, () => now)).audits).toContainEqual(expect.objectContaining({ result: 'start-worker-evidence-missing' }))
+  expect(verifications).toBe(2)
+  expect(f.successor.fields.status.name).toBe('Queued')
+  expect(f.queueWrites()).toHaveLength(1)
+})
+
+it.each([
+  ['issue/60101', 403],
+  ['issue/60101/changelog', 403],
+  ['issue/60101', 404],
+  ['issue/60101/changelog', 404],
+] as const)('withholds only the affected pickup when %s returns %i', async (path, status) => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  await f.sync()
+  const bridge = f.bridge()
+  await bridge.sweep(true)
+  f.advance()
+  await bridge.sweep(true)
+  expect((await bridge.bridgeWork()).pending).toHaveLength(1)
+
+  const jira = f.sources.jiraWork!
+  const scoped = jira.observationFor({ owner: 'Avery', statuses: ['Queued'] })
+  const projectBefore = await jira.observation.get()
+  const scopedBefore = await scoped.get()
+  expect(projectBefore.coverage).toBe('complete')
+  expect(scopedBefore.coverage).toBe('complete')
+
+  f.search.deniedRead = path
+  f.search.deniedReadStatus = status
+  const warning = vi.spyOn(log, 'warn').mockImplementation(() => {})
+  try {
+    expect((await bridge.bridgeWork()).pending).toEqual([])
+    expect(warning).toHaveBeenCalledWith('workflow', 'Jira follow-on pickup evidence is unavailable', { cardId: f.cardId })
+    f.controls.rejectSearch = true
+    expect(await jira.observation.get()).toEqual(projectBefore)
+    expect(await scoped.get()).toEqual(scopedBefore)
+  } finally {
+    warning.mockRestore()
+  }
 })
 
 it('retires an offered follow-on when an owner starts a different Queue cycle before delivery', async () => {
