@@ -169,20 +169,23 @@ Done episode and the successor is in To Do.
 
 `get_work` shows `prerequisite` with the links, current status and evidence
 reason, and `follow_on_hold` with any hold identified from the card and
-prerequisite readback.
+prerequisite readback. The native link still appears in `blocker` when the
+prerequisite state is `satisfied`.
 A missing, unreadable or conflicting target remains unresolved. An automatic
 Queue stores a receipt in the native Jira issue property `tinstar.work.follow-on`.
 The `follow_on` readback shows the operation ID, Queue time, predecessor key
 and link ID. The coordinator audit records the operation ID and the
 prerequisite evidence used to Queue.
 
-The First Mate inbox bridge rechecks the live prerequisite and Queue cycle
-before offering pickup and when the bridge polls pending offers. Unreadable
-pickup evidence holds the affected card while preserving board coverage. Failed
-reads and unavailable prerequisite evidence are logged. Confirmed delivery means
-the inbox notice was announced. The status coordinator can Start an automatically
-queued follow-on with its link intact when it verifies the pickup cycle and
-observes current execution for the linked worker attempt.
+The First Mate inbox bridge discovers automatic Queue receipts regardless of
+which approved Owner is on the card. It rechecks the live prerequisite and
+Queue cycle before offering pickup and when the bridge polls pending offers.
+Unreadable pickup evidence holds the affected card while preserving board
+coverage. Failed reads and unavailable prerequisite evidence are logged.
+First Mate reads the current card, Owner and prerequisite through `get_work`
+before routing. The status coordinator can Start an automatically queued
+follow-on with its link intact when it verifies the pickup cycle and observes
+current execution for the linked worker attempt.
 
 ### Owner review merge notes
 

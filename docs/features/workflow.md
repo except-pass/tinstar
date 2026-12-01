@@ -340,14 +340,14 @@ identified section change carries “card body changed (details unavailable)” 
 Complete comment reads advance their own baseline even when body content is
 partial; positively identified self-comments are retained independently as well.
 Matching edit times and property readbacks deduplicate scan notices. Direct
-Notion edits carry unknown attribution. Last touched by never suppresses them. A Firstmate-owned Queued card
-gets one pickup per observed outstanding assignment. Leaving that assignment
+Notion edits carry unknown attribution. Last touched by never suppresses them.
+In the regular scan, a Firstmate-owned Queued card gets one pickup per
+observed outstanding assignment. Leaving that assignment
 clears its latch, so a later requeue is actionable. Active In Progress/Waiting For
 changes become contextual updates. Nearby changes by one actor coalesce for ten
 seconds in batches of up to twenty cards. An offered notice retains its inbox
 request ID, and failed wakes retry that same note. A pickup that is no longer
 eligible is removed from a pending batch; remaining items retain that identity.
-See [prioritized follow-ons](jira-work.md#prioritized-follow-ons) for automatic Jira pickup.
 
 The regular safety scan queries Owner Firstmate and Queued/In Progress/Waiting For,
 roughly once per minute on the existing callback. It does not require historical
@@ -368,8 +368,9 @@ existing coalesced update and retry path even when page revisions are unchanged.
 partial source reads retain prior assignment state and never imply deletion.
 The existing periodic sweep rechecks the exact card and persists ready bridge
 offers; source failure retains the notice for revalidation on the next sweep.
-A stale pickup is withdrawn on the next sweep. Bridge GETs read the persisted
-offers and receipts without reading sources or waiting for an in-flight sweep.
+A stale pickup is withdrawn on the next sweep. Bridge GETs read persisted
+offers and receipts without waiting for an in-flight sweep. For the live check
+on automatic Jira pickup offers, see [prioritized follow-ons](jira-work.md#prioritized-follow-ons).
 The ten-second coalescing window is a minimum; delivery becomes available when
 the next periodic sweep reserves the notice. Restarts retain reserved IDs and
 bodies; older stores without reservations wait for the next sweep.
