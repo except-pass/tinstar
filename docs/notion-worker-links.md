@@ -95,8 +95,7 @@ contract does not publish positive continuity evidence. Tin Star therefore
 surfaces differing spawn evidence for investigation. The responsible First Mate
 must verify a relaunch or handoff from durable evidence before maintaining or
 correcting the Notion entry. Merely seeing the same task ID, title, or changed
-metadata is not continuity proof. Tin Star's scene and report remain read-only;
-eligible writes use the separate [coordinator adapter](#coordinator-adapter).
+metadata is not continuity proof. Tin Star's scene and report remain read-only.
 
 ## Display and operation
 
@@ -249,8 +248,8 @@ enter `ambiguous`; no operational Notion provenance enters `independent` only
 with current sources. The report does not mint dispatch provenance.
 Coordinator-authored backlog lines can populate the eligible tier under the adapter contract below.
 
-Merges for ambiguous candidates are manual verification aids. Only proposals in
-the eligible tier may be consumed automatically by the coordinator adapter.
+Merges for ambiguous candidates are manual verification aids. Eligible proposals
+are available for the coordinator to review.
 The card-wide report merges preserve all existing declarations and add all proposed workers for that
 card, sorted by home/task. Missing, wrong-type, truncated, unreadable and invalid
 properties cannot be replaced as empty. Explicit `tasks: []` is mergeable. A fully
@@ -342,9 +341,9 @@ text edit, progress update or checkpoint change.
 
 ## Coordinator adapter
 
-The coordinator-run CLI shares the report's configured fleet snapshot files/homes
-and Notion reads. It is separate from the Tin Star server, UI and MCP. Dispatch
-provenance is collected from the task's backlog note `body_lines`, published in
+The coordinator-run CLI currently supports [Jira status sync](features/jira-work.md#first-mate-status-sync).
+It is separate from the Tin Star server, UI and MCP. Dispatch provenance is
+collected from the task's backlog note `body_lines`, published in
 `tasks[].backlog` and/or `backlog.records[]`. First Mate writes exactly one line
 at dispatch, when it selects the canonical card. A Notion dispatch uses the page
 ID as shown below.
@@ -372,10 +371,7 @@ evidence.
 
 `dispatchProvenance.status` becomes `collected` for homes publishing markers.
 
-The Notion coordinator CLI path is retired. See
-[First Mate status sync](features/jira-work.md#first-mate-status-sync) for
-current adapter invocations. The following Notion proposal and write protocol
-describes the former implementation.
+The following Notion proposal and write protocol describes the retired CLI path.
 
 An eligible proposal requires a fresh complete home, operational exact worker
 identity, complete current Notion coverage, an operational card on the configured
