@@ -3,12 +3,14 @@ import { execFile } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { githubReader } from '../github.js'
 import { Journal } from '../journal.js'
 import { releaseStateSource, releaseTagObserver, tagRepository, tagSource } from '../releaseTags.js'
+import { recordStatePoll } from '../state.js'
 
 const exec = promisify(execFile)
 const cli = fileURLToPath(new URL('../events', import.meta.url))
@@ -452,18 +454,24 @@ test('a disputed tag stays ineligible across restart during catalog 503 until he
   const tag = 'v1.0.0'
   const topic = 'tinstar.state.release.cmsandbox.prod'
   let now = Date.UTC(2026, 5, 1)
-  let catalogMode = 'conflict'
+  let catalogMode = 'confirmed'
+  const controller = new AbortController()
   const makeObserver = () => releaseTagObserver({
     publishState: true,
     now: () => new Date(now),
     reader: { sample: async () => ({ value: [[tag, head]] }) },
-    fetchEndpoint: async () => {
+    fetchEndpoint: async url => {
+      if (url.searchParams.has('refreshCatalog')) {
+        controller.abort()
+        return new Response(null, { status: 503 })
+      }
       if (catalogMode === '503') return new Response(null, { status: 503 })
       const sourceSha = catalogMode === 'conflict' ? moved : head
       return Response.json({
         ok: true,
         data: {
-          releaseSource: { status: 'fresh', observedAt: new Date(now).toISOString() },
+          releaseSource: { status: catalogMode === 'partial' ? 'partial' : 'fresh',
+            observedAt: new Date(now - 1000).toISOString() },
           releases: [{ repository: tagRepository, version: tag, sourceSha, kind: 'production' }],
         },
       })
@@ -476,10 +484,16 @@ test('a disputed tag stays ineligible across restart during catalog 503 until he
   firstJournal.registerSources([tagSource, releaseStateSource])
   const firstObserver = makeObserver()
   await firstObserver(firstJournal)
+  deepEqual(latestState(firstJournal).state, { tag, revision: head, status: 'tagged' })
+  catalogMode = 'conflict'
+  now += 75_000
+  await firstObserver(firstJournal, controller.signal)
+  equal(controller.signal.aborted, true)
   equal(latestState(firstJournal).state, null)
   equal(releaseHealth(firstJournal).health, 'unavailable')
   equal(releaseHealth(firstJournal).reason, 'release catalog conflicts with the latest tag inventory')
-  deepEqual(firstJournal.releaseTagConflicts(), [`${tag}/${head}`])
+  equal(firstJournal.hasReleaseTagConflict(`${tag}/${head}`), true)
+  const disputeSequence = firstJournal.latestLiveStateSequence(topic)
   firstJournal.close()
 
   catalogMode = '503'
@@ -491,11 +505,48 @@ test('a disputed tag stays ineligible across restart during catalog 503 until he
   equal(latestState(restartedJournal).state, null)
   equal(releaseHealth(restartedJournal).health, 'unavailable')
   equal(releaseHealth(restartedJournal).reason, 'release catalog conflicts with the latest tag inventory')
-  equal(restartedJournal.events({ type: 'release' }).some(event => event.stateObservation.state !== null), false)
+  catalogMode = 'partial'
+  now += 75_000
+  await restartedObserver(restartedJournal)
+  equal(latestState(restartedJournal).state, null)
+  equal(restartedJournal.hasReleaseTagConflict(`${tag}/${head}`), true)
+  equal(restartedJournal.events({ type: 'release', after: disputeSequence })
+    .some(event => event.stateObservation.state !== null), false)
 
   catalogMode = 'confirmed'
   now += 75_000
   await restartedObserver(restartedJournal)
   deepEqual(latestState(restartedJournal).state, { tag, revision: head, status: 'tagged' })
-  deepEqual(restartedJournal.releaseTagConflicts(), [])
+  equal(restartedJournal.hasReleaseTagConflict(`${tag}/${head}`), false)
+})
+
+test('opening a legacy journal preserves its outstanding release catalog dispute', async t => {
+  const { path } = await setup(t)
+  const tag = 'v1.0.0'
+  const id = `release:${tagRepository}:prod`
+  const topic = 'tinstar.state.release.cmsandbox.prod'
+  let now = Date.UTC(2026, 5, 1)
+  const observedAt = new Date(now).toISOString()
+  const legacy = new Journal(path)
+  legacy.registerSources([tagSource, releaseStateSource])
+  legacy.recordReleaseTags({ startedAt: observedAt, observedAt, tags: new Map([[tag, head]]), reason: null })
+  recordStatePoll(legacy, releaseStateSource, { startedAt: observedAt, observedAt, maxAgeMs: 270_000,
+    reason: 'release catalog conflicts with the latest tag inventory',
+    samples: [{ id, topic, state: null, evidence: {} }],
+  })
+  legacy.close()
+  const db = new DatabaseSync(path)
+  db.exec('DROP TABLE release_tag_conflicts')
+  db.close()
+
+  const upgraded = new Journal(path)
+  t.after(() => upgraded.close())
+  now += 75_000
+  const observe = releaseTagObserver({ publishState: true, now: () => new Date(now),
+    reader: { sample: async () => ({ value: [[tag, head]] }) },
+    fetchEndpoint: async () => new Response(null, { status: 503 }),
+  })
+  await observe(upgraded)
+  equal(upgraded.events({ type: 'release' }).at(-1).stateObservation.state, null)
+  equal(upgraded.hasReleaseTagConflict(`${tag}/${head}`), true)
 })
