@@ -85,7 +85,7 @@ describe('versioned bridge negotiation', () => {
   })
 
   it('tracks non-synthetic puller polls and 426 rejections on /api/ask/bridge/health without breaking bridge delivery', async () => {
-    const { base, call } = await setup()
+    const { base, call, reload } = await setup()
     expect((await fetch(base + '/api/ask/bridge/health')).status).toBe(401)
     expect((await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}`, Origin: base } })).status).toBe(401)
     const initial = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
@@ -119,6 +119,16 @@ describe('versioned bridge negotiation', () => {
     expect((await call('bridge', undefined, capable)).data.data.tracked).toEqual([])
     expect((await fetch(`${base}/api/ask/bridge?synthetic_id=${synthId}`, { method: 'DELETE', headers: auth })).status).toBe(200)
     expect((await call('bridge', receipt, capable)).status).toBe(200)
+    expect((await call(`requests?synthetic_id=${synthId}`)).status).toBe(403)
+
+    const ordinary = (await call('requests', input())).data.data
+    expect((await call('bridge', { request_id: ordinary.request_id, note: note(ordinary.request_id) }, capable)).status).toBe(200)
+    const persisted = JSON.parse(await readFile(join(root, 'ask-requests.json'), 'utf8'))
+    expect(persisted[0]).not.toHaveProperty('puller_delivered_at')
+    persisted[0].puller_delivered_at = new Date().toISOString()
+    await writeFile(join(root, 'ask-requests.json'), JSON.stringify(persisted))
+    reload()
+    expect((await call('requests')).data.data[0]).not.toHaveProperty('puller_delivered_at')
 
     const afterPoll = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
     expect(afterPoll.data.last_poll_at).toEqual(expect.any(String))

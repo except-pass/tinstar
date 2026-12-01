@@ -232,7 +232,7 @@ export class AskStore {
       for (let i = rows.length - 1; i >= 0; i--) if (rows[i]!.synthetic_id === syntheticId) rows.splice(i, 1)
     })
   }
-  ingest(update: BridgeUpdate, syntheticId?: string, fromPuller = false, acceptsProbes = false) {
+  ingest(update: BridgeUpdate, syntheticId?: string, acceptsProbes = false) {
     return this.change(rows => {
       const row = rows.find(row => row.request_id === update.request_id && (syntheticId === undefined ? (!row.synthetic_id || row.deliver_via_bridge === true) : row.synthetic_id === syntheticId))
       const probeReceipt = acceptsProbes && update.note?.id === 'probe-' + update.request_id &&
@@ -246,7 +246,7 @@ export class AskStore {
         row.note_id = update.note.id
         // A delayed capture result may not overwrite a repaired wake or an answer.
         row.announced = row.announced === true || update.note.announced === true ? true : update.note.announced
-        if (fromPuller && update.note.announced === true) row.puller_delivered_at = this.now()
+        if (row.synthetic_id && row.deliver_via_bridge && probeReceipt) row.puller_delivered_at = this.now()
         if (!row.reply) { row.status = 'delivered'; row.error = row.announced === false ? 'First Mate saved the question but was not woken. Retry delivery.' : null }
       }
       if (update.reply) {

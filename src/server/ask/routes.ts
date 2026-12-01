@@ -172,7 +172,7 @@ export class AskApi {
             await waits.ingest(update)
             return ok(res, { accepted: true }, { headers })
           }
-          const row = await this.store.ingest(update, syntheticId, fromPuller, acceptsProbes)
+          const row = await this.store.ingest(update, syntheticId, acceptsProbes)
           return ok(res, { accepted: true, ...(row?.reply?.rejected_actions?.length ? { reply_warnings: row.reply.rejected_actions } : {}) }, { headers })
         }
         return fail(res, 'BAD_REQUEST', 'Use GET or POST', { headers, status: 405 })
@@ -204,7 +204,10 @@ export class AskApi {
         const query = new URL(req.url!, 'http://localhost').searchParams
         const syntheticId = query.has('synthetic_id') ? z.string().uuid().parse(query.get('synthetic_id')) : undefined
         if (syntheticId && !secretEquals(String(req.headers.authorization ?? ''), `Bearer ${settings.bridgeToken}`)) return fail(res, 'FORBIDDEN', 'Synthetic Ask requires bridge authorization', { headers })
-        return ok(res, (await this.store.list(login, syntheticId)).map(publicAsk), { headers })
+        return ok(res, (await this.store.list(login, syntheticId)).map(row => ({
+          ...publicAsk(row),
+          ...(syntheticId && row.deliver_via_bridge && row.puller_delivered_at ? { puller_delivered_at: row.puller_delivered_at } : {}),
+        })), { headers })
       }
       if (path === '/api/ask/selections' && req.method === 'POST') {
         const input = askSelectionInputSchema.parse(await readBody(req))

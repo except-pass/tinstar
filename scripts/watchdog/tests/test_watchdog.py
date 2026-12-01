@@ -184,22 +184,20 @@ class JiraWatcherTests(unittest.TestCase):
     def test_quiet_project_passes_on_source_liveness_and_fails_on_unhealthy_source(self):
         now = 1_796_084_000.0
         old_event = json.dumps({"observed_at": wd.iso_utc(now - 7200), "source": {"provider": "jira"}})
-        sources_ok = "jira:cloud:123:project:1 ok · signed-project-webhooks · last attempt 1m · last signed delivery 1m\njetstream:relay last recorded state connected · last status update 16s\n"
-        for incomplete in ("", "jira:cloud:123 ok · no timestamp\n"):
-            with self.subTest(incomplete=incomplete):
-                source_output = incomplete + sources_ok.splitlines()[1]
-                result = wd.check_jira_watcher({"sources_command": ["sources"]}, now,
-                                               cmd_fn=lambda cmd, timeout=15: (0, source_output, ""))
-                self.assertEqual(result[0]["status"], "unknown")
-
-        sources_stale = "jira:cloud:123:project:1 stale · last attempt 30m\n"
-
+        live = "jira:cloud:123:project:1:state [live] ok · REST · last accepted observation 1m"
+        webhook = "jira:cloud:123:project:1 ok · signed-project-webhooks · last attempt 3h · last signed delivery 3h"
+        relay = "jetstream:relay last recorded state connected · last status update 3h"
         cfg = {"replay_command": ["events", "replay"], "sources_command": ["events", "sources"], "max_age_seconds": 600}
-        quiet_ok = wd.check_jira_watcher(cfg, now, cmd_fn=lambda cmd, timeout=15: (0, old_event if "replay" in cmd else sources_ok, ""))
-        self.assertTrue(all(f["status"] == "ok" for f in quiet_ok), quiet_ok)
 
-        bad_res = wd.check_jira_watcher(cfg, now, cmd_fn=lambda cmd, timeout=15: (0, old_event if "replay" in cmd else sources_stale, ""))
-        self.assertTrue(any(f["key"] == "jira_watcher:sources" and f["status"] == "fail" for f in bad_res))
+        def check(sources, **overrides):
+            return wd.check_jira_watcher({**cfg, **overrides}, now,
+                                        cmd_fn=lambda cmd, timeout=15: (0, old_event if "replay" in cmd else sources, ""))
+
+        for output in (relay, webhook + "\n" + relay, live + "\n" + relay):
+            self.assertEqual([f["status"] for f in check(output)], ["unknown"])
+        self.assertEqual([f["status"] for f in check(live + "\n" + webhook, required_source_prefixes=["jira:"])], ["ok", "ok"])
+        for output in (live.replace("1m", "30m"), relay.replace("connected", "retrying"), relay.replace("connected", "stopped")):
+            self.assertEqual([f["status"] for f in check(output)], ["fail"])
 
         silence_only = wd.check_jira_watcher({"replay_command": ["events", "replay"], "max_age_seconds": 600}, now, cmd_fn=lambda cmd, timeout=15: (0, old_event, ""))
         self.assertEqual([f["status"] for f in silence_only], ["unknown"])
@@ -280,6 +278,14 @@ class MateAndSharedWriteAccessTests(unittest.TestCase):
             token_fn=lambda _: "tok",
         )
         self.assertEqual(next(f["status"] for f in res_mismatch if f["key"] == "jira_access:shared"), "fail")
+        for status, body, expected in ((502, {"_http_error": "proxy"}, "unknown"),
+                                       (200, {"_tool_error": "unavailable"}, "unknown"),
+                                       (403, {"_http_error": "denied"}, "fail")):
+            with self.subTest(status=status, body=body):
+                result = wd.check_mate_connectivity(cfg, now, http_fn=fake_http,
+                                                    mcp_fn=lambda *a, **k: (status, body), token_fn=lambda _: "tok")
+                self.assertEqual(next(f["status"] for f in result if f["key"] == "jira_access:shared"), expected)
+
 
 
 class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
@@ -308,13 +314,22 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         stalled["source"]["backlog"] = {"hold_reason": "Waiting for CI"}
         workers = [
             make_worker("w-ok", "t-ok", links=[{"cardId": "c-unavail-dec"}]),
-            make_worker("w-orphan", "t-orphan", links=[], refs=[]),
+            make_worker("w-orphan", "t-orphan", refs=[{"pageId": "c-wait"}]),
+            make_worker("w-independent", "t-independent"),
             {**make_worker("w-mate", "t-mate", cur_state="failed"), "kind": "secondmate"},
             {**make_worker("w-unknown", "t-unknown", home="/srv/home-b", activity="unknown")},
             held,
             stalled,
             make_worker("w-blocked", "t-blocked", links=[{"cardId": "c-wait"}], last_state="blocked", cur_state="blocked", last_note=""),
         ]
+        fresh_worker = {"status": "fresh", "coverage": "complete", "observedAt": wd.iso_utc(now - 20)}
+        for wid, last, current, observation in (
+            ("w-exited", "failed", "unknown", fresh_worker),
+            ("w-recovered", "done", "failed", fresh_worker),
+            ("w-stale", "failed", "failed", {**fresh_worker, "status": "stale"}),
+        ):
+            workers.append({**make_worker(wid, wid, activity="inactive", last_state=last, cur_state=current),
+                            "observation": observation})
         records.append(make_card("c-unknown-runtime", "WORK-9", "In Progress", owner="mate-b", synthetic=False))
         cov = make_coverage(now, homes=[
             {"source": {"home": "/srv/home-b", "label": "mate-b"}, "observation": {"status": "fresh", "coverage": "complete", "observedAt": wd.iso_utc(now - 20)}},
@@ -337,10 +352,37 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             "answered_decision_stuck:c-ans-dec",
             "orphan_worker:w-orphan",
             "worker_blocked:w-blocked",
+            "worker_failed:w-exited",
         })
         self.assertIn("card_reconciliation:coverage_gap_unknown", unknown_keys)
         self.assertIn("card_reconciliation:decisions_unavailable", unknown_keys)
         self.assertNotIn("card_gap:c-uncovered-gap", fail_keys)
+
+    def test_hidden_actor_requires_an_exact_identity(self):
+        actors = {"reviewer-1"}
+        for value in ("Reviewer-1", "Actor: Reviewer-1"):
+            self.assertTrue(wd._matches_hidden_actor(value, "", "", actors))
+        for value in ("Reviewer-1 (backup)", "Actor: Reviewer-1: approve", "Event: Reviewer-1"):
+            self.assertFalse(wd._matches_hidden_actor(value, "", "", actors))
+        self.assertTrue(wd._matches_hidden_actor("display label", "Actor", "Reviewer-1", actors))
+        self.assertFalse(wd._matches_hidden_actor("Reviewer-1", "Actor", "Someone else", actors))
+
+    def test_incidents_resolve_independently_of_unavailable_evidence(self):
+        now = 1_796_084_000.0
+        records = [
+            make_card("gap", "WORK-1", "In Progress", owner="unknown", synthetic=False),
+            make_card("decision", "WORK-2", "Decision", decisions_error="unreadable"),
+        ]
+        cfg = {"checks": {"card_worker_reconciliation": {"mcp_url": "fixture"}}}
+        check = "card_worker_reconciliation"
+        keep = {"card_gap:gap", "answered_decision_stuck:decision"}
+        clear = {"card_gap:other", "answered_decision_stuck:other", "orphan_worker:resolved"}
+        state = {"incidents": {key: {"check": check} for key in keep | clear}}
+        wd.evaluate_once(cfg, state, now, mcp_fn=lambda *a, **k: (200, {
+            "coverage": make_coverage(now), "records": records, "total": len(records),
+            "workers": [], "worker_total": 0, "next_offset": None,
+        }))
+        self.assertEqual(set(state["incidents"]), keep)
 
     def test_waiting_for_missing_checkin_warns_without_paging(self):
         now = 1_796_084_000.0

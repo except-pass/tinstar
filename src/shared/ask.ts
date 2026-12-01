@@ -130,10 +130,10 @@ export const askRecordSchema = z.object({
   error: z.string().nullable(), read_at: z.string().datetime().nullable(), dismissed_at: z.string().datetime().nullable(),
 })
 export type AskRecord = z.infer<typeof askRecordSchema>
-export const askItemSchema = askRecordSchema.omit({ owner: true, client_key: true, note_id: true, reply_cursor: true, announced: true, dispatch_body: true, client_key_aliases: true, synthetic_id: true, deliver_via_bridge: true, voice_outage: true })
+export const askItemSchema = askRecordSchema.omit({ owner: true, client_key: true, note_id: true, reply_cursor: true, announced: true, dispatch_body: true, client_key_aliases: true, synthetic_id: true, deliver_via_bridge: true, puller_delivered_at: true, voice_outage: true })
 export const askItemsSchema = z.array(askItemSchema)
 export type AskItem = z.infer<typeof askItemSchema>
-export const publicAsk = ({ owner: _owner, client_key: _key, note_id: _note, reply_cursor: _cursor, announced: _announced, dispatch_body: _dispatch, client_key_aliases: _aliases, synthetic_id: _synthetic, deliver_via_bridge: _bridge, voice_outage: _voiceOutage, ...item }: AskRecord): AskItem => item
+export const publicAsk = ({ owner: _owner, client_key: _key, note_id: _note, reply_cursor: _cursor, announced: _announced, dispatch_body: _dispatch, client_key_aliases: _aliases, synthetic_id: _synthetic, deliver_via_bridge: _bridge, puller_delivered_at: _pullerDeliveredAt, voice_outage: _voiceOutage, ...item }: AskRecord): AskItem => item
 export const askCreateSchema = z.object({
   synthetic_id: z.string().uuid().optional(),
   deliver_via_bridge: z.literal(true).optional(),

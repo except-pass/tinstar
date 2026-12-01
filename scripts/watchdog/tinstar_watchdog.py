@@ -277,6 +277,7 @@ def finding(
     check: str,
     evidence: str = "",
     recoverable: bool = False,
+    preserves: list[str] | None = None,
 ) -> dict:
     return {
         "key": incident_key,
@@ -285,6 +286,7 @@ def finding(
         "summary": summary,
         "evidence": redact_text(evidence),
         "recoverable": recoverable,
+        **({"preserves": preserves} if preserves is not None else {}),
     }
 
 
@@ -476,32 +478,28 @@ def _parse_event_publisher_sources(src_out: str, prefix: str) -> tuple[list[str]
     """Parse status words and transport/receiver liveness ages from `events sources`."""
     bad: list[str] = []
     liveness_ages: list[float] = []
-    age_pat = re.compile(
-        r"last\s+(?:attempt|signed\s+delivery|accepted\s+(?:observation|inventory)|status\s+update)\s+(never|\d+(?:\.\d+)?(?:ms|s|m|h|d))\b",
-        re.I,
-    )
+    age_pat = re.compile(r"last (attempt|accepted observation) (\d+(?:\.\d+)?(?:ms|s|m|h|d))\b", re.I)
     for raw_line in src_out.splitlines():
-        s = raw_line.strip()
-        if not s.startswith(prefix):
+        line = raw_line.strip()
+        if not line.startswith(prefix):
             continue
-        tokens = s.split()
-        status_words = [t for t in tokens[1:6] if t in ("ok", "partial", "connected", "stale", "error", "failed", "unconnected", "unavailable")]
-        ages_for_line: list[float] = []
-        never_seen = False
-        for m in age_pat.finditer(s):
-            val = m.group(1).lower()
-            if val == "never":
-                never_seen = True
-            else:
-                parsed = parse_relative_age(val)
-                if parsed is not None:
-                    ages_for_line.append(parsed)
-        if any(w in ("stale", "error", "failed", "unconnected", "unavailable") for w in status_words):
-            bad.append(s[:160])
-        elif never_seen and not ages_for_line:
-            bad.append(s[:160])
-        elif ages_for_line and any(w in ("ok", "partial", "connected") for w in status_words):
-            liveness_ages.append(min(ages_for_line))
+        heading, _, details = line.partition(" · ")
+        source, *status = heading.split()
+        if not status:
+            continue
+        health = status[-1]
+        if health in ("retrying", "stopped", "stale", "error", "failed", "unconnected", "unavailable"):
+            bad.append(line[:160])
+            continue
+        if health not in ("ok", "partial", "connected") or source.startswith(("jetstream:", "jetstream-subscriber:")):
+            continue
+        if source.startswith("jira:") and not source.endswith(":state") and "[live]" not in status:
+            continue
+        ages = [age for field in details.split(" · ")
+                if (match := age_pat.fullmatch(field)) and (match.group(1).lower() == "attempt" or "[live]" in status)
+                and (age := parse_relative_age(match.group(2))) is not None]
+        if ages:
+            liveness_ages.append(min(ages))
     return bad, liveness_ages
 
 
@@ -969,12 +967,9 @@ def check_mate_connectivity(
                     check=check,
                     evidence=f"caller={write_caller} http={st}",
                 ))
-            elif "_rpc_error" in res or "_tool_error" in res:
-                err_txt = json.dumps(res)
-                if "-32601" in err_txt or "not found" in err_txt.lower() or "unknown tool" in err_txt.lower():
-                    results.append(finding("jira_access:shared", "unknown", "check_write_access unavailable on MCP server", check=check))
-                else:
-                    results.append(finding("jira_access:shared", "unknown", "check_write_access tool error", check=check, evidence=err_txt[:200]))
+            elif st != 200 or any(key in res for key in ("_http_error", "_rpc_error", "_tool_error")):
+                results.append(finding("jira_access:shared", "unknown", "Shared Jira write probe returned no permission result",
+                                       check=check, evidence=f"http={st}"))
             elif res.get("caller") != write_caller:
                 results.append(finding(
                     "jira_access:shared",
@@ -1040,28 +1035,16 @@ def _resolve_accountable_homes(
 
 
 def _matches_hidden_actor(waiting_for: str, waiting_type: str, waiting_id: str, hidden_actors: set[str]) -> bool:
-    if not hidden_actors:
+    kind = waiting_type.strip().lower()
+    identity = waiting_id.strip().lower()
+    if kind not in ("", "actor"):
         return False
-    wtype = waiting_type.strip().lower()
-    if wtype == "event":
-        return False
-    for raw in (waiting_id, waiting_for):
-        val = raw.strip()
-        if not val:
-            continue
-        low = val.lower()
-        if low in hidden_actors:
-            return True
-        if low.startswith("event:"):
-            continue
-        if low.startswith("actor:"):
-            low = low[6:].strip()
-            if low in hidden_actors:
-                return True
-        for actor in hidden_actors:
-            if re.match(rf"^(?:{re.escape(actor)})(?:\s*[:(]|$)", low):
-                return True
-    return False
+    if identity:
+        return identity in hidden_actors
+    target = waiting_for.strip().lower()
+    if not kind and target.startswith("actor:"):
+        target = target.removeprefix("actor:").strip()
+    return target in hidden_actors
 
 
 def _has_future_checkin(card_rec: dict, props: dict, now: float) -> str:
@@ -1158,6 +1141,8 @@ def check_card_worker_reconciliation(
     results: list[dict] = []
     uncovered_in_progress: list[str] = []
     unavailable_decisions: list[str] = []
+    uncertain_gaps: list[str] = []
+    uncertain_decisions: list[str] = []
     workers = [w for w in data.get("workers") or [] if w.get("kind") != "secondmate"]
     unknown_runtime_homes = {w.get("home") for w in workers if w.get("activity") == "unknown"}
 
@@ -1173,8 +1158,8 @@ def check_card_worker_reconciliation(
         findings_list = rec.get("findings") or []
 
         # 1. Execution gaps and untracked-worker findings from Tin Star scene.
-        suppress_gap = any(f.get("kind") in ("legitimate-wait-planned", "unknown-stale-source", "unverified-conflicting", "outside-coverage")
-                           for f in findings_list)
+        kinds = {f.get("kind") for f in findings_list}
+        suppress_gap = bool(kinds & {"legitimate-wait-planned", "unknown-stale-source", "unverified-conflicting", "outside-coverage"})
         native = card_source.get("synthetic") is False
         for f in findings_list:
             kind = f.get("kind")
@@ -1195,6 +1180,10 @@ def check_card_worker_reconciliation(
                     check=check,
                     evidence=f"url={card_url} owner={owner or 'unowned'}",
                 ))
+
+        if status == "In Progress" and kinds & {"unknown-stale-source", "unverified-conflicting"} and not kinds & {"legitimate-wait-planned", "outside-coverage"}:
+            uncovered_in_progress.append(str(card_key))
+            uncertain_gaps.append(f"card_gap:{card_id}")
 
         # Native Jira In Progress coverage check when scene suppresses task-execution-gap.
         if native and not suppress_gap and status == "In Progress":
@@ -1219,6 +1208,7 @@ def check_card_worker_reconciliation(
                     ))
                 else:
                     uncovered_in_progress.append(str(card_key))
+                    uncertain_gaps.append(f"card_gap:{card_id}")
 
         # 2. Hidden human request & missing check-in date on Waiting For cards.
         waiting_for = str((props.get("Waiting For") or {}).get("value") or "").strip()
@@ -1260,6 +1250,8 @@ def check_card_worker_reconciliation(
         if status not in ("Done", "Canceled"):
             if decisions_error in ("unreadable", "unavailable") or (card_source.get("synthetic") is False and not has_decision_props):
                 unavailable_decisions.append(str(card_key))
+                uncertain_decisions.extend(f"{kind}:{card_id}" for kind in
+                                           ("decision_unreadable", "hidden_decision_question", "answered_decision_stuck"))
             elif open_decisions and status != "Decision":
                 results.append(finding(
                     f"hidden_decision_question:{card_id}",
@@ -1283,8 +1275,6 @@ def check_card_worker_reconciliation(
     seen_orphan_keys = {r["key"] for r in results if r["key"].startswith("orphan_worker:")}
     for worker in workers:
         activity = worker.get("activity")
-        if activity not in ("executing", "waiting"):
-            continue
         home_path = str(worker.get("home") or "")
         home_entry = home_by_id.get(home_path)
         if not home_entry or not _is_home_entry_covered(home_entry, now, home_max_age):
@@ -1294,10 +1284,32 @@ def check_card_worker_reconciliation(
         task_id = str(ident.get("task_id") or wid)
         src = worker.get("source") or {}
         links = worker.get("links") or []
-        refs = src.get("cardReferences") or []
+        backlog = src.get("backlog") or {}
+        cur = src.get("current_state") or {}
+        le = src.get("last_event") or {}
+        cur_state = str(cur.get("state") or "")
+        le_state = str(le.get("state") or "")
+        raw = str(src.get("lastEventText") or le.get("raw") or "").strip()
+        verb = re.match(r"^([a-z-]+)(?=\s|:|$)", raw, re.I)
+        latest_status = verb.group(1).lower() if verb else le_state
+        observation = worker.get("observation") or {}
+        if (_is_observation_fresh_and_complete(observation, now=now, max_age=home_max_age)
+                and backlog.get("state") != "superseded"
+                and (latest_status == "failed" or latest_status in ("", "unknown")
+                     and cur_state == "failed" and cur.get("freshness") == "fresh")):
+            results.append(finding(
+                f"worker_failed:{wid}",
+                "fail",
+                f"Worker {task_id} reported failed state",
+                check=check,
+                evidence=f"home={home_path} activity={activity}",
+            ))
+            continue
 
-        if not links and not refs and task_id not in ignore_orphan_tasks and f"orphan_worker:{wid}" not in seen_orphan_keys:
-            seen_orphan_keys.add(f"orphan_worker:{wid}")
+        if activity not in ("executing", "waiting"):
+            continue
+        refs = src.get("cardReferences") or backlog.get("cardReferences")
+        if not links and refs and task_id not in ignore_orphan_tasks and f"orphan_worker:{wid}" not in seen_orphan_keys:
             results.append(finding(
                 f"orphan_worker:{wid}",
                 "fail",
@@ -1306,13 +1318,8 @@ def check_card_worker_reconciliation(
                 evidence=f"home={home_path} activity={activity}",
             ))
 
-        cur = src.get("current_state") or {}
-        le = src.get("last_event") or {}
-        cur_state = str(cur.get("state") or "")
-        le_state = str(le.get("state") or "")
         le_note = str(le.get("note") or "").strip()
         le_age = le.get("age_seconds")
-        backlog = src.get("backlog") or {}
         has_reason = bool(
             le_note or cur_state in ("waiting", "parked", "blocked") and str(cur.get("detail") or "").strip()
             or any(str(entry.get(key) or "").strip()
@@ -1326,14 +1333,6 @@ def check_card_worker_reconciliation(
                 f"Worker {task_id} blocked with no declared reason",
                 check=check,
                 evidence=f"home={home_path} activity={activity} current_state={cur_state}",
-            ))
-        elif cur_state == "failed":
-            results.append(finding(
-                f"worker_failed:{wid}",
-                "fail",
-                f"Worker {task_id} reported failed state",
-                check=check,
-                evidence=f"home={home_path} activity={activity}",
             ))
         elif activity == "waiting" and le_state not in ("paused", "done", "needs-decision") and not has_reason:
             results.append(finding(
@@ -1365,6 +1364,7 @@ def check_card_worker_reconciliation(
             f"In Progress card(s) without accountable fresh/complete home coverage: {len(uncovered_in_progress)}",
             check=check,
             evidence="cards=" + ",".join(uncovered_in_progress[:10]),
+            preserves=uncertain_gaps,
         ))
     if unavailable_decisions:
         results.append(finding(
@@ -1373,6 +1373,7 @@ def check_card_worker_reconciliation(
             f"Decision field unavailable on {len(unavailable_decisions)} card(s)",
             check=check,
             evidence="cards=" + ",".join(unavailable_decisions[:10]),
+            preserves=uncertain_decisions,
         ))
 
     if not results:
@@ -1645,6 +1646,25 @@ def attempt_recovery(check_name: str, commands: list, c_cfg: dict, state: dict, 
     return "; ".join(outputs)
 
 
+def _unknown_covers_incident(unknown: dict, key: str, check: str) -> bool:
+    if unknown["check"] != check:
+        return False
+    scope = unknown["key"]
+    if scope in (key, f"{check}:budget_exhausted", "card_reconciliation:unknown_coverage"):
+        return True
+    if scope.startswith("waiting_checkin_unknown:"):
+        return key == "waiting_no_checkin:" + scope.split(":", 1)[1]
+    if "preserves" in unknown:
+        return key in unknown["preserves"]
+    prefixes = {
+        "clawson_pickup:incomplete": ("clawson_pickup:queued_unclaimed:", "clawson_pickup:freshness"),
+        "clawson_pickup:freshness": ("clawson_pickup:queued_unclaimed:",),
+        "discuss_delivery:puller_health": ("discuss_delivery:puller_stale", "discuss_delivery:puller_upgrade"),
+        "ci_capacity:aws_query": ("ci_capacity:",),
+    }
+    return key.startswith(prefixes.get(scope, ()))
+
+
 def evaluate_once(
     config: dict,
     state: dict,
@@ -1700,13 +1720,10 @@ def evaluate_once(
 
     incidents = state.setdefault("incidents", {})
     active_keys = {f["key"] for f in all_findings if f["status"] == "fail"}
-    unknown_keys = {f["key"] for f in all_findings if f["status"] == "unknown"}
-    checks_with_unknown = {f["check"] for f in all_findings if f["status"] == "unknown"}
-
-    # Preserve existing incidents across unknown/incomplete checks so a flaky read cannot reset dedup.
+    unknown_findings = [f for f in all_findings if f["status"] == "unknown"]
     for key, rec in list(incidents.items()):
         rec_check = rec.get("check") or key.split(":", 1)[0]
-        if key in active_keys or key in unknown_keys or rec_check in checks_with_unknown:
+        if key in active_keys or any(_unknown_covers_incident(f, key, rec_check) for f in unknown_findings):
             continue
         del incidents[key]
 
