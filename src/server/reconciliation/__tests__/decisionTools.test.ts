@@ -68,13 +68,13 @@ async function createDecisionFixture() {
   roots.push(root)
   vi.stubEnv('TINSTAR_CONFIG_HOME', root)
 
-  const mainHome = join(root, 'fm-main')
-  const teamHome = join(root, 'fm-avery')
+  const mainHome = join(root, 'coordinator-home')
+  const teamHome = join(root, 'agent-a-home')
   const bridgeToken = 'fixture-bridge-token-with-enough-characters'
   await writeFile(join(root, 'config.json'), JSON.stringify({
     reconciliation: {
       jira: config,
-      fleet: [{ home: mainHome, label: 'Main' }, { home: teamHome, label: 'Avery' }],
+      fleet: [{ home: mainHome, label: 'Main' }, { home: teamHome, label: 'agent-a' }],
     },
   }), { mode: 0o600 })
 
@@ -260,22 +260,22 @@ async function createDecisionFixture() {
 it('serves Decision cards by live status, flags missing questions, and exposes the tunnel catalog', async () => {
   const f = await createDecisionFixture()
   f.issues.set('60001', f.make('60001', 'WORK-1', {
-    [config.fields.owner]: { value: 'Avery' },
+    [config.fields.owner]: { value: 'agent-a' },
     [config.fields.decisions]: jiraText('D1 [Answered]: Already answered?\n  Answer: Yes'),
   }))
   // Card 2: no questions in Decision (flagged)
   f.issues.set('60002', f.make('60002', 'WORK-2', {
-    [config.fields.owner]: { value: 'Taylor' },
+    [config.fields.owner]: { value: 'agent-b' },
     [config.fields.decisions]: null,
   }))
   // Card 3: unreadable Decision Questions (flagged)
   f.issues.set('60003', f.make('60003', 'WORK-3', {
-    [config.fields.owner]: { value: 'Clawson' },
+    [config.fields.owner]: { value: 'agent-c' },
     [config.fields.decisions]: jiraText('Not a valid D header'),
   }))
-  // Card 4: open question with Recommendation line and Owner = Clawson (not Owner=Will)
+  // Card 4: open question with Recommendation line and Owner = agent-c (not the owner)
   f.issues.set('60004', f.make('60004', 'WORK-4', {
-    [config.fields.owner]: { value: 'Clawson' },
+    [config.fields.owner]: { value: 'agent-c' },
     [config.fields.decisions]: jiraText('D1 [Open]: Choose rollout mode?\n  Option: Canary first\n  Option: Full deploy\n  Recommendation: Canary first'),
   }))
   // Card 5: open question with (recommended) option and no Owner (still needs decision per status rule)
@@ -286,7 +286,7 @@ it('serves Decision cards by live status, flags missing questions, and exposes t
   // Card 6: Queued card (must not be returned)
   f.issues.set('60006', f.make('60006', 'WORK-6', {
     status: { name: 'Queued' },
-    [config.fields.owner]: { value: 'Avery' },
+    [config.fields.owner]: { value: 'agent-a' },
     [config.fields.decisions]: jiraText('D1 [Open]: Should not appear'),
   }))
 
@@ -307,7 +307,7 @@ it('serves Decision cards by live status, flags missing questions, and exposes t
   expect(await call('next_decision')).toMatchObject({
     outcome: 'available',
     card: {
-      card_id: cardId('60004'), key: 'WORK-4', status: 'Decision', owner: 'Clawson',
+      card_id: cardId('60004'), key: 'WORK-4', status: 'Decision', owner: 'agent-c',
       url: 'https://sample.atlassian.net/browse/WORK-4',
     },
     open_questions: [{
@@ -353,7 +353,7 @@ it('serves Decision cards by live status, flags missing questions, and exposes t
 it('handles answer_decision single/cancel path, audit, Queued move, coordinator notify, and retry idempotency', async () => {
   const f = await createDecisionFixture()
   f.issues.set('60010', f.make('60010', 'WORK-10', {
-    [config.fields.owner]: { value: 'Avery' },
+    [config.fields.owner]: { value: 'agent-a' },
     description: null, // Decision card without description must still move to Queued
     [config.fields.decisions]: jiraText('D1 [Open]: Proceed or cancel?\n  Option: Proceed (recommended)\n  Option: Cancel'),
   }))
@@ -378,7 +378,7 @@ it('handles answer_decision single/cancel path, audit, Queued move, coordinator 
     notification: { state: 'queued' },
     card: {
       status: 'Queued',
-      owner: 'Avery',
+      owner: 'agent-a',
       decision_questions: [{ id: 'D1', answer }],
     },
   })
@@ -395,7 +395,7 @@ it('handles answer_decision single/cancel path, audit, Queued move, coordinator 
       chosen_option: 'Cancel',
       answer,
       moved_to_queued: true,
-      owner: 'Avery',
+      owner: 'agent-a',
     },
   })
 
@@ -408,9 +408,9 @@ it('handles answer_decision single/cancel path, audit, Queued move, coordinator 
   // Coordinator inbox note queued on existing Ask bridge and acknowledged
   const pending = await bridge.pending()
   expect(pending).toHaveLength(1)
-  expect(pending[0]!.body).toContain('Owning home: Avery')
+  expect(pending[0]!.body).toContain('Owning home: agent-a')
   expect(pending[0]!.body).toContain('WORK-10')
-  expect(pending[0]!.body).toContain('Owner: Avery')
+  expect(pending[0]!.body).toContain('Owner: agent-a')
   expect((await bridge.ack(pending[0]!.request_id, pending[0]!.inbox_request_id)).status).toBe(200)
   expect(await bridge.pending()).toEqual([])
 
@@ -444,7 +444,7 @@ it('handles answer_decision single/cancel path, audit, Queued move, coordinator 
 it('supports multi-question cards and variant answered headers without premature Queued transition', async () => {
   const f = await createDecisionFixture()
   f.issues.set('60020', f.make('60020', 'WORK-20', {
-    [config.fields.owner]: { value: 'Taylor' },
+    [config.fields.owner]: { value: 'agent-b' },
     [config.fields.decisions]: jiraText([
       'D1 [Answered A, 01 Dec 02:34Z]: Prior question?',
       '  Option: A',
@@ -485,7 +485,7 @@ it('supports multi-question cards and variant answered headers without premature
     code: 'confirmed',
     moved_to_queued: false,
     remaining_open_questions: ['D3'],
-    card: { status: 'Decision', owner: 'Taylor' },
+    card: { status: 'Decision', owner: 'agent-b' },
   })
   expect(await bridge.pending()).toEqual([])
 
@@ -496,7 +496,7 @@ it('supports multi-question cards and variant answered headers without premature
     open_questions: [{ id: 'D3', question: 'Third question?' }],
   })
 
-  // Answer D3 -> card moves to Queued with Taylor unchanged and notifies coordinator
+  // Answer D3 -> card moves to Queued with agent-b unchanged and notifies coordinator
   const ansD3 = await call('answer_decision', {
     card_id: cardId('60020'),
     operation_id: 'multi-d3',
@@ -509,7 +509,7 @@ it('supports multi-question cards and variant answered headers without premature
     moved_to_queued: true,
     remaining_open_questions: [],
     notification: { state: 'queued' },
-    card: { status: 'Queued', owner: 'Taylor' },
+    card: { status: 'Queued', owner: 'agent-b' },
   })
   expect(await bridge.pending()).toHaveLength(1)
 
@@ -524,7 +524,7 @@ it('supports multi-question cards and variant answered headers without premature
 
   // Verify jira_edit also tolerates variant answered headers on another card
   f.issues.set('60021', f.make('60021', 'WORK-21', {
-    [config.fields.owner]: { value: 'Taylor' },
+    [config.fields.owner]: { value: 'agent-b' },
     [config.fields.decisions]: jiraText('D1 [Answered A, 01 Dec 02:34Z]: Pick one?\n  Option: A\n\nD2 [Open]: Pick two?\n  Option: X'),
   }))
   expect(await call('update_work', {
@@ -542,7 +542,7 @@ it('supports multi-question cards and variant answered headers without premature
 it('recovers cleanly from interrupted PUT or transition during answer_decision without duplicating writes', async () => {
   const f = await createDecisionFixture()
   f.issues.set('60030', f.make('60030', 'WORK-30', {
-    [config.fields.owner]: { value: 'Avery' },
+    [config.fields.owner]: { value: 'agent-a' },
     [config.fields.decisions]: jiraText('D1 [Open]: Approve?\n  Option: Yes'),
   }))
 
@@ -597,7 +597,7 @@ it('recovers cleanly from interrupted PUT or transition during answer_decision w
   // Stale search index still returning 60030 does not make next_decision loop on an answered card
   f.controls.staleSearchIds.add('60030')
   f.issues.set('60031', f.make('60031', 'WORK-31', {
-    [config.fields.owner]: { value: 'Avery' },
+    [config.fields.owner]: { value: 'agent-a' },
     [config.fields.decisions]: jiraText('D1 [Open]: Next card?'),
   }))
   expect(await call('next_decision')).toMatchObject({ outcome: 'available', card: { key: 'WORK-31' } })
@@ -606,7 +606,7 @@ it('recovers cleanly from interrupted PUT or transition during answer_decision w
 it('returns misfiled Decision cards to Queued for the same Owner via return_to_mate with audit and idempotency', async () => {
   const f = await createDecisionFixture()
   f.issues.set('60040', f.make('60040', 'WORK-40', {
-    [config.fields.owner]: { value: 'Avery' },
+    [config.fields.owner]: { value: 'agent-a' },
     [config.fields.decisions]: jiraText('D1 [Open]: Missing benchmark numbers?'),
   }))
 
@@ -628,11 +628,11 @@ it('returns misfiled Decision cards to Queued for the same Owner via return_to_m
     outcome: 'saved',
     code: 'confirmed',
     moved_to_queued: true,
-    owner: 'Avery',
+    owner: 'agent-a',
     notification: { state: 'queued' },
     card: {
       status: 'Queued',
-      owner: 'Avery',
+      owner: 'agent-a',
       decision_questions: [{ id: 'D1', question: 'Missing benchmark numbers?' }],
     },
   })
@@ -643,7 +643,7 @@ it('returns misfiled Decision cards to Queued for the same Owner via return_to_m
   expect(JSON.parse(auditEvents[0]!.detail)).toMatchObject({
     who: 'Decision client',
     when: expect.any(String),
-    what: { operation_id: 'return-op-1', owner: 'Avery', reason: 'Needs benchmark evidence from the owning agent before decision.', moved_to_queued: true },
+    what: { operation_id: 'return-op-1', owner: 'agent-a', reason: 'Needs benchmark evidence from the owning agent before decision.', moved_to_queued: true },
   })
   expect(adfText(f.issues.get('60040')!.comments[0]!.body)).toContain('Needs benchmark evidence from the owning agent before decision.')
   expect(await bridge.pending()).toHaveLength(1)
@@ -654,7 +654,7 @@ it('returns misfiled Decision cards to Queued for the same Owner via return_to_m
     card_id: cardId('60040'),
     operation_id: 'return-op-1',
     reason: 'Needs benchmark evidence from the owning agent before decision.',
-  })).toMatchObject({ outcome: 'saved', code: 'already-saved', card: { status: 'Queued', owner: 'Avery' } })
+  })).toMatchObject({ outcome: 'saved', code: 'already-saved', card: { status: 'Queued', owner: 'agent-a' } })
   expect(f.requests.filter(r => r.method !== 'GET' && r.path !== 'search/jql')).toHaveLength(writesBefore)
 })
 
@@ -687,7 +687,7 @@ it('preserves an empty Owner on both decision write paths', async () => {
 it.each(['answer_decision', 'return_to_mate'])('rejects confirmation when Jira changes Owner during %s', async tool => {
   const f = await createDecisionFixture()
   f.issues.set('60060', f.make('60060', 'WORK-60', {
-    [config.fields.owner]: { value: 'Avery' },
+    [config.fields.owner]: { value: 'agent-a' },
     [config.fields.decisions]: jiraText('D1 [Open]: Approve?'),
   }))
   const { call, sources, readBridge } = await f.connect()
