@@ -640,7 +640,7 @@ it('shows native Jira owner requests on Desk and leaves ordinary Clawson pickup 
   const event = f.make('60105', 'TSW-105', '10639', { status: { name: 'Waiting For' }, [config.fields.owner]: { value: 'Clawson' },
     [config.fields.blockerType]: { value: 'Event' }, [config.fields.blockerTarget]: 'deployment:complete', [config.fields.blockerCondition]: 'Will receives the deployment notification' })
   const anotherActor = f.make('60106', 'TSW-106', '10639', { status: { name: 'Waiting For' }, [config.fields.owner]: { value: 'Clawson' },
-    [config.fields.blockerType]: { value: 'Actor' }, [config.fields.blockerTarget]: 'Will Smith', [config.fields.blockerCondition]: 'Approve the proposed change' })
+    [config.fields.blockerType]: { value: 'Actor' }, [config.fields.blockerTarget]: 'Will-Smith', [config.fields.blockerCondition]: 'Approve the proposed change' })
   for (const card of [issue, queued, waiting, review, event, anotherActor]) f.issues.set(card.id, card)
   f.search.directoryUnavailable = true
   const pickup = await call('search_work', { owner: 'Clawson', statuses: ['Queued', 'In Progress'] })

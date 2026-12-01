@@ -90,9 +90,10 @@ To set or move the Jira due date while the ticket is in Waiting For, send
 in the work board's check-in time zone (America/New_York). The confirmed edit
 returns the resulting `due_date`.
 
-On Waiting For tickets, the `Waiting For` property carries the target of an
-Actor blocker. The `Next action` property carries the blocker condition when
-the target is Will. `Open Decisions` lists unanswered question IDs, and
+On Waiting For tickets, `Waiting For Type` and `Waiting For ID` expose the
+kind and target of a valid Jira blocker. The `Next action` property carries
+the blocker condition for an Actor wait targeting Will.
+`Open Decisions` lists unanswered question IDs, and
 `Answered Decisions` lists question IDs once all questions are answered.
 `Decisions Error` distinguishes a missing field (`unavailable`) from a
 parse failure (`unreadable`).
