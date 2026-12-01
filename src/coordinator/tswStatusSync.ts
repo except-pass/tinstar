@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import type { SourceSnapshot } from '../server/reconciliation'
-import { type JiraHistoryCursor, type JiraTrackedChange, type JiraWork, type JiraWorkCard } from '../server/reconciliation/jiraWork'
+import { tswReviewer as reviewer, type JiraHistoryCursor, type JiraTrackedChange, type JiraWork, type JiraWorkCard } from '../server/reconciliation/jiraWork'
 import { jiraTransitions, jiraTransitionDestination, JiraWorkInputError, type JiraEdit, type JiraTransition } from '../server/reconciliation/jiraWorkRules'
 import { acquireLock } from '../server/infra/lock'
 import { arbitrateTswEvents, collectTswEvents, type StatusEvent } from './tswStatusEvents'
@@ -10,7 +10,7 @@ import { arbitrateTswEvents, collectTswEvents, type StatusEvent } from './tswSta
 type ReviewNote = Awaited<ReturnType<JiraWork['tswReviewNote']>>
 type Step = JiraTransition | JiraEdit
 type CardState = Pick<JiraWorkCard, 'status' | 'assignee_id' | 'owner'>
-type Pending = { eventId: string; target?: StatusEvent['target']; input: Step; actor: string; before: CardState; unconfirmed?: number; retry?: boolean; rejectedAttempts?: number }
+type Pending = { eventId: string; target?: StatusEvent['target']; input: Step; actor: string; before: CardState; reviewComment?: string | null; unconfirmed?: number; retry?: boolean; rejectedAttempts?: number }
 type NoteRepair = { input: JiraTransition; actor: string; attempts: number; queuedAt?: number }
 type Checkpoint = { cardId: string; cursor: JiraHistoryCursor; eventId: string; target?: Pending['target']; completed: string[]; pending?: Pending; noteRepairs?: NoteRepair[]; statusVersion?: string; ownerStatusAt?: number | null; clearedOwnerEvents?: string[]; preserveAssignee?: boolean; rejectedSteps?: Record<string, number>; handledEvents?: string[]; appliedEvents?: string[]; reviewNotes?: string[] }
 type StatusAudit = { provider: 'jira'; time: string; cardId: string | null; result: string; home?: string; task?: string; eventId?: string; operationId?: string; detail?: string; from?: string; target?: StatusEvent['target']; transitions?: JiraTransition['verb'][] }
@@ -24,7 +24,6 @@ type Options = {
 const linearVerbs = ['Fast-track', 'Queue', 'Start', 'Submit for Review'] as const
 const noteRepairLimit = 3
 const stepAttemptLimit = 3
-const reviewer = 'William Gathright'
 const isEdit = (step: Step): step is JiraEdit => 'kind' in step
 function obsoleteStep({ input, target }: Pending) {
   if (target !== undefined && target !== 'In Progress' && target !== 'Ready for Review') return true
@@ -302,6 +301,7 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
             : input.verb === 'Start' || input.verb === 'Fast-track' || input.verb === 'Queue'
           const ownerChanged = (current: JiraWorkCard) => editingOwner && current.owner !== pending.before.owner
           const submitting = !isEdit(input) && input.verb === 'Submit for Review'
+          const writingReview = isEdit(original) && original.operation_id.endsWith('-edit-review')
           const reviewerId = submitting && !alreadyChanged && event?.id === pending.eventId
             ? await jira.findAssignableAccount(card.id, reviewer) : null
           let reviewerBlocked = false
@@ -350,16 +350,16 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               reviewerBlocked = true
               throw new JiraWorkInputError('TSW review requires the exact reviewer assignment')
             }
-            if (submitting) {
+            if (submitting || writingReview) {
               const reviewNote = event.target === 'Ready for Review' ? await jira.tswReviewNote(current.id, event.pull) : undefined
-              if (event.target !== 'Ready for Review' || !event.head || reviewNote?.interveningInstruction || reviewNote?.current !== event.head) {
+              if (event.target !== 'Ready for Review' || !event.head || reviewNote?.interveningInstruction ||
+                  reviewNote?.current !== event.head && (submitting || reviewNote?.heads.has(event.head) ||
+                    (reviewNote?.comment ?? null) !== (pending.reviewComment ?? null))) {
                 missingEvidence = 'review-note-needs-attention'
                 throw new JiraWorkInputError('The current exact-head coordinator note needs attention')
               }
-            }
-            if (submitting) {
               const latest = await jira.readTswCard(key)
-              if (!sourceIsCurrent() || !cardIsCurrent(latest) || !hasReviewer(latest)) {
+              if (!sourceIsCurrent() || !cardIsCurrent(latest) || submitting && !hasReviewer(latest)) {
                 throw new JiraWorkInputError('TSW source or Jira ticket changed during review note verification')
               }
             }
@@ -387,14 +387,14 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           }
           if (missingEvidence) {
             const replanOwner = missingEvidence === 'preserve-current-owner'
-            const noteHold = submitting && missingEvidence === 'review-note-needs-attention'
+            const noteHold = missingEvidence === 'review-note-needs-attention'
             const originalDidNotLand = noteHold && pending.retry &&
               await jira.writeDispatched(actor, attemptId({ ...pending, retry: false })) &&
               card.id === checkpoint.cardId && !history.changes.length && card.status === pending.before.status
             const undispatched = (startStep || replanOwner || noteHold && (!pending.retry || originalDidNotLand)) &&
               !await jira.writeDispatched(actor, operation_id)
             if (undispatched) {
-              if (noteHold) checkpoint = { ...checkpoint, reviewNotes: [...new Set([...checkpoint.reviewNotes ?? [], pending.eventId])] }
+              if (submitting && noteHold) checkpoint = { ...checkpoint, reviewNotes: [...new Set([...checkpoint.reviewNotes ?? [], pending.eventId])] }
               await dropPending()
             }
             await log(missingEvidence, input.operation_id)
@@ -550,7 +550,8 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               stopped = true
               break
             }
-            const pending = { eventId, target: event.target, input, actor: event.actor, before: cardState(card), rejectedAttempts }
+            const pending = { eventId, target: event.target, input, actor: event.actor, before: cardState(card), rejectedAttempts,
+              ...(isEdit(input) && input.operation_id.endsWith('-edit-review') && { reviewComment: existing?.comment ?? null }) }
             checkpoint = { ...checkpoint, cursor: history.cursor, pending }
             history = { ...history, changes: [] }
             await save(key, checkpoint)

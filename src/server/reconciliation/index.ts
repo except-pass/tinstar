@@ -89,6 +89,8 @@ export class ReconciliationSources {
   private sourceWriteRecoveryPass?: Promise<void>
   private reconciler = new SceneReconciler()
   private queuePulls = new QueuePullReader()
+  private ownerPullStates = new Map<string, { closed: boolean; observedAt: number }>()
+  private ownerPullIdentity?: string
   private ownerRecheck?: Promise<OwnerReadyRead>
   private ownerHistoryCursor?: string
   private supplementalOwnerHistoryCursor?: string
@@ -100,7 +102,10 @@ export class ReconciliationSources {
   constructor(private readonly config: ReconciliationConfig = loadReconciliationConfig(), fetcher: typeof fetch = fetch, api?: NotionApi, receiptRoot = getConfigRoot(), preparationSecret = readClavisValue) {
     this.leases = new CardLeases(receiptRoot)
     this.notionApi = api ?? new NotionApi(fetcher)
-    if (config.jiraWork) this.jiraWork = new JiraWork(config.jiraWork, receiptRoot, fetcher, () => this.invalidateQueueDisplays())
+    if (config.jiraWork) this.jiraWork = new JiraWork(config.jiraWork, receiptRoot, fetcher, () => {
+      this.ownerPullStates.clear()
+      this.invalidateQueueDisplays()
+    })
     this.workReader = new WorkReader(config.notion, this.notionApi, config.jira, this.jiraWork)
     this.workReader.leases = this.leases
     this.associations = new AssociationStore(receiptRoot)
@@ -297,7 +302,8 @@ export class ReconciliationSources {
         entry.again = false
       })
     }
-    if (!entry.pending && !entry.failed && entry.value) return { ...entry.value, refreshing: false }
+    if (!entry.pending && !entry.failed && entry.value) return { ...entry.value, refreshing: false,
+      ...(authorized && entry.value.ownerReady && { ownerReady: this.visibleOwnerReady(entry.value.ownerReady) }) }
 
     // Start the normal cached property/fleet reads, but never make list delivery
     // wait for a slow source or for per-card history/reconciliation.
@@ -333,7 +339,7 @@ export class ReconciliationSources {
     const ownerReady = entry.value?.ownerReady
     if (ownerReady) queue.ownerReady = {
       ...ownerReady, warnings: [...ownerReady.warnings, warning],
-      repositories: ownerReady.repositories.map(group => ({
+      repositories: this.visibleOwnerReady(ownerReady).repositories.map(group => ({
         ...group, decisions: group.decisions.map(decision => ({ ...decision, fresh: false })),
         merges: group.merges.map(merge => ({ ...merge, fresh: false,
           ...(merge.live?.state === 'ready' ? { live: { ...merge.live, state: 'unverified' as const } } : {}) })),
@@ -650,11 +656,53 @@ export class ReconciliationSources {
       : Promise.resolve(new Map<string, PullReadiness>())
   }
 
-  private async enrichOwnerReady(read: OwnerReadyRead, recheck: boolean, scene: FloorScene, jira: Awaited<ReturnType<JiraWork['ownerRequests']['get']>> | undefined, knownInventory?: ReconciliationPullsRead | null, readBudget = queuePullReadBudget) {
+  private visibleOwnerReady(read: OwnerReadyRead): OwnerReadyRead {
+    const repositories = read.repositories.map(group => ({
+      ...group, merges: group.merges.filter(merge => !merge.url || !this.ownerPullStates.get(releasePull(merge.url)!.id)?.closed),
+    })).filter(group => group.merges.length || group.decisions.length)
+    return { ...read, repositories }
+  }
+
+  private observeOwnerPullStates(inventory: ReconciliationPullsRead | null, states: ReadonlyMap<string, PullReadiness>, startedAt: number, requested: ReadonlySet<string>) {
+    const record = (id: string, closed: boolean, observedAt: number) => {
+      if (!requested.has(id) && !this.ownerPullStates.has(id)) return
+      const previous = this.ownerPullStates.get(id)
+      if (!previous || observedAt > previous.observedAt || observedAt === previous.observedAt && closed) {
+        this.ownerPullStates.set(id, { closed, observedAt })
+      }
+    }
+    for (const pull of inventory?.pulls ?? []) {
+      if (pull.freshness === 'fresh') record(pull.id, false, Date.parse(pull.observedAt ?? '') || startedAt)
+    }
+    const observed = new Map(inventory?.repositories.map(repo => [repo.repository, repo.observedAt]))
+    for (const id of inventory?.closedPulls ?? []) {
+      record(id, true, Date.parse(observed.get(id.split('#')[0]!) ?? '') || startedAt)
+    }
+    for (const [url, state] of states) {
+      const pull = releasePull(url)
+      if (pull && state.status === 'fresh' && (!state.expiresAt || Date.parse(state.expiresAt) > Date.now()) && state.state !== 'unknown') {
+        record(pull.id, state.state !== 'open', Date.parse(state.observedAt ?? '') || startedAt)
+      }
+    }
+  }
+
+  private async enrichOwnerReady(read: OwnerReadyRead, recheck: boolean, scene: FloorScene, jira: Awaited<ReturnType<JiraWork['ownerRequests']['get']>> | undefined, knownInventory?: ReconciliationPullsRead | null, readBudget = queuePullReadBudget, queueStates?: ReadonlyMap<string, PullReadiness>) {
+    const startedAt = Date.now()
+    const accessRevision = this.jiraWork?.accessRevision
     const merges = read.repositories.flatMap(group => group.merges)
     const repositories = new Set(merges.flatMap(ask => ask.url ? [releasePull(ask.url)!.repository] : []))
     const inventory = knownInventory ?? (repositories.size ? await this.readOwnerInventory?.(repositories, recheck, scene).catch(() => null) : null) ?? null
     const states = await this.readOwnerMergeStates(merges, jira, inventory, recheck, readBudget)
+    if (accessRevision !== this.jiraWork?.accessRevision) throw new Error('Jira access changed while reading owner requests')
+    if (inventory) {
+      const identity = JSON.stringify([inventory.account, inventory.authenticatedActor, inventory.credentialProfile])
+      if (this.ownerPullIdentity !== undefined && this.ownerPullIdentity !== identity) this.ownerPullStates.clear()
+      this.ownerPullIdentity = identity
+    }
+    const requested = new Set(merges.flatMap(merge => merge.url ? [releasePull(merge.url)!.id] : []))
+    this.observeOwnerPullStates(inventory, states, startedAt, requested)
+    if (queueStates) this.observeOwnerPullStates(null, queueStates, startedAt, requested)
+    read.repositories = this.visibleOwnerReady(read).repositories
     verifyOwnerMerges(read, inventory, states)
     if (repositories.size && !inventory) read.warnings.push('GitHub inventory is unavailable. Current PR heads could not be verified.')
     if (recheck) read.recheckedAt = new Date().toISOString()
@@ -792,7 +840,7 @@ export class ReconciliationSources {
         finally { clearTimeout(timer) }
       }
       queue.ownerReady = this.projectOwnerReady(snapshot, ownerContexts, jira)
-      if (authorized) await this.enrichOwnerReady(queue.ownerReady, false, scene, jira, pullRead, Math.max(0, queuePullReadBudget - new Set(readableUrls).size))
+      if (authorized) await this.enrichOwnerReady(queue.ownerReady, false, scene, jira, pullRead, Math.max(0, queuePullReadBudget - new Set(readableUrls).size), states)
     }
     const projected = new Map(queue.needsWill.map(item => [item.id, item]))
     queue.items = queue.items.map(item => projected.get(item.id) ?? item)

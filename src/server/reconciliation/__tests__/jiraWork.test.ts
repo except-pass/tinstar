@@ -199,7 +199,8 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     if (path === 'user/assignable/search') {
       if (search.directoryUnavailable) return response({}, 503)
       const name = url.searchParams.get('query')!.toLowerCase()
-      expect(issues.has(url.searchParams.get('issueId')!)).toBe(true)
+      if (url.searchParams.has('issueId')) expect(issues.has(url.searchParams.get('issueId')!)).toBe(true)
+      else expect(url.searchParams.get('project')).toBe(projectId)
       return response(assignees.filter(user => user.displayName.toLowerCase().includes(name)))
     }
     if (path === 'search/jql') {
@@ -207,10 +208,11 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       if (controls.rejectSearch || offset >= search.failFrom) return response({}, search.failureStatus)
       expect(body.jql).toContain(`project = ${projectId}`)
       const query = /^project = (\d+)(?: AND issuetype IN \(([\d, ]+)\))?(?: AND cf\[(\d+)\] = ("(?:[^"\\]|\\.)*") AND status IN \((.+)\))? ORDER BY id( DESC)?$/.exec(body.jql)
-      const ownerQuery = /^project = (\d+) AND status NOT IN \(Done, Canceled\) AND \(cf\[(\d+)\] IS NOT EMPTY OR status = "Ready for Review" OR \(status = "In Progress" AND assignee IS NOT EMPTY\)\) ORDER BY id$/.exec(body.jql)
+      const ownerQuery = /^project = (\d+) AND status NOT IN \(Done, Canceled\) AND \(cf\[(\d+)\] IS NOT EMPTY OR status = "Ready for Review"(?: OR \(status = "In Progress" AND assignee = ("(?:[^"\\]|\\.)*")\))?\) ORDER BY id$/.exec(body.jql)
       if (!query && !ownerQuery) return response({}, 400)
       const [, workProject, types, ownerField, owner, statuses, descending] = query ?? []
       const project = workProject ?? ownerQuery?.[1]
+      const recoveryAssignee = ownerQuery?.[3] ? JSON.parse(ownerQuery[3]) : undefined
       const decisionsField = ownerQuery ? `customfield_${ownerQuery[2]}` : undefined
       const selectedOwner: string | undefined = owner === undefined ? undefined : JSON.parse(owner)
       const selectedStatuses: string[] | undefined = statuses === undefined ? undefined : JSON.parse(`[${statuses}]`)
@@ -220,7 +222,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         (!selectedStatuses || selectedStatuses.includes(issue.fields.status.name)) &&
         (!decisionsField || (!['Done', 'Canceled'].includes(issue.fields.status.name) &&
           (issue.fields[decisionsField] != null && issue.fields[decisionsField] !== '' || issue.fields.status.name === 'Ready for Review' ||
-            issue.fields.status.name === 'In Progress' && issue.fields.assignee != null))))
+            issue.fields.status.name === 'In Progress' && recoveryAssignee && issue.fields.assignee?.accountId === recoveryAssignee))))
         .sort((a, b) => descending ? Number(b.id) - Number(a.id) : Number(a.id) - Number(b.id))
       return response({ issues: visible.slice(offset, end), isLast: end >= visible.length, ...(end < visible.length ? { nextPageToken: String(end) } : {}) })
     }
@@ -1160,7 +1162,7 @@ it.each(['late publisher', 'new head', 'new head after submit', 'publisher after
     issue.comments.push({ id: '99', body: jiraText(`Will: merge ${fixturePull} head ${original}`), created: new Date().toISOString(),
       author: { accountId: 'fixture-mate' } })
     const read = await f.jira().ownerRequests.get(true)
-    expect(selectJiraMergeRequests(read).get('fixture/project#123')?.merge).toMatchObject({ head: next, coordinator: true })
+    expect(selectJiraMergeRequests(read).get('fixture/project#123')?.merge).toMatchObject({ head: original, coordinator: false })
     const distinct = 'c'.repeat(40)
     issue.comments.push({ id: '100', body: jiraText(`Will: merge ${fixturePull} head ${distinct}`), created: new Date().toISOString(),
       author: { accountId: 'fixture-reviewer' } })
@@ -2881,7 +2883,7 @@ it('preserves an intervening Jira instruction instead of upgrading a legacy revi
   expect(selected).toMatchObject({ fresh: false, unverifiedRequest: true, merge: { comment: '2', conditional: true } })
 })
 
-it('retains a durable exact-head merge request when submit stops before transitioning out of In Progress', async () => {
+it.each(['', ' wait for rollout'])('honors the newest Jira instruction after interrupted Submit (%j)', async suffix => {
   const f = await tswFixture()
   await f.create('interrupted submit')
   await f.publish([tswTask('TSW-1')])
@@ -2891,10 +2893,27 @@ it('retains a durable exact-head merge request when submit stops before transiti
   const issue = f.issues.get('60001')!
   expect(issue.fields.status.name).toBe('In Progress')
   expect(issue.fields.assignee?.accountId).toBe('will-account')
+  await f.create('unrelated work')
+  const unrelated = f.issues.get('60002')!
+  unrelated.fields.status = { name: 'In Progress' }
+  unrelated.fields.assignee = { displayName: 'William Gathright', accountId: 'another-account' }
   const read = await f.jira().ownerRequests.get(true)
+  expect(read.data?.map(card => card.key)).toEqual(['TSW-1'])
   expect(selectJiraMergeRequests(read).get('fixture/project#123')).toMatchObject({
     fresh: true, unverifiedRequest: false, merge: { head: fixtureHead, coordinator: true },
   })
+  const coordinator = issue.comments.find(comment => adfText(comment.body).startsWith('Will: merge'))!
+  const human = { id: '100', body: jiraText(`Will: merge ${fixturePull}${suffix}`), created: coordinator.created,
+    author: { accountId: 'will-account' } }
+  issue.comments.unshift(human)
+  const request = async () => selectJiraMergeRequests(await f.jira().ownerRequests.get(true)).get('fixture/project#123')
+  expect(await request()).toMatchObject({ unverifiedRequest: true, merge: { comment: human.id } })
+  expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'review-note-needs-attention' }))
+  expect(issue.fields.status.name).toBe('In Progress')
+  human.created = new Date(Date.parse(coordinator.created) - 1).toISOString()
+  expect(await request()).toMatchObject({ unverifiedRequest: false, merge: { comment: coordinator.id } })
+  await f.run(true)
+  expect(issue.fields.status.name).toBe('Ready for Review')
 }, 15_000)
 
 it('does not let an In Progress worker from another home suppress a verified review publication', async () => {
@@ -2914,7 +2933,7 @@ it('does not let an In Progress worker from another home suppress a verified rev
   expect(f.issues.get('60001')!.fields.status.name).toBe('Ready for Review')
 })
 
-it('does not let a headless review candidate suppress a peer verified review publication for the same PR', async () => {
+it.each([fixturePull, 'https://github.com/fixture/project/pull/456'])('keeps a verified review alongside a headless publication for %s', async headlessPull => {
   const f = await tswFixture()
   await f.create('headless vs verified')
   await f.publish([tswTask('TSW-1')])
@@ -2922,7 +2941,7 @@ it('does not let a headless review candidate suppress a peer verified review pub
   await f.publish([tswTask('TSW-1', 'checks green: PR ready for review')])
   await f.publishBackup([tswTask('TSW-1', 'checks green: PR ready for review', 'off', {
     id: 'task-TSW-1-backup', backlog: { id: 'task-TSW-1-backup', body_lines: ['card: TSW-1'] },
-    pr: { url: fixturePull },
+    pr: { url: headlessPull },
     hints: { last_event_text: 'done: checks green' },
   })])
   const result = await f.run(true)

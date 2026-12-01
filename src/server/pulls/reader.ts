@@ -131,7 +131,7 @@ export class PullReader {
     const merged = new Map<string, Omit<PullSummary, 'links'>>((!complete && previous ? previous.pulls.filter(pull => !closed.has(pull.id)).map(pull => [pull.id, { ...pull, freshness: 'stale' as const }] as const) : []))
     for (const pull of pulls) merged.set(pull.id, pull)
     const data: RepoRead = { pulls: [...merged.values()], closedPulls: [...closed], coverage: { repository, scope: owned ? 'all-open' : 'authored-or-associated', complete,
-      observedAt: pulls.length || complete ? observedAt : previous?.coverage.observedAt ?? null,
+      observedAt: pulls.length || closed.size || complete ? observedAt : previous?.coverage.observedAt ?? null,
       status: complete ? 'fresh' : pulls.length ? 'partial' : previous?.pulls.length ? 'stale' : 'unavailable', error } }
     return data
   }

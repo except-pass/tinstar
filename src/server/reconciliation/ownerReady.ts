@@ -9,7 +9,7 @@ import type { SourceSnapshot } from '.'
 import { hasUnverifiedRetractions, requestHistory, type CardContextRead } from './cardContext'
 import { deferredDecisionCard } from './claimPolicy'
 import { dispatchForTask } from './dispatchProvenance'
-import type { JiraWork } from './jiraWork'
+import { latestMergeInstruction, newerMergeInstruction, type JiraWork } from './jiraWork'
 import { declaredRepository, mergePublication, workerReviewPublication } from './ownerRequestEvidence'
 import { buildQueue } from './queue'
 import type { PullReadiness } from './queuePulls'
@@ -39,20 +39,20 @@ const cardPulls = (card: Card) => ['Link', 'Evidence'].flatMap(name => {
   return pull ? [pull] : []
 })
 
+function currentIssueMerge(issue: NonNullable<JiraRead['data']>[number]) {
+  if (issue.reviewAssigned || issue.merges.some(merge => merge.coordinator && merge.head)) {
+    return latestMergeInstruction(issue.merges)
+  }
+}
+
 export function selectJiraMergeRequests(jira?: JiraRead) {
   type Merge = NonNullable<JiraRead['data']>[number]['merges'][number]
   const selected = new Map<string, { merge: Merge; fresh: boolean; unverifiedRequest: boolean }>()
   for (const issue of jira?.data ?? []) {
-    const coordinatorHeads = new Set(issue.merges.filter(merge => merge.coordinator && merge.head)
-      .map(merge => JSON.stringify([merge.id, merge.head])))
-    for (const merge of issue.merges) {
-      if (!merge.coordinator && merge.head && coordinatorHeads.has(JSON.stringify([merge.id, merge.head]))) continue
-      const prior = selected.get(merge.id)?.merge
-      if (prior && (prior.createdAt > merge.createdAt || (prior.createdAt === merge.createdAt &&
-          BigInt(prior.comment) >= BigInt(merge.comment)))) continue
-      const fresh = current(jira!.status) && !issue.notesUnavailable && !merge.conditional
-      selected.set(merge.id, { merge, fresh, unverifiedRequest: !fresh || !merge.head })
-    }
+    const merge = currentIssueMerge(issue)
+    if (!merge || !newerMergeInstruction(merge, selected.get(merge.id)?.merge)) continue
+    const fresh = current(jira!.status) && !issue.notesUnavailable && !merge.conditional
+    selected.set(merge.id, { merge, fresh, unverifiedRequest: !fresh || !merge.head })
   }
   return selected
 }
@@ -122,12 +122,14 @@ export function ownerReadyRequests(snapshot: SourceSnapshot, histories: Map<stri
   for (const issue of jiraIssues.values()) {
     const fresh = !!jira && current(jira.status)
     if (issue.warning) warnings.push(`${issue.key} · ${issue.warning}`)
-    const repository = first([...issue.merges.map(merge => merge.repository), ...(repositoriesByDispatch.get(issue.key) ?? [])])
+    const active = currentIssueMerge(issue)
+    const repository = first([...(active ? [active.repository] : []), ...(repositoriesByDispatch.get(issue.key) ?? [])])
     for (const decision of issue.decisions) {
       const id = JSON.stringify(['jira', issue.id, decision.id])
       addDecision(id, jiraWorkReadback(decision.question), repository, fresh, { kind: 'jira', id, label: `${issue.key} ${decision.id}`, url: issue.url })
     }
     for (const merge of issue.merges) {
+      if (merge.id !== active?.id) continue
       const id = JSON.stringify([issue.id, merge.comment, merge.head])
       addMerge({ kind: 'jira', id, label: issue.key, url: `${issue.url}?focusedCommentId=${merge.comment}` },
         merge.url, merge.head, selected.get(merge.id)?.merge !== merge)
@@ -222,7 +224,7 @@ export function ownerReadyRequests(snapshot: SourceSnapshot, histories: Map<stri
     if (!issue?.reviewAssigned) continue
     const publication = workerReviewPublication(task)
     if (!publication) continue
-    if (!issue.merges.some(merge => merge.id === publication.id)) continue
+    if (currentIssueMerge(issue)?.id !== publication.id) continue
     addMerge({ kind: 'firstmate', id: JSON.stringify([home, task.id, task.identity.spawn_gen]), label: `${issue.key} · worker publication`, url: task.identity.task_id ? workerLink(home, task.identity.task_id) : null },
       publication.url, publication.head)
   }
@@ -241,23 +243,18 @@ export function ownerReadyRequests(snapshot: SourceSnapshot, histories: Map<stri
 
 export function verifyOwnerMerges(read: OwnerReadyRead, inventory: ReconciliationPullsRead | null, states: ReadonlyMap<string, PullReadiness>) {
   const pulls = new Map(inventory?.pulls.filter(pull => pull.freshness === 'fresh').map(pull => [pull.id, pull]))
-  const closed = new Set(inventory?.closedPulls)
-  for (const group of read.repositories) group.merges = group.merges.filter(merge => {
-    if (!merge.url) return true
+  for (const group of read.repositories) for (const merge of group.merges) {
+    if (!merge.url) continue
     const id = releasePull(merge.url)!.id
     const pull = pulls.get(id)
-    if (!pull && closed.has(id)) return false
     const observed = states.get(merge.url)
     const fresh = observed?.status === 'fresh' && (!observed.expiresAt || Date.parse(observed.expiresAt) > Date.now()) &&
       (!pull?.observedAt || Date.parse(observed.observedAt ?? '') >= Date.parse(pull.observedAt))
-    if (fresh && (observed.state === 'merged' || observed.state === 'closed')) return false
     const liveHead = fresh ? observed.head : pull?.head ?? null
     const changed = !!liveHead && merge.requestedHeads.some(head => head !== liveHead)
     const ready = fresh && observed.state === 'open' && !observed.draft && observed.checks === 'passed' && observed.mergeability === 'ready'
     merge.live = { head: liveHead, observedAt: (fresh ? observed.observedAt : pull?.observedAt) ?? null,
       state: merge.unverifiedRequest ? 'unverified' : changed ? 'stale' : ready ? 'ready' : fresh && pull ? 'pending' : 'unverified' }
-    return true
-  })
-  read.repositories = read.repositories.filter(group => group.merges.length || group.decisions.length)
+  }
   return read
 }

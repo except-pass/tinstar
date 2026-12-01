@@ -144,10 +144,8 @@ export function arbitrateTswEvents(key: string, subjects: StatusEvent[][], confl
     candidate.target === 'Ready for Review' && !!candidate.head && !!releasePull(candidate.pull))
   const verified = verifiedReviews[0]
   const pull = verified ? releasePull(verified.pull) : null
-  if (verified && pull && candidates.every(candidate =>
-    candidate.target === 'In Progress' ||
-    candidate.target === 'Ready for Review' && releasePull(candidate.pull)?.id === pull.id &&
-      (candidate.head === verified.head || candidate.head === null))) {
+  if (verified && pull && verifiedReviews.every(candidate =>
+    releasePull(candidate.pull)?.id === pull.id && candidate.head === verified.head)) {
     const ordered = [...verifiedReviews].sort((a, b) => a.id.localeCompare(b.id))
     const actors = [...new Set(ordered.map(candidate => candidate.actor))].sort()
     const expiresAt = ordered.flatMap(candidate => candidate.expiresAt ?? []).sort()[0] ?? null
