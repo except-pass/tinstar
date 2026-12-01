@@ -72,9 +72,8 @@ In each Jira search record, `records[].card.source` contains the qualified Jira
 Read Owner, Status, Name, Waiting For, Next check-in and Last touched by from
 `properties[<name>].value`. For a ticket in Waiting For, the Waiting For property
 uses the shared wait text format for an external blocker, including its type,
-target, unblock condition and follow-up date when set. It is null when there is
-no external blocker. The same properties appear under `card.properties` in
-`get_work`. Next check-in holds the Jira due date in its
+target and unblock condition. It is null when there is no external blocker.
+Next check-in holds the Jira due date in its
 date-only `start` field, or is null when no due date is set. Last touched by
 is null. Require fresh, complete `coverage.intentions` before pickup. The verdict
 includes the configured work sources. An unread Jira result page or incomplete

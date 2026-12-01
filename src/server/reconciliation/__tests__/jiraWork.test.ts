@@ -688,7 +688,7 @@ it.each([
   { type: 'Actor', target: 'team:reviewers', condition: 'Review has been submitted', date: '2026-01-04' },
   { type: 'Event', target: 'deployment:complete', condition: 'Deployment has finished', date: '2026-01-04' },
   { type: null, target: null, condition: null, date: '2026-01-04' },
-])('projects a native Waiting For card with blocker type $type in search and exact reads', async ({ type, target, condition, date }) => {
+])('projects a native Waiting For card with blocker type $type in search', async ({ type, target, condition, date }) => {
   const f = await fixture()
   const { call } = await f.connect()
   const issue = f.make('60101', 'WORK-101', config.projectId, {
@@ -700,12 +700,11 @@ it.each([
   f.issues.set(issue.id, issue)
   const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${issue.id}`
   const properties = {
-    'Waiting For': { type: 'rich_text', value: type ? `Dependency: ${target} | Unblocks when: ${condition} | Follow-up: ${date} | Type: ${type} | ID: ${target}` : null },
+    'Waiting For': { type: 'rich_text', value: type ? `Dependency: ${target} | Unblocks when: ${condition} | Type: ${type} | ID: ${target}` : null },
     'Next check-in': { type: 'date', value: { start: date, end: null, time_zone: null } },
   }
   const search = await call('search_work', { statuses: ['Waiting For'] })
   expect(search).toMatchObject({ total: 1, records: [{ card: { source: { id: card_id, properties } } }] })
-  expect(await call('get_work', { card_id })).toMatchObject({ outcome: 'available', card: { id: card_id, properties } })
 })
 
 const mergeSelection = { operation_id: '39f71a89-d20e-4846-bd37-590d69f25348', targets: Array.from({ length: 10 }, (_, i) => ({

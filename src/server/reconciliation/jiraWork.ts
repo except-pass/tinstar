@@ -143,18 +143,10 @@ export class JiraWork extends JiraClient {
       externalBlocker: { type: fields[blockerType]?.value as string ?? null, target: text(fields[blockerTarget]), unblocks_when: text(fields[blockerCondition]) } }
   }
 
-  private waitProperties({ status, due_date, externalBlocker }: Pick<Issue, 'status' | 'due_date' | 'externalBlocker'>) {
-    const { type, target, unblocks_when } = jiraWorkReadback(externalBlocker)
-    const wait = status === 'Waiting For' && type ? waitLine({
-      type, id: target, dependency: target, unblocks_when, follow_up_by: due_date ?? undefined,
-    }) : null
-    return {
-      'Waiting For': property(this.config.fields.blockerTarget, 'rich_text', wait),
-      'Next check-in': property('duedate', 'date', due_date ? { start: due_date, end: null, time_zone: null } : null),
-    }
-  }
-
   private projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'externalBlocker' | 'blockerConditionText'>): WorkCard {
+    const { status, due_date, externalBlocker } = issue
+    const { type, target, unblocks_when } = jiraWorkReadback(externalBlocker)
+    const wait = status === 'Waiting For' && type ? waitLine({ type, id: target, dependency: target, unblocks_when }) : null
     const request = issue.status === 'Waiting For' && issue.externalBlocker.type === 'Actor' &&
       issue.externalBlocker.target.trim().toLowerCase() === 'will'
     const id = this.qualified(issue.issue_id)
@@ -165,7 +157,8 @@ export class JiraWork extends JiraClient {
       properties: {
         Name: property('summary', 'title', issue.name), Status: property('status', 'status', issue.status),
         Owner: property(this.config.fields.owner, 'select', issue.owner),
-        ...this.waitProperties(issue),
+        'Waiting For': property(this.config.fields.blockerTarget, 'rich_text', wait),
+        'Next check-in': property('duedate', 'date', due_date ? { start: due_date, end: null, time_zone: null } : null),
         'Next action': property(this.config.fields.blockerCondition, 'rich_text', request ? issue.blockerConditionText : null),
         'Last touched by': property(null, 'rich_text', null),
       },
@@ -468,7 +461,7 @@ export class JiraWork extends JiraClient {
   async get(cardId: string, details: boolean) {
     try {
       const issue = await this.read(this.id(cardId))
-      const card = { ...this.view(issue), properties: this.waitProperties(issue) }
+      const card = this.view(issue)
       if (!details) return { outcome: 'available', card }
       try {
         const page = await this.notes(card.issue_id)

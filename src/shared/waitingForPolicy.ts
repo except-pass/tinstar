@@ -74,8 +74,8 @@ export function coverageFromObservation(status?: string, coverage?: string): Sou
   return 'unknown'
 }
 
-const entryText = (text: string) => /[\r\n]/.test(text) || text.startsWith('"') || text.includes(' | ')
-  ? JSON.stringify(text).replaceAll('|', '\\u007c') : text
+const entryText = (text: string) => /[\r\n\u2028\u2029]/.test(text) || text.startsWith('"') || text.includes(' | ')
+  ? JSON.stringify(text).replaceAll('|', '\\u007c').replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029') : text
 
 /** The exact Waiting For line a later resolve must match. */
 export function waitLine(value: { dependency: string; unblocks_when: string; follow_up_by?: string; type: string; id: string }): string {
