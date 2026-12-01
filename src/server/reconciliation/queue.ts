@@ -130,9 +130,11 @@ function context(item: QueueItem, card: Card, observation: Pick<Observation<unkn
     lower(item, 'future-or-conditional', 'Planned work or an agreed future start; no immediate owner decision')
   }
   const wait = word(card, 'Waiting For')
-  if (wait && !ownerDecision && !(immediateRequest && /\bWill\b/.test(wait))) lower(item, 'future-or-conditional', `Published dependency/wait: ${wait}`)
+  const native = card.source?.synthetic === false
+  const waitingForWill = native ? cardWaitsForWill(card) : /\bWill\b/.test(wait ?? '')
+  if (wait && !ownerDecision && !(immediateRequest && waitingForWill)) lower(item, 'future-or-conditional', `Published dependency/wait: ${wait}`)
   else if (!wait && status === 'waiting for' && !ownerDecision) lower(item, 'future-or-conditional', 'Waiting For status without a named next action; verify the prerequisite')
-  if (wait && (ownerDecision || immediateRequest || cardWaitsForWill(card))) {
+  if (wait && !(native && waitingForWill) && (ownerDecision || immediateRequest || cardWaitsForWill(card))) {
     for (const line of wait.split('\n').filter(line => line.trim())) {
       const typed = parseWaitLine(line)
       if (!typed && !cardWaitsForWill(card) && !line.startsWith('Will:')) continue
@@ -236,7 +238,7 @@ export function buildQueue(input: SourceSnapshot, pullStates: ReadonlyMap<string
     const actions = prop(card, 'Will action')
     let tags = (Array.isArray(actions) ? actions : [actions]).filter((a): a is string => typeof a === 'string' && !!a.trim() && !/^(none|no|false|n\/a|answered|resolved)$/i.test(a.trim()))
     const owner = normalize(word(card, 'Owner') ?? '')
-    const waitingForWill = /\bWill\b/.test(word(card, 'Waiting For') ?? '')
+    const waitingForWill = provider === 'jira' ? cardWaitsForWill(card) : /\bWill\b/.test(word(card, 'Waiting For') ?? '')
     const linkedPulls = queuePulls({ cardIds: [card.id], evidence: [word(card, 'Link'), word(card, 'Evidence')].flatMap(url => url ? [{ kind: 'pull-request', url }] : []) }, inventory)
     const pr = linkedPulls.length === 1 ? pullStates.get(linkedPulls[0]!.url) : undefined
     const resolvedMerge = tags.some(tag => normalize(tag) === 'merge') && linkedPulls.length === 1 &&

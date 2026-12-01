@@ -76,7 +76,7 @@ export const jiraEditSchema = z.object({
   assignee: singleLine.optional(),
   add_questions: z.array(question.omit({ answer: true })).min(1).optional(),
   answers: z.array(z.object({ id: decisionId, answer: multiline }).strict()).min(1).optional(),
-  blocker: externalBlocker.nullable().optional(), note: multiline.optional(),
+  blocker: externalBlocker.nullable().optional(), next_check_in: jiraWaitSchema.shape.next_check_in.optional(), note: multiline.optional(),
 }).strict()
 const transitionArguments = z.object({
   card_id: jiraWorkIdSchema, operation_id: operation, verb: z.enum(jiraVerbs),

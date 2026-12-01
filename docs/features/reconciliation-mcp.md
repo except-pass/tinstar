@@ -78,10 +78,12 @@ The mate policy exposes three Tin Star work tools:
 - `get_work` reads a known card in the configured Jira project by immutable ID.
 - `update_work` accepts `kind: "jira_edit"`, the card ID and an operation ID.
   Mates can leave notes on configured Jira Tasks and Epics. Tin Star
-  quotes notes and records the supplied mate label in Jira. Blockers and
-  Decision Questions require the Jira Owner to match the mate's caller label.
+  quotes notes and records the supplied mate label in Jira. Blockers, check-ins
+  and Decision Questions require the Jira Owner to match the mate's caller label.
   Notes are optional for those edits. A mate can set a typed external blocker
-  when there is no primary blocker. For requests to Will, use
+  when there is no primary blocker. On a Waiting For card, a mate can set or
+  move `next_check_in` to today or later (`YYYY-MM-DD`). Jira confirms the
+  resulting `due_date`. For requests to Will, use
   `add_questions` for Decision Questions. Tin Star saves the questions,
   prioritizes Backlog cards, and requests Decision through Jira's native
   transitions. A saved result confirms the open questions and Decision status.

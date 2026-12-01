@@ -18,12 +18,14 @@ function inputSchema(input: Input, root?: { branch: string; fields: readonly str
     const selected = branches[selectedIndex]
     const properties = Object.fromEntries(Object.entries(selected?.properties ?? {}).filter(([name]) => root?.fields.includes(name)))
     const required = branches[0]?.required?.filter(name => branches.every(branch => branch.required?.includes(name))) ?? []
-    if (root?.fields.includes('card_id') && required.includes('card_id')) {
-      const ids = new Map(branches.map(branch => {
-        const id = branch.properties.card_id
-        return [JSON.stringify(id), id] as const
+    // A root property must accept that field's shapes in every branch. For
+    // example, a Jira date-only check-in shares its name with a legacy timestamp.
+    for (const name of Object.keys(properties)) {
+      const schemas = new Map(branches.filter(branch => Object.hasOwn(branch.properties, name)).map(branch => {
+        const field = branch.properties[name]
+        return [JSON.stringify(field), field] as const
       }))
-      if (ids.size > 1) properties.card_id = { anyOf: [...ids.values()] }
+      if (schemas.size > 1) properties[name] = { anyOf: [...schemas.values()] }
     }
     properties[schema.discriminator] = { type: 'string', enum: schema.options.map((option: z.AnyZodObject) => option.shape[schema.discriminator].value) }
     return { ...rest, type: 'object', properties, ...(root ? { required } : {}), oneOf: anyOf }
