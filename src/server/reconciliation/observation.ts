@@ -39,8 +39,14 @@ export class CachedObservation<T> {
     this.changes = []
   }
 
-  updateData(change: (data: T) => T, includePending = true) {
-    if (this.cached?.data) this.cached = { ...this.cached, data: change(this.cached.data) }
+  updateData(change: (data: T) => T, includePending = true, coverage?: 'partial') {
+    if (this.cached?.data) {
+      const data = change(this.cached.data)
+      if (data !== this.cached.data) {
+        const partial = coverage === 'partial' && this.cached.coverage === 'complete'
+        this.cached = { ...this.cached, data, ...(partial ? { status: 'partial', coverage } : {}) }
+      }
+    }
     if (includePending && this.pending) this.changes.push(change)
   }
 

@@ -60,6 +60,10 @@ type Issue = {
   assignee: string | null; assignee_id: string | null;
   externalBlocker: { type: string | null; target: string; unblocks_when: string };
 }
+type BlockerFields = Pick<Issue, 'externalBlocker' | 'blockerConditionText'>
+const validExternalBlocker = ({ externalBlocker, blockerConditionText }: BlockerFields) =>
+  (externalBlocker.type === 'Actor' || externalBlocker.type === 'Event') && /^\S+$/.test(externalBlocker.target) && !!blockerConditionText.trim()
+
 type Attempt = {
   marker: string
   dispatched: boolean
@@ -123,7 +127,7 @@ export class JiraWork extends JiraClient {
     return ['project', 'issuetype', 'summary', 'status', 'updated', 'duedate', owner, blockerType, blockerTarget, blockerCondition]
   }
 
-  private boardFieldsFrom(raw: Record<string, any>) {
+  private boardFieldsFrom(raw: Record<string, any>, boardOnly = false) {
     const fields = raw.fields, { owner, blockerType, blockerTarget, blockerCondition } = this.config.fields
     if (!nativeId(raw.id) || !nonempty(raw.key) || !/^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(raw.key) ||
       fields?.project?.id !== this.config.projectId || !nativeId(fields.issuetype?.id) ||
@@ -131,24 +135,32 @@ export class JiraWork extends JiraClient {
       !calendarDate(fields.updated.slice(0, 10)) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(fields.updated) ||
       !Number.isFinite(Date.parse(fields.updated)) ||
       (fields.duedate !== null && !calendarDate(fields.duedate)) ||
-      (fields[owner] !== null && !nonempty(fields[owner]?.value)) ||
-      (fields[blockerType] !== null && !['Actor', 'Event'].includes(fields[blockerType]?.value)) ||
-      (fields[blockerTarget] !== null && typeof fields[blockerTarget] !== 'string') ||
-      (fields[blockerCondition] !== null && typeof fields[blockerCondition] !== 'string' && fields[blockerCondition]?.type !== 'doc')) {
+      (fields[owner] !== null && !nonempty(fields[owner]?.value))) {
       throw new Error('Incomplete Jira work issue')
     }
-    return { issue_id: raw.id, key: raw.key, name: fields.summary as string, status: fields.status.name as string, updated_at: fields.updated as string,
-      owner: fields[owner]?.value as string ?? null, due_date: fields.duedate as string | null,
-      blockerConditionText: text(fields[blockerCondition], 'omit'),
-      externalBlocker: { type: fields[blockerType]?.value as string ?? null, target: text(fields[blockerTarget]), unblocks_when: text(fields[blockerCondition]) } }
+    const card = { issue_id: raw.id, key: raw.key, name: fields.summary as string, status: fields.status.name as string, updated_at: fields.updated as string,
+      owner: fields[owner]?.value as string ?? null, due_date: fields.duedate as string | null }
+    try {
+      if ((fields[blockerType] !== null && !['Actor', 'Event'].includes(fields[blockerType]?.value)) ||
+        (fields[blockerTarget] !== null && typeof fields[blockerTarget] !== 'string') ||
+        (fields[blockerCondition] !== null && typeof fields[blockerCondition] !== 'string' && fields[blockerCondition]?.type !== 'doc')) {
+        throw new Error('Incomplete Jira work issue')
+      }
+      return { ...card, blockerConditionText: text(fields[blockerCondition], 'omit'),
+        externalBlocker: { type: fields[blockerType]?.value as string ?? null, target: text(fields[blockerTarget]), unblocks_when: text(fields[blockerCondition]) } }
+    } catch (error) {
+      if (!boardOnly) throw error
+      return { ...card, blockerConditionText: '', externalBlocker: { type: null, target: '', unblocks_when: '' }, malformedBlockerFields: true }
+    }
   }
 
-  private projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'externalBlocker' | 'blockerConditionText'>): WorkCard {
+  private projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'externalBlocker' | 'blockerConditionText'> & { malformedBlockerFields?: boolean }) {
     const { status, due_date, externalBlocker } = issue
     const { type, target, unblocks_when } = jiraWorkReadback(externalBlocker)
-    const wait = status === 'Waiting For' && type ? waitLine({ type, id: target, dependency: target, unblocks_when }) : null
-    const request = issue.status === 'Waiting For' && issue.externalBlocker.type === 'Actor' &&
-      issue.externalBlocker.target.trim().toLowerCase() === 'will'
+    const valid = validExternalBlocker(issue)
+    const malformedBlocker = !!issue.malformedBlockerFields || (this.externalPresent(issue) && !valid)
+    const wait = status === 'Waiting For' && valid && type ? waitLine({ type, id: target, dependency: target, unblocks_when }) : null
+    const request = wait !== null && type === 'Actor' && externalBlocker.target.trim().toLowerCase() === 'will'
     const id = this.qualified(issue.issue_id)
     const card: WorkCard = {
       id, url: `${this.config.url}/browse/${encodeURIComponent(issue.key)}`,
@@ -163,7 +175,7 @@ export class JiraWork extends JiraClient {
         'Last touched by': property(null, 'rich_text', null),
       },
     }
-    return card
+    return { card, malformedBlocker }
   }
 
   private discardObservations() {
@@ -192,7 +204,7 @@ export class JiraWork extends JiraClient {
 
   private observeProject(filter = '', scope?: WorkScope) {
     return new CachedObservation<WorkData>(async () => {
-      const cards = new Map<string, WorkCard>(), seen = new Set<string>()
+      const cards = new Map<string, ReturnType<JiraWork['projectCard']>>(), seen = new Set<string>()
       const signal = AbortSignal.timeout(20_000)
       let cursor: string | undefined, complete = false, invalidRow = false
       // Bound the project census and preserve pages already read if a later request fails.
@@ -205,10 +217,10 @@ export class JiraWork extends JiraClient {
           if (!Array.isArray(result.issues)) throw new Error('Incomplete Jira work search page')
           for (const row of result.issues) {
             try {
-              const projected = this.boardFieldsFrom(row)
+              const projected = this.boardFieldsFrom(row, true)
               if (!Object.values(this.config.issueTypes).includes(row.fields.issuetype.id)) throw new Error('Unexpected Jira issue type in search')
-              const card = this.projectCard(projected)
-              cards.set(card.id, card)
+              const entry = this.projectCard(projected)
+              cards.set(entry.card.id, entry)
             } catch { invalidRow = true }
           }
           if (result.isLast === true) { complete = !invalidRow; break }
@@ -224,21 +236,23 @@ export class JiraWork extends JiraClient {
       for (const [id, { card, until }] of this.confirmed) {
         if (until <= Date.now()) { this.confirmed.delete(id); continue }
         const indexed = cards.get(id)
-        if (indexed && Date.parse(indexed.last_edited_time) > Date.parse(card.last_edited_time)) continue
+        if (indexed && Date.parse(indexed.card.last_edited_time) > Date.parse(card.last_edited_time)) continue
         cards.delete(id)
         try {
           const raw = await this.request(`issue/${this.id(id)}?fields=${this.boardFields().join(',')}`, 'GET', undefined, signal)
           if (raw.id !== this.id(id) || !nativeId(raw.fields?.project?.id) || !nativeId(raw.fields?.issuetype?.id)) throw new Error('Jira issue identity could not be confirmed')
           if (raw.fields?.project?.id !== this.config.projectId || !Object.values(this.config.issueTypes).includes(raw.fields?.issuetype?.id)) continue
-          const current = this.projectCard(this.boardFieldsFrom(raw))
-          if (!scope || scopeMatches(current, scope)) cards.set(id, current)
+          const current = this.projectCard(this.boardFieldsFrom(raw, true))
+          if (!scope || scopeMatches(current.card, scope)) cards.set(id, current)
         } catch (error) {
           if (accessDenied(error)) throw error
           if (!(error instanceof JiraWriteError && error.status === 404)) complete = false
         }
       }
+      const entries = [...cards.values()]
+      complete &&= !entries.some(entry => entry.malformedBlocker)
       return { observedAt: new Date().toISOString(), coverage: complete ? 'complete' : 'partial',
-        data: { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards: [...cards.values()], hasMore: !complete,
+        data: { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards: entries.map(entry => entry.card), hasMore: !complete,
           truncatedRelations: [], missingSchemaProperties: [], scope: 'Configured Jira work project' } }
     }, 60_000, 120_000, 'Jira work project read failed; verify project access', Date.now,
       (previous, current) => ({ ...current, cards: retainMissing(previous.cards.filter(card => !this.confirmed.has(card.id)), current.cards, card => card.id) }))
@@ -257,7 +271,7 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal): Promise<Issue> {
+  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false): Promise<Issue & { malformedBlockerFields?: boolean }> {
     await this.checkProject(id, signal)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks', this.config.fields.decisions]
     const raw = await this.request(`issue/${id}?fields=${fields.join(',')}`, 'GET', undefined, signal)
@@ -265,7 +279,7 @@ export class JiraWork extends JiraClient {
     if (raw.id !== id || f?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Jira readback did not confirm the configured issue identity and project')
     }
-    const projection = this.boardFieldsFrom(raw)
+    const projection = this.boardFieldsFrom(raw, boardOnly)
     const issueType = Object.entries(this.config.issueTypes).find(([, typeId]) => typeId === f.issuetype?.id)?.[0]
     if ((!issueType && (!allowOtherTypes || !nativeId(f.issuetype?.id))) ||
       (f.assignee !== null && (!nonempty(f.assignee?.displayName) || !nonempty(f.assignee?.accountId))) || !Array.isArray(f.issuelinks) || Object.values(this.config.fields).some(field => !Object.hasOwn(f, field))) {
@@ -290,7 +304,7 @@ export class JiraWork extends JiraClient {
     return issue.links.filter(link => link.direction === 'inward' && link.type_id === this.config.blocksLinkTypeId)
   }
 
-  private externalPresent(issue: Issue) {
+  private externalPresent(issue: Pick<Issue, 'externalBlocker'>) {
     return Object.values(issue.externalBlocker).some(Boolean)
   }
 
@@ -312,7 +326,7 @@ export class JiraWork extends JiraClient {
     if (count > 1) throw new JiraWorkInputError('Jira has multiple primary blockers; choose one before transitioning')
     if (native.length) return { type: 'Jira' as const, link: this.linkView(native[0]!) }
     if (!count) return null
-    if ((external.type !== 'Actor' && external.type !== 'Event') || !/^\S+$/.test(external.target) || !issue.blockerConditionText.trim()) {
+    if (!validExternalBlocker(issue)) {
       throw new JiraWorkInputError('Correct the external blocker type, identifier and unblock condition')
     }
     return external as JiraExternalBlocker
@@ -570,7 +584,11 @@ export class JiraWork extends JiraClient {
       for (let offset = 0; offset < keys.length; offset += 4) {
         signal.throwIfAborted()
         const batch = await Promise.all(keys.slice(offset, offset + 4).map(async key => {
-          try { return this.projectCard(await this.readTswIssue(key, signal)) }
+          try {
+            const { card, malformedBlocker } = this.projectCard(await this.readTswIssue(key, signal, true))
+            if (malformedBlocker) complete = false
+            return card
+          }
           catch (error) {
             if (accessDenied(error)) throw error
             if (!(error instanceof JiraWriteError && error.status === 404)) complete = false
@@ -585,11 +603,11 @@ export class JiraWork extends JiraClient {
     }, 60_000, 120_000, 'Jira dispatch target read failed').get()
   }
 
-  private async readTswIssue(key: string, signal?: AbortSignal) {
+  private async readTswIssue(key: string, signal?: AbortSignal, boardOnly = false) {
     if (this.config.projectId !== tswProjectId || !tswKey(key)) throw new JiraWorkInputError('Status sync requires an exact TSW issue key')
     const target = await this.resolveLinkTarget(key, signal)
     if (target.key !== key || target.projectId !== tswProjectId) throw new JiraWorkInputError('Jira key no longer identifies this TSW issue')
-    const issue = await this.read(target.id, false, signal)
+    const issue = await this.read(target.id, false, signal, boardOnly)
     if (issue.key !== key) throw new JiraWorkInputError('Jira key changed while reading the TSW issue')
     return issue
   }
@@ -747,16 +765,17 @@ export class JiraWork extends JiraClient {
           sent = true
         },
         confirm: issue => {
-          const card = this.projectCard(issue)
+          const { card, malformedBlocker } = this.projectCard(issue)
           if (revision !== this.accessRevision) throw new JiraWorkUnconfirmed('Jira access changed during the operation')
           if (this.confirmed.size >= 100) this.confirmed.delete(this.confirmed.keys().next().value!)
           this.confirmed.set(card.id, { card, until: Date.now() + 120_000 })
           const newer = (prior: WorkCard) => Date.parse(prior.last_edited_time) > Date.parse(card.last_edited_time)
           const update = (data: WorkData, current?: WorkCard) => data.cards.some(prior => prior.id === card.id && newer(prior))
-            ? data : { ...data, cards: [...data.cards.filter(prior => prior.id !== card.id), ...(current ? [current] : [])] }
-          this.observation.updateData(data => update(data, card), false)
+            ? data : { ...data, cards: [...data.cards.filter(prior => prior.id !== card.id), ...(current ? [current] : [])], hasMore: data.hasMore || (!!current && malformedBlocker) }
+          this.observation.updateData(data => update(data, card), false, malformedBlocker ? 'partial' : undefined)
           for (const { scope, observation } of this.scoped.values()) {
-            observation.updateData(data => update(data, scopeMatches(card, scope) ? card : undefined), false)
+            const current = scopeMatches(card, scope) ? card : undefined
+            observation.updateData(data => update(data, current), false, current && malformedBlocker ? 'partial' : undefined)
           }
           return this.saved(issue, dispatched)
         },

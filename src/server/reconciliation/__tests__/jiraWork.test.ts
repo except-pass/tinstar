@@ -704,7 +704,36 @@ it.each([
     'Next check-in': { type: 'date', value: { start: date, end: null, time_zone: null } },
   }
   const search = await call('search_work', { statuses: ['Waiting For'] })
-  expect(search).toMatchObject({ total: 1, records: [{ card: { source: { id: card_id, properties } } }] })
+  expect(search).toMatchObject({ total: 1, coverage: { intentions: { coverage: 'complete' } }, records: [{ card: { source: { id: card_id, properties } } }] })
+})
+
+it('keeps partially populated native blockers readable across search and confirmed edits', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const issue = f.make('60101', 'WORK-101', config.projectId, {
+    status: { name: 'Waiting For' },
+    [config.fields.blockerType]: { value: 'Event' },
+    [config.fields.blockerTarget]: 'deployment:complete',
+    [config.fields.blockerCondition]: jiraText('Deployment has finished'),
+  })
+  f.issues.set(issue.id, issue)
+  const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${issue.id}`
+  const search = { statuses: ['Waiting For'] }
+  const partial = {
+    total: 1, coverage: { intentions: { coverage: 'partial' } },
+    records: [{ card: { source: { id: card_id, properties: { 'Waiting For': { value: null } } } } }],
+  }
+  expect(await call('search_work', search)).toMatchObject({ coverage: { intentions: { coverage: 'complete' } } })
+  issue.fields[config.fields.blockerCondition] = null
+  const { call: callCold } = await f.connect()
+  expect(await callCold('search_work', search)).toMatchObject(partial)
+  expect(await call('get_work', { card_id })).toMatchObject({
+    outcome: 'available', card: { external_blocker_fields: { type: 'Event', target: 'deployment:complete', unblocks_when: '' } },
+  })
+  expect(await call('update_work', { kind: 'jira_edit', card_id, operation_id: 'acknowledge-blocker', note: 'Checking deployment status.' }))
+    .toMatchObject({ outcome: 'saved' })
+  expect(await call('search_work', search)).toMatchObject(partial)
+  expect(await call('search_work', { ...search, refresh: true })).toMatchObject(partial)
 })
 
 const mergeSelection = { operation_id: '39f71a89-d20e-4846-bd37-590d69f25348', targets: Array.from({ length: 10 }, (_, i) => ({

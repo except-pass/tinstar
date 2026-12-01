@@ -18,9 +18,8 @@ function inputSchema(input: Input, root?: { branch: string; fields: readonly str
     const selected = branches[selectedIndex]
     const properties = Object.fromEntries(Object.entries(selected?.properties ?? {}).filter(([name]) => root?.fields.includes(name)))
     const required = branches[0]?.required?.filter(name => branches.every(branch => branch.required?.includes(name))) ?? []
-    // A root property must accept that field's shapes in every branch. For
-    // example, a Jira date-only check-in shares its name with a legacy timestamp.
-    for (const name of Object.keys(properties)) {
+    for (const name of ['card_id', 'next_check_in']) {
+      if (!Object.hasOwn(properties, name) || (name === 'card_id' && !required.includes(name))) continue
       const schemas = new Map(branches.filter(branch => Object.hasOwn(branch.properties, name)).map(branch => {
         const field = branch.properties[name]
         return [JSON.stringify(field), field] as const
