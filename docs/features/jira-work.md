@@ -70,14 +70,20 @@ In each Jira search record, `records[].card.source` contains the qualified Jira
 `id`, browser `url` and Jira update timestamp in `last_edited_time`. The
 `archived` flag is true for Canceled tickets, and `in_trash` is false.
 Read Owner, Status, Name, Waiting For, Next check-in and Last touched by from
-`properties[<name>].value`. For a ticket in Waiting For, the Waiting For property
-uses the shared wait text format for an external blocker, including its type,
-target and unblock condition. It is null when there is no external blocker.
-Next check-in holds the Jira due date in its
-date-only `start` field, or is null when no due date is set. Last touched by
-is null. Require fresh, complete `coverage.intentions` before pickup. The verdict
-includes the configured work sources. An unread Jira result page or incomplete
-issue record prevents complete coverage.
+`properties[<name>].value`. On a ticket in Waiting For, a valid Actor or Event
+blocker is rendered as shared wait text with the Jira target as both Dependency
+and ID, along with the unblock condition and type. Waiting For is null outside
+that status and when the external blocker is absent or malformed. An absent
+blocker leaves search coverage intact. A malformed blocker keeps the readable
+card in the results and makes search coverage partial. After a confirmed repair,
+affected partial search observations can re-read Jira to determine coverage.
+Next check-in holds the Jira due date in its date-only `start` field, or is null
+when no due date is set. Last touched by is null. Require fresh, complete
+`coverage.intentions` before pickup. The verdict includes the configured work
+sources. An unread Jira result page or incomplete issue record prevents complete
+coverage.
+
+<a id="jira-check-in-edits"></a>
 
 To set or move the Jira due date while the ticket is in Waiting For, send
 `next_check_in` with `kind: "jira_edit"`. Use `YYYY-MM-DD` for today or later
