@@ -31,7 +31,21 @@ type JiraWorkOutcome = {
   card_id?: string
   message: string
 } | { outcome: 'saved'; card_id: string; message?: string }
-interface Receipt { input: string; cardId?: string; handoff?: HandoffReceiptState; review?: ReviewReceiptState; jiraWork?: { dispatched: boolean; staged?: boolean; destination?: string; history?: { total: number; last: string | null }; outcome?: JiraWorkOutcome }; clawsonMerge?: { plan: ClawsonMergePlan; stagedCardId?: string } }
+export interface DecisionToolReceiptState {
+  signature: string
+  card_id: string
+  when: string
+  remaining_open?: string[]
+  edit_dispatched?: boolean
+  transition_dispatched?: boolean
+  history?: { total: number; last: string | null }
+  comment_posted?: boolean
+  notified?: boolean
+  notification?: { state: 'delivered' | 'queued' | 'unavailable'; home?: string | null; detail?: string; error?: string }
+  audited?: boolean
+  outcome?: Record<string, unknown>
+}
+interface Receipt { input: string; cardId?: string; handoff?: HandoffReceiptState; review?: ReviewReceiptState; jiraWork?: { dispatched: boolean; staged?: boolean; destination?: string; history?: { total: number; last: string | null }; outcome?: JiraWorkOutcome }; decisionTool?: DecisionToolReceiptState; clawsonMerge?: { plan: ClawsonMergePlan; stagedCardId?: string } }
 const writers = new Map<string, Promise<unknown>>()
 
 /** Creation latches and handoff reconciliation state share this receipt store.
@@ -74,6 +88,9 @@ export class CreationReceipts {
   }
   putJiraWork(key: string, kind: string, dispatched: boolean, outcome?: JiraWorkOutcome, staged = false, destination?: string, history?: { total: number; last: string | null }) {
     return this.change(values => { values[key] = { input: kind, jiraWork: { dispatched, ...(history ? { history } : {}), ...(destination ? { destination } : {}), ...(staged ? { staged } : {}), ...(outcome ? { outcome } : {}) } } })
+  }
+  putDecisionTool(key: string, kind: 'answer_decision' | 'return_to_mate', decisionTool: DecisionToolReceiptState) {
+    return this.change(values => { values[key] = { input: kind, decisionTool } })
   }
   putClawsonMerge(key: string, input: string, plan: ClawsonMergePlan, stagedCardId?: string) {
     return this.change(values => {

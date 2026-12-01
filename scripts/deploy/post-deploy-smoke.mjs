@@ -141,8 +141,8 @@ export async function loadApprovedTools(approvedFile) {
   }
   const base = await readCatalog(approvedFile ?? new URL('./approved-tools.json', import.meta.url))
   const jiraTools = approvedFile === undefined ? await readCatalog(new URL('./approved-jira-tools.json', import.meta.url)) : []
-  if (approvedFile === undefined && (jiraTools.length !== 2 || jiraTools.some(name => base.includes(name)))) {
-    throw new CatalogMismatch('Approved Jira tools must contain two distinct names outside the base catalog')
+  if (approvedFile === undefined && (jiraTools.length !== 5 || jiraTools.some(name => base.includes(name)))) {
+    throw new CatalogMismatch('Approved Jira tools must contain five distinct names outside the base catalog')
   }
   return { base, jiraTools }
 }
