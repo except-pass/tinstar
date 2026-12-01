@@ -426,8 +426,14 @@ export class ReconciliationSources {
   private workRecord(scene: ReturnType<SceneReconciler['reconcile']>, card: SceneCard, work: ReadonlyMap<string, WorkBlocker>) {
     const { id } = card
     const links = [...scene.claims, ...scene.claimHistory].filter(claim => claim.cardId === id)
+    const blockerError = typeof card.source.properties['Waiting For Error']?.value === 'string' ? card.source.properties['Waiting For Error'].value : null
     const state = card.source.source?.synthetic === false ? null : waitState(card.source)
-    const waiting_for_issues = state ? waitingForIssues({ ...state, coverage: coverageFromObservation(scene.coverage.intentions.status, scene.coverage.intentions.coverage) }, work) : []
+    const coverage = coverageFromObservation(scene.coverage.intentions.status, scene.coverage.intentions.coverage)
+    const waiting_for_issues = state ? waitingForIssues({ ...state, coverage }, work)
+      : blockerError ? [{
+        card_id: id, category: 'classification' as const, code: 'malformed-external-blocker',
+        field: 'Waiting For', reason: blockerError, coverage, observed_at: card.source.last_edited_time ?? null,
+      }] : []
     const waiting_for_work = (state ? waitingForWorkIds(state) : []).map(id => {
       const target = work.get(id)
       return target ? { ...target, state: closedWorkBlocker(target) ? 'closed' : 'resolved', url: cardSourceUrl(id) } : { id, state: 'unknown' }
