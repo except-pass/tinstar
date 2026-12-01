@@ -174,7 +174,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   let nextIssue = 60001, nextLink = 8001
   const make = (id: string, key: string, project: string, fields: Record<string, any> = {}): FixtureIssue => ({
     id, key, fields: { summary: 'Fixture', status: { name: 'Backlog' }, updated: '2026-01-01T12:00:00Z',
-      issuetype: { id: config.issueTypes.Task }, description: null, attachment: [], duedate: null, project: { id: project }, assignee: null,
+      issuetype: { id: config.issueTypes.Task } as { id: string; name?: string }, description: null, attachment: [], duedate: null, project: { id: project }, assignee: null,
       ...Object.fromEntries(Object.values(config.fields).map(field => [field, null])), ...fields },
     properties: Object.create(null) as Record<string, unknown>, comments: [] as any[],
   })
