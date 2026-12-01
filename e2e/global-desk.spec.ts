@@ -500,7 +500,8 @@ test('Decisions shows the Jira request and links to its source card', async ({ p
   const id = 'jira:sample.atlassian.net:10001:101'
   const url = 'https://sample.atlassian.net/browse/WORK-101'
   const ask = 'Upload a sample at https://example.test/samples so analysis can resume.'
-  queue.items = [{ ...template, id, kind: 'decision', title: 'Owner calls via sample portal', action: `${ask}\nOption: Upload a fresh sample (recommended)`, cardIds: [id],
+  const request = `${ask}\nOption: Upload a fresh sample (recommended)`
+  queue.items = [{ ...template, id, kind: 'decision', title: 'Owner calls via sample portal', action: request, cardIds: [id],
     readiness: 'needs-readiness-verification', oneTouch: false,
     sources: [{ ...template.sources[0]!, kind: 'jira', id, url, field: 'Decision Questions',
       request: { home: null, taskId: null, id, kind: 'jira-card' } }],
@@ -515,7 +516,9 @@ test('Decisions shows the Jira request and links to its source card', async ({ p
   await expect(decision.getByText(ask)).toBeVisible()
   await decision.click()
   const detail = page.getByRole('complementary', { name: 'Selected decision' })
-  await expect(detail.getByText('Option: Upload a fresh sample (recommended)')).toBeVisible()
+  const question = detail.locator('.jira-question')
+  await expect(question).toBeVisible()
+  await expect(question).toHaveText(request, { useInnerText: true })
   await expect(detail.getByRole('link', { name: 'Read Jira card ↗' }))
     .toHaveAttribute('href', url)
 })
