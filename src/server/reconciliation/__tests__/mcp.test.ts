@@ -102,15 +102,15 @@ describe('authenticated real MCP transport', () => {
       const request = original[0]!
       const update = { request_id: request.request_id, note: {
         schema: 'fm-inbox-note.v1', outcome: 'created', id: 'example-note', request_id: request.inbox_request_id,
-        saved: true, announced: true, acknowledged: false,
+        saved: true, announced: false, acknowledged: false,
       } }
       expect((await bridge({ request_id: request.request_id, error: 'capture-failed' })).status).toBe(200)
       expect((await bridge({ ...update, note: { ...update.note, request_id: 'unrelated' } })).status).toBe(409)
-      expect((await bridge({ ...update, note: { ...update.note, announced: false } })).status).toBe(200)
       expect(await readPending()).toEqual(original)
-      expect((await bridge(update)).status).toBe(200)
-      expect((await bridge(update)).status).toBe(200)
+      expect((await bridge({ ...update, error: 'wake-failed' })).status).toBe(200)
+      expect(await readPending()).toEqual([])
       expect(await deliver(reassigned)).toEqual({ saved: true, error: null, home: movedMain })
+      expect((await bridge(update)).status).toBe(200)
       expect(await readPending()).toEqual([])
 
       expect(await deliver({ ...reassigned, first_seen_at: 200 })).toEqual(pending)

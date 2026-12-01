@@ -213,7 +213,7 @@ export class FleetOutbox {
       const note = update.note
       if (!message || !note) return true // An inbox error leaves the same note pending for the next poll.
       if (note.request_id !== inboxRequestId(message.requestId) || message.noteId && message.noteId !== note.id) return false
-      if (message.body !== undefined && (note.announced || note.acknowledged)) {
+      if (message.body !== undefined) {
         await this.remember(messages.filter(item => item !== message), {
           requestId: message.requestId, home, watchdogFinding: true, noteId: note.id,
         })
