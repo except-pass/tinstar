@@ -915,7 +915,7 @@ export class JiraWork extends JiraClient {
       }
       if (this.followOnHold(latest, prerequisite) ||
           this.externalPresent(latest) || latest.malformedBlockerFields || !isDeepStrictEqual(this.nativeBlockers(latest), [link])) return { state: 'held' as const }
-      return { state: 'ready' as const, card: (await this.projectCard(latest, signal, false)).card, receipt: this.publicFollowOn(receipt), actor: followOnActor }
+      return { state: 'ready' as const, card: await this.projectCard(latest, signal, false), receipt: this.publicFollowOn(receipt), actor: followOnActor }
     } catch {
       return unverified()
     }
