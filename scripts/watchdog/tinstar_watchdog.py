@@ -856,6 +856,8 @@ def check_clawson_pickup(cfg: dict, now: float, *, http_fn=http_json, mcp_fn=mcp
         ))
         return results
 
+    results.append(finding("clawson_pickup:mcp", "ok", "MCP pickup search completed", check=check))
+
     intentions = (data.get("coverage") or {}).get("intentions") or {}
     obs_ts = parse_iso(intentions.get("observedAt"))
     if not _is_observation_fresh_and_complete(intentions, now=now, max_age=max_age) or obs_ts is None:
@@ -1160,10 +1162,11 @@ def check_card_worker_reconciliation(
             check=check,
         )]
 
+    search_ok = finding("card_reconciliation:search_work", "ok", "Tin Star search_work completed", check=check)
     coverage = data.get("coverage") or {}
     intentions = coverage.get("intentions") or {}
     if not _is_observation_fresh_and_complete(intentions):
-        return [finding(
+        return [search_ok, finding(
             "card_reconciliation:unknown_coverage",
             "unknown",
             f"Work source coverage is {intentions.get('status')}/{intentions.get('coverage')}; suppressing card gap alerts",
@@ -1444,7 +1447,7 @@ def check_card_worker_reconciliation(
             f"Card/worker reconciliation clean ({len(data.get('records') or [])} cards checked)",
             check=check,
         ))
-    return results
+    return [search_ok, *results]
 
 
 def _ddb_val(attr: dict | None):
@@ -1847,15 +1850,20 @@ def evaluate_once(
     for f in all_findings:
         if f["status"] in ("fail", "warn"):
             active_findings.setdefault(incident_keys.get(f["key"], f["key"]), f)
+    recovered_searches = {
+        incident_keys[f["key"]]
+        for f in all_findings
+        if f["status"] == "ok" and f["key"] in incident_keys
+    }
     unverified_findings = [f for f in all_findings if f["status"] in ("unknown", "fail")]
     for key, rec in list(incidents.items()):
         rec_check = rec.get("check") or key.split(":", 1)[0]
         scopes = incident_scopes.get(key, [(key, rec_check)])
-        if key in active_findings or any(
+        if key in active_findings or (key not in recovered_searches and any(
             _unverified_covers_incident(f, probe_key, check)
             for probe_key, check in scopes
             for f in unverified_findings
-        ):
+        )):
             continue
         del incidents[key]
 

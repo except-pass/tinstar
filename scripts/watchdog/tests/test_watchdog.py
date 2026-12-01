@@ -232,7 +232,7 @@ class PickupTests(unittest.TestCase):
             ),
             token_fn=lambda _: "tok",
         )
-        self.assertEqual([f["status"] for f in res], ["ok", "ok"])
+        self.assertEqual([f["status"] for f in res], ["ok", "ok", "ok"])
 
 
 class MateAndSharedWriteAccessTests(unittest.TestCase):
@@ -807,11 +807,17 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
                     self.assertEqual(evaluate(now + 901)["alerts_sent"], [])
                     self.assertEqual(command.call_count, expected)
 
-                    def healthy(*args, **kwargs):
-                        return 200, {"coverage": make_coverage(now + 902), "records": [], "total": 0,
+                    def search_with_unknown_coverage(*args, **kwargs):
+                        coverage = make_coverage(now + 902, status="unknown", coverage="unknown")
+                        return 200, {"coverage": coverage, "records": [], "total": 0,
                                      "workers": [], "worker_total": 0, "next_offset": None}
 
-                    self.assertEqual(evaluate(now + 902, healthy)["active_incident_count"], 0)
+                    pickup["enabled"] = shared
+                    result = evaluate(now + 902, search_with_unknown_coverage)
+                    self.assertEqual(result["active_incident_count"], 0)
+                    self.assertIn(("card_reconciliation:unknown_coverage", "unknown"),
+                                  [(f["key"], f["status"]) for f in result["findings"]])
+                    pickup["enabled"] = False
                     self.assertEqual(evaluate(now + 903)["alerts_sent"], [])
                     self.assertEqual(len(evaluate(now + 1803)["alerts_sent"]), 1)
                     self.assertEqual(command.call_count, expected + 1)
