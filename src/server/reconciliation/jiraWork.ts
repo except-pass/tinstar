@@ -536,18 +536,23 @@ export class JiraWork extends JiraClient {
     }
   }
 
+  private readonly observationRequest = this.request.bind(this)
+
   private async readExactIssue(id: string, fields: string, signal?: AbortSignal, {
-    request = this.request.bind(this), properties, evictionRecheck = false,
+    request = this.observationRequest, properties, evictionRecheck = false,
   }: { request?: JiraWork['request']; properties?: string; evictionRecheck?: boolean } = {}) {
     try {
       return await request(`issue/${id}?fields=${fields}${properties ? `&properties=${properties}` : ''}`, 'GET', undefined, signal, undefined, undefined, evictionRecheck)
     } catch (error) {
-      if (error instanceof JiraWriteError && error.status === 404) this.evictIssue(id, true)
+      // Follow-on evidence reads use the base request and leave observations intact on failure.
+      if (request === this.observationRequest && error instanceof JiraWriteError && error.status === 404) {
+        this.evictIssue(id, true)
+      }
       throw error
     }
   }
 
-  private async checkProject(id: string, signal?: AbortSignal, request = this.request.bind(this), optionalDecisionHistory = false) {
+  private async checkProject(id: string, signal?: AbortSignal, request = this.observationRequest, optionalDecisionHistory = false) {
     const issue = await this.readExactIssue(id, 'project', signal, { request }).catch(error => {
       if (optionalDecisionHistory && error instanceof JiraWriteError && error.status === 404) {
         throw new JiraWorkIssueUnavailable('Ticket is no longer available', { cause: error })
@@ -562,7 +567,7 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false, request = this.request.bind(this)): Promise<Issue> {
+  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false, request = this.observationRequest): Promise<Issue> {
     await this.checkProject(id, signal, request)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
     const raw = await this.readExactIssue(id, fields.join(','), signal, { request, properties: followOnProperty })
@@ -1122,7 +1127,7 @@ export class JiraWork extends JiraClient {
     return issue
   }
 
-  private async scopedChangelogPage(id: string, offset: number, count: number, signal?: AbortSignal, request = this.request.bind(this), optionalDecisionHistory = false) {
+  private async scopedChangelogPage(id: string, offset: number, count: number, signal?: AbortSignal, request = this.observationRequest, optionalDecisionHistory = false) {
     signal?.throwIfAborted()
     await this.checkProject(id, signal, request, optionalDecisionHistory)
     const history = await request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal, undefined, optionalDecisionHistory ? id : undefined)
@@ -1130,7 +1135,7 @@ export class JiraWork extends JiraClient {
     return history
   }
 
-  private async statusHistoryPage(id: string, offset: number, count: number, signal?: AbortSignal, request = this.request.bind(this)) {
+  private async statusHistoryPage(id: string, offset: number, count: number, signal?: AbortSignal, request = this.observationRequest) {
     return this.historyPage(await this.scopedChangelogPage(id, offset, count, signal, request), offset)
   }
 
@@ -1150,7 +1155,7 @@ export class JiraWork extends JiraClient {
     return { total: result.total as number, values: result.values as Array<{ id: string; created?: string; author?: { accountId?: string }; items: Array<Record<string, any>> }> }
   }
 
-  async statusHistory(cardId: string, after: JiraHistoryCursor = { total: 0, last: null }, signal?: AbortSignal, accountId?: string, request = this.request.bind(this)) {
+  async statusHistory(cardId: string, after: JiraHistoryCursor = { total: 0, last: null }, signal?: AbortSignal, accountId?: string, request = this.observationRequest) {
     const id = this.id(cardId)
     const changes: JiraTrackedChange[] = []
     let offset = Math.max(0, after.total - 1)
