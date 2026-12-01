@@ -271,7 +271,7 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false): Promise<Issue & { malformedBlockerFields?: boolean }> {
+  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal): Promise<Issue> {
     await this.checkProject(id, signal)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks', this.config.fields.decisions]
     const raw = await this.request(`issue/${id}?fields=${fields.join(',')}`, 'GET', undefined, signal)
@@ -279,7 +279,7 @@ export class JiraWork extends JiraClient {
     if (raw.id !== id || f?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Jira readback did not confirm the configured issue identity and project')
     }
-    const projection = this.boardFieldsFrom(raw, boardOnly)
+    const projection = this.boardFieldsFrom(raw)
     const issueType = Object.entries(this.config.issueTypes).find(([, typeId]) => typeId === f.issuetype?.id)?.[0]
     if ((!issueType && (!allowOtherTypes || !nativeId(f.issuetype?.id))) ||
       (f.assignee !== null && (!nonempty(f.assignee?.displayName) || !nonempty(f.assignee?.accountId))) || !Array.isArray(f.issuelinks) || Object.values(this.config.fields).some(field => !Object.hasOwn(f, field))) {
@@ -584,11 +584,7 @@ export class JiraWork extends JiraClient {
       for (let offset = 0; offset < keys.length; offset += 4) {
         signal.throwIfAborted()
         const batch = await Promise.all(keys.slice(offset, offset + 4).map(async key => {
-          try {
-            const { card, malformedBlocker } = this.projectCard(await this.readTswIssue(key, signal, true))
-            if (malformedBlocker) complete = false
-            return card
-          }
+          try { return this.projectCard(await this.readTswIssue(key, signal)).card }
           catch (error) {
             if (accessDenied(error)) throw error
             if (!(error instanceof JiraWriteError && error.status === 404)) complete = false
@@ -603,11 +599,11 @@ export class JiraWork extends JiraClient {
     }, 60_000, 120_000, 'Jira dispatch target read failed').get()
   }
 
-  private async readTswIssue(key: string, signal?: AbortSignal, boardOnly = false) {
+  private async readTswIssue(key: string, signal?: AbortSignal) {
     if (this.config.projectId !== tswProjectId || !tswKey(key)) throw new JiraWorkInputError('Status sync requires an exact TSW issue key')
     const target = await this.resolveLinkTarget(key, signal)
     if (target.key !== key || target.projectId !== tswProjectId) throw new JiraWorkInputError('Jira key no longer identifies this TSW issue')
-    const issue = await this.read(target.id, false, signal, boardOnly)
+    const issue = await this.read(target.id, false, signal)
     if (issue.key !== key) throw new JiraWorkInputError('Jira key changed while reading the TSW issue')
     return issue
   }
@@ -769,13 +765,17 @@ export class JiraWork extends JiraClient {
           if (revision !== this.accessRevision) throw new JiraWorkUnconfirmed('Jira access changed during the operation')
           if (this.confirmed.size >= 100) this.confirmed.delete(this.confirmed.keys().next().value!)
           this.confirmed.set(card.id, { card, until: Date.now() + 120_000 })
-          const newer = (prior: WorkCard) => Date.parse(prior.last_edited_time) > Date.parse(card.last_edited_time)
-          const update = (data: WorkData, current?: WorkCard) => data.cards.some(prior => prior.id === card.id && newer(prior))
-            ? data : { ...data, cards: [...data.cards.filter(prior => prior.id !== card.id), ...(current ? [current] : [])], hasMore: data.hasMore || (!!current && malformedBlocker) }
-          this.observation.updateData(data => update(data, card), false, malformedBlocker ? 'partial' : undefined)
+          const update = (observation: CachedObservation<WorkData>, current?: WorkCard) => {
+            observation.updateData(data => {
+              const prior = data.cards.find(item => item.id === card.id)
+              if (prior ? Date.parse(prior.last_edited_time) > Date.parse(card.last_edited_time) : !current) return data
+              return { ...data, cards: [...data.cards.filter(item => item.id !== card.id), ...(current ? [current] : [])],
+                hasMore: data.hasMore || (!!current && malformedBlocker) }
+            }, false, current && malformedBlocker ? 'partial' : 'recheck-partial')
+          }
+          update(this.observation, card)
           for (const { scope, observation } of this.scoped.values()) {
-            const current = scopeMatches(card, scope) ? card : undefined
-            observation.updateData(data => update(data, current), false, current && malformedBlocker ? 'partial' : undefined)
+            update(observation, scopeMatches(card, scope) ? card : undefined)
           }
           return this.saved(issue, dispatched)
         },

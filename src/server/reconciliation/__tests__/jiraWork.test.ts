@@ -711,7 +711,7 @@ it('keeps partially populated native blockers readable across search and confirm
   const f = await fixture()
   const { call } = await f.connect()
   const issue = f.make('60101', 'WORK-101', config.projectId, {
-    status: { name: 'Waiting For' },
+    status: { name: 'Waiting For' }, [config.fields.owner]: { value: 'Clawson' },
     [config.fields.blockerType]: { value: 'Event' },
     [config.fields.blockerTarget]: 'deployment:complete',
     [config.fields.blockerCondition]: jiraText('Deployment has finished'),
@@ -719,11 +719,13 @@ it('keeps partially populated native blockers readable across search and confirm
   f.issues.set(issue.id, issue)
   const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${issue.id}`
   const search = { statuses: ['Waiting For'] }
+  const scoped = { ...search, owner: 'Clawson' }
   const partial = {
     total: 1, coverage: { intentions: { coverage: 'partial' } },
     records: [{ card: { source: { id: card_id, properties: { 'Waiting For': { value: null } } } } }],
   }
   expect(await call('search_work', search)).toMatchObject({ coverage: { intentions: { coverage: 'complete' } } })
+  expect(await call('search_work', scoped)).toMatchObject({ coverage: { intentions: { coverage: 'complete' } } })
   issue.fields[config.fields.blockerCondition] = null
   const { call: callCold } = await f.connect()
   expect(await callCold('search_work', search)).toMatchObject(partial)
@@ -733,7 +735,30 @@ it('keeps partially populated native blockers readable across search and confirm
   expect(await call('update_work', { kind: 'jira_edit', card_id, operation_id: 'acknowledge-blocker', note: 'Checking deployment status.' }))
     .toMatchObject({ outcome: 'saved' })
   expect(await call('search_work', search)).toMatchObject(partial)
+  expect(await call('search_work', scoped)).toMatchObject(partial)
   expect(await call('search_work', { ...search, refresh: true })).toMatchObject(partial)
+  expect(await call('update_work', { kind: 'jira_edit', card_id, operation_id: 'clear-blocker', blocker: null }))
+    .toMatchObject({ outcome: 'saved' })
+  for (const query of [search, scoped]) {
+    expect(await call('search_work', query)).toMatchObject({
+      ...partial, coverage: { intentions: { coverage: 'complete' } },
+    })
+  }
+})
+
+it('keeps declared TSW target coverage complete with a partial external blocker', async () => {
+  const f = await fixture('10639', true)
+  const { sources } = await f.connect()
+  const issue = f.make('60101', 'TSW-101', '10639', {
+    status: { name: 'Waiting For' },
+    [config.fields.blockerType]: { value: 'Event' },
+    [config.fields.blockerTarget]: 'deployment:complete',
+    [config.fields.blockerCondition]: null,
+  })
+  f.issues.set(issue.id, issue)
+  expect(await sources.jiraWork!.readTswTargets([issue.key])).toMatchObject({
+    coverage: 'complete', data: { hasMore: false, cards: [{ source: { displayKey: issue.key } }] },
+  })
 })
 
 const mergeSelection = { operation_id: '39f71a89-d20e-4846-bd37-590d69f25348', targets: Array.from({ length: 10 }, (_, i) => ({
