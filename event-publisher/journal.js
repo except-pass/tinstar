@@ -3,7 +3,7 @@ import { closeSync, lstatSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { entityId, fleetCommand, prLinkSource, withPullRequests } from './firstmate.js'
-import { compareReleaseVersions, pendingTagEvidence, tagRepository, tagSource } from './releaseTags.js'
+import { compareReleaseVersions, pendingTagEvidence, releaseStateSource, tagRepository, tagSource } from './releaseTags.js'
 import { migrationSource, migrationSourceId } from './routing.js'
 
 const insertEvent = 'INSERT INTO events (event_id, source_id, subject_type, subject_id, envelope) VALUES (?, ?, ?, ?, ?)'
@@ -96,6 +96,9 @@ CREATE TABLE IF NOT EXISTS release_tag_evidence (
   event_id TEXT PRIMARY KEY REFERENCES events(event_id),
   next_attempt_at TEXT NOT NULL,
   detail TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS release_tag_conflicts (
+  candidate TEXT PRIMARY KEY
 );
 CREATE TABLE IF NOT EXISTS jetstream_relays (
   name TEXT PRIMARY KEY,
@@ -191,7 +194,19 @@ function openJournal(path, readOnly) {
     db.exec('PRAGMA busy_timeout = 5000')
     if (!readOnly) {
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL')
+      db.exec('BEGIN IMMEDIATE')
+      const hadConflicts = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'release_tag_conflicts'").get()
       db.exec(schema)
+      if (!hadConflicts) {
+        db.prepare(`
+          INSERT INTO release_tag_conflicts (candidate)
+          SELECT json_extract(fields, '$.tag') || '/' || json_extract(fields, '$.sha')
+          FROM entities
+          WHERE source_id = ? AND json_extract(fields, '$.missing') < 2
+            AND EXISTS (SELECT 1 FROM sources WHERE source_id = ? AND health = 'unavailable')
+        `).run(tagSource.source_id, releaseStateSource.source_id)
+      }
+      db.exec('COMMIT')
     }
   } catch (error) {
     db.close()
@@ -475,6 +490,26 @@ export class Journal {
       WHERE source_id = ? AND json_extract(fields, '$.missing') < 2
     `).all(tagSource.source_id).map(row => JSON.parse(row.fields))
       .sort((a, b) => compareReleaseVersions(b.tag, a.tag))[0]
+  }
+
+  hasReleaseTagConflict(candidate) {
+    return !!this.db.prepare('SELECT 1 FROM release_tag_conflicts WHERE candidate = ?').get(candidate)
+  }
+
+  markReleaseTagConflict(candidate, beforeCommit) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.prepare('INSERT OR IGNORE INTO release_tag_conflicts (candidate) VALUES (?)').run(candidate)
+      beforeCommit()
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  clearReleaseTagConflict(candidate) {
+    this.db.prepare('DELETE FROM release_tag_conflicts WHERE candidate = ?').run(candidate)
   }
 
   nextReleaseTagEvidence(now) {

@@ -234,6 +234,11 @@ describe('progressive Releases display', () => {
     expect(result.releases.filter(release => release.kind === 'production').map(release => release.version)).toEqual(['v1.24.0', 'v1.22.0', 'v1.21.0', 'v1.20.0', 'v1.18.0', 'v1.15.0', 'v1.9.0'])
     const older = result.releases.find(release => release.version === 'v1.15.0')!
     expect(older.github!.runsStatus).toBe('unknown')
+    const machine = await reader.getCatalog(data())
+    expect(machine.status).toBe('partial')
+    expect(machine.releases[0]).toMatchObject({
+      version: 'v1.24.0', sourceSha: tags[2]!.commit.sha, tagFreshness: 'fresh',
+    })
     expect(older.membership.status).toBe('pending')
     const olderSha = tags.find(tag => tag.name === older.version)!.commit.sha
     expect(read.mock.calls.filter(([path]) => path.includes('/actions/runs?'))).toHaveLength(5)

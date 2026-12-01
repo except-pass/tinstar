@@ -103,6 +103,7 @@ function releaseEvidence(data, target) {
 }
 
 const releaseId = `release:${tagRepository}:prod`
+const releaseTagConflictReason = 'release catalog conflicts with the latest tag inventory'
 
 function recordReleaseState(journal, { startedAt, observedAt, latest, reason }, options) {
   const state = latest && { tag: latest.tag, revision: latest.sha, status: 'tagged' }
@@ -118,7 +119,6 @@ function recordReleaseState(journal, { startedAt, observedAt, latest, reason }, 
 
 export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fetch, now = () => new Date(), publishState = false } = {}) {
   let pages = []
-  const unresolvedConflicts = new Set()
   async function readRelease(tag, signal, awaitCatalog = false, refreshCatalog = false) {
     try {
       const url = new URL(releasesEndpoint)
@@ -157,40 +157,50 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     }
     if (signal?.aborted) return
     const inventoryAt = now().toISOString()
-    let latest = null, invalidated = false
+    let latest = null, candidateKey, disputed, stateAt
     const accepted = journal.recordReleaseTags({ startedAt, observedAt: inventoryAt, tags, reason },
       publishState ? candidate => {
         latest = candidate?.missing === 0 ? candidate : null
+        candidateKey = latest && `${latest.tag}/${latest.sha}`
+        disputed = candidateKey && journal.hasReleaseTagConflict(candidateKey)
         const prior = journal.providerFields(releaseStateSource.source_id, releaseId)?.state
         const sameTag = latest && prior?.tag === latest.tag && prior.revision === latest.sha
-        if (latest && (!prior || sameTag && prior.status === 'tagged')) return
-        const why = reason ?? (!latest ? candidate ? 'highest version tag is unconfirmed missing' :
+        if (!disputed && latest && (!prior || sameTag && prior.status === 'tagged')) return
+        const why = disputed ? releaseTagConflictReason : reason ?? (!latest ? candidate ? 'highest version tag is unconfirmed missing' :
           'no current release version could be verified' : sameTag ?
           'exact release publication revision is unverified' : 'latest version tag changed')
         recordReleaseState(journal, { startedAt: inventoryAt, observedAt: inventoryAt, latest: null, reason: why }, { inTransaction: true })
-        invalidated = true
+        stateAt = inventoryAt
       } : undefined)
     const target = journal.nextReleaseTagEvidence(now().toISOString())
     let healthy = accepted && !publishState
     if (latest) {
-      const candidate = `${latest.tag}/${latest.sha}`
+      const nextStateAt = () => new Date(Math.max(now().getTime(),
+        stateAt ? Date.parse(stateAt) + 1 : Date.parse(inventoryAt))).toISOString()
       let data = await readRelease(latest.tag, signal, true)
       if (signal?.aborted) return
       if (conflictsWithInventory(data, latest)) {
-        unresolvedConflicts.add(candidate)
+        if (!disputed) {
+          const observedAt = nextStateAt()
+          journal.markReleaseTagConflict(candidateKey, () => recordReleaseState(journal, {
+            startedAt: stateAt ?? inventoryAt, observedAt, latest: null, reason: releaseTagConflictReason,
+          }, { inTransaction: true }))
+          stateAt = observedAt
+          disputed = true
+        }
         if (Date.parse(data.releaseSource.observedAt) < Date.parse(inventoryAt)) {
           data = await readRelease(latest.tag, signal, true, true)
         }
       }
       if (signal?.aborted) return
-      if (['fresh', 'partial'].includes(data?.releaseSource?.status) &&
-          exactRelease(data, latest) && !conflictsWithInventory(data, latest)) {
-        unresolvedConflicts.delete(candidate)
+      if (disputed && exactRelease(data, latest)?.tagFreshness === 'fresh' &&
+          !conflictsWithInventory(data, latest)) {
+        journal.clearReleaseTagConflict(candidateKey)
+        disputed = false
       }
-      const catalogConflict = unresolvedConflicts.has(candidate)
-      const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()
-      healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest: catalogConflict ? null : latest,
-        reason: catalogConflict ? 'release catalog conflicts with the latest tag inventory' : null })
+      if (!disputed) {
+        healthy = recordReleaseState(journal, { startedAt: stateAt ?? inventoryAt, observedAt: nextStateAt(), latest })
+      }
     }
     if (!target) return healthy
     return finishEvidence(target, await readRelease(target.tag, signal), signal, journal, healthy)

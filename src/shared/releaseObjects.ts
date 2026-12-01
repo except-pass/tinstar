@@ -24,6 +24,7 @@ export interface ReleaseContainment {
 export interface ReleaseObject {
   github?: NativeReleaseEvidence
   id: string; repository: string; version: string; sourceSha: string | null
+  tagFreshness?: 'fresh'
   kind: 'candidate' | 'draft' | 'production'
   candidateId: string | null; planId: string | null; executionId: string | null
   scope: string[]; targets: ReleaseTarget[]

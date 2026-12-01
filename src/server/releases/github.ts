@@ -192,7 +192,13 @@ export class GithubReleaseReader {
         warnings: [...retained.warnings, 'GitHub version tags unavailable; showing the last known tag catalog.'] })
     }
     const { publish } = this.catalogProjection(catalog)
-    return this.project(data, publish())
+    const projection = publish()
+    const [tagRead] = catalog.inputs
+    if (projection.status !== 'unknown' && tagRead.status === 'fulfilled' && tagRead.value.complete) {
+      projection.releases = projection.releases.map(release =>
+        version(release.version) ? { ...release, tagFreshness: 'fresh' as const } : release)
+    }
+    return this.project(data, projection)
   }
 
   private catalogProjection({ inputs: [tagRead, recordRead, mainRead], observedAt, ranges }: NonNullable<GithubReleaseReader['catalog']>) {

@@ -95,14 +95,17 @@ describe('GitHub-native releases', () => {
     }, () => clock)
     const original = await reader.getCatalog(data())
     expect(original.releases[0]!.version).toBe('v1.24.0')
+    expect(original.releases[0]!.tagFreshness).toBe('fresh')
     clock += 1_000
     unavailable = true
     expect(await reader.getCatalog(data(), true)).toMatchObject({ status: 'partial', observedAt: original.observedAt })
     expect((await reader.getCatalog(data())).releases[0]!.version).toBe('v1.24.0')
+    expect((await reader.getCatalog(data())).releases[0]!.tagFreshness).toBeUndefined()
     clock += 120_000
     unavailable = false
     tags = [{ name: 'v1.22.0', commit: {} }]
     expect(await reader.getCatalog(data())).toMatchObject({ status: 'partial', observedAt: original.observedAt })
+    expect((await reader.getCatalog(data())).releases[0]!.tagFreshness).toBeUndefined()
     const readsAfterFailure = tagReads
     clock += 1_000
     for (let i = 0; i < 2; i++) {
