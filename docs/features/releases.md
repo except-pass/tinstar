@@ -58,6 +58,10 @@ shared GitHub catalog when it needs refreshing. This path returns catalog
 identities and native publication records without waiting for Actions or
 membership enrichment. Check `releaseSource.status` and
 `releaseSource.observedAt` before using catalog evidence.
+Machine catalog rows for version tags carry `tagFreshness: 'fresh'` when backed
+by a complete tag inventory read. Overall status can still be partial due to
+other evidence gaps, such as missing Actions coverage. Retained fallback rows
+and rows from an inventory truncated at the pagination limit omit this field.
 If version tags cannot be read or parsed, this path can return the last usable
 tag catalog with partial status and its original observation time. A loopback
 publisher request without an Origin or Tailscale login can add

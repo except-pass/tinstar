@@ -84,11 +84,15 @@ with status `tagged`. A higher tag supersedes the previous tag. A move or an
 unconfirmed missing tag invalidates the preceding state as soon as the
 coordinator receives the observation or the cached state expires.
 A catalog that reports a higher version or a different SHA for the same
-version makes the release state unknown. The publisher refreshes an older
+version disputes the tag and SHA from the inventory. The publisher journals
+the dispute and unknown release state before refreshing an older
 [machine catalog read](../docs/features/releases.md#github-native-source-and-evidence-boundaries)
-when it conflicts with the tag inventory.
-Within the running observer, that tag and SHA stay unknown until a usable,
-nonconflicting catalog confirms the pair.
+that conflicts with the inventory. The dispute survives publisher restarts and
+keeps the pair ineligible until a nonconflicting catalog row confirms the exact
+tag and SHA with `tagFreshness: 'fresh'`.
+When a writable journal first creates the dispute table, it seeds disputes for
+retained tag candidates if the legacy release source was unavailable for any
+reason.
 The Releases API exposes the editable release body and the current tag SHA.
 Exact publication remains unverified because the read path lacks a binding
 recorded at publication. The publisher reports partial coverage and emits
