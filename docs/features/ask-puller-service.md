@@ -110,6 +110,15 @@ minimum is an explicit retirement; additive changes must keep the 6.0.0 CI
 fixture passing. Conversation responses keep their existing shape and carry
 the version headers.
 
+`GET /api/ask/bridge/health` uses the bridge bearer, rejects browser Origins
+and remains available regardless of puller version. It returns the server's
+`started_at`, the most recent ordinary work poll in `last_poll_at`, the most
+recent version rejection in `last_upgrade_rejected_at`, and
+`last_puller_version` from the latest recorded poll or rejection. Partitioned
+requests and requests marked `X-Tinstar-Synthetic-Check: 1` do not update those
+observations. The server retains the last observations across restarts in
+`ask-bridge-health.json` under its config root when persistence succeeds.
+
 Starting with 6.0.1, each eligible LaunchAgent pass uses its existing lock,
 credential and deadline to GET `/api/ask/bridge/puller` before reconciling. The
 endpoint requires the same bridge bearer, rejects browser Origins, and remains

@@ -247,9 +247,8 @@ export class AskApi {
       }
       if (path === '/api/ask/requests' && req.method === 'POST') {
         const input = askCreateSchema.parse(await readBody(req))
-        // A smoke still traverses owner authentication and the normal create/ingest
-        // path, but cannot be picked up by the installed Mac puller. The random
-        // partition also lets a lost create response be cleaned up safely.
+        // The random partition permits cleanup after a lost create response.
+        // Only explicit watchdog probes can reach a probe-capable puller.
         if ((input.synthetic_id || input.deliver_via_bridge) && (!input.synthetic_id || !secretEquals(String(req.headers.authorization ?? ''), `Bearer ${settings.bridgeToken}`) || input.follow_up_to)) return fail(res, 'FORBIDDEN', 'Synthetic Ask requires bridge authorization and a new conversation', { headers })
         // A retry remains valid if its card was removed since capture.
         const existing = (await this.store.list(login, input.synthetic_id)).find(row => row.client_key === input.client_key)

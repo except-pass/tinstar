@@ -235,7 +235,8 @@ or obtain an explicit safe test plan through Firstmate.
 2. For a real overdue eligible appointment, capture the exact original property
    with timezone, Status/Owner/Waiting For, canonical worker tuple, observation
    timestamps/freshness, last relevant checkpoint and a before screenshot.
-3. Let the deployed service's existing refresh tick run. Capture store key,
+3. Confirm [offer delivery](#delivery-and-persistence) is enabled for the proof,
+   then let the deployed service's existing refresh tick run. Capture store key,
    original request UUID/body, offered time, inbox request ID, durable note ID
    and announcement result. Verify one system note, no owner Ask/approval or
    direct worker dispatch. For B the prompt names the dependency. For C record
