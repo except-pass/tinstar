@@ -34,9 +34,6 @@ PASS_ALERT_RESERVE_SECONDS = 30.0
 SERVICE_TIMEOUT_SECONDS = 240.0
 WORKER_INCIDENT_TYPES = ("worker_blocked", "worker_failed", "worker_stalled", "orphan_worker")
 DEFAULT_MAX_PAGES = 50
-PLUMBING_PAGE_CHECKS = frozenset({
-    "discuss_delivery", "jira_watcher", "clawson_pickup", "mate_connectivity", "ci_provider_capacity",
-})
 
 
 _SECRET_PATTERNS = [
@@ -1503,7 +1500,7 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
         rc, out, err = cmd_fn(quota_cmd, timeout=remaining_timeout(timeout, deadline))
         if rc != 0:
             results.append(finding(
-                "ci_provider:quota_read",
+                "ci_provider:quota",
                 "unknown",
                 f"quota-axi command failed (exit {rc})",
                 check=check,
@@ -1543,11 +1540,18 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
                 unknown_providers.update(tracked_names.difference(available, exhausted))
                 if not available and not exhausted and not unknown_providers:
                     results.append(finding("ci_provider:quota", "unknown", "No configured quota providers reported", check=check))
-                elif not available:
+                elif not available and unknown_providers:
                     results.append(finding(
-                        "ci_provider:quota_unknown",
+                        "ci_provider:quota",
                         "unknown",
                         f"No confirmed available quota provider (exhausted={sorted(exhausted)}, unknown={sorted(unknown_providers)})",
+                        check=check,
+                    ))
+                elif not available:
+                    results.append(finding(
+                        "ci_provider:quota",
+                        "fail",
+                        f"Provider capacity exhausted (exhausted={sorted(exhausted)})",
                         check=check,
                     ))
                 else:
@@ -1558,7 +1562,7 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
                         check=check,
                     ))
             except ValueError as exc:
-                results.append(finding("ci_provider:quota_read", "unknown", f"quota-axi output unreadable: {exc}", check=check))
+                results.append(finding("ci_provider:quota", "unknown", f"quota-axi output unreadable: {exc}", check=check))
 
     # 2. AWS CI pool queue depth & lease state.
     hosts_cmd = cfg.get("ci_pool_hosts_command")
@@ -1811,14 +1815,10 @@ def evaluate_once(
         all_findings.extend(findings)
 
     alert_cfg = config.get("alert") or {}
-    configured_page_checks = alert_cfg.get("page_checks")
-    page_checks = (PLUMBING_PAGE_CHECKS if configured_page_checks is None
-                   else PLUMBING_PAGE_CHECKS.intersection(configured_page_checks))
     operator_command = alert_cfg.get("operator_command")
     operator_alert_cfg = {
         "command": operator_command,
         "severity": "warning",
-        "quote_remote_args": alert_cfg.get("quote_remote_args"),
         "timeout_seconds": alert_cfg.get("timeout_seconds", 30),
     }
     active_findings = [f for f in all_findings if f["status"] in ("fail", "warn")]
@@ -1837,7 +1837,17 @@ def evaluate_once(
 
     # Use the shared delivery budget for eligible owner pages first.
     def should_page(f: dict) -> bool:
-        return f["status"] == "fail" and f["check"] in page_checks
+        return f["status"] == "fail" and (
+            f["check"] in ("discuss_delivery", "jira_watcher", "mate_connectivity", "ci_provider_capacity")
+            or f["key"] in (
+                "clawson_pickup:config",
+                "clawson_pickup:tunnel_readyz",
+                "clawson_pickup:credential",
+                "clawson_pickup:mcp",
+                "clawson_pickup:freshness",
+                "card_reconciliation:search_work",
+            )
+        )
 
     for f in sorted(active_findings, key=should_page, reverse=True):
         page_owner = should_page(f)

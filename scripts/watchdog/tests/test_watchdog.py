@@ -474,7 +474,6 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
                 )
 
             state["incidents"]["hidden_request_wait:c-okci"]["alerted_at"] = now
-            cfg["alert"]["page_checks"] = ["card_worker_reconciliation"]
             cfg["alert"]["operator_command"] = ["operator"]
             evaluate(now + 1300, dry_run_alert=True)
             command.assert_not_called()
@@ -580,14 +579,20 @@ class CiProviderCapacityTests(unittest.TestCase):
         self.assertTrue(any(f["key"] == "ci_capacity:no_eligible_hosts:req-3" and f["status"] == "fail" for f in res_incompat))
 
         res_empty = wd.check_ci_provider_capacity(cfg, now, cmd_fn=lambda cmd, timeout=20: (0, quota_empty if cmd == ["quota"] else hosts_single if cmd == ["hosts"] else json.dumps({"Items": []}), ""))
-        self.assertFalse(any(f["status"] == "fail" for f in res_empty))
-        self.assertTrue(any(f["key"] == "ci_provider:quota_unknown" and "exhausted=['codex']" in f["summary"] for f in res_empty))
+        self.assertEqual([(f["key"], f["status"]) for f in res_empty if f["key"] == "ci_provider:quota"],
+                         [("ci_provider:quota", "fail")])
         quota_stale = quota_empty.replace('"fresh"', '"stale"')
         result = wd.check_ci_provider_capacity(
             {"quota_command": ["quota"], "quota_providers": ["claude", "codex"]}, now,
             cmd_fn=lambda cmd, timeout=20: (0, quota_stale, ""),
         )
+        self.assertEqual(result[0]["status"], "unknown")
         self.assertIn("exhausted=[], unknown=['claude', 'codex']", result[0]["summary"])
+        result = wd.check_ci_provider_capacity(
+            {"quota_command": ["quota"], "quota_providers": ["claude", "codex"]}, now,
+            cmd_fn=lambda cmd, timeout=20: (0, quota_empty, ""),
+        )
+        self.assertEqual((result[0]["key"], result[0]["status"]), ("ci_provider:quota", "unknown"))
 
 
 class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
@@ -734,31 +739,42 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
             wd.send_alert({"command": ["primary"], "fallback_command": ["fallback"]}, "sub", "body", deadline=10)
         self.assertEqual(command.call_count, 1)
 
-    def test_page_allowlist_can_route_a_plumbing_failure_to_the_operator(self):
+    def test_pickup_card_routes_to_operator_and_reconciliation_outage_pages_once(self):
         now = 1_796_084_000.0
         cfg = {
-            "alert": {"page_checks": [], "command": ["page"], "fallback_command": ["fallback"],
-                      "operator_command": ["operator"]},
-            "checks": {"jira_watcher": {"sources_command": ["sources"]}},
+            "alert": {"command": ["page"], "fallback_command": ["fallback"],
+                      "operator_command": ["operator"], "quote_remote_args": True},
+            "checks": {
+                "clawson_pickup": {"mcp_url": "http://pickup/mcp", "owner": "mate-a"},
+                "card_worker_reconciliation": {"mcp_url": "http://reconciliation/mcp"},
+            },
         }
         state = {}
+        card = make_card("queued", "WORK-1", "Queued", last_edited_time=wd.iso_utc(now - 3600))
 
-        with patch.object(wd, "run_cmd", side_effect=[(1, "", "unavailable"), (0, "", "")]) as command:
-            for at in (now, now + 1200, now + 1201):
-                result = wd.evaluate_once(cfg, state, at, cmd_fn=lambda *a, **k: (1, "", "unavailable"))
-                self.assertEqual(result["alerts_sent"], [])
-                self.assertEqual([f["key"] for f in result["routed_findings"]], ["jira_watcher:sources"])
-            self.assertEqual([call.args[0][0] for call in command.call_args_list], ["operator", "operator"])
+        def evaluate(at):
+            def mcp(url, *args, **kwargs):
+                if url == "http://reconciliation/mcp":
+                    return 503, {}
+                return 200, {"coverage": make_coverage(at), "records": [card], "total": 1,
+                             "workers": [], "worker_total": 0, "next_offset": None}
 
-        cfg["alert"]["page_checks"] = ["jira_watcher"]
-        state.clear()
+            return wd.evaluate_once(cfg, state, at, mcp_fn=mcp, token_fn=lambda _: "tok")
+
+        card_key = "clawson_pickup:queued_unclaimed:queued"
+        outage_key = "card_reconciliation:search_work"
         with patch.object(wd, "run_cmd", return_value=(0, "", "")) as command:
             for at in (now, now + 1200, now + 1201):
-                result = wd.evaluate_once(cfg, state, at, cmd_fn=lambda *a, **k: (1, "", "unavailable"))
-                self.assertEqual(result["routed_findings"], [])
+                result = evaluate(at)
+                self.assertEqual([f["key"] for f in result["routed_findings"]], [card_key])
                 self.assertEqual([f["key"] for f in result["alerts_sent"]],
-                                 ["jira_watcher:sources"] if at == now + 1200 else [])
-            self.assertEqual([call.args[0][0] for call in command.call_args_list], ["page"])
+                                 [outage_key] if at == now + 1200 else [])
+            self.assertEqual([call.args[0] for call in command.call_args_list], [
+                ["operator", "--subject", f"Tin Star watchdog: clawson_pickup ({card_key})",
+                 "--severity", "warning"],
+                ["page", "--subject", f"'Tin Star watchdog: card_worker_reconciliation ({outage_key})'",
+                 "--severity", "page"],
+            ])
 
     def test_alert_fallback_when_primary_fails(self):
         calls = []
