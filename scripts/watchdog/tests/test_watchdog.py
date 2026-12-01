@@ -232,7 +232,7 @@ class PickupTests(unittest.TestCase):
             ),
             token_fn=lambda _: "tok",
         )
-        self.assertEqual([f["status"] for f in res], ["ok", "ok"])
+        self.assertEqual([f["status"] for f in res], ["ok", "ok", "ok"])
 
 
 class MateAndSharedWriteAccessTests(unittest.TestCase):
@@ -437,7 +437,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         }))
         self.assertEqual(set(state["incidents"]), keep)
 
-    def test_waiting_for_missing_checkin_warns_without_paging(self):
+    def test_card_findings_route_without_paging_even_after_persistence(self):
         now = 1_796_084_000.0
         cov = make_coverage(now)
         records = [
@@ -446,6 +446,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         ]
         cfg = {
             "persistence_seconds": 900,
+            "alert": {"command": ["page"], "fallback_command": ["fallback"]},
             "checks": {
                 "card_worker_reconciliation": {
                     "enabled": True,
@@ -455,13 +456,40 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             },
         }
         state = {}
-        ev0 = wd.evaluate_once(cfg, state, now, mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": records, "total": len(records), "workers": [], "worker_total": 0, "next_offset": None}), token_fn=lambda _: "tok", dry_run_alert=True)
-        ev20 = wd.evaluate_once(cfg, state, now + 1200, mcp_fn=lambda *a, **k: (200, {"coverage": cov, "records": records, "total": len(records), "workers": [], "worker_total": 0, "next_offset": None}), token_fn=lambda _: "tok", dry_run_alert=True)
-        warns = [f for f in ev0["findings"] if f["status"] == "warn"]
-        self.assertEqual([w["key"] for w in warns], ["waiting_no_checkin:c-noci"])
-        self.assertIn("Waiting For with no check-in date", warns[0]["summary"])
-        # Hidden actor alert fired once, missing check-in warning never paged.
-        self.assertEqual([a["key"] for a in ev20["alerts_sent"]], ["hidden_request_wait:c-okci"])
+
+        def evaluate(at, **kwargs):
+            payload = {"coverage": cov, "records": records, "total": len(records),
+                       "workers": [], "worker_total": 0, "next_offset": None}
+            return wd.evaluate_once(cfg, state, at, mcp_fn=lambda *a, **k: (200, payload),
+                                    token_fn=lambda _: "tok", **kwargs)
+
+        with patch.object(wd, "run_cmd", return_value=(0, "", "")) as command:
+            results = [evaluate(now), evaluate(now + 1200)]
+            command.assert_not_called()
+            for result in results:
+                self.assertEqual(result["alerts_sent"], [])
+                self.assertEqual(
+                    {entry["key"]: entry["first_seen"] for entry in result["routed_findings"]},
+                    {key: wd.iso_utc(now) for key in ("waiting_no_checkin:c-noci", "hidden_request_wait:c-okci")},
+                )
+
+            state["incidents"]["hidden_request_wait:c-okci"]["alerted_at"] = now
+            cfg["alert"]["operator_command"] = ["operator"]
+            evaluate(now + 1300, dry_run_alert=True)
+            command.assert_not_called()
+            result = evaluate(now + 1301)
+            for entry in result["routed_findings"]:
+                self.assertEqual(set(entry), {"key", "first_seen", "operator_delivery"})
+                self.assertTrue(entry["operator_delivery"]["sent"])
+            self.assertEqual([call.args[0][0] for call in command.call_args_list], ["operator", "operator"])
+            evaluate(now + 1302)
+            self.assertEqual(command.call_count, 2)
+            resolved = records.copy()
+            records.clear()
+            evaluate(now + 1303)
+            records.extend(resolved)
+            evaluate(now + 1304)
+            self.assertEqual([call.args[0][0] for call in command.call_args_list], ["operator"] * 4)
 
     def test_acceptance_6_no_false_alerts_on_idle_long_running_waiting_or_unknown(self):
         now = 1_796_084_000.0
@@ -469,7 +497,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         worker = make_worker("w-long", "t-long", links=[claim], activity="waiting", last_state="paused",
                              cur_state="unknown", last_note="waiting for build until 01:00Z", age_seconds=1800)
         records = [
-            make_card("idle1", "WORK-10", "Backlog"),
+            make_card("idle1", "WORK-10", "Backlog", open_decisions="D1"),
             make_card("idle2", "WORK-11", "To Do"),
             make_card("idle3", "WORK-12", "Queued"),
             make_card("long1", "WORK-13", "In Progress", synthetic=False, workers=[worker], links=[claim]),
@@ -528,6 +556,7 @@ class CiProviderCapacityTests(unittest.TestCase):
             {"provider": "codex", "state": {"status": "fresh", "stale": False}, "quotaSemantics": {"effectiveAvailability": [{"scope": "all_models", "status": "known", "effectivePercentRemaining": 77}]}},
         ]})
         quota_empty = json.dumps({"providers": [
+            {"provider": "cursor", "notSetUp": True, "state": {"status": "fresh"}, "windows": []},
             {"provider": "codex", "state": {"status": "fresh", "stale": False}, "quotaSemantics": {"effectiveAvailability": [{"scope": "all_models", "status": "known", "effectivePercentRemaining": 0}]}},
         ]})
 
@@ -554,14 +583,20 @@ class CiProviderCapacityTests(unittest.TestCase):
         self.assertTrue(any(f["key"] == "ci_capacity:no_eligible_hosts:req-3" and f["status"] == "fail" for f in res_incompat))
 
         res_empty = wd.check_ci_provider_capacity(cfg, now, cmd_fn=lambda cmd, timeout=20: (0, quota_empty if cmd == ["quota"] else hosts_single if cmd == ["hosts"] else json.dumps({"Items": []}), ""))
-        self.assertFalse(any(f["status"] == "fail" for f in res_empty))
-        self.assertTrue(any(f["key"] == "ci_provider:quota_unknown" and "exhausted=['codex']" in f["summary"] for f in res_empty))
+        self.assertEqual([(f["key"], f["status"]) for f in res_empty if f["key"] == "ci_provider:quota"],
+                         [("ci_provider:quota", "fail")])
         quota_stale = quota_empty.replace('"fresh"', '"stale"')
         result = wd.check_ci_provider_capacity(
             {"quota_command": ["quota"], "quota_providers": ["claude", "codex"]}, now,
             cmd_fn=lambda cmd, timeout=20: (0, quota_stale, ""),
         )
+        self.assertEqual(result[0]["status"], "unknown")
         self.assertIn("exhausted=[], unknown=['claude', 'codex']", result[0]["summary"])
+        result = wd.check_ci_provider_capacity(
+            {"quota_command": ["quota"], "quota_providers": ["cursor", "codex"]}, now,
+            cmd_fn=lambda cmd, timeout=20: (0, quota_empty, ""),
+        )
+        self.assertEqual((result[0]["key"], result[0]["status"]), ("ci_provider:quota", "unknown"))
 
 
 class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
@@ -654,7 +689,8 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
 
                 wd.evaluate_once({"checks": {check: settings}}, state, now, http_fn=lambda *a, **k: (http_status, {}),
                                  mcp_fn=lambda *a, **k: (503, {}), token_fn=no_credential, dry_run_alert=True)
-                self.assertEqual(set(state["incidents"]), {dependency, downstream})
+                self.assertEqual(len(state["incidents"]), 2)
+                self.assertNotIn("unrelated", state["incidents"])
                 self.assertEqual(state["incidents"][downstream], prior)
 
     def test_pass_budget_defers_additional_pages_and_alerts(self):
@@ -707,6 +743,84 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
             command.side_effect = fail_primary
             wd.send_alert({"command": ["primary"], "fallback_command": ["fallback"]}, "sub", "body", deadline=10)
         self.assertEqual(command.call_count, 1)
+
+    def test_pickup_card_routes_to_operator_and_reconciliation_outage_pages_once(self):
+        now = 1_796_084_000.0
+        cfg = {
+            "alert": {"command": ["page"], "fallback_command": ["fallback"],
+                      "operator_command": ["operator"], "quote_remote_args": True},
+            "checks": {
+                "clawson_pickup": {"mcp_url": "http://pickup/mcp", "owner": "mate-a"},
+                "card_worker_reconciliation": {"mcp_url": "http://reconciliation/mcp"},
+            },
+        }
+        state = {}
+        card = make_card("queued", "WORK-1", "Queued", last_edited_time=wd.iso_utc(now - 3600))
+
+        def evaluate(at):
+            def mcp(url, *args, **kwargs):
+                if url == "http://reconciliation/mcp":
+                    return 503, {}
+                return 200, {"coverage": make_coverage(at), "records": [card], "total": 1,
+                             "workers": [], "worker_total": 0, "next_offset": None}
+
+            return wd.evaluate_once(cfg, state, at, mcp_fn=mcp, token_fn=lambda _: "tok")
+
+        card_key = "clawson_pickup:queued_unclaimed:queued"
+        outage_key = "card_reconciliation:search_work"
+        with patch.object(wd, "run_cmd", return_value=(0, "", "")) as command:
+            for at in (now, now + 1200, now + 1201):
+                result = evaluate(at)
+                self.assertEqual([f["key"] for f in result["routed_findings"]], [card_key])
+                self.assertEqual([f["key"] for f in result["alerts_sent"]],
+                                 [outage_key] if at == now + 1200 else [])
+            self.assertEqual([call.args[0] for call in command.call_args_list], [
+                ["operator", "--subject", f"Tin Star watchdog: clawson_pickup ({card_key})",
+                 "--severity", "warning"],
+                ["page", "--subject", f"'Tin Star watchdog: card_worker_reconciliation ({outage_key})'",
+                 "--severity", "page"],
+            ])
+
+    def test_search_outages_deduplicate_by_endpoint_across_checks(self):
+        now = 1_796_084_000.0
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                pickup_url = "http://pickup/mcp"
+                reconciliation_url = pickup_url if shared else "http://reconciliation/mcp"
+                pickup = {"owner": "mate-a", "mcp_url": pickup_url}
+                checks = {"clawson_pickup": pickup,
+                          "card_worker_reconciliation": {"mcp_url": reconciliation_url}}
+                cfg = {"checks": checks, "alert": {"command": ["page"]}}
+                state = {}
+
+                def evaluate(at, mcp_fn=lambda *a, **k: (503, {})):
+                    return wd.evaluate_once(cfg, state, at, mcp_fn=mcp_fn, token_fn=lambda _: "tok")
+
+                with patch.object(wd, "run_cmd", return_value=(0, "", "")) as command:
+                    self.assertEqual(evaluate(now)["alerts_sent"], [])
+                    result = evaluate(now + 900)
+                    expected = 1 if shared else 2
+                    self.assertEqual(result["active_incident_count"], expected)
+                    self.assertEqual(len(result["alerts_sent"]), expected)
+
+                    pickup["enabled"] = False
+                    self.assertEqual(evaluate(now + 901)["alerts_sent"], [])
+                    self.assertEqual(command.call_count, expected)
+
+                    def search_with_unknown_coverage(*args, **kwargs):
+                        coverage = make_coverage(now + 902, status="unknown", coverage="unknown")
+                        return 200, {"coverage": coverage, "records": [], "total": 0,
+                                     "workers": [], "worker_total": 0, "next_offset": None}
+
+                    pickup["enabled"] = shared
+                    result = evaluate(now + 902, search_with_unknown_coverage)
+                    self.assertEqual(result["active_incident_count"], 0)
+                    self.assertIn(("card_reconciliation:unknown_coverage", "unknown"),
+                                  [(f["key"], f["status"]) for f in result["findings"]])
+                    pickup["enabled"] = False
+                    self.assertEqual(evaluate(now + 903)["alerts_sent"], [])
+                    self.assertEqual(len(evaluate(now + 1803)["alerts_sent"]), 1)
+                    self.assertEqual(command.call_count, expected + 1)
 
     def test_alert_fallback_when_primary_fails(self):
         calls = []

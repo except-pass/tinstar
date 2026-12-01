@@ -12,6 +12,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -295,7 +296,7 @@ def finding(
     return {
         "key": incident_key,
         "check": check,
-        "status": status,  # "ok" | "fail" | "unknown"
+        "status": status,  # "ok" | "fail" | "warn" | "unknown"
         "summary": summary,
         "evidence": redact_text(evidence),
         "recoverable": recoverable,
@@ -855,6 +856,8 @@ def check_clawson_pickup(cfg: dict, now: float, *, http_fn=http_json, mcp_fn=mcp
         ))
         return results
 
+    results.append(finding("clawson_pickup:mcp", "ok", "MCP pickup search completed", check=check))
+
     intentions = (data.get("coverage") or {}).get("intentions") or {}
     obs_ts = parse_iso(intentions.get("observedAt"))
     if not _is_observation_fresh_and_complete(intentions, now=now, max_age=max_age) or obs_ts is None:
@@ -1159,10 +1162,11 @@ def check_card_worker_reconciliation(
             check=check,
         )]
 
+    search_ok = finding("card_reconciliation:search_work", "ok", "Tin Star search_work completed", check=check)
     coverage = data.get("coverage") or {}
     intentions = coverage.get("intentions") or {}
     if not _is_observation_fresh_and_complete(intentions):
-        return [finding(
+        return [search_ok, finding(
             "card_reconciliation:unknown_coverage",
             "unknown",
             f"Work source coverage is {intentions.get('status')}/{intentions.get('coverage')}; suppressing card gap alerts",
@@ -1303,13 +1307,13 @@ def check_card_worker_reconciliation(
                     evidence=f"url={card_url} owner={owner or 'unowned'}",
                 ))
 
-        # 3. Decision Questions outside Decision (including Ready for Review; only Done/Canceled excluded).
+        # 3. Decision Questions outside Decision on cards that are still in play.
         has_decision_props = any(k in props for k in ("Open Decisions", "Answered Decisions", "Decisions Error"))
         open_decisions = str((props.get("Open Decisions") or {}).get("value") or "").strip()
         answered_decisions = str((props.get("Answered Decisions") or {}).get("value") or "").strip()
         decisions_error = str((props.get("Decisions Error") or {}).get("value") or "").strip()
 
-        if status not in ("Done", "Canceled"):
+        if status not in ("Backlog", "Done", "Canceled"):
             if decisions_error in ("unreadable", "unavailable") or (card_source.get("synthetic") is False and not has_decision_props):
                 unavailable_decisions.append(str(card_key))
                 uncertain_decisions.extend(f"{kind}:{card_id}" for kind in
@@ -1443,7 +1447,7 @@ def check_card_worker_reconciliation(
             f"Card/worker reconciliation clean ({len(data.get('records') or [])} cards checked)",
             check=check,
         ))
-    return results
+    return [search_ok, *results]
 
 
 def _ddb_val(attr: dict | None):
@@ -1500,7 +1504,7 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
         rc, out, err = cmd_fn(quota_cmd, timeout=remaining_timeout(timeout, deadline))
         if rc != 0:
             results.append(finding(
-                "ci_provider:quota_read",
+                "ci_provider:quota",
                 "unknown",
                 f"quota-axi command failed (exit {rc})",
                 check=check,
@@ -1522,7 +1526,7 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
                     name = str(p.get("provider") or "").strip()
                     if not name:
                         continue
-                    if p.get("notSetUp") is True and name != "cursor":
+                    if p.get("notSetUp") is True:
                         continue
                     if tracked_names and name not in tracked_names:
                         continue
@@ -1540,11 +1544,18 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
                 unknown_providers.update(tracked_names.difference(available, exhausted))
                 if not available and not exhausted and not unknown_providers:
                     results.append(finding("ci_provider:quota", "unknown", "No configured quota providers reported", check=check))
-                elif not available:
+                elif not available and unknown_providers:
                     results.append(finding(
-                        "ci_provider:quota_unknown",
+                        "ci_provider:quota",
                         "unknown",
                         f"No confirmed available quota provider (exhausted={sorted(exhausted)}, unknown={sorted(unknown_providers)})",
+                        check=check,
+                    ))
+                elif not available:
+                    results.append(finding(
+                        "ci_provider:quota",
+                        "fail",
+                        f"Provider capacity exhausted (exhausted={sorted(exhausted)})",
                         check=check,
                     ))
                 else:
@@ -1555,7 +1566,7 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
                         check=check,
                     ))
             except ValueError as exc:
-                results.append(finding("ci_provider:quota_read", "unknown", f"quota-axi output unreadable: {exc}", check=check))
+                results.append(finding("ci_provider:quota", "unknown", f"quota-axi output unreadable: {exc}", check=check))
 
     # 2. AWS CI pool queue depth & lease state.
     hosts_cmd = cfg.get("ci_pool_hosts_command")
@@ -1807,24 +1818,77 @@ def evaluate_once(
             findings = after
         all_findings.extend(findings)
 
+    alert_cfg = config.get("alert") or {}
+    operator_command = alert_cfg.get("operator_command")
+    operator_alert_cfg = {
+        "command": operator_command,
+        "severity": "warning",
+        "timeout_seconds": alert_cfg.get("timeout_seconds", 30),
+    }
     incidents = state.setdefault("incidents", {})
-    active_keys = {f["key"] for f in all_findings if f["status"] == "fail"}
+    incident_keys: dict[str, str] = {}
+    incident_scopes: dict[str, list[tuple[str, str]]] = {}
+    for check, probe_key in (
+        ("clawson_pickup", "clawson_pickup:mcp"),
+        ("card_worker_reconciliation", "card_reconciliation:search_work"),
+    ):
+        settings = checks_cfg.get(check) or {}
+        url = settings.get("mcp_url")
+        if not url or not settings.get("enabled", True):
+            continue
+        key = "mcp:search_work:" + sha256(str(url).encode()).hexdigest()
+        incident_keys[probe_key] = key
+        incident_scopes.setdefault(key, []).append((probe_key, check))
+        previous = incidents.pop(probe_key, None)
+        if previous is not None:
+            rec = incidents.setdefault(key, previous)
+            rec["first_seen_at"] = min(rec["first_seen_at"], previous["first_seen_at"])
+            if rec.get("alerted_at") is None:
+                rec["alerted_at"] = previous.get("alerted_at")
+
+    active_findings: dict[str, dict] = {}
+    for f in all_findings:
+        if f["status"] in ("fail", "warn"):
+            active_findings.setdefault(incident_keys.get(f["key"], f["key"]), f)
+    recovered_searches = {
+        incident_keys[f["key"]]
+        for f in all_findings
+        if f["status"] == "ok" and f["key"] in incident_keys
+    }
     unverified_findings = [f for f in all_findings if f["status"] in ("unknown", "fail")]
     for key, rec in list(incidents.items()):
         rec_check = rec.get("check") or key.split(":", 1)[0]
-        if key in active_keys or any(_unverified_covers_incident(f, key, rec_check) for f in unverified_findings):
+        scopes = incident_scopes.get(key, [(key, rec_check)])
+        if key in active_findings or (key not in recovered_searches and any(
+            _unverified_covers_incident(f, probe_key, check)
+            for probe_key, check in scopes
+            for f in unverified_findings
+        )):
             continue
         del incidents[key]
 
     alerts_sent: list[dict] = []
-    alert_cfg = config.get("alert") or {}
+    routed_findings: list[dict] = []
     responsible_owner = str(config.get("responsible_owner") or "configured-operator")
 
-    for f in all_findings:
-        if f["status"] != "fail":
-            continue
+    # Use the shared delivery budget for eligible owner pages first.
+    def should_page(f: dict) -> bool:
+        return f["status"] == "fail" and (
+            f["check"] in ("discuss_delivery", "jira_watcher", "mate_connectivity", "ci_provider_capacity")
+            or f["key"] in (
+                "clawson_pickup:config",
+                "clawson_pickup:tunnel_readyz",
+                "clawson_pickup:credential",
+                "clawson_pickup:mcp",
+                "clawson_pickup:freshness",
+                "card_reconciliation:search_work",
+            )
+        )
+
+    for incident_key, f in sorted(active_findings.items(), key=lambda entry: should_page(entry[1]), reverse=True):
+        page_owner = should_page(f)
         key = f["key"]
-        rec = incidents.get(key)
+        rec = incidents.get(incident_key)
         if not rec:
             rec = {
                 "check": f["check"],
@@ -1834,15 +1898,24 @@ def evaluate_once(
                 "summary": f["summary"],
                 "evidence": f.get("evidence", ""),
             }
-            incidents[key] = rec
+            incidents[incident_key] = rec
         else:
             rec["check"] = f["check"]
             rec["last_seen_at"] = now
             rec["summary"] = f["summary"]
             rec["evidence"] = f.get("evidence", "")
 
+        first_seen = iso_utc(float(rec["first_seen_at"]))
         age = now - float(rec["first_seen_at"])
-        if age >= persistence and rec.get("alerted_at") is None and time.monotonic() < alert_deadline:
+        routed = None
+        if not page_owner:
+            routed = {"key": key, "first_seen": first_seen}
+            routed_findings.append(routed)
+            if not operator_command:
+                continue
+
+        sent_at = "alerted_at" if page_owner else "operator_notified_at"
+        if (not page_owner or age >= persistence) and rec.get(sent_at) is None and time.monotonic() < alert_deadline:
             rec_info = recoveries.get(f["check"])
             if rec_info:
                 recovery_line = f"Recovery: {redact_text(str(rec_info['note']))} (verified_recovered={rec_info['verified_recovered']})"
@@ -1851,17 +1924,21 @@ def evaluate_once(
             subject_prefix = str(alert_cfg.get("subject_prefix") or "")
             subject = f"{subject_prefix}Tin Star watchdog: {f['check']} ({key})"
             body = "\n".join([
-                f"Failure: {f['summary']}",
+                f"{'Warning' if f['status'] == 'warn' else 'Failure'}: {f['summary']}",
                 f"Key: {key}",
                 f"Owner: {responsible_owner}",
-                f"First seen: {iso_utc(float(rec['first_seen_at']))} (persisted {int(age)}s)",
+                f"First seen: {first_seen} (persisted {int(age)}s)",
                 f"Evidence: {f.get('evidence') or 'none'}",
                 recovery_line,
             ])
-            sent, detail = send_alert(alert_cfg, subject, body, dry_run=dry_run_alert, deadline=alert_deadline)
+            delivery_cfg = alert_cfg if page_owner else operator_alert_cfg
+            sent, detail = send_alert(delivery_cfg, subject, body, dry_run=dry_run_alert, deadline=alert_deadline)
             if sent and not dry_run_alert:
-                rec["alerted_at"] = now
-            alerts_sent.append({"key": key, "sent": sent, "detail": detail, "subject": subject})
+                rec[sent_at] = now
+            if routed is None:
+                alerts_sent.append({"key": key, "sent": sent, "detail": detail, "subject": subject})
+            else:
+                routed["operator_delivery"] = {"sent": sent, "detail": detail}
 
     state["last_run_at"] = now
     state["last_run_iso"] = iso_utc(now)
@@ -1872,6 +1949,7 @@ def evaluate_once(
         "recoveries": recoveries,
         "alerts_sent": alerts_sent,
         "active_incident_count": len(incidents),
+        "routed_findings": routed_findings,
     }
 
 
