@@ -103,7 +103,7 @@ function releaseEvidence(data, target) {
 }
 
 const releaseId = `release:${tagRepository}:prod`
-export const releaseTagConflictReason = 'release catalog conflicts with the latest tag inventory'
+const releaseTagConflictReason = 'release catalog conflicts with the latest tag inventory'
 
 function recordReleaseState(journal, { startedAt, observedAt, latest, reason }, options) {
   const state = latest && { tag: latest.tag, revision: latest.sha, status: 'tagged' }

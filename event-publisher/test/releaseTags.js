@@ -520,20 +520,29 @@ test('a disputed tag stays ineligible across restart during catalog 503 until he
   equal(restartedJournal.hasReleaseTagConflict(`${tag}/${head}`), false)
 })
 
-test('opening a legacy journal preserves its outstanding release catalog dispute', async t => {
+test('a later legacy inventory failure preserves disputes for retained tags on upgrade', async t => {
   const { path } = await setup(t)
-  const tag = 'v1.0.0'
+  const tag = 'v2.0.0'
+  const earlierTag = 'v1.0.0'
   const id = `release:${tagRepository}:prod`
   const topic = 'tinstar.state.release.cmsandbox.prod'
   let now = Date.UTC(2026, 5, 1)
   const observedAt = new Date(now).toISOString()
   const legacy = new Journal(path)
   legacy.registerSources([tagSource, releaseStateSource])
-  legacy.recordReleaseTags({ startedAt: observedAt, observedAt, tags: new Map([[tag, head]]), reason: null })
+  legacy.recordReleaseTags({ startedAt: observedAt, observedAt,
+    tags: new Map([[earlierTag, old], [tag, head]]), reason: null })
   recordStatePoll(legacy, releaseStateSource, { startedAt: observedAt, observedAt, maxAgeMs: 270_000,
     reason: 'release catalog conflicts with the latest tag inventory',
     samples: [{ id, topic, state: null, evidence: {} }],
   })
+  now += 75_000
+  const failedAt = new Date(now).toISOString()
+  const reason = 'GitHub tag inventory could not be read'
+  legacy.recordReleaseTags({ startedAt: failedAt, observedAt: failedAt, reason }, () =>
+    recordStatePoll(legacy, releaseStateSource, { startedAt: failedAt, observedAt: failedAt, maxAgeMs: 270_000,
+      reason, samples: [{ id, topic, state: null, evidence: {} }],
+    }, { inTransaction: true }))
   legacy.close()
   const db = new DatabaseSync(path)
   db.exec('DROP TABLE release_tag_conflicts')
@@ -543,10 +552,11 @@ test('opening a legacy journal preserves its outstanding release catalog dispute
   t.after(() => upgraded.close())
   now += 75_000
   const observe = releaseTagObserver({ publishState: true, now: () => new Date(now),
-    reader: { sample: async () => ({ value: [[tag, head]] }) },
+    reader: { sample: async () => ({ value: [[earlierTag, old], [tag, head]] }) },
     fetchEndpoint: async () => new Response(null, { status: 503 }),
   })
   await observe(upgraded)
   equal(upgraded.events({ type: 'release' }).at(-1).stateObservation.state, null)
   equal(upgraded.hasReleaseTagConflict(`${tag}/${head}`), true)
+  equal(upgraded.hasReleaseTagConflict(`${earlierTag}/${old}`), true)
 })
