@@ -29,10 +29,11 @@ describe('authenticated real MCP transport', () => {
     try {
       const main = join(root, 'original-main'), movedMain = join(root, 'moved-main')
       const mate = join(root, 'fm-team-a'), other = join(root, 'fm-team-b')
-      const configure = (coordinator: string) => writeFile(join(root, 'config.json'), JSON.stringify({
+      const inferredMain = join(root, 'fm-main')
+      const configure = (coordinator?: string, legacyHomes = [inferredMain]) => writeFile(join(root, 'config.json'), JSON.stringify({
         mcp: { watchdogLabel: 'watchdog' },
-        firstmate: { homes: [join(root, 'fm-main')] },
-        reconciliation: { fleet: [{ home: coordinator, label: 'Main' }, { home: mate }, { home: other, label: 'Team B' }] },
+        firstmate: { homes: legacyHomes },
+        reconciliation: { fleet: [...(coordinator ? [{ home: coordinator, label: 'Main' }] : []), { home: mate }, { home: other, label: 'Team B' }] },
       }))
       await configure(main)
       let fleet = new CockpitFleet()
@@ -123,6 +124,24 @@ describe('authenticated real MCP transport', () => {
       expect(queued[0]!.request_id).not.toBe(request.request_id)
       expect(queued.map(entry => entry.body.split('\n')[1])).toEqual(['Owning home: Main', 'Owning home: Team B', 'Owning home: team-a'])
       expect(await fleet.messages()).toEqual([])
+
+      const fallback = { ...reassigned, first_seen_at: 300 }
+      await configure(undefined, [inferredMain, join(root, 'another-host', 'fm-main')])
+      expect(await deliver(fallback)).toEqual({
+        saved: false, error: 'Main coordinator home is not configured or is ambiguous', home: null,
+      })
+      expect(await readPending()).toEqual([])
+      await configure()
+      expect(await deliver(fallback)).toEqual(pending)
+      const fallbackRequest = (await readPending()).at(-1)!
+      expect(fallbackRequest.body).toContain('Owning home: main')
+      expect((await bridge({ request_id: fallbackRequest.request_id, note: {
+        ...update.note, request_id: fallbackRequest.inbox_request_id,
+      } })).status).toBe(200)
+      fleet = new CockpitFleet()
+      asks.watchdogFindings = fleet
+      expect(await deliver(fallback)).toEqual({ saved: true, error: null, home: inferredMain })
+      expect(await readPending()).toEqual(queued)
     } finally {
       vi.unstubAllEnvs()
     }

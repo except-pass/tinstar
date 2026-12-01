@@ -22,14 +22,12 @@ export interface OutboxMessage {
   sentAt?: number
 }
 
-type WatchdogReceipt = {
+type WatchdogEntry = {
   requestId: string
   home: string
   watchdogFinding: true
-  body?: string
-  noteId?: string
-}
-type OutboxEntry = OutboxMessage | WatchdogReceipt
+} & ({ body: string; noteId?: never } | { noteId: string; body?: never })
+type OutboxEntry = OutboxMessage | WatchdogEntry
 
 export type SubmitResult = { saved: boolean; error: string | null; canReceive: boolean | 'unknown' }
 export type WatchdogDelivery = { saved: boolean; error: string | null; home: string | null; pending?: true }
@@ -180,7 +178,7 @@ export class FleetOutbox {
       const messages = await this.load()
       const prior = messages.find(item => item.requestId === requestId)
       if (prior && !prior.watchdogFinding) throw new Error('Request ID belongs to a different message')
-      if (prior && prior.body === undefined) {
+      if (prior?.noteId) {
         return { saved: true, error: null, home: prior.home }
       }
       if (!home) return { saved: false, error: 'Main coordinator home is not configured or is ambiguous', home: null }
@@ -209,7 +207,7 @@ export class FleetOutbox {
   acknowledgeWatchdogFinding(home: string, update: BridgeUpdate): Promise<boolean> {
     return this.queue(async () => {
       const messages = await this.load()
-      const message = messages.find((item): item is WatchdogReceipt => item.watchdogFinding === true && item.requestId === update.request_id)
+      const message = messages.find((item): item is WatchdogEntry => item.watchdogFinding === true && item.requestId === update.request_id)
       const note = update.note
       if (!message || !note) return true // An inbox error leaves the same note pending for the next poll.
       if (note.request_id !== inboxRequestId(message.requestId) || message.noteId && message.noteId !== note.id) return false
