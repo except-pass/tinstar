@@ -816,15 +816,14 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
             wd.send_alert({"command": ["primary"], "fallback_command": ["fallback"]}, "sub", "body", deadline=10)
         self.assertEqual(command.call_count, 1)
 
-    def test_pickup_uses_inbox_and_reconciliation_outage_pages_once(self):
+    def test_pickup_delivers_only_through_reconciliation_and_outage_pages_once(self):
         now = 1_796_084_000.0
         cfg = {
             "alert": {"command": ["page"], "fallback_command": ["fallback"],
                       "operator_command": ["operator"], "quote_remote_args": True},
             "checks": {
                 "clawson_pickup": {"mcp_url": "http://pickup/mcp", "owner": "mate-a",
-                                  "caller": "watchdog", "token": {"file": "fixture"},
-                                  "owner_home_map": {"mate-a": "/srv/team-a"}},
+                                  "caller": "watchdog", "token": {"file": "fixture"}},
                 "card_worker_reconciliation": {"mcp_url": "http://reconciliation/mcp"},
             },
         }
@@ -832,12 +831,15 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
         card = make_card("queued", "WORK-1", "Queued", last_edited_time=wd.iso_utc(now - 3600))
 
         deliveries = []
+        inbox_available = False
 
         def evaluate(at):
             def mcp(url, token, method, arguments, *, caller, timeout):
                 if method == "deliver_watchdog_finding":
                     deliveries.append((url, token, caller, arguments.get("owner")))
                     if url == "http://pickup/mcp":
+                        return 200, {"_tool_error": "Tool outside configured caller scope"}
+                    if inbox_available:
                         return 200, {"saved": True, "home": "/srv/team-a"}
                 if url == "http://reconciliation/mcp":
                     return 503, {}
@@ -858,12 +860,19 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
                 ["page", "--subject", f"'Tin Star watchdog: card_worker_reconciliation ({outage_key})'",
                  "--severity", "page"],
             ])
-            del cfg["checks"]["card_worker_reconciliation"]
+            reconciliation = cfg["checks"].pop("card_worker_reconciliation")
             result = evaluate(now + 1202)
+            self.assertEqual(result["routed_findings"], [{"key": card_key, "first_seen": wd.iso_utc(now)}])
+            cfg["checks"]["card_worker_reconciliation"] = {**reconciliation, "enabled": False}
+            self.assertEqual(evaluate(now + 1203)["routed_findings"], result["routed_findings"])
+            self.assertEqual(deliveries, [("http://reconciliation/mcp", None, None, "mate-a")] * 3)
+
+            cfg["checks"]["card_worker_reconciliation"] = reconciliation
+            inbox_available = True
+            result = evaluate(now + 1204)
             self.assertEqual(result["routed_findings"][0]["home"], "/srv/team-a")
-            evaluate(now + 1203)
-            self.assertEqual(deliveries, [("http://reconciliation/mcp", None, None, "mate-a")] * 3
-                             + [("http://pickup/mcp", "tok", "watchdog", "/srv/team-a")])
+            evaluate(now + 1205)
+            self.assertEqual(deliveries, [("http://reconciliation/mcp", None, None, "mate-a")] * 4)
 
     def test_search_outages_deduplicate_by_endpoint_across_checks(self):
         now = 1_796_084_000.0

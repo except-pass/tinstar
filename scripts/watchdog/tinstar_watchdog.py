@@ -669,8 +669,6 @@ def _read_mcp_token(cfg: dict, token_fn=read_token) -> str | None:
 def deliver_watchdog_finding(cfg: dict, f: dict, first_seen_at: float, subject: str, body: str, *, mcp_fn, token_fn, deadline: float, dry_run: bool) -> dict:
     if dry_run:
         return {"sent": True, "detail": f"dry-run: {subject}"}
-    if not cfg.get("mcp_url"):
-        return {"sent": False, "detail": "watchdog inbox MCP URL is not configured"}
     arguments = {"finding_key": f["key"], "first_seen_at": first_seen_at, "subject": subject, "body": body}
     if f.get("routing_worker_homes"):
         arguments["worker_homes"] = f["routing_worker_homes"]
@@ -1880,8 +1878,7 @@ def evaluate_once(
 
     alert_cfg = config.get("alert") or {}
     delivery_cfg = checks_cfg.get("card_worker_reconciliation") or {}
-    if not delivery_cfg.get("enabled", True) or not delivery_cfg.get("mcp_url"):
-        delivery_cfg = checks_cfg.get("clawson_pickup") or {}
+    inbox_configured = delivery_cfg.get("enabled", True) and bool(delivery_cfg.get("mcp_url"))
     incidents = state.setdefault("incidents", {})
     incident_keys: dict[str, str] = {}
     incident_scopes: dict[str, list[tuple[str, str]]] = {}
@@ -1970,6 +1967,8 @@ def evaluate_once(
             if rec.get("operator_home"):
                 routed["home"] = rec["operator_home"]
             routed_findings.append(routed)
+            if not inbox_configured:
+                continue
 
         sent_at = "alerted_at" if page_owner else "finding_delivered_at"
         if (not page_owner or age >= persistence) and rec.get(sent_at) is None and time.monotonic() < alert_deadline:
