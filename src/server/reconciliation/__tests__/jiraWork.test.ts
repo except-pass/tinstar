@@ -146,7 +146,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const decisionHistory = { moveOnForbidden: '', deleteBeforeHistory: '', deleteOnForbidden: '', deleteAfterHistory: '',
     timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
   let pendingScopeTimeout = ''
-  const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
+  const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, refuseTransitionFor: '', omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   type FixtureIssue = { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }
   const issues = new Map<string, FixtureIssue>()
   const links = new Map<string, { type: typeof types[number]; inwardIssue: string; outwardIssue: string }>()
@@ -215,6 +215,15 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       if (url.searchParams.has('issueId')) expect(issues.has(url.searchParams.get('issueId')!)).toBe(true)
       else expect(url.searchParams.get('project')).toBe(projectId)
       return response(assignees.filter(user => user.displayName.toLowerCase().includes(name)))
+    }
+    if (path === 'expression/evaluate' && method === 'POST') {
+      const issue = [...issues.values()].find(candidate => candidate.key === body.context.issue.key)
+      if (!issue || search.deniedRead === `issue/${issue.id}`) return response({}, 404)
+      const change = history.get(issue.id)?.slice().reverse().find(entry => entry.items.some(item => {
+        const field = item as { fieldId?: string; field?: string }
+        return (field.fieldId ?? field.field) === 'status'
+      }))
+      return response({ value: { id: Number(issue.id), key: issue.key, status: statusName(issue.fields.status.name), doneEpisode: change?.id ?? null } })
     }
     if (path === 'search/jql') {
       const offset = Number(body.nextPageToken ?? 0), end = offset + search.pageSize
@@ -404,7 +413,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     }
     if ((!part && method === 'PUT') || (part === 'transitions' && method === 'POST')) {
       if (part && search.rateLimit === 'transition') return response({}, 429)
-      if (part && controls.refuseTransition) return response({}, 409)
+      if (part && (controls.refuseTransition || controls.refuseTransitionFor === issue.id)) return response({}, 409)
       if (!part && body.fields[config.fields.owner] && !['Avery', 'Taylor', 'Clawson', 'Firstmate', 'Firstmate fleet'].includes(body.fields[config.fields.owner].value)) return response({}, 400)
       if (part) {
         controls.lastTransitionId = body.transition.id
@@ -1797,7 +1806,9 @@ async function tswFixture() {
 
 async function followOnFixture(successorStatus = 'To Do', predecessorStatus = 'In Progress') {
   const f = await fixture(tswProjectId)
-  const { call, sources } = await f.connect()
+  const home = '/fixture/follow-on-fleet'
+  const snapshotFile = join(f.root, 'follow-on-snapshot.json')
+  const { call, sources } = await f.connect('Fixture agent', [{ home, label: 'main', snapshotFile }])
   const make = (id: string, key: string, status: string) => {
     const issue = f.make(id, key, tswProjectId, { status: { name: status }, description: jiraText('Complete the fixture and confirm its result.'), [config.fields.owner]: { value: 'Avery' } })
     f.issues.set(id, issue)
@@ -1812,6 +1823,14 @@ async function followOnFixture(successorStatus = 'To Do', predecessorStatus = 'I
   const sync = (apply = true, audit: Parameters<typeof runTswStatusSync>[1]['audit'] = async () => {}) => runTswStatusSync([], {
     jira: f.jira(), stateFile: join(f.root, 'follow-on-checkpoint.json'), apply, maxCards: 1, audit,
   })
+  const workerSync = async () => {
+    const spawn_gen = `s${((Date.now() - 100) / 1000).toFixed(3)}.1`
+    await writeFile(snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home, generated: new Date().toISOString(),
+      main_inventory: { valid: true }, tasks: [tswTask(successor.key, '', 'off', { spawn_gen })], backlog: { present: true, records: [] } }))
+    return runTswStatusSync(await sources.fleetSnapshot(true), {
+      jira: f.jira(), stateFile: join(f.root, 'follow-on-worker-checkpoint.json'), apply: true, maxCards: 1, audit: async () => {},
+    })
+  }
   const read = () => call('get_work', { card_id: cardId })
   const searchCards = async (status: string) => (await call('search_work', { owner: 'Avery', statuses: [status], refresh: true }))
     .records.find((entry: { card: { id: string } }) => entry.card.id === cardId)
@@ -1819,7 +1838,7 @@ async function followOnFixture(successorStatus = 'To Do', predecessorStatus = 'I
   let now = Date.now()
   const bridge = () => new FirstmateUpdates(sources, f.root, async () => ({ deliveryEnabled: true }), () => now)
   const advance = () => { now += 10_001 }
-  return { ...f, sources, cardId, predecessor, successor, link, transition, sync, read, searchCards, queueWrites, bridge, advance }
+  return { ...f, sources, cardId, predecessor, successor, link, transition, sync, workerSync, read, searchCards, queueWrites, bridge, advance }
 }
 
 it('checks current Jira evidence for native Queue, Start and pickup while retaining the link', async () => {
@@ -1952,8 +1971,16 @@ it.each(['manual', 'automatic'])('supports %s Queue with a readable Done prerequ
   f.predecessor.key = 'OTHER-100'
   f.predecessor.fields.project = { id: '10002' }
   await f.link()
+  const before = f.requests.length
   if (mode === 'manual') expect(await f.transition('Queue', 'cross-project-queue')).toMatchObject({ outcome: 'saved' })
   else await f.sync()
+  const requests = f.requests.slice(before)
+  expect(requests.some(request => request.path === `issue/${f.predecessor.id}/changelog`)).toBe(false)
+  if (mode === 'manual') {
+    expect(requests.filter(request => request.path === `issue/${f.predecessor.id}`)).toEqual([
+      { method: 'GET', path: `issue/${f.predecessor.id}`, fields: 'status' },
+    ])
+  }
   expect((await f.read()).card).toMatchObject({ status: 'Queued', prerequisite: { state: 'satisfied' } })
   expect(await f.transition('Start', 'cross-project-start', 'Exact executing fixture worker')).toMatchObject({ outcome: 'saved' })
   expect(await f.transition('Submit for Review', 'cross-project-review', 'Review evidence')).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
@@ -1979,6 +2006,30 @@ it('queues a link added after Done and recovers a transition request that did no
   expect(f.history.get(f.successor.id)).toHaveLength(1)
 })
 
+it('leaves room for an eligible successor after a definitive Queue rejection', async () => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  const next = f.make('60102', 'TSW-102', tswProjectId, structuredClone(f.successor.fields))
+  f.issues.set(next.id, next)
+  f.links.set('121212', { type: types[0]!, inwardIssue: f.predecessor.id, outwardIssue: next.id })
+  f.controls.refuseTransitionFor = f.successor.id
+
+  expect((await f.sync()).audits).toEqual(expect.arrayContaining([
+    expect.objectContaining({ cardId: f.successor.key, result: 'follow-on-rejected' }),
+    expect.objectContaining({ cardId: next.key, result: 'follow-on-queued' }),
+  ]))
+  expect(f.successor.fields.status.name).toBe('To Do')
+  expect(next.fields.status.name).toBe('Queued')
+})
+
+it('starts a follow-on when current worker activity matches its automatic Queue cycle', async () => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  await f.sync()
+  await f.workerSync()
+  expect(f.successor.fields.status.name).toBe('In Progress')
+})
+
 it('retires an offered follow-on when an owner starts a different Queue cycle before delivery', async () => {
   const f = await followOnFixture('To Do', 'Done')
   await f.link()
@@ -1995,7 +2046,8 @@ it('retires an offered follow-on when an owner starts a different Queue cycle be
   await f.bridge().sweep(true)
   expect((await f.bridge().bridgeWork()).pending).toEqual([])
   expect((await f.read()).card).toMatchObject({ status: 'Queued', prerequisite: { state: 'satisfied' } })
-  await f.sync()
+  expect((await f.workerSync()).audits).toContainEqual(expect.objectContaining({ result: 'preserve-current-blocker' }))
+  expect(f.successor.fields.status.name).toBe('Queued')
   expect(f.queueWrites()).toHaveLength(3)
 })
 

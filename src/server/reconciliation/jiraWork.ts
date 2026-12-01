@@ -113,7 +113,7 @@ type Attempt = {
   destination?: string
   history?: JiraHistoryCursor
   dispatch: (destination?: string, history?: JiraHistoryCursor) => Promise<void>
-  confirm: (card: Issue, warning?: string | false, prerequisite?: JiraPrerequisite | null) => Promise<ReturnType<JiraWork['saved']> & { message?: string }>
+  confirm: (card: Issue, warning?: string | false) => Promise<ReturnType<JiraWork['saved']> & { message?: string }>
 }
 type WriteInput = JiraCreate | JiraEdit | JiraTransition | JiraLink
 export type JiraWorkCard = ReturnType<JiraWork['view']>
@@ -542,15 +542,22 @@ export class JiraWork extends JiraClient {
     try {
       // A target denial makes this link unresolved. It does not revoke access
       // to the successor or invalidate the rest of the board.
-      const target = await super.request(`issue/${link.target_id}?fields=status`, 'GET', undefined, signal)
-      const status: unknown = target.fields?.status?.name
-      if (target.id !== link.target_id || target.key !== link.target_key || link.target_id === issue.issue_id ||
-          !nonempty(status)) {
+      const target = trackDone
+        ? (await super.request('expression/evaluate', 'POST', {
+          context: { issue: { key: link.target_key } },
+          expression: "let change = issue.getNewestChangelog('status'); { id: issue.id, key: issue.key, status: issue.status.name, doneEpisode: change == null ? null : change.id }",
+        }, signal)).value
+        : await super.request(`issue/${link.target_id}?fields=status`, 'GET', undefined, signal)
+      const status: unknown = trackDone ? target?.status : target?.fields?.status?.name
+      const doneEpisode: unknown = target?.doneEpisode
+      const targetId = trackDone && Number.isSafeInteger(target?.id) ? String(target.id) : target?.id
+      if (targetId !== link.target_id || target?.key !== link.target_key || link.target_id === issue.issue_id ||
+          !nonempty(status) || trackDone && doneEpisode !== null && !nativeId(doneEpisode)) {
         return unknown('Jira could not confirm the linked work identity and status')
       }
       return status === 'Done'
         ? { links, state: 'satisfied', status, reason: `${link.target_key} is Done`,
-          ...(trackDone ? { doneEpisode: await this.doneEpisode(link.target_id, signal) } : {}) }
+          ...(trackDone ? { doneEpisode: doneEpisode as string | null } : {}) }
         : { links, state: 'blocking', status, reason: `${link.target_key} is ${status}. Jira must confirm Done.` }
     } catch {
       return unknown(`Current Jira prerequisite evidence for ${link.target_key} is unavailable`)
@@ -590,6 +597,7 @@ export class JiraWork extends JiraClient {
     let decisions = canonical
     let decision_questions, blocker
     const warnings: string[] = []
+    if (prerequisite?.state === 'unknown') warnings.push(prerequisite.reason)
     try {
       const display = displayDecisions(decisionDocument, canonical)
       decisions = display.text
@@ -773,8 +781,7 @@ export class JiraWork extends JiraClient {
   }
 
   async readTswCard(key: string) {
-    const issue = await this.readTswIssue(key)
-    return this.view(issue, issue.status === 'Queued' && issue.followOn ? await this.prerequisite(issue) : undefined)
+    return this.view(await this.readTswIssue(key))
   }
 
   async followOnCandidates(status: 'To Do' | 'Queued', keys?: readonly string[]) {
@@ -1050,27 +1057,6 @@ export class JiraWork extends JiraClient {
     return { total: result.total as number, values: result.values as Array<{ id: string; created?: string; author?: { accountId?: string }; items: Array<Record<string, any>> }> }
   }
 
-  private async doneEpisode(id: string, signal?: AbortSignal) {
-    let offset = 0
-    let episode: string | null = null
-    let status: unknown = 'Done'
-    for (;;) {
-      const page = this.historyPage(await super.request(`issue/${id}/changelog?startAt=${offset}&maxResults=100`, 'GET', undefined, signal), offset)
-      for (const entry of page.values) {
-        for (const item of entry.items) {
-          if ((item.fieldId ?? item.field) !== 'status') continue
-          if (!nonempty(item.fromString) || !nonempty(item.toString)) throw new Error('Incomplete Jira status history')
-          if (item.fromString === item.toString) continue
-          status = item.toString
-          episode = entry.id
-        }
-      }
-      offset += page.values.length
-      if (offset === page.total && status === 'Done') return episode
-      if (offset >= page.total || !page.values.length) throw new Error('Jira history did not confirm the Done episode')
-    }
-  }
-
   async statusHistory(cardId: string, after: JiraHistoryCursor = { total: 0, last: null }, signal?: AbortSignal, accountId?: string) {
     const id = this.id(cardId)
     const changes: JiraTrackedChange[] = []
@@ -1150,8 +1136,8 @@ export class JiraWork extends JiraClient {
     return 'Jira request, response or retry record unavailable'
   }
 
-  private saved(issue: Issue, already = false, prerequisite?: JiraPrerequisite | null) {
-    return { outcome: 'saved' as const, code: already ? 'already-saved' : 'confirmed', card: this.view(issue, prerequisite) }
+  private saved(issue: Issue, already = false) {
+    return { outcome: 'saved' as const, code: already ? 'already-saved' : 'confirmed', card: this.view(issue) }
   }
 
   private receiptKey(actor: string, operationId: string) {
@@ -1225,7 +1211,7 @@ export class JiraWork extends JiraClient {
           pending = true
           sent = true
         },
-        confirm: async (issue, warning, prerequisite) => {
+        confirm: async (issue, warning) => {
           const card = await this.projectCard(issue)
           if (revision !== this.accessRevision) throw new JiraWorkUnconfirmed('Jira access changed during the operation')
           if (warning !== false && 'verb' in input && input.verb === 'Answer Decision') {
@@ -1245,7 +1231,7 @@ export class JiraWork extends JiraClient {
           for (const { scope, observation } of this.scoped.values()) {
             update(observation, scopeMatches(card, scope) ? card : undefined)
           }
-          return { ...this.saved(issue, dispatched, prerequisite), ...(warning ? { message: warning } : {}) }
+          return { ...this.saved(issue, dispatched), ...(warning ? { message: warning } : {}) }
         },
       })
     } catch (error) {
@@ -1744,7 +1730,6 @@ export class JiraWork extends JiraClient {
         if (!waitMatches(issue)) throw new JiraWorkUnconfirmed('Jira did not confirm the blocker and next check-in')
         return issue
       }
-      const confirm = async (issue: Issue, warning?: string) => attempt.confirm(issue, warning, await this.prerequisite(issue, undefined, issue.status === 'To Do' && !!issue.followOn))
       if (attempt.dispatched) {
         const destination = attempt.destination ?? jiraTransitionDestination(input)
         if (!destination) throw new JiraWorkUnconfirmed('Jira did not confirm the requested destination status')
@@ -1752,9 +1737,9 @@ export class JiraWork extends JiraClient {
           await this.checkComment(id, note)
         } catch (error) {
           if (!(error instanceof JiraWorkUnconfirmed)) throw error
-          return confirm(await readDestination(destination, attempt.history), 'The audit note may be missing from Jira.')
+          return attempt.confirm(await readDestination(destination, attempt.history), 'The audit note may be missing from Jira.')
         }
-        return confirm(await readDestination(destination, attempt.history))
+        return attempt.confirm(await readDestination(destination, attempt.history))
       }
       const response = await this.request(`issue/${id}/transitions`)
       const current = await this.read(id)
@@ -1788,11 +1773,11 @@ export class JiraWork extends JiraClient {
         if (!note || isWriteRejection(error)) throw error
       })
       const saved = await readDestination(to, history)
-      if (!note) return confirm(saved)
+      if (!note) return attempt.confirm(saved)
       if (!await this.postTransitionAudit(id, note, deferAudit)) {
         throw new JiraWorkUnconfirmed('Jira ticket was canceled before the audit comment could be posted')
       }
-      return confirm(await readDestination(to, history))
+      return attempt.confirm(await readDestination(to, history))
     }, !!handoffPreflight, handoffPreflight, async (cardId, warning): Promise<(ReturnType<JiraWork['saved']> & { message?: string }) |
       { outcome: 'saved'; code: 'already-saved'; message: string }> => {
       const revision = this.accessRevision
