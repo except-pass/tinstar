@@ -48,7 +48,7 @@ function plan(event: StatusEvent, card: JiraWorkCard, existing: ReviewNote | und
   if (card.status === event.target && !replacement) return 'already-at-target'
   if (event.target === 'Ready for Review') {
     if (!event.head) return 'review-head-unverified'
-    if (existing?.current !== event.head && (recorded || existing?.heads.has(event.head))) return 'review-note-needs-attention'
+    if (existing?.interveningInstruction || existing?.current !== event.head && (recorded || existing?.heads.has(event.head))) return 'review-note-needs-attention'
   }
   const queuedFrom = { Backlog: 'Fast-track', 'To Do': 'Queue' } as const
   const queue = queuedFrom[card.status as keyof typeof queuedFrom]
@@ -350,10 +350,12 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
               reviewerBlocked = true
               throw new JiraWorkInputError('TSW review requires the exact reviewer assignment')
             }
-            if (submitting && (event.target !== 'Ready for Review' || !event.head ||
-                (await jira.tswReviewNote(current.id, event.pull)).current !== event.head)) {
-              missingEvidence = 'review-note-needs-attention'
-              throw new JiraWorkInputError('The current exact-head coordinator note needs attention')
+            if (submitting) {
+              const reviewNote = event.target === 'Ready for Review' ? await jira.tswReviewNote(current.id, event.pull) : undefined
+              if (event.target !== 'Ready for Review' || !event.head || reviewNote?.interveningInstruction || reviewNote?.current !== event.head) {
+                missingEvidence = 'review-note-needs-attention'
+                throw new JiraWorkInputError('The current exact-head coordinator note needs attention')
+              }
             }
             if (submitting) {
               const latest = await jira.readTswCard(key)

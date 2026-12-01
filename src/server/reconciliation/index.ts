@@ -632,7 +632,7 @@ export class ReconciliationSources {
         expectedHeads.set(selection.merge.url, pull.head)
       }
     }
-    if (force && inventory) {
+    if (inventory) {
       const listed = new Set(inventory.pulls.map(pull => pull.id))
       const closed = new Set(inventory.closedPulls)
       const scopes = new Map(inventory.repositories.map(repo => [repo.repository, repo.scope]))

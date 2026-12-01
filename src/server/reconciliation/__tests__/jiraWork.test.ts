@@ -207,7 +207,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       if (controls.rejectSearch || offset >= search.failFrom) return response({}, search.failureStatus)
       expect(body.jql).toContain(`project = ${projectId}`)
       const query = /^project = (\d+)(?: AND issuetype IN \(([\d, ]+)\))?(?: AND cf\[(\d+)\] = ("(?:[^"\\]|\\.)*") AND status IN \((.+)\))? ORDER BY id( DESC)?$/.exec(body.jql)
-      const ownerQuery = /^project = (\d+) AND status NOT IN \(Done, Canceled\) AND \(cf\[(\d+)\] IS NOT EMPTY OR status = "Ready for Review"\) ORDER BY id$/.exec(body.jql)
+      const ownerQuery = /^project = (\d+) AND status NOT IN \(Done, Canceled\) AND \(cf\[(\d+)\] IS NOT EMPTY OR status = "Ready for Review" OR \(status = "In Progress" AND assignee IS NOT EMPTY\)\) ORDER BY id$/.exec(body.jql)
       if (!query && !ownerQuery) return response({}, 400)
       const [, workProject, types, ownerField, owner, statuses, descending] = query ?? []
       const project = workProject ?? ownerQuery?.[1]
@@ -219,7 +219,8 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         (!ownerField || issue.fields[`customfield_${ownerField}`]?.value === selectedOwner) &&
         (!selectedStatuses || selectedStatuses.includes(issue.fields.status.name)) &&
         (!decisionsField || (!['Done', 'Canceled'].includes(issue.fields.status.name) &&
-          (issue.fields[decisionsField] != null && issue.fields[decisionsField] !== '' || issue.fields.status.name === 'Ready for Review'))))
+          (issue.fields[decisionsField] != null && issue.fields[decisionsField] !== '' || issue.fields.status.name === 'Ready for Review' ||
+            issue.fields.status.name === 'In Progress' && issue.fields.assignee != null))))
         .sort((a, b) => descending ? Number(b.id) - Number(a.id) : Number(a.id) - Number(b.id))
       return response({ issues: visible.slice(offset, end), isLast: end >= visible.length, ...(end < visible.length ? { nextPageToken: String(end) } : {}) })
     }
@@ -1739,8 +1740,10 @@ it.each([[false, false], [true, false], [false, true], [true, true]])(
     codex: { observed_at: new Date().toISOString(), turn_open: true },
   })])
   if (conflictingReview) {
+    const otherHead = 'c'.repeat(40)
     await f.publishBackup([tswTask(key, 'checks green: PR ready for review', 'off', {
-      pr: { url: fixturePull, head: null },
+      pr: { url: fixturePull, head: otherHead },
+      hints: { last_event_text: `done: PR ${fixturePull} checks green at head ${otherHead}` },
       endpoint: { exists: false, agent_alive: 'dead' },
     })])
   }
@@ -2857,4 +2860,73 @@ it.each([
   expect(f.issues.get('60001')!.comments.map(comment => comment.id)).toEqual(['1'])
   expect(f.requests).toContainEqual({ method: 'GET', path: 'issue/60001/comment/1', fields: null })
   expect((await call('get_work', { card_id })).card.status).toBe('Queued')
+})
+
+it('preserves an intervening Jira instruction instead of upgrading a legacy review note', async () => {
+  const f = await tswFixture()
+  await f.create('legacy review with instruction')
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: 'Ready for Review' }
+  issue.fields.assignee = { displayName: 'William Gathright', accountId: 'will-account' }
+  const t0 = Date.now() - 120_000
+  issue.comments.push(
+    { id: '1', body: jiraText(`Will: merge ${fixturePull}\nOperation: tsw-${'0'.repeat(64)}-edit-review\n\nRecorded via Tin Star (Firstmate fleet)`), created: new Date(t0).toISOString(), author: { accountId: 'fixture-service' } },
+    { id: '2', body: jiraText(`Will: merge ${fixturePull} wait for rollout`), created: new Date(t0 + 60_000).toISOString(), author: { accountId: 'will-account' } },
+  )
+  await f.publish([tswTask('TSW-1', 'checks green: PR ready for review')])
+  const result = await f.run(true)
+  expect(result.plans).toEqual([])
+  expect(issue.comments).toHaveLength(2)
+  const selected = selectJiraMergeRequests(await f.jira().ownerRequests.get(true)).get('fixture/project#123')
+  expect(selected).toMatchObject({ fresh: false, unverifiedRequest: true, merge: { comment: '2', conditional: true } })
+})
+
+it('retains a durable exact-head merge request when submit stops before transitioning out of In Progress', async () => {
+  const f = await tswFixture()
+  await f.create('interrupted submit')
+  await f.publish([tswTask('TSW-1')])
+  await f.run(true)
+  await f.publish([tswTask('TSW-1', 'checks green: PR ready for review')])
+  expect(await f.run(true, 5, '-ready-for-review')).toMatchObject({ stopped: true })
+  const issue = f.issues.get('60001')!
+  expect(issue.fields.status.name).toBe('In Progress')
+  expect(issue.fields.assignee?.accountId).toBe('will-account')
+  const read = await f.jira().ownerRequests.get(true)
+  expect(selectJiraMergeRequests(read).get('fixture/project#123')).toMatchObject({
+    fresh: true, unverifiedRequest: false, merge: { head: fixtureHead, coordinator: true },
+  })
+}, 15_000)
+
+it('does not let an In Progress worker from another home suppress a verified review publication', async () => {
+  const f = await tswFixture()
+  await f.create('progress vs review')
+  await f.publish([tswTask('TSW-1')])
+  await f.run(true)
+  await f.publish([tswTask('TSW-1', 'checks green: PR ready for review')])
+  await f.publishBackup([tswTask('TSW-1', '', 'off', {
+    id: 'task-TSW-1-backup', backlog: { id: 'task-TSW-1-backup', body_lines: ['card: TSW-1'] },
+    current_state: { state: 'working', detail: '', freshness: 'fresh' },
+    codex: { observed_at: new Date().toISOString(), turn_active: true },
+  })])
+  const result = await f.run(true)
+  expect(result.plans).toHaveLength(1)
+  expect(result.plans[0]?.event).toMatchObject({ target: 'Ready for Review', head: fixtureHead })
+  expect(f.issues.get('60001')!.fields.status.name).toBe('Ready for Review')
+})
+
+it('does not let a headless review candidate suppress a peer verified review publication for the same PR', async () => {
+  const f = await tswFixture()
+  await f.create('headless vs verified')
+  await f.publish([tswTask('TSW-1')])
+  await f.run(true)
+  await f.publish([tswTask('TSW-1', 'checks green: PR ready for review')])
+  await f.publishBackup([tswTask('TSW-1', 'checks green: PR ready for review', 'off', {
+    id: 'task-TSW-1-backup', backlog: { id: 'task-TSW-1-backup', body_lines: ['card: TSW-1'] },
+    pr: { url: fixturePull },
+    hints: { last_event_text: 'done: checks green' },
+  })])
+  const result = await f.run(true)
+  expect(result.plans).toHaveLength(1)
+  expect(result.plans[0]?.event).toMatchObject({ target: 'Ready for Review', head: fixtureHead })
+  expect(f.issues.get('60001')!.fields.status.name).toBe('Ready for Review')
 })

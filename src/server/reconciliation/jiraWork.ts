@@ -360,8 +360,10 @@ export class JiraWork extends JiraClient {
     const signal = AbortSignal.timeout(12_000)
     const issues = new Map<string, OwnerIssue>()
     const decisions = this.config.fields.decisions
-    const jql = `project = ${this.config.projectId} AND status NOT IN (Done, Canceled) AND (cf[${decisions.slice('customfield_'.length)}] IS NOT EMPTY OR status = "${reviewStatus}") ORDER BY id`
+    const jql = `project = ${this.config.projectId} AND status NOT IN (Done, Canceled) AND (cf[${decisions.slice('customfield_'.length)}] IS NOT EMPTY OR status = "${reviewStatus}" OR (status = "In Progress" AND assignee IS NOT EMPTY)) ORDER BY id`
     const fields = ['project', 'status', 'assignee', decisions]
+    const noteCandidates = new Set<string>()
+    const inProgressIds = new Set<string>()
     const cursors = new Set<string>()
     let nextPageToken: string | undefined, last = false
     for (let page = 0; page < 10 && !last; page++) {
@@ -375,10 +377,13 @@ export class JiraWork extends JiraClient {
             throw new Error('Jira search did not confirm issue identity, project and request fields')
           }
           if (['Done', 'Canceled'].includes(f.status.name)) continue
+          const assignedToWill = f.assignee?.displayName === 'William Gathright' && !!f.assignee?.accountId && f.assignee.active !== false
           const issue: OwnerIssue = { id: this.qualified(raw.id), key: raw.key, url: `${this.config.url}/browse/${raw.key}`,
             decisions: [], merges: [],
             // Matches the native assignee used by the TSW status coordinator.
-            reviewAssigned: f.status.name === reviewStatus && f.assignee?.displayName === 'William Gathright' && !!f.assignee?.accountId && f.assignee.active !== false }
+            reviewAssigned: f.status.name === reviewStatus && assignedToWill }
+          if (assignedToWill && (f.status.name === reviewStatus || f.status.name === 'In Progress')) noteCandidates.add(raw.id)
+          if (f.status.name === 'In Progress') inProgressIds.add(raw.id)
           try { issue.decisions = readJiraDecisions(text(f[decisions])).filter(item => item.answer === undefined) }
           catch { issue.warning = 'Decision Questions could not be read.' }
           issues.set(raw.id, issue)
@@ -394,7 +399,7 @@ export class JiraWork extends JiraClient {
         break
       }
     }
-    const candidates = [...issues].filter(([, issue]) => issue.reviewAssigned)
+    const candidates = [...issues].filter(([id]) => noteCandidates.has(id))
     const start = candidates.findIndex(([id]) => id === this.reviewHistoryCursor) + 1
     const reviews = [...candidates.slice(start), ...candidates.slice(0, start)]
     let serviceAccount: Promise<string> | undefined
@@ -431,7 +436,9 @@ export class JiraWork extends JiraClient {
                 if (pull) {
                   const coordinator = !!pull.head && !!note.author_id && coordinatorReviewNote(note.body) &&
                     note.author_id === await (serviceAccount ??= this.serviceAccountId(signal))
-                  issue.merges.push({ ...pull, comment: note.id, createdAt, coordinator })
+                  if (!inProgressIds.has(id) || coordinator) {
+                    issue.merges.push({ ...pull, comment: note.id, createdAt, coordinator })
+                  }
                 }
               }
             }
@@ -1006,7 +1013,7 @@ export class JiraWork extends JiraClient {
     return result
   }
 
-  async tswReviewNote(cardId: string, pull: string) {
+  async tswReviewNote(cardId: string, pull: string): Promise<{ current: string | null | undefined; heads: Set<string>; interveningInstruction?: boolean }> {
     const id = this.id(cardId)
     const signal = AbortSignal.timeout(12_000)
     await this.checkProject(id, signal)
@@ -1014,20 +1021,35 @@ export class JiraWork extends JiraClient {
     const account = await this.serviceAccountId(signal)
     const heads = new Set<string>()
     let legacy = false
-    let newest: { head: string; createdAt: number; id: string } | undefined
+    type NoteStamp = { createdAt: number; id: string }
+    const isNewer = (candidate: NoteStamp, current?: NoteStamp) =>
+      !current || candidate.createdAt > current.createdAt || candidate.createdAt === current.createdAt && BigInt(candidate.id) > BigInt(current.id)
+    let newest: (NoteStamp & { head: string }) | undefined
+    let latestCoordinator: NoteStamp | undefined
+    let latestInstruction: NoteStamp | undefined
     for await (const comment of this.recentNotes(id, signal)) {
       const body = comment.body
       const createdAt = Date.parse(comment.created_at)
-      if (!body || comment.author_id !== account || !nativeId(comment.id) || !(createdAt > after) || !coordinatorReviewNote(body)) continue
-      const request = mergePublication(body.split('\n', 1)[0]!, true)
-      if (request?.url !== pull || request.conditional) continue
-      if (!request.head) { legacy = true; continue }
-      heads.add(request.head)
-      if (!newest || createdAt > newest.createdAt || createdAt === newest.createdAt && BigInt(comment.id) > BigInt(newest.id)) {
-        newest = { head: request.head, createdAt, id: comment.id }
+      if (!body || !nativeId(comment.id) || !(createdAt > after)) continue
+      const stamp = { createdAt, id: comment.id }
+      if (comment.author_id === account && coordinatorReviewNote(body)) {
+        const request = mergePublication(body.split('\n', 1)[0]!, true)
+        if (request?.url !== pull || request.conditional) continue
+        if (isNewer(stamp, latestCoordinator)) latestCoordinator = stamp
+        if (!request.head) { legacy = true; continue }
+        heads.add(request.head)
+        if (isNewer(stamp, newest)) newest = { ...stamp, head: request.head }
+        continue
+      }
+      for (const line of body.split(/\r?\n/)) {
+        const request = mergePublication(line, true)
+        if (request?.url === pull && (request.conditional || request.head) && isNewer(stamp, latestInstruction)) {
+          latestInstruction = stamp
+        }
       }
     }
-    return { current: newest?.head ?? (legacy ? null : undefined), heads }
+    const interveningInstruction = !!latestInstruction && isNewer(latestInstruction, latestCoordinator)
+    return { current: newest?.head ?? (legacy ? null : undefined), heads, ...(interveningInstruction ? { interveningInstruction: true } : {}) }
   }
 
   private async *recentNotes(id: string, signal: AbortSignal) {
