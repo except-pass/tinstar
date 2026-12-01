@@ -162,13 +162,9 @@ export class JiraWork extends JiraClient {
     catch (error) {
       if (optionalDecisionIssueId && error instanceof JiraWriteError && error.status === 403) {
         try {
-          await this.checkProject(optionalDecisionIssueId, signal)
+          await this.checkProject(optionalDecisionIssueId, signal, true)
         } catch (scopeError) {
           if (accessDenied(scopeError) || scopeError instanceof JiraWorkIssueUnavailable) throw scopeError
-          if (scopeError instanceof JiraWriteError && scopeError.status === 404) {
-            this.evictIssue(optionalDecisionIssueId)
-            throw new JiraWorkIssueUnavailable('Ticket is no longer available', { cause: scopeError })
-          }
         }
         throw new Error('Jira did not grant access to this Decision history', { cause: error })
       }
@@ -468,8 +464,14 @@ export class JiraWork extends JiraClient {
     this.onIssueEvicted?.()
   }
 
-  private async checkProject(id: string, signal?: AbortSignal) {
-    const issue = await this.request(`issue/${id}?fields=project`, 'GET', undefined, signal)
+  private async checkProject(id: string, signal?: AbortSignal, optionalDecisionHistory = false) {
+    const issue = await this.request(`issue/${id}?fields=project`, 'GET', undefined, signal).catch(error => {
+      if (optionalDecisionHistory && error instanceof JiraWriteError && error.status === 404) {
+        this.evictIssue(id)
+        throw new JiraWorkIssueUnavailable('Ticket is no longer available', { cause: error })
+      }
+      throw error
+    })
     if (this.evictIfProjectMoved(id, issue)) {
       throw new JiraWorkIssueUnavailable('Ticket is outside the configured Jira project')
     }
@@ -840,9 +842,9 @@ export class JiraWork extends JiraClient {
 
   private async scopedChangelogPage(id: string, offset: number, count: number, signal?: AbortSignal, optionalDecisionHistory = false) {
     signal?.throwIfAborted()
-    await this.checkProject(id, signal)
+    await this.checkProject(id, signal, optionalDecisionHistory)
     const history = await this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=${count}`, 'GET', undefined, signal, undefined, optionalDecisionHistory ? id : undefined)
-    await this.checkProject(id, signal)
+    await this.checkProject(id, signal, optionalDecisionHistory)
     return history
   }
 

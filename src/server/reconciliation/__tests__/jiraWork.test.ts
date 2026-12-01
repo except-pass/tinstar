@@ -141,7 +141,8 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
-  const decisionHistory = { moveOnForbidden: '', deleteOnForbidden: '', timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
+  const decisionHistory = { moveOnForbidden: '', deleteBeforeHistory: '', deleteOnForbidden: '', deleteAfterHistory: '',
+    timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
   let pendingScopeTimeout = ''
   const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   const issues = new Map<string, { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }>()
@@ -301,6 +302,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         issue.fields.project = { id: '10002' }
       }
       const total = startAt === 0 && maxResults === 100 ? decisionHistory.firstPageTotal ?? entries.length : entries.length
+      if (decisionHistory.deleteAfterHistory === issue.id) issues.delete(issue.id)
       return response({ startAt, total, values: entries.slice(startAt, startAt + maxResults) })
     }
     if (!part && method === 'GET') {
@@ -309,6 +311,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         return response({}, 503)
       }
       if (url.searchParams.get('fields') === 'project') {
+        if (decisionHistory.deleteBeforeHistory === issue.id) {
+          issues.delete(issue.id)
+          return response({}, 404)
+        }
         if (pendingScopeTimeout === issue.id && init?.signal) {
           pendingScopeTimeout = ''
           const signal = init.signal
@@ -1167,7 +1173,7 @@ it('keeps full and scoped census coverage fresh when a Decision scope recheck ti
   }
 }, 10_000)
 
-it.each(['moveOnForbidden', 'deleteOnForbidden'] as const)('excludes an unavailable Decision after a forbidden changelog (%s)', async failure => {
+it.each(['moveOnForbidden', 'deleteBeforeHistory', 'deleteOnForbidden', 'deleteAfterHistory'] as const)('excludes an unavailable Decision during history enrichment (%s)', async failure => {
   const f = await fixture(config.projectId)
   const { call } = await f.connect()
   const issue = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Decision' },
