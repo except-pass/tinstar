@@ -151,9 +151,9 @@ State lives in `$TINSTAR_STATE_HOME/waiting-on-main.json`, defaulting to
 configuration directory. Preserve it across server releases. Previews/tests
 must set a disposable `TINSTAR_STATE_HOME` and `waitingOnMain.deliveryEnabled:
 false` in their isolated config. Config roots named `preview` and `NODE_ENV=test`
-also disable delivery. Live installs default to enabled; the explicit setting
-can disable both the owner comments and the inbox nudges. Waits stay on the
-scene either way.
+also disable delivery. On live installs, set `waitingOnMain.deliveryEnabled`
+to `true` to enable owner comments and inbox nudges. Waits stay on the scene
+either way.
 
 ## Deployment and proof
 

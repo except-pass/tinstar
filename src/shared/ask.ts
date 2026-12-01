@@ -119,7 +119,7 @@ export const askRecordSchema = z.object({
   captured_selection: askCapturedSelectionSchema.optional(),
   // Internal outage latch uses the existing Ask delivery store, never Desk.
   voice_outage: z.object({ resolved_at: z.string().datetime().nullable() }).optional(),
-  // Private deploy-smoke partition: ordinary pullers and Desk never read these rows.
+  // Private synthetic partition. Probe-capable pullers receive only explicitly opted-in rows.
   synthetic_id: z.string().uuid().optional(),
   deliver_via_bridge: z.literal(true).optional(),
   puller_delivered_at: z.string().datetime().optional(),
