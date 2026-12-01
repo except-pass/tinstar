@@ -406,6 +406,7 @@ export class JiraWork extends JiraClient {
           break
         }
       }
+      let unverifiedReviewCount = 0
       for (const [id, { card, until }] of this.confirmed) {
         if (until <= Date.now()) { this.confirmed.delete(id); continue }
         const indexed = rows.get(id)
@@ -416,12 +417,14 @@ export class JiraWork extends JiraClient {
           const issueId = this.id(id)
           const raw = eviction ? await this.readEvictedProjectFields(issueId, this.boardFields(), signal)
             : await this.readProjectFields(issueId, this.boardFields(), signal)
+          if (raw === null) unverifiedReviewCount++
           if (!raw || this.issueEvictions.get(id) !== eviction) continue
           rows.set(id, this.boardFieldsFrom(raw, true))
           confirmedRows.add(id)
         } catch (error) {
           if (accessDenied(error)) throw error
-          if (!eviction && !(error instanceof JiraWriteError && error.status === 404)) censusComplete = false
+          if (eviction) unverifiedReviewCount++
+          else if (!(error instanceof JiraWriteError && error.status === 404)) censusComplete = false
         }
       }
       for (const [id, row] of rows) {
@@ -432,8 +435,9 @@ export class JiraWork extends JiraClient {
             rows.set(id, this.boardFieldsFrom(raw, true))
             confirmedRows.add(id)
             continue
-          } catch {}
+          } catch { unverifiedReviewCount++ }
         }
+        if (raw === null) unverifiedReviewCount++
         rows.delete(id)
       }
       const entries = [...rows]
@@ -452,7 +456,7 @@ export class JiraWork extends JiraClient {
       return { observedAt: new Date().toISOString(), coverage: censusComplete ? 'complete' : 'partial',
         retainPrevious: !censusComplete,
         data: { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards, hasMore: !censusComplete,
-          truncatedRelations: [], missingSchemaProperties: [], scope: 'Configured Jira work project' } }
+          truncatedRelations: [], missingSchemaProperties: [], scope: 'Configured Jira work project', unverifiedReviewCount } }
     }, 60_000, 120_000, 'Jira work project read failed; verify project access', Date.now,
       (previous, current) => ({ ...current, cards: retainMissing(previous.cards.filter(card => !this.confirmed.has(card.id) && !this.issueEvictions.has(card.id)), current.cards, card => card.id) }))
   }
@@ -524,7 +528,11 @@ export class JiraWork extends JiraClient {
       return raw
     } catch (error) {
       if (revision !== this.accessRevision) throw error
-      if (error instanceof JiraWriteError && error.status === 403) this.evictIssue(id, true)
+      if (error instanceof JiraWriteError && (error.status === 403 || error.status === 404)) {
+        this.evictIssue(id, true)
+        return
+      }
+      return null
     }
   }
 

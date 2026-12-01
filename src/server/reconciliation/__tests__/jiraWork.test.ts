@@ -1387,6 +1387,16 @@ it.each(['drawer', 'MCP', 'Desk'])('omits a Jira review evicted during and after
   expect((await read()).reviews).toMatchObject(expected)
   f.search.deniedRead = ''
   moved.fields.project = { id: config.projectId }
+  for (const failed of [() => Response.json({}, { status: 503 }), () => Response.json({ id: moved.id, fields: { project: moved.fields.project, issuetype: moved.fields.issuetype } })]) {
+    f.holdIssueRead(async (id, result) => id === moved.id ? failed() : result)
+    try {
+      const response = await read()
+      expect(response.reviews).toMatchObject({ ...expected, complete: false, warning: 'Could not confirm the review status of 1 Jira card.' })
+      if (surface !== 'drawer') expect(response.coverage.intentions.coverage).toBe('complete')
+    } finally {
+      f.holdIssueRead(undefined)
+    }
+  }
   moved.fields.status = { name: 'Done' }
   expect((await read()).reviews).toMatchObject(expected)
   expect((await sources.jiraWork!.ownerRequests.get(true)).data?.map(issue => issue.key)).toEqual([kept.key])
@@ -1407,7 +1417,7 @@ it.each(['drawer', 'MCP', 'Desk'])('omits a Jira review evicted during and after
   }
 }, 10_000)
 
-it.each(['another move', 'a card denial'])('rejects a delayed positive readmission after %s', async reason => {
+it.each(['another move', 'a card denial', 'a missing issue'])('rejects a delayed positive readmission after %s', async reason => {
   const f = await fixture()
   const jira = f.jira()
   const review = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Ready for Review' } })
@@ -1419,7 +1429,7 @@ it.each(['another move', 'a card denial'])('rejects a delayed positive readmissi
   review.fields.project = { id: '10002' }
   expect(await jira.get(cardId, false)).toMatchObject({ outcome: 'unavailable' })
   review.fields.project = { id: config.projectId }
-  if (reason === 'a card denial') {
+  if (reason !== 'another move') {
     expect((await jira.observation.get(true)).data?.cards.map(card => card.id)).toContain(cardId)
   }
   let entered!: () => void, resume!: () => void
@@ -1436,9 +1446,11 @@ it.each(['another move', 'a card denial'])('rejects a delayed positive readmissi
   try {
     await started
     if (reason === 'a card denial') f.search.deniedRead = `issue/${review.id}`
+    else if (reason === 'a missing issue') f.holdIssueRead(async (id, result) =>
+      id === review.id ? Response.json({}, { status: 404 }) : result)
     else review.fields.project = { id: '10002' }
     expect((await jira.ownerRequests.get(true)).data?.map(issue => issue.key)).toEqual([kept.key])
-    if (reason === 'a card denial') {
+    if (reason !== 'another move') {
       expect(jira.observation.peek()).toMatchObject({ coverage: 'complete', data: { cards: [
         expect.objectContaining({ url: `${config.url}/browse/${kept.key}` }),
       ] } })

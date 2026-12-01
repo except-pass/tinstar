@@ -9,7 +9,7 @@ import { JiraAdapter } from './jira'
 import { CachedObservation, retainMissing, type Observation } from './observation'
 import type { JiraWork } from './jiraWork'
 export type WorkCard = Awaited<ReturnType<typeof readNotionCard>> & { source?: { provider: 'jira'; instanceId: string; collectionId: string; itemId: string; displayKey: string; synthetic: boolean } }
-export type WorkData = Omit<NonNullable<Awaited<ReturnType<ReturnType<typeof notionObservation>['get']>>['data']>, 'cards'> & { cards: WorkCard[] }
+export type WorkData = Omit<NonNullable<Awaited<ReturnType<ReturnType<typeof notionObservation>['get']>>['data']>, 'cards'> & { cards: WorkCard[]; unverifiedReviewCount?: number }
 export function legacyWorkObservation(value: Observation<WorkData>): Observation<WorkData> {
   if (!value.sources) return value
   const board = value.sources.find(source => source.source !== 'jira')
@@ -100,7 +100,7 @@ export class WorkReader {
       status: complete ? 'fresh' : data ? 'partial' : 'unknown', coverage: complete ? 'complete' : 'partial',
       error: sources.flatMap(source => source.error ?? []).join('; ') || null,
       data: data && { ...data, cards: [...board?.data?.cards ?? [], ...jira.data?.cards.filter(card => scopeMatches(card, scope)) ?? []],
-        hasMore: !complete, scope: 'Configured work sources' } }
+        hasMore: !complete, scope: 'Configured work sources', unverifiedReviewCount: jira.data?.unverifiedReviewCount } }
   }
   declarations(includeNative = false): Observation<WorkData> {
     const pending = {
