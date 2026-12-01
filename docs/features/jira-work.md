@@ -116,7 +116,7 @@ the blocker condition for an Actor wait targeting Will.
 `Decisions Error` distinguishes a missing field (`unavailable`) from a
 parse failure (`unreadable`).
 
-Direct Jira mutations use an `operation_id`. Retry with the same arguments and authenticated caller. The receipt records the operation ID, kind, dispatch state, and any definitive Jira write rejection or initial create readback contradiction. An identical retry returns a recorded failure unchanged. An undispatched retry re-evaluates preconditions and can send a write once they pass. A dispatched retry without a recorded outcome only checks Jira. Most operations verify the requested fields, destination status, link, or comment as they exist now, even if a different writer or an earlier comment accounts for the match. [Answer Decision](#answer-decision) verifies the recorded transition path. Create retries check the operation property in the configured project. If the requested state cannot be confirmed, the result is `unconfirmed`. Check Jira before using a new operation ID. Keep Tin Star's private config directory across restarts so it retains caller-scoped receipts. Authenticated Tin Star tunnel callers share read and write access to the configured Jira project. Cross-project issues are used only as link targets by key and are represented only by the key Jira returns. TSW is the owner's private project. Authenticated MCP callers inherit the service account's TSW visibility. They may receive restricted comment IDs, creation times and author account IDs. Restricted comment bodies are omitted.
+Direct Jira mutations use an `operation_id`. Retry with the same arguments and authenticated caller. The receipt records the operation ID, kind, dispatch state, and any definitive Jira write rejection or initial create readback contradiction. An identical retry returns a recorded failure unchanged. An undispatched retry re-evaluates preconditions and can send a write once they pass. A dispatched retry without a recorded outcome only checks Jira. Most operations verify the requested fields, destination status, link, or comment as they exist now, even if a different writer or an earlier comment accounts for the match. [Answer Decision](#answer-decision) verifies the recorded transition path. Create retries check the operation property in the configured project. If the requested state cannot be confirmed, the result is `unconfirmed`. Check Jira before using a new operation ID. Keep Tin Star's private config directory across restarts so it retains caller-scoped receipts. Authenticated Tin Star tunnel callers share read and write access to the configured Jira project. Cross-project issues remain link targets identified by the key Jira returns. For a readable native prerequisite, Tin Star also checks its current status and uses the latest status-change ID to distinguish Done episodes. The card and promotion audit can show the prerequisite key and status. TSW is the owner's private project. Authenticated MCP callers inherit the service account's TSW visibility. They may receive restricted comment IDs, creation times and author account IDs. Restricted comment bodies are omitted.
 
 For transitions with an audit note, the initial call verifies the move after the transition request, including when the response is lost. See [Answer Decision](#answer-decision) for its confirmation rules. Other transitions check the current destination status. Once Tin Star verifies the move and checks that the ticket still belongs to the configured project, the call posts the note once through the Jira comment endpoint. If Jira returns a usable comment ID, Tin Star reads that comment directly and verifies the ID, unrestricted visibility, text, and service-account author. If the response supplies no usable ID, including when it is lost, Tin Star compares up to 50 recent comments against the pre-POST snapshot and requires exactly one newly created, unedited match. If the snapshot is unavailable, the call can still post and confirm by returned ID. The initial call verifies the move again after confirming the note before reporting `saved`. A definitive audit comment rejection is recorded as `partially-saved` with code `unconfirmed`.
 
@@ -130,7 +130,7 @@ The main path is Backlog → To Do → Queued → In Progress. Review and releas
 
 See the [Desk queue](reconciliation-queue.md#source-limits-and-prerequisites) for Jira owner requests and the [admin-merge handoff](../pr-actions.md#send-selected-prs-to-clawson-for-admin-merge) for Pulls and Ask. Clawson can use `jira_edit` to comment and return Owner to Firstmate or the requesting mate.
 
-Before entering Queued, provide an owner, instructions and a clear success condition, with the primary blocker removed. Start rechecks instructions and blockers, including blockers staged before Block. Return a Queued ticket to To Do before clearing its instructions. Tin Star checks the declared evidence and Jira readback. Jira remains the place to inspect the underlying work and its history.
+Before entering Queued, provide an owner, instructions and a clear success condition, with any primary blocker resolved. For manual Queue and Start through Tin Star, keep the native Blocks link in place when Jira confirms the prerequisite is Done. Start rechecks instructions and blockers, including blockers staged before Block. Return a Queued ticket to To Do before clearing its instructions. Tin Star checks the declared evidence and Jira readback. Jira remains the place to inspect the underlying work and its history.
 
 ### Answer Decision
 
@@ -152,6 +152,40 @@ Decision Questions uses headings such as `D1 [Open]: Which option should we adop
 Answer every question before calling `transition_work` with `verb: "Answer Decision"` and a destination. When the requested destination is In Progress, Tin Star uses Queued unless it can verify a single live TSW worker for the ticket from fresh fleet evidence. Jira must offer the named transition to the effective destination, and the destination's normal prerequisites apply.
 
 Tin Star captures the Jira history position before dispatch. It verifies that the first subsequent status change was the service account's move from Decision to the effective destination. A dispatched retry with the same operation ID checks Jira history and the audit note without repeating either write. A dispatched receipt without a saved history position or outcome cannot confirm the move. A saved receipt returns `already-saved` even after later status changes, with current card data when Jira can supply it.
+
+### Prioritized follow-ons
+
+The TSW status sync also looks for To Do tickets with an inward Blocks
+link. It queues a prepared successor when fresh Jira evidence confirms the
+single prerequisite is Done, subject to the cross-project access policy above.
+It rechecks the successor's status, owner, instructions, decision questions
+and blockers before calling Jira's source-status-specific Queue transition.
+Report-only runs audit eligible Queue plans without moving tickets. Apply runs
+share the card limit with worker status sync. A later pass can discover a link
+added after completion or recover from a missed observation. An owner who
+returns an automatically queued ticket to To Do can queue it again manually.
+For the same link, automatic Queue can run again when Jira identifies a new
+Done episode and the successor is in To Do.
+
+`get_work` shows `prerequisite` with the links, current status and evidence
+reason, and `follow_on_hold` with any hold identified from the card and
+prerequisite readback. The native link still appears in `blocker` when the
+prerequisite state is `satisfied`.
+A missing, unreadable or conflicting target remains unresolved. An automatic
+Queue stores a receipt in the native Jira issue property `tinstar.work.follow-on`.
+The `follow_on` readback shows the operation ID, Queue time, predecessor key
+and link ID. The coordinator audit records the operation ID and the
+prerequisite evidence used to Queue.
+
+The First Mate inbox bridge discovers automatic Queue receipts regardless of
+which approved Owner is on the card. It rechecks the live prerequisite and
+Queue cycle before offering pickup and when the bridge polls pending offers.
+Unreadable pickup evidence holds the affected card while preserving board
+coverage. Failed reads and unavailable prerequisite evidence are logged.
+First Mate reads the current card, Owner and prerequisite through `get_work`
+before routing. The status coordinator can Start an automatically queued
+follow-on with its link intact when it verifies the pickup cycle and observes
+current execution for the linked worker attempt.
 
 ### Owner review merge notes
 
@@ -185,7 +219,7 @@ review note or submitting the ticket, the coordinator checks the current
 Jira instruction and holds the write if it encounters an intervening
 instruction.
 
-Configure Jira work mode for project 10639 on the coordinator's existing config root. In addition to the [Jira work permissions](#private-server-configuration), the coordinator’s service account needs access to TSW issue history. The adapter uses the shared Jira workflow and audits missing snapshots, skipped issues, and mutation readback. It preserves terminal statuses and existing blockers. The coordinator preserves a different Jira Assignee and holds review after an intervening Assignee change unless the issue is already assigned to the configured reviewer. It also preserves a move back to preparation for the observed worker attempt. If Jira history records that the Owner set by a confirmed Start was cleared, the coordinator holds further writes for that attempt while Owner stays empty.
+Configure Jira work mode for project 10639 on the coordinator's existing config root. In addition to the [Jira work permissions](#private-server-configuration), the coordinator’s service account needs access to TSW issue history. The adapter uses the shared Jira workflow and audits missing snapshots, skipped issues, and mutation readback. It preserves terminal statuses and respects the blocker rules above. The coordinator preserves a different Jira Assignee and holds review after an intervening Assignee change unless the issue is already assigned to the configured reviewer. It also preserves a move back to preparation for the observed worker attempt. If Jira history records that the Owner set by a confirmed Start was cleared, the coordinator holds further writes for that attempt while Owner stays empty.
 
 Use one report-only and one apply invocation for an exact Jira card during a pilot. Confirm the report's source status, target and named transitions, then check the Jira and audit readback after apply.
 

@@ -13,9 +13,10 @@ type CardState = Pick<JiraWorkCard, 'status' | 'assignee_id' | 'owner'>
 type Pending = { eventId: string; target?: StatusEvent['target']; input: Step; actor: string; before: CardState; reviewComment?: string | null; unconfirmed?: number; retry?: boolean; rejectedAttempts?: number }
 type NoteRepair = { input: JiraTransition; actor: string; attempts: number; queuedAt?: number }
 type Checkpoint = { cardId: string; cursor: JiraHistoryCursor; eventId: string; target?: Pending['target']; completed: string[]; pending?: Pending; noteRepairs?: NoteRepair[]; statusVersion?: string; ownerStatusAt?: number | null; clearedOwnerEvents?: string[]; preserveAssignee?: boolean; rejectedSteps?: Record<string, number>; handledEvents?: string[]; appliedEvents?: string[]; reviewNotes?: string[] }
-type StatusAudit = { provider: 'jira'; time: string; cardId: string | null; result: string; home?: string; task?: string; eventId?: string; operationId?: string; detail?: string; from?: string; target?: StatusEvent['target']; transitions?: JiraTransition['verb'][] }
+type StatusAudit = { provider: 'jira'; time: string; cardId: string | null; result: string; home?: string; task?: string; eventId?: string; operationId?: string; detail?: string; from?: string; target?: StatusEvent['target'] | 'Queued'; transitions?: JiraTransition['verb'][] }
 type Options = {
-  jira?: Pick<JiraWork, 'readTswCard' | 'statusHistory' | 'tswReviewNote' | 'edit' | 'transition' | 'findAssignableAccount' | 'repairTransitionAudit' | 'writeDispatched'>
+  jira?: Pick<JiraWork, 'readTswCard' | 'statusHistory' | 'tswReviewNote' | 'edit' | 'transition' | 'findAssignableAccount' | 'repairTransitionAudit' | 'writeDispatched'> &
+    Partial<Pick<JiraWork, 'followOnCandidates' | 'queueFollowOn' | 'followOnPickup'>>
   apply: boolean; maxCards?: number; cards?: string[]; stateFile: string
   audit: (entry: StatusAudit) => Promise<void>
   now?: () => number
@@ -39,7 +40,7 @@ const transitionAttempt = (input: JiraTransition, operation_id: string): JiraTra
   ({ ...input, operation_id, evidence: input.evidence + `\nOperation: ${operation_id}` })
 const cardState = ({ status, assignee_id, owner }: JiraWorkCard): CardState => ({ status, assignee_id, owner })
 
-function plan(event: StatusEvent, card: JiraWorkCard, existing: ReviewNote | undefined, recorded: boolean): Step[] | string {
+function plan(event: StatusEvent, card: JiraWorkCard, existing: ReviewNote | undefined, recorded: boolean, followOnStart: boolean): Step[] | string {
   if (['Done', 'Canceled'].includes(card.status)) return 'terminal-card'
   const review = card.status === 'Ready for Review'
   const replacement = review && event.target === 'Ready for Review' && !!event.head &&
@@ -57,7 +58,7 @@ function plan(event: StatusEvent, card: JiraWorkCard, existing: ReviewNote | und
     return 'missing-queue-or-start-instructions'
   }
   if (card.blocker === undefined) return 'current-blocker-unreadable'
-  if (card.blocker) return 'preserve-current-blocker'
+  if (card.blocker && !followOnStart) return 'preserve-current-blocker'
 
   const steps: Step[] = []
   const base = { card_id: card.id }
@@ -219,6 +220,11 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
     for (const [key, checkpoint] of Object.entries(state)) {
       if (!events.has(key) && checkpoint.pending) events.set(key, [])
     }
+    const canStartFollowOn = async (card: JiraWorkCard) => {
+      if (card.status !== 'Queued' || card.blocker?.type !== 'Jira' || !card.follow_on || !jira.followOnPickup) return false
+      const pickup = await jira.followOnPickup(card.id, card.follow_on.operation_id)
+      return pickup.state === 'ready'
+    }
     for (const [key, subjects] of events) {
       const candidates = subjects.flat()
       const previous = state[key]
@@ -340,6 +346,17 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
             if (alreadyChanged || !event || pending.eventId !== event.id || !sourceIsCurrent() ||
               ['Done', 'Canceled'].includes(current.status) || !cardIsCurrent(current)) {
               throw new JiraWorkInputError('TSW source or Jira ticket changed before the planned write')
+            }
+            if (!isEdit(input) && input.verb === 'Start' && current.blocker) {
+              const verified = await canStartFollowOn(current)
+              if (!liveStart()) {
+                missingEvidence = 'start-worker-evidence-missing'
+                throw new JiraWorkInputError('Start requires current activity for the linked worker')
+              }
+              if (!verified) {
+                missingEvidence = 'preserve-current-blocker'
+                throw new JiraWorkInputError('The current automatic Jira Queue cycle could not be verified')
+              }
             }
             if (preservesClearedOwner(event, current)) {
               missingEvidence = 'preserve-current-owner'
@@ -515,7 +532,8 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
           }
           const recorded = checkpoint.reviewNotes?.includes(eventId) ||
             checkpoint.eventId === eventId && checkpoint.completed.some(operation => operation.endsWith('-edit-review'))
-          const proposed = plan(event, card, existing, !!recorded)
+          const followOnStart = event.target === 'In Progress' && await canStartFollowOn(card)
+          const proposed = plan(event, card, existing, !!recorded, followOnStart)
           if (typeof proposed === 'string') {
             await log(proposed)
             continue
@@ -564,6 +582,27 @@ export async function runTswStatusSync(fleet: SourceSnapshot['fleet'], options: 
         // this audit safe while allowing other independently verified cards.
         await log('tsw-read-or-write-unavailable')
         stopped ||= apply
+      }
+    }
+    if (jira.followOnCandidates && jira.queueFollowOn && (!apply || processed < options.maxCards!)) {
+      let candidates: Awaited<ReturnType<JiraWork['followOnCandidates']>> = []
+      try { candidates = await jira.followOnCandidates('To Do', options.cards) }
+      catch {
+        await audit(null, 'follow-on-census-unavailable')
+        stopped ||= apply
+      }
+      for (const candidate of candidates) {
+        if (apply && processed >= options.maxCards!) break
+        try {
+          const outcome = await jira.queueFollowOn(candidate, apply)
+          if (outcome.result !== 'follow-on-withheld' && outcome.result !== 'follow-on-rejected') processed++
+          if (apply && (outcome.result === 'follow-on-rejected' || outcome.result === 'follow-on-unconfirmed')) stopped = true
+          await audit(candidate.key, outcome.result, { operationId: outcome.operationId, detail: outcome.detail, from: 'To Do', target: 'Queued',
+            ...(['follow-on-planned', 'follow-on-queued'].includes(outcome.result) ? { transitions: ['Queue'] } : {}) })
+        } catch {
+          await audit(candidate.key, 'follow-on-read-or-write-unavailable')
+          stopped ||= apply
+        }
       }
     }
   } finally { await unlock?.() }

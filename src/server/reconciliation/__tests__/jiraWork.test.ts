@@ -20,6 +20,9 @@ import { adfText, jiraText } from '../jira'
 import { runTswStatusSync } from '../../../coordinator/tswStatusSync'
 import { prepareClawsonMerge } from '../../pulls/clawsonMerge'
 import { tswProjectId } from '../tswIdentity'
+import { FirstmateUpdates } from '../firstmateUpdates'
+import { inboxRequestId } from '../../../shared/ask'
+import { log } from '../../logger'
 
 const cloudId = '5bac40b8-c168-4931-90d1-2c8dfe15c6ea'
 const config = {
@@ -138,15 +141,22 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const historicalKeys = new Map<string, string>()
   const historyPages: Array<{ startAt: number; maxResults: number }> = []
   const requests: { method: string; path: string; fields: string | null }[] = []
-  const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
+  const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', deniedReadStatus: 403, pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
   const decisionHistory = { moveOnForbidden: '', deleteBeforeHistory: '', deleteOnForbidden: '', deleteAfterHistory: '',
     timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
   let pendingScopeTimeout = ''
-  const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
-  const issues = new Map<string, { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }>()
+  const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, refuseTransitionFor: '', omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
+  type FixtureIssue = { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }
+  const issues = new Map<string, FixtureIssue>()
   const links = new Map<string, { type: typeof types[number]; inwardIssue: string; outwardIssue: string }>()
+  const issueLinks = (issueId: string) => [...links].filter(([, link]) => [link.inwardIssue, link.outwardIssue].includes(issueId)).map(([id, link]) => {
+    const inward = issueId === link.outwardIssue
+    const target = issues.get(inward ? link.inwardIssue : link.outwardIssue)!
+    const indexed = search.indexed.get(target.id) ?? target.fields
+    return { id, type: link.type, [inward ? 'inwardIssue' : 'outwardIssue']: { id: target.id, key: target.key, fields: { status: indexed.status } } }
+  })
   const attachments = new Map<string, unknown>()
   let dropCompletionAfterRead = false
   const history = new Map<string, Array<{ id: string; created: string; author: { accountId: string }; items: unknown[] }>>()
@@ -161,7 +171,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     { displayName: 'Robyn B', accountId: 'rob-b', active: true },
   ]
   let nextIssue = 60001, nextLink = 8001
-  const make = (id: string, key: string, project: string, fields: Record<string, any> = {}) => ({
+  const make = (id: string, key: string, project: string, fields: Record<string, any> = {}): FixtureIssue => ({
     id, key, fields: { summary: 'Fixture', status: { name: 'Backlog' }, updated: '2026-01-01T12:00:00Z',
       issuetype: { id: config.issueTypes.Task }, description: null, attachment: [], duedate: null, project: { id: project }, assignee: null,
       ...Object.fromEntries(Object.values(config.fields).map(field => [field, null])), ...fields },
@@ -185,7 +195,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     const method = init?.method ?? 'GET'
     const body = init?.body && !(init.body instanceof FormData) ? JSON.parse(String(init.body)) : undefined
     requests.push({ method, path, fields: url.searchParams.get('fields') })
-    if (method === 'GET' && search.deniedRead === path) return response({}, 403)
+    if (method === 'GET' && search.deniedRead === path) return response({}, search.deniedReadStatus)
     if (controls.beforeWrite === `${method} ${path}`) {
       controls.beforeWrite = ''
       throw new Error('Process stopped before Jira received the write')
@@ -207,23 +217,35 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       else expect(url.searchParams.get('project')).toBe(projectId)
       return response(assignees.filter(user => user.displayName.toLowerCase().includes(name)))
     }
+    if (path === 'expression/evaluate' && method === 'POST') {
+      const issue = [...issues.values()].find(candidate => candidate.key === body.context.issue.key)
+      if (!issue || search.deniedRead === `issue/${issue.id}`) return response({}, 404)
+      const change = history.get(issue.id)?.slice().reverse().find(entry => entry.items.some(item => {
+        const field = item as { fieldId?: string; field?: string }
+        return (field.fieldId ?? field.field) === 'status'
+      }))
+      return response({ value: { id: Number(issue.id), key: issue.key, status: statusName(issue.fields.status.name), doneEpisode: change?.id ?? null } })
+    }
     if (path === 'search/jql') {
       const offset = Number(body.nextPageToken ?? 0), end = offset + search.pageSize
       if (controls.rejectSearch || offset >= search.failFrom) return response({}, search.failureStatus)
       expect(body.jql).toContain(`project = ${projectId}`)
-      const query = /^project = (\d+)(?: AND issuetype IN \(([\d, ]+)\))?(?: AND cf\[(\d+)\] = ("(?:[^"\\]|\\.)*") AND status IN \((.+)\))? ORDER BY id( DESC)?$/.exec(body.jql)
+      const query = /^project = (\d+)(?: AND issuetype IN \(([\d, ]+)\))?(?: AND cf\[(\d+)\] = ("(?:[^"\\]|\\.)*") AND status IN \((.+)\))?(?: AND status = "([^"]+)")? ORDER BY id( DESC)?$/.exec(body.jql)
       const ownerQuery = /^project = (\d+) AND status NOT IN \(Done, Canceled\) AND \(cf\[(\d+)\] IS NOT EMPTY OR status = "Ready for Review"(?: OR \(status = "In Progress" AND assignee = ("(?:[^"\\]|\\.)*")\))?\) ORDER BY id$/.exec(body.jql)
       if (!query && !ownerQuery) return response({}, 400)
-      const [, workProject, types, ownerField, owner, statuses, descending] = query ?? []
+      const [, workProject, types, ownerField, owner, statuses, status, descending] = query ?? []
       const project = workProject ?? ownerQuery?.[1]
       const recoveryAssignee = ownerQuery?.[3] ? JSON.parse(ownerQuery[3]) : undefined
       const decisionsField = ownerQuery ? `customfield_${ownerQuery[2]}` : undefined
       const selectedOwner: string | undefined = owner === undefined ? undefined : JSON.parse(owner)
       const selectedStatuses: string[] | undefined = statuses === undefined ? undefined : JSON.parse(`[${statuses}]`)
-      const visible = controls.staleSearch ? [] : [...issues.values()].map(issue => ({ ...issue, fields: search.indexed.get(issue.id) ?? issue.fields })).filter(issue => issue.fields.project.id === project &&
+      const visible = controls.staleSearch ? [] : [...issues.values()].map((issue): FixtureIssue => ({
+        ...issue, fields: { ...(search.indexed.get(issue.id) ?? issue.fields), ...(body.fields.includes('issuelinks') ? { issuelinks: issueLinks(issue.id) } : {}) },
+      })).filter(issue => issue.fields.project.id === project &&
         (!types || types.split(', ').includes(issue.fields.issuetype?.id)) &&
         (!ownerField || issue.fields[`customfield_${ownerField}`]?.value === selectedOwner) &&
         (!selectedStatuses || selectedStatuses.includes(issue.fields.status.name)) &&
+        (!status || issue.fields.status.name === status) &&
         (!decisionsField || (!['Done', 'Canceled'].includes(issue.fields.status.name) &&
           (issue.fields[decisionsField] != null && issue.fields[decisionsField] !== '' || issue.fields.status.name === 'Ready for Review' ||
             issue.fields.status.name === 'In Progress' && recoveryAssignee && issue.fields.assignee?.accountId === recoveryAssignee))))
@@ -323,11 +345,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         }
         return response({ id: issue.id, key: issue.key, fields: { project: issue.fields.project } })
       }
-      const issuelinks = [...links].filter(([, link]) => [link.inwardIssue, link.outwardIssue].includes(issue.id)).map(([id, link]) => {
-        const inward = issue.id === link.outwardIssue
-        const target = issues.get(inward ? link.inwardIssue : link.outwardIssue)!
-        return { id, type: link.type, [inward ? 'inwardIssue' : 'outwardIssue']: { id: target.id, key: target.key } }
-      })
+      const issuelinks = issueLinks(issue.id)
       const status = { ...issue.fields.status, name: statusName(issue.fields.status.name) }
       return response({ ...issue, fields: { ...issue.fields, status, issuelinks } })
     }
@@ -387,6 +405,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         issue.fields[config.fields.blockerCondition] = 'Approval needed.'
       }
       if (controls.beforeWrite === 'change-handoff-owner') issue.fields[config.fields.owner] = { value: 'Taylor' }
+      if (controls.beforeWrite === 'change-queue-scope') issue.fields.description = jiraText('Scope edited while the Queue plan was being checked.')
       const available = controls.transitionList ?? transitions.filter(transition => jiraTransitions[transition.name][0].some(status => status === issue.fields.status.name))
       const offered = available.map(transition => ({
         ...transition, to: { ...transition.to, name: statusName(transition.to.name) },
@@ -395,7 +414,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     }
     if ((!part && method === 'PUT') || (part === 'transitions' && method === 'POST')) {
       if (part && search.rateLimit === 'transition') return response({}, 429)
-      if (part && controls.refuseTransition) return response({}, 409)
+      if (part && (controls.refuseTransition || controls.refuseTransitionFor === issue.id)) return response({}, 409)
       if (!part && body.fields[config.fields.owner] && !['Avery', 'Taylor', 'Clawson', 'Firstmate', 'Firstmate fleet'].includes(body.fields[config.fields.owner].value)) return response({}, 400)
       if (part) {
         controls.lastTransitionId = body.transition.id
@@ -461,7 +480,8 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     return { client, call, sources }
   }
   const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
-  return { root, connect, make, requests, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory,
+  const mutations = () => requests.filter(request => request.method !== 'GET' && request.path !== 'search/jql')
+  return { root, connect, make, requests, mutations, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory,
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
 
@@ -1785,6 +1805,343 @@ async function tswFixture() {
   return { ...f, call, create, publish, publishBackup, run }
 }
 
+async function followOnFixture(successorStatus = 'To Do', predecessorStatus = 'In Progress') {
+  const f = await fixture(tswProjectId)
+  const home = '/fixture/follow-on-fleet'
+  const snapshotFile = join(f.root, 'follow-on-snapshot.json')
+  const { call, sources } = await f.connect('Fixture agent', [{ home, label: 'main', snapshotFile }])
+  const make = (id: string, key: string, status: string) => {
+    const issue = f.make(id, key, tswProjectId, { status: { name: status }, description: jiraText('Complete the fixture and confirm its result.'), [config.fields.owner]: { value: 'Avery' } })
+    f.issues.set(id, issue)
+    return issue
+  }
+  const predecessor = make('60100', 'TSW-100', predecessorStatus)
+  const successor = make('60101', 'TSW-101', successorStatus)
+  const cardId = `jira:sample.atlassian.net:${tswProjectId}:${successor.id}`
+  const link = () => call('link_work', { card_id: cardId, operation_id: 'follow-on-link', action: 'add', target_key: predecessor.key, type: 'Blocks', direction: 'inward' })
+  const transition = (verb: string, id: string, evidence?: string) =>
+    call('transition_work', { card_id: cardId, operation_id: id, verb, evidence })
+  const sync = (apply = true, audit: Parameters<typeof runTswStatusSync>[1]['audit'] = async () => {}) => runTswStatusSync([], {
+    jira: f.jira(), stateFile: join(f.root, 'follow-on-checkpoint.json'), apply, maxCards: 1, audit,
+  })
+  const workerSync = async (jira = f.jira(), now = Date.now) => {
+    const spawn_gen = `s${((Date.now() - 100) / 1000).toFixed(3)}.1`
+    await writeFile(snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home, generated: new Date().toISOString(),
+      main_inventory: { valid: true }, tasks: [tswTask(successor.key, '', 'off', { spawn_gen })], backlog: { present: true, records: [] } }))
+    return runTswStatusSync(await sources.fleetSnapshot(true), {
+      jira, now, stateFile: join(f.root, 'follow-on-worker-checkpoint.json'), apply: true, maxCards: 1, audit: async () => {},
+    })
+  }
+  const read = () => call('get_work', { card_id: cardId })
+  const searchCards = async (status: string) => (await call('search_work', { owner: 'Avery', statuses: [status], refresh: true }))
+    .records.find((entry: { card: { id: string } }) => entry.card.id === cardId)
+  const queueWrites = () => f.requests.filter(request => request.method === 'POST' && request.path === `issue/${successor.id}/transitions`)
+  let now = Date.now()
+  const bridge = () => new FirstmateUpdates(sources, f.root, async () => ({ deliveryEnabled: true }), () => now)
+  const advance = () => { now += 10_001 }
+  return { ...f, sources, cardId, predecessor, successor, link, transition, sync, workerSync, read, searchCards, queueWrites, bridge, advance }
+}
+
+it('checks current Jira evidence for native Queue, Start and pickup while retaining the link', async () => {
+  const f = await followOnFixture()
+  const linked = await f.link()
+  const linkId = linked.card.links[0].id
+  expect(await f.transition('Queue', 'blocked')).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
+  expect((await f.read()).card).toMatchObject({ prerequisite: { state: 'blocking', status: 'In Progress' } })
+  f.predecessor.fields.status.name = 'Done'
+  expect(await f.transition('Queue', 'manual-queue')).toMatchObject({ outcome: 'saved', card: {
+    status: 'Queued', blocker: { type: 'Jira' }, links: [expect.objectContaining({ id: linkId })],
+  } })
+  expect(await f.searchCards('Queued')).toBeDefined()
+  expect(await f.searchCards('Queued')).not.toHaveProperty('pickup_ready')
+  expect(await f.searchCards('Queued')).not.toHaveProperty('prerequisite')
+
+  f.predecessor.fields.status.name = 'To Do'
+  expect((await f.read()).card).toMatchObject({ prerequisite: { state: 'blocking', status: 'To Do' } })
+  expect(await f.transition('Start', 'reopened-early', 'Exact executing fixture worker')).toMatchObject({ outcome: 'not-saved' })
+  expect(f.successor.fields.status.name).toBe('Queued')
+  f.predecessor.fields.status.name = 'Done'
+  expect(await f.transition('Start', 'no-worker')).toMatchObject({ outcome: 'not-saved' })
+  expect(await f.transition('Start', 'real-start', 'Exact executing fixture worker')).toMatchObject({ outcome: 'saved', card: { status: 'In Progress' } })
+  f.predecessor.fields.status.name = 'To Do'
+  await f.sync()
+  expect((await f.read()).card).toMatchObject({ status: 'In Progress', prerequisite: { state: 'blocking' } })
+})
+
+it('reconciles a completion and lost Jira response through one durable pickup across restart and lost bridge acknowledgments', async () => {
+  const f = await followOnFixture()
+  await f.link()
+  expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-withheld' }))
+  expect(f.queueWrites()).toHaveLength(0)
+  f.predecessor.fields.status.name = 'Done'
+  expect((await f.sync(false)).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-planned', transitions: ['Queue'] }))
+  expect(f.queueWrites()).toHaveLength(0)
+  f.controls.loseEdit = true
+  const applied = await f.sync(true, async entry => {
+    if (entry.result === 'follow-on-queued') throw new Error('Coordinator audit sink unavailable after Jira accepted Queue')
+  })
+  expect(applied.audits).toContainEqual(expect.objectContaining({ result: 'follow-on-read-or-write-unavailable' }))
+  const result = await f.read()
+  const receipt = result.card.follow_on
+  expect(result.card).toMatchObject({ status: 'Queued', owner: 'Avery', blocker: { type: 'Jira' }, prerequisite: { state: 'satisfied', status: 'Done' }, follow_on: {
+    operation_id: expect.any(String), predecessor_key: f.predecessor.key, link_id: result.card.links[0].id, queued_at: expect.any(String),
+  } })
+  await f.sync()
+  expect(f.queueWrites()).toHaveLength(1)
+
+  const first = f.bridge()
+  await first.sweep(true)
+  f.advance()
+  const restarted = f.bridge()
+  await restarted.sweep(true)
+  const [notice] = (await restarted.bridgeWork()).pending
+  expect(notice).toBeDefined()
+  expect(notice!.body).toContain(receipt.operation_id)
+  expect(notice!.body).toContain('"Owner":"Avery"')
+  expect((await f.bridge().bridgeWork()).pending).toEqual([notice])
+  f.predecessor.fields.status.name = 'To Do'
+  expect((await f.bridge().bridgeWork()).pending).toEqual([])
+  await restarted.sweep(true)
+  f.predecessor.fields.status.name = 'Done'
+  await restarted.sweep(true)
+  expect((await restarted.bridgeWork()).pending).toEqual([notice])
+
+  await restarted.ingest({ request_id: notice!.request_id, note: { schema: 'fm-inbox-note.v1', outcome: 'created', saved: true, acknowledged: false,
+    id: '42', request_id: inboxRequestId(notice!.request_id), announced: true } })
+  expect(await restarted.deliveryStatus(f.cardId, receipt.operation_id)).toMatchObject({ state: 'confirmed', request_id: notice!.request_id, note_id: '42' })
+  expect(await f.read()).not.toHaveProperty('follow_on_pickup')
+  await f.bridge().sweep(true)
+  expect((await f.bridge().bridgeWork()).pending).toEqual([])
+
+  await f.transition('Dequeue', 'owner-dequeue')
+  expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-withheld', detail: expect.stringContaining('return to To Do') }))
+  expect((await f.read()).card.status).toBe('To Do')
+  expect(f.queueWrites()).toHaveLength(2)
+})
+
+it('honors a Dequeue for the same Done episode and queues after a later completion and Prioritize', async () => {
+  const f = await followOnFixture()
+  const movePredecessor = (to: string) => {
+    const from = f.predecessor.fields.status.name
+    f.predecessor.fields.status.name = to
+    f.appendHistory(f.predecessor.id, [{ field: 'status', fromString: from, toString: to }])
+  }
+  await f.link()
+  movePredecessor('Done')
+  await f.sync()
+  const first = (await f.read()).card.follow_on.operation_id
+
+  expect(await f.transition('Dequeue', 'dequeue-first')).toMatchObject({ outcome: 'saved' })
+  await f.sync()
+  expect((await f.read()).card).toMatchObject({ status: 'To Do', follow_on_hold: expect.stringContaining('Done episode') })
+  expect(await f.transition('Deprioritize', 'park-successor')).toMatchObject({ outcome: 'saved' })
+  movePredecessor('In Progress')
+  movePredecessor('Done')
+  await f.sync()
+  expect((await f.read()).card.status).toBe('Backlog')
+
+  expect(await f.transition('Prioritize', 'prioritize-again')).toMatchObject({ outcome: 'saved' })
+  expect((await f.read()).card.follow_on_hold).toBeNull()
+  await f.sync()
+  const second = (await f.read()).card
+  expect(second.status).toBe('Queued')
+  expect(second.follow_on.operation_id).not.toBe(first)
+})
+
+it('offers a follow-on after Jira changes its assignee and retains eligibility after another change', async () => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  await f.sync()
+  const assign = (to: string) => {
+    const from = f.successor.fields.assignee?.accountId ?? null
+    f.successor.fields.assignee = { accountId: to, displayName: to }
+    f.appendHistory(f.successor.id, [{ field: 'assignee', from, to }])
+  }
+  assign('will-account')
+  const bridge = f.bridge()
+  await bridge.sweep(true)
+  assign('rob-a')
+  f.advance()
+  await bridge.sweep(true)
+  assign('rob-b')
+  expect((await bridge.bridgeWork()).pending).toHaveLength(1)
+})
+
+it.each(['manual', 'automatic'])('supports %s Queue with a readable Done prerequisite in another project', async mode => {
+  const f = await followOnFixture('To Do', 'Done')
+  f.predecessor.key = 'OTHER-100'
+  f.predecessor.fields.project = { id: '10002' }
+  await f.link()
+  const before = f.requests.length
+  if (mode === 'manual') expect(await f.transition('Queue', 'cross-project-queue')).toMatchObject({ outcome: 'saved' })
+  else await f.sync()
+  const requests = f.requests.slice(before)
+  expect(requests.some(request => request.path === `issue/${f.predecessor.id}/changelog`)).toBe(false)
+  if (mode === 'manual') {
+    expect(requests.filter(request => request.path === `issue/${f.predecessor.id}`)).toEqual([
+      { method: 'GET', path: `issue/${f.predecessor.id}`, fields: 'status' },
+    ])
+  }
+  expect((await f.read()).card).toMatchObject({ status: 'Queued', prerequisite: { state: 'satisfied' } })
+  expect(await f.transition('Start', 'cross-project-start', 'Exact executing fixture worker')).toMatchObject({ outcome: 'saved' })
+  expect(await f.transition('Submit for Review', 'cross-project-review', 'Review evidence')).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
+})
+
+it('preserves the native blocker for Fast-track even after the prerequisite is Done', async () => {
+  const f = await followOnFixture('Backlog', 'Done')
+  await f.link()
+  expect(await f.transition('Fast-track', 'blocked-fast-track', 'Expedite fixture')).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
+  expect(f.queueWrites()).toHaveLength(0)
+})
+
+it('queues a link added after Done and recovers a transition request that did not reach Jira', async () => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.sync()
+  expect(f.queueWrites()).toHaveLength(0)
+  await f.link()
+  f.controls.beforeWrite = `POST issue/${f.successor.id}/transitions`
+  expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-unconfirmed' }))
+  expect((await f.read()).card.status).toBe('To Do')
+  expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-queued' }))
+  expect((await f.read()).card.status).toBe('Queued')
+  expect(f.history.get(f.successor.id)).toHaveLength(1)
+})
+
+it('leaves room for an eligible successor after a definitive Queue rejection', async () => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  const next = f.make('60102', 'TSW-102', tswProjectId, structuredClone(f.successor.fields))
+  f.issues.set(next.id, next)
+  f.links.set('121212', { type: types[0]!, inwardIssue: f.predecessor.id, outwardIssue: next.id })
+  f.controls.refuseTransitionFor = f.successor.id
+
+  expect((await f.sync()).audits).toEqual(expect.arrayContaining([
+    expect.objectContaining({ cardId: f.successor.key, result: 'follow-on-rejected' }),
+    expect.objectContaining({ cardId: next.key, result: 'follow-on-queued' }),
+  ]))
+  expect(f.successor.fields.status.name).toBe('To Do')
+  expect(next.fields.status.name).toBe('Queued')
+})
+
+it('starts a follow-on when current worker activity matches its automatic Queue cycle', async () => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  await f.sync()
+  await f.workerSync()
+  expect(f.successor.fields.status.name).toBe('In Progress')
+})
+
+it('withholds Start when worker evidence expires during final pickup verification', async () => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  await f.sync()
+  const jira = f.jira()
+  const verify = jira.followOnPickup.bind(jira)
+  let verifications = 0
+  let now = Date.now()
+  vi.spyOn(jira, 'followOnPickup').mockImplementation(async (...args) => {
+    const pickup = await verify(...args)
+    if (++verifications === 2) now += 10 * 60_000
+    return pickup
+  })
+
+  expect((await f.workerSync(jira, () => now)).audits).toContainEqual(expect.objectContaining({ result: 'start-worker-evidence-missing' }))
+  expect(verifications).toBe(2)
+  expect(f.successor.fields.status.name).toBe('Queued')
+  expect(f.queueWrites()).toHaveLength(1)
+})
+
+it.each([
+  ['issue/60101', 403],
+  ['issue/60101/changelog', 403],
+  ['issue/60101', 404],
+  ['issue/60101/changelog', 404],
+] as const)('withholds only the affected pickup when %s returns %i', async (path, status) => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  await f.sync()
+  const bridge = f.bridge()
+  await bridge.sweep(true)
+  f.advance()
+  await bridge.sweep(true)
+  expect((await bridge.bridgeWork()).pending).toHaveLength(1)
+
+  const jira = f.sources.jiraWork!
+  const scoped = jira.observationFor({ owner: 'Avery', statuses: ['Queued'] })
+  const projectBefore = await jira.observation.get()
+  const scopedBefore = await scoped.get()
+  expect(projectBefore.coverage).toBe('complete')
+  expect(scopedBefore.coverage).toBe('complete')
+
+  f.search.deniedRead = path
+  f.search.deniedReadStatus = status
+  const warning = vi.spyOn(log, 'warn').mockImplementation(() => {})
+  try {
+    expect((await bridge.bridgeWork()).pending).toEqual([])
+    expect(warning).toHaveBeenCalledWith('workflow', 'Jira follow-on pickup evidence is unavailable', { cardId: f.cardId })
+    f.controls.rejectSearch = true
+    expect(await jira.observation.get()).toEqual(projectBefore)
+    expect(await scoped.get()).toEqual(scopedBefore)
+  } finally {
+    warning.mockRestore()
+  }
+})
+
+it('retires an offered follow-on when an owner starts a different Queue cycle before delivery', async () => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  await f.sync()
+  const bridge = f.bridge()
+  await bridge.sweep(true)
+  f.advance()
+  await bridge.sweep(true)
+  expect((await bridge.bridgeWork()).pending).toHaveLength(1)
+
+  expect(await f.transition('Dequeue', 'owner-dequeue')).toMatchObject({ outcome: 'saved' })
+  expect(await f.transition('Queue', 'manual-requeue')).toMatchObject({ outcome: 'saved' })
+  expect((await f.bridge().bridgeWork()).pending).toEqual([])
+  await f.bridge().sweep(true)
+  expect((await f.bridge().bridgeWork()).pending).toEqual([])
+  expect((await f.read()).card).toMatchObject({ status: 'Queued', prerequisite: { state: 'satisfied' } })
+  expect((await f.workerSync()).audits).toContainEqual(expect.objectContaining({ result: 'preserve-current-blocker' }))
+  expect(f.successor.fields.status.name).toBe('Queued')
+  expect(f.queueWrites()).toHaveLength(3)
+})
+
+it.each(['Backlog', 'Decision', 'Waiting For', 'Canceled', 'In Progress', 'Queued'])('leaves an owner-directed %s successor alone', async status => {
+  const f = await followOnFixture(status, 'Done')
+  await f.link()
+  await f.sync()
+  expect(f.queueWrites()).toHaveLength(0)
+  expect((await f.read()).card.status).toBe(status)
+})
+
+it.each(['canceled', 'unavailable', 'multiple', 'external', 'decision', 'owner-edited', 'scope-edited', 'new-blocker'])('withholds automatic Queue on %s evidence', async scenario => {
+  const f = await followOnFixture('To Do', 'Done')
+  await f.link()
+  const { blockerType, blockerTarget, blockerCondition, decisions } = config.fields
+  if (scenario === 'canceled') {
+    f.search.indexed.set(f.predecessor.id, structuredClone(f.predecessor.fields))
+    f.predecessor.fields.status.name = 'Canceled'
+  }
+  if (scenario === 'unavailable') f.search.deniedRead = `issue/${f.predecessor.id}`
+  if (scenario === 'multiple') {
+    const second = f.make('60102', 'TSW-102', tswProjectId, { status: { name: 'Done' } })
+    f.issues.set(second.id, second)
+    f.links.set('121212', { type: types[0]!, inwardIssue: second.id, outwardIssue: f.successor.id })
+  }
+  if (scenario === 'external') Object.assign(f.successor.fields, {
+    [blockerType]: { value: 'Actor' }, [blockerTarget]: 'Taylor', [blockerCondition]: jiraText('Review the fixture.'),
+  })
+  if (scenario === 'decision') f.successor.fields[decisions] = jiraText('D1 [Open]: Proceed?')
+  if (scenario === 'owner-edited') f.controls.beforeWrite = 'change-handoff-owner'
+  if (scenario === 'scope-edited') f.controls.beforeWrite = 'change-queue-scope'
+  if (scenario === 'new-blocker') f.controls.beforeWrite = 'change-handoff-blocker'
+  expect((await f.sync()).audits).toContainEqual(expect.objectContaining({ result: 'follow-on-withheld', detail: expect.any(String) }))
+  expect(f.queueWrites()).toHaveLength(0)
+  expect((await f.read()).card.status).toBe('To Do')
+})
+
 const fixturePull = 'https://github.com/fixture/project/pull/123'
 const fixtureHead = 'a'.repeat(40)
 const fixtureMerge = 'b'.repeat(40)
@@ -2302,14 +2659,14 @@ it('skips a deferred Fast-track note after the owner cancels the card', async ()
   f.appendHistory(issue.id, [{ fieldId: 'status', fromString: issue.fields.status.name, toString: 'Canceled' }], 'workflow-admin')
   issue.fields.status = { name: 'Canceled' }
   f.controls.commentResponse = undefined
-  const writesBefore = f.requests.filter(request => request.method !== 'GET').length
+  const writesBefore = f.mutations().length
 
   const resumed = await f.run(true)
   expect(resumed.audits).toContainEqual(expect.objectContaining({
     result: 'note-repair-abandoned', detail: 'card-canceled', operationId,
   }))
   expect(issue.fields.status.name).toBe('Canceled')
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writesBefore)
+  expect(f.mutations()).toHaveLength(writesBefore)
 })
 
 it('repairs the oldest note first without consuming the forward-write allowance', async () => {
@@ -2431,13 +2788,13 @@ it.each([
   const issue = f.issues.get('60001')!
   issue.fields.status = { name: status }
   issue.fields[config.fields.owner] = { value: 'Firstmate fleet' }
-  const writes = f.requests.filter(request => request.method !== 'GET').length
+  const writes = f.mutations().length
   await f.publish([], [{ id: 'landed', body_lines: [`card: ${key}`], completion: { verb: 'merged' }, pr_url: fixturePull }])
   for (const apply of [false, true]) {
     expect(await f.run(apply)).toMatchObject({ stopped: false, plans: [] })
   }
   expect((await f.jira().readTswCard(key)).status).toBe(status)
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+  expect(f.mutations()).toHaveLength(writes)
 })
 
 it('uses the current exact-head pull despite a retained completion for a different pull', async () => {
@@ -2472,11 +2829,11 @@ it('keeps idle, long-running and externally waiting work in place without a live
     }),
     tswTask(waiting.card.key, '', 'off', { current_state: waitingTask }),
   ])
-  const writes = f.requests.filter(request => request.method !== 'GET').length
+  const writes = f.mutations().length
   const result = await f.run(true)
   expect(result.plans).toEqual([])
   expect(result.audits.filter(entry => entry.cardId).map(entry => entry.result)).toEqual(['already-at-target'])
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+  expect(f.mutations()).toHaveLength(writes)
   const cards = await Promise.all([idle, running, waiting].map(item => f.jira().readTswCard(item.card.key)))
   expect(cards.map(card => card.status)).toEqual(['Backlog', 'In Progress', 'Waiting For'])
 })
@@ -2505,10 +2862,10 @@ it.each([
       before: { status, assignee_id: null, owner: null },
       input: { card_id: cardId, operation_id: 'legacy-start', ...input } },
   } }))
-  const writes = f.requests.filter(request => request.method !== 'GET').length
+  const writes = f.mutations().length
   expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'start-worker-evidence-missing' }))
   expect(JSON.parse(await readFile(file, 'utf8'))[key].pending).toBeUndefined()
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+  expect(f.mutations()).toHaveLength(writes)
   expect((await f.jira().readTswCard(key)).status).toBe(status)
 })
 
@@ -2545,9 +2902,9 @@ it.each(['Backlog', 'In Progress'])('recovers a dispatched Owner edit superseded
   })
   const ownerWrites = f.requests.filter(request => request.method === 'PUT' && request.path === 'issue/60001')
   expect(ownerWrites).toHaveLength(status === 'Backlog' ? 1 : 2)
-  const writes = f.requests.filter(request => request.method !== 'GET').length
+  const writes = f.mutations().length
   expect(await f.run(true, 1)).toMatchObject({ stopped: false, plans: [] })
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+  expect(f.mutations()).toHaveLength(writes)
 })
 
 it('discards the fresh review plan when a superseded Owner edit reveals a blocker', async () => {
@@ -2647,11 +3004,11 @@ it.each([false, true])('preserves an explicit Owner clear after a dispatched edi
   expect(await f.call('update_work', { kind: 'jira_edit', card_id, operation_id: 'manual-clear', owner: null }))
     .toMatchObject({ outcome: 'saved', card: { owner: null } })
   f.appendHistory('60001', [{ fieldId: config.fields.owner, fromString: 'Firstmate fleet', toString: null }], 'owner-account')
-  const writes = f.requests.filter(request => request.method !== 'GET').length
+  const writes = f.mutations().length
   expect((await f.run(true, 1)).audits).toContainEqual(expect.objectContaining({ result: 'preserve-current-owner' }))
   expect(await f.run(true, 1)).toMatchObject({ stopped: false, plans: [] })
   expect(await f.jira().readTswCard(key)).toMatchObject({ owner: null, status: 'Backlog' })
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+  expect(f.mutations()).toHaveLength(writes)
 })
 
 it('rechecks the reviewer after reading the note for a staged Submit', async () => {
@@ -2662,10 +3019,10 @@ it('rechecks the reviewer after reading the note for a staged Submit', async () 
   await f.publish([tswTask(key, 'checks green: PR ready for review')])
   expect((await f.run(true, 1, true)).stopped).toBe(true)
   f.controls.reassignDuringCommentRead = true
-  const writes = f.requests.filter(request => request.method !== 'GET').length
+  const writes = f.mutations().length
   await f.run(true, 1)
   expect(await f.jira().readTswCard(key)).toMatchObject({ status: 'In Progress', assignee_id: 'fixture-manual' })
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+  expect(f.mutations()).toHaveLength(writes)
 })
 
 it('holds review for the same worker after a confirmed Start Owner is cleared', async () => {
@@ -2677,12 +3034,12 @@ it('holds review for the same worker after a confirmed Start Owner is cleared', 
   issue.fields[config.fields.owner] = null
   f.appendHistory(issue.id, [{ fieldId: config.fields.owner, fromString: 'Firstmate fleet', toString: null }], 'owner-account')
   await f.publish([tswTask(key, 'checks green: PR ready for review')])
-  const writes = f.requests.filter(request => request.method !== 'GET').length
+  const writes = f.mutations().length
   for (let pass = 0; pass < 2; pass++) {
     expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'preserve-current-owner' }))
   }
   expect(await f.jira().readTswCard(key)).toMatchObject({ owner: null, status: 'In Progress', assignee_id: null })
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+  expect(f.mutations()).toHaveLength(writes)
 })
 
 it('retires an undispatched Submit with a deleted note so another card can use the next slot', async () => {
@@ -2754,11 +3111,11 @@ it.each([['Done', 'Complete Directly'], ['Waiting for Prod Release', 'Release Re
       input: { card_id: cardId, operation_id: 'legacy-complete', verb, evidence: fixturePull } },
   } }))
   await f.publish([], [{ id: 'completed', body_lines: [`card: ${key}`], completion: { verb: 'merged' }, pr_url: fixturePull }])
-  const writes = f.requests.filter(request => request.method !== 'GET').length
+  const writes = f.mutations().length
   expect(await f.run(true)).toMatchObject({ stopped: false, plans: [], audits: expect.arrayContaining([
     expect.objectContaining({ result: 'obsolete-coordinator-step' }),
   ]) })
-  expect(f.requests.filter(request => request.method !== 'GET')).toHaveLength(writes)
+  expect(f.mutations()).toHaveLength(writes)
   expect((await f.jira().readTswCard(key)).status).toBe('In Progress')
 })
 
