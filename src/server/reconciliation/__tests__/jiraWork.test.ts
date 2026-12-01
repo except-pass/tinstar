@@ -712,7 +712,7 @@ it.each([
   expect(search).toMatchObject({ total: 1, coverage: { intentions: { coverage: 'complete' } }, records: [{ card: { source: { id: card_id, properties } } }] })
 })
 
-it('keeps partially populated native blockers readable across search and confirmed edits', async () => {
+it('keeps partially populated native blockers readable with per-card warnings across search and confirmed edits', async () => {
   const f = await fixture()
   const { call } = await f.connect()
   const issue = f.make('60101', 'WORK-101', config.projectId, {
@@ -721,50 +721,113 @@ it('keeps partially populated native blockers readable across search and confirm
     [config.fields.blockerTarget]: 'deployment:complete',
     [config.fields.blockerCondition]: jiraText('Deployment has finished'),
   })
+  const normal = f.make('60102', 'WORK-102', config.projectId, {
+    status: { name: 'Waiting For' }, [config.fields.owner]: { value: 'Clawson' },
+    [config.fields.blockerType]: { value: 'Actor' },
+    [config.fields.blockerTarget]: 'Reviewer-1',
+    [config.fields.blockerCondition]: jiraText('Reviewer sign-off'),
+  })
   f.issues.set(issue.id, issue)
+  f.issues.set(normal.id, normal)
   const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${issue.id}`
+  const normal_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${normal.id}`
   const search = { statuses: ['Waiting For'] }
   const scoped = { ...search, owner: 'Clawson' }
-  const partial = {
-    total: 1, coverage: { intentions: { coverage: 'partial' } },
-    records: [{ card: { source: { id: card_id, properties: { 'Waiting For': { value: null } } } } }],
-  }
-  expect(await call('search_work', search)).toMatchObject({ coverage: { intentions: { coverage: 'complete' } } })
-  expect(await call('search_work', scoped)).toMatchObject({ coverage: { intentions: { coverage: 'complete' } } })
+  expect(await call('search_work', search)).toMatchObject({ coverage: { intentions: { status: 'fresh', coverage: 'complete' } } })
+  expect(await call('search_work', scoped)).toMatchObject({ coverage: { intentions: { status: 'fresh', coverage: 'complete' } } })
   const fields: Record<string, unknown> = issue.fields
   fields[config.fields.blockerCondition] = null
   const { call: callCold } = await f.connect()
-  expect(await callCold('search_work', search)).toMatchObject(partial)
+  const checkPartialCard = (result: any) => {
+    expect(result).toMatchObject({ total: 2, coverage: { intentions: { status: 'fresh', coverage: 'complete' } } })
+    const badRec = result.records.find((r: any) => r.card.id === card_id)
+    const okRec = result.records.find((r: any) => r.card.id === normal_id)
+    expect(badRec.card.source.properties).not.toHaveProperty('Waiting For Error')
+    expect(badRec).toMatchObject({
+      card: { source: { id: card_id, properties: { 'Waiting For': { value: null } } } },
+      waiting_for_exception: { card_id, field: 'Waiting For', coverage: 'complete', reason: expect.stringContaining('external blocker') },
+    })
+    expect(okRec).toMatchObject({
+      card: { source: { id: normal_id, properties: { 'Waiting For': { value: expect.stringContaining('Reviewer-1') } } } },
+      waiting_for_exception: null,
+    })
+  }
+  checkPartialCard(await callCold('search_work', search))
   expect(await call('get_work', { card_id })).toMatchObject({
     outcome: 'available', card: { external_blocker_fields: { type: 'Event', target: 'deployment:complete', unblocks_when: '' } },
   })
   expect(await call('update_work', { kind: 'jira_edit', card_id, operation_id: 'acknowledge-blocker', note: 'Checking deployment status.' }))
     .toMatchObject({ outcome: 'saved' })
-  expect(await call('search_work', search)).toMatchObject(partial)
-  expect(await call('search_work', scoped)).toMatchObject(partial)
-  expect(await call('search_work', { ...search, refresh: true })).toMatchObject(partial)
+  checkPartialCard(await call('search_work', search))
+  checkPartialCard(await call('search_work', scoped))
+  checkPartialCard(await call('search_work', { ...search, refresh: true }))
   expect(await call('update_work', { kind: 'jira_edit', card_id, operation_id: 'clear-blocker', blocker: null }))
     .toMatchObject({ outcome: 'saved' })
   for (const query of [search, scoped]) {
-    expect(await call('search_work', query)).toMatchObject({
-      ...partial, coverage: { intentions: { coverage: 'complete' } },
+    const cleared = await call('search_work', query)
+    expect(cleared).toMatchObject({ total: 2, coverage: { intentions: { status: 'fresh', coverage: 'complete' } } })
+    expect(cleared.records.find((r: any) => r.card.id === card_id)).toMatchObject({
+      card: { source: { id: card_id, properties: { 'Waiting For': { value: null } } } },
+      waiting_for_exception: null,
     })
   }
 })
 
-it('keeps declared TSW target coverage complete with a partial external blocker', async () => {
+it('reports a per-card warning for a malformed blocker field shape while keeping board coverage complete and fresh', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const malformed = f.make('60101', 'WORK-101', config.projectId, {
+    status: { name: 'Waiting For' }, [config.fields.owner]: { value: 'Clawson' },
+    [config.fields.blockerType]: { value: 'InvalidType' },
+    [config.fields.blockerTarget]: 'deployment:complete',
+    [config.fields.blockerCondition]: jiraText('Wait condition'),
+  })
+  const normal = f.make('60102', 'WORK-102', config.projectId, {
+    status: { name: 'In Progress' }, [config.fields.owner]: { value: 'Clawson' },
+  })
+  f.issues.set(malformed.id, malformed)
+  f.issues.set(normal.id, normal)
+  const malformedId = `jira:${new URL(config.url).hostname}:${config.projectId}:${malformed.id}`
+  const normalId = `jira:${new URL(config.url).hostname}:${config.projectId}:${normal.id}`
+  const search = await call('search_work', { limit: 50, refresh: true })
+  expect(search).toMatchObject({
+    total: 2,
+    coverage: { intentions: { status: 'fresh', coverage: 'complete', sources: expect.arrayContaining([expect.objectContaining({ source: 'jira', status: 'fresh', coverage: 'complete' })]) } },
+  })
+  const record = search.records.find((r: any) => r.card.id === malformedId)
+  expect(record.card.source.properties).not.toHaveProperty('Waiting For Error')
+  expect(record).toMatchObject({
+    card: { source: { properties: { 'Waiting For': { value: null } } } },
+    waiting_for_exception: { card_id: malformedId, code: 'malformed-external-blocker', field: 'Waiting For', coverage: 'complete', reason: 'Incomplete or malformed external blocker fields' },
+  })
+  expect(record.waiting_for_issues).toEqual([record.waiting_for_exception])
+  expect(search.records.find((r: any) => r.card.id === normalId)).toMatchObject({
+    card: { source: { properties: { 'Waiting For': { value: null } } } },
+    waiting_for_exception: null,
+  })
+})
+
+it.each([
+  ['Event', null, 'Correct the external blocker type, identifier and unblock condition'],
+  ['InvalidType', jiraText('Wait condition'), 'Incomplete or malformed external blocker fields'],
+])('keeps declared TSW target coverage complete with blocker type %s', async (type, condition, warning) => {
   const f = await fixture('10639', true)
   const { sources } = await f.connect()
   const issue = f.make('60101', 'TSW-101', '10639', {
     status: { name: 'Waiting For' },
-    [config.fields.blockerType]: { value: 'Event' },
+    [config.fields.blockerType]: { value: type },
     [config.fields.blockerTarget]: 'deployment:complete',
-    [config.fields.blockerCondition]: null,
+    [config.fields.blockerCondition]: condition,
   })
   f.issues.set(issue.id, issue)
-  expect(await sources.jiraWork!.readTswTargets([issue.key])).toMatchObject({
+  const jira = sources.jiraWork!
+  const result = await jira.readTswTargets([issue.key])
+  expect(result).toMatchObject({
     coverage: 'complete', data: { hasMore: false, cards: [{ source: { displayKey: issue.key } }] },
   })
+  const card = result.data!.cards[0]!
+  expect(card.properties['Waiting For']?.value).toBeNull()
+  expect(jira.blockerError(card)).toBe(warning)
 })
 
 const mergeSelection = { operation_id: '39f71a89-d20e-4846-bd37-590d69f25348', targets: Array.from({ length: 10 }, (_, i) => ({

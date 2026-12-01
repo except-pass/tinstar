@@ -91,7 +91,9 @@ in the work board's check-in time zone (America/New_York). The confirmed edit
 returns the resulting `due_date`.
 
 On Waiting For tickets, `Waiting For Type` and `Waiting For ID` expose the
-kind and target of a valid Jira blocker. The `Next action` property carries
+kind and target of a valid Jira blocker. When a card's external blocker fields
+are partial or malformed, `Waiting For` stays unset, `waiting_for_exception`
+records the per-card reason, and board coverage is unaffected. The `Next action` property carries
 the blocker condition for an Actor wait targeting Will.
 `Open Decisions` lists unanswered question IDs, and
 `Answered Decisions` lists question IDs once all questions are answered.
