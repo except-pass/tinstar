@@ -749,13 +749,11 @@ class CiProviderCapacityTests(unittest.TestCase):
             self.assertEqual([(f["key"], f["status"]) for f in res_busy], [("ci_capacity:pool", "ok")])
 
             res_idle = wd.check_ci_provider_capacity(cfg, now, cmd_fn=lambda cmd, timeout=20, h=hosts_payload: (0, h if cmd == ["hosts"] else idle_active, ""))
-            self.assertEqual([(f["key"], f["status"]) for f in res_idle], [("ci_capacity:jobs_waiting", "warn")])
-            self.assertIn("queued_with_idle=1", res_idle[0]["evidence"])
-            self.assertNotIn("no_eligible_hosts", res_idle[0]["evidence"])
+            self.assertEqual([(f["key"], f["status"]) for f in res_idle], [("ci_capacity:pool", "ok")])
 
     def test_many_waiting_jobs_route_as_single_finding_with_zero_pages(self):
         now = 1_796_084_000.0
-        current = {"at": now}
+        current = {"at": now, "live": True}
         items = []
         for i in range(8):
             items.append({
@@ -789,6 +787,8 @@ class CiProviderCapacityTests(unittest.TestCase):
 
         def fake_cmd(cmd, timeout=20, stdin_text=None):
             if cmd == ["hosts"]:
+                if not current["live"]:
+                    return 0, json.dumps({"Items": []}), ""
                 return 0, json.dumps({"Items": [
                     {"kind": {"S": "host"}, "sk": {"S": "h1"}, "seen": {"N": str(int(current["at"] - 10))}, "sizes": {"L": [{"S": "plain"}]}},
                 ]}), ""
@@ -806,13 +806,19 @@ class CiProviderCapacityTests(unittest.TestCase):
         with patch.object(wd, "run_cmd", return_value=(0, "", "")) as page_cmd:
             first = wd.evaluate_once(cfg, state, now, cmd_fn=fake_cmd, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
             current["at"] = now + 1200
+            current["live"] = False
             second = wd.evaluate_once(cfg, state, current["at"], cmd_fn=fake_cmd, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
+            current["at"] = now + 1201
+            current["live"] = True
+            third = wd.evaluate_once(cfg, state, current["at"], cmd_fn=fake_cmd, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
 
         self.assertEqual(page_cmd.call_count, 0)
         self.assertEqual(first["alerts_sent"], [])
         self.assertEqual(second["alerts_sent"], [])
         self.assertEqual([f["key"] for f in first["routed_findings"]], ["ci_capacity:jobs_waiting"])
         self.assertEqual([f["key"] for f in second["routed_findings"]], ["ci_capacity:jobs_waiting"])
+        self.assertEqual(first["routed_findings"][0]["first_seen"], second["routed_findings"][0]["first_seen"])
+        self.assertEqual(second["routed_findings"], third["routed_findings"])
         self.assertEqual(len(deliveries), 1)
         self.assertEqual(deliveries[0]["finding_key"], "ci_capacity:jobs_waiting")
         self.assertNotIn("owner", deliveries[0])
@@ -828,7 +834,7 @@ class CiProviderCapacityTests(unittest.TestCase):
         ]})
         empty_hosts = json.dumps({"Items": []})
 
-        def run_case(*, recovery_succeeds: bool):
+        def run_case(*, recovery_succeeds: bool, queue_clears=False, budget_exhausted=False, quota_empty=False):
             pool = {"live": False, "at": now}
             recoveries_run = []
 
@@ -839,7 +845,18 @@ class CiProviderCapacityTests(unittest.TestCase):
                     ]})
                     return 0, (live_hosts if pool["live"] else empty_hosts), ""
                 if cmd == ["active"]:
+                    if recoveries_run and queue_clears:
+                        return 0, json.dumps({"Items": []}), ""
+                    if budget_exhausted and len(recoveries_run) == 2 and pool["at"] == now + 900:
+                        raise wd.PassBudgetExhausted
                     return 0, waiting_active, ""
+                if cmd == ["quota"]:
+                    return 0, json.dumps({"providers": [{
+                        "provider": "codex", "state": {"status": "fresh", "stale": False},
+                        "quotaSemantics": {"effectiveAvailability": [
+                            {"scope": "all_models", "status": "known", "effectivePercentRemaining": 0},
+                        ]},
+                    }]}), ""
                 if cmd == ["recover-pool"]:
                     recoveries_run.append(cmd)
                     if recovery_succeeds:
@@ -860,6 +877,8 @@ class CiProviderCapacityTests(unittest.TestCase):
                     },
                 },
             }
+            if quota_empty:
+                cfg["checks"]["ci_provider_capacity"]["quota_command"] = ["quota"]
             state = {}
             with patch.object(wd, "run_cmd", return_value=(0, "", "")) as page_cmd:
                 res0 = wd.evaluate_once(cfg, state, now, cmd_fn=fake_cmd, sleep_fn=lambda _: None)
@@ -884,6 +903,19 @@ class CiProviderCapacityTests(unittest.TestCase):
         self.assertEqual([a["key"] for a in fail_res900["alerts_sent"]], ["ci_capacity:pool_down"])
         self.assertEqual(fail_res901["alerts_sent"], [])
         self.assertEqual(fail_pages, 1)
+
+        cleared, _, _, cleared_pages, _ = run_case(recovery_succeeds=False, queue_clears=True)
+        self.assertFalse(cleared["recoveries"]["ci_provider_capacity"]["verified_recovered"])
+        self.assertEqual(cleared_pages, 0)
+
+        _, inconclusive, confirmed, _, _ = run_case(recovery_succeeds=False, budget_exhausted=True)
+        self.assertIsNone(inconclusive["recoveries"]["ci_provider_capacity"]["verified_recovered"])
+        self.assertEqual(inconclusive["alerts_sent"], [])
+        self.assertEqual([a["key"] for a in confirmed["alerts_sent"]], ["ci_capacity:pool_down"])
+
+        restored, _, _, quota_pages, _ = run_case(recovery_succeeds=True, quota_empty=True)
+        self.assertTrue(restored["recoveries"]["ci_provider_capacity"]["verified_recovered"])
+        self.assertEqual(quota_pages, 1)
 
     def test_quota_exhaustion_paging_unchanged(self):
         now = 1_796_084_000.0
