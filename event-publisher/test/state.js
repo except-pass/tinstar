@@ -645,12 +645,13 @@ test('exact release publication verifies from publish-time workflow proof even a
     `Tag [${tag}](https://github.com/${tagRepository}/tree/${tag}) · selected commit [${sha}](https://github.com/${tagRepository}/commit/${sha})`,
     `Snapshot: ${iso(baseTime - 600_000)} · [refresh run](https://github.com/${tagRepository}/actions/runs/45441153555)`,
     '<!-- native-production-release:end -->',
+    '> Warning: Tag moved since this event',
   ].join('\n')
 
   let tags = [{ name: tag, commit: { sha } }]
   let releaseRecord = {
     repository: tagRepository, version: tag, sourceSha: sha, kind: 'production',
-    github: { record: 'available', url: releaseUrl, body: refreshedBody, publishedAt, targetCommitish: sha },
+    github: { record: 'available', url: releaseUrl, body: refreshedBody, publishedAt, targetCommitish: sha, runsStatus: 'fresh' },
   }
   let workflowRuns = [{
     id: 45431717731, path: '.github/workflows/release-production.yml@refs/tags/v1.26.1',
@@ -703,6 +704,19 @@ test('exact release publication verifies from publish-time workflow proof even a
   equal(await observe(journal), true)
   equal(runCalls, 2)
   deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'published', publishedRevision: sha })
+
+  for (const time of [iso(Date.parse(runCreatedAt) - 1), iso(Date.parse(runUpdatedAt) + 1)]) {
+    now += 90_000
+    releaseRecord.github.publishedAt = time
+    equal(await observe(journal), false)
+    match(releaseSource().reason, /publication time/)
+    deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'tagged' })
+  }
+  now += 90_000
+  releaseRecord.github.publishedAt = runCreatedAt
+  equal(await observe(journal), true)
+  deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'published', publishedRevision: sha })
+  releaseRecord.github.publishedAt = publishedAt
 
   // Runtime state remains independent of release publication.
   const runtimeObserver = productionObserver({ snapshotFile: '/configured/readback.json', components: ['api'] }, {
@@ -794,4 +808,26 @@ test('exact release publication verifies from publish-time workflow proof even a
   equal(await observe(journal), false)
   match(releaseSource().reason, /tag moved across publish-time workflow runs/)
   deepEqual(latestReleaseState().state, { tag: nextTag, revision: otherSha, status: 'tagged' })
+
+  const restoredTag = 'v1.28.0'
+  const restored = { name: restoredTag, commit: { sha } }
+  tags = [restored]
+  releaseRecord = {
+    repository: tagRepository, version: restoredTag, sourceSha: sha, kind: 'production',
+    github: { record: 'available', publishedAt, targetCommitish: sha },
+  }
+  workflowRuns = [{ ...workflowRuns[0], head_branch: restoredTag }]
+  now += 90_000
+  equal(await observe(journal), true)
+  deepEqual(latestReleaseState().state, { tag: restoredTag, revision: sha, status: 'published', publishedRevision: sha })
+
+  tags = []
+  now += 90_000
+  equal(await observe(journal), false)
+  tags = [restored]
+  now += 90_000
+  equal(await observe(journal), false)
+  equal(journal.hasReleaseTagMoved(restoredTag), true)
+  match(releaseSource().reason, /tag moved/)
+  deepEqual(latestReleaseState().state, { tag: restoredTag, revision: sha, status: 'tagged' })
 })

@@ -93,19 +93,19 @@ tag and SHA with `tagFreshness: 'fresh'`.
 When a writable journal first creates the dispute table, it seeds disputes for
 retained tag candidates if the legacy release source was unavailable for any
 reason.
-The Releases API exposes the editable release body, `targetCommitish`, and
-`publishedAt`. Because post-publication component workflows refresh the mutable
-release body, exact publication is verified from immutable publish-time records:
-the matching production GitHub Release (`draft: false`, `prerelease: false`,
-exact `targetCommitish` equal to the tag SHA, and `publishedAt` within the
-publish-time window) paired with a single completed, successful `push` run of
-`.github/workflows/release-production.yml` for that exact tag and commit, and no
-moved, deleted, or restored tag transition in the journal or workflow runs.
-Verified releases emit `status: "published"` and `publishedRevision` (the exact
-published commit SHA). Tag-only, moved-tag, draft/prerelease, branch-targeted,
-and unverifiable records emit `status: "tagged"` without `publishedRevision`,
-report partial source coverage and its reason in `events sources`, and never
-satisfy an exact-release wait. Runtime and verification evidence stay separate.
+The Releases API exposes the editable release body, the non-draft
+`targetCommitish`, and `publishedAt`. The event publisher derives the publication
+SHA from the `head_sha` of a single completed, successful `push` run of
+`.github/workflows/release-production.yml` for the exact tag. The production
+Release's `targetCommitish` and the current tag must both match that SHA.
+`publishedAt` must fall between run creation and the earlier of the run's
+update time and 15 minutes after creation, inclusive. Conflicting workflow SHAs
+or any observed tag move, deletion, or restoration disqualify the tag.
+Verified releases emit `status: "published"` and `publishedRevision`. Tag-only,
+moved-tag, draft/prerelease, branch-targeted, and unverifiable records emit
+`status: "tagged"` without `publishedRevision`, report partial source coverage
+and its reason in `events sources`, and never satisfy an exact-release wait.
+Runtime and verification evidence stay separate.
 
 For runtime state, point `snapshotFile` at an atomically refreshed native
 `cmsandbox.release.prod-snapshot` (schema version 1, `mode: "live"`). The trusted

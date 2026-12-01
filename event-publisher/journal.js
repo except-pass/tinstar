@@ -435,10 +435,7 @@ export class Journal {
           const id = `github:tag:${tagRepository}:${tag}`
           const prior = baseline.get(id)
           baseline.delete(id)
-          if (prior?.sha === sha && prior.missing < 2) {
-            if (prior.missing) write(id, { ...prior, missing: 0 })
-            continue
-          }
+          if (prior?.sha === sha && prior.missing === 0) continue
           let push_event_id = null
           if (!seed) {
             const action = !prior ? 'created' : prior.sha === sha ? 'restored' : 'moved'

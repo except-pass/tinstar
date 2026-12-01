@@ -20,10 +20,9 @@ export const pendingTagEvidence = {
 const releaseReadTimeoutMs = 8000
 const machineCatalogTimeoutMs = 30_000
 const catalogFreshnessMs = 120_000
-const publicationWindowPreMs = 15_000
 const publicationWindowPostMs = 15 * 60_000
 const publicationWorkflow = '.github/workflows/release-production.yml'
-const defaultReleasesEndpoint = 'http://127.0.0.1:5281/api/releases'
+const releasesEndpoint = 'http://127.0.0.1:5281/api/releases'
 const tagPattern = /^v\d+\.\d+\.\d+$/
 export const compareReleaseVersions = (a, b) => a.localeCompare(b, 'en', { numeric: true })
 const isSha = value => typeof value === 'string' && /^[a-f0-9]{40,64}$/.test(value)
@@ -48,7 +47,6 @@ function publishRunPage(body, tag) {
       id: run.id,
       url: typeof run.html_url === 'string' ? run.html_url : `https://github.com/${tagRepository}/actions/runs/${run.id}`,
       sha: run.head_sha,
-      branch: run.head_branch,
       status: run.status,
       conclusion: run.conclusion,
       createdAt: run.created_at,
@@ -152,12 +150,6 @@ function catalogPublicationError(latest, data, observedAt, movedInJournal) {
   if (release.github?.record !== 'available') return 'release record is unavailable'
   if (release.github?.targetCommitish !== latest.sha) return 'release target_commitish does not match the tag commit'
   if (!Number.isFinite(Date.parse(release.github?.publishedAt))) return 'release publication time is unavailable'
-  if (/> Warning: Tag moved since this event/.test(release.github?.body ?? '')) {
-    return 'release record reports that the tag moved'
-  }
-  if (release.github?.runsStatus === 'fresh' && release.github?.publishedRevision !== latest.sha) {
-    return release.github?.publicationReason ?? 'exact release publication revision is unverified'
-  }
   return null
 }
 
@@ -183,11 +175,11 @@ function verifyPublishedRevision(latest, data, observedAt, movedInJournal, publi
   const release = exactRelease(data, latest, 'production')
   const publishedMs = Date.parse(release.github.publishedAt)
   const createdMs = Date.parse(run.createdAt), updatedMs = Date.parse(run.updatedAt)
-  if (publishedMs < createdMs - publicationWindowPreMs || publishedMs > Math.min(updatedMs, createdMs + publicationWindowPostMs)) {
+  if (publishedMs < createdMs || publishedMs > Math.min(updatedMs, createdMs + publicationWindowPostMs)) {
     return { publishedRevision: null, reason: 'release publication time does not match the publish-time workflow run', evidence: null }
   }
   return {
-    publishedRevision: latest.sha,
+    publishedRevision: run.sha,
     reason: null,
     evidence: {
       catalogAt: data.releaseSource.observedAt,
@@ -233,7 +225,7 @@ function recordReleaseState(journal, { startedAt, observedAt, latest, publicatio
   }, options)
 }
 
-export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fetch, releasesEndpoint = defaultReleasesEndpoint, now = () => new Date(), publishState = false } = {}) {
+export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fetch, now = () => new Date(), publishState = false } = {}) {
   let pages = []
   let publishRunTag = null
   let publishRunCache = null

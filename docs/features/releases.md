@@ -33,13 +33,10 @@ preserving its intended-target/result/native-link rows, snapshot timestamp and
 full Release body. It also reads component workflow names, conclusions, attempts,
 start/update times and direct run links. The newest run per workflow determines
 the activity summary; earlier runs remain available for audit. Operator prose
-outside the generated block never becomes deployment proof. Separately from
-component activity, the adapter verifies exact release publication
-(`github.publishedRevision`, `publicationStatus`, `publicationReason`, and
-`publicationRun`) from the published production Release's `target_commitish` and
-`published_at` matched against the immutable `.github/workflows/release-production.yml`
-`push` run for that exact tag and SHA, keeping `publishedRevision` null on
-tag-only, moved-tag, draft/prerelease, or unverifiable records.
+outside the generated block never becomes deployment proof. The catalog exposes
+`publishedAt` and the non-draft `targetCommitish` as metadata for the event
+publisher, which verifies exact release publication independently of component
+activity.
 
 Changes and source-file scope come from the Git compare between consecutive
 version tags. Effective merged PR identities are read from those commits and
