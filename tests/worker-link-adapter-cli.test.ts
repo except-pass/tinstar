@@ -8,8 +8,17 @@ import { tswProjectId } from '../src/server/reconciliation/tswIdentity'
 
 const exec = promisify(execFile), dirs: string[] = []
 // Assert application diagnostics independently of Node's experimental SQLite warning.
-const denyNetwork = 'data:text/javascript,globalThis.fetch=()=>{process.stderr.write("Unexpected outbound request");throw new Error("Offline fixture")}'
-const cli = (args: string[]) => exec(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', denyNetwork,
+const cli = (args: string[], jiraCensus = '') => exec(process.execPath, ['--disable-warning=ExperimentalWarning', '--import',
+  `data:text/javascript,${encodeURIComponent(`
+    globalThis.fetch = async (url, init) => {
+      if (url === ${JSON.stringify(jiraCensus)} && init?.method === 'POST' &&
+          JSON.parse(init.body).jql.includes('status = "To Do"')) {
+        return Response.json({ issues: [], isLast: true })
+      }
+      process.stderr.write('Unexpected outbound request')
+      throw new Error('Offline fixture')
+    }
+  `)}`,
   '--import', 'tsx', resolve('scripts/worker-link-adapter.ts'), ...args], { timeout: 20_000 })
 afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))) })
 
@@ -45,10 +54,13 @@ describe('coordinator adapter CLI', () => {
     await expect(cli(args)).rejects.toMatchObject({ code: 1 })
     await expect(readFile(audit, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
 
-    const { stdout } = await cli([...args, '--card', 'TSW-1'])
-    expect(JSON.parse(stdout)).toMatchObject({ mode: 'apply', stopped: false, tsw: [] })
-    const scheduled = await cli([...args, '--tsw'])
-    expect(JSON.parse(scheduled.stdout)).toMatchObject({ mode: 'apply', stopped: false, tsw: [] })
+    const jiraCensus = `https://api.atlassian.com/ex/jira/${fixtureJira.cloudId}/rest/api/3/search/jql`
+    for (const scope of [['--card', 'TSW-1'], ['--tsw']]) {
+      const { stdout, stderr } = await cli([...args, ...scope], jiraCensus)
+      expect(JSON.parse(stdout)).toMatchObject({ mode: 'apply', stopped: false, tsw: [] })
+      expect(stderr).toBe('')
+    }
+    expect(await readFile(audit, 'utf8')).toBe('')
   })
   it('rejects retired board IDs before opening the audit file', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'tinstar-adapter-cli-')); dirs.push(dir)
