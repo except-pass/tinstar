@@ -112,6 +112,31 @@ test('cmsandbox poll baselines existing tags silently, keeps ref transitions and
   equal(fixture.events().filter(event => event.event_type === 'tag.pushed').length, 3)
 })
 
+test('same-SHA return of a seeded tag journals only a ref transition', async t => {
+  const fixture = await setup(t)
+  fixture.register()
+  const tag = row('v1.10.0')
+  let tags = [tag]
+  let enrichmentReads = 0
+  const observe = releaseTagObserver({
+    reader: githubReader({ get: async () => github(tags), now: fixture.now }),
+    now: fixture.now,
+    fetchEndpoint: async () => {
+      enrichmentReads++
+      return new Response(null, { status: 503 })
+    },
+  })
+  await fixture.poll(observe)
+  tags = []
+  await fixture.poll(observe)
+  tags = [tag]
+  await fixture.poll(observe)
+  const [restored] = fixture.events()
+  deepEqual(fixture.events().map(event => event.event_type), ['tag.ref.changed'])
+  equal(restored.evidence.action, 'restored')
+  equal(enrichmentReads, 0)
+})
+
 test('a limited or overlapping inventory cannot establish a baseline or delete tags', async t => {
   const fixture = await setup(t)
   fixture.register()

@@ -45,7 +45,6 @@ function publishRunPage(body, tag) {
     }
     return {
       id: run.id,
-      url: typeof run.html_url === 'string' ? run.html_url : `https://github.com/${tagRepository}/actions/runs/${run.id}`,
       sha: run.head_sha,
       status: run.status,
       conclusion: run.conclusion,
@@ -158,9 +157,6 @@ function verifyPublishedRevision(latest, data, observedAt, movedInJournal, publi
   if (catalogError) return { publishedRevision: null, reason: catalogError, evidence: null }
   if (publishRunError) return { publishedRevision: null, reason: publishRunError, evidence: null }
   if (!Array.isArray(publishRuns)) return { publishedRevision: null, reason: 'publish-time workflow verification is unavailable', evidence: null }
-  if (publishRuns.some(run => run.sha !== latest.sha)) {
-    return { publishedRevision: null, reason: 'tag moved across publish-time workflow runs', evidence: null }
-  }
   if (publishRuns.length !== 1) {
     return {
       publishedRevision: null,
@@ -187,7 +183,7 @@ function verifyPublishedRevision(latest, data, observedAt, movedInJournal, publi
       releaseUrl: release.github.url ?? null,
       targetCommitish: release.github.targetCommitish,
       runId: run.id,
-      runUrl: run.url,
+      runUrl: `https://github.com/${tagRepository}/actions/runs/${run.id}`,
       runCreatedAt: run.createdAt,
     },
   }
@@ -327,10 +323,12 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
           } catch (error) {
             publishRunError = error instanceof GitHubReadError ? error.message : 'publish-time workflow verification is unavailable'
           }
+          const conflictingRun = publishRuns?.find(run => run.sha !== latest.sha)
+          if (conflictingRun) journal.recordReleaseTagWorkflowConflict(latest.tag, latest.sha, conflictingRun, now().toISOString())
           if (signal?.aborted) return
         }
         const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()
-        publication = verifyPublishedRevision(latest, data, observedAt, movedInJournal, publishRuns, publishRunError)
+        publication = verifyPublishedRevision(latest, data, observedAt, journal.hasReleaseTagMoved(latest.tag), publishRuns, publishRunError)
         healthy = recordReleaseState(journal, { startedAt: inventoryAt, observedAt, latest, publication })
       } else {
         const observedAt = new Date(Math.max(now().getTime(), Date.parse(inventoryAt) + Number(invalidated))).toISOString()

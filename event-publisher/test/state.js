@@ -628,7 +628,7 @@ test('First Mate recovers legacy terminal evidence and fences legacy Jira identi
 
 test('exact release publication verifies from publish-time workflow proof even after body refresh and rejects tag-only, moved, and unverifiable tags', async t => {
   const { path } = await store(t)
-  const journal = new Journal(path)
+  let journal = new Journal(path)
   t.after(() => journal.close())
   journal.registerSources([tagSource, releaseStateSource, productionSource])
   let now = baseTime
@@ -655,11 +655,12 @@ test('exact release publication verifies from publish-time workflow proof even a
   }
   let workflowRuns = [{
     id: 45431717731, path: '.github/workflows/release-production.yml@refs/tags/v1.26.1',
-    html_url: runUrl, event: 'push', head_branch: tag, head_sha: sha,
+    html_url: 'https://example.invalid/run', event: 'push', head_branch: tag, head_sha: sha,
     status: 'completed', conclusion: 'success', created_at: runCreatedAt, updated_at: runUpdatedAt,
   }]
   let workflowStatus = 200
   let runCalls = 0
+  let revalidateRuns = false
   let catalogAgeMs = 0
 
   const observe = releaseTagObserver({
@@ -673,7 +674,7 @@ test('exact release publication verifies from publish-time workflow proof even a
         }
         runCalls++
         if (workflowStatus !== 200) return { status: workflowStatus, headers: new Map([['x-ratelimit-remaining', '4000']]), body: '{}' }
-        if (etag === '"runs"') return { status: 304, headers: new Map([['x-ratelimit-remaining', '4000'], ['etag', '"runs"']]), body: '' }
+        if (!revalidateRuns && etag === '"runs"') return { status: 304, headers: new Map([['x-ratelimit-remaining', '4000'], ['etag', '"runs"']]), body: '' }
         return {
           status: 200,
           headers: new Map([['x-ratelimit-remaining', '4000'], ['etag', '"runs"']]),
@@ -698,6 +699,7 @@ test('exact release publication verifies from publish-time workflow proof even a
   equal(releaseSource().reason, null)
   deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'published', publishedRevision: sha })
   equal(latestReleaseState().evidence.source_reference.workflow_run_id, 45431717731)
+  equal(latestReleaseState().evidence.source_reference.workflow_run_url, runUrl)
 
   // Conditional GET 304 reconfirms publication on subsequent polls without invalidation.
   now += 90_000
@@ -717,6 +719,20 @@ test('exact release publication verifies from publish-time workflow proof even a
   equal(await observe(journal), true)
   deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'published', publishedRevision: sha })
   releaseRecord.github.publishedAt = publishedAt
+
+  const [pushRun] = workflowRuns
+  revalidateRuns = true
+  for (const changes of [{ event: 'workflow_run' }, { event: 'workflow_dispatch' }, { head_branch: 'main' }]) {
+    workflowRuns = [{ ...pushRun, ...changes }]
+    now += 90_000
+    equal(await observe(journal), false)
+    match(releaseSource().reason, /workflow run response is unreadable/)
+    deepEqual(latestReleaseState().state, { tag, revision: sha, status: 'tagged' })
+  }
+  workflowRuns = [pushRun]
+  revalidateRuns = false
+  now += 90_000
+  equal(await observe(journal), true)
 
   // Runtime state remains independent of release publication.
   const runtimeObserver = productionObserver({ snapshotFile: '/configured/readback.json', components: ['api'] }, {
@@ -806,9 +822,19 @@ test('exact release publication verifies from publish-time workflow proof even a
       status: 'completed', conclusion: 'success', created_at: runCreatedAt, updated_at: runUpdatedAt },
   ]
   equal(await observe(journal), false)
-  match(releaseSource().reason, /tag moved across publish-time workflow runs/)
+  match(releaseSource().reason, /tag moved/)
   deepEqual(latestReleaseState().state, { tag: nextTag, revision: otherSha, status: 'tagged' })
 
+  workflowRuns = [workflowRuns[1]]
+  revalidateRuns = true
+  journal.close()
+  journal = new Journal(path)
+  equal(journal.hasReleaseTagMoved(nextTag), true)
+  now += 90_000
+  equal(await observe(journal), false)
+  deepEqual(latestReleaseState().state, { tag: nextTag, revision: otherSha, status: 'tagged' })
+
+  revalidateRuns = false
   const restoredTag = 'v1.28.0'
   const restored = { name: restoredTag, commit: { sha } }
   tags = [restored]
@@ -816,7 +842,7 @@ test('exact release publication verifies from publish-time workflow proof even a
     repository: tagRepository, version: restoredTag, sourceSha: sha, kind: 'production',
     github: { record: 'available', publishedAt, targetCommitish: sha },
   }
-  workflowRuns = [{ ...workflowRuns[0], head_branch: restoredTag }]
+  workflowRuns = [{ ...pushRun, head_branch: restoredTag }]
   now += 90_000
   equal(await observe(journal), true)
   deepEqual(latestReleaseState().state, { tag: restoredTag, revision: sha, status: 'published', publishedRevision: sha })

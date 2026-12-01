@@ -100,7 +100,8 @@ SHA from the `head_sha` of a single completed, successful `push` run of
 Release's `targetCommitish` and the current tag must both match that SHA.
 `publishedAt` must fall between run creation and the earlier of the run's
 update time and 15 minutes after creation, inclusive. Conflicting workflow SHAs
-or any observed tag move, deletion, or restoration disqualify the tag.
+or any observed tag move, deletion, or restoration permanently disqualify the
+tag in the journal, even if a conflicting workflow run later disappears.
 Verified releases emit `status: "published"` and `publishedRevision`. Tag-only,
 moved-tag, draft/prerelease, branch-targeted, and unverifiable records emit
 `status: "tagged"` without `publishedRevision`, report partial source coverage

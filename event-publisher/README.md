@@ -111,7 +111,8 @@ Restarting with the same inventory produces no new events. Subsequent
 `tag.pushed` events name the repository, tag, commit SHA and time the publisher
 observed it. A move to a SHA with no recorded push emits a push with action
 `moved` and the previous SHA in `change.before`. Returning to an already
-recorded SHA journals `tag.ref.changed`. Two complete inventories must agree
+recorded SHA or reappearing at the same SHA after an absence journals
+`tag.ref.changed`. Two complete inventories must agree
 that a known tag is missing before the publisher journals `tag.deleted`.
 The baseline and events commit together in SQLite. Polling can observe refs
 that persist through a read and can miss changes that come and go between
