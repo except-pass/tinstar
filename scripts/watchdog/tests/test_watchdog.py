@@ -194,11 +194,11 @@ class JiraWatcherTests(unittest.TestCase):
             return wd.check_jira_watcher({**cfg, **overrides}, now,
                                         cmd_fn=lambda cmd, timeout=15: (0, old_event if "replay" in cmd else sources, ""))
 
-        for output in (relay, webhook + "\n" + relay, live):
+        for output in (relay, webhook + "\n" + relay, live, live + "\n" + relay, live + "\njetstream:relay ok"):
             self.assertEqual([f["status"] for f in check(output)], ["unknown"])
-        for healthy_relay in (relay, "jetstream:relay ok"):
+        for healthy_relay in ("jetstream:relay [live] connected · last attempt 1m", "jetstream:relay ok · last attempt 1m"):
             self.assertEqual([f["status"] for f in check(live + "\n" + webhook + "\n" + healthy_relay)], ["ok", "ok"])
-        self.assertEqual([f["status"] for f in check("jira:fixture ok · last attempt 1m\n" + relay)], ["ok", "ok"])
+        self.assertEqual([f["status"] for f in check(live + "\njetstream:relay [live] connected · last attempt 3h")], ["fail"])
         for output in (live.replace("1m", "30m"), relay.replace("connected", "retrying"), relay.replace("connected", "stopped")):
             self.assertEqual([f["status"] for f in check(output)], ["fail"])
 
@@ -628,6 +628,32 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
             self.assertFalse(hb_path.exists())
             self.assertEqual(json.loads((state_dir / "state.json").read_text(encoding="utf-8"))["incidents"]["k"]["alerted_at"], None)
 
+    def test_dependency_failures_preserve_unobserved_incidents(self):
+        now = 1_796_084_000.0
+        for check, settings, dependency, downstream, http_status in (
+            ("discuss_delivery", {"owner_base": "http://fixture", "owner_login": "will"},
+             "discuss_delivery:credential", "discuss_delivery:puller_upgrade", 503),
+            ("clawson_pickup", {"health_url": "fixture", "owner": "clawson"},
+             "clawson_pickup:tunnel_readyz", "clawson_pickup:queued_unclaimed:card", 503),
+            ("clawson_pickup", {"mcp_url": "fixture", "owner": "clawson", "token": {"env_var": "fixture"}},
+             "clawson_pickup:credential", "clawson_pickup:queued_unclaimed:card", 200),
+            ("clawson_pickup", {"mcp_url": "fixture", "owner": "clawson"},
+             "clawson_pickup:mcp", "clawson_pickup:queued_unclaimed:card", 200),
+            ("card_worker_reconciliation", {"mcp_url": "fixture"},
+             "card_reconciliation:search_work", "worker_stalled:worker", 503),
+        ):
+            with self.subTest(dependency=dependency):
+                prior = {"check": check, "first_seen_at": now - 100, "alerted_at": now - 50}
+                state = {"incidents": {downstream: prior.copy(), "unrelated": prior.copy()}}
+
+                def no_credential(spec):
+                    raise RuntimeError("unavailable")
+
+                wd.evaluate_once({"checks": {check: settings}}, state, now, http_fn=lambda *a, **k: (http_status, {}),
+                                 mcp_fn=lambda *a, **k: (503, {}), token_fn=no_credential, dry_run_alert=True)
+                self.assertEqual(set(state["incidents"]), {dependency, downstream})
+                self.assertEqual(state["incidents"][downstream], prior)
+
     def test_pass_budget_defers_additional_pages_and_alerts(self):
         ticks = [0]
         pages = []
@@ -648,15 +674,24 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
 
         def send(cmd, *, timeout, stdin_text):
             sent.append((cmd[0], timeout))
-            ticks[0] = 10
+            ticks[0] = 40
             return 0, "", ""
 
-        cfg = {"pass_budget_seconds": 30, "persistence_seconds": 0, "alert": {"command": ["page"]},
-               "checks": {"jira_watcher": {"sources_command": ["sources"], "replay_command": ["replay"]}}}
+        cfg = {"pass_budget_seconds": 60, "persistence_seconds": 0, "alert": {"command": ["page"]},
+               "checks": {"jira_watcher": {"sources_command": ["sources"], "replay_command": ["replay"]},
+                          "card_worker_reconciliation": {"mcp_url": "fixture"}}}
         state = {}
+
+        def slow_page(*args, timeout, **kwargs):
+            self.assertEqual(timeout, 10)
+            _, payload = page(*args, **kwargs)
+            records = [make_card(str(i), f"WORK-{i}", "Queued") for i in range(50)]
+            return 200, {**payload, "records": records, "total": 51, "next_offset": 50}
+
         with patch.object(wd.time, "monotonic", side_effect=lambda: ticks[0]), patch.object(wd, "run_cmd", side_effect=send):
-            wd.evaluate_once(cfg, state, 100, cmd_fn=lambda *a, **k: (1, "", "unavailable"))
-        self.assertEqual(sent, [("page", 10)])
+            wd.evaluate_once(cfg, state, 100, cmd_fn=lambda *a, **k: (1, "", "unavailable"), mcp_fn=slow_page)
+        self.assertEqual(sent, [("page", 30)])
+        self.assertEqual(pages, [0, 0])
         self.assertEqual(state["incidents"]["jira_watcher:sources"]["alerted_at"], 100)
         self.assertIsNone(state["incidents"]["jira_watcher:replay"]["alerted_at"])
 

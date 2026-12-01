@@ -79,6 +79,21 @@ class ServiceTests(unittest.TestCase):
         }})
         self.assertEqual(self.health()['queued'], 0)
 
+    def test_failed_synthetic_ack_keeps_ordinary_capture_and_readback_running(self):
+        work = {'pending': [
+            {'request_id': 'probe', 'inbox_request_id': 'tinstar-ask-probe', 'synthetic_probe': True},
+            {'request_id': 'real', 'inbox_request_id': 'tinstar-ask-real', 'body': 'Question'},
+        ], 'tracked': [{'request_id': 'prior', 'note_id': 'prior-note'}]}
+        note = {'saved': True, 'request_id': 'tinstar-ask-real', 'id': 'real-note'}
+        receipts = {'schema': 'fm-inbox-receipts.v1', 'pending': [], 'handled': []}
+        with patch.object(service.puller, 'api', side_effect=[
+            work, service.puller.PullerError('Probe unavailable', 'network'), {'accepted': True},
+        ]) as api, patch.object(service.puller, 'inbox', side_effect=[(note, 0), (receipts, 0)]) as inbox:
+            result = service.puller.pull_once(self.settings['url'], 'token', self.home)
+        self.assertEqual(result['captured'], 1)
+        self.assertEqual(api.call_args.args[2], {'request_id': 'real', 'note': note})
+        self.assertEqual([call.args[1][0] for call in inbox.call_args_list], ['note', 'receipts'])
+
     def test_bounded_backoff_survives_restart_and_recovers(self):
         for code in ('network', 'credential-expired', 'credential-store', 'timeout'):
             service.write_json(self.root / 'ask-puller-health.json', {})

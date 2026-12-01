@@ -202,10 +202,13 @@ def pull_once(base, token, home):
     for request in work['pending']:
         request_id = request['request_id']
         if request.get('synthetic_probe') is True:
-            api(base, token, {'request_id': request_id, 'note': {
-                'schema': 'fm-inbox-note.v1', 'outcome': 'created', 'id': 'probe-' + request_id,
-                'request_id': request['inbox_request_id'], 'saved': True, 'announced': True, 'acknowledged': False,
-            }})
+            try:
+                api(base, token, {'request_id': request_id, 'note': {
+                    'schema': 'fm-inbox-note.v1', 'outcome': 'created', 'id': 'probe-' + request_id,
+                    'request_id': request['inbox_request_id'], 'saved': True, 'announced': True, 'acknowledged': False,
+                }})
+            except (PullerError, OSError):
+                pass
             queued.discard(request_id)
             continue
         try:

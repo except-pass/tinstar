@@ -30,6 +30,7 @@ DEFAULT_PERSISTENCE_SECONDS = 900
 DEFAULT_RECOVERY_COOLDOWN_SECONDS = 300
 DEFAULT_PASS_BUDGET_SECONDS = 190.0
 PASS_PERSISTENCE_RESERVE_SECONDS = 20.0
+PASS_ALERT_RESERVE_SECONDS = 30.0
 SERVICE_TIMEOUT_SECONDS = 240.0
 WORKER_INCIDENT_TYPES = ("worker_blocked", "worker_failed", "worker_stalled", "orphan_worker")
 DEFAULT_MAX_PAGES = 50
@@ -487,11 +488,10 @@ def check_discuss_delivery(
     return results
 
 
-def _parse_event_publisher_sources(src_out: str, prefix: str) -> tuple[list[str], list[float], bool]:
+def _parse_event_publisher_sources(src_out: str, prefix: str) -> tuple[list[str], list[float]]:
     """Parse status words and transport/receiver liveness ages from `events sources`."""
     bad: list[str] = []
     liveness_ages: list[float] = []
-    relay_connected = False
     age_pat = re.compile(r"last (attempt|accepted observation) (\d+(?:\.\d+)?(?:ms|s|m|h|d))\b", re.I)
     for raw_line in src_out.splitlines():
         line = raw_line.strip()
@@ -505,17 +505,17 @@ def _parse_event_publisher_sources(src_out: str, prefix: str) -> tuple[list[str]
         if health in ("retrying", "stopped", "stale", "error", "failed", "unconnected", "unavailable"):
             bad.append(line[:160])
             continue
-        if source.startswith(("jetstream:", "jetstream-subscriber:")):
-            relay_connected |= health in ("ok", "connected")
+        is_relay = source.startswith(("jetstream:", "jetstream-subscriber:"))
+        if health != "ok" and not (is_relay and health == "connected"):
             continue
-        if health != "ok" or source.startswith("jira:") and "last signed delivery" in details and "[live]" not in status:
+        if source.startswith("jira:") and "last signed delivery" in details and "[live]" not in status:
             continue
         ages = [age for field in details.split(" · ")
                 if (match := age_pat.fullmatch(field)) and (match.group(1).lower() == "attempt" or "[live]" in status)
                 and (age := parse_relative_age(match.group(2))) is not None]
         if ages:
             liveness_ages.append(min(ages))
-    return bad, liveness_ages, relay_connected
+    return bad, liveness_ages
 
 
 def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float | None = None) -> list[dict]:
@@ -545,9 +545,9 @@ def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float
         else:
             prefixes = tuple(cfg.get("required_source_prefixes") or ["jira:", "jetstream:"])
             sources = {prefix: _parse_event_publisher_sources(src_out, prefix) for prefix in prefixes}
-            bad = [line for failures, _, _ in sources.values() for line in failures]
-            ages = [age for _, group_ages, _ in sources.values() for age in group_ages]
-            missing = [prefix for prefix, (_, group_ages, connected) in sources.items() if not group_ages and not connected]
+            bad = [line for failures, _ in sources.values() for line in failures]
+            ages = [age for _, group_ages in sources.values() for age in group_ages]
+            missing = [prefix for prefix, (_, group_ages) in sources.items() if not group_ages]
             if bad:
                 results.append(finding(
                     "jira_watcher:sources",
@@ -575,7 +575,7 @@ def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float
                 ))
             else:
                 sources_healthy = True
-                sources_liveness_age = max(ages) if ages else None
+                sources_liveness_age = max(ages)
                 results.append(finding(
                     "jira_watcher:sources",
                     "ok",
@@ -584,7 +584,10 @@ def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float
                 ))
 
     if replay_cmd:
-        rc, out, err = cmd_fn(replay_cmd, timeout=remaining_timeout(timeout, deadline))
+        try:
+            rc, out, err = cmd_fn(replay_cmd, timeout=remaining_timeout(timeout, deadline))
+        except PassBudgetExhausted:
+            return [*results, finding("jira_watcher:replay", "unknown", "Jira replay skipped: pass budget exhausted", check=check)]
         if rc != 0:
             results.append(finding(
                 "jira_watcher:replay",
@@ -631,7 +634,7 @@ def check_jira_watcher(cfg: dict, now: float, *, cmd_fn=run_cmd, deadline: float
         elif sources_healthy:
             # Quiet project with healthy signed-webhook / periodic-read receiver is idle, not broken.
             age_note = f"{int(now - newest_ts)}s since last business event" if newest_ts is not None else "no recent business events"
-            health_note = f"receiver liveness {int(sources_liveness_age)}s ago" if sources_liveness_age is not None else "required relays connected"
+            health_note = f"receiver liveness {int(sources_liveness_age)}s ago"
             results.append(finding(
                 "jira_watcher:freshness",
                 "ok",
@@ -817,7 +820,7 @@ def check_clawson_pickup(cfg: dict, now: float, *, http_fn=http_json, mcp_fn=mcp
     except PassBudgetExhausted:
         raise
     except Exception as exc:
-        return [finding("clawson_pickup:credential", "fail", f"MCP credential unavailable ({type(exc).__name__})", check=check)]
+        return [*results, finding("clawson_pickup:credential", "fail", f"MCP credential unavailable ({type(exc).__name__})", check=check)]
 
     statuses = list(cfg.get("statuses") or ["Queued", "In Progress"])
     sla = float(cfg.get("pickup_sla_seconds", 1800))
@@ -835,7 +838,7 @@ def check_clawson_pickup(cfg: dict, now: float, *, http_fn=http_json, mcp_fn=mcp
             deadline=deadline,
         )
     except Exception as exc:
-        return [finding(
+        return [*results, finding(
             "clawson_pickup:mcp",
             "fail",
             f"MCP pickup search failed: {exc}",
@@ -1707,23 +1710,30 @@ def attempt_recovery(check_name: str, commands: list, c_cfg: dict, state: dict, 
     return "; ".join(outputs)
 
 
-def _unknown_covers_incident(unknown: dict, key: str, check: str) -> bool:
-    if unknown["check"] != check:
+def _unverified_covers_incident(result: dict, key: str, check: str) -> bool:
+    if result["check"] != check:
         return False
-    scope = unknown["key"]
-    if scope in (key, f"{check}:budget_exhausted", "card_reconciliation:unknown_coverage"):
-        return True
-    if scope.startswith("waiting_checkin_unknown:"):
-        return key == "waiting_no_checkin:" + scope.split(":", 1)[1]
-    if "preserves" in unknown:
-        return key in unknown["preserves"]
+    scope = result["key"]
+    if result["status"] == "unknown":
+        if scope in (key, f"{check}:budget_exhausted", "card_reconciliation:unknown_coverage"):
+            return True
+        if scope.startswith("waiting_checkin_unknown:"):
+            return key == "waiting_no_checkin:" + scope.split(":", 1)[1]
+        if "preserves" in result:
+            return key in result["preserves"]
     prefixes = {
-        "clawson_pickup:incomplete": ("clawson_pickup:queued_unclaimed:", "clawson_pickup:freshness"),
+        "clawson_pickup:tunnel_readyz": ("clawson_pickup:credential", "clawson_pickup:mcp", "clawson_pickup:freshness", "clawson_pickup:queued_unclaimed:"),
+        "clawson_pickup:credential": ("clawson_pickup:mcp", "clawson_pickup:freshness", "clawson_pickup:queued_unclaimed:"),
+        "clawson_pickup:mcp": ("clawson_pickup:freshness", "clawson_pickup:queued_unclaimed:"),
+        "clawson_pickup:incomplete": ("clawson_pickup:freshness", "clawson_pickup:queued_unclaimed:"),
         "clawson_pickup:freshness": ("clawson_pickup:queued_unclaimed:",),
+        "discuss_delivery:credential": ("discuss_delivery:bridge", "discuss_delivery:puller_stale", "discuss_delivery:puller_upgrade"),
         "discuss_delivery:puller_health": ("discuss_delivery:puller_stale", "discuss_delivery:puller_upgrade"),
+        "card_reconciliation:search_work": ("card_gap:", "orphan_worker:", "worker_", "hidden_request_wait:",
+                                             "hidden_decision_", "answered_decision_", "waiting_no_checkin:"),
         "ci_capacity:aws_query": ("ci_capacity:",),
     }
-    return key.startswith(prefixes.get(scope, ()))
+    return result["status"] in ("fail", "unknown") and key.startswith(prefixes.get(scope, ()))
 
 
 def evaluate_once(
@@ -1742,18 +1752,20 @@ def evaluate_once(
     budget_seconds = float(config.get("pass_budget_seconds", DEFAULT_PASS_BUDGET_SECONDS))
     deadline = time.monotonic() + min(budget_seconds if budget_seconds > 0 else DEFAULT_PASS_BUDGET_SECONDS, SERVICE_TIMEOUT_SECONDS)
     work_cutoff = deadline - PASS_PERSISTENCE_RESERVE_SECONDS
+    probe_deadline = deadline - PASS_ALERT_RESERVE_SECONDS
+    probe_cutoff = probe_deadline - PASS_PERSISTENCE_RESERVE_SECONDS
     prior_incidents = state.get("incidents", {})
     def read_credential(spec):
-        return read_token(spec, deadline=deadline) if token_fn is read_token else token_fn(spec)
+        return read_token(spec, deadline=probe_deadline) if token_fn is read_token else token_fn(spec)
 
     checks_cfg = config.get("checks") or {}
     runners = [
-        ("discuss_delivery", lambda c: check_discuss_delivery(c, now, http_fn=http_fn, token_fn=read_credential, sleep_fn=sleep_fn, deadline=deadline)),
-        ("jira_watcher", lambda c: check_jira_watcher(c, now, cmd_fn=cmd_fn, deadline=deadline)),
-        ("clawson_pickup", lambda c: check_clawson_pickup(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=deadline)),
-        ("mate_connectivity", lambda c: check_mate_connectivity(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=deadline)),
-        ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, mcp_fn=mcp_fn, token_fn=read_credential, deadline=deadline, prior_incidents=prior_incidents)),
-        ("ci_provider_capacity", lambda c: check_ci_provider_capacity(c, now, cmd_fn=cmd_fn, deadline=deadline)),
+        ("discuss_delivery", lambda c: check_discuss_delivery(c, now, http_fn=http_fn, token_fn=read_credential, sleep_fn=sleep_fn, deadline=probe_deadline)),
+        ("jira_watcher", lambda c: check_jira_watcher(c, now, cmd_fn=cmd_fn, deadline=probe_deadline)),
+        ("clawson_pickup", lambda c: check_clawson_pickup(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
+        ("mate_connectivity", lambda c: check_mate_connectivity(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
+        ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline, prior_incidents=prior_incidents)),
+        ("ci_provider_capacity", lambda c: check_ci_provider_capacity(c, now, cmd_fn=cmd_fn, deadline=probe_deadline)),
     ]
 
     all_findings: list[dict] = []
@@ -1765,7 +1777,7 @@ def evaluate_once(
         if not c_cfg.get("enabled", True):
             continue
         try:
-            remaining_timeout(1.0, deadline)
+            remaining_timeout(1.0, probe_deadline)
             findings = fn(c_cfg)
         except PassBudgetExhausted:
             all_findings.append(finding(f"{name}:budget_exhausted", "unknown", f"Check '{name}' skipped: pass budget exhausted", check=name))
@@ -1773,14 +1785,16 @@ def evaluate_once(
 
         recoverable_fails = [f for f in findings if f["status"] == "fail" and f.get("recoverable")]
         commands = _select_recovery_commands(c_cfg, recoverable_fails) if recoverable_fails and not dry_run_alert else []
-        if commands and time.monotonic() < work_cutoff:
-            rec_note = attempt_recovery(name, commands, c_cfg, state, now, cmd_fn=cmd_fn, deadline=deadline)
+        if commands and time.monotonic() < probe_cutoff:
+            rec_note = attempt_recovery(name, commands, c_cfg, state, now, cmd_fn=cmd_fn, deadline=probe_deadline)
             delay = float(c_cfg.get("post_recovery_delay_seconds", 3.0))
             try:
                 if delay > 0 and cmd_fn is run_cmd:
-                    sleep_fn(remaining_timeout(delay, deadline))
-                remaining_timeout(1.0, deadline)
+                    sleep_fn(remaining_timeout(delay, probe_deadline))
+                remaining_timeout(1.0, probe_deadline)
                 after = fn(c_cfg)
+                if time.monotonic() >= probe_cutoff:
+                    after = findings
             except PassBudgetExhausted:
                 after = findings
             after_by_key = {f["key"]: f["status"] for f in after}
@@ -1792,10 +1806,10 @@ def evaluate_once(
 
     incidents = state.setdefault("incidents", {})
     active_keys = {f["key"] for f in all_findings if f["status"] == "fail"}
-    unknown_findings = [f for f in all_findings if f["status"] == "unknown"]
+    unverified_findings = [f for f in all_findings if f["status"] in ("unknown", "fail")]
     for key, rec in list(incidents.items()):
         rec_check = rec.get("check") or key.split(":", 1)[0]
-        if key in active_keys or any(_unknown_covers_incident(f, key, rec_check) for f in unknown_findings):
+        if key in active_keys or any(_unverified_covers_incident(f, key, rec_check) for f in unverified_findings):
             continue
         del incidents[key]
 
