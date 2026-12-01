@@ -8,7 +8,7 @@ Tinstar shows the workers First Mate is already running, the calls that need you
 
 Overview is the primary home: independent Workers and Notion cards share groups controlled by organizer presets and Customize in the compact toolbar, with relationships between the columns. See the [Overview reference](docs/features/overview.md) for grouping, filtering and presentation behavior and the [source setup](docs/features/reconciliation-floor.md#run-and-configure) for fleet and Notion configuration. For native Jira tickets, see [Jira work through Tin Star MCP](docs/features/jira-work.md).
 
-Waits on First Mate are nudged to First Mate automatically. Overview keeps that list off the default view; see [Waiting on First Mate](docs/features/waiting-on-main.md).
+Overview keeps waits on First Mate off the default view. See [Waiting on First Mate](docs/features/waiting-on-main.md) for the list and optional nudges.
 
 For Codex worker-state collection and machine-local setup, see the
 [Codex activity reference](docs/features/codex-activity.md).
@@ -27,7 +27,7 @@ For actions on selected PRs in PR Operations, see the [PR actions guide](docs/pr
 
 The [Card Janitor reference](docs/features/card-janitor.md) covers the read-only operational-card audit, offline JSON replay and opt-in local semantic pilot.
 
-The [Next check-in watchdog](docs/features/check-in-watchdog.md) requests overdue status updates through First Mate and shows a quiet line on the relevant card until Notion readback verifies the answer.
+The [Next check-in watchdog](docs/features/check-in-watchdog.md) evaluates overdue check-ins and can be configured to request updates through First Mate. The separate [infrastructure watchdog](docs/features/watchdog.md) monitors delivery, source health, work coverage, and CI capacity.
 
 Open **Decisions** to review source requests in the **Workbench**. Select **Decision Desk** for prepared review and queue status. See the [Decision Desk guide](docs/features/decision-desk-foundation.md#review-and-preparation-ui) for submission, recovery and the preparation runner boundary.
 

@@ -84,6 +84,73 @@ describe('versioned bridge negotiation', () => {
     expect((await call('requests')).data.data[0].status).toBe('sent')
   })
 
+  it('tracks non-synthetic puller polls and 426 rejections on /api/ask/bridge/health without breaking bridge delivery', async () => {
+    const { base, call, reload } = await setup()
+    expect((await fetch(base + '/api/ask/bridge/health')).status).toBe(401)
+    expect((await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}`, Origin: base } })).status).toBe(401)
+    const initial = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
+    expect(initial.data).toEqual({ started_at: expect.any(String), last_poll_at: null, last_puller_version: null, last_upgrade_rejected_at: null })
+
+    // Synthetic probe must not populate last_poll_at or puller_delivered_at.
+    const synthId = randomUUID()
+    await fetch(`${base}/api/ask/bridge?synthetic_id=${synthId}`, { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.1' } })
+    await fetch(`${base}/api/ask/bridge`, { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.1', 'X-Tinstar-Synthetic-Check': '1' } })
+    const afterSynth = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
+    expect(afterSynth.data.last_poll_at).toBeNull()
+
+    const created = await call('requests', { ...input(), card_id: '00000000000000000000000000000000', synthetic_id: synthId, deliver_via_bridge: true }, { 'Tailscale-User-Login': owner, 'X-Tinstar-UI': '1', Authorization: `Bearer ${token}` })
+    expect(created.status).toBe(200)
+    const auth = { Authorization: `Bearer ${token}` }
+    const legacy = await call('bridge', undefined, auth)
+    expect(legacy.data.data.pending).toEqual([])
+    const afterLegacy = await call('bridge/health', undefined, auth)
+    expect(afterLegacy.data.data).toMatchObject({ last_poll_at: expect.any(String), last_puller_version: '6.0.0' })
+    const capable = { ...auth, 'X-Tinstar-Puller-Version': '6.0.1', 'X-Tinstar-Synthetic-Probe': '1' }
+    const requestId = created.data.data.request_id
+    const pull = await call('bridge', undefined, capable)
+    expect(pull.data.data.pending).toMatchObject([{ request_id: requestId, synthetic_probe: true }])
+    const receipt = { request_id: requestId, note: note(requestId, 'probe-' + requestId) }
+    expect((await call('bridge', { ...receipt, note: { ...receipt.note, announced: null } }, capable)).status).toBe(409)
+    expect((await call('bridge', receipt, capable)).status).toBe(200)
+    const rows = await (await fetch(`${base}/api/ask/requests?synthetic_id=${synthId}`, {
+      headers: { Authorization: `Bearer ${token}`, 'Tailscale-User-Login': owner, 'X-Tinstar-UI': '1' },
+    })).json()
+    expect(rows.data[0]).toMatchObject({ status: 'delivered', error: null, puller_delivered_at: expect.any(String) })
+    expect((await call('bridge', undefined, capable)).data.data.tracked).toEqual([])
+    expect((await fetch(`${base}/api/ask/bridge?synthetic_id=${synthId}`, { method: 'DELETE', headers: auth })).status).toBe(200)
+    expect((await call('bridge', receipt, capable)).status).toBe(200)
+    expect((await call(`requests?synthetic_id=${synthId}`)).status).toBe(403)
+
+    const ordinary = (await call('requests', input())).data.data
+    expect((await call('bridge', { request_id: ordinary.request_id, note: note(ordinary.request_id) }, capable)).status).toBe(200)
+    const persisted = JSON.parse(await readFile(join(root, 'ask-requests.json'), 'utf8'))
+    expect(persisted[0]).not.toHaveProperty('puller_delivered_at')
+    persisted[0].puller_delivered_at = new Date().toISOString()
+    await writeFile(join(root, 'ask-requests.json'), JSON.stringify(persisted))
+    reload()
+    expect((await call('requests')).data.data[0]).not.toHaveProperty('puller_delivered_at')
+
+    const afterPoll = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
+    expect(afterPoll.data.last_poll_at).toEqual(expect.any(String))
+    expect(afterPoll.data.last_puller_version).toBe('6.0.1')
+
+    // Rejected obsolete puller records last_upgrade_rejected_at without blocking 426.
+    const rejected = await fetch(base + '/api/ask/bridge', { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '5.0.0' } })
+    expect(rejected.status).toBe(426)
+    await new Promise(resolve => setTimeout(resolve, 25))
+    const afterReject = await (await fetch(base + '/api/ask/bridge/health', { headers: { Authorization: `Bearer ${token}` } })).json()
+    expect(afterReject.data.last_upgrade_rejected_at).toEqual(expect.any(String))
+
+    // A telemetry write failure must never stop bridge GET/POST delivery.
+    await chmod(root, 0o500)
+    try {
+      const stillWorks = await fetch(base + '/api/ask/bridge', { headers: { Authorization: `Bearer ${token}`, 'X-Tinstar-Puller-Version': '6.0.2' } })
+      expect(stillWorks.status).toBe(200)
+    } finally {
+      await chmod(root, 0o700)
+    }
+  })
+
   it('serves packaged code and its digest only to authenticated pullers, including obsolete ones', async () => {
     const { base } = await setup()
     expect((await fetch(base + '/api/ask/bridge/puller')).status).toBe(401)
@@ -873,6 +940,17 @@ describe('actual conversation history delivered through the existing bridge', ()
     await expect(store.createActionSelection(owner, input, lookup)).rejects.toThrow('superseded')
     expect(lookup).not.toHaveBeenCalled()
     expect((await store.list(owner)).filter(row => row.action_selection)).toHaveLength(0)
+  })
+  it('offers a negotiated probe before a full ordinary batch', async () => {
+    root = await mkdtemp(join(tmpdir(), 'tinstar-probe-batch-'))
+    const store = new AskStore(root)
+    const ordinary = await Promise.all(Array.from({ length: 50 }, () => store.create(owner, randomUUID(), 'Question', context())))
+    const probe = await store.create(owner, randomUUID(), 'Probe', context(), undefined, undefined, randomUUID(), true)
+    const legacy = await store.bridgeWork()
+    expect(legacy.pending.map(entry => entry.request_id)).toEqual(ordinary.map(row => row.request_id))
+    const capable = await store.bridgeWork(undefined, true, undefined, true)
+    expect(capable.pending[0]).toMatchObject({ request_id: probe.request_id, synthetic_probe: true })
+    expect(capable.pending.slice(1)).toEqual(legacy.pending)
   })
   it('bounds escaped Unicode history, large view state and pending batches for the installed Mac puller', async () => {
     root = await mkdtemp(join(tmpdir(), 'tinstar-bounded-thread-'))

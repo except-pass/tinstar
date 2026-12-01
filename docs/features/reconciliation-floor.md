@@ -178,7 +178,10 @@ The scene contains:
 - `arrangements`: `initiative`, `secondMate`, and `machine` groups over the same card/execution/claim IDs. Initiative uses the observed Parent item chain, preserving missing-parent IDs rather than inventing initiative/epic names. Each arrangement has an explicit Unassigned / unknown group. Home grouping preserves configured parent-home accountability. Machine grouping uses a row's observed `remote.host` when present, otherwise the collecting home's configured machine, otherwise unknown; both the placement basis and configured machine remain visible. Failed configured homes retain their home/machine groups.
 - `cardRollups` and `counts`: deduplicated descendant card, worker and attempt membership. Workers use `(home, task_id)` while attempts include `spawn_gen`; two homes sharing a task name remain distinct. Cards linked to multiple workers or referenced by multiple descendants count once per parent/group. Multi-parent or multi-machine membership can overlap; consumers must union IDs rather than sum group counts. Managers are excluded from worker counts and retained in attempt membership.
 
-Finding rules:
+For native Jira, S2
+requires a current, confirmed claim to count linked active execution as live
+and leaves missing linked execution to the [infrastructure watchdog](watchdog.md#checks)
+when no external worker report is present.
 
 An [external-worker report](workflow.md#start-contract-and-enforced-rules) for
 the same card suppresses a task execution gap: a current report accounts for
@@ -188,7 +191,7 @@ worker alone cannot establish a gap in either case.
 | Finding | S2 evidence and limits |
 | --- | --- |
 | Confirmed link | See the authoritative [worker-link classifications](../notion-worker-links.md#classification). |
-| Task execution gap | Notion and synthetic Jira pilot only. Native Jira is excluded from execution-gap conclusions. In Progress work with an Owner in the integrated execution scope below and no published wait/future start; explicit home accountability from a confirmed attempt or in-flight structured backlog reference; fresh, complete declaration-source and configured home observations with readable declarations; no worker with unknown activity in any accountable home; no execution, wait or unverified candidate accounting for the card. Missing home accountability suppresses the conclusion because work could run elsewhere in the farm. The reason names the accountable home and configured scope. |
+| Task execution gap | Notion and synthetic Jira pilot only. In Progress work with an Owner in the integrated execution scope below and no published wait/future start; explicit home accountability from a confirmed attempt or in-flight structured backlog reference; fresh, complete declaration-source and configured home observations with readable declarations; no worker with unknown activity in any accountable home; no execution, wait or unverified candidate accounting for the card. Missing home accountability suppresses the conclusion because work could run elsewhere in the farm. The reason names the accountable home and configured scope. |
 | Untracked worker | See the authoritative [worker-link classifications](../notion-worker-links.md#classification). |
 | Unverified/conflicting | Textual/inferred/missing/contradictory IDs, unknown expectations, hierarchy issues, or a textual backlog wait. Contradictory standalone backlog references cannot establish home accountability or a legitimate wait and suppress execution-gap conclusions. No automatic repair. |
 | Unknown/stale source | Partial, unavailable, expired or permission-limited observations, unknown runtime or insufficient accountability coverage. Last-known records remain labeled. See the task execution gap rule above for card-level suppression. |

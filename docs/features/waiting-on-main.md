@@ -1,7 +1,8 @@
 # Waiting on First Mate
 
-Overview does not show waits on First Mate by default. Each fresh wait sends
-First Mate one inbox nudge on the existing check-in and workflow-notice bridge.
+Overview does not show waits on First Mate by default. With delivery enabled,
+each fresh wait sends First Mate one inbox nudge on the existing check-in and
+workflow-notice bridge.
 The note carries the card id, or the mate and key, plus the wait text and age.
 The same open item is nudged again at most every two hours after a successful
 announcement. Age-only updates and unrelated card edits preserve the pending
@@ -150,10 +151,10 @@ State lives in `$TINSTAR_STATE_HOME/waiting-on-main.json`, defaulting to
 `${XDG_STATE_HOME:-~/.local/state}/tinstar/waiting-on-main.json`, outside the
 configuration directory. Preserve it across server releases. Previews/tests
 must set a disposable `TINSTAR_STATE_HOME` and `waitingOnMain.deliveryEnabled:
-false` in their isolated config. Config roots named `preview` and `NODE_ENV=test`
-also disable delivery. Live installs default to enabled; the explicit setting
-can disable both the owner comments and the inbox nudges. Waits stay on the
-scene either way.
+false` in their isolated config. Config root names containing `preview` and `NODE_ENV=test`
+also disable delivery. On live installs, set `waitingOnMain.deliveryEnabled`
+to `true` to enable owner comments and inbox nudges. Waits stay on the scene
+either way.
 
 ## Deployment and proof
 

@@ -65,6 +65,45 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(self.health()['queued'], len(tracked))
         self.assertEqual(len(calls), 33)  # 22 credential reads + 11 receipt reads
 
+    def test_synthetic_probe_is_acknowledged_without_inbox_access(self):
+        work = {'pending': [{'request_id': 'probe', 'inbox_request_id': 'tinstar-ask-probe',
+                             'synthetic_probe': True}], 'tracked': []}
+        with patch.object(service.puller, 'read_token', return_value='token'), \
+             patch.object(service.puller, 'api', side_effect=[work, {'accepted': True}]) as api, \
+             patch.object(service.puller, 'inbox', side_effect=AssertionError('probe touched inbox')):
+            self.assertEqual(service.tick(self.root, now=0), 'noop')
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(api.call_args.args[2], {'request_id': 'probe', 'note': {
+            'schema': 'fm-inbox-note.v1', 'outcome': 'created', 'id': 'probe-probe',
+            'request_id': 'tinstar-ask-probe', 'saved': True, 'announced': True, 'acknowledged': False,
+        }})
+        self.assertEqual(self.health()['queued'], 0)
+
+    def test_synthetic_ack_propagates_upgrade_negotiation(self):
+        work = {'pending': [{'request_id': 'probe', 'inbox_request_id': 'tinstar-ask-probe',
+                             'synthetic_probe': True}], 'tracked': []}
+        upgrade = service.puller.PullerError('Upgrade required', 'puller-upgrade-required', '7.0.0')
+        with patch.object(service.puller, 'api', side_effect=[work, upgrade]):
+            with self.assertRaises(service.puller.PullerError) as raised:
+                service.puller.pull_once(self.settings['url'], 'token', self.home)
+        self.assertIs(raised.exception, upgrade)
+        self.assertEqual(raised.exception.minimum_version, '7.0.0')
+
+    def test_failed_synthetic_ack_keeps_ordinary_capture_and_readback_running(self):
+        work = {'pending': [
+            {'request_id': 'probe', 'inbox_request_id': 'tinstar-ask-probe', 'synthetic_probe': True},
+            {'request_id': 'real', 'inbox_request_id': 'tinstar-ask-real', 'body': 'Question'},
+        ], 'tracked': [{'request_id': 'prior', 'note_id': 'prior-note'}]}
+        note = {'saved': True, 'request_id': 'tinstar-ask-real', 'id': 'real-note'}
+        receipts = {'schema': 'fm-inbox-receipts.v1', 'pending': [], 'handled': []}
+        with patch.object(service.puller, 'api', side_effect=[
+            work, service.puller.PullerError('Probe unavailable', 'network'), {'accepted': True},
+        ]) as api, patch.object(service.puller, 'inbox', side_effect=[(note, 0), (receipts, 0)]) as inbox:
+            result = service.puller.pull_once(self.settings['url'], 'token', self.home)
+        self.assertEqual(result['captured'], 1)
+        self.assertEqual(api.call_args.args[2], {'request_id': 'real', 'note': note})
+        self.assertEqual([call.args[1][0] for call in inbox.call_args_list], ['note', 'receipts'])
+
     def test_bounded_backoff_survives_restart_and_recovers(self):
         for code in ('network', 'credential-expired', 'credential-store', 'timeout'):
             service.write_json(self.root / 'ask-puller-health.json', {})

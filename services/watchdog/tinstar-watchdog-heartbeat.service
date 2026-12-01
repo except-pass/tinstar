@@ -1,0 +1,8 @@
+[Unit]
+Description=Independent dead-man heartbeat check for the Tin Star watchdog
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/.local/share/tinstar/tinstar_watchdog_heartbeat.py --config %h/.config/tinstar/watchdog-heartbeat.json

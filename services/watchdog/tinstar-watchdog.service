@@ -1,0 +1,8 @@
+[Unit]
+Description=Tin Star deterministic infrastructure and reconciliation watchdog
+
+[Service]
+Type=oneshot
+TimeoutStartSec=240
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/.local/share/tinstar/tinstar_watchdog.py --config %h/.config/tinstar/watchdog.json

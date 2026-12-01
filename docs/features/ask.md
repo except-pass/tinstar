@@ -246,9 +246,9 @@ browser-provided principal is accepted in submission bodies. The
 bridge uses its own bearer token and accepts no browser Origin. The configured
 owner boundary and bearer authentication are deliberately separate. The bridge
 token grants access to all Ask requests and answers in this instance, so restrict
-it to the designated primary-home puller and the trusted
-[post-deploy smoke helper](floor-deploy.md#synthetic-ask-isolation). That reference
-owns the synthetic partition protocol and its additional authentication requirements.
+it to the designated primary-home puller and trusted operational checks.
+See [post-deploy smoke isolation](floor-deploy.md#synthetic-ask-isolation) and
+the [watchdog puller probe](watchdog.md#checks) for their partition rules.
 
 ## Outbound-only Mac puller
 
@@ -277,7 +277,9 @@ report their exit status; managed service health is described in the runbook.
    [watchdog reference](check-in-watchdog.md#delivery-and-persistence).
    Waiting-on-First-Mate nudges also share this bridge; their reservation and
    retry lifecycle is owned by the [wait reference](waiting-on-main.md).
-2. For each pending request the puller invokes, locally and with body on stdin:
+   Probe-capable adapters can receive a separate [watchdog probe](watchdog.md#checks).
+2. For each ordinary pending request the puller invokes the following locally
+   with the body on stdin.
    `FM_HOME=<home> <home>/bin/fm-inbox.sh note --request-id
    tinstar-ask-<request-UUID> --json -`. Exit 0 is captured; exit 3 is saved but
    the primary was not woken. `note --request-id` replays/repairs without a new

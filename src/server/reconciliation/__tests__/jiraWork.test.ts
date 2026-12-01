@@ -634,18 +634,20 @@ it('shows native Jira owner requests on Desk and leaves ordinary Clawson pickup 
     [config.fields.owner]: { value: 'Clawson' }, assignee: f.assignees[0] })
   const queued = f.make('60102', 'TSW-102', '10639', { status: { name: 'Queued' }, [config.fields.owner]: { value: 'Clawson' } })
   const waiting = f.make('60103', 'TSW-103', '10639', { status: { name: 'Waiting For' }, [config.fields.owner]: { value: 'Clawson' },
-    [config.fields.blockerType]: { value: 'Actor' }, [config.fields.blockerTarget]: 'Will', [config.fields.blockerCondition]: 'Approve the proposed change' })
+    [config.fields.blockerType]: { value: 'Actor' }, [config.fields.blockerTarget]: 'will', [config.fields.blockerCondition]: 'Approve the proposed change' })
   const review = f.make('60104', 'TSW-104', '10639', { status: { name: 'Ready for Review' }, [config.fields.owner]: { value: 'Clawson' },
     assignee: { displayName: 'Will', accountId: 'other-account' } })
   const event = f.make('60105', 'TSW-105', '10639', { status: { name: 'Waiting For' }, [config.fields.owner]: { value: 'Clawson' },
     [config.fields.blockerType]: { value: 'Event' }, [config.fields.blockerTarget]: 'deployment:complete', [config.fields.blockerCondition]: 'Will receives the deployment notification' })
-  for (const card of [issue, queued, waiting, review, event]) f.issues.set(card.id, card)
+  const anotherActor = f.make('60106', 'TSW-106', '10639', { status: { name: 'Waiting For' }, [config.fields.owner]: { value: 'Clawson' },
+    [config.fields.blockerType]: { value: 'Actor' }, [config.fields.blockerTarget]: 'Will-Smith', [config.fields.blockerCondition]: 'Approve the proposed change' })
+  for (const card of [issue, queued, waiting, review, event, anotherActor]) f.issues.set(card.id, card)
   f.search.directoryUnavailable = true
   const pickup = await call('search_work', { owner: 'Clawson', statuses: ['Queued', 'In Progress'] })
   expect(pickup.records.map((record: any) => record.card.source.url)).toEqual([f.notionCard.url, `${config.url}/browse/${issue.key}`, `${config.url}/browse/${queued.key}`])
   expect(buildQueue(await sources.snapshot(false, {}, false, true)).reviews.items).toEqual([])
   expect(pickup.coverage.intentions).toMatchObject({ status: 'fresh', coverage: 'complete' })
-  expect((await call('search_work', { refresh: true })).total).toBe(6)
+  expect((await call('search_work', { refresh: true })).total).toBe(7)
   expect(f.requests.some(request => request.path === 'user/assignable/search')).toBe(false)
   expect(pickup.records[1].card.source.properties).not.toHaveProperty('Assignee')
   const requests = await call('search_work', { owner: 'Clawson', statuses: ['Waiting For'] })
@@ -3065,4 +3067,52 @@ it.each([fixturePull, 'https://github.com/fixture/project/pull/456'])('keeps a v
   expect(result.plans).toHaveLength(1)
   expect(result.plans[0]?.event).toMatchObject({ target: 'Ready for Review', head: fixtureHead })
   expect(f.issues.get('60001')!.fields.status.name).toBe('Ready for Review')
+})
+
+it('projects Open Decisions and Answered Decisions summaries onto search_work records', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const { card: { id: openId } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-open-dec', name: 'Hidden decision card', owner: 'Avery', description: 'Work',
+  })
+  await call('update_work', {
+    card_id: openId, operation_id: 'add-q', kind: 'jira_edit',
+    add_questions: [{ id: 'D1', question: 'Approve path?' }],
+  })
+  const { card: { id: answeredId } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-ans-dec', name: 'Answered decision card', owner: 'Avery', description: 'Work',
+  })
+  await call('update_work', {
+    card_id: answeredId, operation_id: 'add-q2', kind: 'jira_edit',
+    add_questions: [{ id: 'D1', question: 'Which option?' }],
+  })
+  await call('transition_work', { card_id: answeredId, operation_id: 'req-dec', verb: 'Request Decision', evidence: 'Need decision' })
+  await call('update_work', {
+    card_id: answeredId, operation_id: 'ans-q2', kind: 'jira_edit',
+    answers: [{ id: 'D1', answer: 'Option A' }],
+  })
+
+  const { card: { id: actorId } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-actor-wait', name: 'Actor wait card', owner: 'Avery', description: 'Work',
+  })
+  const actorIssue = f.issues.get(actorId.split(':').at(-1)!)!
+  actorIssue.fields.status = { name: 'Waiting For' }
+  actorIssue.fields[config.fields.blockerType] = { value: 'Actor' }
+  actorIssue.fields[config.fields.blockerTarget] = 'Reviewer-2'
+  actorIssue.fields[config.fields.blockerCondition] = 'Awaiting sign-off'
+  delete actorIssue.fields[config.fields.decisions]
+
+  const search = await call('search_work', { limit: 50, refresh: true })
+  const openRec = search.records.find((r: any) => r.card.id === openId)
+  const ansRec = search.records.find((r: any) => r.card.id === answeredId)
+  const actorRec = search.records.find((r: any) => r.card.id === actorId)
+  expect(openRec.card.source.properties['Open Decisions'].value).toBe('D1')
+  expect(openRec.card.source.properties['Answered Decisions'].value).toBeNull()
+  expect(openRec.card.source.properties['Decisions Error'].value).toBeNull()
+  expect(ansRec.card.source.properties['Open Decisions'].value).toBeNull()
+  expect(ansRec.card.source.properties['Answered Decisions'].value).toBe('D1')
+  expect(actorRec.card.source.properties['Waiting For Type'].value).toBe('Actor')
+  expect(actorRec.card.source.properties['Waiting For ID'].value).toBe('Reviewer-2')
+  expect(actorRec.card.source.properties['Next action'].value).toBeNull()
+  expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
 })

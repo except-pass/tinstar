@@ -72,6 +72,7 @@ type Issue = {
   id: string; issue_id: string; key: string; url: string; project_id: string; issue_type: string; status: string; name: string;
   description: string; instructionText: string; owner: string | null; decisions: string; decisionDocument: any; updated_at: string; due_date: string | null; links: Link[];
   blockerConditionText: string;
+  decisionSummary: { open: string[]; answered: string[]; error: string | null };
   assignee: string | null; assignee_id: string | null;
   externalBlocker: { type: string | null; target: string; unblocks_when: string };
 }
@@ -138,12 +139,12 @@ export class JiraWork extends JiraClient {
   private qualified(id: string) { return `jira:${this.site}:${this.config.projectId}:${id}` }
 
   private boardFields() {
-    const { owner, blockerType, blockerTarget, blockerCondition } = this.config.fields
-    return ['project', 'issuetype', 'summary', 'status', 'updated', 'duedate', owner, blockerType, blockerTarget, blockerCondition]
+    const { owner, blockerType, blockerTarget, blockerCondition, decisions } = this.config.fields
+    return ['project', 'issuetype', 'summary', 'status', 'updated', 'duedate', owner, blockerType, blockerTarget, blockerCondition, decisions]
   }
 
   private boardFieldsFrom(raw: Record<string, any>, boardOnly = false) {
-    const fields = raw.fields, { owner, blockerType, blockerTarget, blockerCondition } = this.config.fields
+    const fields = raw.fields, { owner, blockerType, blockerTarget, blockerCondition, decisions } = this.config.fields
     if (!nativeId(raw.id) || !nonempty(raw.key) || !/^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(raw.key) ||
       fields?.project?.id !== this.config.projectId || !nativeId(fields.issuetype?.id) ||
       !nonempty(fields.summary) || !nonempty(fields.status?.name) || !nonempty(fields.updated) ||
@@ -153,8 +154,21 @@ export class JiraWork extends JiraClient {
       (fields[owner] !== null && !nonempty(fields[owner]?.value))) {
       throw new Error('Incomplete Jira work issue')
     }
+    let decisionSummary: { open: string[]; answered: string[]; error: string | null }
+    if (!Object.hasOwn(fields, decisions)) {
+      decisionSummary = { open: [], answered: [], error: 'unavailable' }
+    } else {
+      try {
+        const items = readJiraDecisions(text(fields[decisions]))
+        const open = items.filter(item => item.answer === undefined).map(item => item.id)
+        const answered = items.length > 0 && open.length === 0 ? items.map(item => item.id) : []
+        decisionSummary = { open, answered, error: null }
+      } catch {
+        decisionSummary = { open: [], answered: [], error: 'unreadable' }
+      }
+    }
     const card = { issue_id: raw.id, key: raw.key, name: fields.summary as string, status: fields.status.name as string, updated_at: fields.updated as string,
-      owner: fields[owner]?.value as string ?? null, due_date: fields.duedate as string | null }
+      owner: fields[owner]?.value as string ?? null, due_date: fields.duedate as string | null, decisionSummary }
     try {
       if ((fields[blockerType] !== null && !['Actor', 'Event'].includes(fields[blockerType]?.value)) ||
         (fields[blockerTarget] !== null && typeof fields[blockerTarget] !== 'string') ||
@@ -169,8 +183,8 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'externalBlocker' | 'blockerConditionText'> & { malformedBlockerFields?: boolean }) {
-    const { status, due_date, externalBlocker } = issue
+  private projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'externalBlocker' | 'blockerConditionText' | 'decisionSummary'> & { malformedBlockerFields?: boolean }) {
+    const { status, due_date, externalBlocker, decisionSummary } = issue
     const { type, target, unblocks_when } = jiraWorkReadback(externalBlocker)
     const valid = validExternalBlocker(issue)
     const malformedBlocker = !!issue.malformedBlockerFields || (this.externalPresent(issue) && !valid)
@@ -185,9 +199,14 @@ export class JiraWork extends JiraClient {
         Name: property('summary', 'title', issue.name), Status: property('status', 'status', issue.status),
         Owner: property(this.config.fields.owner, 'select', issue.owner),
         'Waiting For': property(this.config.fields.blockerTarget, 'rich_text', wait),
+        'Waiting For Type': property(this.config.fields.blockerType, 'select', wait ? type : null),
+        'Waiting For ID': property(this.config.fields.blockerTarget, 'rich_text', wait ? target : null),
         'Next check-in': property('duedate', 'date', due_date ? { start: due_date, end: null, time_zone: null } : null),
         'Next action': property(this.config.fields.blockerCondition, 'rich_text', request ? issue.blockerConditionText : null),
         'Last touched by': property(null, 'rich_text', null),
+        'Open Decisions': property(this.config.fields.decisions, 'rich_text', decisionSummary.open.join(', ') || null),
+        'Answered Decisions': property(this.config.fields.decisions, 'rich_text', decisionSummary.answered.join(', ') || null),
+        'Decisions Error': property(this.config.fields.decisions, 'rich_text', decisionSummary.error),
       },
     }
     return { card, malformedBlocker }
@@ -288,7 +307,7 @@ export class JiraWork extends JiraClient {
 
   private async read(id: string, allowOtherTypes = false, signal?: AbortSignal): Promise<Issue> {
     await this.checkProject(id, signal)
-    const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks', this.config.fields.decisions]
+    const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
     const raw = await this.request(`issue/${id}?fields=${fields.join(',')}`, 'GET', undefined, signal)
     const f = raw.fields
     if (raw.id !== id || f?.project?.id !== this.config.projectId) {
@@ -348,7 +367,7 @@ export class JiraWork extends JiraClient {
   }
 
   private view(issue: Issue) {
-    const { decisions, decisionDocument: _document, instructionText: _instructions, blockerConditionText: _condition, externalBlocker, ...card } = issue
+    const { decisions, decisionDocument: _document, instructionText: _instructions, blockerConditionText: _condition, decisionSummary: _summary, externalBlocker, ...card } = issue
     let decision_questions, blocker
     const warnings: string[] = []
     try { decision_questions = readJiraDecisions(decisions) } catch (error) { warnings.push((error as Error).message) }

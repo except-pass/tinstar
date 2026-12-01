@@ -130,12 +130,12 @@ through the owner conversation route. **No fm-inbox, clavis, First Mate call or
 Mac puller is invoked.** This checks the deployed server's round trip; the
 published Mac puller's compatibility is a separate CI contract check.
 
-`synthetic_id` is private stored metadata, omitted from public Ask items. Ordinary
-bridge reads exclude synthetic rows from **both pending and tracked** work;
-ordinary bridge updates and conversation reads cannot address them. Discuss lists,
-follow-ups, selections and row actions cannot find them. Only bridge reads with
-that exact `?synthetic_id=<uuid>` see smoke work. Owner conversation reads with
-the partition require both owner and bridge credentials.
+`synthetic_id` is private stored metadata, omitted from public Ask items. The
+deploy smoke's bridge reads and updates require the exact
+`?synthetic_id=<uuid>`. Discuss lists, follow-ups, selections and row actions
+cannot find the row. Owner conversation reads with the partition require both
+owner and bridge credentials. See the [watchdog reference](watchdog.md#checks)
+for the separate puller probe.
 
 A `finally` deletes only that random partition using authenticated
 `DELETE /api/ask/bridge?synthetic_id=<uuid>`, even if the create response was lost.

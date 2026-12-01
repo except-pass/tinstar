@@ -1,6 +1,7 @@
 import { cardSourceUrl } from '../../shared/workIdentity'
+import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { askCreateSchema, askSelectionInputSchema, bridgeUpdateSchema, publicAsk, isArtifactTarget, type AskContext } from '../../shared/ask'
@@ -46,6 +47,50 @@ async function readBody(req: IncomingMessage) {
   } finally { clearTimeout(timeout) }
 }
 
+const bridgeHealthSchema = z.object({
+  last_poll_at: z.string().nullable().default(null),
+  last_puller_version: z.string().nullable().default(null),
+  last_upgrade_rejected_at: z.string().nullable().default(null),
+})
+type BridgeHealthRecord = z.infer<typeof bridgeHealthSchema>
+
+/** Tracks real (non-synthetic) Ask puller polls without storing secrets or payloads. */
+class BridgeHealthTracker {
+  private readonly startedAt = new Date().toISOString()
+  private state: BridgeHealthRecord | null = null
+  private writing: Promise<unknown> = Promise.resolve()
+  private readonly path: string
+  constructor(private readonly root: string) {
+    this.path = join(root, 'ask-bridge-health.json')
+  }
+  private async load(): Promise<BridgeHealthRecord> {
+    if (!this.state) {
+      try { this.state = bridgeHealthSchema.parse(JSON.parse(await readFile(this.path, 'utf8'))) }
+      catch { this.state = { last_poll_at: null, last_puller_version: null, last_upgrade_rejected_at: null } }
+    }
+    return this.state
+  }
+  record(update: Partial<BridgeHealthRecord>) {
+    // Isolate telemetry persistence failures from Ask bridge delivery and negotiation.
+    const task = this.writing.then(async () => {
+      const current = await this.load()
+      const next = { ...current, ...update }
+      this.state = next
+      await mkdir(this.root, { recursive: true, mode: 0o700 })
+      const temp = `${this.path}.${randomUUID()}.tmp`
+      await writeFile(temp, JSON.stringify(next), { mode: 0o600 })
+      await rename(temp, this.path)
+    }).catch(() => undefined)
+    this.writing = task
+    return task
+  }
+  async read() {
+    await this.writing
+    const state = await this.load()
+    return { started_at: this.startedAt, ...state }
+  }
+}
+
 /** The browser route must be behind tailnet-only tailscale serve with the backend
  * bound to loopback. Only serve may inject Tailscale-User-Login. A directly exposed
  * backend would let clients forge it; CORS is not authentication. See ask.md.
@@ -53,10 +98,12 @@ async function readBody(req: IncomingMessage) {
  */
 export class AskApi {
   readonly store: AskStore
+  private readonly bridgeHealth: BridgeHealthTracker
   /** Waiting-on-main nudges ride the same bridge pull as check-ins and workflow notices. */
   mainWaits?: MainWaitBridge
   constructor(private sources: Pick<ReconciliationSources, 'scene'> & Partial<Pick<ReconciliationSources, 'queue' | 'askStore' | 'proposalSource'>>, private root = getConfigRoot(), private getConfig = config, private artifacts?: AskArtifactSources, private checkIns?: CheckInWatchdog, private workUpdates?: FirstmateUpdates, private voice = new LocalTranscriber(root)) {
     this.store = sources.askStore ?? new AskStore(root)
+    this.bridgeHealth = new BridgeHealthTracker(root)
   }
   private async sendMerge(input: ClawsonMergeInput, login: string) {
     if (!this.artifacts?.sendMerge) throw new AskConflict('Merge handoff unavailable')
@@ -73,7 +120,7 @@ export class AskApi {
     if (req.headers.origin && !allowlist.includes(req.headers.origin)) return fail(res, 'FORBIDDEN', 'Origin not allowed', { headers })
     const settings = await this.getConfig()
     if (!settings) return fail(res, 'CONFIG_UNAVAILABLE', 'Ask is not configured', { headers })
-    if (path === '/api/ask/bridge' || path === '/api/ask/bridge/puller') {
+    if (path === '/api/ask/bridge' || path === '/api/ask/bridge/puller' || path === '/api/ask/bridge/health') {
       if (req.headers.origin || !secretEquals(String(req.headers.authorization ?? ''), `Bearer ${settings.bridgeToken}`)) return fail(res, 'FORBIDDEN', 'Bridge authorization required', { headers, status: 401 })
       Object.assign(headers, bridgeHeaders)
       try {
@@ -82,19 +129,32 @@ export class AskApi {
           if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Use GET', { headers, status: 405 })
           return ok(res, await pullerRelease(), { headers })
         }
-        if (!supportedPuller(req.headers['x-tinstar-puller-version'] as string | undefined)) {
-          return fail(res, 'puller-upgrade-required', 'Upgrade the Tin Star Ask puller', { headers, details: bridgeContract })
+        if (path === '/api/ask/bridge/health') {
+          if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Use GET', { headers, status: 405 })
+          return ok(res, await this.bridgeHealth.read(), { headers })
         }
+        const pullerVersion = typeof req.headers['x-tinstar-puller-version'] === 'string' ? req.headers['x-tinstar-puller-version'].slice(0, 32) : '6.0.0'
         const query = new URL(req.url!, 'http://localhost').searchParams
         const syntheticId = query.has('synthetic_id') ? z.string().uuid().parse(query.get('synthetic_id')) : undefined
+        if (!supportedPuller(pullerVersion)) {
+          if (!syntheticId && req.headers['x-tinstar-synthetic-check'] !== '1') {
+            await this.bridgeHealth.record({ last_upgrade_rejected_at: new Date().toISOString(), ...(pullerVersion ? { last_puller_version: pullerVersion } : {}) })
+          }
+          return fail(res, 'puller-upgrade-required', 'Upgrade the Tin Star Ask puller', { headers, details: bridgeContract })
+        }
+        const fromPuller = !syntheticId && req.headers['x-tinstar-synthetic-check'] !== '1'
+        const acceptsProbes = fromPuller && req.headers['x-tinstar-synthetic-probe'] === '1'
         if (req.method === 'DELETE' && syntheticId) { await this.store.removeSynthetic(syntheticId); return ok(res, { removed: true }, { headers }) }
         if (req.method === 'GET') {
           const conversation = new URL(req.url!, 'http://localhost').searchParams.get('conversation_id')
           if (conversation) return ok(res, await this.store.conversation(z.string().uuid().parse(conversation), undefined, syntheticId), { headers })
-          const data = await this.store.bridgeWork(syntheticId, (await checkInSettings(this.root)).deliveryEnabled, (input, owner) => this.sendMerge(input, owner))
+          const data = await this.store.bridgeWork(syntheticId, (await checkInSettings(this.root)).systemDeliveryEnabled, (input, owner) => this.sendMerge(input, owner), acceptsProbes)
           const system = !syntheticId && this.checkIns ? await this.checkIns.bridgeWork() : { pending: [], tracked: [] }
           const work = !syntheticId && this.workUpdates ? await this.workUpdates.bridgeWork() : { pending: [], tracked: [] }
           const waits = !syntheticId && this.mainWaits ? await this.mainWaits.bridgeWork() : { pending: [], tracked: [] }
+          if (fromPuller) {
+            await this.bridgeHealth.record({ last_poll_at: new Date().toISOString(), last_puller_version: pullerVersion })
+          }
           return ok(res, { pending: [...data.pending, ...system.pending, ...work.pending, ...waits.pending], tracked: [...data.tracked, ...system.tracked, ...waits.tracked], ...bridgeContract }, { headers })
         }
         if (req.method === 'POST') {
@@ -112,8 +172,8 @@ export class AskApi {
             await waits.ingest(update)
             return ok(res, { accepted: true }, { headers })
           }
-          const row = await this.store.ingest(update, syntheticId)
-          return ok(res, { accepted: true, ...(row.reply?.rejected_actions?.length ? { reply_warnings: row.reply.rejected_actions } : {}) }, { headers })
+          const row = await this.store.ingest(update, syntheticId, acceptsProbes)
+          return ok(res, { accepted: true, ...(row?.reply?.rejected_actions?.length ? { reply_warnings: row.reply.rejected_actions } : {}) }, { headers })
         }
         return fail(res, 'BAD_REQUEST', 'Use GET or POST', { headers, status: 405 })
       } catch (error) { return this.error(res, error, headers) }
@@ -140,7 +200,15 @@ export class AskApi {
         }
         finally { req.off('aborted', abort); res.off('close', abort) }
       }
-      if (path === '/api/ask/requests' && req.method === 'GET') return ok(res, (await this.store.list(login)).map(publicAsk), { headers })
+      if (path === '/api/ask/requests' && req.method === 'GET') {
+        const query = new URL(req.url!, 'http://localhost').searchParams
+        const syntheticId = query.has('synthetic_id') ? z.string().uuid().parse(query.get('synthetic_id')) : undefined
+        if (syntheticId && !secretEquals(String(req.headers.authorization ?? ''), `Bearer ${settings.bridgeToken}`)) return fail(res, 'FORBIDDEN', 'Synthetic Ask requires bridge authorization', { headers })
+        return ok(res, (await this.store.list(login, syntheticId)).map(row => ({
+          ...publicAsk(row),
+          ...(syntheticId && row.deliver_via_bridge && row.puller_delivered_at ? { puller_delivered_at: row.puller_delivered_at } : {}),
+        })), { headers })
+      }
       if (path === '/api/ask/selections' && req.method === 'POST') {
         const input = askSelectionInputSchema.parse(await readBody(req))
         const current = async (key: string) => {
@@ -179,10 +247,9 @@ export class AskApi {
       }
       if (path === '/api/ask/requests' && req.method === 'POST') {
         const input = askCreateSchema.parse(await readBody(req))
-        // A smoke still traverses owner authentication and the normal create/ingest
-        // path, but cannot be picked up by the installed Mac puller. The random
-        // partition also lets a lost create response be cleaned up safely.
-        if (input.synthetic_id && (!secretEquals(String(req.headers.authorization ?? ''), `Bearer ${settings.bridgeToken}`) || input.follow_up_to)) return fail(res, 'FORBIDDEN', 'Synthetic Ask requires bridge authorization and a new conversation', { headers })
+        // The random partition permits cleanup after a lost create response.
+        // Only explicit watchdog probes can reach a probe-capable puller.
+        if ((input.synthetic_id || input.deliver_via_bridge) && (!input.synthetic_id || !secretEquals(String(req.headers.authorization ?? ''), `Bearer ${settings.bridgeToken}`) || input.follow_up_to)) return fail(res, 'FORBIDDEN', 'Synthetic Ask requires bridge authorization and a new conversation', { headers })
         // A retry remains valid if its card was removed since capture.
         const existing = (await this.store.list(login, input.synthetic_id)).find(row => row.client_key === input.client_key)
         const parent = input.follow_up_to ? await this.store.find(login, input.follow_up_to) : undefined
@@ -235,7 +302,7 @@ export class AskApi {
         }
         if (existing && !parent && (input.field_key !== context.field_key || input.field_value !== context.field_value || JSON.stringify(input.element) !== JSON.stringify(context.element))) throw new AskConflict('Question field differs from the original')
         if (input.target ? JSON.stringify(input.target) !== JSON.stringify(context.target) : context.target || input.card_id !== context.anchor.page_id) throw new AskConflict('Question context differs from the original')
-        return ok(res, publicAsk(await this.store.create(login, input.client_key, input.question, context, input.follow_up_to, input.follow_up_to && (input.element || input.field_key || input.field_value !== undefined) ? { ...(input.element ? { element: input.element } : {}), ...(input.field_key ? { field_key: input.field_key } : {}), ...(input.field_value !== undefined ? { field_value: input.field_value } : {}) } : undefined, input.synthetic_id)), { headers })
+        return ok(res, publicAsk(await this.store.create(login, input.client_key, input.question, context, input.follow_up_to, input.follow_up_to && (input.element || input.field_key || input.field_value !== undefined) ? { ...(input.element ? { element: input.element } : {}), ...(input.field_key ? { field_key: input.field_key } : {}), ...(input.field_value !== undefined ? { field_value: input.field_value } : {}) } : undefined, input.synthetic_id, input.deliver_via_bridge)), { headers })
       }
       const conversation = /^\/api\/ask\/conversations\/([a-f0-9-]{36})$/.exec(path)
       if (conversation && req.method === 'GET') {

@@ -23,7 +23,11 @@
     "README.md",
     "scripts/collectors/codex-activity.py",
     "services/codex-activity/",
-    "docs/features/codex-activity.md"
+    "docs/features/codex-activity.md",
+    "scripts/watchdog/tinstar_watchdog.py",
+    "scripts/watchdog/tinstar_watchdog_heartbeat.py",
+    "services/watchdog/",
+    "docs/features/watchdog.md"
   ],
   "keywords": [
     "claude",
@@ -63,7 +67,8 @@
     "tauri:build": "tauri build",
     "tauri:build:debug": "tauri build --debug",
     "prepublishOnly": "npm run build:all",
-    "test:codex-collector": "python3 -B -m unittest discover -s scripts/collectors/tests"
+    "test:codex-collector": "python3 -B -m unittest discover -s scripts/collectors/tests",
+    "test:watchdog": "python3 -B -m unittest discover -s scripts/watchdog/tests"
   },
   "dependencies": {
     "@a2ui/web_core": "0.10.4",

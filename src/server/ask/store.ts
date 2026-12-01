@@ -52,11 +52,11 @@ export class AskStore {
     return structuredClone((await this.load()).filter(row => !row.voice_outage && row.owner === owner && row.synthetic_id === syntheticId))
   }
   async find(owner: string, requestId: string, syntheticId?: string) { return (await this.list(owner, syntheticId)).find(row => row.request_id === requestId) }
-  create(owner: string, clientKey: string, question: string, context: AskContext, followUpTo?: string, capturedSelection?: AskCapturedSelection, syntheticId?: string) {
+  create(owner: string, clientKey: string, question: string, context: AskContext, followUpTo?: string, capturedSelection?: AskCapturedSelection, syntheticId?: string, deliverViaBridge?: boolean) {
     return this.change(rows => {
       const previous = rows.find(row => row.owner === owner && (row.client_key === clientKey || row.client_key_aliases?.includes(clientKey)))
       if (previous) {
-        if (previous.synthetic_id !== syntheticId || JSON.stringify(previous.captured_selection) !== JSON.stringify(capturedSelection) || previous.action_selection || previous.question !== question || previous.context.anchor.page_id !== context.anchor.page_id || previous.context.anchor.kind !== context.anchor.kind ||
+        if (previous.synthetic_id !== syntheticId || previous.deliver_via_bridge !== (deliverViaBridge ? true : undefined) || JSON.stringify(previous.captured_selection) !== JSON.stringify(capturedSelection) || previous.action_selection || previous.question !== question || previous.context.anchor.page_id !== context.anchor.page_id || previous.context.anchor.kind !== context.anchor.kind ||
           JSON.stringify(previous.context.target) !== JSON.stringify(context.target) ||
           (previous.follow_up_to !== undefined ? (followUpTo !== undefined || context.target?.kind !== 'decision') && previous.follow_up_to !== (followUpTo ?? null) : followUpTo && rows.find(row => row.request_id === followUpTo && row.owner === owner)?.conversation_id !== previous.conversation_id)) throw new AskConflict('Retry key belongs to another question')
         return previous
@@ -66,6 +66,7 @@ export class AskStore {
       if (parent?.context.target?.kind === 'decision' && JSON.stringify(context.target) !== JSON.stringify(parent.context.target)) throw new AskConflict('Follow-up belongs to another decision request')
       const row = this.appendRequest(rows, owner, clientKey, question, parent?.context.target?.kind === 'decision' ? context : parent?.context ?? context, parent, undefined, capturedSelection)
       if (syntheticId) row.synthetic_id = syntheticId
+      if (syntheticId && deliverViaBridge) row.deliver_via_bridge = true
       return row
     })
   }
@@ -194,27 +195,30 @@ export class AskStore {
       }
     })
   }
-  async bridgeWork(syntheticId?: string, systemDeliveryEnabled = true, recoverMerge?: (input: ClawsonMergeInput, owner: string) => Promise<{ url: string; message: string } | { blocked: string }>) {
+  async bridgeWork(syntheticId?: string, systemDeliveryEnabled = true, recoverMerge?: (input: ClawsonMergeInput, owner: string) => Promise<{ url: string; message: string } | { blocked: string }>, acceptsProbes = false) {
     // Persist legacy payloads on first dispatch too. Capturing under the writer
     // lock freezes each note body before a puller can save it and lose its ack.
+    const visibleOnBridge = (row: AskRecord) => syntheticId === undefined ? (!row.synthetic_id || row.deliver_via_bridge === true) : row.synthetic_id === syntheticId
     const eligible = (row: AskRecord) => {
-      if (row.synthetic_id !== syntheticId || row.merge_selection) return false
+      if (!visibleOnBridge(row) || row.merge_selection || row.deliver_via_bridge && !acceptsProbes) return false
       // System notices have no owner Retry button. Reoffer failed capture/wake
       // on the normal bridge poll with the same idempotent inbox request ID.
       if (row.voice_outage) return systemDeliveryEnabled && row.voice_outage.resolved_at === null && !row.reply && row.announced !== true
       return row.status === 'sent' || row.status === 'delivered' && row.announced === false && !row.error
     }
     const collect = (rows: AskRecord[]) => {
+      const probe = rows.find(row => row.deliver_via_bridge && eligible(row))
       const pending: { request_id: string; inbox_request_id: string; body: string }[] = []
       for (const row of rows) {
-        if (!eligible(row)) continue
+        if (row.deliver_via_bridge || !eligible(row)) continue
         row.dispatch_body ??= askBody(row, conversationTurns(rows.slice(0, rows.indexOf(row)).filter(previous => previous.owner === row.owner && previous.conversation_id === row.conversation_id)))
         const entry = { request_id: row.request_id, inbox_request_id: inboxRequestId(row.request_id), body: row.dispatch_body }
         // Includes outer JSON escaping. The old Mac puller reads at most 2 MiB.
         if (pending.length && (pending.length >= 50 || jsonBytes(pending) + jsonBytes(entry) > 1024 * 1024)) break
         pending.push(entry)
       }
-      return { pending, tracked: rows.filter(row => row.synthetic_id === syntheticId && (!row.voice_outage || systemDeliveryEnabled && row.voice_outage.resolved_at === null) && row.note_id && !row.reply).map(row => ({ request_id: row.request_id, note_id: row.note_id })) }
+      const probePending = probe ? [{ request_id: probe.request_id, inbox_request_id: inboxRequestId(probe.request_id), body: '', synthetic_probe: true as const }] : []
+      return { pending: [...probePending, ...pending], tracked: rows.filter(row => row.synthetic_id === syntheticId && !row.deliver_via_bridge && (!row.voice_outage || systemDeliveryEnabled && row.voice_outage.resolved_at === null) && row.note_id && !row.reply).map(row => ({ request_id: row.request_id, note_id: row.note_id })) }
     }
     await this.writing
     if (recoverMerge) for (const row of await this.load()) {
@@ -223,23 +227,28 @@ export class AskStore {
       }
     }
     const rows = await this.load()
-    return rows.some(row => eligible(row) && row.dispatch_body === undefined) ? this.change(collect) : collect(rows)
+    return rows.some(row => !row.deliver_via_bridge && eligible(row) && row.dispatch_body === undefined) ? this.change(collect) : collect(rows)
   }
   removeSynthetic(syntheticId: string) {
     return this.change(rows => {
       for (let i = rows.length - 1; i >= 0; i--) if (rows[i]!.synthetic_id === syntheticId) rows.splice(i, 1)
     })
   }
-  ingest(update: BridgeUpdate, syntheticId?: string) {
+  ingest(update: BridgeUpdate, syntheticId?: string, acceptsProbes = false) {
     return this.change(rows => {
-      const row = rows.find(row => row.request_id === update.request_id && row.synthetic_id === syntheticId)
+      const row = rows.find(row => row.request_id === update.request_id && (syntheticId === undefined ? (!row.synthetic_id || row.deliver_via_bridge === true) : row.synthetic_id === syntheticId))
+      const probeReceipt = acceptsProbes && update.note?.id === 'probe-' + update.request_id &&
+        update.note.request_id === inboxRequestId(update.request_id) && update.note.announced === true && !update.reply && !update.error
+      if (!row && probeReceipt) return undefined
       if (!row) throw new AskNotFound('Unknown request')
+      if (Boolean(row.deliver_via_bridge) !== probeReceipt) throw new AskConflict('Receipt does not match delivery mode')
       if (update.note) {
         if (update.note.request_id !== inboxRequestId(row.request_id) || row.note_id && row.note_id !== update.note.id ||
           rows.some(other => other.request_id !== row.request_id && other.note_id === update.note!.id)) throw new AskConflict('Note does not match request')
         row.note_id = update.note.id
         // A delayed capture result may not overwrite a repaired wake or an answer.
         row.announced = row.announced === true || update.note.announced === true ? true : update.note.announced
+        if (row.synthetic_id && row.deliver_via_bridge && probeReceipt) row.puller_delivered_at = this.now()
         if (!row.reply) { row.status = 'delivered'; row.error = row.announced === false ? 'First Mate saved the question but was not woken. Retry delivery.' : null }
       }
       if (update.reply) {

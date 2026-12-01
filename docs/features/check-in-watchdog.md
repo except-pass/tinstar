@@ -62,7 +62,7 @@ idempotency key (equivalent timezone renderings are the same epoch).
 Tin Star's existing backend singleton owns each config root. A serialized
 writer reloads the system store and atomically replaces a mode-0600 file. The
 request UUID and body are durable before the existing
-authenticated `/api/ask/bridge` returns them. The unchanged Mac puller uses its
+authenticated `/api/ask/bridge` returns them. The Mac puller uses its
 existing durable `fm-inbox.sh note --request-id` replay mechanism. Lost responses,
 capture failures, failed wakes, restarts and repeated UI reads reuse the same
 request and immutable body. One outstanding original request and at most one
@@ -105,7 +105,8 @@ body includes both original and current checkpoints. Closed/out-of-scope cards
 receive no new request. The old exception remains visible until a legitimate
 readback. Ordinary waiting never creates owner alerts or approvals.
 
-Defaults require no new live config. Optional `config.json` settings:
+Check-in offer delivery defaults to off. Set `checkInWatchdog.deliveryEnabled`
+to `true` in `config.json` to enable offers:
 
 ```json
 {
@@ -117,11 +118,13 @@ Defaults require no new live config. Optional `config.json` settings:
 }
 ```
 
-Delivery is disabled by default when `NODE_ENV=test` or the config-root basename
-contains `preview`. Preview opt-in is explicit; use isolated fake bridge tokens
-and a fake First Mate inbox. `deliveryEnabled:false` pauses delivery without
-discarding accepted state; turning it back on resumes those same IDs. No live
-configuration edit is needed to enable the ordinary installed service.
+Preview and test installs also require `previewDeliveryEnabled: true`. Use
+isolated fake bridge tokens and a fake First Mate inbox in those environments.
+With offer delivery disabled, sweeps still evaluate thresholds and the bridge
+still reads receipts for tracked requests. Re-enabling delivery resumes
+eligible offers with their existing request IDs.
+When the setting is omitted, live First Mate work updates and voice outage
+delivery remain enabled. An explicit `false` disables those deliveries too.
 
 ## Notion closure and repair
 
@@ -232,7 +235,8 @@ or obtain an explicit safe test plan through Firstmate.
 2. For a real overdue eligible appointment, capture the exact original property
    with timezone, Status/Owner/Waiting For, canonical worker tuple, observation
    timestamps/freshness, last relevant checkpoint and a before screenshot.
-3. Let the deployed service's existing refresh tick run. Capture store key,
+3. Confirm [offer delivery](#delivery-and-persistence) is enabled for the proof,
+   then let the deployed service's existing refresh tick run. Capture store key,
    original request UUID/body, offered time, inbox request ID, durable note ID
    and announcement result. Verify one system note, no owner Ask/approval or
    direct worker dispatch. For B the prompt names the dependency. For C record

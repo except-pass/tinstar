@@ -87,13 +87,14 @@ export type CheckInRow = z.infer<typeof rowSchema>
 type Sources = Pick<ReconciliationSources, 'checkInSnapshot' | 'currentCard' | 'currentCardContext'>
 type Settings = { deliveryEnabled: boolean; graceMs?: number }
 
-/** Preview/test bridge credentials must never cause real inbox delivery.
- * Previews require an explicit opt-in; live installs need no new setting. */
-export async function checkInSettings(root = getConfigRoot()): Promise<Settings> {
+/** Preview/test bridge credentials must never cause real inbox delivery. */
+export async function checkInSettings(root = getConfigRoot()): Promise<Settings & { systemDeliveryEnabled: boolean }> {
   const preview = /preview/i.test(basename(root)) || process.env.NODE_ENV === 'test'
   let settings: Record<string, unknown> = {}
   try { settings = record(record(JSON.parse(await readFile(join(root, 'config.json'), 'utf8'))).checkInWatchdog) } catch { /* optional settings */ }
-  return { deliveryEnabled: (!preview || settings.previewDeliveryEnabled === true) && settings.deliveryEnabled !== false,
+  const allowed = !preview || settings.previewDeliveryEnabled === true
+  return { deliveryEnabled: allowed && settings.deliveryEnabled === true,
+    systemDeliveryEnabled: allowed && settings.deliveryEnabled !== false,
     graceMs: typeof settings.graceMs === 'number' && Number.isFinite(settings.graceMs) && settings.graceMs > 0 ? settings.graceMs : CHECK_IN_GRACE_MS }
 }
 
@@ -304,13 +305,13 @@ export class CheckInWatchdog {
     } catch { /* Failed read never closes an appointment; retry on next sweep. */ }
   }
   async bridgeWork() {
-    if (!(await this.settings()).deliveryEnabled) return { pending: [], tracked: [] }
+    const settings = await this.settings()
     const rows = await this.load()
     return {
-      pending: rows.filter(row => !['resolved', 'superseded', 'answered-needs-correction'].includes(row.state))
+      pending: settings.deliveryEnabled ? rows.filter(row => !['resolved', 'superseded', 'answered-needs-correction'].includes(row.state))
         .flatMap(row => [row.request, row.followUp].flatMap(item => item?.pending && !item.reply &&
           (!item.noteId || item.announced === false || !!item.error)
-          ? [{ request_id: item.requestId, inbox_request_id: inboxRequestId(item.requestId), body: item.body }] : [])),
+          ? [{ request_id: item.requestId, inbox_request_id: inboxRequestId(item.requestId), body: item.body }] : [])) : [],
       tracked: rows.flatMap(row => [row.request, row.followUp].flatMap(item => item?.noteId && !item.reply
         ? [{ request_id: item.requestId, note_id: item.noteId }] : [])),
     }
@@ -318,7 +319,8 @@ export class CheckInWatchdog {
   /** Reserve offers during the periodic sweep. External reads stay outside the
    * writer; the last persisted offers remain available while a read is in flight. */
   private async prepareOffers() {
-    if (!(await this.settings()).deliveryEnabled) return
+    const settings = await this.settings()
+    if (!settings.deliveryEnabled) return
     const observed = await this.rows()
     const start = this.deliveryCursor % Math.max(observed.length, 1)
     const ordered = [...observed.slice(start), ...observed.slice(0, start)]
