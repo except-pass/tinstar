@@ -62,7 +62,7 @@ Tin Star requests English status names from Jira Cloud for transition matching a
 | `create_work` | Creates a ticket in the configured work project. Supply `name` and `operation_id`. If supplied, `provider` must be `"jira"`. Task is the default. Optionally include `issue_type: "Epic"`, `description`, or `owner`. Jira must confirm Backlog on create readback. |
 | `get_work` | Pass the returned immutable `card.id` as `card_id` for get, edit, transition, and link calls. The ID has the form `jira:<site hostname>:<project ID>:<issue ID>`. The result includes the display key, native fields and links. The default detailed read includes up to 50 recent comments. Request `implementation_contract` to read verified chunks of an approved handoff. Set `details: false` to skip comments. In Jira work mode, the MCP schema omits `refresh`. |
 | `submit_handoff` | See [approved implementation handoffs](workflow.md#one-call-approved-implementation-handoffs). |
-| `update_work` | Use `kind: "jira_edit"` and the ticket ID. Edit `name`, `description`, `owner`, or `assignee`. Assignee must match the exact display name of one active, assignable Jira account. MCP readback exposes the display name and omits the account ID. Use `null` to clear description or Owner where allowed. Send `add_questions` with `id`, `question` and optional `options`, or `answers` with `id` and `answer`. Set `blocker` with `type`, `target` and `unblocks_when`, clear it with `null`, or add a Jira comment with `note`. |
+| `update_work` | Use `kind: "jira_edit"` and the ticket ID. Edit `name`, `description`, `owner`, or `assignee`. Assignee must match the exact display name of one active, assignable Jira account. MCP readback exposes the display name and omits the account ID. Use `null` to clear description or Owner where allowed. Send `add_questions` with `id`, `question` and optional `options` and `recommendation`, or `answers` with `id` and `answer`. Set `blocker` with `type`, `target` and `unblocks_when`, clear it with `null`, or add a Jira comment with `note`. |
 | `transition_work` | Supply `verb` and give `to` for verbs with several destinations. Block requires `blocker: {type, target, unblocks_when}` with type Actor or Event and a date-only `next_check_in` (YYYY-MM-DD). Supply `evidence` and `reason` where relevant. Use `disposition` only for Park, Cancel, and Stop and Requeue. Entry into Verify in Prod requires identical `required_revision` and `live_revision`. The [transition rules](../../src/server/reconciliation/jiraWorkRules.ts) define allowed routes and required evidence, reasons and dispositions. |
 | `link_work` | Set `action: "add"` with `target_key`, native link type `type`, and `direction` as displayed on this ticket. Set `action: "remove"` with the native `link_id`. |
 
@@ -157,15 +157,16 @@ Tin Star captures the Jira history position before dispatch. It verifies that th
 
 ### Jira decision-review tools
 
-These tools use the configured Jira work project through Tin Star MCP. A card
-in Decision is in scope regardless of its Owner, action tags, waits, or
-question content. Review works without a browser window or a prepared packet.
+These tools are available in the standard Tin Star MCP catalog when Jira work
+is configured. A card in Decision is in scope regardless of its Owner, action
+tags, waits, or question content. Review works without a browser window or a
+prepared packet.
 
 | Tool | Usage |
 | --- | --- |
 | `next_decision` | Call with no arguments. Returns the first current Decision card in Jira issue ID order, its link and immutable `card.card_id`, and its `open_questions` with IDs, options, and recommendations when available. An available card with no open questions carries a `flag` of `no-questions`, `already-satisfied`, or `unreadable-questions`. `empty` means no matching card was found. `unavailable` means Tin Star could not complete the lookup. |
 | `answer_decision` | Send `card_id`, `question_id`, the owner's verbatim `answer`, an optional `chosen_option`, and an `operation_id`. Tin Star marks that question answered and records the caller, time, and answer in its audit. The response lists `remaining_open_questions`. When the last open question is answered, Tin Star moves the card to Queued with its original Owner. The chosen option is recorded for the agent to act on and has no effect on routing. |
-| `return_to_mate` | Send `card_id`, a one-line `reason`, and an `operation_id`. Use this for a misfiled card, including a card flagged by `next_decision`. Tin Star audits the return and moves the card to Queued with its original Owner, leaving the Decision Questions field intact. |
+| `return_to_mate` | Send `card_id`, a one-line `reason` of up to 1,000 characters, and an `operation_id`. Use this for a misfiled card, including a card flagged by `next_decision`. Tin Star audits the return and moves the card to Queued with its original Owner, leaving the Decision Questions field intact. |
 
 Both writes add a Jira comment with the recorded answer or return reason.
 Moves use Jira's native Answer Decision transition to Queued. After a
@@ -173,9 +174,10 @@ confirmed move, Tin Star sends a notice through the coordinator inbox bridge
 with the card's Owner in the message. The `notification` result distinguishes
 delivered, queued, and unavailable delivery.
 
-Retry an uncertain write with the same inputs, operation ID, and authenticated
-caller. Tin Star checks Jira for writes that may already have landed and uses
-its saved receipt to report a completed operation as `already-saved`.
+Retry an uncertain write with the same tool, inputs, operation ID, and
+authenticated caller. Tin Star checks Jira for writes that may already have
+landed and uses its saved receipt to report a completed operation as
+`already-saved`, with current card data when Jira can supply it.
 
 ### Prioritized follow-ons
 
