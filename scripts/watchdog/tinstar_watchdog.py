@@ -1749,7 +1749,7 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
             if free_slots > 0:
                 idle_sizes.update(sizes)
 
-        pool_issue = False
+        waiting: dict[str, list[str]] = {"queued_with_idle": [], "no_eligible_hosts": [], "stuck_lease": []}
         for item in active_items:
             if _ddb_val(item.get("kind")) != "request":
                 continue
@@ -1765,44 +1765,48 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
             if state == "QUEUED" and isinstance(created, (int, float)):
                 age = now - float(created)
                 if age >= stall_seconds:
-                    eligible_hosts = [h for h in live_hosts if not size or size in h["sizes"]]
-                    idle_eligible = [h for h in eligible_hosts if h["free_slots"] > 0]
+                    confirmed_eligible = [h for h in live_hosts if not size or size in h["sizes"]]
+                    possible_eligible = [h for h in live_hosts if not size or not h["sizes"] or size in h["sizes"]]
+                    idle_eligible = [h for h in confirmed_eligible if h["free_slots"] > 0]
                     if idle_eligible:
-                        pool_issue = True
-                        results.append(finding(
-                            f"ci_capacity:queued_with_idle:{job_id}",
-                            "fail",
-                            f"Queued CI job {repo}:{job} ({size}) stalled {int(age)}s with {len(idle_eligible)} idle eligible host(s)",
-                            check=check,
-                            evidence=f"job={job_id} size={size} age={int(age)}s idle_hosts={len(idle_eligible)}",
-                        ))
-                    elif not eligible_hosts:
-                        pool_issue = True
-                        results.append(finding(
-                            f"ci_capacity:no_eligible_hosts:{job_id}",
-                            "fail",
-                            f"Queued CI job {repo}:{job} ({size}) has no live eligible AWS CI hosts",
-                            check=check,
-                            evidence=f"job={job_id} size={size} age={int(age)}s total_live_hosts={len(live_hosts)}",
-                        ))
+                        waiting["queued_with_idle"].append(f"{repo}:{job} ({size}) {int(age)}s")
+                    elif not possible_eligible:
+                        waiting["no_eligible_hosts"].append(f"{repo}:{job} ({size}) {int(age)}s")
             elif state in ("CLAIMED", "REGISTERING") and isinstance(claim_until, (int, float)):
                 if now > float(claim_until) + lease_grace:
-                    pool_issue = True
-                    results.append(finding(
-                        f"ci_capacity:stuck_lease:{job_id}",
-                        "fail",
-                        f"AWS CI pool lease {job_id} stuck in {state} past claim_until",
-                        check=check,
-                        evidence=f"lease={job_id} state={state}",
-                    ))
+                    waiting["stuck_lease"].append(f"{job_id} {state}")
 
-        if not pool_issue:
+        # One finding per incident class, never one per job. Only a pool with no
+        # live hosts at all while jobs wait is an outage that may page the owner.
+        waiting_jobs = sum(len(v) for v in waiting.values())
+        if waiting_jobs and not live_hosts:
+            results.append(finding(
+                "ci_capacity:pool_down",
+                "fail",
+                f"AWS CI pool has no live hosts while {waiting_jobs} job(s) wait",
+                check=check,
+                evidence="; ".join(f"{k}={len(v)}" for k, v in waiting.items() if v),
+                recoverable=True,
+            ))
+        if waiting_jobs:
+            parts = [
+                f"{k}={len(v)} [" + ", ".join(v[:6]) + (" ..." if len(v) > 6 else "") + "]"
+                for k, v in waiting.items() if v
+            ]
+            results.append(finding(
+                "ci_capacity:jobs_waiting",
+                "warn",
+                f"{waiting_jobs} CI job(s) waiting on the AWS CI pool (live_hosts={len(live_hosts)})",
+                check=check,
+                evidence="; ".join(parts)[:900],
+            ) | {"live_hosts": len(live_hosts)})
+        else:
             results.append(finding(
                 "ci_capacity:pool",
                 "ok",
                 f"AWS CI pool healthy (live_hosts={len(live_hosts)}, idle_sizes={sorted(idle_sizes)})",
                 check=check,
-            ))
+            ) | {"live_hosts": len(live_hosts)})
 
     return results
 
@@ -1891,7 +1895,8 @@ def evaluate_once(
 ) -> dict:
     persistence = float(config.get("persistence_seconds", DEFAULT_PERSISTENCE_SECONDS))
     budget, alert_reserve, persistence_reserve = _pass_budget(config)
-    alert_deadline = time.monotonic() + budget - persistence_reserve
+    pass_started = time.monotonic()
+    alert_deadline = pass_started + budget - persistence_reserve
     probe_deadline = alert_deadline - alert_reserve
     prior_incidents = state.get("incidents", {})
     def read_credential(spec, deadline=probe_deadline):
@@ -1905,7 +1910,7 @@ def evaluate_once(
         ("clawson_pickup", lambda c: check_clawson_pickup(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
         ("mate_connectivity", lambda c: check_mate_connectivity(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
         ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline, prior_incidents=prior_incidents, routing_homes=routing_homes)),
-        ("ci_provider_capacity", lambda c: check_ci_provider_capacity(c, now, cmd_fn=cmd_fn, deadline=probe_deadline)),
+        ("ci_provider_capacity", lambda c, observed_at=now: check_ci_provider_capacity(c, observed_at, cmd_fn=cmd_fn, deadline=probe_deadline)),
     ]
 
     all_findings: list[dict] = []
@@ -1925,6 +1930,7 @@ def evaluate_once(
 
         recoverable_fails = [f for f in findings if f["status"] == "fail" and f.get("recoverable")]
         commands = _select_recovery_commands(c_cfg, recoverable_fails) if recoverable_fails and not dry_run_alert else []
+        pool_down = any(f["key"] == "ci_capacity:pool_down" for f in recoverable_fails)
         if commands and time.monotonic() < probe_deadline:
             rec_note = attempt_recovery(name, commands, c_cfg, state, now, cmd_fn=cmd_fn, deadline=probe_deadline)
             delay = float(c_cfg.get("post_recovery_delay_seconds", 3.0))
@@ -1932,16 +1938,27 @@ def evaluate_once(
                 if delay > 0 and cmd_fn is run_cmd:
                     sleep_fn(remaining_timeout(delay, probe_deadline))
                 remaining_timeout(1.0, probe_deadline)
-                after = fn(c_cfg)
+                if name == "ci_provider_capacity":
+                    recheck_now = now + (time.monotonic() - pass_started)
+                    after = fn(c_cfg, recheck_now)
+                else:
+                    after = fn(c_cfg)
                 if time.monotonic() >= probe_deadline:
-                    after = findings
+                    raise PassBudgetExhausted
             except PassBudgetExhausted:
-                after = findings
-            after_by_key = {f["key"]: f["status"] for f in after}
-            # Require affirmative "ok" status for every previously failed recoverable key.
-            recovered = all(after_by_key.get(f["key"]) == "ok" for f in recoverable_fails) and not any(f["status"] == "fail" for f in after)
+                after = None
+            if pool_down:
+                live_count = next((f["live_hosts"] for f in (after or []) if "live_hosts" in f), None)
+                recovered = None if live_count is None else live_count > 0
+            else:
+                rechecked = after if after is not None else findings
+                after_by_key = {f["key"]: f["status"] for f in rechecked}
+                recovered = all(after_by_key.get(f["key"]) == "ok" for f in recoverable_fails) and not any(f["status"] == "fail" for f in rechecked)
             recoveries[name] = {"note": rec_note, "verified_recovered": recovered}
-            findings = after
+            if after is not None:
+                findings = after
+        elif commands and pool_down:
+            recoveries[name] = {"note": "probe budget exhausted", "verified_recovered": None}
         all_findings.extend(findings)
 
     alert_cfg = config.get("alert") or {}
@@ -1996,7 +2013,9 @@ def evaluate_once(
     # Use the shared delivery budget for eligible owner pages first.
     def should_page(f: dict) -> bool:
         return f["status"] == "fail" and (
-            f["check"] in ("discuss_delivery", "jira_watcher", "mate_connectivity", "ci_provider_capacity")
+            f["check"] in ("discuss_delivery", "jira_watcher", "mate_connectivity")
+            or (f["check"] == "ci_provider_capacity"
+                and f["key"] in ("ci_capacity:pool_down", "ci_provider:quota"))
             or f["key"] in (
                 "clawson_pickup:config",
                 "clawson_pickup:tunnel_readyz",
@@ -2027,6 +2046,10 @@ def evaluate_once(
             rec["summary"] = f["summary"]
             rec["evidence"] = f.get("evidence", "")
 
+        include_recovery = f["check"] != "ci_provider_capacity" or key == "ci_capacity:pool_down"
+        rec_info = recoveries.get(f["check"]) if include_recovery else None
+        if key == "ci_capacity:pool_down" and rec_info and rec_info["verified_recovered"] is None:
+            continue
         first_seen = iso_utc(float(rec["first_seen_at"]))
         age = now - float(rec["first_seen_at"])
         routed = None
@@ -2040,11 +2063,12 @@ def evaluate_once(
 
         sent_at = "alerted_at" if page_owner else "finding_delivered_at"
         if (not page_owner or age >= persistence) and rec.get(sent_at) is None and time.monotonic() < alert_deadline:
-            rec_info = recoveries.get(f["check"])
             if rec_info:
                 recovery_line = f"Recovery: {redact_text(str(rec_info['note']))} (verified_recovered={rec_info['verified_recovered']})"
-            else:
+            elif include_recovery:
                 recovery_line = f"Recovery: not attempted; owner={responsible_owner}"
+            else:
+                recovery_line = None
             subject_prefix = str(alert_cfg.get("subject_prefix") or "")
             subject = f"{subject_prefix}Tin Star watchdog: {f['check']} ({key})"
             body = "\n".join([
@@ -2053,7 +2077,7 @@ def evaluate_once(
                 f"Owner: {responsible_owner}",
                 f"First seen: {first_seen} (persisted {int(age)}s)",
                 f"Evidence: {f.get('evidence') or 'none'}",
-                recovery_line,
+                *([recovery_line] if recovery_line is not None else []),
             ])
             if routed is not None:
                 local_home = delivery_cfg.get("local_home")
