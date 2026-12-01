@@ -39,17 +39,11 @@ const cardPulls = (card: Card) => ['Link', 'Evidence'].flatMap(name => {
   return pull ? [pull] : []
 })
 
-function currentIssueMerge(issue: NonNullable<JiraRead['data']>[number]) {
-  if (issue.reviewAssigned || issue.merges.some(merge => merge.coordinator && merge.head)) {
-    return latestMergeInstruction(issue.merges)
-  }
-}
-
 export function selectJiraMergeRequests(jira?: JiraRead) {
   type Merge = NonNullable<JiraRead['data']>[number]['merges'][number]
   const selected = new Map<string, { merge: Merge; fresh: boolean; unverifiedRequest: boolean }>()
   for (const issue of jira?.data ?? []) {
-    const merge = currentIssueMerge(issue)
+    const merge = latestMergeInstruction(issue.merges)
     if (!merge || !newerMergeInstruction(merge, selected.get(merge.id)?.merge)) continue
     const fresh = current(jira!.status) && !issue.notesUnavailable && !merge.conditional
     selected.set(merge.id, { merge, fresh, unverifiedRequest: !fresh || !merge.head })
@@ -122,8 +116,8 @@ export function ownerReadyRequests(snapshot: SourceSnapshot, histories: Map<stri
   for (const issue of jiraIssues.values()) {
     const fresh = !!jira && current(jira.status)
     if (issue.warning) warnings.push(`${issue.key} · ${issue.warning}`)
-    const active = currentIssueMerge(issue)
-    const repository = first([...(active ? [active.repository] : []), ...(repositoriesByDispatch.get(issue.key) ?? [])])
+    const active = latestMergeInstruction(issue.merges)
+    const repository = first([...issue.merges.map(merge => merge.repository), ...(repositoriesByDispatch.get(issue.key) ?? [])])
     for (const decision of issue.decisions) {
       const id = JSON.stringify(['jira', issue.id, decision.id])
       addDecision(id, jiraWorkReadback(decision.question), repository, fresh, { kind: 'jira', id, label: `${issue.key} ${decision.id}`, url: issue.url })
@@ -224,7 +218,7 @@ export function ownerReadyRequests(snapshot: SourceSnapshot, histories: Map<stri
     if (!issue?.reviewAssigned) continue
     const publication = workerReviewPublication(task)
     if (!publication) continue
-    if (currentIssueMerge(issue)?.id !== publication.id) continue
+    if (latestMergeInstruction(issue.merges)?.id !== publication.id) continue
     addMerge({ kind: 'firstmate', id: JSON.stringify([home, task.id, task.identity.spawn_gen]), label: `${issue.key} · worker publication`, url: task.identity.task_id ? workerLink(home, task.identity.task_id) : null },
       publication.url, publication.head)
   }

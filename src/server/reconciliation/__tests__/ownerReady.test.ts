@@ -555,6 +555,7 @@ it('does not resurface a confirmed closed PR on an ordinary Decisions refresh af
     let closedOnGithub = false
     let githubUnavailable = false
     let scalarOffset = 0
+    let holdChecks: (() => Promise<void>) | undefined
     const now = new Date().toISOString()
     const readGithub = async (path: string): Promise<unknown> => {
       if (path === '/user') return { login: 'owner' }
@@ -568,7 +569,10 @@ it('does not resurface a confirmed closed PR on an ordinary Decisions refresh af
     const readScalars = async (path: string): Promise<Record<string, unknown>> => {
       if (githubUnavailable) throw new Error('GitHub timed out')
       if (path.endsWith('/pulls/2')) return { state: closedOnGithub ? 'closed' : 'open', merged: false, draft: false, head: sibling, mergeable: !closedOnGithub, mergeable_state: closedOnGithub ? 'dirty' : 'clean' }
-      if (path.includes('/check-runs?')) return { total: 1, returned: 1, pending: 0, failed: 0 }
+      if (path.includes('/check-runs?')) {
+        await holdChecks?.()
+        return { total: 1, returned: 1, pending: 0, failed: 0 }
+      }
       if (path.includes('/status?')) return { total: 0, state: 'pending' }
       throw new Error(`Unexpected scalar request ${path}`)
     }
@@ -592,11 +596,26 @@ it('does not resurface a confirmed closed PR on an ordinary Decisions refresh af
       const read = await cached()
       expect(read && merge(read, closing)).toBeDefined()
     }, { timeout: 5_000 })
-    closedOnGithub = true
-    // Return recheck confirms the PR is closed and suppresses it.
-    const rechecked = await sources.ownerReadyWithPulls(true)
-    expect(merge(rechecked, closing)).toBeUndefined()
-    expect(merge((await cached())!, closing)).toBeUndefined()
+    scalarOffset += 61_000
+    let releaseChecks!: () => void
+    const blocked = new Promise<void>(resolve => { releaseChecks = resolve })
+    const checksStarted = new Promise<void>(resolve => {
+      holdChecks = () => { resolve(); return blocked }
+    })
+    const overlapping = sources.queue(undefined, undefined, false, 'read', 'full', true)
+    try {
+      await checksStarted
+      closedOnGithub = true
+      scalarOffset++
+      const rechecked = await sources.ownerReadyWithPulls(true)
+      expect(merge(rechecked, closing)).toBeUndefined()
+      expect(merge((await cached())!, closing)).toBeUndefined()
+    } finally {
+      scalarOffset++
+      holdChecks = undefined
+      releaseChecks()
+    }
+    expect(merge((await overlapping).ownerReady!, closing)).toBeUndefined()
     githubUnavailable = true
     scalarOffset += 61_000
     const inventory = sources.readOwnerInventory

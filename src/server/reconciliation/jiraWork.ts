@@ -364,10 +364,11 @@ export class JiraWork extends JiraClient {
   }
 
   private async readOwnerRequests() {
+    const reviewer = await this.assignableAccount({ project: this.config.projectId }, tswReviewer, AbortSignal.timeout(4_000))
+      .then(account => account ?? undefined, () => undefined)
     const signal = AbortSignal.timeout(12_000)
     const issues = new Map<string, OwnerIssue>()
     const decisions = this.config.fields.decisions
-    const reviewer = await this.assignableAccount({ project: this.config.projectId }, tswReviewer, signal).catch(() => null)
     const recovery = reviewer ? ` OR (status = "In Progress" AND assignee = ${JSON.stringify(reviewer)})` : ''
     const jql = `project = ${this.config.projectId} AND status NOT IN (Done, Canceled) AND (cf[${decisions.slice('customfield_'.length)}] IS NOT EMPTY OR status = "${reviewStatus}"${recovery}) ORDER BY id`
     const fields = ['project', 'status', 'assignee', decisions]
@@ -391,6 +392,8 @@ export class JiraWork extends JiraClient {
             decisions: [], merges: [], reviewAssigned }
           if (reviewAssigned || f.status.name === 'In Progress' && reviewer && f.assignee?.accountId === reviewer && f.assignee.active !== false) {
             noteCandidates.add(raw.id)
+          } else if (f.status.name === 'In Progress' && reviewer === undefined) {
+            issue.notesUnavailable = true
           }
           try { issue.decisions = readJiraDecisions(text(f[decisions])).filter(item => item.answer === undefined) }
           catch { issue.warning = 'Decision Questions could not be read.' }

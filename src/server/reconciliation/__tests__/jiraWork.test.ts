@@ -2897,19 +2897,37 @@ it.each(['', ' wait for rollout'])('honors the newest Jira instruction after int
   const unrelated = f.issues.get('60002')!
   unrelated.fields.status = { name: 'In Progress' }
   unrelated.fields.assignee = { displayName: 'William Gathright', accountId: 'another-account' }
-  const read = await f.jira().ownerRequests.get(true)
+  const jira = f.jira()
+  const read = await jira.ownerRequests.get(true)
   expect(read.data?.map(card => card.key)).toEqual(['TSW-1'])
   expect(selectJiraMergeRequests(read).get('fixture/project#123')).toMatchObject({
     fresh: true, unverifiedRequest: false, merge: { head: fixtureHead, coordinator: true },
   })
+  f.search.directoryUnavailable = true
+  const omitted = await jira.ownerRequests.get(true)
+  expect(omitted.coverage).toBe('partial')
+  expect(selectJiraMergeRequests(omitted).get('fixture/project#123')).toMatchObject({
+    fresh: false, unverifiedRequest: true, merge: { head: fixtureHead },
+  })
+  issue.fields[config.fields.decisions] = 'D1 [Open]: Confirm rollout'
+  const incomplete = await jira.ownerRequests.get(true)
+  expect(incomplete).toMatchObject({ coverage: 'partial', data: [{ decisions: [{ question: 'Confirm rollout' }] }] })
+  expect(selectJiraMergeRequests(incomplete).get('fixture/project#123')).toMatchObject({
+    fresh: false, unverifiedRequest: true, merge: { head: fixtureHead },
+  })
+  f.search.directoryUnavailable = false
   const coordinator = issue.comments.find(comment => adfText(comment.body).startsWith('Will: merge'))!
   const human = { id: '100', body: jiraText(`Will: merge ${fixturePull}${suffix}`), created: coordinator.created,
     author: { accountId: 'will-account' } }
   issue.comments.unshift(human)
-  const request = async () => selectJiraMergeRequests(await f.jira().ownerRequests.get(true)).get('fixture/project#123')
+  const request = async () => selectJiraMergeRequests(await jira.ownerRequests.get(true)).get('fixture/project#123')
   expect(await request()).toMatchObject({ unverifiedRequest: true, merge: { comment: human.id } })
   expect((await f.run(true)).audits).toContainEqual(expect.objectContaining({ result: 'review-note-needs-attention' }))
   expect(issue.fields.status.name).toBe('In Progress')
+  const coordinatorIndex = issue.comments.indexOf(coordinator)
+  issue.comments.splice(coordinatorIndex, 1)
+  expect(await request()).toMatchObject({ unverifiedRequest: true, merge: { comment: human.id } })
+  issue.comments.splice(coordinatorIndex, 0, coordinator)
   human.created = new Date(Date.parse(coordinator.created) - 1).toISOString()
   expect(await request()).toMatchObject({ unverifiedRequest: false, merge: { comment: coordinator.id } })
   await f.run(true)
