@@ -508,21 +508,21 @@ export class JiraWork extends JiraClient {
     return (this.issueEvictions.get(cardId)?.revision ?? 0) > revision
   }
 
-  private async readProjectFields(id: string, fields: string[], signal?: AbortSignal, evictionRecheck = false) {
+  private async readProjectFields(id: string, fields: string[], signal?: AbortSignal, { evictionRecheck = false, allowOtherTypes = false } = {}) {
     const raw = await this.readExactIssue(id, fields.join(','), signal, { evictionRecheck })
     if (this.evictIfProjectMoved(id, raw, evictionRecheck)) return
-    if (raw.id !== id || raw.fields?.project?.id !== this.config.projectId || !nativeId(raw.fields?.issuetype?.id)) {
+    if (raw.id !== id || raw.fields?.project?.id !== this.config.projectId || !allowOtherTypes && !nativeId(raw.fields?.issuetype?.id)) {
       throw new JiraWorkInputError('Jira issue identity or project could not be confirmed')
     }
-    if (Object.values(this.config.issueTypes).includes(raw.fields.issuetype.id)) return raw
+    if (allowOtherTypes || Object.values(this.config.issueTypes).includes(raw.fields.issuetype.id)) return raw
   }
 
-  private async readEvictedProjectFields(id: string, fields: string[], signal: AbortSignal) {
+  private async readEvictedProjectFields(id: string, fields: string[], signal: AbortSignal, allowOtherTypes = false) {
     const cardId = this.qualified(id)
     const eviction = this.issueEvictions.get(cardId)
     const revision = this.accessRevision
     try {
-      const raw = await this.readProjectFields(id, fields, signal, true)
+      const raw = await this.readProjectFields(id, fields, signal, { evictionRecheck: true, allowOtherTypes })
       if (!raw || !eviction || revision !== this.accessRevision || this.issueEvictions.get(cardId) !== eviction) return
       eviction.readmitted = true
       return raw
@@ -763,7 +763,7 @@ export class JiraWork extends JiraClient {
     }
     for (const [id, row] of indexed) {
       const raw = this.issueEvictions.has(this.qualified(id))
-        ? await this.readEvictedProjectFields(id, [...fields, 'issuetype'], signal) : row
+        ? await this.readEvictedProjectFields(id, fields, signal, true) : row
       const f = raw?.fields
       if (!raw || typeof f?.status?.name !== 'string' || !/^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(raw.key) ||
           !Object.hasOwn(f, decisions) || !Object.hasOwn(f, 'assignee')) continue

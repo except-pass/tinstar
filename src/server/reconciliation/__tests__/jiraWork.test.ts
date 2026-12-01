@@ -1137,6 +1137,11 @@ it.each(['search_work', 'get_work'])('discards a moved Jira Decision detected by
   expect(f.requests.slice(before)).not.toContainEqual(expect.objectContaining({ path: `issue/${issue.id}/changelog` }))
   expect((await sources.queueDisplay(owner)).needsWill).toEqual([])
   expect((await grouped.get()).data).toEqual([])
+  issue.fields.project = { id: config.projectId }
+  issue.fields.issuetype = { id: '99999' }
+  issue.fields[config.fields.decisions] = jiraText('D1 [Open]: Use the returned sample?')
+  expect((await grouped.get(true)).data).toMatchObject([{ key: issue.key, decisions: [{ id: 'D1', question: 'Use the returned sample?' }] }])
+  expect(await call('search_work', { refresh: true })).toMatchObject({ total: 0, records: [] })
 })
 
 it.each(['decisionHistoryUnavailable', 'decisionHistoryForbidden', 'changing total', 'overfull history'] as const)('keeps census coverage fresh and reports a per-card warning for %s', async failure => {
