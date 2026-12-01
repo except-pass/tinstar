@@ -97,6 +97,7 @@ export class ReconciliationMcp {
   private token: string | null
   readonly leases: CardLeases
   private sessionProbe: SessionProbe
+  private readonly watchdogLabel: string | undefined
   private readonly mateLabels: readonly string[]
   constructor(private readers: PresentationReaders, root = getConfigRoot(), private domainReads?: DomainReadTools,
     private deliverWatchdogFinding?: CockpitFleet['deliverWatchdogFinding']) {
@@ -105,6 +106,7 @@ export class ReconciliationMcp {
     let mateLabels: string[] = []
     try {
       const config = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'))
+      this.watchdogLabel = callerLabel.safeParse(config.mcp?.watchdogLabel).data
       const labels: unknown = config.mcp?.mateLabels ?? []
       if (Array.isArray(labels)) mateLabels = labels.filter((label): label is string => callerLabel.safeParse(label).success)
       if (!Array.isArray(labels) || mateLabels.length !== labels.length) {
@@ -238,16 +240,19 @@ export class ReconciliationMcp {
     catalog.registerTool('session_probe', { description: 'Read-only conversation continuity experiment; never claims or changes a card. Omit session_token once to receive an opaque token, then pass it explicitly on successive calls and later turns in this conversation. Independently start each conversation without a token. Keep tokens in tool arguments only, never visible prose, card text or URLs. Reports whether the existing authenticated caller issued that token in this backend process (bounded to 256 tokens; restart forgets them). Logs only metadata/header names, never values. Does not infer conversation identity from browser tabs, actor or transport.', inputSchema: { session_token: z.string().min(1).max(256).optional() }, annotations: readAnnotations }, async (input, extra) => result(this.sessionProbe.call(actor, request?.headers ?? {}, extra._meta, input.session_token)))
     catalog.registerTool('search_work', { description: 'Find configured-board work by owner, status, initiative, epic or checkpoint. Independent of browser filters; default scope excludes Done/Archived. Paginated bounded property reads share UI links and Smart Search patterns (unknown is not none). No scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: searchWorkSchema, annotations: readAnnotations }, async input => result(await this.readers.searchWork?.(input) ?? { outcome: 'unavailable' }))
     const deliverFinding = this.deliverWatchdogFinding
-    if (deliverFinding) catalog.registerTool('deliver_watchdog_finding', {
-      description: 'Save a watchdog finding in the configured home inbox. Supply the linked home or card Owner and reuse the finding key on retries.',
+    const watchdogCaller = actor === this.watchdogLabel && request?.headers['x-tinstar-caller'] === actor
+    if (deliverFinding && watchdogCaller) catalog.registerTool('deliver_watchdog_finding', {
+      description: 'Save a watchdog finding in the configured home inbox. Supply the linked home and card Owner when available. Reuse the finding key and first-seen timestamp on retries.',
       inputSchema: {
         finding_key: z.string().trim().min(1),
+        first_seen_at: z.number().finite(),
+        worker_home: z.string().optional(),
         owner: z.string().optional(),
         subject: z.string().trim().min(1),
         body: z.string().trim().min(1),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true },
-    }, async input => result(await deliverFinding(input)))
+    }, async input => result(await deliverFinding(input, actor)))
     catalog.registerTool('get_work', { description: (jira ? 'Jira tickets accept card_id, details and optional implementation_contract. ' : 'Explicit refresh reconciles previously recorded source decision answers. ') + 'Read an exact configured-board card, bounded body/comments, linked worker/PR evidence and freshness. Routine body reads are not the full specification. For exact approved contract chunks request implementation_contract {revision?,offset?,limit?}; follow next_offset, concatenate chunks, verify manifest SHA-256, length and version. Previous versions remain readable. No scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: getSchema, annotations: { ...readAnnotations, readOnlyHint: false, idempotentHint: true, openWorldHint: true } }, async (input: z.infer<typeof jiraGetSchema> | z.infer<typeof getWorkSchema>) => {
       if (!('refresh' in input)) {
         const read = jiraWorkReadback(await jira?.get(input.card_id, input.details) ?? { outcome: 'unavailable' })

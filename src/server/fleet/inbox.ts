@@ -10,7 +10,7 @@ export interface OutboxMessage {
   requestId: string
   sourceAnchor?: string
   decisionResolution?: { cardId: string; requestId: string; answerId: string }
-  watchdogFinding?: true
+  watchdogFinding?: never
   home: string
   kind: 'answer' | 'message'
   taskId: string | null
@@ -20,6 +20,9 @@ export interface OutboxMessage {
   text: string
   sentAt?: number
 }
+
+type WatchdogReceipt = { requestId: string; home: string; watchdogFinding: true }
+type OutboxEntry = OutboxMessage | WatchdogReceipt
 
 export type SubmitResult = { saved: boolean; error: string | null; canReceive: boolean | 'unknown' }
 export type WatchdogDelivery = { saved: boolean; error: string | null; home: string | null }
@@ -86,14 +89,14 @@ async function observe(home: string): Promise<{ receipts: Receipt[]; canReceive:
 /** Tin Star remembers unfinished submissions; First Mate receipts decide what was saved and read. */
 export class FleetOutbox {
   private readonly path = join(getConfigRoot(), 'fleet-outbox.json')
-  private messages: OutboxMessage[] | null = null
+  private messages: OutboxEntry[] | null = null
   private writing: Promise<unknown> = Promise.resolve()
 
-  private async load(): Promise<OutboxMessage[]> {
+  private async load(): Promise<OutboxEntry[]> {
     if (this.messages) return this.messages
     try {
       const data = JSON.parse(await readFile(this.path, 'utf8')) as unknown
-      this.messages = Array.isArray(data) ? data as OutboxMessage[] : []
+      this.messages = Array.isArray(data) ? data as OutboxEntry[] : []
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       this.messages = []
@@ -101,7 +104,7 @@ export class FleetOutbox {
     return this.messages
   }
 
-  private async write(messages: OutboxMessage[]): Promise<void> {
+  private async write(messages: OutboxEntry[]): Promise<void> {
     await mkdir(getConfigRoot(), { recursive: true })
     const temp = `${this.path}.${randomUUID()}.tmp`
     await writeFile(temp, JSON.stringify(messages), { mode: 0o600 })
@@ -115,13 +118,11 @@ export class FleetOutbox {
   }
 
   async get(requestId: string): Promise<OutboxMessage | undefined> {
-    return (await this.load()).find(message => message.requestId === requestId)
+    return (await this.load()).find((message): message is OutboxMessage => !message.watchdogFinding && message.requestId === requestId)
   }
 
   async list(homes: string[], callOpen: (message: OutboxMessage) => boolean, snapshotReady = true): Promise<ListedMessage[]> {
-    const expiry = Date.now() - 86_400_000
-    // Retain the original home for watchdog retries after the message ages out of the delivery list.
-    const messages = (await this.load()).filter(message => !message.watchdogFinding || (message.sentAt ?? 0) >= expiry)
+    const messages = (await this.load()).filter((message): message is OutboxMessage => !message.watchdogFinding)
     if (!messages.length) return []
     const wanted = [...new Set(messages.map(message => message.home))].filter(home => homes.includes(home))
     const observations = new Map(await Promise.all(wanted.map(async home => [home, await observe(home)] as const)))
@@ -134,7 +135,7 @@ export class FleetOutbox {
         : snapshotReady && message.kind === 'answer' && !callOpen(message) && (!message.decisionResolution || receipt.acknowledged === true) ? 'done'
         : receipt.acknowledged ? 'acknowledged' : 'saved'
       const reply = receipt?.reply?.body ?? null
-      if (!message.watchdogFinding && !message.decisionResolution && (state === 'done' || message.kind === 'answer' && reply !== null || (message.sentAt ?? 0) < expiry)) finished.add(message.requestId)
+      if (!message.decisionResolution && (state === 'done' || message.kind === 'answer' && reply !== null || Date.now() - (message.sentAt ?? 0) > 86_400_000)) finished.add(message.requestId)
       return { ...message, state, announced: receipt?.announced ?? null, reply, canReceive: observation?.canReceive ?? 'unknown' }
     })
     if (finished.size) {
@@ -150,7 +151,7 @@ export class FleetOutbox {
   completeDecision(requestId: string): Promise<void> {
     return this.queue(async () => {
       const messages = await this.load()
-      const next = messages.filter(message => message.requestId !== requestId || !message.decisionResolution)
+      const next = messages.filter(message => message.requestId !== requestId || message.watchdogFinding || !message.decisionResolution)
       if (messages.length === next.length) return
       await this.write(next); this.messages = next
     })
@@ -161,39 +162,38 @@ export class FleetOutbox {
       const messages = await this.load()
       const old = messages.find(item => item.requestId === message.requestId)
       if (old && JSON.stringify({ ...old, sentAt: undefined }) !== JSON.stringify({ ...message, sentAt: undefined })) throw new Error('Request ID belongs to a different message')
-      return this.deliver(message, target, messages, !!old)
+      if (!old) await this.remember(messages, { ...message, sentAt: Date.now() })
+      return this.deliver(message, target, false)
     })
   }
 
-  submitWatchdogFinding(requestId: string, destination: string | null, text: string, configuredHomes: readonly string[]): Promise<WatchdogDelivery> {
+  submitWatchdogFinding(requestId: string, home: string | null, text: string, caller: string): Promise<WatchdogDelivery> {
     return this.queue(async () => {
       const messages = await this.load()
       const prior = messages.find(item => item.requestId === requestId)
-      const home = prior?.home ?? destination
+      if (prior?.watchdogFinding) return { saved: true, error: null, home: prior.home }
+      if (prior) throw new Error('Request ID belongs to a different message')
       if (!home) return { saved: false, error: 'Main coordinator home is not configured or is ambiguous', home: null }
-      // A retained delivery must still be authorized to run the home's inbox script.
-      if (!configuredHomes.includes(home)) return { saved: false, error: 'Original watchdog home is no longer configured', home: null }
-      const message: OutboxMessage = prior ?? {
-        requestId, home, kind: 'message', taskId: null, decisionKey: null, holdId: null, cardType: null, text, watchdogFinding: true,
-      }
-      const { saved, error } = await this.deliver(message, 'Tin Star watchdog', messages, !!prior)
+      const { saved, error } = await this.deliver({ requestId, home, text }, caller, true)
+      if (saved) await this.remember(messages, { requestId, home, watchdogFinding: true })
       return { saved, error, home: saved ? home : null }
     })
   }
 
-  private async deliver(message: OutboxMessage, target: string, messages: OutboxMessage[], replay: boolean): Promise<SubmitResult> {
-    if (!replay) {
-      const next = [...messages, { ...message, sentAt: Date.now() }]
-      await this.write(next)
-      this.messages = next
-    }
+  private async remember(messages: OutboxEntry[], entry: OutboxEntry): Promise<void> {
+    const next = [...messages, entry]
+    await this.write(next)
+    this.messages = next
+  }
+
+  private async deliver(message: Pick<OutboxMessage, 'requestId' | 'home' | 'text' | 'sourceAnchor'>, target: string, watchdog: boolean): Promise<SubmitResult> {
     try {
       const result = await inbox(message.home, ['note', '--request-id', message.requestId, '--json', '-'], `${target}:${message.sourceAnchor ? `\nSource: ${message.sourceAnchor}` : ''}\n${message.text}`)
       if (result.code !== 0 && result.code !== 3) return { saved: false, error: result.stderr.trim() || 'First Mate did not save the message', canReceive: 'unknown' }
       const note = JSON.parse(result.stdout) as { saved?: boolean }
-      if (!note.saved) return { saved: false, error: result.stderr.trim() || 'First Mate did not save the message', canReceive: 'unknown' }
-      const canReceive = message.watchdogFinding ? 'unknown' : await readiness(message.home).catch(() => 'unknown' as const)
-      return { saved: true, error: result.code === 3 ? 'Saved, but First Mate was not woken. Use Retry delivery in the delivery details to wake it.' : null, canReceive }
+      if (note.saved !== true) return { saved: false, error: result.stderr.trim() || 'First Mate did not save the message', canReceive: 'unknown' }
+      const canReceive = watchdog ? 'unknown' : await readiness(message.home).catch(() => 'unknown' as const)
+      return { saved: true, error: result.code === 3 ? (watchdog ? 'Saved, but First Mate was not woken.' : 'Saved, but First Mate was not woken. Use Retry delivery in the delivery details to wake it.') : null, canReceive }
     } catch (error) { return { saved: false, error: (error as Error).message, canReceive: 'unknown' } }
   }
 }

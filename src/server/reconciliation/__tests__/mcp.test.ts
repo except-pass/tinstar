@@ -26,16 +26,18 @@ describe('authenticated real MCP transport', () => {
     root = await mkdtemp(join(tmpdir(), 'tinstar-watchdog-mcp-'))
     vi.stubEnv('TINSTAR_CONFIG_HOME', root)
     try {
-      const main = join(root, 'main'), mate = join(root, 'team-a')
+      const main = join(root, 'main'), mate = join(root, 'team-a'), other = join(root, 'firstmate')
       await writeFile(join(root, 'config.json'), JSON.stringify({
-        reconciliation: { fleet: [{ home: main, label: 'Main' }, { home: mate, label: 'Team A' }] },
+        mcp: { watchdogLabel: 'watchdog' },
+        reconciliation: { fleet: [{ home: main, label: 'Main' }, { home: mate, label: 'Team A' }, { home: other, label: 'firstmate' }] },
       }))
-      for (const home of [main, mate]) {
+      for (const home of [main, mate, other]) {
         await mkdir(join(home, 'bin'), { recursive: true })
         await mkdir(join(home, 'state'))
         await writeFile(join(home, 'bin', 'fm-inbox.sh'), `#!/bin/sh
 case "$1" in
   note)
+    if [ -f "$FM_HOME/state/unavailable" ]; then exit 1; fi
     note="$FM_HOME/state/$3"
     if [ ! -f "$note" ]; then cat > "$note"; fi
     printf '%s\\n' '{"saved":true}'
@@ -49,12 +51,12 @@ esac
       const mcp = new ReconciliationMcp({
         scene: async () => fixtureScene(), queue: async () => fixtureQueue(),
         card: async () => ({}), workerLinkReport: async () => buildWorkerLinkReport(fixtureSources()),
-      }, root, undefined, note => fleet.deliverWatchdogFinding(note))
+      }, root, undefined, (note, caller) => fleet.deliverWatchdogFinding(note, caller))
       server = createServer((req, res) => { void mcp.handle(req, res) })
       await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
       const port = (server.address() as { port: number }).port
       const url = new URL(`http://127.0.0.1:${port}/api/reconciliation/mcp`)
-      const note = { finding_key: 'waiting:example', owner: 'tEaM a', subject: 'Example finding', body: 'Review the next check-in.' }
+      const note = { finding_key: 'waiting:example', first_seen_at: 100, worker_home: join(root, 'removed'), owner: 'tEaM a', subject: 'Example finding', body: 'Review the next check-in.' }
       const tool = 'deliver_watchdog_finding'
       const denied = await fetch(url, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -63,26 +65,45 @@ esac
       expect(denied.status).toBe(401)
       expect(await readdir(join(mate, 'state'))).toEqual([])
       const token = (await readFile(join(root, 'mcp-token'), 'utf8')).trim()
-      client = new Client({ name: 'watchdog-test', version: '1' })
-      await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }))
+      const connect = async (caller?: string) => {
+        client = new Client({ name: 'watchdog-test', version: '1' })
+        await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: {
+          Authorization: `Bearer ${token}`, ...(caller ? { 'X-Tinstar-Caller': caller } : {}),
+        } } }))
+      }
+      for (const caller of [undefined, 'another-caller']) {
+        await connect(caller)
+        expect((await client!.listTools()).tools.map(entry => entry.name)).not.toContain(tool)
+        const deniedCall = await client!.callTool({ name: tool, arguments: note }).catch(() => ({ isError: true }))
+        expect(deniedCall.isError).toBe(true)
+        expect(await readdir(join(mate, 'state'))).toEqual([])
+        await client!.close()
+      }
+      await connect('watchdog')
+      expect((await client!.listTools()).tools.map(entry => entry.name)).toContain(tool)
       const deliver = async (args: Record<string, unknown>) => parse(await client!.callTool({ name: tool, arguments: args }))
       expect(await deliver(note)).toEqual({ saved: true, error: null, home: mate })
       const original = await readdir(join(mate, 'state'))
       expect(original).toHaveLength(1)
-      expect(await readFile(join(mate, 'state', original[0]!), 'utf8')).toBe('Tin Star watchdog:\nExample finding\n\nReview the next check-in.')
+      expect(await readFile(join(mate, 'state', original[0]!), 'utf8')).toBe('watchdog:\nExample finding\n\nReview the next check-in.')
 
-      const later = Date.now() + 86_400_001
-      const clock = vi.spyOn(Date, 'now').mockReturnValue(later)
-      try { expect(await fleet.messages()).toEqual([]) }
-      finally { clock.mockRestore() }
+      expect(await fleet.messages()).toEqual([])
       fleet = new CockpitFleet()
       expect(await deliver({ ...note, owner: 'Unknown', body: 'New wording.' })).toEqual({ saved: true, error: null, home: mate })
       expect(await readdir(join(mate, 'state'))).toEqual(original)
       expect(await readdir(join(main, 'state'))).toEqual([])
 
-      expect(await deliver({ ...note, finding_key: 'waiting:another', owner: 'Unknown' })).toEqual({ saved: true, error: null, home: main })
+      expect(await deliver({ ...note, first_seen_at: 200, owner: 'Unknown' })).toEqual({ saved: true, error: null, home: main })
       expect(await deliver({ ...note, finding_key: 'waiting:unowned', owner: undefined })).toEqual({ saved: true, error: null, home: main })
       expect(await readdir(join(main, 'state'))).toHaveLength(2)
+
+      const retry = { ...note, finding_key: 'waiting:retry', worker_home: other }
+      await writeFile(join(other, 'state', 'unavailable'), '')
+      expect(await deliver(retry)).toMatchObject({ saved: false, home: null })
+      fleet = new CockpitFleet()
+      expect(await deliver({ ...retry, worker_home: mate, owner: 'Main' })).toEqual({ saved: true, error: null, home: mate })
+      expect(await readdir(join(mate, 'state'))).toHaveLength(2)
+      expect(await fleet.messages()).toEqual([])
     } finally {
       vi.unstubAllEnvs()
     }

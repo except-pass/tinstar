@@ -293,6 +293,7 @@ def finding(
     recoverable: bool = False,
     preserves: list[str] | None = None,
     routing_owner: str | None = None,
+    routing_worker_home: str | None = None,
 ) -> dict:
     return {
         "key": incident_key,
@@ -303,6 +304,7 @@ def finding(
         "recoverable": recoverable,
         **({"preserves": preserves} if preserves is not None else {}),
         **({"routing_owner": routing_owner} if routing_owner else {}),
+        **({"routing_worker_home": routing_worker_home} if routing_worker_home else {}),
     }
 
 
@@ -664,14 +666,17 @@ def _read_mcp_token(cfg: dict, token_fn=read_token) -> str | None:
     return None
 
 
-def deliver_watchdog_finding(cfg: dict, f: dict, subject: str, body: str, *, mcp_fn, token_fn, deadline: float, dry_run: bool) -> dict:
+def deliver_watchdog_finding(cfg: dict, f: dict, first_seen_at: float, subject: str, body: str, *, mcp_fn, token_fn, deadline: float, dry_run: bool) -> dict:
     if dry_run:
         return {"sent": True, "detail": f"dry-run: {subject}"}
     if not cfg.get("mcp_url"):
-        return {"sent": False, "detail": "reconciliation MCP URL is not configured"}
-    arguments = {"finding_key": f["key"], "subject": subject, "body": body}
+        return {"sent": False, "detail": "watchdog inbox MCP URL is not configured"}
+    arguments = {"finding_key": f["key"], "first_seen_at": first_seen_at, "subject": subject, "body": body}
+    if f.get("routing_worker_home"):
+        arguments["worker_home"] = f["routing_worker_home"]
     if f.get("routing_owner"):
-        arguments["owner"] = f["routing_owner"]
+        owner = f["routing_owner"]
+        arguments["owner"] = _owner_home_map(cfg).get(owner.lower()) or owner
     try:
         token = _read_mcp_token(cfg, token_fn=token_fn)
         status, reply = mcp_fn(
@@ -679,7 +684,7 @@ def deliver_watchdog_finding(cfg: dict, f: dict, subject: str, body: str, *, mcp
             timeout=remaining_timeout(float(cfg.get("timeout_seconds", 20)), deadline),
         )
         if status != 200:
-            return {"sent": False, "detail": f"reconciliation MCP returned HTTP {status}"}
+            return {"sent": False, "detail": f"watchdog inbox MCP returned HTTP {status}"}
         home = reply.get("home")
         if reply.get("saved") is True and isinstance(home, str) and home:
             return {"sent": True, "detail": redact_text(str(reply.get("error") or "saved to home inbox")), "home": home}
@@ -688,7 +693,7 @@ def deliver_watchdog_finding(cfg: dict, f: dict, subject: str, body: str, *, mcp
     except PassBudgetExhausted:
         return {"sent": False, "detail": "pass budget exhausted"}
     except Exception as exc:
-        return {"sent": False, "detail": f"reconciliation MCP delivery failed ({type(exc).__name__})"}
+        return {"sent": False, "detail": f"watchdog inbox MCP delivery failed ({type(exc).__name__})"}
 
 
 def _is_observation_fresh_and_complete(obs: dict | None, now: float | None = None, max_age: float | None = None) -> bool:
@@ -923,7 +928,8 @@ def check_clawson_pickup(cfg: dict, now: float, *, http_fn=http_json, mcp_fn=mcp
                 f"Queued card {key} unclaimed for {int((now - edited_ts) / 60)}m (> {int(sla / 60)}m)",
                 check=check,
                 evidence=f"url={card.get('url')} owner={owner} last_edited_time={card.get('last_edited_time')}",
-                routing_owner=_card_routing_owner(rec.get("links") or [], str((props.get("Owner") or {}).get("value") or owner)),
+                routing_worker_home=_card_worker_home(rec.get("links") or []),
+                routing_owner=str((props.get("Owner") or {}).get("value") or "").strip(),
             ))
 
     return results
@@ -1079,9 +1085,13 @@ def _current_link_homes(links: list[dict]) -> list[str]:
     return list(homes)
 
 
-def _card_routing_owner(links: list[dict], owner: str) -> str | None:
+def _card_worker_home(links: list[dict]) -> str | None:
     homes = _current_link_homes(links)
-    return homes[0] if len(homes) == 1 else owner.strip() or None
+    return homes[0] if len(homes) == 1 else None
+
+
+def _owner_home_map(cfg: dict) -> dict[str, str]:
+    return {str(k).strip().lower(): str(v).strip() for k, v in (cfg.get("owner_home_map") or {}).items()}
 
 
 def _resolve_accountable_homes(
@@ -1169,7 +1179,7 @@ def check_card_worker_reconciliation(
     home_max_age = float(cfg["home_max_age_seconds"]) if "home_max_age_seconds" in cfg else None
     stalled_worker_seconds = float(cfg.get("stalled_worker_seconds", 3600))
     hidden_actors = {str(a).strip().lower() for a in (cfg.get("hidden_request_actors") or []) if str(a).strip()}
-    owner_home_map = {str(k).strip().lower(): str(v).strip() for k, v in (cfg.get("owner_home_map") or {}).items()}
+    owner_home_map = _owner_home_map(cfg)
 
     try:
         token = _read_mcp_token(cfg, token_fn=token_fn)
@@ -1259,7 +1269,7 @@ def check_card_worker_reconciliation(
         status = str((props.get("Status") or {}).get("value") or "")
         owner = str((props.get("Owner") or {}).get("value") or "")
         links = rec.get("links") or []
-        routing_owner = _card_routing_owner(links, owner)
+        routing = {"routing_worker_home": _card_worker_home(links), "routing_owner": owner.strip()}
         findings_list = rec.get("findings") or []
 
         # 1. Execution gaps and untracked-worker findings from Tin Star scene.
@@ -1275,7 +1285,7 @@ def check_card_worker_reconciliation(
                     f"In Progress card {card_key} ({owner or 'unowned'}) has no confirmed live worker",
                     check=check,
                     evidence=f"url={card_url} owner={owner or 'unowned'} reason={f.get('reason', '')[:200]}",
-                    routing_owner=routing_owner,
+                    **routing,
                 ))
             elif kind == "untracked-worker":
                 for wid in f.get("executionIds") or []:
@@ -1288,7 +1298,7 @@ def check_card_worker_reconciliation(
                         f"Orphan worker execution ({wid}) not declared on card {card_key}",
                         check=check,
                         evidence=f"url={card_url} owner={owner or 'unowned'}",
-                        routing_owner=routing_owner,
+                        **routing,
                     ))
 
         if status == "In Progress" and kinds & {"unknown-stale-source", "unverified-conflicting"} and not kinds & {"legitimate-wait-planned", "outside-coverage"}:
@@ -1314,7 +1324,7 @@ def check_card_worker_reconciliation(
                         f"In Progress card {card_key} ({owner or 'unowned'}) has no confirmed live worker",
                         check=check,
                         evidence=f"url={card_url} owner={owner or 'unowned'} homes={','.join(str((h.get('source') or {}).get('label') or '') for h in acc_homes)}",
-                        routing_owner=routing_owner,
+                        **routing,
                     ))
                 else:
                     uncovered_in_progress.append(str(card_key))
@@ -1332,7 +1342,7 @@ def check_card_worker_reconciliation(
                     f"Hidden human request on {card_key}: Waiting For Actor={waiting_for or waiting_id} instead of Decision",
                     check=check,
                     evidence=f"url={card_url} owner={owner or 'unowned'}",
-                    routing_owner=routing_owner,
+                    **routing,
                 ))
             ci_state = _has_future_checkin(rec.get("card") or {}, props, now)
             if ci_state == "missing_or_past":
@@ -1342,7 +1352,7 @@ def check_card_worker_reconciliation(
                     f"Waiting For with no check-in date: {card_key} ({owner or 'unowned'})",
                     check=check,
                     evidence=f"url={card_url} owner={owner or 'unowned'}",
-                    routing_owner=routing_owner,
+                    **routing,
                 ))
             elif ci_state == "unknown":
                 results.append(finding(
@@ -1371,7 +1381,7 @@ def check_card_worker_reconciliation(
                     f"Open Decision Question ({open_decisions}) on {card_key} while status is {status}",
                     check=check,
                     evidence=f"url={card_url} owner={owner or 'unowned'} questions={open_decisions} status={status}",
-                    routing_owner=routing_owner,
+                    **routing,
                 ))
 
         # 4. Answered decisions not advancing.
@@ -1382,7 +1392,7 @@ def check_card_worker_reconciliation(
                 f"Answered decision ({answered_decisions}) on {card_key} still in Decision",
                 check=check,
                 evidence=f"url={card_url} owner={owner or 'unowned'} answered={answered_decisions}",
-                routing_owner=routing_owner,
+                **routing,
             ))
 
     # 5. Unlinked orphan workers & stalled/blocked workers without declared reason from unscoped workers list.
@@ -1415,7 +1425,7 @@ def check_card_worker_reconciliation(
                 f"Worker {task_id} reported failed state",
                 check=check,
                 evidence=f"home={home_path} activity={activity}",
-                routing_owner=home_path,
+                routing_worker_home=home_path,
             ))
             continue
 
@@ -1429,7 +1439,7 @@ def check_card_worker_reconciliation(
                 f"Orphan live worker {task_id} ({home_path}) has no card link",
                 check=check,
                 evidence=f"home={home_path} activity={activity}",
-                routing_owner=home_path,
+                routing_worker_home=home_path,
             ))
 
         le_note = str(le.get("note") or "").strip()
@@ -1447,7 +1457,7 @@ def check_card_worker_reconciliation(
                 f"Worker {task_id} blocked with no declared reason",
                 check=check,
                 evidence=f"home={home_path} activity={activity} current_state={cur_state}",
-                routing_owner=home_path,
+                routing_worker_home=home_path,
             ))
         elif activity == "waiting" and le_state not in ("paused", "done", "needs-decision") and not has_reason:
             results.append(finding(
@@ -1456,7 +1466,7 @@ def check_card_worker_reconciliation(
                 f"Waiting worker {task_id} has no declared reason",
                 check=check,
                 evidence=f"home={home_path} last_state={le_state or 'none'}",
-                routing_owner=home_path,
+                routing_worker_home=home_path,
             ))
         elif (
             activity == "executing"
@@ -1471,7 +1481,7 @@ def check_card_worker_reconciliation(
                 f"Worker {task_id} stalled ({int(le_age)}s since status update, no declared wait)",
                 check=check,
                 evidence=f"home={home_path} current_state={cur_state} last_state={le_state}",
-                routing_owner=home_path,
+                routing_worker_home=home_path,
             ))
 
     if uncovered_in_progress:
@@ -1872,12 +1882,9 @@ def evaluate_once(
         all_findings.extend(findings)
 
     alert_cfg = config.get("alert") or {}
-    operator_command = alert_cfg.get("operator_command")
-    operator_alert_cfg = {
-        "command": operator_command,
-        "severity": "warning",
-        "timeout_seconds": alert_cfg.get("timeout_seconds", 30),
-    }
+    delivery_cfg = checks_cfg.get("card_worker_reconciliation") or {}
+    if not delivery_cfg.get("enabled", True) or not delivery_cfg.get("mcp_url"):
+        delivery_cfg = checks_cfg.get("clawson_pickup") or {}
     incidents = state.setdefault("incidents", {})
     incident_keys: dict[str, str] = {}
     incident_scopes: dict[str, list[tuple[str, str]]] = {}
@@ -1967,7 +1974,7 @@ def evaluate_once(
                 routed["home"] = rec["operator_home"]
             routed_findings.append(routed)
 
-        sent_at = "alerted_at" if page_owner else "operator_notified_at"
+        sent_at = "alerted_at" if page_owner else "finding_delivered_at"
         if (not page_owner or age >= persistence) and rec.get(sent_at) is None and time.monotonic() < alert_deadline:
             rec_info = recoveries.get(f["check"])
             if rec_info:
@@ -1984,17 +1991,16 @@ def evaluate_once(
                 f"Evidence: {f.get('evidence') or 'none'}",
                 recovery_line,
             ])
-            if routed is not None and not operator_command:
+            if routed is not None:
                 delivery = deliver_watchdog_finding(
-                    checks_cfg.get("card_worker_reconciliation") or {}, f, subject, body, mcp_fn=mcp_fn,
+                    delivery_cfg, f, float(rec["first_seen_at"]), subject, body, mcp_fn=mcp_fn,
                     token_fn=lambda spec: read_credential(spec, alert_deadline), deadline=alert_deadline, dry_run=dry_run_alert,
                 )
                 home = delivery.pop("home", None)
                 if home:
                     rec["operator_home"] = routed["home"] = home
             else:
-                delivery_cfg = alert_cfg if page_owner else operator_alert_cfg
-                sent, detail = send_alert(delivery_cfg, subject, body, dry_run=dry_run_alert, deadline=alert_deadline)
+                sent, detail = send_alert(alert_cfg, subject, body, dry_run=dry_run_alert, deadline=alert_deadline)
                 delivery = {"sent": sent, "detail": detail}
 
             if delivery["sent"] and not dry_run_alert:

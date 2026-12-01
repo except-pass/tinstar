@@ -58,6 +58,8 @@ const homeNoteId = (identity: string) => `${identity.slice(0, 8)}-${identity.sli
 
 export interface WatchdogFindingNote {
   finding_key: string
+  first_seen_at: number
+  worker_home?: string
   owner?: string
   subject: string
   body: string
@@ -190,16 +192,17 @@ export class CockpitFleet {
     return this.outbox.submit(prior ?? { requestId, home: ownerHome, kind: 'message', taskId: null, decisionKey: null, holdId: null, cardType: null, text }, 'Tin Star guarded deployment')
   }
 
-  async deliverWatchdogFinding({ finding_key, owner, subject, body }: WatchdogFindingNote): Promise<WatchdogDelivery> {
-    const requestId = homeNoteId(createHash('sha256').update(`watchdog-finding:${finding_key}`).digest('hex'))
+  async deliverWatchdogFinding({ finding_key, first_seen_at, worker_home, owner, subject, body }: WatchdogFindingNote, caller: string): Promise<WatchdogDelivery> {
+    const identity = JSON.stringify([finding_key, first_seen_at])
+    const requestId = homeNoteId(createHash('sha256').update(`watchdog-finding:${identity}`).digest('hex'))
     const homes = loadReviewHomes(getConfigRoot()).map(row => ({ ...row, label: row.label?.trim().toLowerCase() }))
-    const selector = owner?.trim()
-    const ownerHome = selector
-      ? resolveReviewHome(homes, selector.startsWith('/') ? selector : selector.toLowerCase())
-      : null
-    const home = ownerHome ?? resolveReviewHome(homes.filter(row => mainHomeLabel(row.label) || row.label === 'firstmate'), undefined)
+    const resolve = (candidate?: string) => {
+      const selector = candidate?.trim()
+      return selector ? resolveReviewHome(homes, selector.startsWith('/') ? selector : selector.toLowerCase()) : null
+    }
+    const home = resolve(worker_home) ?? resolve(owner) ?? resolveReviewHome(homes.filter(row => mainHomeLabel(row.label)), undefined)
     try {
-      return await this.outbox.submitWatchdogFinding(requestId, home, `${subject}\n\n${body}`, homes.map(row => row.home))
+      return await this.outbox.submitWatchdogFinding(requestId, home, `${subject}\n\n${body}`, caller)
     } catch (error) {
       return { saved: false, error: (error as Error).message, home: null }
     }

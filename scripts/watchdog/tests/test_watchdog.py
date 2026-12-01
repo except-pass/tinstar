@@ -323,7 +323,8 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             make_card("unknown", "Unknown", "Waiting For", owner="External", next_check_in=None),
             make_card("unowned", "Unowned", "Waiting For", owner="", next_check_in=None),
         ]
-        reconciliation = {"mcp_url": "fixture", "token": {"file": "fixture"}, "caller": "watchdog"}
+        reconciliation = {"mcp_url": "fixture", "token": {"file": "fixture"}, "caller": "watchdog",
+                          "owner_home_map": {"team a": "/srv/home-a"}}
         cfg = {
             "persistence_seconds": 0,
             "alert": {"command": ["page"], "fallback_command": ["fallback"]},
@@ -341,8 +342,8 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             deliveries.append(arguments)
             if len(deliveries) == 1:
                 return 200, {"saved": False, "error": "inbox unavailable", "home": None}
-            selector = arguments.get("owner")
-            home = {linked_home: linked_home, "Team A": "/srv/home-a"}.get(selector, "/srv/main")
+            selector = arguments.get("worker_home") or arguments.get("owner")
+            home = {linked_home: linked_home, "/srv/home-a": "/srv/home-a"}.get(selector, "/srv/main")
             return 200, {"saved": True, "home": home}
 
         def evaluate(at, **kwargs):
@@ -355,8 +356,9 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             command.assert_not_called()
             state.clear()
             first = evaluate(now)
-            self.assertEqual([d.get("owner") for d in deliveries], [linked_home, "Team A", "External", None])
-            self.assertNotIn("operator_notified_at", state["incidents"]["waiting_no_checkin:linked"])
+            self.assertEqual([d.get("owner") for d in deliveries], ["/srv/home-a", "/srv/home-a", "External", None])
+            self.assertEqual([d.get("worker_home") for d in deliveries], [linked_home, None, None, None])
+            self.assertNotIn("finding_delivered_at", state["incidents"]["waiting_no_checkin:linked"])
             self.assertEqual(first["routed_findings"][0]["operator_delivery"], {"sent": False, "detail": "inbox unavailable"})
             self.assertEqual([a["key"] for a in first["alerts_sent"]], ["jira_watcher:sources"])
             command.assert_called_once()
@@ -365,6 +367,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             second = evaluate(now + 300)
             self.assertEqual(len(deliveries), 5)
             self.assertEqual(deliveries[0]["finding_key"], deliveries[-1]["finding_key"])
+            self.assertEqual(deliveries[0]["first_seen_at"], deliveries[-1]["first_seen_at"])
             third = evaluate(now + 600)
             self.assertEqual(len(deliveries), 5)
             for result in (second, third):
@@ -522,39 +525,42 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
         }
         state = {}
 
+        deliveries = []
+
         def evaluate(at, **kwargs):
-            payload = {"coverage": cov, "records": records, "total": len(records),
-                       "workers": [], "worker_total": 0, "next_offset": None}
-            return wd.evaluate_once(cfg, state, at, mcp_fn=lambda *a, **k: (200, payload),
-                                    token_fn=lambda _: "tok", **kwargs)
+            def mcp(url, token, method, arguments, **options):
+                if method == "deliver_watchdog_finding":
+                    deliveries.append(arguments)
+                    return 200, {"saved": True, "home": "/srv/main"}
+                return 200, {"coverage": cov, "records": records, "total": len(records),
+                             "workers": [], "worker_total": 0, "next_offset": None}
 
+            return wd.evaluate_once(cfg, state, at, mcp_fn=mcp, token_fn=lambda _: "tok", **kwargs)
+
+        cfg["alert"]["operator_command"] = ["operator"]
         with patch.object(wd, "run_cmd", return_value=(0, "", "")) as command:
-            results = [evaluate(now), evaluate(now + 1200)]
-            command.assert_not_called()
-            for result in results:
-                self.assertEqual(result["alerts_sent"], [])
-                self.assertEqual(
-                    {entry["key"]: entry["first_seen"] for entry in result["routed_findings"]},
-                    {key: wd.iso_utc(now) for key in ("waiting_no_checkin:c-noci", "hidden_request_wait:c-okci")},
-                )
-
-            state["incidents"]["hidden_request_wait:c-okci"]["alerted_at"] = now
-            cfg["alert"]["operator_command"] = ["operator"]
-            evaluate(now + 1300, dry_run_alert=True)
-            command.assert_not_called()
-            result = evaluate(now + 1301)
-            for entry in result["routed_findings"]:
-                self.assertEqual(set(entry), {"key", "first_seen", "operator_delivery"})
-                self.assertTrue(entry["operator_delivery"]["sent"])
-            self.assertEqual([call.args[0][0] for call in command.call_args_list], ["operator", "operator"])
-            evaluate(now + 1302)
-            self.assertEqual(command.call_count, 2)
+            evaluate(now - 1, dry_run_alert=True)
+            self.assertEqual(deliveries, [])
+            result = evaluate(now)
+            self.assertEqual(result["alerts_sent"], [])
+            self.assertEqual(
+                {entry["key"]: entry["first_seen"] for entry in result["routed_findings"]},
+                {key: wd.iso_utc(now - 1) for key in ("waiting_no_checkin:c-noci", "hidden_request_wait:c-okci")},
+            )
+            self.assertTrue(all(entry["operator_delivery"]["sent"] for entry in result["routed_findings"]))
+            evaluate(now + 1200)
+            self.assertEqual(len(deliveries), 2)
             resolved = records.copy()
             records.clear()
-            evaluate(now + 1303)
+            evaluate(now + 1201)
             records.extend(resolved)
-            evaluate(now + 1304)
-            self.assertEqual([call.args[0][0] for call in command.call_args_list], ["operator"] * 4)
+            evaluate(now + 1202)
+            self.assertEqual(len(deliveries), 4)
+            self.assertEqual(
+                {d["finding_key"]: d["first_seen_at"] for d in deliveries[2:]},
+                {d["finding_key"]: now + 1202 for d in deliveries[:2]},
+            )
+            command.assert_not_called()
 
     def test_acceptance_6_no_false_alerts_on_idle_long_running_waiting_or_unknown(self):
         now = 1_796_084_000.0
@@ -809,21 +815,29 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
             wd.send_alert({"command": ["primary"], "fallback_command": ["fallback"]}, "sub", "body", deadline=10)
         self.assertEqual(command.call_count, 1)
 
-    def test_pickup_card_routes_to_operator_and_reconciliation_outage_pages_once(self):
+    def test_pickup_uses_inbox_and_reconciliation_outage_pages_once(self):
         now = 1_796_084_000.0
         cfg = {
             "alert": {"command": ["page"], "fallback_command": ["fallback"],
                       "operator_command": ["operator"], "quote_remote_args": True},
             "checks": {
-                "clawson_pickup": {"mcp_url": "http://pickup/mcp", "owner": "mate-a"},
+                "clawson_pickup": {"mcp_url": "http://pickup/mcp", "owner": "mate-a",
+                                  "caller": "watchdog", "token": {"file": "fixture"},
+                                  "owner_home_map": {"mate-a": "/srv/team-a"}},
                 "card_worker_reconciliation": {"mcp_url": "http://reconciliation/mcp"},
             },
         }
         state = {}
         card = make_card("queued", "WORK-1", "Queued", last_edited_time=wd.iso_utc(now - 3600))
 
+        deliveries = []
+
         def evaluate(at):
-            def mcp(url, *args, **kwargs):
+            def mcp(url, token, method, arguments, *, caller, timeout):
+                if method == "deliver_watchdog_finding":
+                    deliveries.append((url, token, caller, arguments.get("owner")))
+                    if url == "http://pickup/mcp":
+                        return 200, {"saved": True, "home": "/srv/team-a"}
                 if url == "http://reconciliation/mcp":
                     return 503, {}
                 return 200, {"coverage": make_coverage(at), "records": [card], "total": 1,
@@ -840,11 +854,15 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
                 self.assertEqual([f["key"] for f in result["alerts_sent"]],
                                  [outage_key] if at == now + 1200 else [])
             self.assertEqual([call.args[0] for call in command.call_args_list], [
-                ["operator", "--subject", f"Tin Star watchdog: clawson_pickup ({card_key})",
-                 "--severity", "warning"],
                 ["page", "--subject", f"'Tin Star watchdog: card_worker_reconciliation ({outage_key})'",
                  "--severity", "page"],
             ])
+            del cfg["checks"]["card_worker_reconciliation"]
+            result = evaluate(now + 1202)
+            self.assertEqual(result["routed_findings"][0]["home"], "/srv/team-a")
+            evaluate(now + 1203)
+            self.assertEqual(deliveries, [("http://reconciliation/mcp", None, None, "mate-a")] * 3
+                             + [("http://pickup/mcp", "tok", "watchdog", "/srv/team-a")])
 
     def test_search_outages_deduplicate_by_endpoint_across_checks(self):
         now = 1_796_084_000.0
