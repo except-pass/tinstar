@@ -726,7 +726,8 @@ it('keeps partially populated native blockers readable across search and confirm
   }
   expect(await call('search_work', search)).toMatchObject({ coverage: { intentions: { coverage: 'complete' } } })
   expect(await call('search_work', scoped)).toMatchObject({ coverage: { intentions: { coverage: 'complete' } } })
-  issue.fields[config.fields.blockerCondition] = null
+  const fields: Record<string, unknown> = issue.fields
+  fields[config.fields.blockerCondition] = null
   const { call: callCold } = await f.connect()
   expect(await callCold('search_work', search)).toMatchObject(partial)
   expect(await call('get_work', { card_id })).toMatchObject({
