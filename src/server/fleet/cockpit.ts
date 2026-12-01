@@ -215,7 +215,7 @@ export class CockpitFleet {
   }
 
   private watchdogCoordinatorHome(homes = loadReviewHomes(getConfigRoot())): string | null {
-    return resolveReviewHome(homes.filter(row => mainHomeLabel(homeLabel(row))), undefined)
+    return resolveReviewHome(homes.filter(row => mainHomeLabel(row.label)), undefined)
   }
 
   async watchdogBridgeWork() {

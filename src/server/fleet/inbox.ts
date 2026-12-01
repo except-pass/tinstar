@@ -28,12 +28,11 @@ type WatchdogReceipt = {
   watchdogFinding: true
   body?: string
   noteId?: string
-  pending?: unknown // Legacy broker entries can be resubmitted through the bridge.
 }
 type OutboxEntry = OutboxMessage | WatchdogReceipt
 
 export type SubmitResult = { saved: boolean; error: string | null; canReceive: boolean | 'unknown' }
-export type WatchdogDelivery = { saved: boolean; error: string | null; home: string | null; pending?: true; receipt?: string }
+export type WatchdogDelivery = { saved: boolean; error: string | null; home: string | null; pending?: true }
 
 export type ListedMessage = OutboxMessage & {
   state: 'unknown' | 'sending' | 'saved' | 'acknowledged' | 'done'
@@ -181,13 +180,11 @@ export class FleetOutbox {
       const messages = await this.load()
       const prior = messages.find(item => item.requestId === requestId)
       if (prior && !prior.watchdogFinding) throw new Error('Request ID belongs to a different message')
-      if (prior && prior.body === undefined && !prior.pending) {
-        return { saved: true, error: null, home: prior.home, ...(prior.noteId && { receipt: prior.noteId }) }
+      if (prior && prior.body === undefined) {
+        return { saved: true, error: null, home: prior.home }
       }
       if (!home) return { saved: false, error: 'Main coordinator home is not configured or is ambiguous', home: null }
-      if (!prior?.body) {
-        await this.remember(messages.filter(item => item !== prior), { requestId, home, watchdogFinding: true, body })
-      }
+      if (!prior) await this.remember(messages, { requestId, home, watchdogFinding: true, body })
       return { saved: false, error: null, home: null, pending: true }
     })
   }

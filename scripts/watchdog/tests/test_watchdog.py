@@ -403,21 +403,22 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
             link = {"verification": "confirmed", "state": "current", "identity": {"fm_home": str(home)}}
             local = make_card("local", "Local", "Waiting For", owner="Remote", next_check_in=None, links=[link])
             remote = make_card("remote", "Remote", "Waiting For", owner="Remote", next_check_in=None)
-            coverage = make_coverage(now, homes=[{"source": {"home": str(home), "label": "Local Team"}}])
+            coverage = make_coverage(now, homes=[])
             cfg = {"checks": {"card_worker_reconciliation": {"mcp_url": "fixture", "local_home": str(home)}}}
             state = {}
             deliveries = []
 
             def mcp(_url, _token, method, args, **kwargs):
                 if method == "search_work":
-                    return 200, {"coverage": coverage, "records": [local, remote], "total": 2,
+                    return 200, {"coverage": coverage, "routing_homes": [{"home": str(home), "label": "local"}],
+                                 "records": [local, remote], "total": 2,
                                  "workers": [], "worker_total": 0, "next_offset": None}
                 self.assertEqual(method, "deliver_watchdog_finding")
                 self.assertEqual(args["finding_key"], "waiting_no_checkin:remote")
                 deliveries.append(args)
                 if len(deliveries) == 1:
                     return 200, {"saved": False, "pending": True}
-                return 200, {"saved": True, "home": "/srv/main", "receipt": "bridge-note"}
+                return 200, {"saved": True, "home": "/srv/main"}
 
             first = wd.evaluate_once(cfg, state, now, mcp_fn=mcp)
             self.assertFalse(first["routed_findings"][0]["operator_delivery"]["sent"])
@@ -429,11 +430,12 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
             self.assertEqual(attempts, [attempts[0]] * 2)
             self.assertEqual(len(deliveries), 2)
             self.assertEqual(first["alerts_sent"] + second["alerts_sent"] + third["alerts_sent"], [])
-            self.assertEqual({r["key"]: (r["home"], r["receipt"]) for r in third["routed_findings"]}, {
-                "waiting_no_checkin:local": (str(home), "local-note"),
-                "waiting_no_checkin:remote": ("/srv/main", "bridge-note"),
+            self.assertEqual({r["key"]: r["home"] for r in third["routed_findings"]}, {
+                "waiting_no_checkin:local": str(home),
+                "waiting_no_checkin:remote": "/srv/main",
             })
-            self.assertIn("Owning home: Local Team", (home / attempts[0]).read_text())
+            self.assertTrue(all("receipt" not in r for r in third["routed_findings"]))
+            self.assertIn("Owning home: local", (home / attempts[0]).read_text())
             self.assertIn("Card: Local https://tracker.example.invalid/browse/Local", (home / attempts[0]).read_text())
 
     def test_detects_native_gap_orphans_stalled_workers_hidden_requests_and_decisions(self):

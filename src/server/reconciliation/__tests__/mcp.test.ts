@@ -31,6 +31,7 @@ describe('authenticated real MCP transport', () => {
       const mate = join(root, 'fm-team-a'), other = join(root, 'fm-team-b')
       const configure = (coordinator: string) => writeFile(join(root, 'config.json'), JSON.stringify({
         mcp: { watchdogLabel: 'watchdog' },
+        firstmate: { homes: [join(root, 'fm-main')] },
         reconciliation: { fleet: [{ home: coordinator, label: 'Main' }, { home: mate }, { home: other, label: 'Team B' }] },
       }))
       await configure(main)
@@ -42,6 +43,7 @@ describe('authenticated real MCP transport', () => {
       const mcp = new ReconciliationMcp({
         scene: async () => fixtureScene(), queue: async () => fixtureQueue(),
         card: async () => ({}), workerLinkReport: async () => buildWorkerLinkReport(fixtureSources()),
+        searchWork: async () => ({ records: [], workers: [], total: 0, worker_total: 0, next_offset: null }),
       }, root, undefined, (note, caller) => fleet.deliverWatchdogFinding(note, caller))
       server = createServer(async (req, res) => { if (!await mcp.handle(req, res)) await asks.handle(req, res) })
       await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
@@ -80,6 +82,8 @@ describe('authenticated real MCP transport', () => {
       await connect('watchdog')
       expect((await client!.listTools()).tools.map(entry => entry.name)).toContain(tool)
       const deliver = async (args: Record<string, unknown>) => parse(await client!.callTool({ name: tool, arguments: args }))
+      const search = parse(await client!.callTool({ name: 'search_work', arguments: {} }))
+      expect(search.routing_homes).toContainEqual({ home: join(root, 'fm-main'), label: 'main' })
       const pending = { saved: false, error: null, home: null, pending: true }
       expect(await deliver(note)).toEqual(pending)
       const original = await readPending()
@@ -106,7 +110,7 @@ describe('authenticated real MCP transport', () => {
       expect(await readPending()).toEqual(original)
       expect((await bridge(update)).status).toBe(200)
       expect((await bridge(update)).status).toBe(200)
-      expect(await deliver(reassigned)).toEqual({ saved: true, error: null, home: movedMain, receipt: 'example-note' })
+      expect(await deliver(reassigned)).toEqual({ saved: true, error: null, home: movedMain })
       expect(await readPending()).toEqual([])
 
       expect(await deliver({ ...reassigned, first_seen_at: 200 })).toEqual(pending)

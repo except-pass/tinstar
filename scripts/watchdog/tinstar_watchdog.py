@@ -674,14 +674,14 @@ def _watchdog_owner_selector(cfg: dict, f: dict) -> str:
     return _owner_home_map(cfg).get(owner.lower()) or owner
 
 
-def _watchdog_owner_home(cfg: dict, f: dict, homes: dict[str, str]) -> str | None:
+def _watchdog_owner_home(cfg: dict, f: dict, homes: list[dict]) -> str | None:
     owner = _watchdog_owner_selector(cfg, f)
     absolute = Path(owner).is_absolute()
-    matches = [home for home, label in homes.items() if (
-        home == owner if absolute else label.lower() == owner.lower()
-    )]
-    owner_home = matches[0] if len(matches) == 1 else None
-    linked = sorted({home for home in f.get("routing_worker_homes", []) if home in homes})
+    matches = {row["home"] for row in homes if (
+        row["home"] == owner if absolute else row["label"].lower() == owner.lower()
+    )}
+    owner_home = next(iter(matches)) if len(matches) == 1 else None
+    linked = sorted({row["home"] for row in homes}.intersection(f.get("routing_worker_homes", [])))
     if linked:
         return owner_home if owner_home in linked else linked[0]
     return owner_home
@@ -713,7 +713,7 @@ def _deliver_local_watchdog_finding(home: str, label: str, f: dict, first_seen_a
         note = json.loads(stdout)
         if note.get("saved") is True and note.get("request_id") == request_id and isinstance(note.get("id"), str):
             detail = "saved to local home inbox" if code == 0 else "saved to local home inbox, wake failed"
-            return {"sent": True, "detail": detail, "home": home, "receipt": note["id"]}
+            return {"sent": True, "detail": detail, "home": home}
         return {"sent": False, "detail": "local inbox save not confirmed"}
     except PassBudgetExhausted:
         return {"sent": False, "detail": "pass budget exhausted"}
@@ -741,10 +741,7 @@ def deliver_watchdog_finding(cfg: dict, f: dict, first_seen_at: float, subject: 
             return {"sent": False, "detail": f"watchdog inbox MCP returned HTTP {status}"}
         home = reply.get("home")
         if reply.get("saved") is True and isinstance(home, str) and home:
-            delivery = {"sent": True, "detail": redact_text(str(reply.get("error") or "saved to home inbox")), "home": home}
-            if isinstance(reply.get("receipt"), str):
-                delivery["receipt"] = reply["receipt"]
-            return delivery
+            return {"sent": True, "detail": redact_text(str(reply.get("error") or "saved to home inbox")), "home": home}
         if reply.get("pending") is True:
             return {"sent": False, "detail": "queued for coordinator inbox confirmation", "pending": True}
         detail = redact_text(str(reply.get("error") or reply.get("_tool_error") or reply.get("_rpc_error") or "home inbox save not confirmed"))
@@ -791,6 +788,7 @@ def _paginate_search_work(
     seen_workers: set[str] = set()
     merged_intentions: dict | None = None
     merged_homes_by_key: dict[str, dict] = {}
+    routing_homes: list[dict] = []
     complete = True
     totals = None
 
@@ -833,6 +831,8 @@ def _paginate_search_work(
             complete = False
             break
 
+        if offset == start_offset:
+            routing_homes = page.get("routing_homes") or []
         cov = page.get("coverage") or {}
         merged_intentions = _merge_worst_observation(merged_intentions, cov.get("intentions"))
         for home_entry in cov.get("homes") or []:
@@ -867,6 +867,7 @@ def _paginate_search_work(
             "intentions": merged_intentions or {},
             "homes": list(merged_homes_by_key.values()),
         },
+        "routing_homes": routing_homes,
         "records": all_records,
         "workers": all_workers,
     }
@@ -1226,7 +1227,7 @@ def check_card_worker_reconciliation(
     token_fn=read_token,
     deadline: float | None = None,
     prior_incidents=(),
-    routing_homes: dict[str, str] | None = None,
+    routing_homes: list[dict] | None = None,
 ) -> list[dict]:
     if routing_homes is not None:
         routing_homes.clear()
@@ -1262,6 +1263,8 @@ def check_card_worker_reconciliation(
             recoverable=True,
         )]
 
+    if routing_homes is not None:
+        routing_homes.extend(data["routing_homes"])
     if not data["complete"]:
         return [finding(
             "card_reconciliation:unknown_coverage",
@@ -1272,12 +1275,6 @@ def check_card_worker_reconciliation(
 
     search_ok = finding("card_reconciliation:search_work", "ok", "Tin Star search_work completed", check=check)
     coverage = data.get("coverage") or {}
-    if routing_homes is not None:
-        for entry in coverage.get("homes") or []:
-            source = entry.get("source") or {}
-            home = str(source.get("home") or "")
-            if Path(home).is_absolute():
-                routing_homes[home] = str(source.get("label") or "").strip() or Path(home).name.removeprefix("fm-")
     intentions = coverage.get("intentions") or {}
     if not _is_observation_fresh_and_complete(intentions):
         return [search_ok, finding(
@@ -1901,7 +1898,7 @@ def evaluate_once(
         return read_token(spec, deadline=deadline) if token_fn is read_token else token_fn(spec)
 
     checks_cfg = config.get("checks") or {}
-    routing_homes: dict[str, str] = {}
+    routing_homes: list[dict] = []
     runners = [
         ("discuss_delivery", lambda c: check_discuss_delivery(c, now, http_fn=http_fn, token_fn=read_credential, sleep_fn=sleep_fn, deadline=probe_deadline)),
         ("jira_watcher", lambda c: check_jira_watcher(c, now, cmd_fn=cmd_fn, deadline=probe_deadline)),
@@ -2037,8 +2034,6 @@ def evaluate_once(
             routed = {"key": key, "first_seen": first_seen}
             if rec.get("operator_home"):
                 routed["home"] = rec["operator_home"]
-            if rec.get("operator_receipt"):
-                routed["receipt"] = rec["operator_receipt"]
             routed_findings.append(routed)
             if not inbox_configured:
                 continue
@@ -2063,8 +2058,9 @@ def evaluate_once(
             if routed is not None:
                 local_home = delivery_cfg.get("local_home")
                 if local_home and not rec.get("coordinator_pending") and _watchdog_owner_home(delivery_cfg, f, routing_homes) == local_home:
+                    label = next(row["label"] for row in reversed(routing_homes) if row["home"] == local_home)
                     delivery = _deliver_local_watchdog_finding(
-                        local_home, routing_homes[local_home], f, float(rec["first_seen_at"]), subject, body,
+                        local_home, label, f, float(rec["first_seen_at"]), subject, body,
                         cmd_fn=cmd_fn, deadline=alert_deadline, dry_run=dry_run_alert,
                     )
                 else:
@@ -2077,9 +2073,6 @@ def evaluate_once(
                 home = delivery.pop("home", None)
                 if home:
                     rec["operator_home"] = routed["home"] = home
-                receipt = delivery.pop("receipt", None)
-                if receipt:
-                    rec["operator_receipt"] = routed["receipt"] = receipt
             else:
                 sent, detail = send_alert(alert_cfg, subject, body, dry_run=dry_run_alert, deadline=alert_deadline)
                 delivery = {"sent": sent, "detail": detail}
