@@ -277,6 +277,7 @@ report their exit status; managed service health is described in the runbook.
    [watchdog reference](check-in-watchdog.md#delivery-and-persistence).
    Waiting-on-First-Mate nudges also share this bridge; their reservation and
    retry lifecycle is owned by the [wait reference](waiting-on-main.md).
+   The puller also receives [infrastructure watchdog findings](watchdog.md#recovery-deduplication--independent-heartbeat).
    Probe-capable adapters can receive a separate [watchdog probe](watchdog.md#checks).
 2. For each ordinary pending request the puller invokes the following locally
    with the body on stdin.

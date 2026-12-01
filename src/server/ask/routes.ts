@@ -24,6 +24,7 @@ import type { FirstmateUpdates } from '../reconciliation/firstmateUpdates'
 import { checkInSettings } from '../reconciliation/checkInWatchdog'
 import { VOICE_UNAVAILABLE, voiceFailureMessage } from '../../shared/voice'
 import type { CheckInWatchdog } from '../reconciliation/checkInWatchdog'
+import type { CockpitFleet } from '../fleet/cockpit'
 
 export const askConfigSchema = z.object({ ownerLogins: z.array(z.string().min(1)).min(1), bridgeToken: z.string().min(32) })
 export type AskConfig = z.infer<typeof askConfigSchema>
@@ -101,6 +102,7 @@ export class AskApi {
   private readonly bridgeHealth: BridgeHealthTracker
   /** Waiting-on-main nudges ride the same bridge pull as check-ins and workflow notices. */
   mainWaits?: MainWaitBridge
+  watchdogFindings?: Pick<CockpitFleet, 'watchdogBridgeWork' | 'ownsWatchdogFinding' | 'acknowledgeWatchdogFinding'>
   constructor(private sources: Pick<ReconciliationSources, 'scene'> & Partial<Pick<ReconciliationSources, 'queue' | 'askStore' | 'proposalSource'>>, private root = getConfigRoot(), private getConfig = config, private artifacts?: AskArtifactSources, private checkIns?: CheckInWatchdog, private workUpdates?: FirstmateUpdates, private voice = new LocalTranscriber(root)) {
     this.store = sources.askStore ?? new AskStore(root)
     this.bridgeHealth = new BridgeHealthTracker(root)
@@ -152,10 +154,11 @@ export class AskApi {
           const system = !syntheticId && this.checkIns ? await this.checkIns.bridgeWork() : { pending: [], tracked: [] }
           const work = !syntheticId && this.workUpdates ? await this.workUpdates.bridgeWork() : { pending: [], tracked: [] }
           const waits = !syntheticId && this.mainWaits ? await this.mainWaits.bridgeWork() : { pending: [], tracked: [] }
+          const watchdog = fromPuller && this.watchdogFindings ? await this.watchdogFindings.watchdogBridgeWork() : []
           if (fromPuller) {
             await this.bridgeHealth.record({ last_poll_at: new Date().toISOString(), last_puller_version: pullerVersion })
           }
-          return ok(res, { pending: [...data.pending, ...system.pending, ...work.pending, ...waits.pending], tracked: [...data.tracked, ...system.tracked, ...waits.tracked], ...bridgeContract }, { headers })
+          return ok(res, { pending: [...data.pending, ...system.pending, ...work.pending, ...waits.pending, ...watchdog], tracked: [...data.tracked, ...system.tracked, ...waits.tracked], ...bridgeContract }, { headers })
         }
         if (req.method === 'POST') {
           const update = bridgeUpdateSchema.parse(await readBody(req))
@@ -170,6 +173,11 @@ export class AskApi {
           const waits = this.mainWaits
           if (!syntheticId && waits && await waits.owns(update.request_id)) {
             await waits.ingest(update)
+            return ok(res, { accepted: true }, { headers })
+          }
+          const watchdog = this.watchdogFindings
+          if (fromPuller && watchdog && await watchdog.ownsWatchdogFinding(update.request_id)) {
+            if (!await watchdog.acknowledgeWatchdogFinding(update)) throw new AskConflict('Note does not match a watchdog finding')
             return ok(res, { accepted: true }, { headers })
           }
           const row = await this.store.ingest(update, syntheticId, acceptsProbes)

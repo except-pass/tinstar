@@ -29,6 +29,8 @@ import { registerDomainReadTools, type DomainReadTools } from './domainReads'
 import { createToolCatalog } from './toolCatalog'
 import { SessionProbe } from './sessionProbe'
 import type { CockpitFleet } from '../fleet/cockpit'
+import { loadReviewHomes } from '../fleet/reviewHomes.mjs'
+import { homeLabel } from '../../shared/reconciliationLabels'
 
 export function installToken(root = getConfigRoot()) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
@@ -99,7 +101,7 @@ export class ReconciliationMcp {
   private sessionProbe: SessionProbe
   private readonly watchdogLabel: string | undefined
   private readonly mateLabels: readonly string[]
-  constructor(private readers: PresentationReaders, root = getConfigRoot(), private domainReads?: DomainReadTools,
+  constructor(private readers: PresentationReaders, private root = getConfigRoot(), private domainReads?: DomainReadTools,
     private deliverWatchdogFinding?: CockpitFleet['deliverWatchdogFinding']) {
     this.leases = readers.leases ?? new CardLeases(root)
     this.sessionProbe = new SessionProbe(root)
@@ -238,18 +240,23 @@ export class ReconciliationMcp {
       }
     })
     catalog.registerTool('session_probe', { description: 'Read-only conversation continuity experiment; never claims or changes a card. Omit session_token once to receive an opaque token, then pass it explicitly on successive calls and later turns in this conversation. Independently start each conversation without a token. Keep tokens in tool arguments only, never visible prose, card text or URLs. Reports whether the existing authenticated caller issued that token in this backend process (bounded to 256 tokens; restart forgets them). Logs only metadata/header names, never values. Does not infer conversation identity from browser tabs, actor or transport.', inputSchema: { session_token: z.string().min(1).max(256).optional() }, annotations: readAnnotations }, async (input, extra) => result(this.sessionProbe.call(actor, request?.headers ?? {}, extra._meta, input.session_token)))
-    catalog.registerTool('search_work', { description: 'Find configured-board work by owner, status, initiative, epic or checkpoint. Independent of browser filters; default scope excludes Done/Archived. Paginated bounded property reads share UI links and Smart Search patterns (unknown is not none). No scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: searchWorkSchema, annotations: readAnnotations }, async input => result(await this.readers.searchWork?.(input) ?? { outcome: 'unavailable' }))
-    const deliverFinding = this.deliverWatchdogFinding
     const watchdogCaller = actor === this.watchdogLabel && request?.headers['x-tinstar-caller'] === actor
+    catalog.registerTool('search_work', { description: 'Find configured-board work by owner, status, initiative, epic or checkpoint. Independent of browser filters; default scope excludes Done/Archived. Paginated bounded property reads share UI links and Smart Search patterns (unknown is not none). No scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: searchWorkSchema, annotations: readAnnotations }, async input => {
+      const work = await this.readers.searchWork?.(input) ?? { outcome: 'unavailable' }
+      if (!watchdogCaller || input.offset || typeof work !== 'object') return result(work)
+      const routing_homes = loadReviewHomes(this.root).map(row => ({ home: row.home, label: homeLabel(row) }))
+      return result({ ...work, routing_homes })
+    })
+    const deliverFinding = this.deliverWatchdogFinding
     if (deliverFinding && watchdogCaller) catalog.registerTool('deliver_watchdog_finding', {
-      description: 'Save a watchdog finding in the configured home inbox. Supply current confirmed linked home paths and the card Owner when available. Reuse the finding key and first-seen timestamp on retries.',
+      description: 'Send a watchdog finding to the coordinator inbox. Supply current confirmed linked home paths and the card Owner to identify the owning home. Reuse the finding key and first-seen timestamp on retries.',
       inputSchema: {
         finding_key: z.string().trim().min(1),
         first_seen_at: z.number().finite(),
         worker_homes: z.array(z.string().refine(isAbsolute, 'Expected an absolute home path')).optional(),
         owner: z.string().optional(),
-        subject: z.string().trim().min(1),
-        body: z.string().trim().min(1),
+        subject: z.string().trim().min(1).max(1000),
+        body: z.string().trim().min(1).max(32_000),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true },
     }, async input => result(await deliverFinding(input, actor)))

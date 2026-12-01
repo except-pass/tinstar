@@ -21,7 +21,7 @@ import { deliverKeys, deliverPrompt, PromptDeliveryError } from './promptInput'
 import { displayedWorkerState, secondmateActivityById, type MateSnapshot } from './workerState'
 import { readFleetSnapshot } from './snapshot'
 import { loadReviewHomes, resolveReviewHome } from './reviewHomes.mjs'
-import type { HomeInboxTransport } from '../reconciliation/workWaitRuntime'
+import type { BridgeUpdate } from '../../shared/ask'
 import { homeLabel } from '../../shared/reconciliationLabels'
 import { mainHomeLabel } from '../../shared/waitingOnMain'
 
@@ -93,7 +93,7 @@ export class CockpitFleet {
   private outbox = new FleetOutbox()
   private marks = new WorkerMarks()
 
-  constructor(private onSourceRefreshTick?: () => void, private watchdogInbox?: HomeInboxTransport) {
+  constructor(private onSourceRefreshTick?: () => void) {
     const config = loadFleetConfig(getConfigRoot())
     this.homes = config.firstmate.homes
     this.views = new FirstmateViews({ window: firstmatePortWindow(config) })
@@ -197,19 +197,44 @@ export class CockpitFleet {
   async deliverWatchdogFinding({ finding_key, first_seen_at, worker_homes, owner, subject, body }: WatchdogFindingNote, caller: string): Promise<WatchdogDelivery> {
     const identity = JSON.stringify([finding_key, first_seen_at])
     const requestId = homeNoteId(createHash('sha256').update(`watchdog-finding:${identity}`).digest('hex'))
-    const homes = loadReviewHomes(getConfigRoot()).map(row => ({ ...row, label: homeLabel(row).toLowerCase() }))
+    const homes = loadReviewHomes(getConfigRoot())
     const selector = owner?.trim()
     const ownerHome = selector
-      ? resolveReviewHome(homes, selector.startsWith('/') ? selector : selector.toLowerCase())
+      ? resolveReviewHome(homes.map(row => ({ ...row, label: homeLabel(row).toLowerCase() })), selector.startsWith('/') ? selector : selector.toLowerCase())
       : null
     const linked = (worker_homes ?? []).filter(path => homes.some(row => row.home === path)).sort()
     const linkedHome = ownerHome && linked.includes(ownerHome) ? ownerHome : linked[0]
-    const home = linkedHome ?? ownerHome ?? resolveReviewHome(homes.filter(row => mainHomeLabel(row.label)), undefined)
+    const coordinator = this.watchdogCoordinatorHome(homes)
+    const ownerSource = homes.filter(row => row.home === (linkedHome ?? ownerHome ?? coordinator)).at(-1)
+    const text = `${caller}:\nOwning home: ${ownerSource ? homeLabel(ownerSource) : 'Coordinator'}\n${subject}\n\n${body}`
     try {
-      return await this.outbox.submitWatchdogFinding(requestId, home, `${caller}:\n${subject}\n\n${body}`, this.watchdogInbox)
+      return await this.outbox.submitWatchdogFinding(requestId, coordinator, text)
     } catch (error) {
       return { saved: false, error: (error as Error).message, home: null }
     }
+  }
+
+  private watchdogCoordinatorHome(homes = loadReviewHomes(getConfigRoot())): string | null {
+    const explicit = homes.filter(row => mainHomeLabel(row.label))
+    return resolveReviewHome(explicit.length ? explicit : homes.filter(row => mainHomeLabel(homeLabel(row))), undefined)
+  }
+
+  async watchdogBridgeWork() {
+    if (!this.watchdogCoordinatorHome()) return []
+    return this.outbox.watchdogBridgeWork().catch(() => {
+      log.warn('fleet', 'Watchdog outbox unavailable; coordinator notes will retry')
+      return []
+    })
+  }
+
+  ownsWatchdogFinding(requestId: string) {
+    // An unavailable fleet outbox must not block receipts for ordinary Ask requests.
+    return this.outbox.ownsWatchdogFinding(requestId).catch(() => false)
+  }
+
+  async acknowledgeWatchdogFinding(update: BridgeUpdate): Promise<boolean> {
+    const coordinator = this.watchdogCoordinatorHome()
+    return !!coordinator && this.outbox.acknowledgeWatchdogFinding(coordinator, update)
   }
 
   /** Closes a classified decision here. An unclassified decision stays on the inbox-note path. */

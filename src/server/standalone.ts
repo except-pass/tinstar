@@ -14,7 +14,7 @@ import { ReconciliationSources, handleReconciliationRequest } from './reconcilia
 import { DecisionDeskApi } from './reconciliation/decisionDeskApi'
 import { FirstmateUpdates } from './reconciliation/firstmateUpdates'
 import { WaitingOnMain, mainWaitNotifier } from './reconciliation/waitingOnMain'
-import { homeInboxTransport, startWorkWaits } from './reconciliation/workWaitRuntime'
+import { startWorkWaits } from './reconciliation/workWaitRuntime'
 import { CheckInWatchdog } from './reconciliation/checkInWatchdog'
 import { ReleasesApi } from './releases/routes'
 import { ReleaseAutomationWriter } from './releases/writer'
@@ -105,7 +105,7 @@ export function startServer(opts: ServerOptions) {
     void reconciliation.reconcileReviewHandoffs?.().catch(() => log.warn('review', 'Review handoff reconciliation unavailable; retained audit exceptions remain unresolved'))
     void workUpdates.sweep().catch(() => log.warn('workflow', 'Firstmate pickup/update scan unavailable; current-state reconciliation will retry'))
     void checkIns.sweep().catch(() => log.warn('check-in', 'Check-in sweep unavailable; retained requests will retry on the next source refresh'))
-  }, homeInboxTransport(reconciliation.workWaitSettings, waitBrokerSeed))
+  })
   const releases = new ReleasesApi(reconciliation)
   const releaseWriter = new ReleaseAutomationWriter(getConfigRoot(), reconciliation.releaseTransport(), () => releases.read(false, true))
   reconciliation.releaseDesk = () => releaseWriter.desk()
@@ -128,6 +128,7 @@ export function startServer(opts: ServerOptions) {
     (finding, caller) => fleet.deliverWatchdogFinding(finding, caller))
   const asks = new AskApi(reconciliation, undefined, undefined, { sendMerge: (input, actor) => pulls.sendMerge(input, actor), actionReceipt: id => actions.receipt(id), pulls: () => pulls.read(), pullOrigin: url => pulls.origin(url), pullRelationships: id => pulls.relationships(id), releases: () => releases.read() }, checkIns, workUpdates)
   asks.mainWaits = mainWaits
+  asks.watchdogFindings = fleet
   reconciliation.workflow.decisionDelivery = fleet
   fleet.start()
   process.on('exit', () => fleet.stop())

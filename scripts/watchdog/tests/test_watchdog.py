@@ -343,9 +343,7 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             deliveries.append(arguments)
             if len(deliveries) == 1:
                 return 200, {"saved": False, "error": "inbox unavailable", "home": None}
-            selector = next(iter(arguments.get("worker_homes", [])), None) or arguments.get("owner")
-            home = {linked_home: linked_home, "/srv/home-a": "/srv/home-a"}.get(selector, "/srv/main")
-            return 200, {"saved": True, "home": home}
+            return 200, {"saved": True, "home": "/srv/main"}
 
         def evaluate(at, **kwargs):
             return wd.evaluate_once(cfg, state, at, mcp_fn=mcp, token_fn=lambda _: "bearer",
@@ -374,12 +372,71 @@ class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
             for result in (second, third):
                 self.assertEqual(result["alerts_sent"], [])
                 self.assertEqual({row["key"]: row["home"] for row in result["routed_findings"]}, {
-                    "waiting_no_checkin:linked": linked_home,
-                    "waiting_no_checkin:owned": "/srv/home-a",
+                    "waiting_no_checkin:linked": "/srv/main",
+                    "waiting_no_checkin:owned": "/srv/main",
                     "waiting_no_checkin:unknown": "/srv/main",
                     "waiting_no_checkin:unowned": "/srv/main",
                 })
             command.assert_called_once()
+
+    def test_local_inbox_retries_without_mcp_delivery_and_pending_remote_stays_on_bridge(self):
+        now = 1_796_084_000.0
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "fm-local"
+            (home / "bin").mkdir(parents=True)
+            inbox = home / "bin" / "fm-inbox.sh"
+            inbox.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, sys
+home = pathlib.Path(os.environ['FM_HOME'])
+assert home == pathlib.Path(sys.argv[0]).parent.parent
+assert sys.argv[1:] == ['note', '--request-id', sys.argv[3], '--json', '-']
+request = sys.argv[3]
+with (home / 'attempts').open('a') as stream:
+    print(request, file=stream)
+if not (home / 'ready').exists():
+    sys.exit(1)
+with (home / request).open('x') as stream:
+    stream.write(sys.stdin.read())
+print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
+""")
+            inbox.chmod(0o700)
+            link = {"verification": "confirmed", "state": "current", "identity": {"fm_home": str(home)}}
+            local = make_card("local", "Local", "Waiting For", owner="Remote", next_check_in=None, links=[link])
+            remote = make_card("remote", "Remote", "Waiting For", owner="Remote", next_check_in=None)
+            coverage = make_coverage(now, homes=[])
+            cfg = {"checks": {"card_worker_reconciliation": {"mcp_url": "fixture", "local_home": str(home)}}}
+            state = {}
+            deliveries = []
+
+            def mcp(_url, _token, method, args, **kwargs):
+                if method == "search_work":
+                    return 200, {"coverage": coverage, "routing_homes": [{"home": str(home), "label": "local"}],
+                                 "records": [local, remote], "total": 2,
+                                 "workers": [], "worker_total": 0, "next_offset": None}
+                self.assertEqual(method, "deliver_watchdog_finding")
+                self.assertEqual(args["finding_key"], "waiting_no_checkin:remote")
+                deliveries.append(args)
+                if len(deliveries) == 1:
+                    return 200, {"saved": False, "pending": True}
+                return 200, {"saved": True, "home": "/srv/main"}
+
+            first = wd.evaluate_once(cfg, state, now, mcp_fn=mcp)
+            self.assertFalse(first["routed_findings"][0]["operator_delivery"]["sent"])
+            (home / "ready").touch()
+            remote["links"].append(link)
+            second = wd.evaluate_once(cfg, state, now + 300, mcp_fn=mcp)
+            third = wd.evaluate_once(cfg, state, now + 600, mcp_fn=mcp)
+            attempts = (home / "attempts").read_text().splitlines()
+            self.assertEqual(attempts, [attempts[0]] * 2)
+            self.assertEqual(len(deliveries), 2)
+            self.assertEqual(first["alerts_sent"] + second["alerts_sent"] + third["alerts_sent"], [])
+            self.assertEqual({r["key"]: r["home"] for r in third["routed_findings"]}, {
+                "waiting_no_checkin:local": str(home),
+                "waiting_no_checkin:remote": "/srv/main",
+            })
+            self.assertTrue(all("receipt" not in r for r in third["routed_findings"]))
+            self.assertIn("Owning home: local", (home / attempts[0]).read_text())
+            self.assertIn("Card: Local https://tracker.example.invalid/browse/Local", (home / attempts[0]).read_text())
 
     def test_detects_native_gap_orphans_stalled_workers_hidden_requests_and_decisions(self):
         now = 1_796_084_000.0
