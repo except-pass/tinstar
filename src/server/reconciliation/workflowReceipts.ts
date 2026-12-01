@@ -33,7 +33,7 @@ type JiraWorkOutcome = {
 } | { outcome: 'saved'; card_id: string; message?: string }
 export interface DecisionToolReceiptState {
   signature: string
-  card_id: string
+  owner: string | null
   when: string
   remaining_open?: string[]
   edit_dispatched?: boolean

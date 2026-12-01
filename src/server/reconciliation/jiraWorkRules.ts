@@ -12,8 +12,8 @@ type Verb = typeof jiraVerbs[number]
 const work: JiraStatus[] = ['To Do', 'Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release', 'Verify in Prod']
 const active: JiraStatus[] = [...work, 'Decision', 'Waiting For']
 const nonterminal: JiraStatus[] = ['Backlog', ...active]
-const decisionExits = ['To Do', 'Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release'] as const
-const waitExits = [...decisionExits, 'Decision'] as const
+const decisionExits = ['Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release'] as const
+const waitExits = ['To Do', ...decisionExits, 'Decision'] as const
 const dispositionVerbs = ['Park', 'Cancel', 'Stop and Requeue'] as const
 const interruptVerbs = ['Answer Decision', 'Resolve Wait'] as const
 const recovery = ['To Do', 'Queued'] as const
@@ -49,6 +49,7 @@ export const jiraTransitions: Record<Verb, [from: JiraStatus[], to: readonly Jir
 
 const prose = z.string().trim().min(1)
 const multiline = prose.transform(value => value.replace(/\r\n?/g, '\n'))
+const verbatimAnswer = z.string().refine(value => value.trim().length > 0, 'Enter an answer')
 const singleLine = prose.regex(/^[^\r\n]+$/, 'Use one line')
 const nativeId = z.string().regex(/^[1-9]\d*$/)
 const jiraKey = z.string().regex(/^[A-Z][A-Z0-9_]*-[1-9]\d*$/)
@@ -60,7 +61,7 @@ const question = z.object({
   question: multiline,
   options: z.array(multiline).optional(),
   recommendation: multiline.optional(),
-  answer: multiline.optional(),
+  answer: verbatimAnswer.optional(),
 }).strict()
 export type JiraDecision = z.infer<typeof question>
 const externalBlocker = z.object({
@@ -107,14 +108,12 @@ export const jiraLinkSchema = z.object({
   direction: z.enum(['outward', 'inward']).optional(), link_id: nativeId.optional(),
 }).strict()
 
-export const nextDecisionSchema = z.object({
-  exclude_card_ids: z.array(jiraWorkIdSchema).max(100).optional(),
-}).strict()
+export const nextDecisionSchema = z.object({}).strict()
 export const answerDecisionToolSchema = z.object({
   card_id: jiraWorkIdSchema,
   operation_id: operation,
   question_id: decisionId,
-  answer: multiline,
+  answer: verbatimAnswer,
   chosen_option: multiline.optional(),
 }).strict()
 export const returnToMateSchema = z.object({
@@ -127,21 +126,20 @@ export type JiraCreate = z.infer<typeof jiraCreateSchema>
 export type JiraEdit = z.infer<typeof jiraEditSchema>
 export type JiraTransition = z.infer<typeof jiraTransitionSchema>
 export type JiraLink = z.infer<typeof jiraLinkSchema>
-export type NextDecisionInput = z.infer<typeof nextDecisionSchema>
 export type AnswerDecisionToolInput = z.infer<typeof answerDecisionToolSchema>
 export type ReturnToMateInput = z.infer<typeof returnToMateSchema>
 export class JiraWorkInputError extends Error {}
 
 const answeredState = 'Answered(?:(?:\\s|:|-|,|\\()[^\\]\\n]*)?'
 const header = new RegExp(`^(D[1-9]\\d*) \\[(Open|${answeredState})\\]: (.*)$`)
-const decisionBlockSplit = new RegExp(`\\n(?=D[1-9]\\d* \\[(?:Open|${answeredState})\\]:)`)
+const decisionBlockSplit = new RegExp(`\\n(?:[ \t]{0,3}\\r?\\n)*(?=D[1-9]\\d* \\[(?:Open|${answeredState})\\]:)`)
 export const decisionHeadingPattern = new RegExp(`^(D[1-9]\\d*) \\[(?:Open|${answeredState})\\]: `, 'gm')
 
 function decisionBlocks(text: string) {
   if (!text.trim()) return []
-  return text.trimEnd().replace(/\r\n/g, '\n').split(decisionBlockSplit).map(block => {
-    const [first = '', ...lines] = block.trimEnd().split('\n')
-    const match = header.exec(first)
+  return text.split(decisionBlockSplit).map(block => {
+    const [first = '', ...lines] = block.replace(/(?:\n[ \t]{0,3}\r?)+$/, '').split('\n')
+    const match = header.exec(first.replace(/\r$/, ''))
     if (!match) throw new JiraWorkInputError('Decision Questions must use D1 [Open]: … headers and indented options or answers.')
     const [, id, state = '', prompt] = match
     const isAnswered = state.startsWith('Answered')
@@ -163,13 +161,13 @@ function decisionBlocks(text: string) {
     }
     let questionText = current.value
     for (const line of lines) {
-      const field = /^  (Option|Recommendation|Answer): (.*)$/.exec(line)
+      const field = /^  (Option|Recommendation|Answer): ([^\n]*)$/.exec(line)
       if (field) {
         if (current.kind === 'question') questionText = current.value
         flush()
         const kind = field[1] === 'Option' ? 'option' : field[1] === 'Recommendation' ? 'recommendation' : 'answer'
-        current = { kind, value: field[2] ?? '' }
-      } else if (line.startsWith('    ')) current.value += '\n' + line.slice(4)
+        current = { kind, value: kind === 'answer' ? field[2] ?? '' : (field[2] ?? '').replace(/\r$/, '') }
+      } else if (line.startsWith('    ')) current.value += '\n' + (current.kind === 'answer' ? line.slice(4) : line.slice(4).replace(/\r$/, ''))
       else throw new JiraWorkInputError(`Invalid Decision Questions line in ${id}`)
     }
     if (current.kind === 'question') questionText = current.value
@@ -199,7 +197,7 @@ export function extractDecisionRecommendation(item: Pick<JiraDecision, 'question
 
 export function readJiraDecisions(text: string): JiraDecision[] {
   // Blank separator lines are optional. Continuations within a value are indented.
-  const decisions = decisionBlocks(text.replace(/\r\n/g, '\n').replace(/\n\n+(?=D[1-9]\d* \[)/g, '\n'))
+  const decisions = decisionBlocks(text)
   if (new Set(decisions.map(item => item.id)).size !== decisions.length) throw new JiraWorkInputError('Duplicate Decision question IDs')
   return decisions
 }
@@ -210,7 +208,7 @@ export function formatJiraDecisions(items: JiraDecision[]) {
     `${item.id} [${item.answer ? 'Answered' : 'Open'}]: ${multiline(item.question)}`,
     ...(item.options ?? []).map(option => `  Option: ${multiline(option)}`),
     ...(item.recommendation ? [`  Recommendation: ${multiline(item.recommendation)}`] : []),
-    ...(item.answer ? [`  Answer: ${multiline(item.answer)}`] : []),
+    ...(item.answer ? [`  Answer: ${item.answer.replace(/\n/g, '\n    ')}`] : []),
   ].join('\n')).join('\n\n')
 }
 
@@ -247,7 +245,7 @@ export function checkJiraTransition(current: State, input: JiraTransition) {
   if (current.blocker && work.includes(to) && to !== 'To Do') {
     throw new JiraWorkInputError('Clear the primary blocker before resuming work')
   }
-  if (['Queue', 'Fast-track', 'Start'].includes(input.verb) && !current.instructionText.trim()) {
+  if ((to === 'Queued' || to === 'In Progress') && !current.instructionText.trim()) {
     throw new JiraWorkInputError('Queue and Start require instructions and a clear success condition')
   }
   if ((['In Progress', 'Ready for Review', 'Waiting for Prod Release', 'Verify in Prod'].includes(to) || ['Accept Final', 'Verify Passed', 'Complete Directly', 'Resolve Wait'].includes(input.verb)) && !input.evidence) {

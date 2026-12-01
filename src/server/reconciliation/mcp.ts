@@ -152,9 +152,7 @@ export class ReconciliationMcp {
     const getSchema = jira ? jiraGetSchema : getWorkSchema
     const updateSchema = jira ? z.discriminatedUnion('kind', [
       jiraEditSchema,
-      ...updateWorkSchema.options.map(option => option.extend({
-        card_id: option.shape.kind.value === 'answer_decision' ? jiraWorkIdSchema : sharedCardId,
-      })),
+      ...updateWorkSchema.options.map(option => option.extend({ card_id: sharedCardId })),
     ]) : updateWorkSchema
     const [handoffCard, handoffReference] = submitHandoffSchema.shape.target.options
     const handoffSchema = jira ? submitHandoffSchema.extend({
@@ -285,24 +283,6 @@ export class ReconciliationMcp {
     }
     catalog.registerTool('update_work', { description: (jira ? 'For native Jira use kind:jira_edit with an exact ticket ID and operation_id. Edit description, Owner or Assignee (assignable Jira display name), add D1-style questions, answer them by ID, set or clear one typed external blocker, set next_check_in (YYYY-MM-DD, today or later) while in Waiting For, or append a note. Use transition_work for status and link_work for Jira links. ' : '') + 'Shared workflow operation: submit_for_review requires deployed SHA/receipt, canonical PR/card links, live proof and scope; accept_review/request_review_changes explicitly record owner feedback. Review retries reconcile durable receipts and preserve feedback. Other operations: close_worker explicitly removes one exact First Mate home/task/spawn declaration with done/failed/absent/cancelled disposition and evidence, preserving siblings and card status; release_wait adds awaited PR URLs to a Waiting for Prod Release card without converting it to generic Waiting For. edit ordinary properties/brief/acceptance or note; assign/handoff; evidence-backed checkpoint (provisional or owner-confirmed); wait requires type (Actor/Event/Work), id, dependency, unblocks_when, follow_up_by and future next_check_in and rejects worker pickup, queue position and a check-in date alone. Supply replace_wait with the exact current entry to replace; withdraw_decision retires an exact open card-native request_id with a reason. supersede_decision also records replacement {request_id,question,requested_from,options?} with a fresh ID in the same audit note; request/answer a specific decision with declared next owner/status (source_request binds an exact First Mate home/task/id/kind; its answer is delivered through the existing receipt bridge and remains pending until acknowledgment plus source closure); complete/park with supported disposition. In Progress requires worker evidence, other asks/history survive. Returns exact saved fields and partial results. Retry identical operation_id/input; no scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: updateSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async (input: UpdateWorkInput | JiraEdit) => {
       if (input.kind === 'jira_edit') return result(jiraWorkReadback(await jira?.edit(input, actor) ?? { outcome: 'not-saved', code: 'unavailable' }))
-      if (input.kind === 'answer_decision' && jira?.owns(input.card_id)) {
-        return result(jiraWorkReadback(await cardCall(input, async clean => {
-          if (clean.next.status !== 'Queued') {
-            return { outcome: 'not-saved', code: 'invalid-work', operation_id: clean.operation_id, card_id: clean.card_id, message: 'Configured Jira work cards move from Decision to Queued with the same Owner' }
-          }
-          const parsed = answerDecisionToolSchema.safeParse({
-            card_id: clean.card_id,
-            operation_id: clean.operation_id,
-            question_id: clean.request_id,
-            answer: clean.answer,
-            ...(clean.option_id ? { chosen_option: clean.option_id } : {}),
-          })
-          if (!parsed.success) {
-            return { outcome: 'not-saved', code: 'invalid-work', operation_id: clean.operation_id, card_id: clean.card_id, message: parsed.error.issues.map(issue => issue.message).join('; ') }
-          }
-          return jira.answerDecision(parsed.data, actor, decisionWriteOptions)
-        })))
-      }
       return result(await cardCall(input, async clean => await this.readers.updateWork?.(clean, actor)) ?? { outcome: 'not-saved', code: 'unavailable' })
     }, jira ? { branch: 'jira_edit', fields: Object.keys(jiraEditSchema.shape) }
       : { branch: 'wait', fields: ['card_id', 'operation_id', ...Object.keys(waitSchema.shape), 'replace_wait'] })
@@ -317,9 +297,9 @@ export class ReconciliationMcp {
         inputSchema: jiraLinkSchema, annotations: { ...writeAnnotations, destructiveHint: true },
       }, async input => result(jiraWorkReadback(await jira.link(input, actor))))
       catalog.registerTool('next_decision', {
-        description: 'Return the next card in Decision status on the configured Jira work board with its open D-questions, options, recommendation, and card link. No UI window or prepared packet required. Optionally pass exclude_card_ids to skip already-inspected cards without answering them.',
+        description: 'Return the next card in Decision status on the configured Jira work board with its open D-questions, options, recommendation, and card link. Cards without readable open questions include a flag and can be returned. No UI window or prepared packet required.',
         inputSchema: nextDecisionSchema, annotations: readAnnotations,
-      }, async input => result(await jira.nextDecision(input)))
+      }, async () => result(await jira.nextDecision()))
       catalog.registerTool('answer_decision', {
         description: 'Record the owner answer and optional chosen option for one D-question on a Decision card, log the audit entry, move the card from Decision to Queued with the same Owner once all D-questions are answered, and notify the owning agent. Retry with the same operation_id for idempotency.',
         inputSchema: answerDecisionToolSchema, annotations: { ...writeAnnotations, destructiveHint: false },

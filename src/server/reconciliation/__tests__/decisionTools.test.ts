@@ -82,7 +82,7 @@ async function createDecisionFixture() {
   const issues = new Map<string, FixtureIssue>()
   const history = new Map<string, Array<{ id: string; created: string; author: { accountId: string }; items: unknown[] }>>()
   const requests: Array<{ method: string; path: string; body?: any }> = []
-  const controls = { dropAfterPut: false, dropBeforeComment: false, staleSearchIds: new Set<string>() }
+  const controls = { dropBeforePut: false, dropBeforeTransition: false, changedOwner: false, dropAfterPut: false, dropBeforeComment: false, staleSearchIds: new Set<string>() }
   let nextCommentId = 1
 
   const now = () => new Date().toISOString()
@@ -127,6 +127,14 @@ async function createDecisionFixture() {
         .filter(issue => issue.fields.project.id === config.projectId &&
           (!wantedStatus || issue.fields.status.name === wantedStatus || controls.staleSearchIds.has(issue.id)))
         .sort((a, b) => Number(a.id) - Number(b.id))
+      if (wantedStatus === 'Decision' && body.fields?.length === 1 && body.fields[0] === 'id') {
+        const start = Number(body.nextPageToken ?? 0)
+        const end = start + 2
+        return response({
+          issues: list.slice(start, end).map(({ id }) => ({ id })),
+          ...(end < list.length ? { isLast: false, nextPageToken: String(end) } : { isLast: true }),
+        })
+      }
       return response({ issues: list.map(issue => ({ ...issue, fields: { ...issue.fields, issuelinks: [] } })), isLast: true })
     }
 
@@ -141,6 +149,10 @@ async function createDecisionFixture() {
       return response({ ...issue, fields: { ...issue.fields, issuelinks: [] }, properties: {} })
     }
     if (!part && method === 'PUT') {
+      if (controls.dropBeforePut) {
+        controls.dropBeforePut = false
+        throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } })
+      }
       const priorDecisions = issue.fields[config.fields.decisions]
       for (const [k, v] of Object.entries(body.fields ?? {})) issue.fields[k] = v
       if (Object.hasOwn(body.fields ?? {}, config.fields.decisions)) {
@@ -162,6 +174,11 @@ async function createDecisionFixture() {
     }
     if (part === 'transitions' && method === 'GET') return response({ transitions })
     if (part === 'transitions' && method === 'POST') {
+      if (controls.dropBeforeTransition) {
+        controls.dropBeforeTransition = false
+        throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } })
+      }
+      if (controls.changedOwner) issue.fields[config.fields.owner] = { value: 'New owner' }
       const chosen = transitions.find(t => t.id === body.transition.id)
       if (!chosen) return response({}, 400)
       const from = issue.fields.status.name
@@ -238,9 +255,8 @@ async function createDecisionFixture() {
   return { root, issues, make, appendHistory, requests, controls, connect }
 }
 
-it('selects Decision cards regardless of Owner/tags, drops satisfied asks, flags anomalies, and exposes tunnel catalog', async () => {
+it('serves Decision cards by live status, flags missing questions, and exposes the tunnel catalog', async () => {
   const f = await createDecisionFixture()
-  // Card 1: already satisfied in Decision (should be skipped & flagged)
   f.issues.set('60001', f.make('60001', 'WORK-1', {
     [config.fields.owner]: { value: 'Avery' },
     [config.fields.decisions]: jiraText('D1 [Answered]: Already answered?\n  Answer: Yes'),
@@ -273,45 +289,38 @@ it('selects Decision cards regardless of Owner/tags, drops satisfied asks, flags
   }))
 
   const { call, readBridge } = await f.connect()
-  const first = await call('next_decision')
-  expect(first).toMatchObject({
+  const callsBefore = f.requests.length
+  for (const [id, flag] of [['60001', 'already-satisfied'], ['60002', 'no-questions'], ['60003', 'unreadable-questions']]) {
+    expect(await call('next_decision')).toMatchObject({
+      outcome: 'available', card: { card_id: cardId(id!) }, open_questions: [], flag,
+    })
+    if (id === '60001') {
+      expect(f.requests.slice(callsBefore).map(({ method, path }) => [method, path])).toEqual([
+        ['POST', 'search/jql'], ['GET', 'issue/60001'],
+      ])
+    }
+    f.controls.staleSearchIds.add(id!)
+    f.issues.get(id!)!.fields.status = { name: 'Queued' }
+  }
+  expect(await call('next_decision')).toMatchObject({
     outcome: 'available',
     card: {
-      card_id: cardId('60004'),
-      key: 'WORK-4',
-      status: 'Decision',
-      owner: 'Clawson',
+      card_id: cardId('60004'), key: 'WORK-4', status: 'Decision', owner: 'Clawson',
       url: 'https://sample.atlassian.net/browse/WORK-4',
     },
     open_questions: [{
-      id: 'D1',
-      question: 'Choose rollout mode?',
-      options: ['Canary first', 'Full deploy'],
-      recommendation: 'Canary first',
+      id: 'D1', question: 'Choose rollout mode?', options: ['Canary first', 'Full deploy'], recommendation: 'Canary first',
     }],
-    answered_question_ids: [],
-    total_decision_cards: 5,
-    remaining_open_cards: 2,
   })
-  expect(first.flagged_cards).toEqual(expect.arrayContaining([
-    expect.objectContaining({ card_id: cardId('60001'), flag: 'already-satisfied' }),
-    expect.objectContaining({ card_id: cardId('60002'), flag: 'no-questions' }),
-    expect.objectContaining({ card_id: cardId('60003'), flag: 'unreadable-questions' }),
-  ]))
-
-  const second = await call('next_decision', { exclude_card_ids: [cardId('60004')] })
-  expect(second).toMatchObject({
+  f.issues.get('60004')!.fields.status = { name: 'Queued' }
+  expect(await call('next_decision')).toMatchObject({
     outcome: 'available',
-    card: { card_id: cardId('60005'), key: 'WORK-5', owner: null },
-    open_questions: [{
-      id: 'D1',
-      recommendation: 'Remove (recommended)',
-    }],
-    remaining_open_cards: 1,
+    card: { card_id: cardId('60005'), owner: null },
+    open_questions: [{ id: 'D1', recommendation: 'Remove (recommended)' }],
   })
-
-  const empty = await call('next_decision', { exclude_card_ids: [cardId('60004'), cardId('60005')] })
-  expect(empty).toMatchObject({ outcome: 'empty', card: null, open_questions: [], remaining_open_cards: 0 })
+  f.issues.get('60005')!.fields.status = { name: 'Queued' }
+  expect(await call('next_decision')).toMatchObject({ outcome: 'empty', card: null, open_questions: [] })
+  f.issues.get('60004')!.fields.status = { name: 'Decision' }
 
   // Verify the tunnel facade exposes the approved Jira tool catalog cleanly
   const { port } = await readBridge()
@@ -351,12 +360,13 @@ it('handles answer_decision single/cancel path, audit, Queued move, coordinator 
   const bridge = await readBridge()
 
   const opId = 'answer-cancel-1'
+  const answer = '  Cancel the rollout and clean up temporary state.  \r\n\tKeep the report.\n\n'
   const answered = await call('answer_decision', {
     card_id: cardId('60010'),
     operation_id: opId,
     question_id: 'D1',
     chosen_option: 'Cancel',
-    answer: 'Cancel the rollout and clean up temporary state.',
+    answer,
   })
   expect(answered).toMatchObject({
     outcome: 'saved',
@@ -367,7 +377,7 @@ it('handles answer_decision single/cancel path, audit, Queued move, coordinator 
     card: {
       status: 'Queued',
       owner: 'Avery',
-      decision_questions: [{ id: 'D1', answer: 'Option: Cancel\nCancel the rollout and clean up temporary state.' }],
+      decision_questions: [{ id: 'D1', answer }],
     },
   })
 
@@ -381,7 +391,7 @@ it('handles answer_decision single/cancel path, audit, Queued move, coordinator 
       operation_id: opId,
       question_id: 'D1',
       chosen_option: 'Cancel',
-      answer: 'Cancel the rollout and clean up temporary state.',
+      answer,
       moved_to_queued: true,
       owner: 'Avery',
     },
@@ -411,7 +421,7 @@ it('handles answer_decision single/cancel path, audit, Queued move, coordinator 
     operation_id: opId,
     question_id: 'D1',
     chosen_option: 'Cancel',
-    answer: 'Cancel the rollout and clean up temporary state.',
+    answer,
   })
   expect(retry).toMatchObject({ outcome: 'saved', code: 'already-saved', card: { status: 'In Progress' } })
   expect(f.requests.filter(r => r.method !== 'GET' && r.path !== 'search/jql')).toHaveLength(writesBefore)
@@ -454,7 +464,6 @@ it('supports multi-question cards and variant answered headers without premature
   expect(next1).toMatchObject({
     outcome: 'available',
     card: { key: 'WORK-20' },
-    answered_question_ids: ['D1'],
     open_questions: [
       { id: 'D2', question: 'Second question?', options: ['East', 'West'] },
       { id: 'D3', question: 'Third question?', options: [] },
@@ -482,7 +491,6 @@ it('supports multi-question cards and variant answered headers without premature
   const next2 = await call('next_decision')
   expect(next2).toMatchObject({
     outcome: 'available',
-    answered_question_ids: ['D1', 'D2'],
     open_questions: [{ id: 'D3', question: 'Third question?' }],
   })
 
@@ -527,29 +535,6 @@ it('supports multi-question cards and variant answered headers without premature
     card: { decision_questions: [{ id: 'D1', answer: 'A, 01 Dec 02:34Z' }, { id: 'D2', answer: 'X' }] },
   })
 
-  // Verify update_work answer_decision accepts configured work-board IDs (not 10638)
-  expect(await call('update_work', {
-    kind: 'answer_decision',
-    card_id: cardId('60021'),
-    operation_id: 'update-work-non-pilot-todo',
-    request_id: 'D2',
-    answer: 'X',
-    next: { owner: 'Taylor', status: 'Todo' },
-  })).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
-
-  f.issues.set('60022', f.make('60022', 'WORK-22', {
-    [config.fields.owner]: { value: 'Taylor' },
-    [config.fields.decisions]: jiraText('D1 [Open]: Confirm?\n  Option: Yes'),
-  }))
-  expect(await call('update_work', {
-    kind: 'answer_decision',
-    card_id: cardId('60022'),
-    operation_id: 'update-work-non-pilot',
-    request_id: 'D1',
-    option_id: 'Yes',
-    answer: 'Approved.',
-    next: { owner: 'Taylor', status: 'Queued' },
-  })).toMatchObject({ outcome: 'saved', card: { status: 'Queued', owner: 'Taylor' } })
 }, 15_000)
 
 it('recovers cleanly from interrupted PUT or transition during answer_decision without duplicating writes', async () => {
@@ -562,6 +547,10 @@ it('recovers cleanly from interrupted PUT or transition during answer_decision w
   const { call, readBridge } = await f.connect('Decision client')
   const bridge = await readBridge()
 
+  const input = { card_id: cardId('60030'), operation_id: 'recover-op', question_id: 'D1', answer: 'Approved.' }
+  f.controls.dropBeforePut = true
+  expect(await call('answer_decision', input)).toMatchObject({ outcome: 'not-saved' })
+
   // Drop connection right after PUT succeeds
   f.controls.dropAfterPut = true
   const afterPut = await call('answer_decision', {
@@ -571,6 +560,10 @@ it('recovers cleanly from interrupted PUT or transition during answer_decision w
     answer: 'Approved.',
   })
   expect(afterPut).toMatchObject({ outcome: 'partially-saved', code: 'unconfirmed' })
+  expect(f.issues.get('60030')!.fields.status.name).toBe('Decision')
+
+  f.controls.dropBeforeTransition = true
+  expect(await call('answer_decision', input)).toMatchObject({ outcome: 'partially-saved' })
   expect(f.issues.get('60030')!.fields.status.name).toBe('Decision')
 
   // Drop connection right before comment POST after transition succeeds on retry
@@ -661,4 +654,46 @@ it('returns misfiled Decision cards to Queued for the same Owner via return_to_m
     reason: 'Needs benchmark evidence from the owning agent before decision.',
   })).toMatchObject({ outcome: 'saved', code: 'already-saved', card: { status: 'Queued', owner: 'Avery' } })
   expect(f.requests.filter(r => r.method !== 'GET' && r.path !== 'search/jql')).toHaveLength(writesBefore)
+})
+
+it('preserves an empty Owner on both decision write paths', async () => {
+  const f = await createDecisionFixture()
+  f.issues.set('60050', f.make('60050', 'WORK-50', {
+    [config.fields.decisions]: jiraText('D1 [Open]: Approve?'),
+  }))
+  const misfiled = f.make('60051', 'WORK-51')
+  delete misfiled.fields[config.fields.decisions]
+  f.issues.set('60051', misfiled)
+  const { call } = await f.connect()
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id: cardId('60050'), operation_id: 'decision-tool:answer:shared', name: 'Updated title',
+  })).toMatchObject({ outcome: 'saved' })
+  expect(await call('answer_decision', {
+    card_id: cardId('60050'), operation_id: 'shared', question_id: 'D1', answer: 'Approved.',
+  })).toMatchObject({ outcome: 'saved', card: { status: 'Queued', owner: null } })
+  const input = { card_id: cardId('60051'), operation_id: 'shared', reason: 'No decision needed.' }
+  f.controls.dropBeforeTransition = true
+  expect(await call('return_to_mate', input)).toMatchObject({ outcome: 'not-saved' })
+  expect(await call('return_to_mate', input)).toMatchObject({ outcome: 'saved', card: { status: 'Queued', owner: null } })
+})
+
+it.each(['answer_decision', 'return_to_mate'])('rejects confirmation when Jira changes Owner during %s', async tool => {
+  const f = await createDecisionFixture()
+  f.issues.set('60060', f.make('60060', 'WORK-60', {
+    [config.fields.owner]: { value: 'Avery' },
+    [config.fields.decisions]: jiraText('D1 [Open]: Approve?'),
+  }))
+  const { call, sources, readBridge } = await f.connect()
+  f.controls.changedOwner = true
+  const input = {
+    card_id: cardId('60060'), operation_id: 'changed-owner',
+    ...(tool === 'answer_decision' ? { question_id: 'D1', answer: 'Approved.' } : { reason: 'No decision needed.' }),
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(await call(tool, input)).toMatchObject({ outcome: 'partially-saved', code: 'unconfirmed' })
+  }
+  expect(f.requests.filter(r => r.method === 'POST' && r.path.endsWith('/transitions'))).toHaveLength(1)
+  expect(f.issues.get('60060')!.comments).toHaveLength(0)
+  expect(sources.leases.events().filter(row => ['decision-answered', 'decision-returned'].includes(row.type))).toHaveLength(0)
+  expect(await (await readBridge()).pending()).toEqual([])
 })
