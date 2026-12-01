@@ -51,10 +51,11 @@ function redactUrlParameters(component: string | undefined, separator: '?' | '#'
     let nested: string
     try { nested = decodeURIComponent(value.slice(assignment + 1).replace(/\+/g, ' ')) }
     catch { return [value] }
-    if (!/^https?:\/\/\S+$/i.test(nested) || !URL.canParse(nested)) return [value]
+    const parsed = URL.parse(nested)
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return [value]
     if (depth >= 8) return []
-    const redacted = redactUrl(nested, depth + 1)
-    return [redacted === nested ? value : value.slice(0, assignment + 1) + encodeURIComponent(redacted)]
+    const redacted = redactUrl(parsed.href, depth + 1)
+    return [redacted === parsed.href ? value : value.slice(0, assignment + 1) + encodeURIComponent(redacted)]
   })
   return values.length ? separator + values.join('&') : ''
 }
