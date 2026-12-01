@@ -81,6 +81,12 @@ Next check-in holds the Jira due date in its date-only `start` field, or is null
 when no due date is set. Last touched by is null. In Decision, search can also
 return `Decision Questions` with the
 [current request text](reconciliation-queue.md#source-limits-and-prerequisites).
+If Jira history cannot verify the current Decision cycle, the card remains
+visible and this property includes known open questions and a verification
+warning. A missing or unreadable Decision Questions field is reported in
+`Decisions Error`. If a direct issue check during history enrichment confirms
+the ticket is missing or has moved out of the configured project, Tin Star
+removes it from the results.
 Use exact `get_work` for the ticket's Decision field, including recorded
 answers, in `decision_text` and, when parsing succeeds, `decision_questions`.
 Readback can show Jira link destinations alongside their labels. Tin Star
@@ -89,8 +95,9 @@ HTTP(S) redirect URLs, and uses the canonical field text when link expansion
 would invalidate the Decision structure.
 
 Require fresh, complete `coverage.intentions` before pickup. The verdict
-includes the configured work sources. An unread Jira result page, incomplete
-issue record, or unverified Decision history can prevent complete coverage.
+includes the configured work sources. An unread Jira result page or incomplete
+issue record can prevent complete coverage. Card-level Decision verification
+warnings leave complete, fresh Jira census coverage intact.
 
 <a id="jira-check-in-edits"></a>
 

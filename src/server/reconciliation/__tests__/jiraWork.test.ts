@@ -141,7 +141,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
-  const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
+  const decisionHistory = { moveOnForbidden: '', deleteBeforeHistory: '', deleteOnForbidden: '', deleteAfterHistory: '',
+    timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
+  let pendingScopeTimeout = ''
+  const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   const issues = new Map<string, { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }>()
   const links = new Map<string, { type: typeof types[number]; inwardIssue: string; outwardIssue: string }>()
   const attachments = new Map<string, unknown>()
@@ -266,7 +269,20 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     if (!issue) return response({}, 404)
     const part = match[2]
     if (part === 'changelog' && method === 'GET') {
+      if (decisionHistory.moveOnForbidden === issue.id) {
+        issue.fields.project = { id: '10002' }
+        return response({}, 403)
+      }
+      if (decisionHistory.deleteOnForbidden === issue.id) {
+        issues.delete(issue.id)
+        return response({}, 403)
+      }
+      if (decisionHistory.timeoutAfterForbidden === issue.id) {
+        pendingScopeTimeout = issue.id
+        return response({}, 403)
+      }
       if (controls.decisionHistoryUnavailable) return response({}, 503)
+      if (controls.decisionHistoryForbidden) return response({}, 403)
       if (controls.slowDecisionHistory === issue.id && init?.signal) {
         const signal = init.signal
         await new Promise<never>((_, reject) => {
@@ -285,14 +301,28 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       if (controls.moveAfterHistoryHead === issue.id && startAt === 0 && maxResults === 1) {
         issue.fields.project = { id: '10002' }
       }
-      return response({ startAt, total: entries.length, values: entries.slice(startAt, startAt + maxResults) })
+      const total = startAt === 0 && maxResults === 100 ? decisionHistory.firstPageTotal ?? entries.length : entries.length
+      if (decisionHistory.deleteAfterHistory === issue.id) issues.delete(issue.id)
+      return response({ startAt, total, values: entries.slice(startAt, startAt + maxResults) })
     }
     if (!part && method === 'GET') {
       if (controls.loseDecisionConfirmation && issue.comments.length) {
         controls.loseDecisionConfirmation = false
         return response({}, 503)
       }
-      if (url.searchParams.get('fields') === 'project') return response({ id: issue.id, key: issue.key, fields: { project: issue.fields.project } })
+      if (url.searchParams.get('fields') === 'project') {
+        if (decisionHistory.deleteBeforeHistory === issue.id) {
+          issues.delete(issue.id)
+          return response({}, 404)
+        }
+        if (pendingScopeTimeout === issue.id && init?.signal) {
+          pendingScopeTimeout = ''
+          const signal = init.signal
+          signal.throwIfAborted()
+          await new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+        }
+        return response({ id: issue.id, key: issue.key, fields: { project: issue.fields.project } })
+      }
       const issuelinks = [...links].filter(([, link]) => [link.inwardIssue, link.outwardIssue].includes(issue.id)).map(([id, link]) => {
         const inward = issue.id === link.outwardIssue
         const target = issues.get(inward ? link.inwardIssue : link.outwardIssue)!
@@ -431,7 +461,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     return { client, call, sources }
   }
   const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
-  return { root, connect, make, requests, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access,
+  return { root, connect, make, requests, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory,
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
 
@@ -925,11 +955,11 @@ it.each([
     const owner = new IncomingMessage(new Socket())
     reopened.sources.authorizePulls = async request => request === owner
     expect(await reopened.sources.queue(owner, undefined, true, 'read', 'full')).toMatchObject({
-      needsWill: pendingVerification, coverage: { intentions: { coverage: 'partial' } },
+      needsWill: pendingVerification, coverage: { intentions: { coverage: 'complete', status: 'fresh' } },
     })
     expect(await reopened.call('search_work', { statuses: ['Decision'], refresh: true })).toMatchObject({
       records: [{ card: { source: { properties: { 'Decision Questions': { value: verification } } } } }],
-      coverage: { intentions: { coverage: 'partial' } },
+      coverage: { intentions: { coverage: 'complete', status: 'fresh' } },
     })
     f.controls.decisionHistoryUnavailable = false
     const pendingSecond = second + '\nAnswer recorded. Awaiting the Jira transition.'
@@ -1032,7 +1062,7 @@ it('finishes Jira census pages and confirmed-card reads before slow Decision his
   f.controls.slowDecisionHistory = first.id
   const before = f.requests.length
   const search = await call('search_work', { refresh: true })
-  expect(search).toMatchObject({ total: 3, coverage: { intentions: { coverage: 'partial' } } })
+  expect(search).toMatchObject({ total: 3, coverage: { intentions: { coverage: 'complete', status: 'fresh' } } })
   expect(search.records).toEqual(expect.arrayContaining([
     expect.objectContaining({ card: expect.objectContaining({ id: confirmed.card.id }) }),
     expect.objectContaining({ card: expect.objectContaining({ source: expect.objectContaining({
@@ -1085,7 +1115,7 @@ it.each(['search_work', 'get_work'])('discards a moved Jira Decision detected by
   expect((await grouped.get()).data).toEqual([])
 })
 
-it('evicts Jira cards omitted from a complete census despite incomplete Decision history', async () => {
+it.each(['decisionHistoryUnavailable', 'decisionHistoryForbidden', 'changing total', 'overfull history'] as const)('keeps census coverage fresh and reports a per-card warning for %s', async failure => {
   const f = await fixture(config.projectId)
   const { call, sources } = await f.connect()
   const owner = new IncomingMessage(new Socket())
@@ -1097,9 +1127,15 @@ it('evicts Jira cards omitted from a complete census despite incomplete Decision
   for (const issue of [moved, kept]) f.issues.set(issue.id, issue)
   expect((await call('search_work', { refresh: true })).total).toBe(2)
   moved.fields.project = { id: '10002' }
-  f.controls.decisionHistoryUnavailable = true
+  if (failure === 'changing total' || failure === 'overfull history') {
+    const entries = failure === 'changing total' ? 100 : 1
+    for (let index = 0; index < entries; index++) f.appendHistory(kept.id, [])
+    f.decisionHistory.firstPageTotal = failure === 'changing total' ? 101 : 0
+  } else {
+    f.controls[failure] = true
+  }
   const result = await call('search_work', { refresh: true })
-  expect(result).toMatchObject({ total: 1, coverage: { intentions: { status: 'partial', coverage: 'partial' } },
+  expect(result).toMatchObject({ total: 1, coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
     records: [{ card: { source: { url: `${config.url}/browse/WORK-2` } } }] })
   const pending = [expect.objectContaining({ evidence: [{ kind: 'card', url: `${config.url}/browse/WORK-2` }],
     action: expect.stringContaining('Decision history could not be confirmed') })]
@@ -1107,7 +1143,46 @@ it('evicts Jira cards omitted from a complete census despite incomplete Decision
   const queue = await sources.queue(owner, undefined, false, 'read', 'full')
   expect(queue.needsWill).toEqual(pending)
   expect(queue.ownerReady?.repositories.flatMap(group => group.decisions)).toEqual([])
-  expect(queue.ownerReady?.warnings).toContain('WORK-2 · Decision Questions could not be verified.')
+  expect(queue.ownerReady?.warnings).toContain('WORK-2 · Verify the recorded answers and continuation in Jira. Decision history could not be confirmed.')
+})
+
+it('keeps full and scoped census coverage fresh when a Decision scope recheck times out', async () => {
+  const f = await fixture(config.projectId)
+  const { call } = await f.connect()
+  const owner = { [config.fields.owner]: { value: 'Clawson' } }
+  const issue = f.make('61001', 'WORK-1', config.projectId, { ...owner, status: { name: 'Decision' },
+    [config.fields.decisions]: jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.\nD2 [Open]: Continue?') })
+  const other = f.make('61002', 'WORK-2', config.projectId, owner)
+  for (const row of [issue, other]) f.issues.set(row.id, row)
+  f.decisionHistory.timeoutAfterForbidden = issue.id
+
+  for (const scope of [{}, { owner: 'Clawson', statuses: ['Decision', 'Backlog'] }]) {
+    expect(await call('search_work', { ...scope, refresh: true })).toMatchObject({
+      total: 2, coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
+      records: expect.arrayContaining([expect.objectContaining({
+        card: expect.objectContaining({ source: expect.objectContaining({
+          url: `${config.url}/browse/WORK-1`,
+          properties: expect.objectContaining({
+            'Decision Questions': expect.objectContaining({
+              value: 'Continue?\n\nVerify the recorded answers and continuation in Jira. Decision history could not be confirmed.',
+            }),
+          }),
+        }) }),
+      })]),
+    })
+  }
+}, 10_000)
+
+it.each(['moveOnForbidden', 'deleteBeforeHistory', 'deleteOnForbidden', 'deleteAfterHistory'] as const)('excludes an unavailable Decision during history enrichment (%s)', async failure => {
+  const f = await fixture(config.projectId)
+  const { call } = await f.connect()
+  const issue = f.make('61001', 'WORK-1', config.projectId, { status: { name: 'Decision' },
+    [config.fields.decisions]: jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.\nD2 [Open]: Continue?') })
+  f.issues.set(issue.id, issue)
+  expect((await call('search_work', { refresh: true })).total).toBe(1)
+  f.decisionHistory[failure] = issue.id
+  expect(await call('search_work', { refresh: true })).toMatchObject({ total: 0, records: [],
+    coverage: { intentions: { status: 'fresh', coverage: 'complete' } } })
 })
 
 it.each([0, 1, 2])('rechecks project scope after the Answer Decision history head with %s entries', async count => {
@@ -1157,7 +1232,7 @@ it.each([5, 16])('shares the Jira history budget across %s slow cards', async co
   const projected = new Set<string>()
   for (let refresh = 0; refresh < 2; refresh++) {
     const result = await call('search_work', search)
-    expect(result).toMatchObject({ total: count, coverage: { intentions: { coverage: count === 5 ? 'complete' : 'partial' } } })
+    expect(result).toMatchObject({ total: count, coverage: { intentions: { coverage: 'complete', status: 'fresh' } } })
     const verified = result.records.map(({ card }: { card: { source: { properties: Record<string, { value: string }> } } }) =>
       card.source.properties['Decision Questions']?.value).filter((value: string) => value.endsWith('Awaiting the Jira transition.'))
     expect(verified.length).toBeGreaterThanOrEqual(count === 5 ? 5 : 4)
@@ -1184,7 +1259,7 @@ it('rotates the grouped Jira history budget to later Decision cards', async () =
   expect(second.some(key => !first.includes(key))).toBe(true)
 }, 10_000)
 
-it.each(['missing', 'malformed', 'unindented URL'])('reports partial Jira coverage and keeps cards when Decision Questions are %s', async invalid => {
+it.each(['missing', 'malformed', 'unindented URL'])('reports a card-level error and keeps Jira coverage complete when Decision Questions are %s', async invalid => {
   const f = await fixture(config.projectId)
   const { call, sources } = await f.connect('Clawson')
   const owner = new IncomingMessage(new Socket())
@@ -1202,11 +1277,15 @@ it.each(['missing', 'malformed', 'unindented URL'])('reports partial Jira covera
   const browser = await sources.queue(owner, undefined, false, 'read', 'full')
   const mcp = await call('get_work_views', {})
   for (const view of [browser, mcp]) {
-    expect(view.coverage.intentions).toMatchObject({ coverage: 'partial' })
+    expect(view.coverage.intentions).toMatchObject({ coverage: 'complete', status: 'fresh' })
     expect(view.needsWill).toEqual([expect.objectContaining({ action: 'Which sample should we use?' })])
   }
   const search = await call('search_work', { statuses: ['Decision'] })
-  expect(search).toMatchObject({ total: 2, coverage: { intentions: { coverage: 'partial' } } })
+  expect(search).toMatchObject({ total: 2, coverage: { intentions: { coverage: 'complete', status: 'fresh' } } })
+  expect(search.records).toContainEqual(expect.objectContaining({ card: expect.objectContaining({ source: expect.objectContaining({
+    url: `${config.url}/browse/WORK-101`,
+    properties: expect.objectContaining({ 'Decisions Error': expect.objectContaining({ value: invalid === 'missing' ? 'unavailable' : 'unreadable' }) }),
+  }) }) }))
 
   fields[config.fields.decisions] = null
   expect(await call('search_work', { statuses: ['Decision'], refresh: true }))

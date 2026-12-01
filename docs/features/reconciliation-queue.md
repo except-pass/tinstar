@@ -82,7 +82,7 @@ continue to use the operational queue rather than this progressive HTTP display.
 
 ## Source limits and prerequisites
 
-The owner-authorized Desk and authenticated MCP `get_work_views` include native Jira requests. A ticket in Decision contributes its current Decision Questions and recorded options regardless of the Jira Owner. The queue groups the questions by ticket and marks the item for verification in Jira. An answered question remains visible while the ticket is still in Decision and its answer belongs to the current Decision cycle. Jira history distinguishes earlier completed cycles. If that history cannot be verified, the queue shows a verification message and retains any open questions. The [Jira workflow](jira-work.md#answer-decision) covers recording answers and continuing work.
+The owner-authorized Desk and authenticated MCP `get_work_views` include native Jira requests. A ticket in Decision contributes its current Decision Questions and recorded options regardless of the Jira Owner. The queue groups the questions by ticket and marks the item for verification in Jira. An answered question remains visible while the ticket is still in Decision and its answer belongs to the current Decision cycle. Jira history distinguishes earlier completed cycles. See [Jira MCP calls](jira-work.md#mcp-calls) for Decision verification warnings and board coverage, and the [Jira workflow](jira-work.md#answer-decision) for recording answers and continuing work.
 
 A Jira ticket in Waiting For with an Actor blocker targeting Will contributes the blocker condition as its proposed action and requires verification in Jira. When present, `sources[].url` supplies the link for opening the native Jira issue from Desk.
 
