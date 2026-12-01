@@ -34,7 +34,8 @@ full Release body. It also reads component workflow names, conclusions, attempts
 start/update times and direct run links. The newest run per workflow determines
 the activity summary; earlier runs remain available for audit. Operator prose
 outside the generated block never becomes deployment proof. The catalog exposes
-`publishedAt` and the non-draft `targetCommitish` as GitHub Release metadata.
+`github.publishedAt` and `github.targetCommitish` as GitHub Release metadata.
+`targetCommitish` is null for drafts and when GitHub supplies no value.
 See [release state](../../event-publisher/state-publishers.md#release-and-deployment)
 for how the event publisher uses those fields.
 

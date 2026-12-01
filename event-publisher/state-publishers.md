@@ -84,11 +84,11 @@ unless an inventory or catalog conflict makes the state unknown. A higher tag
 supersedes the previous tag. A move or an unconfirmed missing tag invalidates
 the preceding state as soon as the coordinator receives the observation or
 the cached state expires.
-A catalog that reports a higher version or a different SHA for the same
-version disputes the tag and SHA from the inventory. The publisher journals
-the dispute and unknown release state before refreshing an older
-[machine catalog read](../docs/features/releases.md#github-native-source-and-evidence-boundaries)
-that conflicts with the inventory. The dispute survives publisher restarts and
+A [machine catalog read](../docs/features/releases.md#github-native-source-and-evidence-boundaries)
+for the latest tag disputes the inventory when it reports a higher version or
+a different SHA for that tag. The publisher journals the dispute and unknown
+release state before refreshing a conflicting catalog read that predates the
+inventory. The dispute survives publisher restarts and
 keeps the pair ineligible until a nonconflicting catalog row confirms the exact
 tag and SHA with `tagFreshness: 'fresh'`.
 When a writable journal first creates the dispute table, it seeds disputes for
@@ -104,8 +104,11 @@ That run must have completed successfully. The production Release's
 update time and 15 minutes after creation, inclusive. This check correlates
 the Release metadata with the workflow run's SHA and timestamps.
 The journal disqualifies tags with a recorded move, deletion, restoration,
-conflicting workflow SHA, or catalog SHA mismatch. Catalog comparisons cover
-all version tags in the accepted inventory, including tags below the latest.
+conflicting workflow SHA, or catalog SHA mismatch. The publisher records SHA
+mismatches as `tag.workflow.conflict` or `tag.catalog.conflict`. It compares
+catalog rows against all version tags in the accepted inventory, including
+tags below the latest. Clearing an inventory dispute leaves any recorded
+SHA conflict in effect for exact publication.
 Published state expires 120 seconds after the catalog observation.
 Records that pass these checks emit `status: "published"` and
 `publishedRevision`. When a current tag and SHA can be reported but publication
