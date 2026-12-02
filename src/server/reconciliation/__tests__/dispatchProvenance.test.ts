@@ -110,6 +110,11 @@ describe('shared eligible auto-write classification', () => {
     expect(result.report.merges).toEqual([])
     expect(result.plannedWrites).toEqual([])
 
+    task.cardReferences = [{ pageId: a, basis: 'explicit', source: 'task.raw' }]
+    expect(reconcileScene(input, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'conflicting' }))
+    expect(tier(input).conflicts).toMatchObject([{ cardIds: expect.arrayContaining([a, jiraId]) }])
+    task.cardReferences = []
+
     jira.status = 'stale'
     expect(tier(input).unavailable).toMatchObject([{ cardIds: [jiraId] }])
     expect(buildWorkerLinkReport(input).findings).not.toContainEqual(expect.objectContaining({ detector: 'invalid-dispatch-card' }))

@@ -4684,7 +4684,7 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
   expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
 })
 
-it.each(['start-unavailable', 'start-property-408', 'start-property-response-lost', 'start-property-unconfirmed', 'start-property-ignored', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout'])('handles native Start failures and retries after %s', async failure => {
+it.each(['start-unavailable', 'start-property-408', 'start-property-response-lost', 'start-property-unconfirmed', 'start-property-ignored', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout', 'independent-worker'])('handles native Start failures and retries after %s', async failure => {
   const f = await fixture()
   const home = '/fixture/work-crew'
   const snapshotFile = join(f.root, 'work-crew-snapshot.json')
@@ -4697,6 +4697,7 @@ it.each(['start-unavailable', 'start-property-408', 'start-property-response-los
       id: task, kind: 'crewmate', spawn_gen: spawnGen, title: 'Work item',
       current_state: { state: 'working', source: 'pane', observed_at: now, freshness: 'fresh' },
       endpoint: { exists: true, agent_alive: true, status: 'alive', observed_at: now, freshness: 'fresh' },
+      ...(failure === 'independent-worker' ? { backlog: { id: task, body_lines: ['card: none'] } } : {}),
       paths: {},
     }],
     backlog: { present: true, records: [] },
@@ -4716,6 +4717,11 @@ it.each(['start-unavailable', 'start-property-408', 'start-property-response-los
   f.search.rateLimit = failure
   const beforeStart = f.requests.length
   const staged = await call('start_work', startInput)
+  if (failure === 'independent-worker') {
+    expect(staged).toMatchObject({ outcome: 'not-saved', code: 'worker-dispatch-conflict' })
+    expect(f.requests.slice(beforeStart).every(({ method }) => method === 'GET')).toBe(true)
+    return
+  }
   if (failure === 'start-property-ignored') {
     expect(staged).toMatchObject({ outcome: 'partially-saved', saved_fields: [], card: { properties: { Status: { value: 'Queued' } } } })
     expect(f.requests.slice(beforeStart).some(({ method, path }) => method === 'POST' && path.endsWith('/transitions'))).toBe(false)

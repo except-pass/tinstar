@@ -31,6 +31,7 @@ import { jiraWorkIdentity, jiraCreateSchema, JiraWorkInputError, type JiraTransi
 import { JiraWriteError, JiraMappingError, JiraConflictError } from './jira'
 import type { SourceSnapshot } from './index'
 import type { WorkReader, WorkCard } from './workReader'
+import { dispatchCompatibleWithCard, dispatchForTask } from './dispatchProvenance'
 
 const relevant = (card: WorkCard, kind: StartWorkInput['worker']['kind'], nativeJira: boolean) => ({ owner: card.properties.Owner?.value ?? null, status: card.properties.Status?.value ?? null,
   waiting_for: card.properties['Waiting For']?.value ?? null, waiting_for_type: card.properties['Waiting For Type']?.value ?? null, waiting_for_id: card.properties['Waiting For ID']?.value ?? null,
@@ -380,6 +381,12 @@ export class WorkflowOperations {
       const matches = home.observation.data.tasks.filter(task => task.identity.task_id === worker.task_id)
       if (matches.length !== 1 || matches[0]!.identity.spawn_gen !== worker.first_observed_spawn_gen) throw new WorkflowError('worker-untracked', 'Exact home/task/spawn generation is not currently tracked')
       const task = matches[0]!
+      if (card.source?.provider === 'jira' && card.source.synthetic === false) {
+        const backlog = home.observation.data.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
+        if (!dispatchCompatibleWithCard(dispatchForTask(task, backlog), card)) {
+          throw new WorkflowError('worker-dispatch-conflict', 'Coordinator dispatch contradicts this Jira worker attachment')
+        }
+      }
       // Historical status-log verbs and endpoint existence cannot authorize a
       // new start. Use fresh native pane/run-step or Codex turn observations.
       if (!hasCurrentExecution(task, Date.now())) throw new WorkflowError('worker-not-executing', 'Tracked worker has no current execution evidence; owner names, historical reports and waits do not establish execution')

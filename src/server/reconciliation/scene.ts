@@ -12,7 +12,7 @@ import { record, text } from './values'
 import { FIRST_MATE_TASKS, isBlankWorkerLinks, parseWorkerLinks, type WorkerLink } from './workerLinks'
 import { checkInTime, type CheckInIndicator } from '../../shared/checkIn'
 import { workerLifecycleFindings } from './workerLifecycle'
-import { dispatchForTask } from './dispatchProvenance'
+import { dispatchCompatibleWithCard, dispatchForTask } from './dispatchProvenance'
 import { tswCardKey } from './tswIdentity'
 
 type SourceCard = NonNullable<SourceSnapshot['intentions']['data']>['cards'][number]
@@ -293,6 +293,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const historicalDeclaration = ({ card, dispatchSources }: typeof declarations[number]) =>
     card.source.archived || card.source.in_trash || (!dispatchSources && card.source.source?.synthetic !== false && card.expectation === 'outside') ||
     ['done', 'archived', 'canceled'].includes(word(card.source, 'Status')?.toLowerCase() ?? '')
+  const referenceClaims = claims.slice()
   for (const declaration of declarations) {
     const { card, link, dispatchSources } = declaration
     const home = fleet.find(home => home.source.home === link.fm_home)
@@ -321,8 +322,9 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       const id = execution?.id ?? key(identity.fm_home, identity.task_id, identity.spawn_gen)
       const dispatch = execution && dispatchByExecution.get(id)
       const dispatchConflict = nativeJira && !historical && dispatch &&
-        (dispatch.status === 'conflict' || dispatch.status === 'independent' ||
-          dispatch.status === 'card' && dispatch.cardId !== card.id && dispatch.cardId !== tswCardKey(card.source))
+        (!dispatchCompatibleWithCard(dispatch, card.source) || dispatch.status === 'card' &&
+          referenceClaims.some(claim => claim.state !== 'historical' && claim.cardId !== card.id &&
+            claim.identity.fm_home === link.fm_home && claim.identity.task_id === link.task_id))
       const conflict = duplicatePrimary || spawnEvidence || dispatchConflict
       const verification = conflict ? 'conflicting' : available && execution ? 'confirmed' : 'unverified'
       const state = historical ? 'historical' : available && execution ? 'current' : 'last-known'
