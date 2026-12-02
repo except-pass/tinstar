@@ -522,11 +522,11 @@ The inspectable builtin definitions live in `patternDefinitions`:
 
 | Pattern | Required evidence / current behavior |
 |---|---|
-| Active | In Progress plus a fresh verified running or runnable path. Missing evidence stays unknown. |
+| Active | An In Progress card matches if it has a fresh verified running or runnable path or an unfinished verified worker with a [qualifying declared pause](workflow.md#start-contract-and-enforced-rules). Missing evidence stays unknown. |
 | Blocked | Fresh, complete Notion evidence with status Waiting For and a nonempty Waiting For field; worker freshness is not required for that Notion state. An In Progress card with Waiting For and a verified waiting worker or published blocker also matches. Done/Archived never match. Legitimate waiting is not called deadlock. |
 | Unstaffed | A [per-card execution-gap finding](reconciliation-floor.md#reconciled-scene-s2) with fresh, complete work and home observations, verified link evidence, and no verified assigned worker. |
 | Needs my decision | Explicit Notion Will action or structured needs-decision request from a verified worker. Never inferred from prose. |
-| Stalled | In Progress with assigned verified workers and complete fresh running, runnable and resolver zeros; unknown coverage stays unavailable. Done/Archived, explicit Waiting For or a positive running/runnable/resolver path rules it out. |
+| Stalled | In Progress with assigned verified workers and complete fresh running, runnable and resolver zeros; unknown coverage stays unavailable. Done/Archived, explicit Waiting For, an Active path as defined above, or an active resolver rules it out. |
 | Idle workers | Requires no runnable assignment and distinction from intentional waits/terminal history. Unavailable because assignment availability is unpublished. |
 | State mismatch | Requires lifecycle disagreement after excluding tracked continuations. Unavailable because continuation coverage is unpublished. |
 | Stale | Requires a meaningful-progress timestamp and an inspected threshold. Unavailable because progress time is unpublished; heartbeat/check-in/edit age is not substituted. |
