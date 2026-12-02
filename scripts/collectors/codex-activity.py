@@ -365,22 +365,24 @@ def run(args):
     root = args.sessions_root or config.get('sessions_root') or str(Path(os.environ.get('CODEX_HOME', '~/.codex')).expanduser() / 'sessions')
     now = datetime.now(timezone.utc)
     candidates = session_candidates(Path(root).expanduser(), now)
+
+    def collect_and_publish(entry):
+        try:
+            snapshot = collect(entry['home'], candidates, now, timeout)
+            if entry.get('output'):
+                atomic_write(entry['output'], snapshot)
+            else:
+                print(json.dumps(snapshot, separators=(',', ':')), flush=True)
+            return False
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Do not echo subprocess output, logs or private configuration.
+            print('Codex activity collection failed for home ' + entry['home'] + '; previous snapshot retained', file=sys.stderr)
+            return True
+
     homes = config['homes']
-    failed = False
     with ThreadPoolExecutor(max_workers=max(1, len(homes))) as pool:
-        snapshots = [pool.submit(collect, entry['home'], candidates, now, timeout) for entry in homes]
-        for entry, result in zip(homes, snapshots):
-            try:
-                snapshot = result.result()
-                if entry.get('output'):
-                    atomic_write(entry['output'], snapshot)
-                else:
-                    print(json.dumps(snapshot, separators=(',', ':')))
-            except (OSError, ValueError, subprocess.SubprocessError):
-                # Do not echo subprocess output, logs or private configuration.
-                print('Codex activity collection failed for home ' + entry['home'] + '; previous snapshot retained', file=sys.stderr)
-                failed = True
-    return int(failed)
+        results = list(pool.map(collect_and_publish, homes))
+    return int(any(results))
 
 
 if __name__ == '__main__':

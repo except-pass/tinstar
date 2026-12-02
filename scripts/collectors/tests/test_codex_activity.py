@@ -471,8 +471,8 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual(seen, [expected])
 
         slow = self.home('slow')
-        (slow / 'bin/fm-fleet-snapshot.sh').write_text('#!/bin/sh\nexec sleep 2\n')
-        (slow / 'bin/fm-fleet-snapshot.sh').chmod(0o755)
+        script = slow / 'bin/fm-fleet-snapshot.sh'
+        script.write_text(script.read_text().replace('#!/bin/sh\n', '#!/bin/sh\nsleep 2\n', 1))
         output.write_text('{"previous":true}\n')
         command = [sys.executable, str(SCRIPT), '--state-dir', str(self.root / 'state'),
                    '--sessions-root', str(self.sessions), '--home', str(slow), '--output', str(output),
@@ -500,32 +500,33 @@ class CollectorTests(unittest.TestCase):
                 self.assertIn('snapshot_timeout_seconds' if override is None else '--snapshot-timeout',
                               result.stderr)
 
-    def test_config_publishes_shared_file_and_stdout_in_order(self):
-        output = self.root / 'shared.json'
+    def test_config_publishes_file_and_stdout_while_another_home_is_stalled(self):
+        output = self.root / 'fast.json'
+        stdout = io.StringIO()
         config = self.root / 'config.json'
         config.write_text(json.dumps({'homes': [
-            {'home': 'slow-file', 'output': str(output)},
-            {'home': 'slow-stdout'},
+            {'home': 'slow-file', 'output': str(self.root / 'slow.json')},
             {'home': 'fast-file', 'output': str(output)},
             {'home': 'fast-stdout'},
         ]}))
 
         def fake_run(cmd, env=None, **kwargs):
             home = env['FM_HOME']
-            if home.startswith('slow-'):
-                time.sleep(0.1)
+            if home == 'slow-file':
+                deadline = time.monotonic() + 5
+                while not (output.exists() and stdout.getvalue().endswith('\n')):
+                    self.assertLess(time.monotonic(), deadline, 'Healthy homes did not publish')
+                    time.sleep(0.01)
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=json.dumps({'schema': 'fm-fleet-snapshot.v1', 'fm_home': home, 'tasks': []}))
 
         args = argparse.Namespace(config=str(config), home=None, output=None,
                                   sessions_root=str(self.sessions), snapshot_timeout=None)
-        stdout = io.StringIO()
         with patch.object(collector.subprocess, 'run', side_effect=fake_run), \
              patch.object(collector.sys, 'stdout', stdout):
             self.assertEqual(collector.run(args), 0)
         self.assertEqual(json.loads(output.read_text())['fm_home'], 'fast-file')
-        self.assertEqual([json.loads(line)['fm_home'] for line in stdout.getvalue().splitlines()],
-                         ['slow-stdout', 'fast-stdout'])
+        self.assertEqual(json.loads(stdout.getvalue())['fm_home'], 'fast-stdout')
 
     def test_config_runs_homes_in_parallel_with_one_failing_home(self):
         alpha = str(self.root / 'alpha')
