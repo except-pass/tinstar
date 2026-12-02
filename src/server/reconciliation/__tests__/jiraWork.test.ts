@@ -1,4 +1,3 @@
-import { sourceWriteDispatched } from '../cardLeases'
 import { jiraCardPrefix } from '../../../shared/workIdentity'
 import { selectJiraMergeRequests } from '../ownerReady'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -340,6 +339,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
         return response({}, 503)
       }
       if (url.searchParams.get('fields') === 'project') {
+        if (search.rateLimit === 'start-confirmation-unavailable') return response({}, 503)
         if (search.rateLimit.startsWith('start-project-check-pending:')) {
           const failure = search.rateLimit.split(':')[1]
           search.rateLimit = ''
@@ -438,7 +438,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
       }
       if (part && search.rateLimit === 'transition') return response({}, 429)
       if (part && search.rateLimit === 'start-unavailable') {
-        sourceWriteDispatched()
+        search.rateLimit = 'start-project-check-pending:503'
         return response({}, 503)
       }
       if (part && (controls.refuseTransition || controls.refuseTransitionFor === issue.id)) return response({}, 409)
@@ -450,7 +450,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
           controls.manualDecisionExit ? 'fixture-owner' : undefined, body.historyMetadata)
         issue.fields.status = to
         if (search.rateLimit === 'start-lost-response') {
-          sourceWriteDispatched()
+          search.rateLimit = 'start-project-check-pending:503'
           throw new Error('Dropped response after transition')
         }
         if (controls.manualDecisionExit) throw new Error('Jira did not receive the transition; owner moved the card')
@@ -470,13 +470,15 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
       // Jira applies properties on issue edits and ignores them on transitions.
       if (!part) for (const property of body.properties ?? []) issue.properties[property.key] = property.value
       if (!part && search.rateLimit === 'start-property-408') {
-        sourceWriteDispatched()
         search.rateLimit = 'start-project-check-pending:503'
         return response({}, 408)
       }
       if (!part && search.rateLimit === 'start-property-response-lost') {
-        sourceWriteDispatched()
         throw new DOMException('Property write response timed out', 'TimeoutError')
+      }
+      if (!part && search.rateLimit === 'start-property-unconfirmed') {
+        search.rateLimit = 'start-confirmation-unavailable'
+        return response({}, 503)
       }
       const created = jiraNow()
       for (const comment of body.update?.comment ?? []) {
@@ -532,8 +534,9 @@ it('keeps native Start off the browser workflow even when the Jira ID matches th
   const [, site, project] = jiraCardPrefix.split(':') as [string, string, string, string]
   const f = await fixture(project, false, `https://${site}`)
   const { call, sources } = await f.connect()
-  const { card } = await call('create_work', { operation_id: 'create-overlapping-card', name: 'Fixture work', owner: 'Avery' })
-  await call('transition_work', { card_id: card.id, operation_id: 'queue-overlapping-card', verb: 'Fast-track' })
+  const { card } = await call('create_work', { operation_id: 'create-overlapping-card', name: 'Fixture work', owner: 'Avery', description: 'Run the fixture and verify its output.' })
+  expect(await call('transition_work', { card_id: card.id, operation_id: 'queue-overlapping-card', verb: 'Fast-track' }))
+    .toMatchObject({ outcome: 'saved', card: { status: 'Queued' } })
   const input = { card_id: card.id, operation_id: 'start-overlapping-card',
     worker: { kind: 'external', system: 'ci', run_id: 'fixture-run', reference: 'https://example.test/run',
       card_id: card.id, state: 'running', observed_at: new Date().toISOString(), evidence: 'Fixture run is active' } }
@@ -4679,7 +4682,7 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
   expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
 })
 
-it.each(['start-unavailable', 'start-property-408', 'start-property-response-lost', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout'])('handles native Start failures and retries after %s', async failure => {
+it.each(['start-unavailable', 'start-property-408', 'start-property-response-lost', 'start-property-unconfirmed', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout'])('handles native Start failures and retries after %s', async failure => {
   const f = await fixture()
   const home = '/fixture/work-crew'
   const snapshotFile = join(f.root, 'work-crew-snapshot.json')
@@ -4711,6 +4714,11 @@ it.each(['start-unavailable', 'start-property-408', 'start-property-response-los
   f.search.rateLimit = failure
   const beforeStart = f.requests.length
   const staged = await call('start_work', startInput)
+  if (failure === 'start-property-unconfirmed') {
+    expect(staged).toMatchObject({ outcome: 'partially-saved', code: 'save-unconfirmed', saved_fields: [] })
+    expect(sources.leases.pendingWrites()).toHaveLength(1)
+    return
+  }
   expect(staged).toMatchObject({
     outcome: 'partially-saved', saved_fields: expect.arrayContaining(['First Mate tasks']),
   })

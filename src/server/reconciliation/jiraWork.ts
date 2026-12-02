@@ -1376,7 +1376,7 @@ export class JiraWork extends JiraClient {
           : !(failure instanceof JiraWorkInputError)
         const signal = AbortSignal.timeout(12_000)
         const saved = await this.readCard(cardId, signal).catch(failure =>
-          !transitionDispatched && transient(error) && transient(failure) && !signal.aborted
+          transient(error) && transient(failure) && !signal.aborted
             ? this.readCard(cardId, signal).catch(() => undefined) : undefined)
         const propertiesMatch = issueProperties.every(({ key, value }) =>
           Object.values(saved?.properties ?? {}).some(property => property.id === key && !property.hasMore && property.value === value.value))

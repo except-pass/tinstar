@@ -126,19 +126,18 @@ export const decodeProperty = (wire: unknown, type: string): unknown => {
   return p[type] ?? null
 }
 
-const jiraFetch = (input: string, init?: RequestInit) => {
-  init?.signal?.throwIfAborted()
-  if (init?.method && init.method !== 'GET' && !input.endsWith('/search/jql')) sourceWriteDispatched()
-  return fetch(input, init)
-}
+type JiraFetcher = (input: string, init?: RequestInit) => Promise<Response>
 
 /** Jira's bounded REST transport is shared by the pilot and the native work project. */
 export class JiraClient {
-  constructor(private baseUrl: string, private authorization: string, protected fetcher: typeof jiraFetch = jiraFetch) {}
+  constructor(private baseUrl: string, private authorization: string, protected fetcher: JiraFetcher = fetch) {}
   protected async response(path: string, init: RequestInit = {}, fetcher = this.fetcher) {
     const deadline = AbortSignal.timeout(20_000)
+    const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline
+    signal.throwIfAborted()
+    if (init.method && init.method !== 'GET' && path !== 'search/jql') sourceWriteDispatched()
     const response = await fetcher(`${this.baseUrl}/rest/api/3/${path}`, { ...init,
-      redirect: 'error', signal: init.signal ? AbortSignal.any([init.signal, deadline]) : deadline, headers: { Accept: 'application/json',
+      redirect: 'error', signal, headers: { Accept: 'application/json',
         // Node fetch sends Accept-Language: *. Jira then translates built-in status
         // names (To Do, In Progress, Decision, Canceled), and the named-transition
         // matcher misses transitions Jira is offering. Ask for the English names
@@ -179,7 +178,6 @@ export class JiraClient {
   protected async uploadContract(issueId: string, sections: Array<{ type: string; text: string }>) {
     const form = new FormData()
     form.append('file', new Blob([JSON.stringify({ schema: 'tinstar.contract-sections.v1', sections })], { type: 'application/json' }), `tinstar-contract-${randomUUID()}.json`)
-    sourceWriteDispatched()
     const response = await this.response(`issue/${issueId}/attachments`, { method: 'POST', headers: { 'X-Atlassian-Token': 'no-check' }, body: form })
     await response.body?.cancel()
   }
@@ -202,7 +200,7 @@ export class JiraClient {
 
 /** Bounded TSSPIKE reader/writer. It has no configuration mutation endpoints. */
 export class JiraAdapter extends JiraClient {
-  constructor(readonly config: JiraConfig, fetcher: typeof jiraFetch = jiraFetch,
+  constructor(readonly config: JiraConfig, fetcher: JiraFetcher = fetch,
     private backgroundFetcher = fetcher, private parallelFetcher = fetcher) {
     const [, pilotSite, pilotProjectId] = jiraCardPrefix.split(':')
     if (config.url !== `https://${pilotSite}` || config.projectId !== pilotProjectId) throw new Error('Jira pilot is restricted to TSSPIKE 10638')
