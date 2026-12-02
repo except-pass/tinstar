@@ -124,7 +124,7 @@ export const workflowRules = {
   pr_authorization: 'PR details require owner authorization through the existing trusted Tailscale ask.ownerLogins check. MCP work views retain asks with an explicit authorization placeholder.',
   version: 'tinstar.workflow.s4', enforced: [
     'New board work goes to Jira TSW. Direct creation starts in Backlog. An implementation handoff verifies the contract before queuing work.',
-    'Start work requires Owner and Area and current tracked execution evidence.',
+    'Start work requires Owner and current worker evidence. Legacy Start also requires Area.',
     'First Mate workers retain exact home, task and spawn-generation identities. External runs retain their system, run reference, card and authenticated reporter; their evidence is consumer-reported, not independently verified.',
     'Unknown, stale or historical worker evidence does not authorize a new start. Existing worker state is never silently repaired; unrelated notes/corrections remain possible.',
     'Waiting For is an independent blocker. The wait writes Status, Waiting For Type (Actor, Event or Work), Waiting For ID, the dependency line and a future Next check-in together. Worker assignment, First Mate pickup, queue position and a check-in date alone stay Queued. Leaving Waiting For resolves one exact wait and stays Waiting For while another wait remains.',

@@ -199,10 +199,8 @@ parallel. A native Jira card's First Mate Tasks declaration can enter
 exact operational worker identity. In native
 [TSW Jira work mode](features/jira-work.md#private-server-configuration), the
 report also looks up fleet dispatch targets by exact key after reading the
-fleet snapshots.
-The synthetic Jira pilot is excluded. A matching issue in the open-work scope
-with fresh, complete Jira and home observations and an exact operational worker
-identity can enter `already confirmed`. Resolved targets use the canonical Jira
+fleet snapshots. A verified dispatch match can also enter `already confirmed`.
+The synthetic Jira pilot is excluded. Resolved targets use the canonical Jira
 card ID in report rows. Owner is independent of whether a verified Jira
 dispatch link is current. Unresolved Jira targets enter `unavailable`
 unless conflicting evidence takes precedence. Jira dispatch links produce no
