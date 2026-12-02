@@ -522,10 +522,10 @@ export class ReconciliationSources {
         message: 'Card source unavailable or outside configured board; last-known data only, no absence conclusion', coverage: 'unknown' }
     }
   }
-  async startWork(input: StartWorkInput, actor: string) {
-    const jira = this.jiraWork?.owns(input.card_id) ? this.jiraWork : undefined
+  async startWork(input: StartWorkInput, actor: string, authenticatedMcp = false) {
+    const jira = authenticatedMcp && this.jiraWork?.owns(input.card_id) ? this.jiraWork : undefined
     const accessRevision = jira?.accessRevision, evictionRevision = jira?.issueEvictionRevision ?? 0
-    const result = await this.workflow.start(input, actor)
+    const result = await this.workflow.start(input, actor, authenticatedMcp)
     if (jira && (accessRevision !== jira.accessRevision || jira.issueEvictedSince(input.card_id, evictionRevision))) {
       return { outcome: 'not-saved', code: 'source-unavailable', operation_id: input.operation_id, saved_fields: [], message: 'Jira access changed during Start' }
     }

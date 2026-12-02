@@ -10,6 +10,7 @@ import { ReviewDeploymentAudit, ReviewDeploymentReconciler } from '../../src/ser
 import { AssociationStore } from '../../src/server/releases/associations'
 import { fixtureScene } from '../../test-fixtures/reconciliation/scenes'
 import type { JiraWork } from '../../src/server/reconciliation/jiraWork'
+import { jiraProjectCardIdSchema } from '../../src/shared/workIdentity'
 import { compareCatalogs, loadApprovedTools, mcpSmoke, publicationEvidence, toolsList } from '../../scripts/deploy/post-deploy-smoke.mjs'
 
 const exec = promisify(execFile)
@@ -539,7 +540,7 @@ it.each([false, true])('checks the real facade catalog with Jira work enabled=%s
   const root = await mkdtemp(join(tmpdir(), 'tinstar-deploy-mcp-')); roots.push(root)
   const mcp = new ReconciliationMcp({ scene: async () => fixtureScene(), card: async () => ({ outcome: 'unavailable' }),
     queue: async () => ({ outcome: 'queue-source-unavailable', message: 'Unavailable' }), workerLinkReport: async () => buildWorkerLinkReport(fixtureSources()),
-    ...(jiraEnabled ? { jiraWork: {} as JiraWork } : {}),
+    ...(jiraEnabled ? { jiraWork: { cardIdSchema: jiraProjectCardIdSchema('sample.atlassian.net', '10001') } as JiraWork } : {}),
   }, root)
   const backend = createServer((req, res) => { void mcp.handle(req, res) }); servers.push(backend)
   await new Promise<void>(done => backend.listen(0, '127.0.0.1', done))

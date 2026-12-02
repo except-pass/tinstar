@@ -125,10 +125,10 @@ it('reads one Jira Event wait and keeps its revision across unrelated and cosmet
   await expect(jira.eventWait(card)).rejects.toThrow('Jira HTTP 404')
 })
 
-async function fixture(projectId = config.projectId, withNotion = false) {
+async function fixture(projectId = config.projectId, withNotion = false, url = config.url) {
   const root = await mkdtemp(join(tmpdir(), 'jira-work-mcp-'))
   roots.push(root)
-  const { token: _token, ...settings } = config
+  const { token: _token, ...settings } = { ...config, url }
   const notion = { token: 'fixture-notion-token', dataSourceId: 'a'.repeat(32) }
   const notionCard = { id: 'b'.repeat(32), url: `https://www.notion.so/${'b'.repeat(32)}`, object: 'page', last_edited_time: '2026-01-01T12:00:00Z',
     properties: {
@@ -527,6 +527,34 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     changeCreatedIssueType: () => { createWithUnconfiguredType = true },
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
+
+it('keeps native Start off the browser workflow even when the Jira ID matches the pilot schema', async () => {
+  const [, site, project] = jiraCardPrefix.split(':') as [string, string, string, string]
+  const f = await fixture(project, false, `https://${site}`)
+  const { call, sources } = await f.connect()
+  const { card } = await call('create_work', { operation_id: 'create-overlapping-card', name: 'Fixture work', owner: 'Avery' })
+  await call('transition_work', { card_id: card.id, operation_id: 'queue-overlapping-card', verb: 'Fast-track' })
+  const input = { card_id: card.id, operation_id: 'start-overlapping-card',
+    worker: { kind: 'external', system: 'ci', run_id: 'fixture-run', reference: 'https://example.test/run',
+      card_id: card.id, state: 'running', observed_at: new Date().toISOString(), evidence: 'Fixture run is active' } }
+  const mcp = new ReconciliationMcp(sources, f.root)
+  const http = createServer((req, res) => { void mcp.handle(req, res) })
+  await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve))
+  try {
+    const address = http.address()
+    if (!address || typeof address === 'string') throw new Error('Expected fixture port')
+    const before = f.requests.length
+    const result = await fetch(`http://127.0.0.1:${address.port}/api/reconciliation/workflow`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Tinstar-UI': '1' },
+      body: JSON.stringify({ operation: 'start', input }),
+    })
+    expect(await result.json()).toMatchObject({ data: { outcome: 'not-saved', code: 'source-unavailable' } })
+    expect(f.requests).toHaveLength(before)
+    expect(await call('start_work', input)).toMatchObject({ outcome: 'saved' })
+  } finally {
+    await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
+  }
+})
 
 it('reports a creation contradiction when Jira assigns an unconfigured issue type', async () => {
   const f = await fixture()
@@ -4688,11 +4716,6 @@ it.each(['start-unavailable', 'start-property-408', 'start-property-response-los
   })
   expect(f.requests.slice(beforeStart).some(({ method, path }) => method === 'POST' && path.endsWith('/transitions')))
     .toBe(failure === 'start-unavailable')
-  if (failure === 'start-property-408') {
-    expect(staged).toMatchObject({ code: 'save-unconfirmed', card: { properties: { Status: { value: 'Queued' } } } })
-    expect(sources.leases.pendingWrites()).toHaveLength(1)
-    return
-  }
   expect(sources.leases.pendingWrites()).toEqual([])
   f.search.rateLimit = ''
   f.search.deniedRead = `issue/${queuedId.split(':').at(-1)}`

@@ -1371,16 +1371,19 @@ export class JiraWork extends JiraClient {
       return await this.readCard(cardId)
     } catch (error) {
       if (dispatched) {
-        const saved = await this.readCard(cardId).catch(() => undefined)
+        const transient = (failure: unknown) => failure instanceof JiraWriteError
+          ? failure.status === 408 || failure.status === 429 || failure.status >= 500
+          : !(failure instanceof JiraWorkInputError)
+        const signal = AbortSignal.timeout(12_000)
+        const saved = await this.readCard(cardId, signal).catch(failure =>
+          !transitionDispatched && transient(error) && transient(failure) && !signal.aborted
+            ? this.readCard(cardId, signal).catch(() => undefined) : undefined)
         const propertiesMatch = issueProperties.every(({ key, value }) =>
           Object.values(saved?.properties ?? {}).some(property => property.id === key && !property.hasMore && property.value === value.value))
         const status = saved?.properties.Status?.value
-        const transientFailure = error instanceof JiraWriteError
-          ? error.status === 408 || error.status === 429 || error.status >= 500
-          : !(error instanceof JiraWorkInputError)
         const staged = transitionId && status === current.status && (transitionDispatched
           ? error instanceof JiraWriteError && error.method === 'POST' && error.status === 503
-          : transientFailure)
+          : transient(error))
         if (saved && propertiesMatch && (!targetStatus || status === targetStatus || staged)) return saved
       }
       if (error instanceof JiraWriteError) error.partial = mutated
