@@ -83,10 +83,19 @@ install -m 755 scripts/collectors/codex-activity.py "$HOME/.local/share/tinstar/
 ```
 
 Create `$HOME/.config/tinstar/codex-activity.json` using the appropriate row set
-below. `sessions_root` can be overridden for a nondefault Codex home. Each output
-directory must already exist. Outputs are atomically replaced with private
-permissions; a failed home leaves its prior snapshot to age out and does not
-prevent other homes from being collected.
+below. `sessions_root` can be overridden for a nondefault Codex home.
+`snapshot_timeout_seconds` sets the per-home snapshot command timeout and
+accepts a positive, finite number of seconds or a quoted numeric value in the
+same range. The default is `45` seconds. Use `--snapshot-timeout` to override
+the timeout with either `--config` or `--home`.
+
+Homes are collected in parallel and each publishes as soon as its snapshot is
+ready, independent of config order. Give each home a distinct output file in
+an existing directory. Outputs are atomically replaced with private
+permissions. A failed home leaves its prior snapshot to age out while other
+homes continue. On Linux, leave time for collector startup and publication
+within the whole-run deadline set by `TimeoutStartSec` in the
+[systemd service unit](../../services/codex-activity/tinstar-codex-activity.service).
 
 Hulk (the existing local summary directory):
 
