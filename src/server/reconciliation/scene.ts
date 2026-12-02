@@ -132,7 +132,7 @@ function executionLiveness(task: SourceTask, observation: Observation<unknown>, 
 
 /** Pure projection of observations. No source edits, scheduler, or title-confirmed links. */
 export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
-  const intentions = ageObservation(input.intentions, now)
+  const intentions = ageObservation(input.declarationIntentions ?? input.intentions, now)
   const fleet = input.fleet.map(home => ({ ...home, observation: ageObservation(home.observation, now) }))
   const unknownRuntimeReason = 'Runtime state or execution identity is unknown; a fresh metadata snapshot alone is insufficient'
   const findings: Finding[] = []
@@ -402,7 +402,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   return {
     generatedAt: new Date(now).toISOString(), scope: input.scope, warnings: input.warnings,
     coverage: { absenceConclusions: absenceCovered && !unknownActivityHomes.size ? 'sufficient-configured-sources' : 'suppressed',
-      wholeFarm: 'not-certified', intentions: metadata(intentions),
+      wholeFarm: 'not-certified', intentions: metadata(ageObservation(input.intentions, now)),
       homes: fleet.map(home => ({ source: home.source, observation: metadata(home.observation) })) },
     statusOptions: intentions.data?.schema.Status?.options ?? [],
     cards, executions, backlog, claims, findings, arrangements,

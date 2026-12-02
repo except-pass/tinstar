@@ -76,15 +76,18 @@ export class WorkReader {
     ])
     return this.combine(scope, board, revision === this.native.accessRevision ? jira : { ...jira, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null })
   }
-  async workerLinkQuery(declaredKeys: Promise<readonly string[]>, force = false, scope: WorkScope = {}, includePilot = false) {
+  async workerLinkQuery(declaredKeys: Promise<readonly string[]>, force = false, scope: WorkScope = {}, includePilot = false, broaderDeclarations = false) {
     const native = this.native
     const boardRead = this.board(scope, force, false, includePilot)
-    if (!native) return { intentions: await boardRead, jiraDispatch: undefined }
+    if (!native) return { intentions: await boardRead, jiraDispatch: undefined, declarationIntentions: undefined }
     const revision = native.accessRevision, evictionRevision = native.issueEvictionRevision
-    const [board, jira, exact] = await Promise.all([
+    const scoped = native.observationFor(scope)
+    const [board, jira, exact, fullBoard, fullJira] = await Promise.all([
       boardRead,
-      native.observationFor(scope).get(force),
+      scoped.get(force),
       declaredKeys.then(keys => keys.length ? native.readTswTargets(keys) : undefined),
+      broaderDeclarations && (this.config || includePilot && this.jira) ? this.board({}, force, false, includePilot) : undefined,
+      broaderDeclarations && scoped !== native.observation ? native.observation.get(force) : undefined,
     ])
     const current = (read: Observation<WorkData>): Observation<WorkData> => {
       if (revision !== native.accessRevision) return { ...read, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null }
@@ -92,13 +95,30 @@ export class WorkReader {
     }
     const jiraDispatch = exact && current(exact)
     const boardReadback = current(jira)
-    const cards = new Map(boardReadback.data?.cards.map(card => [card.id, card]))
-    for (const card of jiraDispatch?.data?.cards ?? []) cards.set(card.id, card)
-    const data = boardReadback.data ?? jiraDispatch?.data
-    return {
-      intentions: this.combine(scope, this.config || includePilot && this.jira ? board : null, { ...boardReadback, data: data && { ...data, cards: [...cards.values()] } }),
-      jiraDispatch,
+    const fullReadback = fullJira && current(fullJira)
+    const indexed = new Map([...(fullReadback?.data?.cards ?? []), ...(boardReadback.data?.cards ?? [])].map(card => [card.id, card]))
+    for (const card of jiraDispatch?.data?.cards ?? []) {
+      const prior = indexed.get(card.id)
+      if (!prior || prior.last_edited_time !== card.last_edited_time || card.properties.Status?.value !== 'Decision' ||
+        prior.properties.Status?.value !== 'Decision' || prior.properties['Open Decisions']?.value !== card.properties['Open Decisions']?.value ||
+        prior.properties['Answered Decisions']?.value !== card.properties['Answered Decisions']?.value ||
+        prior.properties['Decisions Error']?.value !== card.properties['Decisions Error']?.value) continue
+      for (const name of ['Decision Questions', 'Decision Question IDs']) {
+        if (prior.properties[name]) card.properties[name] = prior.properties[name]
+      }
     }
+    const withDispatch = (read: Observation<WorkData>): Observation<WorkData> => {
+      const cards = new Map([...(read.data?.cards ?? []), ...(jiraDispatch?.data?.cards ?? [])].map(card => [card.id, card]))
+      const data = read.data ?? jiraDispatch?.data
+      return { ...read, data: data && { ...data, cards: [...cards.values()] } }
+    }
+    const legacy = this.config || includePilot && this.jira ? board : null
+    const intentions = this.combine(scope, legacy, withDispatch(boardReadback))
+    if (!broaderDeclarations) return { intentions, jiraDispatch, declarationIntentions: undefined }
+    const census = this.combine({}, fullBoard ?? legacy, withDispatch(fullReadback ?? boardReadback))
+    const data = census.data ?? intentions.data
+    const cards = new Map([...(census.data?.cards ?? []), ...(intentions.data?.cards ?? [])].map(card => [card.id, card]))
+    return { intentions, jiraDispatch, declarationIntentions: { ...census, data: data && { ...data, cards: [...cards.values()] } } }
   }
 
   private combine(scope: WorkScope, board: Observation<WorkData> | null, jira: Observation<WorkData>): Observation<WorkData> {
@@ -159,10 +179,6 @@ export class WorkReader {
     return references
   }
   confirm(card: WorkCard) {
-    if (this.native?.owns(card.id)) {
-      this.native.confirmCard(card)
-      return
-    }
     this.onConfirmed?.(card)
     this.known.set(card.id, { card, observedAt: new Date().toISOString() })
     this.cards.set(card.id, { until: Date.now() + 60_000, value: Promise.resolve(card), background: false })

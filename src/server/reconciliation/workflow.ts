@@ -39,7 +39,10 @@ type StartProgress = {
   before: ReturnType<typeof relevant>
   desired: Record<string, unknown>
 }
-type WorkflowReceipt = { input: string; until: number; result: Promise<StartWorkResult>; start?: StartProgress }
+type StartAccess = { accessRevision: number; evictionRevision: number }
+type WorkflowReceipt = { input: string; until: number; result: Promise<StartWorkResult>; start?: StartProgress; access?: StartAccess }
+const startAccessCurrent = (jira: JiraWork, id: string, access: StartAccess) =>
+  jira.accessRevision === access.accessRevision && !jira.issueEvictedSince(id, access.evictionRevision)
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 const deskAttribution: Record<DeskAnswerer, string> = {
   Will: 'Will chose',
@@ -305,22 +308,32 @@ export class WorkflowOperations {
     return result('saved', 'confirmed', 'Jira assignment confirmed', ['Owner', 'Status'])
   }
 
-  private serialize(cardId: string, input: { operation_id: string }, actor: string, perform: (receipt: WorkflowReceipt, progress?: StartProgress) => Promise<StartWorkResult>) {
+  private serialize(cardId: string, input: { operation_id: string }, actor: string, perform: (receipt: WorkflowReceipt, progress?: StartProgress) => Promise<StartWorkResult>, jira?: JiraWork) {
     const failed = (code: string, message: string): StartWorkResult => ({ outcome: 'not-saved', code, message, operation_id: input.operation_id, saved_fields: [] })
     if (!actor.trim()) return Promise.resolve(failed('unauthenticated', 'Authenticated caller identity required'))
     for (const [key, receipt] of this.receipts) if (receipt.until < Date.now()) { this.receipts.delete(key); this.noteRepairs.delete(key) }
     const key = JSON.stringify([actor, cardId, input.operation_id]), signature = JSON.stringify(input)
     const previous = this.receipts.get(key)
     if (previous && previous.input !== signature) return Promise.resolve({ ...failed('operation-conflict', 'operation_id was used with different input'), requires_new_operation_id: true })
+    if (jira && previous?.access && !startAccessCurrent(jira, cardId, previous.access)) {
+      return Promise.resolve(failed('source-unavailable', 'Jira access changed during the earlier Start operation'))
+    }
     if (previous && !previous.start && !this.noteRepairs.has(key)) return previous.result
     const result = this.exclusive(cardId, () => perform(receipt, previous?.start))
-    const receipt: WorkflowReceipt = { input: signature, until: Date.now() + 600_000, result }
+    const receipt: WorkflowReceipt = { input: signature, until: Date.now() + 600_000, result,
+      access: jira && { accessRevision: jira.accessRevision, evictionRevision: jira.issueEvictionRevision } }
     if (this.receipts.size >= 1000) { const oldest = this.receipts.keys().next().value!; this.receipts.delete(oldest); this.noteRepairs.delete(oldest) }
     this.receipts.set(key, receipt)
     void result.then(value => {
-      if (this.receipts.get(key) !== receipt || receipt.start) return
+      if (this.receipts.get(key) !== receipt) return
+      if (value.outcome !== 'saved') receipt.start ??= previous?.start
+      if (receipt.start) return
       if (value.code === 'firstmate-pending' || value.code === 'packet-retirement-unconfirmed' || value.outcome === 'not-saved' || value.outcome === 'partially-saved' && (!('kind' in input) || input.kind === 'not_for_me')) this.receipts.delete(key)
-    }).catch(() => { if (this.receipts.get(key) === receipt) this.receipts.delete(key) })
+    }).catch(() => {
+      if (this.receipts.get(key) !== receipt) return
+      if (previous?.start) receipt.start = previous.start
+      else this.receipts.delete(key)
+    })
     return result
   }
   private async changed(change: WorkflowChange) {
@@ -339,7 +352,8 @@ export class WorkflowOperations {
     if (!parsed.success) return Promise.resolve(failed('invalid-input', parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')))
     if (!actor.trim()) return Promise.resolve(failed('unauthenticated', 'Authenticated caller identity required'))
     input = parsed.data
-    return this.serialize(input.card_id, input, actor, (receipt, progress) => this.perform(input, actor, receipt, progress))
+    return this.serialize(input.card_id, input, actor, (receipt, progress) => this.perform(input, actor, receipt, progress),
+      this.jiraWork?.owns(input.card_id) ? this.jiraWork : undefined)
   }
   private async startPlan(card: WorkCard, input: StartWorkInput, actor: string) {
     const status = card.properties.Status?.type, touched = card.properties['Last touched by']?.type
@@ -380,12 +394,24 @@ export class WorkflowOperations {
   private async perform(input: StartWorkInput, actor: string, receipt: WorkflowReceipt, progress?: StartProgress): Promise<StartWorkResult> {
     const jira = this.jiraWork?.owns(input.card_id) ? this.jiraWork : undefined
     const readCard = () => jira ? jira.readCard(input.card_id) : this.reader.card(input.card_id, true)
+    const checkAccess = () => {
+      if (jira && receipt.access && !startAccessCurrent(jira, input.card_id, receipt.access)) {
+        throw new WorkflowError('source-unavailable', 'Jira access changed during Start')
+      }
+    }
+    const confirm = (card: WorkCard) => {
+      checkAccess()
+      if (jira && receipt.access) jira.confirmCard(card, receipt.access.evictionRevision)
+      else this.reader.confirm(card)
+    }
     let attempted = false, resume: StartProgress | undefined
     let fields: string[] = [], desired: Record<string, unknown> = {}
     const result = (outcome: StartWorkResult['outcome'], code: string, message: string, card?: WorkCard, saved_fields: string[] = []): StartWorkResult =>
       ({ outcome, code, message, operation_id: input.operation_id, saved_fields, ...(card ? { card } : {}) })
     try {
+      checkAccess()
       const card = await readCard()
+      checkAccess()
       if (card.archived || card.in_trash) return result('not-saved', 'archived', 'Restore this card before starting work')
       const initial = relevant(card, input.worker.kind)
       if (progress) {
@@ -409,8 +435,9 @@ export class WorkflowOperations {
       // Compare only fields used to validate/build this operation, not unrelated
       // edits or Last edited time. Direct edits can still race Notion PATCH.
       const current = await readCard()
+      checkAccess()
       if (!same(relevant(current, input.worker.kind), initial)) return result('not-saved', 'conflict', 'Relevant card properties changed during validation; read and retry', current)
-      if (fields.every(field => same(current.properties[field]?.value, desired[field]))) { this.reader.confirm(current); await this.changed({ before: card, card: current, actor, operationId: input.operation_id, properties: {} }); return result('saved', 'already-saved', 'Start work already saved', current, fields) }
+      if (fields.every(field => same(current.properties[field]?.value, desired[field]))) { confirm(current); await this.changed({ before: card, card: current, actor, operationId: input.operation_id, properties: {} }); return result('saved', 'already-saved', 'Start work already saved', current, fields) }
       resume = jira ? progress ?? { before: initial, desired } : undefined
       attempted = true
       let saved: WorkCard
@@ -420,7 +447,7 @@ export class WorkflowOperations {
         await this.content.patchProperties(input.card_id, Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field]))))
         saved = await readCard()
       }
-      this.reader.confirm(saved)
+      confirm(saved)
       await this.changed({ before: card, card: saved, actor, operationId: input.operation_id, properties: Object.fromEntries(fields.filter(field => same(saved.properties[field]?.value, desired[field])).map(field => [field, desired[field]])) })
       const savedFields = fields.filter(field => same(saved.properties[field]?.value, desired[field]))
       if (savedFields.length !== fields.length) receipt.start = resume
@@ -436,7 +463,7 @@ export class WorkflowOperations {
       if (input.card_id.startsWith('jira:') && attempted) {
         receipt.start = resume
         const current = await readCard().catch(() => undefined)
-        if (current) return result('partially-saved', 'save-unconfirmed', 'Only listed start fields confirmed after a Jira write failure; inspect current state before retrying.', current, fields.filter(field => same(current.properties[field]?.value, desired[field])))
+        if (current && (!jira || !receipt.access || startAccessCurrent(jira, input.card_id, receipt.access))) return result('partially-saved', 'save-unconfirmed', 'Only listed start fields confirmed after a Jira write failure; inspect current state before retrying.', current, fields.filter(field => same(current.properties[field]?.value, desired[field])))
       }
       return result(attempted ? 'partially-saved' : 'not-saved', attempted ? 'save-unconfirmed' : 'source-unavailable', attempted
         ? 'Start work was submitted but readback could not be confirmed. Refresh and retry the same operation; no offline write is queued.'

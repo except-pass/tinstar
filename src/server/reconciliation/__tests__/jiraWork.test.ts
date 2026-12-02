@@ -2576,6 +2576,14 @@ it('links a running worker from a remote backlog record and leaves undeclared wo
   expect(result.records).toMatchObject([{ card: { id: cardId }, health: { workerCount: 1, running: 1 } }])
   const unlinked = await call('search_work', { query: unlinkedKey })
   expect(unlinked.records).toMatchObject([{ links: [], health: { workerCount: 0, running: 0 } }])
+  const target = f.issues.get(id)!
+  target.fields.status = { name: 'Decision' }
+  target.fields[config.fields.decisions] = jiraText('D1 [Open]: Continue with the sample?')
+  const decisions = await call('search_work', { statuses: ['Decision'], refresh: true })
+  expect(decisions.records).toMatchObject([{ card: { id: cardId, source: { properties: {
+    'Decision Questions': { value: 'Continue with the sample?' }, 'Decision Question IDs': { value: '["D1"]' },
+  } } } }])
+
 })
 
 it('blocks both card keys in conflicting dispatch copies even with separate live candidates', async () => {
@@ -4619,6 +4627,10 @@ it('attaches native and external workers to configured work-project cards end-to
     outcome: 'partially-saved', saved_fields: expect.arrayContaining(['First Mate tasks']),
   })
   f.search.rateLimit = ''
+  f.search.deniedRead = `issue/${queuedId.split(':').at(-1)}`
+  f.search.deniedReadStatus = 503
+  expect(await call('start_work', startInput)).toMatchObject({ outcome: 'not-saved', code: 'source-unavailable' })
+  f.search.deniedRead = ''
   const started = await call('start_work', startInput)
   expect(started).toMatchObject({
     outcome: 'saved', code: 'saved',
@@ -4655,22 +4667,25 @@ it('attaches native and external workers to configured work-project cards end-to
   f.search.deniedReadStatus = 404
   const evicted = await contextClient.callTool({ name: 'get_card_context', arguments: { scene_id: sceneId, card_id: queuedId } })
   expect(JSON.parse((evicted.content as Array<{ text: string }>)[0]!.text)).toEqual({ outcome: 'unknown-id' })
+  expect(await call('start_work', startInput)).toMatchObject({ outcome: 'not-saved', code: 'source-unavailable' })
   f.search.deniedRead = ''
 
   const legacyScene = await contextClient.callTool({ name: 'get_scene', arguments: { scene_id: sceneId } })
   expect(JSON.stringify(legacyScene.content)).not.toContain(queuedId)
-  issue.fields.status = { name: 'Done' }
-
   const createIssue = async (operation_id: string, description: string, owner?: string) => {
     const { card } = await call('create_work', { operation_id, name: description, description, owner })
     return { id: card.id, issue: f.issues.get(card.issue_id)! }
   }
-  const { id: activeId, issue: activeIssue } = await createIssue('create-active-target', 'Already in progress.', 'Avery')
+  const { id: activeId, issue: activeIssue } = await createIssue('create-active-target', 'Already in progress.', 'Taylor')
   activeIssue.fields.status = { name: 'In Progress' }
   expect(await call('start_work', {
     card_id: activeId, operation_id: 'attach-already-active',
     worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen },
   })).toMatchObject({ outcome: 'saved', card: { id: activeId, properties: { Status: { value: 'In Progress' } } } })
+
+  const scoped = await call('search_work', { owner: 'Taylor', statuses: ['In Progress'], refresh: true })
+  expect(scoped.records).toMatchObject([{ card: { id: activeId }, links: [{ verification: 'conflicting' }] }])
+  issue.fields.status = { name: 'Done' }
 
   activeIssue.fields.status = { name: 'Decision' }
   activeIssue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Proceed?\nAnswer: Yes.')
@@ -4703,10 +4718,15 @@ it('attaches native and external workers to configured work-project cards end-to
   expect(JSON.stringify(found)).not.toContain(marker)
   expect(await call('update_work', { kind: 'jira_edit', card_id: externalId, operation_id: 'note-worker-run',
     note: `Worker reference ${reference}` })).toMatchObject({ outcome: 'saved' })
+  const note = externalIssue.comments.at(-1)!
+  note.author = { accountId: 'fixture-comment-account' }
+  note.body.content.push({ type: 'codeBlock', content: [{ type: 'text', text: 'Omitted comment code' }] })
   const externalContext = await contextClient.callTool({ name: 'get_card_context', arguments: { scene_id: sceneId, card_id: externalId } })
   expect(JSON.stringify(externalContext.content)).toContain('Run the job at')
   expect(JSON.stringify(externalContext.content)).toContain('Worker reference')
   expect(JSON.stringify(externalContext.content)).not.toContain(marker)
+  expect(JSON.stringify(externalContext.content)).not.toContain('fixture-comment-account')
+  expect(JSON.stringify(externalContext.content)).not.toContain('Omitted comment code')
   externalIssue.properties[delegation] = { type: 'rich_text', value: [] }
   expect(await call('start_work', {
     card_id: externalId, operation_id: 'refuse-unreadable-delegation',

@@ -58,7 +58,7 @@ import type { OwnerReadyRead } from '../../shared/ownerReady'
 import { releasePull } from '../../shared/pullIdentity'
 import type { JiraEventWait, WorkWakeRoute } from './waitProtocol'
 
-export type SourceSnapshot = Omit<Awaited<ReturnType<ReconciliationSources['snapshot']>>, 'diagnostics'> & { jiraDispatch?: Observation<WorkData> }
+export type SourceSnapshot = Omit<Awaited<ReturnType<ReconciliationSources['snapshot']>>, 'diagnostics'> & { jiraDispatch?: Observation<WorkData>; declarationIntentions?: Observation<WorkData> }
 export type CheckInSnapshot = SourceSnapshot & { checkIns?: SourceSnapshot['intentions'] }
 
 /** Shared source collection, projection and policy-aware workflow operations. */
@@ -429,11 +429,17 @@ export class ReconciliationSources {
     const args = searchWorkSchema.parse(input)
     const accessRevision = this.jiraWork?.accessRevision, evictionRevision = this.jiraWork?.issueEvictionRevision ?? 0
     const scope = { owner: args.owner, statuses: args.statuses, initiative: args.initiative, epic: args.epic, checkpoint_before: args.checkpoint_before, history: args.history }
-    const snapshot = includeNative && this.jiraWork ? await this.workerLinkSnapshot(args.refresh, scope, true) : await this.snapshot(args.refresh, scope)
+    const snapshot = includeNative && this.jiraWork ? await this.workerLinkSnapshot(args.refresh, scope, true, this.fleet.length > 0 &&
+      !!(args.owner || args.statuses || args.initiative || args.epic || args.checkpoint_before)) : await this.snapshot(args.refresh, scope)
     const { intentions } = snapshot
     const scene = this.reconciler.project(snapshot)
-    const keys = directNeighbors(scene, searchSeeds(scene, { query: args.query, patterns: args.patterns, facets: [] }, Date.now()))
-    const cards = scene.cards.filter(card => keys.has(`card:${card.id}`)).sort((a, b) => a.id.localeCompare(b.id))
+    const resultIds = new Set(intentions.data?.cards.map(card => card.id))
+    const searchScene = snapshot.declarationIntentions ? { ...scene,
+      cards: scene.cards.filter(card => resultIds.has(card.id)),
+      claims: scene.claims.filter(claim => resultIds.has(claim.cardId)),
+    } : scene
+    const keys = directNeighbors(searchScene, searchSeeds(searchScene, { query: args.query, patterns: args.patterns, facets: [] }, Date.now()))
+    const cards = searchScene.cards.filter(card => keys.has(`card:${card.id}`)).sort((a, b) => a.id.localeCompare(b.id))
     const page = cards.slice(args.offset, args.offset + args.limit)
     const boardRead = intentions.sources ? intentions.sources.find(source => source.source !== 'jira') : intentions
     if (args.refresh && boardRead?.status === 'fresh') await this.onWorkRefresh?.(page.map(card => card.source).filter(card => card.source?.synthetic !== false))
@@ -450,7 +456,7 @@ export class ReconciliationSources {
     return { scope, coverage: scene.coverage, warnings: scene.warnings, total: cards.length,
       next_offset: args.offset + args.limit < Math.max(cards.length, workers.length) ? args.offset + args.limit : null,
       worker_total: workers.length, workers: workReadback(workers.slice(args.offset, args.offset + args.limit).map(worker => ({ ...worker,
-        links: links.filter(link => link.executionId === worker.id),
+        links: links.filter(link => link.executionId === worker.id && resultIds.has(link.cardId)),
         relationship_scope: 'Observed links only; unlinked is not proof of no assignment' }))),
       records: page.map(card => this.workRecord(scene, card, work)), diagnostics: { notion: this.notionApi.diagnostics } }
   }
@@ -517,7 +523,12 @@ export class ReconciliationSources {
     }
   }
   async startWork(input: StartWorkInput, actor: string) {
+    const jira = this.jiraWork?.owns(input.card_id) ? this.jiraWork : undefined
+    const accessRevision = jira?.accessRevision, evictionRevision = jira?.issueEvictionRevision ?? 0
     const result = await this.workflow.start(input, actor)
+    if (jira && (accessRevision !== jira.accessRevision || jira.issueEvictedSince(input.card_id, evictionRevision))) {
+      return { outcome: 'not-saved', code: 'source-unavailable', operation_id: input.operation_id, saved_fields: [], message: 'Jira access changed during Start' }
+    }
     if (result.outcome !== 'not-saved') this.context.invalidate(input.card_id)
     return { ...this.workflowReadback(input.card_id, result), lease: this.leases.status(input.card_id) }
   }
@@ -548,7 +559,7 @@ export class ReconciliationSources {
     return verifyRetractions ? this.context.verifyRetractions(context) : context
   }
 
-  async workerLinkSnapshot(force = false, scope: WorkScope = {}, includePilot = false) {
+  async workerLinkSnapshot(force = false, scope: WorkScope = {}, includePilot = false, broaderDeclarations = false) {
     const fleetRead = this.fleetSnapshot(force)
     const declaredKeys = fleetRead.then(fleet => {
       const keys = new Set<string>()
@@ -562,8 +573,8 @@ export class ReconciliationSources {
       }
       return [...keys]
     })
-    const [fleet, { intentions, jiraDispatch }] = await Promise.all([fleetRead, this.workReader.workerLinkQuery(declaredKeys, force, scope, includePilot)])
-    return { ...this.sourceSnapshot(fleet, intentions), jiraDispatch }
+    const [fleet, { intentions, jiraDispatch, declarationIntentions }] = await Promise.all([fleetRead, this.workReader.workerLinkQuery(declaredKeys, force, scope, includePilot, broaderDeclarations)])
+    return { ...this.sourceSnapshot(fleet, intentions), jiraDispatch, declarationIntentions }
   }
 
   async workerLinkReport() { return buildWorkerLinkReport(await this.workerLinkSnapshot()) }
