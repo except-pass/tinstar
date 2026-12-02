@@ -82,8 +82,7 @@ export class WorkflowContent {
         const desired = intent.texts as string[]
         return desired.every(text => texts.filter(actual => actual === text).length === 1) ? 'applied' : 'different'
       }
-      const jira = this.jira(id)
-      const card = this.jiraWork?.owns(id) ? await this.jiraWork.readCard(id) : jira ? await jira.read(id) : undefined
+      const card = this.jiraWork?.owns(id) ? await this.jiraWork.readCard(id) : await this.jira(id)?.read(id, signal)
       if (card) {
         const matches = Object.entries(intent.properties as Record<string, Record<string, unknown>>).every(([name, wire]) => {
           const kind = Object.keys(wire)[0]!, value = wire[kind]

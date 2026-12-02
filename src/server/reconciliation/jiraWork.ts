@@ -1299,7 +1299,7 @@ export class JiraWork extends JiraClient {
   }
 
   async readCard(cardId: string, signal?: AbortSignal): Promise<WorkCard> {
-    const issue = await this.read(this.id(cardId), true, signal)
+    const issue = await this.read(this.id(cardId), false, signal)
     return this.projectCard(issue, signal, true)
   }
 
@@ -1358,7 +1358,7 @@ export class JiraWork extends JiraClient {
       }
       issueProperties.push(entry)
     }
-    const current = await this.read(id, true)
+    const current = await this.read(id)
     let transitionId: string | null = null
     if (targetStatus && current.status !== targetStatus) {
       const prerequisite = await this.prerequisite(current)

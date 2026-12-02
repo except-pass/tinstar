@@ -456,6 +456,11 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
             make_card("c-native-wait", "WORK-8", "In Progress", owner="mate-a", synthetic=False,
                       findings=[{"kind": "legitimate-wait-planned"}]),
         ]
+        external = {"verification": "consumer-reported", "state": "running"}
+        records[0]["external_workers"] = [{**external, "card_id": "c-native-gap", "freshness": "unknown"}]
+        reported = make_card("c-reported", "WORK-8", "In Progress", owner="mate-a", synthetic=False)
+        reported["external_workers"] = [{**external, "card_id": "c-reported", "freshness": "current-report"}]
+        records.append(reported)
         held = make_worker("w-held", "t-held", links=[{"cardId": "c-native-wait"}], activity="waiting",
                            last_state="blocked", cur_state="blocked", last_note="")
         held["source"]["current_state"]["detail"] = "Awaiting review"

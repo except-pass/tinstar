@@ -1,4 +1,4 @@
-import { jiraWorkIdentity } from '../../shared/workIdentity'
+import { isJiraCard } from '../../shared/workIdentity'
 import { notionPageId } from './notion'
 
 export interface CardReference {
@@ -25,7 +25,7 @@ function textual(value: unknown): string | null {
 /** Confirm only a whole canonical card ID or a Notion page URL, never a title match. */
 function explicitWorkItem(value: unknown): string | null {
   if (typeof value !== 'string') return null
-  if (jiraWorkIdentity(value)) return value
+  if (isJiraCard(value)) return value
   const bare = notionPageId(value)
   if (bare) return bare
   const match = new RegExp(NOTION_URL.source, 'i').exec(value)

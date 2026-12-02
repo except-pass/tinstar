@@ -76,25 +76,27 @@ export class WorkReader {
     ])
     return this.combine(scope, board, revision === this.native.accessRevision ? jira : { ...jira, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null })
   }
-  async workerLinkQuery(declaredKeys: Promise<readonly string[]>, force = false) {
+  async workerLinkQuery(declaredKeys: Promise<readonly string[]>, force = false, scope: WorkScope = {}, includePilot = false) {
     const native = this.native
-    const boardRead = this.board({}, force, false, false)
+    const boardRead = this.board(scope, force, false, includePilot)
     if (!native) return { intentions: await boardRead, jiraDispatch: undefined }
-    const revision = native.accessRevision
+    const revision = native.accessRevision, evictionRevision = native.issueEvictionRevision
     const [board, jira, exact] = await Promise.all([
       boardRead,
-      native.observation.get(force),
+      native.observationFor(scope).get(force),
       declaredKeys.then(keys => keys.length ? native.readTswTargets(keys) : undefined),
     ])
-    const current = (read: Observation<WorkData>): Observation<WorkData> => revision === native.accessRevision
-      ? read : { ...read, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null }
+    const current = (read: Observation<WorkData>): Observation<WorkData> => {
+      if (revision !== native.accessRevision) return { ...read, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null }
+      return read.data ? { ...read, data: { ...read.data, cards: read.data.cards.filter(card => !native.issueEvictedSince(card.id, evictionRevision)) } } : read
+    }
     const jiraDispatch = exact && current(exact)
     const boardReadback = current(jira)
     const cards = new Map(boardReadback.data?.cards.map(card => [card.id, card]))
     for (const card of jiraDispatch?.data?.cards ?? []) cards.set(card.id, card)
     const data = boardReadback.data ?? jiraDispatch?.data
     return {
-      intentions: this.combine({}, this.config ? board : null, { ...boardReadback, data: data && { ...data, cards: [...cards.values()] } }),
+      intentions: this.combine(scope, this.config || includePilot && this.jira ? board : null, { ...boardReadback, data: data && { ...data, cards: [...cards.values()] } }),
       jiraDispatch,
     }
   }
@@ -122,8 +124,7 @@ export class WorkReader {
   card(id: string, force = false, background = false, signal?: AbortSignal) {
     const cached = this.cards.get(id)
     if (!force && cached && cached.until > Date.now() && (background || !cached.background)) { this.api.diagnostics.cacheHits++; return cached.value }
-    const read = this.native?.owns(id) ? this.native.readCard(id, signal)
-      : isJiraCard(id) ? this.jira ? this.jira.read(id, signal, background) : Promise.reject(new Error('Jira is not configured'))
+    const read = isJiraCard(id) ? this.jira ? this.jira.read(id, signal, background) : Promise.reject(new Error('Jira is not configured'))
       : readNotionCard(this.config, id, background ? this.api.backgroundFetch : this.api.fetch, signal)
     const value: Promise<WorkCard> = read.then(card => {
       signal?.throwIfAborted()
@@ -158,13 +159,13 @@ export class WorkReader {
     return references
   }
   confirm(card: WorkCard) {
-    this.onConfirmed?.(card)
-    this.known.set(card.id, { card, observedAt: new Date().toISOString() })
-    this.cards.set(card.id, { until: Date.now() + 60_000, value: Promise.resolve(card), background: false })
     if (this.native?.owns(card.id)) {
       this.native.confirmCard(card)
       return
     }
+    this.onConfirmed?.(card)
+    this.known.set(card.id, { card, observedAt: new Date().toISOString() })
+    this.cards.set(card.id, { until: Date.now() + 60_000, value: Promise.resolve(card), background: false })
     for (const [key, { scope, includePilot, observation }] of this.queries) {
       if (!includePilot && isJiraCard(card.id)) continue
       observation.updateData(data => {

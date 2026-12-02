@@ -142,7 +142,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const historicalKeys = new Map<string, string>()
   const historyPages: Array<{ startAt: number; maxResults: number }> = []
   const requests: { method: string; path: string; fields: string | null }[] = []
-  const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', deniedReadStatus: 403, pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
+  const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', deniedReadStatus: 403, pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>(), indexedKeys: new Map<string, string>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
   let holdIssueRead: ((id: string, result: Response) => Promise<Response>) | undefined
@@ -244,7 +244,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       const selectedOwner: string | undefined = owner === undefined ? undefined : JSON.parse(owner)
       const selectedStatuses: string[] | undefined = statuses === undefined ? undefined : JSON.parse(`[${statuses}]`)
       const visible = controls.staleSearch ? [] : [...issues.values()].map((issue): FixtureIssue => ({
-        ...issue, fields: { ...(search.indexed.get(issue.id) ?? issue.fields), ...(body.fields.includes('issuelinks') ? { issuelinks: issueLinks(issue.id) } : {}) },
+        ...issue, key: search.indexedKeys.get(issue.id) ?? issue.key, fields: { ...(search.indexed.get(issue.id) ?? issue.fields), ...(body.fields.includes('issuelinks') ? { issuelinks: issueLinks(issue.id) } : {}) },
       })).filter(issue => issue.fields.project.id === project &&
         (!types || types.split(', ').includes(issue.fields.issuetype?.id)) &&
         (!ownerField || issue.fields[`customfield_${ownerField}`]?.value === selectedOwner) &&
@@ -2571,8 +2571,9 @@ it('links a running worker from a remote backlog record and leaves undeclared wo
   expect(report.findings.filter((finding: { cardIds: string[] }) => finding.cardIds.includes(cardId))).toMatchObject([
     { detector: 'confirmed-link', homeIds: [home] },
   ])
+  f.search.indexedKeys.set(id, unlinkedKey)
   const result = await call('search_work', { query: key })
-  expect(result.records).toMatchObject([{ health: { workerCount: 1, running: 1 } }])
+  expect(result.records).toMatchObject([{ card: { id: cardId }, health: { workerCount: 1, running: 1 } }])
   const unlinked = await call('search_work', { query: unlinkedKey })
   expect(unlinked.records).toMatchObject([{ links: [], health: { workerCount: 0, running: 0 } }])
 })
@@ -4585,8 +4586,7 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
 })
 
 it('attaches native and external workers to configured work-project cards end-to-end via start_work', async () => {
-  const projectId = '10777'
-  const f = await fixture(projectId)
+  const f = await fixture()
   const home = '/fixture/work-crew'
   const snapshotFile = join(f.root, 'work-crew-snapshot.json')
   const task = 'worker-task-1'
@@ -4609,10 +4609,17 @@ it('attaches native and external workers to configured work-project cards end-to
   })
   await call('transition_work', { card_id: queuedId, operation_id: 'queue-target', verb: 'Fast-track' })
 
-  const started = await call('start_work', {
+  const startInput = {
     card_id: queuedId, operation_id: 'start-native-worker',
+    expected: { owner: 'Avery', status: 'Queued', worker_links: '' },
     worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen },
+  }
+  f.search.rateLimit = 'transition'
+  expect(await call('start_work', startInput)).toMatchObject({
+    outcome: 'partially-saved', saved_fields: expect.arrayContaining(['First Mate tasks']),
   })
+  f.search.rateLimit = ''
+  const started = await call('start_work', startInput)
   expect(started).toMatchObject({
     outcome: 'saved', code: 'saved',
     card: { id: queuedId, properties: { Status: { value: 'In Progress' }, 'Last touched by': { value: 'Fixture agent' } } },
@@ -4643,16 +4650,23 @@ it('attaches native and external workers to configured work-project cards end-to
 
   expect(f.requests.slice(contextReadStart)).toContainEqual(expect.objectContaining({ path: `issue/${issue.id}`, fields: 'project,description' }))
   expect(cardContext.context.blocks).toHaveLength(1)
+  await expect(sources.currentCard(queuedId)).rejects.toThrow()
+  f.search.deniedRead = `issue/${issue.id}`
+  f.search.deniedReadStatus = 404
+  const evicted = await contextClient.callTool({ name: 'get_card_context', arguments: { scene_id: sceneId, card_id: queuedId } })
+  expect(JSON.parse((evicted.content as Array<{ text: string }>)[0]!.text)).toEqual({ outcome: 'unknown-id' })
+  f.search.deniedRead = ''
 
   const legacyScene = await contextClient.callTool({ name: 'get_scene', arguments: { scene_id: sceneId } })
   expect(JSON.stringify(legacyScene.content)).not.toContain(queuedId)
   issue.fields.status = { name: 'Done' }
 
-  const activeIssue = f.make('60201', 'WORK-201', projectId, {
-    status: { name: 'In Progress' }, [config.fields.owner]: { value: 'Avery' }, description: jiraText('Already in progress.'),
-  })
-  f.issues.set(activeIssue.id, activeIssue)
-  const activeId = `jira:${new URL(config.url).hostname}:${projectId}:${activeIssue.id}`
+  const createIssue = async (operation_id: string, description: string, owner?: string) => {
+    const { card } = await call('create_work', { operation_id, name: description, description, owner })
+    return { id: card.id, issue: f.issues.get(card.issue_id)! }
+  }
+  const { id: activeId, issue: activeIssue } = await createIssue('create-active-target', 'Already in progress.', 'Avery')
+  activeIssue.fields.status = { name: 'In Progress' }
   expect(await call('start_work', {
     card_id: activeId, operation_id: 'attach-already-active',
     worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen },
@@ -4670,11 +4684,8 @@ it('attaches native and external workers to configured work-project cards end-to
   const missing = await missingCall('get_worker_link_report', {})
   expect(missing.homes[0].tiers.conflicts).toContainEqual(expect.objectContaining({ kind: 'declaration', task_id: task, cardIds: [activeId] }))
 
-  const externalIssue = f.make('60202', 'WORK-202', projectId, {
-    status: { name: 'Queued' }, [config.fields.owner]: { value: 'Avery' }, description: jiraText('Run external job.'),
-  })
-  f.issues.set(externalIssue.id, externalIssue)
-  const externalId = `jira:${new URL(config.url).hostname}:${projectId}:${externalIssue.id}`
+  const { id: externalId, issue: externalIssue } = await createIssue('create-external-target', 'Run external job.', 'Avery')
+  externalIssue.fields.status = { name: 'Queued' }
   const marker = 'fixture-signed-value'
   const reference = `https://example.test/runs/42?sig=${marker}`
   externalIssue.fields.description = jiraText(`Run the job at ${reference}`)
@@ -4704,16 +4715,15 @@ it('attaches native and external workers to configured work-project cards end-to
   })).toMatchObject({ outcome: 'not-saved', code: 'external-evidence-property' })
   expect(externalIssue.properties[delegation]).toEqual({ type: 'rich_text', value: [] })
 
-  const missingOwner = f.make('60203', 'WORK-203', projectId, { status: { name: 'Queued' }, description: jiraText('No owner.') })
-  f.issues.set(missingOwner.id, missingOwner)
+  const { id: missingOwner } = await createIssue('create-unowned-target', 'No owner.')
   expect(await call('start_work', {
-    card_id: `jira:${new URL(config.url).hostname}:${projectId}:${missingOwner.id}`, operation_id: 'start-no-owner',
+    card_id: missingOwner, operation_id: 'start-no-owner',
     worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen },
   })).toMatchObject({ outcome: 'not-saved', code: 'required-fields' })
 
   expect((await client.callTool({
     name: 'start_work',
-    arguments: { card_id: `${jiraCardPrefix}60001`, operation_id: 'pilot-id-refused',
+    arguments: { card_id: `${jiraCardPrefix}${issue.id}`, operation_id: 'pilot-id-refused',
       worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen } },
   })).isError).toBe(true)
 }, 30_000)

@@ -96,6 +96,7 @@ export class ReconciliationSources {
   private ownerHistoryCursor?: string
   private supplementalOwnerHistoryCursor?: string
   private ownerHistories = new Map<string, CardContextRead>()
+  private nativeContext?: CardContextReader
   private search = new SearchDocumentCollector((id, revision) => this.context.get(id, revision))
   // Owner-authorized PR evidence must never enter an anonymous display response.
   private queueDisplays = new Map<boolean, { value?: ReturnType<typeof buildQueue>; pending?: Promise<void>; until: number; again: boolean; failed?: boolean }>()
@@ -114,7 +115,8 @@ export class ReconciliationSources {
     const content = new WorkflowContent(this.workReader)
     this.proposalSource = new ProposalSource(this.askStore, async id => [...await content.notes(id), ...await content.sections(id)])
     this.workflow = new WorkflowOperations(this.workReader, () => this.fleetSnapshot(true), receiptRoot, this.proposalSource, this.jiraWork)
-    this.context = new CardContextReader(config.notion, this.notionApi.backgroundFetch, this.workReader.jira, this.jiraWork)
+    this.context = new CardContextReader(config.notion, this.notionApi.backgroundFetch, this.workReader.jira)
+    if (this.jiraWork) this.nativeContext = new CardContextReader(undefined, this.notionApi.backgroundFetch, undefined, this.jiraWork)
     const decisionScope = config.notion?.dataSourceId.replace(/-/g, '').toLowerCase() ?? 'configured-board'
     this.decisionPackets = new DecisionPackets(this.leases, decisionScope)
     this.preparation = new DecisionPreparation(this.decisionPackets, {
@@ -371,13 +373,13 @@ export class ReconciliationSources {
   }
 
   async nativeCardContext(id: string, scope: WorkScope) {
-    if (!this.jiraWork?.owns(id)) return { outcome: 'unknown-id' }
-    const revision = this.jiraWork.accessRevision
+    if (!this.jiraWork?.owns(id) || !this.nativeContext) return { outcome: 'unknown-id' }
+    const revision = this.jiraWork.accessRevision, evictionRevision = this.jiraWork.issueEvictionRevision
     const { cards, coverage } = reconcileScene(await this.snapshot(false, scope, false, true))
     const card = cards.find(candidate => candidate.id === id)
     if (!card) return { outcome: 'unknown-id' }
-    const context = await this.card(id)
-    if (revision !== this.jiraWork.accessRevision) return { outcome: 'unknown-id' }
+    const context = await this.nativeContext.details(id, true)
+    if (revision !== this.jiraWork.accessRevision || this.jiraWork.issueEvictedSince(id, evictionRevision)) return { outcome: 'unknown-id' }
     return jiraWorkReadback({ card, lease: this.leases.status(id), context, freshness: coverage.intentions })
   }
 
@@ -425,10 +427,11 @@ export class ReconciliationSources {
 
   async searchWork(input: unknown, includeNative = true) {
     const args = searchWorkSchema.parse(input)
-    const accessRevision = this.jiraWork?.accessRevision
+    const accessRevision = this.jiraWork?.accessRevision, evictionRevision = this.jiraWork?.issueEvictionRevision ?? 0
     const scope = { owner: args.owner, statuses: args.statuses, initiative: args.initiative, epic: args.epic, checkpoint_before: args.checkpoint_before, history: args.history }
-    const [intentions, fleet] = await Promise.all([this.workReader.query(scope, args.refresh, false, includeNative), this.fleetSnapshot(args.refresh)])
-    const scene = this.reconciler.project({ generatedAt: new Date().toISOString(), scope: 'configured-homes-only', warnings: this.config.warnings, intentions, fleet })
+    const snapshot = includeNative && this.jiraWork ? await this.workerLinkSnapshot(args.refresh, scope, true) : await this.snapshot(args.refresh, scope)
+    const { intentions } = snapshot
+    const scene = this.reconciler.project(snapshot)
     const keys = directNeighbors(scene, searchSeeds(scene, { query: args.query, patterns: args.patterns, facets: [] }, Date.now()))
     const cards = scene.cards.filter(card => keys.has(`card:${card.id}`)).sort((a, b) => a.id.localeCompare(b.id))
     const page = cards.slice(args.offset, args.offset + args.limit)
@@ -440,7 +443,8 @@ export class ReconciliationSources {
       (!cardScoped || links.some(link => link.executionId === worker.id && filteredCards.has(link.cardId))))
     const work = await this.workReader.waitingForWork(page.map(card => card.source).filter(card => card.source?.synthetic !== false).map(waitState),
       intentions.status === 'stale' ? [] : scene.cards.map(card => card.source).filter(card => card.source?.synthetic !== false), { refresh: args.refresh })
-    if (accessRevision !== this.jiraWork?.accessRevision && scene.cards.some(card => card.source.source?.synthetic === false)) {
+    if (scene.cards.some(card => card.source.source?.synthetic === false &&
+      (accessRevision !== this.jiraWork?.accessRevision || this.jiraWork?.issueEvictedSince(card.id, evictionRevision)))) {
       throw new Error('Jira access changed while searching work')
     }
     return { scope, coverage: scene.coverage, warnings: scene.warnings, total: cards.length,
@@ -544,7 +548,7 @@ export class ReconciliationSources {
     return verifyRetractions ? this.context.verifyRetractions(context) : context
   }
 
-  async workerLinkSnapshot(force = false) {
+  async workerLinkSnapshot(force = false, scope: WorkScope = {}, includePilot = false) {
     const fleetRead = this.fleetSnapshot(force)
     const declaredKeys = fleetRead.then(fleet => {
       const keys = new Set<string>()
@@ -558,7 +562,7 @@ export class ReconciliationSources {
       }
       return [...keys]
     })
-    const [fleet, { intentions, jiraDispatch }] = await Promise.all([fleetRead, this.workReader.workerLinkQuery(declaredKeys, force)])
+    const [fleet, { intentions, jiraDispatch }] = await Promise.all([fleetRead, this.workReader.workerLinkQuery(declaredKeys, force, scope, includePilot)])
     return { ...this.sourceSnapshot(fleet, intentions), jiraDispatch }
   }
 

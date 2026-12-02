@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { WorkCard } from './workReader'
 import { hasUnverifiedRetractions, requestHistory, type CardContextRead } from './cardContext'
 import { checkInReport } from './checkInWatchdog'
-import { jiraWorkIdentity } from '../../shared/workIdentity'
+import { isJiraCard } from '../../shared/workIdentity'
 import { decisionRequests, isDecisionRetraction, workflowReceipt } from '../../shared/workflowRequests'
 import { actionableWillCard, deferredDecisionCard, isCurrentWillRequest } from './claimPolicy'
 
@@ -35,7 +35,7 @@ function decisionCardRevision(card: WorkCard, blocks: CardContextRead['blocks'])
   return createHash('sha256').update(canonical([decisionProperties(card), body, comments])).digest('hex')
 }
 
-export const actionableDecisionCard = (card: WorkCard) => !card.source?.synthetic && !jiraWorkIdentity(card.id) && actionableWillCard(card)
+export const actionableDecisionCard = (card: WorkCard) => !card.source?.synthetic && !isJiraCard(card.id) && actionableWillCard(card)
 
 const prepStatusExcluded = (status: unknown) => ['waiting for prod release', 'delegated to person'].includes(String(status ?? '').trim().toLowerCase())
 
@@ -43,7 +43,7 @@ const prepStatusExcluded = (status: unknown) => ['waiting for prod release', 'de
 const isTestDecisionCard = (card: WorkCard) => /^\[TEST(?:\]| )/.test(String(value(card, 'Name') ?? ''))
 
 export function prepBlocked(card: WorkCard) {
-  return !!card.source?.synthetic || isTestDecisionCard(card) || !!jiraWorkIdentity(card.id) ||
+  return !!card.source?.synthetic || isTestDecisionCard(card) || isJiraCard(card.id) ||
     deferredDecisionCard(card) || prepStatusExcluded(value(card, 'Status'))
 }
 

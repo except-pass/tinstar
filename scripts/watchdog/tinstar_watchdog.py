@@ -1336,7 +1336,14 @@ def check_card_worker_reconciliation(
 
         # 1. Execution gaps and untracked-worker findings from Tin Star scene.
         kinds = {f.get("kind") for f in findings_list}
-        suppress_gap = bool(kinds & {"legitimate-wait-planned", "unknown-stale-source", "unverified-conflicting", "outside-coverage"})
+        current_external = any(
+            worker.get("card_id") == card_id
+            and worker.get("verification") == "consumer-reported"
+            and worker.get("freshness") == "current-report"
+            and worker.get("state") == "running"
+            for worker in rec.get("external_workers") or []
+        )
+        suppress_gap = current_external or bool(kinds & {"legitimate-wait-planned", "unknown-stale-source", "unverified-conflicting", "outside-coverage"})
         native = card_source.get("synthetic") is False
         for f in findings_list:
             kind = f.get("kind")
@@ -1363,7 +1370,7 @@ def check_card_worker_reconciliation(
                         **routing,
                     ))
 
-        if status == "In Progress" and kinds & {"unknown-stale-source", "unverified-conflicting"} and not kinds & {"legitimate-wait-planned", "outside-coverage"}:
+        if status == "In Progress" and not current_external and kinds & {"unknown-stale-source", "unverified-conflicting"} and not kinds & {"legitimate-wait-planned", "outside-coverage"}:
             uncovered_in_progress.append(str(card_key))
             uncertain_gaps.append(f"card_gap:{card_id}")
 
