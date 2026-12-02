@@ -150,6 +150,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const decisionHistory = { moveOnForbidden: '', deleteBeforeHistory: '', deleteOnForbidden: '', deleteAfterHistory: '',
     timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
   let pendingScopeTimeout = ''
+  let createWithUnconfiguredType = false
   const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, refuseTransitionFor: '', omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   type FixtureIssue = { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }
   const issues = new Map<string, FixtureIssue>()
@@ -263,6 +264,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       const id = String(nextIssue++)
       const issue = make(id, `${projectId === '10639' ? 'TSW' : 'WORK'}-${Number(id) - 60000}`, projectId, body.fields)
       if (controls.wrongCreate) issue.fields.summary = 'Unexpected Jira summary'
+      if (createWithUnconfiguredType) issue.fields.issuetype = { id: '99999', name: 'Bug' }
       issues.set(id, issue)
       for (const property of body.properties ?? []) issue.properties[property.key] = property.value
       if (controls.loseCreate) { controls.loseCreate = false; throw new Error('Dropped response containing fixture-scoped-service-token') }
@@ -338,9 +340,11 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         return response({}, 503)
       }
       if (url.searchParams.get('fields') === 'project') {
-        if (search.rateLimit === 'start-project-check-pending') {
+        if (search.rateLimit.startsWith('start-project-check-pending:')) {
+          const failure = search.rateLimit.split(':')[1]
           search.rateLimit = ''
-          return response({}, 503)
+          if (failure === 'timeout') throw new DOMException('Project check timed out', 'TimeoutError')
+          return response({}, Number(failure))
         }
         if (decisionHistory.deleteBeforeHistory === issue.id) {
           issues.delete(issue.id)
@@ -429,7 +433,9 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       return response({ transitions: offered })
     }
     if ((!part && method === 'PUT') || (part === 'transitions' && method === 'POST')) {
-      if (!part && search.rateLimit === 'start-project-check') search.rateLimit = 'start-project-check-pending'
+      if (!part && search.rateLimit.startsWith('start-project-check:')) {
+        search.rateLimit = search.rateLimit.replace('start-project-check:', 'start-project-check-pending:')
+      }
       if (part && search.rateLimit === 'transition') return response({}, 429)
       if (part && search.rateLimit === 'start-unavailable') {
         sourceWriteDispatched()
@@ -509,8 +515,23 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const mutations = () => requests.filter(request => request.method !== 'GET' && request.path !== 'search/jql')
   return { root, connect, make, requests, mutations, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory, propertyWrite,
     holdIssueRead: (hold: typeof holdIssueRead) => { holdIssueRead = hold },
+    changeCreatedIssueType: () => { createWithUnconfiguredType = true },
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
+
+it('reports a creation contradiction when Jira assigns an unconfigured issue type', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  f.changeCreatedIssueType()
+  const input = { provider: 'jira', operation_id: 'create-type-mismatch', name: 'Create type mismatch' }
+  const result = await call('create_work', input)
+  expect(result).toMatchObject({
+    outcome: 'partially-saved', code: 'unconfirmed',
+    message: expect.stringContaining('Jira creation readback differs from the requested ticket'),
+  })
+  expect(await call('create_work', input)).toEqual(result)
+  expect(f.mutations().filter(({ method, path }) => method === 'POST' && path === 'issue')).toHaveLength(1)
+})
 
 it('limits configured mate labels to attributed work edits and reports loss of access without writing', async () => {
   const f = await fixture()
@@ -2521,11 +2542,12 @@ it('queues an answered Decision when the linked worker only reports working in i
 })
 
 it.each([
-  { owner: 'Firstmate', outside: false },
-  { owner: 'Hulk', outside: false },
-  { owner: 'Firstmate cmsh', outside: false },
-  { owner: 'Avery', outside: true },
-])('reports a live TSW dispatch with owner $owner before indexing', async ({ owner, outside }) => {
+  { owner: 'Firstmate', outside: false, competitor: false },
+  { owner: 'Hulk', outside: false, competitor: false },
+  { owner: 'Firstmate cmsh', outside: false, competitor: false },
+  { owner: 'Avery', outside: true, competitor: false },
+  { owner: 'Avery', outside: true, competitor: true },
+])('reports a live TSW dispatch with owner $owner before indexing (partial competitor: $competitor)', async ({ owner, outside, competitor }) => {
   const f = await fixture(tswProjectId)
   const key = 'TSW-987654321', id = '987654321', home = '/fixture/crew'
   f.issues.set(id, f.make(id, key, tswProjectId, { status: { name: 'In Progress' }, [config.fields.owner]: { value: owner } }))
@@ -2551,11 +2573,21 @@ it.each([
     issue.fields.status = { name: 'Decision' }
     issue.fields.description = jiraText('Process the sample and verify the result.')
     issue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Proceed?\nAnswer: Yes.')
-    const resumed = await call('transition_work', {
+    let answer = call
+    if (competitor) {
+      const otherHome = '/fixture/other-crew'
+      const otherFile = join(f.root, 'other-worker-link-snapshot.json')
+      await writeFile(otherFile, JSON.stringify({
+        schema: 'fm-fleet-snapshot.v1', fm_home: otherHome, generated: new Date().toISOString(),
+        main_inventory: { valid: false }, tasks: [tswTask(key)], backlog: { present: true, records: [] },
+      }))
+      answer = (await f.connect('Fixture agent', [{ home, snapshotFile: file }, { home: otherHome, snapshotFile: otherFile }])).call
+    }
+    const resumed = await answer('transition_work', {
       card_id: `jira:${new URL(config.url).hostname}:${tswProjectId}:${id}`,
       operation_id: 'resume-exact-dispatch', verb: 'Answer Decision', to: 'In Progress', evidence: 'Proceed.',
     })
-    expect(resumed, JSON.stringify(resumed)).toMatchObject({ outcome: 'saved', card: { status: 'In Progress' } })
+    expect(resumed, JSON.stringify(resumed)).toMatchObject({ outcome: 'saved', card: { status: competitor ? 'Queued' : 'In Progress' } })
   }
 })
 
@@ -4610,7 +4642,7 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
   expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
 })
 
-it.each(['start-unavailable', 'start-project-check'])('attaches native and external workers via start_work after %s', async failure => {
+it.each(['start-unavailable', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout'])('attaches native and external workers via start_work after %s', async failure => {
   const f = await fixture()
   const home = '/fixture/work-crew'
   const snapshotFile = join(f.root, 'work-crew-snapshot.json')

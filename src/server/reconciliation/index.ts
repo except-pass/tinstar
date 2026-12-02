@@ -34,7 +34,7 @@ import { buildQueue } from './queue'
 import { QueuePullReader, queuePullReadBudget } from './queuePulls'
 import { buildWorkerLinkReport } from './workerLinkReport'
 import { dispatchForTask } from './dispatchProvenance'
-import { tswKey, tswProjectId } from './tswIdentity'
+import { tswCardKey, tswKey, tswProjectId } from './tswIdentity'
 import { SearchDocumentCollector } from './searchIndex'
 import { NotionApi } from './notionApi'
 import { WorkReader, type WorkCard, type WorkData } from './workReader'
@@ -167,14 +167,25 @@ export class ReconciliationSources {
 
   private async hasLiveDecisionWorker(cardId: string): Promise<boolean> {
     if (!this.fleet.length) return false
-    const scene = this.reconciler.project(await this.workerLinkSnapshot(true))
-    const candidates = new Set(scene.claims.filter(claim =>
-      claim.cardId === cardId && claim.verification === 'confirmed' && claim.state === 'current').map(claim => claim.executionId))
-    if (candidates.size !== 1) return false
+    const snapshot = await this.workerLinkSnapshot(true)
+    const scene = this.reconciler.project(snapshot)
+    const claims = scene.claims.filter(claim => claim.cardId === cardId && claim.basis === 'explicit' && claim.state !== 'historical')
+    if (new Set(claims.map(claim => claim.executionId)).size !== 1) return false
+    const confirmed = claims.find(claim => claim.verification === 'confirmed' && claim.state === 'current')
+    if (!confirmed) return false
+    const card = scene.cards.find(card => card.id === cardId)
+    const key = card && tswCardKey(card.source)
+    const dispatches = key ? snapshot.fleet.flatMap(({ observation: { data } }) => (data?.tasks ?? []).filter(task => {
+      if (task.kind === 'secondmate') return false
+      const backlog = data?.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
+      const dispatch = dispatchForTask(task, backlog)
+      return dispatch.status === 'card' && dispatch.cardId === key
+    })) : []
+    if (dispatches.length > 1) return false
     const now = Date.now()
-    return scene.executions.some(({ id, source: task }) => task.endpoint.exists === true &&
-      !['parked', 'held', 'finished'].includes(String(task.endpoint.status)) && hasCurrentExecution(task, now) &&
-      candidates.has(id))
+    return scene.executions.some(({ id, source: task }) => id === confirmed.executionId &&
+      (!dispatches.length || dispatches[0] === task) && task.endpoint.exists === true &&
+      !['parked', 'held', 'finished'].includes(String(task.endpoint.status)) && hasCurrentExecution(task, now))
   }
 
   get workWaitSettings() { return this.config.workWaits }

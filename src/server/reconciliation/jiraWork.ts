@@ -623,7 +623,8 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async read(id: string, signal?: AbortSignal, boardOnly = false, request = this.observationRequest, decisionTool?: 'answer' | 'return'): Promise<Issue> {
+  private async read(id: string, signal?: AbortSignal, boardOnly = false, request = this.observationRequest,
+    decisionTool?: 'answer' | 'return', allowOtherTypes = !!decisionTool): Promise<Issue> {
     await this.checkProject(id, signal, request)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
     const raw = await this.readExactIssue(id, fields.join(','), signal, { request, properties: [followOnProperty, ...workCardProperties].join(',') })
@@ -635,7 +636,7 @@ export class JiraWork extends JiraClient {
     const { owner, decisions } = this.config.fields
     const requiredFields = boardOnly ? [owner, decisions] : Object.values(this.config.fields)
     const issueType = Object.entries(this.config.issueTypes).find(([, typeId]) => typeId === f.issuetype?.id)?.[0]
-    if ((!issueType && (!decisionTool || !nativeId(f.issuetype?.id))) ||
+    if ((!issueType && (!allowOtherTypes || !nativeId(f.issuetype?.id))) ||
       (f.assignee !== null && (!nonempty(f.assignee?.displayName) || !nonempty(f.assignee?.accountId))) ||
       !Array.isArray(f.issuelinks) || requiredFields.some(field => !Object.hasOwn(f, field) && !(decisionTool && field === owner) && !(decisionTool === 'return' && field === decisions))) {
       throw new Error('Incomplete Jira work readback')
@@ -1402,8 +1403,12 @@ export class JiraWork extends JiraClient {
         const propertiesMatch = issueProperties.every(({ key, value }) =>
           Object.values(saved?.properties ?? {}).some(property => property.id === key && !property.hasMore && property.value === value.value))
         const status = saved?.properties.Status?.value
-        const staged = transitionId && status === current.status && error instanceof JiraWriteError && error.status === 503 &&
-          (transitionDispatched ? error.method === 'POST' : mutated && error.method === 'GET')
+        const transientCheck = error instanceof JiraWriteError
+          ? error.status === 408 || error.status === 429 || error.status >= 500
+          : !(error instanceof JiraWorkInputError)
+        const staged = transitionId && status === current.status && (transitionDispatched
+          ? error instanceof JiraWriteError && error.method === 'POST' && error.status === 503
+          : mutated && transientCheck)
         if (saved && propertiesMatch && (!targetStatus || status === targetStatus || staged)) return saved
       }
       if (error instanceof JiraWriteError) error.partial = mutated
@@ -1672,7 +1677,7 @@ export class JiraWork extends JiraClient {
         if (!nativeId(result.id)) throw new JiraWorkUnconfirmed('Jira creation returned no immutable issue ID')
         id = result.id
       }
-      const issue = await this.read(id)
+      const issue = await this.read(id, undefined, false, this.observationRequest, undefined, !attempt.dispatched)
       if (!attempt.dispatched && (issue.issue_type !== issueType || issue.status !== 'Backlog' || issue.name !== input.name ||
         issue.description !== (input.description ?? '') || issue.owner !== (input.owner ?? null))) {
         throw new JiraCreateContradiction('Jira creation readback differs from the requested ticket or Backlog default')
