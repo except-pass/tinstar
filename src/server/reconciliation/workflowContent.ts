@@ -56,6 +56,7 @@ export class WorkflowContent {
     }, { kind: 'properties', properties })
   }
   private async performPatchProperties(id: string, properties: Record<string, unknown>) {
+    if (this.jiraWork?.owns(id)) return this.jiraWork.patchCardProperties(id, properties)
     const jira = this.jira(id)
     if (jira) return jira.patch(id, properties)
     return this.request(`pages/${id}`, 'PATCH', { properties })
@@ -82,8 +83,8 @@ export class WorkflowContent {
         return desired.every(text => texts.filter(actual => actual === text).length === 1) ? 'applied' : 'different'
       }
       const jira = this.jira(id)
-      if (jira) {
-        const card = await jira.read(id)
+      const card = this.jiraWork?.owns(id) ? await this.jiraWork.readCard(id) : jira ? await jira.read(id) : undefined
+      if (card) {
         const matches = Object.entries(intent.properties as Record<string, Record<string, unknown>>).every(([name, wire]) => {
           const kind = Object.keys(wire)[0]!, value = wire[kind]
           const expected = ['title', 'rich_text'].includes(kind) ? plainText(value) : kind === 'select' || kind === 'status' ? (value as { name?: string } | null)?.name ?? null : kind === 'multi_select' || kind === 'relation' ? (value as Array<{ id?: string; name?: string }>).map(item => kind === 'relation' ? item.id : item.name).sort() : value
@@ -147,6 +148,7 @@ export class WorkflowContent {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'))
   }
   async notes(id: string, signal?: AbortSignal, verifyRetractions = false): Promise<WorkflowNote[]> {
+    if (this.jiraWork?.owns(id)) return this.jiraWork.readCardNotes(id, signal)
     const jira = this.jira(id)
     if (jira) return jira.notes(id)
     const result: WorkflowNote[] = []; let cursor: string | undefined
@@ -210,9 +212,12 @@ export class WorkflowContent {
     const verifyRetractions = isDecisionRetraction(text)
     const before = await this.notes(id, undefined, verifyRetractions)
     if (before.some(note => workflowNoteHasMarker(note, marker))) return
-    const jira = this.jira(id)
-    if (jira) await jira.note(id, `${text}\n${marker}`)
-    else await this.request('comments', 'POST', { parent: { page_id: id }, ...richText(`${text}\n${marker}`) })
+    if (this.jiraWork?.owns(id)) await this.jiraWork.appendCardNote(id, `${text}\n${marker}`)
+    else {
+      const jira = this.jira(id)
+      if (jira) await jira.note(id, `${text}\n${marker}`)
+      else await this.request('comments', 'POST', { parent: { page_id: id }, ...richText(`${text}\n${marker}`) })
+    }
     if (!(await this.notes(id, undefined, verifyRetractions)).some(note => matchesNote(note, `${text}\n${marker}`))) throw new Error('Note readback differs')
   }
 }

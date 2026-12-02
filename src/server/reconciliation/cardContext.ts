@@ -5,6 +5,7 @@ import type { ReconciliationConfig } from './config'
 import { record } from './values'
 import { isJiraCard } from '../../shared/workIdentity'
 import type { JiraAdapter } from './jira'
+import type { JiraWork } from './jiraWork'
 import { workReadback } from './workReadback'
 
 export const decisionHistoryDeadlineMs = 120_000
@@ -35,7 +36,7 @@ export class CardContextReader {
   private decisionCache = new Map<string, { signal: AbortSignal; fetcher: NotionFetch; value: Promise<CardContextRead> }>()
   private commentCache = new Map<string, { until: number; pending: boolean; resolvedUntil: number; value: Promise<CardContextRead>; resolved?: CardContextRead; fetcher?: NotionFetch }>()
   private cache = new Map<string, { until: number; pending: boolean; revision?: string; value: Promise<CardContextRead>; fetcher: NotionFetch }>()
-  constructor(private config: ReconciliationConfig['notion'], private fetcher: NotionFetch = fetch, private jira?: JiraAdapter) {}
+  constructor(private config: ReconciliationConfig['notion'], private fetcher: NotionFetch = fetch, private jira?: JiraAdapter, private jiraWork?: JiraWork) {}
   /** Comments are an existing authorized coordinator update surface as well as
    * card paragraphs. Missing comment permission leaves paragraphs readable. */
   checkpoints(id: string): Promise<CardContextRead> { return this.details(id, true) }
@@ -144,6 +145,13 @@ export class CardContextReader {
   }
   private async readComments(id: string, historySignal?: AbortSignal, fetcher = this.fetcher): Promise<CardContextRead> {
     const context: CardContextRead = { outcome: 'available', blocks: [] }
+    if (this.jiraWork?.owns(id)) {
+      try {
+        const notes = await this.jiraWork.readCardNotes(id, historySignal)
+        context.blocks.push(...workReadback(notes.map(note => ({ ...note, type: 'comment' }))))
+        return context
+      } catch { return { ...context, outcome: 'partial', omissions: 'Jira comment history unavailable or truncated; decision and receipt absence unknown.' } }
+    }
     if (isJiraCard(id)) {
       try {
         if (!this.jira) throw new Error('Jira is not configured')
@@ -240,6 +248,10 @@ export class CardContextReader {
     return excerpt
   }
   async read(id: string, historySignal?: AbortSignal, fetcher = this.fetcher, excerpt = false): Promise<CardContextRead> {
+    if (this.jiraWork?.owns(id)) {
+      return { outcome: 'available', observedAt: new Date().toISOString(), blocks: workReadback(await this.jiraWork.readCardSections(id, historySignal)),
+        omissions: 'Jira Description prose only. Exact implementation contracts in attachments are not requested; use get_work implementation_contract for verified chunks.' }
+    }
     if (isJiraCard(id)) {
       if (!this.jira) return { outcome: 'unavailable', blocks: [], message: 'Jira is not configured' }
       return { outcome: 'available', observedAt: new Date().toISOString(), blocks: workReadback(await this.jira.sections(id, false, historySignal, fetcher === this.fetcher)),

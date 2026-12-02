@@ -1,5 +1,5 @@
 import { checkInTime } from './checkIn'
-import { isJiraCard } from './workIdentity'
+import { jiraWorkIdentity } from './workIdentity'
 
 /** One Waiting For policy for writes and read-side diagnostics.
  * Waiting For is an independent blocker. Queue position and a missing worker stay Queued. */
@@ -64,7 +64,7 @@ const SCHEDULE_WORD = /\b(next|check-?in|check|in|on|at|date|the|a|an|waiting|wa
 export const DISPATCH_WAIT_REASON = 'Waiting For must name an independent blocker: a person, team, vendor, an event that happens on its own, or another unfinished card. Waiting for a worker to be assigned, started, or attached, for First Mate to pick up, for a place in the queue, or for a check-in date alone does not qualify.'
 
 export function canonicalWorkId(id: string): string | null {
-  if (isJiraCard(id)) return id
+  if (jiraWorkIdentity(id)) return id
   return NOTION_ID.test(id) ? id.replaceAll('-', '').toLowerCase() : null
 }
 

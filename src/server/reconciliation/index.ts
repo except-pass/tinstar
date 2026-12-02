@@ -111,10 +111,10 @@ export class ReconciliationSources {
     this.workReader.leases = this.leases
     this.associations = new AssociationStore(receiptRoot)
     this.askStore = new AskStore(receiptRoot)
-    const content = new WorkflowContent(this.workReader)
+    const content = new WorkflowContent(this.workReader, this.jiraWork)
     this.proposalSource = new ProposalSource(this.askStore, async id => [...await content.notes(id), ...await content.sections(id)])
     this.workflow = new WorkflowOperations(this.workReader, () => this.fleetSnapshot(true), receiptRoot, this.proposalSource, this.jiraWork)
-    this.context = new CardContextReader(config.notion, this.notionApi.backgroundFetch, this.workReader.jira)
+    this.context = new CardContextReader(config.notion, this.notionApi.backgroundFetch, this.workReader.jira, this.jiraWork)
     const decisionScope = config.notion?.dataSourceId.replace(/-/g, '').toLowerCase() ?? 'configured-board'
     this.decisionPackets = new DecisionPackets(this.leases, decisionScope)
     this.preparation = new DecisionPreparation(this.decisionPackets, {
@@ -402,8 +402,8 @@ export class ReconciliationSources {
   releaseTransport() { return notionReleaseTransport(this.workReader) }
   async currentCardContext(id: string) { return this.context.checkpoints(id) }
 
-  async scene(force = false, scope: WorkScope = {}, waitReferences?: 'exact' | 'cached'): Promise<FloorScene & { searchIndex: ReturnType<SearchDocumentCollector['get']> }> {
-    const snapshot = await this.snapshot(force, scope)
+  async scene(force = false, scope: WorkScope = {}, waitReferences?: 'exact' | 'cached', includeNative = false): Promise<FloorScene & { searchIndex: ReturnType<SearchDocumentCollector['get']> }> {
+    const snapshot = await this.snapshot(force, scope, false, includeNative)
     const scene = this.reconciler.reconcile(snapshot)
     if (this.checkInIndicators) {
       const indicators = await this.checkInIndicators()

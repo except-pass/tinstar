@@ -147,11 +147,14 @@ For clients that inspect only root properties, the root exposes the
 `jira_edit` inputs when native Jira is configured. In both cases, the root
 `card_id` accepts every ID supported by the registered branches. When native Jira
 is configured, the root `next_check_in` also accepts the formats published by the
-registered branches. In Jira work mode,
-`get_work` and the `jira_edit` branch use native Jira IDs. Shared `update_work`
-branches, `start_work`, exact prepared claims, `not_for_me`, and
-`get_card_context` use [Jira pilot IDs](jira-adapter.md#field-mapping).
-See the [handoff target rules](workflow.md#one-call-approved-implementation-handoffs)
+registered branches. In Jira work mode, `get_work` and the `jira_edit` branch
+accept exact Jira work IDs (verified against the configured site and project by
+the backend), and shared `update_work` branches, `start_work`, exact prepared
+claims, `not_for_me`, `get_card_context`, and nested `card_id` inputs require
+IDs from the configured Jira work site and project. In the isolated synthetic
+pilot mode (without Jira work mode), those shared tools continue to use
+[Jira pilot IDs](jira-adapter.md#field-mapping). See the
+[handoff target rules](workflow.md#one-call-approved-implementation-handoffs)
 for `submit_handoff`.
 
 The retired Notion source is disabled in deployment configuration. Removing the

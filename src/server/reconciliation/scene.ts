@@ -1,5 +1,5 @@
 import { legacyWorkObservation } from './workReader'
-import { isJiraCard } from '../../shared/workIdentity'
+import { jiraWorkIdentity } from '../../shared/workIdentity'
 import { externalWorkers } from '../../shared/workflow'
 import { homeLabel } from '../../shared/reconciliationLabels'
 import { isException as exception } from '../../shared/reconciliationFindings'
@@ -122,7 +122,7 @@ function expectation(card: SourceCard, now: number): Pick<SceneCard, 'expectatio
     (start && Number.isFinite(Date.parse(start)) && Date.parse(start) > now)) {
     return { ...common, expectation: 'wait-planned', expectationReason: wait ? `Waiting For: ${wait}` : `Status ${word(card, 'Status')}${start ? `; Start Date ${start}` : ''}; no worker required now` }
   }
-  if (status === 'in progress') return { ...common, expectation: 'expected-now', expectationReason: `${card.source?.provider === 'jira' || isJiraCard(card.id) ? 'Jira' : 'Notion'} Owner ${owner} and Status In Progress, without a published wait or future start` }
+  if (status === 'in progress') return { ...common, expectation: 'expected-now', expectationReason: `${card.source?.provider === 'jira' || jiraWorkIdentity(card.id) ? 'Jira' : 'Notion'} Owner ${owner} and Status In Progress, without a published wait or future start` }
   return { ...common, expectation: 'unknown', expectationReason: `Status ${word(card, 'Status')} has no execution expectation rule` }
 }
 
@@ -221,10 +221,16 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       const dispatch = dispatchForTask(task, taskBacklog)
       const jiraCard = dispatch.status === 'card' ? tswCards.get(dispatch.cardId) : undefined
       if (jiraCard && task.identity.task_id && task.identity.spawn_gen) {
-        const declaration = { card: jiraCard, link: { fm_home: home.source.home, task_id: task.identity.task_id,
-          first_observed_spawn_gen: task.identity.spawn_gen }, dispatchSources: dispatch.sources }
-        declarations.push(declaration)
-        indexDeclaration(declaration)
+        const existing = declaredFor(home.source.home, task.identity.task_id).find(declaration =>
+          declaration.card.id === jiraCard.id && declaration.link.first_observed_spawn_gen === task.identity.spawn_gen)
+        if (existing) {
+          existing.dispatchSources = [...new Set([...(existing.dispatchSources ?? []), ...dispatch.sources])]
+        } else {
+          const declaration = { card: jiraCard, link: { fm_home: home.source.home, task_id: task.identity.task_id,
+            first_observed_spawn_gen: task.identity.spawn_gen }, dispatchSources: dispatch.sources }
+          declarations.push(declaration)
+          indexDeclaration(declaration)
+        }
       }
       for (const finding of workerLifecycleFindings(execution, taskBacklog, dispatch, legacy, fresh(jira) ? jiraCard?.source : undefined, now)) {
         add('unverified-conflicting', finding.cardIds, [id], finding.reason, [home.source.home], [finding.detector])
@@ -281,11 +287,13 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   for (const { card, link, dispatchSources } of declarations) {
     const home = fleet.find(home => home.source.home === link.fm_home)
     const matches = workers.filter(e => e.home === link.fm_home && e.identity.task_id === link.task_id)
-    const competing = declaredFor(link.fm_home, link.task_id).filter(d => fresh(d.dispatchSources ? jira : legacy))
+    const competing = declaredFor(link.fm_home, link.task_id).filter(d =>
+      fresh(d.dispatchSources || (d.card.source.source?.provider === 'jira' && d.card.source.source.synthetic === false) ? jira : legacy))
     // Unrelated truncated Notion relations do not invalidate a fully read
     // declaration. Incomplete card pagination cannot establish uniqueness.
-    const source = dispatchSources ? jira : legacy
-    const sourceAvailable = dispatchSources ? sufficient(jira) : fresh(legacy) && !legacy.data?.hasMore
+    const nativeJira = card.source.source?.provider === 'jira' && card.source.source.synthetic === false
+    const source = dispatchSources || nativeJira ? jira : legacy
+    const sourceAvailable = dispatchSources || nativeJira ? sufficient(jira) : fresh(legacy) && !legacy.data?.hasMore
     const homeAvailable = !!home && sufficient(home.observation)
     const homeObserved = !!home && fresh(home.observation)
     const available = homeAvailable && sourceAvailable
@@ -293,8 +301,8 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
     const spawnEvidence = fresh(source) && homeObserved &&
       (matches.length > 1 || matches.some(e => e.identity.spawn_gen && e.identity.spawn_gen !== link.first_observed_spawn_gen))
     const conflict = duplicatePrimary || spawnEvidence
-    const historical = card.source.archived || card.source.in_trash || (!dispatchSources && card.expectation === 'outside') ||
-      ['done', 'archived'].includes(word(card.source, 'Status')?.toLowerCase() ?? '')
+    const historical = card.source.archived || card.source.in_trash || (!dispatchSources && !nativeJira && card.expectation === 'outside') ||
+      ['done', 'archived', 'canceled'].includes(word(card.source, 'Status')?.toLowerCase() ?? '')
     const identity = { fm_home: link.fm_home, task_id: link.task_id, spawn_gen: link.first_observed_spawn_gen }
     // A declaration with no observed worker remains visible in diagnostics; it
     // does not manufacture a worker, liveness, or a filesystem lookup.
@@ -305,7 +313,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       const verification = conflict ? 'conflicting' : available && execution ? 'confirmed' : 'unverified'
       const state = historical ? 'historical' : available && execution ? 'current' : 'last-known'
       const corroboration = execution?.source.cardReferences.filter(ref => ref.pageId === card.id).map(ref => ref.source) ?? []
-      const provider = dispatchSources || isJiraCard(card.id) ? 'Jira' : 'Notion'
+      const provider = dispatchSources || card.source.source?.provider === 'jira' || jiraWorkIdentity(card.id) ? 'Jira' : 'Notion'
       claims.push({ id: key(card.id, id, 'explicit'), cardId: card.id, executionId: id,
         identity: execution?.identity ?? identity, basis: 'explicit', sources: [...(dispatchSources ?? [`${provider.toLowerCase()}.${FIRST_MATE_TASKS}`]), ...corroboration],
         observedAt: source.observedAt, firstObservedAt: source.observedAt, endedAt: null, state, verification,

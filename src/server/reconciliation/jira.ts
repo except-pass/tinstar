@@ -117,7 +117,7 @@ export function adfText(value: unknown, allowUnsupported: boolean | 'omit' = fal
     ? renderAdfInline(content, render)
     : content.map(render).join(inline ? '' : '\n'))
 }
-const decodeProperty = (wire: unknown, type: string): unknown => {
+export const decodeProperty = (wire: unknown, type: string): unknown => {
   const p = record(wire)
   if (type === 'title' || type === 'rich_text') return (Array.isArray(p[type]) ? p[type] : []).map(v => record(record(v).text).content ?? record(v).plain_text ?? '').join('')
   if (type === 'select' || type === 'status') return p[type] === null ? null : record(p[type]).name

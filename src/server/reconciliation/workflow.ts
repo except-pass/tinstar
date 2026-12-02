@@ -1,5 +1,4 @@
 import type { DecisionPacket } from '../../shared/decisionPacket'
-import { isJiraCard } from '../../shared/workIdentity'
 import type { DeskAnswerer, RecordDeskAnswer } from './preparedSubmissions'
 import type { CardContextRead } from './cardContext'
 import { decisionCardSource, decisionPropertyRevision, deskAnswerMarker } from './decisionEvidence'
@@ -16,7 +15,7 @@ import { decisionRequests, isVerifiedDecisionRetraction, withdrawnDecisionIds, w
 import { DecisionSourceError, requestKey, bindDecision, reconcileDecision, decisionHistory, decisionProposals, decisionAnswer, decisionAnswerText, decisionRecordRows, type DecisionDelivery } from './decisionResolution'
 import { clawsonMergeTitle, type ClawsonMergeInput, type ClawsonMergePlan } from '../../shared/clawsonMerge'
 import { checkInReport } from './checkInWatchdog'
-import { startWorkSchema, updateWorkSchema, decisionOptionsSchema, type SubmitHandoffInput, type UpdateWorkInput, type CreateWorkInput, type StartWorkInput, type StartWorkResult } from '../../shared/workflow'
+import { buildStartWorkSchema, buildUpdateWorkSchema, startWorkSchema, updateWorkSchema, decisionOptionsSchema, type SubmitHandoffInput, type UpdateWorkInput, type CreateWorkInput, type StartWorkInput, type StartWorkResult } from '../../shared/workflow'
 import { canonicalWorkId, independentWaitIssue, retainedWaitText, typedWaitEntry, waitEntries, waitLine, hasActiveTypedWait, waitingForIssues, waitState, workIdShape } from '../../shared/waitingForPolicy'
 import { ContractError, ImplementationContracts } from './implementationContract'
 import { HandoffOperations } from './workflowHandoff'
@@ -27,6 +26,7 @@ import { WorkflowContent, ManagedSectionConflict, NotionWriteError, richText, re
 import { CreationReceipts } from './workflowReceipts'
 import { notionCard } from './notion'
 import type { JiraWork, JiraWorkCard } from './jiraWork'
+import { jiraWorkIdSchema } from '../../shared/workIdentity'
 import { jiraWorkIdentity, jiraCreateSchema, JiraWorkInputError, type JiraTransition } from './jiraWorkRules'
 import { JiraWriteError, JiraMappingError, JiraConflictError } from './jira'
 import type { SourceSnapshot } from './index'
@@ -67,7 +67,16 @@ export class WorkflowOperations {
   private decisionRefreshes = new Map<string, { until: number; revision: string; result: Promise<Awaited<ReturnType<WorkflowOperations['performDecisionReconcile']>>> }>()
   private locks = new Map<string, Promise<unknown>>()
   private receipts = new Map<string, { input: string; until: number; result: Promise<StartWorkResult> }>()
-  constructor(private reader: WorkReader, private fleet: () => Promise<SourceSnapshot['fleet']>, receiptRoot?: string, private proposals?: import('./proposalSource').ProposalSource, private jiraWork?: JiraWork) { if (receiptRoot) reader.leases ??= new CardLeases(receiptRoot); this.content = new WorkflowContent(reader, jiraWork); this.creations = new CreationReceipts(receiptRoot) }
+  private startSchema: typeof startWorkSchema
+  private updateSchema: typeof updateWorkSchema
+  constructor(private reader: WorkReader, private fleet: () => Promise<SourceSnapshot['fleet']>, receiptRoot?: string, private proposals?: import('./proposalSource').ProposalSource, private jiraWork?: JiraWork) {
+    if (receiptRoot) reader.leases ??= new CardLeases(receiptRoot)
+    this.content = new WorkflowContent(reader, jiraWork)
+    this.creations = new CreationReceipts(receiptRoot)
+    const jiraCardId = jiraWork?.cardIdSchema ?? jiraWorkIdSchema
+    this.startSchema = jiraWork ? buildStartWorkSchema(jiraCardId) : startWorkSchema
+    this.updateSchema = jiraWork ? buildUpdateWorkSchema(jiraCardId) : updateWorkSchema
+  }
   exclusive<T>(key: string, perform: () => Promise<T>): Promise<T> {
     const result = (this.locks.get(key) ?? Promise.resolve()).catch(() => {}).then(perform)
     this.locks.set(key, result)
@@ -318,7 +327,7 @@ export class WorkflowOperations {
   }
 
   private startUnchecked(input: StartWorkInput, actor: string): Promise<StartWorkResult> {
-    const parsed = startWorkSchema.safeParse(input)
+    const parsed = this.startSchema.safeParse(input)
     const failed = (code: string, message: string): StartWorkResult => ({ outcome: 'not-saved', code, message, operation_id: input?.operation_id ?? '', saved_fields: [] })
     if (!parsed.success) return Promise.resolve(failed('invalid-input', parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')))
     if (!actor.trim()) return Promise.resolve(failed('unauthenticated', 'Authenticated caller identity required'))
@@ -371,7 +380,10 @@ export class WorkflowOperations {
       if (card.archived || card.in_trash) return result('not-saved', 'archived', 'Restore this card before starting work')
       const initial = relevant(card, input.worker.kind)
       if (input.expected && !same(input.expected, { owner: initial.owner, status: initial.status, worker_links: card.properties[FIRST_MATE_TASKS]?.value ?? null })) return result('not-saved', 'conflict', 'Owner, Status or worker links changed; read the card and retry', card)
-      if (typeof initial.owner !== 'string' || !initial.owner.trim() || !initial.area || typeof initial.area === 'string' && !initial.area.trim() || Array.isArray(initial.area) && !initial.area.length) return result('not-saved', 'required-fields', 'Start work requires an existing Owner and Area; Tin Star does not infer them', card)
+      const nativeJira = card.source?.provider === 'jira' && card.source.synthetic === false
+      if (typeof initial.owner !== 'string' || !initial.owner.trim() || (!nativeJira && (!initial.area || typeof initial.area === 'string' && !initial.area.trim() || Array.isArray(initial.area) && !initial.area.length))) {
+        return result('not-saved', 'required-fields', nativeJira ? 'Start work requires an existing Owner; Tin Star does not infer it' : 'Start work requires an existing Owner and Area; Tin Star does not infer them', card)
+      }
       const plan = await this.startPlan(card, input, actor)
       await this.validateWaitState(card, plan.desired)
       const { properties } = plan
@@ -399,6 +411,7 @@ export class WorkflowOperations {
       if (error instanceof CardLeaseError) throw error
       if (error instanceof NotionWriteError && error.status < 500) return result('not-saved', 'notion-rejected', `Notion rejected start work (HTTP ${error.status}); nothing confirmed saved`)
       if (error instanceof WorkflowError && !attempted) return result('not-saved', error.code, error.message)
+      if (error instanceof JiraWorkInputError && !attempted) return result('not-saved', 'invalid-work', error.message)
       if (error instanceof JiraMappingError) return result('not-saved', 'jira-incompatible', error.message)
       if (error instanceof JiraWriteError && error.method !== 'GET' && error.status < 500 && !error.partial) return result('not-saved', 'jira-rejected', `Jira rejected start work (HTTP ${error.status})`)
       if (input.card_id.startsWith('jira:') && attempted) {
@@ -411,7 +424,7 @@ export class WorkflowOperations {
     }
   }
   private updateUnchecked(input: UpdateWorkInput, actor: string): Promise<StartWorkResult> {
-    const parsed = updateWorkSchema.safeParse(input)
+    const parsed = this.updateSchema.safeParse(input)
     if (!parsed.success) return Promise.resolve({ outcome: 'not-saved', code: 'invalid-input', message: parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; '), operation_id: input?.operation_id ?? '', saved_fields: [] })
     if (isReviewOperation(parsed.data)) {
       const review = parsed.data
@@ -448,7 +461,7 @@ export class WorkflowOperations {
       const index = (start + offset) % pending.length
       this.reviewCursor = index + 1
       const [, receipt] = pending[index]!
-      const parsed = updateWorkSchema.safeParse(receipt.review?.input)
+      const parsed = this.updateSchema.safeParse(receipt.review?.input)
       if (parsed.success && isReviewOperation(parsed.data)) results.push({ cardId: parsed.data.card_id, result: await this.update(parsed.data, receipt.review!.actor) })
     }
     return results
@@ -480,7 +493,7 @@ export class WorkflowOperations {
       // Recover a property/comment interruption from the same durable Notion
       // history, including after restart. Never replay a different user edit.
       for (const intent of jsonLines('Tin Star decision intent: ')) {
-        const input = updateWorkSchema.safeParse(intent.input)
+        const input = this.updateSchema.safeParse(intent.input)
         if (!input.success || input.data.card_id !== cardId || input.data.kind !== 'answer_decision' || typeof intent.actor !== 'string') continue
         const result = await this.performUpdate(input.data, intent.actor)
         if (result.outcome !== 'saved') return { state: 'pending' as const, message: 'Decision recorded · First Mate not yet updated' }
@@ -493,7 +506,7 @@ export class WorkflowOperations {
         if (new Set(direct.map(note => JSON.stringify(decisionAnswer(note)))).size !== 1) return { state: 'verification-needed' as const, message: 'Decision reconciliation needs verification: contradictory direct answers' }
         const parsedAnswer = decisionAnswer(direct[0]!)
         const { answer, owner, status, wait } = parsedAnswer ?? {}
-        const input = updateWorkSchema.safeParse({ kind: 'answer_decision', card_id: cardId, operation_id: `notion-answer-${direct[0]!.id}`, request_id: request.id, answer,
+        const input = this.updateSchema.safeParse({ kind: 'answer_decision', card_id: cardId, operation_id: `notion-answer-${direct[0]!.id}`, request_id: request.id, answer,
           next: { owner, status }, ...(wait ? { resolve_wait: wait } : {}) })
         if (!input.success) return { state: 'verification-needed' as const, message: 'Decision reconciliation needs verification: explicit answer and next owner/status required' }
         const result = await this.performUpdate(input.data, 'Notion decision')
@@ -970,7 +983,7 @@ export class WorkflowOperations {
       if (card.source?.synthetic && 'source_request' in input && input.source_request) throw new WorkflowError('synthetic-source', 'Synthetic Jira decisions cannot deliver to live First Mate requests')
       const before = card
       if (input.kind === 'withdraw_decision' || input.kind === 'supersede_decision') {
-        if (isJiraCard(card.id)) throw new WorkflowError('unsupported-source', 'Decision retractions require a Notion workflow writer.')
+        if (jiraWorkIdentity(card.id)) throw new WorkflowError('unsupported-source', 'Decision retractions require a Notion workflow writer.')
         await this.content.workflowWriter()
       }
       stage = 'read card comments'
@@ -982,7 +995,7 @@ export class WorkflowOperations {
       stage = 'read decision publications'
       const publications = input.kind === 'answer_decision' ? await this.proposals?.read(card.id, notes) : undefined
       const intents = input.kind === 'answer_decision' ? decisionRecordRows(notes, 'Tin Star decision intent: ').flatMap(row => {
-        const parsed = updateWorkSchema.safeParse(row.input)
+        const parsed = this.updateSchema.safeParse(row.input)
         return parsed.success && parsed.data.kind === 'answer_decision' && parsed.data.card_id === input.card_id && parsed.data.request_id === input.request_id && typeof row.actor === 'string'
           ? [{ actor: row.actor as string, input: parsed.data }] : []
       }) : []

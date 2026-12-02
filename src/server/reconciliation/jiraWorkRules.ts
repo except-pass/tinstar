@@ -168,7 +168,13 @@ function decisionBlocks(text: string) {
         const kind = field[1] === 'Option' ? 'option' : field[1] === 'Recommendation' ? 'recommendation' : 'answer'
         current = { kind, value: kind === 'answer' ? field[2] ?? '' : (field[2] ?? '').replace(/\r$/, '') }
       } else if (line.startsWith('    ')) current.value += '\n' + (current.kind === 'answer' ? line.slice(4) : line.slice(4).replace(/\r$/, ''))
-      else throw new JiraWorkInputError(`Invalid Decision Questions line in ${id}`)
+      else {
+        const preview = line.replace(/\r$/, '')
+        const shown = preview.length > 120 ? `${preview.slice(0, 120)}...` : preview
+        throw new JiraWorkInputError(
+          `Invalid Decision Questions line in ${id}: ${JSON.stringify(shown)}. Expected "  Option: ...", "  Recommendation: ...", "  Answer: ...", or a 4-space indented continuation line.`,
+        )
+      }
     }
     if (current.kind === 'question') questionText = current.value
     flush()

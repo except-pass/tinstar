@@ -3,7 +3,7 @@ import { firstMateRequestSchema, requestAnchor } from '../../shared/deskSource'
 import type { OwnerReadyRead, OwnerRequestSource, OwnerMergeAsk, OwnerDecisionAsk } from '../../shared/ownerReady'
 import type { ReconciliationPullsRead } from '../pulls/routes'
 import { releasePull } from '../../shared/pullIdentity'
-import { cardSourceUrl, isJiraCard } from '../../shared/workIdentity'
+import { cardSourceUrl, jiraWorkIdentity } from '../../shared/workIdentity'
 import { decisionRecordRows, decisionRequests, withdrawnDecisionIds } from '../../shared/workflowRequests'
 import type { SourceSnapshot } from '.'
 import { hasUnverifiedRetractions, requestHistory, type CardContextRead } from './cardContext'
@@ -165,7 +165,7 @@ export function ownerReadyRequests(snapshot: SourceSnapshot, histories: Map<stri
       if (request.answered || !actions.includes(action)) continue
       openActions.add(action)
       const commentId = request.sourceId.replaceAll('-', '')
-      const destination = !isJiraCard(card.id) && /^[a-f0-9]{32}$/i.test(commentId) ? `${url}#${commentId}` : null
+      const destination = !jiraWorkIdentity(card.id) && /^[a-f0-9]{32}$/i.test(commentId) ? `${url}#${commentId}` : null
       const source: OwnerRequestSource = { kind: 'notion', id, label: request.id, url: destination }
       const question = request.question ?? request.action
       if (action === 'merge') {

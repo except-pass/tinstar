@@ -9,10 +9,10 @@ export const decisionReferenceSchema = z.object({ label: z.string().min(1).max(5
 }) }).strict()
 /** Published advisory data. Membership and freshness are resolved again by the
  * existing authenticated Ask selection route before any instruction is sent. */
-export const decisionProposalSchema = z.object({
+export const buildDecisionProposalSchema = (idSchema: z.ZodType<string> = cardIdSchema) => z.object({
   schema: z.literal('tinstar.decision-proposal.v1'),
   proposal_id: z.string().min(1).max(256), request_key: z.string().min(1).max(4096),
-  card_id: cardIdSchema.optional(),
+  card_id: idSchema.optional(),
   question: z.string().trim().min(1).max(2000), rationale: z.string().trim().min(1).max(4000),
   recommended_action_id: z.string().min(1).max(64), actions: z.array(askActionSchema).min(1).max(10),
   references: z.array(decisionReferenceSchema).max(20),
@@ -22,6 +22,7 @@ export const decisionProposalSchema = z.object({
   if (new Set(value.actions.map(action => action.id)).size !== value.actions.length) ctx.addIssue({ code: 'custom', path: ['actions'], message: 'Action IDs must be unique' })
   if (!value.actions.some(action => action.id === value.recommended_action_id)) ctx.addIssue({ code: 'custom', path: ['recommended_action_id'], message: 'Recommendation must identify a published action' })
 })
+export const decisionProposalSchema = buildDecisionProposalSchema()
 export type DecisionProposal = z.infer<typeof decisionProposalSchema>
 
 export function workProposalMatchesRequest(proposal: DecisionProposal, request: FirstMateRequest, requestKey: string | undefined, cardId?: string) {

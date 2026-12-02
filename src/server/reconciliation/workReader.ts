@@ -114,7 +114,9 @@ export class WorkReader {
   card(id: string, force = false, background = false, signal?: AbortSignal) {
     const cached = this.cards.get(id)
     if (!force && cached && cached.until > Date.now() && (background || !cached.background)) { this.api.diagnostics.cacheHits++; return cached.value }
-    const read = isJiraCard(id) ? this.jira ? this.jira.read(id, signal, background) : Promise.reject(new Error('Jira is not configured')) : readNotionCard(this.config, id, background ? this.api.backgroundFetch : this.api.fetch, signal)
+    const read = this.native?.owns(id) ? this.native.readCard(id, signal)
+      : isJiraCard(id) ? this.jira ? this.jira.read(id, signal, background) : Promise.reject(new Error('Jira is not configured'))
+      : readNotionCard(this.config, id, background ? this.api.backgroundFetch : this.api.fetch, signal)
     const value: Promise<WorkCard> = read.then(card => {
       signal?.throwIfAborted()
       if (this.cards.get(id)?.value !== value) return card
@@ -151,6 +153,10 @@ export class WorkReader {
     this.onConfirmed?.(card)
     this.known.set(card.id, { card, observedAt: new Date().toISOString() })
     this.cards.set(card.id, { until: Date.now() + 60_000, value: Promise.resolve(card), background: false })
+    if (this.native?.owns(card.id)) {
+      this.native.confirmCard(card)
+      return
+    }
     for (const [key, { scope, includePilot, observation }] of this.queries) {
       if (!includePilot && isJiraCard(card.id)) continue
       observation.updateData(data => {
