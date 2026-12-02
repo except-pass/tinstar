@@ -7,13 +7,42 @@ const fresh = (observation: Observation, now: number) => observation.status === 
   (!observation.expiresAt || Date.parse(observation.expiresAt) > now)
 const terminal = new Set(['done', 'landed', 'failed'])
 
-export function hasCurrentExecution(task: Execution['source'], now: number, state: Partial<Execution['source']['current_state']> = task.current_state): boolean {
-  const alive = task.endpoint.exists !== false && task.endpoint.agent_alive !== 'dead' && task.endpoint.status !== 'dead'
-  return task.kind !== 'secondmate' && alive && (
+const endpointAlive = (task: Execution['source']) =>
+  task.endpoint.exists !== false && task.endpoint.agent_alive !== 'dead' && task.endpoint.status !== 'dead'
+
+function declaredPausedWait(task: Execution['source'], now: number): boolean {
+  const raw = typeof task.lastEventText === 'string' && task.lastEventText.trim()
+    ? task.lastEventText
+    : typeof task.last_event?.raw === 'string' && task.last_event.raw.trim()
+      ? task.last_event.raw
+      : null
+  const verb = raw !== null
+    ? raw.trim().match(/^([a-z-]+)(?=\s|:|$)/i)?.[1]?.toLowerCase() ?? null
+    : typeof task.last_event?.state === 'string'
+      ? task.last_event.state.trim().toLowerCase()
+      : null
+  if (verb !== 'paused') return false
+  const text = raw ?? (typeof task.last_event?.note === 'string' ? task.last_event.note : null)
+  if (!text) return false
+  const match = [...text.matchAll(/\buntil\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z)\b/gi)].at(-1)
+  if (!match) return false
+  const iso = match[1]!.toUpperCase()
+  const until = Date.parse(iso)
+  return Number.isFinite(until) && new Date(until).toISOString().startsWith(iso.slice(0, -1)) && until > now
+}
+
+/** Active execution only (native pane/run-step working state or open Codex turn). */
+export function hasRunningExecution(task: Execution['source'], now: number, state: Partial<Execution['source']['current_state']> = task.current_state): boolean {
+  return task.kind !== 'secondmate' && endpointAlive(task) && (
     (state.source === 'pane' || state.source === 'run-step') && state.freshness === 'fresh' &&
     ['working', 'running', 'executing'].includes(String(state.state)) ||
     codexTurn({ ...task, current_state: state }, now) === true
   )
+}
+
+/** Current execution evidence: active execution or a live worker's self-declared paused wait with a future UTC until time. */
+export function hasCurrentExecution(task: Execution['source'], now: number, state: Partial<Execution['source']['current_state']> = task.current_state): boolean {
+  return hasRunningExecution(task, now, state) || task.kind !== 'secondmate' && endpointAlive(task) && declaredPausedWait(task, now)
 }
 
 function recordedOutcome(worker: Execution, now: number): string | null {

@@ -465,6 +465,25 @@ describe('shared policy-aware start work', () => {
     expect(await f.workflow.start(f.native, 'Firstmate')).toMatchObject({ outcome: 'not-saved' })
     expect(f.requests.some(request => request.method === 'PATCH')).toBe(false)
   })
+  it('attaches a live worker whose latest status event is a paused wait with a future UTC until time', async () => {
+    const f = fixture()
+    const until = new Date(Date.now() + 15 * 60_000).toISOString().slice(0, 16) + 'Z'
+    f.task.current_state = { state: 'unknown', source: 'pane', detail: 'harness state unavailable', observed_at: new Date().toISOString(), freshness: 'fresh' }
+    f.task.endpoint = { exists: true, agent_alive: 'not_checked', status: 'not_checked', observed_at: new Date().toISOString(), freshness: 'fresh' }
+    f.task.lastEventText = `paused [at=1794258000]: running test suite until ${until}`
+    f.task.last_event = { state: 'paused', note: `running test suite until ${until}`, raw: f.task.lastEventText, age_seconds: 10 }
+    expect(await f.workflow.start(f.native, 'Firstmate')).toMatchObject({
+      outcome: 'saved',
+      card: { properties: { Status: { value: 'In Progress' } } },
+    })
+    const past = fixture()
+    const expired = new Date(Date.now() - 60_000).toISOString().slice(0, 16) + 'Z'
+    past.task.current_state = { state: 'unknown', source: 'pane', detail: 'harness state unavailable', observed_at: new Date().toISOString(), freshness: 'fresh' }
+    past.task.endpoint = { exists: true, agent_alive: 'not_checked', status: 'not_checked', observed_at: new Date().toISOString(), freshness: 'fresh' }
+    past.task.lastEventText = `paused [at=1794258000]: running test suite until ${expired}`
+    past.task.last_event = { state: 'paused', note: `running test suite until ${expired}`, raw: past.task.lastEventText, age_seconds: 120 }
+    expect(await past.workflow.start(past.native, 'Firstmate')).toMatchObject({ outcome: 'not-saved', code: 'worker-not-executing' })
+  })
   it('records external evidence honestly with authenticated attribution and rejects bare or stale claims', async () => {
     const f = fixture()
     expect(await f.workflow.start({ ...f.external, worker: { kind: 'external', system: 'Owner' } } as any, 'Consumer')).toMatchObject({ code: 'invalid-input' })
