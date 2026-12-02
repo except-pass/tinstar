@@ -12,10 +12,8 @@ const endpointAlive = (task: Execution['source']) =>
 
 export function declaredPausedWait(task: Execution['source'], now: number, observation: Observation): boolean {
   if (task.kind === 'secondmate' || task.endpoint.exists !== true || !endpointAlive(task) || !fresh(observation, now)) return false
-  const hint = task.lastEventText?.trim()
   const event = typeof task.last_event.raw === 'string' ? task.last_event.raw.trim() : ''
-  if (hint && event && hint !== event) return false
-  const raw = event || (task.last_event.state === 'paused' ? hint : null)
+  const raw = event || (task.last_event.state === 'paused' ? task.lastEventText?.trim() : null)
   if (!raw || !/^paused(?=\s|:|$)/i.test(raw)) return false
   const clauses = raw.split(/[ \t]+until(?=[ \t]|$)/i)
   if (clauses.length !== 2) return false

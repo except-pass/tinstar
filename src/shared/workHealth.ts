@@ -1,6 +1,6 @@
 import type { FloorScene } from './reconciliationPresentation'
 import { currentActivity, readinessContext, workReadiness } from './workReadiness'
-import { activeWorker } from './workerEvidence'
+import { activeWorker, declaredPausedWait } from './workerEvidence'
 import type { Claim } from '../server/reconciliation/scene'
 import { externalWorkers } from './workflow'
 
@@ -85,7 +85,10 @@ export function workHealth(scene: FloorScene, cardId: string, now: number, readF
   const runningKnown = linksKnown && workers.length > 0 && workers.every(worker => activity(worker) !== 'unknown')
   const readinessComplete = sourceFresh && scene.coverage.absenceConclusions === 'sufficient-configured-sources' && context.readiness.allHomesFresh && runningKnown
   const readinessReasons = [...readiness.reasons, ...workers.filter(worker => activity(worker) === 'unknown').map(worker => `Running state unknown for ${worker.home}: ${worker.identity.task_id} (${worker.source.current_state.source ?? 'none'}${worker.source.harness === 'codex' ? `; Codex ${worker.source.codex_reason ?? (worker.source.codex ? 'turn observation unavailable or expired' : 'not observed')}` : ''})`)]
-  const activePath = running > 0 || (!readFailed && readiness.hasRunnable)
+  const declaredWait = !readFailed && workers.some(worker => scene.coverage.homes.some(home =>
+    home.source.home === worker.home && declaredPausedWait(worker.source, now, home.observation)))
+  const activePath = running > 0 || declaredWait || (!readFailed && readiness.hasRunnable)
+  const declaredWaitReason = 'A verified worker declared a current wait on a live endpoint'
   const waiting = workers.filter(worker => activity(worker) === 'waiting').length
   const terminal = workers.filter(worker => activity(worker) === 'terminal').length
   const unknown = workers.filter(worker => activity(worker) === 'unknown').length
@@ -124,7 +127,7 @@ export function workHealth(scene: FloorScene, cardId: string, now: number, readF
     coverage: complete ? 'complete' : 'unknown', blockers,
     patterns: {
       active: closed ? boolean(false, 'Work is Done or Archived') : sourceReason ? uncertain(sourceReason) : !inProgress ? boolean(false, 'Work is outside In Progress')
-        : activePath ? boolean(true, 'At least one verified running or runnable path')
+        : activePath ? boolean(true, declaredWait ? declaredWaitReason : 'At least one verified running or runnable path')
           : runningKnown && runnable === 0 && !external.length ? boolean(false, 'Verified zero running and runnable paths') : uncertain(readinessReasons.join('; ') || 'Running/runnable accountability is incomplete'),
       blocked: closed ? boolean(false, 'Work is Done or Archived') : sourceReason ? uncertain(sourceReason)
         : boolean(!!wait && (status.trim().toLowerCase() === 'waiting for' || waiting > 0 || blockers.length > 0), `Waiting For: ${wait || 'not set'}; ${status.trim().toLowerCase() === 'waiting for' ? 'worker freshness is not required' : 'verified waiting worker or published blocker'}`),
@@ -133,7 +136,7 @@ export function workHealth(scene: FloorScene, cardId: string, now: number, readF
         : freshLinkCoverage && absenceKnown ? boolean(true, 'Complete configured source and explicit accountability coverage; no verified assigned worker') : uncertain('Incomplete source, link or accountability coverage; no absence conclusion'),
       decision: !sourceFresh ? uncertain(sourceReason!) : decision || request ? boolean(true, decision ? `Explicit Notion Will action: ${String(will)}` : 'Published needs-decision request on a verified worker')
         : complete ? boolean(false, 'No explicit human decision request') : uncertain('Worker decision requests or assignment coverage are incomplete'),
-      stalled: closed ? boolean(false, 'Work is Done or Archived') : sourceReason ? uncertain(sourceReason) : !inProgress ? boolean(false, 'Work is outside In Progress') : wait ? boolean(false, `Explicit Waiting For: ${wait}`) : activePath || (!readFailed && readiness.hasResolver) ? boolean(false, 'A verified running, runnable or active resolver path exists')
+      stalled: closed ? boolean(false, 'Work is Done or Archived') : sourceReason ? uncertain(sourceReason) : !inProgress ? boolean(false, 'Work is outside In Progress') : wait ? boolean(false, `Explicit Waiting For: ${wait}`) : activePath || (!readFailed && readiness.hasResolver) ? boolean(false, declaredWait ? declaredWaitReason : 'A verified running, runnable or active resolver path exists')
         : external.length ? external.some(worker => worker.freshness === 'current-report') ? boolean(false, 'A tracked external worker is reported running') : uncertain('External worker report is stale; current execution is unknown')
         : result(stalledOutcome({ inProgress, complete: readinessComplete, workerCount: workers.length, running, runnable, activeResolverCount }),
           readinessComplete && runnable === 0 && activeResolverCount === 0 ? 'Fresh complete proof of zero running, runnable and active resolver paths' : readinessReasons.join('; ') || 'Source, link or running accountability is incomplete'),

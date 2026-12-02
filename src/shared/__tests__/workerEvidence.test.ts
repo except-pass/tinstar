@@ -47,6 +47,13 @@ describe('hasCurrentExecution declared paused wait', () => {
     expect(qualifies(superseded)).toBe(false)
   })
 
+  it('uses the renewed raw pause even when the hint still has the expired deadline', () => {
+    const task = pausedTask()
+    task.last_event.raw = task.lastEventText
+    task.lastEventText = 'paused: running test suite until 2026-11-09T20:59Z'
+    expect(qualifies(task)).toBe(true)
+  })
+
   it('rejects past, equal, missing, or invalid until timestamps', () => {
     const past = pausedTask()
     past.lastEventText = 'paused [at=1794258000]: running test suite until 2026-11-09T20:59Z'
