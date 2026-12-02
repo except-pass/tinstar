@@ -1,7 +1,7 @@
 import { releasePull } from './pullIdentity'
 import { reviewEvidenceSchema, reviewResponseSchema } from './reviews'
 import { z } from 'zod'
-import { buildDecisionProposalSchema } from './decisionProposal'
+import { decisionProposalSchema } from './decisionProposal'
 import { firstMateRequestSchema } from './deskSource'
 import { cardIdSchema, jiraWorkIdSchema } from './workIdentity'
 import { waitingForTypes } from './waitingForPolicy'
@@ -9,7 +9,7 @@ export { cardIdSchema } from './workIdentity'
 export const leaseTokenSchema = z.string().min(1).max(256).optional()
 const identity = z.string().min(1).max(1024).refine(value => value === value.trim() && !/[\u0000-\u001f\u007f]/.test(value), 'Use an exact nonempty identity')
 export const firstmateWorkerSchema = z.object({ kind: z.literal('firstmate'), fm_home: identity, task_id: identity, first_observed_spawn_gen: identity }).strict()
-export const buildWorkerSchema = (idSchema: z.ZodType<string> = cardIdSchema) => z.discriminatedUnion('kind', [
+const buildWorkerSchema = (idSchema: z.ZodType<string> = cardIdSchema) => z.discriminatedUnion('kind', [
   firstmateWorkerSchema,
   z.object({ kind: z.literal('external'), system: identity, run_id: identity, reference: z.string().url().max(2048).refine(value => /^https?:/.test(value), 'Use an HTTP run reference'),
     card_id: idSchema, observed_at: z.string().datetime({ offset: true }), state: z.literal('running'), evidence: z.string().min(12).max(2000) }).strict(),
@@ -33,20 +33,19 @@ export const getWorkSchema = z.object({ lease_token: leaseTokenSchema, card_id: 
 // the Inspector nor MCP can bypass coupled transitions through a raw editor.
 const prose = z.string().trim().min(1).max(12000)
 const label = z.string().trim().min(1).max(200)
-export const buildOrdinaryPropertiesSchema = (idSchema: z.ZodType<string> = cardIdSchema) => z.object({
+export const ordinaryPropertiesSchema = z.object({
   Name: label.optional(), Area: label.optional(), Priority: label.nullable().optional(),
   'Sub-area': label.nullable().optional(), Attention: label.nullable().optional(),
-  Initiative: z.union([label, z.array(idSchema).max(100)]).nullable().optional(),
-  Epic: z.union([label, z.array(idSchema).max(100)]).nullable().optional(),
-  'Parent item': z.array(idSchema).max(100).optional(),
+  Initiative: z.union([label, z.array(cardIdSchema).max(100)]).nullable().optional(),
+  Epic: z.union([label, z.array(cardIdSchema).max(100)]).nullable().optional(),
+  'Parent item': z.array(cardIdSchema).max(100).optional(),
   Link: z.string().url().max(2048).nullable().optional(),
   'Due Date': z.string().max(100).nullable().optional(), 'Start Date': z.string().max(100).nullable().optional(),
   'Next action': prose.optional(),
 }).strict()
-export const ordinaryPropertiesSchema = buildOrdinaryPropertiesSchema()
 const contentSchema = z.object({ brief: prose.optional(), acceptance_criteria: prose.optional() }).strict()
-const cardBase = (idSchema: z.ZodType<string>) => ({ lease_token: leaseTokenSchema, card_id: idSchema, operation_id: z.string().min(1).max(128),
-  expected: z.record(z.unknown()).optional() })
+const base = { lease_token: leaseTokenSchema, card_id: cardIdSchema, operation_id: z.string().min(1).max(128),
+  expected: z.record(z.unknown()).optional() }
 const resolvedWait = z.string().min(1)
 const waitId = z.string().trim().min(1).max(2048)
 export const waitSchema = z.object({
@@ -57,9 +56,9 @@ export const waitSchema = z.object({
   follow_up_by: label.describe('Follow-up owner.'),
   next_check_in: z.string().trim().min(1).max(100).describe('Future ISO 8601 date or timestamp. Notion stores minutes.'),
 }).strict()
-const nextFields = (idSchema: z.ZodType<string>) => ({ owner: label, status: z.enum(['Queued', 'Todo', 'Backlog', 'In Progress', 'Waiting For', 'Done', 'Archived']),
-  worker: buildWorkerSchema(idSchema).optional(), disposition: prose.optional(), evidence: prose.optional(),
-  wait: waitSchema.optional() })
+const next = { owner: label, status: z.enum(['Queued', 'Todo', 'Backlog', 'In Progress', 'Waiting For', 'Done', 'Archived']),
+  worker: workerSchema.optional(), disposition: prose.optional(), evidence: prose.optional(),
+  wait: waitSchema.optional() }
 const checkpointSchema = z.object({ assessment: prose, evidence: prose, next_action: prose,
   next_check_in: z.string().min(1).max(100), confirmation: z.enum(['provisional', 'owner-confirmed']),
   request_id: z.string().uuid().optional(), blocker: prose.optional() }).strict()
@@ -69,67 +68,57 @@ const cardDecisionSchema = z.object({
   request_id: z.string().min(1).max(128), question: prose, requested_from: label, options: decisionOptionsSchema.optional(),
 }).strict()
 const reviewRecovery = z.object({ reason: prose, confirmed_absent: z.literal(true) }).strict().optional()
-export const buildAnswerDecisionSchema = (idSchema: z.ZodType<string> = cardIdSchema, waitIdSchema = idSchema) => z.object({ ...cardBase(idSchema), kind: z.literal('answer_decision'), request_id: z.string().min(1).max(128), answer: z.string().min(1).max(12000).refine(value => value.trim().length > 0, 'An answer is required'), option_id: identity.refine(value => value.length <= 128, 'Use an identity of at most 128 characters').optional(),
-    next: z.object(nextFields(waitIdSchema)).strict(), source_request: firstMateRequestSchema.optional(), resolve_wait: resolvedWait.optional(), legacy_action: label.optional() }).strict()
-export const answerDecisionSchema = buildAnswerDecisionSchema()
-export const buildUpdateWorkSchema = (closeWorkerId: z.ZodType<string> = cardIdSchema, targetId: z.ZodType<string> = cardIdSchema, nestedId: z.ZodType<string> = cardIdSchema) => {
-  const base = cardBase(targetId)
-  return z.discriminatedUnion('kind', [
-    z.object({ ...base, kind: z.literal('not_for_me'), reason: z.string().trim().min(1).max(1000).refine(value => !/[\r\n]/.test(value), 'Use a one-line reason') }).strict(),
-    z.object({ ...base, kind: z.literal('submit_for_review'), retry_missing_note: reviewRecovery, review: reviewEvidenceSchema }).strict(),
-    z.object({ ...base, kind: z.literal('accept_review'), retry_missing_note: reviewRecovery, ...reviewResponseSchema.shape }).strict(),
-    z.object({ ...base, kind: z.literal('request_review_changes'), retry_missing_note: reviewRecovery, ...reviewResponseSchema.shape }).strict(),
-    z.object({ ...cardBase(closeWorkerId), kind: z.literal('close_worker'), worker: firstmateWorkerSchema, disposition: z.enum(['done', 'failed', 'absent', 'cancelled']), evidence: prose }).strict(),
-    z.object({ ...base, kind: z.literal('release_wait'), pulls: z.array(z.string().max(2048).refine(value => releasePull(value) !== null, 'Use a GitHub PR URL')).min(1).max(100), evidence: prose }).strict(),
-    z.object({ ...base, kind: z.literal('edit'), properties: buildOrdinaryPropertiesSchema(nestedId).optional(), content: contentSchema.optional(), note: prose.optional() }).strict(),
-    z.object({ ...base, kind: z.literal('assign'), owner: label, status: z.enum(['Queued', 'Todo', 'Backlog']).default('Queued'), note: prose.optional(), resolve_wait: resolvedWait.optional() }).strict(),
-    z.object({ ...base, kind: z.literal('checkpoint'), checkpoint: checkpointSchema }).strict(),
-    z.object({ ...base, kind: z.literal('wait'), ...waitSchema.shape, replace_wait: resolvedWait.describe('Exact current entry to replace. Include every line of a multiline wait.').optional(), note: prose.optional() }).strict(),
-    z.object({ ...base, kind: z.literal('request_decision'), ...cardDecisionSchema.shape, proposal: buildDecisionProposalSchema(nestedId).optional(),
-      action: label.default('Decision'), source_request: firstMateRequestSchema.optional() }).strict(),
-    z.object({ ...base, kind: z.literal('withdraw_decision'), request_id: cardDecisionSchema.shape.request_id, reason: prose }).strict(),
-    z.object({ ...base, kind: z.literal('supersede_decision'), request_id: cardDecisionSchema.shape.request_id, reason: prose, replacement: cardDecisionSchema }).strict(),
-    buildAnswerDecisionSchema(targetId, nestedId),
-    z.object({ ...base, kind: z.literal('complete'), disposition: prose, evidence: prose }).strict(),
-    z.object({ ...base, kind: z.literal('park'), disposition: prose, status: z.enum(['Backlog', 'Archived']).default('Backlog') }).strict(),
-  ])
-}
-export const updateWorkSchema = buildUpdateWorkSchema()
+export const answerDecisionSchema = z.object({ ...base, kind: z.literal('answer_decision'), request_id: z.string().min(1).max(128), answer: z.string().min(1).max(12000).refine(value => value.trim().length > 0, 'An answer is required'), option_id: identity.refine(value => value.length <= 128, 'Use an identity of at most 128 characters').optional(),
+    next: z.object(next).strict(), source_request: firstMateRequestSchema.optional(), resolve_wait: resolvedWait.optional(), legacy_action: label.optional() }).strict()
+export const updateWorkSchema = z.discriminatedUnion('kind', [
+  z.object({ ...base, kind: z.literal('not_for_me'), reason: z.string().trim().min(1).max(1000).refine(value => !/[\r\n]/.test(value), 'Use a one-line reason') }).strict(),
+  z.object({ ...base, kind: z.literal('submit_for_review'), retry_missing_note: reviewRecovery, review: reviewEvidenceSchema }).strict(),
+  z.object({ ...base, kind: z.literal('accept_review'), retry_missing_note: reviewRecovery, ...reviewResponseSchema.shape }).strict(),
+  z.object({ ...base, kind: z.literal('request_review_changes'), retry_missing_note: reviewRecovery, ...reviewResponseSchema.shape }).strict(),
+  z.object({ ...base, kind: z.literal('close_worker'), worker: firstmateWorkerSchema, disposition: z.enum(['done', 'failed', 'absent', 'cancelled']), evidence: prose }).strict(),
+  z.object({ ...base, kind: z.literal('release_wait'), pulls: z.array(z.string().max(2048).refine(value => releasePull(value) !== null, 'Use a GitHub PR URL')).min(1).max(100), evidence: prose }).strict(),
+  z.object({ ...base, kind: z.literal('edit'), properties: ordinaryPropertiesSchema.optional(), content: contentSchema.optional(), note: prose.optional() }).strict(),
+  z.object({ ...base, kind: z.literal('assign'), owner: label, status: z.enum(['Queued', 'Todo', 'Backlog']).default('Queued'), note: prose.optional(), resolve_wait: resolvedWait.optional() }).strict(),
+  z.object({ ...base, kind: z.literal('checkpoint'), checkpoint: checkpointSchema }).strict(),
+  z.object({ ...base, kind: z.literal('wait'), ...waitSchema.shape, replace_wait: resolvedWait.describe('Exact current entry to replace. Include every line of a multiline wait.').optional(), note: prose.optional() }).strict(),
+  z.object({ ...base, kind: z.literal('request_decision'), ...cardDecisionSchema.shape, proposal: decisionProposalSchema.optional(),
+    action: label.default('Decision'), source_request: firstMateRequestSchema.optional() }).strict(),
+  z.object({ ...base, kind: z.literal('withdraw_decision'), request_id: cardDecisionSchema.shape.request_id, reason: prose }).strict(),
+  z.object({ ...base, kind: z.literal('supersede_decision'), request_id: cardDecisionSchema.shape.request_id, reason: prose, replacement: cardDecisionSchema }).strict(),
+  answerDecisionSchema,
+  z.object({ ...base, kind: z.literal('complete'), disposition: prose, evidence: prose }).strict(),
+  z.object({ ...base, kind: z.literal('park'), disposition: prose, status: z.enum(['Backlog', 'Archived']).default('Backlog') }).strict(),
+])
 export type UpdateWorkInput = z.infer<typeof updateWorkSchema>
-export const buildCreateWorkSchema = (idSchema: z.ZodType<string> = cardIdSchema) => z.object({ operation_id: z.string().min(1).max(128), name: label, owner: label, area: label,
+export const createWorkSchema = z.object({ operation_id: z.string().min(1).max(128), name: label, owner: label, area: label,
   status: z.enum(['Queued', 'Todo', 'Backlog']).default('Queued'),
-  properties: buildOrdinaryPropertiesSchema(idSchema).omit({ Name: true, Area: true }).optional(), content: contentSchema.optional(),
+  properties: ordinaryPropertiesSchema.omit({ Name: true, Area: true }).optional(), content: contentSchema.optional(),
 }).strict()
-export const createWorkSchema = buildCreateWorkSchema()
 export type CreateWorkInput = z.infer<typeof createWorkSchema>
 const jiraCreationTargetMessage = 'Jira is the only creation target. Use provider "jira".'
 export const jiraCreationProvider = z.literal('jira', { errorMap: () => ({ message: jiraCreationTargetMessage }) })
 const reference = z.string().url().max(2048).refine(value => /^https?:/.test(value), 'Use a durable HTTP reference')
-export const buildSubmitHandoffSchema = (idSchema: z.ZodType<string> = cardIdSchema, targetCardIdSchema: z.ZodType<string> = z.union([idSchema, jiraWorkIdSchema])) => {
-  const properties = buildOrdinaryPropertiesSchema(idSchema)
-  return z.object({
-    lease_token: leaseTokenSchema,
-    submission_id: identity.refine(value => value.length <= 128, 'Maximum 128 characters'),
-    target: z.union([
-      z.object({ card_id: targetCardIdSchema }).strict(),
-      z.object({ external_ref: identity.refine(value => value.length <= 512, 'Maximum 512 characters'), candidate_ids: z.array(idSchema).max(20).default([]) }).strict(),
-    ]),
-    title: label, area: label, owner: label,
-    initiative: properties.shape.Initiative, epic: properties.shape.Epic,
-    priority: label.optional(), parent_card_id: idSchema.optional(),
-    objective: z.string().min(1).max(12000), spec_markdown: z.string().min(1).max(1000000),
-    acceptance_criteria: z.array(z.string().min(1).max(100000)).min(1).max(200),
-    decisions: z.array(z.string().min(1).max(100000)).max(200),
-    forbidden_approaches: z.array(z.string().min(1).max(100000)).max(200),
-    references: z.array(z.object({ url: reference, description: label, durable: z.literal(true) }).strict()).max(100),
-    source_conversation: reference.optional(),
-    ui_prototype: reference.optional(),
-    revision_id: identity.refine(value => value.length <= 128, 'Maximum 128 characters').optional(), expected_contract_hash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-    // A specification never implicitly reassigns/reopens an existing card.
-    assignment: z.object({ owner: label, status: z.enum(['Queued', 'Todo', 'Backlog']), expected_owner: z.string().nullable(), expected_status: z.string().nullable() }).strict().optional(),
-  }).strict()
-}
-export const submitHandoffSchema = buildSubmitHandoffSchema()
+export const submitHandoffSchema = z.object({
+  lease_token: leaseTokenSchema,
+  submission_id: identity.refine(value => value.length <= 128, 'Maximum 128 characters'),
+  target: z.union([
+    z.object({ card_id: z.union([cardIdSchema, jiraWorkIdSchema]) }).strict(),
+    z.object({ external_ref: identity.refine(value => value.length <= 512, 'Maximum 512 characters'), candidate_ids: z.array(cardIdSchema).max(20).default([]) }).strict(),
+  ]),
+  title: label, area: label, owner: label,
+  initiative: ordinaryPropertiesSchema.shape.Initiative, epic: ordinaryPropertiesSchema.shape.Epic,
+  priority: label.optional(), parent_card_id: cardIdSchema.optional(),
+  objective: z.string().min(1).max(12000), spec_markdown: z.string().min(1).max(1000000),
+  acceptance_criteria: z.array(z.string().min(1).max(100000)).min(1).max(200),
+  decisions: z.array(z.string().min(1).max(100000)).max(200),
+  forbidden_approaches: z.array(z.string().min(1).max(100000)).max(200),
+  references: z.array(z.object({ url: reference, description: label, durable: z.literal(true) }).strict()).max(100),
+  source_conversation: reference.optional(),
+  ui_prototype: reference.optional(),
+  revision_id: identity.refine(value => value.length <= 128, 'Maximum 128 characters').optional(), expected_contract_hash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  // A specification never implicitly reassigns/reopens an existing card.
+  assignment: z.object({ owner: label, status: z.enum(['Queued', 'Todo', 'Backlog']), expected_owner: z.string().nullable(), expected_status: z.string().nullable() }).strict().optional(),
+}).strict()
 export type SubmitHandoffInput = z.infer<typeof submitHandoffSchema>
 export const workflowRules = {
   pr_authorization: 'PR details require owner authorization through the existing trusted Tailscale ask.ownerLogins check. MCP work views retain asks with an explicit authorization placeholder.',
@@ -179,6 +168,8 @@ export interface StartWorkResult {
 
 /** External runs are deliberately separate from native FM identities/claims.
  * A recent report is attribution, not independent runtime verification. */
+const reportedWorkerSchema = buildWorkerSchema(cardIdSchema.or(jiraWorkIdSchema))
+
 export function externalWorkers(value: unknown, now = Date.now()) {
   if (typeof value !== 'string') return []
   return value.split('\n').flatMap(line => {
@@ -186,7 +177,7 @@ export function externalWorkers(value: unknown, now = Date.now()) {
       const row = JSON.parse(line)
       if (row.schema !== 'tinstar.external-worker.v1' || typeof row.reported_by !== 'string') return []
       const { schema: _schema, reported_by, ...input } = row
-      const parsed = workerSchema.safeParse(input)
+      const parsed = reportedWorkerSchema.safeParse(input)
       if (!parsed.success || parsed.data.kind !== 'external') return []
       const age = now - Date.parse(parsed.data.observed_at)
       return [{ ...parsed.data, reported_by, verification: 'consumer-reported' as const,

@@ -148,7 +148,6 @@ export class WorkflowContent {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'))
   }
   async notes(id: string, signal?: AbortSignal, verifyRetractions = false): Promise<WorkflowNote[]> {
-    if (this.jiraWork?.owns(id)) return this.jiraWork.readCardNotes(id, signal)
     const jira = this.jira(id)
     if (jira) return jira.notes(id)
     const result: WorkflowNote[] = []; let cursor: string | undefined
@@ -212,12 +211,9 @@ export class WorkflowContent {
     const verifyRetractions = isDecisionRetraction(text)
     const before = await this.notes(id, undefined, verifyRetractions)
     if (before.some(note => workflowNoteHasMarker(note, marker))) return
-    if (this.jiraWork?.owns(id)) await this.jiraWork.appendCardNote(id, `${text}\n${marker}`)
-    else {
-      const jira = this.jira(id)
-      if (jira) await jira.note(id, `${text}\n${marker}`)
-      else await this.request('comments', 'POST', { parent: { page_id: id }, ...richText(`${text}\n${marker}`) })
-    }
+    const jira = this.jira(id)
+    if (jira) await jira.note(id, `${text}\n${marker}`)
+    else await this.request('comments', 'POST', { parent: { page_id: id }, ...richText(`${text}\n${marker}`) })
     if (!(await this.notes(id, undefined, verifyRetractions)).some(note => matchesNote(note, `${text}\n${marker}`))) throw new Error('Note readback differs')
   }
 }

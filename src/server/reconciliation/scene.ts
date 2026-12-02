@@ -143,6 +143,8 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const legacy = ageObservation(legacyWorkObservation(intentions), now)
   const jiraSource = intentions.sources?.find(source => source.source === 'jira')
   const jira = jiraSource ? ageObservation({ ...jiraSource, data: intentions.data }, now) : intentions
+  const jiraDispatch = input.jiraDispatch ? ageObservation(input.jiraDispatch, now) : jira
+  const exactIds = input.jiraDispatch ? new Set(jiraDispatch.data?.cards.map(card => card.id)) : undefined
   const sourceCards = new Map((intentions.data?.cards ?? []).map(card => [card.id, card]))
   const cards: SceneCard[] = [...sourceCards.values()].map(card => {
     const ancestry = new Set<string>()
@@ -168,7 +170,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const byCard = new Map(cards.map(card => [card.id, card]))
   const tswCards = new Map(cards.flatMap(card => {
     const displayKey = tswCardKey(card.source)
-    return displayKey ? [[displayKey, card] as const] : []
+    return displayKey && (!exactIds || exactIds.has(card.id)) ? [[displayKey, card] as const] : []
   }))
   const linkRecords = new Map(cards.map(card => [card.id, declaredLinks(card.source)]))
   // Blank is unknown for coverage, like a missing property. It is the normal
@@ -232,7 +234,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
           indexDeclaration(declaration)
         }
       }
-      for (const finding of workerLifecycleFindings(execution, taskBacklog, dispatch, legacy, fresh(jira) ? jiraCard?.source : undefined, now)) {
+      for (const finding of workerLifecycleFindings(execution, taskBacklog, dispatch, legacy, fresh(jiraDispatch) ? jiraCard?.source : undefined, now)) {
         add('unverified-conflicting', finding.cardIds, [id], finding.reason, [home.source.home], [finding.detector])
       }
       const refs: Array<CardReference | { pageId: string; basis: 'inferred'; source: string }> = [
@@ -288,12 +290,13 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
     const home = fleet.find(home => home.source.home === link.fm_home)
     const matches = workers.filter(e => e.home === link.fm_home && e.identity.task_id === link.task_id)
     const competing = declaredFor(link.fm_home, link.task_id).filter(d =>
-      fresh(d.dispatchSources || (d.card.source.source?.provider === 'jira' && d.card.source.source.synthetic === false) ? jira : legacy))
+      fresh(d.dispatchSources ? jiraDispatch : d.card.source.source?.synthetic === false ? jira : legacy))
     // Unrelated truncated Notion relations do not invalidate a fully read
     // declaration. Incomplete card pagination cannot establish uniqueness.
     const nativeJira = card.source.source?.provider === 'jira' && card.source.source.synthetic === false
-    const source = dispatchSources || nativeJira ? jira : legacy
-    const sourceAvailable = dispatchSources || nativeJira ? sufficient(jira) : fresh(legacy) && !legacy.data?.hasMore
+    const source = dispatchSources ? jiraDispatch : nativeJira ? jira : legacy
+    const sourceAvailable = dispatchSources && exactIds ? fresh(source) && exactIds.has(card.id)
+      : dispatchSources || nativeJira ? sufficient(source) : fresh(legacy) && !legacy.data?.hasMore
     const homeAvailable = !!home && sufficient(home.observation)
     const homeObserved = !!home && fresh(home.observation)
     const available = homeAvailable && sourceAvailable

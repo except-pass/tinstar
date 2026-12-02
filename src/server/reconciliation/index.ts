@@ -29,7 +29,7 @@ import type { WorkScope } from './notion'
 import type { SceneCard } from './scene'
 import { ageObservation, retainMissing, type Observation } from './observation'
 import { CardContextReader, hasUnverifiedRetractions, type CardContextRead } from './cardContext'
-import { SceneReconciler } from './scene'
+import { reconcileScene, SceneReconciler } from './scene'
 import { buildQueue } from './queue'
 import { QueuePullReader, queuePullReadBudget } from './queuePulls'
 import { buildWorkerLinkReport } from './workerLinkReport'
@@ -45,7 +45,7 @@ import { closedWorkBlocker, coverageFromObservation, waitingForIssues, waitingFo
 import { searchSeeds, directNeighbors } from '../../shared/smartSearch'
 import type { FloorScene } from '../../shared/reconciliationPresentation'
 import { workHealth } from '../../shared/workHealth'
-import { workReadback } from './workReadback'
+import { jiraWorkReadback, workReadback } from './workReadback'
 import { executionWarnings } from './workflowViews'
 import { needsWill } from './needsWill'
 import { reconcileDecision, type DecisionResolution } from './decisionResolution'
@@ -58,7 +58,7 @@ import type { OwnerReadyRead } from '../../shared/ownerReady'
 import { releasePull } from '../../shared/pullIdentity'
 import type { JiraEventWait, WorkWakeRoute } from './waitProtocol'
 
-export type SourceSnapshot = Omit<Awaited<ReturnType<ReconciliationSources['snapshot']>>, 'diagnostics'>
+export type SourceSnapshot = Omit<Awaited<ReturnType<ReconciliationSources['snapshot']>>, 'diagnostics'> & { jiraDispatch?: Observation<WorkData> }
 export type CheckInSnapshot = SourceSnapshot & { checkIns?: SourceSnapshot['intentions'] }
 
 /** Shared source collection, projection and policy-aware workflow operations. */
@@ -111,7 +111,7 @@ export class ReconciliationSources {
     this.workReader.leases = this.leases
     this.associations = new AssociationStore(receiptRoot)
     this.askStore = new AskStore(receiptRoot)
-    const content = new WorkflowContent(this.workReader, this.jiraWork)
+    const content = new WorkflowContent(this.workReader)
     this.proposalSource = new ProposalSource(this.askStore, async id => [...await content.notes(id), ...await content.sections(id)])
     this.workflow = new WorkflowOperations(this.workReader, () => this.fleetSnapshot(true), receiptRoot, this.proposalSource, this.jiraWork)
     this.context = new CardContextReader(config.notion, this.notionApi.backgroundFetch, this.workReader.jira, this.jiraWork)
@@ -370,6 +370,17 @@ export class ReconciliationSources {
     return { ...workReadback({ ...context, ...(answerSources ? { answerSources } : {}) }), lease: this.leases.status(id) }
   }
 
+  async nativeCardContext(id: string, scope: WorkScope) {
+    if (!this.jiraWork?.owns(id)) return { outcome: 'unknown-id' }
+    const revision = this.jiraWork.accessRevision
+    const { cards, coverage } = reconcileScene(await this.snapshot(false, scope, false, true))
+    const card = cards.find(candidate => candidate.id === id)
+    if (!card) return { outcome: 'unknown-id' }
+    const context = await this.card(id)
+    if (revision !== this.jiraWork.accessRevision) return { outcome: 'unknown-id' }
+    return jiraWorkReadback({ card, lease: this.leases.status(id), context, freshness: coverage.intentions })
+  }
+
   /** The full board can be incomplete without silencing the independent
    * Firstmate-owned active-card census. No additional timer or writer. */
   async checkInSnapshot(force = false): Promise<CheckInSnapshot> {
@@ -394,8 +405,8 @@ export class ReconciliationSources {
   releaseTransport() { return notionReleaseTransport(this.workReader) }
   async currentCardContext(id: string) { return this.context.checkpoints(id) }
 
-  async scene(force = false, scope: WorkScope = {}, waitReferences?: 'exact' | 'cached', includeNative = false): Promise<FloorScene & { searchIndex: ReturnType<SearchDocumentCollector['get']> }> {
-    const snapshot = await this.snapshot(force, scope, false, includeNative)
+  async scene(force = false, scope: WorkScope = {}, waitReferences?: 'exact' | 'cached'): Promise<FloorScene & { searchIndex: ReturnType<SearchDocumentCollector['get']> }> {
+    const snapshot = await this.snapshot(force, scope)
     const scene = this.reconciler.reconcile(snapshot)
     if (this.checkInIndicators) {
       const indicators = await this.checkInIndicators()
@@ -456,8 +467,9 @@ export class ReconciliationSources {
     })
     // Source readers already allowlist fields; redact likely credential literals
     // from ordinary properties/evidence as well as body and comments.
-    return workReadback({ card, links, waiting_for_exception: waiting_for_issues[0] ?? null, waiting_for_issues, waiting_for_work,
-      external_workers: externalWorkers(card.source.properties['Delegated To']?.value), workers: scene.executions.filter(worker => links.some(link => link.executionId === worker.id)),
+    const readback = card.source.source?.synthetic === false ? jiraWorkReadback : workReadback
+    return readback({ card, links, waiting_for_exception: waiting_for_issues[0] ?? null, waiting_for_issues, waiting_for_work,
+      external_workers: externalWorkers(card.source.properties['Delegated To']?.value).filter(worker => worker.card_id === id), workers: scene.executions.filter(worker => links.some(link => link.executionId === worker.id)),
       findings: scene.findings.filter(finding => finding.cardIds.includes(id)), health: workHealth(scene, id, Date.now()),
       omissions: 'Allowlisted source metadata only; no raw terminal transcripts or secrets. Query pages and on-demand body/comment reads have explicit bounds.',
       pull_requests: [...new Set([...Object.values(card.source.properties).map(property => String(property.value ?? '')),
@@ -503,14 +515,17 @@ export class ReconciliationSources {
   async startWork(input: StartWorkInput, actor: string) {
     const result = await this.workflow.start(input, actor)
     if (result.outcome !== 'not-saved') this.context.invalidate(input.card_id)
-    return { ...workReadback(result), lease: this.leases.status(input.card_id) }
+    return { ...this.workflowReadback(input.card_id, result), lease: this.leases.status(input.card_id) }
   }
 
   async updateWork(input: UpdateWorkInput, actor: string) {
     const result = await this.workflow.update(input, actor)
     if (result.outcome !== 'not-saved') this.context.invalidate(input.card_id)
     const released = input.kind === 'not_for_me' && result.outcome === 'saved' ? await this.leases.releaseCurrent(input.card_id, `Not for me: ${input.reason}`) : undefined
-    return { ...workReadback(result), ...(released ? { lease_release: released } : {}), lease: this.leases.status(input.card_id) }
+    return { ...this.workflowReadback(input.card_id, result), ...(released ? { lease_release: released } : {}), lease: this.leases.status(input.card_id) }
+  }
+  private workflowReadback<T>(id: string, result: T): T {
+    return this.jiraWork?.owns(id) ? jiraWorkReadback(result) : workReadback(result)
   }
   readImplementationContract(id: string, options: NonNullable<ReturnType<typeof getWorkSchema.parse>['implementation_contract']>) {
     return this.workflow.readImplementationContract(id, options)
@@ -543,8 +558,8 @@ export class ReconciliationSources {
       }
       return [...keys]
     })
-    const [fleet, intentions] = await Promise.all([fleetRead, this.workReader.workerLinkQuery(declaredKeys, force)])
-    return this.sourceSnapshot(fleet, intentions)
+    const [fleet, { intentions, jiraDispatch }] = await Promise.all([fleetRead, this.workReader.workerLinkQuery(declaredKeys, force)])
+    return { ...this.sourceSnapshot(fleet, intentions), jiraDispatch }
   }
 
   async workerLinkReport() { return buildWorkerLinkReport(await this.workerLinkSnapshot()) }

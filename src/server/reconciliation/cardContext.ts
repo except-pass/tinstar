@@ -6,7 +6,7 @@ import { record } from './values'
 import { isJiraCard } from '../../shared/workIdentity'
 import type { JiraAdapter } from './jira'
 import type { JiraWork } from './jiraWork'
-import { workReadback } from './workReadback'
+import { jiraWorkReadback, workReadback } from './workReadback'
 
 export const decisionHistoryDeadlineMs = 120_000
 class CardHistoryReadError extends Error {}
@@ -148,7 +148,7 @@ export class CardContextReader {
     if (this.jiraWork?.owns(id)) {
       try {
         const notes = await this.jiraWork.readCardNotes(id, historySignal)
-        context.blocks.push(...workReadback(notes.map(note => ({ ...note, type: 'comment' }))))
+        context.blocks.push(...jiraWorkReadback(notes.map(note => ({ ...note, type: 'comment' }))))
         return context
       } catch { return { ...context, outcome: 'partial', omissions: 'Jira comment history unavailable or truncated; decision and receipt absence unknown.' } }
     }
@@ -249,7 +249,7 @@ export class CardContextReader {
   }
   async read(id: string, historySignal?: AbortSignal, fetcher = this.fetcher, excerpt = false): Promise<CardContextRead> {
     if (this.jiraWork?.owns(id)) {
-      return { outcome: 'available', observedAt: new Date().toISOString(), blocks: workReadback(await this.jiraWork.readCardSections(id, historySignal)),
+      return { outcome: 'available', observedAt: new Date().toISOString(), blocks: jiraWorkReadback(await this.jiraWork.readCardSections(id, historySignal)),
         omissions: 'Jira Description prose only. Exact implementation contracts in attachments are not requested; use get_work implementation_contract for verified chunks.' }
     }
     if (isJiraCard(id)) {

@@ -117,7 +117,9 @@ function groupBackfill(scene: ReturnType<typeof reconcileScene>, proposals: Back
     const missing = scene.claims.filter(c => c.identity.fm_home === source.home && c.state !== 'historical' && operationalCard(c.cardId) &&
       c.sources.includes(`${jiraWorkIdentity(c.cardId) ? 'jira' : 'notion'}.${FIRST_MATE_TASKS}`) && !scene.executions.some(e => e.id === c.executionId))
     for (const claim of missing) {
-      const tier = claim.verification === 'conflicting' || homeAvailable && notionCurrent ? 'conflicts' : 'unavailable'
+      const absent = scene.findings.some(finding => finding.cardIds.includes(claim.cardId) &&
+        finding.homeIds.includes(source.home) && finding.workerLinkDetectors?.includes('declared-absent'))
+      const tier = claim.verification === 'conflicting' || absent ? 'conflicts' : 'unavailable'
       tiers[tier].push({ kind: 'declaration', task_id: claim.identity.task_id, spawn_gen: claim.identity.spawn_gen,
         cardIds: [claim.cardId], sources: sorted(claim.sources), proposals: [],
         reason: tier === 'conflicts' ? 'Declared worker is absent or conflicting in current source classification; investigate' : 'Declared worker cannot be checked with available source coverage' })

@@ -1337,12 +1337,6 @@ export class JiraWork extends JiraClient {
     return comments
   }
 
-  async appendCardNote(cardId: string, note: string) {
-    const id = this.id(cardId)
-    await this.checkProject(id)
-    await this.request(`issue/${id}/comment`, 'POST', { body: jiraText(note) })
-  }
-
   async patchCardProperties(cardId: string, properties: Record<string, unknown>): Promise<WorkCard> {
     const id = this.id(cardId)
     const issueProperties: Array<{ key: string; value: { type: 'rich_text'; value: string } }> = []

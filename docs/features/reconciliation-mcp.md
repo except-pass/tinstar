@@ -147,13 +147,13 @@ For clients that inspect only root properties, the root exposes the
 `jira_edit` inputs when native Jira is configured. In both cases, the root
 `card_id` accepts every ID supported by the registered branches. When native Jira
 is configured, the root `next_check_in` also accepts the formats published by the
-registered branches. In Jira work mode, the configured project IDs work with
-`get_work`, `start_work` (including external worker references),
-`get_card_context`, and the `jira_edit` and `close_worker` branches of
-`update_work`. Use `transition_work` for Jira status changes and
-`next_decision` / `answer_decision` for Jira decision review. Exact prepared
-claims, `not_for_me`, and the other shared update branches use legacy card IDs,
-including [Jira pilot IDs](jira-adapter.md#field-mapping). See the
+registered branches. In Jira work mode, `get_work`, `jira_edit`,
+`get_card_context`, and `start_work` support configured-project card IDs.
+For external workers, the nested `worker.card_id` must match the
+`start_work` target. Shared `update_work` branches, exact prepared claims,
+and `not_for_me` use [Jira pilot IDs](jira-adapter.md#field-mapping).
+Use `transition_work` for Jira status changes and `next_decision` /
+`answer_decision` for native Jira decision review. See the
 [handoff target rules](workflow.md#one-call-approved-implementation-handoffs)
 for `submit_handoff`.
 

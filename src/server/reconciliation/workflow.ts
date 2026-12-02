@@ -15,7 +15,7 @@ import { decisionRequests, isVerifiedDecisionRetraction, withdrawnDecisionIds, w
 import { DecisionSourceError, requestKey, bindDecision, reconcileDecision, decisionHistory, decisionProposals, decisionAnswer, decisionAnswerText, decisionRecordRows, type DecisionDelivery } from './decisionResolution'
 import { clawsonMergeTitle, type ClawsonMergeInput, type ClawsonMergePlan } from '../../shared/clawsonMerge'
 import { checkInReport } from './checkInWatchdog'
-import { buildStartWorkSchema, buildUpdateWorkSchema, startWorkSchema, updateWorkSchema, decisionOptionsSchema, type SubmitHandoffInput, type UpdateWorkInput, type CreateWorkInput, type StartWorkInput, type StartWorkResult } from '../../shared/workflow'
+import { buildStartWorkSchema, startWorkSchema, updateWorkSchema, decisionOptionsSchema, type SubmitHandoffInput, type UpdateWorkInput, type CreateWorkInput, type StartWorkInput, type StartWorkResult } from '../../shared/workflow'
 import { canonicalWorkId, independentWaitIssue, retainedWaitText, typedWaitEntry, waitEntries, waitLine, hasActiveTypedWait, waitingForIssues, waitState, workIdShape } from '../../shared/waitingForPolicy'
 import { ContractError, ImplementationContracts } from './implementationContract'
 import { HandoffOperations } from './workflowHandoff'
@@ -53,11 +53,6 @@ const cardVersion = (card: WorkCard) => JSON.stringify([card.last_edited_time, c
 /** Shared per-card policy/mutation path for UI, MCP and coordinator updates. */
 class WorkflowError extends Error { constructor(readonly code: string, message: string, readonly requiresNewOperationId = false) { super(message) } }
 export interface WorkflowChange { kind?: UpdateWorkInput['kind']; before?: WorkCard; card: WorkCard; actor: string; operationId: string; properties: Record<string, unknown>; notes?: string[]; sections?: string[]; sectionTexts?: string[] }
-export const nativeUpdateRefusal = (operation_id: string): StartWorkResult => ({
-  outcome: 'not-saved', code: 'unsupported-source', operation_id, saved_fields: [],
-  message: 'Use update_work with kind "jira_edit" for native Jira edits or transition_work for status changes.',
-})
-
 export class WorkflowOperations {
   validateReview?: (input: Extract<ReviewOperation, { kind: 'submit_for_review' }>) => Promise<void>
   decisionDelivery?: DecisionDelivery
@@ -72,15 +67,12 @@ export class WorkflowOperations {
   private decisionRefreshes = new Map<string, { until: number; revision: string; result: Promise<Awaited<ReturnType<WorkflowOperations['performDecisionReconcile']>>> }>()
   private locks = new Map<string, Promise<unknown>>()
   private receipts = new Map<string, { input: string; until: number; result: Promise<StartWorkResult> }>()
-  private startSchema: typeof startWorkSchema
-  private updateSchema: typeof updateWorkSchema
+  private nativeStartSchema?: typeof startWorkSchema
   constructor(private reader: WorkReader, private fleet: () => Promise<SourceSnapshot['fleet']>, receiptRoot?: string, private proposals?: import('./proposalSource').ProposalSource, private jiraWork?: JiraWork) {
     if (receiptRoot) reader.leases ??= new CardLeases(receiptRoot)
     this.content = new WorkflowContent(reader, jiraWork)
     this.creations = new CreationReceipts(receiptRoot)
-    const jiraCardId = jiraWork?.cardIdSchema ?? jiraWorkIdSchema
-    this.startSchema = jiraWork ? buildStartWorkSchema(jiraCardId) : startWorkSchema
-    this.updateSchema = jiraWork ? buildUpdateWorkSchema(startWorkSchema.shape.card_id.or(jiraCardId)) : updateWorkSchema
+    if (jiraWork) this.nativeStartSchema = buildStartWorkSchema(jiraWork.cardIdSchema ?? jiraWorkIdSchema)
   }
   exclusive<T>(key: string, perform: () => Promise<T>): Promise<T> {
     const result = (this.locks.get(key) ?? Promise.resolve()).catch(() => {}).then(perform)
@@ -332,7 +324,8 @@ export class WorkflowOperations {
   }
 
   private startUnchecked(input: StartWorkInput, actor: string): Promise<StartWorkResult> {
-    const parsed = this.startSchema.safeParse(input)
+    const schema = this.jiraWork?.owns(input.card_id) ? this.nativeStartSchema ?? startWorkSchema : startWorkSchema
+    const parsed = schema.safeParse(input)
     const failed = (code: string, message: string): StartWorkResult => ({ outcome: 'not-saved', code, message, operation_id: input?.operation_id ?? '', saved_fields: [] })
     if (!parsed.success) return Promise.resolve(failed('invalid-input', parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')))
     if (!actor.trim()) return Promise.resolve(failed('unauthenticated', 'Authenticated caller identity required'))
@@ -429,10 +422,7 @@ export class WorkflowOperations {
     }
   }
   private updateUnchecked(input: UpdateWorkInput, actor: string): Promise<StartWorkResult> {
-    if (typeof input?.card_id === 'string' && this.jiraWork?.owns(input.card_id) && input.kind !== 'close_worker') {
-      return Promise.resolve(nativeUpdateRefusal(input.operation_id))
-    }
-    const parsed = this.updateSchema.safeParse(input)
+    const parsed = updateWorkSchema.safeParse(input)
     if (!parsed.success) return Promise.resolve({ outcome: 'not-saved', code: 'invalid-input', message: parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; '), operation_id: input?.operation_id ?? '', saved_fields: [] })
     if (isReviewOperation(parsed.data)) {
       const review = parsed.data
@@ -978,7 +968,6 @@ export class WorkflowOperations {
     return same(actual, value)
   }
   private async performUpdate(input: UpdateWorkInput, actor: string): Promise<StartWorkResult> {
-    if (this.jiraWork?.owns(input.card_id) && input.kind !== 'close_worker') return nativeUpdateRefusal(input.operation_id)
     const key = JSON.stringify([actor, input.card_id, input.operation_id]), marker = receiptMarker(actor, input.operation_id)
     let attempted = false, card: WorkCard | undefined, contentBefore: WorkCard | undefined, notePending: string | undefined, heldWait = false
     let stage = 'read canonical card'
