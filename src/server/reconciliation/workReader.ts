@@ -1,6 +1,6 @@
 import type { CardLeases, SourceWriteIntent } from './cardLeases'
 import type { ReconciliationConfig } from './config'
-import { NotionCardBoardMismatch, notionObservation, readNotionCard, type WorkScope } from './notion'
+import { NotionCardBoardMismatch, notionObservation, notionPageId, readNotionCard, type WorkScope } from './notion'
 import { isCurrentExplicitReference } from './dispatchProvenance'
 import { NotionApi } from './notionApi'
 import { canonicalWorkId, waitingForWorkIds, workBlocker, type WaitState, type WorkBlocker } from '../../shared/waitingForPolicy'
@@ -30,7 +30,8 @@ export const scopeMatches = (card: WorkCard, scope: WorkScope) => {
   const has = (name: string, expected?: string) => !expected || (Array.isArray(value(name)) ? (value(name) as unknown[]).includes(expected) : value(name) === expected)
   const date = value('Next check-in') as { start?: string; time_zone?: string } | null
   const classifications = ([['Initiative', scope.initiative], ['Epic', scope.epic]] as const).map(([name, expected]) =>
-    has(name, expected) ? true : card.properties[name]?.type === 'relation' && card.properties[name]?.hasMore ? undefined : false)
+    has(name, card.properties[name]?.type === 'relation' ? notionPageId(expected) ?? expected : expected) ? true
+      : card.properties[name]?.type === 'relation' && card.properties[name]?.hasMore ? undefined : false)
   const status = String(value('Status'))
   const includeCanceled = card.source?.synthetic === false && status === 'Canceled' && scope.statuses?.includes(status)
   const matches = (!card.archived || includeCanceled) && !card.in_trash && has('Owner', scope.owner) &&

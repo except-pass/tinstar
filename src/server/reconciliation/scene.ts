@@ -148,7 +148,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
     ? new Map(jiraDispatch.data?.cards.map(card => [card.id, tswCardKey(card)]))
     : undefined
   const sourceCards = new Map((intentions.data?.cards ?? []).map(card => [card.id, card]))
-  const cards: SceneCard[] = [...sourceCards.values()].map(card => {
+  const projectCard = (card: SourceCard): SceneCard => {
     const ancestry = new Set<string>()
     const issues = new Set<string>()
     // Iterative traversal is bounded by fetched cards; malformed/cyclic relations
@@ -168,7 +168,8 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
     if (card.properties['Parent item']?.hasMore) issues.add('Parent item relation is truncated')
     return { id: card.id, source: card, parentIds: ids(card, 'Parent item'), ancestry: [...ancestry], hierarchyIssues: [...issues],
       ...expectation(card, now), progressAssessment: null }
-  })
+  }
+  const cards = [...sourceCards.values()].map(projectCard)
   const byCard = new Map(cards.map(card => [card.id, card]))
   const tswCards = new Map(cards.flatMap(card => {
     const displayKey = tswCardKey(card.source)
@@ -422,7 +423,9 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       add('legitimate-wait-planned', [card.id], confirmedWaiting.map(e => e.id), 'Observed worker wait; retain worker state/detail and card next action/checkpoint')
     }
   }
-  const arrangements = groupScene(cards, executions, claims, findings, fleet.map(home => ({
+  const displayCards = [...cards, ...(input.declarationIntentions
+    ? (input.intentions.data?.cards ?? []).filter(card => !sourceCards.has(card.id)).map(projectCard) : [])]
+  const arrangements = groupScene(displayCards, executions, claims, findings, fleet.map(home => ({
     home: home.source.home, label: home.source.label, machine: home.source.machine ?? null,
   })))
   return {
@@ -431,15 +434,15 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       wholeFarm: 'not-certified', intentions: metadata(ageObservation(input.intentions, now)),
       homes: fleet.map(home => ({ source: home.source, observation: metadata(home.observation) })) },
     statusOptions: intentions.data?.schema.Status?.options ?? [],
-    cards, executions, backlog, claims, findings, arrangements,
-    cardRollups: cards.map(card => {
-      const cardIds = cards.filter(child => child.id === card.id || child.ancestry.includes(card.id)).map(child => child.id)
+    cards: displayCards, executions, backlog, claims, findings, arrangements,
+    cardRollups: displayCards.map(card => {
+      const cardIds = displayCards.filter(child => child.id === card.id || child.ancestry.includes(card.id)).map(child => child.id)
       const relationships = claims.filter(claim => cardIds.includes(claim.cardId))
       const attempts = executions.filter(execution => relationships.some(claim => claim.executionId === execution.id))
       return { cardId: card.id, cardIds, executionIds: attempts.map(e => e.id), counts: { ...countLiveness(attempts), cards: cardIds.length, attempts: attempts.length,
         workers: new Set(attempts.filter(e => e.kind !== 'secondmate').map(e => key(e.home, e.identity.task_id))).size, claims: relationships.length } }
     }),
-    counts: { ...countLiveness(executions), cards: cards.length, workers: new Set(workers.map(e => key(e.home, e.identity.task_id))).size,
+    counts: { ...countLiveness(executions), cards: displayCards.length, workers: new Set(workers.map(e => key(e.home, e.identity.task_id))).size,
       attempts: executions.length, claims: claims.length, exceptions: findings.filter(exception).length },
     // There is intentionally no green/all-clear flag: scope is configured homes,
     // not independently discovered whole-farm coverage.

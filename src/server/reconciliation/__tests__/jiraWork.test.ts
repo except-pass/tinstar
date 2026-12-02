@@ -586,6 +586,17 @@ it('keeps the fresh Notion census revision when a scoped refresh retains an olde
   const archived = await sources.workerLinkSnapshot(true, scope, true, true)
   expect(notionRow(archived.intentions)).toBeDefined()
   expect(notionRow(archived.declarationIntentions)).toBeUndefined()
+  expect((await call('search_work', { ...scope, refresh: true })).records).toContainEqual(
+    expect.objectContaining({ card: expect.objectContaining({ id: f.notionCard.id }) }))
+  f.search.failScopedNotion = false
+  expect((await call('search_work', { ...scope, refresh: true })).records).not.toContainEqual(
+    expect.objectContaining({ card: expect.objectContaining({ id: f.notionCard.id }) }))
+  f.notionCard.archived = false
+  const relation = { type: 'relation', relation: [{ id: 'c'.repeat(32) }], has_more: true }
+  Object.assign(f.notionCard.properties, { Initiative: relation, Epic: relation })
+  const requested = 'dddddddd-dddd-dddd-dddd-dddddddddddd'
+  expect((await call('search_work', { initiative: requested, epic: requested, refresh: true })).records).toContainEqual(
+    expect.objectContaining({ card: expect.objectContaining({ id: f.notionCard.id }) }))
 })
 
 it('limits configured mate labels to attributed work edits and reports loss of access without writing', async () => {
