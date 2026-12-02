@@ -296,15 +296,16 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       'Multiple observed generations for one task; First Mate must investigate continuity or ID reuse; never auto-switch',
       [attempts[0]!.home], ['spawn-evidence'])
   }
-  const historicalDeclaration = ({ card, dispatchSources }: typeof declarations[number]) =>
-    card.source.archived || card.source.in_trash || (!dispatchSources && card.source.source?.synthetic !== false && card.expectation === 'outside') ||
+  const terminalCard = (card: SceneCard) =>
+    card.source.archived || card.source.in_trash ||
     ['done', 'archived', 'canceled'].includes(word(card.source, 'Status')?.toLowerCase() ?? '')
   for (const declaration of declarations) {
     const { card, link, dispatchSources } = declaration
     const home = fleet.find(home => home.source.home === link.fm_home)
     const matches = workers.filter(e => e.home === link.fm_home && e.identity.task_id === link.task_id)
-    const historical = historicalDeclaration(declaration)
-    const competing = declaredFor(link.fm_home, link.task_id).filter(d => !historicalDeclaration(d) &&
+    const historical = terminalCard(card) ||
+      (!dispatchSources && card.source.source?.synthetic !== false && card.expectation === 'outside')
+    const competing = declaredFor(link.fm_home, link.task_id).filter(d => !terminalCard(d.card) &&
       fresh(d.dispatchSources ? jiraDispatch : d.card.source.source?.synthetic === false ? jira : legacy))
     // Unrelated truncated Notion relations do not invalidate a fully read
     // declaration. Incomplete card pagination cannot establish uniqueness.

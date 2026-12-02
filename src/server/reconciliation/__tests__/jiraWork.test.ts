@@ -16,6 +16,7 @@ import { installToken, ReconciliationMcp } from '../mcp'
 import { buildQueue } from '../queue'
 import { jiraTransitions, jiraVerbs } from '../jiraWorkRules'
 import { JiraWork } from '../jiraWork'
+import { NotionApi } from '../notionApi'
 import { followOnProperty } from '../jiraFollowOn'
 import { adfText, jiraPropertyKey, jiraText } from '../jira'
 import { runTswStatusSync } from '../../../coordinator/tswStatusSync'
@@ -509,8 +510,8 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
     }
     throw new Error(`Unexpected fixture request ${method} ${path}`)
   }
-  async function connect(actor = 'Fixture agent', fleet = parsed.fleet) {
-    const sources = new ReconciliationSources({ ...parsed, fleet }, fetcher, undefined, root)
+  async function connect(actor = 'Fixture agent', fleet = parsed.fleet, notionIntervalMs?: number) {
+    const sources = new ReconciliationSources({ ...parsed, fleet }, fetcher, new NotionApi(fetcher, notionIntervalMs), root)
     const mcp = new ReconciliationMcp(sources, root)
     const [remote, local] = InMemoryTransport.createLinkedPair()
     const server = mcp.createServer(actor)
@@ -570,7 +571,7 @@ it('keeps the fresh Notion census revision when a scoped refresh retains an olde
   const snapshotFile = join(f.root, 'scope-snapshot.json')
   await writeFile(snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home, generated: new Date().toISOString(),
     main_inventory: { valid: true }, tasks: [], backlog: { present: true, records: [] } }))
-  const { sources, call } = await f.connect('Fixture agent', [{ home, label: 'crew', snapshotFile }])
+  const { sources, call } = await f.connect('Fixture agent', [{ home, label: 'crew', snapshotFile }], 0)
   const scope = { owner: f.notionCard.properties.Owner.select.name, statuses: ['Done', 'In Progress'] }
   f.notionCard.properties.Status.status.name = 'Done'
   await sources.workerLinkSnapshot(true, scope, true, true)
