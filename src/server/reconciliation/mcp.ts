@@ -354,12 +354,9 @@ export class ReconciliationMcp {
     catalog.publish()
     return server
   }
-  private windowScope(sceneId: string) {
-    const filter = this.sessions.read(sceneId).state?.statusFilter?.preset
-    return filter === 'all' || filter === 'custom' ? { history: true } : {}
-  }
   private sceneForWindow(sceneId: string) {
-    return this.readers.scene(false, this.windowScope(sceneId))
+    const filter = this.sessions.read(sceneId).state?.statusFilter?.preset
+    return this.readers.scene(false, filter === 'all' || filter === 'custom' ? { history: true } : {})
   }
   private async submitAndWait(request: Omit<Parameters<SceneSessions['enqueue']>[0], 'scene_id'> & { scene_id?: string; session_code?: string }) {
     const selected = this.sessions.resolveCommand(request)

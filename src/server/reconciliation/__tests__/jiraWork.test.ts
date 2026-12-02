@@ -469,6 +469,11 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       Object.assign(issue.fields, body.fields)
       // Jira applies properties on issue edits and ignores them on transitions.
       if (!part) for (const property of body.properties ?? []) issue.properties[property.key] = property.value
+      if (!part && search.rateLimit === 'start-property-408') {
+        sourceWriteDispatched()
+        search.rateLimit = 'start-project-check-pending:503'
+        return response({}, 408)
+      }
       if (!part && search.rateLimit === 'start-property-response-lost') {
         sourceWriteDispatched()
         throw new DOMException('Property write response timed out', 'TimeoutError')
@@ -4646,7 +4651,7 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
   expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
 })
 
-it.each(['start-unavailable', 'start-property-response-lost', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout'])('attaches native and external workers via start_work after %s', async failure => {
+it.each(['start-unavailable', 'start-property-408', 'start-property-response-lost', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout'])('handles native Start failures and retries after %s', async failure => {
   const f = await fixture()
   const home = '/fixture/work-crew'
   const snapshotFile = join(f.root, 'work-crew-snapshot.json')
@@ -4677,12 +4682,18 @@ it.each(['start-unavailable', 'start-property-response-lost', 'start-project-che
   }
   f.search.rateLimit = failure
   const beforeStart = f.requests.length
-  expect(await call('start_work', startInput)).toMatchObject({
+  const staged = await call('start_work', startInput)
+  expect(staged).toMatchObject({
     outcome: 'partially-saved', saved_fields: expect.arrayContaining(['First Mate tasks']),
   })
-  expect(sources.leases.pendingWrites()).toEqual([])
   expect(f.requests.slice(beforeStart).some(({ method, path }) => method === 'POST' && path.endsWith('/transitions')))
     .toBe(failure === 'start-unavailable')
+  if (failure === 'start-property-408') {
+    expect(staged).toMatchObject({ code: 'save-unconfirmed', card: { properties: { Status: { value: 'Queued' } } } })
+    expect(sources.leases.pendingWrites()).toHaveLength(1)
+    return
+  }
+  expect(sources.leases.pendingWrites()).toEqual([])
   f.search.rateLimit = ''
   f.search.deniedRead = `issue/${queuedId.split(':').at(-1)}`
   f.search.deniedReadStatus = 503
@@ -4716,9 +4727,12 @@ it.each(['start-unavailable', 'start-property-response-lost', 'start-project-che
   await sceneClient.connect(remote)
   const issue = f.issues.get(started.card.source.itemId)!
   await expect(sources.currentCard(queuedId)).rejects.toThrow()
+  const beforeReplay = f.mutations().length
+  expect(await call('start_work', startInput)).toEqual(started)
   f.search.deniedRead = `issue/${issue.id}`
   f.search.deniedReadStatus = 404
   expect(await call('start_work', startInput)).toMatchObject({ outcome: 'not-saved', code: 'source-unavailable' })
+  expect(f.mutations()).toHaveLength(beforeReplay)
   f.search.deniedRead = ''
 
   const legacyScene = await sceneClient.callTool({ name: 'get_scene', arguments: { scene_id: sceneId } })

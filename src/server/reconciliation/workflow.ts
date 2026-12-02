@@ -319,7 +319,16 @@ export class WorkflowOperations {
     if (jira && previous?.access && !startAccessCurrent(jira, cardId, previous.access)) {
       return Promise.resolve(failed('source-unavailable', 'Jira access changed during the earlier Start operation'))
     }
-    if (previous && !previous.start && !this.noteRepairs.has(key)) return previous.result
+    if (previous && !previous.start && !this.noteRepairs.has(key)) {
+      const access = previous.access
+      if (!jira || !access) return previous.result
+      return previous.result.then(async value => {
+        if (!value.card) return value
+        const available = await jira.verifyCardAccess(cardId).then(() => true, () => false)
+        return available && startAccessCurrent(jira, cardId, access)
+          ? value : failed('source-unavailable', 'Could not verify current access to the Jira card')
+      })
+    }
     const result = this.exclusive(cardId, () => perform(receipt, previous?.start))
     const receipt: WorkflowReceipt = { input: signature, until: Date.now() + 600_000, result,
       access: jira && { accessRevision: jira.accessRevision, evictionRevision: jira.issueEvictionRevision } }
@@ -460,7 +469,7 @@ export class WorkflowOperations {
       if (error instanceof WorkflowError && !attempted) return result('not-saved', error.code, error.message)
       if (error instanceof JiraWorkInputError && !attempted) return result('not-saved', 'invalid-work', error.message)
       if (error instanceof JiraMappingError) return result('not-saved', 'jira-incompatible', error.message)
-      if (error instanceof JiraWriteError && error.method !== 'GET' && error.status < 500 && !error.partial) return result('not-saved', 'jira-rejected', `Jira rejected start work (HTTP ${error.status})`)
+      if (error instanceof JiraWriteError && error.method !== 'GET' && error.status < 500 && !(jira && error.status === 408) && !error.partial) return result('not-saved', 'jira-rejected', `Jira rejected start work (HTTP ${error.status})`)
       if (input.card_id.startsWith('jira:') && attempted) {
         receipt.start = resume
         const current = await readCard().catch(() => undefined)

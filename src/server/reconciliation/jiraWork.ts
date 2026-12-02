@@ -1307,6 +1307,10 @@ export class JiraWork extends JiraClient {
     return identity?.site === this.site && identity.projectId === this.config.projectId
   }
 
+  verifyCardAccess(cardId: string) {
+    return this.checkProject(this.id(cardId))
+  }
+
   async readCard(cardId: string, signal?: AbortSignal): Promise<WorkCard> {
     const issue = await this.read(this.id(cardId), signal)
     return this.projectCard(issue, signal, true)
