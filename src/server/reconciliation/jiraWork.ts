@@ -109,6 +109,9 @@ function displayDecisions(document: unknown, canonical = decisionText(document))
   return { text: canonical, items }
 }
 class JiraWorkUnconfirmed extends Error {}
+export class JiraStartWriteUnconfirmed extends JiraWorkUnconfirmed {
+  constructor(readonly card: WorkCard) { super('Jira did not confirm the dispatched Start write') }
+}
 class JiraWorkIssueUnavailable extends JiraWorkInputError {}
 class JiraCreateContradiction extends JiraWorkUnconfirmed {}
 class JiraAuditRejected extends JiraWorkUnconfirmed {}
@@ -1373,7 +1376,8 @@ export class JiraWork extends JiraClient {
         if (accessDenied(error) || error instanceof JiraWriteError && error.status === 404) throw error
         const detail = error instanceof Error ? ` with ${error.message}` : ''
         const code = error instanceof JiraWorkInputError ? 'invalid-work' : error instanceof JiraMappingError ? 'jira-incompatible' : undefined
-        return incomplete(currentCard, `Start transition discovery failed${detail}`, false, code)
+        const saved = await this.readCard(cardId, AbortSignal.timeout(12_000))
+        return incomplete(saved, `Start transition discovery failed${detail}`, false, code)
       }
     }
     let mutated = false, dispatched = false
@@ -1415,7 +1419,12 @@ export class JiraWork extends JiraClient {
         if (saved) {
           const detail = error instanceof Error ? ` with ${error.message}` : ''
           const rejected = error instanceof JiraWriteError && error.status >= 400 && error.status < 500 && error.status !== 408
-          return incomplete(saved, `Jira failed during ${step}${detail}`, mutated || dispatched && !rejected)
+          incomplete(saved, `Jira failed during ${step}${detail}`, mutated || dispatched && !rejected)
+          if (!rejected && (step === 'the worker property write' && !changes.every(property => matchesProperty(saved, property)) ||
+            step === 'the Start transition' && saved.properties.Status?.value !== targetStatus)) {
+            throw new JiraStartWriteUnconfirmed(saved)
+          }
+          return saved
         }
       }
       if (error instanceof JiraWriteError || error instanceof JiraWorkInputError) error.partial = mutated

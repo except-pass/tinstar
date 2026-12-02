@@ -454,8 +454,9 @@ export class WorkflowOperations {
       if (progress) {
         const { before, desired } = progress
         const worker = input.worker.kind === 'firstmate' ? { worker_links: desired[FIRST_MATE_TASKS] } : { external_workers: desired['Delegated To'] }
-        const staged = { ...before, ...worker, touched: desired['Last touched by'] }
-        if (!same(initial, before) && !same(initial, staged) && !same(initial, { ...staged, status: desired.Status })) {
+        const target = { ...before, ...worker, touched: desired['Last touched by'], status: desired.Status }
+        if (!(Object.keys(initial) as Array<keyof typeof initial>).every(field =>
+          same(initial[field], before[field]) || same(initial[field], target[field]))) {
           return result('not-saved', 'conflict', 'Relevant card properties changed after the earlier start attempt; read and retry', card)
         }
       } else if (input.expected && !same(input.expected, { owner: initial.owner, status: initial.status, worker_links: card.properties[FIRST_MATE_TASKS]?.value ?? null })) return result('not-saved', 'conflict', 'Owner, Status or worker links changed; read the card and retry', card)

@@ -425,6 +425,10 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
       return response({ id, created }, 201)
     }
     if (part === 'transitions' && method === 'GET') {
+      if (search.rateLimit === 'start-discovery-status-changed') {
+        issue.fields.status = { name: 'Decision' }
+        return response({ transitions: [] })
+      }
       if (controls.beforeWrite === 'change-handoff-blocker') {
         issue.fields[config.fields.blockerType] = { value: 'Actor' }
         issue.fields[config.fields.blockerTarget] = 'Will'
@@ -439,6 +443,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
       return response({ transitions: offered })
     }
     if ((!part && method === 'PUT') || (part === 'transitions' && method === 'POST')) {
+      if (!part && search.rateLimit === 'start-property-pending') return response({}, 408)
       if (!part && search.rateLimit.startsWith('start-project-check:')) {
         search.rateLimit = search.rateLimit.replace('start-project-check:', 'start-project-check-pending:')
       }
@@ -480,6 +485,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
       // Jira applies properties on issue edits and ignores them on transitions.
       if (!part && search.rateLimit !== 'start-property-ignored') {
         for (const property of body.properties ?? []) issue.properties[property.key] = property.value
+        if (search.rateLimit === 'start-property-subset') delete issue.properties[jiraPropertyKey('Last touched by')]
       }
       if (!part && search.rateLimit === 'start-property-408') {
         search.rateLimit = 'start-project-check-pending:503'
@@ -4716,7 +4722,7 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
   expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
 })
 
-it.each(['start-rejected', 'transition', 'start-discovery-unoffered', 'start-discovery-429', 'start-status-changed', 'start-unavailable', 'start-property-408', 'start-property-response-lost', 'start-property-unconfirmed', 'start-property-ignored', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout', 'independent-worker'])('handles native Start failures and retries after %s', async failure => {
+it.each(['start-rejected', 'transition', 'start-discovery-unoffered', 'start-discovery-429', 'start-discovery-status-changed', 'start-status-changed', 'start-unavailable', 'start-property-pending', 'start-property-subset', 'start-property-408', 'start-property-response-lost', 'start-property-unconfirmed', 'start-property-ignored', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout', 'independent-worker'])('handles native Start failures and retries after %s', async failure => {
   const f = await fixture()
   const home = '/fixture/work-crew'
   const snapshotFile = join(f.root, 'work-crew-snapshot.json')
@@ -4747,10 +4753,10 @@ it.each(['start-rejected', 'transition', 'start-discovery-unoffered', 'start-dis
     worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen },
   }
   const issueId = queuedId.split(':').at(-1)!
-  if (failure.startsWith('start-discovery-')) {
+  if (failure.startsWith('start-discovery-') || failure === 'start-property-pending') {
     f.issues.get(issueId)!.properties[jiraPropertyKey('Last touched by')] = { type: 'rich_text', value: 'Fixture agent' }
     if (failure === 'start-discovery-unoffered') f.controls.transitionList = []
-    else {
+    else if (failure === 'start-discovery-429') {
       f.search.deniedRead = `issue/${issueId}/transitions`
       f.search.deniedReadStatus = 429
     }
@@ -4760,13 +4766,28 @@ it.each(['start-rejected', 'transition', 'start-discovery-unoffered', 'start-dis
   const beforeStart = f.requests.length
   const staged = await call('start_work', startInput)
   if (failure.startsWith('start-discovery-')) {
+    const status = failure === 'start-discovery-status-changed' ? 'Decision' : 'Queued'
     expect(staged).toMatchObject({
       outcome: 'partially-saved', code: 'readback-mismatch', saved_fields: ['Last touched by'],
-      message: expect.stringMatching(failure === 'start-discovery-unoffered'
-        ? /Status remained Queued.*discovery.*does not offer.*First Mate tasks was not confirmed/
-        : /Status remained Queued.*discovery.*HTTP 429.*First Mate tasks was not confirmed/),
+      card: { properties: { Status: { value: status } } },
+      message: expect.stringMatching(failure === 'start-discovery-status-changed'
+        ? /Status is Decision.*discovery.*does not offer.*First Mate tasks was not confirmed/
+        : failure === 'start-discovery-unoffered'
+          ? /Status remained Queued.*discovery.*does not offer.*First Mate tasks was not confirmed/
+          : /Status remained Queued.*discovery.*HTTP 429.*First Mate tasks was not confirmed/),
     })
     expect(f.requests.slice(beforeStart).every(({ method }) => method === 'GET')).toBe(true)
+    return
+  }
+  if (failure === 'start-unavailable' || failure === 'start-property-pending') {
+    expect(staged).toMatchObject({
+      outcome: 'partially-saved', code: 'readback-mismatch',
+      saved_fields: failure === 'start-unavailable' ? ['Last touched by', 'First Mate tasks'] : ['Last touched by'],
+    })
+    expect(sources.leases.pendingWrites()).toHaveLength(1)
+    const beforeRetry = f.mutations().length
+    expect(await call('start_work', startInput)).toMatchObject({ outcome: 'not-saved', code: 'source-write-pending' })
+    expect(f.mutations()).toHaveLength(beforeRetry)
     return
   }
   if (failure === 'start-status-changed') {
@@ -4796,11 +4817,14 @@ it.each(['start-rejected', 'transition', 'start-discovery-unoffered', 'start-dis
     expect(sources.leases.pendingWrites()).toHaveLength(1)
     return
   }
+  if (failure === 'start-property-subset') {
+    expect(staged).toMatchObject({ outcome: 'partially-saved', saved_fields: ['First Mate tasks'] })
+  }
   expect(staged).toMatchObject({
     outcome: 'partially-saved', saved_fields: expect.arrayContaining(['First Mate tasks']),
   })
   expect(f.requests.slice(beforeStart).some(({ method, path }) => method === 'POST' && path.endsWith('/transitions')))
-    .toBe(['start-rejected', 'transition', 'start-unavailable'].includes(failure))
+    .toBe(['start-rejected', 'transition'].includes(failure))
   if (failure.startsWith('start-project-check:')) {
     expect(staged.message).toContain('the project and worker checks before Start')
   }

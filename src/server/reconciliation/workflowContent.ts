@@ -3,7 +3,7 @@ import { workflowMarkers } from '../../shared/workflowMarkers'
 import { isDecisionRetraction, workflowNoteHasMarker } from '../../shared/workflowRequests'
 import { notionWorkflowWriter } from './notionApi'
 import type { WorkReader } from './workReader'
-import type { JiraWork } from './jiraWork'
+import { JiraStartWriteUnconfirmed, type JiraWork } from './jiraWork'
 import { isJiraCard } from '../../shared/workIdentity'
 
 export const richText = (content: string) => {
@@ -53,7 +53,10 @@ export class WorkflowContent {
       // reservation. Recheck inside it to avoid duplicate provider effects.
       if (alreadyApplied && await alreadyApplied()) return this.reader.card(id, true)
       return this.performPatchProperties(id, properties, expectedJiraStatus)
-    }, { kind: 'properties', properties })
+    }, { kind: 'properties', properties }).catch(error => {
+      if (error instanceof JiraStartWriteUnconfirmed) return error.card
+      throw error
+    })
   }
   private async performPatchProperties(id: string, properties: Record<string, unknown>, expectedJiraStatus?: string) {
     if (this.jiraWork?.owns(id)) return this.jiraWork.patchCardProperties(id, properties, expectedJiraStatus)
