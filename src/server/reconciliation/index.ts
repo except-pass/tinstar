@@ -37,7 +37,7 @@ import { dispatchForTask } from './dispatchProvenance'
 import { tswCardKey, tswKey, tswProjectId } from './tswIdentity'
 import { SearchDocumentCollector } from './searchIndex'
 import { NotionApi } from './notionApi'
-import { WorkReader, type ExplicitReferenceStatus, type WorkCard, type WorkData } from './workReader'
+import { scopeMatches, WorkReader, type ExplicitReferenceStatus, type WorkCard, type WorkData } from './workReader'
 import { getConfigRoot } from '../configRoot'
 import { WorkflowOperations } from './workflow'
 import { externalWorkers, searchWorkSchema, getWorkSchema, type SubmitHandoffInput, type StartWorkInput, type UpdateWorkInput } from '../../shared/workflow'
@@ -433,9 +433,11 @@ export class ReconciliationSources {
       !!(args.owner || args.statuses || args.initiative || args.epic || args.checkpoint_before)) : await this.snapshot(args.refresh, scope)
     const { intentions } = snapshot
     const scene = this.reconciler.project(snapshot)
-    const resultIds = new Set(intentions.data?.cards.map(card => card.id))
-    const searchScene = 'declarationIntentions' in snapshot && snapshot.declarationIntentions ? { ...scene,
-      cards: scene.cards.filter(card => resultIds.has(card.id)),
+    const broader = 'declarationIntentions' in snapshot && snapshot.declarationIntentions
+    const scopedCards = broader ? scene.cards.filter(card => scopeMatches(card.source, scope) === true) : scene.cards
+    const resultIds = new Set(scopedCards.map(card => card.id))
+    const searchScene = broader ? { ...scene,
+      cards: scopedCards,
       claims: scene.claims.filter(claim => resultIds.has(claim.cardId)),
     } : scene
     const keys = directNeighbors(searchScene, searchSeeds(searchScene, { query: args.query, patterns: args.patterns, facets: [] }, Date.now()))

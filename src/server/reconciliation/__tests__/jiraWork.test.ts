@@ -129,7 +129,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
   roots.push(root)
   const { token: _token, ...settings } = { ...config, url }
   const notion = { token: 'fixture-notion-token', dataSourceId: 'a'.repeat(32) }
-  const notionCard = { id: 'b'.repeat(32), url: `https://www.notion.so/${'b'.repeat(32)}`, object: 'page', last_edited_time: '2026-01-01T12:00:00Z',
+  const notionCard = { id: 'b'.repeat(32), url: `https://www.notion.so/${'b'.repeat(32)}`, object: 'page', archived: false, last_edited_time: '2026-01-01T12:00:00Z',
     properties: {
       Name: { type: 'title', title: [{ plain_text: 'Legacy fixture' }] }, Owner: { type: 'select', select: { name: 'Clawson' } },
       Status: { type: 'status', status: { name: 'Queued' } }, 'Next check-in': { type: 'date', date: { start: '2026-01-03' } },
@@ -189,7 +189,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
       if (url.pathname === `${base}/query`) {
         const filter = JSON.parse(String(init?.body)).filter
         if (search.failScopedNotion && filter?.and?.some((clause: { or?: unknown[] }) => clause.or)) return response({}, 503)
-        return response({ has_more: false, results: [notionCard] })
+        return response({ has_more: false, results: notionCard.archived ? [] : [notionCard] })
       }
       throw new Error(`Unexpected Notion fixture request: ${url.pathname}`)
     }
@@ -564,17 +564,28 @@ it('keeps native Start off the browser workflow even when the Jira ID matches th
 
 it('keeps the fresh Notion census revision when a scoped refresh retains an older card', async () => {
   const f = await fixture(config.projectId, true)
-  const { sources } = await f.connect()
-  const scope = { statuses: ['Done', 'In Progress'] }
+  const home = '/fixture/work-crew'
+  const snapshotFile = join(f.root, 'scope-snapshot.json')
+  await writeFile(snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home, generated: new Date().toISOString(),
+    main_inventory: { valid: true }, tasks: [], backlog: { present: true, records: [] } }))
+  const { sources, call } = await f.connect('Fixture agent', [{ home, label: 'crew', snapshotFile }])
+  const scope = { owner: f.notionCard.properties.Owner.select.name, statuses: ['Done', 'In Progress'] }
   f.notionCard.properties.Status.status.name = 'Done'
   await sources.workerLinkSnapshot(true, scope, true, true)
   f.notionCard.properties.Status.status.name = 'In Progress'
+  f.notionCard.properties.Owner.select.name = 'Taylor'
   f.notionCard.last_edited_time = '2026-01-02T12:00:00Z'
   f.search.failScopedNotion = true
   const snapshot = await sources.workerLinkSnapshot(true, scope, true, true)
   const notionRow = (read: typeof snapshot.intentions | undefined) => read?.data?.cards.find(card => card.id === f.notionCard.id)
   expect(notionRow(snapshot.intentions)?.properties.Status?.value).toBe('Done')
   expect(notionRow(snapshot.declarationIntentions)?.properties.Status?.value).toBe('In Progress')
+  expect((await call('search_work', { ...scope, refresh: true })).records).not.toContainEqual(
+    expect.objectContaining({ card: expect.objectContaining({ id: f.notionCard.id }) }))
+  f.notionCard.archived = true
+  const archived = await sources.workerLinkSnapshot(true, scope, true, true)
+  expect(notionRow(archived.intentions)).toBeDefined()
+  expect(notionRow(archived.declarationIntentions)).toBeUndefined()
 })
 
 it('limits configured mate labels to attributed work edits and reports loss of access without writing', async () => {

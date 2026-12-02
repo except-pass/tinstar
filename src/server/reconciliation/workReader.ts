@@ -121,24 +121,18 @@ export class WorkReader {
       return observed.status === 'fresh' && observed.coverage === 'complete' && observed.data?.hasMore === false
     }
     const scopedComplete = complete(board), censusComplete = !!fullBoard && complete(fullBoard)
-    let retainedScopedOnly = false
     for (const card of intentions.data?.cards ?? []) {
       const previous = cards.get(card.id)
       if (card.source?.synthetic === false) {
         cards.set(card.id, card)
       } else if (!previous) {
-        cards.set(card.id, card)
-        retainedScopedOnly ||= !scopedComplete
+        if (scopedComplete) cards.set(card.id, card)
       } else if ((!censusComplete || scopedComplete) &&
         (scopedComplete && !censusComplete || Date.parse(card.last_edited_time) > Date.parse(previous.last_edited_time))) {
         cards.set(card.id, card)
       }
     }
-    const sources = retainedScopedOnly ? census.sources?.map(source => source.source === 'jira' ? source
-      : { ...source, coverage: 'partial' as const, hasMore: true }) : census.sources
-    return { intentions, jiraDispatch, declarationIntentions: { ...census, sources,
-      ...(retainedScopedOnly ? { status: 'partial' as const, coverage: 'partial' as const, expiresAt: null } : {}),
-      data: data && { ...data, hasMore: retainedScopedOnly || data.hasMore, cards: [...cards.values()] } } }
+    return { intentions, jiraDispatch, declarationIntentions: { ...census, data: data && { ...data, cards: [...cards.values()] } } }
   }
 
   private combine(scope: WorkScope, board: Observation<WorkData> | null, jira: Observation<WorkData>): Observation<WorkData> {
