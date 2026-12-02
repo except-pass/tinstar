@@ -560,6 +560,8 @@ export class ReconciliationSources {
   }
 
   async workerLinkSnapshot(force = false, scope: WorkScope = {}, includePilot = false, broaderDeclarations = false) {
+    const jira = this.jiraWork
+    const accessRevision = jira?.accessRevision, evictionRevision = jira?.issueEvictionRevision ?? 0
     const fleetRead = this.fleetSnapshot(force)
     const declaredKeys = fleetRead.then(fleet => {
       const keys = new Set<string>()
@@ -574,24 +576,32 @@ export class ReconciliationSources {
       return [...keys]
     })
     const [fleet, { intentions, jiraDispatch, declarationIntentions }] = await Promise.all([fleetRead, this.workReader.workerLinkQuery(declaredKeys, force, scope, includePilot, broaderDeclarations)])
-    const cards = (declarationIntentions ?? intentions).data?.cards ?? []
+    const evidence = declarationIntentions ?? intentions
+    const cards = evidence.data?.cards ?? []
     const known = new Set(cards.map(card => card.id))
-    const jiraTargets = new Set(cards.filter(card => card.source?.synthetic === false)
-      .flatMap(card => [card.id, tswCardKey(card)]))
-    const missing = new Set<string>()
+    const legacy = ageObservation(legacyWorkObservation(evidence))
+    const legacyComplete = legacy.status === 'fresh' && legacy.coverage === 'complete' && legacy.data?.hasMore === false
+    const jiraTargets = new Map(cards.filter(card => card.source?.synthetic === false)
+      .flatMap(card => [card.id, tswCardKey(card)].flatMap(key => key ? [[key, card.id] as const] : [])))
+    const verify = new Set<string>()
     for (const { observation: { data } } of fleet) {
       for (const task of data?.tasks ?? []) {
         const backlog = data?.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
         const dispatch = dispatchForTask(task, backlog)
-        if (dispatch.status !== 'card' || !jiraTargets.has(dispatch.cardId)) continue
+        const target = dispatch.status === 'card' ? jiraTargets.get(dispatch.cardId) : undefined
+        if (!target) continue
         for (const ref of [...task.cardReferences, ...backlog?.cardReferences ?? []]) {
-          if (ref.basis === 'explicit' && !known.has(ref.pageId)) missing.add(ref.pageId)
+          if (ref.basis === 'explicit' && ref.pageId !== target && (!legacyComplete || !known.has(ref.pageId))) verify.add(ref.pageId)
         }
       }
     }
     const signal = AbortSignal.timeout(12_000)
-    const explicitReferenceStatuses = Object.fromEntries(await Promise.all([...missing].map(async id =>
+    const explicitReferenceStatuses = Object.fromEntries(await Promise.all([...verify].map(async id =>
       [id, await this.workReader.explicitReferenceStatus(id, signal)] as const)))
+    if (jira && [intentions, declarationIntentions, jiraDispatch].some(read => read?.data?.cards.some(card =>
+      card.source?.synthetic === false && (accessRevision !== jira.accessRevision || jira.issueEvictedSince(card.id, evictionRevision))))) {
+      throw new Error('Jira access changed while resolving worker evidence')
+    }
     return { ...this.sourceSnapshot(fleet, intentions), jiraDispatch, declarationIntentions, explicitReferenceStatuses }
   }
 

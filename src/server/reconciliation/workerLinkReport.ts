@@ -42,7 +42,8 @@ interface BackfillRow {
 }
 
 function groupBackfill(scene: ReturnType<typeof reconcileScene>, proposals: BackfillProposal[], notionCurrent: boolean,
-  records: Map<string, { mergeable: boolean; invalid: boolean }>, autoCoverage: boolean, repairCards: ReadonlySet<string>) {
+  records: Map<string, { mergeable: boolean; invalid: boolean }>, autoCoverage: boolean, repairCards: ReadonlySet<string>,
+  explicitReferenceStatuses: SourceSnapshot['explicitReferenceStatuses']) {
   const operationalCard = (id: string) => {
     const card = scene.cards.find(card => card.id === id)?.source
     return !card || !card.archived && !card.in_trash && !['done', 'archived'].includes(String(card.properties.Status?.value).toLowerCase())
@@ -67,8 +68,12 @@ function groupBackfill(scene: ReturnType<typeof reconcileScene>, proposals: Back
       if (target && !cardIds.includes(target)) cardIds.push(target)
       cardIds.sort(compare)
       const nativeDispatch = jiraKey || target && jiraWorkIdentity(target)
-      const eligible = (claim: typeof scene.claims[number]) =>
-        !nativeDispatch || isCurrentExplicitReference(claim.basis, scene.cards.find(card => card.id === claim.cardId)?.source)
+      const eligible = (claim: typeof scene.claims[number]) => {
+        if (!nativeDispatch) return true
+        const exact = explicitReferenceStatuses?.[claim.cardId]
+        return claim.basis === 'explicit' && (exact !== undefined ? exact === 'current'
+          : isCurrentExplicitReference(claim.basis, scene.cards.find(card => card.id === claim.cardId)?.source))
+      }
       const competing = scene.claims.some(c => c.state !== 'historical' && c.identity.fm_home === source.home && c.identity.task_id === execution.identity.task_id &&
         eligible(c) &&
         (c.verification === 'conflicting' || target && c.cardId !== target))
@@ -190,7 +195,7 @@ export function buildWorkerLinkReport(input: SourceSnapshot, repairCards: Readon
   const autoCoverage = complete(notion) && notionCurrent &&
     cards.every(({ mergeable }) => mergeable)
   const homes = groupBackfill(scene, proposals, notionCurrent, new Map(cards.map(({ card, declaration, mergeable }) =>
-    [card.id, { mergeable, invalid: declaration.status === 'invalid' }])), autoCoverage, repairCards)
+    [card.id, { mergeable, invalid: declaration.status === 'invalid' }])), autoCoverage, repairCards, input.explicitReferenceStatuses)
   ordered(proposals)
   const merges = cards.filter(({ card }) => proposals.some(p => p.cardId === card.id)).map(({ card, declaration }) => {
     const tasks: WorkerLink[] = [...(declaration.status === 'valid' ? declaration.tasks : [])]

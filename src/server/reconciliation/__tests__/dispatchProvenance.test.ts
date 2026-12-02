@@ -127,7 +127,13 @@ describe('shared eligible auto-write classification', () => {
     legacy.properties.Status!.value = 'Done'
     expect(reconcileScene(input, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'confirmed' }))
     expect(tier(input)['already confirmed']).toHaveLength(1)
+    const reopened = { ...input, explicitReferenceStatuses: { [a]: 'current' as const } }
+    expect(reconcileScene(reopened, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'conflicting' }))
+    expect(tier(reopened).conflicts).toHaveLength(1)
     legacy.properties.Status!.value = originalStatus
+    const moved = { ...input, explicitReferenceStatuses: { [a]: 'outside' as const } }
+    expect(reconcileScene(moved, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'confirmed' }))
+    expect(tier(moved)['already confirmed']).toHaveLength(1)
     task.cardReferences = [{ pageId: a, basis: 'textual', source: 'task.raw' }]
     const workerLinks = legacy.properties['First Mate tasks']!
     const originalLinks = workerLinks.value

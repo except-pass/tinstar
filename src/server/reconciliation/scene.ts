@@ -325,8 +325,10 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
         ? referenceClaims.filter(claim => claim.basis === 'explicit' && claim.cardId !== card.id &&
           claim.identity.fm_home === link.fm_home && claim.identity.task_id === link.task_id).map(claim => {
           const referenced = byCard.get(claim.cardId)?.source
-          return referenced ? isCurrentExplicitReference(claim.basis, referenced) ? 'current' : 'outside'
-            : input.explicitReferenceStatuses?.[claim.cardId] ?? 'unknown'
+          return input.explicitReferenceStatuses?.[claim.cardId] ??
+            (referenced && legacy.status === 'fresh' && legacy.coverage === 'complete' && legacy.data?.hasMore === false
+              ? isCurrentExplicitReference(claim.basis, referenced) ? 'current' : 'outside'
+              : 'unknown')
         }) : []
       const dispatchConflict = nativeJira && !historical && dispatch &&
         (!dispatchCompatibleWithCard(dispatch, card.source) || referenceStatuses.includes('current'))
