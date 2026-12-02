@@ -635,7 +635,7 @@ export class JiraWork extends JiraClient {
     const { owner, decisions } = this.config.fields
     const requiredFields = boardOnly ? [owner, decisions] : Object.values(this.config.fields)
     const issueType = Object.entries(this.config.issueTypes).find(([, typeId]) => typeId === f.issuetype?.id)?.[0]
-    if (!issueType ||
+    if ((!issueType && (!decisionTool || !nativeId(f.issuetype?.id))) ||
       (f.assignee !== null && (!nonempty(f.assignee?.displayName) || !nonempty(f.assignee?.accountId))) ||
       !Array.isArray(f.issuelinks) || requiredFields.some(field => !Object.hasOwn(f, field) && !(decisionTool && field === owner) && !(decisionTool === 'return' && field === decisions))) {
       throw new Error('Incomplete Jira work readback')
@@ -652,7 +652,7 @@ export class JiraWork extends JiraClient {
     return {
       ...projection, id: this.qualified(id), url: `${this.config.url}/browse/${encodeURIComponent(raw.key)}`,
       assignee: f.assignee?.displayName ?? null, assignee_id: f.assignee?.accountId ?? null,
-      project_id: this.config.projectId, issue_type: issueType,
+      project_id: this.config.projectId, issue_type: issueType ?? f.issuetype.name ?? f.issuetype.id,
       description: text(f.description), instructionText: text(f.description, 'omit'), decisions: decisionValue, links,
       followOn: followOnReceipt.safeParse(raw.properties?.[followOnProperty]).data,
     }
@@ -1202,20 +1202,28 @@ export class JiraWork extends JiraClient {
   readTswTargets(keys: readonly string[]) {
     return new CachedObservation<WorkData>(async () => {
       const signal = AbortSignal.timeout(20_000)
-      const cards: WorkCard[] = []
+      const issues: Issue[] = []
       let complete = true
       for (let offset = 0; offset < keys.length; offset += 4) {
         signal.throwIfAborted()
         const batch = await Promise.all(keys.slice(offset, offset + 4).map(async key => {
-          try { return await this.projectCard(await this.readTswIssue(key, signal, true), signal, false) }
+          try { return await this.readTswIssue(key, signal, true) }
           catch (error) {
             if (accessDenied(error)) throw error
             if (!(error instanceof JiraWriteError && error.status === 404)) complete = false
             return null
           }
         }))
-        cards.push(...batch.filter(card => card !== null))
+        issues.push(...batch.filter(issue => issue !== null))
       }
+      const cards: WorkCard[] = []
+      await this.withDecisionHistoryBudget(issues, 0, async (issue, budget) => {
+        try { cards.push(await this.projectCard(issue, budget)) }
+        catch (error) {
+          if (accessDenied(error)) throw error
+          complete = false
+        }
+      })
       return { observedAt: new Date().toISOString(), coverage: complete ? 'complete' : 'partial',
         data: { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards, hasMore: !complete,
           truncatedRelations: [], missingSchemaProperties: [], scope: 'Declared TSW targets' } }
@@ -1373,20 +1381,31 @@ export class JiraWork extends JiraClient {
       transitionId = offeredTransition(response.transitions, 'Start', targetStatus)
       if (!transitionId) throw new JiraMappingError('Jira does not offer the Start transition to In Progress')
     }
-    let mutated = false
+    let mutated = false, dispatched = false, transitionDispatched = false
     try {
       if (issueProperties.length) {
         await this.checkProject(id)
+        dispatched = true
         await this.request(`issue/${id}`, 'PUT', { fields: {}, properties: issueProperties })
         mutated = true
       }
       if (transitionId) {
         await this.checkProject(id)
+        transitionDispatched = dispatched = true
         await this.request(`issue/${id}/transitions`, 'POST', { transition: { id: transitionId } })
         mutated = true
       }
       return await this.readCard(cardId)
     } catch (error) {
+      if (dispatched) {
+        const saved = await this.readCard(cardId).catch(() => undefined)
+        const propertiesMatch = issueProperties.every(({ key, value }) =>
+          Object.values(saved?.properties ?? {}).some(property => property.id === key && !property.hasMore && property.value === value.value))
+        const status = saved?.properties.Status?.value
+        const staged = transitionDispatched && (mutated || !issueProperties.length) && error instanceof JiraWriteError &&
+          error.method === 'POST' && error.status === 503 && status === current.status
+        if (saved && propertiesMatch && (!targetStatus || status === targetStatus || staged)) return saved
+      }
       if (error instanceof JiraWriteError) error.partial = mutated
       throw error
     }

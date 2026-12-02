@@ -96,17 +96,6 @@ export class WorkReader {
     const jiraDispatch = exact && current(exact)
     const boardReadback = current(jira)
     const fullReadback = fullJira && current(fullJira)
-    const indexed = new Map([...(fullReadback?.data?.cards ?? []), ...(boardReadback.data?.cards ?? [])].map(card => [card.id, card]))
-    for (const card of jiraDispatch?.data?.cards ?? []) {
-      const prior = indexed.get(card.id)
-      if (!prior || prior.last_edited_time !== card.last_edited_time || card.properties.Status?.value !== 'Decision' ||
-        prior.properties.Status?.value !== 'Decision' || prior.properties['Open Decisions']?.value !== card.properties['Open Decisions']?.value ||
-        prior.properties['Answered Decisions']?.value !== card.properties['Answered Decisions']?.value ||
-        prior.properties['Decisions Error']?.value !== card.properties['Decisions Error']?.value) continue
-      for (const name of ['Decision Questions', 'Decision Question IDs']) {
-        if (prior.properties[name]) card.properties[name] = prior.properties[name]
-      }
-    }
     const withDispatch = (read: Observation<WorkData>): Observation<WorkData> => {
       const cards = new Map([...(read.data?.cards ?? []), ...(jiraDispatch?.data?.cards ?? [])].map(card => [card.id, card]))
       const data = read.data ?? jiraDispatch?.data

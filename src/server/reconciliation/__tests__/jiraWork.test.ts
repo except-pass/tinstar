@@ -1,3 +1,4 @@
+import { sourceWriteDispatched } from '../cardLeases'
 import { jiraCardPrefix } from '../../../shared/workIdentity'
 import { selectJiraMergeRequests } from '../ownerReady'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -425,6 +426,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     }
     if ((!part && method === 'PUT') || (part === 'transitions' && method === 'POST')) {
       if (part && search.rateLimit === 'transition') return response({}, 429)
+      if (part && search.rateLimit === 'start-unavailable') {
+        sourceWriteDispatched()
+        return response({}, 503)
+      }
       if (part && (controls.refuseTransition || controls.refuseTransitionFor === issue.id)) return response({}, 409)
       if (!part && body.fields[config.fields.owner] && !['Avery', 'Taylor', 'Clawson', 'Firstmate', 'Firstmate fleet'].includes(body.fields[config.fields.owner].value)) return response({}, 400)
       if (part) {
@@ -433,6 +438,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         appendHistory(issue.id, [{ fieldId: 'status', fromString: issue.fields.status.name, toString: to.name }],
           controls.manualDecisionExit ? 'fixture-owner' : undefined, body.historyMetadata)
         issue.fields.status = to
+        if (search.rateLimit === 'start-lost-response') {
+          sourceWriteDispatched()
+          throw new Error('Dropped response after transition')
+        }
         if (controls.manualDecisionExit) throw new Error('Jira did not receive the transition; owner moved the card')
       }
       if (body.fields && Object.hasOwn(body.fields, 'assignee')) {
@@ -2579,9 +2588,12 @@ it('links a running worker from a remote backlog record and leaves undeclared wo
   const target = f.issues.get(id)!
   target.fields.status = { name: 'Decision' }
   target.fields[config.fields.decisions] = jiraText('D1 [Open]: Continue with the sample?')
+  f.search.indexed.set(id, { ...target.fields })
+  target.fields.updated = new Date().toISOString()
+  target.fields.summary = 'Updated sample'
   const decisions = await call('search_work', { statuses: ['Decision'], refresh: true })
   expect(decisions.records).toMatchObject([{ card: { id: cardId, source: { properties: {
-    'Decision Questions': { value: 'Continue with the sample?' }, 'Decision Question IDs': { value: '["D1"]' },
+    Name: { value: 'Updated sample' }, 'Decision Questions': { value: 'Continue with the sample?' }, 'Decision Question IDs': { value: '["D1"]' },
   } } } }])
 
 })
@@ -4622,16 +4634,20 @@ it('attaches native and external workers to configured work-project cards end-to
     expected: { owner: 'Avery', status: 'Queued', worker_links: '' },
     worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen },
   }
-  f.search.rateLimit = 'transition'
+  f.search.rateLimit = 'start-unavailable'
   expect(await call('start_work', startInput)).toMatchObject({
     outcome: 'partially-saved', saved_fields: expect.arrayContaining(['First Mate tasks']),
   })
+  expect(sources.leases.pendingWrites()).toEqual([])
   f.search.rateLimit = ''
   f.search.deniedRead = `issue/${queuedId.split(':').at(-1)}`
   f.search.deniedReadStatus = 503
   expect(await call('start_work', startInput)).toMatchObject({ outcome: 'not-saved', code: 'source-unavailable' })
   f.search.deniedRead = ''
+  f.search.rateLimit = 'start-lost-response'
   const started = await call('start_work', startInput)
+  f.search.rateLimit = ''
+  expect(sources.leases.pendingWrites()).toEqual([])
   expect(started).toMatchObject({
     outcome: 'saved', code: 'saved',
     card: { id: queuedId, properties: { Status: { value: 'In Progress' }, 'Last touched by': { value: 'Fixture agent' } } },
@@ -4686,6 +4702,11 @@ it('attaches native and external workers to configured work-project cards end-to
   const scoped = await call('search_work', { owner: 'Taylor', statuses: ['In Progress'], refresh: true })
   expect(scoped.records).toMatchObject([{ card: { id: activeId }, links: [{ verification: 'conflicting' }] }])
   issue.fields.status = { name: 'Done' }
+  const history = await call('search_work', { statuses: ['Done', 'In Progress'], refresh: true })
+  expect(history.records).toEqual(expect.arrayContaining([
+    expect.objectContaining({ card: expect.objectContaining({ id: queuedId }), links: [expect.objectContaining({ state: 'historical' })] }),
+    expect.objectContaining({ card: expect.objectContaining({ id: activeId }), links: [expect.objectContaining({ state: 'current', verification: 'confirmed' })] }),
+  ]))
 
   activeIssue.fields.status = { name: 'Decision' }
   activeIssue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Proceed?\nAnswer: Yes.')

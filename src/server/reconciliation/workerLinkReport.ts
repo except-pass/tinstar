@@ -54,7 +54,7 @@ function groupBackfill(scene: ReturnType<typeof reconcileScene>, proposals: Back
     const homeAvailable = observation.status === 'fresh' && observation.coverage === 'complete'
     const active = scene.executions.filter(e => e.home === source.home && operationalWorker(e))
     for (const execution of active) {
-      const claims = scene.claims.filter(c => c.executionId === execution.id && operationalCard(c.cardId))
+      const claims = scene.claims.filter(c => c.state !== 'historical' && c.executionId === execution.id && operationalCard(c.cardId))
       const cardIds = sorted(claims.map(c => c.cardId))
       const backlog = scene.backlog.find(b => b.home === source.home && b.source.id === (execution.source.backlog.id ?? execution.identity.task_id))
       const provenance = dispatchForTask(execution.source, backlog?.source)
@@ -66,7 +66,7 @@ function groupBackfill(scene: ReturnType<typeof reconcileScene>, proposals: Back
       const sources = sorted([...claims.flatMap(c => c.sources), ...provenance.sources])
       if (target && !cardIds.includes(target)) cardIds.push(target)
       cardIds.sort(compare)
-      const competing = scene.claims.some(c => c.identity.fm_home === source.home && c.identity.task_id === execution.identity.task_id &&
+      const competing = scene.claims.some(c => c.state !== 'historical' && c.identity.fm_home === source.home && c.identity.task_id === execution.identity.task_id &&
         (c.verification === 'conflicting' || target && c.cardId !== target))
       const dispatchConflict = provenance.status === 'conflict' || provenance.status === 'independent' && claims.length > 0 ||
         provenance.status === 'card' && competing

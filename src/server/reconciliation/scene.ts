@@ -286,10 +286,15 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       'Multiple observed generations for one task; First Mate must investigate continuity or ID reuse; never auto-switch',
       [attempts[0]!.home], ['spawn-evidence'])
   }
-  for (const { card, link, dispatchSources } of declarations) {
+  const historicalDeclaration = ({ card, dispatchSources }: typeof declarations[number]) =>
+    card.source.archived || card.source.in_trash || (!dispatchSources && card.source.source?.synthetic !== false && card.expectation === 'outside') ||
+    ['done', 'archived', 'canceled'].includes(word(card.source, 'Status')?.toLowerCase() ?? '')
+  for (const declaration of declarations) {
+    const { card, link, dispatchSources } = declaration
     const home = fleet.find(home => home.source.home === link.fm_home)
     const matches = workers.filter(e => e.home === link.fm_home && e.identity.task_id === link.task_id)
-    const competing = declaredFor(link.fm_home, link.task_id).filter(d =>
+    const historical = historicalDeclaration(declaration)
+    const competing = declaredFor(link.fm_home, link.task_id).filter(d => !historicalDeclaration(d) &&
       fresh(d.dispatchSources ? jiraDispatch : d.card.source.source?.synthetic === false ? jira : legacy))
     // Unrelated truncated Notion relations do not invalidate a fully read
     // declaration. Incomplete card pagination cannot establish uniqueness.
@@ -300,12 +305,10 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
     const homeAvailable = !!home && sufficient(home.observation)
     const homeObserved = !!home && fresh(home.observation)
     const available = homeAvailable && sourceAvailable
-    const duplicatePrimary = fresh(source) && new Set(competing.map(d => d.card.id)).size > 1
-    const spawnEvidence = fresh(source) && homeObserved &&
+    const duplicatePrimary = !historical && fresh(source) && new Set(competing.map(d => d.card.id)).size > 1
+    const spawnEvidence = !historical && fresh(source) && homeObserved &&
       (matches.length > 1 || matches.some(e => e.identity.spawn_gen && e.identity.spawn_gen !== link.first_observed_spawn_gen))
     const conflict = duplicatePrimary || spawnEvidence
-    const historical = card.source.archived || card.source.in_trash || (!dispatchSources && !nativeJira && card.expectation === 'outside') ||
-      ['done', 'archived', 'canceled'].includes(word(card.source, 'Status')?.toLowerCase() ?? '')
     const identity = { fm_home: link.fm_home, task_id: link.task_id, spawn_gen: link.first_observed_spawn_gen }
     // A declaration with no observed worker remains visible in diagnostics; it
     // does not manufacture a worker, liveness, or a filesystem lookup.
