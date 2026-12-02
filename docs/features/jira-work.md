@@ -112,13 +112,16 @@ warnings leave complete, fresh Jira census coverage intact.
 Use `start_work` on a card of a configured work issue type. Supply the
 immutable card ID, an `operation_id`, and [current worker
 evidence](workflow.md#start-contract-and-enforced-rules). Jira requires Owner.
-An external report's nested `worker.card_id` must match the target.
+An external report's nested `worker.card_id` must match the target. For a
+First Mate worker, contradictory coordinator dispatch evidence blocks Start.
+When a dispatch target is present, Tin Star also checks explicit references to
+other cards and refuses Start if a reference is current or cannot be verified.
 
 Tin Star saves the worker declaration and caller attribution in Jira issue
-properties, then uses Jira's Start transition when needed. The same call can
-attach a worker to a card already In Progress. If readback confirms the
-properties but the transition is still pending, inspect `saved_fields` and
-retry with the same operation ID and input.
+properties, each limited to 32 KiB, then uses Jira's Start transition when
+needed. The same call can attach a worker to a card already In Progress.
+If readback confirms the properties while the transition is still pending,
+inspect `saved_fields` and retry with the same operation ID and input.
 
 <a id="jira-check-in-edits"></a>
 
@@ -172,7 +175,7 @@ outside Decision, Tin Star reports `decision-unconfirmed` with the current statu
 
 In `add_questions.options`, pass each option as a string, such as `"A: Use the primary option"`. Tin Star adds the `Option:` field label when writing Jira. The stored Decision Questions field uses headings such as `D1 [Open]: Which option should we adopt?` and labels `Option:`, `Recommendation:`, and `Answer:` at column zero or indented two spaces. Use four spaces for continuation lines and `[Answered]` for an answered heading. A bare `A: …` line in the stored field needs the `Option:` label. MCP edits reread the field, preserve untouched ADF content, and leave field history in Jira. Jira has no conditional field write, so a native edit between the reread and the write can still race with the MCP edit.
 
-For direct Jira work operations, `update_work` can record answers by ID, and native Jira edits can update the field directly. Answer every question before calling `transition_work` with `verb: "Answer Decision"` and a destination allowed by the [transition rules](../../src/server/reconciliation/jiraWorkRules.ts). When the requested destination is In Progress, Tin Star uses Queued unless it can verify a single live TSW worker for the ticket from fresh fleet evidence. Jira must offer the named transition to the effective destination, and the destination's normal prerequisites apply.
+For direct Jira work operations, `update_work` can record answers by ID, and native Jira edits can update the field directly. Answer every question before calling `transition_work` with `verb: "Answer Decision"` and a destination allowed by the [transition rules](../../src/server/reconciliation/jiraWorkRules.ts). When the requested destination is In Progress, Tin Star uses Queued unless it can confirm a single live First Mate worker for the ticket from fresh fleet evidence and a matching Jira declaration or coordinator dispatch. Jira must offer the named transition to the effective destination, and the destination's normal prerequisites apply.
 
 Tin Star captures the Jira history position before dispatch. It verifies that the first subsequent status change was the service account's move from Decision to the effective destination. A dispatched retry with the same operation ID checks Jira history and the audit note without repeating either write. A dispatched receipt without a saved history position or outcome cannot confirm the move. A saved receipt returns `already-saved` even after later status changes, with current card data when Jira can supply it.
 

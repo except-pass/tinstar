@@ -77,7 +77,7 @@ it('keeps partial Notion relation matches tied to the revision returned by the q
       next_cursor: String(Number(request.start_cursor ?? 0) + 1) })
   }
   const notion = { token: 'fixture-token', dataSourceId }
-  const sources = new ReconciliationSources({ fleet: [], notion, warnings: [] }, fetcher)
+  const sources = new ReconciliationSources({ fleet: [], notion, warnings: [] }, fetcher, new NotionApi(fetcher, 0))
   expect((await sources.searchWork(filter)).records).toHaveLength(1)
   const reader = new WorkReader(notion, new NotionApi(fetcher, 0))
   const observed = await reader.query(filter)

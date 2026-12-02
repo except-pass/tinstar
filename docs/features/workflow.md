@@ -147,9 +147,12 @@ presentation permission remain. For the restricted mate catalog, see
 No shell, dispatch, merge, deployment or production permission is granted.
 
 Readback confirms each saved property and updates exact-card/scoped-query caches,
-including membership changes. For truncated Initiative/Epic relations, an absent
-inline match leaves membership unknown: existing membership is retained, while
-queries without the card are invalidated for a fresh scoped read. Results are `saved`, `not-saved` or
+including membership changes. When a Notion Initiative or Epic relation is
+truncated and has no inline match, search can use a match returned by the scoped
+Notion query for the displayed card revision. A write readback alone cannot
+establish that match. The cache retains a previously present row when the
+write leaves membership unknown, and invalidates queries without the row for
+a fresh scoped read. Results are `saved`, `not-saved` or
 `partially-saved`, with a code, explanation, confirmed `saved_fields` and available
 card readback. An ambiguous network failure after submitting PATCH is partially
 saved with no fields confirmed. Refresh/retry the same `operation_id` and input;

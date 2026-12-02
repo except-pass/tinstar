@@ -564,6 +564,8 @@ it('keeps native Start off the browser workflow even when the Jira ID matches th
 
 it('keeps the fresh Notion census revision when a scoped refresh retains an older card', async () => {
   const f = await fixture(config.projectId, true)
+  const relation = { type: 'relation', relation: [{ id: 'c'.repeat(32) }], has_more: true }
+  Object.assign(f.notionCard.properties, { Initiative: relation, Epic: relation })
   const home = '/fixture/work-crew'
   const snapshotFile = join(f.root, 'scope-snapshot.json')
   await writeFile(snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home, generated: new Date().toISOString(),
@@ -592,8 +594,6 @@ it('keeps the fresh Notion census revision when a scoped refresh retains an olde
   expect((await call('search_work', { ...scope, refresh: true })).records).not.toContainEqual(
     expect.objectContaining({ card: expect.objectContaining({ id: f.notionCard.id }) }))
   f.notionCard.archived = false
-  const relation = { type: 'relation', relation: [{ id: 'c'.repeat(32) }], has_more: true }
-  Object.assign(f.notionCard.properties, { Initiative: relation, Epic: relation })
   const requested = 'dddddddd-dddd-dddd-dddd-dddddddddddd'
   expect((await call('search_work', { initiative: requested, epic: requested, refresh: true })).records).toContainEqual(
     expect.objectContaining({ card: expect.objectContaining({ id: f.notionCard.id }) }))
