@@ -2606,18 +2606,28 @@ const tswTask = (key: string, detail = '', yolo = 'off', overrides: Record<strin
   ...overrides,
 })
 
-it('queues an answered Decision when the linked worker only reports working in its status log', async () => {
+it.each(['status log', 'declared pause'])('queues an answered Decision with only %s evidence', async evidence => {
   const f = await tswFixture()
-  const { card: { id: card_id, key } } = await f.create('status log only')
+  const { card: { id: card_id, key } } = await f.create(evidence)
   const issue = f.issues.get('60001')!
   issue.fields.status = { name: 'Decision' }
   issue.fields[config.fields.owner] = { value: 'Avery' }
   issue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Use the sample?\n  Answer: Yes.')
-  await f.publish([tswTask(key, '', 'off', {
+  const until = new Date(Date.now() + 15 * 60_000).toISOString().slice(0, 16) + 'Z'
+  await f.publish([tswTask(key, '', 'off', evidence === 'declared pause' ? {
+    harness: 'codex',
+    codex: { turn_open: false, observed_at: new Date().toISOString() },
+    paths: { status_log: { last_event: { state: 'paused' } } },
+    current_state: { state: 'unknown', source: 'pane', freshness: 'fresh' },
+    hints: { last_event_text: `paused [at=${Math.floor(Date.now() / 1000)}]: running tests until ${until}` },
+  } : {
     current_state: { state: 'working', source: 'status-log', freshness: 'fresh' },
   })])
+  const report = await f.call('get_worker_link_report', {})
+  expect(report.homes.flatMap((home: { tiers: Record<string, unknown[]> }) => home.tiers['already confirmed'] ?? []))
+    .toContainEqual(expect.objectContaining({ task_id: `task-${key}`, cardIds: [card_id] }))
   expect(await f.call('transition_work', {
-    card_id, operation_id: 'answer-status-log', verb: 'Answer Decision', to: 'In Progress', evidence: 'The sample was approved.',
+    card_id, operation_id: 'answer-worker-evidence', verb: 'Answer Decision', to: 'In Progress', evidence: 'The sample was approved.',
   })).toMatchObject({ outcome: 'saved', card: { status: 'Queued' } })
 })
 

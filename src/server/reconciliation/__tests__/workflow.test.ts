@@ -204,6 +204,19 @@ describe('one-call approved implementation handoff', () => {
     expect(f.raw.properties.Owner.select.name).toBe('Captain')
     expect(f.raw.properties.Status.status.name).toBe(status)
   })
+  it.each(['running', 'unknown'] as const)('reports %s in handoff readback for active execution versus a declared wait', async state => {
+    const f = await setup()
+    expect(await f.workflow.start(f.native, 'Firstmate')).toMatchObject({ outcome: 'saved' })
+    if (state === 'unknown') {
+      const until = new Date(Date.now() + 15 * 60_000).toISOString().slice(0, 16) + 'Z'
+      f.task.current_state.state = 'unknown'
+      f.task.lastEventText = `paused: running tests until ${until}`
+      f.task.last_event.state = 'paused'
+    }
+    expect(await f.workflow.submitHandoff(handoffInput({ target: { card_id: id } }), 'ChatGPT')).toMatchObject({
+      outcome: 'saved', assignment: { state: 'existing-active' }, execution: { state },
+    })
+  })
   it('roundtrips a large multipart Markdown/Unicode contract through every paginated reader page', async () => {
     const f = await setup(), input = handoffInput({ target: { card_id: id }, spec_markdown: handoffInput().spec_markdown.repeat(3000) })
     f.controls.blockPageSize(40)
@@ -464,6 +477,25 @@ describe('shared policy-aware start work', () => {
     if (kind === 'conflict') f.native.expected = { owner: 'someone-else', status: 'Queued', worker_links: '' }
     expect(await f.workflow.start(f.native, 'Firstmate')).toMatchObject({ outcome: 'not-saved' })
     expect(f.requests.some(request => request.method === 'PATCH')).toBe(false)
+  })
+  it('attaches a live worker whose latest status event is a paused wait with a future UTC until time', async () => {
+    const f = fixture()
+    const until = new Date(Date.now() + 15 * 60_000).toISOString().slice(0, 16) + 'Z'
+    f.task.current_state = { state: 'unknown', source: 'pane', detail: 'harness state unavailable', observed_at: new Date().toISOString(), freshness: 'fresh' }
+    f.task.endpoint = { exists: true, agent_alive: 'not_checked', status: 'not_checked', observed_at: new Date().toISOString(), freshness: 'fresh' }
+    f.task.lastEventText = `paused [at=${Math.floor(Date.now() / 1000)}]: running test suite until ${until}`
+    f.task.last_event = { state: 'paused', note: `running test suite until ${until}`, raw: f.task.lastEventText, age_seconds: 10 }
+    expect(await f.workflow.start(f.native, 'Firstmate')).toMatchObject({
+      outcome: 'saved',
+      card: { properties: { Status: { value: 'In Progress' } } },
+    })
+    const past = fixture()
+    const expired = new Date(Date.now() - 60_000).toISOString().slice(0, 16) + 'Z'
+    past.task.current_state = { state: 'unknown', source: 'pane', detail: 'harness state unavailable', observed_at: new Date().toISOString(), freshness: 'fresh' }
+    past.task.endpoint = { exists: true, agent_alive: 'not_checked', status: 'not_checked', observed_at: new Date().toISOString(), freshness: 'fresh' }
+    past.task.lastEventText = `paused [at=${Math.floor(Date.now() / 1000) - 120}]: running test suite until ${expired}`
+    past.task.last_event = { state: 'paused', note: `running test suite until ${expired}`, raw: past.task.lastEventText, age_seconds: 120 }
+    expect(await past.workflow.start(past.native, 'Firstmate')).toMatchObject({ outcome: 'not-saved', code: 'worker-not-executing' })
   })
   it('records external evidence honestly with authenticated attribution and rejects bare or stale claims', async () => {
     const f = fixture()

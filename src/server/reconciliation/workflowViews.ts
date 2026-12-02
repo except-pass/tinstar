@@ -1,5 +1,5 @@
 import type { FloorScene } from '../../shared/reconciliationPresentation'
-import { currentActivity } from '../../shared/workReadiness'
+import { currentActivity, declaredPausedWait } from '../../shared/workerEvidence'
 import { externalWorkers } from '../../shared/workflow'
 import { freshObservation } from '../../shared/workHealth'
 import { declaredLinks } from './scene'
@@ -46,7 +46,7 @@ export function executionWarnings(scene: FloorScene, now = Date.now()): Executio
       const worker = matches[0]
       if (!worker) { reasons.push(`Declared worker absent from its complete fresh source: ${link.fm_home}/${link.task_id}`); continue }
       const activity = currentActivity(worker, now)
-      if (activity === 'working') running = true
+      if (activity === 'working' || declaredPausedWait(worker.source, now, home.observation)) running = true
       else if (activity === 'unknown') { unknown = true; reasons.push(`Execution evidence unknown: ${link.fm_home}/${link.task_id}`) }
       else reasons.push(`Linked worker is ${activity}: ${link.fm_home}/${link.task_id}`)
     }

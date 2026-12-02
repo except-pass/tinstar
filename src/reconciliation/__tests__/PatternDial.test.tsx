@@ -255,6 +255,21 @@ describe('source-truthful aggregate previews', () => {
     expect(screen.getByRole('dialog')).toHaveTextContent('Worker or assignment evidence is missing')
     expect(screen.getByRole('dialog')).not.toHaveTextContent('/fixture/hulk')
   })
+  it('counts a current declared wait as an active path while the worker stays waiting', () => {
+    const scene = fixtureReadinessScene({ now }), view = initialPresentation(), cardId = fixtureId(4)
+    const { source } = scene.executions.find(worker => worker.identity.task_id === 'blocked-worker')!
+    source.harness = 'codex'
+    source.current_state = { ...source.current_state, state: 'unknown', source: 'pane' }
+    source.codex = { turn_open: false, observed_at: new Date(now).toISOString(), last_activity_at: null, session_file: null }
+    expect(workHealth(scene, cardId, now)).toMatchObject({ running: 0, waiting: 1, patterns: { stalled: { outcome: 'match' } } })
+
+    source.last_event.raw = 'paused: running tests until 2026-11-06T18:00:30Z'
+    expect(workHealth(scene, cardId, now)).toMatchObject({
+      running: 0, waiting: 1, patterns: { stalled: { outcome: 'no-match' }, active: { outcome: 'match' } },
+    })
+    expect(patternPreviews(scene, view, now).stalled.count).toBe(0)
+    expect(patternPreviews(scene, view, now + 30_000).stalled.count).toBe(1)
+  })
   it('keeps conclusive visible counts complete despite an unrelated stale home', () => {
     const scene = fixtureReadinessScene({ now, stale: true })
     for (const card of scene.cards) card.source.properties.Status!.value = 'Done'

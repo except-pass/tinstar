@@ -5,6 +5,7 @@ import { cardWorkerFact, patternCheckSummary, workerLinkSourceHealth } from '../
 import { SceneReconciler } from '../../server/reconciliation/scene'
 import { workHealth, combinedPatternResult, sceneWorkHealth, type PatternResult } from '../../shared/workHealth'
 import { activeWorker, workerFact } from '../../shared/workerEvidence'
+import { workerBadge } from '../workerBadge'
 import { organizedGroups } from '../../shared/floorOrganization'
 import { initialPresentation } from '../presentation'
 import { readWorkerLinks } from '../../server/reconciliation/workerLinks'
@@ -316,6 +317,15 @@ describe('card worker facts', () => {
     helper.source.harness = 'codex'
     helper.source.current_state.state = 'unknown'
     expect(cardWorkerFact(scene, fixtureId(1), now)).toBe('1 worker running · 1 worker, no update since 2026-11-09 20:59 UTC')
+  })
+  it('keeps wait or unknown worker badges from flipping to Running on a declared paused wait', () => {
+    const { worker } = singleWorker()
+    worker.source.lastEventText = 'paused [at=1794258000]: running test suite until 2026-11-09T21:15Z'
+    worker.source.current_state = { state: 'unknown', source: 'pane', detail: 'harness state unavailable', observed_at: new Date(now).toISOString(), freshness: 'fresh' }
+    expect(workerBadge(worker, now, undefined)).toEqual({ label: 'Unknown', tone: 'unknown' })
+    worker.source.current_state = { state: 'paused', source: 'status-log', detail: 'running test suite', observed_at: new Date(now).toISOString(), freshness: 'fresh' }
+    worker.source.last_event = { state: 'paused', note: 'running test suite until 2026-11-09T21:15Z', raw: worker.source.lastEventText, age_seconds: 120 }
+    expect(workerBadge(worker, now, undefined)).toEqual({ label: 'Waiting · 2m', tone: 'waiting' })
   })
 })
 

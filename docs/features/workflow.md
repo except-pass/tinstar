@@ -118,10 +118,18 @@ transaction or complete protection against a simultaneous direct Notion edit.
 
 For First Mate, `worker` contains `kind: "firstmate"`, `fm_home`, `task_id`, and
 `first_observed_spawn_gen`. The configured source must currently track this exact
-worker/generation and publish fresh pane/run-step or Codex turn execution evidence.
-Owner names, old status-log messages, bare endpoint existence and historical links
-do not authorize a new start. Stale, partial or missing source evidence stays
-unknown; no existing card is silently flipped or repaired. Exact native identity
+worker/generation and publish fresh pane/run-step or Codex turn execution evidence,
+or a qualifying declared pause. A declared pause requires a fresh, complete home
+observation and an endpoint confirmed present with no dead signal. The latest
+raw status line takes precedence over the status hint. If the raw line is
+unavailable, the hint supplies the line only when the latest event state is
+`paused`. The line starts with `paused` and ends in one standalone `until`
+clause with a future UTC deadline (`until YYYY-MM-DDTHH:MMZ`, with optional
+seconds and trailing punctuation).
+
+Owner names, historical status reports alone, bare endpoint existence and
+historical links do not authorize a new start. Stale, partial or missing source
+evidence stays unknown. No existing card is silently flipped or repaired. Exact native identity
 strings remain unchanged in `tinstar.fm-links.v1`; other linked workers survive.
 A conflicting generation or unreadable existing worker property needs correction
 before its provenance can be safely merged. This prevents losing existing history.
@@ -447,10 +455,11 @@ Its card execution warnings cover observed In Progress cards.
 Exact native declarations reuse the existing home/task/generation references;
 current external reports retain their consumer provenance. Each linked source
 uses its published expiry (file snapshots already allow five minutes, including
-slow publication; local collection uses its existing shorter window). Complete
-fresh source evidence of no running linked worker produces `no-running-worker`;
-stale, missing, partial, conflicting or unknown execution evidence produces
-`unknown`. An unrelated stale home cannot certify absence or hide a positively
+slow publication; local collection uses its existing shorter window). A linked
+worker with a [qualifying declared pause](#start-contract-and-enforced-rules)
+counts as staffed. Complete fresh source evidence of no staffed linked worker
+produces `no-running-worker`. Stale, missing, partial, conflicting or unknown
+execution evidence produces `unknown`. An unrelated stale home cannot certify absence or hide a positively
 observed running worker. Blank/unreadable links stay unknown. These observations
 never change status, invent worker links or prevent corrective edits. They are
 not business-progress or completion judgments, and no new watchdog is introduced.
@@ -861,7 +870,8 @@ specific failure and never claims completeness.
 Results separate `record` (created/updated/already-recorded, canonical ID/URL,
 current verified fields, spec version/hash and full-spec readback), `assignment`
 (current Owner/Status), `delivery` (unknown/offered/confirmed inbox evidence),
-`execution` (Queued, fresh tracked native worker, or unknown), and `recovery`.
+`execution` (Queued, fresh tracked native worker with active execution, or
+unknown), and `recovery`.
 An inbox receipt proves notification delivery only. It never proves acceptance,
 worker dispatch or In Progress. Native Jira handoffs report delivery as unknown
 and leave pickup to the Jira workflow. Missing/stale execution stays unknown.

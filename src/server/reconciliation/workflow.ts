@@ -19,7 +19,7 @@ import { buildStartWorkSchema, startWorkSchema, updateWorkSchema, decisionOption
 import { canonicalWorkId, independentWaitIssue, retainedWaitText, typedWaitEntry, waitEntries, waitLine, hasActiveTypedWait, waitingForIssues, waitState, workIdShape } from '../../shared/waitingForPolicy'
 import { ContractError, ImplementationContracts } from './implementationContract'
 import { HandoffOperations } from './workflowHandoff'
-import { hasCurrentExecution } from '../../shared/workerEvidence'
+import { hasCurrentExecution, hasRunningExecution } from '../../shared/workerEvidence'
 import { FIRST_MATE_TASKS, isBlankWorkerLinks, workerLinkRecord } from './workerLinks'
 import { CHECK_IN_ZONE, checkInTime, checkInCeiling } from '../../shared/checkIn'
 import { WorkflowContent, ManagedSectionConflict, NotionWriteError, richText, receiptMarker, decisionMarker, sectionMarker, sectionText } from './workflowContent'
@@ -222,7 +222,7 @@ export class WorkflowOperations {
           const links = card.properties[FIRST_MATE_TASKS]?.workerLinks
           if (links?.status === 'valid') for (const worker of links.tasks) {
             try {
-              await this.startPlan(card, { card_id: card.id, operation_id: 'handoff-observe', worker: { kind: 'firstmate', ...worker } }, actor)
+              await this.startPlan(card, { card_id: card.id, operation_id: 'handoff-observe', worker: { kind: 'firstmate', ...worker } }, actor, false, (task, now) => hasRunningExecution(task, now))
               return { state: 'running', worker, evidence: 'Fresh tracked native execution and canonical card worker link' }
             } catch { /* A stale/historical link does not prove execution. */ }
           }
@@ -368,7 +368,7 @@ export class WorkflowOperations {
     input = parsed.data
     return this.serialize(input.card_id, input, actor, (receipt, progress) => this.perform(input, actor, receipt, progress, jira), jira)
   }
-  private async startPlan(card: WorkCard, input: StartWorkInput, actor: string, allowPreservedStatus = false) {
+  private async startPlan(card: WorkCard, input: StartWorkInput, actor: string, allowPreservedStatus = false, executionEvidence = hasCurrentExecution) {
     const status = card.properties.Status?.type, touched = card.properties['Last touched by']?.type
     if (!['select', 'status'].includes(status ?? '') || !['select', 'rich_text'].includes(touched ?? '')) throw new WorkflowError('unsupported-properties', 'Status or Last touched by has an unsupported property type')
     const currentStatus = String(card.properties.Status?.value ?? '')
@@ -405,9 +405,9 @@ export class WorkflowOperations {
           }
         }
       }
-      // Historical status-log verbs and endpoint existence cannot authorize a
-      // new start. Use fresh native pane/run-step or Codex turn observations.
-      if (!hasCurrentExecution(task, Date.now())) throw new WorkflowError('worker-not-executing', 'Tracked worker has no current execution evidence; owner names, historical reports and waits do not establish execution')
+      // Historical status-log verbs and bare endpoint existence cannot authorize a
+      // new start. Use fresh native pane/run-step, Codex turn, or future-until paused wait observations.
+      if (!executionEvidence(task, Date.now(), home.observation)) throw new WorkflowError('worker-not-executing', 'Tracked worker has no current execution evidence; owner names and historical reports do not establish execution')
       const property = card.properties[FIRST_MATE_TASKS], links = property?.workerLinks
       if (property?.type !== 'rich_text' || !links || links.status !== 'valid' && !isBlankWorkerLinks(links)) throw new WorkflowError('worker-links-unreadable', 'Existing First Mate tasks cannot be safely merged; correct that property first')
       const tasks = links.status === 'valid' ? [...links.tasks] : []

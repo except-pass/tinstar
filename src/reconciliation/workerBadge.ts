@@ -3,7 +3,7 @@ import type { Execution } from '../server/reconciliation/scene'
 import type { FinishedPullStatus } from '../server/fleet/attention'
 import { releasePull } from '../shared/pullIdentity'
 import { ageLabel } from '../shared/workerTimestamps'
-import { hasCurrentExecution } from '../shared/workerEvidence'
+import { hasRunningExecution } from '../shared/workerEvidence'
 import { homeAuthoritative, stale } from './overviewModel'
 
 const stalledAfterMs = 45 * 60_000
@@ -52,7 +52,7 @@ export function workerBadge(worker: Execution, now: number, pulls: ReadonlyMap<s
   }
   if (pull === 'merged') return { label: 'PR merged', tone: 'done' }
   const executionState = state && (current.source === 'pane' || current.source === 'run-step' || state === 'done' || state === 'failed') ? current : {}
-  if (homeAuthoritative(worker.observation, now, readFailed) && hasCurrentExecution(worker.source, now, executionState)) {
+  if (homeAuthoritative(worker.observation, now, readFailed) && hasRunningExecution(worker.source, now, executionState)) {
     return { label: 'Running', tone: 'running' }
   }
   if (pull === 'closed') return { label: 'PR closed', tone: 'done' }
