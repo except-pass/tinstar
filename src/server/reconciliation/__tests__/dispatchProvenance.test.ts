@@ -130,13 +130,19 @@ describe('shared eligible auto-write classification', () => {
     const reopened = { ...input, explicitReferenceStatuses: { [a]: 'current' as const } }
     expect(reconcileScene(reopened, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'conflicting' }))
     expect(tier(reopened).conflicts).toHaveLength(1)
+    const workerLinks = legacy.properties['First Mate tasks']!
+    const originalLinks = workerLinks.value
+    workerLinks.value = JSON.stringify({ schema: WORKER_LINK_SCHEMA, tasks: [{
+      fm_home: task.identity.fm_home, task_id: task.identity.task_id, first_observed_spawn_gen: task.identity.spawn_gen,
+    }] })
+    expect(reconcileScene(reopened, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'conflicting' }))
+    expect(tier(reopened).conflicts).toHaveLength(1)
+    workerLinks.value = originalLinks
     legacy.properties.Status!.value = originalStatus
     const moved = { ...input, explicitReferenceStatuses: { [a]: 'outside' as const } }
     expect(reconcileScene(moved, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'confirmed' }))
     expect(tier(moved)['already confirmed']).toHaveLength(1)
     task.cardReferences = [{ pageId: a, basis: 'textual', source: 'task.raw' }]
-    const workerLinks = legacy.properties['First Mate tasks']!
-    const originalLinks = workerLinks.value
     workerLinks.value = '{'
     expect(reconcileScene(input, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'confirmed' }))
     expect(tier(input)['already confirmed']).toHaveLength(1)

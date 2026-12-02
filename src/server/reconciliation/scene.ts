@@ -199,6 +199,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const executions: Execution[] = []
   const claims: Claim[] = []
   const dispatchByExecution = new Map<string, ReturnType<typeof dispatchForTask>>()
+  const explicitReferencesByWorker = new Map<string, Set<string>>()
   const backlog = fleet.flatMap(home => (home.observation.data?.backlog ?? []).map(row => ({
     id: key(home.source.home, row.id), home: home.source.home, source: row, observation: metadata(home.observation),
   })))
@@ -244,6 +245,10 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       const refs: Array<CardReference | { pageId: string; basis: 'inferred'; source: string }> = [
         ...task.cardReferences, ...(taskBacklog?.cardReferences ?? []),
       ]
+      const workerKey = key(home.source.home, task.identity.task_id)
+      const explicit = explicitReferencesByWorker.get(workerKey) ?? new Set<string>()
+      for (const ref of refs) if (ref.basis === 'explicit') explicit.add(ref.pageId)
+      explicitReferencesByWorker.set(workerKey, explicit)
       // An equal title is only a candidate. Never upgrade it to an explicit link.
       if (!refs.length && typeof task.backlog.title === 'string') {
         const title = task.backlog.title.trim().replace(/\s+/g, ' ').toLowerCase()
@@ -293,7 +298,6 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const historicalDeclaration = ({ card, dispatchSources }: typeof declarations[number]) =>
     card.source.archived || card.source.in_trash || (!dispatchSources && card.source.source?.synthetic !== false && card.expectation === 'outside') ||
     ['done', 'archived', 'canceled'].includes(word(card.source, 'Status')?.toLowerCase() ?? '')
-  const referenceClaims = claims.slice()
   for (const declaration of declarations) {
     const { card, link, dispatchSources } = declaration
     const home = fleet.find(home => home.source.home === link.fm_home)
@@ -322,12 +326,11 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       const id = execution?.id ?? key(identity.fm_home, identity.task_id, identity.spawn_gen)
       const dispatch = execution && dispatchByExecution.get(id)
       const referenceStatuses = nativeJira && !historical && dispatch?.status === 'card'
-        ? referenceClaims.filter(claim => claim.basis === 'explicit' && claim.cardId !== card.id &&
-          claim.identity.fm_home === link.fm_home && claim.identity.task_id === link.task_id).map(claim => {
-          const referenced = byCard.get(claim.cardId)?.source
-          return input.explicitReferenceStatuses?.[claim.cardId] ??
+        ? [...explicitReferencesByWorker.get(key(link.fm_home, link.task_id)) ?? []].filter(id => id !== card.id).map(id => {
+          const referenced = byCard.get(id)?.source
+          return input.explicitReferenceStatuses?.[id] ??
             (referenced && legacy.status === 'fresh' && legacy.coverage === 'complete' && legacy.data?.hasMore === false
-              ? isCurrentExplicitReference(claim.basis, referenced) ? 'current' : 'outside'
+              ? isCurrentExplicitReference('explicit', referenced) ? 'current' : 'outside'
               : 'unknown')
         }) : []
       const dispatchConflict = nativeJira && !historical && dispatch &&
