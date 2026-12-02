@@ -140,7 +140,7 @@ function decisionBlocks(text: string) {
   return text.split(decisionBlockSplit).map(block => {
     const [first = '', ...lines] = block.replace(/(?:\n[ \t]{0,3}\r?)+$/, '').split('\n')
     const match = header.exec(first.replace(/\r$/, ''))
-    if (!match) throw new JiraWorkInputError('Decision Questions must use D1 [Open]: … headers and indented options or answers.')
+    if (!match) throw new JiraWorkInputError('Decision Questions must use D1 [Open]: … headers and labeled options or answers.')
     const [, id, state = '', prompt] = match
     const isAnswered = state.startsWith('Answered')
     const headerAnswer = isAnswered ? state.slice('Answered'.length).replace(/^[\s:,-]+/, '').trim() : ''
@@ -161,14 +161,20 @@ function decisionBlocks(text: string) {
     }
     let questionText = current.value
     for (const line of lines) {
-      const field = /^  (Option|Recommendation|Answer): ([^\n]*)$/.exec(line)
+      const field = /^(?:  )?(Option|Recommendation|Answer): ([^\n]*)$/.exec(line)
       if (field) {
         if (current.kind === 'question') questionText = current.value
         flush()
         const kind = field[1] === 'Option' ? 'option' : field[1] === 'Recommendation' ? 'recommendation' : 'answer'
         current = { kind, value: kind === 'answer' ? field[2] ?? '' : (field[2] ?? '').replace(/\r$/, '') }
       } else if (line.startsWith('    ')) current.value += '\n' + (current.kind === 'answer' ? line.slice(4) : line.slice(4).replace(/\r$/, ''))
-      else throw new JiraWorkInputError(`Invalid Decision Questions line in ${id}`)
+      else {
+        const preview = line.replace(/\r$/, '')
+        const shown = preview.length > 120 ? `${preview.slice(0, 120)}...` : preview
+        throw new JiraWorkInputError(
+          `Invalid Decision Questions line in ${id}: ${JSON.stringify(shown)}. Expected "Option: ...", "Recommendation: ...", or "Answer: ..." at column 0 or indented 2 spaces, or a 4-space indented continuation line.`,
+        )
+      }
     }
     if (current.kind === 'question') questionText = current.value
     flush()

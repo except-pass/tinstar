@@ -110,6 +110,46 @@ describe('shared eligible auto-write classification', () => {
     expect(result.report.merges).toEqual([])
     expect(result.plannedWrites).toEqual([])
 
+    task.cardReferences = [{ pageId: a, basis: 'explicit', source: 'task.raw' }]
+    expect(reconcileScene(input, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'conflicting' }))
+    expect(tier(input).conflicts).toMatchObject([{ cardIds: expect.arrayContaining([a, jiraId]) }])
+    const cards = input.intentions.data!.cards
+    input.intentions.data!.cards = [card]
+    expect(reconcileScene(input, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'unverified' }))
+    expect(tier(input).unavailable).toHaveLength(1)
+    expect(reconcileScene({ ...input, explicitReferenceStatuses: { [a]: 'current' } }, now).claims)
+      .toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'conflicting' }))
+    expect(reconcileScene({ ...input, explicitReferenceStatuses: { [a]: 'outside' } }, now).claims)
+      .toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'confirmed' }))
+    input.intentions.data!.cards = cards
+    const legacy = input.intentions.data!.cards[0]!
+    const originalStatus = legacy.properties.Status!.value
+    legacy.properties.Status!.value = 'Done'
+    expect(reconcileScene(input, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'confirmed' }))
+    expect(tier(input)['already confirmed']).toHaveLength(1)
+    const reopened = { ...input, explicitReferenceStatuses: { [a]: 'current' as const } }
+    expect(reconcileScene(reopened, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'conflicting' }))
+    expect(tier(reopened).conflicts).toHaveLength(1)
+    const workerLinks = legacy.properties['First Mate tasks']!
+    const originalLinks = workerLinks.value
+    workerLinks.value = JSON.stringify({ schema: WORKER_LINK_SCHEMA, tasks: [{
+      fm_home: task.identity.fm_home, task_id: task.identity.task_id, first_observed_spawn_gen: task.identity.spawn_gen,
+    }] })
+    expect(reconcileScene(reopened, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'conflicting' }))
+    expect(tier(reopened).conflicts).toHaveLength(1)
+    workerLinks.value = originalLinks
+    legacy.properties.Status!.value = originalStatus
+    const moved = { ...input, explicitReferenceStatuses: { [a]: 'outside' as const } }
+    expect(reconcileScene(moved, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'confirmed' }))
+    expect(tier(moved)['already confirmed']).toHaveLength(1)
+    task.cardReferences = [{ pageId: a, basis: 'textual', source: 'task.raw' }]
+    workerLinks.value = '{'
+    expect(reconcileScene(input, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'confirmed' }))
+    expect(tier(input)['already confirmed']).toHaveLength(1)
+    expect(buildWorkerLinkReport(input).findings).toContainEqual(expect.objectContaining({ detector: 'invalid-record', cardIds: [a] }))
+    workerLinks.value = originalLinks
+    task.cardReferences = []
+
     jira.status = 'stale'
     expect(tier(input).unavailable).toMatchObject([{ cardIds: [jiraId] }])
     expect(buildWorkerLinkReport(input).findings).not.toContainEqual(expect.objectContaining({ detector: 'invalid-dispatch-card' }))

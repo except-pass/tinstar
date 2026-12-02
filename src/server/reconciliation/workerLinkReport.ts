@@ -1,6 +1,6 @@
-import { isJiraCard } from '../../shared/workIdentity'
+import { jiraWorkIdentity } from '../../shared/workIdentity'
 import type { SourceSnapshot } from './index'
-import { dispatchForTask } from './dispatchProvenance'
+import { dispatchForTask, isCurrentExplicitReference } from './dispatchProvenance'
 import { declaredLinks, reconcileScene, type Execution } from './scene'
 import { ageObservation } from './observation'
 import { legacyWorkObservation } from './workReader'
@@ -42,7 +42,8 @@ interface BackfillRow {
 }
 
 function groupBackfill(scene: ReturnType<typeof reconcileScene>, proposals: BackfillProposal[], notionCurrent: boolean,
-  records: Map<string, { mergeable: boolean; invalid: boolean }>, autoCoverage: boolean, repairCards: ReadonlySet<string>) {
+  records: Map<string, { mergeable: boolean; invalid: boolean }>, autoCoverage: boolean, repairCards: ReadonlySet<string>,
+  explicitReferenceStatuses: SourceSnapshot['explicitReferenceStatuses']) {
   const operationalCard = (id: string) => {
     const card = scene.cards.find(card => card.id === id)?.source
     return !card || !card.archived && !card.in_trash && !['done', 'archived'].includes(String(card.properties.Status?.value).toLowerCase())
@@ -54,36 +55,47 @@ function groupBackfill(scene: ReturnType<typeof reconcileScene>, proposals: Back
     const homeAvailable = observation.status === 'fresh' && observation.coverage === 'complete'
     const active = scene.executions.filter(e => e.home === source.home && operationalWorker(e))
     for (const execution of active) {
-      const claims = scene.claims.filter(c => c.executionId === execution.id && operationalCard(c.cardId))
+      const claims = scene.claims.filter(c => c.state !== 'historical' && c.executionId === execution.id && operationalCard(c.cardId))
       const cardIds = sorted(claims.map(c => c.cardId))
       const backlog = scene.backlog.find(b => b.home === source.home && b.source.id === (execution.source.backlog.id ?? execution.identity.task_id))
       const provenance = dispatchForTask(execution.source, backlog?.source)
       const jiraKey = provenance.status === 'card' ? tswKey(provenance.cardId) : null
       const jiraCard = jiraKey ? scene.cards.find(card => tswCardKey(card.source) === jiraKey) : undefined
       const target = jiraCard?.id ?? (provenance.status === 'card' ? provenance.cardId : null)
-      const declared = claims.filter(c => c.sources.includes(`${isJiraCard(c.cardId) ? 'jira' : 'notion'}.${FIRST_MATE_TASKS}`) ||
+      const declared = claims.filter(c => c.sources.includes(`${jiraWorkIdentity(c.cardId) ? 'jira' : 'notion'}.${FIRST_MATE_TASKS}`) ||
         c.cardId === jiraCard?.id && c.basis === 'explicit')
       const sources = sorted([...claims.flatMap(c => c.sources), ...provenance.sources])
       if (target && !cardIds.includes(target)) cardIds.push(target)
       cardIds.sort(compare)
-      const competing = scene.claims.some(c => c.identity.fm_home === source.home && c.identity.task_id === execution.identity.task_id &&
+      const nativeDispatch = jiraKey || target && jiraWorkIdentity(target)
+      const eligible = (claim: typeof scene.claims[number]) => {
+        if (!nativeDispatch) return true
+        const exact = explicitReferenceStatuses?.[claim.cardId]
+        return claim.basis === 'explicit' && (exact !== undefined ? exact === 'current'
+          : isCurrentExplicitReference(claim.basis, scene.cards.find(card => card.id === claim.cardId)?.source))
+      }
+      const competing = scene.claims.some(c => c.state !== 'historical' && c.identity.fm_home === source.home && c.identity.task_id === execution.identity.task_id &&
+        eligible(c) &&
         (c.verification === 'conflicting' || target && c.cardId !== target))
       const dispatchConflict = provenance.status === 'conflict' || provenance.status === 'independent' && claims.length > 0 ||
         provenance.status === 'card' && competing
       const contradiction = scene.findings.some(f => f.executionIds.includes(execution.id) &&
         f.workerLinkDetectors?.some(d => ['duplicate-primary', 'spawn-evidence', 'duplicate-execution'].includes(d)))
-      const invalid = notionCurrent && cardIds.some(id => records.get(id)?.invalid)
-      const confirmed = declared.some(c => c.verification === 'confirmed' && c.state === 'current')
+      const invalid = notionCurrent && (target && records.get(target)?.invalid ||
+        claims.some(claim => eligible(claim) && records.get(claim.cardId)?.invalid))
+      const confirmed = declared.filter(c => c.verification === 'confirmed' && c.state === 'current')
       let tier: BackfillTier, reason: string
       if (contradiction || invalid || dispatchConflict) { tier = 'conflicts'; reason = 'Source classification requires First Mate investigation; no write' }
-      else if (jiraKey) {
-        tier = confirmed ? 'already confirmed' : 'unavailable'
-        reason = confirmed ? 'Coordinator dispatch line matches the observed Jira card and worker identity'
-          : 'Jira dispatch target or current worker identity is unavailable'
+      else if (confirmed.some(c => jiraWorkIdentity(c.cardId))) {
+        tier = 'already confirmed'
+        reason = jiraKey ? 'Coordinator dispatch line matches the observed Jira card and worker identity'
+          : 'Existing Jira declaration matches the fresh worker identity; no write'
+      } else if (jiraKey) {
+        tier = 'unavailable'; reason = 'Jira dispatch target or current worker identity is unavailable'
       }
       else if (!homeAvailable || !notionCurrent || cardIds.some(id => !records.get(id)?.mergeable)) {
         tier = 'unavailable'; reason = 'Home, Notion coverage or referenced declaration is unknown, stale, partial or unreadable'
-      } else if (confirmed && !(provenance.status === 'card' && repairCards.has(provenance.cardId))) {
+      } else if (confirmed.length && !(provenance.status === 'card' && repairCards.has(provenance.cardId))) {
         tier = 'already confirmed'; reason = 'Existing Notion declaration matches the fresh worker identity; no write'
       }
       else if (provenance.status === 'card') {
@@ -113,9 +125,11 @@ function groupBackfill(scene: ReturnType<typeof reconcileScene>, proposals: Back
     // Positive declarations can name a task absent from the snapshot. Keep that
     // investigation/unknown distinct from an invented zero-worker assertion.
     const missing = scene.claims.filter(c => c.identity.fm_home === source.home && c.state !== 'historical' && operationalCard(c.cardId) &&
-      c.sources.includes(`${isJiraCard(c.cardId) ? 'jira' : 'notion'}.${FIRST_MATE_TASKS}`) && !scene.executions.some(e => e.id === c.executionId))
+      c.sources.includes(`${jiraWorkIdentity(c.cardId) ? 'jira' : 'notion'}.${FIRST_MATE_TASKS}`) && !scene.executions.some(e => e.id === c.executionId))
     for (const claim of missing) {
-      const tier = claim.verification === 'conflicting' || homeAvailable && notionCurrent ? 'conflicts' : 'unavailable'
+      const absent = scene.findings.some(finding => finding.cardIds.includes(claim.cardId) &&
+        finding.homeIds.includes(source.home) && finding.workerLinkDetectors?.includes('declared-absent'))
+      const tier = claim.verification === 'conflicting' || absent ? 'conflicts' : 'unavailable'
       tiers[tier].push({ kind: 'declaration', task_id: claim.identity.task_id, spawn_gen: claim.identity.spawn_gen,
         cardIds: [claim.cardId], sources: sorted(claim.sources), proposals: [],
         reason: tier === 'conflicts' ? 'Declared worker is absent or conflicting in current source classification; investigate' : 'Declared worker cannot be checked with available source coverage' })
@@ -150,9 +164,14 @@ export function buildWorkerLinkReport(input: SourceSnapshot, repairCards: Readon
   })
   const declaredWorkers = new Set(cards.flatMap(({ declaration }) => declaration.status === 'valid'
     ? declaration.tasks.map(task => key(task.fm_home, task.task_id)) : []))
+  for (const claim of scene.claims) {
+    if (claim.state !== 'historical' && claim.basis === 'explicit' && claim.sources.includes(`jira.${FIRST_MATE_TASKS}`)) {
+      declaredWorkers.add(key(claim.identity.fm_home, claim.identity.task_id))
+    }
+  }
   const proposals: BackfillProposal[] = []
   for (const claim of scene.claims) {
-    if (claim.sources.includes(`${isJiraCard(claim.cardId) ? 'jira' : 'notion'}.${FIRST_MATE_TASKS}`) || claim.basis === 'inferred' || claim.verification === 'conflicting') continue
+    if (claim.sources.includes(`${jiraWorkIdentity(claim.cardId) ? 'jira' : 'notion'}.${FIRST_MATE_TASKS}`) || claim.basis === 'inferred' || claim.verification === 'conflicting') continue
     const { fm_home, task_id, spawn_gen } = claim.identity
     const home = scene.coverage.homes.find(home => home.source.home === fm_home)
     const entry = cards.find(entry => entry.card.id === claim.cardId)
@@ -176,7 +195,7 @@ export function buildWorkerLinkReport(input: SourceSnapshot, repairCards: Readon
   const autoCoverage = complete(notion) && notionCurrent &&
     cards.every(({ mergeable }) => mergeable)
   const homes = groupBackfill(scene, proposals, notionCurrent, new Map(cards.map(({ card, declaration, mergeable }) =>
-    [card.id, { mergeable, invalid: declaration.status === 'invalid' }])), autoCoverage, repairCards)
+    [card.id, { mergeable, invalid: declaration.status === 'invalid' }])), autoCoverage, repairCards, input.explicitReferenceStatuses)
   ordered(proposals)
   const merges = cards.filter(({ card }) => proposals.some(p => p.cardId === card.id)).map(({ card, declaration }) => {
     const tasks: WorkerLink[] = [...(declaration.status === 'valid' ? declaration.tasks : [])]

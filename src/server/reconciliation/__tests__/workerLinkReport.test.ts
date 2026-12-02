@@ -231,6 +231,9 @@ describe('deterministic detector report over Slice A classification', () => {
     const invalid = structuredClone(other)
     invalid.id = fixtureId(3); invalid.properties['First Mate tasks']!.value = '{'
     input.intentions.data!.cards.push(invalid)
+    const competing = structuredClone(input.intentions.data!.cards[0]!)
+    competing.id = fixtureId(4)
+    input.intentions.data!.cards.push(competing)
     const report = buildWorkerLinkReport(input)
     expect(report.findings.map(f => f.detector)).toEqual(expect.arrayContaining(['duplicate-primary', 'spawn-evidence', 'historical-link', 'invalid-record']))
     for (const row of report.findings.filter(f => f.detector === 'duplicate-primary' || f.detector === 'spawn-evidence')) expect(row.classification).toBe('unverified-conflicting')

@@ -9,14 +9,16 @@ export { cardIdSchema } from './workIdentity'
 export const leaseTokenSchema = z.string().min(1).max(256).optional()
 const identity = z.string().min(1).max(1024).refine(value => value === value.trim() && !/[\u0000-\u001f\u007f]/.test(value), 'Use an exact nonempty identity')
 export const firstmateWorkerSchema = z.object({ kind: z.literal('firstmate'), fm_home: identity, task_id: identity, first_observed_spawn_gen: identity }).strict()
-export const workerSchema = z.discriminatedUnion('kind', [
+const buildWorkerSchema = (idSchema: z.ZodType<string> = cardIdSchema) => z.discriminatedUnion('kind', [
   firstmateWorkerSchema,
   z.object({ kind: z.literal('external'), system: identity, run_id: identity, reference: z.string().url().max(2048).refine(value => /^https?:/.test(value), 'Use an HTTP run reference'),
-    card_id: cardIdSchema, observed_at: z.string().datetime({ offset: true }), state: z.literal('running'), evidence: z.string().min(12).max(2000) }).strict(),
+    card_id: idSchema, observed_at: z.string().datetime({ offset: true }), state: z.literal('running'), evidence: z.string().min(12).max(2000) }).strict(),
 ])
-export const startWorkSchema = z.object({ lease_token: leaseTokenSchema, card_id: cardIdSchema, operation_id: z.string().min(1).max(128), worker: workerSchema,
+export const workerSchema = buildWorkerSchema()
+export const buildStartWorkSchema = (idSchema: z.ZodType<string> = cardIdSchema) => z.object({ lease_token: leaseTokenSchema, card_id: idSchema, operation_id: z.string().min(1).max(128), worker: buildWorkerSchema(idSchema),
   expected: z.object({ owner: z.string().nullable(), status: z.string().nullable(), worker_links: z.string().nullable() }).strict().optional(),
 }).strict()
+export const startWorkSchema = buildStartWorkSchema()
 export type StartWorkInput = z.infer<typeof startWorkSchema>
 export const searchWorkSchema = z.object({ owner: z.string().min(1).max(200).optional(), statuses: z.array(z.string().min(1).max(100)).min(1).max(30).optional(),
   initiative: z.string().min(1).max(200).optional(), epic: z.string().min(1).max(200).optional(), checkpoint_before: z.string().datetime({ offset: true }).optional(),
@@ -122,7 +124,7 @@ export const workflowRules = {
   pr_authorization: 'PR details require owner authorization through the existing trusted Tailscale ask.ownerLogins check. MCP work views retain asks with an explicit authorization placeholder.',
   version: 'tinstar.workflow.s4', enforced: [
     'New board work goes to Jira TSW. Direct creation starts in Backlog. An implementation handoff verifies the contract before queuing work.',
-    'Start work requires Owner and Area and current tracked execution evidence.',
+    'Start work requires Owner and current worker evidence. Legacy Start also requires Area.',
     'First Mate workers retain exact home, task and spawn-generation identities. External runs retain their system, run reference, card and authenticated reporter; their evidence is consumer-reported, not independently verified.',
     'Unknown, stale or historical worker evidence does not authorize a new start. Existing worker state is never silently repaired; unrelated notes/corrections remain possible.',
     'Waiting For is an independent blocker. The wait writes Status, Waiting For Type (Actor, Event or Work), Waiting For ID, the dependency line and a future Next check-in together. Worker assignment, First Mate pickup, queue position and a check-in date alone stay Queued. Leaving Waiting For resolves one exact wait and stays Waiting For while another wait remains.',
@@ -166,6 +168,8 @@ export interface StartWorkResult {
 
 /** External runs are deliberately separate from native FM identities/claims.
  * A recent report is attribution, not independent runtime verification. */
+const reportedWorkerSchema = buildWorkerSchema(cardIdSchema.or(jiraWorkIdSchema))
+
 export function externalWorkers(value: unknown, now = Date.now()) {
   if (typeof value !== 'string') return []
   return value.split('\n').flatMap(line => {
@@ -173,7 +177,7 @@ export function externalWorkers(value: unknown, now = Date.now()) {
       const row = JSON.parse(line)
       if (row.schema !== 'tinstar.external-worker.v1' || typeof row.reported_by !== 'string') return []
       const { schema: _schema, reported_by, ...input } = row
-      const parsed = workerSchema.safeParse(input)
+      const parsed = reportedWorkerSchema.safeParse(input)
       if (!parsed.success || parsed.data.kind !== 'external') return []
       const age = now - Date.parse(parsed.data.observed_at)
       return [{ ...parsed.data, reported_by, verification: 'consumer-reported' as const,

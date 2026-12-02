@@ -56,11 +56,18 @@ For the restricted mate tool catalog, see [Tin Star work tools for mates](reconc
 
 Tin Star requests English status names from Jira Cloud for transition matching and readback, regardless of the service account's language preference.
 
+For native Jira calls that take `card_id`, use the immutable `card.id` returned
+by Tin Star, in the form `jira:<site hostname>:<project ID>:<issue ID>`.
+If `jira_edit` reports “Ticket is outside the configured Jira site and project”,
+check that the ID’s site and project match the work configuration and use the ID
+from a fresh `search_work` result.
+
 | Tool | Arguments and result |
 | --- | --- |
 | `search_work` | Clawson pickup requests `owner: "Clawson"`, `statuses: ["Queued", "In Progress"]` and `limit: 100`. See the Jira pickup response contract below. |
 | `create_work` | Creates a ticket in the configured work project. Supply `name` and `operation_id`. If supplied, `provider` must be `"jira"`. Task is the default. Optionally include `issue_type: "Epic"`, `description`, or `owner`. Jira must confirm Backlog on create readback. |
-| `get_work` | Pass the returned immutable `card.id` as `card_id` for get, edit, transition, and link calls. The ID has the form `jira:<site hostname>:<project ID>:<issue ID>`. The result includes the display key, native fields and links. The default detailed read includes up to 50 recent comments. Request `implementation_contract` to read verified chunks of an approved handoff. Set `details: false` to skip comments. In Jira work mode, the MCP schema omits `refresh`. |
+| `get_work` | Returns the display key, native fields and links. The default detailed read includes up to 50 recent comments. Request `implementation_contract` to read verified chunks of an approved handoff. Set `details: false` to skip comments. In Jira work mode, the MCP schema omits `refresh`. |
+| `start_work` | See [Start work in Jira](#start-work-in-jira). |
 | `submit_handoff` | See [approved implementation handoffs](workflow.md#one-call-approved-implementation-handoffs). |
 | `update_work` | Use `kind: "jira_edit"` and the ticket ID. Edit `name`, `description`, `owner`, or `assignee`. Assignee must match the exact display name of one active, assignable Jira account. MCP readback exposes the display name and omits the account ID. Use `null` to clear description or Owner where allowed. Send `add_questions` with `id`, `question` and optional `options` and `recommendation`, or `answers` with `id` and `answer`. Set `blocker` with `type`, `target` and `unblocks_when`, clear it with `null`, or add a Jira comment with `note`. |
 | `transition_work` | Supply `verb` and give `to` for verbs with several destinations. Block requires `blocker: {type, target, unblocks_when}` with type Actor or Event and a date-only `next_check_in` (YYYY-MM-DD). Supply `evidence` and `reason` where relevant. Use `disposition` only for Park, Cancel, and Stop and Requeue. Entry into Verify in Prod requires identical `required_revision` and `live_revision`. The [transition rules](../../src/server/reconciliation/jiraWorkRules.ts) define allowed routes and required evidence, reasons and dispositions. |
@@ -78,7 +85,8 @@ blocker leaves search coverage intact. A malformed blocker keeps the readable
 card in the results and makes search coverage partial. After a confirmed repair,
 affected partial search observations can re-read Jira to determine coverage.
 Next check-in holds the Jira due date in its date-only `start` field, or is null
-when no due date is set. Last touched by is null. In Decision, search can also
+when no due date is set. Last touched by shows the caller attribution saved by
+Start work, or null when no attribution is stored. In Decision, search can also
 return `Decision Questions` with the
 [current request text](reconciliation-queue.md#source-limits-and-prerequisites).
 If Jira history cannot verify the current Decision cycle, the card remains
@@ -99,6 +107,22 @@ includes the configured work sources. An unread Jira result page or incomplete
 issue record can prevent complete coverage. Card-level Decision verification
 warnings leave complete, fresh Jira census coverage intact.
 
+### Start work in Jira
+
+Use `start_work` on a card of a configured work issue type. Supply the
+immutable card ID, an `operation_id`, and [current worker
+evidence](workflow.md#start-contract-and-enforced-rules). Jira requires Owner.
+An external report's nested `worker.card_id` must match the target. For a
+First Mate worker, contradictory coordinator dispatch evidence blocks Start.
+When a dispatch target is present, Tin Star also checks explicit references to
+other cards and refuses Start if a reference is current or cannot be verified.
+
+Tin Star saves the worker declaration and caller attribution in Jira issue
+properties, each limited to 32 KiB, then uses Jira's Start transition when
+needed. The same call can attach a worker to a card already In Progress.
+If readback confirms the properties while the transition is still pending,
+inspect `saved_fields` and retry with the same operation ID and input.
+
 <a id="jira-check-in-edits"></a>
 
 To set or move the Jira due date while the ticket is in Waiting For, send
@@ -116,7 +140,7 @@ the blocker condition for an Actor wait targeting Will.
 `Decisions Error` distinguishes a missing field (`unavailable`) from a
 parse failure (`unreadable`).
 
-Direct Jira mutations use an `operation_id`. Retry with the same arguments and authenticated caller. The receipt records the operation ID, kind, dispatch state, and any definitive Jira write rejection or initial create readback contradiction. An identical retry returns a recorded failure unchanged. An undispatched retry re-evaluates preconditions and can send a write once they pass. A dispatched retry without a recorded outcome only checks Jira. Most operations verify the requested fields, destination status, link, or comment as they exist now, even if a different writer or an earlier comment accounts for the match. [Answer Decision](#answer-decision) verifies the recorded transition path. Create retries check the operation property in the configured project. If the requested state cannot be confirmed, the result is `unconfirmed`. Check Jira before using a new operation ID. Keep Tin Star's private config directory across restarts so it retains caller-scoped receipts. Authenticated Tin Star tunnel callers share read and write access to the configured Jira project. Cross-project issues remain link targets identified by the key Jira returns. For a readable native prerequisite, Tin Star also checks its current status and uses the latest status-change ID to distinguish Done episodes. The card and promotion audit can show the prerequisite key and status. TSW is the owner's private project. Authenticated MCP callers inherit the service account's TSW visibility. They may receive restricted comment IDs, creation times and author account IDs. Restricted comment bodies are omitted.
+Direct Jira mutations use an `operation_id`. Retry with the same arguments and authenticated caller. For `start_work` retries, see [Start work in Jira](#start-work-in-jira). The native Jira edit, create, link and transition tools use a receipt that records the operation ID, kind, dispatch state, and any definitive Jira write rejection or initial create readback contradiction. An identical retry returns a recorded failure unchanged. An undispatched retry re-evaluates preconditions and can send a write once they pass. A dispatched retry without a recorded outcome only checks Jira. Most operations verify the requested fields, destination status, link, or comment as they exist now, even if a different writer or an earlier comment accounts for the match. [Answer Decision](#answer-decision) verifies the recorded transition path. Create retries check the operation property in the configured project. If the requested state cannot be confirmed, the result is `unconfirmed`. Check Jira before using a new operation ID. Keep Tin Star's private config directory across restarts so it retains caller-scoped receipts. Authenticated Tin Star tunnel callers share read and write access to the configured Jira project. Cross-project issues remain link targets identified by the key Jira returns. For a readable native prerequisite, Tin Star also checks its current status and uses the latest status-change ID to distinguish Done episodes. The card and promotion audit can show the prerequisite key and status. TSW is the owner's private project. Authenticated MCP callers inherit the service account's TSW visibility. They may receive restricted comment IDs, creation times and author account IDs. Restricted comment bodies are omitted.
 
 For transitions with an audit note, the initial call verifies the move after the transition request, including when the response is lost. See [Answer Decision](#answer-decision) for its confirmation rules. Other transitions check the current destination status. Once Tin Star verifies the move and checks that the ticket still belongs to the configured project, the call posts the note once through the Jira comment endpoint. If Jira returns a usable comment ID, Tin Star reads that comment directly and verifies the ID, unrestricted visibility, text, and service-account author. If the response supplies no usable ID, including when it is lost, Tin Star compares up to 50 recent comments against the pre-POST snapshot and requires exactly one newly created, unedited match. If the snapshot is unavailable, the call can still post and confirm by returned ID. The initial call verifies the move again after confirming the note before reporting `saved`. A definitive audit comment rejection is recorded as `partially-saved` with code `unconfirmed`.
 
@@ -149,9 +173,9 @@ been dispatched, retrying with the same operation ID and arguments checks Jira
 readback. If a retry confirms the submitted open requests and finds the ticket
 outside Decision, Tin Star reports `decision-unconfirmed` with the current status.
 
-Decision Questions uses headings such as `D1 [Open]: Which option should we adopt?` with indented `Option:` and optional `Recommendation:` lines. An answered question uses an `[Answered]` heading and an indented `Answer:` line. MCP edits reread the field, preserve untouched ADF content, and leave field history in Jira. Jira has no conditional field write, so a native edit between the reread and the write can still race with the MCP edit.
+In `add_questions.options`, pass each option as a string, such as `"A: Use the primary option"`. Tin Star adds the `Option:` field label when writing Jira. The stored Decision Questions field uses headings such as `D1 [Open]: Which option should we adopt?` and labels `Option:`, `Recommendation:`, and `Answer:` at column zero or indented two spaces. Use four spaces for continuation lines and `[Answered]` for an answered heading. A bare `A: …` line in the stored field needs the `Option:` label. MCP edits reread the field, preserve untouched ADF content, and leave field history in Jira. Jira has no conditional field write, so a native edit between the reread and the write can still race with the MCP edit.
 
-For direct Jira work operations, `update_work` can record answers by ID, and native Jira edits can update the field directly. Answer every question before calling `transition_work` with `verb: "Answer Decision"` and a destination allowed by the [transition rules](../../src/server/reconciliation/jiraWorkRules.ts). When the requested destination is In Progress, Tin Star uses Queued unless it can verify a single live TSW worker for the ticket from fresh fleet evidence. Jira must offer the named transition to the effective destination, and the destination's normal prerequisites apply.
+For direct Jira work operations, `update_work` can record answers by ID, and native Jira edits can update the field directly. Answer every question before calling `transition_work` with `verb: "Answer Decision"` and a destination allowed by the [transition rules](../../src/server/reconciliation/jiraWorkRules.ts). When the requested destination is In Progress, Tin Star uses Queued unless it can confirm a single live First Mate worker for the ticket from fresh fleet evidence and a matching Jira declaration or coordinator dispatch. Jira must offer the named transition to the effective destination, and the destination's normal prerequisites apply.
 
 Tin Star captures the Jira history position before dispatch. It verifies that the first subsequent status change was the service account's move from Decision to the effective destination. A dispatched retry with the same operation ID checks Jira history and the audit note without repeating either write. A dispatched receipt without a saved history position or outcome cannot confirm the move. A saved receipt returns `already-saved` even after later status changes, with current card data when Jira can supply it.
 

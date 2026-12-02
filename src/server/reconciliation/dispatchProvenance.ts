@@ -1,8 +1,19 @@
 import { notionPageId } from './notion'
-import { tswKey } from './tswIdentity'
+import { tswCardKey, tswKey } from './tswIdentity'
+import type { WorkCard } from './workReader'
 
 export type DispatchProvenance = { status: 'card'; cardId: string; sources: string[] } |
   { status: 'independent' | 'conflict' | 'absent'; sources: string[] }
+
+export function dispatchCompatibleWithCard(dispatch: DispatchProvenance, card: WorkCard) {
+  return dispatch.status === 'absent' || dispatch.status === 'card' &&
+    (dispatch.cardId === card.id || dispatch.cardId === tswCardKey(card))
+}
+
+export function isCurrentExplicitReference(basis: string, card: WorkCard | undefined) {
+  return basis === 'explicit' && !!card && !card.archived && !card.in_trash &&
+    !['done', 'archived', 'canceled'].includes(String(card.properties.Status?.value).toLowerCase())
+}
 
 /** Only the coordinator-authored backlog line is authority. Never retain prose. */
 export function parseDispatchProvenance(lines: unknown, source = 'backlog.body_lines',

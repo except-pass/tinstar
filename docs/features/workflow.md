@@ -107,7 +107,9 @@ eligible initiative.
 
 ## Start contract and enforced rules
 
-`start_work({card_id, operation_id, worker, expected?})` requires an existing
+For native Jira requirements and readback, see [Start work in Jira](jira-work.md#start-work-in-jira).
+
+On Notion and synthetic Jira pilot cards, `start_work` requires an existing
 Owner and Area. `expected`, when supplied, contains `owner`, `status` and
 `worker_links` from the prior read. Relevant fields are checked again before PATCH;
 unrelated concurrent property changes do not cause conflicts or get overwritten.
@@ -130,8 +132,8 @@ An external `worker` contains `kind: "external"`, `system`, `run_id`, HTTP(S)
 clock skew allowed). The authenticated reporter supplies the judgment and remains
 responsible for its truth. Tin Star validates recording inputs and labels this
 **consumer-reported**, not independently verified. The smallest durable record,
-`tinstar.external-worker.v1`, is appended as a JSON line to the existing Delegated To
-rich-text field. Other Delegated To content remains. External runs never become fake
+`tinstar.external-worker.v1`, is appended as a JSON line to Delegated To.
+Other Delegated To content remains. External runs never become fake
 First Mate tasks. Reads/UI preserve their own references, reporter and observation;
 a report that ages out displays execution unknown without changing card status.
 
@@ -145,9 +147,12 @@ presentation permission remain. For the restricted mate catalog, see
 No shell, dispatch, merge, deployment or production permission is granted.
 
 Readback confirms each saved property and updates exact-card/scoped-query caches,
-including membership changes. For truncated Initiative/Epic relations, an absent
-inline match leaves membership unknown: existing membership is retained, while
-queries without the card are invalidated for a fresh scoped read. Results are `saved`, `not-saved` or
+including membership changes. When a Notion Initiative or Epic relation is
+truncated and has no inline match, search can use a match returned by the scoped
+Notion query for the displayed card revision. A write readback alone cannot
+establish that match. The cache retains a previously present row when the
+write leaves membership unknown, and invalidates queries without the row for
+a fresh scoped read. Results are `saved`, `not-saved` or
 `partially-saved`, with a code, explanation, confirmed `saved_fields` and available
 card readback. An ambiguous network failure after submitting PATCH is partially
 saved with no fields confirmed. Refresh/retry the same `operation_id` and input;
@@ -271,7 +276,7 @@ Ordinary properties are Name, Area, Priority, Sub-area, Attention, Initiative,
 Epic, Parent item, Link, Due Date, Start Date and Next action. The server uses the actual
 Notion property type; relation classifications accept canonical page ID arrays.
 An unsupported/truncated property fails only the operation that replaces it.
-Owner/Area are required on new assignments/starts/waits, while notes, ordinary
+Owner/Area are required on new assignments and waits, while notes, ordinary
 edits and corrective closure remain possible on imperfect legacy cards. No
 existing unknown or stale worker state is silently repaired. External-worker
 support reuses slice 1's Delegated To report and exact native First Mate links.

@@ -11,9 +11,12 @@ export const cardSourceUrl = (id: string) => isJiraCard(id)
   ? `https://fortresspower-jira.atlassian.net/secure/IssueNavigator.jspa?jql=${encodeURIComponent(`id = ${id.slice(jiraCardPrefix.length)}`)}`
   : `https://www.notion.so/${id}`
 
+const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const jiraIdentity = /^jira:([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net):([1-9]\d*):([1-9]\d*)$/
 export const jiraWorkIdentity = (id: string) => {
   const match = jiraIdentity.exec(id)
   return match ? { site: match[1]!, projectId: match[2]!, issueId: match[3]! } : undefined
 }
 export const jiraWorkIdSchema = z.string().regex(jiraIdentity, 'Use an exact Jira card ID')
+export const jiraProjectCardIdSchema = (site: string, projectId: string) =>
+  z.string().regex(new RegExp(`^jira:${escapeRegex(site)}:${escapeRegex(projectId)}:[1-9]\\d*$`), 'Use an exact Jira card ID')

@@ -16,8 +16,9 @@ import { installToken, ReconciliationMcp } from '../mcp'
 import { buildQueue } from '../queue'
 import { jiraTransitions, jiraVerbs } from '../jiraWorkRules'
 import { JiraWork } from '../jiraWork'
+import { NotionApi } from '../notionApi'
 import { followOnProperty } from '../jiraFollowOn'
-import { adfText, jiraText } from '../jira'
+import { adfText, jiraPropertyKey, jiraText } from '../jira'
 import { runTswStatusSync } from '../../../coordinator/tswStatusSync'
 import { prepareClawsonMerge } from '../../pulls/clawsonMerge'
 import { tswProjectId } from '../tswIdentity'
@@ -124,12 +125,12 @@ it('reads one Jira Event wait and keeps its revision across unrelated and cosmet
   await expect(jira.eventWait(card)).rejects.toThrow('Jira HTTP 404')
 })
 
-async function fixture(projectId = config.projectId, withNotion = false) {
+async function fixture(projectId = config.projectId, withNotion = false, url = config.url) {
   const root = await mkdtemp(join(tmpdir(), 'jira-work-mcp-'))
   roots.push(root)
-  const { token: _token, ...settings } = config
+  const { token: _token, ...settings } = { ...config, url }
   const notion = { token: 'fixture-notion-token', dataSourceId: 'a'.repeat(32) }
-  const notionCard = { id: 'b'.repeat(32), url: `https://www.notion.so/${'b'.repeat(32)}`, object: 'page', last_edited_time: '2026-01-01T12:00:00Z',
+  const notionCard = { id: 'b'.repeat(32), url: `https://www.notion.so/${'b'.repeat(32)}`, object: 'page', archived: false, last_edited_time: '2026-01-01T12:00:00Z',
     properties: {
       Name: { type: 'title', title: [{ plain_text: 'Legacy fixture' }] }, Owner: { type: 'select', select: { name: 'Clawson' } },
       Status: { type: 'status', status: { name: 'Queued' } }, 'Next check-in': { type: 'date', date: { start: '2026-01-03' } },
@@ -142,7 +143,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
   const historicalKeys = new Map<string, string>()
   const historyPages: Array<{ startAt: number; maxResults: number }> = []
   const requests: { method: string; path: string; fields: string | null }[] = []
-  const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', deniedReadStatus: 403, pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>() }
+  const search = { directoryUnavailable: false, failScopedNotion: false, rateLimit: '', deniedRead: '', deniedReadStatus: 403, pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>(), indexedKeys: new Map<string, string>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
   let holdIssueRead: ((id: string, result: Response) => Promise<Response>) | undefined
@@ -186,7 +187,11 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     if (withNotion && url.origin === 'https://api.notion.com') {
       const base = `/v1/data_sources/${notion.dataSourceId}`
       if (url.pathname === base) return response({ object: 'data_source', properties: notionCard.properties })
-      if (url.pathname === `${base}/query`) return response({ has_more: false, results: [notionCard] })
+      if (url.pathname === `${base}/query`) {
+        const filter = JSON.parse(String(init?.body)).filter
+        if (search.failScopedNotion && filter?.and?.some((clause: { or?: unknown[] }) => clause.or)) return response({}, 503)
+        return response({ has_more: false, results: notionCard.archived ? [] : [notionCard] })
+      }
       throw new Error(`Unexpected Notion fixture request: ${url.pathname}`)
     }
     expect(url.origin).toBe('https://api.atlassian.com')
@@ -244,7 +249,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       const selectedOwner: string | undefined = owner === undefined ? undefined : JSON.parse(owner)
       const selectedStatuses: string[] | undefined = statuses === undefined ? undefined : JSON.parse(`[${statuses}]`)
       const visible = controls.staleSearch ? [] : [...issues.values()].map((issue): FixtureIssue => ({
-        ...issue, fields: { ...(search.indexed.get(issue.id) ?? issue.fields), ...(body.fields.includes('issuelinks') ? { issuelinks: issueLinks(issue.id) } : {}) },
+        ...issue, key: search.indexedKeys.get(issue.id) ?? issue.key, fields: { ...(search.indexed.get(issue.id) ?? issue.fields), ...(body.fields.includes('issuelinks') ? { issuelinks: issueLinks(issue.id) } : {}) },
       })).filter(issue => issue.fields.project.id === project &&
         (!types || types.split(', ').includes(issue.fields.issuetype?.id)) &&
         (!ownerField || issue.fields[`customfield_${ownerField}`]?.value === selectedOwner) &&
@@ -337,6 +342,13 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         return response({}, 503)
       }
       if (url.searchParams.get('fields') === 'project') {
+        if (search.rateLimit === 'start-confirmation-unavailable') return response({}, 503)
+        if (search.rateLimit.startsWith('start-project-check-pending:')) {
+          const failure = search.rateLimit.split(':')[1]
+          search.rateLimit = ''
+          if (failure === 'timeout') throw new DOMException('Project check timed out', 'TimeoutError')
+          return response({}, Number(failure))
+        }
         if (decisionHistory.deleteBeforeHistory === issue.id) {
           issues.delete(issue.id)
           return response({}, 404)
@@ -424,7 +436,14 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       return response({ transitions: offered })
     }
     if ((!part && method === 'PUT') || (part === 'transitions' && method === 'POST')) {
+      if (!part && search.rateLimit.startsWith('start-project-check:')) {
+        search.rateLimit = search.rateLimit.replace('start-project-check:', 'start-project-check-pending:')
+      }
       if (part && search.rateLimit === 'transition') return response({}, 429)
+      if (part && search.rateLimit === 'start-unavailable') {
+        search.rateLimit = 'start-project-check-pending:503'
+        return response({}, 503)
+      }
       if (part && (controls.refuseTransition || controls.refuseTransitionFor === issue.id)) return response({}, 409)
       if (!part && body.fields[config.fields.owner] && !['Avery', 'Taylor', 'Clawson', 'Firstmate', 'Firstmate fleet'].includes(body.fields[config.fields.owner].value)) return response({}, 400)
       if (part) {
@@ -433,6 +452,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         appendHistory(issue.id, [{ fieldId: 'status', fromString: issue.fields.status.name, toString: to.name }],
           controls.manualDecisionExit ? 'fixture-owner' : undefined, body.historyMetadata)
         issue.fields.status = to
+        if (search.rateLimit === 'start-lost-response') {
+          search.rateLimit = 'start-project-check-pending:503'
+          throw new Error('Dropped response after transition')
+        }
         if (controls.manualDecisionExit) throw new Error('Jira did not receive the transition; owner moved the card')
       }
       if (body.fields && Object.hasOwn(body.fields, 'assignee')) {
@@ -448,7 +471,20 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       }
       Object.assign(issue.fields, body.fields)
       // Jira applies properties on issue edits and ignores them on transitions.
-      if (!part) for (const property of body.properties ?? []) issue.properties[property.key] = property.value
+      if (!part && search.rateLimit !== 'start-property-ignored') {
+        for (const property of body.properties ?? []) issue.properties[property.key] = property.value
+      }
+      if (!part && search.rateLimit === 'start-property-408') {
+        search.rateLimit = 'start-project-check-pending:503'
+        return response({}, 408)
+      }
+      if (!part && search.rateLimit === 'start-property-response-lost') {
+        throw new DOMException('Property write response timed out', 'TimeoutError')
+      }
+      if (!part && search.rateLimit === 'start-property-unconfirmed') {
+        search.rateLimit = 'start-confirmation-unavailable'
+        return response({}, 503)
+      }
       const created = jiraNow()
       for (const comment of body.update?.comment ?? []) {
         if (!controls.omitComment) {
@@ -474,8 +510,8 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     }
     throw new Error(`Unexpected fixture request ${method} ${path}`)
   }
-  async function connect(actor = 'Fixture agent', fleet = parsed.fleet) {
-    const sources = new ReconciliationSources({ ...parsed, fleet }, fetcher, undefined, root)
+  async function connect(actor = 'Fixture agent', fleet = parsed.fleet, notionIntervalMs?: number) {
+    const sources = new ReconciliationSources({ ...parsed, fleet }, fetcher, new NotionApi(fetcher, notionIntervalMs), root)
     const mcp = new ReconciliationMcp(sources, root)
     const [remote, local] = InMemoryTransport.createLinkedPair()
     const server = mcp.createServer(actor)
@@ -497,6 +533,72 @@ async function fixture(projectId = config.projectId, withNotion = false) {
     holdIssueRead: (hold: typeof holdIssueRead) => { holdIssueRead = hold },
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
+
+it('keeps native Start off the browser workflow even when the Jira ID matches the pilot schema', async () => {
+  const [, site, project] = jiraCardPrefix.split(':') as [string, string, string, string]
+  const f = await fixture(project, false, `https://${site}`)
+  const { call, sources } = await f.connect()
+  const { card } = await call('create_work', { operation_id: 'create-overlapping-card', name: 'Fixture work', owner: 'Avery', description: 'Run the fixture and verify its output.' })
+  expect(await call('transition_work', { card_id: card.id, operation_id: 'queue-overlapping-card', verb: 'Fast-track' }))
+    .toMatchObject({ outcome: 'saved', card: { status: 'Queued' } })
+  const input = { card_id: card.id, operation_id: 'start-overlapping-card',
+    worker: { kind: 'external', system: 'ci', run_id: 'fixture-run', reference: 'https://example.test/run',
+      card_id: card.id, state: 'running', observed_at: new Date().toISOString(), evidence: 'Fixture run is active' } }
+  const mcp = new ReconciliationMcp(sources, f.root)
+  const http = createServer((req, res) => { void mcp.handle(req, res) })
+  await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve))
+  try {
+    const address = http.address()
+    if (!address || typeof address === 'string') throw new Error('Expected fixture port')
+    const before = f.requests.length
+    const result = await fetch(`http://127.0.0.1:${address.port}/api/reconciliation/workflow`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Tinstar-UI': '1' },
+      body: JSON.stringify({ operation: 'start', input }),
+    })
+    expect(await result.json()).toMatchObject({ data: { outcome: 'not-saved', code: 'source-unavailable' } })
+    expect(f.requests).toHaveLength(before)
+    expect(await call('start_work', input)).toMatchObject({ outcome: 'saved' })
+  } finally {
+    await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
+  }
+})
+
+it('keeps the fresh Notion census revision when a scoped refresh retains an older card', async () => {
+  const f = await fixture(config.projectId, true)
+  const relation = { type: 'relation', relation: [{ id: 'c'.repeat(32) }], has_more: true }
+  Object.assign(f.notionCard.properties, { Initiative: relation, Epic: relation })
+  const home = '/fixture/work-crew'
+  const snapshotFile = join(f.root, 'scope-snapshot.json')
+  await writeFile(snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home, generated: new Date().toISOString(),
+    main_inventory: { valid: true }, tasks: [], backlog: { present: true, records: [] } }))
+  const { sources, call } = await f.connect('Fixture agent', [{ home, label: 'crew', snapshotFile }], 0)
+  const scope = { owner: f.notionCard.properties.Owner.select.name, statuses: ['Done', 'In Progress'] }
+  f.notionCard.properties.Status.status.name = 'Done'
+  await sources.workerLinkSnapshot(true, scope, true, true)
+  f.notionCard.properties.Status.status.name = 'In Progress'
+  f.notionCard.properties.Owner.select.name = 'Taylor'
+  f.notionCard.last_edited_time = '2026-01-02T12:00:00Z'
+  f.search.failScopedNotion = true
+  const snapshot = await sources.workerLinkSnapshot(true, scope, true, true)
+  const notionRow = (read: typeof snapshot.intentions | undefined) => read?.data?.cards.find(card => card.id === f.notionCard.id)
+  expect(notionRow(snapshot.intentions)?.properties.Status?.value).toBe('Done')
+  expect(notionRow(snapshot.declarationIntentions)?.properties.Status?.value).toBe('In Progress')
+  expect((await call('search_work', { ...scope, refresh: true })).records).not.toContainEqual(
+    expect.objectContaining({ card: expect.objectContaining({ id: f.notionCard.id }) }))
+  f.notionCard.archived = true
+  const archived = await sources.workerLinkSnapshot(true, scope, true, true)
+  expect(notionRow(archived.intentions)).toBeDefined()
+  expect(notionRow(archived.declarationIntentions)).toBeUndefined()
+  expect((await call('search_work', { ...scope, refresh: true })).records).toContainEqual(
+    expect.objectContaining({ card: expect.objectContaining({ id: f.notionCard.id }) }))
+  f.search.failScopedNotion = false
+  expect((await call('search_work', { ...scope, refresh: true })).records).not.toContainEqual(
+    expect.objectContaining({ card: expect.objectContaining({ id: f.notionCard.id }) }))
+  f.notionCard.archived = false
+  const requested = 'dddddddd-dddd-dddd-dddd-dddddddddddd'
+  expect((await call('search_work', { initiative: requested, epic: requested, refresh: true })).records).toContainEqual(
+    expect.objectContaining({ card: expect.objectContaining({ id: f.notionCard.id }) }))
+})
 
 it('limits configured mate labels to attributed work edits and reports loss of access without writing', async () => {
   const f = await fixture()
@@ -1988,15 +2090,23 @@ it('publishes Jira IDs supported by each workflow handler in Jira work mode', as
   for (const [name, args] of [
     ['claim_card', { operation_id }],
     ['claim_prepared_decision', { operation_id }],
-    ['start_work', { operation_id, worker: { kind: 'firstmate', fm_home: '/fixture', task_id: 'fixture', first_observed_spawn_gen: '1' } }],
     ['not_for_me', { operation_id, lease_token: 'fixture', reason: 'Fixture reason' }],
-    ['get_card_context', { scene_id: cloudId }],
   ] as const) {
     const validate = ajv.compile(tools.find(tool => tool.name === name)!.inputSchema)
     expect(validate({ ...args, card_id: pilot }), ajv.errorsText(validate.errors)).toBe(true)
     expect(validate({ ...args, card_id: jira })).toBe(false)
     expect(validate({ ...args, card_id: notion })).toBe(false)
   }
+  const context = ajv.compile(tools.find(tool => tool.name === 'get_card_context')!.inputSchema)
+  expect(context({ scene_id: cloudId, card_id: jira })).toBe(false)
+  expect(context({ scene_id: cloudId, card_id: pilot })).toBe(true)
+  expect(context({ scene_id: cloudId, card_id: notion })).toBe(false)
+  const start = ajv.compile(tools.find(tool => tool.name === 'start_work')!.inputSchema)
+  const worker = { kind: 'external', system: 'ci', run_id: 'run-1', reference: 'https://example.test/run/1',
+    card_id: jira, observed_at, state: 'running', evidence: 'Confirmed running fixture' }
+  expect(start({ card_id: jira, operation_id, worker })).toBe(true)
+  expect(start({ card_id: jira, operation_id, worker: { ...worker, card_id: pilot } })).toBe(false)
+  expect(start({ card_id: pilot, operation_id, worker })).toBe(false)
   const jiraEdit = { kind: 'jira_edit', operation_id, note: 'Fixture' }
   expect(update({ ...jiraEdit, card_id: jira })).toBe(true)
   expect(update({ ...jiraEdit, card_id: jira, next_check_in: '2026-11-23' }), ajv.errorsText(update.errors)).toBe(true)
@@ -2499,11 +2609,12 @@ it('queues an answered Decision when the linked worker only reports working in i
 })
 
 it.each([
-  { owner: 'Firstmate', outside: false },
-  { owner: 'Hulk', outside: false },
-  { owner: 'Firstmate cmsh', outside: false },
-  { owner: 'Avery', outside: true },
-])('reports a live TSW dispatch with owner $owner before indexing', async ({ owner, outside }) => {
+  { owner: 'Firstmate', outside: false, competitor: false },
+  { owner: 'Hulk', outside: false, competitor: false },
+  { owner: 'Firstmate cmsh', outside: false, competitor: false },
+  { owner: 'Avery', outside: true, competitor: false },
+  { owner: 'Avery', outside: true, competitor: true },
+])('reports a live TSW dispatch with owner $owner before indexing (partial competitor: $competitor)', async ({ owner, outside, competitor }) => {
   const f = await fixture(tswProjectId)
   const key = 'TSW-987654321', id = '987654321', home = '/fixture/crew'
   f.issues.set(id, f.make(id, key, tswProjectId, { status: { name: 'In Progress' }, [config.fields.owner]: { value: owner } }))
@@ -2511,18 +2622,40 @@ it.each([
   f.issues.set(unrelated, f.make(unrelated, `TSW-${unrelated}`, tswProjectId, { status: { name: 'To Do' }, [config.fields.owner]: { value: 'Firstmate' } }))
   const file = join(f.root, 'worker-link-snapshot.json')
   await writeFile(file, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home, generated: new Date().toISOString(),
-    main_inventory: { valid: true }, tasks: [tswTask(key)], backlog: { present: true, records: [] } }))
+    main_inventory: { valid: true }, tasks: [tswTask(key, '', 'off', { current_state: { state: 'working', source: 'pane', freshness: 'fresh' } })], backlog: { present: true, records: [] } }))
   const { call } = await f.connect('Fixture agent', [{ home, snapshotFile: file }])
   f.controls.staleSearch = true
+  f.controls.rejectSearch = outside
   f.requests.length = 0
   const report = await call('get_worker_link_report', {})
-  expect(f.requests.map(({ path }) => path)).toEqual([`issue/${key}`, `issue/${id}`, `issue/${id}`])
+  expect(f.requests.filter(({ path }) => path !== 'search/jql').map(({ path }) => path)).toEqual([`issue/${key}`, `issue/${id}`, `issue/${id}`])
   expect(report.homes[0].tiers['already confirmed']).toMatchObject([{ task_id: `task-${key}`, cardIds: [expect.stringMatching(new RegExp(`:${id}$`))] }])
   expect(report.findings).not.toContainEqual(expect.objectContaining({ detector: 'invalid-dispatch-card' }))
   expect(report.findings).not.toContainEqual(expect.objectContaining({ detector: 'historical-link' }))
   expect(report.findings.some((finding: { detector: string }) => finding.detector === 'outside-coverage')).toBe(outside)
   expect(report.merges).toEqual([])
   expect(JSON.stringify(report)).not.toContain(unrelated)
+  if (outside) {
+    const issue = f.issues.get(id)!
+    issue.fields.status = { name: 'Decision' }
+    issue.fields.description = jiraText('Process the sample and verify the result.')
+    issue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Proceed?\nAnswer: Yes.')
+    let answer = call
+    if (competitor) {
+      const otherHome = '/fixture/other-crew'
+      const otherFile = join(f.root, 'other-worker-link-snapshot.json')
+      await writeFile(otherFile, JSON.stringify({
+        schema: 'fm-fleet-snapshot.v1', fm_home: otherHome, generated: new Date().toISOString(),
+        main_inventory: { valid: false }, tasks: [tswTask(key)], backlog: { present: true, records: [] },
+      }))
+      answer = (await f.connect('Fixture agent', [{ home, snapshotFile: file }, { home: otherHome, snapshotFile: otherFile }])).call
+    }
+    const resumed = await answer('transition_work', {
+      card_id: `jira:${new URL(config.url).hostname}:${tswProjectId}:${id}`,
+      operation_id: 'resume-exact-dispatch', verb: 'Answer Decision', to: 'In Progress', evidence: 'Proceed.',
+    })
+    expect(resumed, JSON.stringify(resumed)).toMatchObject({ outcome: 'saved', card: { status: competitor ? 'Queued' : 'In Progress' } })
+  }
 })
 
 it('links a running worker from a remote backlog record and leaves undeclared work unlinked', async () => {
@@ -2551,10 +2684,22 @@ it('links a running worker from a remote backlog record and leaves undeclared wo
   expect(report.findings.filter((finding: { cardIds: string[] }) => finding.cardIds.includes(cardId))).toMatchObject([
     { detector: 'confirmed-link', homeIds: [home] },
   ])
+  f.search.indexedKeys.set(id, unlinkedKey)
   const result = await call('search_work', { query: key })
-  expect(result.records).toMatchObject([{ health: { workerCount: 1, running: 1 } }])
+  expect(result.records).toMatchObject([{ card: { id: cardId }, health: { workerCount: 1, running: 1 } }])
   const unlinked = await call('search_work', { query: unlinkedKey })
   expect(unlinked.records).toMatchObject([{ links: [], health: { workerCount: 0, running: 0 } }])
+  const target = f.issues.get(id)!
+  target.fields.status = { name: 'Decision' }
+  target.fields[config.fields.decisions] = jiraText('D1 [Open]: Continue with the sample?')
+  f.search.indexed.set(id, { ...target.fields })
+  target.fields.updated = new Date().toISOString()
+  target.fields.summary = 'Updated sample'
+  const decisions = await call('search_work', { statuses: ['Decision'], refresh: true })
+  expect(decisions.records).toMatchObject([{ card: { id: cardId, source: { properties: {
+    Name: { value: 'Updated sample' }, 'Decision Questions': { value: 'Continue with the sample?' }, 'Decision Question IDs': { value: '["D1"]' },
+  } } } }])
+
 })
 
 it('blocks both card keys in conflicting dispatch copies even with separate live candidates', async () => {
@@ -4562,4 +4707,218 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
   expect(actorRec.card.source.properties['Waiting For ID'].value).toBe('Reviewer-2')
   expect(actorRec.card.source.properties['Next action'].value).toBeNull()
   expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
+})
+
+it.each(['start-unavailable', 'start-property-408', 'start-property-response-lost', 'start-property-unconfirmed', 'start-property-ignored', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout', 'independent-worker'])('handles native Start failures and retries after %s', async failure => {
+  const f = await fixture()
+  const home = '/fixture/work-crew'
+  const snapshotFile = join(f.root, 'work-crew-snapshot.json')
+  const task = 'worker-task-1'
+  const spawnGen = 'spawn-gen-1'
+  const now = new Date().toISOString()
+  await writeFile(snapshotFile, JSON.stringify({
+    schema: 'fm-fleet-snapshot.v1', fm_home: home, generated: now, main_inventory: { valid: true },
+    tasks: [{
+      id: task, kind: 'crewmate', spawn_gen: spawnGen, title: 'Work item',
+      current_state: { state: 'working', source: 'pane', observed_at: now, freshness: 'fresh' },
+      endpoint: { exists: true, agent_alive: true, status: 'alive', observed_at: now, freshness: 'fresh' },
+      ...(failure === 'independent-worker' ? { backlog: { id: task, body_lines: ['card: none'] } } : {}),
+      paths: {},
+    }],
+    backlog: { present: true, records: [] },
+  }))
+  const { client, call, sources } = await f.connect('Fixture agent', [{ home, label: 'crew', snapshotFile }])
+  const { card: { id: queuedId } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-start-target', name: 'Start work target', owner: 'Avery',
+    description: 'Execute the configured work card.',
+  })
+  await call('transition_work', { card_id: queuedId, operation_id: 'queue-target', verb: 'Fast-track' })
+
+  const startInput = {
+    card_id: queuedId, operation_id: 'start-native-worker',
+    expected: { owner: 'Avery', status: 'Queued', worker_links: '' },
+    worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen },
+  }
+  f.search.rateLimit = failure
+  const beforeStart = f.requests.length
+  const staged = await call('start_work', startInput)
+  if (failure === 'independent-worker') {
+    expect(staged).toMatchObject({ outcome: 'not-saved', code: 'worker-dispatch-conflict' })
+    expect(f.requests.slice(beforeStart).every(({ method }) => method === 'GET')).toBe(true)
+    return
+  }
+  if (failure === 'start-property-ignored') {
+    expect(staged).toMatchObject({ outcome: 'partially-saved', saved_fields: [], card: { properties: { Status: { value: 'Queued' } } } })
+    expect(f.requests.slice(beforeStart).some(({ method, path }) => method === 'POST' && path.endsWith('/transitions'))).toBe(false)
+    return
+  }
+  if (failure === 'start-property-unconfirmed') {
+    expect(staged).toMatchObject({ outcome: 'partially-saved', code: 'save-unconfirmed', saved_fields: [] })
+    expect(sources.leases.pendingWrites()).toHaveLength(1)
+    return
+  }
+  expect(staged).toMatchObject({
+    outcome: 'partially-saved', saved_fields: expect.arrayContaining(['First Mate tasks']),
+  })
+  expect(f.requests.slice(beforeStart).some(({ method, path }) => method === 'POST' && path.endsWith('/transitions')))
+    .toBe(failure === 'start-unavailable')
+  expect(sources.leases.pendingWrites()).toEqual([])
+  f.search.rateLimit = ''
+  f.search.deniedRead = `issue/${queuedId.split(':').at(-1)}`
+  f.search.deniedReadStatus = 503
+  expect(await call('start_work', startInput)).toMatchObject({ outcome: 'not-saved', code: 'source-unavailable' })
+  f.search.deniedRead = ''
+  f.search.rateLimit = 'start-lost-response'
+  const started = await call('start_work', startInput)
+  f.search.rateLimit = ''
+  expect(sources.leases.pendingWrites()).toEqual([])
+  expect(started).toMatchObject({
+    outcome: 'saved', code: 'saved',
+    card: { id: queuedId, properties: { Status: { value: 'In Progress' }, 'Last touched by': { value: 'Fixture agent' } } },
+  })
+  expect(started.card.properties['First Mate tasks'].workerLinks).toEqual({
+    status: 'valid', tasks: [{ fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen }],
+  })
+  const search = await call('search_work', { statuses: ['In Progress'] })
+  expect(search.records).toContainEqual(expect.objectContaining({
+    card: expect.objectContaining({ id: queuedId }),
+    links: [expect.objectContaining({ verification: 'confirmed', state: 'current' })],
+    findings: expect.arrayContaining([expect.objectContaining({ kind: 'confirmed-link' })]),
+  }))
+  const report = await call('get_worker_link_report', {})
+  expect(report.homes[0].tiers['already confirmed']).toMatchObject([{ task_id: task, cardIds: [queuedId] }])
+  const ui = new ReconciliationMcp(sources, f.root)
+  const sceneId = ui.sessions.register({ arrangement: 'initiative', revision: 0, selection: null, collapsed: [], exceptionsOnly: false, roadmapExpanded: false, flash: null, assistantChangedView: false }).scene_id
+  const sceneClient = new Client({ name: 'scene-check', version: '1' })
+  clients.push(sceneClient)
+  const [remote, local] = InMemoryTransport.createLinkedPair()
+  await ui.createServer('Fixture agent').connect(local)
+  await sceneClient.connect(remote)
+  const issue = f.issues.get(started.card.source.itemId)!
+  await expect(sources.currentCard(queuedId)).rejects.toThrow()
+  const beforeReplay = f.mutations().length
+  expect(await call('start_work', startInput)).toEqual(started)
+  f.search.deniedRead = `issue/${issue.id}`
+  f.search.deniedReadStatus = 404
+  expect(await call('start_work', startInput)).toMatchObject({ outcome: 'not-saved', code: 'source-unavailable' })
+  expect(f.mutations()).toHaveLength(beforeReplay)
+  f.search.deniedRead = ''
+
+  const legacyScene = await sceneClient.callTool({ name: 'get_scene', arguments: { scene_id: sceneId } })
+  expect(JSON.stringify(legacyScene.content)).not.toContain(queuedId)
+  const createIssue = async (operation_id: string, description: string, owner?: string) => {
+    const { card } = await call('create_work', { operation_id, name: description, description, owner })
+    return { id: card.id, issue: f.issues.get(card.issue_id)! }
+  }
+  const { id: activeId, issue: activeIssue } = await createIssue('create-active-target', 'Already in progress.', 'Taylor')
+  activeIssue.fields.status = { name: 'In Progress' }
+  expect(await call('start_work', {
+    card_id: activeId, operation_id: 'attach-already-active',
+    worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen },
+  })).toMatchObject({ outcome: 'saved', card: { id: activeId, properties: { Status: { value: 'In Progress' } } } })
+
+  const scoped = await call('search_work', { owner: 'Taylor', statuses: ['In Progress'], refresh: true })
+  expect(scoped.records).toMatchObject([{ card: { id: activeId }, links: [{ verification: 'conflicting' }] }])
+  issue.fields.status = { name: 'Done' }
+  const history = await call('search_work', { statuses: ['Done', 'In Progress'], refresh: true })
+  expect(history.records).toEqual(expect.arrayContaining([
+    expect.objectContaining({ card: expect.objectContaining({ id: queuedId }), links: [expect.objectContaining({ state: 'historical' })] }),
+    expect.objectContaining({ card: expect.objectContaining({ id: activeId }), links: [expect.objectContaining({ state: 'current', verification: 'confirmed' })] }),
+  ]))
+
+  activeIssue.fields.status = { name: 'Decision' }
+  activeIssue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Proceed?\nAnswer: Yes.')
+  expect(await call('transition_work', {
+    card_id: activeId, operation_id: 'resume-linked-worker', verb: 'Answer Decision', to: 'In Progress', evidence: 'Proceed.',
+  })).toMatchObject({ outcome: 'saved', card: { status: 'In Progress' } })
+
+  await writeFile(snapshotFile, JSON.stringify({ schema: 'fm-fleet-snapshot.v1', fm_home: home,
+    generated: new Date().toISOString(), main_inventory: { valid: true }, tasks: [], backlog: { present: true, records: [] } }))
+  const { call: missingCall } = await f.connect('Fixture agent', [{ home, snapshotFile }])
+  const missing = await missingCall('get_worker_link_report', {})
+  expect(missing.homes[0].tiers.conflicts).toContainEqual(expect.objectContaining({ kind: 'declaration', task_id: task, cardIds: [activeId] }))
+
+  const { id: externalId, issue: externalIssue } = await createIssue('create-external-target', 'Run external job.', 'Avery')
+  externalIssue.fields.status = { name: 'Queued' }
+  const marker = 'fixture-signed-value'
+  const reference = `https://example.test/runs/42?sig=${marker}`
+  externalIssue.fields.description = jiraText(`Run the job at ${reference}`)
+  const externalStarted = await call('start_work', {
+    card_id: externalId, operation_id: 'start-external-worker',
+    worker: { kind: 'external', system: 'ci', run_id: 'run-42', reference,
+      card_id: externalId, observed_at: new Date().toISOString(), state: 'running', evidence: 'External worker is running.' },
+  })
+  expect(externalStarted).toMatchObject({ outcome: 'saved', card: { properties: { Status: { value: 'In Progress' } } } })
+  const delegation = jiraPropertyKey('Delegated To')
+  expect(JSON.stringify(externalIssue.properties[delegation])).toContain(marker)
+  expect(JSON.stringify(externalStarted)).not.toContain(marker)
+  const found = (await call('search_work', { statuses: ['In Progress'], refresh: true })).records.find((row: any) => row.card.id === externalId)
+  expect(found.external_workers).toMatchObject([{ run_id: 'run-42', freshness: 'current-report' }])
+  expect(JSON.stringify(found)).not.toContain(marker)
+  externalIssue.properties[delegation] = { type: 'rich_text', value: [] }
+  expect(await call('start_work', {
+    card_id: externalId, operation_id: 'refuse-unreadable-delegation',
+    worker: { kind: 'external', system: 'ci', run_id: 'run-43', reference: 'https://example.test/runs/43',
+      card_id: externalId, observed_at: new Date().toISOString(), state: 'running', evidence: 'External worker is running.' },
+  })).toMatchObject({ outcome: 'not-saved', code: 'external-evidence-property' })
+  expect(externalIssue.properties[delegation]).toEqual({ type: 'rich_text', value: [] })
+
+  const { id: missingOwner } = await createIssue('create-unowned-target', 'No owner.')
+  expect(await call('start_work', {
+    card_id: missingOwner, operation_id: 'start-no-owner',
+    worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen },
+  })).toMatchObject({ outcome: 'not-saved', code: 'required-fields' })
+
+  expect((await client.callTool({
+    name: 'start_work',
+    arguments: { card_id: `${jiraCardPrefix}${issue.id}`, operation_id: 'pilot-id-refused',
+      worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen } },
+  })).isError).toBe(true)
+}, 30_000)
+
+it('accepts letter-prefixed add_questions options and names offending Decision Questions lines when malformed', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const { card: { id: card_id } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-options', name: 'Lettered options', owner: 'Avery', description: 'Check options.',
+  })
+  const options = ['A: Use primary option', 'B: Use fallback option']
+  const edited = await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'add-lettered-options',
+    add_questions: [{ id: 'D1', question: 'Choose an approach?', options }],
+  })
+  expect(edited).toMatchObject({ outcome: 'saved', card: { decision_questions: [{ id: 'D1', question: 'Choose an approach?', options }] } })
+  expect(await call('get_work', { card_id })).toMatchObject({
+    outcome: 'available', card: { decision_questions: [{ id: 'D1', question: 'Choose an approach?', options }] },
+  })
+
+  const mateIssue = f.make('60101', 'WORK-101', config.projectId, { [config.fields.owner]: { value: 'Mate A' } })
+  f.issues.set(mateIssue.id, mateIssue)
+  const mateCardId = `jira:${new URL(config.url).hostname}:${config.projectId}:${mateIssue.id}`
+  expect(await f.jira().editAsMate({
+    kind: 'jira_edit', card_id: mateCardId, operation_id: 'mate-lettered-options',
+    add_questions: [{ id: 'D1', question: 'Choose a mate approach?', options }],
+  }, 'Mate A')).toMatchObject({ outcome: 'saved', card: { status: 'Decision', decision_questions: [{ id: 'D1', question: 'Choose a mate approach?', options }] } })
+
+  const issue = f.issues.get('60001')!
+  const stored = 'D1 [Answered]: Choose an approach?\nOption: (A) First option\nOption: (B) Second option\nRecommendation: (A) First option\nAnswer: (A) First option'
+  issue.fields[config.fields.decisions] = jiraText(stored)
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'add-after-answered',
+    add_questions: [{ id: 'D2', question: 'Follow-up?', options: ['A: Continue', 'B: Stop'] }],
+  })).toMatchObject({ outcome: 'saved', card: { decision_questions: [
+    { id: 'D1', options: ['(A) First option', '(B) Second option'], recommendation: '(A) First option', answer: '(A) First option' },
+    { id: 'D2', options: ['A: Continue', 'B: Stop'] },
+  ] } })
+
+  issue.fields[config.fields.decisions] = jiraText(stored.replace('Option: (A) First option', 'Unexpected: First option'))
+  const failed = await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'add-after-malformed',
+    add_questions: [{ id: 'D2', question: 'Follow-up?', options: ['A: Continue', 'B: Stop'] }],
+  })
+  expect(failed).toMatchObject({
+    outcome: 'not-saved',
+    message: expect.stringContaining('Invalid Decision Questions line in D1: "Unexpected: First option"'),
+  })
+  expect(failed.message).toContain('Expected "Option: ..."')
 })

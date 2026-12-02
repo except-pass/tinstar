@@ -354,6 +354,7 @@ it('handles answer_decision single/cancel path, audit, Queued move, coordinator 
   const f = await createDecisionFixture()
   f.issues.set('60010', f.make('60010', 'WORK-10', {
     [config.fields.owner]: { value: 'agent-a' },
+    issuetype: { id: '99999', name: 'Story' },
     description: null, // Decision card without description must still move to Queued
     [config.fields.decisions]: jiraText('D1 [Open]: Proceed or cancel?\n  Option: Proceed (recommended)\n  Option: Cancel'),
   }))
@@ -361,6 +362,7 @@ it('handles answer_decision single/cancel path, audit, Queued move, coordinator 
   const { call, sources, readBridge } = await f.connect('Decision client')
   const bridge = await readBridge()
 
+  expect(await call('next_decision')).toMatchObject({ outcome: 'available', card: { card_id: cardId('60010') } })
   const opId = 'answer-cancel-1'
   const answer = '  Cancel the rollout and clean up temporary state.  \r\n\tKeep the report.\n\n'
   const answered = await call('answer_decision', {

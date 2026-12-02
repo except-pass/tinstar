@@ -1,14 +1,16 @@
 import type { CardLeases, SourceWriteIntent } from './cardLeases'
 import type { ReconciliationConfig } from './config'
-import { notionObservation, readNotionCard, type WorkScope } from './notion'
+import { NotionCardBoardMismatch, notionObservation, notionPageId, readNotionCard, type WorkScope } from './notion'
+import { isCurrentExplicitReference } from './dispatchProvenance'
 import { NotionApi } from './notionApi'
 import { canonicalWorkId, waitingForWorkIds, workBlocker, type WaitState, type WorkBlocker } from '../../shared/waitingForPolicy'
 import { checkInTime } from '../../shared/checkIn'
 import { isJiraCard } from '../../shared/workIdentity'
 import { JiraAdapter } from './jira'
-import { CachedObservation, retainMissing, type Observation } from './observation'
+import { ageObservation, CachedObservation, retainMissing, type Observation } from './observation'
 import type { JiraWork } from './jiraWork'
 export type WorkCard = Awaited<ReturnType<typeof readNotionCard>> & { source?: { provider: 'jira'; instanceId: string; collectionId: string; itemId: string; displayKey: string; synthetic: boolean } }
+export type ExplicitReferenceStatus = 'current' | 'outside' | 'unknown'
 export type WorkData = Omit<NonNullable<Awaited<ReturnType<ReturnType<typeof notionObservation>['get']>>['data']>, 'cards'> & { cards: WorkCard[]; unverifiedReviewCount?: number }
 export function legacyWorkObservation(value: Observation<WorkData>): Observation<WorkData> {
   if (!value.sources) return value
@@ -28,7 +30,8 @@ export const scopeMatches = (card: WorkCard, scope: WorkScope) => {
   const has = (name: string, expected?: string) => !expected || (Array.isArray(value(name)) ? (value(name) as unknown[]).includes(expected) : value(name) === expected)
   const date = value('Next check-in') as { start?: string; time_zone?: string } | null
   const classifications = ([['Initiative', scope.initiative], ['Epic', scope.epic]] as const).map(([name, expected]) =>
-    has(name, expected) ? true : card.properties[name]?.type === 'relation' && card.properties[name]?.hasMore ? undefined : false)
+    has(name, card.properties[name]?.type === 'relation' ? notionPageId(expected) ?? expected : expected) ? true
+      : card.properties[name]?.type === 'relation' && card.properties[name]?.hasMore ? undefined : false)
   const status = String(value('Status'))
   const includeCanceled = card.source?.synthetic === false && status === 'Canceled' && scope.statuses?.includes(status)
   const matches = (!card.archived || includeCanceled) && !card.in_trash && has('Owner', scope.owner) &&
@@ -76,19 +79,61 @@ export class WorkReader {
     ])
     return this.combine(scope, board, revision === this.native.accessRevision ? jira : { ...jira, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null })
   }
-  async workerLinkQuery(declaredKeys: Promise<readonly string[]>): Promise<Observation<WorkData>> {
+  async workerLinkQuery(declaredKeys: Promise<readonly string[]>, force = false, scope: WorkScope = {}, includePilot = false, broaderDeclarations = false) {
     const native = this.native
-    const [board, targets] = await Promise.all([
-      this.board({}, false, false, false),
-      declaredKeys.then(async keys => {
-        if (!keys.length || !native) return null
-        const revision = native.accessRevision
-        return { revision, jira: await native.readTswTargets(keys) }
-      }),
+    const boardRead = this.board(scope, force, false, includePilot)
+    if (!native) return { intentions: await boardRead, jiraDispatch: undefined, declarationIntentions: undefined }
+    const revision = native.accessRevision, evictionRevision = native.issueEvictionRevision
+    const scoped = native.observationFor(scope)
+    const [board, jira, exact, fullBoard, fullJira] = await Promise.all([
+      boardRead,
+      scoped.get(force),
+      declaredKeys.then(keys => keys.length ? native.readTswTargets(keys) : undefined),
+      broaderDeclarations && (this.config || includePilot && this.jira) ? this.board({}, force, false, includePilot) : undefined,
+      broaderDeclarations && scoped !== native.observation ? native.observation.get(force) : undefined,
     ])
-    if (!targets) return board
-    const { revision, jira } = targets
-    return this.combine({}, this.config ? board : null, revision === native?.accessRevision ? jira : { ...jira, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null })
+    const current = (read: Observation<WorkData>): Observation<WorkData> => {
+      if (revision !== native.accessRevision) return { ...read, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null }
+      return read.data ? { ...read, data: { ...read.data, cards: read.data.cards.filter(card => !native.issueEvictedSince(card.id, evictionRevision)) } } : read
+    }
+    const jiraDispatch = exact && current(exact)
+    const boardReadback = current(jira)
+    const fullReadback = fullJira && current(fullJira)
+    const latest = new Map<string, WorkCard>()
+    for (const read of [fullReadback, boardReadback, jiraDispatch]) {
+      for (const card of read?.data?.cards ?? []) {
+        const previous = latest.get(card.id)
+        if (!previous || !(Date.parse(previous.last_edited_time) > Date.parse(card.last_edited_time))) latest.set(card.id, card)
+      }
+    }
+    const withLatest = (read: Observation<WorkData>, cards: WorkCard[]): Observation<WorkData> => {
+      const data = read.data ?? jiraDispatch?.data ?? null
+      return { ...read, data: data && { ...data, cards } }
+    }
+    const scopedIds = new Set([...(boardReadback.data?.cards ?? []), ...(jiraDispatch?.data?.cards ?? [])].map(card => card.id))
+    const legacy = this.config || includePilot && this.jira ? board : null
+    const intentions = this.combine(scope, legacy, withLatest(boardReadback, [...latest.values()].filter(card => scopedIds.has(card.id))))
+    if (!broaderDeclarations) return { intentions, jiraDispatch, declarationIntentions: undefined }
+    const census = this.combine({}, fullBoard ?? legacy, withLatest(fullReadback ?? boardReadback, [...latest.values()]))
+    const data = census.data ?? intentions.data
+    const cards = new Map((census.data?.cards ?? []).map(card => [card.id, card]))
+    const complete = (read: Observation<WorkData>) => {
+      const observed = ageObservation(read)
+      return observed.status === 'fresh' && observed.coverage === 'complete' && observed.data?.hasMore === false
+    }
+    const scopedComplete = complete(board), censusComplete = !!fullBoard && complete(fullBoard)
+    for (const card of intentions.data?.cards ?? []) {
+      const previous = cards.get(card.id)
+      if (card.source?.synthetic === false) {
+        cards.set(card.id, card)
+      } else if (!previous) {
+        if (scopedComplete) cards.set(card.id, card)
+      } else if ((!censusComplete || scopedComplete) &&
+        (scopedComplete && !censusComplete || Date.parse(card.last_edited_time) > Date.parse(previous.last_edited_time))) {
+        cards.set(card.id, card)
+      }
+    }
+    return { intentions, jiraDispatch, declarationIntentions: { ...census, data: data && { ...data, cards: [...cards.values()] } } }
   }
 
   private combine(scope: WorkScope, board: Observation<WorkData> | null, jira: Observation<WorkData>): Observation<WorkData> {
@@ -111,10 +156,19 @@ export class WorkReader {
     return includeNative && this.native
       ? this.combine({}, this.config || this.jira ? board : null, this.native.observation.peek() ?? pending) : board
   }
+  async explicitReferenceStatus(id: string, signal: AbortSignal): Promise<ExplicitReferenceStatus> {
+    try {
+      const card = await this.card(id, true, false, signal)
+      return isCurrentExplicitReference('explicit', card) ? 'current' : 'outside'
+    } catch (error) {
+      return error instanceof NotionCardBoardMismatch ? 'outside' : 'unknown'
+    }
+  }
   card(id: string, force = false, background = false, signal?: AbortSignal) {
     const cached = this.cards.get(id)
     if (!force && cached && cached.until > Date.now() && (background || !cached.background)) { this.api.diagnostics.cacheHits++; return cached.value }
-    const read = isJiraCard(id) ? this.jira ? this.jira.read(id, signal, background) : Promise.reject(new Error('Jira is not configured')) : readNotionCard(this.config, id, background ? this.api.backgroundFetch : this.api.fetch, signal)
+    const read = isJiraCard(id) ? this.jira ? this.jira.read(id, signal, background) : Promise.reject(new Error('Jira is not configured'))
+      : readNotionCard(this.config, id, background ? this.api.backgroundFetch : this.api.fetch, signal)
     const value: Promise<WorkCard> = read.then(card => {
       signal?.throwIfAborted()
       if (this.cards.get(id)?.value !== value) return card

@@ -255,6 +255,8 @@ export function notionObservation(config: ReconciliationConfig['notion'], fetche
     return {
       observedAt: new Date().toISOString(), coverage: partial ? 'partial' as const : 'complete' as const,
       data: { dataSourceId: notionPageId(config.dataSourceId), schema: properties, cards: items,
+        ...(work && (work.initiative || work.epic)
+          ? { scopedRelationRevisions: Object.fromEntries(items.map(card => [card.id, card.last_edited_time])) } : {}),
         hasMore, truncatedRelations, missingSchemaProperties,
         scope: work ? JSON.stringify(work) : scope === 'check-ins' ? 'configured-data-source; Owner Firstmate; Status In Progress or Waiting For; eligibility census only' : 'configured-data-source-properties; card bodies and related external sources not collected' },
     }

@@ -1,5 +1,4 @@
 import type { DecisionPacket } from '../../shared/decisionPacket'
-import { isJiraCard } from '../../shared/workIdentity'
 import type { DeskAnswerer, RecordDeskAnswer } from './preparedSubmissions'
 import type { CardContextRead } from './cardContext'
 import { decisionCardSource, decisionPropertyRevision, deskAnswerMarker } from './decisionEvidence'
@@ -16,7 +15,7 @@ import { decisionRequests, isVerifiedDecisionRetraction, withdrawnDecisionIds, w
 import { DecisionSourceError, requestKey, bindDecision, reconcileDecision, decisionHistory, decisionProposals, decisionAnswer, decisionAnswerText, decisionRecordRows, type DecisionDelivery } from './decisionResolution'
 import { clawsonMergeTitle, type ClawsonMergeInput, type ClawsonMergePlan } from '../../shared/clawsonMerge'
 import { checkInReport } from './checkInWatchdog'
-import { startWorkSchema, updateWorkSchema, decisionOptionsSchema, type SubmitHandoffInput, type UpdateWorkInput, type CreateWorkInput, type StartWorkInput, type StartWorkResult } from '../../shared/workflow'
+import { buildStartWorkSchema, startWorkSchema, updateWorkSchema, decisionOptionsSchema, type SubmitHandoffInput, type UpdateWorkInput, type CreateWorkInput, type StartWorkInput, type StartWorkResult } from '../../shared/workflow'
 import { canonicalWorkId, independentWaitIssue, retainedWaitText, typedWaitEntry, waitEntries, waitLine, hasActiveTypedWait, waitingForIssues, waitState, workIdShape } from '../../shared/waitingForPolicy'
 import { ContractError, ImplementationContracts } from './implementationContract'
 import { HandoffOperations } from './workflowHandoff'
@@ -27,14 +26,25 @@ import { WorkflowContent, ManagedSectionConflict, NotionWriteError, richText, re
 import { CreationReceipts } from './workflowReceipts'
 import { notionCard } from './notion'
 import type { JiraWork, JiraWorkCard } from './jiraWork'
+import { isJiraCard } from '../../shared/workIdentity'
 import { jiraWorkIdentity, jiraCreateSchema, JiraWorkInputError, type JiraTransition } from './jiraWorkRules'
 import { JiraWriteError, JiraMappingError, JiraConflictError } from './jira'
 import type { SourceSnapshot } from './index'
 import type { WorkReader, WorkCard } from './workReader'
+import { dispatchCompatibleWithCard, dispatchForTask } from './dispatchProvenance'
 
-const relevant = (card: WorkCard, kind: StartWorkInput['worker']['kind']) => ({ owner: card.properties.Owner?.value ?? null, status: card.properties.Status?.value ?? null,
+const relevant = (card: WorkCard, kind: StartWorkInput['worker']['kind'], nativeJira: boolean) => ({ owner: card.properties.Owner?.value ?? null, status: card.properties.Status?.value ?? null,
   waiting_for: card.properties['Waiting For']?.value ?? null, waiting_for_type: card.properties['Waiting For Type']?.value ?? null, waiting_for_id: card.properties['Waiting For ID']?.value ?? null,
+  ...(nativeJira ? { touched: card.properties['Last touched by']?.value ?? null } : {}),
   ...(kind === 'firstmate' ? { worker_links: card.properties[FIRST_MATE_TASKS]?.value ?? null } : { external_workers: card.properties['Delegated To']?.value ?? null }), area: card.properties.Area?.value ?? null })
+type StartProgress = {
+  before: ReturnType<typeof relevant>
+  desired: Record<string, unknown>
+}
+type StartAccess = { accessRevision: number; evictionRevision: number }
+type WorkflowReceipt = { input: string; until: number; result: Promise<StartWorkResult>; start?: StartProgress; access?: StartAccess }
+const startAccessCurrent = (jira: JiraWork, id: string, access: StartAccess) =>
+  jira.accessRevision === access.accessRevision && !jira.issueEvictedSince(id, access.evictionRevision)
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 const deskAttribution: Record<DeskAnswerer, string> = {
   Will: 'Will chose',
@@ -66,8 +76,12 @@ export class WorkflowOperations {
   private noteRepairs = new Map<string, { signature: string; version: string; note: string; result: StartWorkResult }>()
   private decisionRefreshes = new Map<string, { until: number; revision: string; result: Promise<Awaited<ReturnType<WorkflowOperations['performDecisionReconcile']>>> }>()
   private locks = new Map<string, Promise<unknown>>()
-  private receipts = new Map<string, { input: string; until: number; result: Promise<StartWorkResult> }>()
-  constructor(private reader: WorkReader, private fleet: () => Promise<SourceSnapshot['fleet']>, receiptRoot?: string, private proposals?: import('./proposalSource').ProposalSource, private jiraWork?: JiraWork) { if (receiptRoot) reader.leases ??= new CardLeases(receiptRoot); this.content = new WorkflowContent(reader, jiraWork); this.creations = new CreationReceipts(receiptRoot) }
+  private receipts = new Map<string, WorkflowReceipt>()
+  constructor(private reader: WorkReader, private fleet: () => Promise<SourceSnapshot['fleet']>, receiptRoot?: string, private proposals?: import('./proposalSource').ProposalSource, private jiraWork?: JiraWork) {
+    if (receiptRoot) reader.leases ??= new CardLeases(receiptRoot)
+    this.content = new WorkflowContent(reader, jiraWork)
+    this.creations = new CreationReceipts(receiptRoot)
+  }
   exclusive<T>(key: string, perform: () => Promise<T>): Promise<T> {
     const result = (this.locks.get(key) ?? Promise.resolve()).catch(() => {}).then(perform)
     this.locks.set(key, result)
@@ -86,8 +100,13 @@ export class WorkflowOperations {
       })
     } catch (error) { if (error instanceof CardLeaseError) return leaseFailure(error, operation); throw error }
   }
-  start(input: StartWorkInput, actor: string): Promise<StartWorkResult> {
-    return this.guarded(input.card_id, input.operation_id, actor, () => { const { lease_token: _token, ...clean } = input; return this.startUnchecked(clean, actor) })
+  start(input: StartWorkInput, actor: string, authenticatedMcp = false): Promise<StartWorkResult> {
+    const jira = this.jiraWork?.owns(input.card_id) ? this.jiraWork : undefined
+    if (jira && !authenticatedMcp) {
+      return Promise.resolve({ outcome: 'not-saved', code: 'source-unavailable', message: 'Jira is not configured',
+        operation_id: input.operation_id, saved_fields: [] })
+    }
+    return this.guarded(input.card_id, input.operation_id, actor, () => { const { lease_token: _token, ...clean } = input; return this.startUnchecked(clean, actor, jira) })
   }
   update(input: UpdateWorkInput, actor: string): Promise<StartWorkResult> {
     if (input.kind === 'not_for_me' && !this.reader.leases?.status(input.card_id)) return Promise.resolve({ outcome: 'not-saved', code: 'claim-required', message: 'Not for me requires a current card lease', saved_fields: [], operation_id: input.operation_id })
@@ -294,18 +313,41 @@ export class WorkflowOperations {
     return result('saved', 'confirmed', 'Jira assignment confirmed', ['Owner', 'Status'])
   }
 
-  private serialize(cardId: string, input: { operation_id: string }, actor: string, perform: () => Promise<StartWorkResult>) {
+  private serialize(cardId: string, input: { operation_id: string }, actor: string, perform: (receipt: WorkflowReceipt, progress?: StartProgress) => Promise<StartWorkResult>, jira?: JiraWork) {
     const failed = (code: string, message: string): StartWorkResult => ({ outcome: 'not-saved', code, message, operation_id: input.operation_id, saved_fields: [] })
     if (!actor.trim()) return Promise.resolve(failed('unauthenticated', 'Authenticated caller identity required'))
     for (const [key, receipt] of this.receipts) if (receipt.until < Date.now()) { this.receipts.delete(key); this.noteRepairs.delete(key) }
     const key = JSON.stringify([actor, cardId, input.operation_id]), signature = JSON.stringify(input)
     const previous = this.receipts.get(key)
     if (previous && previous.input !== signature) return Promise.resolve({ ...failed('operation-conflict', 'operation_id was used with different input'), requires_new_operation_id: true })
-    if (previous && !this.noteRepairs.has(key)) return previous.result
-    const result = this.exclusive(cardId, perform)
+    if (jira && previous?.access && !startAccessCurrent(jira, cardId, previous.access)) {
+      return Promise.resolve(failed('source-unavailable', 'Jira access changed during the earlier Start operation'))
+    }
+    if (previous && !previous.start && !this.noteRepairs.has(key)) {
+      const access = previous.access
+      if (!jira || !access) return previous.result
+      return previous.result.then(async value => {
+        if (!value.card) return value
+        const available = await jira.verifyCardAccess(cardId).then(() => true, () => false)
+        return available && startAccessCurrent(jira, cardId, access)
+          ? value : failed('source-unavailable', 'Could not verify current access to the Jira card')
+      })
+    }
+    const result = this.exclusive(cardId, () => perform(receipt, previous?.start))
+    const receipt: WorkflowReceipt = { input: signature, until: Date.now() + 600_000, result,
+      access: jira && { accessRevision: jira.accessRevision, evictionRevision: jira.issueEvictionRevision } }
     if (this.receipts.size >= 1000) { const oldest = this.receipts.keys().next().value!; this.receipts.delete(oldest); this.noteRepairs.delete(oldest) }
-    this.receipts.set(key, { input: signature, until: Date.now() + 600_000, result })
-    void result.then(value => { if (value.code === 'firstmate-pending' || value.code === 'packet-retirement-unconfirmed' || value.outcome === 'not-saved' || value.outcome === 'partially-saved' && (!('kind' in input) || input.kind === 'not_for_me')) this.receipts.delete(key) }).catch(() => this.receipts.delete(key))
+    this.receipts.set(key, receipt)
+    void result.then(value => {
+      if (this.receipts.get(key) !== receipt) return
+      if (value.outcome !== 'saved') receipt.start ??= previous?.start
+      if (receipt.start) return
+      if (value.code === 'firstmate-pending' || value.code === 'packet-retirement-unconfirmed' || value.outcome === 'not-saved' || value.outcome === 'partially-saved' && (!('kind' in input) || input.kind === 'not_for_me')) this.receipts.delete(key)
+    }).catch(() => {
+      if (this.receipts.get(key) !== receipt) return
+      if (previous?.start) receipt.start = previous.start
+      else this.receipts.delete(key)
+    })
     return result
   }
   private async changed(change: WorkflowChange) {
@@ -317,13 +359,14 @@ export class WorkflowOperations {
     else await this.onChange?.(change).catch(() => {})
   }
 
-  private startUnchecked(input: StartWorkInput, actor: string): Promise<StartWorkResult> {
-    const parsed = startWorkSchema.safeParse(input)
+  private startUnchecked(input: StartWorkInput, actor: string, jira?: JiraWork): Promise<StartWorkResult> {
+    const schema = jira ? buildStartWorkSchema(jira.cardIdSchema) : startWorkSchema
+    const parsed = schema.safeParse(input)
     const failed = (code: string, message: string): StartWorkResult => ({ outcome: 'not-saved', code, message, operation_id: input?.operation_id ?? '', saved_fields: [] })
     if (!parsed.success) return Promise.resolve(failed('invalid-input', parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')))
     if (!actor.trim()) return Promise.resolve(failed('unauthenticated', 'Authenticated caller identity required'))
     input = parsed.data
-    return this.serialize(input.card_id, input, actor, () => this.perform(input, actor))
+    return this.serialize(input.card_id, input, actor, (receipt, progress) => this.perform(input, actor, receipt, progress, jira), jira)
   }
   private async startPlan(card: WorkCard, input: StartWorkInput, actor: string) {
     const status = card.properties.Status?.type, touched = card.properties['Last touched by']?.type
@@ -338,6 +381,25 @@ export class WorkflowOperations {
       const matches = home.observation.data.tasks.filter(task => task.identity.task_id === worker.task_id)
       if (matches.length !== 1 || matches[0]!.identity.spawn_gen !== worker.first_observed_spawn_gen) throw new WorkflowError('worker-untracked', 'Exact home/task/spawn generation is not currently tracked')
       const task = matches[0]!
+      if (card.source?.provider === 'jira' && card.source.synthetic === false) {
+        const backlog = home.observation.data.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
+        const dispatch = dispatchForTask(task, backlog)
+        if (!dispatchCompatibleWithCard(dispatch, card)) {
+          throw new WorkflowError('worker-dispatch-conflict', 'Coordinator dispatch contradicts this Jira worker attachment')
+        }
+        if (dispatch.status === 'card') {
+          const competing = new Set([...task.cardReferences, ...backlog?.cardReferences ?? []]
+            .filter(ref => ref.basis === 'explicit' && ref.pageId !== card.id).map(ref => ref.pageId))
+          const signal = AbortSignal.timeout(12_000)
+          for (const id of competing) {
+            const status = await this.reader.explicitReferenceStatus(id, signal)
+            if (status === 'unknown') throw new WorkflowError('source-unavailable', 'Could not verify an explicitly referenced card')
+            if (status === 'current') {
+              throw new WorkflowError('worker-dispatch-conflict', 'Worker explicitly references another current card')
+            }
+          }
+        }
+      }
       // Historical status-log verbs and endpoint existence cannot authorize a
       // new start. Use fresh native pane/run-step or Codex turn observations.
       if (!hasCurrentExecution(task, Date.now())) throw new WorkflowError('worker-not-executing', 'Tracked worker has no current execution evidence; owner names, historical reports and waits do not establish execution')
@@ -361,48 +423,78 @@ export class WorkflowOperations {
     }
     return { properties, desired }
   }
-  private async perform(input: StartWorkInput, actor: string): Promise<StartWorkResult> {
-    let attempted = false
+  private async perform(input: StartWorkInput, actor: string, receipt: WorkflowReceipt, progress?: StartProgress, jira?: JiraWork): Promise<StartWorkResult> {
+    const readCard = () => jira ? jira.readCard(input.card_id) : this.reader.card(input.card_id, true)
+    const checkAccess = () => {
+      if (jira && receipt.access && !startAccessCurrent(jira, input.card_id, receipt.access)) {
+        throw new WorkflowError('source-unavailable', 'Jira access changed during Start')
+      }
+    }
+    const confirm = (card: WorkCard) => {
+      checkAccess()
+      if (jira && receipt.access) jira.confirmCard(card, receipt.access.evictionRevision)
+      else this.reader.confirm(card)
+    }
+    let attempted = false, resume: StartProgress | undefined
     let fields: string[] = [], desired: Record<string, unknown> = {}
     const result = (outcome: StartWorkResult['outcome'], code: string, message: string, card?: WorkCard, saved_fields: string[] = []): StartWorkResult =>
       ({ outcome, code, message, operation_id: input.operation_id, saved_fields, ...(card ? { card } : {}) })
     try {
-      const card = await this.reader.card(input.card_id, true)
+      checkAccess()
+      const card = await readCard()
+      checkAccess()
       if (card.archived || card.in_trash) return result('not-saved', 'archived', 'Restore this card before starting work')
-      const initial = relevant(card, input.worker.kind)
-      if (input.expected && !same(input.expected, { owner: initial.owner, status: initial.status, worker_links: card.properties[FIRST_MATE_TASKS]?.value ?? null })) return result('not-saved', 'conflict', 'Owner, Status or worker links changed; read the card and retry', card)
-      if (typeof initial.owner !== 'string' || !initial.owner.trim() || !initial.area || typeof initial.area === 'string' && !initial.area.trim() || Array.isArray(initial.area) && !initial.area.length) return result('not-saved', 'required-fields', 'Start work requires an existing Owner and Area; Tin Star does not infer them', card)
+      const nativeJira = card.source?.provider === 'jira' && card.source.synthetic === false
+      const initial = relevant(card, input.worker.kind, nativeJira)
+      if (progress) {
+        const { before, desired } = progress
+        const worker = input.worker.kind === 'firstmate' ? { worker_links: desired[FIRST_MATE_TASKS] } : { external_workers: desired['Delegated To'] }
+        const staged = { ...before, ...worker, touched: desired['Last touched by'] }
+        if (!same(initial, before) && !same(initial, staged) && !same(initial, { ...staged, status: desired.Status })) {
+          return result('not-saved', 'conflict', 'Relevant card properties changed after the earlier start attempt; read and retry', card)
+        }
+      } else if (input.expected && !same(input.expected, { owner: initial.owner, status: initial.status, worker_links: card.properties[FIRST_MATE_TASKS]?.value ?? null })) return result('not-saved', 'conflict', 'Owner, Status or worker links changed; read the card and retry', card)
+      if (typeof initial.owner !== 'string' || !initial.owner.trim() || (!nativeJira && (!initial.area || typeof initial.area === 'string' && !initial.area.trim() || Array.isArray(initial.area) && !initial.area.length))) {
+        return result('not-saved', 'required-fields', nativeJira ? 'Start work requires an existing Owner; Tin Star does not infer it' : 'Start work requires an existing Owner and Area; Tin Star does not infer them', card)
+      }
       const plan = await this.startPlan(card, input, actor)
       await this.validateWaitState(card, plan.desired)
       const { properties } = plan
       desired = plan.desired
+      if (progress && !same(progress.desired, desired)) return result('not-saved', 'conflict', 'The earlier start plan no longer matches; read the card and retry', card)
       fields = Object.keys(desired)
       // Compare only fields used to validate/build this operation, not unrelated
       // edits or Last edited time. Direct edits can still race Notion PATCH.
-      const current = await this.reader.card(input.card_id, true)
-      if (!same(relevant(current, input.worker.kind), initial)) return result('not-saved', 'conflict', 'Relevant card properties changed during validation; read and retry', current)
-      if (fields.every(field => same(current.properties[field]?.value, desired[field]))) { this.reader.confirm(current); await this.changed({ before: card, card: current, actor, operationId: input.operation_id, properties: {} }); return result('saved', 'already-saved', 'Start work already saved', current, fields) }
+      const current = await readCard()
+      checkAccess()
+      if (!same(relevant(current, input.worker.kind, nativeJira), initial)) return result('not-saved', 'conflict', 'Relevant card properties changed during validation; read and retry', current)
+      if (fields.every(field => same(current.properties[field]?.value, desired[field]))) { confirm(current); await this.changed({ before: card, card: current, actor, operationId: input.operation_id, properties: {} }); return result('saved', 'already-saved', 'Start work already saved', current, fields) }
+      resume = jira ? progress ?? { before: initial, desired } : undefined
       attempted = true
       let saved: WorkCard
       if (card.source?.provider === 'jira') {
-        saved = await this.content.patchProperties(input.card_id, Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field])))) as WorkCard
+        saved = await this.content.patchProperties(input.card_id, jira ? properties
+          : Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field])))) as WorkCard
       } else {
         await this.content.patchProperties(input.card_id, Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field]))))
-        saved = await this.reader.card(input.card_id, true)
+        saved = await readCard()
       }
-      this.reader.confirm(saved)
+      confirm(saved)
       await this.changed({ before: card, card: saved, actor, operationId: input.operation_id, properties: Object.fromEntries(fields.filter(field => same(saved.properties[field]?.value, desired[field])).map(field => [field, desired[field]])) })
       const savedFields = fields.filter(field => same(saved.properties[field]?.value, desired[field]))
+      if (savedFields.length !== fields.length) receipt.start = resume
       return savedFields.length === fields.length ? result('saved', 'saved', 'Start work saved and confirmed', saved, savedFields)
         : result('partially-saved', 'readback-mismatch', 'Readback differs from the requested start; only listed fields are confirmed. Read the card and retry.', saved, savedFields)
     } catch (error) {
       if (error instanceof CardLeaseError) throw error
       if (error instanceof NotionWriteError && error.status < 500) return result('not-saved', 'notion-rejected', `Notion rejected start work (HTTP ${error.status}); nothing confirmed saved`)
       if (error instanceof WorkflowError && !attempted) return result('not-saved', error.code, error.message)
+      if (error instanceof JiraWorkInputError && !attempted) return result('not-saved', 'invalid-work', error.message)
       if (error instanceof JiraMappingError) return result('not-saved', 'jira-incompatible', error.message)
-      if (error instanceof JiraWriteError && error.method !== 'GET' && error.status < 500 && !error.partial) return result('not-saved', 'jira-rejected', `Jira rejected start work (HTTP ${error.status})`)
+      if (error instanceof JiraWriteError && error.method !== 'GET' && error.status < 500 && !(jira && error.status === 408) && !error.partial) return result('not-saved', 'jira-rejected', `Jira rejected start work (HTTP ${error.status})`)
       if (input.card_id.startsWith('jira:') && attempted) {
-        const current = await this.reader.card(input.card_id, true).catch(() => undefined)
+        receipt.start = resume
+        const current = jira ? undefined : await readCard().catch(() => undefined)
         if (current) return result('partially-saved', 'save-unconfirmed', 'Only listed start fields confirmed after a Jira write failure; inspect current state before retrying.', current, fields.filter(field => same(current.properties[field]?.value, desired[field])))
       }
       return result(attempted ? 'partially-saved' : 'not-saved', attempted ? 'save-unconfirmed' : 'source-unavailable', attempted

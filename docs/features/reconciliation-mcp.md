@@ -147,11 +147,11 @@ For clients that inspect only root properties, the root exposes the
 `jira_edit` inputs when native Jira is configured. In both cases, the root
 `card_id` accepts every ID supported by the registered branches. When native Jira
 is configured, the root `next_check_in` also accepts the formats published by the
-registered branches. In Jira work mode,
-`get_work` and the `jira_edit` branch use native Jira IDs. Shared `update_work`
-branches, `start_work`, exact prepared claims, `not_for_me`, and
-`get_card_context` use [Jira pilot IDs](jira-adapter.md#field-mapping).
-See the [handoff target rules](workflow.md#one-call-approved-implementation-handoffs)
+registered branches. See [native Jira work tools](jira-work.md#mcp-calls) for
+configured-project operations. Shared `update_work` branches (including
+`close_worker`), exact prepared claims, `not_for_me`, and `get_card_context`
+use [Jira pilot IDs](jira-adapter.md#field-mapping) in Jira work mode. See the
+[handoff target rules](workflow.md#one-call-approved-implementation-handoffs)
 for `submit_handoff`.
 
 The retired Notion source is disabled in deployment configuration. Removing the
@@ -285,7 +285,7 @@ The table describes the standard catalog. See [Tin Star work tools for mates](#t
 | `list_ui_sessions` | Window IDs and six-character codes, owner designation, surface/route/title, visibility/focus, selection, commit timestamp, source timestamp, last heartbeat and revision; no browser session secrets |
 | `get_scene(scene_id? / session_code?)` | Last browser-applied presentation, rendered-scene timestamp/read-failure status, current server freshness/coverage, counts, semantic card/actor/claim indexes, legacy arrangements and shared organizer groups |
 | `read_record(scene_id, target, evidence?)` | Actor/execution, manager, task/card, claim, group or root; optional bounded claim evidence and source freshness |
-| `get_card_context(scene_id, card_id)` | Authorized board card properties plus bounded source prose, with explicit availability/omissions |
+| `get_card_context(scene_id, card_id)` | Authorized board card properties plus bounded source prose, with explicit availability and omissions |
 | `get_queue(scene_id)` | Ordered readiness, exact per-source identities/readiness and response anchors, or `queue-source-unavailable`; see [queue reconciliation effects](workflow.md#first-mate-decision-reconciliation) |
 | `get_worker_link_report()` | Read-only [worker-link backfill report](../notion-worker-links.md#slice-b-backfill-and-deterministic-mismatch-report); no open window or `scene_id` required |
 | `list_prs(offset?, limit?)` | Shared PR Operations open inventory, captured heads, card links and coverage; requires a verified owner binding |

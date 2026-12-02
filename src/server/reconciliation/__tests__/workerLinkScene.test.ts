@@ -72,14 +72,19 @@ describe('Notion authoritative observation table', () => {
     expect(scene.executions.map(e => e.identity.task_id)).toEqual(['linked-worker'])
     expect(scene.findings.some(f => f.reason.includes('Declared worker not observed'))).toBe(true)
   })
-  it('marks competing primary cards conflicting, even when one is filter-hidden or Done', () => {
+  it('marks current primary declarations conflicting until one card is Done', () => {
     const input = source(); declare(input); declare(input, fixtureId(5))
     const scene = reconcile(input)
     expect(scene.claims).toHaveLength(2)
     expect(scene.claims.every(c => c.verification === 'conflicting')).toBe(true)
     expect(scene.findings.filter(f => f.workerLinkDetectors?.includes('duplicate-primary'))).toHaveLength(2)
     input.intentions.data!.cards.find(c => c.id === fixtureId(5))!.properties.Status!.value = 'Done'
-    expect(reconcile(input).claims.every(c => c.verification === 'conflicting')).toBe(true)
+    const completed = reconcile(input)
+    expect(completed.claims).toEqual(expect.arrayContaining([
+      expect.objectContaining({ cardId: fixtureId(1), verification: 'confirmed', state: 'current' }),
+      expect.objectContaining({ cardId: fixtureId(5), verification: 'confirmed', state: 'historical' }),
+    ]))
+    expect(completed.findings.some(f => f.workerLinkDetectors?.includes('duplicate-primary'))).toBe(false)
   })
   it('requires investigation when spawn evidence changes or the same task ID has multiple attempts', () => {
     const input = source(); declare(input)
