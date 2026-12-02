@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -457,6 +458,7 @@ class CollectorTests(unittest.TestCase):
             ({'homes': [{'home': home, 'output': str(output)}]}, None, 45.0),
             ({'snapshot_timeout_seconds': 120, 'homes': [{'home': home, 'output': str(output)}]}, None, 120.0),
             ({'snapshot_timeout_seconds': 120, 'homes': [{'home': home, 'output': str(output)}]}, 90.0, 90.0),
+            ({'snapshot_timeout_seconds': '120', 'homes': [{'home': home, 'output': str(output)}]}, None, 120.0),
         ]
         for cfg, cli_timeout, expected in cases:
             with self.subTest(cfg=cfg.get('snapshot_timeout_seconds'), cli=cli_timeout):
@@ -480,6 +482,50 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(json.loads(output.read_text()), {'previous': True})
         self.assertIn('Codex activity collection failed for home ' + str(slow) + '; previous snapshot retained',
                       result.stderr)
+
+    def test_cli_rejects_invalid_timeouts_before_collection(self):
+        home = self.home('fm')
+        config = self.root / 'config.json'
+        command = [sys.executable, str(SCRIPT), '--state-dir', str(self.root / 'state'),
+                   '--sessions-root', str(self.sessions), '--config', str(config)]
+        for value, override in [(0, None), (True, None), (None, None), (120, '0'), (120, 'inf'), (120, 'nan')]:
+            with self.subTest(value=value, override=override):
+                config.write_text(json.dumps({
+                    'snapshot_timeout_seconds': value, 'homes': [{'home': str(home)}],
+                }))
+                options = [] if override is None else ['--snapshot-timeout', override]
+                result = subprocess.run(command + options, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('snapshot_timeout_seconds' if override is None else '--snapshot-timeout',
+                              result.stderr)
+
+    def test_config_publishes_shared_file_and_stdout_in_order(self):
+        output = self.root / 'shared.json'
+        config = self.root / 'config.json'
+        config.write_text(json.dumps({'homes': [
+            {'home': 'slow-file', 'output': str(output)},
+            {'home': 'slow-stdout'},
+            {'home': 'fast-file', 'output': str(output)},
+            {'home': 'fast-stdout'},
+        ]}))
+
+        def fake_run(cmd, env=None, **kwargs):
+            home = env['FM_HOME']
+            if home.startswith('slow-'):
+                time.sleep(0.1)
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({'schema': 'fm-fleet-snapshot.v1', 'fm_home': home, 'tasks': []}))
+
+        args = argparse.Namespace(config=str(config), home=None, output=None,
+                                  sessions_root=str(self.sessions), snapshot_timeout=None)
+        stdout = io.StringIO()
+        with patch.object(collector.subprocess, 'run', side_effect=fake_run), \
+             patch.object(collector.sys, 'stdout', stdout):
+            self.assertEqual(collector.run(args), 0)
+        self.assertEqual(json.loads(output.read_text())['fm_home'], 'fast-file')
+        self.assertEqual([json.loads(line)['fm_home'] for line in stdout.getvalue().splitlines()],
+                         ['slow-stdout', 'fast-stdout'])
 
     def test_config_runs_homes_in_parallel_with_one_failing_home(self):
         alpha = str(self.root / 'alpha')

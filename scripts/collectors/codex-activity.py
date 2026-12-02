@@ -4,6 +4,7 @@ import argparse
 from datetime import datetime, timezone
 import fcntl
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -331,7 +332,7 @@ def main():
     parser.add_argument('--output', help='atomically replace this snapshot file')
     parser.add_argument('--sessions-root', help='defaults to $CODEX_HOME/sessions or ~/.codex/sessions')
     parser.add_argument('--state-dir', default=str(Path.home() / '.local/state/tinstar'))
-    parser.add_argument('--snapshot-timeout', type=float, help='seconds per home snapshot (config: snapshot_timeout_seconds; default 45)')
+    parser.add_argument('--snapshot-timeout', help='seconds per home snapshot (config: snapshot_timeout_seconds; default 45)')
     args = parser.parse_args()
     if bool(args.config) == bool(args.home) or (args.config and args.output):
         parser.error('use --config, or --home [--output]')
@@ -347,27 +348,38 @@ def main():
 
 def run(args):
     config = json.loads(Path(args.config).read_text()) if args.config else {'homes': [{'home': args.home, 'output': args.output}]}
+    if args.snapshot_timeout is None:
+        setting = 'snapshot_timeout_seconds'
+        value = config.get(setting, DEFAULT_SNAPSHOT_TIMEOUT)
+    else:
+        setting = '--snapshot-timeout'
+        value = args.snapshot_timeout
+    try:
+        timeout = float(value) if not isinstance(value, bool) else 0
+    except (TypeError, ValueError, OverflowError):
+        timeout = 0
+    if not math.isfinite(timeout) or timeout <= 0:
+        print(f'{setting} must be a positive, finite number of seconds', file=sys.stderr)
+        return 2
+
     root = args.sessions_root or config.get('sessions_root') or str(Path(os.environ.get('CODEX_HOME', '~/.codex')).expanduser() / 'sessions')
     now = datetime.now(timezone.utc)
     candidates = session_candidates(Path(root).expanduser(), now)
-    timeout = float(args.snapshot_timeout or config.get('snapshot_timeout_seconds') or DEFAULT_SNAPSHOT_TIMEOUT)
-
-    def one(entry):
-        try:
-            snapshot = collect(entry['home'], candidates, now, timeout)
-            if entry.get('output'):
-                atomic_write(entry['output'], snapshot)
-            else:
-                print(json.dumps(snapshot, separators=(',', ':')))
-            return False
-        except (OSError, ValueError, subprocess.SubprocessError):
-            # Do not echo subprocess output, logs or private configuration.
-            print('Codex activity collection failed for home ' + entry['home'] + '; previous snapshot retained', file=sys.stderr)
-            return True
-
     homes = config['homes']
+    failed = False
     with ThreadPoolExecutor(max_workers=max(1, len(homes))) as pool:
-        failed = any(list(pool.map(one, homes)))
+        snapshots = [pool.submit(collect, entry['home'], candidates, now, timeout) for entry in homes]
+        for entry, result in zip(homes, snapshots):
+            try:
+                snapshot = result.result()
+                if entry.get('output'):
+                    atomic_write(entry['output'], snapshot)
+                else:
+                    print(json.dumps(snapshot, separators=(',', ':')))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                # Do not echo subprocess output, logs or private configuration.
+                print('Codex activity collection failed for home ' + entry['home'] + '; previous snapshot retained', file=sys.stderr)
+                failed = True
     return int(failed)
 
 
