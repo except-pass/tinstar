@@ -1,6 +1,6 @@
 import { jiraWorkIdentity } from '../../shared/workIdentity'
 import type { SourceSnapshot } from './index'
-import { dispatchForTask } from './dispatchProvenance'
+import { dispatchForTask, isCurrentExplicitReference } from './dispatchProvenance'
 import { declaredLinks, reconcileScene, type Execution } from './scene'
 import { ageObservation } from './observation'
 import { legacyWorkObservation } from './workReader'
@@ -66,7 +66,9 @@ function groupBackfill(scene: ReturnType<typeof reconcileScene>, proposals: Back
       const sources = sorted([...claims.flatMap(c => c.sources), ...provenance.sources])
       if (target && !cardIds.includes(target)) cardIds.push(target)
       cardIds.sort(compare)
+      const nativeDispatch = jiraKey || target && jiraWorkIdentity(target)
       const competing = scene.claims.some(c => c.state !== 'historical' && c.identity.fm_home === source.home && c.identity.task_id === execution.identity.task_id &&
+        (!nativeDispatch || isCurrentExplicitReference(c.basis, scene.cards.find(card => card.id === c.cardId)?.source)) &&
         (c.verification === 'conflicting' || target && c.cardId !== target))
       const dispatchConflict = provenance.status === 'conflict' || provenance.status === 'independent' && claims.length > 0 ||
         provenance.status === 'card' && competing

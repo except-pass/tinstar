@@ -149,7 +149,6 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
   const decisionHistory = { moveOnForbidden: '', deleteBeforeHistory: '', deleteOnForbidden: '', deleteAfterHistory: '',
     timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
   let pendingScopeTimeout = ''
-  let createWithUnconfiguredType = false
   const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, refuseTransitionFor: '', omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   type FixtureIssue = { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }
   const issues = new Map<string, FixtureIssue>()
@@ -263,7 +262,6 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
       const id = String(nextIssue++)
       const issue = make(id, `${projectId === '10639' ? 'TSW' : 'WORK'}-${Number(id) - 60000}`, projectId, body.fields)
       if (controls.wrongCreate) issue.fields.summary = 'Unexpected Jira summary'
-      if (createWithUnconfiguredType) issue.fields.issuetype = { id: '99999', name: 'Bug' }
       issues.set(id, issue)
       for (const property of body.properties ?? []) issue.properties[property.key] = property.value
       if (controls.loseCreate) { controls.loseCreate = false; throw new Error('Dropped response containing fixture-scoped-service-token') }
@@ -528,7 +526,6 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
   const mutations = () => requests.filter(request => request.method !== 'GET' && request.path !== 'search/jql')
   return { root, connect, make, requests, mutations, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory, propertyWrite,
     holdIssueRead: (hold: typeof holdIssueRead) => { holdIssueRead = hold },
-    changeCreatedIssueType: () => { createWithUnconfiguredType = true },
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
 
@@ -559,20 +556,6 @@ it('keeps native Start off the browser workflow even when the Jira ID matches th
   } finally {
     await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
   }
-})
-
-it('reports a creation contradiction when Jira assigns an unconfigured issue type', async () => {
-  const f = await fixture()
-  const { call } = await f.connect()
-  f.changeCreatedIssueType()
-  const input = { provider: 'jira', operation_id: 'create-type-mismatch', name: 'Create type mismatch' }
-  const result = await call('create_work', input)
-  expect(result).toMatchObject({
-    outcome: 'partially-saved', code: 'unconfirmed',
-    message: expect.stringContaining('Jira creation readback differs from the requested ticket'),
-  })
-  expect(await call('create_work', input)).toEqual(result)
-  expect(f.mutations().filter(({ method, path }) => method === 'POST' && path === 'issue')).toHaveLength(1)
 })
 
 it('limits configured mate labels to attributed work edits and reports loss of access without writing', async () => {

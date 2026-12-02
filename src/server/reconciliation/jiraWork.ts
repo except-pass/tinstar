@@ -123,7 +123,7 @@ const decisionWriteNotApplied = (error: unknown): boolean => {
 }
 type Link = { id: string; type_id: string; type: string; label: string; direction: 'inward' | 'outward'; target_key: string; target_id: string }
 type Issue = {
-  id: string; issue_id: string; key: string; url: string; project_id: string; issue_type: string; status: string; name: string;
+  id: string; issue_id: string; key: string; url: string; project_id: string; issue_type: string; issue_type_id: string; status: string; name: string;
   description: string; instructionText: string; owner: string | null; decisions: string; decisionDocument: any; updated_at: string; due_date: string | null; links: Link[];
   blockerConditionText: string;
   malformedBlockerFields?: boolean;
@@ -647,7 +647,7 @@ export class JiraWork extends JiraClient {
     return {
       ...projection, id: this.qualified(id), url: `${this.config.url}/browse/${encodeURIComponent(raw.key)}`,
       assignee: f.assignee?.displayName ?? null, assignee_id: f.assignee?.accountId ?? null,
-      project_id: this.config.projectId, issue_type: issueType ?? f.issuetype.name ?? f.issuetype.id,
+      project_id: this.config.projectId, issue_type: issueType ?? f.issuetype.name ?? f.issuetype.id, issue_type_id: f.issuetype.id,
       description: text(f.description), instructionText: text(f.description, 'omit'), decisions: decisionValue, links,
       followOn: followOnReceipt.safeParse(raw.properties?.[followOnProperty]).data,
     }
@@ -720,7 +720,7 @@ export class JiraWork extends JiraClient {
   }
 
   private view(issue: Issue, prerequisite?: JiraPrerequisite | null, followOn?: ReturnType<JiraWork['publicFollowOn']>, retryHold?: string) {
-    const { decisions: canonical, decisionDocument, instructionText: _instructions, blockerConditionText: _condition, decisionSummary: _summary, externalBlocker, followOn: _followOn, ...card } = issue
+    const { decisions: canonical, decisionDocument, issue_type_id: _typeId, instructionText: _instructions, blockerConditionText: _condition, decisionSummary: _summary, externalBlocker, followOn: _followOn, ...card } = issue
     let decisions = canonical
     let decision_questions, blocker
     const warnings: string[] = []
@@ -1658,7 +1658,7 @@ export class JiraWork extends JiraClient {
         id = result.id
       }
       const issue = await this.read(id, undefined, false, this.observationRequest, undefined, !attempt.dispatched)
-      if (!attempt.dispatched && (issue.issue_type !== issueType || issue.status !== 'Backlog' || issue.name !== input.name ||
+      if (!attempt.dispatched && (issue.issue_type_id !== typeId || issue.status !== 'Backlog' || issue.name !== input.name ||
         issue.description !== (input.description ?? '') || issue.owner !== (input.owner ?? null))) {
         throw new JiraCreateContradiction('Jira creation readback differs from the requested ticket or Backlog default')
       }
@@ -1667,7 +1667,7 @@ export class JiraWork extends JiraClient {
         const message = 'Jira did not confirm the creation receipt'
         throw attempt.dispatched ? new JiraWorkUnconfirmed(message) : new JiraCreateContradiction(message)
       }
-      if (mergeDueDate && (issue.issue_type !== issueType || issue.name !== input.name || issue.owner !== input.owner ||
+      if (mergeDueDate && (issue.issue_type_id !== typeId || issue.name !== input.name || issue.owner !== input.owner ||
         issue.description !== input.description || issue.due_date !== mergeDueDate)) {
         throw new JiraWorkUnconfirmed('Jira did not confirm the merge handoff fields and due date')
       }

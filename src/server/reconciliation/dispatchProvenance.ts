@@ -10,6 +10,11 @@ export function dispatchCompatibleWithCard(dispatch: DispatchProvenance, card: W
     (dispatch.cardId === card.id || dispatch.cardId === tswCardKey(card))
 }
 
+export function isCurrentExplicitReference(basis: string, card: WorkCard | undefined) {
+  return basis === 'explicit' && !!card && !card.archived && !card.in_trash &&
+    !['done', 'archived', 'canceled'].includes(String(card.properties.Status?.value).toLowerCase())
+}
+
 /** Only the coordinator-authored backlog line is authority. Never retain prose. */
 export function parseDispatchProvenance(lines: unknown, source = 'backlog.body_lines',
   identify: (value: string) => string | null = value => notionPageId(value) ?? tswKey(value)): DispatchProvenance {

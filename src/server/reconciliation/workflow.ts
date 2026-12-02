@@ -31,7 +31,7 @@ import { jiraWorkIdentity, jiraCreateSchema, JiraWorkInputError, type JiraTransi
 import { JiraWriteError, JiraMappingError, JiraConflictError } from './jira'
 import type { SourceSnapshot } from './index'
 import type { WorkReader, WorkCard } from './workReader'
-import { dispatchCompatibleWithCard, dispatchForTask } from './dispatchProvenance'
+import { dispatchCompatibleWithCard, dispatchForTask, isCurrentExplicitReference } from './dispatchProvenance'
 
 const relevant = (card: WorkCard, kind: StartWorkInput['worker']['kind'], nativeJira: boolean) => ({ owner: card.properties.Owner?.value ?? null, status: card.properties.Status?.value ?? null,
   waiting_for: card.properties['Waiting For']?.value ?? null, waiting_for_type: card.properties['Waiting For Type']?.value ?? null, waiting_for_id: card.properties['Waiting For ID']?.value ?? null,
@@ -383,8 +383,17 @@ export class WorkflowOperations {
       const task = matches[0]!
       if (card.source?.provider === 'jira' && card.source.synthetic === false) {
         const backlog = home.observation.data.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
-        if (!dispatchCompatibleWithCard(dispatchForTask(task, backlog), card)) {
+        const dispatch = dispatchForTask(task, backlog)
+        if (!dispatchCompatibleWithCard(dispatch, card)) {
           throw new WorkflowError('worker-dispatch-conflict', 'Coordinator dispatch contradicts this Jira worker attachment')
+        }
+        const competing = [...task.cardReferences, ...backlog?.cardReferences ?? []]
+          .filter(ref => ref.basis === 'explicit' && ref.pageId !== card.id)
+        if (dispatch.status === 'card' && competing.length) {
+          const observed = await this.reader.query({}, true, false, true)
+          if (competing.some(ref => isCurrentExplicitReference(ref.basis, observed.data?.cards.find(candidate => candidate.id === ref.pageId)))) {
+            throw new WorkflowError('worker-dispatch-conflict', 'Worker explicitly references another current card')
+          }
         }
       }
       // Historical status-log verbs and endpoint existence cannot authorize a

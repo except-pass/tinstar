@@ -12,7 +12,7 @@ import { record, text } from './values'
 import { FIRST_MATE_TASKS, isBlankWorkerLinks, parseWorkerLinks, type WorkerLink } from './workerLinks'
 import { checkInTime, type CheckInIndicator } from '../../shared/checkIn'
 import { workerLifecycleFindings } from './workerLifecycle'
-import { dispatchCompatibleWithCard, dispatchForTask } from './dispatchProvenance'
+import { dispatchCompatibleWithCard, dispatchForTask, isCurrentExplicitReference } from './dispatchProvenance'
 import { tswCardKey } from './tswIdentity'
 
 type SourceCard = NonNullable<SourceSnapshot['intentions']['data']>['cards'][number]
@@ -324,7 +324,8 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       const dispatchConflict = nativeJira && !historical && dispatch &&
         (!dispatchCompatibleWithCard(dispatch, card.source) || dispatch.status === 'card' &&
           referenceClaims.some(claim => claim.state !== 'historical' && claim.cardId !== card.id &&
-            claim.identity.fm_home === link.fm_home && claim.identity.task_id === link.task_id))
+            claim.identity.fm_home === link.fm_home && claim.identity.task_id === link.task_id &&
+            isCurrentExplicitReference(claim.basis, byCard.get(claim.cardId)?.source)))
       const conflict = duplicatePrimary || spawnEvidence || dispatchConflict
       const verification = conflict ? 'conflicting' : available && execution ? 'confirmed' : 'unverified'
       const state = historical ? 'historical' : available && execution ? 'current' : 'last-known'
