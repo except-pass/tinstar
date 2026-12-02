@@ -109,6 +109,9 @@ function displayDecisions(document: unknown, canonical = decisionText(document))
   return { text: canonical, items }
 }
 class JiraWorkUnconfirmed extends Error {}
+export class JiraStartWriteUnconfirmed extends JiraWorkUnconfirmed {
+  constructor(readonly card: WorkCard) { super('Jira did not confirm the dispatched Start write') }
+}
 class JiraWorkIssueUnavailable extends JiraWorkInputError {}
 class JiraCreateContradiction extends JiraWorkUnconfirmed {}
 class JiraAuditRejected extends JiraWorkUnconfirmed {}
@@ -182,6 +185,7 @@ export class JiraWork extends JiraClient {
   private readonly site: string
   readonly cardIdSchema: z.ZodType<string>
   private readonly blockerErrors = new WeakMap<WorkCard, string>()
+  private readonly startFailures = new WeakMap<WorkCard, { reason: string; mayHaveMutated: boolean; code?: string }>()
   private readonly confirmed = new Map<string, { card: WorkCard; until: number }>()
   accessRevision = 0
   issueEvictionRevision = 0
@@ -394,6 +398,8 @@ export class JiraWork extends JiraClient {
 
   blockerError(card: WorkCard) { return this.blockerErrors.get(card) }
 
+  startFailure(card: WorkCard) { return this.startFailures.get(card) }
+
   private hasIndexedPrerequisite(row: Record<string, any>) {
     return Array.isArray(row.fields?.issuelinks) && row.fields.issuelinks.some((link: Record<string, any>) =>
       link.type?.id === this.config.blocksLinkTypeId && link.inwardIssue)
@@ -592,7 +598,8 @@ export class JiraWork extends JiraClient {
     request = this.observationRequest, properties, evictionRecheck = false,
   }: { request?: JiraWork['request']; properties?: string; evictionRecheck?: boolean } = {}) {
     try {
-      return await request(`issue/${id}?fields=${fields}${properties ? `&properties=${properties}` : ''}`, 'GET', undefined, signal, undefined, undefined, evictionRecheck)
+      const selection = properties?.split(',').map(key => encodeURIComponent(key)).join(',')
+      return await request(`issue/${id}?fields=${fields}${selection ? `&properties=${selection}` : ''}`, 'GET', undefined, signal, undefined, undefined, evictionRecheck)
     } catch (error) {
       // Follow-on evidence reads use the base request and leave observations intact on failure.
       if (request === this.observationRequest && error instanceof JiraWriteError && error.status === 404) {
@@ -1320,7 +1327,7 @@ export class JiraWork extends JiraClient {
     this.recordConfirmedCard(card, evictionRevision)
   }
 
-  async patchCardProperties(cardId: string, properties: Record<string, unknown>): Promise<WorkCard> {
+  async patchCardProperties(cardId: string, properties: Record<string, unknown>, expectedStatus?: string): Promise<WorkCard> {
     const id = this.id(cardId)
     const issueProperties: Array<{ key: string; value: { type: 'rich_text'; value: string } }> = []
     let targetStatus: string | undefined
@@ -1342,56 +1349,85 @@ export class JiraWork extends JiraClient {
       issueProperties.push(entry)
     }
     const current = await this.read(id)
+    if (expectedStatus !== undefined && current.status !== expectedStatus) {
+      throw new JiraWorkInputError(`Expected Status ${expectedStatus}, but Jira shows ${current.status}. Read the card and retry.`)
+    }
     const matchesProperty = (card: WorkCard, { key, value }: typeof issueProperties[number]) =>
       Object.values(card.properties).some(property => property.id === key && !property.hasMore && property.value === value.value)
     const currentCard = await this.projectCard(current, undefined, false)
     const changes = issueProperties.filter(property => !matchesProperty(currentCard, property))
+    const incomplete = (card: WorkCard, reason: string, mayHaveMutated: boolean, code?: string) => {
+      this.startFailures.set(card, { reason, mayHaveMutated, code })
+      return card
+    }
     let transitionId: string | null = null
     if (targetStatus && current.status !== targetStatus) {
-      const prerequisite = await this.prerequisite(current)
-      const state = {
-        ...current,
-        blocker: this.externalPresent(current) || (prerequisite ? prerequisite.state !== 'satisfied' : this.nativeBlockers(current).length > 0),
+      try {
+        const prerequisite = await this.prerequisite(current)
+        const state = {
+          ...current,
+          blocker: this.externalPresent(current) || (prerequisite ? prerequisite.state !== 'satisfied' : this.nativeBlockers(current).length > 0),
+        }
+        checkJiraTransition(state, { card_id: cardId, operation_id: 'start-work', verb: 'Start', evidence: 'Start work' })
+        const response = await this.request(`issue/${id}/transitions`)
+        transitionId = offeredTransition(response.transitions, 'Start', targetStatus)
+        if (!transitionId) throw new JiraMappingError('Jira does not offer the Start transition to In Progress')
+      } catch (error) {
+        if (accessDenied(error) || error instanceof JiraWriteError && error.status === 404) throw error
+        const detail = error instanceof Error ? ` with ${error.message}` : ''
+        const code = error instanceof JiraWorkInputError ? 'invalid-work' : error instanceof JiraMappingError ? 'jira-incompatible' : undefined
+        const saved = await this.readCard(cardId, AbortSignal.timeout(12_000))
+        return incomplete(saved, `Start transition discovery failed${detail}`, false, code)
       }
-      checkJiraTransition(state, { card_id: cardId, operation_id: 'start-work', verb: 'Start', evidence: 'Start work' })
-      const response = await this.request(`issue/${id}/transitions`)
-      transitionId = offeredTransition(response.transitions, 'Start', targetStatus)
-      if (!transitionId) throw new JiraMappingError('Jira does not offer the Start transition to In Progress')
     }
-    let mutated = false, dispatched = false, transitionDispatched = false
+    let mutated = false, dispatched = false
+    let step = 'the project check before writing worker properties'
     try {
       if (changes.length) {
         await this.checkProject(id)
+        step = 'the worker property write'
         dispatched = true
         await this.request(`issue/${id}`, 'PUT', { fields: {}, properties: changes })
         mutated = true
       }
       if (transitionId) {
+        step = 'the project and worker checks before Start'
         const staged = changes.length ? await this.readCard(cardId, AbortSignal.timeout(12_000)) : currentCard
-        if (staged.properties.Status?.value !== current.status || !issueProperties.every(property => matchesProperty(staged, property))) return staged
+        const statusChanged = staged.properties.Status?.value !== current.status
+        if (statusChanged || !issueProperties.every(property => matchesProperty(staged, property))) {
+          return incomplete(staged, statusChanged
+            ? 'Tin Star withheld Start because Status changed during readback'
+            : 'Tin Star withheld Start because worker or attribution readback did not match', mutated)
+        }
         await this.checkProject(id)
-        transitionDispatched = dispatched = true
+        step = 'the Start transition'
+        dispatched = true
         await this.request(`issue/${id}/transitions`, 'POST', { transition: { id: transitionId } })
         mutated = true
       }
+      step = 'the final Start readback'
       return await this.readCard(cardId)
     } catch (error) {
-      if (dispatched) {
-        const transient = (failure: unknown) => failure instanceof JiraWriteError
-          ? failure.status === 408 || failure.status === 429 || failure.status >= 500
-          : !(failure instanceof JiraWorkInputError)
+      const transient = (failure: unknown) => failure instanceof JiraWriteError
+        ? failure.status === 408 || failure.status === 429 || failure.status >= 500
+        : !(failure instanceof JiraWorkInputError)
+      if (dispatched || !accessDenied(error)) {
         const signal = AbortSignal.timeout(12_000)
         const saved = await this.readCard(cardId, signal).catch(failure =>
           transient(error) && transient(failure) && !signal.aborted
             ? this.readCard(cardId, signal).catch(() => undefined) : undefined)
-        const propertiesMatch = saved && issueProperties.every(property => matchesProperty(saved, property))
-        const status = saved?.properties.Status?.value
-        const staged = transitionId && status === current.status && (transitionDispatched
-          ? error instanceof JiraWriteError && error.method === 'POST' && error.status === 503
-          : transient(error))
-        if (saved && propertiesMatch && (!targetStatus || status === targetStatus || staged)) return saved
+        if (saved) {
+          const detail = error instanceof Error ? ` with ${error.message}` : ''
+          const rejected = error instanceof JiraWriteError && error.status >= 400 && error.status < 500 && error.status !== 408
+          incomplete(saved, `Jira failed during ${step}${detail}`, mutated || dispatched && !rejected)
+          if (!rejected && (step === 'the worker property write' && !changes.every(property => matchesProperty(saved, property)) ||
+            step === 'the Start transition' && saved.properties.Status?.value !== targetStatus)) {
+            throw new JiraStartWriteUnconfirmed(saved)
+          }
+          return saved
+        }
       }
-      if (error instanceof JiraWriteError) error.partial = mutated
+      if (error instanceof JiraWriteError || error instanceof JiraWorkInputError) error.partial = mutated
       throw error
     }
   }

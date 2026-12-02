@@ -368,12 +368,17 @@ export class WorkflowOperations {
     input = parsed.data
     return this.serialize(input.card_id, input, actor, (receipt, progress) => this.perform(input, actor, receipt, progress, jira), jira)
   }
-  private async startPlan(card: WorkCard, input: StartWorkInput, actor: string) {
+  private async startPlan(card: WorkCard, input: StartWorkInput, actor: string, allowPreservedStatus = false) {
     const status = card.properties.Status?.type, touched = card.properties['Last touched by']?.type
     if (!['select', 'status'].includes(status ?? '') || !['select', 'rich_text'].includes(touched ?? '')) throw new WorkflowError('unsupported-properties', 'Status or Last touched by has an unsupported property type')
-    const properties: Record<string, unknown> = { Status: { [status!]: { name: 'In Progress' } },
-      'Last touched by': touched === 'select' ? { select: { name: actor } } : richText(actor) }
-    const desired: Record<string, unknown> = { Status: 'In Progress', 'Last touched by': actor }
+    const currentStatus = String(card.properties.Status?.value ?? '')
+    const preserveStatus = allowPreservedStatus && card.source?.provider === 'jira' && card.source.synthetic === false && currentStatus === 'Decision'
+    const targetStatus = preserveStatus ? currentStatus : 'In Progress'
+    const properties: Record<string, unknown> = {
+      ...(preserveStatus ? {} : { Status: { [status!]: { name: targetStatus } } }),
+      'Last touched by': touched === 'select' ? { select: { name: actor } } : richText(actor),
+    }
+    const desired: Record<string, unknown> = { Status: targetStatus, 'Last touched by': actor }
     if (input.worker.kind === 'firstmate') {
       const worker = input.worker
       const homes = await this.fleet(), home = homes.find(row => row.source.home === worker.fm_home)
@@ -421,7 +426,7 @@ export class WorkflowOperations {
       const value = old.includes(entry) ? old : `${old}${old ? '\n' : ''}${entry}`
       properties['Delegated To'] = richText(value); desired['Delegated To'] = value
     }
-    return { properties, desired }
+    return { properties, desired, preserveStatus, targetStatus }
   }
   private async perform(input: StartWorkInput, actor: string, receipt: WorkflowReceipt, progress?: StartProgress, jira?: JiraWork): Promise<StartWorkResult> {
     const readCard = () => jira ? jira.readCard(input.card_id) : this.reader.card(input.card_id, true)
@@ -449,16 +454,17 @@ export class WorkflowOperations {
       if (progress) {
         const { before, desired } = progress
         const worker = input.worker.kind === 'firstmate' ? { worker_links: desired[FIRST_MATE_TASKS] } : { external_workers: desired['Delegated To'] }
-        const staged = { ...before, ...worker, touched: desired['Last touched by'] }
-        if (!same(initial, before) && !same(initial, staged) && !same(initial, { ...staged, status: desired.Status })) {
+        const target = { ...before, ...worker, touched: desired['Last touched by'], status: desired.Status }
+        if (!(Object.keys(initial) as Array<keyof typeof initial>).every(field =>
+          same(initial[field], before[field]) || same(initial[field], target[field]))) {
           return result('not-saved', 'conflict', 'Relevant card properties changed after the earlier start attempt; read and retry', card)
         }
       } else if (input.expected && !same(input.expected, { owner: initial.owner, status: initial.status, worker_links: card.properties[FIRST_MATE_TASKS]?.value ?? null })) return result('not-saved', 'conflict', 'Owner, Status or worker links changed; read the card and retry', card)
       if (typeof initial.owner !== 'string' || !initial.owner.trim() || (!nativeJira && (!initial.area || typeof initial.area === 'string' && !initial.area.trim() || Array.isArray(initial.area) && !initial.area.length))) {
         return result('not-saved', 'required-fields', nativeJira ? 'Start work requires an existing Owner; Tin Star does not infer it' : 'Start work requires an existing Owner and Area; Tin Star does not infer them', card)
       }
-      const plan = await this.startPlan(card, input, actor)
-      await this.validateWaitState(card, plan.desired)
+      const plan = await this.startPlan(card, input, actor, true)
+      if (!plan.preserveStatus) await this.validateWaitState(card, plan.desired)
       const { properties } = plan
       desired = plan.desired
       if (progress && !same(progress.desired, desired)) return result('not-saved', 'conflict', 'The earlier start plan no longer matches; read the card and retry', card)
@@ -468,28 +474,50 @@ export class WorkflowOperations {
       const current = await readCard()
       checkAccess()
       if (!same(relevant(current, input.worker.kind, nativeJira), initial)) return result('not-saved', 'conflict', 'Relevant card properties changed during validation; read and retry', current)
-      if (fields.every(field => same(current.properties[field]?.value, desired[field]))) { confirm(current); await this.changed({ before: card, card: current, actor, operationId: input.operation_id, properties: {} }); return result('saved', 'already-saved', 'Start work already saved', current, fields) }
+      if (fields.every(field => same(current.properties[field]?.value, desired[field]))) {
+        confirm(current)
+        await this.changed({ before: card, card: current, actor, operationId: input.operation_id, properties: {} })
+        const message = plan.preserveStatus ? `Worker already attached; status remained ${plan.targetStatus}` : 'Start work already saved'
+        return result('saved', 'already-saved', message, current, fields)
+      }
       resume = jira ? progress ?? { before: initial, desired } : undefined
       attempted = true
       let saved: WorkCard
       if (card.source?.provider === 'jira') {
-        saved = await this.content.patchProperties(input.card_id, jira ? properties
-          : Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field])))) as WorkCard
+        const patch = jira ? properties : Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field])))
+        saved = await this.content.patchProperties(input.card_id, patch, undefined, plan.preserveStatus ? plan.targetStatus : undefined) as WorkCard
       } else {
         await this.content.patchProperties(input.card_id, Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field]))))
         saved = await readCard()
       }
       confirm(saved)
-      await this.changed({ before: card, card: saved, actor, operationId: input.operation_id, properties: Object.fromEntries(fields.filter(field => same(saved.properties[field]?.value, desired[field])).map(field => [field, desired[field]])) })
       const savedFields = fields.filter(field => same(saved.properties[field]?.value, desired[field]))
-      if (savedFields.length !== fields.length) receipt.start = resume
-      return savedFields.length === fields.length ? result('saved', 'saved', 'Start work saved and confirmed', saved, savedFields)
-        : result('partially-saved', 'readback-mismatch', 'Readback differs from the requested start; only listed fields are confirmed. Read the card and retry.', saved, savedFields)
+      const failure = nativeJira ? jira?.startFailure(saved) : undefined
+      const notSaved = failure && !failure.mayHaveMutated && !savedFields.length
+      if (!notSaved) await this.changed({ before: card, card: saved, actor, operationId: input.operation_id, properties: Object.fromEntries(savedFields.map(field => [field, desired[field]])) })
+      if (savedFields.length !== fields.length) {
+        if (!notSaved) receipt.start = resume
+        if (!nativeJira || !jira) return result('partially-saved', 'readback-mismatch', 'Readback differs from the requested start; only listed fields are confirmed. Read the card and retry.', saved, savedFields)
+        const missingFields = fields.filter(field => !savedFields.includes(field))
+        const details = missingFields.map(field => {
+          if (field === 'Status') {
+            const actual = String(saved.properties.Status?.value ?? 'unknown')
+            const status = actual === initial.status ? `Status remained ${actual}` : `Status is ${actual}`
+            return failure ? `${status} (${failure.reason})` : `${status} instead of ${String(desired.Status)}`
+          }
+          return `${field} was not confirmed in readback`
+        })
+        if (failure && !missingFields.includes('Status')) details.push(failure.reason)
+        const message = `${notSaved ? 'Start was not saved' : 'Partial start'}: ${details.join('; ')}. Only listed fields are confirmed. Read the card and retry.`
+        return result(notSaved ? 'not-saved' : 'partially-saved', notSaved ? failure.code ?? 'readback-mismatch' : 'readback-mismatch', message, saved, savedFields)
+      }
+      const savedMessage = plan.preserveStatus ? `Worker attached and confirmed; status remained ${plan.targetStatus}` : 'Start work saved and confirmed'
+      return result('saved', 'saved', savedMessage, saved, savedFields)
     } catch (error) {
       if (error instanceof CardLeaseError) throw error
       if (error instanceof NotionWriteError && error.status < 500) return result('not-saved', 'notion-rejected', `Notion rejected start work (HTTP ${error.status}); nothing confirmed saved`)
       if (error instanceof WorkflowError && !attempted) return result('not-saved', error.code, error.message)
-      if (error instanceof JiraWorkInputError && !attempted) return result('not-saved', 'invalid-work', error.message)
+      if (error instanceof JiraWorkInputError && (!attempted || !error.partial)) return result('not-saved', 'invalid-work', error.message)
       if (error instanceof JiraMappingError) return result('not-saved', 'jira-incompatible', error.message)
       if (error instanceof JiraWriteError && error.method !== 'GET' && error.status < 500 && !(jira && error.status === 408) && !error.partial) return result('not-saved', 'jira-rejected', `Jira rejected start work (HTTP ${error.status})`)
       if (input.card_id.startsWith('jira:') && attempted) {
