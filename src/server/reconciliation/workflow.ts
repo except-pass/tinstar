@@ -499,7 +499,8 @@ export class WorkflowOperations {
         const details = missingFields.map(field => {
           if (field === 'Status') {
             const actual = String(saved.properties.Status?.value ?? 'unknown')
-            return partialReason ? `Status remained ${actual} (${partialReason})` : `Status remained ${actual} instead of ${String(desired.Status)}`
+            const status = actual === initial.status ? `Status remained ${actual}` : `Status is ${actual}`
+            return partialReason ? `${status} (${partialReason})` : `${status} instead of ${String(desired.Status)}`
           }
           return `${field} was not confirmed in readback`
         })

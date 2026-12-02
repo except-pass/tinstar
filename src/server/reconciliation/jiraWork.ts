@@ -1355,15 +1355,22 @@ export class JiraWork extends JiraClient {
     const changes = issueProperties.filter(property => !matchesProperty(currentCard, property))
     let transitionId: string | null = null
     if (targetStatus && current.status !== targetStatus) {
-      const prerequisite = await this.prerequisite(current)
-      const state = {
-        ...current,
-        blocker: this.externalPresent(current) || (prerequisite ? prerequisite.state !== 'satisfied' : this.nativeBlockers(current).length > 0),
+      try {
+        const prerequisite = await this.prerequisite(current)
+        const state = {
+          ...current,
+          blocker: this.externalPresent(current) || (prerequisite ? prerequisite.state !== 'satisfied' : this.nativeBlockers(current).length > 0),
+        }
+        checkJiraTransition(state, { card_id: cardId, operation_id: 'start-work', verb: 'Start', evidence: 'Start work' })
+        const response = await this.request(`issue/${id}/transitions`)
+        transitionId = offeredTransition(response.transitions, 'Start', targetStatus)
+        if (!transitionId) throw new JiraMappingError('Jira does not offer the Start transition to In Progress')
+      } catch (error) {
+        if (changes.length || accessDenied(error) || error instanceof JiraWriteError && error.status === 404) throw error
+        const detail = error instanceof Error ? ` with ${error.message}` : ''
+        this.startPartialReasons.set(currentCard, `Start transition discovery failed${detail}`)
+        return currentCard
       }
-      checkJiraTransition(state, { card_id: cardId, operation_id: 'start-work', verb: 'Start', evidence: 'Start work' })
-      const response = await this.request(`issue/${id}/transitions`)
-      transitionId = offeredTransition(response.transitions, 'Start', targetStatus)
-      if (!transitionId) throw new JiraMappingError('Jira does not offer the Start transition to In Progress')
     }
     let mutated = false, dispatched = false
     let step = 'the worker property write'
@@ -1377,7 +1384,13 @@ export class JiraWork extends JiraClient {
       if (transitionId) {
         step = 'the project and worker checks before Start'
         const staged = changes.length ? await this.readCard(cardId, AbortSignal.timeout(12_000)) : currentCard
-        if (staged.properties.Status?.value !== current.status || !issueProperties.every(property => matchesProperty(staged, property))) return staged
+        const statusChanged = staged.properties.Status?.value !== current.status
+        if (statusChanged || !issueProperties.every(property => matchesProperty(staged, property))) {
+          this.startPartialReasons.set(staged, statusChanged
+            ? 'Tin Star withheld Start because Status changed during readback'
+            : 'Tin Star withheld Start because worker or attribution readback did not match')
+          return staged
+        }
         await this.checkProject(id)
         step = 'the Start transition'
         dispatched = true

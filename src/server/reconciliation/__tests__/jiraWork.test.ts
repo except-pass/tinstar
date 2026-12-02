@@ -364,11 +364,8 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
       const issuelinks = issueLinks(issue.id)
       const status = { ...issue.fields.status, name: statusName(issue.fields.status.name) }
       const requestedProperties = url.searchParams.get('properties')
-      const properties = requestedProperties === '*all'
-        ? issue.properties
-        : requestedProperties
-          ? Object.fromEntries(requestedProperties.split(',').flatMap(key => Object.hasOwn(issue.properties, key) ? [[key, issue.properties[key]]] : []))
-          : {}
+      const properties = Object.fromEntries((requestedProperties?.split(',') ?? [])
+        .flatMap(key => Object.hasOwn(issue.properties, key) ? [[key, issue.properties[key]]] : []))
       const result = response({ ...issue, properties, fields: { ...issue.fields, status, issuelinks } })
       return holdIssueRead?.(issue.id, result) ?? result
     }
@@ -4756,7 +4753,10 @@ it.each(['start-rejected', 'transition', 'start-unavailable', 'start-property-40
     return
   }
   if (failure === 'start-property-ignored') {
-    expect(staged).toMatchObject({ outcome: 'partially-saved', saved_fields: [], card: { properties: { Status: { value: 'Queued' } } } })
+    expect(staged).toMatchObject({
+      outcome: 'partially-saved', saved_fields: [], card: { properties: { Status: { value: 'Queued' } } },
+      message: expect.stringContaining('Status remained Queued (Tin Star withheld Start because worker or attribution readback did not match)'),
+    })
     expect(f.requests.slice(beforeStart).some(({ method, path }) => method === 'POST' && path.endsWith('/transitions'))).toBe(false)
     return
   }
@@ -4789,6 +4789,21 @@ it.each(['start-rejected', 'transition', 'start-unavailable', 'start-property-40
         { method: 'POST', path: expect.stringMatching(/\/transitions$/) },
       ])
       f.controls.refuseTransitionFor = ''
+      f.controls.transitionList = []
+      const beforeDiscovery = f.mutations().length
+      expect(await call('start_work', startInput)).toMatchObject({
+        ...partial,
+        message: expect.stringMatching(/Status remained Queued.*Start transition discovery.*does not offer the Start transition/),
+      })
+      f.controls.transitionList = undefined
+      f.search.deniedRead = `issue/${issueId}/transitions`
+      f.search.deniedReadStatus = 429
+      expect(await call('start_work', startInput)).toMatchObject({
+        ...partial,
+        message: expect.stringMatching(/Status remained Queued.*Start transition discovery.*HTTP 429/),
+      })
+      expect(f.mutations()).toHaveLength(beforeDiscovery)
+      f.search.deniedRead = ''
     }
   }
   expect(sources.leases.pendingWrites()).toEqual([])
