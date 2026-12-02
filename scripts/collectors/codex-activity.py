@@ -306,8 +306,6 @@ def atomic_write(output, snapshot):
             os.unlink(temporary)
 
 
-# Large homes can take close to a minute to snapshot; the service bounds the
-# whole run, and homes run in parallel so the slowest home sets the total.
 DEFAULT_SNAPSHOT_TIMEOUT = 45
 
 
