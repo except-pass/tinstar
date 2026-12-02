@@ -96,7 +96,6 @@ export class ReconciliationSources {
   private ownerHistoryCursor?: string
   private supplementalOwnerHistoryCursor?: string
   private ownerHistories = new Map<string, CardContextRead>()
-  private nativeContext?: CardContextReader
   private search = new SearchDocumentCollector((id, revision) => this.context.get(id, revision))
   // Owner-authorized PR evidence must never enter an anonymous display response.
   private queueDisplays = new Map<boolean, { value?: ReturnType<typeof buildQueue>; pending?: Promise<void>; until: number; again: boolean; failed?: boolean }>()
@@ -116,7 +115,6 @@ export class ReconciliationSources {
     this.proposalSource = new ProposalSource(this.askStore, async id => [...await content.notes(id), ...await content.sections(id)])
     this.workflow = new WorkflowOperations(this.workReader, () => this.fleetSnapshot(true), receiptRoot, this.proposalSource, this.jiraWork)
     this.context = new CardContextReader(config.notion, this.notionApi.backgroundFetch, this.workReader.jira)
-    if (this.jiraWork) this.nativeContext = new CardContextReader(undefined, this.notionApi.backgroundFetch, undefined, this.jiraWork)
     const decisionScope = config.notion?.dataSourceId.replace(/-/g, '').toLowerCase() ?? 'configured-board'
     this.decisionPackets = new DecisionPackets(this.leases, decisionScope)
     this.preparation = new DecisionPreparation(this.decisionPackets, {
@@ -383,17 +381,6 @@ export class ReconciliationSources {
     const context = await this.context.details(id, false, this.notionApi.parallelFetch)
     const answerSources = await this.context.retractionAnswerSources(context)
     return { ...workReadback({ ...context, ...(answerSources ? { answerSources } : {}) }), lease: this.leases.status(id) }
-  }
-
-  async nativeCardContext(id: string, scope: WorkScope) {
-    if (!this.jiraWork?.owns(id) || !this.nativeContext) return { outcome: 'unknown-id' }
-    const revision = this.jiraWork.accessRevision, evictionRevision = this.jiraWork.issueEvictionRevision
-    const { cards, coverage } = reconcileScene(await this.snapshot(false, scope, false, true))
-    const card = cards.find(candidate => candidate.id === id)
-    if (!card) return { outcome: 'unknown-id' }
-    const context = await this.nativeContext.details(id, true)
-    if (revision !== this.jiraWork.accessRevision || this.jiraWork.issueEvictedSince(id, evictionRevision)) return { outcome: 'unknown-id' }
-    return jiraWorkReadback({ card, lease: this.leases.status(id), context, freshness: coverage.intentions })
   }
 
   /** The full board can be incomplete without silencing the independent

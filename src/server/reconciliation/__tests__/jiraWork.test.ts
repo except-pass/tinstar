@@ -469,6 +469,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       Object.assign(issue.fields, body.fields)
       // Jira applies properties on issue edits and ignores them on transitions.
       if (!part) for (const property of body.properties ?? []) issue.properties[property.key] = property.value
+      if (!part && search.rateLimit === 'start-property-response-lost') {
+        sourceWriteDispatched()
+        throw new DOMException('Property write response timed out', 'TimeoutError')
+      }
       const created = jiraNow()
       for (const comment of body.update?.comment ?? []) {
         if (!controls.omitComment) {
@@ -2031,7 +2035,7 @@ it('publishes Jira IDs supported by each workflow handler in Jira work mode', as
     expect(validate({ ...args, card_id: notion })).toBe(false)
   }
   const context = ajv.compile(tools.find(tool => tool.name === 'get_card_context')!.inputSchema)
-  expect(context({ scene_id: cloudId, card_id: jira })).toBe(true)
+  expect(context({ scene_id: cloudId, card_id: jira })).toBe(false)
   expect(context({ scene_id: cloudId, card_id: pilot })).toBe(true)
   expect(context({ scene_id: cloudId, card_id: notion })).toBe(false)
   const start = ajv.compile(tools.find(tool => tool.name === 'start_work')!.inputSchema)
@@ -4642,7 +4646,7 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
   expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
 })
 
-it.each(['start-unavailable', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout'])('attaches native and external workers via start_work after %s', async failure => {
+it.each(['start-unavailable', 'start-property-response-lost', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout'])('attaches native and external workers via start_work after %s', async failure => {
   const f = await fixture()
   const home = '/fixture/work-crew'
   const snapshotFile = join(f.root, 'work-crew-snapshot.json')
@@ -4705,28 +4709,19 @@ it.each(['start-unavailable', 'start-project-check:503', 'start-project-check:42
   expect(report.homes[0].tiers['already confirmed']).toMatchObject([{ task_id: task, cardIds: [queuedId] }])
   const ui = new ReconciliationMcp(sources, f.root)
   const sceneId = ui.sessions.register({ arrangement: 'initiative', revision: 0, selection: null, collapsed: [], exceptionsOnly: false, roadmapExpanded: false, flash: null, assistantChangedView: false }).scene_id
-  const contextClient = new Client({ name: 'context-check', version: '1' })
-  clients.push(contextClient)
+  const sceneClient = new Client({ name: 'scene-check', version: '1' })
+  clients.push(sceneClient)
   const [remote, local] = InMemoryTransport.createLinkedPair()
   await ui.createServer('Fixture agent').connect(local)
-  await contextClient.connect(remote)
+  await sceneClient.connect(remote)
   const issue = f.issues.get(started.card.source.itemId)!
-  issue.fields.description.content.push({ type: 'codeBlock', content: [{ type: 'text', text: 'Omitted code' }] })
-  const contextReadStart = f.requests.length
-  const cardContext = JSON.parse(((await contextClient.callTool({ name: 'get_card_context', arguments: { scene_id: sceneId, card_id: queuedId } })).content as Array<{ text: string }>)[0]!.text)
-  expect(cardContext).toMatchObject({ context: { outcome: 'available', blocks: [{ text: 'Execute the configured work card.' }] } })
-
-  expect(f.requests.slice(contextReadStart)).toContainEqual(expect.objectContaining({ path: `issue/${issue.id}`, fields: 'project,description' }))
-  expect(cardContext.context.blocks).toHaveLength(1)
   await expect(sources.currentCard(queuedId)).rejects.toThrow()
   f.search.deniedRead = `issue/${issue.id}`
   f.search.deniedReadStatus = 404
-  const evicted = await contextClient.callTool({ name: 'get_card_context', arguments: { scene_id: sceneId, card_id: queuedId } })
-  expect(JSON.parse((evicted.content as Array<{ text: string }>)[0]!.text)).toEqual({ outcome: 'unknown-id' })
   expect(await call('start_work', startInput)).toMatchObject({ outcome: 'not-saved', code: 'source-unavailable' })
   f.search.deniedRead = ''
 
-  const legacyScene = await contextClient.callTool({ name: 'get_scene', arguments: { scene_id: sceneId } })
+  const legacyScene = await sceneClient.callTool({ name: 'get_scene', arguments: { scene_id: sceneId } })
   expect(JSON.stringify(legacyScene.content)).not.toContain(queuedId)
   const createIssue = async (operation_id: string, description: string, owner?: string) => {
     const { card } = await call('create_work', { operation_id, name: description, description, owner })
@@ -4777,17 +4772,6 @@ it.each(['start-unavailable', 'start-project-check:503', 'start-project-check:42
   const found = (await call('search_work', { statuses: ['In Progress'], refresh: true })).records.find((row: any) => row.card.id === externalId)
   expect(found.external_workers).toMatchObject([{ run_id: 'run-42', freshness: 'current-report' }])
   expect(JSON.stringify(found)).not.toContain(marker)
-  expect(await call('update_work', { kind: 'jira_edit', card_id: externalId, operation_id: 'note-worker-run',
-    note: `Worker reference ${reference}` })).toMatchObject({ outcome: 'saved' })
-  const note = externalIssue.comments.at(-1)!
-  note.author = { accountId: 'fixture-comment-account' }
-  note.body.content.push({ type: 'codeBlock', content: [{ type: 'text', text: 'Omitted comment code' }] })
-  const externalContext = await contextClient.callTool({ name: 'get_card_context', arguments: { scene_id: sceneId, card_id: externalId } })
-  expect(JSON.stringify(externalContext.content)).toContain('Run the job at')
-  expect(JSON.stringify(externalContext.content)).toContain('Worker reference')
-  expect(JSON.stringify(externalContext.content)).not.toContain(marker)
-  expect(JSON.stringify(externalContext.content)).not.toContain('fixture-comment-account')
-  expect(JSON.stringify(externalContext.content)).not.toContain('Omitted comment code')
   externalIssue.properties[delegation] = { type: 'rich_text', value: [] }
   expect(await call('start_work', {
     card_id: externalId, operation_id: 'refuse-unreadable-delegation',

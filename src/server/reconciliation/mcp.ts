@@ -83,7 +83,6 @@ export interface PresentationReaders {
   submitHandoff?(input: SubmitHandoffInput, actor: string): Promise<unknown>
   scene(force?: boolean, scope?: { history?: boolean }): Promise<FloorScene>
   card(id: string): Promise<unknown>
-  nativeCardContext?(id: string, scope: { history?: boolean }): Promise<unknown>
   queue(): Promise<QueueRead>
   workerLinkReport(): Promise<WorkerLinkReport>
 }
@@ -341,11 +340,8 @@ export class ReconciliationMcp {
       const claims = evidence ? [...scene.claims, ...scene.claimHistory].filter(c => target.kind === 'card' ? c.cardId === target.id : target.kind === 'execution' ? c.executionId === target.id : c.id === target.id) : undefined
       return result({ outcome: record ? 'available' : 'unknown-id', record, ...(target.kind === 'card' ? { lease: this.leases.status(target.id) } : {}), evidence: claims, freshness: scene.coverage })
     })
-    catalog.registerTool('get_card_context', { description: 'Read a card from the authorized configured board, including bounded prose, properties, coverage and omissions. No code/transcripts or credentials. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: { scene_id: z.string().uuid(), card_id: jira ? sharedCardId.or(nativeCardId) : sharedCardId, lease_token: leaseTokenSchema }, annotations: readAnnotations }, async ({ scene_id, card_id }) => {
+    catalog.registerTool('get_card_context', { description: 'Read a card from the authorized configured board, including bounded prose, properties, coverage and omissions. No code/transcripts or credentials. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: { scene_id: z.string().uuid(), card_id: sharedCardId, lease_token: leaseTokenSchema }, annotations: readAnnotations }, async ({ scene_id, card_id }) => {
       if (this.sessions.read(scene_id).outcome === 'unknown-id') return result({ outcome: 'unknown-id' })
-      if (jira && nativeCardId.safeParse(card_id).success) {
-        return result(await this.readers.nativeCardContext?.(card_id, this.windowScope(scene_id)) ?? { outcome: 'unknown-id' })
-      }
       const scene = await this.sceneForWindow(scene_id), card = scene.cards.find(c => c.id === card_id)
       return result(card ? { card, lease: this.leases.status(card_id), context: await this.readers.card(card_id), freshness: scene.coverage.intentions } : { outcome: 'unknown-id' })
     })

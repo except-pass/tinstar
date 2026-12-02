@@ -47,12 +47,6 @@ const readCardWorkerLinks = (raw: Record<string, any>): { value: string; workerL
     workerLinks: readWorkerLinks({ type: 'rich_text', rich_text: text ? (text.match(/[\s\S]{1,2000}/g) ?? []).map(plain_text => ({ plain_text })) : [] }),
   }
 }
-const proseDocument = (value: unknown): unknown => {
-  const node = record(value)
-  if (node.type === 'codeBlock') return null
-  if (!Array.isArray(node.content)) return value
-  return { ...node, content: node.content.map(proseDocument).filter(child => child !== null) }
-}
 const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 const accessDenied = (error: unknown) => error instanceof JiraWriteError && (error.status === 401 || error.status === 403)
 const nonempty = (value: unknown): value is string => typeof value === 'string' && !!value.trim()
@@ -748,15 +742,14 @@ export class JiraWork extends JiraClient {
     return { operation_id, queued_at: change?.occurredAt == null ? queued_at : new Date(change.occurredAt).toISOString(), predecessor_key, link_id }
   }
 
-  private async notes(issueId: string, startAt = 0, signal?: AbortSignal, proseOnly = false) {
+  private async notes(issueId: string, startAt = 0, signal?: AbortSignal) {
     await this.checkProject(issueId, signal)
     const body = await this.request(`issue/${issueId}/comment?startAt=${startAt}&maxResults=50&orderBy=-created`, 'GET', undefined, signal)
     if (!Array.isArray(body.comments) || !Number.isSafeInteger(body.total) || body.total < 0 || body.startAt !== startAt ||
       body.comments.length > body.total - startAt || !body.comments.length && startAt < body.total) throw new Error('Incomplete Jira comment readback')
     await this.checkProject(issueId, signal)
-    const render = (value: unknown) => proseOnly ? text(proseDocument(value), 'omit') : text(value)
     return { comments: body.comments.map((comment: Record<string, any>) => ({
-      id: comment.id, body: comment.visibility == null ? render(comment.body) : undefined, created_at: comment.created, updated_at: comment.updated, author_id: comment.author?.accountId,
+      id: comment.id, body: comment.visibility == null ? text(comment.body) : undefined, created_at: comment.created, updated_at: comment.updated, author_id: comment.author?.accountId,
     })), total: body.total as number }
   }
 
@@ -1323,31 +1316,6 @@ export class JiraWork extends JiraClient {
     this.recordConfirmedCard(card, evictionRevision)
   }
 
-  async readCardSections(cardId: string, signal?: AbortSignal): Promise<JiraSection[]> {
-    const id = this.id(cardId)
-    await this.checkProject(id, signal)
-    const issue = await this.readExactIssue(id, 'project,description', signal)
-    if (this.evictIfProjectMoved(id, issue) || issue.id !== id || issue.fields?.project?.id !== this.config.projectId) {
-      throw new JiraWorkInputError('Ticket is outside the configured Jira project')
-    }
-    const doc = record(proseDocument(issue.fields?.description))
-    return (Array.isArray(doc.content) ? doc.content : []).slice(0, 100).flatMap((node, index) => {
-      const text = adfText(node, 'omit').slice(0, 2000)
-      return text ? [{ id: `${cardId}:description:${index}`, type: record(node).type === 'heading' ? 'heading_2' : 'paragraph', text }] : []
-    })
-  }
-
-  async readCardNotes(cardId: string, signal?: AbortSignal) {
-    const id = this.id(cardId)
-    const comments: Array<{ id: string; text: string; createdAt?: string }> = []
-    for await (const comment of this.recentNotes(id, signal ?? AbortSignal.timeout(12_000), true)) {
-      if (comment.body?.trim()) {
-        comments.push({ id: String(comment.id), text: comment.body, createdAt: comment.created_at })
-      }
-    }
-    return comments
-  }
-
   async patchCardProperties(cardId: string, properties: Record<string, unknown>): Promise<WorkCard> {
     const id = this.id(cardId)
     const issueProperties: Array<{ key: string; value: { type: 'rich_text'; value: string } }> = []
@@ -1403,12 +1371,12 @@ export class JiraWork extends JiraClient {
         const propertiesMatch = issueProperties.every(({ key, value }) =>
           Object.values(saved?.properties ?? {}).some(property => property.id === key && !property.hasMore && property.value === value.value))
         const status = saved?.properties.Status?.value
-        const transientCheck = error instanceof JiraWriteError
+        const transientFailure = error instanceof JiraWriteError
           ? error.status === 408 || error.status === 429 || error.status >= 500
           : !(error instanceof JiraWorkInputError)
         const staged = transitionId && status === current.status && (transitionDispatched
           ? error instanceof JiraWriteError && error.method === 'POST' && error.status === 503
-          : mutated && transientCheck)
+          : transientFailure)
         if (saved && propertiesMatch && (!targetStatus || status === targetStatus || staged)) return saved
       }
       if (error instanceof JiraWriteError) error.partial = mutated
@@ -1827,12 +1795,12 @@ export class JiraWork extends JiraClient {
       : { current: latest?.head, heads, comment: latest?.comment }
   }
 
-  private async *recentNotes(id: string, signal: AbortSignal, proseOnly = false) {
+  private async *recentNotes(id: string, signal: AbortSignal) {
     let offset = 0
     let boundary: Awaited<ReturnType<JiraWork['notes']>>['comments'][number] | undefined
     let expectedTotal: number | undefined
     for (let page = 0; page < 5; page++) {
-      const { comments, total } = await this.notes(id, offset, signal, proseOnly)
+      const { comments, total } = await this.notes(id, offset, signal)
       if (expectedTotal !== undefined && (expectedTotal !== total || !isDeepStrictEqual(comments[0], boundary))) {
         throw new Error('Jira comments shifted between pages')
       }
