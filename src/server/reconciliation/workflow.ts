@@ -490,21 +490,25 @@ export class WorkflowOperations {
         saved = await readCard()
       }
       confirm(saved)
-      await this.changed({ before: card, card: saved, actor, operationId: input.operation_id, properties: Object.fromEntries(fields.filter(field => same(saved.properties[field]?.value, desired[field])).map(field => [field, desired[field]])) })
       const savedFields = fields.filter(field => same(saved.properties[field]?.value, desired[field]))
+      const failure = nativeJira ? jira?.startFailure(saved) : undefined
+      const notSaved = failure && !failure.mayHaveMutated && !savedFields.length
+      if (!notSaved) await this.changed({ before: card, card: saved, actor, operationId: input.operation_id, properties: Object.fromEntries(savedFields.map(field => [field, desired[field]])) })
       if (savedFields.length !== fields.length) {
-        receipt.start = resume
+        if (!notSaved) receipt.start = resume
+        if (!nativeJira || !jira) return result('partially-saved', 'readback-mismatch', 'Readback differs from the requested start; only listed fields are confirmed. Read the card and retry.', saved, savedFields)
         const missingFields = fields.filter(field => !savedFields.includes(field))
-        const partialReason = jira?.startPartialReason(saved)
         const details = missingFields.map(field => {
           if (field === 'Status') {
             const actual = String(saved.properties.Status?.value ?? 'unknown')
             const status = actual === initial.status ? `Status remained ${actual}` : `Status is ${actual}`
-            return partialReason ? `${status} (${partialReason})` : `${status} instead of ${String(desired.Status)}`
+            return failure ? `${status} (${failure.reason})` : `${status} instead of ${String(desired.Status)}`
           }
           return `${field} was not confirmed in readback`
         })
-        return result('partially-saved', 'readback-mismatch', `Partial start: ${details.join('; ')}. Only listed fields are confirmed. Read the card and retry.`, saved, savedFields)
+        if (failure && !missingFields.includes('Status')) details.push(failure.reason)
+        const message = `${notSaved ? 'Start was not saved' : 'Partial start'}: ${details.join('; ')}. Only listed fields are confirmed. Read the card and retry.`
+        return result(notSaved ? 'not-saved' : 'partially-saved', notSaved ? failure.code ?? 'readback-mismatch' : 'readback-mismatch', message, saved, savedFields)
       }
       const savedMessage = plan.preserveStatus ? `Worker attached and confirmed; status remained ${plan.targetStatus}` : 'Start work saved and confirmed'
       return result('saved', 'saved', savedMessage, saved, savedFields)
