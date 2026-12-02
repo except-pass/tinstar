@@ -434,7 +434,7 @@ export class ReconciliationSources {
     const { intentions } = snapshot
     const scene = this.reconciler.project(snapshot)
     const resultIds = new Set(intentions.data?.cards.map(card => card.id))
-    const searchScene = snapshot.declarationIntentions ? { ...scene,
+    const searchScene = 'declarationIntentions' in snapshot && snapshot.declarationIntentions ? { ...scene,
       cards: scene.cards.filter(card => resultIds.has(card.id)),
       claims: scene.claims.filter(claim => resultIds.has(claim.cardId)),
     } : scene

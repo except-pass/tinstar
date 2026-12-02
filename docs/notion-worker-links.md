@@ -85,7 +85,7 @@ in card-to-worker matching or candidate detection.
 | Observed executing worker without a declaration + positive Notion-origin evidence | Investigation candidate (`untracked-worker`) only with complete fresh sources and readable declarations; never automatically assigned. |
 | Independent/ad hoc worker without a declaration | No invented association; [spawn card exceptions](#spawn-card-and-backlog-closure-exceptions) apply separately. |
 | Declared task absent from a complete fresh home | Unverified declared relationship with an investigation diagnostic; never switch to a similarly named worker. |
-| Same worker on two primary cards, multiple observed attempts with the same ID, or different spawn evidence | Conflicting claims; request First Mate investigation. Hidden/Done cards still participate in duplicate detection. |
+| Same worker on two current primary cards, multiple observed attempts with the same ID, or different spawn evidence for a current declaration | Conflicting claims; request First Mate investigation. Display filters do not remove current cards from duplicate detection. |
 | Done/archived card or changed Owner with a declared relationship | Historical claim retained. Card status/ownership alone is not an identity conflict. Operational expectations are evaluated separately. |
 | Notion missing, inaccessible, stale, expired or incomplete card pagination | Unknown/last-known; no confirmation or absence-based mismatch claims. Declaration availability follows the [property format rules](#property-format). |
 | Legacy `work_item`, `notion_page_id`, URL, or equal-title hint | Candidate/corroboration only; cannot create a confirmed assignment. |
@@ -193,10 +193,13 @@ existing token; it does not create one. Keep tokens and report artifacts private
 An unavailable source is a successful report containing unknown coverage; a CLI
 transport/authentication/configuration argument failure exits nonzero.
 
-The report reads configured fleet snapshots and the Notion board in parallel.
-When native [TSW Jira work mode](features/jira-work.md#private-server-configuration)
-is configured, it waits for the fleet snapshots before looking up their declared
-TSW targets by exact key.
+The report reads configured fleet snapshots and the configured work sources in
+parallel. A native Jira card's First Mate Tasks declaration can enter
+`already confirmed` when fresh, complete Jira and home observations match the
+exact operational worker identity. In native
+[TSW Jira work mode](features/jira-work.md#private-server-configuration), the
+report also looks up fleet dispatch targets by exact key after reading the
+fleet snapshots.
 The synthetic Jira pilot is excluded. A matching issue in the open-work scope
 with fresh, complete Jira and home observations and an exact operational worker
 identity can enter `already confirmed`. Resolved targets use the canonical Jira

@@ -149,8 +149,8 @@ For clients that inspect only root properties, the root exposes the
 is configured, the root `next_check_in` also accepts the formats published by the
 registered branches. In Jira work mode, `get_work`, `jira_edit`,
 `get_card_context`, and `start_work` support configured-project card IDs.
-For external workers, the nested `worker.card_id` must match the
-`start_work` target. Shared `update_work` branches, exact prepared claims,
+See [Start work in Jira](jira-work.md#start-work-in-jira) for worker
+attachment. Shared `update_work` branches, exact prepared claims,
 and `not_for_me` use [Jira pilot IDs](jira-adapter.md#field-mapping).
 Use `transition_work` for Jira status changes and `next_decision` /
 `answer_decision` for native Jira decision review. See the
@@ -288,7 +288,7 @@ The table describes the standard catalog. See [Tin Star work tools for mates](#t
 | `list_ui_sessions` | Window IDs and six-character codes, owner designation, surface/route/title, visibility/focus, selection, commit timestamp, source timestamp, last heartbeat and revision; no browser session secrets |
 | `get_scene(scene_id? / session_code?)` | Last browser-applied presentation, rendered-scene timestamp/read-failure status, current server freshness/coverage, counts, semantic card/actor/claim indexes, legacy arrangements and shared organizer groups |
 | `read_record(scene_id, target, evidence?)` | Actor/execution, manager, task/card, claim, group or root; optional bounded claim evidence and source freshness |
-| `get_card_context(scene_id, card_id)` | Authorized board card properties plus bounded source prose, with explicit availability/omissions |
+| `get_card_context(scene_id, card_id)` | Authorized board card properties plus bounded source prose, with explicit availability and omissions. Native Jira returns Description prose and recent visible comments for cards in the scene's board scope. Use `get_work` with `implementation_contract` for verified attachment chunks. |
 | `get_queue(scene_id)` | Ordered readiness, exact per-source identities/readiness and response anchors, or `queue-source-unavailable`; see [queue reconciliation effects](workflow.md#first-mate-decision-reconciliation) |
 | `get_worker_link_report()` | Read-only [worker-link backfill report](../notion-worker-links.md#slice-b-backfill-and-deterministic-mismatch-report); no open window or `scene_id` required |
 | `list_prs(offset?, limit?)` | Shared PR Operations open inventory, captured heads, card links and coverage; requires a verified owner binding |

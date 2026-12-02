@@ -107,6 +107,10 @@ eligible initiative.
 
 ## Start contract and enforced rules
 
+For native Jira cards, see [Start work in Jira](jira-work.md#start-work-in-jira).
+The shared workflow requirements and provider behavior below apply to Notion
+and the synthetic Jira pilot.
+
 `start_work({card_id, operation_id, worker, expected?})` requires an existing
 Owner and Area. `expected`, when supplied, contains `owner`, `status` and
 `worker_links` from the prior read. Relevant fields are checked again before PATCH;

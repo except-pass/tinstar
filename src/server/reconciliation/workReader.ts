@@ -98,7 +98,7 @@ export class WorkReader {
     const fullReadback = fullJira && current(fullJira)
     const withDispatch = (read: Observation<WorkData>): Observation<WorkData> => {
       const cards = new Map([...(read.data?.cards ?? []), ...(jiraDispatch?.data?.cards ?? [])].map(card => [card.id, card]))
-      const data = read.data ?? jiraDispatch?.data
+      const data = read.data ?? jiraDispatch?.data ?? null
       return { ...read, data: data && { ...data, cards: [...cards.values()] } }
     }
     const legacy = this.config || includePilot && this.jira ? board : null
