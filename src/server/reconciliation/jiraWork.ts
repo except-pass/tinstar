@@ -182,6 +182,7 @@ export class JiraWork extends JiraClient {
   private readonly site: string
   readonly cardIdSchema: z.ZodType<string>
   private readonly blockerErrors = new WeakMap<WorkCard, string>()
+  private readonly startPartialReasons = new WeakMap<WorkCard, string>()
   private readonly confirmed = new Map<string, { card: WorkCard; until: number }>()
   accessRevision = 0
   issueEvictionRevision = 0
@@ -394,6 +395,8 @@ export class JiraWork extends JiraClient {
 
   blockerError(card: WorkCard) { return this.blockerErrors.get(card) }
 
+  startPartialReason(card: WorkCard) { return this.startPartialReasons.get(card) }
+
   private hasIndexedPrerequisite(row: Record<string, any>) {
     return Array.isArray(row.fields?.issuelinks) && row.fields.issuelinks.some((link: Record<string, any>) =>
       link.type?.id === this.config.blocksLinkTypeId && link.inwardIssue)
@@ -592,7 +595,9 @@ export class JiraWork extends JiraClient {
     request = this.observationRequest, properties, evictionRecheck = false,
   }: { request?: JiraWork['request']; properties?: string; evictionRecheck?: boolean } = {}) {
     try {
-      return await request(`issue/${id}?fields=${fields}${properties ? `&properties=${properties}` : ''}`, 'GET', undefined, signal, undefined, undefined, evictionRecheck)
+      // Property keys use percent-encoding; request *all on issue GET so Jira
+      // does not miss keys after query-parameter URL decoding.
+      return await request(`issue/${id}?fields=${fields}${properties ? '&properties=*all' : ''}`, 'GET', undefined, signal, undefined, undefined, evictionRecheck)
     } catch (error) {
       // Follow-on evidence reads use the base request and leave observations intact on failure.
       if (request === this.observationRequest && error instanceof JiraWriteError && error.status === 404) {
@@ -1387,11 +1392,19 @@ export class JiraWork extends JiraClient {
         const propertiesMatch = saved && issueProperties.every(property => matchesProperty(saved, property))
         const status = saved?.properties.Status?.value
         const staged = transitionId && status === current.status && (transitionDispatched
-          ? error instanceof JiraWriteError && error.method === 'POST' && error.status === 503
+          ? error instanceof JiraWriteError && error.method === 'POST' &&
+            (error.status === 503 || mutated && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429)
           : transient(error))
-        if (saved && propertiesMatch && (!targetStatus || status === targetStatus || staged)) return saved
+        if (saved && propertiesMatch && (!targetStatus || status === targetStatus || staged)) {
+          if (targetStatus && status !== targetStatus) {
+            const detail = error instanceof JiraWriteError ? `Jira returned HTTP ${error.status} on Start transition`
+              : error instanceof Error ? error.message : 'Start transition was not applied'
+            this.startPartialReasons.set(saved, detail)
+          }
+          return saved
+        }
       }
-      if (error instanceof JiraWriteError) error.partial = mutated
+      if (error instanceof JiraWriteError || error instanceof JiraWorkInputError) error.partial = mutated
       throw error
     }
   }

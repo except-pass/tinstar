@@ -128,7 +128,9 @@ export type JiraTransition = z.infer<typeof jiraTransitionSchema>
 export type JiraLink = z.infer<typeof jiraLinkSchema>
 export type AnswerDecisionToolInput = z.infer<typeof answerDecisionToolSchema>
 export type ReturnToMateInput = z.infer<typeof returnToMateSchema>
-export class JiraWorkInputError extends Error {}
+export class JiraWorkInputError extends Error {
+  partial?: boolean
+}
 
 const answeredState = 'Answered(?:(?:\\s|:|-|,|\\()[^\\]\\n]*)?'
 const header = new RegExp(`^(D[1-9]\\d*) \\[(Open|${answeredState})\\]: (.*)$`)
