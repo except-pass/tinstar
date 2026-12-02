@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { notionObservation, NOTION_QUERY_PAGE_LIMIT } from '../notion'
 import { ReconciliationSources } from '..'
 import { CheckInWatchdog, checkInDecisions } from '../checkInWatchdog'
+import { WorkReader } from '../workReader'
+import { NotionApi } from '../notionApi'
 
 const dataSourceId = 'a'.repeat(32)
 const id = (n: number) => n.toString(16).padStart(32, '0')
@@ -57,6 +59,34 @@ it('keeps a board over the new bound explicitly partial', async () => {
   expect(result).toMatchObject({ status: 'partial', coverage: 'partial', data: { hasMore: true } })
   expect(result.data!.cards).toHaveLength(NOTION_QUERY_PAGE_LIMIT * 100)
   expect(f.calls).toHaveLength(NOTION_QUERY_PAGE_LIMIT)
+})
+
+it('keeps partial Notion relation matches tied to the revision returned by the query', async () => {
+  const row = page(1)
+  const filter = { initiative: id(2), epic: id(3) }
+  const relation = { type: 'relation', relation: [{ id: id(4) }], has_more: true }
+  Object.assign(row.properties, { Initiative: relation, Epic: relation })
+  const fetcher: typeof fetch = async (_url, init) => {
+    if (!init?.body) {
+      const source = schema()
+      Object.assign(source.properties, { Initiative: { type: 'relation' }, Epic: { type: 'relation' } })
+      return response(source)
+    }
+    const request = JSON.parse(String(init.body))
+    return response({ results: request.start_cursor ? [] : [row], has_more: true,
+      next_cursor: String(Number(request.start_cursor ?? 0) + 1) })
+  }
+  const notion = { token: 'fixture-token', dataSourceId }
+  const sources = new ReconciliationSources({ fleet: [], notion, warnings: [] }, fetcher)
+  expect((await sources.searchWork(filter)).records).toHaveLength(1)
+  const reader = new WorkReader(notion, new NotionApi(fetcher, 0))
+  const observed = await reader.query(filter)
+  expect(observed).toMatchObject({ coverage: 'partial', data: { scopedRelationRevisions: { [row.id]: row.last_edited_time } } })
+  const replacement = { ...observed.data!.cards[0]!, last_edited_time: new Date(Date.parse(row.last_edited_time) + 1000).toISOString() }
+  reader.confirm(replacement)
+  const cached = await reader.query(filter)
+  expect(cached.data?.cards[0]?.last_edited_time).toBe(replacement.last_edited_time)
+  expect(cached.data?.scopedRelationRevisions?.[row.id]).toBe(row.last_edited_time)
 })
 
 it.each(['select', 'status'])('keeps operational and check-in reads scoped independently of history size (%s)', async statusType => {

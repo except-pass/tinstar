@@ -434,8 +434,9 @@ export class ReconciliationSources {
     const { intentions } = snapshot
     const scene = this.reconciler.project(snapshot)
     const broader = 'declarationIntentions' in snapshot && snapshot.declarationIntentions
+    const verifyScope = broader || !!(scope.initiative || scope.epic)
     const scopedRows = new Map(intentions.data?.cards.map(card => [card.id, card]))
-    const scopedCards = broader ? scene.cards.filter(({ id, source }) => {
+    const scopedCards = verifyScope ? scene.cards.filter(({ id, source }) => {
       const provider = source.source?.synthetic === false ? 'jira' : source.source ? 'jira-pilot' : 'notion'
       const observation = intentions.sources?.find(read => read.source === provider)
       const complete = observation?.status === 'fresh' && observation.coverage === 'complete' && !observation.hasMore &&
@@ -443,11 +444,11 @@ export class ReconciliationSources {
       const scopedRow = scopedRows.get(id)
       if (complete && !scopedRow) return false
       const matches = scopeMatches(source, scope)
-      return matches === true || matches === undefined && provider === 'notion' && complete &&
-        scopedRow?.last_edited_time === source.last_edited_time
+      return matches === true || matches === undefined && provider === 'notion' &&
+        intentions.data?.scopedRelationRevisions?.[id] === source.last_edited_time
     }) : scene.cards
     const resultIds = new Set(scopedCards.map(card => card.id))
-    const searchScene = broader ? { ...scene,
+    const searchScene = verifyScope ? { ...scene,
       cards: scopedCards,
       claims: scene.claims.filter(claim => resultIds.has(claim.cardId)),
     } : scene
