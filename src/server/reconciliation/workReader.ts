@@ -96,15 +96,22 @@ export class WorkReader {
     const jiraDispatch = exact && current(exact)
     const boardReadback = current(jira)
     const fullReadback = fullJira && current(fullJira)
-    const withDispatch = (read: Observation<WorkData>): Observation<WorkData> => {
-      const cards = new Map([...(read.data?.cards ?? []), ...(jiraDispatch?.data?.cards ?? [])].map(card => [card.id, card]))
-      const data = read.data ?? jiraDispatch?.data ?? null
-      return { ...read, data: data && { ...data, cards: [...cards.values()] } }
+    const latest = new Map<string, WorkCard>()
+    for (const read of [fullReadback, boardReadback, jiraDispatch]) {
+      for (const card of read?.data?.cards ?? []) {
+        const previous = latest.get(card.id)
+        if (!previous || !(Date.parse(previous.last_edited_time) > Date.parse(card.last_edited_time))) latest.set(card.id, card)
+      }
     }
+    const withLatest = (read: Observation<WorkData>, cards: WorkCard[]): Observation<WorkData> => {
+      const data = read.data ?? jiraDispatch?.data ?? null
+      return { ...read, data: data && { ...data, cards } }
+    }
+    const scopedIds = new Set([...(boardReadback.data?.cards ?? []), ...(jiraDispatch?.data?.cards ?? [])].map(card => card.id))
     const legacy = this.config || includePilot && this.jira ? board : null
-    const intentions = this.combine(scope, legacy, withDispatch(boardReadback))
+    const intentions = this.combine(scope, legacy, withLatest(boardReadback, [...latest.values()].filter(card => scopedIds.has(card.id))))
     if (!broaderDeclarations) return { intentions, jiraDispatch, declarationIntentions: undefined }
-    const census = this.combine({}, fullBoard ?? legacy, withDispatch(fullReadback ?? boardReadback))
+    const census = this.combine({}, fullBoard ?? legacy, withLatest(fullReadback ?? boardReadback, [...latest.values()]))
     const data = census.data ?? intentions.data
     const cards = new Map([...(census.data?.cards ?? []), ...(intentions.data?.cards ?? [])].map(card => [card.id, card]))
     return { intentions, jiraDispatch, declarationIntentions: { ...census, data: data && { ...data, cards: [...cards.values()] } } }

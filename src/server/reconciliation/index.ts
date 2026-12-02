@@ -168,11 +168,13 @@ export class ReconciliationSources {
   private async hasLiveDecisionWorker(cardId: string): Promise<boolean> {
     if (!this.fleet.length) return false
     const scene = this.reconciler.project(await this.workerLinkSnapshot(true))
-    const live = scene.claims.filter(claim => claim.cardId === cardId && claim.verification === 'confirmed' && claim.state === 'current')
+    const candidates = new Set(scene.claims.filter(claim =>
+      claim.cardId === cardId && claim.verification === 'confirmed' && claim.state === 'current').map(claim => claim.executionId))
+    if (candidates.size !== 1) return false
     const now = Date.now()
     return scene.executions.some(({ id, source: task }) => task.endpoint.exists === true &&
       !['parked', 'held', 'finished'].includes(String(task.endpoint.status)) && hasCurrentExecution(task, now) &&
-      live.some(claim => claim.executionId === id))
+      candidates.has(id))
   }
 
   get workWaitSettings() { return this.config.workWaits }

@@ -1402,8 +1402,8 @@ export class JiraWork extends JiraClient {
         const propertiesMatch = issueProperties.every(({ key, value }) =>
           Object.values(saved?.properties ?? {}).some(property => property.id === key && !property.hasMore && property.value === value.value))
         const status = saved?.properties.Status?.value
-        const staged = transitionDispatched && (mutated || !issueProperties.length) && error instanceof JiraWriteError &&
-          error.method === 'POST' && error.status === 503 && status === current.status
+        const staged = transitionId && status === current.status && error instanceof JiraWriteError && error.status === 503 &&
+          (transitionDispatched ? error.method === 'POST' : mutated && error.method === 'GET')
         if (saved && propertiesMatch && (!targetStatus || status === targetStatus || staged)) return saved
       }
       if (error instanceof JiraWriteError) error.partial = mutated

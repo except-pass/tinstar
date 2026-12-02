@@ -338,6 +338,10 @@ async function fixture(projectId = config.projectId, withNotion = false) {
         return response({}, 503)
       }
       if (url.searchParams.get('fields') === 'project') {
+        if (search.rateLimit === 'start-project-check-pending') {
+          search.rateLimit = ''
+          return response({}, 503)
+        }
         if (decisionHistory.deleteBeforeHistory === issue.id) {
           issues.delete(issue.id)
           return response({}, 404)
@@ -425,6 +429,7 @@ async function fixture(projectId = config.projectId, withNotion = false) {
       return response({ transitions: offered })
     }
     if ((!part && method === 'PUT') || (part === 'transitions' && method === 'POST')) {
+      if (!part && search.rateLimit === 'start-project-check') search.rateLimit = 'start-project-check-pending'
       if (part && search.rateLimit === 'transition') return response({}, 429)
       if (part && search.rateLimit === 'start-unavailable') {
         sourceWriteDispatched()
@@ -4605,7 +4610,7 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
   expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
 })
 
-it('attaches native and external workers to configured work-project cards end-to-end via start_work', async () => {
+it.each(['start-unavailable', 'start-project-check'])('attaches native and external workers via start_work after %s', async failure => {
   const f = await fixture()
   const home = '/fixture/work-crew'
   const snapshotFile = join(f.root, 'work-crew-snapshot.json')
@@ -4634,11 +4639,14 @@ it('attaches native and external workers to configured work-project cards end-to
     expected: { owner: 'Avery', status: 'Queued', worker_links: '' },
     worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen },
   }
-  f.search.rateLimit = 'start-unavailable'
+  f.search.rateLimit = failure
+  const beforeStart = f.requests.length
   expect(await call('start_work', startInput)).toMatchObject({
     outcome: 'partially-saved', saved_fields: expect.arrayContaining(['First Mate tasks']),
   })
   expect(sources.leases.pendingWrites()).toEqual([])
+  expect(f.requests.slice(beforeStart).some(({ method, path }) => method === 'POST' && path.endsWith('/transitions')))
+    .toBe(failure === 'start-unavailable')
   f.search.rateLimit = ''
   f.search.deniedRead = `issue/${queuedId.split(':').at(-1)}`
   f.search.deniedReadStatus = 503

@@ -32,8 +32,9 @@ import { JiraWriteError, JiraMappingError, JiraConflictError } from './jira'
 import type { SourceSnapshot } from './index'
 import type { WorkReader, WorkCard } from './workReader'
 
-const relevant = (card: WorkCard, kind: StartWorkInput['worker']['kind']) => ({ owner: card.properties.Owner?.value ?? null, status: card.properties.Status?.value ?? null,
-  waiting_for: card.properties['Waiting For']?.value ?? null, waiting_for_type: card.properties['Waiting For Type']?.value ?? null, waiting_for_id: card.properties['Waiting For ID']?.value ?? null, touched: card.properties['Last touched by']?.value ?? null,
+const relevant = (card: WorkCard, kind: StartWorkInput['worker']['kind'], nativeJira: boolean) => ({ owner: card.properties.Owner?.value ?? null, status: card.properties.Status?.value ?? null,
+  waiting_for: card.properties['Waiting For']?.value ?? null, waiting_for_type: card.properties['Waiting For Type']?.value ?? null, waiting_for_id: card.properties['Waiting For ID']?.value ?? null,
+  ...(nativeJira ? { touched: card.properties['Last touched by']?.value ?? null } : {}),
   ...(kind === 'firstmate' ? { worker_links: card.properties[FIRST_MATE_TASKS]?.value ?? null } : { external_workers: card.properties['Delegated To']?.value ?? null }), area: card.properties.Area?.value ?? null })
 type StartProgress = {
   before: ReturnType<typeof relevant>
@@ -413,7 +414,8 @@ export class WorkflowOperations {
       const card = await readCard()
       checkAccess()
       if (card.archived || card.in_trash) return result('not-saved', 'archived', 'Restore this card before starting work')
-      const initial = relevant(card, input.worker.kind)
+      const nativeJira = card.source?.provider === 'jira' && card.source.synthetic === false
+      const initial = relevant(card, input.worker.kind, nativeJira)
       if (progress) {
         const { before, desired } = progress
         const worker = input.worker.kind === 'firstmate' ? { worker_links: desired[FIRST_MATE_TASKS] } : { external_workers: desired['Delegated To'] }
@@ -422,7 +424,6 @@ export class WorkflowOperations {
           return result('not-saved', 'conflict', 'Relevant card properties changed after the earlier start attempt; read and retry', card)
         }
       } else if (input.expected && !same(input.expected, { owner: initial.owner, status: initial.status, worker_links: card.properties[FIRST_MATE_TASKS]?.value ?? null })) return result('not-saved', 'conflict', 'Owner, Status or worker links changed; read the card and retry', card)
-      const nativeJira = card.source?.provider === 'jira' && card.source.synthetic === false
       if (typeof initial.owner !== 'string' || !initial.owner.trim() || (!nativeJira && (!initial.area || typeof initial.area === 'string' && !initial.area.trim() || Array.isArray(initial.area) && !initial.area.length))) {
         return result('not-saved', 'required-fields', nativeJira ? 'Start work requires an existing Owner; Tin Star does not infer it' : 'Start work requires an existing Owner and Area; Tin Star does not infer them', card)
       }
@@ -436,7 +437,7 @@ export class WorkflowOperations {
       // edits or Last edited time. Direct edits can still race Notion PATCH.
       const current = await readCard()
       checkAccess()
-      if (!same(relevant(current, input.worker.kind), initial)) return result('not-saved', 'conflict', 'Relevant card properties changed during validation; read and retry', current)
+      if (!same(relevant(current, input.worker.kind, nativeJira), initial)) return result('not-saved', 'conflict', 'Relevant card properties changed during validation; read and retry', current)
       if (fields.every(field => same(current.properties[field]?.value, desired[field]))) { confirm(current); await this.changed({ before: card, card: current, actor, operationId: input.operation_id, properties: {} }); return result('saved', 'already-saved', 'Start work already saved', current, fields) }
       resume = jira ? progress ?? { before: initial, desired } : undefined
       attempted = true
