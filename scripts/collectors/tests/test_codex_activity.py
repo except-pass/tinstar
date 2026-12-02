@@ -1,11 +1,14 @@
+import argparse
 import fcntl
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -437,6 +440,90 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads(output.read_text())['fm_home'], str(home))
         self.assertTrue((self.root / 'second.json').exists())
+
+    def test_snapshot_timeout_plumbing_and_cli_override(self):
+        self.assertEqual(collector.DEFAULT_SNAPSHOT_TIMEOUT, 45)
+        home = str(self.root / 'fm')
+        output = self.root / 'out.json'
+        config = self.root / 'config.json'
+        payload = json.dumps({'schema': 'fm-fleet-snapshot.v1', 'fm_home': home, 'tasks': []})
+        seen = []
+
+        def fake_run(*args, **kwargs):
+            seen.append(kwargs.get('timeout'))
+            return subprocess.CompletedProcess(args[0], 0, stdout=payload)
+
+        cases = [
+            ({'homes': [{'home': home, 'output': str(output)}]}, None, 45.0),
+            ({'snapshot_timeout_seconds': 120, 'homes': [{'home': home, 'output': str(output)}]}, None, 120.0),
+            ({'snapshot_timeout_seconds': 120, 'homes': [{'home': home, 'output': str(output)}]}, 90.0, 90.0),
+        ]
+        for cfg, cli_timeout, expected in cases:
+            with self.subTest(cfg=cfg.get('snapshot_timeout_seconds'), cli=cli_timeout):
+                seen.clear()
+                config.write_text(json.dumps(cfg))
+                args = argparse.Namespace(config=str(config), home=None, output=None,
+                                          sessions_root=str(self.sessions), snapshot_timeout=cli_timeout)
+                with patch.object(collector.subprocess, 'run', side_effect=fake_run):
+                    self.assertEqual(collector.run(args), 0)
+                self.assertEqual(seen, [expected])
+
+        slow = self.home('slow')
+        (slow / 'bin/fm-fleet-snapshot.sh').write_text('#!/bin/sh\nexec sleep 2\n')
+        (slow / 'bin/fm-fleet-snapshot.sh').chmod(0o755)
+        output.write_text('{"previous":true}\n')
+        command = [sys.executable, str(SCRIPT), '--state-dir', str(self.root / 'state'),
+                   '--sessions-root', str(self.sessions), '--home', str(slow), '--output', str(output),
+                   '--snapshot-timeout', '0.1']
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(output.read_text()), {'previous': True})
+        self.assertIn('Codex activity collection failed for home ' + str(slow) + '; previous snapshot retained',
+                      result.stderr)
+
+    def test_config_runs_homes_in_parallel_with_one_failing_home(self):
+        alpha = str(self.root / 'alpha')
+        failing = str(self.root / 'failing')
+        beta = str(self.root / 'beta')
+        out_alpha = self.root / 'alpha.json'
+        out_failing = self.root / 'failing.json'
+        out_beta = self.root / 'beta.json'
+        out_failing.write_text('{"previous":true}\n')
+        config = self.root / 'parallel.json'
+        config.write_text(json.dumps({
+            'snapshot_timeout_seconds': 120,
+            'homes': [
+                {'home': alpha, 'output': str(out_alpha)},
+                {'home': failing, 'output': str(out_failing)},
+                {'home': beta, 'output': str(out_beta)},
+            ],
+        }))
+        barrier = threading.Barrier(2, timeout=5)
+        timeouts = {}
+
+        def fake_run(cmd, env=None, timeout=None, **kwargs):
+            home = env['FM_HOME']
+            timeouts[home] = timeout
+            if home == failing:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            # Only passes when alpha and beta run concurrently.
+            barrier.wait()
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({'schema': 'fm-fleet-snapshot.v1', 'fm_home': home, 'tasks': []}))
+
+        args = argparse.Namespace(config=str(config), home=None, output=None,
+                                  sessions_root=str(self.sessions), snapshot_timeout=None)
+        stderr = io.StringIO()
+        with patch.object(collector.subprocess, 'run', side_effect=fake_run), \
+             patch.object(collector.sys, 'stderr', stderr):
+            code = collector.run(args)
+        self.assertEqual(code, 1)
+        self.assertEqual(timeouts, {alpha: 120.0, failing: 120.0, beta: 120.0})
+        self.assertEqual(json.loads(out_alpha.read_text())['fm_home'], alpha)
+        self.assertEqual(json.loads(out_beta.read_text())['fm_home'], beta)
+        self.assertEqual(json.loads(out_failing.read_text()), {'previous': True})
+        self.assertEqual(stderr.getvalue(),
+                         'Codex activity collection failed for home ' + failing + '; previous snapshot retained\n')
 
 
 if __name__ == '__main__':

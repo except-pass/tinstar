@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 
 def iso(timestamp):
@@ -304,10 +305,15 @@ def atomic_write(output, snapshot):
             os.unlink(temporary)
 
 
-def collect(home, candidates, now):
+# Large homes can take close to a minute to snapshot; the service bounds the
+# whole run, and homes run in parallel so the slowest home sets the total.
+DEFAULT_SNAPSHOT_TIMEOUT = 45
+
+
+def collect(home, candidates, now, timeout=DEFAULT_SNAPSHOT_TIMEOUT):
     result = subprocess.run([str(Path(home) / 'bin/fm-fleet-snapshot.sh'), '--json'],
                             env={**os.environ, 'FM_HOME': home}, check=True,
-                            capture_output=True, text=True, timeout=45)
+                            capture_output=True, text=True, timeout=timeout)
     snapshot = json.loads(result.stdout)
     if snapshot.get('schema') != 'fm-fleet-snapshot.v1' or snapshot.get('fm_home') != home or not isinstance(snapshot.get('tasks'), list):
         raise ValueError('unexpected snapshot schema or home')
@@ -325,6 +331,7 @@ def main():
     parser.add_argument('--output', help='atomically replace this snapshot file')
     parser.add_argument('--sessions-root', help='defaults to $CODEX_HOME/sessions or ~/.codex/sessions')
     parser.add_argument('--state-dir', default=str(Path.home() / '.local/state/tinstar'))
+    parser.add_argument('--snapshot-timeout', type=float, help='seconds per home snapshot (config: snapshot_timeout_seconds; default 45)')
     args = parser.parse_args()
     if bool(args.config) == bool(args.home) or (args.config and args.output):
         parser.error('use --config, or --home [--output]')
@@ -343,18 +350,24 @@ def run(args):
     root = args.sessions_root or config.get('sessions_root') or str(Path(os.environ.get('CODEX_HOME', '~/.codex')).expanduser() / 'sessions')
     now = datetime.now(timezone.utc)
     candidates = session_candidates(Path(root).expanduser(), now)
-    failed = False
-    for entry in config['homes']:
+    timeout = float(args.snapshot_timeout or config.get('snapshot_timeout_seconds') or DEFAULT_SNAPSHOT_TIMEOUT)
+
+    def one(entry):
         try:
-            snapshot = collect(entry['home'], candidates, now)
+            snapshot = collect(entry['home'], candidates, now, timeout)
             if entry.get('output'):
                 atomic_write(entry['output'], snapshot)
             else:
                 print(json.dumps(snapshot, separators=(',', ':')))
+            return False
         except (OSError, ValueError, subprocess.SubprocessError):
             # Do not echo subprocess output, logs or private configuration.
             print('Codex activity collection failed for home ' + entry['home'] + '; previous snapshot retained', file=sys.stderr)
-            failed = True
+            return True
+
+    homes = config['homes']
+    with ThreadPoolExecutor(max_workers=max(1, len(homes))) as pool:
+        failed = any(list(pool.map(one, homes)))
     return int(failed)
 
 
