@@ -37,7 +37,7 @@ import { dispatchForTask } from './dispatchProvenance'
 import { tswCardKey, tswKey, tswProjectId } from './tswIdentity'
 import { SearchDocumentCollector } from './searchIndex'
 import { NotionApi } from './notionApi'
-import { WorkReader, type WorkCard, type WorkData } from './workReader'
+import { WorkReader, type ExplicitReferenceStatus, type WorkCard, type WorkData } from './workReader'
 import { getConfigRoot } from '../configRoot'
 import { WorkflowOperations } from './workflow'
 import { externalWorkers, searchWorkSchema, getWorkSchema, type SubmitHandoffInput, type StartWorkInput, type UpdateWorkInput } from '../../shared/workflow'
@@ -58,7 +58,7 @@ import type { OwnerReadyRead } from '../../shared/ownerReady'
 import { releasePull } from '../../shared/pullIdentity'
 import type { JiraEventWait, WorkWakeRoute } from './waitProtocol'
 
-export type SourceSnapshot = Omit<Awaited<ReturnType<ReconciliationSources['snapshot']>>, 'diagnostics'> & { jiraDispatch?: Observation<WorkData>; declarationIntentions?: Observation<WorkData> }
+export type SourceSnapshot = Omit<Awaited<ReturnType<ReconciliationSources['snapshot']>>, 'diagnostics'> & { jiraDispatch?: Observation<WorkData>; declarationIntentions?: Observation<WorkData>; explicitReferenceStatuses?: Record<string, ExplicitReferenceStatus> }
 export type CheckInSnapshot = SourceSnapshot & { checkIns?: SourceSnapshot['intentions'] }
 
 /** Shared source collection, projection and policy-aware workflow operations. */
@@ -574,7 +574,25 @@ export class ReconciliationSources {
       return [...keys]
     })
     const [fleet, { intentions, jiraDispatch, declarationIntentions }] = await Promise.all([fleetRead, this.workReader.workerLinkQuery(declaredKeys, force, scope, includePilot, broaderDeclarations)])
-    return { ...this.sourceSnapshot(fleet, intentions), jiraDispatch, declarationIntentions }
+    const cards = (declarationIntentions ?? intentions).data?.cards ?? []
+    const known = new Set(cards.map(card => card.id))
+    const jiraTargets = new Set(cards.filter(card => card.source?.synthetic === false)
+      .flatMap(card => [card.id, tswCardKey(card)]))
+    const missing = new Set<string>()
+    for (const { observation: { data } } of fleet) {
+      for (const task of data?.tasks ?? []) {
+        const backlog = data?.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
+        const dispatch = dispatchForTask(task, backlog)
+        if (dispatch.status !== 'card' || !jiraTargets.has(dispatch.cardId)) continue
+        for (const ref of [...task.cardReferences, ...backlog?.cardReferences ?? []]) {
+          if (ref.basis === 'explicit' && !known.has(ref.pageId)) missing.add(ref.pageId)
+        }
+      }
+    }
+    const signal = AbortSignal.timeout(12_000)
+    const explicitReferenceStatuses = Object.fromEntries(await Promise.all([...missing].map(async id =>
+      [id, await this.workReader.explicitReferenceStatus(id, signal)] as const)))
+    return { ...this.sourceSnapshot(fleet, intentions), jiraDispatch, declarationIntentions, explicitReferenceStatuses }
   }
 
   async workerLinkReport() { return buildWorkerLinkReport(await this.workerLinkSnapshot()) }

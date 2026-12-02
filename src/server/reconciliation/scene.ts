@@ -321,24 +321,31 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
     for (const execution of targets) {
       const id = execution?.id ?? key(identity.fm_home, identity.task_id, identity.spawn_gen)
       const dispatch = execution && dispatchByExecution.get(id)
+      const referenceStatuses = nativeJira && !historical && dispatch?.status === 'card'
+        ? referenceClaims.filter(claim => claim.basis === 'explicit' && claim.cardId !== card.id &&
+          claim.identity.fm_home === link.fm_home && claim.identity.task_id === link.task_id).map(claim => {
+          const referenced = byCard.get(claim.cardId)?.source
+          return referenced ? isCurrentExplicitReference(claim.basis, referenced) ? 'current' : 'outside'
+            : input.explicitReferenceStatuses?.[claim.cardId] ?? 'unknown'
+        }) : []
       const dispatchConflict = nativeJira && !historical && dispatch &&
-        (!dispatchCompatibleWithCard(dispatch, card.source) || dispatch.status === 'card' &&
-          referenceClaims.some(claim => claim.state !== 'historical' && claim.cardId !== card.id &&
-            claim.identity.fm_home === link.fm_home && claim.identity.task_id === link.task_id &&
-            isCurrentExplicitReference(claim.basis, byCard.get(claim.cardId)?.source)))
+        (!dispatchCompatibleWithCard(dispatch, card.source) || referenceStatuses.includes('current'))
+      const unresolvedReference = referenceStatuses.includes('unknown')
+      const confirmedEvidence = available && !unresolvedReference
       const conflict = duplicatePrimary || spawnEvidence || dispatchConflict
-      const verification = conflict ? 'conflicting' : available && execution ? 'confirmed' : 'unverified'
-      const state = historical ? 'historical' : available && execution ? 'current' : 'last-known'
+      const verification = conflict ? 'conflicting' : confirmedEvidence && execution ? 'confirmed' : 'unverified'
+      const state = historical ? 'historical' : confirmedEvidence && execution ? 'current' : 'last-known'
       const corroboration = execution?.source.cardReferences.filter(ref => ref.pageId === card.id).map(ref => ref.source) ?? []
       const provider = dispatchSources || card.source.source?.provider === 'jira' || jiraWorkIdentity(card.id) ? 'Jira' : 'Notion'
       claims.push({ id: key(card.id, id, 'explicit'), cardId: card.id, executionId: id,
         identity: execution?.identity ?? identity, basis: 'explicit', sources: [...(dispatchSources ?? [`${provider.toLowerCase()}.${FIRST_MATE_TASKS}`]), ...corroboration],
         observedAt: source.observedAt, firstObservedAt: source.observedAt, endedAt: null, state, verification,
         accountability: { home: link.fm_home, parentHome: home?.source.parentHome ?? null, owner: word(card.source, 'Owner') } })
-      add(conflict ? 'unverified-conflicting' : !available ? 'unknown-stale-source' : execution ? 'confirmed-link' : historical ? 'outside-coverage' : 'unverified-conflicting',
+      add(conflict ? 'unverified-conflicting' : !confirmedEvidence ? 'unknown-stale-source' : execution ? 'confirmed-link' : historical ? 'outside-coverage' : 'unverified-conflicting',
         [card.id], execution ? [id] : [], conflict
           ? `${[duplicatePrimary && 'Same home/task declared on multiple primary cards', spawnEvidence && 'Observed spawn evidence differs from the declaration or contains multiple attempts', dispatchConflict && 'Coordinator dispatch contradicts the Jira declaration'].filter(Boolean).join('; ')}; First Mate must investigate continuity or ID reuse; never auto-switch`
-          : !available ? `Declared relationship is last-known; ${provider} or worker home unavailable, stale or partial`
+          : unresolvedReference ? 'An explicit competing card reference could not be verified'
+            : !available ? `Declared relationship is last-known; ${provider} or worker home unavailable, stale or partial`
             : execution ? dispatchSources ? 'Coordinator dispatch line matches the observed Jira card and worker identity'
               : `${provider} First Mate tasks matches exact home, task ID and spawn evidence; this does not establish progress or delivery`
               : historical ? `Historical ${provider} relationship retained; worker is not currently observed`

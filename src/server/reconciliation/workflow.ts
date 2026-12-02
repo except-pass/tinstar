@@ -31,7 +31,7 @@ import { jiraWorkIdentity, jiraCreateSchema, JiraWorkInputError, type JiraTransi
 import { JiraWriteError, JiraMappingError, JiraConflictError } from './jira'
 import type { SourceSnapshot } from './index'
 import type { WorkReader, WorkCard } from './workReader'
-import { dispatchCompatibleWithCard, dispatchForTask, isCurrentExplicitReference } from './dispatchProvenance'
+import { dispatchCompatibleWithCard, dispatchForTask } from './dispatchProvenance'
 
 const relevant = (card: WorkCard, kind: StartWorkInput['worker']['kind'], nativeJira: boolean) => ({ owner: card.properties.Owner?.value ?? null, status: card.properties.Status?.value ?? null,
   waiting_for: card.properties['Waiting For']?.value ?? null, waiting_for_type: card.properties['Waiting For Type']?.value ?? null, waiting_for_id: card.properties['Waiting For ID']?.value ?? null,
@@ -392,9 +392,9 @@ export class WorkflowOperations {
             .filter(ref => ref.basis === 'explicit' && ref.pageId !== card.id).map(ref => ref.pageId))
           const signal = AbortSignal.timeout(12_000)
           for (const id of competing) {
-            const referenced = await this.reader.card(id, true, false, signal).catch(() => undefined)
-            if (!referenced) throw new WorkflowError('source-unavailable', 'Could not verify an explicitly referenced card')
-            if (isCurrentExplicitReference('explicit', referenced)) {
+            const status = await this.reader.explicitReferenceStatus(id, signal)
+            if (status === 'unknown') throw new WorkflowError('source-unavailable', 'Could not verify an explicitly referenced card')
+            if (status === 'current') {
               throw new WorkflowError('worker-dispatch-conflict', 'Worker explicitly references another current card')
             }
           }

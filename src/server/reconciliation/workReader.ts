@@ -1,6 +1,7 @@
 import type { CardLeases, SourceWriteIntent } from './cardLeases'
 import type { ReconciliationConfig } from './config'
-import { notionObservation, readNotionCard, type WorkScope } from './notion'
+import { NotionCardBoardMismatch, notionObservation, readNotionCard, type WorkScope } from './notion'
+import { isCurrentExplicitReference } from './dispatchProvenance'
 import { NotionApi } from './notionApi'
 import { canonicalWorkId, waitingForWorkIds, workBlocker, type WaitState, type WorkBlocker } from '../../shared/waitingForPolicy'
 import { checkInTime } from '../../shared/checkIn'
@@ -9,6 +10,7 @@ import { JiraAdapter } from './jira'
 import { CachedObservation, retainMissing, type Observation } from './observation'
 import type { JiraWork } from './jiraWork'
 export type WorkCard = Awaited<ReturnType<typeof readNotionCard>> & { source?: { provider: 'jira'; instanceId: string; collectionId: string; itemId: string; displayKey: string; synthetic: boolean } }
+export type ExplicitReferenceStatus = 'current' | 'outside' | 'unknown'
 export type WorkData = Omit<NonNullable<Awaited<ReturnType<ReturnType<typeof notionObservation>['get']>>['data']>, 'cards'> & { cards: WorkCard[]; unverifiedReviewCount?: number }
 export function legacyWorkObservation(value: Observation<WorkData>): Observation<WorkData> {
   if (!value.sources) return value
@@ -136,6 +138,14 @@ export class WorkReader {
     const board = this.queries.get(scopeKey({}))?.observation.peek() ?? pending
     return includeNative && this.native
       ? this.combine({}, this.config || this.jira ? board : null, this.native.observation.peek() ?? pending) : board
+  }
+  async explicitReferenceStatus(id: string, signal: AbortSignal): Promise<ExplicitReferenceStatus> {
+    try {
+      const card = await this.card(id, true, false, signal)
+      return isCurrentExplicitReference('explicit', card) ? 'current' : 'outside'
+    } catch (error) {
+      return error instanceof NotionCardBoardMismatch ? 'outside' : 'unknown'
+    }
   }
   card(id: string, force = false, background = false, signal?: AbortSignal) {
     const cached = this.cards.get(id)

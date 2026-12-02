@@ -113,6 +113,15 @@ describe('shared eligible auto-write classification', () => {
     task.cardReferences = [{ pageId: a, basis: 'explicit', source: 'task.raw' }]
     expect(reconcileScene(input, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'conflicting' }))
     expect(tier(input).conflicts).toMatchObject([{ cardIds: expect.arrayContaining([a, jiraId]) }])
+    const cards = input.intentions.data!.cards
+    input.intentions.data!.cards = [card]
+    expect(reconcileScene(input, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'unverified' }))
+    expect(tier(input).unavailable).toHaveLength(1)
+    expect(reconcileScene({ ...input, explicitReferenceStatuses: { [a]: 'current' } }, now).claims)
+      .toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'conflicting' }))
+    expect(reconcileScene({ ...input, explicitReferenceStatuses: { [a]: 'outside' } }, now).claims)
+      .toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'confirmed' }))
+    input.intentions.data!.cards = cards
     const legacy = input.intentions.data!.cards[0]!
     const originalStatus = legacy.properties.Status!.value
     legacy.properties.Status!.value = 'Done'
