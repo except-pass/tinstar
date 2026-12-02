@@ -142,7 +142,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
   const historicalKeys = new Map<string, string>()
   const historyPages: Array<{ startAt: number; maxResults: number }> = []
   const requests: { method: string; path: string; fields: string | null }[] = []
-  const search = { directoryUnavailable: false, rateLimit: '', deniedRead: '', deniedReadStatus: 403, pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>(), indexedKeys: new Map<string, string>() }
+  const search = { directoryUnavailable: false, failScopedNotion: false, rateLimit: '', deniedRead: '', deniedReadStatus: 403, pageSize: 100, failFrom: Infinity, failureStatus: 503, indexed: new Map<string, Record<string, any>>(), indexedKeys: new Map<string, string>() }
   const permissionKeys = ['BROWSE_PROJECTS', 'EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES']
   const access = { missing: '' }
   let holdIssueRead: ((id: string, result: Response) => Promise<Response>) | undefined
@@ -186,7 +186,11 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
     if (withNotion && url.origin === 'https://api.notion.com') {
       const base = `/v1/data_sources/${notion.dataSourceId}`
       if (url.pathname === base) return response({ object: 'data_source', properties: notionCard.properties })
-      if (url.pathname === `${base}/query`) return response({ has_more: false, results: [notionCard] })
+      if (url.pathname === `${base}/query`) {
+        const filter = JSON.parse(String(init?.body)).filter
+        if (search.failScopedNotion && filter?.and?.some((clause: { or?: unknown[] }) => clause.or)) return response({}, 503)
+        return response({ has_more: false, results: [notionCard] })
+      }
       throw new Error(`Unexpected Notion fixture request: ${url.pathname}`)
     }
     expect(url.origin).toBe('https://api.atlassian.com')
@@ -556,6 +560,21 @@ it('keeps native Start off the browser workflow even when the Jira ID matches th
   } finally {
     await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
   }
+})
+
+it('keeps the fresh Notion census revision when a scoped refresh retains an older card', async () => {
+  const f = await fixture(config.projectId, true)
+  const { sources } = await f.connect()
+  const scope = { statuses: ['Done', 'In Progress'] }
+  f.notionCard.properties.Status.status.name = 'Done'
+  await sources.workerLinkSnapshot(true, scope, true, true)
+  f.notionCard.properties.Status.status.name = 'In Progress'
+  f.notionCard.last_edited_time = '2026-01-02T12:00:00Z'
+  f.search.failScopedNotion = true
+  const snapshot = await sources.workerLinkSnapshot(true, scope, true, true)
+  const notionRow = (read: typeof snapshot.intentions | undefined) => read?.data?.cards.find(card => card.id === f.notionCard.id)
+  expect(notionRow(snapshot.intentions)?.properties.Status?.value).toBe('Done')
+  expect(notionRow(snapshot.declarationIntentions)?.properties.Status?.value).toBe('In Progress')
 })
 
 it('limits configured mate labels to attributed work edits and reports loss of access without writing', async () => {

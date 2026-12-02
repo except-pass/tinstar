@@ -7,7 +7,7 @@ import { canonicalWorkId, waitingForWorkIds, workBlocker, type WaitState, type W
 import { checkInTime } from '../../shared/checkIn'
 import { isJiraCard } from '../../shared/workIdentity'
 import { JiraAdapter } from './jira'
-import { CachedObservation, retainMissing, type Observation } from './observation'
+import { ageObservation, CachedObservation, retainMissing, type Observation } from './observation'
 import type { JiraWork } from './jiraWork'
 export type WorkCard = Awaited<ReturnType<typeof readNotionCard>> & { source?: { provider: 'jira'; instanceId: string; collectionId: string; itemId: string; displayKey: string; synthetic: boolean } }
 export type ExplicitReferenceStatus = 'current' | 'outside' | 'unknown'
@@ -115,8 +115,30 @@ export class WorkReader {
     if (!broaderDeclarations) return { intentions, jiraDispatch, declarationIntentions: undefined }
     const census = this.combine({}, fullBoard ?? legacy, withLatest(fullReadback ?? boardReadback, [...latest.values()]))
     const data = census.data ?? intentions.data
-    const cards = new Map([...(census.data?.cards ?? []), ...(intentions.data?.cards ?? [])].map(card => [card.id, card]))
-    return { intentions, jiraDispatch, declarationIntentions: { ...census, data: data && { ...data, cards: [...cards.values()] } } }
+    const cards = new Map((census.data?.cards ?? []).map(card => [card.id, card]))
+    const complete = (read: Observation<WorkData>) => {
+      const observed = ageObservation(read)
+      return observed.status === 'fresh' && observed.coverage === 'complete' && observed.data?.hasMore === false
+    }
+    const scopedComplete = complete(board), censusComplete = !!fullBoard && complete(fullBoard)
+    let retainedScopedOnly = false
+    for (const card of intentions.data?.cards ?? []) {
+      const previous = cards.get(card.id)
+      if (card.source?.synthetic === false) {
+        cards.set(card.id, card)
+      } else if (!previous) {
+        cards.set(card.id, card)
+        retainedScopedOnly ||= !scopedComplete
+      } else if ((!censusComplete || scopedComplete) &&
+        (scopedComplete && !censusComplete || Date.parse(card.last_edited_time) > Date.parse(previous.last_edited_time))) {
+        cards.set(card.id, card)
+      }
+    }
+    const sources = retainedScopedOnly ? census.sources?.map(source => source.source === 'jira' ? source
+      : { ...source, coverage: 'partial' as const, hasMore: true }) : census.sources
+    return { intentions, jiraDispatch, declarationIntentions: { ...census, sources,
+      ...(retainedScopedOnly ? { status: 'partial' as const, coverage: 'partial' as const, expiresAt: null } : {}),
+      data: data && { ...data, hasMore: retainedScopedOnly || data.hasMore, cards: [...cards.values()] } } }
   }
 
   private combine(scope: WorkScope, board: Observation<WorkData> | null, jira: Observation<WorkData>): Observation<WorkData> {
