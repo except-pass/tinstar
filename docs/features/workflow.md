@@ -137,8 +137,9 @@ Other Delegated To content remains. External runs never become fake
 First Mate tasks. Reads/UI preserve their own references, reporter and observation;
 a report that ages out displays execution unknown without changing card status.
 
-A start couples worker provenance, Status = In Progress and Last touched by
-through the provider writer (one PATCH in Notion). Caller attribution comes from
+On Notion and synthetic Jira pilot cards, a start couples worker provenance,
+Status = In Progress and Last touched by through the provider writer (one PATCH
+in Notion). Caller attribution comes from
 the existing authenticated interface: the local UI authority is `Tin Star UI`, direct install-token MCP is `Tin Star MCP`, and the
 existing facade supplies its authenticated configured caller ID. Tool arguments
 cannot choose their actor. The facade’s network/credential boundary and explicit

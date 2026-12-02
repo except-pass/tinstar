@@ -119,11 +119,14 @@ other cards and refuses Start if a reference is current or cannot be verified.
 
 Tin Star saves the worker declaration and caller attribution in Jira issue
 properties, each limited to 32 KiB, then uses Jira's Start transition when
-needed. The same call can attach a worker to a card already In Progress or in
-`Decision` without changing that status,
-returning `saved` with the unchanged status stated in the response.
-If readback confirms the properties while the transition is still pending,
-inspect `saved_fields` and retry with the same operation ID and input.
+needed. A worker can attach to a card already in `In Progress` or `Decision`
+without changing its status. Once readback confirms the worker, attribution,
+and expected status, the outcome is `saved`. For a `Decision` attachment, the
+response message states that the status remained `Decision`.
+If readback confirms only part of the request, `saved_fields` lists the
+confirmed fields and the message identifies the unconfirmed fields and any
+available failure reason. If readback confirms the properties while the
+transition is still pending, retry with the same operation ID and input.
 
 <a id="jira-check-in-edits"></a>
 
