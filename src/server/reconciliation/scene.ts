@@ -198,6 +198,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const declaredFor = (home: string, task: string | null) => declarationsByWorker.get(key(home, task)) ?? []
   const executions: Execution[] = []
   const claims: Claim[] = []
+  const dispatchByExecution = new Map<string, ReturnType<typeof dispatchForTask>>()
   const backlog = fleet.flatMap(home => (home.observation.data?.backlog ?? []).map(row => ({
     id: key(home.source.home, row.id), home: home.source.home, source: row, observation: metadata(home.observation),
   })))
@@ -223,6 +224,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       }
       const taskBacklog = observation.data?.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
       const dispatch = dispatchForTask(task, taskBacklog)
+      dispatchByExecution.set(id, dispatch)
       const jiraCard = dispatch.status === 'card' ? tswCards.get(dispatch.cardId) : undefined
       if (jiraCard && task.identity.task_id && task.identity.spawn_gen) {
         const existing = declaredFor(home.source.home, task.identity.task_id).find(declaration =>
@@ -310,7 +312,6 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
     const duplicatePrimary = !historical && fresh(source) && new Set(competing.map(d => d.card.id)).size > 1
     const spawnEvidence = !historical && fresh(source) && homeObserved &&
       (matches.length > 1 || matches.some(e => e.identity.spawn_gen && e.identity.spawn_gen !== link.first_observed_spawn_gen))
-    const conflict = duplicatePrimary || spawnEvidence
     const identity = { fm_home: link.fm_home, task_id: link.task_id, spawn_gen: link.first_observed_spawn_gen }
     // A declaration with no observed worker remains visible in diagnostics; it
     // does not manufacture a worker, liveness, or a filesystem lookup.
@@ -318,6 +319,11 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       : matches.length ? matches : [null]
     for (const execution of targets) {
       const id = execution?.id ?? key(identity.fm_home, identity.task_id, identity.spawn_gen)
+      const dispatch = execution && dispatchByExecution.get(id)
+      const dispatchConflict = nativeJira && !historical && dispatch &&
+        (dispatch.status === 'conflict' || dispatch.status === 'independent' ||
+          dispatch.status === 'card' && dispatch.cardId !== card.id && dispatch.cardId !== tswCardKey(card.source))
+      const conflict = duplicatePrimary || spawnEvidence || dispatchConflict
       const verification = conflict ? 'conflicting' : available && execution ? 'confirmed' : 'unverified'
       const state = historical ? 'historical' : available && execution ? 'current' : 'last-known'
       const corroboration = execution?.source.cardReferences.filter(ref => ref.pageId === card.id).map(ref => ref.source) ?? []
@@ -328,7 +334,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
         accountability: { home: link.fm_home, parentHome: home?.source.parentHome ?? null, owner: word(card.source, 'Owner') } })
       add(conflict ? 'unverified-conflicting' : !available ? 'unknown-stale-source' : execution ? 'confirmed-link' : historical ? 'outside-coverage' : 'unverified-conflicting',
         [card.id], execution ? [id] : [], conflict
-          ? `${[duplicatePrimary && 'Same home/task declared on multiple primary cards', spawnEvidence && 'Observed spawn evidence differs from the declaration or contains multiple attempts'].filter(Boolean).join('; ')}; First Mate must investigate continuity or ID reuse; never auto-switch`
+          ? `${[duplicatePrimary && 'Same home/task declared on multiple primary cards', spawnEvidence && 'Observed spawn evidence differs from the declaration or contains multiple attempts', dispatchConflict && 'Coordinator dispatch contradicts the Jira declaration'].filter(Boolean).join('; ')}; First Mate must investigate continuity or ID reuse; never auto-switch`
           : !available ? `Declared relationship is last-known; ${provider} or worker home unavailable, stale or partial`
             : execution ? dispatchSources ? 'Coordinator dispatch line matches the observed Jira card and worker identity'
               : `${provider} First Mate tasks matches exact home, task ID and spawn evidence; this does not establish progress or delivery`

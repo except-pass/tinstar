@@ -1342,6 +1342,10 @@ export class JiraWork extends JiraClient {
       issueProperties.push(entry)
     }
     const current = await this.read(id)
+    const matchesProperty = (card: WorkCard, { key, value }: typeof issueProperties[number]) =>
+      Object.values(card.properties).some(property => property.id === key && !property.hasMore && property.value === value.value)
+    const currentCard = await this.projectCard(current, undefined, false)
+    const changes = issueProperties.filter(property => !matchesProperty(currentCard, property))
     let transitionId: string | null = null
     if (targetStatus && current.status !== targetStatus) {
       const prerequisite = await this.prerequisite(current)
@@ -1356,13 +1360,15 @@ export class JiraWork extends JiraClient {
     }
     let mutated = false, dispatched = false, transitionDispatched = false
     try {
-      if (issueProperties.length) {
+      if (changes.length) {
         await this.checkProject(id)
         dispatched = true
-        await this.request(`issue/${id}`, 'PUT', { fields: {}, properties: issueProperties })
+        await this.request(`issue/${id}`, 'PUT', { fields: {}, properties: changes })
         mutated = true
       }
       if (transitionId) {
+        const staged = changes.length ? await this.readCard(cardId, AbortSignal.timeout(12_000)) : currentCard
+        if (staged.properties.Status?.value !== current.status || !issueProperties.every(property => matchesProperty(staged, property))) return staged
         await this.checkProject(id)
         transitionDispatched = dispatched = true
         await this.request(`issue/${id}/transitions`, 'POST', { transition: { id: transitionId } })
@@ -1378,8 +1384,7 @@ export class JiraWork extends JiraClient {
         const saved = await this.readCard(cardId, signal).catch(failure =>
           transient(error) && transient(failure) && !signal.aborted
             ? this.readCard(cardId, signal).catch(() => undefined) : undefined)
-        const propertiesMatch = issueProperties.every(({ key, value }) =>
-          Object.values(saved?.properties ?? {}).some(property => property.id === key && !property.hasMore && property.value === value.value))
+        const propertiesMatch = saved && issueProperties.every(property => matchesProperty(saved, property))
         const status = saved?.properties.Status?.value
         const staged = transitionId && status === current.status && (transitionDispatched
           ? error instanceof JiraWriteError && error.method === 'POST' && error.status === 503

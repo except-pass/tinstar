@@ -468,7 +468,9 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
       }
       Object.assign(issue.fields, body.fields)
       // Jira applies properties on issue edits and ignores them on transitions.
-      if (!part) for (const property of body.properties ?? []) issue.properties[property.key] = property.value
+      if (!part && search.rateLimit !== 'start-property-ignored') {
+        for (const property of body.properties ?? []) issue.properties[property.key] = property.value
+      }
       if (!part && search.rateLimit === 'start-property-408') {
         search.rateLimit = 'start-project-check-pending:503'
         return response({}, 408)
@@ -4682,7 +4684,7 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
   expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
 })
 
-it.each(['start-unavailable', 'start-property-408', 'start-property-response-lost', 'start-property-unconfirmed', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout'])('handles native Start failures and retries after %s', async failure => {
+it.each(['start-unavailable', 'start-property-408', 'start-property-response-lost', 'start-property-unconfirmed', 'start-property-ignored', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout'])('handles native Start failures and retries after %s', async failure => {
   const f = await fixture()
   const home = '/fixture/work-crew'
   const snapshotFile = join(f.root, 'work-crew-snapshot.json')
@@ -4714,6 +4716,11 @@ it.each(['start-unavailable', 'start-property-408', 'start-property-response-los
   f.search.rateLimit = failure
   const beforeStart = f.requests.length
   const staged = await call('start_work', startInput)
+  if (failure === 'start-property-ignored') {
+    expect(staged).toMatchObject({ outcome: 'partially-saved', saved_fields: [], card: { properties: { Status: { value: 'Queued' } } } })
+    expect(f.requests.slice(beforeStart).some(({ method, path }) => method === 'POST' && path.endsWith('/transitions'))).toBe(false)
+    return
+  }
   if (failure === 'start-property-unconfirmed') {
     expect(staged).toMatchObject({ outcome: 'partially-saved', code: 'save-unconfirmed', saved_fields: [] })
     expect(sources.leases.pendingWrites()).toHaveLength(1)

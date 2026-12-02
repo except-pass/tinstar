@@ -154,6 +154,11 @@ export function buildWorkerLinkReport(input: SourceSnapshot, repairCards: Readon
   })
   const declaredWorkers = new Set(cards.flatMap(({ declaration }) => declaration.status === 'valid'
     ? declaration.tasks.map(task => key(task.fm_home, task.task_id)) : []))
+  for (const claim of scene.claims) {
+    if (claim.state !== 'historical' && claim.basis === 'explicit' && claim.sources.includes(`jira.${FIRST_MATE_TASKS}`)) {
+      declaredWorkers.add(key(claim.identity.fm_home, claim.identity.task_id))
+    }
+  }
   const proposals: BackfillProposal[] = []
   for (const claim of scene.claims) {
     if (claim.sources.includes(`${jiraWorkIdentity(claim.cardId) ? 'jira' : 'notion'}.${FIRST_MATE_TASKS}`) || claim.basis === 'inferred' || claim.verification === 'conflicting') continue

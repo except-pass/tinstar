@@ -453,7 +453,8 @@ export class WorkflowOperations {
       attempted = true
       let saved: WorkCard
       if (card.source?.provider === 'jira') {
-        saved = await this.content.patchProperties(input.card_id, Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field])))) as WorkCard
+        saved = await this.content.patchProperties(input.card_id, jira ? properties
+          : Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field])))) as WorkCard
       } else {
         await this.content.patchProperties(input.card_id, Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field]))))
         saved = await readCard()
