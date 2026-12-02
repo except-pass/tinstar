@@ -10,22 +10,17 @@ const terminal = new Set(['done', 'landed', 'failed'])
 const endpointAlive = (task: Execution['source']) =>
   task.endpoint.exists !== false && task.endpoint.agent_alive !== 'dead' && task.endpoint.status !== 'dead'
 
-function declaredPausedWait(task: Execution['source'], now: number): boolean {
-  const raw = typeof task.lastEventText === 'string' && task.lastEventText.trim()
-    ? task.lastEventText
-    : typeof task.last_event?.raw === 'string' && task.last_event.raw.trim()
-      ? task.last_event.raw
-      : null
-  const verb = raw !== null
-    ? raw.trim().match(/^([a-z-]+)(?=\s|:|$)/i)?.[1]?.toLowerCase() ?? null
-    : typeof task.last_event?.state === 'string'
-      ? task.last_event.state.trim().toLowerCase()
-      : null
-  if (verb !== 'paused') return false
-  const text = raw ?? (typeof task.last_event?.note === 'string' ? task.last_event.note : null)
-  if (!text) return false
-  const match = [...text.matchAll(/\buntil\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z)\b/gi)].at(-1)
-  if (!match) return false
+export function declaredPausedWait(task: Execution['source'], now: number, observation: Observation): boolean {
+  if (task.kind === 'secondmate' || task.endpoint.exists !== true || !endpointAlive(task) || !fresh(observation, now)) return false
+  const hint = task.lastEventText?.trim()
+  const event = typeof task.last_event.raw === 'string' ? task.last_event.raw.trim() : ''
+  if (hint && event && hint !== event) return false
+  const raw = event || hint
+  if (!raw || !/^paused(?=\s|:|$)/i.test(raw)) return false
+  const clauses = raw.split(/\buntil\b/i)
+  if (clauses.length !== 2) return false
+  const match = clauses[1]!.match(/^[ \t]+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z)[.,;!?)]*$/i)
+  if (!match || /[\r\n]/.test(raw)) return false
   const iso = match[1]!.toUpperCase()
   const until = Date.parse(iso)
   return Number.isFinite(until) && new Date(until).toISOString().startsWith(iso.slice(0, -1)) && until > now
@@ -41,8 +36,8 @@ export function hasRunningExecution(task: Execution['source'], now: number, stat
 }
 
 /** Current execution evidence: active execution or a live worker's self-declared paused wait with a future UTC until time. */
-export function hasCurrentExecution(task: Execution['source'], now: number, state: Partial<Execution['source']['current_state']> = task.current_state): boolean {
-  return hasRunningExecution(task, now, state) || task.kind !== 'secondmate' && endpointAlive(task) && declaredPausedWait(task, now)
+export function hasCurrentExecution(task: Execution['source'], now: number, observation: Observation): boolean {
+  return hasRunningExecution(task, now) || declaredPausedWait(task, now, observation)
 }
 
 function recordedOutcome(worker: Execution, now: number): string | null {

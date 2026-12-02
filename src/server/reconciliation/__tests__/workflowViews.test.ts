@@ -34,6 +34,19 @@ describe('per-source advisory execution warnings', () => {
     expect(executionWarnings(scene, now).some(warning => warning.cardId === card.id)).toBe(false)
     expect(executionWarnings(scene, now + 300_001).find(warning => warning.cardId === card.id)?.state).toBe('unknown')
   })
+  it.each(['waiting', 'unknown'])('counts a qualified paused wait when activity is %s', state => {
+    const scene = fixtureScene({ now }), card = scene.cards.find(card => card.id === fixtureId(1))!
+    const worker = scene.executions.find(worker => worker.identity.task_id === 'linked-worker')!
+    const sibling = scene.executions.find(worker => worker.identity.task_id === 'helper-worker')!
+    sibling.source.current_state.state = 'blocked'
+    worker.source.current_state.state = state === 'waiting' ? 'paused' : 'unknown'
+    const warning = () => executionWarnings(scene, now).find(warning => warning.cardId === card.id)?.state
+    expect(warning()).toBe(state === 'waiting' ? 'no-running-worker' : 'unknown')
+    worker.source.lastEventText = 'paused: running tests until 2026-11-10T14:15Z'
+    expect(warning()).toBeUndefined()
+    worker.source.endpoint.exists = null
+    expect(warning()).toBe(state === 'waiting' ? 'no-running-worker' : 'unknown')
+  })
   it('preserves unknown links and detects a declared missing worker only in its own fresh complete source', () => {
     const scene = fixtureScene({ now }), card = scene.cards.find(card => card.id === fixtureId(1))!
     const declared = JSON.parse(String(card.source.properties['First Mate tasks']!.value))

@@ -407,7 +407,7 @@ export class WorkflowOperations {
       }
       // Historical status-log verbs and bare endpoint existence cannot authorize a
       // new start. Use fresh native pane/run-step, Codex turn, or future-until paused wait observations.
-      if (!hasCurrentExecution(task, Date.now())) throw new WorkflowError('worker-not-executing', 'Tracked worker has no current execution evidence; owner names, historical reports and waits do not establish execution')
+      if (!hasCurrentExecution(task, Date.now(), home.observation)) throw new WorkflowError('worker-not-executing', 'Tracked worker has no current execution evidence; owner names and historical reports do not establish execution')
       const property = card.properties[FIRST_MATE_TASKS], links = property?.workerLinks
       if (property?.type !== 'rich_text' || !links || links.status !== 'valid' && !isBlankWorkerLinks(links)) throw new WorkflowError('worker-links-unreadable', 'Existing First Mate tasks cannot be safely merged; correct that property first')
       const tasks = links.status === 'valid' ? [...links.tasks] : []

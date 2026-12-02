@@ -470,7 +470,7 @@ describe('shared policy-aware start work', () => {
     const until = new Date(Date.now() + 15 * 60_000).toISOString().slice(0, 16) + 'Z'
     f.task.current_state = { state: 'unknown', source: 'pane', detail: 'harness state unavailable', observed_at: new Date().toISOString(), freshness: 'fresh' }
     f.task.endpoint = { exists: true, agent_alive: 'not_checked', status: 'not_checked', observed_at: new Date().toISOString(), freshness: 'fresh' }
-    f.task.lastEventText = `paused [at=1794258000]: running test suite until ${until}`
+    f.task.lastEventText = `paused [at=${Math.floor(Date.now() / 1000)}]: running test suite until ${until}`
     f.task.last_event = { state: 'paused', note: `running test suite until ${until}`, raw: f.task.lastEventText, age_seconds: 10 }
     expect(await f.workflow.start(f.native, 'Firstmate')).toMatchObject({
       outcome: 'saved',
@@ -480,7 +480,7 @@ describe('shared policy-aware start work', () => {
     const expired = new Date(Date.now() - 60_000).toISOString().slice(0, 16) + 'Z'
     past.task.current_state = { state: 'unknown', source: 'pane', detail: 'harness state unavailable', observed_at: new Date().toISOString(), freshness: 'fresh' }
     past.task.endpoint = { exists: true, agent_alive: 'not_checked', status: 'not_checked', observed_at: new Date().toISOString(), freshness: 'fresh' }
-    past.task.lastEventText = `paused [at=1794258000]: running test suite until ${expired}`
+    past.task.lastEventText = `paused [at=${Math.floor(Date.now() / 1000) - 120}]: running test suite until ${expired}`
     past.task.last_event = { state: 'paused', note: `running test suite until ${expired}`, raw: past.task.lastEventText, age_seconds: 120 }
     expect(await past.workflow.start(past.native, 'Firstmate')).toMatchObject({ outcome: 'not-saved', code: 'worker-not-executing' })
   })

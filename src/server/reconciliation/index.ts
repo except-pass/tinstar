@@ -1,4 +1,4 @@
-import { hasCurrentExecution } from '../../shared/workerEvidence'
+import { hasRunningExecution } from '../../shared/workerEvidence'
 import { authority } from '../../coordinator/tswStatusEvents'
 import { legacyWorkObservation } from './workReader'
 import { JiraWork } from './jiraWork'
@@ -183,7 +183,7 @@ export class ReconciliationSources {
     const now = Date.now()
     return scene.executions.some(({ id, source: task }) => id === confirmed.executionId &&
       (!dispatches.length || dispatches[0] === task) && task.endpoint.exists === true &&
-      !['parked', 'held', 'finished'].includes(String(task.endpoint.status)) && hasCurrentExecution(task, now))
+      !['parked', 'held', 'finished'].includes(String(task.endpoint.status)) && hasRunningExecution(task, now))
   }
 
   get workWaitSettings() { return this.config.workWaits }
