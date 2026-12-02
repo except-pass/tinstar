@@ -387,12 +387,16 @@ export class WorkflowOperations {
         if (!dispatchCompatibleWithCard(dispatch, card)) {
           throw new WorkflowError('worker-dispatch-conflict', 'Coordinator dispatch contradicts this Jira worker attachment')
         }
-        const competing = [...task.cardReferences, ...backlog?.cardReferences ?? []]
-          .filter(ref => ref.basis === 'explicit' && ref.pageId !== card.id)
-        if (dispatch.status === 'card' && competing.length) {
-          const observed = await this.reader.query({}, true, false, true)
-          if (competing.some(ref => isCurrentExplicitReference(ref.basis, observed.data?.cards.find(candidate => candidate.id === ref.pageId)))) {
-            throw new WorkflowError('worker-dispatch-conflict', 'Worker explicitly references another current card')
+        if (dispatch.status === 'card') {
+          const competing = new Set([...task.cardReferences, ...backlog?.cardReferences ?? []]
+            .filter(ref => ref.basis === 'explicit' && ref.pageId !== card.id).map(ref => ref.pageId))
+          const signal = AbortSignal.timeout(12_000)
+          for (const id of competing) {
+            const referenced = await this.reader.card(id, true, false, signal).catch(() => undefined)
+            if (!referenced) throw new WorkflowError('source-unavailable', 'Could not verify an explicitly referenced card')
+            if (isCurrentExplicitReference('explicit', referenced)) {
+              throw new WorkflowError('worker-dispatch-conflict', 'Worker explicitly references another current card')
+            }
           }
         }
       }

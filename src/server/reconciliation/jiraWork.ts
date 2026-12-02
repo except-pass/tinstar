@@ -123,7 +123,7 @@ const decisionWriteNotApplied = (error: unknown): boolean => {
 }
 type Link = { id: string; type_id: string; type: string; label: string; direction: 'inward' | 'outward'; target_key: string; target_id: string }
 type Issue = {
-  id: string; issue_id: string; key: string; url: string; project_id: string; issue_type: string; issue_type_id: string; status: string; name: string;
+  id: string; issue_id: string; key: string; url: string; project_id: string; issue_type: string; status: string; name: string;
   description: string; instructionText: string; owner: string | null; decisions: string; decisionDocument: any; updated_at: string; due_date: string | null; links: Link[];
   blockerConditionText: string;
   malformedBlockerFields?: boolean;
@@ -617,8 +617,7 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async read(id: string, signal?: AbortSignal, boardOnly = false, request = this.observationRequest,
-    decisionTool?: 'answer' | 'return', allowOtherTypes = !!decisionTool): Promise<Issue> {
+  private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false, request = this.observationRequest, decisionTool?: 'answer' | 'return'): Promise<Issue> {
     await this.checkProject(id, signal, request)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
     const raw = await this.readExactIssue(id, fields.join(','), signal, { request, properties: [followOnProperty, ...workCardProperties].join(',') })
@@ -647,7 +646,7 @@ export class JiraWork extends JiraClient {
     return {
       ...projection, id: this.qualified(id), url: `${this.config.url}/browse/${encodeURIComponent(raw.key)}`,
       assignee: f.assignee?.displayName ?? null, assignee_id: f.assignee?.accountId ?? null,
-      project_id: this.config.projectId, issue_type: issueType ?? f.issuetype.name ?? f.issuetype.id, issue_type_id: f.issuetype.id,
+      project_id: this.config.projectId, issue_type: issueType ?? f.issuetype.name ?? f.issuetype.id,
       description: text(f.description), instructionText: text(f.description, 'omit'), decisions: decisionValue, links,
       followOn: followOnReceipt.safeParse(raw.properties?.[followOnProperty]).data,
     }
@@ -720,7 +719,8 @@ export class JiraWork extends JiraClient {
   }
 
   private view(issue: Issue, prerequisite?: JiraPrerequisite | null, followOn?: ReturnType<JiraWork['publicFollowOn']>, retryHold?: string) {
-    const { decisions: canonical, decisionDocument, issue_type_id: _typeId, instructionText: _instructions, blockerConditionText: _condition, decisionSummary: _summary, externalBlocker, followOn: _followOn, ...card } = issue
+    const { decisions: canonical, decisionDocument, instructionText: _instructions, blockerConditionText: _condition, decisionSummary: _summary, externalBlocker, followOn: _followOn,
+      firstMateTasks: _workerLinks, delegatedTo: _delegatedTo, lastTouchedBy: _lastTouchedBy, ...card } = issue
     let decisions = canonical
     let decision_questions, blocker
     const warnings: string[] = []
@@ -985,7 +985,7 @@ export class JiraWork extends JiraClient {
   async queueFollowOn(candidate: FollowOnCandidate, apply: boolean): Promise<FollowOnQueueResult> {
     const id = this.id(candidate.id)
     const request = super.request.bind(this)
-    const read = () => this.read(id, undefined, true, request)
+    const read = () => this.read(id, false, undefined, true, request)
     const initial = await read()
     const withheld = (detail: string) => ({ result: 'follow-on-withheld' as const, detail })
     if (initial.key !== candidate.key || initial.status !== 'To Do') return withheld('Successor identity or To Do status changed')
@@ -1072,7 +1072,7 @@ export class JiraWork extends JiraClient {
     }
     try {
       const request = super.request.bind(this)
-      const read = () => this.read(this.id(cardId), signal, true, request)
+      const read = () => this.read(this.id(cardId), false, signal, true, request)
       const current = await read()
       const receipt = current.followOn
       if (current.status !== 'Queued' || receipt?.operation_id !== operationId || current.owner !== receipt.owner) {
@@ -1228,7 +1228,7 @@ export class JiraWork extends JiraClient {
     if (this.config.projectId !== tswProjectId || !tswKey(key)) throw new JiraWorkInputError('Status sync requires an exact TSW issue key')
     const target = await this.resolveLinkTarget(key, signal)
     if (target.key !== key || target.projectId !== tswProjectId) throw new JiraWorkInputError('Jira key no longer identifies this TSW issue')
-    const issue = await this.read(target.id, signal, boardOnly)
+    const issue = await this.read(target.id, false, signal, boardOnly)
     if (issue.key !== key) throw new JiraWorkInputError('Jira key changed while reading the TSW issue')
     return issue
   }
@@ -1312,7 +1312,7 @@ export class JiraWork extends JiraClient {
   }
 
   async readCard(cardId: string, signal?: AbortSignal): Promise<WorkCard> {
-    const issue = await this.read(this.id(cardId), signal)
+    const issue = await this.read(this.id(cardId), false, signal)
     return this.projectCard(issue, signal, true)
   }
 
@@ -1657,8 +1657,8 @@ export class JiraWork extends JiraClient {
         if (!nativeId(result.id)) throw new JiraWorkUnconfirmed('Jira creation returned no immutable issue ID')
         id = result.id
       }
-      const issue = await this.read(id, undefined, false, this.observationRequest, undefined, !attempt.dispatched)
-      if (!attempt.dispatched && (issue.issue_type_id !== typeId || issue.status !== 'Backlog' || issue.name !== input.name ||
+      const issue = await this.read(id, !attempt.dispatched)
+      if (!attempt.dispatched && (issue.issue_type !== issueType || issue.status !== 'Backlog' || issue.name !== input.name ||
         issue.description !== (input.description ?? '') || issue.owner !== (input.owner ?? null))) {
         throw new JiraCreateContradiction('Jira creation readback differs from the requested ticket or Backlog default')
       }
@@ -1667,7 +1667,7 @@ export class JiraWork extends JiraClient {
         const message = 'Jira did not confirm the creation receipt'
         throw attempt.dispatched ? new JiraWorkUnconfirmed(message) : new JiraCreateContradiction(message)
       }
-      if (mergeDueDate && (issue.issue_type_id !== typeId || issue.name !== input.name || issue.owner !== input.owner ||
+      if (mergeDueDate && (issue.issue_type !== issueType || issue.name !== input.name || issue.owner !== input.owner ||
         issue.description !== input.description || issue.due_date !== mergeDueDate)) {
         throw new JiraWorkUnconfirmed('Jira did not confirm the merge handoff fields and due date')
       }
@@ -2359,7 +2359,7 @@ export class JiraWork extends JiraClient {
       onChanged?: (card: Issue) => void
     } = {},
   ) {
-    const read = (id: string) => this.read(id, undefined, false, this.observationRequest, 'answer')
+    const read = (id: string) => this.read(id, true, undefined, false, this.observationRequest, 'answer')
     let id: string
     try { id = this.id(input.card_id) }
     catch (error) { return { outcome: 'not-saved' as const, code: 'invalid-work' as const, operation_id: input.operation_id, card_id: input.card_id, message: this.message(error) } }
@@ -2516,7 +2516,7 @@ export class JiraWork extends JiraClient {
       onChanged?: (card: Issue) => void
     } = {},
   ) {
-    const read = (id: string) => this.read(id, undefined, false, this.observationRequest, 'return')
+    const read = (id: string) => this.read(id, true, undefined, false, this.observationRequest, 'return')
     let id: string
     try { id = this.id(input.card_id) }
     catch (error) { return { outcome: 'not-saved' as const, code: 'invalid-work' as const, operation_id: input.operation_id, card_id: input.card_id, message: this.message(error) } }

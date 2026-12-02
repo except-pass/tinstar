@@ -120,8 +120,13 @@ describe('shared eligible auto-write classification', () => {
     expect(tier(input)['already confirmed']).toHaveLength(1)
     legacy.properties.Status!.value = originalStatus
     task.cardReferences = [{ pageId: a, basis: 'textual', source: 'task.raw' }]
+    const workerLinks = legacy.properties['First Mate tasks']!
+    const originalLinks = workerLinks.value
+    workerLinks.value = '{'
     expect(reconcileScene(input, now).claims).toContainEqual(expect.objectContaining({ cardId: jiraId, verification: 'confirmed' }))
     expect(tier(input)['already confirmed']).toHaveLength(1)
+    expect(buildWorkerLinkReport(input).findings).toContainEqual(expect.objectContaining({ detector: 'invalid-record', cardIds: [a] }))
+    workerLinks.value = originalLinks
     task.cardReferences = []
 
     jira.status = 'stale'

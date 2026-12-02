@@ -67,14 +67,17 @@ function groupBackfill(scene: ReturnType<typeof reconcileScene>, proposals: Back
       if (target && !cardIds.includes(target)) cardIds.push(target)
       cardIds.sort(compare)
       const nativeDispatch = jiraKey || target && jiraWorkIdentity(target)
+      const eligible = (claim: typeof scene.claims[number]) =>
+        !nativeDispatch || isCurrentExplicitReference(claim.basis, scene.cards.find(card => card.id === claim.cardId)?.source)
       const competing = scene.claims.some(c => c.state !== 'historical' && c.identity.fm_home === source.home && c.identity.task_id === execution.identity.task_id &&
-        (!nativeDispatch || isCurrentExplicitReference(c.basis, scene.cards.find(card => card.id === c.cardId)?.source)) &&
+        eligible(c) &&
         (c.verification === 'conflicting' || target && c.cardId !== target))
       const dispatchConflict = provenance.status === 'conflict' || provenance.status === 'independent' && claims.length > 0 ||
         provenance.status === 'card' && competing
       const contradiction = scene.findings.some(f => f.executionIds.includes(execution.id) &&
         f.workerLinkDetectors?.some(d => ['duplicate-primary', 'spawn-evidence', 'duplicate-execution'].includes(d)))
-      const invalid = notionCurrent && cardIds.some(id => records.get(id)?.invalid)
+      const invalid = notionCurrent && (target && records.get(target)?.invalid ||
+        claims.some(claim => eligible(claim) && records.get(claim.cardId)?.invalid))
       const confirmed = declared.filter(c => c.verification === 'confirmed' && c.state === 'current')
       let tier: BackfillTier, reason: string
       if (contradiction || invalid || dispatchConflict) { tier = 'conflicts'; reason = 'Source classification requires First Mate investigation; no write' }
