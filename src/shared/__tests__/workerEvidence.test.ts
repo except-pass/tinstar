@@ -42,6 +42,9 @@ describe('hasCurrentExecution declared paused wait', () => {
     const superseded = pausedTask()
     superseded.last_event.raw = 'working: resumed'
     expect(qualifies(superseded)).toBe(false)
+    superseded.last_event.raw = null
+    superseded.last_event.state = 'working'
+    expect(qualifies(superseded)).toBe(false)
   })
 
   it('rejects past, equal, missing, or invalid until timestamps', () => {
@@ -80,6 +83,14 @@ describe('hasCurrentExecution declared paused wait', () => {
       expect(qualifies(task)).toBe(false)
     },
   )
+
+  it('requires a standalone until clause even when the command name contains until', () => {
+    const task = pausedTask()
+    task.lastEventText = 'paused: running ./run-until 2026-11-09T21:15Z'
+    expect(qualifies(task)).toBe(false)
+    task.lastEventText = 'paused: running ./run-until until 2026-11-09T21:15Z'
+    expect(qualifies(task)).toBe(true)
+  })
 
   it('requires a fresh complete home observation', () => {
     const task = pausedTask()

@@ -120,8 +120,9 @@ For First Mate, `worker` contains `kind: "firstmate"`, `fm_home`, `task_id`, and
 `first_observed_spawn_gen`. The configured source must currently track this exact
 worker/generation and publish fresh pane/run-step or Codex turn execution evidence,
 or a fresh, complete home observation with `endpoint.exists === true` and a
-latest raw `paused` status line ending in one future UTC deadline
-(`until YYYY-MM-DDTHH:MMZ`, with optional seconds and trailing punctuation).
+latest raw `paused` status line ending in one standalone `until` clause
+with a future UTC deadline (`until YYYY-MM-DDTHH:MMZ`, with optional seconds
+and trailing punctuation).
 Decisions treats a linked worker with this evidence as staffed.
 Owner names, old status-log messages, bare endpoint existence and historical links
 do not authorize a new start. Stale, partial or missing source evidence stays

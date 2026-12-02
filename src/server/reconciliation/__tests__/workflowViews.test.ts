@@ -43,6 +43,8 @@ describe('per-source advisory execution warnings', () => {
     const warning = () => executionWarnings(scene, now).find(warning => warning.cardId === card.id)?.state
     expect(warning()).toBe(state === 'waiting' ? 'no-running-worker' : 'unknown')
     worker.source.lastEventText = 'paused: running tests until 2026-11-10T14:15Z'
+    expect(warning()).toBe(state === 'waiting' ? 'no-running-worker' : 'unknown')
+    worker.source.last_event.state = 'paused'
     expect(warning()).toBeUndefined()
     worker.source.endpoint.exists = null
     expect(warning()).toBe(state === 'waiting' ? 'no-running-worker' : 'unknown')

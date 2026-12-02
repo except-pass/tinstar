@@ -15,9 +15,9 @@ export function declaredPausedWait(task: Execution['source'], now: number, obser
   const hint = task.lastEventText?.trim()
   const event = typeof task.last_event.raw === 'string' ? task.last_event.raw.trim() : ''
   if (hint && event && hint !== event) return false
-  const raw = event || hint
+  const raw = event || (task.last_event.state === 'paused' ? hint : null)
   if (!raw || !/^paused(?=\s|:|$)/i.test(raw)) return false
-  const clauses = raw.split(/\buntil\b/i)
+  const clauses = raw.split(/[ \t]+until(?=[ \t]|$)/i)
   if (clauses.length !== 2) return false
   const match = clauses[1]!.match(/^[ \t]+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z)[.,;!?)]*$/i)
   if (!match || /[\r\n]/.test(raw)) return false

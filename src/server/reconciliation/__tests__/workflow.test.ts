@@ -204,6 +204,19 @@ describe('one-call approved implementation handoff', () => {
     expect(f.raw.properties.Owner.select.name).toBe('Captain')
     expect(f.raw.properties.Status.status.name).toBe(status)
   })
+  it.each(['running', 'unknown'] as const)('reports %s in handoff readback for active execution versus a declared wait', async state => {
+    const f = await setup()
+    expect(await f.workflow.start(f.native, 'Firstmate')).toMatchObject({ outcome: 'saved' })
+    if (state === 'unknown') {
+      const until = new Date(Date.now() + 15 * 60_000).toISOString().slice(0, 16) + 'Z'
+      f.task.current_state.state = 'unknown'
+      f.task.lastEventText = `paused: running tests until ${until}`
+      f.task.last_event.state = 'paused'
+    }
+    expect(await f.workflow.submitHandoff(handoffInput({ target: { card_id: id } }), 'ChatGPT')).toMatchObject({
+      outcome: 'saved', assignment: { state: 'existing-active' }, execution: { state },
+    })
+  })
   it('roundtrips a large multipart Markdown/Unicode contract through every paginated reader page', async () => {
     const f = await setup(), input = handoffInput({ target: { card_id: id }, spec_markdown: handoffInput().spec_markdown.repeat(3000) })
     f.controls.blockPageSize(40)

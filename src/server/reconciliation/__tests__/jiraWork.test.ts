@@ -2617,6 +2617,7 @@ it.each(['status log', 'declared pause'])('queues an answered Decision with only
   await f.publish([tswTask(key, '', 'off', evidence === 'declared pause' ? {
     harness: 'codex',
     codex: { turn_open: false, observed_at: new Date().toISOString() },
+    paths: { status_log: { last_event: { state: 'paused' } } },
     current_state: { state: 'unknown', source: 'pane', freshness: 'fresh' },
     hints: { last_event_text: `paused [at=${Math.floor(Date.now() / 1000)}]: running tests until ${until}` },
   } : {
