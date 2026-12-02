@@ -26,7 +26,7 @@ import { WorkflowContent, ManagedSectionConflict, NotionWriteError, richText, re
 import { CreationReceipts } from './workflowReceipts'
 import { notionCard } from './notion'
 import type { JiraWork, JiraWorkCard } from './jiraWork'
-import { jiraWorkIdSchema } from '../../shared/workIdentity'
+import { isJiraCard, jiraWorkIdSchema } from '../../shared/workIdentity'
 import { jiraWorkIdentity, jiraCreateSchema, JiraWorkInputError, type JiraTransition } from './jiraWorkRules'
 import { JiraWriteError, JiraMappingError, JiraConflictError } from './jira'
 import type { SourceSnapshot } from './index'
@@ -53,6 +53,11 @@ const cardVersion = (card: WorkCard) => JSON.stringify([card.last_edited_time, c
 /** Shared per-card policy/mutation path for UI, MCP and coordinator updates. */
 class WorkflowError extends Error { constructor(readonly code: string, message: string, readonly requiresNewOperationId = false) { super(message) } }
 export interface WorkflowChange { kind?: UpdateWorkInput['kind']; before?: WorkCard; card: WorkCard; actor: string; operationId: string; properties: Record<string, unknown>; notes?: string[]; sections?: string[]; sectionTexts?: string[] }
+export const nativeUpdateRefusal = (operation_id: string): StartWorkResult => ({
+  outcome: 'not-saved', code: 'unsupported-source', operation_id, saved_fields: [],
+  message: 'Use update_work with kind "jira_edit" for native Jira edits or transition_work for status changes.',
+})
+
 export class WorkflowOperations {
   validateReview?: (input: Extract<ReviewOperation, { kind: 'submit_for_review' }>) => Promise<void>
   decisionDelivery?: DecisionDelivery
@@ -75,7 +80,7 @@ export class WorkflowOperations {
     this.creations = new CreationReceipts(receiptRoot)
     const jiraCardId = jiraWork?.cardIdSchema ?? jiraWorkIdSchema
     this.startSchema = jiraWork ? buildStartWorkSchema(jiraCardId) : startWorkSchema
-    this.updateSchema = jiraWork ? buildUpdateWorkSchema(jiraCardId) : updateWorkSchema
+    this.updateSchema = jiraWork ? buildUpdateWorkSchema(startWorkSchema.shape.card_id.or(jiraCardId)) : updateWorkSchema
   }
   exclusive<T>(key: string, perform: () => Promise<T>): Promise<T> {
     const result = (this.locks.get(key) ?? Promise.resolve()).catch(() => {}).then(perform)
@@ -424,6 +429,9 @@ export class WorkflowOperations {
     }
   }
   private updateUnchecked(input: UpdateWorkInput, actor: string): Promise<StartWorkResult> {
+    if (typeof input?.card_id === 'string' && this.jiraWork?.owns(input.card_id) && input.kind !== 'close_worker') {
+      return Promise.resolve(nativeUpdateRefusal(input.operation_id))
+    }
     const parsed = this.updateSchema.safeParse(input)
     if (!parsed.success) return Promise.resolve({ outcome: 'not-saved', code: 'invalid-input', message: parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; '), operation_id: input?.operation_id ?? '', saved_fields: [] })
     if (isReviewOperation(parsed.data)) {
@@ -461,7 +469,7 @@ export class WorkflowOperations {
       const index = (start + offset) % pending.length
       this.reviewCursor = index + 1
       const [, receipt] = pending[index]!
-      const parsed = this.updateSchema.safeParse(receipt.review?.input)
+      const parsed = updateWorkSchema.safeParse(receipt.review?.input)
       if (parsed.success && isReviewOperation(parsed.data)) results.push({ cardId: parsed.data.card_id, result: await this.update(parsed.data, receipt.review!.actor) })
     }
     return results
@@ -493,7 +501,7 @@ export class WorkflowOperations {
       // Recover a property/comment interruption from the same durable Notion
       // history, including after restart. Never replay a different user edit.
       for (const intent of jsonLines('Tin Star decision intent: ')) {
-        const input = this.updateSchema.safeParse(intent.input)
+        const input = updateWorkSchema.safeParse(intent.input)
         if (!input.success || input.data.card_id !== cardId || input.data.kind !== 'answer_decision' || typeof intent.actor !== 'string') continue
         const result = await this.performUpdate(input.data, intent.actor)
         if (result.outcome !== 'saved') return { state: 'pending' as const, message: 'Decision recorded · First Mate not yet updated' }
@@ -506,7 +514,7 @@ export class WorkflowOperations {
         if (new Set(direct.map(note => JSON.stringify(decisionAnswer(note)))).size !== 1) return { state: 'verification-needed' as const, message: 'Decision reconciliation needs verification: contradictory direct answers' }
         const parsedAnswer = decisionAnswer(direct[0]!)
         const { answer, owner, status, wait } = parsedAnswer ?? {}
-        const input = this.updateSchema.safeParse({ kind: 'answer_decision', card_id: cardId, operation_id: `notion-answer-${direct[0]!.id}`, request_id: request.id, answer,
+        const input = updateWorkSchema.safeParse({ kind: 'answer_decision', card_id: cardId, operation_id: `notion-answer-${direct[0]!.id}`, request_id: request.id, answer,
           next: { owner, status }, ...(wait ? { resolve_wait: wait } : {}) })
         if (!input.success) return { state: 'verification-needed' as const, message: 'Decision reconciliation needs verification: explicit answer and next owner/status required' }
         const result = await this.performUpdate(input.data, 'Notion decision')
@@ -970,6 +978,7 @@ export class WorkflowOperations {
     return same(actual, value)
   }
   private async performUpdate(input: UpdateWorkInput, actor: string): Promise<StartWorkResult> {
+    if (this.jiraWork?.owns(input.card_id) && input.kind !== 'close_worker') return nativeUpdateRefusal(input.operation_id)
     const key = JSON.stringify([actor, input.card_id, input.operation_id]), marker = receiptMarker(actor, input.operation_id)
     let attempted = false, card: WorkCard | undefined, contentBefore: WorkCard | undefined, notePending: string | undefined, heldWait = false
     let stage = 'read canonical card'
@@ -983,7 +992,7 @@ export class WorkflowOperations {
       if (card.source?.synthetic && 'source_request' in input && input.source_request) throw new WorkflowError('synthetic-source', 'Synthetic Jira decisions cannot deliver to live First Mate requests')
       const before = card
       if (input.kind === 'withdraw_decision' || input.kind === 'supersede_decision') {
-        if (jiraWorkIdentity(card.id)) throw new WorkflowError('unsupported-source', 'Decision retractions require a Notion workflow writer.')
+        if (isJiraCard(card.id)) throw new WorkflowError('unsupported-source', 'Decision retractions require a Notion workflow writer.')
         await this.content.workflowWriter()
       }
       stage = 'read card comments'
@@ -995,7 +1004,7 @@ export class WorkflowOperations {
       stage = 'read decision publications'
       const publications = input.kind === 'answer_decision' ? await this.proposals?.read(card.id, notes) : undefined
       const intents = input.kind === 'answer_decision' ? decisionRecordRows(notes, 'Tin Star decision intent: ').flatMap(row => {
-        const parsed = this.updateSchema.safeParse(row.input)
+        const parsed = updateWorkSchema.safeParse(row.input)
         return parsed.success && parsed.data.kind === 'answer_decision' && parsed.data.card_id === input.card_id && parsed.data.request_id === input.request_id && typeof row.actor === 'string'
           ? [{ actor: row.actor as string, input: parsed.data }] : []
       }) : []

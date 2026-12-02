@@ -127,6 +127,9 @@ type Issue = {
   description: string; instructionText: string; owner: string | null; decisions: string; decisionDocument: any; updated_at: string; due_date: string | null; links: Link[];
   blockerConditionText: string;
   malformedBlockerFields?: boolean;
+  firstMateTasks?: ReturnType<typeof readCardWorkerLinks>;
+  delegatedTo?: ReturnType<typeof readWorkCardProperty>;
+  lastTouchedBy?: string | null;
   decisionSummary: { open: string[]; answered: string[]; error: string | null };
   assignee: string | null; assignee_id: string | null;
   externalBlocker: { type: string | null; target: string; unblocks_when: string };
@@ -198,7 +201,7 @@ export class JiraWork extends JiraClient {
     })
   })
   constructor(private readonly config: JiraWorkConfig, private readonly root: string, fetcher?: (input: string, init?: RequestInit) => Promise<Response>, private readonly onAccessDenied?: () => void,
-    private readonly hasLiveWorker?: (cardId: string, key: string) => Promise<boolean>, private readonly onIssueEvicted?: () => void) {
+    private readonly hasLiveWorker?: (cardId: string) => Promise<boolean>, private readonly onIssueEvicted?: () => void) {
     super(`https://api.atlassian.com/ex/jira/${config.cloudId}`, `Bearer ${config.token}`, fetcher)
     this.site = new URL(config.url).hostname
     this.cardIdSchema = jiraProjectCardIdSchema(this.site, this.config.projectId)
@@ -259,7 +262,7 @@ export class JiraWork extends JiraClient {
       }
     }
     const firstMateTasks = readCardWorkerLinks(raw)
-    const delegatedTo = readWorkCardProperty(raw, 'Delegated To', '').value ?? ''
+    const delegatedTo = readWorkCardProperty(raw, 'Delegated To', '')
     const lastTouchedBy = readWorkCardProperty(raw, 'Last touched by', null).value
     const card = { issue_id: raw.id, key: raw.key, name: fields.summary as string, status: fields.status.name as string, updated_at: fields.updated as string,
       owner: fields[owner]?.value as string ?? null, due_date: fields.duedate as string | null, decisionSummary, decisionDocument: fields[decisions],
@@ -278,11 +281,7 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'externalBlocker' | 'blockerConditionText' | 'decisionSummary' | 'decisionDocument' | 'malformedBlockerFields'> & {
-    firstMateTasks?: { value: string; workerLinks: WorkerLinks }
-    delegatedTo?: string
-    lastTouchedBy?: string | null
-  }, signal = AbortSignal.timeout(12_000), includeDecisions = true) {
+  private async projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'externalBlocker' | 'blockerConditionText' | 'decisionSummary' | 'decisionDocument' | 'malformedBlockerFields' | 'firstMateTasks' | 'delegatedTo' | 'lastTouchedBy'>, signal = AbortSignal.timeout(12_000), includeDecisions = true) {
     const { status, due_date, externalBlocker, decisionSummary } = issue
     const { type, target, unblocks_when } = jiraWorkReadback(externalBlocker)
     const valid = validExternalBlocker(issue)
@@ -311,7 +310,8 @@ export class JiraWork extends JiraClient {
         ...(prose.length ? { 'Decision Questions': property(this.config.fields.decisions, 'rich_text', prose.join('\n\n')),
           'Decision Question IDs': property(null, 'rich_text', JSON.stringify(questionIds)) } : {}),
         'Last touched by': property(jiraPropertyKey('Last touched by'), 'rich_text', issue.lastTouchedBy ?? null),
-        'Delegated To': property(jiraPropertyKey('Delegated To'), 'rich_text', issue.delegatedTo ?? ''),
+        'Delegated To': { ...property(jiraPropertyKey('Delegated To'), 'rich_text', issue.delegatedTo?.invalid ? null : issue.delegatedTo?.value ?? ''),
+          hasMore: issue.delegatedTo?.invalid ?? false },
         [FIRST_MATE_TASKS]: { ...property(jiraPropertyKey(FIRST_MATE_TASKS), 'rich_text', issue.firstMateTasks?.value ?? ''),
           workerLinks: issue.firstMateTasks?.workerLinks ?? readWorkerLinks({ type: 'rich_text', rich_text: [] }) },
         'Open Decisions': property(this.config.fields.decisions, 'rich_text', decisionSummary.open.join(', ') || null),
@@ -1310,17 +1310,20 @@ export class JiraWork extends JiraClient {
   async readCardSections(cardId: string, signal?: AbortSignal): Promise<JiraSection[]> {
     const id = this.id(cardId)
     await this.checkProject(id, signal)
-    const issue = await this.readExactIssue(id, 'project,description,attachment', signal)
+    const issue = await this.readExactIssue(id, 'project,description', signal)
     if (this.evictIfProjectMoved(id, issue) || issue.id !== id || issue.fields?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Ticket is outside the configured Jira project')
     }
-    const doc = record(issue.fields?.description)
-    const sections: JiraSection[] = (Array.isArray(doc.content) ? doc.content : []).map((node, index) => ({
-      id: `${cardId}:description:${index}`,
-      type: record(node).type === 'heading' ? 'heading_2' : 'paragraph',
-      text: adfText(node, true),
-    }))
-    return [...sections, ...await this.contractSections(cardId, issue.fields?.attachment ?? [], signal, this.fetcher, this.handoffAttachments.getStore())]
+    const prose = (value: unknown): unknown => {
+      const node = record(value)
+      if (!Array.isArray(node.content)) return value
+      return { ...node, content: node.content.filter(child => record(child).type !== 'codeBlock').map(prose) }
+    }
+    const doc = record(prose(issue.fields?.description))
+    return (Array.isArray(doc.content) ? doc.content : []).slice(0, 100).flatMap((node, index) => {
+      const text = adfText(node, 'omit').slice(0, 2000)
+      return text ? [{ id: `${cardId}:description:${index}`, type: record(node).type === 'heading' ? 'heading_2' : 'paragraph', text }] : []
+    })
   }
 
   async readCardNotes(cardId: string, signal?: AbortSignal) {
@@ -2032,7 +2035,7 @@ export class JiraWork extends JiraClient {
         (prerequisite ? prerequisite.state !== 'satisfied' : this.nativeBlockers(current).length > 0) }
       const requested = checkJiraTransition(state, input)
       const to = input.verb === 'Answer Decision' && requested === 'In Progress' &&
-        !await this.hasLiveWorker?.(current.id, current.key)
+        !await this.hasLiveWorker?.(current.id)
         ? checkJiraTransition(state, { ...input, to: 'Queued' }) : requested
       const transitionId = offeredTransition(response.transitions, input.verb, to)
       if (!transitionId) throw new JiraWorkInputError('Jira does not offer the requested named transition to that status')

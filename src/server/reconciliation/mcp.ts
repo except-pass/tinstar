@@ -2,7 +2,7 @@ import type { JiraWork } from './jiraWork'
 import { answerDecisionToolSchema, jiraCreateSchema, jiraEditSchema, jiraLinkSchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, nextDecisionSchema, returnToMateSchema, type JiraEdit } from './jiraWorkRules'
 import { jiraWorkReadback } from './workReadback'
 import { preparedRecoveryInput, preparedSubmitInput, type PreparedSubmissions } from './preparedSubmissions'
-import { buildPreparedClaimInput, preparedClaimInput, preparedReleaseInput, reviewSessionInput, type PreparedReviews } from './preparedReviews'
+import { preparedClaimInput, preparedReleaseInput, reviewSessionInput, type PreparedReviews } from './preparedReviews'
 import { DecisionDeskConflict } from './decisionPackets'
 import { publishPacketInput, type DecisionPreparation } from './decisionPrep'
 import { CardLeases, CardLeaseError, leaseCaller, leaseFailure, withLeaseCaller } from './cardLeases'
@@ -23,10 +23,11 @@ import { actionSchema, stateSchema, targetSchema, type CommandResult } from '../
 import type { QueueRead } from '../../shared/reconciliationQueue'
 import type { FloorScene } from '../../shared/reconciliationPresentation'
 import { SceneSessions, secretEquals } from './sessions'
-import { buildGetWorkSchema, buildStartWorkSchema, buildSubmitHandoffSchema, buildUpdateWorkSchema, cardIdSchema, waitSchema, searchWorkSchema, getWorkSchema, startWorkSchema, updateWorkSchema, submitHandoffSchema, leaseTokenSchema, workflowRules, type SubmitHandoffInput, type StartWorkInput, type UpdateWorkInput } from '../../shared/workflow'
+import { buildStartWorkSchema, buildSubmitHandoffSchema, buildUpdateWorkSchema, cardIdSchema, waitSchema, searchWorkSchema, getWorkSchema, startWorkSchema, updateWorkSchema, submitHandoffSchema, leaseTokenSchema, workflowRules, type SubmitHandoffInput, type StartWorkInput, type UpdateWorkInput } from '../../shared/workflow'
 import type { WorkerLinkReport } from './workerLinkReport'
 import { registerDomainReadTools, type DomainReadTools } from './domainReads'
 import { createToolCatalog } from './toolCatalog'
+import { nativeUpdateRefusal } from './workflow'
 import { SessionProbe } from './sessionProbe'
 import type { CockpitFleet } from '../fleet/cockpit'
 import { loadReviewHomes } from '../fleet/reviewHomes.mjs'
@@ -151,12 +152,15 @@ export class ReconciliationMcp {
     const sharedCardId = jira ? (jira.cardIdSchema ?? jiraWorkIdSchema) : cardIdSchema
     const getSchema = jira ? jiraGetSchema : getWorkSchema
     const startSchema = jira ? buildStartWorkSchema(sharedCardId) : startWorkSchema
+    const updateTargetId = cardIdSchema.or(sharedCardId)
+    const nativeEdit = jiraEditSchema.extend({ card_id: sharedCardId })
     const updateSchema = jira ? z.discriminatedUnion('kind', [
-      jiraEditSchema,
-      ...buildUpdateWorkSchema(sharedCardId).options,
+      jiraEditSchema, ...buildUpdateWorkSchema(updateTargetId, updateTargetId, updateTargetId).options,
+    ]) : updateWorkSchema
+    const updateDiscovery = jira ? z.discriminatedUnion('kind', [
+      nativeEdit, ...buildUpdateWorkSchema(updateTargetId).options,
     ]) : updateWorkSchema
     const handoffSchema = jira ? buildSubmitHandoffSchema(sharedCardId, jiraWorkIdSchema) : submitHandoffSchema
-    const claimInput = jira ? buildPreparedClaimInput(sharedCardId) : preparedClaimInput
     const caller = leaseCaller(actor, request?.headers ?? {})
     const cardCall = async <T extends { lease_token?: string }>(input: T, perform: (clean: CardInput<T>) => Promise<unknown>) => {
       const { lease_token, ...clean } = input
@@ -183,8 +187,8 @@ export class ReconciliationMcp {
     const claim = async (input: z.infer<typeof preparedClaimInput>) => result(await preparedCall(
       reviews => reviews.claim(caller, actor, input), input.card_id !== undefined,
     ))
-    const nextClaim = { description: 'Claim the next unleased, prepared card that needs Will. ' + preparedInstructions, inputSchema: claimInput.omit({ card_id: true }), annotations: reviewAnnotations }
-    const exactClaim = { description: 'Claim the prepared packet for one specific card that needs Will. ' + preparedInstructions, inputSchema: claimInput.extend({ card_id: sharedCardId }), annotations: reviewAnnotations }
+    const nextClaim = { description: 'Claim the next unleased, prepared card that needs Will. ' + preparedInstructions, inputSchema: preparedClaimInput.omit({ card_id: true }), annotations: reviewAnnotations }
+    const exactClaim = { description: 'Claim the prepared packet for one specific card that needs Will. ' + preparedInstructions, inputSchema: preparedClaimInput.extend({ card_id: cardIdSchema }), annotations: reviewAnnotations }
     catalog.registerTool('claim_next_card', nextClaim, claim)
     catalog.registerTool('claim_card', exactClaim, claim)
     catalog.registerTool('release_claim', { description: 'Release this conversation card lease with an explicit reason; no card workflow changes. Use lease_token from the previous tool result in arguments only, never visible chat, card text or URLs. Discard it after release; a later next card starts without a token.', inputSchema: { lease_token: z.string().min(1).max(256), reason: z.string().trim().min(1).max(1000) }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } }, async input => {
@@ -196,7 +200,9 @@ export class ReconciliationMcp {
       }
       catch (error) { if (error instanceof CardLeaseError) return result(leaseFailure(error)); throw error }
     })
-    catalog.registerTool('not_for_me', { description: 'Return this leased card to its responsible mate with a one-line owner reason. Records the reason, clears Will action badges, replaces the Will wait with the mate blocker, notifies Firstmate through the existing workflow bridge and releases the lease after confirmed save. Keep lease_token in arguments only.', inputSchema: { card_id: sharedCardId, operation_id: z.string().min(1).max(128), lease_token: z.string().min(1).max(256), reason: z.string().trim().min(1).max(1000).refine(value => !/[\r\n]/.test(value), 'Use a one-line reason') }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } }, async input => {
+    const returnShape = { card_id: cardIdSchema, operation_id: z.string().min(1).max(128), lease_token: z.string().min(1).max(256), reason: z.string().trim().min(1).max(1000).refine(value => !/[\r\n]/.test(value), 'Use a one-line reason') }
+    catalog.registerTool('not_for_me', { description: 'Return this leased card to its responsible mate with a one-line owner reason. Records the reason, clears Will action badges, replaces the Will wait with the mate blocker, notifies Firstmate through the existing workflow bridge and releases the lease after confirmed save. Keep lease_token in arguments only.', inputSchema: { ...returnShape, card_id: jira ? updateTargetId : cardIdSchema }, discoverySchema: returnShape, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } }, async input => {
+      if (jira && sharedCardId.safeParse(input.card_id).success) return result(nativeUpdateRefusal(input.operation_id))
       try {
         const held = await this.leases.claim([input.card_id], caller, actor, `not-for-me:${input.operation_id}`, input.lease_token, true)
         if (held.outcome !== 'held') return result(held)
@@ -277,8 +283,11 @@ export class ReconciliationMcp {
       audit: (cardId: string, type: string, detail: unknown) => this.leases.writeStorage(db => this.leases.auditInStorage(db, cardId, type, detail)),
       onChanged: (card: { id: string }) => this.readers.onWorkChange?.(card.id),
     }
-    catalog.registerTool('update_work', { description: (jira ? 'For native Jira use kind:jira_edit with an exact ticket ID and operation_id. Edit description, Owner or Assignee (assignable Jira display name), add D1-style questions, answer them by ID, set or clear one typed external blocker, set next_check_in (YYYY-MM-DD, today or later) while in Waiting For, or append a note. Use transition_work for status and link_work for Jira links. ' : '') + 'Shared workflow operation: submit_for_review requires deployed SHA/receipt, canonical PR/card links, live proof and scope; accept_review/request_review_changes explicitly record owner feedback. Review retries reconcile durable receipts and preserve feedback. Other operations: close_worker explicitly removes one exact First Mate home/task/spawn declaration with done/failed/absent/cancelled disposition and evidence, preserving siblings and card status; release_wait adds awaited PR URLs to a Waiting for Prod Release card without converting it to generic Waiting For. edit ordinary properties/brief/acceptance or note; assign/handoff; evidence-backed checkpoint (provisional or owner-confirmed); wait requires type (Actor/Event/Work), id, dependency, unblocks_when, follow_up_by and future next_check_in and rejects worker pickup, queue position and a check-in date alone. Supply replace_wait with the exact current entry to replace; withdraw_decision retires an exact open card-native request_id with a reason. supersede_decision also records replacement {request_id,question,requested_from,options?} with a fresh ID in the same audit note; request/answer a specific decision with declared next owner/status (source_request binds an exact First Mate home/task/id/kind; its answer is delivered through the existing receipt bridge and remains pending until acknowledgment plus source closure); complete/park with supported disposition. In Progress requires worker evidence, other asks/history survive. Returns exact saved fields and partial results. Retry identical operation_id/input; no scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: updateSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async (input: UpdateWorkInput | JiraEdit) => {
+    catalog.registerTool('update_work', { description: (jira ? 'For native Jira use kind:jira_edit with an exact ticket ID and operation_id. Edit description, Owner or Assignee (assignable Jira display name), add D1-style questions, answer them by ID, set or clear one typed external blocker, set next_check_in (YYYY-MM-DD, today or later) while in Waiting For, or append a note. Use transition_work for status and link_work for Jira links. ' : '') + 'Shared workflow operation: submit_for_review requires deployed SHA/receipt, canonical PR/card links, live proof and scope; accept_review/request_review_changes explicitly record owner feedback. Review retries reconcile durable receipts and preserve feedback. Other operations: close_worker explicitly removes one exact First Mate home/task/spawn declaration with done/failed/absent/cancelled disposition and evidence, preserving siblings and card status; release_wait adds awaited PR URLs to a Waiting for Prod Release card without converting it to generic Waiting For. edit ordinary properties/brief/acceptance or note; assign/handoff; evidence-backed checkpoint (provisional or owner-confirmed); wait requires type (Actor/Event/Work), id, dependency, unblocks_when, follow_up_by and future next_check_in and rejects worker pickup, queue position and a check-in date alone. Supply replace_wait with the exact current entry to replace; withdraw_decision retires an exact open card-native request_id with a reason. supersede_decision also records replacement {request_id,question,requested_from,options?} with a fresh ID in the same audit note; request/answer a specific decision with declared next owner/status (source_request binds an exact First Mate home/task/id/kind; its answer is delivered through the existing receipt bridge and remains pending until acknowledgment plus source closure); complete/park with supported disposition. In Progress requires worker evidence, other asks/history survive. Returns exact saved fields and partial results. Retry identical operation_id/input; no scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: updateSchema, discoverySchema: updateDiscovery, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async (input: UpdateWorkInput | JiraEdit) => {
       if (input.kind === 'jira_edit') return result(jiraWorkReadback(await jira?.edit(input, actor) ?? { outcome: 'not-saved', code: 'unavailable' }))
+      if (jira && (!updateDiscovery.safeParse(input).success || input.kind !== 'close_worker' && sharedCardId.safeParse(input.card_id).success)) {
+        return result(nativeUpdateRefusal(input.operation_id))
+      }
       return result(await cardCall(input, async clean => await this.readers.updateWork?.(clean, actor)) ?? { outcome: 'not-saved', code: 'unavailable' })
     }, jira ? { branch: 'jira_edit', fields: Object.keys(jiraEditSchema.shape) }
       : { branch: 'wait', fields: ['card_id', 'operation_id', ...Object.keys(waitSchema.shape), 'replace_wait'] })
@@ -336,7 +345,7 @@ export class ReconciliationMcp {
     })
     catalog.registerTool('get_card_context', { description: 'Read a card from the authorized configured board, including bounded prose, properties, coverage and omissions. No code/transcripts or credentials. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: { scene_id: z.string().uuid(), card_id: sharedCardId, lease_token: leaseTokenSchema }, annotations: readAnnotations }, async ({ scene_id, card_id }) => {
       if (this.sessions.read(scene_id).outcome === 'unknown-id') return result({ outcome: 'unknown-id' })
-      const scene = await this.sceneForWindow(scene_id), card = scene.cards.find(c => c.id === card_id)
+      const scene = await this.sceneForWindow(scene_id, !!jira && sharedCardId.safeParse(card_id).success), card = scene.cards.find(c => c.id === card_id)
       return result(card ? { card, lease: this.leases.status(card_id), context: await this.readers.card(card_id), freshness: scene.coverage.intentions } : { outcome: 'unknown-id' })
     })
     catalog.registerTool('get_queue', { description: 'Read ordered decision readiness and each exact source (home, task, request id/kind), per-source readiness and bound response identity. Bounded refresh reconciles already-recorded answers; it never chooses an answer. An unavailable queue is never an empty ready queue. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: { scene_id: z.string().uuid() }, annotations: { ...readAnnotations, readOnlyHint: false, idempotentHint: true, openWorldHint: true } }, async ({ scene_id }) => result(this.sessions.read(scene_id).outcome === 'unknown-id' ? { outcome: 'unknown-id' } : await this.readers.queue().catch(() => ({ outcome: 'queue-source-unavailable', message: 'Queue source read failed' }))))
@@ -348,9 +357,9 @@ export class ReconciliationMcp {
     catalog.publish()
     return server
   }
-  private sceneForWindow(sceneId: string) {
+  private sceneForWindow(sceneId: string, includeNative = false) {
     const filter = this.sessions.read(sceneId).state?.statusFilter?.preset
-    return this.readers.scene(false, filter === 'all' || filter === 'custom' ? { history: true } : {}, undefined, !!this.readers.jiraWork)
+    return this.readers.scene(false, filter === 'all' || filter === 'custom' ? { history: true } : {}, undefined, includeNative)
   }
   private async submitAndWait(request: Omit<Parameters<SceneSessions['enqueue']>[0], 'scene_id'> & { scene_id?: string; session_code?: string }) {
     const selected = this.sessions.resolveCommand(request)
@@ -408,11 +417,9 @@ export class ReconciliationMcp {
     if (req.headers['x-tinstar-ui'] !== '1') return fail(res, 'FORBIDDEN', 'UI handshake required', { headers })
     if (path === '/api/reconciliation/workflow') {
       try {
-        const jira = this.readers.jiraWork
-        const workflowCardId = jira ? (jira.cardIdSchema ?? jiraWorkIdSchema) : cardIdSchema
         const request = z.object({ operation: z.enum(['search', 'get', 'start', 'update', 'rules', 'lease', 'release-lease']), input: z.unknown().optional() }).strict().parse(await body(req))
         if (request.operation === 'lease' || request.operation === 'release-lease') {
-          const input = z.object({ card_id: workflowCardId, generation: z.number().int().nonnegative().optional(), reason: z.string().trim().min(1).max(1000).optional() }).strict().parse(request.input)
+          const input = z.object({ card_id: cardIdSchema, generation: z.number().int().nonnegative().optional(), reason: z.string().trim().min(1).max(1000).optional() }).strict().parse(request.input)
           const canRelease = !!await this.readers.authorizePulls?.(req)
           if (request.operation === 'lease') return ok(res, { lease: this.leases.status(input.card_id), can_release: canRelease }, { headers })
           if (!canRelease) return fail(res, 'FORBIDDEN', 'Authorized owner required to release a card lease', { headers })
@@ -421,9 +428,9 @@ export class ReconciliationMcp {
         }
         if (request.operation === 'rules') return ok(res, workflowRules, { headers })
         if (request.operation === 'search') return ok(res, await this.readers.searchWork?.(searchWorkSchema.parse(request.input), false), { headers })
-        if (request.operation === 'get') return ok(res, await this.readers.getWork?.((jira ? buildGetWorkSchema(jiraWorkIdSchema) : getWorkSchema).parse(request.input)), { headers })
-        if (request.operation === 'update') return ok(res, await this.readers.updateWork?.((jira ? buildUpdateWorkSchema(workflowCardId) : updateWorkSchema).parse(request.input), 'Tin Star UI'), { headers })
-        return ok(res, await this.readers.startWork?.((jira ? buildStartWorkSchema(workflowCardId) : startWorkSchema).parse(request.input), 'Tin Star UI'), { headers })
+        if (request.operation === 'get') return ok(res, await this.readers.getWork?.(getWorkSchema.parse(request.input)), { headers })
+        if (request.operation === 'update') return ok(res, await this.readers.updateWork?.(updateWorkSchema.parse(request.input), 'Tin Star UI'), { headers })
+        return ok(res, await this.readers.startWork?.(startWorkSchema.parse(request.input), 'Tin Star UI'), { headers })
       } catch { return fail(res, 'BAD_REQUEST', 'Invalid workflow request; use the shared workflow operation schema', { headers }) }
     }
     try {

@@ -76,19 +76,28 @@ export class WorkReader {
     ])
     return this.combine(scope, board, revision === this.native.accessRevision ? jira : { ...jira, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null })
   }
-  async workerLinkQuery(declaredKeys: Promise<readonly string[]>): Promise<Observation<WorkData>> {
+  async workerLinkQuery(declaredKeys: Promise<readonly string[]>, force = false): Promise<Observation<WorkData>> {
     const native = this.native
-    const [board, targets] = await Promise.all([
-      this.board({}, false, false, false),
-      declaredKeys.then(async keys => {
-        if (!keys.length || !native) return null
-        const revision = native.accessRevision
-        return { revision, jira: await native.readTswTargets(keys) }
-      }),
+    const boardRead = this.board({}, force, false, false)
+    if (!native) return boardRead
+    const revision = native.accessRevision
+    const [board, jira, dispatch] = await Promise.all([
+      boardRead,
+      native.observation.get(force),
+      declaredKeys.then(async keys => keys.length ? { keys: new Set(keys), targets: await native.readTswTargets(keys) } : null),
     ])
-    if (!targets) return board
-    const { revision, jira } = targets
-    return this.combine({}, this.config ? board : null, revision === native?.accessRevision ? jira : { ...jira, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null })
+    const targets = dispatch?.targets
+    const cards = new Map(jira.data?.cards.filter(card => !dispatch?.keys.has(card.source?.displayKey ?? '')).map(card => [card.id, card]))
+    for (const card of targets?.data?.cards ?? []) cards.set(card.id, card)
+    const data = jira.data ?? targets?.data
+    const complete = jira.status === 'fresh' && jira.coverage === 'complete' &&
+      (!targets || targets.status === 'fresh' && targets.coverage === 'complete')
+    const nativeRead: Observation<WorkData> = revision !== native.accessRevision
+      ? { ...jira, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null }
+      : { ...jira, data: data && { ...data, cards: [...cards.values()], hasMore: !complete },
+          ...(complete ? {} : { status: data ? 'partial' : 'unknown', coverage: 'partial' }),
+          error: jira.error ?? targets?.error ?? null }
+    return this.combine({}, this.config ? board : null, nativeRead)
   }
 
   private combine(scope: WorkScope, board: Observation<WorkData> | null, jira: Observation<WorkData>): Observation<WorkData> {

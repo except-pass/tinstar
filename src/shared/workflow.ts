@@ -26,10 +26,9 @@ export const searchWorkSchema = z.object({ owner: z.string().min(1).max(200).opt
   offset: z.number().int().min(0).max(2000).default(0), limit: z.number().int().min(1).max(100).default(50), refresh: z.boolean().default(false),
 }).strict()
 export type SearchWorkInput = z.infer<typeof searchWorkSchema>
-export const buildGetWorkSchema = (idSchema: z.ZodType<string> = cardIdSchema) => z.object({ lease_token: leaseTokenSchema, card_id: idSchema, details: z.boolean().default(true), refresh: z.boolean().default(false),
+export const getWorkSchema = z.object({ lease_token: leaseTokenSchema, card_id: cardIdSchema, details: z.boolean().default(true), refresh: z.boolean().default(false),
   implementation_contract: z.object({ revision: z.string().max(128).optional(), offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(20).default(10) }).strict().optional(),
 }).strict()
-export const getWorkSchema = buildGetWorkSchema()
 // Ordinary properties are explicit; policy fields have operations so neither
 // the Inspector nor MCP can bypass coupled transitions through a raw editor.
 const prose = z.string().trim().min(1).max(12000)
@@ -70,27 +69,27 @@ const cardDecisionSchema = z.object({
   request_id: z.string().min(1).max(128), question: prose, requested_from: label, options: decisionOptionsSchema.optional(),
 }).strict()
 const reviewRecovery = z.object({ reason: prose, confirmed_absent: z.literal(true) }).strict().optional()
-export const buildAnswerDecisionSchema = (idSchema: z.ZodType<string> = cardIdSchema) => z.object({ ...cardBase(idSchema), kind: z.literal('answer_decision'), request_id: z.string().min(1).max(128), answer: z.string().min(1).max(12000).refine(value => value.trim().length > 0, 'An answer is required'), option_id: identity.refine(value => value.length <= 128, 'Use an identity of at most 128 characters').optional(),
-    next: z.object(nextFields(idSchema)).strict(), source_request: firstMateRequestSchema.optional(), resolve_wait: resolvedWait.optional(), legacy_action: label.optional() }).strict()
+export const buildAnswerDecisionSchema = (idSchema: z.ZodType<string> = cardIdSchema, waitIdSchema = idSchema) => z.object({ ...cardBase(idSchema), kind: z.literal('answer_decision'), request_id: z.string().min(1).max(128), answer: z.string().min(1).max(12000).refine(value => value.trim().length > 0, 'An answer is required'), option_id: identity.refine(value => value.length <= 128, 'Use an identity of at most 128 characters').optional(),
+    next: z.object(nextFields(waitIdSchema)).strict(), source_request: firstMateRequestSchema.optional(), resolve_wait: resolvedWait.optional(), legacy_action: label.optional() }).strict()
 export const answerDecisionSchema = buildAnswerDecisionSchema()
-export const buildUpdateWorkSchema = (idSchema: z.ZodType<string> = cardIdSchema) => {
-  const base = cardBase(idSchema)
+export const buildUpdateWorkSchema = (closeWorkerId: z.ZodType<string> = cardIdSchema, targetId: z.ZodType<string> = cardIdSchema, nestedId: z.ZodType<string> = cardIdSchema) => {
+  const base = cardBase(targetId)
   return z.discriminatedUnion('kind', [
     z.object({ ...base, kind: z.literal('not_for_me'), reason: z.string().trim().min(1).max(1000).refine(value => !/[\r\n]/.test(value), 'Use a one-line reason') }).strict(),
     z.object({ ...base, kind: z.literal('submit_for_review'), retry_missing_note: reviewRecovery, review: reviewEvidenceSchema }).strict(),
     z.object({ ...base, kind: z.literal('accept_review'), retry_missing_note: reviewRecovery, ...reviewResponseSchema.shape }).strict(),
     z.object({ ...base, kind: z.literal('request_review_changes'), retry_missing_note: reviewRecovery, ...reviewResponseSchema.shape }).strict(),
-    z.object({ ...base, kind: z.literal('close_worker'), worker: firstmateWorkerSchema, disposition: z.enum(['done', 'failed', 'absent', 'cancelled']), evidence: prose }).strict(),
+    z.object({ ...cardBase(closeWorkerId), kind: z.literal('close_worker'), worker: firstmateWorkerSchema, disposition: z.enum(['done', 'failed', 'absent', 'cancelled']), evidence: prose }).strict(),
     z.object({ ...base, kind: z.literal('release_wait'), pulls: z.array(z.string().max(2048).refine(value => releasePull(value) !== null, 'Use a GitHub PR URL')).min(1).max(100), evidence: prose }).strict(),
-    z.object({ ...base, kind: z.literal('edit'), properties: buildOrdinaryPropertiesSchema(idSchema).optional(), content: contentSchema.optional(), note: prose.optional() }).strict(),
+    z.object({ ...base, kind: z.literal('edit'), properties: buildOrdinaryPropertiesSchema(nestedId).optional(), content: contentSchema.optional(), note: prose.optional() }).strict(),
     z.object({ ...base, kind: z.literal('assign'), owner: label, status: z.enum(['Queued', 'Todo', 'Backlog']).default('Queued'), note: prose.optional(), resolve_wait: resolvedWait.optional() }).strict(),
     z.object({ ...base, kind: z.literal('checkpoint'), checkpoint: checkpointSchema }).strict(),
     z.object({ ...base, kind: z.literal('wait'), ...waitSchema.shape, replace_wait: resolvedWait.describe('Exact current entry to replace. Include every line of a multiline wait.').optional(), note: prose.optional() }).strict(),
-    z.object({ ...base, kind: z.literal('request_decision'), ...cardDecisionSchema.shape, proposal: buildDecisionProposalSchema(idSchema).optional(),
+    z.object({ ...base, kind: z.literal('request_decision'), ...cardDecisionSchema.shape, proposal: buildDecisionProposalSchema(nestedId).optional(),
       action: label.default('Decision'), source_request: firstMateRequestSchema.optional() }).strict(),
     z.object({ ...base, kind: z.literal('withdraw_decision'), request_id: cardDecisionSchema.shape.request_id, reason: prose }).strict(),
     z.object({ ...base, kind: z.literal('supersede_decision'), request_id: cardDecisionSchema.shape.request_id, reason: prose, replacement: cardDecisionSchema }).strict(),
-    buildAnswerDecisionSchema(idSchema),
+    buildAnswerDecisionSchema(targetId, nestedId),
     z.object({ ...base, kind: z.literal('complete'), disposition: prose, evidence: prose }).strict(),
     z.object({ ...base, kind: z.literal('park'), disposition: prose, status: z.enum(['Backlog', 'Archived']).default('Backlog') }).strict(),
   ])

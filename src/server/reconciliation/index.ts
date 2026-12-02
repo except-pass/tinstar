@@ -106,7 +106,7 @@ export class ReconciliationSources {
     if (config.jiraWork) this.jiraWork = new JiraWork(config.jiraWork, receiptRoot, fetcher, () => {
       this.ownerPullStates.clear()
       this.invalidateQueueDisplays()
-    }, (cardId, key) => this.hasLiveDecisionWorker(cardId, key), () => this.invalidateQueueDisplays())
+    }, cardId => this.hasLiveDecisionWorker(cardId), () => this.invalidateQueueDisplays())
     this.workReader = new WorkReader(config.notion, this.notionApi, config.jira, this.jiraWork)
     this.workReader.leases = this.leases
     this.associations = new AssociationStore(receiptRoot)
@@ -163,22 +163,14 @@ export class ReconciliationSources {
     return homes.map(row => ({ ...row, observation: ageObservation(row.observation) }))
   }
 
-  private async hasLiveDecisionWorker(cardId: string, key: string): Promise<boolean> {
-    if (this.config.jiraWork?.projectId !== tswProjectId || !tswKey(key) || !this.jiraWork?.owns(cardId)) return false
-    const fleet = await this.fleetSnapshot(true)
+  private async hasLiveDecisionWorker(cardId: string): Promise<boolean> {
+    if (!this.fleet.length) return false
+    const scene = this.reconciler.project(await this.workerLinkSnapshot(true))
+    const live = scene.claims.filter(claim => claim.cardId === cardId && claim.verification === 'confirmed' && claim.state === 'current')
     const now = Date.now()
-    const matches = fleet.flatMap(({ observation: read }) => {
-      const observation = ageObservation(read, now)
-      return (observation.data?.tasks ?? []).flatMap(task => {
-        const backlog = observation.data?.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
-        const dispatch = dispatchForTask(task, backlog)
-        if (task.kind === 'secondmate' || dispatch.status !== 'card' || dispatch.cardId !== key) return []
-        return [observation.status === 'fresh' && observation.coverage === 'complete' &&
-          !!task.identity.task_id && !!task.identity.spawn_gen && task.endpoint.exists === true && !['parked', 'held', 'finished'].includes(String(task.endpoint.status)) &&
-          hasCurrentExecution(task, now)]
-      })
-    })
-    return matches.length === 1 && matches[0] === true
+    return scene.executions.some(({ id, source: task }) => task.endpoint.exists === true &&
+      !['parked', 'held', 'finished'].includes(String(task.endpoint.status)) && hasCurrentExecution(task, now) &&
+      live.some(claim => claim.executionId === id))
   }
 
   get workWaitSettings() { return this.config.workWaits }
@@ -537,11 +529,11 @@ export class ReconciliationSources {
     return verifyRetractions ? this.context.verifyRetractions(context) : context
   }
 
-  async workerLinkSnapshot(includeTsw = true) {
-    const fleetRead = this.fleetSnapshot()
+  async workerLinkSnapshot(force = false) {
+    const fleetRead = this.fleetSnapshot(force)
     const declaredKeys = fleetRead.then(fleet => {
       const keys = new Set<string>()
-      for (const { observation } of includeTsw && this.config.jiraWork?.projectId === tswProjectId ? fleet : []) {
+      for (const { observation } of this.config.jiraWork?.projectId === tswProjectId ? fleet : []) {
         for (const task of observation.data?.tasks ?? []) {
           const backlog = observation.data?.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
           const dispatch = dispatchForTask(task, backlog)
@@ -551,7 +543,7 @@ export class ReconciliationSources {
       }
       return [...keys]
     })
-    const [fleet, intentions] = await Promise.all([fleetRead, this.workReader.workerLinkQuery(declaredKeys)])
+    const [fleet, intentions] = await Promise.all([fleetRead, this.workReader.workerLinkQuery(declaredKeys, force)])
     return this.sourceSnapshot(fleet, intentions)
   }
 

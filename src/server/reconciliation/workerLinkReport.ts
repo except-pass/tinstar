@@ -73,17 +73,19 @@ function groupBackfill(scene: ReturnType<typeof reconcileScene>, proposals: Back
       const contradiction = scene.findings.some(f => f.executionIds.includes(execution.id) &&
         f.workerLinkDetectors?.some(d => ['duplicate-primary', 'spawn-evidence', 'duplicate-execution'].includes(d)))
       const invalid = notionCurrent && cardIds.some(id => records.get(id)?.invalid)
-      const confirmed = declared.some(c => c.verification === 'confirmed' && c.state === 'current')
+      const confirmed = declared.filter(c => c.verification === 'confirmed' && c.state === 'current')
       let tier: BackfillTier, reason: string
       if (contradiction || invalid || dispatchConflict) { tier = 'conflicts'; reason = 'Source classification requires First Mate investigation; no write' }
-      else if (jiraKey) {
-        tier = confirmed ? 'already confirmed' : 'unavailable'
-        reason = confirmed ? 'Coordinator dispatch line matches the observed Jira card and worker identity'
-          : 'Jira dispatch target or current worker identity is unavailable'
+      else if (confirmed.some(c => jiraWorkIdentity(c.cardId))) {
+        tier = 'already confirmed'
+        reason = jiraKey ? 'Coordinator dispatch line matches the observed Jira card and worker identity'
+          : 'Existing Jira declaration matches the fresh worker identity; no write'
+      } else if (jiraKey) {
+        tier = 'unavailable'; reason = 'Jira dispatch target or current worker identity is unavailable'
       }
       else if (!homeAvailable || !notionCurrent || cardIds.some(id => !records.get(id)?.mergeable)) {
         tier = 'unavailable'; reason = 'Home, Notion coverage or referenced declaration is unknown, stale, partial or unreadable'
-      } else if (confirmed && !(provenance.status === 'card' && repairCards.has(provenance.cardId))) {
+      } else if (confirmed.length && !(provenance.status === 'card' && repairCards.has(provenance.cardId))) {
         tier = 'already confirmed'; reason = 'Existing Notion declaration matches the fresh worker identity; no write'
       }
       else if (provenance.status === 'card') {

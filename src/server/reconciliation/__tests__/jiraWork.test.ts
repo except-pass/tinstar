@@ -17,7 +17,7 @@ import { buildQueue } from '../queue'
 import { jiraTransitions, jiraVerbs } from '../jiraWorkRules'
 import { JiraWork } from '../jiraWork'
 import { followOnProperty } from '../jiraFollowOn'
-import { adfText, jiraText } from '../jira'
+import { adfText, jiraPropertyKey, jiraText } from '../jira'
 import { runTswStatusSync } from '../../../coordinator/tswStatusSync'
 import { prepareClawsonMerge } from '../../pulls/clawsonMerge'
 import { tswProjectId } from '../tswIdentity'
@@ -1969,40 +1969,54 @@ it('publishes Jira IDs supported by each workflow handler in Jira work mode', as
   const pilot = `${jiraCardPrefix}60001`
   const otherProject = `jira:${new URL(config.url).hostname}:10777:60001`
   expect(validateId(pilot)).toBe(true)
-  expect(validateId(notion)).toBe(false)
+  expect(validateId(notion)).toBe(true)
   expect(validateId(jira)).toBe(true)
   expect(validateId('invalid-card-id')).toBe(false)
   const operation_id = 'schema-proof'
   const observed_at = '2026-11-23T20:00:00Z'
+  const before = f.requests.length
   for (const fields of [
     { kind: 'complete', disposition: 'Completed fixture', evidence: 'Read back fixture' },
     { kind: 'park', disposition: 'Parked fixture' },
-    { kind: 'edit', note: 'Fixture note', properties: { Initiative: [jira], Epic: [jira], 'Parent item': [jira] } },
+    { kind: 'edit', note: 'Fixture note', content: { brief: 'Fixture brief' } },
     { kind: 'not_for_me', reason: 'Fixture reason' },
     { kind: 'wait', type: 'Event', id: 'fixture', dependency: 'Fixture deployment',
       unblocks_when: 'Deployment verified', follow_up_by: 'Hulk', next_check_in: observed_at },
-    { kind: 'answer_decision', request_id: 'req-1', answer: 'Proceed', next: {
-      owner: 'Avery', status: 'In Progress', worker: { kind: 'external', system: 'ci', run_id: 'run-1',
-        reference: 'https://example.test/run/1', card_id: jira, observed_at, state: 'running', evidence: 'Confirmed running fixture' },
-    } },
   ]) {
-    expect(update({ card_id: jira, operation_id, ...fields }), ajv.errorsText(update.errors)).toBe(true)
-    expect(update({ card_id: pilot, operation_id, ...fields })).toBe(false)
+    expect(update({ card_id: jira, operation_id, ...fields })).toBe(false)
+    expect(update({ card_id: pilot, operation_id, ...fields }), ajv.errorsText(update.errors)).toBe(true)
     expect(update({ card_id: otherProject, operation_id, ...fields })).toBe(false)
-    expect(update({ card_id: notion, operation_id, ...fields })).toBe(false)
+    expect(await call('update_work', { card_id: jira, operation_id, ...fields })).toMatchObject({
+      outcome: 'not-saved', message: expect.stringContaining('transition_work'),
+    })
   }
-  expect(update({ card_id: jira, operation_id, kind: 'edit', properties: { Initiative: [pilot] } })).toBe(false)
-  expect(update({ card_id: jira, operation_id, kind: 'answer_decision', request_id: 'req-1', answer: 'Proceed', next: {
-    owner: 'Avery', status: 'In Progress', worker: { kind: 'external', system: 'ci', run_id: 'run-1',
-      reference: 'https://example.test/run/1', card_id: pilot, observed_at, state: 'running', evidence: 'Confirmed running fixture' },
-  } })).toBe(false)
+  const nested = { card_id: notion, operation_id, kind: 'edit', properties: { Initiative: [jira], Epic: [jira], 'Parent item': [jira] } }
+  expect(update(nested)).toBe(false)
+  expect(await call('update_work', nested)).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('jira_edit') })
+  const close = { kind: 'close_worker', operation_id, worker: { kind: 'firstmate', fm_home: '/fixture', task_id: 'fixture', first_observed_spawn_gen: '1' },
+    disposition: 'done', evidence: 'Read back fixture' }
+  expect(update({ card_id: jira, ...close })).toBe(true)
+  expect(update({ card_id: pilot, ...close })).toBe(true)
+
+  const returnArgs = { operation_id, lease_token: 'fixture', reason: 'Fixture reason' }
   for (const [name, args] of [
     ['claim_card', { operation_id }],
     ['claim_prepared_decision', { operation_id }],
-    ['start_work', { operation_id, worker: { kind: 'firstmate', fm_home: '/fixture', task_id: 'fixture', first_observed_spawn_gen: '1' } }],
+    ['not_for_me', returnArgs],
+  ] as const) {
+    const validate = ajv.compile(tools.find(tool => tool.name === name)!.inputSchema)
+    expect(validate({ ...args, card_id: jira })).toBe(false)
+    expect(validate({ ...args, card_id: pilot }), ajv.errorsText(validate.errors)).toBe(true)
+  }
+  expect(await call('not_for_me', { ...returnArgs, card_id: jira })).toMatchObject({
+    outcome: 'not-saved', message: expect.stringContaining('jira_edit'),
+  })
+  expect(f.requests).toHaveLength(before)
+
+  for (const [name, args] of [
+    ['start_work', { operation_id, worker: close.worker }],
     ['start_work', { operation_id, worker: { kind: 'external', system: 'ci', run_id: 'run-1',
       reference: 'https://example.test/run/1', card_id: jira, observed_at, state: 'running', evidence: 'Confirmed running fixture' } }],
-    ['not_for_me', { operation_id, lease_token: 'fixture', reason: 'Fixture reason' }],
     ['get_card_context', { scene_id: cloudId }],
   ] as const) {
     const validate = ajv.compile(tools.find(tool => tool.name === name)!.inputSchema)
@@ -2023,10 +2037,7 @@ it('publishes Jira IDs supported by each workflow handler in Jira work mode', as
   expect(await call('update_work', { ...jiraEdit, card_id: pilot })).toMatchObject({
     outcome: 'not-saved', message: 'Ticket is outside the configured Jira site and project',
   })
-  const before = f.requests.length
-  const rejected = await client.callTool({ name: 'update_work', arguments: { kind: 'edit', card_id: notion, operation_id, note: 'Fixture' } })
-  expect(rejected.isError).toBe(true)
-  expect(f.requests).toHaveLength(before)
+
 })
 
 it('assigns only an exact Jira display name', async () => {
@@ -2536,7 +2547,7 @@ it.each([
   f.controls.staleSearch = true
   f.requests.length = 0
   const report = await call('get_worker_link_report', {})
-  expect(f.requests.map(({ path }) => path)).toEqual([`issue/${key}`, `issue/${id}`, `issue/${id}`])
+  expect(f.requests.filter(({ path }) => path !== 'search/jql').map(({ path }) => path)).toEqual([`issue/${key}`, `issue/${id}`, `issue/${id}`])
   expect(report.homes[0].tiers['already confirmed']).toMatchObject([{ task_id: `task-${key}`, cardIds: [expect.stringMatching(new RegExp(`:${id}$`))] }])
   expect(report.findings).not.toContainEqual(expect.objectContaining({ detector: 'invalid-dispatch-card' }))
   expect(report.findings).not.toContainEqual(expect.objectContaining({ detector: 'historical-link' }))
@@ -4630,6 +4641,8 @@ it('attaches native and external workers to configured work-project cards end-to
     links: [expect.objectContaining({ verification: 'confirmed', state: 'current' })],
     findings: expect.arrayContaining([expect.objectContaining({ kind: 'confirmed-link' })]),
   }))
+  const report = await call('get_worker_link_report', {})
+  expect(report.homes[0].tiers['already confirmed']).toMatchObject([{ task_id: task, cardIds: [queuedId] }])
   const ui = new ReconciliationMcp(sources, f.root)
   const sceneId = ui.sessions.register({ arrangement: 'initiative', revision: 0, selection: null, collapsed: [], exceptionsOnly: false, roadmapExpanded: false, flash: null, assistantChangedView: false }).scene_id
   const contextClient = new Client({ name: 'context-check', version: '1' })
@@ -4637,8 +4650,14 @@ it('attaches native and external workers to configured work-project cards end-to
   const [remote, local] = InMemoryTransport.createLinkedPair()
   await ui.createServer('Fixture agent').connect(local)
   await contextClient.connect(remote)
+  const issue = f.issues.get(started.card.source.itemId)!
+  issue.fields.description.content.push({ type: 'codeBlock', content: [{ type: 'text', text: 'Omitted code' }] })
+  const contextReadStart = f.requests.length
   const cardContext = JSON.parse(((await contextClient.callTool({ name: 'get_card_context', arguments: { scene_id: sceneId, card_id: queuedId } })).content as Array<{ text: string }>)[0]!.text)
   expect(cardContext).toMatchObject({ context: { outcome: 'available', blocks: [{ text: 'Execute the configured work card.' }] } })
+
+  expect(f.requests.slice(contextReadStart)).toContainEqual(expect.objectContaining({ path: `issue/${issue.id}`, fields: 'project,description' }))
+  expect(cardContext.context.blocks).toHaveLength(1)
 
   const closed = await call('update_work', {
     kind: 'close_worker', card_id: queuedId, operation_id: 'close-native-worker',
@@ -4663,6 +4682,12 @@ it('attaches native and external workers to configured work-project cards end-to
     worker: { kind: 'firstmate', fm_home: home, task_id: task, first_observed_spawn_gen: spawnGen },
   })).toMatchObject({ outcome: 'saved', card: { id: activeId, properties: { Status: { value: 'In Progress' } } } })
 
+  activeIssue.fields.status = { name: 'Decision' }
+  activeIssue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Proceed?\nAnswer: Yes.')
+  expect(await call('transition_work', {
+    card_id: activeId, operation_id: 'resume-linked-worker', verb: 'Answer Decision', to: 'In Progress', evidence: 'Proceed.',
+  })).toMatchObject({ outcome: 'saved', card: { status: 'In Progress' } })
+
   const externalIssue = f.make('60202', 'WORK-202', projectId, {
     status: { name: 'Queued' }, [config.fields.owner]: { value: 'Avery' }, description: jiraText('Run external job.'),
   })
@@ -4673,6 +4698,15 @@ it('attaches native and external workers to configured work-project cards end-to
     worker: { kind: 'external', system: 'ci', run_id: 'run-42', reference: 'https://example.test/runs/42',
       card_id: externalId, observed_at: new Date().toISOString(), state: 'running', evidence: 'External worker is running.' },
   })).toMatchObject({ outcome: 'saved', card: { properties: { Status: { value: 'In Progress' } } } })
+
+  const delegation = jiraPropertyKey('Delegated To')
+  externalIssue.properties[delegation] = { type: 'rich_text', value: [] }
+  expect(await call('start_work', {
+    card_id: externalId, operation_id: 'refuse-unreadable-delegation',
+    worker: { kind: 'external', system: 'ci', run_id: 'run-43', reference: 'https://example.test/runs/43',
+      card_id: externalId, observed_at: new Date().toISOString(), state: 'running', evidence: 'External worker is running.' },
+  })).toMatchObject({ outcome: 'not-saved', code: 'external-evidence-property' })
+  expect(externalIssue.properties[delegation]).toEqual({ type: 'rich_text', value: [] })
 
   const missingOwner = f.make('60203', 'WORK-203', projectId, { status: { name: 'Queued' }, description: jiraText('No owner.') })
   f.issues.set(missingOwner.id, missingOwner)
@@ -4713,14 +4747,24 @@ it('accepts letter-prefixed add_questions options and names offending Decision Q
   }, 'Mate A')).toMatchObject({ outcome: 'saved', card: { status: 'Decision', decision_questions: [{ id: 'D1', question: 'Choose a mate approach?', options }] } })
 
   const issue = f.issues.get('60001')!
-  issue.fields[config.fields.decisions] = jiraText('D1 [Answered]: Choose an approach?\nOption: (A) First option\n  Answer: (A) First option')
+  const stored = 'D1 [Answered]: Choose an approach?\nOption: (A) First option\nOption: (B) Second option\nRecommendation: (A) First option\nAnswer: (A) First option'
+  issue.fields[config.fields.decisions] = jiraText(stored)
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'add-after-answered',
+    add_questions: [{ id: 'D2', question: 'Follow-up?', options: ['A: Continue', 'B: Stop'] }],
+  })).toMatchObject({ outcome: 'saved', card: { decision_questions: [
+    { id: 'D1', options: ['(A) First option', '(B) Second option'], recommendation: '(A) First option', answer: '(A) First option' },
+    { id: 'D2', options: ['A: Continue', 'B: Stop'] },
+  ] } })
+
+  issue.fields[config.fields.decisions] = jiraText(stored.replace('Option: (A) First option', 'Unexpected: First option'))
   const failed = await call('update_work', {
     kind: 'jira_edit', card_id, operation_id: 'add-after-malformed',
     add_questions: [{ id: 'D2', question: 'Follow-up?', options: ['A: Continue', 'B: Stop'] }],
   })
   expect(failed).toMatchObject({
     outcome: 'not-saved',
-    message: expect.stringContaining('Invalid Decision Questions line in D1: "Option: (A) First option"'),
+    message: expect.stringContaining('Invalid Decision Questions line in D1: "Unexpected: First option"'),
   })
-  expect(failed.message).toContain('Expected "  Option: ..."')
+  expect(failed.message).toContain('Expected "Option: ..."')
 })
