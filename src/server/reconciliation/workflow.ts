@@ -33,7 +33,6 @@ import type { SourceSnapshot } from './index'
 import type { WorkReader, WorkCard } from './workReader'
 import { dispatchCompatibleWithCard, dispatchForTask } from './dispatchProvenance'
 
-const jiraStartPreservedStatuses = new Set(['Decision', 'Waiting For', 'Ready for Review', 'Waiting for Prod Release', 'Verify in Prod'])
 const relevant = (card: WorkCard, kind: StartWorkInput['worker']['kind'], nativeJira: boolean) => ({ owner: card.properties.Owner?.value ?? null, status: card.properties.Status?.value ?? null,
   waiting_for: card.properties['Waiting For']?.value ?? null, waiting_for_type: card.properties['Waiting For Type']?.value ?? null, waiting_for_id: card.properties['Waiting For ID']?.value ?? null,
   ...(nativeJira ? { touched: card.properties['Last touched by']?.value ?? null } : {}),
@@ -373,7 +372,7 @@ export class WorkflowOperations {
     const status = card.properties.Status?.type, touched = card.properties['Last touched by']?.type
     if (!['select', 'status'].includes(status ?? '') || !['select', 'rich_text'].includes(touched ?? '')) throw new WorkflowError('unsupported-properties', 'Status or Last touched by has an unsupported property type')
     const currentStatus = String(card.properties.Status?.value ?? '')
-    const preserveStatus = allowPreservedStatus && card.source?.provider === 'jira' && card.source.synthetic === false && jiraStartPreservedStatuses.has(currentStatus)
+    const preserveStatus = allowPreservedStatus && card.source?.provider === 'jira' && card.source.synthetic === false && currentStatus === 'Decision'
     const targetStatus = preserveStatus ? currentStatus : 'In Progress'
     const properties: Record<string, unknown> = {
       ...(preserveStatus ? {} : { Status: { [status!]: { name: targetStatus } } }),
@@ -484,8 +483,8 @@ export class WorkflowOperations {
       attempted = true
       let saved: WorkCard
       if (card.source?.provider === 'jira') {
-        saved = await this.content.patchProperties(input.card_id, jira ? properties
-          : Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field])))) as WorkCard
+        const patch = jira ? properties : Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field])))
+        saved = await this.content.patchProperties(input.card_id, patch, undefined, plan.preserveStatus ? plan.targetStatus : undefined) as WorkCard
       } else {
         await this.content.patchProperties(input.card_id, Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field]))))
         saved = await readCard()
