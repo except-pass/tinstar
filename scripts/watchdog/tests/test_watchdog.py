@@ -21,6 +21,7 @@ def make_card(
     waiting_for: str | None = None,
     next_action: str | None = None,
     next_check_in: str | None = "2026-12-05",
+    checkpoint: dict | None = None,
     open_decisions: str | None = None,
     answered_decisions: str | None = None,
     decisions_error: str | None = None,
@@ -45,17 +46,20 @@ def make_card(
     src_meta = {"displayKey": key}
     if synthetic is not None:
         src_meta["synthetic"] = synthetic
-    return {
-        "card": {
+    card_payload = {
+        "id": card_id,
+        "source": {
             "id": card_id,
-            "source": {
-                "id": card_id,
-                "url": f"https://tracker.example.invalid/browse/{key}",
-                "last_edited_time": last_edited_time,
-                "source": src_meta,
-                "properties": props,
-            },
+            "url": f"https://tracker.example.invalid/browse/{key}",
+            "last_edited_time": last_edited_time,
+            "source": src_meta,
+            "properties": props,
         },
+    }
+    if checkpoint is not None:
+        card_payload["checkpoint"] = checkpoint
+    return {
+        "card": card_payload,
         "findings": findings or [],
         "workers": workers or [],
         "links": links or [],
@@ -619,6 +623,152 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
                 {d["finding_key"]: now + 1202 for d in deliveries[:2]},
             )
             command.assert_not_called()
+
+    def test_waiting_for_checkin_distinguishes_missing_overdue_and_future(self):
+        after_nine_et = wd.parse_iso("2026-12-10T15:00:00Z")
+        before_nine_et = wd.parse_iso("2026-12-10T13:30:00Z")
+        records = [
+            make_card("c-missing", "WORK-30", "Waiting For", owner="mate-a", next_check_in=None),
+            make_card("c-overdue-date", "WORK-31", "Waiting For", owner="mate-a", next_check_in="2026-12-10"),
+            make_card("c-overdue-ts", "WORK-32", "Waiting For", owner="mate-a", next_check_in="2026-12-10T12:00:00Z"),
+            make_card("c-future-date", "WORK-33", "Waiting For", owner="mate-a", next_check_in="2026-12-11"),
+            make_card("c-future-ts", "WORK-34", "Waiting For", owner="mate-a", next_check_in="2026-12-10T16:00:00Z"),
+            make_card("c-cp-missing", "WORK-35", "Waiting For", owner="", next_check_in="2026-12-15",
+                      checkpoint={"state": "missing", "at": None}),
+            make_card("c-cp-overdue-date", "WORK-36", "Waiting For", owner="mate-a", next_check_in=None,
+                      checkpoint={"state": "overdue", "at": "2026-12-10"}),
+            make_card("c-cp-overdue-ts", "WORK-37", "Waiting For", owner="mate-a", next_check_in=None,
+                      checkpoint={"state": "overdue", "at": "2026-12-10T11:30:00Z"}),
+            make_card("c-cp-upcoming", "WORK-38", "Waiting For", owner="mate-a", next_check_in=None,
+                      checkpoint={"state": "upcoming", "at": "2026-12-10"}),
+        ]
+        cfg = {"mcp_url": "http://127.0.0.1:5297/mcp"}
+
+        def run_at(at: float, card_records: list[dict]) -> dict[str, dict]:
+            cov = make_coverage(at)
+            res = wd.check_card_worker_reconciliation(
+                cfg,
+                at,
+                mcp_fn=lambda *a, **k: (200, {
+                    "coverage": cov, "records": card_records, "total": len(card_records),
+                    "workers": [], "worker_total": 0, "next_offset": None,
+                }),
+                token_fn=lambda _: "tok",
+            )
+            return {f["key"]: f for f in res if f["status"] != "ok"}
+
+        findings = run_at(after_nine_et, records)
+        self.assertEqual(set(findings), {
+            "waiting_no_checkin:c-missing",
+            "waiting_checkin_overdue:c-overdue-date",
+            "waiting_checkin_overdue:c-overdue-ts",
+            "waiting_no_checkin:c-cp-missing",
+            "waiting_checkin_overdue:c-cp-overdue-date",
+            "waiting_checkin_overdue:c-cp-overdue-ts",
+        })
+        self.assertEqual(findings["waiting_no_checkin:c-missing"]["status"], "warn")
+        self.assertEqual(
+            findings["waiting_no_checkin:c-missing"]["summary"],
+            "Waiting For with no check-in date: WORK-30 (mate-a)",
+        )
+        self.assertEqual(
+            findings["waiting_no_checkin:c-cp-missing"]["summary"],
+            "Waiting For with no check-in date: WORK-35 (unowned)",
+        )
+        self.assertEqual(findings["waiting_checkin_overdue:c-overdue-date"]["status"], "warn")
+        self.assertEqual(
+            findings["waiting_checkin_overdue:c-overdue-date"]["summary"],
+            "Waiting For check-in overdue: WORK-31 (mate-a), due 2026-12-10 9 AM ET",
+        )
+        self.assertEqual(
+            findings["waiting_checkin_overdue:c-overdue-ts"]["summary"],
+            "Waiting For check-in overdue: WORK-32 (mate-a), due 2026-12-10T12:00:00Z",
+        )
+        self.assertEqual(
+            findings["waiting_checkin_overdue:c-cp-overdue-date"]["summary"],
+            "Waiting For check-in overdue: WORK-36 (mate-a), due 2026-12-10 9 AM ET",
+        )
+        self.assertEqual(
+            findings["waiting_checkin_overdue:c-cp-overdue-ts"]["summary"],
+            "Waiting For check-in overdue: WORK-37 (mate-a), due 2026-12-10T11:30:00Z",
+        )
+
+        morning_findings = run_at(
+            before_nine_et,
+            [make_card("c-today", "WORK-39", "Waiting For", owner="mate-a", next_check_in="2026-12-10")],
+        )
+        self.assertEqual(morning_findings, {})
+
+    def test_overdue_checkin_routes_and_preserves_like_missing_checkin(self):
+        now = wd.parse_iso("2026-12-10T15:00:00Z")
+        worker_link = {"verification": "confirmed", "state": "current", "identity": {"fm_home": "/srv/home-linked"}}
+        overdue_card = make_card(
+            "c-over", "WORK-40", "Waiting For", owner="Team A", next_check_in="2026-12-10", links=[worker_link],
+        )
+        missing_card = make_card("c-miss", "WORK-41", "Waiting For", owner="Team A", next_check_in=None)
+        cfg = {
+            "persistence_seconds": 900,
+            "alert": {"command": ["page"]},
+            "checks": {
+                "card_worker_reconciliation": {
+                    "enabled": True,
+                    "mcp_url": "http://127.0.0.1:5297/mcp",
+                    "owner_home_map": {"team a": "/srv/home-a"},
+                }
+            },
+        }
+        state: dict = {}
+        deliveries: list[dict] = []
+        current_records = [overdue_card, missing_card]
+        search_status = {"code": 200}
+
+        def mcp(_url, _token, method, arguments, **_kwargs):
+            if method == "deliver_watchdog_finding":
+                deliveries.append(arguments)
+                return 200, {"saved": True, "home": "/srv/main"}
+            if search_status["code"] != 200:
+                return search_status["code"], {}
+            return 200, {
+                "coverage": make_coverage(now),
+                "records": current_records,
+                "total": len(current_records),
+                "workers": [],
+                "worker_total": 0,
+                "next_offset": None,
+            }
+
+        with patch.object(wd, "run_cmd", return_value=(0, "", "")) as page_cmd:
+            res = wd.evaluate_once(cfg, state, now, mcp_fn=mcp, token_fn=lambda _: "tok")
+            self.assertEqual(res["alerts_sent"], [])
+            page_cmd.assert_not_called()
+            self.assertEqual(
+                {entry["key"]: entry["home"] for entry in res["routed_findings"]},
+                {"waiting_checkin_overdue:c-over": "/srv/main", "waiting_no_checkin:c-miss": "/srv/main"},
+            )
+            by_key = {d["finding_key"]: d for d in deliveries}
+            self.assertEqual(by_key["waiting_checkin_overdue:c-over"]["owner"], "/srv/home-a")
+            self.assertEqual(by_key["waiting_checkin_overdue:c-over"]["worker_homes"], ["/srv/home-linked"])
+            self.assertIn("due 2026-12-10 9 AM ET", by_key["waiting_checkin_overdue:c-over"]["body"])
+
+            # Unreadable check-in preserves both overdue and missing incidents for the matching card, not others.
+            state["incidents"]["waiting_checkin_overdue:c-other"] = {
+                "check": "card_worker_reconciliation", "first_seen_at": now - 60, "alerted_at": None,
+            }
+            current_records = [
+                make_card("c-over", "WORK-40", "Waiting For", owner="Team A", next_check_in="not-a-date"),
+                make_card("c-miss", "WORK-41", "Waiting For", owner="Team A", next_check_in="not-a-date"),
+            ]
+            wd.evaluate_once(cfg, state, now + 60, mcp_fn=mcp, token_fn=lambda _: "tok")
+            self.assertEqual(
+                set(state["incidents"]),
+                {"waiting_checkin_overdue:c-over", "waiting_no_checkin:c-miss"},
+            )
+
+            # Search failure preserves waiting_checkin_overdue just like waiting_no_checkin.
+            search_status["code"] = 503
+            wd.evaluate_once(cfg, state, now + 120, mcp_fn=mcp, token_fn=lambda _: "tok")
+            self.assertIn("waiting_checkin_overdue:c-over", state["incidents"])
+            self.assertIn("waiting_no_checkin:c-miss", state["incidents"])
 
     def test_acceptance_6_no_false_alerts_on_idle_long_running_waiting_or_unknown(self):
         now = 1_796_084_000.0

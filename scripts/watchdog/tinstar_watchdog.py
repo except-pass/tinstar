@@ -1187,24 +1187,49 @@ def _matches_hidden_actor(waiting_for: str, waiting_type: str, waiting_id: str, 
     return target in hidden_actors
 
 
+def _checkin_property_value(props: dict) -> str:
+    nxt = (props.get("Next check-in") or {}).get("value")
+    raw = nxt.get("start") if isinstance(nxt, dict) else nxt
+    return str(raw or "").strip()
+
+
+def _checkin_due_value(card_rec: dict, props: dict) -> str:
+    checkpoint = card_rec.get("checkpoint") or {}
+    if str(checkpoint.get("state") or "").lower() == "overdue":
+        at = str(checkpoint.get("at") or "").strip()
+        if at:
+            return at
+    start = _checkin_property_value(props)
+    if start:
+        return start
+    return str(checkpoint.get("at") or "").strip()
+
+
+def _format_checkin_due(due: str) -> str:
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
+        return f"{due} 9 AM ET"
+    return due
+
+
 def _has_future_checkin(card_rec: dict, props: dict, now: float) -> str:
     checkpoint = card_rec.get("checkpoint") or {}
     cp_state = str(checkpoint.get("state") or "").lower()
     if cp_state == "upcoming":
         return "future"
-    if cp_state in ("missing", "overdue"):
-        return "missing_or_past"
+    if cp_state == "missing":
+        return "missing"
+    if cp_state == "overdue":
+        return "overdue"
     if cp_state == "unknown":
         return "unknown"
 
-    nxt = (props.get("Next check-in") or {}).get("value")
-    start = str(nxt.get("start") if isinstance(nxt, dict) else (nxt or "")).strip()
+    start = _checkin_property_value(props)
     if not start:
-        return "missing_or_past"
+        return "missing"
     ts = parse_iso(f"{start}T14:00:00Z" if len(start) == 10 else start)
     if ts is None:
         return "unknown"
-    return "future" if ts > now else "missing_or_past"
+    return "future" if ts > now else "overdue"
 
 
 def _execution_home(worker_id: str) -> str | None:
@@ -1392,7 +1417,7 @@ def check_card_worker_reconciliation(
                     uncovered_in_progress.append(str(card_key))
                     uncertain_gaps.append(f"card_gap:{card_id}")
 
-        # 2. Hidden human request & missing check-in date on Waiting For cards.
+        # 2. Hidden human request & missing/overdue check-in date on Waiting For cards.
         waiting_for = str((props.get("Waiting For") or {}).get("value") or "").strip()
         waiting_type = str((props.get("Waiting For Type") or {}).get("value") or "").strip()
         waiting_id = str((props.get("Waiting For ID") or {}).get("value") or "").strip()
@@ -1407,13 +1432,24 @@ def check_card_worker_reconciliation(
                     **routing,
                 ))
             ci_state = _has_future_checkin(rec.get("card") or {}, props, now)
-            if ci_state == "missing_or_past":
+            if ci_state == "missing":
                 results.append(finding(
                     f"waiting_no_checkin:{card_id}",
                     "warn",
                     f"Waiting For with no check-in date: {card_key} ({owner or 'unowned'})",
                     check=check,
                     evidence=f"url={card_url} owner={owner or 'unowned'}",
+                    **routing,
+                ))
+            elif ci_state == "overdue":
+                due = _checkin_due_value(rec.get("card") or {}, props)
+                due_suffix = f", due {_format_checkin_due(due)}" if due else ""
+                results.append(finding(
+                    f"waiting_checkin_overdue:{card_id}",
+                    "warn",
+                    f"Waiting For check-in overdue: {card_key} ({owner or 'unowned'}){due_suffix}",
+                    check=check,
+                    evidence=f"url={card_url} owner={owner or 'unowned'}" + (f" due={due}" if due else ""),
                     **routing,
                 ))
             elif ci_state == "unknown":
@@ -1857,7 +1893,8 @@ def _unverified_covers_incident(result: dict, key: str, check: str) -> bool:
         if scope in (key, f"{check}:budget_exhausted", "card_reconciliation:unknown_coverage"):
             return True
         if scope.startswith("waiting_checkin_unknown:"):
-            return key == "waiting_no_checkin:" + scope.split(":", 1)[1]
+            card_id = scope.split(":", 1)[1]
+            return key in (f"waiting_no_checkin:{card_id}", f"waiting_checkin_overdue:{card_id}")
         if "preserves" in result:
             return key in result["preserves"]
     prefixes = {
@@ -1869,7 +1906,8 @@ def _unverified_covers_incident(result: dict, key: str, check: str) -> bool:
         "discuss_delivery:credential": ("discuss_delivery:bridge", "discuss_delivery:puller_stale", "discuss_delivery:puller_upgrade"),
         "discuss_delivery:puller_health": ("discuss_delivery:puller_stale", "discuss_delivery:puller_upgrade"),
         "card_reconciliation:search_work": ("card_gap:", "orphan_worker:", "worker_", "hidden_request_wait:",
-                                             "hidden_decision_", "answered_decision_", "waiting_no_checkin:"),
+                                             "hidden_decision_", "answered_decision_", "waiting_no_checkin:",
+                                             "waiting_checkin_overdue:"),
         "ci_capacity:aws_query": ("ci_capacity:",),
     }
     return result["status"] in ("fail", "unknown") and key.startswith(prefixes.get(scope, ()))
