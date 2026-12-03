@@ -757,7 +757,9 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
             by_key = {d["finding_key"]: d for d in deliveries}
             self.assertEqual(by_key["waiting_checkin_overdue:c-over"]["owner"], "/srv/home-a")
             self.assertEqual(by_key["waiting_checkin_overdue:c-over"]["worker_homes"], ["/srv/home-linked"])
-            self.assertIn("due 2026-12-10 9 AM ET", by_key["waiting_checkin_overdue:c-over"]["body"])
+            body = by_key["waiting_checkin_overdue:c-over"]["body"]
+            self.assertIn("due 2026-12-10 9 AM ET", body)
+            self.assertIn("Evidence: url=https://tracker.example.invalid/browse/WORK-40 owner=Team A", body.splitlines())
 
             # Unreadable check-in preserves both overdue and missing incidents for the matching card, not others.
             state["incidents"]["waiting_checkin_overdue:c-other"] = {

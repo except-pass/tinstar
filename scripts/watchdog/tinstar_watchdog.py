@@ -1438,7 +1438,7 @@ def check_card_worker_reconciliation(
                     "warn",
                     f"Waiting For check-in overdue: {card_key} ({owner or 'unowned'}), due {_format_checkin_due(due)}",
                     check=check,
-                    evidence=f"url={card_url} owner={owner or 'unowned'} due={due}",
+                    evidence=f"url={card_url} owner={owner or 'unowned'}",
                     **routing,
                 ))
             elif ci_state == "unknown":
