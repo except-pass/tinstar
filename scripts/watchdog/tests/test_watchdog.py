@@ -625,22 +625,22 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
             command.assert_not_called()
 
     def test_waiting_for_checkin_distinguishes_missing_overdue_and_future(self):
-        after_nine_et = wd.parse_iso("2026-12-10T15:00:00Z")
-        before_nine_et = wd.parse_iso("2026-12-10T13:30:00Z")
+        after_nine_et = wd.parse_iso("2026-12-10T14:30:00Z")
+        before_nine_et = wd.parse_iso("2026-12-10T14:00:00Z")
         records = [
             make_card("c-missing", "WORK-30", "Waiting For", owner="mate-a", next_check_in=None),
             make_card("c-overdue-date", "WORK-31", "Waiting For", owner="mate-a", next_check_in="2026-12-10"),
             make_card("c-overdue-ts", "WORK-32", "Waiting For", owner="mate-a", next_check_in="2026-12-10T12:00:00Z"),
             make_card("c-future-date", "WORK-33", "Waiting For", owner="mate-a", next_check_in="2026-12-11"),
             make_card("c-future-ts", "WORK-34", "Waiting For", owner="mate-a", next_check_in="2026-12-10T16:00:00Z"),
-            make_card("c-cp-missing", "WORK-35", "Waiting For", owner="", next_check_in="2026-12-15",
+            make_card("c-cp-missing", "WORK-35", "Waiting For", owner="", next_check_in=None,
                       checkpoint={"state": "missing", "at": None}),
-            make_card("c-cp-overdue-date", "WORK-36", "Waiting For", owner="mate-a", next_check_in=None,
+            make_card("c-cp-overdue-date", "WORK-36", "Waiting For", owner="mate-a", next_check_in="2026-12-10",
                       checkpoint={"state": "overdue", "at": "2026-12-10"}),
-            make_card("c-cp-overdue-ts", "WORK-37", "Waiting For", owner="mate-a", next_check_in=None,
+            make_card("c-cp-overdue-ts", "WORK-37", "Waiting For", owner="mate-a", next_check_in="2026-12-10T11:30:00Z",
                       checkpoint={"state": "overdue", "at": "2026-12-10T11:30:00Z"}),
-            make_card("c-cp-upcoming", "WORK-38", "Waiting For", owner="mate-a", next_check_in=None,
-                      checkpoint={"state": "upcoming", "at": "2026-12-10"}),
+            make_card("c-cp-upcoming", "WORK-38", "Waiting For", owner="mate-a", next_check_in="2026-12-11",
+                      checkpoint={"state": "upcoming", "at": "2026-12-11"}),
         ]
         cfg = {"mcp_url": "http://127.0.0.1:5297/mcp"}
 
@@ -698,6 +698,15 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
             [make_card("c-today", "WORK-39", "Waiting For", owner="mate-a", next_check_in="2026-12-10")],
         )
         self.assertEqual(morning_findings, {})
+
+        summer_findings = run_at(
+            wd.parse_iso("2026-07-10T13:30:00Z"),
+            [make_card("c-today", "WORK-39", "Waiting For", owner="mate-a", next_check_in="2026-07-10")],
+        )
+        self.assertEqual(
+            summer_findings["waiting_checkin_overdue:c-today"]["summary"],
+            "Waiting For check-in overdue: WORK-39 (mate-a), due 2026-07-10 9 AM ET",
+        )
 
     def test_overdue_checkin_routes_and_preserves_like_missing_checkin(self):
         now = wd.parse_iso("2026-12-10T15:00:00Z")

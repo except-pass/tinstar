@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from zoneinfo import ZoneInfo
 
 
 DEFAULT_PERSISTENCE_SECONDS = 900
@@ -1187,49 +1188,39 @@ def _matches_hidden_actor(waiting_for: str, waiting_type: str, waiting_id: str, 
     return target in hidden_actors
 
 
-def _checkin_property_value(props: dict) -> str:
-    nxt = (props.get("Next check-in") or {}).get("value")
-    raw = nxt.get("start") if isinstance(nxt, dict) else nxt
-    return str(raw or "").strip()
-
-
-def _checkin_due_value(card_rec: dict, props: dict) -> str:
-    checkpoint = card_rec.get("checkpoint") or {}
-    if str(checkpoint.get("state") or "").lower() == "overdue":
-        at = str(checkpoint.get("at") or "").strip()
-        if at:
-            return at
-    start = _checkin_property_value(props)
-    if start:
-        return start
-    return str(checkpoint.get("at") or "").strip()
-
-
 def _format_checkin_due(due: str) -> str:
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
         return f"{due} 9 AM ET"
     return due
 
 
-def _has_future_checkin(card_rec: dict, props: dict, now: float) -> str:
+def _checkin_status(card_rec: dict, props: dict, now: float) -> tuple[str, str]:
     checkpoint = card_rec.get("checkpoint") or {}
     cp_state = str(checkpoint.get("state") or "").lower()
     if cp_state == "upcoming":
-        return "future"
+        return "future", ""
     if cp_state == "missing":
-        return "missing"
+        return "missing", ""
     if cp_state == "overdue":
-        return "overdue"
+        return "overdue", checkpoint["at"]
     if cp_state == "unknown":
-        return "unknown"
+        return "unknown", ""
 
-    start = _checkin_property_value(props)
+    nxt = (props.get("Next check-in") or {}).get("value")
+    raw = nxt.get("start") if isinstance(nxt, dict) else nxt
+    start = str(raw or "").strip()
     if not start:
-        return "missing"
-    ts = parse_iso(f"{start}T14:00:00Z" if len(start) == 10 else start)
+        return "missing", ""
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", start):
+        try:
+            ts = datetime.fromisoformat(f"{start}T09:00:00").replace(tzinfo=ZoneInfo("America/New_York")).timestamp()
+        except ValueError:
+            return "unknown", ""
+    else:
+        ts = parse_iso(start)
     if ts is None:
-        return "unknown"
-    return "future" if ts > now else "overdue"
+        return "unknown", ""
+    return ("overdue", start) if ts < now else ("future", "")
 
 
 def _execution_home(worker_id: str) -> str | None:
@@ -1431,7 +1422,7 @@ def check_card_worker_reconciliation(
                     evidence=f"url={card_url} owner={owner or 'unowned'}",
                     **routing,
                 ))
-            ci_state = _has_future_checkin(rec.get("card") or {}, props, now)
+            ci_state, due = _checkin_status(rec.get("card") or {}, props, now)
             if ci_state == "missing":
                 results.append(finding(
                     f"waiting_no_checkin:{card_id}",
@@ -1442,14 +1433,12 @@ def check_card_worker_reconciliation(
                     **routing,
                 ))
             elif ci_state == "overdue":
-                due = _checkin_due_value(rec.get("card") or {}, props)
-                due_suffix = f", due {_format_checkin_due(due)}" if due else ""
                 results.append(finding(
                     f"waiting_checkin_overdue:{card_id}",
                     "warn",
-                    f"Waiting For check-in overdue: {card_key} ({owner or 'unowned'}){due_suffix}",
+                    f"Waiting For check-in overdue: {card_key} ({owner or 'unowned'}), due {_format_checkin_due(due)}",
                     check=check,
-                    evidence=f"url={card_url} owner={owner or 'unowned'}" + (f" due={due}" if due else ""),
+                    evidence=f"url={card_url} owner={owner or 'unowned'} due={due}",
                     **routing,
                 ))
             elif ci_state == "unknown":
