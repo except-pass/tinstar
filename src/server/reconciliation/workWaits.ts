@@ -149,7 +149,7 @@ export class WorkWaits {
       await this.index(wait.cardId, wait, 'waiting', 'Waiting for a fresh matching state')
       return
     }
-    if (!route) throw new Error('No unique fresh First Mate task and home match this card')
+    if (!route) throw new Error('No current inbox route matches this card')
     const changed = previous && !sameBinding
     if (changed && current?.approved === inboxAttempted) {
       throw new Error('Work wake route changed with a prior delivery unresolved')
@@ -231,7 +231,7 @@ export class WorkWaits {
     }
     const route = await this.dependencies.route(wait)
     if (!route || !sameRoute(route, previousRoute)) {
-      this.dependencies.warn(`Jira work wait ${wait.cardId} pending: No unique fresh First Mate task and home match the bound route`)
+      this.dependencies.warn(`Jira work wait ${wait.cardId} pending: The current inbox route does not match the bound route`)
       return { status: 'retry' }
     }
     return this.store.writeStorage(db => {

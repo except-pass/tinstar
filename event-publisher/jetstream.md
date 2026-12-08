@@ -7,6 +7,54 @@ and the broker. Nothing here needs access to a customer broker or credentials.
 See [state publisher relay setup](state-publishers.md#relay-and-inspect) for
 state observations and lifecycle inbox notices.
 
+## Direct Jira Owner delivery
+
+Set `jira.ownerRoutes` in the signed Jira publisher's private configuration.
+Keys are the Jira Owner option values. Values are exact inbox tokens, or
+`null` for an Owner that intentionally receives no inbox messages.
+
+```json
+{
+  "Team A": "alpha",
+  "Team B": "beta",
+  "Individual": null
+}
+```
+
+Run a separate relay against the same journal with this configuration.
+
+```json
+{
+  "name": "jira-owner-notices",
+  "kind": "jira-owner",
+  "stream": "TINSTAR_INBOX",
+  "server": "nats://127.0.0.1:4222"
+}
+```
+
+Provision a scoped relay credential for the configured `inbox.mate.<token>`
+subjects and its `_INBOX.tinstar_relay.<name>.>` reply subject. Each destination
+needs an exact durable and a running [Mate bridge](subscribers.md). The
+publisher journals the selected route with each new signed status, new
+comment, or Owner change. A move out of Decision through Answer Decision
+produces a decision notice using the status change's event ID. Owner changes
+include the previous Owner and route to the new Owner. Comment notices carry
+the native comment ID so the home can read it in Jira under Jira's visibility
+rules.
+
+Unknown and blank Owners increment the publisher's `unrouted` count in
+`events sources`. The publisher counts each accepted event once. Explicit
+`null` mappings do not increment the count. A new relay can scan the existing
+journal safely because rows created before routing was configured have no
+recorded destination. Replays keep the same event ID, topic, and bridge request
+ID. Keep each bridge receipt journal and the publisher journal through an
+upgrade or rollback.
+
+The existing fact relay keeps its selection and fact envelope. Removing
+`jira.ownerRoutes` stops routing new deliveries. Before enabling the direct
+route, record a service rollback that restores the prior publisher configuration
+and stops the new relay. Keep polling enabled during per-home verification.
+
 ## Install the broker on Serena
 
 Use the Ubuntu `nats-server` package. Before the package starts its service,

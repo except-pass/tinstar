@@ -30,6 +30,12 @@ For an exact-release wait, the coordinator requires fresh state with
 40 to 64 characters that equals both the requested SHA and the state's
 `revision`.
 
+For a deploy or release workflow run, use the exact topic on the published
+workflow state and a condition such as `{"field":"conclusion","equals":"success"}`.
+The topic identifies one repository, run ID, and attempt. This wait compares
+the native Actions result. Actual runtime deployment and exact release
+publication use their own state topics.
+
 The coordinator keeps the latest observation for each subject. Publishers send
 periodic `tinstar.state.v1` messages with `kind: "state"`, exact `topic`, stable
 `event_id` and `source_id`, `observed_at`, `fresh_until`, and a `state` object of
@@ -42,7 +48,7 @@ Actor blockers and Event blockers without the condition marker keep their usual
 human-owned workflow.
 
 The coordinator catches up with state before evaluating Jira waits, then checks
-Jira and the linked task before queueing a wake. Before its first inbox write,
+Jira and the configured route before queueing a wake. Before its first inbox write,
 the Mate bridge asks the coordinator to verify the wait and then to reserve the
 inbox attempt. Both requests recheck the current wait, route, and matching state.
 A successful note is recorded by the existing `fm-inbox.sh` and acknowledged
@@ -62,6 +68,13 @@ private `TINSTAR_CONFIG_HOME/config.json` alongside the
 [Jira work reader](../docs/features/jira-work.md). Configure each Mate token and
 absolute home path once. Each destination needs a working [Mate bridge](subscribers.md)
 with a durable named for its `mate` token.
+
+To deliver workflow, release and deployment waits directly to the card's
+Owner, set `reconciliation.workWaits.ownerRoutes` to the same private map as
+the [signed Jira publisher](jetstream.md#direct-jira-owner-delivery).
+Every mapped inbox token needs an entry in `workWaits.routes`. These wakes
+use the current card Owner even before a task is linked. Other waits still
+require the existing verified card and task link.
 
 ```json
 {
@@ -115,9 +128,9 @@ sqlite3 -readonly "$TINSTAR_CONFIG_HOME/card-leases.sqlite" \
   'SELECT id,card,generation,status,approved FROM work_wait_deliveries;'
 ```
 
-If delivery is pending, check the card's current condition, the publisher's
-freshness, and the exact task and home in the fleet snapshot. The card owner must
-resolve uniquely through the configured fleet labels using the
+If delivery is pending, check the card's current condition and the publisher's
+freshness. For an Owner-routed wait, check the configured Owner and inbox.
+For a task-linked wait, the card Owner must resolve uniquely through the configured fleet labels using the
 [TSW owner convention](../src/coordinator/tswStatusEvents.ts). The snapshot for
 that configured home must be fresh and complete and contain one matching
 in-flight task with canonical card linkage.

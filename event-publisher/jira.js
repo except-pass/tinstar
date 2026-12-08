@@ -27,7 +27,7 @@ const tokenLike = /\b(?:ATATT|ATCTT|ntn_|secret_|sk-|github_pat_|gh[pousr]_)[a-z
 export class JiraWebhookConfigurationError extends Error {}
 
 export function jiraConfig(raw) {
-  const { site, cloudId, projectId, fields, webhook = true } = raw ?? {}
+  const { site, cloudId, projectId, fields, ownerRoutes, webhook = true } = raw ?? {}
   if (typeof site !== 'string' || !/^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net$/.test(site) ||
       typeof cloudId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(cloudId) ||
       !nativeId(projectId)) {
@@ -40,9 +40,14 @@ export function jiraConfig(raw) {
       new Set(Object.values(fields)).size !== Object.keys(fields).length)) {
     throw new JiraWebhookConfigurationError('Jira requires all five distinct native custom field IDs')
   }
+  if (ownerRoutes !== undefined && (!ownerRoutes || typeof ownerRoutes !== 'object' || Array.isArray(ownerRoutes) ||
+      Object.entries(ownerRoutes).some(([owner, mate]) => !owner.trim() || owner !== owner.trim() ||
+        (mate !== null && (typeof mate !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(mate)))))) {
+    throw new JiraWebhookConfigurationError('jira.ownerRoutes must map Owner values to inbox tokens or null')
+  }
   const normalizedCloud = cloudId.toLowerCase()
   return {
-    fields, webhook,
+    fields, webhook, ...(ownerRoutes === undefined ? {} : { ownerRoutes }),
     source: {
       source_id: `jira:cloud:${normalizedCloud}:project:${projectId}`, provider: 'jira', cloud_id: normalizedCloud,
       site, project_id: String(projectId), home_path: null, type: 'ticket', coverage: 'signed-project-webhooks',
@@ -177,6 +182,43 @@ function eventTime(timestamp) {
   return new Date(timestamp).toISOString()
 }
 
+const ownerRoutedTypes = new Set(['ticket.status.changed', 'ticket.comment.created', 'ticket.owner.changed'])
+const decisionDestinations = new Set(['Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release', 'Verify in Prod'])
+
+function journalOwnerRoute(config, issue, items, events) {
+  if (!config.ownerRoutes) return events
+  const change = Array.isArray(items) ? items.find(item => item?.fieldId === config.fields.owner) : undefined
+  const field = issue.fields[config.fields.owner]
+  const hasNewOwner = typeof change?.toString === 'string' || (change?.toString === null && change.to == null)
+  const value = hasNewOwner ? change.toString : field?.value
+  const owner = typeof value === 'string' ? value.trim() : ''
+  // Persist the destination at ingress so a retry never reinterprets an old
+  // event against today's Owner or a changed routing table.
+  const route = owner && Object.hasOwn(config.ownerRoutes, owner) ? config.ownerRoutes[owner] ?? false : null
+  return events.map(entry => ownerRoutedTypes.has(entry.event_type) ? { ...entry, jiraOwnerRoute: route } : entry)
+}
+
+export function jiraOwnerInbox(event) {
+  if (event.source.provider !== 'jira' || typeof event.jiraOwnerRoute !== 'string') return null
+  const { event_id, event_type, occurred_at, subject, change } = event
+  const reference = event.evidence.source_reference
+  // In the native work workflow only Answer Decision takes these edges.
+  // Block, Park and Cancel also leave Decision and remain status notices.
+  const decision = event_type === 'ticket.status.changed' && change.before === 'Decision' &&
+    decisionDestinations.has(change.after)
+  const type = decision ? 'ticket.decision.answered' : event_type
+  const body = JSON.stringify({ type, event_id, issue: reference.issue_key, card: subject.id, occurred_at,
+    ...(reference.changelog_id ? { changelog_id: reference.changelog_id } : {}),
+    ...(reference.comment_id ? { comment_id: reference.comment_id } : {}),
+    // A comment notification points to the source. Jira applies its own
+    // visibility checks when the recipient reads it, and no comment runs as instructions.
+    ...(event_type === 'ticket.comment.created' ? {} : { change }),
+    ...(decision ? { transition: 'Answer Decision' } : {}),
+  })
+  return { schema: 'tinstar.inbox.v1', kind: 'jira_event', event_id, event_type: type,
+    topic: `inbox.mate.${event.jiraOwnerRoute}`, body: `Tin Star observed a Jira event. Check the card for current details.\n${body}` }
+}
+
 function normalize(config, body, issue, delivery, observedAt, secret) {
   const redact = projector(secret)
   const { webhookEvent: event, timestamp } = body
@@ -253,7 +295,7 @@ function normalize(config, body, issue, delivery, observedAt, secret) {
       }, reason ? ['comment body'] : [])]
     }
   }
-  return { events, native, observedAt, reason }
+  return { events: journalOwnerRoute(config, issue, body.changelog?.items, events), native, observedAt, reason }
 }
 
 const acceptedEvents = new Set(['jira:issue_created', 'jira:issue_updated', 'comment_created'])

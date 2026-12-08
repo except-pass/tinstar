@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { jetstream } from '@nats-io/jetstream'
 import { connect, nkeyAuthenticator } from '@nats-io/transport-node'
+import { jiraOwnerInbox } from './jira.js'
 
 export const natsName = /^[a-zA-Z0-9_-]+$/
 const eventTypePattern = /^[a-z0-9_]+(?:\.[a-z0-9_]+)+$/
@@ -41,7 +42,9 @@ export async function readRelayConfig(path) {
   if (!isBrokerServer(server)) {
     throw new RelayConfigurationError('server must be a NATS URL without credentials or a path')
   }
-  if (!['fact', 'state', 'inbox'].includes(kind)) throw new RelayConfigurationError('relay kind must be fact, state, or inbox')
+  if (!['fact', 'state', 'inbox', 'jira-owner'].includes(kind)) {
+    throw new RelayConfigurationError('relay kind must be fact, state, inbox, or jira-owner')
+  }
   if (kind === 'fact' && (!Array.isArray(eventTypes) || eventTypes.length === 0 ||
       eventTypes.some(type => typeof type !== 'string' || !eventTypePattern.test(type)))) {
     throw new RelayConfigurationError('eventTypes must list exact journal event types')
@@ -67,18 +70,25 @@ export function factTopic(event) {
   return `tinstar.fact.${event.source.provider}.${event.subject.type}.${subject}`
 }
 
+function relayFrame(journal, config, event) {
+  if (config.kind === 'inbox') return event.inboxDelivery
+  if (config.kind === 'jira-owner') return jiraOwnerInbox(event)
+  if (config.kind === 'state') {
+    const state = event.stateObservation
+    return state && config.subjectPrefixes.some(prefix => state.topic === prefix || state.topic.startsWith(prefix + '.')) &&
+      journal.latestLiveStateSequence(state.topic) === event.sequence && state
+  }
+  if (!config.eventTypes.has(event.event_type) || event.stateObservation || event.inboxDelivery) return
+  const { jiraOwnerRoute: _route, ...fact } = event
+  return { ...fact, kind: 'fact', topic: factTopic(event) }
+}
+
 export async function publishPage(journal, config, js, sequence, signal) {
-  const kind = config.kind ?? 'fact'
   for (const event of journal.events({ after: sequence, limit: pageSize })) {
     if (signal.aborted) break
     let ackAt = null
     if (event.source.mode !== 'fixture') {
-      const state = event.stateObservation
-      const frame = kind === 'state' ? state &&
-        config.subjectPrefixes.some(prefix => state.topic === prefix || state.topic.startsWith(prefix + '.')) &&
-        journal.latestLiveStateSequence(state.topic) === event.sequence && state
-        : kind === 'inbox' ? event.inboxDelivery
-        : config.eventTypes.has(event.event_type) && !event.stateObservation && !event.inboxDelivery && { ...event, kind, topic: factTopic(event) }
+      const frame = relayFrame(journal, config, event)
       try {
         if (frame) await js.publish(frame.topic, Buffer.from(JSON.stringify(frame)), {
           msgID: event.event_id,

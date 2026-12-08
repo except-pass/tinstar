@@ -26,6 +26,7 @@ const jiraSchema = z.object({
 export type JiraConfig = z.infer<typeof jiraSchema>
 const jiraId = z.string().regex(/^[1-9]\d*$/)
 const jiraFieldId = z.string().regex(/^customfield_[1-9]\d*$/)
+const mateToken = z.string().regex(/^[a-zA-Z0-9_-]+$/)
 const jiraWorkSchema = z.object({
   mode: z.literal('work'),
   url: z.string().regex(/^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net$/),
@@ -45,9 +46,10 @@ const workWaitSchema = z.object({
     return !!url && ['nats:', 'tls:'].includes(url.protocol) && !!url.hostname &&
       !url.username && !url.password && !url.search && !url.hash && (!url.pathname || url.pathname === '/')
   }, 'expected a credential-free NATS server URL'),
-  routes: z.array(z.object({ mate: z.string().regex(/^[a-zA-Z0-9_-]+$/), home: absolutePath })).min(1)
+  routes: z.array(z.object({ mate: mateToken, home: absolutePath })).min(1)
     .refine(routes => new Set(routes.map(route => route.home)).size === routes.length &&
       new Set(routes.map(route => route.mate)).size === routes.length, 'configure each mate and home once'),
+  ownerRoutes: z.record(z.string().min(1).refine(owner => owner === owner.trim()), mateToken.nullable()).optional(),
 })
 export type WorkWaitConfig = z.infer<typeof workWaitSchema>
 export interface ReconciliationConfig { fleet: FleetSource[]; notion?: z.infer<typeof notionSchema>; jira?: JiraConfig; jiraWork?: JiraWorkConfig; workWaits?: WorkWaitConfig; warnings: string[] }

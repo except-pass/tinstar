@@ -12,6 +12,7 @@ source exports and service credentials outside the checkout.
 | Lab Guardian | 10 minutes | `tinstar.state.guardian.<serial>` | `online` |
 | cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
+| Workflow run | 60 seconds | `tinstar.state.github.workflow.<encoded-repository>.<run-id>.<attempt>` | `status`, `conclusion`, `revision`, `runId`, `attempt` |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
 
 Encoded IDs use base64url. Jira identity is `jira:ticket:<cloud-id>:<immutable-issue-id>`.
@@ -225,3 +226,29 @@ Look for `stateObservation` in JSON journal records. It contains the full broker
 envelope, including topic, source identity, UTC observation and expiry times,
 and authority evidence. Transport status and delivery receipts remain visible
 through `events sources` on the corresponding publisher or subscriber journal.
+
+## Workflow run completions
+
+Set `github.workflows` in the private publisher configuration to the exact
+repository and workflow files used for deploys and releases.
+
+```json
+{
+  "github": {
+    "workflows": [
+      { "repository": "example/application", "path": ".github/workflows/deploy.yml" }
+    ]
+  }
+}
+```
+
+The publisher reads the latest ten completed runs per configured workflow
+every minute using the existing GitHub reader. Each result has an exact
+`tinstar.state.github.workflow.<encoded-repository>.<run-id>.<attempt>`
+topic. The repository token is the Base64url encoding of the lowercase
+`owner/repository`. A successful run records `conclusion: "success"`, the
+run's head revision, and its attempt. Add `tinstar.state.github.workflow`
+to the state relay's `subjectPrefixes`. Use
+`events replay --source github --type workflow --json` to see the exact
+[wait topic](work-waits.md) and its freshness. An unavailable workflow read
+leaves existing observations to expire. Recovered reads renew them.

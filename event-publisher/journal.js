@@ -378,10 +378,13 @@ export class Journal {
           const event_id = `event:${randomUUID()}`
           append.run(event_id, sourceId, entry.subject.type, entry.subject.id, JSON.stringify({ ...entry, event_id }))
         }
+        const unrouted = events.filter(entry => entry.jiraOwnerRoute === null).length
         this.db.prepare(`
-          UPDATE sources SET last_attempt_at = ?, last_success_at = ?, health = ?, reason = ?
+          UPDATE sources SET last_attempt_at = ?, last_success_at = ?, health = ?, reason = ?,
+            counts = CASE WHEN ? > 0 THEN json_set(COALESCE(counts, '{}'), '$.unrouted',
+              COALESCE(json_extract(counts, '$.unrouted'), 0) + ?) ELSE counts END
           WHERE source_id = ?
-        `).run(observedAt, observedAt, reason ? 'partial' : 'ok', reason ?? null, sourceId)
+        `).run(observedAt, observedAt, reason ? 'partial' : 'ok', reason ?? null, unrouted, unrouted, sourceId)
       }
       this.db.exec('COMMIT')
     } catch (error) {

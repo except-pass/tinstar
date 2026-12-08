@@ -18,6 +18,7 @@ import { productionConfig, productionInterval, productionObserver, productionSou
 import { releaseStateInterval, releaseStateSource, releaseTagObserver, tagInterval, tagSource } from './releaseTags.js'
 import { migrationReceipt, MigrationReceiptError, routingReplayCheck } from './routing.js'
 import { readSubscriberConfig, runSubscriber, SubscriberConfigurationError } from './subscriber.js'
+import { workflowInterval, workflowRunObserver, workflowRunsConfig, workflowRunSource } from './workflowRuns.js'
 
 const usage = `Usage
   events serve --config <file> [--interval <seconds>]
@@ -33,7 +34,7 @@ const usage = `Usage
 
 Filters
   --source firstmate|jira|github|deployment|guardian|routing
-  --type task|worker|ticket|pr|tag|release|deployment|guardian|mate    --entity <entity-id>
+  --type task|worker|ticket|pr|tag|release|deployment|guardian|mate|workflow    --entity <entity-id>
 All commands accept --db <path>. The default is ~/srv/event-publisher/journal.sqlite.
 EVENTS_DB provides the --db default. EVENTS_CONFIG provides the --config
 default for serve and observe.`
@@ -83,11 +84,12 @@ async function readConfig(path) {
   }
   const jira = config?.jira === undefined ? null : jiraConfig(config.jira)
   const jiraStateIds = jiraStateIssueIds(config?.jira?.stateIssues)
-  let guardian, production, lifecycle
+  let guardian, production, lifecycle, workflows
   try {
     guardian = guardianConfig(config?.guardian)
     production = productionConfig(config?.productionDeployment)
     lifecycle = lifecycleConfig(config?.firstmateLifecycle, jira)
+    workflows = workflowRunsConfig(config?.github?.workflows)
   } catch (error) { throw new UsageError(error.message) }
   const configuredHomes = config?.homes ?? []
   const tags = config?.github?.cmsandboxTags === true
@@ -112,8 +114,8 @@ async function readConfig(path) {
     throw new UsageError('github.cmsandboxReleaseState requires github.cmsandboxTags to be true')
   }
   if (!Array.isArray(configuredHomes) || (!configuredHomes.length && !jira?.webhook && !jiraStateIds.length &&
-      !lifecycle && !guardian && !production && config?.deployment !== true && !tags)) {
-    throw new UsageError('configure at least one home, a Jira project, a lab Guardian, deployment or cmsandbox tags')
+      !lifecycle && !guardian && !production && config?.deployment !== true && !tags && !workflows.length)) {
+    throw new UsageError('configure at least one home, Jira project, Guardian, deployment, tag reader or workflow')
   }
   const ids = new Set()
   const paths = new Set()
@@ -137,7 +139,7 @@ async function readConfig(path) {
       markdownFastPath: home.markdownFastPath ?? false })
   }
   return { homes, jira, jiraStateIds, guardian, production, lifecycle, repositories: repositories ?? [], deployment: config.deployment === true,
-    tags, releaseState }
+    tags, releaseState, workflows }
 }
 
 function signalController() {
@@ -155,7 +157,7 @@ function signalController() {
   }
 }
 
-async function collect(journal, { homes, jira, jiraStateIds, guardian, production, lifecycle, repositories, deployment, tags, releaseState }, interval, { secret, readToken, guardianToken }) {
+async function collect(journal, { homes, jira, jiraStateIds, guardian, production, lifecycle, repositories, deployment, tags, releaseState, workflows }, interval, { secret, readToken, guardianToken }) {
   const controller = signalController()
   const jobs = []
   let providerError
@@ -179,12 +181,17 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
     if (observeGitHub) sources.push(githubSource)
     if (tags) sources.push(tagSource)
     if (releaseState) sources.push(releaseStateSource)
+    sources.push(...workflows.map(workflowRunSource))
     if (deployment) sources.push(deploymentSource)
     const taskCaches = new Map(homes.map(home => [home.id, {}]))
     journal.registerSources(sources, { reconcile: true })
     if (deployment && !controller.signal.aborted) startProvider(observeDeploymentEndpoint, interval)
     if (production && !controller.signal.aborted) startProvider(productionObserver(production), productionInterval)
     if (tags && !controller.signal.aborted) startProvider(releaseTagObserver({ reader, publishState: releaseState }), releaseState ? releaseStateInterval : tagInterval, releaseState)
+    for (const workflow of workflows) {
+      if (controller.signal.aborted) break
+      startProvider(workflowRunObserver(workflow, reader), workflowInterval)
+    }
     if (jiraStateIds.length && !controller.signal.aborted) {
       startProvider(jiraStateObserver(jira, jiraStateIds, readToken?.trim()), jiraStateInterval, true)
     }
@@ -463,8 +470,8 @@ async function main() {
       throw new UsageError(`--${key} is unsupported for ${command}`)
     }
   }
-  if (values.type !== undefined && !['task', 'worker', 'ticket', 'pr', 'tag', 'release', 'deployment', 'guardian', 'mate'].includes(values.type)) {
-    throw new UsageError('--type must be task, worker, ticket, pr, tag, release, deployment, guardian or mate')
+  if (values.type !== undefined && !['task', 'worker', 'ticket', 'pr', 'tag', 'release', 'deployment', 'guardian', 'mate', 'workflow'].includes(values.type)) {
+    throw new UsageError('--type must be task, worker, ticket, pr, tag, release, deployment, guardian, mate or workflow')
   }
   if (values.after !== undefined && values.last !== undefined) throw new UsageError('choose --after or --last')
   const after = values.after === undefined ? undefined : integer(values.after, '--after', 0)
@@ -509,7 +516,7 @@ async function main() {
   if (config?.jira?.webhook && command === 'serve' && !secret?.trim()) {
     throw new UsageError('set EVENTS_JIRA_WEBHOOK_SECRET from the Jira admin webhook secret')
   }
-  if (command === 'observe' && !config.homes.length && !config.lifecycle && !config.deployment && !config.production && !config.tags && !config.guardian && !config.jiraStateIds.length) {
+  if (command === 'observe' && !config.homes.length && !config.lifecycle && !config.deployment && !config.production && !config.tags && !config.guardian && !config.jiraStateIds.length && !config.workflows.length) {
     throw new UsageError('use events serve to receive Jira webhooks')
   }
   const journal = new Journal(path, { readOnly: !collector && !migration && !relay && !subscriber })
