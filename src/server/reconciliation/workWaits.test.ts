@@ -25,7 +25,7 @@ function source(at: number, revision: number, state: WaitState['state'] = { onli
     topic, revision, observed_at: new Date(at).toISOString(), fresh_until: new Date(at + 60_000).toISOString(), state }
 }
 
-async function fixture(initial = [jira('17')]) {
+async function fixture(initial = [jira('17')], resolveRoute?: (wait: JiraEventWait) => Promise<WorkWakeRoute | null | false>) {
   const dir = mkdtempSync(join(tmpdir(), 'tinstar-work-waits-'))
   dirs.push(dir)
   const journal = new CardLeases(dir)
@@ -43,10 +43,10 @@ async function fixture(initial = [jira('17')]) {
   const transport = {
     list: async () => [...current.cards.keys()],
     read: async (card: string) => current.cards.get(card) ?? null,
-    route: async () => {
+    route: resolveRoute ?? (async () => {
       if (current.routeUnavailable) throw new Error('fleet snapshot is stale')
       return current.route
-    },
+    }),
     publish: vi.fn(async (_route: WorkWakeRoute, event: { event_id: string; route_key: string; body: string }) => {
       const messageId = `${event.event_id}:${event.route_key}`
       const published = messages.get(messageId) ?? ++sequence
@@ -108,6 +108,47 @@ describe('Jira work wait subscriptions', () => {
       .toThrow('one exact')
     expect(() => parseWaitCondition('Event', topic, 'tinstar-wait-v1 {"field":"online","equals":true,"or":true}'))
       .toThrow('single field')
+  })
+
+  it('fans out exact workflow waits by current Owner without requiring an in-flight task', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'tinstar-workflow-owner-'))
+    dirs.push(root)
+    const routes = [{ mate: 'alpha', home: join(root, 'alpha') }, { mate: 'beta', home: join(root, 'beta') }]
+    const workWaits = { server: 'nats://127.0.0.1:4222', routes,
+      ownerRouting: { owners: { 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null }, enabledHomes: new Set(['alpha', 'beta']) } }
+    const sources = new ReconciliationSources({ fleet: [], workWaits, warnings: [] }, fetch, undefined, root)
+    const workflowTopic = `tinstar.coordinator.workflow.${'a'.repeat(64)}.42.2`
+    const dependency = { topic: workflowTopic, field: 'conclusion', equals: 'success', reason: '' }
+    const first = { ...jira('17'), owner: 'Group A', condition: dependency }
+    const second = { ...jira('18'), owner: 'Group B', condition: dependency }
+    const failed = { ...jira('19'), owner: 'Group B', condition: { ...dependency, equals: 'failure' } }
+    const excluded = { ...jira('20'), owner: 'Individual', condition: dependency }
+    const cleared = { ...jira('21'), owner: null, condition: dependency }
+    const { waits, transport, current } = await fixture([first, second, failed, excluded, cleared], card => sources.workWakeRoute(card))
+    await expect(sources.workWakeRoute({ ...first, condition })).resolves.toBeNull()
+    await expect(sources.workWakeRoute({ ...first, owner: 'Unmapped' })).rejects.toThrow('Owner has no configured route')
+    await expect(sources.workWakeRoute(excluded)).resolves.toBe(false)
+    for (const stateTopic of ['tinstar.state.release.example.prod', 'tinstar.state.deployment.example.prod.app']) {
+      await expect(sources.workWakeRoute({ ...first, condition: { ...dependency, topic: stateTopic } })).resolves.toBeNull()
+    }
+    const completion = { ...source(current.now, 1, { status: 'completed', conclusion: 'success' }), topic: workflowTopic }
+    await waits.observe(workflowTopic, completion)
+    await waits.reconcile()
+    expect(transport.publish.mock.calls.map(([route, frame]) => [route.mate, route.task, JSON.parse(frame.body.split('\n')[1]!).card]))
+      .toEqual([['alpha', null, first.cardId], ['beta', null, second.cardId]])
+    const [, firstWake] = transport.publish.mock.calls[0]!
+    const [, secondWake] = transport.publish.mock.calls[1]!
+    await expect(waits.verify(firstWake.event_id, 'alpha', firstWake.route_key, false, defaultAttempt)).resolves.toEqual({ status: 'verified' })
+    current.cards.set(first.cardId, { ...first, owner: 'Group B', generation: '9' })
+    await expect(waits.verify(firstWake.event_id, 'alpha', firstWake.route_key, true, defaultAttempt)).resolves.toEqual({ status: 'obsolete' })
+    await waits.verify(secondWake.event_id, 'beta', secondWake.route_key, false, defaultAttempt)
+    const reserved = await waits.verify(secondWake.event_id, 'beta', secondWake.route_key, true, defaultAttempt)
+    expect(reserved.status).toBe('current')
+    expect(JSON.parse(reserved.body!.split('\n')[1]!)).toMatchObject({ card: second.cardId, task: null, evidence_event: completion.event_id })
+    current.acknowledged.add(2)
+    await waits.reconcile()
+    await waits.reconcile()
+    expect(transport.publish.mock.calls.map(([route]) => route.mate)).toEqual(['alpha', 'beta', 'beta'])
   })
 
   it('fans out already-satisfied waits and keeps one handoff per generation across restart', async () => {
@@ -289,7 +330,7 @@ describe('Jira work wait subscriptions', () => {
     current.route = null
     await waits.reconcile()
     expect(transport.publish).not.toHaveBeenCalled()
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('No unique fresh First Mate'))
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('No current inbox route matches this card'))
 
     current.route = route
     transport.publish.mockRejectedValueOnce(new Error('lost publish acknowledgment'))

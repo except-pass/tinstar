@@ -1,3 +1,4 @@
+import { ownerDestination } from '../../../event-publisher/ownerRouting.js'
 import { hasRunningExecution } from '../../shared/workerEvidence'
 import { authority } from '../../coordinator/tswStatusEvents'
 import { legacyWorkObservation } from './workReader'
@@ -56,7 +57,7 @@ import { notionReleaseTransport } from '../releases/writer'
 import { ownerCards, ownerReadyRequests, selectJiraMergeRequests, verifyOwnerMerges } from './ownerReady'
 import type { OwnerReadyRead } from '../../shared/ownerReady'
 import { releasePull } from '../../shared/pullIdentity'
-import type { JiraEventWait, WorkWakeRoute } from './waitProtocol'
+import { isWorkflowWait, type JiraEventWait, type WorkWakeRoute } from './waitProtocol'
 
 export type SourceSnapshot = Omit<Awaited<ReturnType<ReconciliationSources['snapshot']>>, 'diagnostics'> & { jiraDispatch?: Observation<WorkData>; declarationIntentions?: Observation<WorkData>; explicitReferenceStatuses?: Record<string, ExplicitReferenceStatus> }
 export type CheckInSnapshot = SourceSnapshot & { checkIns?: SourceSnapshot['intentions'] }
@@ -188,15 +189,26 @@ export class ReconciliationSources {
 
   get workWaitSettings() { return this.config.workWaits }
 
-  async workWakeRoute(wait: JiraEventWait): Promise<WorkWakeRoute | null> {
-    if (!wait.owner || !this.config.workWaits) return null
+  async workWakeRoute(wait: JiraEventWait): Promise<WorkWakeRoute | null | false> {
+    if (!this.config.workWaits) return null
+    const { ownerRouting, routes } = this.config.workWaits
+    if (isWorkflowWait(wait.condition.topic)) {
+      if (!ownerRouting) return null
+      const mate = ownerDestination(ownerRouting.owners, wait.owner)
+      if (mate === null) return false
+      if (mate === undefined) throw new Error('The workflow wait Owner has no configured route')
+      const route = routes.find(candidate => candidate.mate === mate)
+      if (!route) throw new Error('The workflow wait Owner route has no configured inbox')
+      return { ...route, task: null, spawn: null }
+    }
+    if (!wait.owner) return null
     const owners = this.fleet.filter(({ source }) => {
       const label = source.label?.trim()
       return label && authority(label).owner === wait.owner
     })
     if (owners.length !== 1) return null
     const source = owners[0]!
-    const route = this.config.workWaits.routes.find(route => route.home === source.source.home)
+    const route = routes.find(route => route.home === source.source.home)
     if (!route) return null
     const read = ageObservation(await source.observation.get())
     if (read?.status !== 'fresh' || read.coverage !== 'complete' || !read.data) {

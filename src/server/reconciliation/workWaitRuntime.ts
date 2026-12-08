@@ -1,3 +1,4 @@
+import { workflowStateStream, workflowSubjectPrefix } from '../../../event-publisher/ownerRouting.js'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { connect, nkeyAuthenticator, type Msg } from '@nats-io/transport-node'
 import { jetstream, jetstreamManager } from '@nats-io/jetstream'
@@ -8,6 +9,7 @@ import { log } from '../logger'
 
 const stateStream = 'TINSTAR_STATES'
 const stateDurable = 'work-waits'
+const workflowDurable = 'workflow-waits'
 const inboxStream = 'TINSTAR_INBOX'
 const verification = 'tinstar.wait.verify'
 const wakeId = /^event:wait-[0-9a-f]{64}$/
@@ -73,16 +75,22 @@ export function startWorkWaits(sources: ReconciliationSources, seed?: string) {
         nc = await connectWaitBroker(settings.server, seed)
         const broker = inboxBroker(nc)
         const { js } = broker
-        const states = await js.consumers.get(stateStream, stateDurable)
-        const { config: stateConsumer } = await states.info()
-        if (stateConsumer.filter_subject !== 'tinstar.state.>' || stateConsumer.deliver_subject ||
-            stateConsumer.ack_policy !== 'explicit' || (stateConsumer.max_deliver ?? -1) > 0) {
-          warn('The work wait state durable needs the tinstar.state.> pull filter and unlimited explicit acknowledgment')
-          throw new Error('Incompatible work wait state durable')
+        const stateFeeds = [{ stream: stateStream, durable: stateDurable, filter: 'tinstar.state.>' }]
+        if (settings.ownerRouting) {
+          stateFeeds.push({ stream: workflowStateStream, durable: workflowDurable, filter: `${workflowSubjectPrefix}.>` })
         }
+        const consumers = await Promise.all(stateFeeds.map(async ({ stream, durable, filter }) => {
+          const consumer = await js.consumers.get(stream, durable)
+          const { config } = await consumer.info()
+          if (config.filter_subject !== filter || config.deliver_subject ||
+              config.ack_policy !== 'explicit' || (config.max_deliver ?? -1) > 0) {
+            throw new Error('Incompatible work wait state durable')
+          }
+          return consumer
+        }))
         const ready = async () => {
-          const info = await states.info()
-          return info.num_pending === 0 && info.num_ack_pending === 0
+          const states = await Promise.all(consumers.map(consumer => consumer.info()))
+          return states.every(info => info.num_pending === 0 && info.num_ack_pending === 0)
         }
         const waits = new WorkWaits(sources.leases, {
           list: () => jira.eventWaitCards(),
@@ -119,12 +127,10 @@ export function startWorkWaits(sources: ReconciliationSources, seed?: string) {
         timer = setInterval(sweep, 60_000)
         timer.unref()
         backoff = 1_000
-        const messages = await states.consume({ max_messages: 1 })
-        const stop = () => messages.stop()
+        const feeds = await Promise.all(consumers.map(consumer => consumer.consume({ max_messages: 1 })))
+        const stop = () => feeds.forEach(messages => messages.stop())
         signal.addEventListener('abort', stop, { once: true })
-        try {
-          if (signal.aborted) stop()
-          sweep()
+        const receive = feeds.map(async messages => {
           for await (const message of messages) {
             if (signal.aborted) break
             let event: unknown
@@ -133,9 +139,15 @@ export function startWorkWaits(sources: ReconciliationSources, seed?: string) {
             if (!(await message.ackAck({ timeout: 5_000 }))) throw new Error('State acknowledgment was not confirmed')
             sweep()
           }
+        })
+        try {
+          if (signal.aborted) stop()
+          sweep()
+          await Promise.race(receive)
         } finally {
           signal.removeEventListener('abort', stop)
           stop()
+          await Promise.allSettled(receive)
         }
       } catch {
         if (!signal.aborted) warn(`Work wait broker unavailable; retry in ${backoff / 1_000}s`)

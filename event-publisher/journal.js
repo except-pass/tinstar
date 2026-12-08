@@ -44,6 +44,20 @@ CREATE TABLE IF NOT EXISTS sources (
   reason TEXT,
   counts TEXT
 );
+CREATE TABLE IF NOT EXISTS workflow_scans (
+  source_id TEXT PRIMARY KEY REFERENCES sources(source_id),
+  since TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  page INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflow_attempt_ranges (
+  source_id TEXT NOT NULL REFERENCES sources(source_id),
+  run_id INTEGER NOT NULL,
+  next_attempt INTEGER NOT NULL DEFAULT 1,
+  through_attempt INTEGER NOT NULL,
+  checked_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (source_id, run_id)
+);
 CREATE TABLE IF NOT EXISTS entities (
   source_id TEXT NOT NULL REFERENCES sources(source_id),
   entity_id TEXT NOT NULL,
@@ -360,6 +374,7 @@ export class Journal {
   recordJiraDelivery(sourceId, deliveryId, { native, observedAt, events, reason }) {
     this.db.exec('BEGIN IMMEDIATE')
     try {
+      let unrouted = 0
       const registered = this.db.prepare(`
         SELECT 1 FROM sources WHERE source_id = ?
           AND json_extract(description, '$.provider') = 'jira'
@@ -378,12 +393,16 @@ export class Journal {
           const event_id = `event:${randomUUID()}`
           append.run(event_id, sourceId, entry.subject.type, entry.subject.id, JSON.stringify({ ...entry, event_id }))
         }
+        unrouted = events.filter(entry => entry.jiraOwnerRoute === null).length
         this.db.prepare(`
-          UPDATE sources SET last_attempt_at = ?, last_success_at = ?, health = ?, reason = ?
+          UPDATE sources SET last_attempt_at = ?, last_success_at = ?, health = ?, reason = ?,
+            counts = CASE WHEN ? > 0 THEN json_set(COALESCE(counts, '{}'), '$.unrouted',
+              COALESCE(json_extract(counts, '$.unrouted'), 0) + ?) ELSE counts END
           WHERE source_id = ?
-        `).run(observedAt, observedAt, reason ? 'partial' : 'ok', reason ?? null, sourceId)
+        `).run(observedAt, observedAt, (reason || unrouted) ? 'partial' : 'ok', reason ?? (unrouted ? 'Jira Owner has no configured route' : null), unrouted, unrouted, sourceId)
       }
       this.db.exec('COMMIT')
+      if (unrouted) console.error(`Jira Owner routing: ${unrouted} event(s) have no configured route`)
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
@@ -699,6 +718,41 @@ export class Journal {
       if (!inTransaction) this.db.exec('ROLLBACK')
       throw error
     }
+  }
+
+  workflowScan(sourceId, startedAt) {
+    this.db.prepare('INSERT OR IGNORE INTO workflow_scans VALUES (?, ?, ?, 1)').run(sourceId, startedAt, startedAt)
+    return this.db.prepare('SELECT since, started_at, page FROM workflow_scans WHERE source_id = ?').get(sourceId)
+  }
+
+  saveWorkflowScan(sourceId, startedAt, page) {
+    this.db.prepare('UPDATE workflow_scans SET started_at = ?, page = ? WHERE source_id = ?').run(startedAt, page, sourceId)
+  }
+
+  queueWorkflowAttempts(sourceId, runId, throughAttempt) {
+    this.db.prepare(`
+      INSERT INTO workflow_attempt_ranges (source_id, run_id, through_attempt) VALUES (?, ?, ?)
+      ON CONFLICT(source_id, run_id) DO UPDATE SET through_attempt = MAX(through_attempt, excluded.through_attempt)
+    `).run(sourceId, runId, throughAttempt)
+  }
+
+  pendingWorkflowAttempts(sourceId, limit) {
+    return this.db.prepare(`
+      SELECT run_id, next_attempt FROM workflow_attempt_ranges
+      WHERE source_id = ? AND next_attempt <= through_attempt
+      ORDER BY checked_at, run_id LIMIT ?
+    `).all(sourceId, limit)
+  }
+
+  updateWorkflowAttempt(sourceId, runId, attempt, checkedAt, resolved) {
+    this.db.prepare(`
+      UPDATE workflow_attempt_ranges SET next_attempt = next_attempt + ?, checked_at = ?
+      WHERE source_id = ? AND run_id = ? AND next_attempt = ?
+    `).run(Number(resolved), checkedAt, sourceId, runId, attempt)
+  }
+
+  providerWatermark(sourceId) {
+    return this.db.prepare('SELECT last_generated_at FROM sources WHERE source_id = ?').get(sourceId)?.last_generated_at
   }
 
   providerFields(sourceId, entityId) {

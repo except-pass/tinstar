@@ -12,6 +12,10 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { checkOwnerSubject, publishPage, readRelayConfig } from '../jetstream.js'
+import { JetStreamApiError, JetStreamApiCodes } from '@nats-io/jetstream'
+import { Journal } from '../journal.js'
+import { deliverMessage, deliveryRequestId } from '../subscriber.js'
 
 const cli = fileURLToPath(new URL('../events', import.meta.url))
 const exec = promisify(execFile)
@@ -65,6 +69,21 @@ async function post(delivery, payload, { url = webhook, signed = true, headers =
   } })
 }
 
+async function isolatedListener(directory) {
+  const preload = join(directory, 'jira-listener-preload.mjs')
+  await writeFile(preload, `import { Server } from 'node:http'
+const listen = Server.prototype.listen
+Server.prototype.listen = function (port, host) {
+  if (port === 18573 && host === '127.0.0.1') {
+    Server.prototype.listen = listen
+    return listen.call(this, 0, host)
+  }
+  return listen.apply(this, arguments)
+}
+`)
+  return preload
+}
+
 test('serve verifies signed Jira deliveries and replays one durable project-scoped stream across restart', { timeout: 45_000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'event-publisher-jira-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
@@ -85,17 +104,7 @@ exit 1
   await writeFile(configPath, JSON.stringify({ jira, homes: [{ id: 'example', path: directory, mode: 'fixture' }] }))
   const args = ['serve', '--config', configPath, '--db', dbPath]
   const run = (...flags) => exec(process.execPath, [cli, ...flags, '--db', dbPath])
-  const listenerPreload = join(directory, 'jira-listener-preload.mjs')
-  await writeFile(listenerPreload, `import { Server } from 'node:http'
-const listen = Server.prototype.listen
-Server.prototype.listen = function (port, host) {
-  if (port === 18573 && host === '127.0.0.1') {
-    Server.prototype.listen = listen
-    return listen.call(this, 0, host)
-  }
-  return listen.apply(this, arguments)
-}
-`)
+  const listenerPreload = await isolatedListener(directory)
   await rejects(exec(process.execPath, [cli, ...args], { env: { ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: '' } }),
     error => error.code === 2 && error.stderr.includes('EVENTS_JIRA_WEBHOOK_SECRET'))
   const unexpectedFetchLog = join(directory, 'unexpected-fetch.log')
@@ -576,4 +585,147 @@ globalThis.fetch = async (url, options = {}) => {
   ok(fetches.every(line => line === 'GET fields=project,key auth=match'))
   await watcher.stop()
   await publisher.stop()
+})
+
+test('signed Jira notices keep one Owner route and one inbox request across replay', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'jira-owner-example-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const configPath = join(dir, 'publisher.json')
+  const dbPath = join(dir, 'journal.sqlite')
+  const relayPath = join(dir, 'relay.json')
+  const preload = await isolatedListener(dir)
+  const lookupLog = join(dir, 'lookups')
+  await writeFile(preload, `
+const expected = process.env.EVENTS_JIRA_READ_TOKEN
+const { appendFileSync } = await import('node:fs')
+let lookup = 0
+globalThis.fetch = async (url, options) => {
+  const target = new URL(url)
+  if (!expected || options.headers.Authorization !== 'Bearer ' + expected ||
+      target.origin !== 'https://api.atlassian.com' || !target.pathname.endsWith('/issue/98765') ||
+      target.search !== '?fields=project,key,customfield_12001') throw new Error('unexpected Owner lookup')
+  appendFileSync(${JSON.stringify(lookupLog)}, 'owner\\n')
+  const value = ++lookup === 3 ? 'Group B' : 'Group A'
+  return Response.json({ id: '98765', key: 'WORK-1', fields: { project: { id: '12345' }, customfield_12001: { value } } })
+}
+`, { flag: 'a' })
+  const routingPath = join(dir, 'owner-routing.json')
+  await writeFile(routingPath, JSON.stringify({
+    owners: { 'Group A': 'alpha', 'Group B': 'beta', 'Group C': 'gamma', 'Duty Desk': 'main', 'Individual': null },
+    enabledHomes: ['alpha', 'beta'],
+  }))
+  await writeFile(configPath, JSON.stringify({ jira }))
+  const relay = { kind: 'jira-owner', name: 'direct', stream: 'EXAMPLE_INBOX', server: 'nats://127.0.0.1:4222' }
+  const betaPath = join(dir, 'relay-beta.json')
+  await writeFile(relayPath, JSON.stringify({ ...relay, mate: 'alpha' }))
+  await writeFile(betaPath, JSON.stringify({ ...relay, mate: 'beta' }))
+  await rejects(exec(process.execPath, [cli, 'serve', '--config', configPath, '--db', dbPath], {
+    env: { ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: '',
+      TINSTAR_JIRA_OWNER_ROUTING_FILE: routingPath },
+    timeout: 5000,
+  }), /set EVENTS_JIRA_READ_TOKEN before enabling direct Jira Owner routing/)
+  const publisher = start(t, ['serve', '--config', configPath, '--db', dbPath], {
+    ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: 'synthetic-owner-lookup-credential',
+    TINSTAR_JIRA_OWNER_ROUTING_FILE: routingPath,
+    NODE_OPTIONS: `--import ${JSON.stringify(preload)}`,
+  })
+  const listening = /Jira webhook listening on (http:\/\/127\.0\.0\.1:\d+\/webhooks\/jira)\n/
+  await until(() => listening.test(publisher.logs.stderr), () => publisher.logs.stderr)
+  const url = publisher.logs.stderr.match(listening)[1]
+  const withOwner = value => value === undefined ? issue : ({ ...issue, fields: { ...issue.fields, [jira.fields.owner]: value === null ? null : { value } } })
+  const update = (id, owner, fieldId, fromString, toString) => webhookEvent('jira:issue_updated', {
+    issue: withOwner(owner), changelog: { id, items: [{ fieldId, fromString, toString }] },
+  })
+  const move = update(7001, undefined, 'status', 'To Do', 'Queued')
+  const comment = webhookEvent('comment_created', {
+    issue, comment: { id: 7002, body: 'example comment text' },
+  })
+  for (const [id, payload] of [
+    ['move', move], ['comment', comment],
+    ['reassign', update(7003, 'Group A', jira.fields.owner, 'Group A', 'Group B')],
+    ['answer', update(7004, undefined, 'status', 'Decision', 'Queued')],
+    ['cancel', update(7005, 'Group B', 'status', 'Decision', 'Canceled')],
+    ['unmapped', update(7006, 'Unknown group', 'status', 'To Do', 'Queued')],
+    ['unowned', update(7007, null, 'status', 'To Do', 'Queued')],
+    ['opt-out', update(7008, 'Individual', 'status', 'To Do', 'Queued')],
+    ['restricted', webhookEvent('comment_created', {
+      issue, comment: { id: 7010, body: 'restricted', visibility: { type: 'role', value: 'Example role' } },
+    })],
+    ['comment-retry', comment],
+    ['legacy', update(7009, 'Group C', 'status', 'To Do', 'Queued')],
+  ]) equal((await post(id, payload, { url })).status, 204)
+  await publisher.stop()
+  equal(readFileSync(lookupLog, 'utf8'), 'owner\n'.repeat(4))
+
+  const config = await readRelayConfig(relayPath)
+  const beta = await readRelayConfig(betaPath)
+  const signal = new AbortController().signal
+  const accepted = []
+  let journal = new Journal(dbPath)
+  try {
+    const publish = async (topic, data, { msgID }) => { accepted.push({ topic, frame: JSON.parse(data), msgID }) }
+    const cursor = journal.registerRelay(config)
+    await rejects(publishPage(journal, config, { publish: async (...args) => {
+      await publish(...args)
+      throw new Error('lost publish acknowledgment')
+    } }, cursor, signal), /journal #1/)
+    await publishPage(journal, beta, { publish }, journal.registerRelay(beta), signal)
+    journal.close()
+    journal = new Journal(dbPath)
+    await publishPage(journal, config, { publish }, journal.registerRelay(config), signal)
+    equal(journal.sources()[0].counts.unrouted, 2)
+    equal(journal.tail(), 10)
+    match(publisher.logs.stderr, /Jira Owner routing: 1 event/)
+    deepEqual(accepted.map(({ topic, frame }) => [topic, frame.event_type]), [
+      ['inbox.mate.alpha', 'ticket.status.changed'],
+      ['inbox.mate.beta', 'ticket.owner.changed'],
+      ['inbox.mate.beta', 'ticket.decision.answered'],
+      ['inbox.mate.beta', 'ticket.status.changed'],
+      ['inbox.mate.alpha', 'ticket.status.changed'],
+      ['inbox.mate.alpha', 'ticket.comment.created'],
+    ])
+    deepEqual(accepted[0], accepted[4])
+    ok(accepted.every(({ frame, msgID }) => frame.event_id === msgID))
+    ok(!accepted[5].frame.body.includes('example comment text'))
+    deepEqual(JSON.parse(accepted[1].frame.body.split('\n')[1]).change,
+      { field: 'owner', before: 'Group A', after: 'Group B' })
+    const facts = []
+    const factConfig = { name: 'facts', stream: 'EXAMPLE_FACTS', eventTypes: new Set(['ticket.status.changed', 'ticket.comment.created']) }
+    await publishPage(journal, factConfig, { publish: async (_topic, data) => facts.push(JSON.parse(data)) },
+      journal.registerRelay(factConfig), signal)
+    equal(facts.length, 1)
+    equal(facts[0].evidence.source_reference.changelog_id, '7009')
+    ok(facts.every(fact => !Object.hasOwn(fact, 'jiraOwnerRoute') && fact.event_type === 'ticket.status.changed'))
+
+    const home = join(dir, 'alpha')
+    await mkdir(join(home, 'bin'), { recursive: true })
+    await writeFile(join(home, 'bin', 'fm-inbox.sh'), `#!/bin/sh
+set -eu
+printf '%s\\n' "$3" >> "$FM_HOME/requests"
+cat >/dev/null
+printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"example-note","saved":true,"announced":true}\\n' "$3"
+`, { mode: 0o700 })
+    const bridge = { flavor: 'mate', name: 'alpha', stream: config.stream, topics: ['inbox.mate.alpha'], destination: { home } }
+    journal.registerSubscriber(bridge)
+    const message = ({ topic, frame }, seq) => ({ subject: topic, json: () => frame, seq, ackAck: async () => true })
+    await deliverMessage(journal, bridge, message(accepted[0], 1))
+    journal.close()
+    journal = new Journal(dbPath)
+    await deliverMessage(journal, bridge, message(accepted[4], 2))
+    equal(readFileSync(join(home, 'requests'), 'utf8'), deliveryRequestId(accepted[0].frame) + '\n')
+  } finally {
+    journal.close()
+  }
+})
+
+test('the Owner relay requires a broker precondition rejection on its exact subject', async () => {
+  const config = { mate: 'alpha', stream: 'EXAMPLE' }
+  await checkOwnerSubject(config, { publish: async (subject, bytes, { expect }) => {
+    equal(subject, 'inbox.mate.alpha')
+    equal(bytes.length, 0)
+    equal(expect.streamName, config.stream)
+    ok(expect.lastSubjectSequence > 0)
+    throw new JetStreamApiError({ err_code: JetStreamApiCodes.StreamWrongLastSequence, code: 400 })
+  } })
+  await rejects(checkOwnerSubject(config, { publish: async () => { throw new Error('permission denied') } }), /failed the JetStream publish check/)
 })

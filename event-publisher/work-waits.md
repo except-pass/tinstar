@@ -11,7 +11,8 @@ Continue the lab check after checking the current device state.
 
 The target is the actual subject reported by the publisher. The following examples
 show the expected shape for common dependencies. Use an exact `tinstar.state`
-subject with at least two tokens after that prefix. Topic tokens and field names
+subject with at least two tokens after that prefix, or the exact private
+workflow completion subject described below. Topic tokens and field names
 accept ASCII letters, digits, underscores, and hyphens. Equality compares a
 boolean, finite number, or string without type coercion.
 
@@ -30,6 +31,12 @@ For an exact-release wait, the coordinator requires fresh state with
 40 to 64 characters that equals both the requested SHA and the state's
 `revision`.
 
+For a deploy or release workflow run, use the exact topic on the published
+workflow state and a condition such as `{"field":"conclusion","equals":"success"}`.
+The topic identifies one repository, run ID, and attempt. This wait compares
+the native Actions result. Actual runtime deployment and exact release
+publication use their own state topics.
+
 The coordinator keeps the latest observation for each subject. Publishers send
 periodic `tinstar.state.v1` messages with `kind: "state"`, exact `topic`, stable
 `event_id` and `source_id`, `observed_at`, `fresh_until`, and a `state` object of
@@ -42,7 +49,7 @@ Actor blockers and Event blockers without the condition marker keep their usual
 human-owned workflow.
 
 The coordinator catches up with state before evaluating Jira waits, then checks
-Jira and the linked task before queueing a wake. Before its first inbox write,
+Jira and the configured route before queueing a wake. Before its first inbox write,
 the Mate bridge asks the coordinator to verify the wait and then to reserve the
 inbox attempt. Both requests recheck the current wait, route, and matching state.
 A successful note is recorded by the existing `fm-inbox.sh` and acknowledged
@@ -63,12 +70,20 @@ private `TINSTAR_CONFIG_HOME/config.json` alongside the
 absolute home path once. Each destination needs a working [Mate bridge](subscribers.md)
 with a durable named for its `mate` token.
 
+To deliver exact workflow completion waits directly to the card's Owner,
+set `TINSTAR_JIRA_OWNER_ROUTING_FILE` to the private configuration shared by
+the [signed Jira publisher](jetstream.md#direct-jira-owner-delivery).
+Every mapped inbox token needs an entry in `workWaits.routes`. Workflow
+wakes use the current card Owner even before a task is linked and regardless
+of `enabledHomes`. Owners mapped to `null` receive no workflow wake. Other
+waits still require the existing verified card and task link.
+
 ```json
 {
   "reconciliation": {
     "workWaits": {
       "server": "nats://127.0.0.1:4222",
-      "routes": [{ "mate": "hilda", "home": "/home/farm/fm-hilda" }]
+      "routes": [{ "mate": "alpha", "home": "/srv/mates/alpha" }]
     }
   }
 }
@@ -87,6 +102,18 @@ Provision `TINSTAR_STATES` with file storage, limits retention, the
 `tinstar.state.>` subject, and a pull durable `work-waits` on that subject with
 explicit acknowledgment. Leave deliveries unlimited and size retention to cover
 the replay interval.
+
+For Owner-routed workflow wakes, provision the separate
+[TINSTAR_WORKFLOW_STATES stream](state-publishers.md#workflow-run-completions)
+before enabling the shared Owner map on the coordinator. Give it an
+explicit-ack pull durable named `workflow-waits`, filtered to
+`tinstar.coordinator.workflow.>`, with unlimited delivery attempts. Add
+`$JS.API.CONSUMER.INFO.TINSTAR_WORKFLOW_STATES.workflow-waits`,
+`$JS.API.CONSUMER.MSG.NEXT.TINSTAR_WORKFLOW_STATES.workflow-waits` and
+`$JS.ACK.TINSTAR_WORKFLOW_STATES.workflow-waits.>` to the coordinator's
+publish permissions. Keep these permissions out of Mate bridge credentials.
+With the Owner map enabled, both durables must be available and caught up
+before the coordinator can reconcile or verify any wait.
 
 Scope the coordinator's NKey to these subjects. Repeat each `<mate>` entry for each
 approved destination.
@@ -115,9 +142,9 @@ sqlite3 -readonly "$TINSTAR_CONFIG_HOME/card-leases.sqlite" \
   'SELECT id,card,generation,status,approved FROM work_wait_deliveries;'
 ```
 
-If delivery is pending, check the card's current condition, the publisher's
-freshness, and the exact task and home in the fleet snapshot. The card owner must
-resolve uniquely through the configured fleet labels using the
+If delivery is pending, check the card's current condition and the publisher's
+freshness. For an Owner-routed wait, check the configured Owner and inbox.
+For a task-linked wait, the card Owner must resolve uniquely through the configured fleet labels using the
 [TSW owner convention](../src/coordinator/tswStatusEvents.ts). The snapshot for
 that configured home must be fresh and complete and contain one matching
 in-flight task with canonical card linkage.
@@ -131,11 +158,11 @@ broker message ID, even when it returns to a previous route. The logical wake
 ID stays the same. The old bridge acknowledges the obsolete message without
 writing to the inbox.
 
-The reservation reply supplies the note with the evidence and worker
-generation verified just before delivery. A confirmed durable broker ack can
-retire an attempted wake while the fleet read is stale. If an inbox call may
-have started or the reservation predates bridge attempt records, recover the
-original home's journal and inbox first. Preserve the durable and receipt
+The reservation reply supplies the note with the evidence verified just before
+delivery, including the worker generation for task-linked waits. A confirmed
+durable broker ack can retire an attempted wake while the fleet read is stale.
+If an inbox call may have started or the reservation predates bridge attempt
+records, recover the original home's journal and inbox first. Preserve the durable and receipt
 database so a retry on that binding uses the same request ID. If the route
 moved and the receipt is unavailable, the coordinator reports the unresolved
 delivery while the worker can still act through the normal card workflow.

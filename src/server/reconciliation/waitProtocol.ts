@@ -1,3 +1,4 @@
+import { workflowCompletionTopic } from '../../../event-publisher/ownerRouting.js'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
@@ -5,8 +6,9 @@ import { z } from 'zod'
 const token = /^[a-zA-Z0-9_-]+$/
 export const waitStateTopic = z.string().refine(value => {
   const [namespace, kind, ...parts] = value.split('.')
-  return namespace === 'tinstar' && kind === 'state' && parts.length >= 2 && parts.every(part => token.test(part))
-}, 'Use one exact tinstar.state subject')
+  return workflowCompletionTopic.test(value) ||
+    namespace === 'tinstar' && kind === 'state' && parts.length >= 2 && parts.every(part => token.test(part))
+}, 'Use one exact state or workflow completion subject')
 const scalar = z.union([z.boolean(), z.number().finite(), z.string()])
 const conditionShape = z.object({ field: z.string().regex(token), equals: scalar }).strict()
 const marker = 'tinstar-wait-v1 '
@@ -85,6 +87,10 @@ export function newerWaitState(previous: WaitState | undefined, next: WaitState)
 const releaseTopic = 'tinstar.state.release.cmsandbox.prod'
 const shaPattern = /^[a-f0-9]{40,64}$/
 
+export function isWorkflowWait(topic: string) {
+  return workflowCompletionTopic.test(topic)
+}
+
 export function matchesWait(condition: WaitCondition, state: WaitState | undefined, now = Date.now()) {
   if (!state?.state || state.topic !== condition.topic || Date.parse(state.observed_at) > now ||
       now >= Date.parse(state.fresh_until) || !Object.hasOwn(state.state, condition.field) ||
@@ -107,7 +113,7 @@ export type JiraEventWait = {
   condition: WaitCondition
 }
 
-export type WorkWakeRoute = { mate: string; home: string; task: string; spawn: string | null; incarnation?: number }
+export type WorkWakeRoute = { mate: string; home: string; task: string | null; spawn: string | null; incarnation?: number }
 export type WorkWakeAttempt = { epoch: string; sequence: number; started: number }
 
 export function workWakeId(wait: JiraEventWait) {
@@ -115,12 +121,13 @@ export function workWakeId(wait: JiraEventWait) {
 }
 
 export function workWakeRouteKey(route: WorkWakeRoute) {
-  const binding: (string | number)[] = [route.mate, route.home, route.task]
+  const binding: (string | number | null)[] = [route.mate, route.home, route.task]
   if (route.incarnation !== undefined) binding.push(route.incarnation)
   return createHash('sha256').update(JSON.stringify(binding)).digest('hex')
 }
 
 export function workWake(wait: JiraEventWait, route: WorkWakeRoute, state: WaitState) {
+  const context = route.task === null ? 'the card and evidence' : 'the card, linked work and volatile state'
   return {
     schema: 'tinstar.inbox.v1',
     event_id: workWakeId(wait),
@@ -128,7 +135,7 @@ export function workWake(wait: JiraEventWait, route: WorkWakeRoute, state: WaitS
     kind: 'work_wait',
     route_key: workWakeRouteKey(route),
     observed_at: state.observed_at,
-    body: 'Tin Star observed a satisfied Jira wait. Recheck the card, linked work and volatile state before acting. The evidence does not grant work or permissions.\n' +
+    body: `Tin Star observed a satisfied Jira wait. Recheck ${context} before acting. The evidence does not grant work or permissions.\n` +
       JSON.stringify({ card: wait.cardId, issue: wait.key, generation: wait.generation, task: route.task,
         spawn: route.spawn, condition: wait.condition, source: state.source_id, evidence_event: state.event_id,
         observed_at: state.observed_at, fresh_until: state.fresh_until }),
