@@ -35,6 +35,7 @@ changes for mapped homes outside that list still reach the legacy fact relay.
 Explicit opt-outs receive neither delivery. Unmapped or blank Owners produce
 a service alert and increment `unrouted` in `events sources`. Alert on new
 increments of this counter during and after rollout.
+Workflow wakes follow the separate [work wait routing rules](work-waits.md#set-up-the-coordinator).
 
 Run one separate relay instance per home against the same journal.
 
@@ -56,9 +57,13 @@ home needs an exact durable and a running [Mate bridge](subscribers.md).
 
 The publisher records the selected route at ingress so retries and restart
 cannot change delivery for a recorded event. Owner changes route to the
-new Owner. Decision answers use the status change's event ID. Unrestricted comment notices carry the native comment ID. Restricted comments
-stay in the journal and are excluded from both outbound relays. Keep the bridge receipt journals and
-publisher journal through an upgrade or rollback.
+new Owner. When a routable webhook omits Owner and its changelog supplies no
+new Owner, the publisher uses the Jira read token to look up the current
+value. A failed lookup returns HTTP 503 so Jira can retry. Decision answers
+use the status change's event ID. Unrestricted comment notices carry the
+native comment ID when available. Restricted comments stay in the journal
+and are excluded from both outbound relays. Keep the bridge receipt journals
+and publisher journal through an upgrade or rollback.
 
 ### Per-home cutover
 
@@ -167,7 +172,8 @@ EVENTS_NATS_NKEY_SEED="$(clavis get tinstar/jetstream-hulk.seed)" \
 ```
 
 The [Hulk config](deploy/hulk-jira-relay.json) selects only Jira status change
-facts. Adding an event type to the relay selection requires an approved
+facts eligible under [direct Jira Owner delivery](#direct-jira-owner-delivery).
+Adding an event type to the relay selection requires an approved
 publisher change that covers the event type and its audience. Fixture events
 always stay local. The relay name also sets the reply prefix
 `_INBOX.tinstar_relay.<name>` and must agree with the broker permission.

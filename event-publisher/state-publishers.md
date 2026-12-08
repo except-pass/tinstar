@@ -12,7 +12,7 @@ source exports and service credentials outside the checkout.
 | Lab Guardian | 10 minutes | `tinstar.state.guardian.<serial>` | `online` |
 | cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
-| Workflow run | 60 seconds | `tinstar.coordinator.workflow.<repository-token>.<run-id>.<attempt>` | `conclusion` |
+| Workflow run | 60 seconds after each pass | `tinstar.coordinator.workflow.<repository-token>.<run-id>.<attempt>` | `conclusion` |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
 
 Encoded IDs use base64url. Jira identity is `jira:ticket:<cloud-id>:<immutable-issue-id>`.
@@ -201,13 +201,14 @@ or [Mate inbox](subscribers.md#broker-and-bridge-setup) subjects.
 }
 ```
 
-Every state relay requires a nonempty `subjectPrefixes` list of literal
+A relay with `"kind": "state"` requires a nonempty `subjectPrefixes` list of literal
 `tinstar.state` prefixes. A prefix selects its exact subject and descendants at
 dot boundaries. Match the list to the credential's broker publish permissions,
 which the broker enforces. The relay advances its journal cursor past
 out-of-scope and superseded observations. It publishes only the latest live
 journal observation for each selected subject. Use a new relay name if a
 broader selection needs to replay current observations the old cursor skipped.
+Use the separate [workflow relay](#workflow-run-completions) for workflow observations.
 
 Use `"kind": "inbox"`, its own name, and `"stream": "TINSTAR_INBOX"` for lifecycle
 notices. Grant that relay publish access only to enrolled `inbox.mate.<mate>`
@@ -222,9 +223,10 @@ events watch --type release --json
 events relay --config /srv/event-publisher/state-relay.json
 ```
 
-Look for `stateObservation` in JSON journal records. It contains the full broker
-envelope, including topic, source identity, UTC observation and expiry times,
-and authority evidence. Transport status and delivery receipts remain visible
+Look for `stateObservation` in JSON journal records for the topic, source
+identity, UTC observation and expiry times, and authority evidence. See
+[workflow run completions](#workflow-run-completions) for the workflow broker
+projection. Transport status and delivery receipts remain visible
 through `events sources` on the corresponding publisher or subscriber journal.
 
 ## Workflow run completions
@@ -245,14 +247,15 @@ releases. Both default to empty. Configure the Jira work fields and
 }
 ```
 
-Each tick reads up to two pages and checks up to eight queued historical
-attempts per configured workflow. The journal keeps the next page, the
-last completed scan watermark, and the outstanding attempt ranges across
-restarts. A failed attempt remains pending while other attempts and list
-pages progress. One Jira wait census per tick checks each distinct named
-attempt once and dispatches it by the verified repository and workflow
-path. The exact reads also renew freshness for old completions named by
-active waits.
+Each tick starts with one Jira wait census, checks each distinct named
+attempt once, and dispatches it by the verified repository and workflow
+path. The exact reads renew freshness for old completions named by active
+waits. The tick then reads up to two list pages and checks up to eight queued
+historical attempts per configured workflow. The journal persists the next
+page, the last completed scan watermark, and the outstanding attempt ranges
+across restarts. A new sweep starts at page one and can traverse retained
+history again. A failed historical attempt stays pending and holds its run's
+later historical attempts while other runs and list pages can progress.
 
 Provision a dedicated file-backed `TINSTAR_WORKFLOW_STATES` stream on
 `tinstar.coordinator.workflow.>`. Run a relay configured with

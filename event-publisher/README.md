@@ -299,11 +299,14 @@ journal. [Atlassian webhook filtering](https://developer.atlassian.com/cloud/jir
 Use a distinct secret for this registration. To retire or rotate it, disable or
 update the registration before removing or replacing the Clavis value.
 Inject the Tin Star Jira service account's read token into
-`EVENTS_JIRA_READ_TOKEN` the same way. The publisher sends that token only as a Bearer credential on GET requests
-for an issue's project and key. It is not written to the configuration, the
-journal, or logs. Without it, the publisher warns at startup and returns
-HTTP 503 for new issue-link deliveries that require lookups so Jira can retry.
-Issue and comment deliveries still work. The publisher does not write to Jira.
+`EVENTS_JIRA_READ_TOKEN` the same way. The publisher uses it as a Bearer
+credential for read-only requests to the configured Jira site and keeps it
+out of configuration files, journals, and logs. For credential requirements
+when enabling additional sources, see [direct Jira Owner delivery](jetstream.md#direct-jira-owner-delivery)
+and [workflow run completions](state-publishers.md#workflow-run-completions).
+In the baseline webhook setup, issue and comment deliveries work without
+the token. New issue-link deliveries that require lookups return HTTP 503 so
+Jira can retry, and the publisher warns at startup.
 [Atlassian admin webhook registration and signing](https://developer.atlassian.com/cloud/jira/platform/webhooks/#secure-admin-webhooks)
 
 The receiver verifies SHA-256 HMAC over the raw body before JSON decoding. A

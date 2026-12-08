@@ -73,9 +73,10 @@ with a durable named for its `mate` token.
 To deliver exact workflow completion waits directly to the card's Owner,
 set `TINSTAR_JIRA_OWNER_ROUTING_FILE` to the private configuration shared by
 the [signed Jira publisher](jetstream.md#direct-jira-owner-delivery).
-Every mapped inbox token needs an entry in `workWaits.routes`. These wakes
-use the current card Owner even before a task is linked. Other waits still
-require the existing verified card and task link.
+Every mapped inbox token needs an entry in `workWaits.routes`. Workflow
+wakes use the current card Owner even before a task is linked and regardless
+of `enabledHomes`. Owners mapped to `null` receive no workflow wake. Other
+waits still require the existing verified card and task link.
 
 ```json
 {
@@ -111,7 +112,8 @@ explicit-ack pull durable named `workflow-waits`, filtered to
 `$JS.API.CONSUMER.MSG.NEXT.TINSTAR_WORKFLOW_STATES.workflow-waits` and
 `$JS.ACK.TINSTAR_WORKFLOW_STATES.workflow-waits.>` to the coordinator's
 publish permissions. Keep these permissions out of Mate bridge credentials.
-
+With the Owner map enabled, both durables must be available and caught up
+before the coordinator can reconcile or verify any wait.
 
 Scope the coordinator's NKey to these subjects. Repeat each `<mate>` entry for each
 approved destination.
@@ -156,11 +158,11 @@ broker message ID, even when it returns to a previous route. The logical wake
 ID stays the same. The old bridge acknowledges the obsolete message without
 writing to the inbox.
 
-The reservation reply supplies the note with the evidence and worker
-generation verified just before delivery. A confirmed durable broker ack can
-retire an attempted wake while the fleet read is stale. If an inbox call may
-have started or the reservation predates bridge attempt records, recover the
-original home's journal and inbox first. Preserve the durable and receipt
+The reservation reply supplies the note with the evidence verified just before
+delivery, including the worker generation for task-linked waits. A confirmed
+durable broker ack can retire an attempted wake while the fleet read is stale.
+If an inbox call may have started or the reservation predates bridge attempt
+records, recover the original home's journal and inbox first. Preserve the durable and receipt
 database so a retry on that binding uses the same request ID. If the route
 moved and the receipt is unavailable, the coordinator reports the unresolved
 delivery while the worker can still act through the normal card workflow.
