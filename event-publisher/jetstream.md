@@ -56,9 +56,8 @@ home needs an exact durable and a running [Mate bridge](subscribers.md).
 
 The publisher records the selected route at ingress so retries and restart
 cannot change delivery for a recorded event. Owner changes route to the
-new Owner. Decision answers use the status change's event ID. Comment
-notices carry the native comment ID, and Jira applies visibility rules
-when the home reads the comment. Keep the bridge receipt journals and
+new Owner. Decision answers use the status change's event ID. Unrestricted comment notices carry the native comment ID. Restricted comments
+stay in the journal and are excluded from both outbound relays. Keep the bridge receipt journals and
 publisher journal through an upgrade or rollback.
 
 ### Per-home cutover
@@ -71,7 +70,10 @@ poller runs under another supervisor, record its equivalent restore command.
 1. Keep polling enabled. Provision the exact durable, start the bridge and
    relay, and check their health in `events sources`. Roll back the new relay
    with `systemctl stop "$OWNER_RELAY_UNIT"`.
-2. Add just this home to `enabledHomes` and restart the signed publisher.
+2. Configure `EVENTS_JIRA_READ_TOKEN` for project-scoped Owner lookup and
+   keep it in the service credential store. The publisher refuses to start
+   with direct routing enabled and no read token. Add just this home to
+   `enabledHomes` and restart the signed publisher.
    Record the routing rollback as
    `sh -c 'install -m 600 "$1" "$2" && systemctl restart "$3"' sh "$PREVIOUS_ROUTES" "$ROUTES_FILE" "$PUBLISHER_UNIT"`.
    Save the previous file separately for each home so rollback preserves

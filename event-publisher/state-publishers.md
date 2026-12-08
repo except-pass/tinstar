@@ -12,7 +12,7 @@ source exports and service credentials outside the checkout.
 | Lab Guardian | 10 minutes | `tinstar.state.guardian.<serial>` | `online` |
 | cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
-| Workflow run | 60 seconds | `tinstar.state.github.workflow.<encoded-repository>.<run-id>.<attempt>` | `status`, `conclusion`, `revision`, `runId`, `attempt` |
+| Workflow run | 60 seconds | `tinstar.coordinator.workflow.<repository-token>.<run-id>.<attempt>` | `conclusion` |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
 
 Encoded IDs use base64url. Jira identity is `jira:ticket:<cloud-id>:<immutable-issue-id>`.
@@ -232,7 +232,7 @@ through `events sources` on the corresponding publisher or subscriber journal.
 Set `github.workflowRepositories` to the approved private repository allowlist
 and `github.workflows` to the exact workflow files used for deploys and
 releases. Both default to empty. Configure the Jira work fields and
-`EVENTS_JIRA_READ_TOKEN` so the publisher can enumerate active Wait For cards.
+`EVENTS_JIRA_READ_TOKEN` so the publisher can enumerate active Waiting For cards.
 
 ```json
 {
@@ -245,15 +245,29 @@ releases. Both default to empty. Configure the Jira work fields and
 }
 ```
 
-The publisher pages through the run history for each configured workflow and
-stores a high-water mark in the journal after the full scan. Each pass also
-reads the exact run and attempt named by active Jira Event waits so old
-completions stay fresh. Each result has an exact
-`tinstar.state.github.workflow.<encoded-repository>.<run-id>.<attempt>`
-topic. The repository token is the Base64url encoding of the lowercase
-`owner/repository`. A successful run records `conclusion: "success"`, the
-run's head revision, and its attempt. Add `tinstar.state.github.workflow`
-to the state relay's `subjectPrefixes`. Use
-`events replay --source github --type workflow --json` to see the exact
-[wait topic](work-waits.md) and its freshness. An unavailable workflow read
-leaves existing observations to expire. Recovered reads renew them.
+Each tick reads up to two pages and checks up to eight queued historical
+attempts per configured workflow. The journal keeps the next page, the
+last completed scan watermark, and the outstanding attempt ranges across
+restarts. A failed attempt remains pending while other attempts and list
+pages progress. One Jira wait census per tick checks each distinct named
+attempt once and dispatches it by the verified repository and workflow
+path. The exact reads also renew freshness for old completions named by
+active waits.
+
+Provision a dedicated file-backed `TINSTAR_WORKFLOW_STATES` stream on
+`tinstar.coordinator.workflow.>`. Run a relay configured with
+`"kind": "workflow-state"` and `"stream": "TINSTAR_WORKFLOW_STATES"`
+using a private publish credential scoped to that prefix and its reply
+subjects. Give read and consumer access only to the work wait coordinator
+and the administering identity. Keep the workflow prefix out of shared
+streams, cross-account exports, and home credentials. The coordinator
+receives the run ID and attempt in the subject, the typed conclusion, and
+timestamps for freshness. The token is the lowercase hexadecimal SHA-256
+of the lowercase `owner/repository` string. The broker frame omits the
+repository name, workflow path, commit SHA, and raw provider evidence.
+Each matching card's Owner receives the work wait wake on that home's
+exact inbox subject.
+
+Use `events replay --source github --type workflow --json` on the publisher
+to obtain the exact [wait topic](work-waits.md). Keep that journal and
+its replay output private.

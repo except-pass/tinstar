@@ -178,28 +178,32 @@ function eventTime(timestamp) {
   return new Date(timestamp).toISOString()
 }
 
+export const restrictedComment = event => event.event_type === 'ticket.comment.created' &&
+  event.evidence?.source_reference?.comment_visibility_restricted === true
+
 const ownerRoutedTypes = new Set(['ticket.status.changed', 'ticket.comment.created', 'ticket.owner.changed'])
 const decisionDestinations = new Set(['Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release', 'Verify in Prod'])
 
 async function journalOwnerRoute(config, token, issue, items, events) {
-  if (!config.ownerRouting || !events.some(entry => ownerRoutedTypes.has(entry.event_type))) return events
+  const routable = entry => ownerRoutedTypes.has(entry.event_type) && !restrictedComment(entry)
+  if (!config.ownerRouting || !events.some(routable)) return events
   const change = Array.isArray(items) ? items.find(item => item?.fieldId === config.fields.owner) : undefined
   const hasNewOwner = typeof change?.toString === 'string' || (change?.toString === null && change.to == null)
   let value = hasNewOwner ? change.toString : issue.fields[config.fields.owner]?.value
   if (!hasNewOwner && !has(issue.fields, config.fields.owner) && token) {
     const read = await readJiraIssue(config, token, issue.id, { includeOwner: true })
-    if (read.kind === 'transient') throw new Error('Jira Owner read unavailable')
-    if (read.kind === 'tsw') value = read.owner
+    if (read.kind !== 'tsw') throw new Error('Jira Owner read unavailable')
+    value = read.owner
   }
   const { owners, enabledHomes } = config.ownerRouting
   const mate = ownerDestination(owners, typeof value === 'string' ? value : null)
   const route = mate === undefined ? null : mate === null ? false : enabledHomes.has(mate) ? mate : undefined
   return route === undefined ? events :
-    events.map(entry => ownerRoutedTypes.has(entry.event_type) ? { ...entry, jiraOwnerRoute: route } : entry)
+    events.map(entry => routable(entry) ? { ...entry, jiraOwnerRoute: route } : entry)
 }
 
 export function jiraOwnerInbox(event) {
-  if (event.source.provider !== 'jira' || typeof event.jiraOwnerRoute !== 'string') return null
+  if (event.source.provider !== 'jira' || typeof event.jiraOwnerRoute !== 'string' || restrictedComment(event)) return null
   const { event_id, event_type, occurred_at, subject, change } = event
   const reference = event.evidence.source_reference
   // In the native work workflow only Answer Decision takes these edges.
@@ -392,7 +396,12 @@ export async function readJiraIssue(config, token, identifier, { includeStatus =
     const project = nativeId(payload?.fields?.project?.id)
     if (!id || !key || !project || (requestedId ? id !== requestedId : key !== identifier)) return { kind: 'unreadable' }
     if (project !== config.source.project_id) return { kind: 'foreign' }
-    if (!includeStatus) return { kind: 'tsw', id, key, ...(includeOwner ? { owner: payload.fields[config.fields.owner]?.value } : {}) }
+    if (includeOwner) {
+      const field = payload.fields[config.fields.owner]
+      return field === null || typeof field?.value === 'string'
+        ? { kind: 'tsw', id, key, owner: field?.value ?? null } : { kind: 'unreadable' }
+    }
+    if (!includeStatus) return { kind: 'tsw', id, key }
     const status = payload.fields.status?.name
     const updated = Date.parse(payload.fields.updated)
     return typeof status === 'string' && status && Number.isFinite(updated)
@@ -479,6 +488,9 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     throw new JiraWebhookConfigurationError('set EVENTS_JIRA_WEBHOOK_SECRET from the Jira admin webhook secret')
   }
   const token = typeof readToken === 'string' ? readToken.trim() : ''
+  if (config.ownerRouting?.enabledHomes.size && !token) {
+    throw new JiraWebhookConfigurationError('set EVENTS_JIRA_READ_TOKEN before enabling direct Jira Owner routing')
+  }
   if (!token) {
     console.error('Jira issue-link events need EVENTS_JIRA_READ_TOKEN; new issue-link deliveries that require lookups will receive HTTP 503 until the token is configured')
   }

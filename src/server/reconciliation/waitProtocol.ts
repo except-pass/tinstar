@@ -6,8 +6,9 @@ import { z } from 'zod'
 const token = /^[a-zA-Z0-9_-]+$/
 export const waitStateTopic = z.string().refine(value => {
   const [namespace, kind, ...parts] = value.split('.')
-  return namespace === 'tinstar' && kind === 'state' && parts.length >= 2 && parts.every(part => token.test(part))
-}, 'Use one exact tinstar.state subject')
+  return workflowCompletionTopic.test(value) ||
+    namespace === 'tinstar' && kind === 'state' && parts.length >= 2 && parts.every(part => token.test(part))
+}, 'Use one exact state or workflow completion subject')
 const scalar = z.union([z.boolean(), z.number().finite(), z.string()])
 const conditionShape = z.object({ field: z.string().regex(token), equals: scalar }).strict()
 const marker = 'tinstar-wait-v1 '

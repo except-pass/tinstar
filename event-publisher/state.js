@@ -15,7 +15,7 @@ export function preserveStateRevision(before, fields, observation) {
     stateObservation: observation && { ...observation, state, revision } }
 }
 
-export function recordStatePoll(journal, source, { startedAt, observedAt, generatedAt, maxAgeMs, samples, reason = null, partial = false }, options) {
+export function recordStatePoll(journal, source, { startedAt, observedAt, generatedAt, maxAgeMs, samples, reason = null, partial = false, emptyHealthy = false }, options) {
   const entries = samples.map(({ id, topic, state, revision, measuredAt, evidence }) => {
     const now = Date.parse(observedAt)
     const lifetime = now + maxAgeMs
@@ -31,7 +31,7 @@ export function recordStatePoll(journal, source, { startedAt, observedAt, genera
   const unavailable = entries.filter(entry => entry.fields.state === null).length
   return journal.recordProviderPoll(source, {
     startedAt, observedAt, generatedAt, entries, counts: { observed: entries.length - unavailable, unknown: unavailable },
-    health: unavailable === entries.length && (entries.length || !generatedAt) ? 'unavailable' : unavailable || partial ? 'partial' : 'ok',
+    health: unavailable === entries.length && (entries.length || (!emptyHealthy && !generatedAt) || partial) ? 'unavailable' : unavailable || partial ? 'partial' : 'ok',
     reason: reason ?? (unavailable ? 'some current state could not be verified' : null),
   }, (before, fields, { entry }) => ({ changes: [], ...preserveStateRevision(before, fields, entry.stateObservation) }), options)
 }

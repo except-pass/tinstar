@@ -2,7 +2,8 @@ import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { jetstream, JetStreamApiCodes, JetStreamApiError } from '@nats-io/jetstream'
 import { connect, nkeyAuthenticator } from '@nats-io/transport-node'
-import { jiraOwnerInbox } from './jira.js'
+import { jiraOwnerInbox, restrictedComment } from './jira.js'
+import { workflowCompletionTopic, workflowStateStream } from './ownerRouting.js'
 
 export const natsName = /^[a-zA-Z0-9_-]+$/
 const eventTypePattern = /^[a-z0-9_]+(?:\.[a-z0-9_]+)+$/
@@ -42,8 +43,11 @@ export async function readRelayConfig(path) {
   if (!isBrokerServer(server)) {
     throw new RelayConfigurationError('server must be a NATS URL without credentials or a path')
   }
-  if (!['fact', 'state', 'inbox', 'jira-owner'].includes(kind)) {
-    throw new RelayConfigurationError('relay kind must be fact, state, inbox, or jira-owner')
+  if (!['fact', 'state', 'inbox', 'jira-owner', 'workflow-state'].includes(kind)) {
+    throw new RelayConfigurationError('relay kind must be fact, state, inbox, jira-owner, or workflow-state')
+  }
+  if (kind === 'workflow-state' && stream !== workflowStateStream) {
+    throw new RelayConfigurationError(`workflow-state relays require ${workflowStateStream}`)
   }
   if (kind === 'fact' && (!Array.isArray(eventTypes) || eventTypes.length === 0 ||
       eventTypes.some(type => typeof type !== 'string' || !eventTypePattern.test(type)))) {
@@ -77,12 +81,19 @@ export function factTopic(event) {
 function relayFrame(journal, config, event) {
   if (config.kind === 'inbox') return event.inboxDelivery
   if (config.kind === 'jira-owner') return event.jiraOwnerRoute === config.mate && jiraOwnerInbox(event)
-  if (config.kind === 'state') {
+  if (config.kind === 'state' || config.kind === 'workflow-state') {
     const state = event.stateObservation
-    return state && config.subjectPrefixes.some(prefix => state.topic === prefix || state.topic.startsWith(prefix + '.')) &&
-      journal.latestLiveStateSequence(state.topic) === event.sequence && state
+    if (!state || journal.latestLiveStateSequence(state.topic) !== event.sequence) return
+    if (event.event_type === 'workflow.state.observed' || workflowCompletionTopic.test(state.topic)) {
+      if (config.kind !== 'workflow-state' || !workflowCompletionTopic.test(state.topic)) return
+      const { schema, kind, event_id, topic, observed_at, fresh_until } = state
+      return { schema, kind, event_id, topic, observed_at, fresh_until, source_id: 'github:workflow-completion',
+        state: state.state && { conclusion: state.state.conclusion } }
+    }
+    return config.kind === 'state' &&
+      config.subjectPrefixes.some(prefix => state.topic === prefix || state.topic.startsWith(prefix + '.')) && state
   }
-  if (!config.eventTypes.has(event.event_type) || event.stateObservation || event.inboxDelivery) return
+  if (!config.eventTypes.has(event.event_type) || event.stateObservation || event.inboxDelivery || restrictedComment(event)) return
   if (Object.hasOwn(event, 'jiraOwnerRoute')) return
   return { ...event, kind: 'fact', topic: factTopic(event) }
 }

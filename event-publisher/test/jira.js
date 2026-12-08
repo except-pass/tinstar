@@ -594,6 +594,21 @@ test('signed Jira notices keep one Owner route and one inbox request across repl
   const dbPath = join(dir, 'journal.sqlite')
   const relayPath = join(dir, 'relay.json')
   const preload = await isolatedListener(dir)
+  const lookupLog = join(dir, 'lookups')
+  await writeFile(preload, `
+const expected = process.env.EVENTS_JIRA_READ_TOKEN
+const { appendFileSync } = await import('node:fs')
+let lookup = 0
+globalThis.fetch = async (url, options) => {
+  const target = new URL(url)
+  if (!expected || options.headers.Authorization !== 'Bearer ' + expected ||
+      target.origin !== 'https://api.atlassian.com' || !target.pathname.endsWith('/issue/98765') ||
+      target.search !== '?fields=project,key,customfield_12001') throw new Error('unexpected Owner lookup')
+  appendFileSync(${JSON.stringify(lookupLog)}, 'owner\\n')
+  const value = ++lookup === 3 ? 'Group B' : 'Group A'
+  return Response.json({ id: '98765', key: 'WORK-1', fields: { project: { id: '12345' }, customfield_12001: { value } } })
+}
+`, { flag: 'a' })
   const routingPath = join(dir, 'owner-routing.json')
   await writeFile(routingPath, JSON.stringify({
     owners: { 'Group A': 'alpha', 'Group B': 'beta', 'Group C': 'gamma', 'Duty Desk': 'main', 'Individual': null },
@@ -604,34 +619,43 @@ test('signed Jira notices keep one Owner route and one inbox request across repl
   const betaPath = join(dir, 'relay-beta.json')
   await writeFile(relayPath, JSON.stringify({ ...relay, mate: 'alpha' }))
   await writeFile(betaPath, JSON.stringify({ ...relay, mate: 'beta' }))
+  await rejects(exec(process.execPath, [cli, 'serve', '--config', configPath, '--db', dbPath], {
+    env: { ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: '',
+      TINSTAR_JIRA_OWNER_ROUTING_FILE: routingPath },
+    timeout: 5000,
+  }), /set EVENTS_JIRA_READ_TOKEN before enabling direct Jira Owner routing/)
   const publisher = start(t, ['serve', '--config', configPath, '--db', dbPath], {
-    ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: '',
+    ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: 'synthetic-owner-lookup-credential',
     TINSTAR_JIRA_OWNER_ROUTING_FILE: routingPath,
     NODE_OPTIONS: `--import ${JSON.stringify(preload)}`,
   })
   const listening = /Jira webhook listening on (http:\/\/127\.0\.0\.1:\d+\/webhooks\/jira)\n/
   await until(() => listening.test(publisher.logs.stderr), () => publisher.logs.stderr)
   const url = publisher.logs.stderr.match(listening)[1]
-  const withOwner = value => ({ ...issue, fields: { ...issue.fields, [jira.fields.owner]: value === null ? null : { value } } })
+  const withOwner = value => value === undefined ? issue : ({ ...issue, fields: { ...issue.fields, [jira.fields.owner]: value === null ? null : { value } } })
   const update = (id, owner, fieldId, fromString, toString) => webhookEvent('jira:issue_updated', {
     issue: withOwner(owner), changelog: { id, items: [{ fieldId, fromString, toString }] },
   })
-  const move = update(7001, 'Group A', 'status', 'To Do', 'Queued')
+  const move = update(7001, undefined, 'status', 'To Do', 'Queued')
   const comment = webhookEvent('comment_created', {
-    issue: withOwner('Group A'), comment: { id: 7002, body: 'example comment text' },
+    issue, comment: { id: 7002, body: 'example comment text' },
   })
   for (const [id, payload] of [
     ['move', move], ['comment', comment],
     ['reassign', update(7003, 'Group A', jira.fields.owner, 'Group A', 'Group B')],
-    ['answer', update(7004, 'Group B', 'status', 'Decision', 'Queued')],
+    ['answer', update(7004, undefined, 'status', 'Decision', 'Queued')],
     ['cancel', update(7005, 'Group B', 'status', 'Decision', 'Canceled')],
     ['unmapped', update(7006, 'Unknown group', 'status', 'To Do', 'Queued')],
     ['unowned', update(7007, null, 'status', 'To Do', 'Queued')],
     ['opt-out', update(7008, 'Individual', 'status', 'To Do', 'Queued')],
+    ['restricted', webhookEvent('comment_created', {
+      issue, comment: { id: 7010, body: 'restricted', visibility: { type: 'role', value: 'Example role' } },
+    })],
     ['comment-retry', comment],
     ['legacy', update(7009, 'Group C', 'status', 'To Do', 'Queued')],
   ]) equal((await post(id, payload, { url })).status, 204)
   await publisher.stop()
+  equal(readFileSync(lookupLog, 'utf8'), 'owner\n'.repeat(4))
 
   const config = await readRelayConfig(relayPath)
   const beta = await readRelayConfig(betaPath)
@@ -650,7 +674,7 @@ test('signed Jira notices keep one Owner route and one inbox request across repl
     journal = new Journal(dbPath)
     await publishPage(journal, config, { publish }, journal.registerRelay(config), signal)
     equal(journal.sources()[0].counts.unrouted, 2)
-    equal(journal.tail(), 9)
+    equal(journal.tail(), 10)
     match(publisher.logs.stderr, /Jira Owner routing: 1 event/)
     deepEqual(accepted.map(({ topic, frame }) => [topic, frame.event_type]), [
       ['inbox.mate.alpha', 'ticket.status.changed'],
@@ -666,7 +690,7 @@ test('signed Jira notices keep one Owner route and one inbox request across repl
     deepEqual(JSON.parse(accepted[1].frame.body.split('\n')[1]).change,
       { field: 'owner', before: 'Group A', after: 'Group B' })
     const facts = []
-    const factConfig = { name: 'facts', stream: 'EXAMPLE_FACTS', eventTypes: new Set(['ticket.status.changed']) }
+    const factConfig = { name: 'facts', stream: 'EXAMPLE_FACTS', eventTypes: new Set(['ticket.status.changed', 'ticket.comment.created']) }
     await publishPage(journal, factConfig, { publish: async (_topic, data) => facts.push(JSON.parse(data)) },
       journal.registerRelay(factConfig), signal)
     equal(facts.length, 1)

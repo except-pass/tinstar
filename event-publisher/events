@@ -189,9 +189,8 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
     if (deployment && !controller.signal.aborted) startProvider(observeDeploymentEndpoint, interval)
     if (production && !controller.signal.aborted) startProvider(productionObserver(production), productionInterval)
     if (tags && !controller.signal.aborted) startProvider(releaseTagObserver({ reader, publishState: releaseState }), releaseState ? releaseStateInterval : tagInterval, releaseState)
-    for (const workflow of workflows) {
-      if (controller.signal.aborted) break
-      startProvider(workflowRunObserver(workflow, reader, { activeWaits: signal => jiraWorkflowWaits(jira, readToken.trim(), signal) }), workflowInterval)
+    if (workflows.length && !controller.signal.aborted) {
+      startProvider(workflowRunObserver(workflows, reader, { activeWaits: signal => jiraWorkflowWaits(jira, readToken.trim(), signal) }), workflowInterval)
     }
     if (jiraStateIds.length && !controller.signal.aborted) {
       startProvider(jiraStateObserver(jira, jiraStateIds, readToken?.trim()), jiraStateInterval, true)

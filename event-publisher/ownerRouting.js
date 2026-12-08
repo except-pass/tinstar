@@ -1,8 +1,16 @@
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 
 export const mateToken = /^[a-zA-Z0-9_-]+$/
-export const workflowCompletionTopic = /^tinstar\.state\.github\.workflow\.([A-Za-z0-9_-]+)\.([1-9]\d*)\.([1-9]\d*)$/
+export const workflowStateStream = 'TINSTAR_WORKFLOW_STATES'
+export const workflowSubjectPrefix = 'tinstar.coordinator.workflow'
+export const workflowCompletionTopic = /^tinstar\.coordinator\.workflow\.([a-f0-9]{64})\.([1-9]\d*)\.([1-9]\d*)$/
+
+/** @param {string} repository */
+export function workflowRepositoryToken(repository) {
+  return createHash('sha256').update(repository).digest('hex')
+}
 
 export class OwnerRoutingConfigurationError extends Error {}
 

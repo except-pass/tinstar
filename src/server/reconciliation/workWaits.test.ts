@@ -117,7 +117,7 @@ describe('Jira work wait subscriptions', () => {
     const workWaits = { server: 'nats://127.0.0.1:4222', routes,
       ownerRouting: { owners: { 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null }, enabledHomes: new Set(['alpha', 'beta']) } }
     const sources = new ReconciliationSources({ fleet: [], workWaits, warnings: [] }, fetch, undefined, root)
-    const workflowTopic = 'tinstar.state.github.workflow.ZXhhbXBsZS9hcHA.42.2'
+    const workflowTopic = `tinstar.coordinator.workflow.${'a'.repeat(64)}.42.2`
     const dependency = { topic: workflowTopic, field: 'conclusion', equals: 'success', reason: '' }
     const first = { ...jira('17'), owner: 'Group A', condition: dependency }
     const second = { ...jira('18'), owner: 'Group B', condition: dependency }

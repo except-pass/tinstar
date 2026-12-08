@@ -11,7 +11,8 @@ Continue the lab check after checking the current device state.
 
 The target is the actual subject reported by the publisher. The following examples
 show the expected shape for common dependencies. Use an exact `tinstar.state`
-subject with at least two tokens after that prefix. Topic tokens and field names
+subject with at least two tokens after that prefix, or the exact private
+workflow completion subject described below. Topic tokens and field names
 accept ASCII letters, digits, underscores, and hyphens. Equality compares a
 boolean, finite number, or string without type coercion.
 
@@ -100,6 +101,17 @@ Provision `TINSTAR_STATES` with file storage, limits retention, the
 `tinstar.state.>` subject, and a pull durable `work-waits` on that subject with
 explicit acknowledgment. Leave deliveries unlimited and size retention to cover
 the replay interval.
+
+For Owner-routed workflow wakes, provision the separate
+[TINSTAR_WORKFLOW_STATES stream](state-publishers.md#workflow-run-completions)
+before enabling the shared Owner map on the coordinator. Give it an
+explicit-ack pull durable named `workflow-waits`, filtered to
+`tinstar.coordinator.workflow.>`, with unlimited delivery attempts. Add
+`$JS.API.CONSUMER.INFO.TINSTAR_WORKFLOW_STATES.workflow-waits`,
+`$JS.API.CONSUMER.MSG.NEXT.TINSTAR_WORKFLOW_STATES.workflow-waits` and
+`$JS.ACK.TINSTAR_WORKFLOW_STATES.workflow-waits.>` to the coordinator's
+publish permissions. Keep these permissions out of Mate bridge credentials.
+
 
 Scope the coordinator's NKey to these subjects. Repeat each `<mate>` entry for each
 approved destination.
