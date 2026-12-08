@@ -9,51 +9,92 @@ state observations and lifecycle inbox notices.
 
 ## Direct Jira Owner delivery
 
-Set `jira.ownerRoutes` in the signed Jira publisher's private configuration.
-Keys are the Jira Owner option values. Values are exact inbox tokens, or
-`null` for an Owner that intentionally receives no inbox messages.
+Point the signed Jira publisher and work wait coordinator at the same private
+file via `TINSTAR_JIRA_OWNER_ROUTING_FILE`. Use an absolute path and deploy the
+same file contents to both services if they run on different hosts. Keys in
+`owners` are exact Jira Owner option values. Each value is an exact inbox token
+or `null`. Include every live Owner, including each alias for the main home
+and each Owner that intentionally receives no notifications. Startup validation
+requires a `main` destination and an explicit `null` entry.
 
 ```json
 {
-  "Team A": "alpha",
-  "Team B": "beta",
-  "Individual": null
+  "owners": {
+    "Operations": "main",
+    "Operations Alias": "main",
+    "Team A": "alpha",
+    "Team B": "beta",
+    "Individual": null
+  },
+  "enabledHomes": []
 }
 ```
 
-Run a separate relay against the same journal with this configuration.
+Only homes in `enabledHomes` receive signed Jira notices directly. Status
+changes for mapped homes outside that list still reach the legacy fact relay.
+Explicit opt-outs receive neither delivery. Unmapped or blank Owners produce
+a service alert and increment `unrouted` in `events sources`. Alert on new
+increments of this counter during and after rollout.
+
+Run one separate relay instance per home against the same journal.
 
 ```json
 {
   "name": "jira-owner-notices",
   "kind": "jira-owner",
+  "mate": "alpha",
   "stream": "TINSTAR_INBOX",
   "server": "nats://127.0.0.1:4222"
 }
 ```
 
-Provision a scoped relay credential for the configured `inbox.mate.<token>`
-subjects and its `_INBOX.tinstar_relay.<name>.>` reply subject. Each destination
-needs an exact durable and a running [Mate bridge](subscribers.md). The
-publisher journals the selected route with each new signed status, new
-comment, or Owner change. A move out of Decision through Answer Decision
-produces a decision notice using the status change's event ID. Owner changes
-include the previous Owner and route to the new Owner. Comment notices carry
-the native comment ID so the home can read it in Jira under Jira's visibility
-rules.
+Give each instance a scoped publish credential for its exact inbox subject
+and the reply prefix `_INBOX.tinstar_relay.<name>.<mate>.>`. Its journal cursor
+and health use `<name>.<mate>`. The relay checks publish access against the
+configured stream on each connection before it processes the journal. Each
+home needs an exact durable and a running [Mate bridge](subscribers.md).
 
-Unknown and blank Owners increment the publisher's `unrouted` count in
-`events sources`. The publisher counts each accepted event once. Explicit
-`null` mappings do not increment the count. A new relay can scan the existing
-journal safely because rows created before routing was configured have no
-recorded destination. Replays keep the same event ID, topic, and bridge request
-ID. Keep each bridge receipt journal and the publisher journal through an
-upgrade or rollback.
+The publisher records the selected route at ingress so retries and restart
+cannot change delivery for a recorded event. Owner changes route to the
+new Owner. Decision answers use the status change's event ID. Comment
+notices carry the native comment ID, and Jira applies visibility rules
+when the home reads the comment. Keep the bridge receipt journals and
+publisher journal through an upgrade or rollback.
 
-The existing fact relay keeps its selection and fact envelope. Removing
-`jira.ownerRoutes` stops routing new deliveries. Before enabling the direct
-route, record a service rollback that restores the prior publisher configuration
-and stops the new relay. Keep polling enabled during per-home verification.
+### Per-home cutover
+
+Before each step, save the previous private configuration and record the
+literal rollback command on the rollout card. Substitute the actual service
+names and saved file paths for the shell variables in these examples. If the
+poller runs under another supervisor, record its equivalent restore command.
+
+1. Keep polling enabled. Provision the exact durable, start the bridge and
+   relay, and check their health in `events sources`. Roll back the new relay
+   with `systemctl stop "$OWNER_RELAY_UNIT"`.
+2. Add just this home to `enabledHomes` and restart the signed publisher.
+   Record the routing rollback as
+   `sh -c 'install -m 600 "$1" "$2" && systemctl restart "$3"' sh "$PREVIOUS_ROUTES" "$ROUTES_FILE" "$PUBLISHER_UNIT"`.
+   Save the previous file separately for each home so rollback preserves
+   completed cutovers. Confirm the private map is identical on both services.
+3. Perform a real status move, new comment, Owner change into the home, and
+   Decision answer. Record the Jira key and native change or comment IDs,
+   timestamps, journal event IDs, destination, and inbox receipt IDs. Verify one
+   receipt per action and absence of those event IDs at the legacy destination
+   and other homes. For workflow delivery, complete a real deploy or release
+   run with matching active waits. Record its repo, run ID and attempt,
+   matching cards, and one wake receipt for each eligible card.
+4. Before switching polling off, trigger the bridge-health alert check and
+   record the alert and recovery in the rollout card. Verify the relay,
+   bridge and polling state for this home. Disable only that home's polling.
+   If polling is a dedicated systemd timer, the rollback is
+   `systemctl enable --now "$POLL_TIMER"`. Confirm polling stopped, repeat the
+   delivery check, and record the result before proceeding to the next home.
+
+If delivery fails after disabling polling, restore polling first. Restore
+the prior routing file for future events and leave the direct relay and
+bridge running until previously assigned notices drain. Keep the legacy
+webhook subscription and its receiver in place. Record receipts and commands
+without credentials.
 
 ## Install the broker on Serena
 

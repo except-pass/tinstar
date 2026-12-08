@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
+import { ownerDestination, workflowCompletionTopic } from './ownerRouting.js'
 import { recordStatePoll, subjectToken } from './state.js'
 
 const host = '127.0.0.1'
@@ -26,8 +27,8 @@ const tokenLike = /\b(?:ATATT|ATCTT|ntn_|secret_|sk-|github_pat_|gh[pousr]_)[a-z
 
 export class JiraWebhookConfigurationError extends Error {}
 
-export function jiraConfig(raw) {
-  const { site, cloudId, projectId, fields, ownerRoutes, webhook = true } = raw ?? {}
+export function jiraConfig(raw, ownerRouting) {
+  const { site, cloudId, projectId, fields, webhook = true } = raw ?? {}
   if (typeof site !== 'string' || !/^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net$/.test(site) ||
       typeof cloudId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(cloudId) ||
       !nativeId(projectId)) {
@@ -40,14 +41,9 @@ export function jiraConfig(raw) {
       new Set(Object.values(fields)).size !== Object.keys(fields).length)) {
     throw new JiraWebhookConfigurationError('Jira requires all five distinct native custom field IDs')
   }
-  if (ownerRoutes !== undefined && (!ownerRoutes || typeof ownerRoutes !== 'object' || Array.isArray(ownerRoutes) ||
-      Object.entries(ownerRoutes).some(([owner, mate]) => !owner.trim() || owner !== owner.trim() ||
-        (mate !== null && (typeof mate !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(mate)))))) {
-    throw new JiraWebhookConfigurationError('jira.ownerRoutes must map Owner values to inbox tokens or null')
-  }
   const normalizedCloud = cloudId.toLowerCase()
   return {
-    fields, webhook, ...(ownerRoutes === undefined ? {} : { ownerRoutes }),
+    fields, webhook, ownerRouting,
     source: {
       source_id: `jira:cloud:${normalizedCloud}:project:${projectId}`, provider: 'jira', cloud_id: normalizedCloud,
       site, project_id: String(projectId), home_path: null, type: 'ticket', coverage: 'signed-project-webhooks',
@@ -185,17 +181,21 @@ function eventTime(timestamp) {
 const ownerRoutedTypes = new Set(['ticket.status.changed', 'ticket.comment.created', 'ticket.owner.changed'])
 const decisionDestinations = new Set(['Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release', 'Verify in Prod'])
 
-function journalOwnerRoute(config, issue, items, events) {
-  if (!config.ownerRoutes) return events
+async function journalOwnerRoute(config, token, issue, items, events) {
+  if (!config.ownerRouting || !events.some(entry => ownerRoutedTypes.has(entry.event_type))) return events
   const change = Array.isArray(items) ? items.find(item => item?.fieldId === config.fields.owner) : undefined
-  const field = issue.fields[config.fields.owner]
   const hasNewOwner = typeof change?.toString === 'string' || (change?.toString === null && change.to == null)
-  const value = hasNewOwner ? change.toString : field?.value
-  const owner = typeof value === 'string' ? value.trim() : ''
-  // Persist the destination at ingress so a retry never reinterprets an old
-  // event against today's Owner or a changed routing table.
-  const route = owner && Object.hasOwn(config.ownerRoutes, owner) ? config.ownerRoutes[owner] ?? false : null
-  return events.map(entry => ownerRoutedTypes.has(entry.event_type) ? { ...entry, jiraOwnerRoute: route } : entry)
+  let value = hasNewOwner ? change.toString : issue.fields[config.fields.owner]?.value
+  if (!hasNewOwner && !has(issue.fields, config.fields.owner) && token) {
+    const read = await readJiraIssue(config, token, issue.id, { includeOwner: true })
+    if (read.kind === 'transient') throw new Error('Jira Owner read unavailable')
+    if (read.kind === 'tsw') value = read.owner
+  }
+  const { owners, enabledHomes } = config.ownerRouting
+  const mate = ownerDestination(owners, typeof value === 'string' ? value : null)
+  const route = mate === undefined ? null : mate === null ? false : enabledHomes.has(mate) ? mate : undefined
+  return route === undefined ? events :
+    events.map(entry => ownerRoutedTypes.has(entry.event_type) ? { ...entry, jiraOwnerRoute: route } : entry)
 }
 
 export function jiraOwnerInbox(event) {
@@ -295,7 +295,7 @@ function normalize(config, body, issue, delivery, observedAt, secret) {
       }, reason ? ['comment body'] : [])]
     }
   }
-  return { events: journalOwnerRoute(config, issue, body.changelog?.items, events), native, observedAt, reason }
+  return { events, native, observedAt, reason }
 }
 
 const acceptedEvents = new Set(['jira:issue_created', 'jira:issue_updated', 'comment_created'])
@@ -348,11 +348,11 @@ async function readBounded(response) {
   }
 }
 
-export async function readJiraIssue(config, token, identifier, { includeStatus = false, fetchIssue = fetch, signal } = {}) {
+export async function readJiraIssue(config, token, identifier, { includeStatus = false, includeOwner = false, fetchIssue = fetch, signal } = {}) {
   const requestedId = nativeId(identifier)
   if (!requestedId && (typeof identifier !== 'string' || !issueKey.test(identifier))) return { kind: 'unreadable' }
   if (!token) return { kind: 'transient' }
-  const fields = includeStatus ? 'project,key,status,updated' : 'project,key'
+  const fields = includeStatus ? 'project,key,status,updated' : includeOwner ? `project,key,${config.fields.owner}` : 'project,key'
   const url = `https://api.atlassian.com/ex/jira/${config.source.cloud_id}/rest/api/3/issue/${encodeURIComponent(identifier)}?fields=${fields}`
   let response
   try {
@@ -392,7 +392,7 @@ export async function readJiraIssue(config, token, identifier, { includeStatus =
     const project = nativeId(payload?.fields?.project?.id)
     if (!id || !key || !project || (requestedId ? id !== requestedId : key !== identifier)) return { kind: 'unreadable' }
     if (project !== config.source.project_id) return { kind: 'foreign' }
-    if (!includeStatus) return { kind: 'tsw', id, key }
+    if (!includeStatus) return { kind: 'tsw', id, key, ...(includeOwner ? { owner: payload.fields[config.fields.owner]?.value } : {}) }
     const status = payload.fields.status?.name
     const updated = Date.parse(payload.fields.updated)
     return typeof status === 'string' && status && Number.isFinite(updated)
@@ -401,6 +401,44 @@ export async function readJiraIssue(config, token, identifier, { includeStatus =
   } catch {
     return { kind: 'unreadable' }
   }
+}
+
+export async function jiraWorkflowWaits(config, token, signal, request = fetch) {
+  const { blockerType, blockerTarget } = config.fields
+  const field = blockerType.slice('customfield_'.length)
+  const url = `https://api.atlassian.com/ex/jira/${config.source.cloud_id}/rest/api/3/search/jql`
+  const topics = new Set()
+  const cursors = new Set()
+  let nextPageToken
+  do {
+    const response = await request(url, {
+      method: 'POST', redirect: 'error',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+      body: JSON.stringify({
+        jql: `project = ${config.source.project_id} AND status = "Waiting For" AND cf[${field}] = "Event" ORDER BY id`,
+        fields: ['project', blockerTarget], maxResults: 100, nextPageToken,
+      }),
+    })
+    if (response.status !== 200) {
+      await response.body?.cancel()
+      throw new Error('Jira workflow wait census unavailable')
+    }
+    const bytes = await readBounded(response)
+    const body = bytes && JSON.parse(decoder.decode(bytes))
+    if (!Array.isArray(body?.issues)) throw new Error('Incomplete Jira workflow wait census')
+    for (const issue of body.issues) {
+      if (nativeId(issue.fields?.project?.id) !== config.source.project_id) throw new Error('Unexpected Jira workflow wait project')
+      const target = issue.fields[blockerTarget]
+      if (typeof target === 'string' && workflowCompletionTopic.test(target.trim())) topics.add(target.trim())
+    }
+    if (body.isLast === true) return topics
+    nextPageToken = body.nextPageToken
+    if (typeof nextPageToken !== 'string' || !nextPageToken || cursors.has(nextPageToken)) {
+      throw new Error('Incomplete Jira workflow wait census cursor')
+    }
+    cursors.add(nextPageToken)
+  } while (true)
 }
 
 export function jiraStateObserver(config, issueIds, token, { fetchIssue = fetch, now = () => new Date() } = {}) {
@@ -541,6 +579,7 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     // Jira uses this tenant-scoped identifier unchanged on retry.
     if (!validDeliveryId(deliveryId, secret)) return respond(res, 400)
     const notice = normalize(config, body, issue, deliveryId, new Date().toISOString(), secret)
+    notice.events = await journalOwnerRoute(config, token, issue, body.changelog?.items, notice.events)
     journal.recordJiraDelivery(config.source.source_id, deliveryId, notice)
     respond(res, 204)
   }

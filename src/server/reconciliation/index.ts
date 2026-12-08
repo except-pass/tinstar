@@ -1,3 +1,4 @@
+import { ownerDestination } from '../../../event-publisher/ownerRouting.js'
 import { hasRunningExecution } from '../../shared/workerEvidence'
 import { authority } from '../../coordinator/tswStatusEvents'
 import { legacyWorkObservation } from './workReader'
@@ -188,16 +189,19 @@ export class ReconciliationSources {
 
   get workWaitSettings() { return this.config.workWaits }
 
-  async workWakeRoute(wait: JiraEventWait): Promise<WorkWakeRoute | null> {
-    if (!wait.owner || !this.config.workWaits) return null
-    const { ownerRoutes, routes } = this.config.workWaits
-    if (ownerRoutes && isWorkflowWait(wait.condition.topic)) {
-      const owner = wait.owner.trim()
-      const mate = Object.hasOwn(ownerRoutes, owner) ? ownerRoutes[owner] : undefined
+  async workWakeRoute(wait: JiraEventWait): Promise<WorkWakeRoute | null | false> {
+    if (!this.config.workWaits) return null
+    const { ownerRouting, routes } = this.config.workWaits
+    if (isWorkflowWait(wait.condition.topic)) {
+      if (!ownerRouting) return null
+      const mate = ownerDestination(ownerRouting.owners, wait.owner)
+      if (mate === null) return false
+      if (mate === undefined) throw new Error('The workflow wait Owner has no configured route')
       const route = routes.find(candidate => candidate.mate === mate)
-      if (!route && mate) throw new Error('The workflow wait Owner route has no configured inbox')
-      return route ? { ...route, task: null, spawn: null } : null
+      if (!route) throw new Error('The workflow wait Owner route has no configured inbox')
+      return { ...route, task: null, spawn: null }
     }
+    if (!wait.owner) return null
     const owners = this.fleet.filter(({ source }) => {
       const label = source.label?.trim()
       return label && authority(label).owner === wait.owner

@@ -69,8 +69,8 @@ private `TINSTAR_CONFIG_HOME/config.json` alongside the
 absolute home path once. Each destination needs a working [Mate bridge](subscribers.md)
 with a durable named for its `mate` token.
 
-To deliver workflow, release and deployment waits directly to the card's
-Owner, set `reconciliation.workWaits.ownerRoutes` to the same private map as
+To deliver exact workflow completion waits directly to the card's Owner,
+set `TINSTAR_JIRA_OWNER_ROUTING_FILE` to the private configuration shared by
 the [signed Jira publisher](jetstream.md#direct-jira-owner-delivery).
 Every mapped inbox token needs an entry in `workWaits.routes`. These wakes
 use the current card Owner even before a task is linked. Other waits still
@@ -81,7 +81,7 @@ require the existing verified card and task link.
   "reconciliation": {
     "workWaits": {
       "server": "nats://127.0.0.1:4222",
-      "routes": [{ "mate": "hilda", "home": "/home/farm/fm-hilda" }]
+      "routes": [{ "mate": "alpha", "home": "/srv/mates/alpha" }]
     }
   }
 }

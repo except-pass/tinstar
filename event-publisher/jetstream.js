@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { jetstream } from '@nats-io/jetstream'
+import { jetstream, JetStreamApiCodes, JetStreamApiError } from '@nats-io/jetstream'
 import { connect, nkeyAuthenticator } from '@nats-io/transport-node'
 import { jiraOwnerInbox } from './jira.js'
 
@@ -35,7 +35,7 @@ export async function readRelayConfig(path) {
   } catch {
     throw new RelayConfigurationError('cannot read the JetStream relay configuration as JSON')
   }
-  const { name, server, stream, eventTypes, subjectPrefixes, kind = 'fact' } = config ?? {}
+  const { name, server, stream, eventTypes, subjectPrefixes, mate, kind = 'fact' } = config ?? {}
   if (typeof name !== 'string' || !natsName.test(name) || typeof stream !== 'string' || !natsName.test(stream)) {
     throw new RelayConfigurationError('name and stream must use letters, digits, hyphens or underscores')
   }
@@ -52,6 +52,9 @@ export async function readRelayConfig(path) {
   if (kind !== 'fact' && eventTypes !== undefined) {
     throw new RelayConfigurationError('eventTypes is only supported by fact relays')
   }
+  if (kind === 'jira-owner' ? typeof mate !== 'string' || !natsName.test(mate) : mate !== undefined) {
+    throw new RelayConfigurationError('configure one exact mate for each jira-owner relay')
+  }
   if (kind === 'state') {
     if (!Array.isArray(subjectPrefixes) || !subjectPrefixes.length ||
         subjectPrefixes.some(prefix => typeof prefix !== 'string' || !statePrefixPattern.test(prefix))) {
@@ -62,6 +65,7 @@ export async function readRelayConfig(path) {
   if (subjectPrefixes !== undefined) {
     throw new RelayConfigurationError('subjectPrefixes is only supported by state relays')
   }
+  if (kind === 'jira-owner') return { name: `${name}.${mate}`, server, stream, kind, mate }
   return { name, server, stream, ...(kind === 'fact' ? { eventTypes: new Set(eventTypes) } : { kind }) }
 }
 
@@ -72,15 +76,15 @@ export function factTopic(event) {
 
 function relayFrame(journal, config, event) {
   if (config.kind === 'inbox') return event.inboxDelivery
-  if (config.kind === 'jira-owner') return jiraOwnerInbox(event)
+  if (config.kind === 'jira-owner') return event.jiraOwnerRoute === config.mate && jiraOwnerInbox(event)
   if (config.kind === 'state') {
     const state = event.stateObservation
     return state && config.subjectPrefixes.some(prefix => state.topic === prefix || state.topic.startsWith(prefix + '.')) &&
       journal.latestLiveStateSequence(state.topic) === event.sequence && state
   }
   if (!config.eventTypes.has(event.event_type) || event.stateObservation || event.inboxDelivery) return
-  const { jiraOwnerRoute: _route, ...fact } = event
-  return { ...fact, kind: 'fact', topic: factTopic(event) }
+  if (Object.hasOwn(event, 'jiraOwnerRoute')) return
+  return { ...event, kind: 'fact', topic: factTopic(event) }
 }
 
 export async function publishPage(journal, config, js, sequence, signal) {
@@ -107,6 +111,17 @@ export async function publishPage(journal, config, js, sequence, signal) {
   return sequence
 }
 
+export async function checkOwnerSubject(config, js) {
+  try {
+    await js.publish(`inbox.mate.${config.mate}`, new Uint8Array(), {
+      expect: { streamName: config.stream, lastSubjectSequence: Number.MAX_SAFE_INTEGER },
+    })
+  } catch (error) {
+    if (error instanceof JetStreamApiError && error.code === JetStreamApiCodes.StreamWrongLastSequence) return
+  }
+  throw new RelayTransportError('configured inbox subject failed the JetStream publish check')
+}
+
 export async function runRelay(journal, config, seed, signal) {
   let sequence = journal.registerRelay(config)
   let nc
@@ -122,6 +137,7 @@ export async function runRelay(journal, config, seed, signal) {
           } catch (error) {
             throw new RelayTransportError(`broker connection failed (${error.name})`)
           }
+          if (config.kind === 'jira-owner') await checkOwnerSubject(config, js)
           journal.updateRelay(config.name, sequence, 'connected')
         }
         const next = await publishPage(journal, config, js, sequence, signal)

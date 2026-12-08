@@ -12,7 +12,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { publishPage, readRelayConfig } from '../jetstream.js'
+import { checkOwnerSubject, publishPage, readRelayConfig } from '../jetstream.js'
+import { JetStreamApiError, JetStreamApiCodes } from '@nats-io/jetstream'
 import { Journal } from '../journal.js'
 import { deliverMessage, deliveryRequestId } from '../subscriber.js'
 
@@ -593,11 +594,19 @@ test('signed Jira notices keep one Owner route and one inbox request across repl
   const dbPath = join(dir, 'journal.sqlite')
   const relayPath = join(dir, 'relay.json')
   const preload = await isolatedListener(dir)
-  const ownerRoutes = { 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null }
-  await writeFile(configPath, JSON.stringify({ jira: { ...jira, ownerRoutes } }))
-  await writeFile(relayPath, JSON.stringify({ kind: 'jira-owner', name: 'direct', stream: 'EXAMPLE_INBOX', server: 'nats://127.0.0.1:4222' }))
+  const routingPath = join(dir, 'owner-routing.json')
+  await writeFile(routingPath, JSON.stringify({
+    owners: { 'Group A': 'alpha', 'Group B': 'beta', 'Group C': 'gamma', 'Duty Desk': 'main', 'Individual': null },
+    enabledHomes: ['alpha', 'beta'],
+  }))
+  await writeFile(configPath, JSON.stringify({ jira }))
+  const relay = { kind: 'jira-owner', name: 'direct', stream: 'EXAMPLE_INBOX', server: 'nats://127.0.0.1:4222' }
+  const betaPath = join(dir, 'relay-beta.json')
+  await writeFile(relayPath, JSON.stringify({ ...relay, mate: 'alpha' }))
+  await writeFile(betaPath, JSON.stringify({ ...relay, mate: 'beta' }))
   const publisher = start(t, ['serve', '--config', configPath, '--db', dbPath], {
     ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: '',
+    TINSTAR_JIRA_OWNER_ROUTING_FILE: routingPath,
     NODE_OPTIONS: `--import ${JSON.stringify(preload)}`,
   })
   const listening = /Jira webhook listening on (http:\/\/127\.0\.0\.1:\d+\/webhooks\/jira)\n/
@@ -620,10 +629,12 @@ test('signed Jira notices keep one Owner route and one inbox request across repl
     ['unowned', update(7007, null, 'status', 'To Do', 'Queued')],
     ['opt-out', update(7008, 'Individual', 'status', 'To Do', 'Queued')],
     ['comment-retry', comment],
+    ['legacy', update(7009, 'Group C', 'status', 'To Do', 'Queued')],
   ]) equal((await post(id, payload, { url })).status, 204)
   await publisher.stop()
 
   const config = await readRelayConfig(relayPath)
+  const beta = await readRelayConfig(betaPath)
   const signal = new AbortController().signal
   const accepted = []
   let journal = new Journal(dbPath)
@@ -634,29 +645,32 @@ test('signed Jira notices keep one Owner route and one inbox request across repl
       await publish(...args)
       throw new Error('lost publish acknowledgment')
     } }, cursor, signal), /journal #1/)
+    await publishPage(journal, beta, { publish }, journal.registerRelay(beta), signal)
     journal.close()
     journal = new Journal(dbPath)
     await publishPage(journal, config, { publish }, journal.registerRelay(config), signal)
     equal(journal.sources()[0].counts.unrouted, 2)
-    equal(journal.tail(), 8)
+    equal(journal.tail(), 9)
+    match(publisher.logs.stderr, /Jira Owner routing: 1 event/)
     deepEqual(accepted.map(({ topic, frame }) => [topic, frame.event_type]), [
       ['inbox.mate.alpha', 'ticket.status.changed'],
-      ['inbox.mate.alpha', 'ticket.status.changed'],
-      ['inbox.mate.alpha', 'ticket.comment.created'],
       ['inbox.mate.beta', 'ticket.owner.changed'],
       ['inbox.mate.beta', 'ticket.decision.answered'],
       ['inbox.mate.beta', 'ticket.status.changed'],
+      ['inbox.mate.alpha', 'ticket.status.changed'],
+      ['inbox.mate.alpha', 'ticket.comment.created'],
     ])
-    deepEqual(accepted[0], accepted[1])
+    deepEqual(accepted[0], accepted[4])
     ok(accepted.every(({ frame, msgID }) => frame.event_id === msgID))
-    ok(!accepted[2].frame.body.includes('example comment text'))
-    deepEqual(JSON.parse(accepted[3].frame.body.split('\n')[1]).change,
+    ok(!accepted[5].frame.body.includes('example comment text'))
+    deepEqual(JSON.parse(accepted[1].frame.body.split('\n')[1]).change,
       { field: 'owner', before: 'Group A', after: 'Group B' })
     const facts = []
     const factConfig = { name: 'facts', stream: 'EXAMPLE_FACTS', eventTypes: new Set(['ticket.status.changed']) }
     await publishPage(journal, factConfig, { publish: async (_topic, data) => facts.push(JSON.parse(data)) },
       journal.registerRelay(factConfig), signal)
-    equal(facts.length, 6)
+    equal(facts.length, 1)
+    equal(facts[0].evidence.source_reference.changelog_id, '7009')
     ok(facts.every(fact => !Object.hasOwn(fact, 'jiraOwnerRoute') && fact.event_type === 'ticket.status.changed'))
 
     const home = join(dir, 'alpha')
@@ -673,9 +687,21 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"example-note","save
     await deliverMessage(journal, bridge, message(accepted[0], 1))
     journal.close()
     journal = new Journal(dbPath)
-    await deliverMessage(journal, bridge, message(accepted[1], 2))
+    await deliverMessage(journal, bridge, message(accepted[4], 2))
     equal(readFileSync(join(home, 'requests'), 'utf8'), deliveryRequestId(accepted[0].frame) + '\n')
   } finally {
     journal.close()
   }
+})
+
+test('the Owner relay requires a broker precondition rejection on its exact subject', async () => {
+  const config = { mate: 'alpha', stream: 'EXAMPLE' }
+  await checkOwnerSubject(config, { publish: async (subject, bytes, { expect }) => {
+    equal(subject, 'inbox.mate.alpha')
+    equal(bytes.length, 0)
+    equal(expect.streamName, config.stream)
+    ok(expect.lastSubjectSequence > 0)
+    throw new JetStreamApiError({ err_code: JetStreamApiCodes.StreamWrongLastSequence, code: 400 })
+  } })
+  await rejects(checkOwnerSubject(config, { publish: async () => { throw new Error('permission denied') } }), /failed the JetStream publish check/)
 })

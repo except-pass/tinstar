@@ -229,12 +229,15 @@ through `events sources` on the corresponding publisher or subscriber journal.
 
 ## Workflow run completions
 
-Set `github.workflows` in the private publisher configuration to the exact
-repository and workflow files used for deploys and releases.
+Set `github.workflowRepositories` to the approved private repository allowlist
+and `github.workflows` to the exact workflow files used for deploys and
+releases. Both default to empty. Configure the Jira work fields and
+`EVENTS_JIRA_READ_TOKEN` so the publisher can enumerate active Wait For cards.
 
 ```json
 {
   "github": {
+    "workflowRepositories": ["example/application"],
     "workflows": [
       { "repository": "example/application", "path": ".github/workflows/deploy.yml" }
     ]
@@ -242,8 +245,10 @@ repository and workflow files used for deploys and releases.
 }
 ```
 
-The publisher reads the latest ten completed runs per configured workflow
-every minute using the existing GitHub reader. Each result has an exact
+The publisher pages through the run history for each configured workflow and
+stores a high-water mark in the journal after the full scan. Each pass also
+reads the exact run and attempt named by active Jira Event waits so old
+completions stay fresh. Each result has an exact
 `tinstar.state.github.workflow.<encoded-repository>.<run-id>.<attempt>`
 topic. The repository token is the Base64url encoding of the lowercase
 `owner/repository`. A successful run records `conclusion: "success"`, the

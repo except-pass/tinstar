@@ -25,7 +25,7 @@ function source(at: number, revision: number, state: WaitState['state'] = { onli
     topic, revision, observed_at: new Date(at).toISOString(), fresh_until: new Date(at + 60_000).toISOString(), state }
 }
 
-async function fixture(initial = [jira('17')], resolveRoute?: (wait: JiraEventWait) => Promise<WorkWakeRoute | null>) {
+async function fixture(initial = [jira('17')], resolveRoute?: (wait: JiraEventWait) => Promise<WorkWakeRoute | null | false>) {
   const dir = mkdtempSync(join(tmpdir(), 'tinstar-work-waits-'))
   dirs.push(dir)
   const journal = new CardLeases(dir)
@@ -115,7 +115,7 @@ describe('Jira work wait subscriptions', () => {
     dirs.push(root)
     const routes = [{ mate: 'alpha', home: join(root, 'alpha') }, { mate: 'beta', home: join(root, 'beta') }]
     const workWaits = { server: 'nats://127.0.0.1:4222', routes,
-      ownerRoutes: { 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null } }
+      ownerRouting: { owners: { 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null }, enabledHomes: new Set(['alpha', 'beta']) } }
     const sources = new ReconciliationSources({ fleet: [], workWaits, warnings: [] }, fetch, undefined, root)
     const workflowTopic = 'tinstar.state.github.workflow.ZXhhbXBsZS9hcHA.42.2'
     const dependency = { topic: workflowTopic, field: 'conclusion', equals: 'success', reason: '' }
@@ -126,7 +126,11 @@ describe('Jira work wait subscriptions', () => {
     const cleared = { ...jira('21'), owner: null, condition: dependency }
     const { waits, transport, current } = await fixture([first, second, failed, excluded, cleared], card => sources.workWakeRoute(card))
     await expect(sources.workWakeRoute({ ...first, condition })).resolves.toBeNull()
-    await expect(sources.workWakeRoute({ ...first, owner: 'Unmapped' })).resolves.toBeNull()
+    await expect(sources.workWakeRoute({ ...first, owner: 'Unmapped' })).rejects.toThrow('Owner has no configured route')
+    await expect(sources.workWakeRoute(excluded)).resolves.toBe(false)
+    for (const stateTopic of ['tinstar.state.release.example.prod', 'tinstar.state.deployment.example.prod.app']) {
+      await expect(sources.workWakeRoute({ ...first, condition: { ...dependency, topic: stateTopic } })).resolves.toBeNull()
+    }
     const completion = { ...source(current.now, 1, { status: 'completed', conclusion: 'success' }), topic: workflowTopic }
     await waits.observe(workflowTopic, completion)
     await waits.reconcile()

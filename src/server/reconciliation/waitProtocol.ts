@@ -1,3 +1,4 @@
+import { workflowCompletionTopic } from '../../../event-publisher/ownerRouting.js'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
@@ -86,8 +87,7 @@ const releaseTopic = 'tinstar.state.release.cmsandbox.prod'
 const shaPattern = /^[a-f0-9]{40,64}$/
 
 export function isWorkflowWait(topic: string) {
-  return /^tinstar\.state\.github\.workflow\.[A-Za-z0-9_-]+\.[1-9]\d*\.[1-9]\d*$/.test(topic) ||
-    topic.startsWith('tinstar.state.release.') || topic.startsWith('tinstar.state.deployment.')
+  return workflowCompletionTopic.test(topic)
 }
 
 export function matchesWait(condition: WaitCondition, state: WaitState | undefined, now = Date.now()) {

@@ -360,6 +360,7 @@ export class Journal {
   recordJiraDelivery(sourceId, deliveryId, { native, observedAt, events, reason }) {
     this.db.exec('BEGIN IMMEDIATE')
     try {
+      let unrouted = 0
       const registered = this.db.prepare(`
         SELECT 1 FROM sources WHERE source_id = ?
           AND json_extract(description, '$.provider') = 'jira'
@@ -378,15 +379,16 @@ export class Journal {
           const event_id = `event:${randomUUID()}`
           append.run(event_id, sourceId, entry.subject.type, entry.subject.id, JSON.stringify({ ...entry, event_id }))
         }
-        const unrouted = events.filter(entry => entry.jiraOwnerRoute === null).length
+        unrouted = events.filter(entry => entry.jiraOwnerRoute === null).length
         this.db.prepare(`
           UPDATE sources SET last_attempt_at = ?, last_success_at = ?, health = ?, reason = ?,
             counts = CASE WHEN ? > 0 THEN json_set(COALESCE(counts, '{}'), '$.unrouted',
               COALESCE(json_extract(counts, '$.unrouted'), 0) + ?) ELSE counts END
           WHERE source_id = ?
-        `).run(observedAt, observedAt, reason ? 'partial' : 'ok', reason ?? null, unrouted, unrouted, sourceId)
+        `).run(observedAt, observedAt, (reason || unrouted) ? 'partial' : 'ok', reason ?? (unrouted ? 'Jira Owner has no configured route' : null), unrouted, unrouted, sourceId)
       }
       this.db.exec('COMMIT')
+      if (unrouted) console.error(`Jira Owner routing: ${unrouted} event(s) have no configured route`)
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
@@ -702,6 +704,10 @@ export class Journal {
       if (!inTransaction) this.db.exec('ROLLBACK')
       throw error
     }
+  }
+
+  providerWatermark(sourceId) {
+    return this.db.prepare('SELECT last_generated_at FROM sources WHERE source_id = ?').get(sourceId)?.last_generated_at
   }
 
   providerFields(sourceId, entityId) {

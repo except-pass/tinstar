@@ -10,7 +10,7 @@ import { observeHome, sourcesFor } from './firstmate.js'
 import { guardianConfig, guardianInterval, guardianObserver, guardianSource } from './guardian.js'
 import { githubInterval, githubObserver, githubReader, githubSource, repositoryPattern } from './github.js'
 import { Journal, JournalConfigurationError, RelayCheckpointError, SubscriberJournalError } from './journal.js'
-import { jiraConfig, jiraStateInterval, jiraStateIssueIds, jiraStateObserver, jiraStateSource, JiraWebhookConfigurationError, startJiraWebhook } from './jira.js'
+import { jiraConfig, jiraWorkflowWaits, jiraStateInterval, jiraStateIssueIds, jiraStateObserver, jiraStateSource, JiraWebhookConfigurationError, startJiraWebhook } from './jira.js'
 import { readRelayConfig, RelayConfigurationError, runRelay } from './jetstream.js'
 import { lifecycleConfig, lifecycleInterval, lifecycleObserver, lifecycleSources } from './lifecycle.js'
 import { pause, pollProvider } from './polling.js'
@@ -18,6 +18,7 @@ import { productionConfig, productionInterval, productionObserver, productionSou
 import { releaseStateInterval, releaseStateSource, releaseTagObserver, tagInterval, tagSource } from './releaseTags.js'
 import { migrationReceipt, MigrationReceiptError, routingReplayCheck } from './routing.js'
 import { readSubscriberConfig, runSubscriber, SubscriberConfigurationError } from './subscriber.js'
+import { loadOwnerRouting, OwnerRoutingConfigurationError } from './ownerRouting.js'
 import { workflowInterval, workflowRunObserver, workflowRunsConfig, workflowRunSource } from './workflowRuns.js'
 
 const usage = `Usage
@@ -82,14 +83,14 @@ async function readConfig(path) {
   } catch {
     throw new UsageError('cannot read the configuration as JSON')
   }
-  const jira = config?.jira === undefined ? null : jiraConfig(config.jira)
+  const jira = config?.jira === undefined ? null : jiraConfig(config.jira, loadOwnerRouting())
   const jiraStateIds = jiraStateIssueIds(config?.jira?.stateIssues)
   let guardian, production, lifecycle, workflows
   try {
     guardian = guardianConfig(config?.guardian)
     production = productionConfig(config?.productionDeployment)
     lifecycle = lifecycleConfig(config?.firstmateLifecycle, jira)
-    workflows = workflowRunsConfig(config?.github?.workflows)
+    workflows = workflowRunsConfig(config?.github?.workflows, config?.github?.workflowRepositories)
   } catch (error) { throw new UsageError(error.message) }
   const configuredHomes = config?.homes ?? []
   const tags = config?.github?.cmsandboxTags === true
@@ -190,7 +191,7 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
     if (tags && !controller.signal.aborted) startProvider(releaseTagObserver({ reader, publishState: releaseState }), releaseState ? releaseStateInterval : tagInterval, releaseState)
     for (const workflow of workflows) {
       if (controller.signal.aborted) break
-      startProvider(workflowRunObserver(workflow, reader), workflowInterval)
+      startProvider(workflowRunObserver(workflow, reader, { activeWaits: signal => jiraWorkflowWaits(jira, readToken.trim(), signal) }), workflowInterval)
     }
     if (jiraStateIds.length && !controller.signal.aborted) {
       startProvider(jiraStateObserver(jira, jiraStateIds, readToken?.trim()), jiraStateInterval, true)
@@ -513,6 +514,9 @@ async function main() {
   delete process.env.EVENTS_JIRA_WEBHOOK_SECRET
   delete process.env.EVENTS_JIRA_READ_TOKEN
   delete process.env.EVENTS_GUARDIAN_READ_TOKEN
+  if (config?.workflows.length && (!config.jira?.fields || !readToken?.trim())) {
+    throw new UsageError('workflow observers require Jira fields and EVENTS_JIRA_READ_TOKEN for active wait reads')
+  }
   if (config?.jira?.webhook && command === 'serve' && !secret?.trim()) {
     throw new UsageError('set EVENTS_JIRA_WEBHOOK_SECRET from the Jira admin webhook secret')
   }
@@ -581,7 +585,7 @@ try {
   await main()
 } catch (error) {
   const usageError = error instanceof UsageError || error instanceof MigrationReceiptError ||
-    error instanceof RelayConfigurationError || error instanceof SubscriberConfigurationError
+    error instanceof RelayConfigurationError || error instanceof SubscriberConfigurationError || error instanceof OwnerRoutingConfigurationError
   const message = usageError || error instanceof JournalConfigurationError || error instanceof JiraWebhookConfigurationError ||
     error instanceof RelayCheckpointError || error instanceof SubscriberJournalError ? error.message
     : error.code === 'ERR_SQLITE_ERROR' ? 'cannot access the journal; check its path, permissions and writer'

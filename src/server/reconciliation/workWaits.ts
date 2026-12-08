@@ -16,7 +16,7 @@ type Delivery = { id: string; card: string; generation: string; terms: string; o
 type WakeDependencies = {
   list: () => Promise<string[]>
   read: (card: string) => Promise<JiraEventWait | null>
-  route: (wait: JiraEventWait) => Promise<WorkWakeRoute | null>
+  route: (wait: JiraEventWait) => Promise<WorkWakeRoute | null | false>
   publish: (route: WorkWakeRoute, wake: Wake) => Promise<BrokerReceipt>
   receipt: (route: WorkWakeRoute, receipt: BrokerReceipt) => Promise<'pending' | 'acknowledged' | 'replaced'>
   warn: (message: string) => void
@@ -149,6 +149,10 @@ export class WorkWaits {
       await this.index(wait.cardId, wait, 'waiting', 'Waiting for a fresh matching state')
       return
     }
+    if (route === false) {
+      await this.index(wait.cardId, wait, 'waiting', 'Owner opts out of workflow wakes')
+      return
+    }
     if (!route) throw new Error('No current inbox route matches this card')
     const changed = previous && !sameBinding
     if (changed && current?.approved === inboxAttempted) {
@@ -221,15 +225,16 @@ export class WorkWaits {
       if (!fenced) return { status: 'retry' }
     }
     const wait = await this.dependencies.read(delivery.card)
-    if (!wait || wait.generation !== delivery.generation || wait.owner !== delivery.owner ||
-        waitTerms(wait.condition) !== delivery.terms) {
+    const unchanged = wait && wait.generation === delivery.generation && wait.owner === delivery.owner &&
+      waitTerms(wait.condition) === delivery.terms
+    const route = unchanged ? await this.dependencies.route(wait) : false
+    if (!unchanged || route === false) {
       const obsolete = await this.store.writeStorage(db => db.prepare(`
         UPDATE work_wait_deliveries SET status = 'obsolete'
         WHERE id = ? AND route = ? AND approved != ? AND status IN ('pending','queued')
       `).run(id, delivery.route, inboxAttempted).changes !== 0)
       return { status: obsolete ? 'obsolete' : 'retry' }
     }
-    const route = await this.dependencies.route(wait)
     if (!route || !sameRoute(route, previousRoute)) {
       this.dependencies.warn(`Jira work wait ${wait.cardId} pending: The current inbox route does not match the bound route`)
       return { status: 'retry' }
