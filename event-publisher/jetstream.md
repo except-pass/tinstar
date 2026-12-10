@@ -30,11 +30,12 @@ requires a `main` destination and an explicit `null` entry.
 }
 ```
 
-Only homes in `enabledHomes` receive signed Jira notices directly. Status
-changes for mapped homes outside that list still reach the legacy fact relay.
-Explicit opt-outs receive neither delivery. Unmapped or blank Owners produce
-a service alert and increment `unrouted` in `events sources`. Alert on new
-increments of this counter during and after rollout.
+Only homes in `enabledHomes` receive signed Jira notices directly. Explicit
+opt-outs receive no direct owner inbox delivery. The shared fact relay
+continues to publish selected Jira facts regardless of owner routing and strips
+the internal routing field from published fact frames. Unmapped or blank Owners
+produce a service alert and increment `unrouted` in `events sources`. Alert on
+new increments of this counter during and after rollout.
 Workflow wakes follow the separate [work wait routing rules](work-waits.md#set-up-the-coordinator).
 
 Run one separate relay instance per home against the same journal.
@@ -86,8 +87,8 @@ poller runs under another supervisor, record its equivalent restore command.
 3. Perform a real status move, new comment, Owner change into the home, and
    Decision answer. Record the Jira key and native change or comment IDs,
    timestamps, journal event IDs, destination, and inbox receipt IDs. Verify one
-   receipt per action and absence of those event IDs at the legacy destination
-   and other homes. For workflow delivery, complete a real deploy or release
+   receipt per action and absence of those event IDs at other homes. For
+   workflow delivery, complete a real deploy or release
    run with matching active waits. Record its repo, run ID and attempt,
    matching cards, and one wake receipt for each eligible card.
 4. Before switching polling off, trigger the bridge-health alert check and
@@ -171,8 +172,9 @@ EVENTS_NATS_NKEY_SEED="$(clavis get tinstar/jetstream-hulk.seed)" \
   --db /home/farm/srv/event-publisher/data/journal.sqlite
 ```
 
-The [Hulk config](deploy/hulk-jira-relay.json) selects only Jira status change
-facts eligible under [direct Jira Owner delivery](#direct-jira-owner-delivery).
+The [Hulk config](deploy/hulk-jira-relay.json) selects Jira status change facts
+regardless of [direct Jira Owner delivery](#direct-jira-owner-delivery) and
+strips internal owner-routing metadata from published fact frames.
 Adding an event type to the relay selection requires an approved
 publisher change that covers the event type and its audience. Fixture events
 always stay local. The relay name also sets the reply prefix

@@ -691,11 +691,15 @@ globalThis.fetch = async (url, options) => {
       { field: 'owner', before: 'Group A', after: 'Group B' })
     const facts = []
     const factConfig = { name: 'facts', stream: 'EXAMPLE_FACTS', eventTypes: new Set(['ticket.status.changed', 'ticket.comment.created']) }
-    await publishPage(journal, factConfig, { publish: async (_topic, data) => facts.push(JSON.parse(data)) },
+    const factCursor = await publishPage(journal, factConfig,
+      { publish: async (topic, data, { msgID }) => facts.push({ topic, frame: JSON.parse(data), msgID }) },
       journal.registerRelay(factConfig), signal)
-    equal(facts.length, 1)
-    equal(facts[0].evidence.source_reference.changelog_id, '7009')
-    ok(facts.every(fact => !Object.hasOwn(fact, 'jiraOwnerRoute') && fact.event_type === 'ticket.status.changed'))
+    equal(factCursor, 10)
+    deepEqual(facts.map(({ frame }) => frame.evidence.source_reference.changelog_id ?? frame.evidence.source_reference.comment_id),
+      ['7001', '7002', '7004', '7005', '7006', '7007', '7008', '7009'])
+    ok(facts.every(({ frame, msgID }) => !Object.hasOwn(frame, 'jiraOwnerRoute') && frame.event_id === msgID &&
+      factConfig.eventTypes.has(frame.event_type)))
+    equal(facts[0].msgID, accepted[0].msgID)
 
     const home = join(dir, 'alpha')
     await mkdir(join(home, 'bin'), { recursive: true })

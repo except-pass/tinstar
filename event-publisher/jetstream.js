@@ -94,8 +94,8 @@ function relayFrame(journal, config, event) {
       config.subjectPrefixes.some(prefix => state.topic === prefix || state.topic.startsWith(prefix + '.')) && state
   }
   if (!config.eventTypes.has(event.event_type) || event.stateObservation || event.inboxDelivery || restrictedComment(event)) return
-  if (Object.hasOwn(event, 'jiraOwnerRoute')) return
-  return { ...event, kind: 'fact', topic: factTopic(event) }
+  const { jiraOwnerRoute: _, ...fact } = event
+  return { ...fact, kind: 'fact', topic: factTopic(event) }
 }
 
 export async function publishPage(journal, config, js, sequence, signal) {
