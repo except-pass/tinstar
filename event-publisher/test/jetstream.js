@@ -14,7 +14,7 @@ const config = { name: 'test-relay', stream: 'TEST_FACTS',
   eventTypes: new Set(['ticket.status.changed', 'mate.migration.recorded']) }
 const signal = new AbortController().signal
 
-function record(journal, deliveryId, eventType) {
+function record(journal, deliveryId, eventType, extra = {}) {
   journal.recordJiraDelivery(source.source_id, deliveryId, {
     native: deliveryId,
     observedAt,
@@ -22,7 +22,8 @@ function record(journal, deliveryId, eventType) {
       schema: 'event-publisher.event.v1', event_type: eventType, source, subject,
       observed_at: observedAt, occurred_at: observedAt,
       change: { field: 'status', before: 'In Progress', after: 'Done' },
-      evidence: { source_reference: { issue_id: '456' } },
+      evidence: { source_reference: { issue_id: '456', issue_key: 'WORK-456' } },
+      ...extra,
     }],
   })
 }
@@ -176,4 +177,45 @@ test('a scoped state relay skips other sources and checkpoints the shared journa
   deepEqual(published, permitted.map(topic => [topic, { ready: true }]))
   equal(cursor, inputs.length)
   equal(journal.registerRelay(relay), inputs.length)
+})
+
+test('fact relay publishes routed Jira facts once without jiraOwnerRoute while direct inbox routing is unchanged', async t => {
+  const path = join(await tempDirectory(t), 'journal.sqlite')
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources([{ ...source, home_path: null }])
+  record(journal, 'home-route', 'ticket.status.changed', { jiraOwnerRoute: 'alpha' })
+  record(journal, 'opt-out', 'ticket.status.changed', { jiraOwnerRoute: false })
+  record(journal, 'unmapped', 'ticket.status.changed', { jiraOwnerRoute: null })
+  record(journal, 'unrouted', 'ticket.status.changed')
+  const events = journal.events()
+  const published = []
+  const publish = async (topic, bytes, options) => {
+    published.push({ topic, payload: JSON.parse(bytes), options })
+  }
+  const cursor = await publishPage(journal, config, { publish }, journal.registerRelay(config), signal)
+  equal(cursor, events.length)
+  equal(await publishPage(journal, config, { publish }, cursor, signal), events.length)
+  const topic = 'tinstar.fact.jira.ticket.' + Buffer.from(subject.id).toString('base64url')
+  deepEqual(published, events.map(event => {
+    const { jiraOwnerRoute: _, ...fact } = event
+    return {
+      topic,
+      payload: { ...fact, kind: 'fact', topic },
+      options: { msgID: event.event_id, expect: { streamName: config.stream } },
+    }
+  }))
+  equal(published.every(({ payload }) => !Object.hasOwn(payload, 'jiraOwnerRoute')), true)
+
+  const ownerConfig = { name: 'direct.alpha', kind: 'jira-owner', mate: 'alpha', stream: 'TEST_INBOX' }
+  const direct = []
+  const ownerPublish = async (subjectTopic, bytes, options) => {
+    direct.push({ topic: subjectTopic, payload: JSON.parse(bytes), options })
+  }
+  equal(await publishPage(journal, ownerConfig, { publish: ownerPublish }, journal.registerRelay(ownerConfig), signal), events.length)
+  equal(direct.length, 1)
+  equal(direct[0].topic, 'inbox.mate.alpha')
+  equal(direct[0].options.msgID, events[0].event_id)
+  equal(direct[0].payload.event_id, events[0].event_id)
+  equal(direct[0].options.expect.streamName, ownerConfig.stream)
 })
