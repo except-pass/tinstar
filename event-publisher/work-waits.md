@@ -75,12 +75,17 @@ directly to the card's Owner, set `TINSTAR_JIRA_OWNER_ROUTING_FILE` to the
 private configuration shared by the
 [signed Jira publisher](jetstream.md#direct-jira-owner-delivery).
 Every mapped inbox token needs an entry in `workWaits.routes`. Owner-routed
-wakes use the current card Owner regardless of `enabledHomes`. Owners mapped
-to `null` receive no wake. When an ordinary `tinstar.state.*` wait has a
-verified linked in-flight task on the Owner's home, it still delivers to that
-linked worker with its task and spawn generation; without
-`TINSTAR_JIRA_OWNER_ROUTING_FILE`, ordinary state waits still require the
-existing verified card and task link.
+wakes use the current card Owner regardless of `enabledHomes`. A `null`
+mapping opts out of direct Owner delivery.
+
+For ordinary state waits, the coordinator checks for a linked worker first.
+It uses the routed fleet home matching the Owner through the
+[TSW owner convention](../src/coordinator/tswStatusEvents.ts), or the mapped
+Owner home when there is no routed label match. If both routes exist, they
+must point to the same home. A fleet home needs a fresh, complete snapshot.
+A single canonically linked in-flight task keeps the wake on that worker,
+with its task and any available spawn generation. If no linked task is
+found, direct delivery requires a configured Owner map.
 
 ```json
 {
@@ -146,15 +151,13 @@ sqlite3 -readonly "$TINSTAR_CONFIG_HOME/card-leases.sqlite" \
   'SELECT id,card,generation,status,approved FROM work_wait_deliveries;'
 ```
 
-If delivery is pending, check the card's current condition and the publisher's
-freshness. For an Owner-routed wait (either a workflow completion wait or an
-ordinary `tinstar.state.*` wait with no linked worker), check the card's
-current Owner against `TINSTAR_JIRA_OWNER_ROUTING_FILE`, the matching
-`workWaits.routes` entry, and the target Mate inbox durable:
+Check the card's current condition, Owner, and target Mate inbox durable.
+Use the status and reason from `work_wait_index` to narrow down the cause.
+
 - `waiting` with `Waiting for a fresh matching state`: no fresh, non-null
-  `work_wait_states` observation strictly matches the requested `field` and
-  `equals` value (check `observed_at`, `fresh_until`, and `state` in
-  `work_wait_states`).
+  observation satisfies the condition. Check `observed_at`, `fresh_until`,
+  and `state` in `work_wait_states`, including the publication fields for
+  an exact-release wait.
 - `waiting` with `Owner opts out of work wakes`: the card's current Owner is
   mapped to `null` in the shared Owner map.
 - `pending` with `The work wait Owner has no configured route` or
@@ -165,18 +168,14 @@ current Owner against `TINSTAR_JIRA_OWNER_ROUTING_FILE`, the matching
   required to confirm whether a task is linked before falling back to Owner
   routing.
 - `pending` with `No current inbox route matches this card`:
-  `TINSTAR_JIRA_OWNER_ROUTING_FILE` is not configured, fleet labels are
-  ambiguous, the routed fleet label and Owner map point to different homes,
-  or multiple in-flight tasks match the card.
-For a task-linked wait, the card Owner must resolve uniquely to a configured
-fleet home (through the configured fleet labels using the
-[TSW owner convention](../src/coordinator/tswStatusEvents.ts) or the shared
-Owner map's route home). The snapshot for that configured home must be fresh
-and complete and contain one matching in-flight task with canonical card
-linkage. If the card's Owner changes before the bridge reserves the inbox
-attempt, the superseded row becomes `obsolete` and the new wait generation
-delivers to the current Owner; duplicate matching observations keep one
-delivery for the generation.
+  check whether a direct wake has an Owner map. For ordinary state waits,
+  also check for ambiguous fleet labels, conflicting route homes, or more
+  than one in-flight task linked to the card.
+
+If the Owner changes before the bridge reserves a queued wake's inbox
+attempt, the coordinator answers verification of the old wake with `obsolete`.
+The coordinator evaluates the new generation against the current Owner and
+state. Repeated matching observations keep one logical wake per generation.
 
 The `approved` column records the handoff: 0 means unverified, 2 means verified,
 and 1 means reserved for inbox delivery. The bridge saves its own attempt

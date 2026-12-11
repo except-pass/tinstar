@@ -268,8 +268,8 @@ receives the run ID and attempt in the subject, the typed conclusion, and
 timestamps for freshness. The token is the lowercase hexadecimal SHA-256
 of the lowercase `owner/repository` string. The broker frame omits the
 repository name, workflow path, commit SHA, and raw provider evidence.
-Each matching card's Owner receives the work wait wake on that home's
-exact inbox subject.
+See the [work wait routing rules](work-waits.md#set-up-the-coordinator)
+for inbox delivery.
 
 Use `events replay --source github --type workflow --json` on the publisher
 to obtain the exact [wait topic](work-waits.md). Keep that journal and

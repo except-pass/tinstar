@@ -36,7 +36,7 @@ continues to publish selected Jira facts regardless of owner routing and strips
 the internal routing field from published fact frames. Unmapped or blank Owners
 produce a service alert and increment `unrouted` in `events sources`. Alert on
 new increments of this counter during and after rollout.
-Workflow wakes follow the separate [work wait routing rules](work-waits.md#set-up-the-coordinator).
+Jira work waits follow the separate [work wait routing rules](work-waits.md#set-up-the-coordinator).
 
 Run one separate relay instance per home against the same journal.
 
