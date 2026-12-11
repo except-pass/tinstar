@@ -9,10 +9,12 @@ import { CardLeases, CardLeaseError, leaseCaller, leaseFailure, withLeaseCaller 
 import { renderedObservationSchema, deliverySchema } from '../../shared/presentationObservation'
 import { organizedGroups } from '../../shared/floorOrganization'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { Journal, JournalConfigurationError } from '../../../event-publisher/journal.js'
+import { assertConfiguredTopic, ManualStateError, manualStateConfig, publishManualState, readManualState, readManualStateReceipt, type ManualStateConfig } from '../../../event-publisher/manualState.js'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { getConfigRoot } from '../configRoot'
@@ -94,6 +96,19 @@ const mateWorkEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_
   .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
 const renderedSchema = renderedObservationSchema
 const ackSchema = z.object({ command_id: z.string().max(128), scene_id: z.string().uuid(), outcome: z.enum(['applied', 'unknown-id', 'stale-revision', 'expired', 'queue-source-unavailable']), revision: z.number().int().nonnegative().optional(), applied_at: z.number().optional(), delivery: deliverySchema.optional(), state: stateSchema.optional() }).strict()
+const publishStateSchema = {
+  topic: z.string().trim().min(1).max(256),
+  field: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+  value: z.union([z.boolean(), z.number().finite(), z.string()]),
+  reason: z.string().trim().min(1).max(1000),
+  operation_id: z.string().min(1).max(128),
+  ttl_seconds: z.number().int().min(1).optional(),
+}
+const getStateReceiptSchema = {
+  event_id: z.string().min(1).max(256).optional(),
+  topic: z.string().trim().min(1).max(256).optional(),
+  field: z.string().regex(/^[a-zA-Z0-9_-]+$/).optional(),
+}
 
 export class ReconciliationMcp {
   readonly sessions = new SceneSessions()
@@ -102,11 +117,15 @@ export class ReconciliationMcp {
   private sessionProbe: SessionProbe
   private readonly watchdogLabel: string | undefined
   private readonly mateLabels: readonly string[]
+  private readonly operatorLabels: readonly string[]
+  private readonly manualState: { journalPath: string; config: ManualStateConfig } | undefined
   constructor(private readers: PresentationReaders, private root = getConfigRoot(), private domainReads?: DomainReadTools,
-    private deliverWatchdogFinding?: CockpitFleet['deliverWatchdogFinding']) {
+    private deliverWatchdogFinding?: CockpitFleet['deliverWatchdogFinding'], private now: () => Date = () => new Date()) {
     this.leases = readers.leases ?? new CardLeases(root)
     this.sessionProbe = new SessionProbe(root)
     let mateLabels: string[] = []
+    let operatorLabels: string[] = []
+    let manualState: { journalPath: string; config: ManualStateConfig } | undefined
     try {
       const config = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'))
       this.watchdogLabel = callerLabel.safeParse(config.mcp?.watchdogLabel).data
@@ -115,31 +134,152 @@ export class ReconciliationMcp {
       if (!Array.isArray(labels) || mateLabels.length !== labels.length) {
         console.warn('Tin Star ignored invalid entries in mcp.mateLabels')
       }
+      const operators: unknown = config.mcp?.operatorLabels ?? []
+      if (Array.isArray(operators)) operatorLabels = operators.filter((label): label is string => callerLabel.safeParse(label).success)
+      if (!Array.isArray(operators) || operatorLabels.length !== operators.length) {
+        console.warn('Tin Star ignored invalid entries in mcp.operatorLabels')
+      }
+      if (config.reconciliation?.manualState !== undefined) {
+        const rawManual = config.reconciliation.manualState
+        try {
+          if (!rawManual || typeof rawManual !== 'object' || Array.isArray(rawManual)) {
+            throw new Error('reconciliation.manualState must be an object')
+          }
+          const journalPath = rawManual.journalPath
+          if (typeof journalPath !== 'string' || !isAbsolute(journalPath)) {
+            throw new Error('reconciliation.manualState.journalPath must be an absolute path')
+          }
+          let topicSource: unknown = rawManual
+          if (rawManual.topics === undefined && rawManual.configFile !== undefined) {
+            if (typeof rawManual.configFile !== 'string' || !isAbsolute(rawManual.configFile)) {
+              throw new Error('reconciliation.manualState.configFile must be an absolute path')
+            }
+            topicSource = JSON.parse(readFileSync(rawManual.configFile, 'utf8')).manualState
+          }
+          const parsedManual = manualStateConfig(topicSource, { requireOperator: false })
+          if (parsedManual) manualState = { journalPath, config: parsedManual }
+        } catch (error) {
+          console.warn(`Tin Star ignored invalid reconciliation.manualState: ${error instanceof Error ? error.message : 'invalid configuration'}`)
+        }
+      }
     } catch { /* Existing installations can run without a config file. */ }
     this.mateLabels = mateLabels
+    this.operatorLabels = operatorLabels
+    this.manualState = manualState
     // MCP config trouble degrades this interface only; source viewing still works.
     try { this.token = installToken(root) } catch { this.token = null }
   }
-  private createMateServer(actor: string, jira: JiraWork) {
+  private registerManualStateTools(server: McpServer, catalog: ReturnType<typeof createToolCatalog>, actor: string, authorized: boolean) {
+    const manualState = this.manualState
+    if (!manualState) return
+    const register = <Args extends z.ZodRawShape>(
+      name: string,
+      config: { description: string; inputSchema: Args; annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint?: boolean; openWorldHint: boolean } },
+      handler: Parameters<typeof catalog.registerTool<Args>>[2],
+    ) => {
+      if (authorized) catalog.registerTool(name, config, handler)
+      else server.registerTool(name, config, handler)
+    }
+    const refusal = (outcome: string, message: string, code?: string) => ({
+      isError: true as const,
+      content: [{ type: 'text' as const, text: JSON.stringify({ outcome, ...(code ? { code } : {}), message }) }],
+    })
+    register('publish_state', {
+      description: 'Publish one manual resource-availability state on a configured tinstar.state.* topic through the shared Event Publisher journal. Returns an attributable durable receipt with event_id, revision and freshness. Retry with the same operation_id and inputs for idempotency.',
+      inputSchema: publishStateSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, async input => {
+      if (!authorized) {
+        return refusal('unauthorized', `Caller "${actor}" is not an authorized operator or mate caller for manual state publication`, 'unauthorized')
+      }
+      let journal: Journal | undefined
+      try {
+        journal = new Journal(manualState.journalPath)
+        const receipt = publishManualState({
+          journal,
+          config: manualState.config,
+          topic: input.topic,
+          field: input.field,
+          value: input.value,
+          reason: input.reason,
+          operationId: input.operation_id,
+          operator: actor,
+          interfaceName: 'mcp',
+          ttlSeconds: input.ttl_seconds,
+          now: this.now,
+        })
+        return result(receipt)
+      } catch (error) {
+        if (error instanceof ManualStateError) return refusal('refused', error.message, error.code)
+        if (error instanceof JournalConfigurationError) return refusal('unavailable', error.message, 'journal-unavailable')
+        return refusal('unavailable', 'Manual state journal unavailable; check journal path and permissions', 'journal-unavailable')
+      } finally {
+        journal?.close()
+      }
+    })
+    register('get_state_receipt', {
+      description: 'Read back a durable manual state receipt by event_id or check current freshness/expiry for a configured manual state topic.',
+      inputSchema: getStateReceiptSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, async input => {
+      if (!authorized) {
+        return refusal('unauthorized', `Caller "${actor}" is not an authorized operator or mate caller for manual state readback`, 'unauthorized')
+      }
+      if (!input.event_id && !input.topic) {
+        return refusal('refused', 'Provide event_id or topic to read manual state', 'invalid-input')
+      }
+      if (!existsSync(manualState.journalPath)) {
+        try {
+          if (input.topic && !input.event_id) {
+            const topic = assertConfiguredTopic(manualState.config, input.topic)
+            return result({ outcome: 'available', topic, ...(input.field ? { field: input.field } : {}), status: 'unknown', state: null, revision: null, receipt: null })
+          }
+          return result({ outcome: 'unknown-id', message: 'Manual state receipt not found' })
+        } catch (error) {
+          if (error instanceof ManualStateError) return refusal('refused', error.message, error.code)
+          throw error
+        }
+      }
+      let journal: Journal | undefined
+      try {
+        journal = new Journal(manualState.journalPath, { readOnly: true })
+        if (input.event_id) {
+          const receipt = readManualStateReceipt({ journal, eventId: input.event_id, now: this.now })
+          return result(receipt ? { outcome: 'available', receipt } : { outcome: 'unknown-id', message: 'Manual state receipt not found' })
+        }
+        return result({ outcome: 'available', ...readManualState({ journal, config: manualState.config, topic: input.topic, field: input.field, now: this.now }) })
+      } catch (error) {
+        if (error instanceof ManualStateError) return refusal('refused', error.message, error.code)
+        if (error instanceof JournalConfigurationError) return refusal('unavailable', error.message, 'journal-unavailable')
+        return refusal('unavailable', 'Manual state journal unavailable; check journal path and permissions', 'journal-unavailable')
+      } finally {
+        journal?.close()
+      }
+    })
+  }
+  private createMateServer(actor: string, jira?: JiraWork) {
     const server = new McpServer({ name: 'tinstar-mate', version: '6.0.0' })
     const catalog = createToolCatalog(server)
-    catalog.registerTool('get_work', {
-      description: 'Read one work card and its recent comments through Tin Star.',
-      inputSchema: mateWorkRead, annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async input => result(jiraWorkReadback(await jira.get(input.card_id, input.details))))
-    catalog.registerTool('check_write_access', {
-      description: 'Check whether Tin Star work tools have project write access for the supplied mate label. Makes no writes.',
-      inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, idempotentHint: true },
-    }, async () => result({ caller: actor, ...await jira.checkMateWriteAccess() }))
-    catalog.registerTool('update_work', {
-      description: 'Record a note on a Task or Epic through Tin Star, attributed to the supplied mate label. On a card you own, you can set an external blocker when none exists, submit Decision Questions for Will, or set next_check_in (YYYY-MM-DD, today or later) while it is in Waiting For. Notes are optional for these edits. Use kind:jira_edit. Retry with the same operation_id and inputs.',
-      inputSchema: mateWorkEdit, annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
-    }, async input => {
-      // Jira readers recognize control lines such as "Will: merge". Keep every
-      // line of a mate's free-form note visibly quoted as reported content.
-      const note = input.note?.split('\n').map(line => `> ${line}`).join('\n')
-      return result(jiraWorkReadback(await jira.editAsMate({ ...input, note }, actor)))
-    })
+    if (jira) {
+      catalog.registerTool('get_work', {
+        description: 'Read one work card and its recent comments through Tin Star.',
+        inputSchema: mateWorkRead, annotations: { readOnlyHint: true, idempotentHint: true },
+      }, async input => result(jiraWorkReadback(await jira.get(input.card_id, input.details))))
+      catalog.registerTool('check_write_access', {
+        description: 'Check whether Tin Star work tools have project write access for the supplied mate label. Makes no writes.',
+        inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, idempotentHint: true },
+      }, async () => result({ caller: actor, ...await jira.checkMateWriteAccess() }))
+      catalog.registerTool('update_work', {
+        description: 'Record a note on a Task or Epic through Tin Star, attributed to the supplied mate label. On a card you own, you can set an external blocker when none exists, submit Decision Questions for Will, or set next_check_in (YYYY-MM-DD, today or later) while it is in Waiting For. Notes are optional for these edits. Use kind:jira_edit. Retry with the same operation_id and inputs.',
+        inputSchema: mateWorkEdit, annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
+      }, async input => {
+        // Jira readers recognize control lines such as "Will: merge". Keep every
+        // line of a mate's free-form note visibly quoted as reported content.
+        const note = input.note?.split('\n').map(line => `> ${line}`).join('\n')
+        return result(jiraWorkReadback(await jira.editAsMate({ ...input, note }, actor)))
+      })
+    }
+    this.registerManualStateTools(server, catalog, actor, true)
     catalog.publish()
     return server
   }
@@ -350,6 +490,8 @@ export class ReconciliationMcp {
     catalog.registerTool('next_queue_item', { description: 'Navigate to the next ordered verified ready decision; future actions stay in their work context. Uses the same browser acknowledgment, revision, expiry and idempotency protocol as present_view. Navigation never approves or dismisses.', inputSchema: { scene_id: z.string().uuid().optional(), session_code: z.string().regex(/^[a-fA-F0-9]{6}$/).optional(), command_id: z.string().min(1).max(128), expected_revision: z.number().int().nonnegative(), ttl_ms: z.number().int().min(500).max(15_000).default(8000) }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } }, async input => this.submitAndWait({ ...input, action: { type: 'navigate-queue', direction: 'next' } }))
     catalog.registerTool('get_command', { description: 'Read an earlier command outcome without resubmitting or changing the view. Idempotency retained for ten minutes, then unknown-id.', inputSchema: { scene_id: z.string().uuid(), command_id: z.string().max(128) }, annotations: readAnnotations }, async ({ scene_id, command_id }) => result(this.sessions.result(scene_id, command_id)))
     registerDomainReadTools(catalog, this.domainReads, request)
+    const operatorCaller = Boolean(request && request.headers['x-tinstar-caller'] === actor && this.operatorLabels.includes(actor))
+    this.registerManualStateTools(server, catalog, actor, operatorCaller)
     catalog.publish()
     return server
   }
@@ -399,8 +541,8 @@ export class ReconciliationMcp {
       const actor = forwarded.success ? forwarded.data : 'Tin Star MCP'
       const mate = forwarded.success && this.mateLabels.includes(actor)
       const jira = this.readers.jiraWork
-      if (mate && !jira) return fail(res, 'CONFIG_UNAVAILABLE', 'Tin Star mate work tools require a configured work project', { headers })
-      const server = mate && jira ? this.createMateServer(actor, jira) : this.createServer(actor, req)
+      if (mate && !jira && !this.manualState) return fail(res, 'CONFIG_UNAVAILABLE', 'Tin Star mate work tools require a configured work project', { headers })
+      const server = mate ? this.createMateServer(actor, jira) : this.createServer(actor, req)
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
       for (const [key, value] of Object.entries(headers)) res.setHeader(key, value)
       res.on('close', () => { void transport.close(); void server.close() })

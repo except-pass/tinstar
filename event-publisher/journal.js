@@ -1,9 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, lstatSync, mkdirSync, openSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { entityId, fleetCommand, prLinkSource, withPullRequests } from './firstmate.js'
+
+const { DatabaseSync } = /** @type {typeof import('node:sqlite')} */ (createRequire(import.meta.url)('node:sqlite'))
 import { compareReleaseVersions, pendingTagEvidence, releaseStateSource, tagRepository, tagSource } from './releaseTags.js'
+import { ManualStateConflictError, manualStateEventId, manualStateReceiptSchema, manualStateSource, manualStateSourceId } from './manualState.js'
 import { migrationSource, migrationSourceId } from './routing.js'
 
 const insertEvent = 'INSERT INTO events (event_id, source_id, subject_type, subject_id, envelope) VALUES (?, ?, ?, ?, ?)'
@@ -152,6 +155,12 @@ CREATE TABLE IF NOT EXISTS jetstream_subscriber_wait_attempts (
   started INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (name, request_id, route_key)
 );
+CREATE TABLE IF NOT EXISTS manual_state_operations (
+  operation_id TEXT PRIMARY KEY,
+  request_signature TEXT NOT NULL,
+  event_id TEXT NOT NULL REFERENCES events(event_id),
+  receipt TEXT NOT NULL
+);
 `
 
 function freshFleet(read, window, previousGeneration, allowSameRead = false) {
@@ -286,11 +295,11 @@ export class Journal {
     try {
       for (const source of sources) this.register(source)
       if (reconcile) {
-        // Local CLI receipts have no collector entry in the configuration.
+        // Local CLI/MCP receipts have no collector entry in the configuration.
         this.db.prepare(`
           UPDATE sources SET description = json_set(description, '$.configured', 0)
-          WHERE source_id <> ? AND source_id NOT IN (SELECT value FROM json_each(?))
-        `).run(migrationSourceId, JSON.stringify(sources.map(source => source.source_id)))
+          WHERE source_id NOT IN (?, ?) AND source_id NOT IN (SELECT value FROM json_each(?))
+        `).run(migrationSourceId, manualStateSourceId, JSON.stringify(sources.map(source => source.source_id)))
       }
       this.db.exec('COMMIT')
     } catch (error) {
@@ -1230,5 +1239,155 @@ export class Journal {
     `).all(after, through, type ?? null, type ?? null, entity ?? null, entity ?? null,
       provider ?? null, provider ? `${provider}:*` : null, limit)
     return rows.map(readEvent)
+  }
+
+  publishManualState({
+    topic,
+    field,
+    value,
+    reason,
+    operationId,
+    requestSignature,
+    operator,
+    interfaceName,
+    ttlSeconds,
+    observedAt,
+    freshUntil,
+    mode = 'live',
+  }) {
+    const source = manualStateSource(mode)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const existing = this.db.prepare('SELECT request_signature, receipt FROM manual_state_operations WHERE operation_id = ?').get(operationId)
+      if (existing) {
+        if (existing.request_signature !== requestSignature) {
+          throw new ManualStateConflictError(`operation_id "${operationId}" was already used for a different manual state publication`)
+        }
+        this.db.exec('COMMIT')
+        return JSON.parse(existing.receipt)
+      }
+      this.register(source)
+      const priorRow = this.db.prepare('SELECT fields FROM entities WHERE source_id = ? AND entity_id = ?').get(source.source_id, topic)
+      const prior = priorRow?.fields ? JSON.parse(priorRow.fields) : null
+      const revision = (prior?.revision ?? 0) + 1
+      const priorField = prior?.fields?.[field]
+      const supersedesEventId = priorField?.event_id ?? null
+      const event_id = manualStateEventId(source.source_id, topic, field, revision, operationId)
+      const evidence = {
+        source_reference: {
+          interface: interfaceName === 'mcp' ? 'mcp publish_state' : 'events publish-state',
+          operator,
+          operation_id: operationId,
+          reason,
+          field,
+          value,
+          revision,
+          ttl_seconds: ttlSeconds,
+          ...(supersedesEventId ? { supersedes_event_id: supersedesEventId } : {}),
+        },
+        confidence_basis: 'authorized operator manual state publication',
+      }
+      const stateObservation = {
+        schema: 'tinstar.state.v1',
+        kind: 'state',
+        event_id,
+        topic,
+        source_id: source.source_id,
+        observed_at: observedAt,
+        fresh_until: freshUntil,
+        revision,
+        state: { [field]: value },
+        subject: { type: source.type, id: topic },
+        evidence,
+      }
+      const event = {
+        schema: 'event-publisher.event.v1',
+        event_id,
+        event_type: `${source.type}.state.observed`,
+        source: { provider: source.provider, source_id: source.source_id, mode: source.mode },
+        subject: stateObservation.subject,
+        observed_at: observedAt,
+        occurred_at: observedAt,
+        observation: { method: 'manual', read_method: interfaceName, coverage: source.coverage },
+        related: [],
+        change: {
+          field,
+          ...(priorField && Object.hasOwn(priorField, 'value') ? { before: priorField.value } : {}),
+          after: value,
+        },
+        evidence,
+        stateObservation,
+      }
+      const { lastInsertRowid: sequence } = this.db.prepare(insertEvent)
+        .run(event_id, source.source_id, source.type, topic, JSON.stringify(event))
+      const receipt = {
+        schema: manualStateReceiptSchema,
+        event_id,
+        sequence: Number(sequence),
+        operation_id: operationId,
+        subject: topic,
+        topic,
+        field,
+        value,
+        revision,
+        operator,
+        interface: interfaceName,
+        reason,
+        observed_at: observedAt,
+        fresh_until: freshUntil,
+        ttl_seconds: ttlSeconds,
+        ...(supersedesEventId ? { supersedes_event_id: supersedesEventId } : {}),
+      }
+      const nextFields = {
+        revision,
+        last_event_id: event_id,
+        fields: {
+          ...(prior?.fields ?? {}),
+          [field]: {
+            value,
+            revision,
+            event_id,
+            operator,
+            interface: interfaceName,
+            reason,
+            observed_at: observedAt,
+            fresh_until: freshUntil,
+            ttl_seconds: ttlSeconds,
+            sequence: Number(sequence),
+            operation_id: operationId,
+            ...(supersedesEventId ? { supersedes_event_id: supersedesEventId } : {}),
+          },
+        },
+      }
+      this.db.prepare(`
+        INSERT INTO entities (source_id, entity_id, last_seen_snapshot, snapshot_id, started_at, observed_at, fields, evidence)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(source_id, entity_id) DO UPDATE SET
+          last_seen_snapshot = excluded.last_seen_snapshot, snapshot_id = excluded.snapshot_id,
+          started_at = excluded.started_at, observed_at = excluded.observed_at,
+          fields = excluded.fields, evidence = excluded.evidence
+      `).run(source.source_id, topic, event_id, event_id, observedAt, observedAt, JSON.stringify(nextFields), JSON.stringify(evidence))
+      this.db.prepare('INSERT INTO manual_state_operations (operation_id, request_signature, event_id, receipt) VALUES (?, ?, ?, ?)')
+        .run(operationId, requestSignature, event_id, JSON.stringify(receipt))
+      this.db.prepare(`
+        UPDATE sources SET last_attempt_at = ?, last_success_at = ?, health = 'ok', reason = NULL
+        WHERE source_id = ?
+      `).run(observedAt, observedAt, source.source_id)
+      this.db.exec('COMMIT')
+      return receipt
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  manualStateReceipt(eventId) {
+    const present = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'manual_state_operations'").get()
+    if (!present) return null
+    const row = this.db.prepare('SELECT receipt FROM manual_state_operations WHERE event_id = ?').get(eventId)
+    if (!row) return null
+    const receipt = JSON.parse(row.receipt)
+    const current = this.providerFields(manualStateSourceId, receipt.topic)
+    return { receipt, currentFields: current?.fields ?? null }
   }
 }

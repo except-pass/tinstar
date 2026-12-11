@@ -14,6 +14,7 @@ source exports and service credentials outside the checkout.
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
 | Workflow run | 60 seconds after each pass | `tinstar.coordinator.workflow.<repository-token>.<run-id>.<attempt>` | `conclusion` |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
+| Manual operator | On demand | `tinstar.state.<domain>.<resource>` | Configured scalar field |
 
 Encoded IDs use base64url. Jira identity is `jira:ticket:<cloud-id>:<immutable-issue-id>`.
 The First Mate worker identity includes home, task and spawn generation. Polls
@@ -274,3 +275,133 @@ exact inbox subject.
 Use `events replay --source github --type workflow --json` on the publisher
 to obtain the exact [wait topic](work-waits.md). Keep that journal and
 its replay output private.
+
+## Manual operator state
+
+Authorized operators and configured Mate callers can publish one manual
+resource-availability state (for example, that a bench has returned) on a
+configured `tinstar.state.*` subject. Both the `events publish-state` CLI and
+the Tin Star MCP `publish_state` tool share the same validated publisher path
+and SQLite journal.
+
+### Configure allowed topics and callers
+
+In the Event Publisher configuration (`$EVENTS_CONFIG`), list the allowed topics
+and configured CLI operator identity:
+
+```json
+{
+  "manualState": {
+    "operator": "lab-operator",
+    "topics": ["tinstar.state.lab.example-bench"],
+    "defaultTtlSeconds": 3600,
+    "maxTtlSeconds": 604800
+  }
+}
+```
+
+In Tin Star's private `TINSTAR_CONFIG_HOME/config.json`, grant MCP callers under
+the existing `mcp.operatorLabels` / `mcp.mateLabels` model and point
+`reconciliation.manualState` at the same journal and topics (either inline
+`topics` or `configFile`):
+
+```json
+{
+  "mcp": {
+    "operatorLabels": ["lab-operator"],
+    "mateLabels": ["mate-example"]
+  },
+  "reconciliation": {
+    "manualState": {
+      "journalPath": "/srv/event-publisher/journal.sqlite",
+      "configFile": "/srv/event-publisher/config.json"
+    }
+  }
+}
+```
+
+Topics accept either the exact subject (`tinstar.state.lab.example-bench`) or
+the `tinstar.state.`-less suffix (`lab.example-bench`). Both normalize to
+`tinstar.state.<domain>.<resource>` and must appear in the configured `topics`
+list. Add the subject prefix (for example `tinstar.state.lab`) to a
+`"kind": "state"` relay so observations flow to `TINSTAR_STATES` and the work
+wait coordinator.
+
+### Diagnostic runbook
+
+- **Publish via CLI**:
+
+  ```sh
+  events publish-state lab.example-bench \
+    --field returned --value true \
+    --reason "Equipment returned to bench" \
+    --ttl 3600 \
+    --operation-id bench-return-001
+  ```
+
+  `--value` parses `true`/`false` as booleans, finite numeric literals as
+  numbers, and other text as strings (use `--value-type string|number|boolean`
+  to force a type).
+
+- **Publish via Tin Star MCP**:
+
+  Authenticate with the private installation bearer token and an authorized
+  `X-Tinstar-Caller` label (`operatorLabels` or `mateLabels`), then call
+  `publish_state`:
+
+  ```json
+  {
+    "topic": "lab.example-bench",
+    "field": "returned",
+    "value": true,
+    "reason": "Equipment returned to bench",
+    "operation_id": "bench-return-001",
+    "ttl_seconds": 3600
+  }
+  ```
+
+- **Read the durable receipt**:
+
+  The call returns a receipt containing `event_id`, `sequence`, `operation_id`,
+  `subject`, `field`, `value`, `revision`, `operator`, `interface`, `reason`,
+  `observed_at`, `fresh_until`, and `ttl_seconds`. Read it back later by event ID
+  or topic:
+
+  ```sh
+  events inspect '<event-id>'
+  events read-state '<event-id>'
+  events read-state lab.example-bench --field returned
+  ```
+
+  Over MCP, call `get_state_receipt` with `{ "event_id": "<event-id>" }` or
+  `{ "topic": "lab.example-bench" }`.
+
+- **Retry safely**:
+
+  Repeat the exact same call with the same `--operation-id` (CLI) or
+  `operation_id` (MCP). The journal returns the original receipt without
+  advancing the revision or appending a duplicate event. Reusing an
+  `operation_id` with different inputs is refused as a conflict.
+
+- **Correct a value**:
+
+  Publish the new value for the same topic and field with a new `operation_id`
+  and reason. The journal increments `revision`, records `supersedes_event_id`,
+  and emits the new `tinstar.state.v1` observation while keeping the earlier
+  receipt readable via `events inspect` and `get_state_receipt`.
+
+- **Check freshness, expiry, and delivery**:
+
+  Manual states carry an explicit `fresh_until` deadline (`observed_at + ttl`).
+  Once `now >= fresh_until`, `events read-state`, `get_state_receipt`, and the
+  work wait coordinator treat the state as expired (`state: null` / unknown)
+  until an operator publishes a fresh observation. Check journal replay, source
+  health, and relay progress with:
+
+  ```sh
+  events replay --source manual --type resource --last 10 --json
+  events sources
+  ```
+
+  To inspect work-wait coordinator matching and delivery status, follow
+  [check a waiting delivery](work-waits.md#check-a-waiting-delivery).
