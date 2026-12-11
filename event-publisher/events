@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { access, mkdtemp, readFile, realpath, rmdir } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -13,6 +14,7 @@ import { Journal, JournalConfigurationError, RelayCheckpointError, SubscriberJou
 import { jiraConfig, jiraWorkflowWaits, jiraStateInterval, jiraStateIssueIds, jiraStateObserver, jiraStateSource, JiraWebhookConfigurationError, startJiraWebhook } from './jira.js'
 import { readRelayConfig, RelayConfigurationError, runRelay } from './jetstream.js'
 import { lifecycleConfig, lifecycleInterval, lifecycleObserver, lifecycleSources } from './lifecycle.js'
+import { ManualStateAuthorizationError, ManualStateConfigurationError, ManualStateError, manualStateConfig, publishManualState, readManualState, readManualStateReceipt } from './manualState.js'
 import { pause, pollProvider } from './polling.js'
 import { productionConfig, productionInterval, productionObserver, productionSource } from './productionState.js'
 import { releaseStateInterval, releaseStateSource, releaseTagObserver, tagInterval, tagSource } from './releaseTags.js'
@@ -32,13 +34,15 @@ const usage = `Usage
   events sources
   events record-migration <receipt.json>
   events routing-metrics-input < routing-observations.jsonl
+  events publish-state <topic> --field <name> --value <scalar> --reason <text> [--ttl <seconds>] [--operation-id <id>] [--operator <id>] [--value-type auto|string|number|boolean] [--config <file>]
+  events read-state <topic|event-id> [--field <name>] [--config <file>]
 
 Filters
-  --source firstmate|jira|github|deployment|guardian|routing
-  --type task|worker|ticket|pr|tag|release|deployment|guardian|mate|workflow    --entity <entity-id>
+  --source firstmate|jira|github|deployment|guardian|routing|manual
+  --type task|worker|ticket|pr|tag|release|deployment|guardian|mate|workflow|resource    --entity <entity-id>
 All commands accept --db <path>. The default is ~/srv/event-publisher/journal.sqlite.
 EVENTS_DB provides the --db default. EVENTS_CONFIG provides the --config
-default for serve and observe.`
+default for serve, observe, publish-state, and read-state.`
 
 const options = {
   db: { type: 'string' },
@@ -49,6 +53,13 @@ const options = {
   source: { type: 'string' },
   type: { type: 'string' },
   entity: { type: 'string' },
+  field: { type: 'string' },
+  value: { type: 'string' },
+  reason: { type: 'string' },
+  ttl: { type: 'string' },
+  'operation-id': { type: 'string' },
+  operator: { type: 'string' },
+  'value-type': { type: 'string' },
   json: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 }
@@ -63,6 +74,8 @@ const commandOptions = {
   sources: [],
   'record-migration': [],
   'routing-metrics-input': [],
+  'publish-state': ['config', 'field', 'value', 'reason', 'ttl', 'operation-id', 'operator', 'value-type'],
+  'read-state': ['config', 'field'],
 }
 const pageSize = 200
 
@@ -91,6 +104,7 @@ async function readConfig(path) {
     production = productionConfig(config?.productionDeployment)
     lifecycle = lifecycleConfig(config?.firstmateLifecycle, jira)
     workflows = workflowRunsConfig(config?.github?.workflows, config?.github?.workflowRepositories)
+    manualStateConfig(config?.manualState)
   } catch (error) { throw new UsageError(error.message) }
   const configuredHomes = config?.homes ?? []
   const tags = config?.github?.cmsandboxTags === true
@@ -418,6 +432,47 @@ async function watch(journal, after, filters, json) {
   }
 }
 
+async function readManualStateConfigFile(path, { requireOperator = true } = {}) {
+  if (!path) throw new UsageError('set --config or EVENTS_CONFIG')
+  let config
+  try {
+    config = JSON.parse(await readFile(path, 'utf8'))
+  } catch {
+    throw new UsageError('cannot read the configuration as JSON')
+  }
+  const parsed = manualStateConfig(config?.manualState, { requireOperator })
+  if (!parsed) throw new ManualStateConfigurationError('configure manualState in --config or EVENTS_CONFIG')
+  return parsed
+}
+
+function parseCliStateValue(raw, valueType = 'auto') {
+  if (raw === undefined) throw new UsageError('--value is required')
+  if (!['auto', 'string', 'number', 'boolean'].includes(valueType)) {
+    throw new UsageError('--value-type must be auto, string, number, or boolean')
+  }
+  if (valueType === 'string') return raw
+  if (valueType === 'boolean') {
+    if (raw === 'true') return true
+    if (raw === 'false') return false
+    throw new UsageError('--value must be true or false when --value-type boolean is used')
+  }
+  if (valueType === 'number') {
+    if (raw.trim() === '' || !Number.isFinite(Number(raw))) {
+      throw new UsageError('--value must be a finite number when --value-type number is used')
+    }
+    return Number(raw)
+  }
+  if (raw === 'true') return true
+  if (raw === 'false') return false
+  if (raw === 'null') throw new UsageError('--value cannot be null; use --value-type string for literal "null"')
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(raw)) {
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed)) throw new UsageError('--value numeric literal is not finite')
+    return parsed
+  }
+  return raw
+}
+
 async function readMigration(path) {
   let input
   try {
@@ -462,7 +517,7 @@ async function main() {
     return
   }
   if (!Object.hasOwn(commandOptions, command) || extra.length ||
-      ['inspect', 'record-migration'].includes(command) !== Boolean(detail)) {
+      ['inspect', 'record-migration', 'publish-state', 'read-state'].includes(command) !== Boolean(detail)) {
     throw new UsageError('invalid command or arguments')
   }
   for (const key of Object.keys(values)) {
@@ -470,23 +525,28 @@ async function main() {
       throw new UsageError(`--${key} is unsupported for ${command}`)
     }
   }
-  if (values.type !== undefined && !['task', 'worker', 'ticket', 'pr', 'tag', 'release', 'deployment', 'guardian', 'mate', 'workflow'].includes(values.type)) {
-    throw new UsageError('--type must be task, worker, ticket, pr, tag, release, deployment, guardian, mate or workflow')
+  if (values.type !== undefined && !['task', 'worker', 'ticket', 'pr', 'tag', 'release', 'deployment', 'guardian', 'mate', 'workflow', 'resource'].includes(values.type)) {
+    throw new UsageError('--type must be task, worker, ticket, pr, tag, release, deployment, guardian, mate, workflow or resource')
   }
   if (values.after !== undefined && values.last !== undefined) throw new UsageError('choose --after or --last')
   const after = values.after === undefined ? undefined : integer(values.after, '--after', 0)
   const last = integer(values.last ?? '100', '--last', 1)
-  if (values.source !== undefined && !['firstmate', 'jira', 'github', 'deployment', 'guardian', 'routing'].includes(values.source)) throw new UsageError('--source must be firstmate, jira, github, deployment, guardian or routing')
+  if (values.source !== undefined && !['firstmate', 'jira', 'github', 'deployment', 'guardian', 'routing', 'manual'].includes(values.source)) throw new UsageError('--source must be firstmate, jira, github, deployment, guardian, routing or manual')
   const filters = { type: values.type, entity: values.entity, provider: values.source }
   const defaultPath = join(homedir(), 'srv/event-publisher/journal.sqlite')
   const configuredPath = resolve(process.env.EVENTS_DB ?? defaultPath)
   const path = resolve(values.db ?? configuredPath)
   const collector = command === 'serve' || command === 'observe'
   const relay = command === 'relay'
+  const publishState = command === 'publish-state'
+  const readState = command === 'read-state'
   const subscriber = command === 'subscribe' ? await readSubscriberConfig(values.config) : null
   const interval = command === 'serve' ? integer(values.interval ?? '20', '--interval', 15) : null
   if (interval > 3600) throw new UsageError('--interval must be at most 3600 seconds')
   const config = collector ? await readConfig(values.config ?? process.env.EVENTS_CONFIG) : null
+  const manualConfig = publishState || (readState && !detail.startsWith('event:'))
+    ? await readManualStateConfigFile(values.config ?? process.env.EVENTS_CONFIG, { requireOperator: publishState })
+    : null
   const relayConfig = relay ? await readRelayConfig(values.config) : null
   const seed = process.env.EVENTS_NATS_NKEY_SEED?.trim()
   const webhookToken = process.env.EVENTS_WEBHOOK_TOKEN?.trim()
@@ -522,6 +582,29 @@ async function main() {
   if (command === 'observe' && !config.homes.length && !config.lifecycle && !config.deployment && !config.production && !config.tags && !config.guardian && !config.jiraStateIds.length && !config.workflows.length) {
     throw new UsageError('use events serve to receive Jira webhooks')
   }
+  if (publishState) {
+    if (values.field === undefined) throw new UsageError('--field is required')
+    if (values.reason === undefined) throw new UsageError('--reason is required')
+    const value = parseCliStateValue(values.value, values['value-type'])
+    const ttlSeconds = values.ttl === undefined ? undefined : integer(values.ttl, '--ttl', 1)
+    const operationId = values['operation-id'] ?? randomUUID()
+    const operator = values.operator ?? (manualConfig.operators.length === 1 ? manualConfig.operators[0] : undefined)
+    if (!operator) throw new ManualStateAuthorizationError('specify --operator or configure a single entry in manualState.operators')
+    const receipt = publishManualState({
+      journalPath: path,
+      config: manualConfig,
+      topic: detail,
+      field: values.field,
+      value,
+      reason: values.reason,
+      operationId,
+      operator,
+      interfaceName: 'cli',
+      ttlSeconds,
+    })
+    console.log(JSON.stringify(receipt, null, 2))
+    return
+  }
   const journal = new Journal(path, { readOnly: !collector && !migration && !relay && !subscriber })
   try {
     if (collector) {
@@ -537,6 +620,15 @@ async function main() {
       }
     } else if (migration) {
       console.log(JSON.stringify(journal.recordMigration(migration)))
+    } else if (readState) {
+      if (detail.startsWith('event:')) {
+        const receipt = readManualStateReceipt({ journal, eventId: detail })
+        if (!receipt) throw new UsageError('manual state receipt event id not found')
+        console.log(JSON.stringify(receipt, null, 2))
+      } else {
+        const result = readManualState({ journal, config: manualConfig, topic: detail, field: values.field })
+        console.log(JSON.stringify(result, null, 2))
+      }
     } else if (command === 'routing-metrics-input') {
       await routingMetricsInput(journal)
     } else if (command === 'watch') {
@@ -548,7 +640,7 @@ async function main() {
     } else if (command === 'sources') {
       for (const source of publishedSources(journal)) {
         const last = source.provider === 'jira' && !source.source_id.endsWith(':state') ? 'last signed delivery' : source.provider === 'routing'
-          ? 'last recorded migration' : ['github', 'deployment', 'guardian', 'jira'].includes(source.provider)
+          ? 'last recorded migration' : ['github', 'deployment', 'guardian', 'jira', 'manual'].includes(source.provider)
             ? 'last accepted observation' : 'last accepted inventory'
         console.log(`${healthText(source)} · last attempt ${age(source.last_attempt_at)} · ${last} ${age(source.last_success_at)}`)
       }
@@ -583,7 +675,7 @@ process.stdout.on('error', error => {
 try {
   await main()
 } catch (error) {
-  const usageError = error instanceof UsageError || error instanceof MigrationReceiptError ||
+  const usageError = error instanceof UsageError || error instanceof MigrationReceiptError || error instanceof ManualStateError ||
     error instanceof RelayConfigurationError || error instanceof SubscriberConfigurationError || error instanceof OwnerRoutingConfigurationError
   const message = usageError || error instanceof JournalConfigurationError || error instanceof JiraWebhookConfigurationError ||
     error instanceof RelayCheckpointError || error instanceof SubscriberJournalError ? error.message
