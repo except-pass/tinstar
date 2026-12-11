@@ -1,9 +1,10 @@
 # Event Publisher
 
 A standalone publisher for First Mate task and worker observations, signed
-Jira ticket changes, GitHub pull requests and cmsandbox tags, the revision answering at the deployment endpoint,
-and operator-recorded mate migrations. All sources share one SQLite journal and
-terminal reader.
+Jira ticket changes, GitHub pull requests and cmsandbox tags, the revision
+answering at the deployment endpoint, operator-recorded mate migrations, and
+[manual resource availability](state-publishers.md#manual-operator-state).
+All sources share one SQLite journal and terminal reader.
 
 ## Start on the farm host
 
@@ -56,7 +57,7 @@ events serve --interval 20
 The First Mate and deployment endpoint polling interval defaults to 20 seconds
 and accepts whole seconds from 15 through 3600. GitHub has its own cadence.
 
-Leave one publisher running per journal. In a second terminal, add the
+Leave one polling collector running per journal. In a second terminal, add the
 `event-publisher` directory to `PATH` and export the same `EVENTS_DB` before
 starting the tail. Ctrl-C stops either process. The collector finishes
 an in-progress bounded read before exiting.

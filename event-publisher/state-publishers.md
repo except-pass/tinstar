@@ -14,7 +14,7 @@ source exports and service credentials outside the checkout.
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
 | Workflow run | 60 seconds after each pass | `tinstar.coordinator.workflow.<repository-token>.<run-id>.<attempt>` | `conclusion` |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
-| Manual operator | On demand | `tinstar.state.<domain>.<resource>` | Configured scalar field |
+| [Manual operator](#manual-operator-state) | On demand | Configured `tinstar.state.*` subject | One scalar field supplied at publication |
 
 Encoded IDs use base64url. Jira identity is `jira:ticket:<cloud-id>:<immutable-issue-id>`.
 The First Mate worker identity includes home, task and spawn generation. Polls
@@ -318,10 +318,10 @@ and Event Publisher configuration file:
 }
 ```
 
-Topics accept either the exact subject (`tinstar.state.lab.example-bench`) or
-the `tinstar.state.`-less suffix (`lab.example-bench`). Both normalize to
-`tinstar.state.<domain>.<resource>` and must appear in the configured `topics`
-list.
+Supply the full subject (`tinstar.state.lab.example-bench`) or its suffix
+(`lab.example-bench`). The suffix must have at least two dot-separated tokens
+using ASCII letters, digits, underscores, or hyphens. The normalized subject
+must match an entry in `topics`.
 
 MCP requires an explicit `X-Tinstar-Caller` label in `mcp.operatorLabels`
 for both publication and receipt readback. This requirement applies to callers
@@ -332,13 +332,11 @@ section, Tin Star logs a warning and disables the MCP tools.
 
 ### Deployment layout and state relay
 
-Both the CLI (`events publish-state --db <journal> --config <config>` or
-`EVENTS_DB` / `EVENTS_CONFIG`) and Tin Star MCP (`reconciliation.manualState.journalPath`
-plus `reconciliation.manualState.configFile`)
-must point at the **same** SQLite journal file so CLI and MCP share one revision
-lineage and idempotency ledger, and a `"kind": "state"` JetStream relay must
-read that same journal so observations reach `TINSTAR_STATES` and the work wait
-coordinator.
+Point CLI `--db` and `--config` (or `EVENTS_DB` and `EVENTS_CONFIG`) at the same
+journal and configuration file as Tin Star MCP. Run the CLI under the journal
+owner's account. Both interfaces share one revision lineage and idempotency
+ledger. Run a `"kind": "state"` JetStream relay against that journal so
+observations reach `TINSTAR_STATES` and the work wait coordinator.
 
 When the Tin Star MCP server runs on a different host from the main Event
 Publisher journal, keep the manual-state SQLite journal on the MCP host beside
@@ -370,6 +368,8 @@ permission on `_INBOX.tinstar_relay.<relay-name>.>`.
 
 ### Diagnostic runbook
 
+Choose either publication interface for this example.
+
 - **Publish via CLI**:
 
   ```sh
@@ -380,10 +380,13 @@ permission on `_INBOX.tinstar_relay.<relay-name>.>`.
     --operation-id bench-return-001
   ```
 
-  Use `--operator` when the configuration lists multiple CLI operators.
-  `--value` parses `true`/`false` as booleans, finite numeric literals as
-  numbers, and other text as strings (use `--value-type string|number|boolean`
-  to force a type).
+  The CLI defaults to the sole configured operator. Use `--operator` to select
+  an allowlisted identity when the configuration lists several. The CLI takes
+  that attribution from the local configuration and command line. By default,
+  `--value` recognizes `true`, `false`, and decimal numbers written without an
+  exponent or leading zeroes. Use `--value-type string` for literal `null`, or
+  `--value-type number` to accept a finite numeric value in exponent notation.
+  Keep sensitive details out of the reason because it is relayed with the state.
 
 - **Publish via Tin Star MCP**:
 
@@ -404,10 +407,8 @@ permission on `_INBOX.tinstar_relay.<relay-name>.>`.
 
 - **Read the durable receipt**:
 
-  The call returns a receipt containing `event_id`, `sequence`, `operation_id`,
-  `subject`, `field`, `value`, `revision`, `operator`, `interface`, `reason`,
-  `observed_at`, `fresh_until`, and `ttl_seconds`. Read it back later by event ID
-  or topic:
+  Save the JSON receipt's `event_id` for readback and `operation_id` for retry.
+  To inspect the journal event or read the publication status:
 
   ```sh
   events inspect '<event-id>'
@@ -416,13 +417,16 @@ permission on `_INBOX.tinstar_relay.<relay-name>.>`.
   ```
 
   Over MCP, call `get_state_receipt` with `{ "event_id": "<event-id>" }` or
-  `{ "topic": "lab.example-bench" }`.
+  `{ "topic": "lab.example-bench" }`. A topic read shows the current snapshot.
+  Requesting a field absent from that snapshot returns `unknown`. An event ID
+  read preserves the original receipt and reports its current status.
 
 - **Retry safely**:
 
-  Repeat the exact same call with the same `--operation-id` (CLI) or
-  `operation_id` (MCP). The journal returns the original receipt without
-  advancing the revision or appending a duplicate event. Reusing an
+  Choose an operation ID before publishing if you may need to retry. The CLI
+  generates one when omitted. Repeat the same call through the same interface
+  with the same operator and operation ID. The journal returns the original
+  receipt without advancing the revision or appending a duplicate event. Reusing an
   `operation_id` with different inputs is refused as a conflict.
 
 - **Correct a value**:
@@ -435,11 +439,12 @@ permission on `_INBOX.tinstar_relay.<relay-name>.>`.
 
 - **Check freshness, expiry, and delivery**:
 
-  Manual states carry an explicit `fresh_until` deadline (`observed_at + ttl`).
-  Once `now >= fresh_until`, `events read-state`, `get_state_receipt`, and the
-  work wait coordinator treat the state as expired (`state: null` / unknown)
-  until an operator publishes a fresh observation. Check journal replay, source
-  health, and relay progress with:
+  The current snapshot expires at `fresh_until` (`observed_at + ttl`). Topic
+  reads return `status: "expired"` and `state: null`. Event ID reads return
+  `effective_state: null` for expired or superseded receipts. The work wait
+  coordinator requires a fresh observation to match the condition. The publish
+  receipt confirms the journal write. To check relay delivery, use the relay
+  status in `events sources` alongside the journal replay:
 
   ```sh
   events replay --source manual --type resource --last 10 --json
