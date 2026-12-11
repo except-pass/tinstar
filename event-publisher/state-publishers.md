@@ -360,10 +360,15 @@ publication or initial open):
 ```
 
 ```sh
-EVENTS_NATS_NKEY_SEED="$(clavis get tinstar/jetstream-manual-state.seed)" \
+# Load the relay NKey seed from your secret store into EVENTS_NATS_NKEY_SEED
+EVENTS_NATS_NKEY_SEED="$(cat /path/to/relay-nkey.seed)" \
   events relay --config /srv/event-publisher/manual-state-relay.json \
   --db /srv/event-publisher/journal.sqlite
 ```
+
+The broker must grant that relay's identity publish permission on the exact
+manual topic (for example `tinstar.state.lab.example-bench`) and subscribe
+permission on `_INBOX.tinstar_relay.<relay-name>.>`.
 
 ### Diagnostic runbook
 
