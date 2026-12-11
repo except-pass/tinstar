@@ -150,7 +150,7 @@ export class WorkWaits {
       return
     }
     if (route === false) {
-      await this.index(wait.cardId, wait, 'waiting', 'Owner opts out of workflow wakes')
+      await this.index(wait.cardId, wait, 'waiting', 'Owner opts out of work wakes')
       return
     }
     if (!route) throw new Error('No current inbox route matches this card')
@@ -173,9 +173,9 @@ export class WorkWaits {
     const staged = await this.store.writeStorage(db => {
       if (changed && current) {
         return db.prepare(`
-          UPDATE work_wait_deliveries SET route = ?, status = 'pending', broker = NULL, approved = 0, attempt = NULL
+          UPDATE work_wait_deliveries SET owner = ?, route = ?, status = 'pending', broker = NULL, approved = 0, attempt = NULL
           WHERE id = ? AND route = ? AND approved != ? AND status IN ('pending','queued')
-        `).run(encoded, id, current.route, inboxAttempted).changes !== 0
+        `).run(wait.owner, encoded, id, current.route, inboxAttempted).changes !== 0
       }
       if (current) return true
       return db.prepare(`
