@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { Journal } from './journal.js'
 
 export const manualStateSourceId = 'manual:state'
 export const manualStateReceiptSchema = 'tinstar.manual-state-receipt.v1'
@@ -46,13 +47,12 @@ export class ManualStateConflictError extends ManualStateError {
   constructor(message) { super('operation-conflict', message) }
 }
 
-/** @param {'live' | 'fixture'} [mode] */
-export function manualStateSource(mode = 'live') {
+export function manualStateSource() {
   return {
     source_id: manualStateSourceId,
     provider: 'manual',
     type: 'resource',
-    mode,
+    mode: 'live',
     home_path: null,
     coverage: 'operator-published manual resource state',
     command: 'manual-state',
@@ -85,7 +85,6 @@ export function normalizeManualStateTopic(rawTopic) {
 /**
  * @typedef {object} ManualStateConfig
  * @property {string[]} topics
- * @property {string | null} operator
  * @property {string[]} operators
  * @property {number} defaultTtlSeconds
  * @property {number} maxTtlSeconds
@@ -120,22 +119,11 @@ export function manualStateConfig(raw, { requireOperator = true } = {}) {
       topics.push(normalized)
     }
   }
-  let operator = null
-  if (record.operator !== undefined) {
-    if (!isSafeText(record.operator) || record.operator.length > 128) {
-      throw new ManualStateConfigurationError('manualState.operator must be a non-empty string up to 128 characters without control characters')
-    }
-    operator = record.operator
+  const rawOperators = record.operators === undefined ? [] : record.operators
+  if (!Array.isArray(rawOperators) || rawOperators.some(item => !isSafeText(item) || item.length > 128)) {
+    throw new ManualStateConfigurationError('manualState.operators must list valid non-empty operator identities')
   }
-  /** @type {string[]} */
-  const extraOperators = []
-  if (record.operators !== undefined) {
-    if (!Array.isArray(record.operators) || record.operators.some(item => !isSafeText(item) || item.length > 128)) {
-      throw new ManualStateConfigurationError('manualState.operators must list valid non-empty operator identities')
-    }
-    extraOperators.push(...record.operators)
-  }
-  const operators = [...new Set([...(operator ? [operator] : []), ...extraOperators])]
+  const operators = [...new Set(rawOperators)]
   if (requireOperator && operators.length === 0) {
     throw new ManualStateConfigurationError('manualState requires a configured operator identity')
   }
@@ -147,7 +135,7 @@ export function manualStateConfig(raw, { requireOperator = true } = {}) {
   if (typeof defaultTtlSeconds !== 'number' || !Number.isSafeInteger(defaultTtlSeconds) || defaultTtlSeconds < 1 || defaultTtlSeconds > maxTtlSeconds) {
     throw new ManualStateConfigurationError('manualState.defaultTtlSeconds must be an integer between 1 and manualState.maxTtlSeconds')
   }
-  return { topics, operator, operators, defaultTtlSeconds, maxTtlSeconds }
+  return { topics, operators, defaultTtlSeconds, maxTtlSeconds }
 }
 
 /** @param {unknown} value @returns {boolean | number | string} */
@@ -200,7 +188,7 @@ export function assertConfiguredTopic(config, rawTopic) {
 
 /**
  * @typedef {object} PublishManualStateParams
- * @property {import('./journal.js').Journal} journal
+ * @property {string} journalPath
  * @property {ManualStateConfig | null | undefined} config
  * @property {unknown} topic
  * @property {unknown} field
@@ -211,11 +199,10 @@ export function assertConfiguredTopic(config, rawTopic) {
  * @property {'cli' | 'mcp'} interfaceName
  * @property {unknown} [ttlSeconds]
  * @property {() => Date} [now]
- * @property {'live' | 'fixture'} [mode]
  * @returns {ManualStateReceipt}
  */
 export function publishManualState({
-  journal,
+  journalPath,
   config,
   topic: rawTopic,
   field,
@@ -226,7 +213,6 @@ export function publishManualState({
   interfaceName,
   ttlSeconds,
   now = () => new Date(),
-  mode = 'live',
 }) {
   if (!config) {
     throw new ManualStateConfigurationError('manualState is not configured')
@@ -237,7 +223,7 @@ export function publishManualState({
   if (!isSafeText(operator) || operator.length > 128) {
     throw new ManualStateAuthorizationError('an authenticated operator identity is required')
   }
-  if (interfaceName === 'cli' && !config.operators.includes(operator)) {
+  if (!config.operators.includes(operator)) {
     throw new ManualStateAuthorizationError(`operator "${operator}" is not authorized in manualState configuration`)
   }
   const topic = assertConfiguredTopic(config, rawTopic)
@@ -257,9 +243,6 @@ export function publishManualState({
   if (typeof effectiveTtl !== 'number' || !Number.isSafeInteger(effectiveTtl) || effectiveTtl < 1 || effectiveTtl > config.maxTtlSeconds) {
     throw new ManualStateValidationError(`ttlSeconds must be an integer between 1 and ${config.maxTtlSeconds}`)
   }
-  if (mode !== 'live' && mode !== 'fixture') {
-    throw new ManualStateValidationError('mode must be live or fixture')
-  }
   const instant = now()
   const observedMs = instant instanceof Date ? instant.getTime() : NaN
   if (!Number.isFinite(observedMs)) {
@@ -267,22 +250,26 @@ export function publishManualState({
   }
   const observedAt = new Date(observedMs).toISOString()
   const freshUntil = new Date(observedMs + effectiveTtl * 1000).toISOString()
-  const requestSignature = JSON.stringify([topic, field, validatedValue, trimmedReason, effectiveTtl, operator, interfaceName, mode])
+  const requestSignature = JSON.stringify([topic, field, validatedValue, trimmedReason, effectiveTtl, operator, interfaceName, 'live'])
 
-  return journal.publishManualState({
-    topic,
-    field,
-    value: validatedValue,
-    reason: trimmedReason,
-    operationId,
-    requestSignature,
-    operator,
-    interfaceName,
-    ttlSeconds: effectiveTtl,
-    observedAt,
-    freshUntil,
-    mode,
-  })
+  const journal = new Journal(journalPath)
+  try {
+    return journal.publishManualState({
+      topic,
+      field,
+      value: validatedValue,
+      reason: trimmedReason,
+      operationId,
+      requestSignature,
+      operator,
+      interfaceName,
+      ttlSeconds: effectiveTtl,
+      observedAt,
+      freshUntil,
+    })
+  } finally {
+    journal.close()
+  }
 }
 
 /**
@@ -307,16 +294,14 @@ export function readManualStateReceipt({ journal, eventId, now = () => new Date(
   }
   const stored = journal.manualStateReceipt(eventId)
   if (!stored) return null
-  const nowMs = now().getTime()
-  const fresh = Date.parse(stored.receipt.fresh_until) > nowMs
-  const currentField = stored.currentFields?.[stored.receipt.field]
-  const superseded = currentField ? currentField.event_id !== stored.receipt.event_id : false
+  const superseded = stored.currentEventId !== null && stored.currentEventId !== stored.receipt.event_id
+  const fresh = !superseded && Date.parse(stored.receipt.fresh_until) > now().getTime()
   return {
     ...stored.receipt,
     fresh,
     superseded,
     status: superseded ? 'superseded' : fresh ? 'fresh' : 'expired',
-    effective_state: fresh && !superseded ? { [stored.receipt.field]: stored.receipt.value } : null,
+    effective_state: fresh ? { [stored.receipt.field]: stored.receipt.value } : null,
   }
 }
 
@@ -329,78 +314,47 @@ export function readManualState({ journal, config, topic: rawTopic, field, now =
     throw new ManualStateValidationError('field must use ASCII letters, digits, underscores, or hyphens')
   }
   const stored = journal.providerFields(manualStateSourceId, topic)
-  if (!stored || !stored.fields) {
+  const latest = Object.entries(stored?.fields ?? {}).find(([, entry]) => entry.event_id === stored.last_event_id)
+  if (!latest || (field !== undefined && field !== latest[0])) {
     return {
       topic,
       ...(field === undefined ? {} : { field }),
       status: 'unknown',
       state: null,
-      revision: null,
+      revision: stored?.revision ?? null,
       receipt: null,
     }
   }
-  const nowMs = now().getTime()
+  const [name, entry] = latest
+  const fresh = Date.parse(entry.fresh_until) > now().getTime()
+  const state = fresh ? { [name]: entry.value } : null
+  const status = fresh ? 'fresh' : 'expired'
   if (field !== undefined) {
-    const entry = stored.fields[field]
-    if (!entry) {
-      return {
-        topic,
-        field,
-        status: 'unknown',
-        state: null,
-        revision: stored.revision ?? null,
-        receipt: null,
-      }
-    }
-    const fresh = Date.parse(entry.fresh_until) > nowMs
     return {
       topic,
       field,
-      status: fresh ? 'fresh' : 'expired',
-      state: fresh ? { [field]: entry.value } : null,
+      status,
+      state,
       revision: entry.revision,
-      receipt: {
-        schema: manualStateReceiptSchema,
-        event_id: entry.event_id,
-        sequence: entry.sequence,
-        operation_id: entry.operation_id,
-        subject: topic,
-        topic,
-        field,
-        value: entry.value,
-        revision: entry.revision,
-        operator: entry.operator,
-        interface: entry.interface,
-        reason: entry.reason,
-        observed_at: entry.observed_at,
-        fresh_until: entry.fresh_until,
-        ttl_seconds: entry.ttl_seconds,
-        ...(entry.supersedes_event_id ? { supersedes_event_id: entry.supersedes_event_id } : {}),
-      },
+      receipt: { ...entry, schema: manualStateReceiptSchema, subject: topic, topic, field },
     }
   }
-  /** @type {Record<string, boolean | number | string>} */
-  const state = {}
-  let latestEntry = null
-  for (const [name, entry] of Object.entries(stored.fields)) {
-    if (!latestEntry || entry.revision > latestEntry.revision) latestEntry = { name, ...entry }
-    if (Date.parse(entry.fresh_until) > nowMs) state[name] = entry.value
-  }
-  const hasFresh = Object.keys(state).length > 0
   return {
     topic,
-    status: hasFresh ? 'fresh' : latestEntry ? 'expired' : 'unknown',
-    state: hasFresh ? state : null,
-    revision: stored.revision ?? null,
-    latest_event_id: latestEntry?.event_id ?? null,
-    fields: Object.fromEntries(Object.entries(stored.fields).map(([name, entry]) => [name, {
-      value: Date.parse(entry.fresh_until) > nowMs ? entry.value : null,
-      raw_value: entry.value,
-      fresh: Date.parse(entry.fresh_until) > nowMs,
-      revision: entry.revision,
-      event_id: entry.event_id,
-      observed_at: entry.observed_at,
-      fresh_until: entry.fresh_until,
-    }])),
+    status,
+    state,
+    revision: entry.revision,
+    latest_event_id: entry.event_id,
+    fields: {
+      [name]: {
+        value: fresh ? entry.value : null,
+        raw_value: entry.value,
+        fresh,
+        revision: entry.revision,
+        event_id: entry.event_id,
+        observed_at: entry.observed_at,
+        fresh_until: entry.fresh_until,
+      },
+    },
   }
 }

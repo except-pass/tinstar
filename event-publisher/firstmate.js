@@ -3,7 +3,7 @@ import { constants } from 'node:fs'
 import { access, lstat, realpath } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
-import { decode } from '@toon-format/toon'
+import { createRequire } from 'node:module'
 
 const run = promisify(execFile)
 const taskFields = 'blocked,held,hold_reason,hold_kind,hold_until,created,closed,deps,priority'
@@ -135,6 +135,7 @@ function sourceDate(value) {
 }
 
 export function parseTasks(text, homeId) {
+  const { decode } = createRequire(import.meta.url)('@toon-format/toon')
   let data
   try {
     data = decode(text)

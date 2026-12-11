@@ -278,7 +278,7 @@ its replay output private.
 
 ## Manual operator state
 
-Authorized operators and configured Mate callers can publish one manual
+Authorized operators can publish one manual
 resource-availability state (for example, that a bench has returned) on a
 configured `tinstar.state.*` subject. Both the `events publish-state` CLI and
 the Tin Star MCP `publish_state` tool share the same validated publisher path
@@ -287,12 +287,12 @@ and SQLite journal.
 ### Configure allowed topics and callers
 
 In the Event Publisher configuration (`$EVENTS_CONFIG`), list the allowed topics
-and configured CLI operator identity:
+and CLI operator identities:
 
 ```json
 {
   "manualState": {
-    "operator": "lab-operator",
+    "operators": ["lab-operator"],
     "topics": ["tinstar.state.lab.example-bench"],
     "defaultTtlSeconds": 3600,
     "maxTtlSeconds": 604800
@@ -301,15 +301,13 @@ and configured CLI operator identity:
 ```
 
 In Tin Star's private `TINSTAR_CONFIG_HOME/config.json`, grant MCP callers under
-the existing `mcp.operatorLabels` / `mcp.mateLabels` model and point
-`reconciliation.manualState` at the same journal and topics (either inline
-`topics` or `configFile`):
+`mcp.operatorLabels` and point `reconciliation.manualState` at the same journal
+and Event Publisher configuration file:
 
 ```json
 {
   "mcp": {
-    "operatorLabels": ["lab-operator"],
-    "mateLabels": ["mate-example"]
+    "operatorLabels": ["lab-operator"]
   },
   "reconciliation": {
     "manualState": {
@@ -325,18 +323,18 @@ the `tinstar.state.`-less suffix (`lab.example-bench`). Both normalize to
 `tinstar.state.<domain>.<resource>` and must appear in the configured `topics`
 list.
 
-Under the default Tin Star configuration (without `reconciliation.manualState`
-and without `mcp.operatorLabels` or `mcp.mateLabels`), **no** MCP caller can
-publish manual state. An install-token caller is authorized only when its
-`X-Tinstar-Caller` header matches an explicit entry in `mcp.operatorLabels` or
-`mcp.mateLabels`. Callers that omit `X-Tinstar-Caller` or supply an unlisted
-label are refused.
+MCP requires an explicit `X-Tinstar-Caller` label in `mcp.operatorLabels`
+for both publication and receipt readback. This requirement applies to callers
+in `mcp.mateLabels` as well. Any holder of the shared install token can claim
+an operator label. The receipt's operator provenance is only as trustworthy
+as custody of that token. If the configuration file has no `manualState`
+section, Tin Star logs a warning and disables the MCP tools.
 
 ### Deployment layout and state relay
 
 Both the CLI (`events publish-state --db <journal> --config <config>` or
 `EVENTS_DB` / `EVENTS_CONFIG`) and Tin Star MCP (`reconciliation.manualState.journalPath`
-plus `reconciliation.manualState.topics` or `reconciliation.manualState.configFile`)
+plus `reconciliation.manualState.configFile`)
 must point at the **same** SQLite journal file so CLI and MCP share one revision
 lineage and idempotency ledger, and a `"kind": "state"` JetStream relay must
 read that same journal so observations reach `TINSTAR_STATES` and the work wait
@@ -382,6 +380,7 @@ permission on `_INBOX.tinstar_relay.<relay-name>.>`.
     --operation-id bench-return-001
   ```
 
+  Use `--operator` when the configuration lists multiple CLI operators.
   `--value` parses `true`/`false` as booleans, finite numeric literals as
   numbers, and other text as strings (use `--value-type string|number|boolean`
   to force a type).
@@ -389,7 +388,7 @@ permission on `_INBOX.tinstar_relay.<relay-name>.>`.
 - **Publish via Tin Star MCP**:
 
   Authenticate with the private installation bearer token and an authorized
-  `X-Tinstar-Caller` label (`operatorLabels` or `mateLabels`), then call
+  `X-Tinstar-Caller` label (from `mcp.operatorLabels`), then call
   `publish_state`:
 
   ```json
@@ -428,10 +427,11 @@ permission on `_INBOX.tinstar_relay.<relay-name>.>`.
 
 - **Correct a value**:
 
-  Publish the new value for the same topic and field with a new `operation_id`
-  and reason. The journal increments `revision`, records `supersedes_event_id`,
-  and emits the new `tinstar.state.v1` observation while keeping the earlier
-  receipt readable via `events inspect` and `get_state_receipt`.
+  Publish the new value for the same topic with a new `operation_id` and
+  reason. Each `tinstar.state.v1` observation replaces the topic's entire prior
+  snapshot, including when the field changes. The journal increments
+  `revision` and records `supersedes_event_id`. The earlier receipt remains
+  readable and its status becomes `superseded`.
 
 - **Check freshness, expiry, and delivery**:
 

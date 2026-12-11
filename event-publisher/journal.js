@@ -1253,9 +1253,8 @@ export class Journal {
     ttlSeconds,
     observedAt,
     freshUntil,
-    mode = 'live',
   }) {
-    const source = manualStateSource(mode)
+    const source = manualStateSource()
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const existing = this.db.prepare('SELECT request_signature, receipt FROM manual_state_operations WHERE operation_id = ?').get(operationId)
@@ -1270,8 +1269,8 @@ export class Journal {
       const priorRow = this.db.prepare('SELECT fields FROM entities WHERE source_id = ? AND entity_id = ?').get(source.source_id, topic)
       const prior = priorRow?.fields ? JSON.parse(priorRow.fields) : null
       const revision = (prior?.revision ?? 0) + 1
-      const priorField = prior?.fields?.[field]
-      const supersedesEventId = priorField?.event_id ?? null
+      const supersedesEventId = prior?.last_event_id ?? null
+      const priorField = Object.hasOwn(prior?.fields ?? {}, field) ? prior.fields[field] : null
       const event_id = manualStateEventId(source.source_id, topic, field, revision, operationId)
       const evidence = {
         source_reference: {
@@ -1312,7 +1311,7 @@ export class Journal {
         related: [],
         change: {
           field,
-          ...(priorField && Object.hasOwn(priorField, 'value') ? { before: priorField.value } : {}),
+          ...(priorField?.event_id === supersedesEventId ? { before: priorField.value } : {}),
           after: value,
         },
         evidence,
@@ -1342,7 +1341,6 @@ export class Journal {
         revision,
         last_event_id: event_id,
         fields: {
-          ...(prior?.fields ?? {}),
           [field]: {
             value,
             revision,
@@ -1388,6 +1386,6 @@ export class Journal {
     if (!row) return null
     const receipt = JSON.parse(row.receipt)
     const current = this.providerFields(manualStateSourceId, receipt.topic)
-    return { receipt, currentFields: current?.fields ?? null }
+    return { receipt, currentEventId: current?.last_event_id ?? null }
   }
 }

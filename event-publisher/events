@@ -35,7 +35,7 @@ const usage = `Usage
   events record-migration <receipt.json>
   events routing-metrics-input < routing-observations.jsonl
   events publish-state <topic> --field <name> --value <scalar> --reason <text> [--ttl <seconds>] [--operation-id <id>] [--operator <id>] [--value-type auto|string|number|boolean] [--config <file>]
-  events read-state <topic|event-id> [--field <name>] [--config <file>] [--json]
+  events read-state <topic|event-id> [--field <name>] [--config <file>]
 
 Filters
   --source firstmate|jira|github|deployment|guardian|routing|manual
@@ -74,8 +74,8 @@ const commandOptions = {
   sources: [],
   'record-migration': [],
   'routing-metrics-input': [],
-  'publish-state': ['config', 'field', 'value', 'reason', 'ttl', 'operation-id', 'operator', 'value-type', 'json'],
-  'read-state': ['config', 'field', 'json'],
+  'publish-state': ['config', 'field', 'value', 'reason', 'ttl', 'operation-id', 'operator', 'value-type'],
+  'read-state': ['config', 'field'],
 }
 const pageSize = 200
 
@@ -582,7 +582,30 @@ async function main() {
   if (command === 'observe' && !config.homes.length && !config.lifecycle && !config.deployment && !config.production && !config.tags && !config.guardian && !config.jiraStateIds.length && !config.workflows.length) {
     throw new UsageError('use events serve to receive Jira webhooks')
   }
-  const journal = new Journal(path, { readOnly: !collector && !migration && !relay && !subscriber && !publishState })
+  if (publishState) {
+    if (values.field === undefined) throw new UsageError('--field is required')
+    if (values.reason === undefined) throw new UsageError('--reason is required')
+    const value = parseCliStateValue(values.value, values['value-type'])
+    const ttlSeconds = values.ttl === undefined ? undefined : integer(values.ttl, '--ttl', 1)
+    const operationId = values['operation-id'] ?? randomUUID()
+    const operator = values.operator ?? (manualConfig.operators.length === 1 ? manualConfig.operators[0] : undefined)
+    if (!operator) throw new ManualStateAuthorizationError('specify --operator or configure a single entry in manualState.operators')
+    const receipt = publishManualState({
+      journalPath: path,
+      config: manualConfig,
+      topic: detail,
+      field: values.field,
+      value,
+      reason: values.reason,
+      operationId,
+      operator,
+      interfaceName: 'cli',
+      ttlSeconds,
+    })
+    console.log(JSON.stringify(receipt, null, 2))
+    return
+  }
+  const journal = new Journal(path, { readOnly: !collector && !migration && !relay && !subscriber })
   try {
     if (collector) {
       const healthy = await collect(journal, config, interval, { secret, readToken, guardianToken })
@@ -597,27 +620,6 @@ async function main() {
       }
     } else if (migration) {
       console.log(JSON.stringify(journal.recordMigration(migration)))
-    } else if (publishState) {
-      if (values.field === undefined) throw new UsageError('--field is required')
-      if (values.reason === undefined) throw new UsageError('--reason is required')
-      const value = parseCliStateValue(values.value, values['value-type'])
-      const ttlSeconds = values.ttl === undefined ? undefined : integer(values.ttl, '--ttl', 1)
-      const operationId = values['operation-id'] ?? randomUUID()
-      const operator = values.operator ?? manualConfig.operator ?? (manualConfig.operators.length === 1 ? manualConfig.operators[0] : undefined)
-      if (!operator) throw new ManualStateAuthorizationError('specify --operator or configure manualState.operator')
-      const receipt = publishManualState({
-        journal,
-        config: manualConfig,
-        topic: detail,
-        field: values.field,
-        value,
-        reason: values.reason,
-        operationId,
-        operator,
-        interfaceName: 'cli',
-        ttlSeconds,
-      })
-      console.log(JSON.stringify(receipt, null, 2))
     } else if (readState) {
       if (detail.startsWith('event:')) {
         const receipt = readManualStateReceipt({ journal, eventId: detail })

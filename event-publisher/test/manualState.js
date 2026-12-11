@@ -1,4 +1,5 @@
 import { deepEqual, equal, match, ok, rejects, throws } from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -33,8 +34,7 @@ async function setup(t, extraConfig = {}) {
   const configPath = join(root, 'config.json')
   const rawConfig = {
     manualState: {
-      operator: 'example-operator',
-      operators: ['example-operator', 'backup-operator'],
+      operators: ['example-operator', 'backup-operator', 'mcp-operator'],
       topics: [shortTopic, 'tinstar.state.lab.calibration-bay'],
       defaultTtlSeconds: 600,
       maxTtlSeconds: 3600,
@@ -58,7 +58,7 @@ test('manual state publishes durable receipts, retries safely, corrects with mon
 
   // Publish initial state using short topic alias.
   const first = publishManualState({
-    journal,
+    journalPath: db,
     config,
     topic: shortTopic,
     field: 'returned',
@@ -88,7 +88,7 @@ test('manual state publishes durable receipts, retries safely, corrects with mon
   // Duplicate-safe retry with same operationId returns original receipt and writes nothing new.
   now += 5_000
   const retried = publishManualState({
-    journal,
+    journalPath: db,
     config,
     topic,
     field: 'returned',
@@ -105,7 +105,7 @@ test('manual state publishes durable receipts, retries safely, corrects with mon
 
   // Reusing the same operationId with different inputs is refused.
   throws(() => publishManualState({
-    journal,
+    journalPath: db,
     config,
     topic,
     field: 'returned',
@@ -122,7 +122,7 @@ test('manual state publishes durable receipts, retries safely, corrects with mon
   // Correction publishes a new revision while earlier receipt stays readable.
   now += 10_000
   const corrected = publishManualState({
-    journal,
+    journalPath: db,
     config,
     topic,
     field: 'returned',
@@ -198,26 +198,24 @@ test('manual state publishes durable receipts, retries safely, corrects with mon
 
 test('manual state validation refuses unconfigured topics, invalid scalars, and unauthorized operators', async t => {
   const { db, config } = await setup(t)
-  const journal = new Journal(db)
-  t.after(() => journal.close())
 
   throws(() => publishManualState({
-    journal, config, topic: 'lab.unconfigured-bench', field: 'returned', value: true,
+    journalPath: db, config, topic: 'lab.unconfigured-bench', field: 'returned', value: true,
     reason: 'Not in config', operationId: 'op-bad-topic', operator: 'example-operator', interfaceName: 'cli',
   }), ManualStateTopicError)
 
   throws(() => publishManualState({
-    journal, config, topic: 'tinstar.fact.lab.example-bench', field: 'returned', value: true,
+    journalPath: db, config, topic: 'tinstar.fact.lab.example-bench', field: 'returned', value: true,
     reason: 'Wrong namespace', operationId: 'op-bad-ns', operator: 'example-operator', interfaceName: 'cli',
   }), ManualStateValidationError)
 
   throws(() => publishManualState({
-    journal, config, topic: shortTopic, field: 'returned', value: true,
-    reason: 'Unknown operator', operationId: 'op-bad-op', operator: 'unlisted-operator', interfaceName: 'cli',
+    journalPath: db, config, topic: shortTopic, field: 'returned', value: true,
+    reason: 'Unknown operator', operationId: 'op-bad-op', operator: 'unlisted-operator', interfaceName: 'mcp',
   }), ManualStateAuthorizationError)
 
   throws(() => publishManualState({
-    journal, config, topic: shortTopic, field: 'returned', value: null,
+    journalPath: db, config, topic: shortTopic, field: 'returned', value: null,
     reason: 'Null scalar', operationId: 'op-bad-val', operator: 'example-operator', interfaceName: 'cli',
   }), ManualStateValidationError)
 })
@@ -230,7 +228,7 @@ test('events CLI publish-state, read-state, inspect, replay, and sources share d
     '--field', 'returned',
     '--value', 'true',
     '--reason', 'Bench returned from lab calibration',
-    '--operation-id', 'cli-op-1',
+    '--operation-id', 'cli-op-1', '--operator', 'example-operator',
     '--ttl', '300',
   )).stdout)
   equal(published.subject, topic)
@@ -246,7 +244,7 @@ test('events CLI publish-state, read-state, inspect, replay, and sources share d
     '--field', 'returned',
     '--value', 'true',
     '--reason', 'Bench returned from lab calibration',
-    '--operation-id', 'cli-op-1',
+    '--operation-id', 'cli-op-1', '--operator', 'example-operator',
     '--ttl', '300',
   )).stdout)
   deepEqual(retry, published)
@@ -262,6 +260,7 @@ test('events CLI publish-state, read-state, inspect, replay, and sources share d
   )).stdout)
   equal(corrected.revision, 2)
   equal(corrected.value, 3)
+  equal(corrected.supersedes_event_id, published.event_id)
   equal(corrected.operator, 'backup-operator')
 
   // Earlier receipt remains inspectable via events inspect and events read-state.
@@ -273,10 +272,20 @@ test('events CLI publish-state, read-state, inspect, replay, and sources share d
   const receiptReadback = JSON.parse((await run('read-state', published.event_id)).stdout)
   equal(receiptReadback.event_id, published.event_id)
   equal(receiptReadback.value, true)
+  equal(receiptReadback.status, 'superseded')
+  equal(receiptReadback.fresh, false)
+  equal(receiptReadback.effective_state, null)
 
   const topicReadback = JSON.parse((await runCfg('read-state', shortTopic)).stdout)
   equal(topicReadback.status, 'fresh')
-  deepEqual(topicReadback.state, { returned: true, batch_count: 3 })
+  const latestEvent = JSON.parse((await run('inspect', corrected.event_id)).stdout)
+  deepEqual(topicReadback.state, latestEvent.stateObservation.state)
+  deepEqual(topicReadback.state, { batch_count: 3 })
+  const earlierField = JSON.parse((await runCfg('read-state', shortTopic, '--field', 'returned')).stdout)
+  equal(earlierField.status, 'unknown')
+  equal(earlierField.state, null)
+  const latestReceipt = JSON.parse((await run('read-state', corrected.event_id)).stdout)
+  deepEqual(latestReceipt.effective_state, topicReadback.state)
 
   // Replay and sources filter cleanly.
   const replayed = (await run('replay', '--source', 'manual', '--type', 'resource', '--json')).stdout
@@ -286,7 +295,7 @@ test('events CLI publish-state, read-state, inspect, replay, and sources share d
 
   // Unconfigured topic and unauthorized operator are refused with exit code 2.
   await rejects(runCfg(
-    'publish-state', 'lab.unknown-bench', '--field', 'returned', '--value', 'true', '--reason', 'Unconfigured',
+    'publish-state', 'lab.unknown-bench', '--field', 'returned', '--value', 'true', '--reason', 'Unconfigured', '--operator', 'example-operator',
   ), error => {
     equal(error.code, 2)
     match(error.stderr, /not listed in manualState configuration/)
@@ -313,6 +322,18 @@ test('events CLI publish-state, read-state, inspect, replay, and sources share d
   ok(configPath)
 })
 
+test('CLI rejects invalid publications without creating a journal', async t => {
+  const { db, runCfg } = await setup(t, { operators: ['example-operator'] })
+  for (const args of [
+    ['--value', 'true', '--reason', 'Missing field'],
+    ['--field', 'returned', '--value', 'true', '--reason', 'Unauthorized', '--operator', 'unknown'],
+    ['--field', 'returned', '--value', 'true', '--reason', 'Invalid TTL', '--ttl', '3601'],
+  ]) {
+    await rejects(runCfg('publish-state', shortTopic, ...args), { code: 2 })
+    equal(existsSync(db), false)
+  }
+})
+
 test('JetStream state relay sequentially publishes manual:state observations and corrections with revision and freshness intact', async t => {
   const { root, db, config } = await setup(t)
   const journal = new Journal(db)
@@ -337,7 +358,7 @@ test('JetStream state relay sequentially publishes manual:state observations and
   let now = baseTime
   const clock = () => new Date(now)
   const first = publishManualState({
-    journal, config, topic: shortTopic, field: 'returned', value: true,
+    journalPath: db, config, topic: shortTopic, field: 'returned', value: true,
     reason: 'Initial manual observation', operationId: 'relay-seq-1',
     operator: 'example-operator', interfaceName: 'cli', ttlSeconds: 120, now: clock,
   })
@@ -355,7 +376,7 @@ test('JetStream state relay sequentially publishes manual:state observations and
   journal.registerSources([], { reconcile: true })
   now += 10_000
   const second = publishManualState({
-    journal, config, topic: shortTopic, field: 'returned', value: false,
+    journalPath: db, config, topic: shortTopic, field: 'returned', value: false,
     reason: 'Corrected via MCP', operationId: 'relay-seq-2',
     operator: 'mcp-operator', interfaceName: 'mcp', ttlSeconds: 240, now: clock,
   })

@@ -35,25 +35,25 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
 
-async function setupMcp({ withJira = false, initialNow = Date.parse('2026-12-01T12:00:00Z') } = {}) {
+async function setupMcp({ withJira = false, withManualState = true, initialNow = Date.parse('2026-12-01T12:00:00Z') } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'tinstar-manual-state-mcp-'))
   roots.push(root)
   const journalPath = join(root, 'journal.sqlite')
   const eventsConfigPath = join(root, 'events-config.json')
   const topic = 'tinstar.state.lab.example-bench'
   const shortTopic = 'lab.example-bench'
-  await writeFile(eventsConfigPath, JSON.stringify({
+  await writeFile(eventsConfigPath, JSON.stringify(withManualState ? {
     manualState: {
-      operator: 'cli-operator',
+      operators: ['cli-operator'],
       topics: [topic],
       defaultTtlSeconds: 600,
       maxTtlSeconds: 3600,
     },
-  }))
+  } : {}))
   await writeFile(join(root, 'config.json'), JSON.stringify({
     mcp: {
-      operatorLabels: ['operator-alpha'],
-      mateLabels: ['mate-alpha'],
+      operatorLabels: ['operator-alpha', 'mate-alpha'],
+      mateLabels: ['mate-alpha', 'mate-only'],
       watchdogLabel: 'watchdog',
     },
     reconciliation: {
@@ -137,7 +137,7 @@ describe('manual state MCP authorization, durability, correction, expiry, and CL
     expect(unauthenticated.status).toBe(401)
     expect(existsSync(journalPath)).toBe(false)
 
-    for (const caller of [undefined, 'unknown-caller', 'watchdog']) {
+    for (const caller of [undefined, 'unknown-caller', 'watchdog', 'mate-only', 'cli-operator']) {
       const client = await connect(caller)
       const names = (await client.listTools()).tools.map(tool => tool.name)
       expect(names).not.toContain('publish_state')
@@ -156,8 +156,19 @@ describe('manual state MCP authorization, durability, correction, expiry, and CL
     }
   })
 
-  it('publishes, reads back, retries idempotently, corrects, expires to unknown, and refuses unconfigured topics for operator and mate callers', async () => {
-    const { topic, shortTopic, connect, advanceTime } = await setupMcp()
+  it('warns and disables manual state tools when the configuration file lacks manualState', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { connect, journalPath } = await setupMcp({ withManualState: false })
+    const client = await connect('operator-alpha')
+    const names = (await client.listTools()).tools.map(tool => tool.name)
+    expect(names).not.toContain('publish_state')
+    expect(names).not.toContain('get_state_receipt')
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('configFile must contain a manualState section'))
+    expect(existsSync(journalPath)).toBe(false)
+  })
+
+  it('publishes, reads back, retries idempotently, corrects, expires to unknown, and refuses unconfigured topics for operators in both catalogs', async () => {
+    const { journalPath, topic, shortTopic, connect, advanceTime } = await setupMcp()
     const spy = vi.spyOn(manualStateModule, 'publishManualState')
 
     const operatorClient = await connect('operator-alpha')
@@ -176,6 +187,8 @@ describe('manual state MCP authorization, durability, correction, expiry, and CL
       code: 'unconfigured-topic',
       message: expect.stringContaining('not listed in manualState configuration'),
     })
+
+    expect(existsSync(journalPath)).toBe(false)
 
     // Initial publication via MCP.
     const publishArgs = {
@@ -213,7 +226,7 @@ describe('manual state MCP authorization, durability, correction, expiry, and CL
     expect(conflict.isError).toBe(true)
     expect(parse(conflict)).toMatchObject({ outcome: 'refused', code: 'operation-conflict' })
 
-    // Authenticated mate caller can publish a correction; earlier receipt stays readable.
+    // Allowlisted operator using the mate catalog can publish a correction; earlier receipt stays readable.
     const mateClient = await connect('mate-alpha')
     expect((await mateClient.listTools()).tools.map(tool => tool.name)).toEqual(['publish_state', 'get_state_receipt'])
     advanceTime(5_000)

@@ -149,15 +149,13 @@ export class ReconciliationMcp {
           if (typeof journalPath !== 'string' || !isAbsolute(journalPath)) {
             throw new Error('reconciliation.manualState.journalPath must be an absolute path')
           }
-          let topicSource: unknown = rawManual
-          if (rawManual.topics === undefined && rawManual.configFile !== undefined) {
-            if (typeof rawManual.configFile !== 'string' || !isAbsolute(rawManual.configFile)) {
-              throw new Error('reconciliation.manualState.configFile must be an absolute path')
-            }
-            topicSource = JSON.parse(readFileSync(rawManual.configFile, 'utf8')).manualState
+          if (typeof rawManual.configFile !== 'string' || !isAbsolute(rawManual.configFile)) {
+            throw new Error('reconciliation.manualState.configFile must be an absolute path')
           }
+          const topicSource: unknown = JSON.parse(readFileSync(rawManual.configFile, 'utf8'))?.manualState
           const parsedManual = manualStateConfig(topicSource, { requireOperator: false })
-          if (parsedManual) manualState = { journalPath, config: parsedManual }
+          if (!parsedManual) throw new Error('configFile must contain a manualState section')
+          manualState = { journalPath, config: { ...parsedManual, operators: operatorLabels } }
         } catch (error) {
           console.warn(`Tin Star ignored invalid reconciliation.manualState: ${error instanceof Error ? error.message : 'invalid configuration'}`)
         }
@@ -190,13 +188,11 @@ export class ReconciliationMcp {
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async input => {
       if (!authorized) {
-        return refusal('unauthorized', `Caller "${actor}" is not an authorized operator or mate caller for manual state publication`, 'unauthorized')
+        return refusal('unauthorized', `Caller "${actor}" is not an authorized operator for manual state publication`, 'unauthorized')
       }
-      let journal: Journal | undefined
       try {
-        journal = new Journal(manualState.journalPath)
         const receipt = publishManualState({
-          journal,
+          journalPath: manualState.journalPath,
           config: manualState.config,
           topic: input.topic,
           field: input.field,
@@ -213,8 +209,6 @@ export class ReconciliationMcp {
         if (error instanceof ManualStateError) return refusal('refused', error.message, error.code)
         if (error instanceof JournalConfigurationError) return refusal('unavailable', error.message, 'journal-unavailable')
         return refusal('unavailable', 'Manual state journal unavailable; check journal path and permissions', 'journal-unavailable')
-      } finally {
-        journal?.close()
       }
     })
     register('get_state_receipt', {
@@ -223,7 +217,7 @@ export class ReconciliationMcp {
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async input => {
       if (!authorized) {
-        return refusal('unauthorized', `Caller "${actor}" is not an authorized operator or mate caller for manual state readback`, 'unauthorized')
+        return refusal('unauthorized', `Caller "${actor}" is not an authorized operator for manual state readback`, 'unauthorized')
       }
       if (!input.event_id && !input.topic) {
         return refusal('refused', 'Provide event_id or topic to read manual state', 'invalid-input')
@@ -279,7 +273,7 @@ export class ReconciliationMcp {
         return result(jiraWorkReadback(await jira.editAsMate({ ...input, note }, actor)))
       })
     }
-    this.registerManualStateTools(server, catalog, actor, true)
+    this.registerManualStateTools(server, catalog, actor, this.operatorLabels.includes(actor))
     catalog.publish()
     return server
   }
