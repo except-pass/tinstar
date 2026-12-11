@@ -323,9 +323,47 @@ the existing `mcp.operatorLabels` / `mcp.mateLabels` model and point
 Topics accept either the exact subject (`tinstar.state.lab.example-bench`) or
 the `tinstar.state.`-less suffix (`lab.example-bench`). Both normalize to
 `tinstar.state.<domain>.<resource>` and must appear in the configured `topics`
-list. Add the subject prefix (for example `tinstar.state.lab`) to a
-`"kind": "state"` relay so observations flow to `TINSTAR_STATES` and the work
-wait coordinator.
+list.
+
+Under the default Tin Star configuration (without `reconciliation.manualState`
+and without `mcp.operatorLabels` or `mcp.mateLabels`), **no** MCP caller can
+publish manual state. An install-token caller is authorized only when its
+`X-Tinstar-Caller` header matches an explicit entry in `mcp.operatorLabels` or
+`mcp.mateLabels`. Callers that omit `X-Tinstar-Caller` or supply an unlisted
+label are refused.
+
+### Deployment layout and state relay
+
+Both the CLI (`events publish-state --db <journal> --config <config>` or
+`EVENTS_DB` / `EVENTS_CONFIG`) and Tin Star MCP (`reconciliation.manualState.journalPath`
+plus `reconciliation.manualState.topics` or `reconciliation.manualState.configFile`)
+must point at the **same** SQLite journal file so CLI and MCP share one revision
+lineage and idempotency ledger, and a `"kind": "state"` JetStream relay must
+read that same journal so observations reach `TINSTAR_STATES` and the work wait
+coordinator.
+
+When the Tin Star MCP server runs on a different host from the main Event
+Publisher journal, keep the manual-state SQLite journal on the MCP host beside
+the MCP server, run CLI `events publish-state` / `events read-state` against
+that same journal path, and run a dedicated `"kind": "state"` relay beside the
+MCP server pointing at that journal (once the journal file exists from the first
+publication or initial open):
+
+```json
+{
+  "name": "manual-state-relay",
+  "kind": "state",
+  "stream": "TINSTAR_STATES",
+  "subjectPrefixes": ["tinstar.state.lab"],
+  "server": "nats://127.0.0.1:14222"
+}
+```
+
+```sh
+EVENTS_NATS_NKEY_SEED="$(clavis get tinstar/jetstream-manual-state.seed)" \
+  events relay --config /srv/event-publisher/manual-state-relay.json \
+  --db /srv/event-publisher/journal.sqlite
+```
 
 ### Diagnostic runbook
 

@@ -312,3 +312,60 @@ test('events CLI publish-state, read-state, inspect, replay, and sources share d
 
   ok(configPath)
 })
+
+test('JetStream state relay sequentially publishes manual:state observations and corrections with revision and freshness intact', async t => {
+  const { root, db, config } = await setup(t)
+  const journal = new Journal(db)
+  t.after(() => journal.close())
+
+  const relayConfigPath = join(root, 'manual-relay.json')
+  await writeFile(relayConfigPath, JSON.stringify({
+    name: 'manual-state-seq-relay',
+    kind: 'state',
+    stream: 'TINSTAR_STATES',
+    server: 'nats://127.0.0.1:4222',
+    subjectPrefixes: ['tinstar.state.lab'],
+  }))
+  const relayConfig = await readRelayConfig(relayConfigPath)
+  const publishedFrames = []
+  const js = {
+    publish: async (subject, data, options) => {
+      publishedFrames.push({ subject, frame: JSON.parse(data), options })
+    },
+  }
+
+  let now = baseTime
+  const clock = () => new Date(now)
+  const first = publishManualState({
+    journal, config, topic: shortTopic, field: 'returned', value: true,
+    reason: 'Initial manual observation', operationId: 'relay-seq-1',
+    operator: 'example-operator', interfaceName: 'cli', ttlSeconds: 120, now: clock,
+  })
+
+  let cursor = journal.registerRelay(relayConfig)
+  cursor = await publishPage(journal, relayConfig, js, cursor, new AbortController().signal)
+  equal(cursor, first.sequence)
+  equal(publishedFrames.length, 1)
+  equal(publishedFrames[0].subject, topic)
+  equal(publishedFrames[0].frame.revision, 1)
+  equal(publishedFrames[0].frame.fresh_until, new Date(baseTime + 120_000).toISOString())
+  deepEqual(publishedFrames[0].frame.state, { returned: true })
+
+  // Reconcile (as `events serve` does) must keep manual:state active, and subsequent corrections relay cleanly.
+  journal.registerSources([], { reconcile: true })
+  now += 10_000
+  const second = publishManualState({
+    journal, config, topic: shortTopic, field: 'returned', value: false,
+    reason: 'Corrected via MCP', operationId: 'relay-seq-2',
+    operator: 'mcp-operator', interfaceName: 'mcp', ttlSeconds: 240, now: clock,
+  })
+
+  cursor = await publishPage(journal, relayConfig, js, cursor, new AbortController().signal)
+  equal(cursor, second.sequence)
+  equal(publishedFrames.length, 2)
+  equal(publishedFrames[1].subject, topic)
+  equal(publishedFrames[1].frame.revision, 2)
+  equal(publishedFrames[1].frame.fresh_until, new Date(baseTime + 10_000 + 240_000).toISOString())
+  deepEqual(publishedFrames[1].frame.state, { returned: false })
+  equal(journal.relayStatus()[0].sequence, second.sequence)
+})

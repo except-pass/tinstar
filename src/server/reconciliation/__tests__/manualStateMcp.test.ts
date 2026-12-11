@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { publishPage, readRelayConfig } from '../../../../event-publisher/jetstream.js'
+import { Journal } from '../../../../event-publisher/journal.js'
 import * as manualStateModule from '../../../../event-publisher/manualState.js'
 import { fixtureScene, fixtureSources, fixtureQueue } from '../../../../test-fixtures/reconciliation/scenes'
 import { CardLeases } from '../cardLeases'
@@ -337,7 +339,29 @@ describe('manual state MCP authorization, durability, correction, expiry, and CL
       state: { returned: false },
     })
 
-    // 5. Verify WorkWaits coordinator matches a typed wait from a fresh manual tinstar.state.v1 observation.
+    // 5. Relay through the existing JetStream state relay path and verify WorkWaits matches on exact subject, revision, and freshness.
+    const relayConfigPath = join(root, 'manual-state-relay.json')
+    await writeFile(relayConfigPath, JSON.stringify({
+      name: 'manual-state-relay',
+      kind: 'state',
+      stream: 'TINSTAR_STATES',
+      server: 'nats://127.0.0.1:4222',
+      subjectPrefixes: ['tinstar.state.lab'],
+    }))
+    const relayConfig = await readRelayConfig(relayConfigPath)
+    const relayedFrames: Array<{ subject: string; frame: { event_id: string; revision: number; fresh_until: string; observed_at: string; state: Record<string, unknown> | null } }> = []
+    const relayJournal = new Journal(journalPath)
+    let relayCursor = relayJournal.registerRelay(relayConfig)
+    const drainRelay = async () => {
+      relayCursor = await publishPage(
+        relayJournal,
+        relayConfig,
+        { publish: async (subject: string, data: Uint8Array) => { relayedFrames.push({ subject, frame: JSON.parse(Buffer.from(data).toString('utf8')) }) } },
+        relayCursor,
+        new AbortController().signal,
+      )
+    }
+
     const leaseDir = join(root, 'leases')
     const leases = new CardLeases(leaseDir)
     let waitNow = Date.parse(inspected.stateObservation.observed_at)
@@ -360,43 +384,67 @@ describe('manual state MCP authorization, durability, correction, expiry, and CL
     }, () => waitNow)
     await waits.initialize()
 
-    // Revision 2 (returned: false) does not satisfy equals: true.
-    await waits.observe(topic, inspected.stateObservation)
-    await waits.reconcile()
-    expect(publishWake).not.toHaveBeenCalled()
+    try {
+      // Relay catches up to rev 2 (returned: false, latest live sequence on this topic); does not satisfy equals: true.
+      await drainRelay()
+      expect(relayedFrames).toHaveLength(1)
+      expect(relayedFrames[0]!.subject).toBe(topic)
+      expect(relayedFrames[0]!.frame.revision).toBe(2)
+      expect(relayedFrames[0]!.frame.fresh_until).toBe(mcpReceipt.fresh_until)
+      expect(await waits.observe(relayedFrames[0]!.subject, relayedFrames[0]!.frame)).toBe(true)
+      await waits.reconcile()
+      expect(publishWake).not.toHaveBeenCalled()
 
-    // Revision 3 via CLI (returned: true) satisfies the wait.
-    waitNow += 5_000
-    const rev3 = JSON.parse((await exec(process.execPath, [
-      eventsCli, '--db', journalPath, '--config', eventsConfigPath,
-      'publish-state', shortTopic, '--field', 'returned', '--value', 'true',
-      '--reason', 'Bench back on station', '--operation-id', 'parity-cli-3', '--ttl', '60',
-    ])).stdout)
-    const rev3Event = JSON.parse((await exec(process.execPath, [eventsCli, '--db', journalPath, 'inspect', rev3.event_id])).stdout)
-    waitNow = Date.parse(rev3Event.stateObservation.observed_at)
-    expect(await waits.observe(topic, rev3Event.stateObservation)).toBe(true)
-    await waits.reconcile()
-    expect(publishWake).toHaveBeenCalledTimes(1)
+      // Revision 3 via MCP (returned: true) -> state relay -> WorkWaits wakes.
+      advanceTime(5_000)
+      const rev3 = parse(await mateClient.callTool({
+        name: 'publish_state',
+        arguments: {
+          topic: shortTopic,
+          field: 'returned',
+          value: true,
+          reason: 'Bench back on station',
+          operation_id: 'parity-mcp-3',
+          ttl_seconds: 60,
+        },
+      }))
+      await drainRelay()
+      expect(relayedFrames).toHaveLength(2)
+      const latestFrame = relayedFrames[1]!
+      expect(latestFrame.subject).toBe(topic)
+      expect(latestFrame.frame).toMatchObject({
+        event_id: rev3.event_id,
+        revision: 3,
+        fresh_until: rev3.fresh_until,
+        state: { returned: true },
+      })
+      waitNow = Date.parse(latestFrame.frame.observed_at)
+      expect(await waits.observe(latestFrame.subject, latestFrame.frame)).toBe(true)
+      await waits.reconcile()
+      expect(publishWake).toHaveBeenCalledTimes(1)
 
-    // Once the validity window expires, a new wait generation does not wake until freshly republished.
-    waitNow += 60_000
-    const waitsAfterExpiry = new WorkWaits(leases, {
-      list: async () => ['jira:example.atlassian.net:10001:43'],
-      read: async () => ({
-        cardId: 'jira:example.atlassian.net:10001:43',
-        issueId: '43',
-        key: 'WORK-43',
-        generation: '1',
-        owner: 'Operator',
-        condition,
-      }),
-      route: async () => ({ mate: 'alpha', home: '/tmp/alpha', task: null, spawn: null }),
-      publish: publishWake,
-      receipt: async () => 'pending',
-      warn: vi.fn(),
-    }, () => waitNow)
-    await waitsAfterExpiry.initialize()
-    await waitsAfterExpiry.reconcile()
-    expect(publishWake).toHaveBeenCalledTimes(1)
+      // Once the validity window expires, a new wait generation does not wake until freshly republished.
+      waitNow += 60_000
+      const waitsAfterExpiry = new WorkWaits(leases, {
+        list: async () => ['jira:example.atlassian.net:10001:43'],
+        read: async () => ({
+          cardId: 'jira:example.atlassian.net:10001:43',
+          issueId: '43',
+          key: 'WORK-43',
+          generation: '1',
+          owner: 'Operator',
+          condition,
+        }),
+        route: async () => ({ mate: 'alpha', home: '/tmp/alpha', task: null, spawn: null }),
+        publish: publishWake,
+        receipt: async () => 'pending',
+        warn: vi.fn(),
+      }, () => waitNow)
+      await waitsAfterExpiry.initialize()
+      await waitsAfterExpiry.reconcile()
+      expect(publishWake).toHaveBeenCalledTimes(1)
+    } finally {
+      relayJournal.close()
+    }
   }, 20_000)
 })
