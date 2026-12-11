@@ -189,27 +189,33 @@ export class ReconciliationSources {
 
   get workWaitSettings() { return this.config.workWaits }
 
-  async workWakeRoute(wait: JiraEventWait): Promise<WorkWakeRoute | null | false> {
-    if (!this.config.workWaits) return null
-    const { ownerRouting, routes } = this.config.workWaits
-    if (isWorkflowWait(wait.condition.topic)) {
-      if (!ownerRouting) return null
-      const mate = ownerDestination(ownerRouting.owners, wait.owner)
-      if (mate === null) return false
-      if (mate === undefined) throw new Error('The workflow wait Owner has no configured route')
-      const route = routes.find(candidate => candidate.mate === mate)
-      if (!route) throw new Error('The workflow wait Owner route has no configured inbox')
-      return { ...route, task: null, spawn: null }
-    }
+  private ownerWakeRoute(wait: JiraEventWait): WorkWakeRoute | null | false {
+    const { ownerRouting, routes } = this.config.workWaits!
+    if (!ownerRouting) return null
+    const mate = ownerDestination(ownerRouting.owners, wait.owner)
+    if (mate === null) return false
+    if (mate === undefined) throw new Error('The work wait Owner has no configured route')
+    const route = routes.find(candidate => candidate.mate === mate)
+    if (!route) throw new Error('The work wait Owner route has no configured inbox')
+    return { ...route, task: null, spawn: null }
+  }
+
+  private async linkedWorkerWakeRoute(wait: JiraEventWait): Promise<WorkWakeRoute | null | 'ambiguous'> {
     if (!wait.owner) return null
+    const { ownerRouting, routes } = this.config.workWaits!
     const owners = this.fleet.filter(({ source }) => {
       const label = source.label?.trim()
       return label && authority(label).owner === wait.owner
     })
-    if (owners.length !== 1) return null
-    const source = owners[0]!
-    const route = routes.find(route => route.home === source.source.home)
-    if (!route) return null
+    if (owners.length > 1) return 'ambiguous'
+    let source = owners[0]
+    let route = source && routes.find(candidate => candidate.home === source!.source.home)
+    if (!source && ownerRouting) {
+      const mate = ownerDestination(ownerRouting.owners, wait.owner)
+      route = typeof mate === 'string' ? routes.find(candidate => candidate.mate === mate) : undefined
+      source = route ? this.fleet.find(candidate => candidate.source.home === route!.home) : undefined
+    }
+    if (!source || !route) return null
     const read = ageObservation(await source.observation.get())
     if (read?.status !== 'fresh' || read.coverage !== 'complete' || !read.data) {
       throw new Error('An approved work wake home has no fresh routing evidence')
@@ -231,7 +237,16 @@ export class ReconciliationSources {
       const dispatch = dispatchForTask(backlog)
       if (dispatch.status === 'card' && dispatch.cardId === wait.key) matched.push({ ...route, task: backlog.id, spawn: null })
     }
-    return matched.length === 1 ? matched[0]! : null
+    if (matched.length > 1) return 'ambiguous'
+    return matched[0] ?? null
+  }
+
+  async workWakeRoute(wait: JiraEventWait): Promise<WorkWakeRoute | null | false> {
+    if (!this.config.workWaits) return null
+    if (isWorkflowWait(wait.condition.topic)) return this.ownerWakeRoute(wait)
+    const linked = await this.linkedWorkerWakeRoute(wait)
+    if (linked === 'ambiguous') return null
+    return linked ?? this.ownerWakeRoute(wait)
   }
 
   async snapshot(force = false, scope: WorkScope = {}, background = false, includeNative = false) {

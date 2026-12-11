@@ -70,13 +70,17 @@ private `TINSTAR_CONFIG_HOME/config.json` alongside the
 absolute home path once. Each destination needs a working [Mate bridge](subscribers.md)
 with a durable named for its `mate` token.
 
-To deliver exact workflow completion waits directly to the card's Owner,
-set `TINSTAR_JIRA_OWNER_ROUTING_FILE` to the private configuration shared by
-the [signed Jira publisher](jetstream.md#direct-jira-owner-delivery).
-Every mapped inbox token needs an entry in `workWaits.routes`. Workflow
-wakes use the current card Owner even before a task is linked and regardless
-of `enabledHomes`. Owners mapped to `null` receive no workflow wake. Other
-waits still require the existing verified card and task link.
+To deliver exact workflow completion waits and unlinked `tinstar.state.*` waits
+directly to the card's Owner, set `TINSTAR_JIRA_OWNER_ROUTING_FILE` to the
+private configuration shared by the
+[signed Jira publisher](jetstream.md#direct-jira-owner-delivery).
+Every mapped inbox token needs an entry in `workWaits.routes`. Owner-routed
+wakes use the current card Owner regardless of `enabledHomes`. Owners mapped
+to `null` receive no wake. When an ordinary `tinstar.state.*` wait has a
+verified linked in-flight task on the Owner's home, it still delivers to that
+linked worker with its task and spawn generation; without
+`TINSTAR_JIRA_OWNER_ROUTING_FILE`, ordinary state waits still require the
+existing verified card and task link.
 
 ```json
 {
@@ -143,11 +147,35 @@ sqlite3 -readonly "$TINSTAR_CONFIG_HOME/card-leases.sqlite" \
 ```
 
 If delivery is pending, check the card's current condition and the publisher's
-freshness. For an Owner-routed wait, check the configured Owner and inbox.
-For a task-linked wait, the card Owner must resolve uniquely through the configured fleet labels using the
-[TSW owner convention](../src/coordinator/tswStatusEvents.ts). The snapshot for
-that configured home must be fresh and complete and contain one matching
-in-flight task with canonical card linkage.
+freshness. For an Owner-routed wait (either a workflow completion wait or an
+ordinary `tinstar.state.*` wait with no linked worker), check the card's
+current Owner against `TINSTAR_JIRA_OWNER_ROUTING_FILE`, the matching
+`workWaits.routes` entry, and the target Mate inbox durable:
+- `waiting` with `Waiting for a fresh matching state`: no fresh, non-null
+  `work_wait_states` observation strictly matches the requested `field` and
+  `equals` value (check `observed_at`, `fresh_until`, and `state` in
+  `work_wait_states`).
+- `waiting` with `Owner opts out of work wakes`: the card's current Owner is
+  mapped to `null` in the shared Owner map.
+- `pending` with `The work wait Owner has no configured route` or
+  `The work wait Owner route has no configured inbox`: the card's Owner is
+  blank or unmapped, or its mapped token is missing from `workWaits.routes`.
+- `pending` with `An approved work wake home has no fresh routing evidence`:
+  the Owner's home is configured in `fleet`, so a fresh complete snapshot is
+  required to confirm whether a task is linked before falling back to Owner
+  routing.
+- `pending` with `No current inbox route matches this card`:
+  `TINSTAR_JIRA_OWNER_ROUTING_FILE` is not configured, fleet labels are
+  ambiguous, or multiple in-flight tasks match the card.
+For a task-linked wait, the card Owner must resolve uniquely to a configured
+fleet home (through the configured fleet labels using the
+[TSW owner convention](../src/coordinator/tswStatusEvents.ts) or the shared
+Owner map's route home). The snapshot for that configured home must be fresh
+and complete and contain one matching in-flight task with canonical card
+linkage. If the card's Owner changes before the bridge reserves the inbox
+attempt, the superseded row becomes `obsolete` and the new wait generation
+delivers to the current Owner; duplicate matching observations keep one
+delivery for the generation.
 
 The `approved` column records the handoff: 0 means unverified, 2 means verified,
 and 1 means reserved for inbox delivery. The bridge saves its own attempt

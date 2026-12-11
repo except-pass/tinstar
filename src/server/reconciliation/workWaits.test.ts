@@ -125,11 +125,15 @@ describe('Jira work wait subscriptions', () => {
     const excluded = { ...jira('20'), owner: 'Individual', condition: dependency }
     const cleared = { ...jira('21'), owner: null, condition: dependency }
     const { waits, transport, current } = await fixture([first, second, failed, excluded, cleared], card => sources.workWakeRoute(card))
-    await expect(sources.workWakeRoute({ ...first, condition })).resolves.toBeNull()
+    const withoutOwnerRouting = new ReconciliationSources({ fleet: [], workWaits: { server: 'nats://127.0.0.1:4222', routes }, warnings: [] }, fetch, undefined, root)
+    await expect(withoutOwnerRouting.workWakeRoute({ ...first, condition })).resolves.toBeNull()
+    await expect(sources.workWakeRoute({ ...first, condition })).resolves.toEqual({ mate: 'alpha', home: join(root, 'alpha'), task: null, spawn: null })
     await expect(sources.workWakeRoute({ ...first, owner: 'Unmapped' })).rejects.toThrow('Owner has no configured route')
     await expect(sources.workWakeRoute(excluded)).resolves.toBe(false)
     for (const stateTopic of ['tinstar.state.release.example.prod', 'tinstar.state.deployment.example.prod.app']) {
-      await expect(sources.workWakeRoute({ ...first, condition: { ...dependency, topic: stateTopic } })).resolves.toBeNull()
+      await expect(sources.workWakeRoute({ ...first, condition: { ...dependency, topic: stateTopic } })).resolves.toEqual({
+        mate: 'alpha', home: join(root, 'alpha'), task: null, spawn: null,
+      })
     }
     const completion = { ...source(current.now, 1, { status: 'completed', conclusion: 'success' }), topic: workflowTopic }
     await waits.observe(workflowTopic, completion)
@@ -149,6 +153,131 @@ describe('Jira work wait subscriptions', () => {
     await waits.reconcile()
     await waits.reconcile()
     expect(transport.publish.mock.calls.map(([route]) => route.mate)).toEqual(['alpha', 'beta', 'beta'])
+  })
+
+  it('routes unlinked ordinary state waits by Owner while keeping task-linked waits on their worker', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'tinstar-state-owner-'))
+    dirs.push(root)
+    const alphaHome = join(root, 'alpha')
+    const betaHome = join(root, 'beta')
+    const alphaSnapshot = join(root, 'alpha.json')
+    const stateTopic = 'tinstar.state.lab.example-bench'
+    const benchCondition = { topic: stateTopic, field: 'ready', equals: true, reason: 'Check bench readiness' }
+    const unlinkedCard = { ...jira('31'), owner: 'Group A', condition: benchCondition }
+    const linkedCard = { ...jira('32'), owner: 'Group A', condition: benchCondition }
+    const optOutCard = { ...jira('33'), owner: 'Individual', condition: benchCondition }
+    const writeAlphaSnapshot = (generatedAt = Date.now()) => writeFileSync(alphaSnapshot, JSON.stringify({
+      schema: 'fm-fleet-snapshot.v1', fm_home: alphaHome, generated: new Date(generatedAt).toISOString(),
+      main_inventory: { valid: true },
+      tasks: [{ id: 'linked-task', spawn_gen: 's1.1' }],
+      backlog: { present: true, records: [{ id: 'linked-task', state: 'in_flight', body_lines: [`card: ${linkedCard.key}`] }] },
+    }))
+
+    const routes = [{ mate: 'alpha', home: alphaHome }, { mate: 'beta', home: betaHome }]
+    const workWaits = {
+      server: 'nats://127.0.0.1:4222', routes,
+      ownerRouting: { owners: { 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null }, enabledHomes: new Set<string>() },
+    }
+    const sources = new ReconciliationSources({
+      fleet: [{ home: alphaHome, label: 'alpha', snapshotFile: alphaSnapshot }], workWaits, warnings: [],
+    }, fetch, undefined, root)
+
+    const { waits, transport, current, statuses } = await fixture(
+      [unlinkedCard, linkedCard, optOutCard],
+      card => sources.workWakeRoute(card),
+    )
+    writeAlphaSnapshot()
+    const benchState = (at: number, revision: number, state: WaitState['state'] = { ready: true }): WaitState => ({
+      schema: 'tinstar.state.v1', kind: 'state', event_id: `bench:${at}:${revision}`, source_id: 'lab:bench',
+      topic: stateTopic, revision, observed_at: new Date(at).toISOString(),
+      fresh_until: new Date(at + 60_000).toISOString(), state,
+    })
+
+    // Unmatched values and stale observations never deliver.
+    await waits.observe(stateTopic, benchState(current.now, 1, { ready: false }))
+    await waits.reconcile()
+    expect(transport.publish).not.toHaveBeenCalled()
+
+    current.now += 1_000
+    await waits.observe(stateTopic, benchState(current.now, 2, { ready: 'true' }))
+    await waits.reconcile()
+    expect(transport.publish).not.toHaveBeenCalled()
+
+    current.now += 1_000
+    await waits.observe(stateTopic, benchState(current.now, 3, { ready: true }))
+    current.now += 60_000
+    await waits.reconcile()
+    expect(transport.publish).not.toHaveBeenCalled()
+
+    // Owner change before a matching state delivers only to the current Owner.
+    current.cards.set(unlinkedCard.cardId, { ...unlinkedCard, owner: 'Group B', generation: '9' })
+    await waits.observe(stateTopic, benchState(current.now, 4, { ready: true }))
+    await waits.reconcile()
+    expect(transport.publish.mock.calls.map(([bound, frame]) => [bound.mate, bound.task, bound.spawn, JSON.parse(frame.body.split('\n')[1]!).card]))
+      .toEqual([
+        ['beta', null, null, unlinkedCard.cardId],
+        ['alpha', 'linked-task', 's1.1', linkedCard.cardId],
+      ])
+    expect(statuses()).toEqual([
+      { status: 'queued', generation: '9' },
+      { status: 'queued', generation: '8' },
+      { status: 'waiting', generation: '8' },
+    ])
+
+    // Duplicate observations (identical event_id or repeated fresh match) deliver once.
+    const duplicate = benchState(current.now, 4, { ready: true })
+    expect(await waits.observe(stateTopic, duplicate)).toBe(false)
+    current.now += 1_000
+    await waits.observe(stateTopic, benchState(current.now, 5, { ready: true }))
+    await waits.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(2)
+
+    const [, unlinkedWake] = transport.publish.mock.calls[0]!
+    const [, linkedWake] = transport.publish.mock.calls[1]!
+    await expect(waits.verify(unlinkedWake.event_id, 'beta', unlinkedWake.route_key, false, defaultAttempt)).resolves.toEqual({ status: 'verified' })
+    const unlinkedReserved = await waits.verify(unlinkedWake.event_id, 'beta', unlinkedWake.route_key, true, defaultAttempt)
+    expect(unlinkedReserved.status).toBe('current')
+    expect(JSON.parse(unlinkedReserved.body!.split('\n')[1]!)).toMatchObject({ card: unlinkedCard.cardId, task: null, spawn: null })
+
+    await expect(waits.verify(linkedWake.event_id, 'alpha', linkedWake.route_key, false, defaultAttempt)).resolves.toEqual({ status: 'verified' })
+    const linkedReserved = await waits.verify(linkedWake.event_id, 'alpha', linkedWake.route_key, true, defaultAttempt)
+    expect(linkedReserved.status).toBe('current')
+    expect(JSON.parse(linkedReserved.body!.split('\n')[1]!)).toMatchObject({ card: linkedCard.cardId, task: 'linked-task', spawn: 's1.1' })
+
+    current.ack = true
+    await waits.reconcile()
+    expect(statuses()).toEqual([
+      { status: 'retired', generation: '9' },
+      { status: 'retired', generation: '8' },
+      { status: 'waiting', generation: '8' },
+    ])
+
+    // Owner changed after queue and before reservation invalidates the old Owner's wake and routes to the new Owner.
+    current.ack = false
+    const reassignCard = { ...jira('34'), owner: 'Group A', generation: '10', condition: benchCondition }
+    current.cards.set(reassignCard.cardId, reassignCard)
+    await waits.reconcile()
+    const [firstRoute, firstQueued] = transport.publish.mock.calls[2]!
+    expect(firstRoute.mate).toBe('alpha')
+    current.cards.set(reassignCard.cardId, { ...reassignCard, owner: 'Group B', generation: '11' })
+    await expect(waits.verify(firstQueued.event_id, 'alpha', firstQueued.route_key, false, defaultAttempt)).resolves.toEqual({ status: 'obsolete' })
+    await waits.reconcile()
+    const [reassignedRoute] = transport.publish.mock.calls[3]!
+    expect(reassignedRoute.mate).toBe('beta')
+
+    // Owner mapped to null delivers nothing even if it changes from a previously queued Owner.
+    current.cards.set(reassignCard.cardId, { ...reassignCard, owner: 'Individual', generation: '12' })
+    await waits.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(4)
+    await expect(sources.workWakeRoute(optOutCard)).resolves.toBe(false)
+
+    // Stale fleet evidence on a configured home holds routing instead of dropping task linkage.
+    writeAlphaSnapshot(Date.now() - 400_000)
+    const staleSources = new ReconciliationSources({
+      fleet: [{ home: alphaHome, label: 'alpha', snapshotFile: alphaSnapshot }], workWaits, warnings: [],
+    }, fetch, undefined, root)
+    await expect(staleSources.workWakeRoute({ ...jira('35'), owner: 'Group A', condition: benchCondition }))
+      .rejects.toThrow('no fresh routing evidence')
   })
 
   it('fans out already-satisfied waits and keeps one handoff per generation across restart', async () => {
