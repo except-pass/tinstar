@@ -97,6 +97,19 @@ describe('Jira work wait subscriptions', () => {
     const ambiguousFleet = [fleet[0]!, { ...fleet[1]!, label: 'Hilda' }]
     const ambiguous = new ReconciliationSources({ fleet: ambiguousFleet, workWaits, warnings: [] }, fetch, undefined, dir)
     await expect(ambiguous.workWakeRoute(owned)).resolves.toBeNull()
+
+    const ownerRouting = { owners: { Hulk: 'hilda' }, enabledHomes: new Set(['hilda']) }
+    const mappedWait = { ...card, owner: 'Hulk' }
+    const unroutedLabel = new ReconciliationSources({
+      fleet, workWaits: { ...workWaits, routes: [workWaits.routes[0]!], ownerRouting }, warnings: [],
+    }, fetch, undefined, dir)
+    await expect(unroutedLabel.workWakeRoute(mappedWait)).resolves.toEqual({
+      home, mate: 'hilda', task: 'linked', spawn: worker ? '1' : null,
+    })
+    const conflictingLabel = new ReconciliationSources({
+      fleet, workWaits: { ...workWaits, ownerRouting }, warnings: [],
+    }, fetch, undefined, dir)
+    await expect(conflictingLabel.workWakeRoute(mappedWait)).resolves.toBeNull()
   })
 
   it('accepts one typed equality in an Event blocker and leaves human-only waits to their owners', () => {

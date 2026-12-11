@@ -208,14 +208,15 @@ export class ReconciliationSources {
       return label && authority(label).owner === wait.owner
     })
     if (owners.length > 1) return 'ambiguous'
-    let source = owners[0]
-    let route = source && routes.find(candidate => candidate.home === source!.source.home)
-    if (!source && ownerRouting) {
-      const mate = ownerDestination(ownerRouting.owners, wait.owner)
-      route = typeof mate === 'string' ? routes.find(candidate => candidate.mate === mate) : undefined
-      source = route ? this.fleet.find(candidate => candidate.source.home === route!.home) : undefined
-    }
-    if (!source || !route) return null
+    const labelSource = owners[0]
+    const labelRoute = routes.find(candidate => candidate.home === labelSource?.source.home)
+    const mate = ownerRouting && ownerDestination(ownerRouting.owners, wait.owner)
+    const ownerRoute = routes.find(candidate => candidate.mate === mate)
+    if (labelRoute && ownerRoute && labelRoute.home !== ownerRoute.home) return 'ambiguous'
+    const route = labelRoute ?? ownerRoute
+    if (!route) return null
+    const source = labelRoute ? labelSource : this.fleet.find(candidate => candidate.source.home === route.home)
+    if (!source) return null
     const read = ageObservation(await source.observation.get())
     if (read?.status !== 'fresh' || read.coverage !== 'complete' || !read.data) {
       throw new Error('An approved work wake home has no fresh routing evidence')

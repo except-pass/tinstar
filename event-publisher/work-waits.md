@@ -166,7 +166,8 @@ current Owner against `TINSTAR_JIRA_OWNER_ROUTING_FILE`, the matching
   routing.
 - `pending` with `No current inbox route matches this card`:
   `TINSTAR_JIRA_OWNER_ROUTING_FILE` is not configured, fleet labels are
-  ambiguous, or multiple in-flight tasks match the card.
+  ambiguous, the routed fleet label and Owner map point to different homes,
+  or multiple in-flight tasks match the card.
 For a task-linked wait, the card Owner must resolve uniquely to a configured
 fleet home (through the configured fleet labels using the
 [TSW owner convention](../src/coordinator/tswStatusEvents.ts) or the shared
