@@ -18,7 +18,6 @@ source exports and service credentials outside the checkout.
 | [Manual operator](#manual-operator-state) | On demand | Configured `tinstar.state.*` subject | One scalar field supplied at publication |
 
 Encoded IDs use base64url. Jira identity is `jira:ticket:<cloud-id>:<immutable-issue-id>`.
-Workflow deployment identity is `github:workflow:<owner/repo>:<path>:<branch>` with lowercase `owner/repo`.
 The First Mate worker identity includes home, task and spawn generation. Polls
 reaffirm known state with a limited lifetime. Failed, stale or conflicting reads
 produce unknown state or let the last observation expire. The work-wait coordinator
