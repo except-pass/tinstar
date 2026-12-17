@@ -224,9 +224,9 @@ export function matchesDependencyTarget(target, key) {
   return suffix === '' || !/^\d/.test(suffix)
 }
 
-function isSelfAuthoredComment(entry, ownerValue) {
+function isSelfAuthoredComment(entry, ownerValue, commentBody) {
   if (entry.event_type !== 'ticket.comment.created' || typeof ownerValue !== 'string' || !ownerValue.trim()) return false
-  const caller = auditCaller(entry.change?.after)
+  const caller = auditCaller(textOf(commentBody, () => {}) ?? entry.change?.after)
   return caller !== null && caller === ownerValue.trim()
 }
 
@@ -275,6 +275,10 @@ async function actorWaitingNotice(config, token, issue, body, items, ownerValue,
   if (blockerTarget === undefined && has(issue.fields, fields.blockerTarget)) {
     blockerTarget = fieldText(issue.fields[fields.blockerTarget], redact)
   }
+  if ((status !== undefined && status !== 'Waiting For') ||
+      (blockerType !== undefined && blockerType !== 'Actor') ||
+      (blockerTarget !== undefined && (typeof blockerTarget !== 'string' || !blockerTarget.trim()))) return { unmappedActors: 0 }
+
   let blockerCondition = conditionItem ? side(conditionItem, 'to', redact) : undefined
   if (blockerCondition === undefined && has(issue.fields, fields.blockerCondition)) {
     blockerCondition = fieldText(issue.fields[fields.blockerCondition], redact)
@@ -287,11 +291,11 @@ async function actorWaitingNotice(config, token, issue, body, items, ownerValue,
       console.error('Jira Actor wait lookup unavailable; continuing without Actor notice')
       return { unmappedActors: 0 }
     }
-    status ??= read.status
-    blockerType ??= read.blockerType
-    blockerTarget ??= read.blockerTarget === null ? null : fieldText(read.blockerTarget, redact)
-    blockerCondition ??= read.blockerCondition === null ? null : fieldText(read.blockerCondition, redact)
-    owner ??= read.owner
+    if (status === undefined) status = read.status
+    if (blockerType === undefined) blockerType = read.blockerType
+    if (blockerTarget === undefined) blockerTarget = fieldText(read.blockerTarget, redact)
+    if (blockerCondition === undefined) blockerCondition = fieldText(read.blockerCondition, redact)
+    if (owner === undefined) owner = read.owner
   }
 
   if (status !== 'Waiting For' || blockerType !== 'Actor' || typeof blockerTarget !== 'string' || !blockerTarget.trim()) {
@@ -366,7 +370,7 @@ async function journalOwnerRoute(config, token, issue, body, deliveryId, observe
   let unrouted = 0
   const routedEvents = events.map(entry => {
     if (!routable(entry)) return entry
-    const selfComment = isSelfAuthoredComment(entry, ownerValue)
+    const selfComment = isSelfAuthoredComment(entry, ownerValue, body.comment?.body)
     if (selfComment && config.suppressSelfComments) return entry
     const { route, unrouted: entryUnrouted } = resolveOwnerRoute(config.ownerRouting, typeof ownerValue === 'string' ? ownerValue : null)
     if (entryUnrouted) unrouted += 1
@@ -393,8 +397,8 @@ async function journalOwnerRoute(config, token, issue, body, deliveryId, observe
       const waiting = await jiraWaitingDependencies(config, token, issue.key, issue.id)
       for (const card of waiting) {
         const { route, unrouted: cardUnrouted } = resolveOwnerRoute(config.ownerRouting, card.owner)
-        if (route === false || route === undefined) continue
         if (cardUnrouted) unrouted += 1
+        if (typeof route !== 'string') continue
         routedEvents.push({
           schema: 'event-publisher.event.v1',
           event_type: 'ticket.dependency.changed',

@@ -42,8 +42,10 @@ must match an inbox token in `owners`: when set, a non-blank Owner absent from
 `owners` still increments `unrouted` in `events sources` and routes to
 `defaultHome` when that home is in `enabledHomes`, while blank Owners keep
 routing to no home. Optional `actors` maps normalized Actor blocker targets
-(lowercased, with spaces, hyphens, and underscores removed, and any leading
-`mate:` or `firstmate` prefix stripped) to inbox tokens. When a ticket enters
+to inbox tokens present in `owners`. Matching ignores case, spaces, hyphens,
+and underscores. It strips a leading `mate:` or a `firstmate` prefix separated
+from the target by a colon, space, hyphen, or underscore. `First Mate` alone
+matches `Firstmate`. When a ticket enters
 `Waiting For` with an `Actor` blocker or changes its `Actor` target while in
 `Waiting For`, the publisher journals `ticket.actor.waiting` to the mapped
 home when enabled with `<card> (<Owner>) is waiting on you: <Unblocks When>`,

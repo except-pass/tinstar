@@ -746,6 +746,10 @@ test('owner routing supports defaultHome, actor normalization, and config valida
   equal(normalizeActorTarget('firstmate:team-a'), 'teama')
   equal(normalizeActorTarget('Firstmate-team_a'), 'teama')
   equal(normalizeActorTarget('main-firstmate'), 'mainfirstmate')
+  equal(normalizeActorTarget('Firstmate'), 'firstmate')
+  equal(normalizeActorTarget('First Mate'), 'firstmate')
+  equal(normalizeActorTarget('firstmate:'), '')
+  equal(normalizeActorTarget('mate:'), '')
   equal(normalizeActorTarget(null), '')
 
   await writeFile(path, JSON.stringify({
@@ -771,6 +775,13 @@ test('owner routing supports defaultHome, actor normalization, and config valida
 
   await writeFile(path, JSON.stringify({
     owners: { 'Duty Desk': 'main', 'Individual': null },
+    enabledHomes: ['main'],
+    actors: { alpha: 'alpha' },
+  }))
+  throws(() => loadOwnerRouting(path), /inbox tokens present in the Owner map/)
+
+  await writeFile(path, JSON.stringify({
+    owners: { 'Duty Desk': 'main', 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null },
     enabledHomes: ['main'],
     actors: { 'mate:alpha': 'alpha', 'firstmate-alpha': 'beta' },
   }))
@@ -866,6 +877,8 @@ globalThis.fetch = async (url, options = {}) => {
           { id: '98767', key: 'WORK-3', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group B' }, ${jira.fields.blockerTarget}: 'WORK-1-deploy-proof' } },
           { id: '98768', key: 'WORK-10', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerTarget}: 'WORK-10-extra' } },
           { id: '98769', key: 'WORK-4', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Individual' }, ${jira.fields.blockerTarget}: 'WORK-1' } },
+          { id: '98770', key: 'WORK-5', fields: { project: { id: '12345' }, ${jira.fields.owner}: null, ${jira.fields.blockerTarget}: 'WORK-1' } },
+          { id: '98771', key: 'WORK-6', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Unknown Team' }, ${jira.fields.blockerTarget}: 'WORK-1' } },
           { id: '98765', key: 'WORK-1', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerTarget}: 'WORK-1' } },
         ],
       })
@@ -880,6 +893,7 @@ globalThis.fetch = async (url, options = {}) => {
   t.after(() => new Promise(resolve => modeServer.close(resolve)))
   await writeFile(routingPath, JSON.stringify({
     owners: { 'Duty Desk': 'main', 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null },
+    defaultHome: 'main',
     enabledHomes: ['alpha', 'beta'],
   }))
   await writeFile(configPath, JSON.stringify({ jira }))
@@ -917,6 +931,7 @@ globalThis.fetch = async (url, options = {}) => {
   try {
     const events = journal.events()
     equal(events.length, 5)
+    equal(journal.sources()[0].counts.unrouted, 2)
     deepEqual(events.map(e => [e.event_type, e.evidence.source_reference.issue_key, e.jiraOwnerRoute]), [
       ['ticket.status.changed', 'WORK-1', 'alpha'],
       ['ticket.dependency.changed', 'WORK-2', 'alpha'],
@@ -946,9 +961,21 @@ test('actor waiting notices notify mapped homes on Waiting For entry or target c
   const dbPath = join(dir, 'journal.sqlite')
   const routingPath = join(dir, 'owner-routing.json')
   const preload = await isolatedListener(dir)
+  await writeFile(preload, `
+globalThis.fetch = async () => {
+  console.error('Actor fixture read')
+  return Response.json({
+    id: '98765', key: 'WORK-1', fields: {
+      project: { id: '12345' }, status: { name: 'Waiting For' },
+      ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerType}: { value: 'Actor' },
+      ${jira.fields.blockerTarget}: 'alpha', ${jira.fields.blockerCondition}: 'Stale condition',
+    },
+  })
+}
+`, { flag: 'a' })
   await writeFile(routingPath, JSON.stringify({
     owners: { 'Duty Desk': 'main', 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null },
-    actors: { alpha: 'alpha', beta: 'beta', externalagent: 'main' },
+    actors: { alpha: 'alpha', beta: 'beta', Firstmate: 'main' },
     enabledHomes: ['alpha', 'beta', 'main'],
   }))
   await writeFile(configPath, JSON.stringify({ jira: { ...jira, dependencyNotices: false } }))
@@ -973,7 +1000,7 @@ test('actor waiting notices notify mapped homes on Waiting For entry or target c
   })
   // 1. Staged write before Waiting For: must not notify yet.
   equal((await post('staged-fields', webhookEvent('jira:issue_updated', {
-    issue: waitingIssue('In Progress', 'Group A', 'Actor', 'Firstmate-beta', 'Verify staging build'),
+    issue: waitingIssue('In Progress', 'Group A', 'Actor', 'Firstmate-beta', undefined),
     changelog: { id: '7301', items: [
       { fieldId: jira.fields.blockerType, fromString: null, toString: 'Actor' },
       { fieldId: jira.fields.blockerTarget, fromString: null, toString: 'Firstmate-beta' },
@@ -991,7 +1018,7 @@ test('actor waiting notices notify mapped homes on Waiting For entry or target c
   }), { url })).status, 204)
   // 4. Event blocker in Waiting For -> no actor notice, not counted as unmapped actor.
   equal((await post('event-blocker', webhookEvent('jira:issue_updated', {
-    issue: waitingIssue('Waiting For', 'Group A', 'Event', 'WORK-9', 'Wait for dependency'),
+    issue: waitingIssue('Waiting For', 'Group A', 'Event', 'WORK-9', undefined),
     changelog: { id: '7304', items: [
       { fieldId: jira.fields.blockerType, fromString: 'Actor', toString: 'Event' },
       { fieldId: jira.fields.blockerTarget, fromString: 'mate:alpha', toString: 'WORK-9' },
@@ -1003,12 +1030,26 @@ test('actor waiting notices notify mapped homes on Waiting For entry or target c
     changelog: { id: '7305', items: [{ fieldId: jira.fields.blockerType, fromString: 'Event', toString: 'Actor' },
       { fieldId: jira.fields.blockerTarget, fromString: 'WORK-9', toString: 'Outside Partner' }] },
   }), { url })).status, 204)
+  for (const [fieldId, previous] of [[jira.fields.blockerTarget, 'alpha'], [jira.fields.blockerType, 'Actor']]) {
+    equal((await post(`clear-${fieldId}`, webhookEvent('jira:issue_updated', {
+      issue: waitingIssue('Waiting For', 'Group A', 'Actor', 'alpha', undefined),
+      changelog: { id: fieldId.slice(-5), items: [{ fieldId, fromString: previous, toString: null }] },
+    }), { url })).status, 204)
+  }
+  equal((await post('partial-wait', webhookEvent('jira:issue_updated', {
+    issue: waitingIssue('Waiting For', null, undefined, 'First Mate', null),
+    changelog: { id: '7306', items: [{ fieldId: jira.fields.blockerTarget, fromString: 'alpha', toString: 'First Mate' }] },
+  }), { url })).status, 204)
   await publisher.stop()
+  equal(publisher.logs.stderr.match(/Actor fixture read/g)?.length, 1)
 
   const journal = new Journal(dbPath)
   try {
     const actorEvents = journal.events().filter(e => e.event_type === 'ticket.actor.waiting')
-    equal(actorEvents.length, 2)
+    equal(actorEvents.length, 3)
+    equal(actorEvents[2].jiraOwnerRoute, 'main')
+    equal(actorEvents[2].change.owner, undefined)
+    equal(actorEvents[2].change.unblocks_when, undefined)
     equal(actorEvents[0].jiraOwnerRoute, 'beta')
     equal(actorEvents[1].jiraOwnerRoute, 'alpha')
     equal(journal.sources()[0].counts.unmapped_actors, 1)
@@ -1051,7 +1092,7 @@ test('suppressSelfComments skips self-echo comments while Waiting For highlights
     comment: { id, author: { accountId: '123:service' }, body: text },
   }), { url })
 
-  equal((await commentPost('self-end', '8101', 'Waiting For', 'Check-in note\n\nRecorded via Tin Star (Group A)')).status, 204)
+  equal((await commentPost('self-end', '8101', 'Waiting For', 'x'.repeat(4200) + '\n\nRecorded via Tin Star (Group A)')).status, 204)
   equal((await commentPost('self-start', '8102', 'In Progress', 'Submit for Review via Tin Star (Group A)\nPR: https://example.invalid/1')).status, 204)
   equal((await commentPost('other-waiting', '8103', 'Waiting For', 'Receipt ready\n\nRecorded via Tin Star (Group B)')).status, 204)
   equal((await commentPost('other-active', '8104', 'In Progress', 'Human comment')).status, 204)
@@ -1077,6 +1118,7 @@ test('suppressSelfComments skips self-echo comments while Waiting For highlights
     const events = journal.events()
     equal(events.length, 6)
     equal(events[0].jiraOwnerRoute, undefined)
+    equal(events[0].change.after, 'x'.repeat(4096) + '…')
     equal(events[1].jiraOwnerRoute, undefined)
     equal(events[2].jiraOwnerRoute, 'alpha')
     equal(events[3].jiraOwnerRoute, 'alpha')

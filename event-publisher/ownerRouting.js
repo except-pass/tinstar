@@ -17,8 +17,9 @@ export class OwnerRoutingConfigurationError extends Error {}
 /** @param {unknown} target */
 export function normalizeActorTarget(target) {
   if (typeof target !== 'string') return ''
-  const compact = target.trim().toLowerCase().replace(/[\s_-]+/g, '')
-  return compact.replace(/^(?:mate:|firstmate:?)/, '')
+  return target.trim().toLowerCase()
+    .replace(/^(?:mate\s*:|first[\s_-]*mate[:\s_-]+)/, '')
+    .replace(/[\s_-]+/g, '')
 }
 
 export function loadOwnerRouting(path = process.env.TINSTAR_JIRA_OWNER_ROUTING_FILE) {
@@ -52,14 +53,14 @@ export function loadOwnerRouting(path = process.env.TINSTAR_JIRA_OWNER_ROUTING_F
   let actorMap
   if (actors !== undefined) {
     if (!actors || typeof actors !== 'object' || Array.isArray(actors)) {
-      throw new OwnerRoutingConfigurationError('actors must map Actor targets to inbox tokens')
+      throw new OwnerRoutingConfigurationError('actors must map Actor targets to inbox tokens present in the Owner map')
     }
     actorMap = Object.create(null)
     for (const [rawTarget, mate] of Object.entries(actors)) {
       const normalized = normalizeActorTarget(rawTarget)
       if (!rawTarget || rawTarget !== rawTarget.trim() || !normalized ||
-          typeof mate !== 'string' || !mateToken.test(mate)) {
-        throw new OwnerRoutingConfigurationError('actors must map Actor targets to inbox tokens')
+          typeof mate !== 'string' || !destinations.includes(mate)) {
+        throw new OwnerRoutingConfigurationError('actors must map Actor targets to inbox tokens present in the Owner map')
       }
       if (Object.hasOwn(actorMap, normalized) && actorMap[normalized] !== mate) {
         throw new OwnerRoutingConfigurationError('actors entries that normalize to the same target must agree')
