@@ -509,7 +509,7 @@ def _parse_event_publisher_sources(src_out: str, prefix: str) -> tuple[list[str]
     """Parse status words and transport/receiver liveness ages from `events sources`."""
     bad: list[str] = []
     liveness_ages: list[float] = []
-    age_pat = re.compile(r"last (attempt|accepted observation) (\d+(?:\.\d+)?(?:ms|s|m|h|d))\b", re.I)
+    age_pat = re.compile(r"last (attempt|accepted observation|broker ack) (\d+(?:\.\d+)?(?:ms|s|m|h|d))\b", re.I)
     for raw_line in src_out.splitlines():
         line = raw_line.strip()
         if not line.startswith(prefix):
@@ -528,7 +528,8 @@ def _parse_event_publisher_sources(src_out: str, prefix: str) -> tuple[list[str]
         if source.startswith("jira:") and "last signed delivery" in details and "[live]" not in status:
             continue
         ages = [age for field in details.split(" · ")
-                if (match := age_pat.fullmatch(field)) and (match.group(1).lower() == "attempt" or "[live]" in status)
+                if (match := age_pat.fullmatch(field))
+                and (match.group(1).lower() in ("attempt", "broker ack") or "[live]" in status)
                 and (age := parse_relative_age(match.group(2))) is not None]
         if ages:
             liveness_ages.append(min(ages))

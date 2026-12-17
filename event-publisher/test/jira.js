@@ -799,6 +799,14 @@ test('owner routing supports defaultHome, actor normalization, and config valida
   equal(matchesDependencyTarget('WORK-1', 'WORK-1'), true)
   equal(matchesDependencyTarget('WORK-1-deploy-proof', 'WORK-1'), true)
   equal(matchesDependencyTarget('WORK-10', 'WORK-1'), false)
+  equal(matchesDependencyTarget('KEY-1', 'KEY-1'), true)
+  equal(matchesDependencyTarget('KEY-10', 'KEY-1'), false)
+  equal(matchesDependencyTarget('https://example.atlassian.net/browse/KEY-1', 'KEY-1'), true)
+  equal(matchesDependencyTarget('https://example.atlassian.net/browse/KEY-1?focusedCommentId=42', 'KEY-1'), true)
+  equal(matchesDependencyTarget('https://example.atlassian.net/browse/KEY-1#comment-42', 'KEY-1'), true)
+  equal(matchesDependencyTarget('https://example.atlassian.net/browse/KEY-10', 'KEY-1'), false)
+  equal(matchesDependencyTarget('https://example.atlassian.net/browse/KEY-10?x=1', 'KEY-1'), false)
+  equal(matchesDependencyTarget('https://example.atlassian.net/browse/OTHERKEY-1', 'KEY-1'), false)
 })
 
 test('defaultHome routes unmapped non-blank Owners while preserving unrouted count, explicit null, and blank behavior', async t => {
@@ -876,6 +884,8 @@ globalThis.fetch = async (url, options = {}) => {
           { id: '98766', key: 'WORK-2', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerTarget}: 'WORK-1' } },
           { id: '98767', key: 'WORK-3', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group B' }, ${jira.fields.blockerTarget}: 'WORK-1-deploy-proof' } },
           { id: '98768', key: 'WORK-10', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerTarget}: 'WORK-10-extra' } },
+          { id: '98772', key: 'WORK-7', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group B' }, ${jira.fields.blockerTarget}: 'https://example.atlassian.net/browse/WORK-1?focusedCommentId=123' } },
+          { id: '98773', key: 'WORK-8', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerTarget}: 'https://example.atlassian.net/browse/WORK-10' } },
           { id: '98769', key: 'WORK-4', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Individual' }, ${jira.fields.blockerTarget}: 'WORK-1' } },
           { id: '98770', key: 'WORK-5', fields: { project: { id: '12345' }, ${jira.fields.owner}: null, ${jira.fields.blockerTarget}: 'WORK-1' } },
           { id: '98771', key: 'WORK-6', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Unknown Team' }, ${jira.fields.blockerTarget}: 'WORK-1' } },
@@ -930,12 +940,13 @@ globalThis.fetch = async (url, options = {}) => {
   const journal = new Journal(dbPath)
   try {
     const events = journal.events()
-    equal(events.length, 5)
+    equal(events.length, 6)
     equal(journal.sources()[0].counts.unrouted, 2)
     deepEqual(events.map(e => [e.event_type, e.evidence.source_reference.issue_key, e.jiraOwnerRoute]), [
       ['ticket.status.changed', 'WORK-1', 'alpha'],
       ['ticket.dependency.changed', 'WORK-2', 'alpha'],
       ['ticket.dependency.changed', 'WORK-3', 'beta'],
+      ['ticket.dependency.changed', 'WORK-7', 'beta'],
       ['ticket.status.changed', 'WORK-1', 'alpha'],
       ['ticket.status.changed', 'WORK-1', 'alpha'],
     ])

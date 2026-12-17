@@ -212,16 +212,26 @@ export function auditCaller(commentText) {
 }
 
 /**
- * Match a Waiting For blocker target that starts with the changed ticket's key.
+ * Match a Waiting For blocker target that names the changed ticket by key or Jira browse URL.
  * @param {unknown} target
  * @param {string} key
  */
 export function matchesDependencyTarget(target, key) {
-  if (typeof target !== 'string') return false
+  if (typeof target !== 'string' || typeof key !== 'string') return false
+  const normalizedKey = key.trim().toUpperCase()
+  if (!normalizedKey) return false
   const trimmed = target.trim()
-  if (trimmed.length < key.length || trimmed.slice(0, key.length).toUpperCase() !== key) return false
-  const suffix = trimmed.slice(key.length)
-  return suffix === '' || !/^\d/.test(suffix)
+  if (trimmed.length >= normalizedKey.length && trimmed.slice(0, normalizedKey.length).toUpperCase() === normalizedKey) {
+    const suffix = trimmed.slice(normalizedKey.length)
+    return suffix === '' || !/^\d/.test(suffix)
+  }
+  try {
+    const url = new URL(trimmed)
+    return (url.protocol === 'http:' || url.protocol === 'https:') &&
+      url.pathname.toUpperCase().endsWith(`/BROWSE/${normalizedKey}`)
+  } catch {
+    return false
+  }
 }
 
 function isSelfAuthoredComment(entry, ownerValue, commentBody) {

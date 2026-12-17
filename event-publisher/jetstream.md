@@ -105,9 +105,10 @@ Restricted comments stay in the journal and are excluded from both outbound rela
 
 With dependency notices enabled, a status change triggers a search of other
 `Waiting For` tickets in the same project, even when the changed ticket has no
-Owner route. The trimmed blocker target must start with the changed key,
-ignoring case. A following digit rules out a match, so `WORK-1` does not match
-`WORK-10`. The publisher journals one `ticket.dependency.changed` notice per
+Owner route. The trimmed blocker target matches when it starts with the changed
+key (ignoring case, without a following digit so `WORK-1` does not match
+`WORK-10`) or is an HTTP/HTTPS URL whose path ends in `/browse/<key>`
+(optionally followed by a query or fragment). The publisher journals one `ticket.dependency.changed` notice per
 matching ticket with an enabled Owner route. For example, the notice reads
 `WORK-1, which WORK-2 waits on, moved to Done. Recheck WORK-2.`
 The publisher waits for the search before committing the delivery. If the
