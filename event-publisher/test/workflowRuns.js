@@ -317,3 +317,39 @@ test('latestOnBranch relays only the latest successful revision through the priv
     ok(!JSON.stringify(frame).toLowerCase().includes(secret))
   }
 })
+
+test('latestOnBranch publishes the newest successful rerun on page two across polls', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-deploy-pages-'))
+  const journal = new Journal(join(dir, 'journal.sqlite'))
+  t.after(async () => {
+    journal.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const workflow = { repository, path, latestOnBranch: 'trunk' }
+  journal.registerSources(workflowRunSources(workflow))
+  const runs = Array.from({ length: 100 }, (_, index) => ({
+    ...completed(101 - index, '2026-01-02T11:00:00Z'), head_branch: 'trunk',
+  }))
+  const rerun = { ...completed(1, '2026-01-02T11:59:00Z', 2), head_branch: 'trunk', head_sha: 'b'.repeat(40) }
+  runs.push(rerun)
+  let now = new Date('2026-01-02T12:00:00Z')
+  const reader = githubReader({ now: () => now, get: async (endpoint, ifNoneMatch) => {
+    const params = new URL(endpoint, 'https://example.test').searchParams
+    const page = Number(params.get('page') ?? 1)
+    const headers = new Map([['x-ratelimit-remaining', '4000'], ['etag', '"' + page + '"']])
+    if (ifNoneMatch === headers.get('etag')) return { status: 304, headers, body: '' }
+    const body = endpoint.endsWith('/1/attempts/1') ? completed(1, '2026-01-01T00:00:00Z') :
+      { total_count: runs.length, workflow_runs: runs.slice((page - 1) * 100, page * 100) }
+    return { status: 200, headers, body: JSON.stringify(body) }
+  } })
+  const observe = workflowRunObserver([workflow], reader, { now: () => now, activeWaits: async () => [] })
+  const signal = new AbortController().signal
+  const revisions = []
+  for (let poll = 0; poll < 2; poll++) {
+    equal(await observe(journal, signal), true)
+    const { source_id } = workflowDeploymentSource(workflow)
+    revisions.push(journal.providerEvidence(source_id, source_id).source_reference.head_sha)
+    now = new Date(now.getTime() + 60000)
+  }
+  deepEqual(revisions, [rerun.head_sha, rerun.head_sha])
+})

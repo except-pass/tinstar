@@ -119,7 +119,7 @@ function parseLatestBranchRun(body, repository, path, branch) {
     const candidate = { ...ref, conclusion: run.conclusion, headSha: run.head_sha }
     if (!latest || compareRuns(candidate, latest) > 0) latest = candidate
   }
-  return latest
+  return { latest, count: body.workflow_runs.length, total: body.total_count }
 }
 
 async function observeLatestOnBranch({ workflow, deployment, reader, journal, startedAt, now, signal }) {
@@ -129,10 +129,19 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
   let latest = null
   let reason = null
   try {
-    const response = await reader.sample(route, deployment.cache,
-      body => parseLatestBranchRun(body, repository, path, latestOnBranch), signal)
-    deployment.cache = response
-    latest = response.value
+    // Older runs can finish a rerun after every run on an earlier page.
+    for (let page = 1; ; page++) {
+      if (signal?.aborted) return false
+      const response = await reader.sample(`${route}&page=${page}`, deployment.cache[page - 1],
+        body => parseLatestBranchRun(body, repository, path, latestOnBranch), signal)
+      deployment.cache[page - 1] = response
+      const { latest: candidate, count, total } = response.value
+      if (candidate && (!latest || compareRuns(candidate, latest) > 0)) latest = candidate
+      if (count < pageSize || page * pageSize >= total) {
+        deployment.cache.length = page
+        break
+      }
+    }
   } catch (error) {
     reason = error instanceof GitHubReadError ? error.message : 'workflow run read unavailable'
   }
@@ -186,7 +195,7 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
     const deployment = workflow.latestOnBranch ? {
       source: workflowDeploymentSource(workflow),
       topic: workflowDeploymentTopic(workflow),
-      cache: undefined,
+      cache: [],
     } : null
     configured.set(source.source_id, { ...workflow, source, deployment })
     repositories.set(workflowToken(workflow.repository), workflow.repository)
