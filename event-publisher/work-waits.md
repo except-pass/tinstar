@@ -32,15 +32,12 @@ For an exact-release wait, the coordinator requires fresh state with
 40 to 64 characters that equals both the requested SHA and the state's
 `revision`.
 
-Run `events replay --source github --type workflow --json` privately on the
-publisher and copy the matching event's `stateObservation.topic`. For a
-branch deployment, match the local `evidence.source_reference` to the
-repository, workflow path and branch. Use the full commit SHA in the card.
-The coordinator lowercases and hashes it with SHA-256 to compare against
-the latest successful revision on `TINSTAR_WORKFLOW_STATES`. Later
-unsuccessful runs leave that revision unchanged.
+For either workflow wait, [find the exact topic in the publisher's private replay](state-publishers.md#find-a-workflow-topic).
+For a branch deployment, enter the full commit SHA in the card. The coordinator
+lowercases and hashes it with SHA-256 before comparing it with the latest
+successful revision. You can set this wait before you know the new run ID.
 
-For a deploy or release workflow run, use the exact topic on the published
+For a specific deploy or release attempt, use the exact topic on the published
 workflow state and a condition such as `{"field":"conclusion","equals":"success"}`.
 The topic identifies one repository, run ID, and attempt. This wait compares
 the native Actions result. Actual runtime deployment and exact release

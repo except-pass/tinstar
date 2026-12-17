@@ -250,11 +250,10 @@ releases. Both default to empty. Configure the Jira work fields and
 }
 ```
 
-Any exact workflow path matching `.github/workflows/<name>.yml` or `.yaml` in an
-approved repository is observed, including per-service workflows that call a
-reusable deploy workflow. Set the optional `latestOnBranch` flag (omitted by
-default) on a workflow entry to also publish one stable deployment state for
-that workflow's latest successful run on that branch. Duplicate entries for
+The publisher observes only the paths listed in `github.workflows`. For a
+service that calls a reusable deploy workflow, list the service's caller
+file (`.github/workflows/<name>.yml` or `.yaml`). Set `latestOnBranch` to
+the branch name to enable deployment tracking. Duplicate entries for
 the same repository and path must agree on the branch, including omission.
 
 Each tick starts with one Jira wait census, checks each distinct named
@@ -267,14 +266,17 @@ across restarts. A new sweep starts at page one and can traverse retained
 history again. A failed historical attempt stays pending and holds its run's
 later historical attempts while other runs and list pages can progress.
 
-With `latestOnBranch`, each poll reaffirms the most recent completed success
-by update time on `tinstar.coordinator.workflow.<repository-token>.<path-token>.<branch-token>`.
+With `latestOnBranch`, a separate scan reads all returned pages of successful
+runs on that branch. Each poll reaffirms the completed success with the latest
+update time, including reruns of older runs. The branch topic first appears
+once the publisher observes a success.
 Failed, cancelled, skipped and timed-out runs never advance the revision.
-Each token is a lowercase hexadecimal SHA-256 digest of the lowercase
+The repository, path and branch tokens in the [subject table](#state-publishers)
+are lowercase hexadecimal SHA-256 digests of the lowercase
 `owner/repository`, exact workflow path or exact branch name, respectively.
 The private relay sends only `revision` in the state, as the lowercase hex
-SHA-256 digest of the lowercase commit SHA. Use the original commit SHA
-in the card condition `{"field":"revision","equals":"<commit-sha>"}`.
+SHA-256 digest of the lowercase commit SHA. See [Jira work waits](work-waits.md)
+for the card condition.
 
 Provision a dedicated file-backed `TINSTAR_WORKFLOW_STATES` stream on
 `tinstar.coordinator.workflow.>`. Run a relay configured with
@@ -288,6 +290,8 @@ Both frame types omit repository names, workflow paths, branch names,
 plaintext commit SHAs and raw provider evidence.
 See the [work wait routing rules](work-waits.md#set-up-the-coordinator)
 for inbox delivery.
+
+### Find a workflow topic
 
 Use `events replay --source github --type workflow --json` on the publisher
 and copy `stateObservation.topic` from the matching workflow event. For a
