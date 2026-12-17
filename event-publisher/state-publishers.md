@@ -13,10 +13,12 @@ source exports and service credentials outside the checkout.
 | cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
 | Workflow run | 60 seconds after each pass | `tinstar.coordinator.workflow.<repository-token>.<run-id>.<attempt>` | `conclusion` |
+| Workflow deployment (`latestOnBranch`) | 60 seconds after each pass | `tinstar.state.deployment.workflow.<encoded-id>` | `conclusion`, `revision` (`head_sha`), `runId`, `attempt`, `completedAt` |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
 | [Manual operator](#manual-operator-state) | On demand | Configured `tinstar.state.*` subject | One scalar field supplied at publication |
 
 Encoded IDs use base64url. Jira identity is `jira:ticket:<cloud-id>:<immutable-issue-id>`.
+Workflow deployment identity is `github:workflow:<owner/repo>:<path>:<branch>` with lowercase `owner/repo`.
 The First Mate worker identity includes home, task and spawn generation. Polls
 reaffirm known state with a limited lifetime. Failed, stale or conflicting reads
 produce unknown state or let the last observation expire. The work-wait coordinator
@@ -242,11 +244,18 @@ releases. Both default to empty. Configure the Jira work fields and
   "github": {
     "workflowRepositories": ["example/application"],
     "workflows": [
-      { "repository": "example/application", "path": ".github/workflows/deploy.yml" }
+      { "repository": "example/application", "path": ".github/workflows/deploy.yml" },
+      { "repository": "example/application", "path": ".github/workflows/service-deploy.yml", "latestOnBranch": "main" }
     ]
   }
 }
 ```
+
+Any exact workflow path matching `.github/workflows/<name>.yml` or `.yaml` in an
+approved repository is observed, including per-service workflows that call a
+reusable deploy workflow. Set the optional `latestOnBranch` flag (omitted by
+default) on a workflow entry to also publish one stable deployment state for
+that workflow's latest completed run on that branch.
 
 Each tick starts with one Jira wait census, checks each distinct named
 attempt once, and dispatches it by the verified repository and workflow
@@ -257,6 +266,16 @@ page, the last completed scan watermark, and the outstanding attempt ranges
 across restarts. A new sweep starts at page one and can traverse retained
 history again. A failed historical attempt stays pending and holds its run's
 later historical attempts while other runs and list pages can progress.
+
+When `latestOnBranch` is set, the tick also reads the workflow's latest
+completed runs on that branch and publishes one `tinstar.state.v1` observation
+on `tinstar.state.deployment.workflow.<encoded-id>`, where `<encoded-id>` is
+the base64url encoding of `github:workflow:<owner/repo>:<path>:<branch>` with
+lowercase `owner/repo`. The state carries `conclusion`, `revision` (`head_sha`),
+`runId`, `attempt`, and `completedAt`, reaffirmed every poll so a Jira wait can
+match `revision` without knowing a run ID. That subject relays through a
+`"kind": "state"` relay (for example `subjectPrefixes: ["tinstar.state.deployment"]`)
+into `TINSTAR_STATES`, leaving exact-attempt workflow states unchanged.
 
 Provision a dedicated file-backed `TINSTAR_WORKFLOW_STATES` stream on
 `tinstar.coordinator.workflow.>`. Run a relay configured with
@@ -273,8 +292,9 @@ See the [work wait routing rules](work-waits.md#set-up-the-coordinator)
 for inbox delivery.
 
 Use `events replay --source github --type workflow --json` on the publisher
-to obtain the exact [wait topic](work-waits.md). Keep that journal and
-its replay output private.
+to obtain the exact [wait topic](work-waits.md) for exact-attempt waits, or
+`events replay --source github --type deployment --json` for `latestOnBranch`
+workflow deployment topics. Keep that journal and its replay output private.
 
 ## Manual operator state
 

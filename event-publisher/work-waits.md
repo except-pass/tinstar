@@ -21,6 +21,7 @@ boolean, finite number, or string without type coercion.
 | Guardian online | `tinstar.state.guardian.<canonical-device-id>` | `{"field":"online","equals":true}` |
 | Another Jira card Done | `tinstar.state.jira.ticket.<encoded-id>` | `{"field":"status","equals":"Done"}` |
 | A component deployed in PROD | `tinstar.state.deployment.cmsandbox.prod.<component>` | `{"field":"revision","equals":"<exact-runtime-revision>"}` |
+| Latest workflow run on a branch (e.g. `main`) | `tinstar.state.deployment.workflow.<encoded-id>` | `{"field":"revision","equals":"<commit-sha>"}` |
 | The latest published release at an exact SHA | `tinstar.state.release.cmsandbox.prod` | `{"field":"publishedRevision","equals":"<published-commit-sha>"}` |
 
 See [state publishers](state-publishers.md) for canonical topic identities,
