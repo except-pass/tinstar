@@ -219,3 +219,36 @@ test('fact relay publishes routed Jira facts once without jiraOwnerRoute while d
   equal(direct[0].payload.event_id, events[0].event_id)
   equal(direct[0].options.expect.streamName, ownerConfig.stream)
 })
+
+test('jira-owner relay selects by recorded route across dependency and actor notice event types', async t => {
+  const path = join(await tempDirectory(t), 'journal.sqlite')
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources([{ ...source, home_path: null }])
+  record(journal, 'dep', 'ticket.dependency.changed', {
+    jiraOwnerRoute: 'alpha',
+    evidence: { source_reference: { issue_id: '456', issue_key: 'WORK-2', dependency_issue_key: 'WORK-1' } },
+  })
+  record(journal, 'actor', 'ticket.actor.waiting', {
+    jiraOwnerRoute: 'alpha',
+    change: { field: 'blockerTarget', after: 'alpha', owner: 'Group A', unblocks_when: 'Check the build' },
+    evidence: { source_reference: { issue_id: '789', issue_key: 'WORK-3' } },
+  })
+  record(journal, 'other-mate', 'ticket.dependency.changed', { jiraOwnerRoute: 'beta' })
+
+  const factPublished = []
+  await publishPage(journal, config, {
+    publish: async (topic, bytes) => factPublished.push({ topic, payload: JSON.parse(bytes) }),
+  }, journal.registerRelay(config), signal)
+  equal(factPublished.length, 0)
+
+  const ownerConfig = { name: 'direct.alpha', kind: 'jira-owner', mate: 'alpha', stream: 'TEST_INBOX' }
+  const direct = []
+  await publishPage(journal, ownerConfig, {
+    publish: async (topic, bytes, options) => direct.push({ topic, payload: JSON.parse(bytes), options }),
+  }, journal.registerRelay(ownerConfig), signal)
+  deepEqual(direct.map(({ payload }) => [payload.event_type, payload.body.split('\n')[0]]), [
+    ['ticket.dependency.changed', 'WORK-1, which WORK-2 waits on, moved to Done. Recheck WORK-2.'],
+    ['ticket.actor.waiting', 'WORK-3 (Group A) is waiting on you: Check the build'],
+  ])
+})

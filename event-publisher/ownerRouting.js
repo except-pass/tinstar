@@ -16,6 +16,14 @@ export function workflowToken(value) {
 
 export class OwnerRoutingConfigurationError extends Error {}
 
+/** @param {unknown} target */
+export function normalizeActorTarget(target) {
+  if (typeof target !== 'string') return ''
+  return target.trim().toLowerCase()
+    .replace(/^(?:mate\s*:|first[\s_-]*mate[:\s_-]+)/, '')
+    .replace(/[\s_-]+/g, '')
+}
+
 export function loadOwnerRouting(path = process.env.TINSTAR_JIRA_OWNER_ROUTING_FILE) {
   if (path === undefined) return undefined
   let config
@@ -25,7 +33,7 @@ export function loadOwnerRouting(path = process.env.TINSTAR_JIRA_OWNER_ROUTING_F
   } catch {
     throw new OwnerRoutingConfigurationError('cannot read the private Jira Owner routing file at an absolute path')
   }
-  const { owners, enabledHomes } = config ?? {}
+  const { owners, enabledHomes, defaultHome, actors } = config ?? {}
   if (!owners || typeof owners !== 'object' || Array.isArray(owners) ||
       Object.entries(owners).some(([owner, mate]) => !owner || owner !== owner.trim() ||
         (mate !== null && (typeof mate !== 'string' || !mateToken.test(mate))))) {
@@ -40,11 +48,60 @@ export function loadOwnerRouting(path = process.env.TINSTAR_JIRA_OWNER_ROUTING_F
       enabledHomes.some(mate => typeof mate !== 'string' || !destinations.includes(mate))) {
     throw new OwnerRoutingConfigurationError('enabledHomes must list unique inbox tokens present in the Owner map')
   }
-  return { owners: /** @type {Record<string, string | null>} */ (owners), enabledHomes: new Set(/** @type {string[]} */ (enabledHomes)) }
+  if (defaultHome !== undefined && (typeof defaultHome !== 'string' || !destinations.includes(defaultHome))) {
+    throw new OwnerRoutingConfigurationError('defaultHome must be an inbox token present in the Owner map')
+  }
+  /** @type {Record<string, string> | undefined} */
+  let actorMap
+  if (actors !== undefined) {
+    if (!actors || typeof actors !== 'object' || Array.isArray(actors)) {
+      throw new OwnerRoutingConfigurationError('actors must map Actor targets to inbox tokens present in the Owner map')
+    }
+    actorMap = Object.create(null)
+    for (const [rawTarget, mate] of Object.entries(actors)) {
+      const normalized = normalizeActorTarget(rawTarget)
+      if (!rawTarget || rawTarget !== rawTarget.trim() || !normalized ||
+          typeof mate !== 'string' || !destinations.includes(mate)) {
+        throw new OwnerRoutingConfigurationError('actors must map Actor targets to inbox tokens present in the Owner map')
+      }
+      if (Object.hasOwn(actorMap, normalized) && actorMap[normalized] !== mate) {
+        throw new OwnerRoutingConfigurationError('actors entries that normalize to the same target must agree')
+      }
+      actorMap[normalized] = mate
+    }
+  }
+  return {
+    owners: /** @type {Record<string, string | null>} */ (owners),
+    enabledHomes: new Set(/** @type {string[]} */ (enabledHomes)),
+    ...(defaultHome === undefined ? {} : { defaultHome: /** @type {string} */ (defaultHome) }),
+    ...(actorMap === undefined ? {} : { actors: actorMap }),
+  }
 }
 
 /** @param {Record<string, string | null>} owners @param {string | null} owner */
 export function ownerDestination(owners, owner) {
   const value = owner?.trim()
   return value && Object.hasOwn(owners, value) ? owners[value] : undefined
+}
+
+/**
+ * Resolve an Owner value against the configured routing map and optional defaultHome fallback.
+ * @param {NonNullable<ReturnType<typeof loadOwnerRouting>>} ownerRouting
+ * @param {string | null | undefined} owner
+ */
+export function resolveOwnerRoute(ownerRouting, owner) {
+  const value = typeof owner === 'string' ? owner.trim() : ''
+  if (!value) return { route: /** @type {null} */ (null), unrouted: true }
+  const mate = ownerDestination(ownerRouting.owners, value)
+  if (mate === null) return { route: /** @type {false} */ (false), unrouted: false }
+  if (typeof mate === 'string') {
+    return { route: ownerRouting.enabledHomes.has(mate) ? mate : undefined, unrouted: false }
+  }
+  if (ownerRouting.defaultHome !== undefined) {
+    return {
+      route: ownerRouting.enabledHomes.has(ownerRouting.defaultHome) ? ownerRouting.defaultHome : undefined,
+      unrouted: true,
+    }
+  }
+  return { route: /** @type {null} */ (null), unrouted: true }
 }

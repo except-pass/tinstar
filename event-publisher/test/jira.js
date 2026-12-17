@@ -1,4 +1,4 @@
-import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict'
+import { deepEqual, equal, match, ok, rejects, throws } from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createHmac, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
@@ -15,6 +15,8 @@ import { fileURLToPath } from 'node:url'
 import { checkOwnerSubject, publishPage, readRelayConfig } from '../jetstream.js'
 import { JetStreamApiError, JetStreamApiCodes } from '@nats-io/jetstream'
 import { Journal } from '../journal.js'
+import { auditCaller, jiraConfig, jiraOwnerInbox, matchesDependencyTarget } from '../jira.js'
+import { loadOwnerRouting, normalizeActorTarget, resolveOwnerRoute } from '../ownerRouting.js'
 import { deliverMessage, deliveryRequestId } from '../subscriber.js'
 
 const cli = fileURLToPath(new URL('../events', import.meta.url))
@@ -732,4 +734,402 @@ test('the Owner relay requires a broker precondition rejection on its exact subj
     throw new JetStreamApiError({ err_code: JetStreamApiCodes.StreamWrongLastSequence, code: 400 })
   } })
   await rejects(checkOwnerSubject(config, { publish: async () => { throw new Error('permission denied') } }), /failed the JetStream publish check/)
+})
+
+test('owner routing supports defaultHome, actor normalization, and config validation', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'owner-routing-config-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'routes.json')
+
+  equal(normalizeActorTarget('Team A'), 'teama')
+  equal(normalizeActorTarget('mate:team-a'), 'teama')
+  equal(normalizeActorTarget('firstmate:team-a'), 'teama')
+  equal(normalizeActorTarget('Firstmate-team_a'), 'teama')
+  equal(normalizeActorTarget('main-firstmate'), 'mainfirstmate')
+  equal(normalizeActorTarget('Firstmate'), 'firstmate')
+  equal(normalizeActorTarget('First Mate'), 'firstmate')
+  equal(normalizeActorTarget('firstmate:'), '')
+  equal(normalizeActorTarget('mate:'), '')
+  equal(normalizeActorTarget(null), '')
+
+  await writeFile(path, JSON.stringify({
+    owners: { 'Duty Desk': 'main', 'Group A': 'alpha', 'Individual': null },
+    defaultHome: 'main',
+    actors: { 'mate:team-a': 'alpha', 'Team A': 'alpha', 'external_agent': 'main' },
+    enabledHomes: ['alpha', 'main'],
+  }))
+  const loaded = loadOwnerRouting(path)
+  equal(loaded.defaultHome, 'main')
+  deepEqual({ ...loaded.actors }, { teama: 'alpha', externalagent: 'main' })
+  deepEqual(resolveOwnerRoute(loaded, 'Unknown Team'), { route: 'main', unrouted: true })
+  deepEqual(resolveOwnerRoute(loaded, 'Individual'), { route: false, unrouted: false })
+  deepEqual(resolveOwnerRoute(loaded, '   '), { route: null, unrouted: true })
+  deepEqual(resolveOwnerRoute(loaded, 'Group A'), { route: 'alpha', unrouted: false })
+
+  await writeFile(path, JSON.stringify({
+    owners: { 'Duty Desk': 'main', 'Group A': 'alpha', 'Individual': null },
+    enabledHomes: ['alpha'],
+    defaultHome: 'missing',
+  }))
+  throws(() => loadOwnerRouting(path), /defaultHome must be an inbox token present in the Owner map/)
+
+  await writeFile(path, JSON.stringify({
+    owners: { 'Duty Desk': 'main', 'Individual': null },
+    enabledHomes: ['main'],
+    actors: { alpha: 'alpha' },
+  }))
+  throws(() => loadOwnerRouting(path), /inbox tokens present in the Owner map/)
+
+  await writeFile(path, JSON.stringify({
+    owners: { 'Duty Desk': 'main', 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null },
+    enabledHomes: ['main'],
+    actors: { 'mate:alpha': 'alpha', 'firstmate-alpha': 'beta' },
+  }))
+  throws(() => loadOwnerRouting(path), /normalize to the same target must agree/)
+
+  throws(() => jiraConfig({ ...jira, dependencyNotices: 'yes' }), /jira\.dependencyNotices must be true or false/)
+  throws(() => jiraConfig({ ...jira, suppressSelfComments: 'no' }), /jira\.suppressSelfComments must be true or false/)
+  equal(jiraConfig(jira).dependencyNotices, true)
+  equal(jiraConfig(jira).suppressSelfComments, true)
+  equal(jiraConfig({ ...jira, dependencyNotices: false, suppressSelfComments: false }).dependencyNotices, false)
+
+  equal(auditCaller('Looks good.\n\nRecorded via Tin Star (Group A)'), 'Group A')
+  equal(auditCaller('Submit for Review via Tin Star (Group A)\nEvidence: link'), 'Group A')
+  equal(auditCaller('> Quoted\n> Recorded via Tin Star (Group A)'), null)
+  equal(matchesDependencyTarget('WORK-1', 'WORK-1'), true)
+  equal(matchesDependencyTarget('WORK-1-deploy-proof', 'WORK-1'), true)
+  equal(matchesDependencyTarget('WORK-10', 'WORK-1'), false)
+})
+
+test('defaultHome routes unmapped non-blank Owners while preserving unrouted count, explicit null, and blank behavior', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'jira-default-home-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const configPath = join(dir, 'publisher.json')
+  const dbPath = join(dir, 'journal.sqlite')
+  const routingPath = join(dir, 'owner-routing.json')
+  const preload = await isolatedListener(dir)
+  await writeFile(routingPath, JSON.stringify({
+    owners: { 'Duty Desk': 'main', 'Group A': 'alpha', 'Individual': null },
+    defaultHome: 'main',
+    enabledHomes: ['alpha', 'main'],
+  }))
+  await writeFile(configPath, JSON.stringify({ jira: { ...jira, dependencyNotices: false } }))
+  const publisher = start(t, ['serve', '--config', configPath, '--db', dbPath], {
+    ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: 'synthetic-token',
+    TINSTAR_JIRA_OWNER_ROUTING_FILE: routingPath,
+    NODE_OPTIONS: `--import ${JSON.stringify(preload)}`,
+  })
+  const listening = /Jira webhook listening on (http:\/\/127\.0\.0\.1:\d+\/webhooks\/jira)\n/
+  await until(() => listening.test(publisher.logs.stderr), () => publisher.logs.stderr)
+  const url = publisher.logs.stderr.match(listening)[1]
+  const statusUpdate = (id, owner) => webhookEvent('jira:issue_updated', {
+    issue: { ...issue, fields: { ...issue.fields, [jira.fields.owner]: owner === null ? null : { value: owner } } },
+    changelog: { id, items: [{ fieldId: 'status', fromString: 'To Do', toString: 'Queued' }] },
+  })
+  for (const [delivery, owner] of [['unmapped', 'Unknown Team'], ['opt-out', 'Individual'], ['blank', '   ']]) {
+    equal((await post(delivery, statusUpdate(`710-${delivery}`, owner), { url })).status, 204)
+  }
+  await publisher.stop()
+
+  const journal = new Journal(dbPath)
+  try {
+    const events = journal.events()
+    equal(events.length, 3)
+    equal(events[0].jiraOwnerRoute, 'main')
+    equal(events[1].jiraOwnerRoute, false)
+    equal(events[2].jiraOwnerRoute, null)
+    equal(journal.sources()[0].counts.unrouted, 2)
+    const relayConfig = { name: 'direct.main', kind: 'jira-owner', mate: 'main', stream: 'EXAMPLE_INBOX' }
+    const sent = []
+    await publishPage(journal, relayConfig, {
+      publish: async (topic, bytes) => sent.push({ topic, frame: JSON.parse(bytes) }),
+    }, journal.registerRelay(relayConfig), new AbortController().signal)
+    equal(sent.length, 1)
+    equal(sent[0].topic, 'inbox.mate.main')
+    equal(sent[0].frame.event_id, events[0].event_id)
+  } finally {
+    journal.close()
+  }
+})
+
+test('dependency notices alert waiting Owners on status change and warn-and-continue on search failure', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'jira-dependency-notices-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const configPath = join(dir, 'publisher.json')
+  const dbPath = join(dir, 'journal.sqlite')
+  const routingPath = join(dir, 'owner-routing.json')
+  const preload = await isolatedListener(dir)
+  let searchMode = 'match'
+  await writeFile(preload, `
+let mode = 'match'
+const realFetch = globalThis.fetch
+globalThis.fetch = async (url, options = {}) => {
+  const target = new URL(String(url))
+  if (target.origin === 'https://api.atlassian.com' && target.pathname.endsWith('/rest/api/3/search/jql')) {
+    const body = JSON.parse(options.body)
+    if (body.jql.includes('status = "Waiting For"') && options.headers['X-Force-Accept-Language'] === 'true') {
+      const state = await realFetch('http://127.0.0.1:' + process.env.SEARCH_PORT + '/mode').then(r => r.text())
+      if (state === 'fail') return new Response(null, { status: 500 })
+      return Response.json({
+        isLast: true,
+        issues: [
+          { id: '98766', key: 'WORK-2', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerTarget}: 'WORK-1' } },
+          { id: '98767', key: 'WORK-3', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group B' }, ${jira.fields.blockerTarget}: 'WORK-1-deploy-proof' } },
+          { id: '98768', key: 'WORK-10', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerTarget}: 'WORK-10-extra' } },
+          { id: '98769', key: 'WORK-4', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Individual' }, ${jira.fields.blockerTarget}: 'WORK-1' } },
+          { id: '98770', key: 'WORK-5', fields: { project: { id: '12345' }, ${jira.fields.owner}: null, ${jira.fields.blockerTarget}: 'WORK-1' } },
+          { id: '98771', key: 'WORK-6', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Unknown Team' }, ${jira.fields.blockerTarget}: 'WORK-1' } },
+          { id: '98765', key: 'WORK-1', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerTarget}: 'WORK-1' } },
+        ],
+      })
+    }
+  }
+  return realFetch(url, options)
+}
+`, { flag: 'a' })
+  const modeServer = createServer((_req, res) => { res.end(searchMode) })
+  modeServer.listen(0, '127.0.0.1')
+  await once(modeServer, 'listening')
+  t.after(() => new Promise(resolve => modeServer.close(resolve)))
+  await writeFile(routingPath, JSON.stringify({
+    owners: { 'Duty Desk': 'main', 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null },
+    defaultHome: 'main',
+    enabledHomes: ['alpha', 'beta'],
+  }))
+  await writeFile(configPath, JSON.stringify({ jira }))
+  let publisher = start(t, ['serve', '--config', configPath, '--db', dbPath], {
+    ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: 'synthetic-token',
+    TINSTAR_JIRA_OWNER_ROUTING_FILE: routingPath, SEARCH_PORT: String(modeServer.address().port),
+    NODE_OPTIONS: `--import ${JSON.stringify(preload)}`,
+  })
+  const listening = /Jira webhook listening on (http:\/\/127\.0\.0\.1:\d+\/webhooks\/jira)\n/
+  await until(() => listening.test(publisher.logs.stderr), () => publisher.logs.stderr)
+  let url = publisher.logs.stderr.match(listening)[1]
+  const statusMove = (id, to) => webhookEvent('jira:issue_updated', {
+    issue: { ...issue, fields: { ...issue.fields, [jira.fields.owner]: { value: 'Group A' } } },
+    changelog: { id, items: [{ fieldId: 'status', fromString: 'In Progress', toString: to }] },
+  })
+  equal((await post('dep-move', statusMove('7201', 'Done'), { url })).status, 204)
+  searchMode = 'fail'
+  equal((await post('dep-search-fail', statusMove('7202', 'Ready for Review'), { url })).status, 204)
+  await publisher.stop()
+  match(publisher.logs.stderr, /Jira dependency notice lookup failed; continuing/)
+
+  await writeFile(configPath, JSON.stringify({ jira: { ...jira, dependencyNotices: false } }))
+  searchMode = 'match'
+  publisher = start(t, ['serve', '--config', configPath, '--db', dbPath], {
+    ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: 'synthetic-token',
+    TINSTAR_JIRA_OWNER_ROUTING_FILE: routingPath, SEARCH_PORT: String(modeServer.address().port),
+    NODE_OPTIONS: `--import ${JSON.stringify(preload)}`,
+  })
+  await until(() => listening.test(publisher.logs.stderr), () => publisher.logs.stderr)
+  url = publisher.logs.stderr.match(listening)[1]
+  equal((await post('dep-disabled', statusMove('7203', 'Canceled'), { url })).status, 204)
+  await publisher.stop()
+
+  const journal = new Journal(dbPath)
+  try {
+    const events = journal.events()
+    equal(events.length, 5)
+    equal(journal.sources()[0].counts.unrouted, 2)
+    deepEqual(events.map(e => [e.event_type, e.evidence.source_reference.issue_key, e.jiraOwnerRoute]), [
+      ['ticket.status.changed', 'WORK-1', 'alpha'],
+      ['ticket.dependency.changed', 'WORK-2', 'alpha'],
+      ['ticket.dependency.changed', 'WORK-3', 'beta'],
+      ['ticket.status.changed', 'WORK-1', 'alpha'],
+      ['ticket.status.changed', 'WORK-1', 'alpha'],
+    ])
+    const alphaNotes = []
+    const betaNotes = []
+    const signal = new AbortController().signal
+    const alphaCfg = { name: 'direct.alpha', kind: 'jira-owner', mate: 'alpha', stream: 'EXAMPLE_INBOX' }
+    const betaCfg = { name: 'direct.beta', kind: 'jira-owner', mate: 'beta', stream: 'EXAMPLE_INBOX' }
+    await publishPage(journal, alphaCfg, { publish: async (_t, b) => alphaNotes.push(JSON.parse(b)) }, journal.registerRelay(alphaCfg), signal)
+    await publishPage(journal, betaCfg, { publish: async (_t, b) => betaNotes.push(JSON.parse(b)) }, journal.registerRelay(betaCfg), signal)
+    equal(alphaNotes[1].body.split('\n')[0], 'WORK-1, which WORK-2 waits on, moved to Done. Recheck WORK-2.')
+    equal(betaNotes[0].body.split('\n')[0], 'WORK-1, which WORK-3 waits on, moved to Done. Recheck WORK-3.')
+    deepEqual(JSON.parse(betaNotes[0].body.split('\n')[1]).dependency_issue, 'WORK-1')
+  } finally {
+    journal.close()
+  }
+})
+
+test('actor waiting notices notify mapped homes on Waiting For entry or target change and count unmapped actors', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'jira-actor-notices-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const configPath = join(dir, 'publisher.json')
+  const dbPath = join(dir, 'journal.sqlite')
+  const routingPath = join(dir, 'owner-routing.json')
+  const preload = await isolatedListener(dir)
+  await writeFile(preload, `
+globalThis.fetch = async () => {
+  console.error('Actor fixture read')
+  return Response.json({
+    id: '98765', key: 'WORK-1', fields: {
+      project: { id: '12345' }, status: { name: 'Waiting For' },
+      ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerType}: { value: 'Actor' },
+      ${jira.fields.blockerTarget}: 'alpha', ${jira.fields.blockerCondition}: 'Stale condition',
+    },
+  })
+}
+`, { flag: 'a' })
+  await writeFile(routingPath, JSON.stringify({
+    owners: { 'Duty Desk': 'main', 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null },
+    actors: { alpha: 'alpha', beta: 'beta', Firstmate: 'main' },
+    enabledHomes: ['alpha', 'beta', 'main'],
+  }))
+  await writeFile(configPath, JSON.stringify({ jira: { ...jira, dependencyNotices: false } }))
+  const publisher = start(t, ['serve', '--config', configPath, '--db', dbPath], {
+    ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: 'synthetic-token',
+    TINSTAR_JIRA_OWNER_ROUTING_FILE: routingPath,
+    NODE_OPTIONS: `--import ${JSON.stringify(preload)}`,
+  })
+  const listening = /Jira webhook listening on (http:\/\/127\.0\.0\.1:\d+\/webhooks\/jira)\n/
+  await until(() => listening.test(publisher.logs.stderr), () => publisher.logs.stderr)
+  const url = publisher.logs.stderr.match(listening)[1]
+  const waitingIssue = (status, owner, type, target, condition) => ({
+    ...issue,
+    fields: {
+      ...issue.fields,
+      status: { name: status },
+      [jira.fields.owner]: owner === null ? null : { value: owner },
+      [jira.fields.blockerType]: type === null ? null : { value: type },
+      [jira.fields.blockerTarget]: target,
+      [jira.fields.blockerCondition]: condition,
+    },
+  })
+  // 1. Staged write before Waiting For: must not notify yet.
+  equal((await post('staged-fields', webhookEvent('jira:issue_updated', {
+    issue: waitingIssue('In Progress', 'Group A', 'Actor', 'Firstmate-beta', undefined),
+    changelog: { id: '7301', items: [
+      { fieldId: jira.fields.blockerType, fromString: null, toString: 'Actor' },
+      { fieldId: jira.fields.blockerTarget, fromString: null, toString: 'Firstmate-beta' },
+    ] },
+  }), { url })).status, 204)
+  // 2. Status moves to Waiting For -> notifies beta once.
+  equal((await post('enter-waiting', webhookEvent('jira:issue_updated', {
+    issue: waitingIssue('Waiting For', 'Group A', 'Actor', 'Firstmate-beta', 'Verify staging\nbuild'),
+    changelog: { id: '7302', items: [{ fieldId: 'status', fromString: 'In Progress', toString: 'Waiting For' }] },
+  }), { url })).status, 204)
+  // 3. Target changes while already in Waiting For (only blockerTarget in changelog) -> notifies alpha.
+  equal((await post('target-change', webhookEvent('jira:issue_updated', {
+    issue: waitingIssue('Waiting For', 'Group A', 'Actor', 'mate:alpha', 'Confirm API contract'),
+    changelog: { id: '7303', items: [{ fieldId: jira.fields.blockerTarget, fromString: 'Firstmate-beta', toString: 'mate:alpha' }] },
+  }), { url })).status, 204)
+  // 4. Event blocker in Waiting For -> no actor notice, not counted as unmapped actor.
+  equal((await post('event-blocker', webhookEvent('jira:issue_updated', {
+    issue: waitingIssue('Waiting For', 'Group A', 'Event', 'WORK-9', undefined),
+    changelog: { id: '7304', items: [
+      { fieldId: jira.fields.blockerType, fromString: 'Actor', toString: 'Event' },
+      { fieldId: jira.fields.blockerTarget, fromString: 'mate:alpha', toString: 'WORK-9' },
+    ] },
+  }), { url })).status, 204)
+  // 5. Unmapped Actor in Waiting For -> sends nothing, increments unmapped_actors.
+  equal((await post('unmapped-actor', webhookEvent('jira:issue_updated', {
+    issue: waitingIssue('Waiting For', 'Group A', 'Actor', 'Outside Partner', 'Awaiting reply'),
+    changelog: { id: '7305', items: [{ fieldId: jira.fields.blockerType, fromString: 'Event', toString: 'Actor' },
+      { fieldId: jira.fields.blockerTarget, fromString: 'WORK-9', toString: 'Outside Partner' }] },
+  }), { url })).status, 204)
+  for (const [fieldId, previous] of [[jira.fields.blockerTarget, 'alpha'], [jira.fields.blockerType, 'Actor']]) {
+    equal((await post(`clear-${fieldId}`, webhookEvent('jira:issue_updated', {
+      issue: waitingIssue('Waiting For', 'Group A', 'Actor', 'alpha', undefined),
+      changelog: { id: fieldId.slice(-5), items: [{ fieldId, fromString: previous, toString: null }] },
+    }), { url })).status, 204)
+  }
+  equal((await post('partial-wait', webhookEvent('jira:issue_updated', {
+    issue: waitingIssue('Waiting For', null, undefined, 'First Mate', null),
+    changelog: { id: '7306', items: [{ fieldId: jira.fields.blockerTarget, fromString: 'alpha', toString: 'First Mate' }] },
+  }), { url })).status, 204)
+  await publisher.stop()
+  equal(publisher.logs.stderr.match(/Actor fixture read/g)?.length, 1)
+
+  const journal = new Journal(dbPath)
+  try {
+    const actorEvents = journal.events().filter(e => e.event_type === 'ticket.actor.waiting')
+    equal(actorEvents.length, 3)
+    equal(actorEvents[2].jiraOwnerRoute, 'main')
+    equal(actorEvents[2].change.owner, undefined)
+    equal(actorEvents[2].change.unblocks_when, undefined)
+    equal(actorEvents[0].jiraOwnerRoute, 'beta')
+    equal(actorEvents[1].jiraOwnerRoute, 'alpha')
+    equal(journal.sources()[0].counts.unmapped_actors, 1)
+    equal(journal.sources()[0].health, 'ok')
+    equal(jiraOwnerInbox(actorEvents[0]).body.split('\n')[0], 'WORK-1 (Group A) is waiting on you: Verify staging build')
+    equal(jiraOwnerInbox(actorEvents[1]).body.split('\n')[0], 'WORK-1 (Group A) is waiting on you: Confirm API contract')
+    const { stdout: sourcesOut } = await exec(process.execPath, [cli, 'sources', '--db', dbPath])
+    match(sourcesOut, /unmapped_actors=1/)
+  } finally {
+    journal.close()
+  }
+})
+
+test('suppressSelfComments skips self-echo comments while Waiting For highlights external comments', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'jira-self-comments-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const configPath = join(dir, 'publisher.json')
+  const dbPath = join(dir, 'journal.sqlite')
+  const routingPath = join(dir, 'owner-routing.json')
+  const preload = await isolatedListener(dir)
+  await writeFile(routingPath, JSON.stringify({
+    owners: { 'Duty Desk': 'main', 'Group A': 'alpha', 'Individual': null },
+    enabledHomes: ['alpha'],
+  }))
+  await writeFile(configPath, JSON.stringify({ jira: { ...jira, dependencyNotices: false } }))
+  let publisher = start(t, ['serve', '--config', configPath, '--db', dbPath], {
+    ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: 'synthetic-token',
+    TINSTAR_JIRA_OWNER_ROUTING_FILE: routingPath,
+    NODE_OPTIONS: `--import ${JSON.stringify(preload)}`,
+  })
+  const listening = /Jira webhook listening on (http:\/\/127\.0\.0\.1:\d+\/webhooks\/jira)\n/
+  await until(() => listening.test(publisher.logs.stderr), () => publisher.logs.stderr)
+  let url = publisher.logs.stderr.match(listening)[1]
+  const issueIn = status => ({
+    ...issue,
+    fields: { ...issue.fields, status: { name: status }, [jira.fields.owner]: { value: 'Group A' } },
+  })
+  const commentPost = (delivery, id, status, text) => post(delivery, webhookEvent('comment_created', {
+    issue: issueIn(status),
+    comment: { id, author: { accountId: '123:service' }, body: text },
+  }), { url })
+
+  equal((await commentPost('self-end', '8101', 'Waiting For', 'x'.repeat(4200) + '\n\nRecorded via Tin Star (Group A)')).status, 204)
+  equal((await commentPost('self-start', '8102', 'In Progress', 'Submit for Review via Tin Star (Group A)\nPR: https://example.invalid/1')).status, 204)
+  equal((await commentPost('other-waiting', '8103', 'Waiting For', 'Receipt ready\n\nRecorded via Tin Star (Group B)')).status, 204)
+  equal((await commentPost('other-active', '8104', 'In Progress', 'Human comment')).status, 204)
+  equal((await post('status-self', webhookEvent('jira:issue_updated', {
+    issue: issueIn('In Progress'),
+    changelog: { id: '8105', items: [{ fieldId: 'status', fromString: 'Waiting For', toString: 'In Progress' }] },
+  }), { url })).status, 204)
+  await publisher.stop()
+
+  await writeFile(configPath, JSON.stringify({ jira: { ...jira, dependencyNotices: false, suppressSelfComments: false } }))
+  publisher = start(t, ['serve', '--config', configPath, '--db', dbPath], {
+    ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: 'synthetic-token',
+    TINSTAR_JIRA_OWNER_ROUTING_FILE: routingPath,
+    NODE_OPTIONS: `--import ${JSON.stringify(preload)}`,
+  })
+  await until(() => listening.test(publisher.logs.stderr), () => publisher.logs.stderr)
+  url = publisher.logs.stderr.match(listening)[1]
+  equal((await commentPost('self-allowed', '8106', 'Waiting For', 'Self note\n\nRecorded via Tin Star (Group A)')).status, 204)
+  await publisher.stop()
+
+  const journal = new Journal(dbPath)
+  try {
+    const events = journal.events()
+    equal(events.length, 6)
+    equal(events[0].jiraOwnerRoute, undefined)
+    equal(events[0].change.after, 'x'.repeat(4096) + '…')
+    equal(events[1].jiraOwnerRoute, undefined)
+    equal(events[2].jiraOwnerRoute, 'alpha')
+    equal(events[3].jiraOwnerRoute, 'alpha')
+    equal(events[4].jiraOwnerRoute, 'alpha')
+    equal(events[5].jiraOwnerRoute, 'alpha')
+    equal(journal.sources()[0].counts, null)
+
+    equal(jiraOwnerInbox(events[2]).body.split('\n')[0], 'Someone else commented on WORK-1, which is in Waiting For. This may be what it waits on.')
+    equal(jiraOwnerInbox(events[3]).body.split('\n')[0], 'Tin Star observed a Jira event. Check the card for current details.')
+    equal(jiraOwnerInbox(events[5]).body.split('\n')[0], 'Tin Star observed a Jira event. Check the card for current details.')
+  } finally {
+    journal.close()
+  }
 })

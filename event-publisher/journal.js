@@ -380,7 +380,7 @@ export class Journal {
     `).get(sourceId, deliveryId, native) !== undefined
   }
 
-  recordJiraDelivery(sourceId, deliveryId, { native, observedAt, events, reason }) {
+  recordJiraDelivery(sourceId, deliveryId, { native, observedAt, events, reason, unrouted: explicitUnrouted, unmappedActors = 0 }) {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       let unrouted = 0
@@ -402,13 +402,16 @@ export class Journal {
           const event_id = `event:${randomUUID()}`
           append.run(event_id, sourceId, entry.subject.type, entry.subject.id, JSON.stringify({ ...entry, event_id }))
         }
-        unrouted = events.filter(entry => entry.jiraOwnerRoute === null).length
+        unrouted = explicitUnrouted ?? events.filter(entry => entry.jiraOwnerRoute === null).length
+        const existingCounts = this.db.prepare('SELECT counts FROM sources WHERE source_id = ?').get(sourceId)?.counts
+        const counts = existingCounts ? JSON.parse(existingCounts) : {}
+        if (unrouted > 0) counts.unrouted = (counts.unrouted ?? 0) + unrouted
+        if (unmappedActors > 0) counts.unmapped_actors = (counts.unmapped_actors ?? 0) + unmappedActors
+        const nextCounts = Object.keys(counts).length ? JSON.stringify(counts) : null
         this.db.prepare(`
-          UPDATE sources SET last_attempt_at = ?, last_success_at = ?, health = ?, reason = ?,
-            counts = CASE WHEN ? > 0 THEN json_set(COALESCE(counts, '{}'), '$.unrouted',
-              COALESCE(json_extract(counts, '$.unrouted'), 0) + ?) ELSE counts END
+          UPDATE sources SET last_attempt_at = ?, last_success_at = ?, health = ?, reason = ?, counts = ?
           WHERE source_id = ?
-        `).run(observedAt, observedAt, (reason || unrouted) ? 'partial' : 'ok', reason ?? (unrouted ? 'Jira Owner has no configured route' : null), unrouted, unrouted, sourceId)
+        `).run(observedAt, observedAt, (reason || unrouted) ? 'partial' : 'ok', reason ?? (unrouted ? 'Jira Owner has no configured route' : null), nextCounts, sourceId)
       }
       this.db.exec('COMMIT')
       if (unrouted) console.error(`Jira Owner routing: ${unrouted} event(s) have no configured route`)

@@ -53,8 +53,9 @@ Publish `state: null` for a current observation whose state is unknown.
 The wake includes the source and exact event ID so the Mate can check the evidence.
 Wait on the real condition whenever a topic exists for it. If you use a stand-in
 such as a resource coming back online, recheck the actual blocker before proceeding.
-Actor blockers and Event blockers without the condition marker keep their usual
-human-owned workflow.
+The coordinator leaves Actor blockers and Event blockers without the condition
+marker to the human-owned workflow. The publisher can separately send
+[Actor notices](jetstream.md#direct-jira-owner-delivery).
 
 The coordinator catches up with state before evaluating Jira waits, then checks
 Jira and the configured route before queueing a wake. Before its first inbox write,

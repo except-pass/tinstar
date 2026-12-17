@@ -26,19 +26,47 @@ requires a `main` destination and an explicit `null` entry.
     "Team B": "beta",
     "Individual": null
   },
+  "defaultHome": "main",
+  "actors": {
+    "alpha": "alpha",
+    "beta": "beta",
+    "externalagent": "main"
+  },
   "enabledHomes": []
 }
 ```
 
-Only homes in `enabledHomes` receive signed Jira notices directly. Explicit
-opt-outs receive no direct owner inbox delivery. The shared fact relay
-continues to publish selected Jira facts regardless of owner routing and strips
-the internal routing field from published fact frames. Unmapped or blank Owners
-produce a service alert and increment `unrouted` in `events sources`. Alert on
-new increments of this counter during and after rollout.
+Only homes in `enabledHomes` receive signed Jira notices directly. An explicit
+`null` opts out of Owner delivery. Blank and unmapped Owners trigger a service
+alert and increment `unrouted` in `events sources`. Monitor new increments
+during and after rollout, even when fallback delivery succeeds. Optional
+`defaultHome` must be an inbox token in `owners`. It receives notices for
+unmapped, non-blank Owners when enabled. Blank Owners have no fallback.
+
+Optional `actors` maps Actor blocker targets to inbox tokens in `owners`.
+Matching ignores case, spaces, hyphens, and underscores. It strips a leading
+`mate:` or a `firstmate` prefix separated from the target by a colon, space,
+hyphen, or underscore. `First Mate` alone matches `Firstmate`. Aliases that
+normalize to the same target must agree on the destination.
+
+A ticket with a non-blank Actor target triggers an Actor notice when it enters
+`Waiting For` with an Actor blocker, switches to Actor while waiting, or changes
+its Actor target while waiting. The publisher journals `ticket.actor.waiting`
+for the enabled Actor home independently of Owner delivery. A typical notice reads
+`<card> (<Owner>) is waiting on you: <Unblocks When>`. The publisher omits
+the Owner or condition when unavailable. If the publisher cannot fetch
+missing wait details, it logs a warning and skips the Actor notice. Unmapped
+targets increment `unmapped_actors` in `events sources` without degrading source
+health. Omit `actors` to disable Actor notices and counting.
+
+The shared fact relay continues to publish selected Jira facts regardless of
+Owner routing and strips the internal routing field from published fact frames.
 Jira work waits follow the separate [work wait routing rules](work-waits.md#set-up-the-coordinator).
 
-Run one separate relay instance per home against the same journal.
+Run one separate relay instance per home against the same journal. Each
+`jira-owner` relay selects events solely by its recorded `jiraOwnerRoute`
+destination rather than by `event_type`, so status, comment, Owner, dependency,
+and Actor-waiting notices all deliver through the same per-home relay.
 
 ```json
 {
@@ -60,11 +88,32 @@ The publisher records the selected route at ingress so retries and restart
 cannot change delivery for a recorded event. Owner changes route to the
 new Owner. When a routable webhook omits Owner and its changelog supplies no
 new Owner, the publisher uses the Jira read token to look up the current
-value. A failed lookup returns HTTP 503 so Jira can retry. Decision answers
-use the status change's event ID. Unrestricted comment notices carry the
-native comment ID when available. Restricted comments stay in the journal
-and are excluded from both outbound relays. Keep the bridge receipt journals
-and publisher journal through an upgrade or rollback.
+value. It also looks up missing status for unrestricted comments. A failed
+Owner or comment status lookup returns HTTP 503 so Jira can retry. Decision
+answers use the status change's event ID.
+
+See the [Jira webhook settings](README.md#receive-jira-ticket-changes) for
+the comment and dependency switches. Unrestricted comment notices carry the
+native comment ID when available. With self-comment filtering enabled, the
+publisher journals the comment but skips Owner delivery if the caller in a
+`via Tin Star (<caller>)` audit line matches the Owner exactly. It checks the
+last and then the first non-blank line before preview truncation. Status
+changes stay routed. For a routed comment on a `Waiting For` ticket without
+a matching caller, the notice opens with
+`Someone else commented on <card>, which is in Waiting For. This may be what it waits on.`
+Restricted comments stay in the journal and are excluded from both outbound relays.
+
+With dependency notices enabled, a status change triggers a search of other
+`Waiting For` tickets in the same project, even when the changed ticket has no
+Owner route. The trimmed blocker target must start with the changed key,
+ignoring case. A following digit rules out a match, so `WORK-1` does not match
+`WORK-10`. The publisher journals one `ticket.dependency.changed` notice per
+matching ticket with an enabled Owner route. For example, the notice reads
+`WORK-1, which WORK-2 waits on, moved to Done. Recheck WORK-2.`
+The publisher waits for the search before committing the delivery. If the
+search fails, it logs a warning and continues with the primary event.
+
+Keep the bridge receipt journals and publisher journal through an upgrade or rollback.
 
 ### Per-home cutover
 
@@ -76,18 +125,19 @@ poller runs under another supervisor, record its equivalent restore command.
 1. Keep polling enabled. Provision the exact durable, start the bridge and
    relay, and check their health in `events sources`. Roll back the new relay
    with `systemctl stop "$OWNER_RELAY_UNIT"`.
-2. Configure `EVENTS_JIRA_READ_TOKEN` for project-scoped Owner lookup and
-   keep it in the service credential store. The publisher refuses to start
+2. Configure `EVENTS_JIRA_READ_TOKEN` for project-scoped issue reads and
+   searches. Keep it in the service credential store. The publisher refuses to start
    with direct routing enabled and no read token. Add just this home to
    `enabledHomes` and restart the signed publisher.
    Record the routing rollback as
    `sh -c 'install -m 600 "$1" "$2" && systemctl restart "$3"' sh "$PREVIOUS_ROUTES" "$ROUTES_FILE" "$PUBLISHER_UNIT"`.
    Save the previous file separately for each home so rollback preserves
    completed cutovers. Confirm the private map is identical on both services.
-3. Perform a real status move, new comment, Owner change into the home, and
-   Decision answer. Record the Jira key and native change or comment IDs,
-   timestamps, journal event IDs, destination, and inbox receipt IDs. Verify one
-   receipt per action and absence of those event IDs at other homes. For
+3. Perform a real status move, unrestricted comment from another caller,
+   Owner change into the home, and Decision answer. Record the Jira key and
+   native change or comment IDs, timestamps, journal event IDs, destination, and inbox receipt IDs. Verify one
+   receipt per expected event and absence of those event IDs at other homes.
+   Check any additional Actor or dependency notices by their own event IDs. For
    workflow delivery, complete a real deploy or release
    run with matching active waits. Record its repo, run ID and attempt,
    matching cards, and one wake receipt for each eligible card.
