@@ -195,36 +195,32 @@ class JiraWatcherTests(unittest.TestCase):
         old_event = json.dumps({"observed_at": wd.iso_utc(now - 7200), "source": {"provider": "jira"}})
         live = "jira:cloud:123:project:1:state [live] ok · REST · last accepted observation 1m"
         webhook = "jira:cloud:123:project:1 ok · signed-project-webhooks · last attempt 3h · last signed delivery 3h"
-        relay = "jetstream:relay last recorded state connected · last status update 3h"
+        relay = "jetstream:relay last recorded state ok · TINSTAR_INBOX · processed through #1 · last broker ack 3h · last status update 1m"
         cfg = {"replay_command": ["events", "replay"], "sources_command": ["events", "sources"], "max_age_seconds": 600}
 
         def check(sources, **overrides):
             return wd.check_jira_watcher({**cfg, **overrides}, now,
                                         cmd_fn=lambda cmd, timeout=15: (0, old_event if "replay" in cmd else sources, ""))
 
-        relay_status_only = "jetstream:relay last recorded state ok · TINSTAR_INBOX · processed through #0 · last broker ack never · last status update 1m"
-        for output in (relay, webhook + "\n" + relay, live, live + "\n" + relay, live + "\n" + relay_status_only, live + "\njetstream:relay ok"):
+        for output in (relay, webhook + "\n" + relay, live):
             self.assertEqual([f["status"] for f in check(output)], ["unknown"])
-        for healthy_relay in (
-            "jetstream:relay [live] connected · last attempt 1m",
-            "jetstream:relay ok · last attempt 1m",
-            "jetstream:relay last recorded state ok · TINSTAR_INBOX · processed through #1 · last broker ack 1m · last status update 3h",
-            "jetstream:relay last recorded state connected · TINSTAR_INBOX · processed through #1 · last broker ack 1m · last status update 1m",
-        ):
+        for healthy_relay in (relay, relay.replace("3h", "never"), relay.replace(" · last broker ack 3h", "")):
             self.assertEqual([f["status"] for f in check(live + "\n" + webhook + "\n" + healthy_relay)], ["ok", "ok"])
-        for stale_relay in (
-            "jetstream:relay [live] connected · last attempt 3h",
-            "jetstream:relay last recorded state ok · TINSTAR_INBOX · processed through #1 · last broker ack 3h · last status update 1m",
+
+        fresh_ack = relay.replace("3h", "1m")
+        for unhealthy in (
+            fresh_ack.replace("status update 1m", "status update 3h"),
+            fresh_ack.replace("status update 1m", "status update never"),
+            fresh_ack.split(" · last status update")[0],
+            fresh_ack.replace("ok", "retrying"),
+            fresh_ack.replace("ok", "stopped"),
+            fresh_ack.replace("ok", "connected"),
+            "jetstream:relay ok · last attempt 1m",
         ):
-            self.assertEqual([f["status"] for f in check(live + "\n" + stale_relay)], ["fail"])
-        for output in (
-            live.replace("1m", "30m"),
-            relay.replace("connected", "retrying"),
-            relay.replace("connected", "stopped"),
-            "jetstream:relay last recorded state retrying · TINSTAR_INBOX · processed through #1 · last broker ack 1m · last status update 1m",
-            "jetstream:relay last recorded state stopped · TINSTAR_INBOX · processed through #1 · last broker ack 1m · last status update 1m",
-        ):
-            self.assertEqual([f["status"] for f in check(output)], ["fail"])
+            with self.subTest(unhealthy=unhealthy):
+                output = "\n".join((live, relay.replace(":relay", ":other"), unhealthy))
+                self.assertEqual([f["status"] for f in check(output)], ["fail"])
+        self.assertEqual([f["status"] for f in check(live.replace("1m", "30m") + "\n" + relay)], ["fail"])
 
         silence_only = wd.check_jira_watcher({"replay_command": ["events", "replay"], "max_age_seconds": 600}, now, cmd_fn=lambda cmd, timeout=15: (0, old_event, ""))
         self.assertEqual([f["status"] for f in silence_only], ["unknown"])

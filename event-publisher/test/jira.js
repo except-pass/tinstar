@@ -796,6 +796,15 @@ test('owner routing supports defaultHome, actor normalization, and config valida
   equal(auditCaller('Looks good.\n\nRecorded via Tin Star (Group A)'), 'Group A')
   equal(auditCaller('Submit for Review via Tin Star (Group A)\nEvidence: link'), 'Group A')
   equal(auditCaller('> Quoted\n> Recorded via Tin Star (Group A)'), null)
+})
+
+test('dependency targets match bare keys and exact Jira browse URLs', () => {
+  const site = 'https://example.atlassian.net'
+  equal(matchesDependencyTarget(`${site}/browse/KEY-1/?a=1#comment`, 'KEY-1', site), true)
+  equal(matchesDependencyTarget('http://example.atlassian.net/browse/KEY-1', 'KEY-1'), false)
+  equal(matchesDependencyTarget('https://other.atlassian.net/browse/KEY-1', 'KEY-1', site), false)
+  equal(matchesDependencyTarget(`${site}/prefix/browse/KEY-1`, 'KEY-1', site), false)
+  equal(matchesDependencyTarget(`${site}/browse/KEY-1/extra`, 'KEY-1', site), false)
   equal(matchesDependencyTarget('WORK-1', 'WORK-1'), true)
   equal(matchesDependencyTarget('WORK-1-deploy-proof', 'WORK-1'), true)
   equal(matchesDependencyTarget('WORK-10', 'WORK-1'), false)
@@ -885,6 +894,7 @@ globalThis.fetch = async (url, options = {}) => {
           { id: '98767', key: 'WORK-3', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group B' }, ${jira.fields.blockerTarget}: 'WORK-1-deploy-proof' } },
           { id: '98768', key: 'WORK-10', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerTarget}: 'WORK-10-extra' } },
           { id: '98772', key: 'WORK-7', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group B' }, ${jira.fields.blockerTarget}: 'https://example.atlassian.net/browse/WORK-1?focusedCommentId=123' } },
+          { id: '98774', key: 'WORK-9', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerTarget}: 'https://other.atlassian.net/browse/WORK-1' } },
           { id: '98773', key: 'WORK-8', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Group A' }, ${jira.fields.blockerTarget}: 'https://example.atlassian.net/browse/WORK-10' } },
           { id: '98769', key: 'WORK-4', fields: { project: { id: '12345' }, ${jira.fields.owner}: { value: 'Individual' }, ${jira.fields.blockerTarget}: 'WORK-1' } },
           { id: '98770', key: 'WORK-5', fields: { project: { id: '12345' }, ${jira.fields.owner}: null, ${jira.fields.blockerTarget}: 'WORK-1' } },

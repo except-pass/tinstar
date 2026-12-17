@@ -215,8 +215,9 @@ export function auditCaller(commentText) {
  * Match a Waiting For blocker target that names the changed ticket by key or Jira browse URL.
  * @param {unknown} target
  * @param {string} key
+ * @param {string} [site]
  */
-export function matchesDependencyTarget(target, key) {
+export function matchesDependencyTarget(target, key, site) {
   if (typeof target !== 'string' || typeof key !== 'string') return false
   const normalizedKey = key.trim().toUpperCase()
   if (!normalizedKey) return false
@@ -227,8 +228,9 @@ export function matchesDependencyTarget(target, key) {
   }
   try {
     const url = new URL(trimmed)
-    return (url.protocol === 'http:' || url.protocol === 'https:') &&
-      url.pathname.toUpperCase().endsWith(`/BROWSE/${normalizedKey}`)
+    const path = `/browse/${normalizedKey}`
+    return url.protocol === 'https:' && (site === undefined || url.origin === site) &&
+      (url.pathname === path || url.pathname === `${path}/`)
   } catch {
     return false
   }
@@ -756,7 +758,7 @@ async function jiraWaitingDependencies(config, token, key, sourceIssueId, { sign
     }
     const rawTarget = candidate.fields?.[blockerTarget]
     const target = typeof rawTarget === 'string' ? rawTarget : textOf(rawTarget, () => {})
-    if (!matchesDependencyTarget(target, key)) continue
+    if (!matchesDependencyTarget(target, key, config.source.site)) continue
     const ownerField = candidate.fields?.[owner]
     const ownerValue = typeof ownerField?.value === 'string' ? ownerField.value : null
     matches.push({ id, key: candidate.key, owner: ownerValue })
