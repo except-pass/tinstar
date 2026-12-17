@@ -1,4 +1,4 @@
-import { workflowCompletionTopic } from '../../../event-publisher/ownerRouting.js'
+import { workflowBranchTopic, workflowCompletionTopic, workflowToken } from '../../../event-publisher/ownerRouting.js'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
@@ -6,9 +6,9 @@ import { z } from 'zod'
 const token = /^[a-zA-Z0-9_-]+$/
 export const waitStateTopic = z.string().refine(value => {
   const [namespace, kind, ...parts] = value.split('.')
-  return workflowCompletionTopic.test(value) ||
+  return isWorkflowWait(value) ||
     namespace === 'tinstar' && kind === 'state' && parts.length >= 2 && parts.every(part => token.test(part))
-}, 'Use one exact state or workflow completion subject')
+}, 'Use one exact state or workflow subject')
 const scalar = z.union([z.boolean(), z.number().finite(), z.string()])
 const conditionShape = z.object({ field: z.string().regex(token), equals: scalar }).strict()
 const marker = 'tinstar-wait-v1 '
@@ -88,13 +88,17 @@ const releaseTopic = 'tinstar.state.release.cmsandbox.prod'
 const shaPattern = /^[a-f0-9]{40,64}$/
 
 export function isWorkflowWait(topic: string) {
-  return workflowCompletionTopic.test(topic)
+  return workflowCompletionTopic.test(topic) || workflowBranchTopic.test(topic)
 }
 
 export function matchesWait(condition: WaitCondition, state: WaitState | undefined, now = Date.now()) {
   if (!state?.state || state.topic !== condition.topic || Date.parse(state.observed_at) > now ||
-      now >= Date.parse(state.fresh_until) || !Object.hasOwn(state.state, condition.field) ||
-      state.state[condition.field] !== condition.equals) return false
+      now >= Date.parse(state.fresh_until) || !Object.hasOwn(state.state, condition.field)) return false
+  if (workflowBranchTopic.test(state.topic) && condition.field === 'revision') {
+    return typeof condition.equals === 'string' && shaPattern.test(condition.equals.toLowerCase()) &&
+      state.state.revision === workflowToken(condition.equals.toLowerCase())
+  }
+  if (state.state[condition.field] !== condition.equals) return false
   if (state.topic === releaseTopic && condition.field === 'publishedRevision') {
     return state.state.status === 'published' &&
       typeof state.state.publishedRevision === 'string' &&
@@ -127,6 +131,8 @@ export function workWakeRouteKey(route: WorkWakeRoute) {
 }
 
 export function workWake(wait: JiraEventWait, route: WorkWakeRoute, state: WaitState) {
+  const { topic, field, equals } = wait.condition
+  const branch = workflowBranchTopic.test(topic)
   const context = route.task === null ? 'the card and evidence' : 'the card, linked work and volatile state'
   return {
     schema: 'tinstar.inbox.v1',
@@ -137,7 +143,8 @@ export function workWake(wait: JiraEventWait, route: WorkWakeRoute, state: WaitS
     observed_at: state.observed_at,
     body: `Tin Star observed a satisfied Jira wait. Recheck ${context} before acting. The evidence does not grant work or permissions.\n` +
       JSON.stringify({ card: wait.cardId, issue: wait.key, generation: wait.generation, task: route.task,
-        spawn: route.spawn, condition: wait.condition, source: state.source_id, evidence_event: state.event_id,
+        spawn: route.spawn, condition: branch ? { topic, field, equals } : wait.condition,
+        source: branch ? 'github:workflow-deployment' : state.source_id, evidence_event: state.event_id,
         observed_at: state.observed_at, fresh_until: state.fresh_until }),
   }
 }

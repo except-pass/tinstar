@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -121,6 +122,29 @@ describe('Jira work wait subscriptions', () => {
       .toThrow('one exact')
     expect(() => parseWaitCondition('Event', topic, 'tinstar-wait-v1 {"field":"online","equals":true,"or":true}'))
       .toThrow('single field')
+  })
+
+  it('matches a private branch revision against only the requested commit and wakes with card data', async () => {
+    const topic = `tinstar.coordinator.workflow.${'a'.repeat(64)}.${'b'.repeat(64)}.${'c'.repeat(64)}`
+    const sha = 'AbCd'.repeat(10)
+    const revision = createHash('sha256').update(sha.toLowerCase()).digest('hex')
+    const dependency = parseWaitCondition('Event', topic, `tinstar-wait-v1 {"field":"revision","equals":"${sha}"}\nexample/application .github/workflows/deploy.yml`)!
+    const card = { ...jira('17'), condition: dependency }
+    const { waits, transport, current } = await fixture([card,
+      { ...jira('18'), condition: { ...dependency, equals: 'f'.repeat(40) } },
+      { ...jira('19'), condition: { ...dependency, equals: revision } },
+    ])
+    await waits.observe(topic, { ...source(current.now, 1, { revision }), topic, source_id: 'github:workflow:example/application' })
+    await waits.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(1)
+    const body = transport.publish.mock.calls[0]![1].body
+    expect(JSON.parse(body.split('\n')[1]!)).toMatchObject({
+      card: card.cardId, condition: { topic, field: 'revision', equals: sha }, source: 'github:workflow-deployment',
+    })
+    expect(body).not.toContain('example/application')
+    expect(body).not.toContain('.github/workflows/deploy.yml')
+    expect(body).not.toContain(sha.toLowerCase())
+    expect(body).not.toContain(revision)
   })
 
   it('fans out exact workflow waits by current Owner without requiring an in-flight task', async () => {

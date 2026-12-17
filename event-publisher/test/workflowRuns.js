@@ -19,7 +19,8 @@ import {
 
 const repository = 'example/application'
 const path = '.github/workflows/deploy.yml'
-const prefix = 'tinstar.coordinator.workflow.' + createHash('sha256').update(repository).digest('hex')
+const digest = value => createHash('sha256').update(value).digest('hex')
+const prefix = 'tinstar.coordinator.workflow.' + digest(repository)
 const release = '.github/workflows/release.yml'
 const completed = (id, updated_at, run_attempt = 1) => ({
   id, run_attempt, status: 'completed', conclusion: 'success', head_sha: 'a'.repeat(40),
@@ -147,7 +148,18 @@ test('Jira active workflow wait census follows cursors and selects exact attempt
   deepEqual([...topics], [prefix + '.39.1', prefix + '.40.2'])
 })
 
-test('latestOnBranch publishes stable deployment state per workflow and relays through state stream', async t => {
+test('configuration and observer reject conflicting branches in either order', () => {
+  const main = { repository, path, latestOnBranch: 'main' }
+  for (const other of [{ repository, path }, { repository: repository.toUpperCase(), path, latestOnBranch: 'dev' }]) {
+    for (const entries of [[main, other], [other, main]]) {
+      throws(() => workflowRunsConfig(entries, [repository]), /conflicting latestOnBranch/)
+      throws(() => workflowRunObserver(entries, {}), /conflicting latestOnBranch/)
+    }
+  }
+  deepEqual(workflowRunsConfig([main, main], [repository]), [main])
+})
+
+test('latestOnBranch relays only the latest successful revision through the private workflow stream', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'workflow-deploy-state-'))
   const db = join(dir, 'journal.sqlite')
   const journal = new Journal(db)
@@ -161,8 +173,7 @@ test('latestOnBranch publishes stable deployment state per workflow and relays t
   equal(sources.length, 2)
   const deploySource = workflowDeploymentSource(workflows[0])
   const expectedTopic = workflowDeploymentTopic(workflows[0])
-  equal(expectedTopic, 'tinstar.state.deployment.workflow.' +
-    Buffer.from(`github:workflow:${repository}:${servicePath}:main`).toString('base64url'))
+  equal(expectedTopic, [prefix, digest(servicePath), digest('main')].join('.'))
   journal.registerSources(sources)
 
   const sha1 = '1'.repeat(40)
@@ -193,14 +204,14 @@ test('latestOnBranch publishes stable deployment state per workflow and relays t
   // Empty completed runs on main keeps source healthy without publishing state.
   equal(await observe(journal, signal), true)
   equal(journal.sources().find(s => s.source_id === deploySource.source_id).health, 'ok')
-  equal(journal.events({ type: 'deployment' }).length, 0)
+  equal(journal.events({ type: 'workflow' }).length, 0)
 
   // Picks the latest completed run by updated_at even when an older run precedes it or a run is in progress.
   now = new Date('2026-01-02T12:01:00.000Z')
   etag = '"v2"'
   branchRuns = [
     { id: 102, run_attempt: 1, status: 'in_progress', conclusion: null, head_branch: 'main',
-      head_sha: '3'.repeat(40), path: `${servicePath}@refs/heads/main`,
+      head_sha: 'ABCd'.repeat(10), path: `${servicePath}@refs/heads/main`,
       repository: { full_name: repository }, updated_at: '2026-01-02T12:00:50Z' },
     { id: 101, run_attempt: 1, status: 'completed', conclusion: 'success', head_branch: 'main',
       head_sha: sha1, path: `${servicePath}@refs/heads/main`,
@@ -210,7 +221,7 @@ test('latestOnBranch publishes stable deployment state per workflow and relays t
       repository: { full_name: repository }, updated_at: '2026-01-02T11:30:00Z' },
   ]
   equal(await observe(journal, signal), true)
-  const firstEvent = journal.events({ type: 'deployment' }).at(-1)
+  const firstEvent = journal.events({ type: 'workflow' }).at(-1)
   equal(firstEvent.stateObservation.topic, expectedTopic)
   deepEqual(firstEvent.stateObservation.state, {
     conclusion: 'success',
@@ -224,8 +235,8 @@ test('latestOnBranch publishes stable deployment state per workflow and relays t
   // Subsequent poll with 304 reaffirms freshness for the same run.
   now = new Date('2026-01-02T12:02:00.000Z')
   equal(await observe(journal, signal), true)
-  ok(requested.some(r => r.endpoint.includes('branch=main') && r.ifNoneMatch === '"v2"'))
-  const reaffirmed = journal.events({ type: 'deployment' }).at(-1)
+  ok(requested.some(r => r.endpoint.includes('branch=main&status=success') && r.ifNoneMatch === '"v2"'))
+  const reaffirmed = journal.events({ type: 'workflow' }).at(-1)
   equal(reaffirmed.stateObservation.fresh_until, '2026-01-02T12:05:00.000Z')
   deepEqual(reaffirmed.stateObservation.state, firstEvent.stateObservation.state)
 
@@ -234,14 +245,22 @@ test('latestOnBranch publishes stable deployment state per workflow and relays t
   etag = '"v3"'
   branchRuns = [
     { id: 102, run_attempt: 1, status: 'completed', conclusion: 'success', head_branch: 'main',
-      head_sha: '3'.repeat(40), path: `${servicePath}@refs/heads/main`,
+      head_sha: 'ABCd'.repeat(10), path: `${servicePath}@refs/heads/main`,
       repository: { full_name: repository }, updated_at: '2026-01-02T12:02:30Z' },
   ]
   equal(await observe(journal, signal), true)
-  const updatedEvent = journal.events({ type: 'deployment' }).at(-1)
+  const updatedEvent = journal.events({ type: 'workflow' }).at(-1)
   equal(updatedEvent.stateObservation.topic, expectedTopic)
-  equal(updatedEvent.stateObservation.state.revision, '3'.repeat(40))
+  equal(updatedEvent.stateObservation.state.revision, 'ABCd'.repeat(10))
   equal(updatedEvent.stateObservation.state.runId, 102)
+
+  for (const [index, conclusion] of ['failure', 'cancelled', 'skipped', 'timed_out'].entries()) {
+    now = new Date(now.getTime() + 1000)
+    etag = `"unsuccessful-${index}"`
+    branchRuns.unshift({ ...branchRuns[0], id: 110 + index, conclusion, head_sha: sha1, updated_at: now.toISOString() })
+    equal(await observe(journal, signal), true)
+    deepEqual(journal.events({ type: 'workflow' }).at(-1).stateObservation.state, updatedEvent.stateObservation.state)
+  }
 
   // Older run response cannot regress state; source reports unavailable.
   now = new Date('2026-01-02T12:04:00.000Z')
@@ -272,11 +291,10 @@ test('latestOnBranch publishes stable deployment state per workflow and relays t
   match(journal.sources().find(s => s.source_id === deploySource.source_id).reason, /HTTP 503/)
   statusOverride = null
 
-  // State relay publishes latest-on-branch deployment state while workflow-state relay skips it.
   const stateFrames = []
   const workflowFrames = []
   const stateRelay = { name: 'state-deploy', stream: 'TINSTAR_STATES', kind: 'state',
-    subjectPrefixes: ['tinstar.state.deployment'] }
+    subjectPrefixes: ['tinstar.state'] }
   const workflowRelay = { name: 'private-wf', stream: 'TINSTAR_WORKFLOW_STATES', kind: 'workflow-state' }
   const publishAll = async (relayConfig, target) => {
     let seq = journal.registerRelay(relayConfig)
@@ -286,8 +304,16 @@ test('latestOnBranch publishes stable deployment state per workflow and relays t
   }
   await publishAll(stateRelay, stateFrames)
   await publishAll(workflowRelay, workflowFrames)
-  equal(stateFrames.length, 1)
-  equal(stateFrames[0].topic, expectedTopic)
-  equal(stateFrames[0].frame.state.revision, '3'.repeat(40))
-  equal(workflowFrames.some(entry => entry.topic === expectedTopic), false)
+  deepEqual(stateFrames, [])
+  equal(workflowFrames.length, 1)
+  const [{ topic, frame }] = workflowFrames
+  equal(topic, expectedTopic)
+  deepEqual(frame, {
+    schema: 'tinstar.state.v1', kind: 'state', event_id: journal.events({ type: 'workflow' }).at(-1).event_id,
+    topic, source_id: 'github:workflow-deployment', observed_at: '2026-01-02T12:03:04.000Z',
+    fresh_until: '2026-01-02T12:06:04.000Z', state: { revision: digest('abcd'.repeat(10)) },
+  })
+  for (const secret of [repository, servicePath, 'main', 'abcd'.repeat(10)]) {
+    ok(!JSON.stringify(frame).toLowerCase().includes(secret))
+  }
 })

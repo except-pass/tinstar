@@ -7,9 +7,11 @@ export const workflowStateStream = 'TINSTAR_WORKFLOW_STATES'
 export const workflowSubjectPrefix = 'tinstar.coordinator.workflow'
 export const workflowCompletionTopic = /^tinstar\.coordinator\.workflow\.([a-f0-9]{64})\.([1-9]\d*)\.([1-9]\d*)$/
 
-/** @param {string} repository */
-export function workflowRepositoryToken(repository) {
-  return createHash('sha256').update(repository).digest('hex')
+export const workflowBranchTopic = /^tinstar\.coordinator\.workflow\.[a-f0-9]{64}\.[a-f0-9]{64}\.[a-f0-9]{64}$/
+
+/** @param {string} value */
+export function workflowToken(value) {
+  return createHash('sha256').update(value).digest('hex')
 }
 
 export class OwnerRoutingConfigurationError extends Error {}

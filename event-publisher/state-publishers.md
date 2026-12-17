@@ -13,7 +13,7 @@ source exports and service credentials outside the checkout.
 | cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
 | Workflow run | 60 seconds after each pass | `tinstar.coordinator.workflow.<repository-token>.<run-id>.<attempt>` | `conclusion` |
-| Workflow deployment (`latestOnBranch`) | 60 seconds after each pass | `tinstar.state.deployment.workflow.<encoded-id>` | `conclusion`, `revision` (`head_sha`), `runId`, `attempt`, `completedAt` |
+| Workflow deployment (`latestOnBranch`) | 60 seconds after each pass | `tinstar.coordinator.workflow.<repository-token>.<path-token>.<branch-token>` | `revision` (SHA-256 of lowercase commit SHA) |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
 | [Manual operator](#manual-operator-state) | On demand | Configured `tinstar.state.*` subject | One scalar field supplied at publication |
 
@@ -255,7 +255,8 @@ Any exact workflow path matching `.github/workflows/<name>.yml` or `.yaml` in an
 approved repository is observed, including per-service workflows that call a
 reusable deploy workflow. Set the optional `latestOnBranch` flag (omitted by
 default) on a workflow entry to also publish one stable deployment state for
-that workflow's latest completed run on that branch.
+that workflow's latest successful run on that branch. Duplicate entries for
+the same repository and path must agree on the branch, including omission.
 
 Each tick starts with one Jira wait census, checks each distinct named
 attempt once, and dispatches it by the verified repository and workflow
@@ -267,15 +268,14 @@ across restarts. A new sweep starts at page one and can traverse retained
 history again. A failed historical attempt stays pending and holds its run's
 later historical attempts while other runs and list pages can progress.
 
-When `latestOnBranch` is set, the tick also reads the workflow's latest
-completed runs on that branch and publishes one `tinstar.state.v1` observation
-on `tinstar.state.deployment.workflow.<encoded-id>`, where `<encoded-id>` is
-the base64url encoding of `github:workflow:<owner/repo>:<path>:<branch>` with
-lowercase `owner/repo`. The state carries `conclusion`, `revision` (`head_sha`),
-`runId`, `attempt`, and `completedAt`, reaffirmed every poll so a Jira wait can
-match `revision` without knowing a run ID. That subject relays through a
-`"kind": "state"` relay (for example `subjectPrefixes: ["tinstar.state.deployment"]`)
-into `TINSTAR_STATES`, leaving exact-attempt workflow states unchanged.
+With `latestOnBranch`, each poll reaffirms the most recent completed success
+by update time on `tinstar.coordinator.workflow.<repository-token>.<path-token>.<branch-token>`.
+Failed, cancelled, skipped and timed-out runs never advance the revision.
+Each token is a lowercase hexadecimal SHA-256 digest of the lowercase
+`owner/repository`, exact workflow path or exact branch name, respectively.
+The private relay sends only `revision` in the state, as the lowercase hex
+SHA-256 digest of the lowercase commit SHA. Use the original commit SHA
+in the card condition `{"field":"revision","equals":"<commit-sha>"}`.
 
 Provision a dedicated file-backed `TINSTAR_WORKFLOW_STATES` stream on
 `tinstar.coordinator.workflow.>`. Run a relay configured with
@@ -283,18 +283,17 @@ Provision a dedicated file-backed `TINSTAR_WORKFLOW_STATES` stream on
 using a private publish credential scoped to that prefix and its reply
 subjects. Give read and consumer access only to the work wait coordinator
 and the administering identity. Keep the workflow prefix out of shared
-streams, cross-account exports, and home credentials. The coordinator
-receives the run ID and attempt in the subject, the typed conclusion, and
-timestamps for freshness. The token is the lowercase hexadecimal SHA-256
-of the lowercase `owner/repository` string. The broker frame omits the
-repository name, workflow path, commit SHA, and raw provider evidence.
+streams, cross-account exports, and home credentials. Exact-attempt subjects carry the
+repository token, run ID and attempt, with the conclusion in the state.
+Both frame types omit repository names, workflow paths, branch names,
+plaintext commit SHAs and raw provider evidence.
 See the [work wait routing rules](work-waits.md#set-up-the-coordinator)
 for inbox delivery.
 
 Use `events replay --source github --type workflow --json` on the publisher
-to obtain the exact [wait topic](work-waits.md) for exact-attempt waits, or
-`events replay --source github --type deployment --json` for `latestOnBranch`
-workflow deployment topics. Keep that journal and its replay output private.
+and copy `stateObservation.topic` from the matching workflow event. For a
+branch wait, identify the repository, path and branch in the local
+`evidence.source_reference`. Keep the journal and replay output private.
 
 ## Manual operator state
 

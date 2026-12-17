@@ -1,10 +1,9 @@
 import { GitHubReadError, repositoryPattern } from './github.js'
-import { workflowCompletionTopic, workflowRepositoryToken, workflowSubjectPrefix } from './ownerRouting.js'
-import { recordStatePoll, subjectToken } from './state.js'
+import { workflowCompletionTopic, workflowToken, workflowSubjectPrefix } from './ownerRouting.js'
+import { recordStatePoll } from './state.js'
 
 const workflowPath = /^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/
-const deploymentSubjectPrefix = 'tinstar.state.deployment.workflow'
-const shaPattern = /^[a-f0-9]{40,64}$/
+const shaPattern = /^[a-f0-9]{40,64}$/i
 const conclusionPattern = /^[a-z_]+$/
 const pageSize = 100
 const pagesPerTick = 2
@@ -28,12 +27,22 @@ export function workflowRunsConfig(raw = [], repositories = []) {
   if (raw.some(entry => entry.latestOnBranch !== undefined && !isBranchName(entry.latestOnBranch))) {
     throw new GitHubReadError('github.workflows[].latestOnBranch must be a branch name string')
   }
-  const workflows = raw.map(({ repository, path, latestOnBranch }) => ({
-    repository: repository.toLowerCase(),
-    path,
-    ...(latestOnBranch === undefined ? {} : { latestOnBranch }),
-  }))
-  return [...new Map(workflows.map(workflow => [workflowRunSource(workflow).source_id, workflow])).values()]
+  return uniqueWorkflows(raw)
+}
+
+function uniqueWorkflows(entries) {
+  const workflows = new Map()
+  for (const { repository, path, latestOnBranch } of entries) {
+    const workflow = { repository: repository.toLowerCase(), path }
+    if (latestOnBranch !== undefined) workflow.latestOnBranch = latestOnBranch
+    const key = workflowRunSource(workflow).source_id
+    const previous = workflows.get(key)
+    if (previous && previous.latestOnBranch !== latestOnBranch) {
+      throw new GitHubReadError('conflicting latestOnBranch settings for the same workflow')
+    }
+    workflows.set(key, workflow)
+  }
+  return [...workflows.values()]
 }
 
 export function workflowRunSource({ repository, path }) {
@@ -45,20 +54,18 @@ export function workflowRunSource({ repository, path }) {
 }
 
 export function workflowDeploymentTopic({ repository, path, latestOnBranch }) {
-  const canonical = `github:workflow:${repository.toLowerCase()}:${path}:${latestOnBranch}`
-  return `${deploymentSubjectPrefix}.${subjectToken(canonical)}`
+  return [workflowSubjectPrefix, workflowToken(repository.toLowerCase()), workflowToken(path), workflowToken(latestOnBranch)].join('.')
 }
 
-export function workflowDeploymentSource({ repository, path, latestOnBranch }) {
-  const repo = repository.toLowerCase()
+export function workflowDeploymentSource(workflow) {
   return {
-    source_id: `github:workflow-deployment:${repo}:${path}:${latestOnBranch}`,
+    source_id: `github:workflow-deployment:${workflowToken(workflowDeploymentTopic(workflow))}`,
     provider: 'github',
-    type: 'deployment',
+    type: 'workflow',
     home_path: null,
     mode: 'live',
-    command: 'GitHub REST latest completed workflow run on branch',
-    coverage: `latest completed ${path} run on branch ${latestOnBranch}`,
+    command: 'GitHub REST successful workflow runs on branch',
+    coverage: 'latest successful workflow run on the configured branch',
   }
 }
 
@@ -83,7 +90,7 @@ function completion(run, { id, attempt, updatedAt }, repository) {
   }
   return {
     id: `${repository}:${id}:${attempt}`,
-    topic: `${workflowSubjectPrefix}.${workflowRepositoryToken(repository)}.${id}.${attempt}`,
+    topic: `${workflowSubjectPrefix}.${workflowToken(repository)}.${id}.${attempt}`,
     state: { conclusion: run.conclusion },
     evidence: { updatedAt },
   }
@@ -105,9 +112,8 @@ function parseLatestBranchRun(body, repository, path, branch) {
     if (ref.path !== path || run.head_branch !== branch) {
       throw new GitHubReadError('unverified workflow run response')
     }
-    if (run.status !== 'completed') continue
-    if (typeof run.conclusion !== 'string' || !conclusionPattern.test(run.conclusion) ||
-        typeof run.head_sha !== 'string' || !shaPattern.test(run.head_sha)) {
+    if (run.status !== 'completed' || run.conclusion !== 'success') continue
+    if (typeof run.head_sha !== 'string' || !shaPattern.test(run.head_sha)) {
       throw new GitHubReadError('unverified workflow run response')
     }
     const candidate = { ...ref, conclusion: run.conclusion, headSha: run.head_sha }
@@ -119,7 +125,7 @@ function parseLatestBranchRun(body, repository, path, branch) {
 async function observeLatestOnBranch({ workflow, deployment, reader, journal, startedAt, now, signal }) {
   const { repository, path, latestOnBranch } = workflow
   const filename = path.split('/').at(-1)
-  const route = `repos/${repository}/actions/workflows/${filename}/runs?branch=${encodeURIComponent(latestOnBranch)}&status=completed&per_page=${pageSize}`
+  const route = `repos/${repository}/actions/workflows/${filename}/runs?branch=${encodeURIComponent(latestOnBranch)}&status=success&per_page=${pageSize}`
   let latest = null
   let reason = null
   try {
@@ -131,15 +137,15 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
     reason = error instanceof GitHubReadError ? error.message : 'workflow run read unavailable'
   }
   if (signal?.aborted) return false
-  const prior = journal.providerEvidence(deployment.source.source_id, deployment.entityId)?.source_reference
+  const prior = journal.providerEvidence(deployment.source.source_id, deployment.source.source_id)?.source_reference
   if (latest && prior && Number.isFinite(Date.parse(prior.updated_at)) &&
       Number.isSafeInteger(prior.workflow_run_id) && Number.isSafeInteger(prior.workflow_run_attempt) &&
       compareRuns(latest, { updatedAt: prior.updated_at, id: prior.workflow_run_id, attempt: prior.workflow_run_attempt }) < 0) {
-    reason ??= 'latest completed workflow run predates prior observation'
+    reason ??= 'latest successful workflow run predates prior observation'
     latest = null
   }
   const samples = latest && !reason ? [{
-    id: deployment.entityId,
+    id: deployment.source.source_id,
     topic: deployment.topic,
     state: {
       conclusion: latest.conclusion,
@@ -158,7 +164,7 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
         head_sha: latest.headSha,
         updated_at: latest.updatedAt,
       },
-      confidence_basis: 'latest completed GitHub Actions workflow run on the configured branch',
+      confidence_basis: 'latest successful GitHub Actions workflow run on the configured branch',
     },
   }] : []
   return recordStatePoll(journal, deployment.source, {
@@ -175,16 +181,15 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
 export function workflowRunObserver(workflows, reader, { now = () => new Date(), activeWaits } = {}) {
   const configured = new Map()
   const repositories = new Map()
-  for (const workflow of workflows) {
+  for (const workflow of uniqueWorkflows(workflows)) {
     const source = workflowRunSource(workflow)
     const deployment = workflow.latestOnBranch ? {
       source: workflowDeploymentSource(workflow),
       topic: workflowDeploymentTopic(workflow),
-      entityId: workflowDeploymentSource(workflow).source_id,
       cache: undefined,
     } : null
     configured.set(source.source_id, { ...workflow, source, deployment })
-    repositories.set(workflowRepositoryToken(workflow.repository), workflow.repository)
+    repositories.set(workflowToken(workflow.repository), workflow.repository)
   }
 
   return async (journal, signal) => {
