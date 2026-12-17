@@ -19,6 +19,8 @@ def make_card(
     owner: str = "mate-a",
     synthetic: bool | None = None,
     waiting_for: str | None = None,
+    waiting_type: str | None = None,
+    waiting_id: str | None = None,
     next_action: str | None = None,
     next_check_in: str | None = "2026-12-05",
     checkpoint: dict | None = None,
@@ -36,6 +38,8 @@ def make_card(
         "Status": {"value": status},
         "Owner": {"value": owner},
         "Waiting For": {"value": waiting_for},
+        "Waiting For Type": {"value": waiting_type},
+        "Waiting For ID": {"value": waiting_id},
         "Next action": {"value": next_action},
         "Next check-in": {"value": {"start": next_check_in} if next_check_in else None},
     }
@@ -747,14 +751,28 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
             }
 
         with patch.object(wd, "run_cmd", return_value=(0, "", "")) as page_cmd:
+            # Default checkin_grace_seconds (1800s): missing check-in delivers immediately; overdue waits for grace.
             res = wd.evaluate_once(cfg, state, now, mcp_fn=mcp, token_fn=lambda _: "tok")
             self.assertEqual(res["alerts_sent"], [])
             page_cmd.assert_not_called()
             self.assertEqual(
-                {entry["key"]: entry["home"] for entry in res["routed_findings"]},
+                {entry["key"]: entry.get("home") for entry in res["routed_findings"]},
+                {"waiting_checkin_overdue:c-over": None, "waiting_no_checkin:c-miss": "/srv/main"},
+            )
+            self.assertEqual([d["finding_key"] for d in deliveries], ["waiting_no_checkin:c-miss"])
+
+            # Still inside grace at +1799s: no overdue delivery yet.
+            wd.evaluate_once(cfg, state, now + 1799, mcp_fn=mcp, token_fn=lambda _: "tok")
+            self.assertEqual([d["finding_key"] for d in deliveries], ["waiting_no_checkin:c-miss"])
+
+            # Grace expires at +1800s: overdue check-in delivers with original first_seen_at.
+            res_after_grace = wd.evaluate_once(cfg, state, now + 1800, mcp_fn=mcp, token_fn=lambda _: "tok")
+            self.assertEqual(
+                {entry["key"]: entry["home"] for entry in res_after_grace["routed_findings"]},
                 {"waiting_checkin_overdue:c-over": "/srv/main", "waiting_no_checkin:c-miss": "/srv/main"},
             )
             by_key = {d["finding_key"]: d for d in deliveries}
+            self.assertEqual(by_key["waiting_checkin_overdue:c-over"]["first_seen_at"], now)
             self.assertEqual(by_key["waiting_checkin_overdue:c-over"]["owner"], "/srv/home-a")
             self.assertEqual(by_key["waiting_checkin_overdue:c-over"]["worker_homes"], ["/srv/home-linked"])
             body = by_key["waiting_checkin_overdue:c-over"]["body"]
@@ -769,7 +787,7 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
                 make_card("c-over", "WORK-40", "Waiting For", owner="Team A", next_check_in="not-a-date"),
                 make_card("c-miss", "WORK-41", "Waiting For", owner="Team A", next_check_in="not-a-date"),
             ]
-            wd.evaluate_once(cfg, state, now + 60, mcp_fn=mcp, token_fn=lambda _: "tok")
+            wd.evaluate_once(cfg, state, now + 1860, mcp_fn=mcp, token_fn=lambda _: "tok")
             self.assertEqual(
                 set(state["incidents"]),
                 {"waiting_checkin_overdue:c-over", "waiting_no_checkin:c-miss"},
@@ -777,7 +795,7 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
 
             # Search failure preserves waiting_checkin_overdue just like waiting_no_checkin.
             search_status["code"] = 503
-            wd.evaluate_once(cfg, state, now + 120, mcp_fn=mcp, token_fn=lambda _: "tok")
+            wd.evaluate_once(cfg, state, now + 1920, mcp_fn=mcp, token_fn=lambda _: "tok")
             self.assertIn("waiting_checkin_overdue:c-over", state["incidents"])
             self.assertIn("waiting_no_checkin:c-miss", state["incidents"])
 
@@ -1423,3 +1441,384 @@ class RecoveryPersistenceDedupAndHeartbeatTests(unittest.TestCase):
             recovered = hb.evaluate_heartbeat(cfg, state, now + 2000, dry_run_alert=True)
             self.assertEqual(recovered["status"], "ok")
             self.assertNotIn("first_failed_at", state)
+
+
+class WatchdogNudgesTests(unittest.TestCase):
+    def test_checkin_grace_zero_and_early_clear_suppression(self):
+        now = wd.parse_iso("2026-12-10T15:00:00Z")
+        records = [
+            make_card("c-over", "WORK-50", "Waiting For", owner="Team A", next_check_in="2026-12-10"),
+            make_card("c-miss", "WORK-51", "Waiting For", owner="Team A", next_check_in=None),
+            make_card("c-hid", "WORK-52", "Waiting For", owner="Team A", next_check_in="2026-12-15",
+                      waiting_type="Actor", waiting_id="Reviewer-1"),
+        ]
+        deliveries: list[dict] = []
+
+        def mcp(_url, _token, method, arguments, **_kwargs):
+            if method == "deliver_watchdog_finding":
+                deliveries.append(arguments)
+                return 200, {"saved": True, "home": "/srv/coordinator"}
+            return 200, {
+                "coverage": make_coverage(now),
+                "records": records,
+                "total": len(records),
+                "workers": [],
+                "worker_total": 0,
+                "next_offset": None,
+            }
+
+        # Clearing overdue check-in during default 1800s grace suppresses the overdue note completely.
+        state: dict = {}
+        cfg_default = {
+            "checkin_grace_seconds": 0,
+            "checks": {
+                "card_worker_reconciliation": {
+                    "mcp_url": "http://127.0.0.1:5297/mcp",
+                    "hidden_request_actors": ["Reviewer-1"],
+                }
+            }
+        }
+        wd.evaluate_once(cfg_default, state, now, mcp_fn=mcp, token_fn=lambda _: "tok")
+        self.assertEqual({d["finding_key"] for d in deliveries}, {"waiting_no_checkin:c-miss", "hidden_request_wait:c-hid"})
+        self.assertIn("waiting_checkin_overdue:c-over", state["incidents"])
+
+        records[0] = make_card("c-over", "WORK-50", "Waiting For", owner="Team A", next_check_in="2026-12-12")
+        wd.evaluate_once(cfg_default, state, now + 900, mcp_fn=mcp, token_fn=lambda _: "tok")
+        self.assertNotIn("waiting_checkin_overdue:c-over", state["incidents"])
+        self.assertEqual({d["finding_key"] for d in deliveries}, {"waiting_no_checkin:c-miss", "hidden_request_wait:c-hid"})
+
+        # checkin_grace_seconds=0 restores immediate delivery.
+        deliveries.clear()
+        records[0] = make_card("c-over", "WORK-50", "Waiting For", owner="Team A", next_check_in="2026-12-10")
+        cfg_zero = {
+            "checks": {
+                "card_worker_reconciliation": {
+                    "mcp_url": "http://127.0.0.1:5297/mcp",
+                    "hidden_request_actors": ["Reviewer-1"],
+                    "checkin_grace_seconds": 0,
+                }
+            }
+        }
+        wd.evaluate_once(cfg_zero, {}, now, mcp_fn=mcp, token_fn=lambda _: "tok")
+        self.assertEqual(
+            {d["finding_key"] for d in deliveries},
+            {"waiting_checkin_overdue:c-over", "waiting_no_checkin:c-miss", "hidden_request_wait:c-hid"},
+        )
+
+    def test_external_actor_stalled_normalisation_and_business_hours(self):
+        # Friday 2026-12-11 17:00 ET = 22:00Z -> 3h left on Friday (17:00-20:00),
+        # 0h on Sat/Sun, 1h on Monday 08:00-09:00 ET (13:00-14:00Z) => 4h at Mon 09:00 ET (14:00Z).
+        fri_1700_et = "2026-12-11T22:00:00Z"
+        records = [
+            make_card("c-norm-1", "WORK-60", "Waiting For", owner="Team A", next_check_in="2026-12-30",
+                      waiting_type="Actor", waiting_id="Agent-Alpha", last_edited_time=fri_1700_et),
+            make_card("c-norm-2", "WORK-61", "Waiting For", owner="Team A", next_check_in="2026-12-30",
+                      waiting_for="Actor: agent_beta", last_edited_time=fri_1700_et),
+            make_card("c-event", "WORK-62", "Waiting For", owner="Team A", next_check_in="2026-12-30",
+                      waiting_type="Event", waiting_id="Agent Alpha", last_edited_time=fri_1700_et),
+            make_card("c-other", "WORK-63", "Waiting For", owner="Team A", next_check_in="2026-12-30",
+                      waiting_type="Actor", waiting_id="Internal Mate", last_edited_time=fri_1700_et),
+            make_card("c-prog", "WORK-64", "In Progress", owner="Team A", next_check_in="2026-12-30",
+                      waiting_type="Actor", waiting_id="Agent Alpha", last_edited_time=fri_1700_et),
+        ]
+
+        def run_at(iso_at: str, extra_cfg: dict | None = None) -> dict[str, dict]:
+            at = wd.parse_iso(iso_at)
+            cfg = {"mcp_url": "http://127.0.0.1:5297/mcp", **(extra_cfg or {})}
+            res = wd.check_card_worker_reconciliation(
+                cfg, at,
+                mcp_fn=lambda *a, **k: (200, {
+                    "coverage": make_coverage(at), "records": records, "total": len(records),
+                    "workers": [], "worker_total": 0, "next_offset": None,
+                }),
+                token_fn=lambda _: "tok",
+            )
+            return {f["key"]: f for f in res if f["key"].startswith("waiting_external_actor_stalled:")}
+
+        # Default config (external_actors omitted/empty) must emit nothing.
+        self.assertEqual(run_at("2026-12-14T15:00:00Z"), {})
+
+        ext_cfg = {"external_actors": ["agent alpha", "Agent-Beta"]}
+        # Friday 20:00 ET (3h), Sunday 15:00 ET (3h), Monday 08:59 ET (3h59m) -> none yet.
+        self.assertEqual(run_at("2026-12-12T01:00:00Z", ext_cfg), {})
+        self.assertEqual(run_at("2026-12-13T20:00:00Z", ext_cfg), {})
+        self.assertEqual(run_at("2026-12-14T13:59:00Z", ext_cfg), {})
+
+        # Monday 09:00 ET (14:00Z) -> exactly 4 business hours elapsed: fires for c-norm-1 & c-norm-2 only.
+        mon_0900 = run_at("2026-12-14T14:00:00Z", ext_cfg)
+        self.assertEqual(set(mon_0900), {
+            "waiting_external_actor_stalled:c-norm-1",
+            "waiting_external_actor_stalled:c-norm-2",
+        })
+        summary = mon_0900["waiting_external_actor_stalled:c-norm-1"]["summary"]
+        self.assertEqual(mon_0900["waiting_external_actor_stalled:c-norm-1"]["status"], "warn")
+        self.assertIn("No update from Agent-Alpha in 4 business hours", summary)
+        self.assertIn("waiting for approval in the actor's own channel", summary)
+        self.assertIn("Decision on the card or re-send the request", summary)
+
+        # DST spring-forward check: 2026-03-08 is DST start (02:00 ET -> 03:00 ET, outside 08:00-20:00).
+        # Friday 2026-03-06 18:00 EST (23:00Z) -> 2h Fri + 2h Mon 08:00-10:00 EDT (12:00-14:00Z).
+        dst_records = [
+            make_card("c-dst", "WORK-65", "Waiting For", owner="Team A",
+                      waiting_type="Actor", waiting_id="AgentAlpha", last_edited_time="2026-03-06T23:00:00Z"),
+        ]
+        at_before = wd.parse_iso("2026-03-09T13:59:00Z")
+        at_exact = wd.parse_iso("2026-03-09T14:00:00Z")
+        for ts, expected in ((at_before, set()), (at_exact, {"waiting_external_actor_stalled:c-dst"})):
+            res = wd.check_card_worker_reconciliation(
+                {"mcp_url": "fixture", "external_actors": ["agent-alpha"]}, ts,
+                mcp_fn=lambda *a, **k: (200, {
+                    "coverage": make_coverage(ts), "records": dst_records, "total": 1,
+                    "workers": [], "worker_total": 0, "next_offset": None,
+                }),
+                token_fn=lambda _: "tok",
+            )
+            self.assertEqual({f["key"] for f in res if f["key"].startswith("waiting_external_actor_stalled:")}, expected)
+
+    def test_external_actor_stalled_daily_cadence_and_recovery(self):
+        # Updated Mon 2026-12-14 08:00 ET (13:00Z) -> hits 4h at Mon 12:00 ET (17:00Z).
+        last_edit = "2026-12-14T13:00:00Z"
+        current = {
+            "records": [
+                make_card("c-ext", "WORK-70", "Waiting For", owner="Team A", next_check_in="2026-12-30",
+                          waiting_type="Actor", waiting_id="Agent-Alpha", last_edited_time=last_edit),
+            ],
+            "search_ok": True,
+            "deliver_ok": True,
+        }
+        deliveries: list[dict] = []
+        state: dict = {}
+        recon = {"mcp_url": "http://127.0.0.1:5297/mcp"}
+        cfg = {
+            "external_actors": ["agent alpha"],
+            "checks": {"card_worker_reconciliation": recon},
+        }
+
+        def mcp(_url, _token, method, arguments, **_kwargs):
+            if method == "deliver_watchdog_finding":
+                if not current["deliver_ok"]:
+                    return 503, {}
+                deliveries.append(arguments)
+                if current.get("pending"):
+                    return 200, {"saved": False, "pending": True}
+                return 200, {"saved": True, "home": "/srv/coordinator"}
+            if not current["search_ok"]:
+                return 503, {}
+            return 200, {
+                "coverage": make_coverage(current["now"]),
+                "routing_homes": [{"home": "/srv/local", "label": "Team A"}],
+                "records": current["records"],
+                "total": len(current["records"]),
+                "workers": [],
+                "worker_total": 0,
+                "next_offset": None,
+            }
+
+        def run(iso_at: str, *, dry_run: bool = False):
+            current["now"] = wd.parse_iso(iso_at)
+            return wd.evaluate_once(cfg, state, current["now"], mcp_fn=mcp, token_fn=lambda _: "tok", dry_run_alert=dry_run)
+
+        run("2026-12-14T17:00:00Z")
+        self.assertEqual(deliveries, [])
+        recon["external_actors"] = ["agent alpha"]
+        cfg["external_actor_stall_hours"] = 99
+
+        # Dry run on Monday 12:00 ET must not suppress real delivery right after.
+        run("2026-12-14T17:00:00Z", dry_run=True)
+        self.assertEqual(len(deliveries), 0)
+
+        # Monday 12:00 ET: sends first note.
+        run("2026-12-14T17:00:00Z")
+        self.assertEqual(len(deliveries), 1)
+        day1_id = (deliveries[0]["finding_key"], deliveries[0]["first_seen_at"])
+
+        # Monday 15:00 ET and 21:00 ET: same business day -> no second note.
+        run("2026-12-14T20:00:00Z")
+        run("2026-12-15T02:00:00Z")
+        self.assertEqual(len(deliveries), 1)
+
+        # Tuesday 07:30 ET (12:30Z, before 08:00 ET): no delivery before business hours open.
+        run("2026-12-15T12:30:00Z")
+        self.assertEqual(len(deliveries), 1)
+
+        # Tuesday 08:05 ET (13:05Z): delivery fails once, then retries at 08:10 ET with same identity!
+        current["deliver_ok"] = False
+        run("2026-12-15T13:05:00Z")
+        self.assertEqual(len(deliveries), 1)
+        current["deliver_ok"] = True
+        run("2026-12-15T13:10:00Z")
+        self.assertEqual(len(deliveries), 2)
+        day2_id = (deliveries[1]["finding_key"], deliveries[1]["first_seen_at"])
+        self.assertEqual(day2_id[0], "waiting_external_actor_stalled:c-ext")
+        self.assertEqual(day2_id[1], wd.parse_iso("2026-12-15T13:05:00Z"))
+        self.assertNotEqual(day1_id, day2_id)
+
+        # Search outage preserves incident across passes.
+        current["search_ok"] = False
+        run("2026-12-15T14:00:00Z")
+        self.assertIn("waiting_external_actor_stalled:c-ext", state["incidents"])
+        current["search_ok"] = True
+
+        # Friday 10:00 ET -> sends Friday note, then Saturday 10:00 ET -> no weekend delivery, incident stays open.
+        run("2026-12-18T15:00:00Z")
+        self.assertEqual(len(deliveries), 3)
+        run("2026-12-19T15:00:00Z")
+        self.assertEqual(len(deliveries), 3)
+        self.assertIn("waiting_external_actor_stalled:c-ext", state["incidents"])
+
+        # Same-day clear + re-stall (with 1h threshold) still sends at most one note on that business day.
+        recon["external_actor_stall_hours"] = 1
+        run("2026-12-21T14:00:00Z")  # Mon 09:00 ET -> sends 1 note for Mon 2026-12-21
+        self.assertEqual(len(deliveries), 4)
+        current["records"] = [
+            make_card("c-ext", "WORK-70", "Waiting For", owner="Team A", next_check_in="2026-12-30",
+                      waiting_type="Actor", waiting_id="Agent-Alpha", last_edited_time="2026-12-21T14:05:00Z"),
+        ]
+        run("2026-12-21T14:10:00Z")  # Cleared by card update
+        self.assertNotIn("waiting_external_actor_stalled:c-ext", state["incidents"])
+        run("2026-12-21T16:00:00Z")  # Stalled again (>1h) same Monday -> blocked by daily cap
+        self.assertIn("waiting_external_actor_stalled:c-ext", state["incidents"])
+        self.assertEqual(len(deliveries), 4)
+
+        current["pending"] = True
+        run("2026-12-22T14:00:00Z")
+        self.assertEqual(len(deliveries), 5)
+        current["pending"] = False
+        recon["local_home"] = "/srv/local"
+        run("2026-12-23T14:00:00Z")
+        run("2026-12-23T15:00:00Z")
+        self.assertEqual(len(deliveries), 6)
+        self.assertEqual(deliveries[4]["first_seen_at"], deliveries[5]["first_seen_at"])
+        self.assertEqual(state["external_actor_notified_dates"]["c-ext"], "2026-12-23")
+
+    def test_home_inbox_requires_canonical_keys(self):
+        for entry in (
+            {"home": "a", "inbox_path": "missing"},
+            {"label": "a", "path": "missing"},
+            {"label": "a", "inbox": "missing"},
+        ):
+            with self.subTest(entry=entry):
+                result = wd.check_home_inbox({"homes": [entry]}, 0)
+                self.assertEqual([(f["key"], f["status"]) for f in result], [("home_inbox:config", "unknown")])
+
+    def test_home_inbox_unread_notes_and_coordinator_routing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox_a = root / "home-a" / "state" / "inbox"
+            handled_a = inbox_a / "handled"
+            inbox_b = root / "home-b" / "state" / "inbox"
+            inbox_missing = root / "home-c" / "state" / "inbox"
+            inbox_a.mkdir(parents=True)
+            handled_a.mkdir(parents=True)
+            inbox_b.mkdir(parents=True)
+
+            # Note in home-a delivered Monday 2026-12-14 08:00 ET (13:00Z) via at= header.
+            note_a = inbox_a / "1797253200-abc123.note"
+            note_a.write_text(
+                "id=1797253200-abc123\n"
+                "at=2026-12-14T13:00:00Z\n"
+                "source=tinstar\n"
+                "request_id=req-1\n"
+                "--\n"
+                "Check card\n",
+                encoding="utf-8",
+            )
+            # Handled note in handled/ and non-.note file must be ignored.
+            (handled_a / "1700000000-old111.note").write_text("at=2026-12-01T00:00:00Z\n--\nold\n", encoding="utf-8")
+            (inbox_a / "scratch.tmp").write_text("at=2026-12-01T00:00:00Z\n--\ntmp\n", encoding="utf-8")
+
+            # Note in home-b missing at= header -> falls back to epoch prefix of filename (Sun 2026-12-13 22:00 ET = 2026-12-14T03:00:00Z).
+            sun_2200_et_epoch = int(wd.parse_iso("2026-12-14T03:00:00Z"))
+            note_b = inbox_b / f"{sun_2200_et_epoch}-xyz789.note"
+            note_b.write_text(f"id={sun_2200_et_epoch}-xyz789\n--\nFallback timestamp\n", encoding="utf-8")
+
+            # Default config with no home_inbox configured runs nothing.
+            self.assertEqual(wd.check_home_inbox({}, wd.parse_iso("2026-12-14T15:30:00Z")), [])
+
+            cfg_inbox = {
+                "homes": [
+                    {"label": "home-a", "inbox_path": str(inbox_a)},
+                    {"label": "home-b", "inbox_path": str(inbox_b)},
+                    {"label": "home-c", "inbox_path": str(inbox_missing)},
+                ],
+            }
+
+            # At Monday 10:00 ET (15:00Z): exactly 2.0 business hours -> NOT > 2 hours.
+            res_exact = wd.check_home_inbox(cfg_inbox, wd.parse_iso("2026-12-14T15:00:00Z"))
+            self.assertEqual([(f["key"], f["status"]) for f in res_exact], [("home_inbox:all", "ok")])
+
+            # At Monday 10:05 ET (15:05Z): 2.08 business hours > 2 -> flags BOTH home-a and home-b!
+            res_stale = wd.check_home_inbox(cfg_inbox, wd.parse_iso("2026-12-14T15:05:00Z"))
+            by_key = {f["key"]: f for f in res_stale}
+            self.assertEqual(set(by_key), {"home_inbox:unread:home-a", "home_inbox:unread:home-b"})
+            self.assertEqual(by_key["home_inbox:unread:home-a"]["status"], "warn")
+            self.assertIn("home-a has 1 unhandled inbox note(s) older than 2 business hours", by_key["home_inbox:unread:home-a"]["summary"])
+            self.assertTrue(note_a.exists() and note_b.exists())  # Read-only check never moves notes.
+
+            # Full evaluate_once routes home_inbox findings to coordinator even if local_home is configured.
+            deliveries: list[dict] = []
+            now = wd.parse_iso("2026-12-14T15:05:00Z")
+            full_cfg = {
+                "checks": {
+                    "card_worker_reconciliation": {
+                        "mcp_url": "http://127.0.0.1:5297/mcp",
+                        "local_home": "/srv/local-only",
+                    },
+                    "home_inbox": cfg_inbox,
+                }
+            }
+
+            def mcp(_url, _token, method, arguments, **_kwargs):
+                if method == "deliver_watchdog_finding":
+                    deliveries.append(arguments)
+                    return 200, {"saved": True, "home": "/srv/coordinator"}
+                return 200, {
+                    "coverage": make_coverage(now),
+                    "routing_homes": [{"home": "/srv/local-only", "label": "local-only"}],
+                    "records": [],
+                    "total": 0,
+                    "workers": [],
+                    "worker_total": 0,
+                    "next_offset": None,
+                }
+
+            state: dict = {}
+            res_eval = wd.evaluate_once(full_cfg, state, now, mcp_fn=mcp, token_fn=lambda _: "tok")
+            self.assertEqual(
+                {f["key"] for f in res_eval["routed_findings"]},
+                {"home_inbox:unread:home-a", "home_inbox:unread:home-b"},
+            )
+            self.assertEqual(len(deliveries), 2)
+            for d in deliveries:
+                self.assertNotIn("owner", d)
+                self.assertNotIn("worker_homes", d)
+
+            for operation in ("stat", "iterdir"):
+                original = getattr(Path, operation)
+
+                def deny_home_a(path, *args, **kwargs):
+                    if path == (note_a if operation == "stat" else inbox_a):
+                        raise PermissionError("access denied")
+                    return original(path, *args, **kwargs)
+
+                with self.subTest(operation=operation), patch.object(Path, operation, deny_home_a):
+                    result = wd.evaluate_once(full_cfg, state, now + 60, mcp_fn=mcp, token_fn=lambda _: "tok")
+                    statuses = {f["key"]: f["status"] for f in result["findings"]}
+                    self.assertEqual(statuses["home_inbox:unreadable:home-a"], "unknown")
+                    self.assertEqual(statuses["home_inbox:unread:home-b"], "warn")
+                    self.assertIn("home_inbox:unread:home-a", state["incidents"])
+
+            # Unreadable inbox directory preserves existing unread incident via unknown finding.
+            unreadable_file = root / "not-a-dir"
+            unreadable_file.write_text("x", encoding="utf-8")
+            full_cfg["checks"]["home_inbox"]["homes"][0]["inbox_path"] = str(unreadable_file)
+            res_unk = wd.evaluate_once(full_cfg, state, now + 300, mcp_fn=mcp, token_fn=lambda _: "tok")
+            self.assertIn("home_inbox:unread:home-a", state["incidents"])
+            self.assertIn(("home_inbox:unreadable:home-a", "unknown"), [(f["key"], f["status"]) for f in res_unk["findings"]])
+
+            # Moving notes to handled/ clears incidents.
+            full_cfg["checks"]["home_inbox"]["homes"][0]["inbox_path"] = str(inbox_a)
+            note_a.rename(handled_a / note_a.name)
+            note_b.unlink()
+            wd.evaluate_once(full_cfg, state, now + 600, mcp_fn=mcp, token_fn=lambda _: "tok")
+            self.assertEqual(state["incidents"], {})
