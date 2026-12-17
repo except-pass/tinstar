@@ -204,7 +204,8 @@ class JiraWatcherTests(unittest.TestCase):
 
         for output in (relay, webhook + "\n" + relay, live):
             self.assertEqual([f["status"] for f in check(output)], ["unknown"])
-        for healthy_relay in (relay, relay.replace("3h", "never"), relay.replace(" · last broker ack 3h", "")):
+        connected = relay.replace("ok", "connected")
+        for healthy_relay in (relay, connected, relay.replace("3h", "never"), relay.replace(" · last broker ack 3h", "")):
             self.assertEqual([f["status"] for f in check(live + "\n" + webhook + "\n" + healthy_relay)], ["ok", "ok"])
 
         fresh_ack = relay.replace("3h", "1m")
@@ -214,7 +215,8 @@ class JiraWatcherTests(unittest.TestCase):
             fresh_ack.split(" · last status update")[0],
             fresh_ack.replace("ok", "retrying"),
             fresh_ack.replace("ok", "stopped"),
-            fresh_ack.replace("ok", "connected"),
+            connected.replace("status update 1m", "status update 3h"),
+            connected.split(" · last status update")[0],
             "jetstream:relay ok · last attempt 1m",
         ):
             with self.subTest(unhealthy=unhealthy):

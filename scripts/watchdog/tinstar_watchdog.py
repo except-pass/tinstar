@@ -519,7 +519,7 @@ def _parse_event_publisher_sources(src_out: str, prefix: str) -> tuple[list[str]
         if source.startswith("jetstream:"):
             age = next((parse_relative_age(field.removeprefix("last status update "))
                         for field in details.split(" · ") if field.startswith("last status update ")), None)
-            if status != ["last", "recorded", "state", "ok"] or age is None:
+            if status[:-1] != ["last", "recorded", "state"] or status[-1] not in ("connected", "ok") or age is None:
                 bad.append(line[:160])
             else:
                 liveness_ages.append(age)

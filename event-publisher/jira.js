@@ -228,9 +228,9 @@ export function matchesDependencyTarget(target, key, site) {
   }
   try {
     const url = new URL(trimmed)
-    const path = `/browse/${normalizedKey}`
+    const browse = /^\/browse\/([^/]+)\/?$/.exec(url.pathname)
     return url.protocol === 'https:' && (site === undefined || url.origin === site) &&
-      (url.pathname === path || url.pathname === `${path}/`)
+      browse?.[1].toUpperCase() === normalizedKey
   } catch {
     return false
   }

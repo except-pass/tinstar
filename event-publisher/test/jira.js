@@ -801,6 +801,10 @@ test('owner routing supports defaultHome, actor normalization, and config valida
 test('dependency targets match bare keys and exact Jira browse URLs', () => {
   const site = 'https://example.atlassian.net'
   equal(matchesDependencyTarget(`${site}/browse/KEY-1/?a=1#comment`, 'KEY-1', site), true)
+  equal(matchesDependencyTarget(`${site}/browse/key-1`, 'KEY-1', site), true)
+  equal(matchesDependencyTarget(`${site}/browse/KeY-1/?a=1#comment`, 'KEY-1', site), true)
+  equal(matchesDependencyTarget(`${site}/browse/key-1//`, 'KEY-1', site), false)
+  equal(matchesDependencyTarget(`${site}/BROWSE/key-1`, 'KEY-1', site), false)
   equal(matchesDependencyTarget('http://example.atlassian.net/browse/KEY-1', 'KEY-1'), false)
   equal(matchesDependencyTarget('https://other.atlassian.net/browse/KEY-1', 'KEY-1', site), false)
   equal(matchesDependencyTarget(`${site}/prefix/browse/KEY-1`, 'KEY-1', site), false)

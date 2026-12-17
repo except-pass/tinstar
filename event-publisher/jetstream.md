@@ -108,7 +108,8 @@ With dependency notices enabled, a status change triggers a search of other
 Owner route. The trimmed blocker target matches when it starts with the changed
 key (ignoring case, without a following digit so `WORK-1` does not match
 `WORK-10`) or is an HTTPS URL on the configured Jira origin with the exact
-path `/browse/<KEY>`. A trailing slash, query, and fragment are optional.
+path `/browse/<KEY>`. The URL key also matches regardless of case.
+One trailing slash, a query, and a fragment are optional.
 The publisher journals one `ticket.dependency.changed` notice per
 matching ticket with an enabled Owner route. For example, the notice reads
 `WORK-1, which WORK-2 waits on, moved to Done. Recheck WORK-2.`
