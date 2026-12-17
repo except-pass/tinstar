@@ -242,9 +242,11 @@ export class ReconciliationSources {
     return matched[0] ?? null
   }
 
-  async workWakeRoute(wait: JiraEventWait): Promise<WorkWakeRoute | null | false> {
+  async workWakeRoute(wait: JiraEventWait, purpose: 'wake' | 'renudge' = 'wake'): Promise<WorkWakeRoute | null | false> {
     if (!this.config.workWaits) return null
-    if (isWorkflowWait(wait.condition.topic)) return this.ownerWakeRoute(wait)
+    if (isWorkflowWait(wait.condition.topic) || (purpose === 'renudge' && this.config.workWaits.ownerRouting)) {
+      return this.ownerWakeRoute(wait)
+    }
     const linked = await this.linkedWorkerWakeRoute(wait)
     if (linked === 'ambiguous') return null
     return linked ?? this.ownerWakeRoute(wait)

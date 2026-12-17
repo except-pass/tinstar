@@ -64,7 +64,7 @@ export function createWorkWaits(sources: Pick<ReconciliationSources, 'leases' | 
   return new WorkWaits(sources.leases, {
     list: () => jira.eventWaitCards(),
     read: card => jira.eventWait(card),
-    route: wait => sources.workWakeRoute(wait),
+    route: (wait, purpose) => sources.workWakeRoute(wait, purpose),
     publish: (route, event) => broker.publish(route.mate, event, event.route_key ? `${event.event_id}:${event.route_key}` : event.event_id),
     receipt: (route, receipt) => broker.receipt(route.mate, receipt),
     warn,

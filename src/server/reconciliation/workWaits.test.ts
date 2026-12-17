@@ -110,6 +110,9 @@ describe('Jira work wait subscriptions', () => {
       fleet, workWaits: { ...workWaits, ownerRouting }, warnings: [],
     }, fetch, undefined, dir)
     await expect(conflictingLabel.workWakeRoute(mappedWait)).resolves.toBeNull()
+    await expect(conflictingLabel.workWakeRoute(mappedWait, 'renudge')).resolves.toEqual({
+      home, mate: 'hilda', task: null, spawn: null,
+    })
   })
 
   it('accepts one typed equality in an Event blocker and leaves human-only waits to their owners', () => {
@@ -291,6 +294,10 @@ describe('Jira work wait subscriptions', () => {
     }, fetch, undefined, root)
     await expect(staleSources.workWakeRoute({ ...jira('35'), owner: 'Group A', condition: benchCondition }))
       .rejects.toThrow('no fresh routing evidence')
+    await expect(staleSources.workWakeRoute(linkedCard, 'renudge')).resolves.toEqual({
+      home: alphaHome, mate: 'alpha', task: null, spawn: null,
+    })
+    await expect(staleSources.workWakeRoute(optOutCard, 'renudge')).resolves.toBe(false)
   })
 
   it('fans out already-satisfied waits and keeps one handoff per generation across restart', async () => {
@@ -540,7 +547,8 @@ describe('Jira work wait subscriptions', () => {
       issueId: '201', cardId: 'jira:example.atlassian.net:10001:201', key: 'EXAMPLE-201',
       generation: '8', owner: 'Group A', condition,
     }
-    const { waits, current, transport, runtime, statuses } = await fixture([card], async () => ownerRoute)
+    const { waits, current, transport, runtime, statuses } = await fixture([card])
+    current.route = { ...ownerRoute, task: 'linked', spawn: '1' }
     await waits.observe(topic, source(current.now, 1))
     await waits.reconcile()
     const wake = transport.publish.mock.calls[0]![1]
@@ -563,6 +571,8 @@ describe('Jira work wait subscriptions', () => {
     await waits.reconcile()
     expect(transport.publish).toHaveBeenCalledTimes(2)
     const firstAttempt = transport.publish.mock.calls[1]![1]
+    expect(transport.publish.mock.calls[1]![0]).toMatchObject(ownerRoute)
+    current.route = ownerRoute
 
     const restarted = runtime()
     await restarted.initialize()

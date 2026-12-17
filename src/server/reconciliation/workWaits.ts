@@ -19,7 +19,7 @@ type Delivery = { id: string; card: string; generation: string; terms: string; o
 type WakeDependencies = {
   list: () => Promise<string[]>
   read: (card: string) => Promise<JiraEventWait | null>
-  route: (wait: JiraEventWait) => Promise<WorkWakeRoute | null | false>
+  route: (wait: JiraEventWait, purpose?: 'wake' | 'renudge') => Promise<WorkWakeRoute | null | false>
   publish: (route: WorkWakeRoute, wake: InboxNote) => Promise<BrokerReceipt>
   receipt: (route: WorkWakeRoute, receipt: BrokerReceipt) => Promise<'pending' | 'acknowledged' | 'replaced'>
   warn: (message: string) => void
@@ -257,7 +257,7 @@ export class WorkWaits {
     if (!Number.isFinite(firedAt) || this.now() - firedAt < this.respentNudgeHours * hourMs) return
     let route: WorkWakeRoute | null | false
     try {
-      route = await this.dependencies.route(wait)
+      route = await this.dependencies.route(wait, 'renudge')
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'Work wait route unavailable'
       this.dependencies.warn(`Jira work wait renudge ${wait.cardId} pending: ${reason}`)
@@ -279,9 +279,10 @@ export class WorkWaits {
     if (!confirmed || confirmed.generation !== wait.generation || confirmed.owner !== wait.owner ||
         waitTerms(confirmed.condition) !== waitTerms(wait.condition)) return
     const previousRoute = current.renudge_route ? JSON.parse(current.renudge_route) as WorkWakeRoute : null
-    const sameBinding = previousRoute && sameRoute(previousRoute, route)
+    const inbox = { mate: route.mate, home: route.home, task: null, spawn: null }
+    const sameBinding = sameRoute(previousRoute, inbox)
     const binding: WorkWakeRoute = !previousRoute || !sameBinding || current.renudge_status === 'queued'
-      ? { ...route, incarnation: (previousRoute?.incarnation ?? 0) + 1 }
+      ? { ...inbox, incarnation: (previousRoute?.incarnation ?? 0) + 1 }
       : previousRoute
     const encoded = JSON.stringify(binding)
     const staged = await this.store.writeStorage(db => {

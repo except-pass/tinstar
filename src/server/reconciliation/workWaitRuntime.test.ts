@@ -54,11 +54,12 @@ describe('workWaitRuntime config and wiring', () => {
     let acknowledged = false
     const publish = vi.fn(async (_mate: string, _event: { event_id: string; route_key?: string; kind?: string; topic: string; body: string }, _msgId: string) =>
       ({ sequence: 1, streamCreated: 's1', consumerCreated: 'c1' }))
+    const workWakeRoute = vi.fn(async (_wait: JiraEventWait, _purpose?: 'wake' | 'renudge') => route)
     const waits = createWorkWaits({
       leases,
       jiraWork: { eventWaitCards: async () => [card.cardId], eventWait: async () => card } as never,
       workWaitSettings: { server: 'nats://127.0.0.1:4222', routes: [{ mate: 'alpha', home: '/tmp/mates/alpha' }], respentNudgeHours: 1 },
-      workWakeRoute: async () => route,
+      workWakeRoute,
     }, {
       publish,
       receipt: async () => acknowledged ? 'acknowledged' : 'pending',
@@ -85,6 +86,7 @@ describe('workWaitRuntime config and wiring', () => {
     })
     await waits.reconcile()
     expect(publish).toHaveBeenCalledTimes(2)
+    expect(workWakeRoute).toHaveBeenLastCalledWith(card, 'renudge')
     const [mate, renudge, msgId] = publish.mock.calls[1]!
     expect(mate).toBe('alpha')
     expect(renudge.kind).toBe('work_wait_renudge')
