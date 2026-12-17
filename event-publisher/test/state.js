@@ -139,9 +139,9 @@ test('Guardian reports offline only from exact connectivity and expires the actu
       equal(options.redirect, 'error')
       const body = JSON.parse(options.body)
       equal(body.requestRawData, true)
-      ok(body.series.every(series => series.equipment.gsn === config.serial && series.equipment.psn === config.serial))
+      deepEqual(body.series.map(series => series.equipment), Array(2).fill({ gsn: config.serial }))
       return Response.json({ success: true, data: { series: body.series.map((series, i) => ({
-        seriesId: { ...series, equipment: { gsn: serial, psn: serial } }, records: [i ? heartbeat : offline].filter(Boolean),
+        seriesId: { ...series, equipment: { gsn: serial } }, records: [i ? heartbeat : offline].filter(Boolean),
       })) } })
     },
   })
@@ -163,6 +163,42 @@ test('Guardian reports offline only from exact connectivity and expires the actu
   deepEqual(states.map(item => item.state), [{ online: false }, { online: true }, null, null, null])
   equal(states[1].evidence.source_reference.measured_at, iso(baseTime))
   equal(states[1].fresh_until, iso(baseTime + 12 * 60_000))
+})
+
+test('Guardian accepts gsn-only and matching psn responses while rejecting mismatched psn', async t => {
+  const { path } = await store(t)
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  const config = { apiBase: 'https://telemetry.example.test', siteId: '401', serial: 'LAB-FIXTURE' }
+  journal.registerSources([guardianSource(config)])
+  const cases = [
+    { equipment: { gsn: config.serial }, expected: { online: true } },
+    { equipment: { gsn: config.serial, psn: null }, expected: { online: true } },
+    { equipment: { gsn: config.serial, psn: '' }, expected: { online: true } },
+    { equipment: { gsn: config.serial, psn: config.serial }, expected: { online: true } },
+    { equipment: { gsn: config.serial, psn: 'CHILD-SERIAL' }, expected: null },
+    { equipment: { gsn: 'WRONG-SERIAL', psn: config.serial }, expected: null },
+  ]
+  let now = baseTime
+  let index = 0
+  const observe = guardianObserver(config, 'fixture-read-token', {
+    now: () => new Date(now),
+    fetchEndpoint: async (_url, options) => {
+      const body = JSON.parse(options.body)
+      deepEqual(body.series.map(series => series.equipment), Array(2).fill({ gsn: config.serial }))
+      const { equipment } = cases[index]
+      return Response.json({ success: true, data: { series: body.series.map((series, i) => ({
+        seriesId: { ...series, equipment },
+        records: i ? [{ ts: iso(now - 1000), valueDouble: 1 }] : [],
+      })) } })
+    },
+  })
+  for (; index < cases.length; index++) {
+    now += 1000
+    await observe(journal)
+  }
+  const states = stateEvents(journal).map(row => row.stateObservation.state)
+  deepEqual(states, cases.map(entry => entry.expected))
 })
 
 test('edited release bodies cannot prove publication and runtime state stays independent', async t => {

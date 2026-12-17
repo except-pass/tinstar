@@ -28,7 +28,8 @@ function latestReading(body, serial, observedAt) {
   const candidates = []
   for (const { model, point } of points) {
     const matches = series.filter(row => row.seriesId?.pointId?.model === model && row.seriesId.pointId.point === point &&
-      row.seriesId.pointId.blockString === 'fixed' && row.seriesId.equipment?.gsn === serial && row.seriesId.equipment?.psn === serial)
+      row.seriesId.pointId.blockString === 'fixed' && row.seriesId.equipment?.gsn === serial &&
+      (row.seriesId.equipment.psn == null || row.seriesId.equipment.psn === '' || row.seriesId.equipment.psn === serial))
     if (matches.length !== 1 || !Array.isArray(matches[0].records)) return null
     for (const record of matches[0].records) {
       if (typeof record.ts !== 'string') continue
@@ -59,7 +60,8 @@ export function guardianObserver(config, token, { fetchEndpoint = fetch, now = (
           headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
           signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
           body: JSON.stringify({ series: points.map(point => ({ pointId: { ...point, blockString: 'fixed' },
-            equipment: { gsn: serial, psn: serial } })), requestRawData: true, maxPointsPerSeries: 300,
+            // Gateway-level points belong to the gateway itself; omitting psn avoids non-gateway ownership rejections.
+            equipment: { gsn: serial } })), requestRawData: true, maxPointsPerSeries: 300,
           timeRange: { start: new Date(started.getTime() - freshnessMs).toISOString(), end: started.toISOString() } }),
         })
         if (response.ok) latest = latestReading(await response.json(), serial, started.getTime())
