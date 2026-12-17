@@ -13,6 +13,7 @@ source exports and service credentials outside the checkout.
 | cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
 | Workflow run | 60 seconds after each pass | `tinstar.coordinator.workflow.<repository-token>.<run-id>.<attempt>` | `conclusion` |
+| Workflow deployment (`latestOnBranch`) | 60 seconds after each pass | `tinstar.coordinator.workflow.<repository-token>.<path-token>.<branch-token>` | `revision` (SHA-256 of lowercase commit SHA) |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
 | [Manual operator](#manual-operator-state) | On demand | Configured `tinstar.state.*` subject | One scalar field supplied at publication |
 
@@ -242,11 +243,18 @@ releases. Both default to empty. Configure the Jira work fields and
   "github": {
     "workflowRepositories": ["example/application"],
     "workflows": [
-      { "repository": "example/application", "path": ".github/workflows/deploy.yml" }
+      { "repository": "example/application", "path": ".github/workflows/deploy.yml" },
+      { "repository": "example/application", "path": ".github/workflows/service-deploy.yml", "latestOnBranch": "main" }
     ]
   }
 }
 ```
+
+The publisher observes only the paths listed in `github.workflows`. For a
+service that calls a reusable deploy workflow, list the service's caller
+file (`.github/workflows/<name>.yml` or `.yaml`). Set `latestOnBranch` to
+the branch name to enable deployment tracking. Duplicate entries for
+the same repository and path must agree on the branch, including omission.
 
 Each tick starts with one Jira wait census, checks each distinct named
 attempt once, and dispatches it by the verified repository and workflow
@@ -258,23 +266,37 @@ across restarts. A new sweep starts at page one and can traverse retained
 history again. A failed historical attempt stays pending and holds its run's
 later historical attempts while other runs and list pages can progress.
 
+With `latestOnBranch`, a separate scan reads all returned pages of successful
+runs on that branch. Each poll reaffirms the completed success with the latest
+update time, including reruns of older runs. The branch topic first appears
+once the publisher observes a success.
+Failed, cancelled, skipped and timed-out runs never advance the revision.
+The repository, path and branch tokens in the [subject table](#state-publishers)
+are lowercase hexadecimal SHA-256 digests of the lowercase
+`owner/repository`, exact workflow path or exact branch name, respectively.
+The private relay sends only `revision` in the state, as the lowercase hex
+SHA-256 digest of the lowercase commit SHA. See [Jira work waits](work-waits.md)
+for the card condition.
+
 Provision a dedicated file-backed `TINSTAR_WORKFLOW_STATES` stream on
 `tinstar.coordinator.workflow.>`. Run a relay configured with
 `"kind": "workflow-state"` and `"stream": "TINSTAR_WORKFLOW_STATES"`
 using a private publish credential scoped to that prefix and its reply
 subjects. Give read and consumer access only to the work wait coordinator
 and the administering identity. Keep the workflow prefix out of shared
-streams, cross-account exports, and home credentials. The coordinator
-receives the run ID and attempt in the subject, the typed conclusion, and
-timestamps for freshness. The token is the lowercase hexadecimal SHA-256
-of the lowercase `owner/repository` string. The broker frame omits the
-repository name, workflow path, commit SHA, and raw provider evidence.
+streams, cross-account exports, and home credentials. Exact-attempt subjects carry the
+repository token, run ID and attempt, with the conclusion in the state.
+Both frame types omit repository names, workflow paths, branch names,
+plaintext commit SHAs and raw provider evidence.
 See the [work wait routing rules](work-waits.md#set-up-the-coordinator)
 for inbox delivery.
 
+### Find a workflow topic
+
 Use `events replay --source github --type workflow --json` on the publisher
-to obtain the exact [wait topic](work-waits.md). Keep that journal and
-its replay output private.
+and copy `stateObservation.topic` from the matching workflow event. For a
+branch wait, identify the repository, path and branch in the local
+`evidence.source_reference`. Keep the journal and replay output private.
 
 ## Manual operator state
 

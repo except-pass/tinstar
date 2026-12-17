@@ -12,7 +12,7 @@ Continue the lab check after checking the current device state.
 The target is the actual subject reported by the publisher. The following examples
 show the expected shape for common dependencies. Use an exact `tinstar.state`
 subject with at least two tokens after that prefix, or the exact private
-workflow completion subject described below. Topic tokens and field names
+workflow subject described below. Topic tokens and field names
 accept ASCII letters, digits, underscores, and hyphens. Equality compares a
 boolean, finite number, or string without type coercion.
 
@@ -21,6 +21,7 @@ boolean, finite number, or string without type coercion.
 | Guardian online | `tinstar.state.guardian.<canonical-device-id>` | `{"field":"online","equals":true}` |
 | Another Jira card Done | `tinstar.state.jira.ticket.<encoded-id>` | `{"field":"status","equals":"Done"}` |
 | A component deployed in PROD | `tinstar.state.deployment.cmsandbox.prod.<component>` | `{"field":"revision","equals":"<exact-runtime-revision>"}` |
+| Latest successful workflow run on a branch (e.g. `main`) | `tinstar.coordinator.workflow.<repository-token>.<path-token>.<branch-token>` | `{"field":"revision","equals":"<commit-sha>"}` |
 | The latest published release at an exact SHA | `tinstar.state.release.cmsandbox.prod` | `{"field":"publishedRevision","equals":"<published-commit-sha>"}` |
 
 See [state publishers](state-publishers.md) for canonical topic identities,
@@ -31,7 +32,12 @@ For an exact-release wait, the coordinator requires fresh state with
 40 to 64 characters that equals both the requested SHA and the state's
 `revision`.
 
-For a deploy or release workflow run, use the exact topic on the published
+For either workflow wait, [find the exact topic in the publisher's private replay](state-publishers.md#find-a-workflow-topic).
+For a branch deployment, enter the full commit SHA in the card. The coordinator
+lowercases and hashes it with SHA-256 before comparing it with the latest
+successful revision. You can set this wait before you know the new run ID.
+
+For a specific deploy or release attempt, use the exact topic on the published
 workflow state and a condition such as `{"field":"conclusion","equals":"success"}`.
 The topic identifies one repository, run ID, and attempt. This wait compares
 the native Actions result. Actual runtime deployment and exact release
@@ -75,7 +81,7 @@ private `TINSTAR_CONFIG_HOME/config.json` alongside the
 absolute home path once. Each destination needs a working [Mate bridge](subscribers.md)
 with a durable named for its `mate` token.
 
-To deliver exact workflow completion waits and unlinked `tinstar.state.*` waits
+To deliver workflow waits and unlinked `tinstar.state.*` waits
 directly to the card's Owner, set `TINSTAR_JIRA_OWNER_ROUTING_FILE` to the
 private configuration shared by the
 [signed Jira publisher](jetstream.md#direct-jira-owner-delivery).

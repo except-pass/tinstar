@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { jetstream, JetStreamApiCodes, JetStreamApiError } from '@nats-io/jetstream'
 import { connect, nkeyAuthenticator } from '@nats-io/transport-node'
 import { jiraOwnerInbox, restrictedComment } from './jira.js'
-import { workflowCompletionTopic, workflowStateStream } from './ownerRouting.js'
+import { workflowBranchTopic, workflowCompletionTopic, workflowStateStream, workflowToken } from './ownerRouting.js'
 
 export const natsName = /^[a-zA-Z0-9_-]+$/
 const eventTypePattern = /^[a-z0-9_]+(?:\.[a-z0-9_]+)+$/
@@ -84,14 +84,19 @@ function relayFrame(journal, config, event) {
   if (config.kind === 'state' || config.kind === 'workflow-state') {
     const state = event.stateObservation
     if (!state || journal.latestLiveStateSequence(state.topic) !== event.sequence) return
-    if (event.event_type === 'workflow.state.observed' || workflowCompletionTopic.test(state.topic)) {
-      if (config.kind !== 'workflow-state' || !workflowCompletionTopic.test(state.topic)) return
+    if (config.kind === 'workflow-state') {
       const { schema, kind, event_id, topic, observed_at, fresh_until } = state
-      return { schema, kind, event_id, topic, observed_at, fresh_until, source_id: 'github:workflow-completion',
+      const frame = { schema, kind, event_id, topic, observed_at, fresh_until }
+      if (workflowBranchTopic.test(topic)) {
+        return { ...frame, source_id: 'github:workflow-deployment',
+          state: state.state && { revision: workflowToken(state.state.revision.toLowerCase()) } }
+      }
+      if (!workflowCompletionTopic.test(topic)) return
+      return { ...frame, source_id: 'github:workflow-completion',
         state: state.state && { conclusion: state.state.conclusion } }
     }
-    return config.kind === 'state' &&
-      config.subjectPrefixes.some(prefix => state.topic === prefix || state.topic.startsWith(prefix + '.')) && state
+    if (event.event_type === 'workflow.state.observed') return
+    return config.subjectPrefixes.some(prefix => state.topic === prefix || state.topic.startsWith(prefix + '.')) && state
   }
   if (!config.eventTypes.has(event.event_type) || event.stateObservation || event.inboxDelivery || restrictedComment(event)) return
   const { jiraOwnerRoute: _, ...fact } = event

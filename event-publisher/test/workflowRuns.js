@@ -8,11 +8,19 @@ import { publishPage } from '../jetstream.js'
 import { jiraConfig, jiraWorkflowWaits } from '../jira.js'
 import { createHash } from 'node:crypto'
 import { Journal } from '../journal.js'
-import { workflowRunObserver, workflowRunsConfig, workflowRunSource } from '../workflowRuns.js'
+import {
+  workflowDeploymentSource,
+  workflowDeploymentTopic,
+  workflowRunObserver,
+  workflowRunsConfig,
+  workflowRunSource,
+  workflowRunSources,
+} from '../workflowRuns.js'
 
 const repository = 'example/application'
 const path = '.github/workflows/deploy.yml'
-const prefix = 'tinstar.coordinator.workflow.' + createHash('sha256').update(repository).digest('hex')
+const digest = value => createHash('sha256').update(value).digest('hex')
+const prefix = 'tinstar.coordinator.workflow.' + digest(repository)
 const release = '.github/workflows/release.yml'
 const completed = (id, updated_at, run_attempt = 1) => ({
   id, run_attempt, status: 'completed', conclusion: 'success', head_sha: 'a'.repeat(40),
@@ -113,6 +121,11 @@ test('workflow publication requires explicit repository approval', () => {
   deepEqual(workflowRunsConfig(), [])
   throws(() => workflowRunsConfig([{ repository, path }]), /approved github.workflowRepositories/)
   throws(() => workflowRunsConfig([{ repository, path }], ['example/other']), /approved github.workflowRepositories/)
+  throws(() => workflowRunsConfig([{ repository, path, latestOnBranch: '' }], [repository]), /latestOnBranch/)
+  throws(() => workflowRunsConfig([{ repository, path, latestOnBranch: ' main' }], [repository]), /latestOnBranch/)
+  const withoutFlag = workflowRunsConfig([{ repository, path }], [repository])
+  deepEqual(withoutFlag, [{ repository, path }])
+  equal(workflowRunSources(withoutFlag[0]).length, 1)
 })
 
 test('Jira active workflow wait census follows cursors and selects exact attempts', async () => {
@@ -133,4 +146,210 @@ test('Jira active workflow wait census follows cursors and selects exact attempt
   })
   deepEqual(cursors, [undefined, 'next'])
   deepEqual([...topics], [prefix + '.39.1', prefix + '.40.2'])
+})
+
+test('configuration and observer reject conflicting branches in either order', () => {
+  const main = { repository, path, latestOnBranch: 'main' }
+  for (const other of [{ repository, path }, { repository: repository.toUpperCase(), path, latestOnBranch: 'dev' }]) {
+    for (const entries of [[main, other], [other, main]]) {
+      throws(() => workflowRunsConfig(entries, [repository]), /conflicting latestOnBranch/)
+      throws(() => workflowRunObserver(entries, {}), /conflicting latestOnBranch/)
+    }
+  }
+  deepEqual(workflowRunsConfig([main, main], [repository]), [main])
+})
+
+test('latestOnBranch relays only the latest successful revision through the private workflow stream', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-deploy-state-'))
+  const db = join(dir, 'journal.sqlite')
+  const journal = new Journal(db)
+  t.after(async () => {
+    journal.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const servicePath = '.github/workflows/service-deploy.yml'
+  const workflows = workflowRunsConfig([{ repository, path: servicePath, latestOnBranch: 'main' }], [repository])
+  const sources = workflows.flatMap(workflowRunSources)
+  equal(sources.length, 2)
+  const deploySource = workflowDeploymentSource(workflows[0])
+  const expectedTopic = workflowDeploymentTopic(workflows[0])
+  equal(expectedTopic, [prefix, digest(servicePath), digest('main')].join('.'))
+  journal.registerSources(sources)
+
+  const sha1 = '1'.repeat(40)
+  const sha2 = '2'.repeat(40)
+  let now = new Date('2026-01-02T12:00:00.000Z')
+  let branchRuns = []
+  let etag = '"v1"'
+  let statusOverride = null
+  const requested = []
+
+  const reader = githubReader({ now: () => now, get: async (endpoint, ifNoneMatch) => {
+    requested.push({ endpoint, ifNoneMatch })
+    if (endpoint.includes('branch=main')) {
+      if (statusOverride) return { status: statusOverride, headers: new Map([['x-ratelimit-remaining', '4000']]), body: '{}' }
+      if (ifNoneMatch && ifNoneMatch === etag) {
+        return { status: 304, headers: new Map([['x-ratelimit-remaining', '4000']]), body: '' }
+      }
+      return { status: 200, headers: new Map([['x-ratelimit-remaining', '4000'], ['etag', etag]]),
+        body: JSON.stringify({ workflow_runs: branchRuns }) }
+    }
+    return { status: 200, headers: new Map([['x-ratelimit-remaining', '4000']]),
+      body: JSON.stringify({ workflow_runs: [] }) }
+  } })
+
+  const signal = new AbortController().signal
+  const observe = workflowRunObserver(workflows, reader, { now: () => now, activeWaits: async () => [] })
+
+  // Empty completed runs on main keeps source healthy without publishing state.
+  equal(await observe(journal, signal), true)
+  equal(journal.sources().find(s => s.source_id === deploySource.source_id).health, 'ok')
+  equal(journal.events({ type: 'workflow' }).length, 0)
+
+  // Picks the latest completed run by updated_at even when an older run precedes it or a run is in progress.
+  now = new Date('2026-01-02T12:01:00.000Z')
+  etag = '"v2"'
+  branchRuns = [
+    { id: 102, run_attempt: 1, status: 'in_progress', conclusion: null, head_branch: 'main',
+      head_sha: 'ABCd'.repeat(10), path: `${servicePath}@refs/heads/main`,
+      repository: { full_name: repository }, updated_at: '2026-01-02T12:00:50Z' },
+    { id: 101, run_attempt: 1, status: 'completed', conclusion: 'success', head_branch: 'main',
+      head_sha: sha1, path: `${servicePath}@refs/heads/main`,
+      repository: { full_name: repository }, updated_at: '2026-01-02T10:00:00Z' },
+    { id: 100, run_attempt: 2, status: 'completed', conclusion: 'success', head_branch: 'main',
+      head_sha: sha2, path: servicePath,
+      repository: { full_name: repository }, updated_at: '2026-01-02T11:30:00Z' },
+  ]
+  equal(await observe(journal, signal), true)
+  const firstEvent = journal.events({ type: 'workflow' }).at(-1)
+  equal(firstEvent.stateObservation.topic, expectedTopic)
+  deepEqual(firstEvent.stateObservation.state, {
+    conclusion: 'success',
+    revision: sha2,
+    runId: 100,
+    attempt: 2,
+    completedAt: '2026-01-02T11:30:00Z',
+  })
+  equal(firstEvent.stateObservation.fresh_until, '2026-01-02T12:04:00.000Z')
+
+  // Subsequent poll with 304 reaffirms freshness for the same run.
+  now = new Date('2026-01-02T12:02:00.000Z')
+  equal(await observe(journal, signal), true)
+  ok(requested.some(r => r.endpoint.includes('branch=main&status=success') && r.ifNoneMatch === '"v2"'))
+  const reaffirmed = journal.events({ type: 'workflow' }).at(-1)
+  equal(reaffirmed.stateObservation.fresh_until, '2026-01-02T12:05:00.000Z')
+  deepEqual(reaffirmed.stateObservation.state, firstEvent.stateObservation.state)
+
+  // Newer completed run updates revision on the same stable topic.
+  now = new Date('2026-01-02T12:03:00.000Z')
+  etag = '"v3"'
+  branchRuns = [
+    { id: 102, run_attempt: 1, status: 'completed', conclusion: 'success', head_branch: 'main',
+      head_sha: 'ABCd'.repeat(10), path: `${servicePath}@refs/heads/main`,
+      repository: { full_name: repository }, updated_at: '2026-01-02T12:02:30Z' },
+  ]
+  equal(await observe(journal, signal), true)
+  const updatedEvent = journal.events({ type: 'workflow' }).at(-1)
+  equal(updatedEvent.stateObservation.topic, expectedTopic)
+  equal(updatedEvent.stateObservation.state.revision, 'ABCd'.repeat(10))
+  equal(updatedEvent.stateObservation.state.runId, 102)
+
+  for (const [index, conclusion] of ['failure', 'cancelled', 'skipped', 'timed_out'].entries()) {
+    now = new Date(now.getTime() + 1000)
+    etag = `"unsuccessful-${index}"`
+    branchRuns.unshift({ ...branchRuns[0], id: 110 + index, conclusion, head_sha: sha1, updated_at: now.toISOString() })
+    equal(await observe(journal, signal), true)
+    deepEqual(journal.events({ type: 'workflow' }).at(-1).stateObservation.state, updatedEvent.stateObservation.state)
+  }
+
+  // Older run response cannot regress state; source reports unavailable.
+  now = new Date('2026-01-02T12:04:00.000Z')
+  etag = '"v4"'
+  branchRuns = [
+    { id: 101, run_attempt: 1, status: 'completed', conclusion: 'success', head_branch: 'main',
+      head_sha: sha1, path: servicePath,
+      repository: { full_name: repository }, updated_at: '2026-01-02T10:00:00Z' },
+  ]
+  equal(await observe(journal, signal), false)
+  match(journal.sources().find(s => s.source_id === deploySource.source_id).reason, /predates prior observation/)
+
+  // Wrong branch response is rejected as unverified.
+  now = new Date('2026-01-02T12:05:00.000Z')
+  etag = '"v5"'
+  branchRuns = [
+    { id: 103, run_attempt: 1, status: 'completed', conclusion: 'success', head_branch: 'other',
+      head_sha: sha1, path: servicePath,
+      repository: { full_name: repository }, updated_at: '2026-01-02T12:04:30Z' },
+  ]
+  equal(await observe(journal, signal), false)
+  match(journal.sources().find(s => s.source_id === deploySource.source_id).reason, /unverified workflow run/)
+
+  // Failed GitHub read marks deployment source unavailable without emitting state.
+  now = new Date('2026-01-02T12:06:00.000Z')
+  statusOverride = 503
+  equal(await observe(journal, signal), false)
+  match(journal.sources().find(s => s.source_id === deploySource.source_id).reason, /HTTP 503/)
+  statusOverride = null
+
+  const stateFrames = []
+  const workflowFrames = []
+  const stateRelay = { name: 'state-deploy', stream: 'TINSTAR_STATES', kind: 'state',
+    subjectPrefixes: ['tinstar.state'] }
+  const workflowRelay = { name: 'private-wf', stream: 'TINSTAR_WORKFLOW_STATES', kind: 'workflow-state' }
+  const publishAll = async (relayConfig, target) => {
+    let seq = journal.registerRelay(relayConfig)
+    while (seq < journal.tail()) {
+      seq = await publishPage(journal, relayConfig, { publish: async (topic, bytes) => target.push({ topic, frame: JSON.parse(bytes) }) }, seq, signal)
+    }
+  }
+  await publishAll(stateRelay, stateFrames)
+  await publishAll(workflowRelay, workflowFrames)
+  deepEqual(stateFrames, [])
+  equal(workflowFrames.length, 1)
+  const [{ topic, frame }] = workflowFrames
+  equal(topic, expectedTopic)
+  deepEqual(frame, {
+    schema: 'tinstar.state.v1', kind: 'state', event_id: journal.events({ type: 'workflow' }).at(-1).event_id,
+    topic, source_id: 'github:workflow-deployment', observed_at: '2026-01-02T12:03:04.000Z',
+    fresh_until: '2026-01-02T12:06:04.000Z', state: { revision: digest('abcd'.repeat(10)) },
+  })
+  for (const secret of [repository, servicePath, 'main', 'abcd'.repeat(10)]) {
+    ok(!JSON.stringify(frame).toLowerCase().includes(secret))
+  }
+})
+
+test('latestOnBranch publishes the newest successful rerun on page two across polls', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-deploy-pages-'))
+  const journal = new Journal(join(dir, 'journal.sqlite'))
+  t.after(async () => {
+    journal.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const workflow = { repository, path, latestOnBranch: 'trunk' }
+  journal.registerSources(workflowRunSources(workflow))
+  const runs = Array.from({ length: 100 }, (_, index) => ({
+    ...completed(101 - index, '2026-01-02T11:00:00Z'), head_branch: 'trunk',
+  }))
+  const rerun = { ...completed(1, '2026-01-02T11:59:00Z', 2), head_branch: 'trunk', head_sha: 'b'.repeat(40) }
+  runs.push(rerun)
+  let now = new Date('2026-01-02T12:00:00Z')
+  const reader = githubReader({ now: () => now, get: async (endpoint, ifNoneMatch) => {
+    const params = new URL(endpoint, 'https://example.test').searchParams
+    const page = Number(params.get('page') ?? 1)
+    const headers = new Map([['x-ratelimit-remaining', '4000'], ['etag', '"' + page + '"']])
+    if (ifNoneMatch === headers.get('etag')) return { status: 304, headers, body: '' }
+    const body = endpoint.endsWith('/1/attempts/1') ? completed(1, '2026-01-01T00:00:00Z') :
+      { total_count: runs.length, workflow_runs: runs.slice((page - 1) * 100, page * 100) }
+    return { status: 200, headers, body: JSON.stringify(body) }
+  } })
+  const observe = workflowRunObserver([workflow], reader, { now: () => now, activeWaits: async () => [] })
+  const signal = new AbortController().signal
+  const revisions = []
+  for (let poll = 0; poll < 2; poll++) {
+    equal(await observe(journal, signal), true)
+    const { source_id } = workflowDeploymentSource(workflow)
+    revisions.push(journal.providerEvidence(source_id, source_id).source_reference.head_sha)
+    now = new Date(now.getTime() + 60000)
+  }
+  deepEqual(revisions, [rerun.head_sha, rerun.head_sha])
 })
