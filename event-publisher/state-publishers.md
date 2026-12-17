@@ -61,8 +61,10 @@ read records the displayed status name in English and the Jira update time.
 
 Use the authorized native lab telemetry API and exact full Guardian serial.
 Inject `EVENTS_GUARDIAN_READ_TOKEN` with permission to read historical time
-series for that lab site. The historical query reads connectivity and device
-telemetry for the exact serial. A fresh explicit disconnect yields `online: false`.
+series for that lab site. For both `is_online` and `wanWiFi`, the query sends the
+Guardian serial as `gsn` and omits `psn`. Each returned series must match that
+`gsn`. Its `psn` may be absent, null, empty, or equal to the Guardian serial.
+A fresh explicit disconnect yields `online: false`.
 A later sample from the exact device establishes it was reporting at the sample
 time. After 12 minutes from the measurement, that sample expires. Missing,
 ambiguous or stale data stays unknown. Confirm current equipment state before acting.
