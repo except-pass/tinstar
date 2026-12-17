@@ -1,23 +1,26 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { CardLeases } from './cardLeases'
-import { matchesWait, newerWaitState, readWaitState, waitTerms, workWake, workWakeId, workWakeRouteKey,
+import { matchesWait, newerWaitState, readWaitState, waitTerms, workWaitRenudge, workWake, workWakeId, workWakeRouteKey,
   type JiraEventWait, type WaitState, type WorkWakeAttempt, type WorkWakeRoute } from './waitProtocol'
 
 type Storage = Pick<CardLeases, 'readStorage' | 'writeStorage'>
-type Wake = ReturnType<typeof workWake>
+type InboxNote = ReturnType<typeof workWake> | ReturnType<typeof workWaitRenudge>
 type WakeDecision = 'verified' | 'current' | 'obsolete' | 'retry'
 type WakeVerification = { status: WakeDecision; body?: string }
 const inboxAttempted = 1
 const verified = 2
+const hourMs = 3_600_000
 type WakeStatus = 'pending' | 'queued' | 'retired' | 'obsolete'
+type RenudgeStatus = 'pending' | 'queued' | 'retired'
 type BrokerReceipt = { sequence: number; streamCreated: string; consumerCreated: string }
 type Delivery = { id: string; card: string; generation: string; terms: string; owner: string | null;
-  route: string; status: WakeStatus; broker: string | null; approved: number; attempt: string | null }
+  route: string; status: WakeStatus; broker: string | null; approved: number; attempt: string | null;
+  delivered_at: string | null; renudge_status: RenudgeStatus | null; renudge_route: string | null; renudge_broker: string | null }
 type WakeDependencies = {
   list: () => Promise<string[]>
   read: (card: string) => Promise<JiraEventWait | null>
   route: (wait: JiraEventWait) => Promise<WorkWakeRoute | null | false>
-  publish: (route: WorkWakeRoute, wake: Wake) => Promise<BrokerReceipt>
+  publish: (route: WorkWakeRoute, wake: InboxNote) => Promise<BrokerReceipt>
   receipt: (route: WorkWakeRoute, receipt: BrokerReceipt) => Promise<'pending' | 'acknowledged' | 'replaced'>
   warn: (message: string) => void
 }
@@ -29,7 +32,12 @@ const sameRoute = (first: WorkWakeRoute | null, second: WorkWakeRoute) =>
 /** The census and exact Jira read define the disposable subscription. SQLite
  * preserves observations and handoff facts so restarts replay logical wakes. */
 export class WorkWaits {
-  constructor(private store: Storage, private dependencies: WakeDependencies, private now = Date.now) {}
+  private readonly respentNudgeHours: number
+
+  constructor(private store: Storage, private dependencies: WakeDependencies, private now = Date.now,
+    options?: { respentNudgeHours?: number }) {
+    this.respentNudgeHours = options?.respentNudgeHours ?? 2
+  }
 
   async initialize() {
     await this.store.writeStorage(db => {
@@ -40,11 +48,19 @@ export class WorkWaits {
       );
       CREATE TABLE IF NOT EXISTS work_wait_deliveries (
         id TEXT PRIMARY KEY, card TEXT NOT NULL, generation TEXT NOT NULL, terms TEXT NOT NULL,
-        owner TEXT, route TEXT NOT NULL, status TEXT NOT NULL, broker TEXT, approved INTEGER NOT NULL DEFAULT 0, attempt TEXT
+        owner TEXT, route TEXT NOT NULL, status TEXT NOT NULL, broker TEXT, approved INTEGER NOT NULL DEFAULT 0, attempt TEXT,
+        delivered_at TEXT, renudge_status TEXT, renudge_route TEXT, renudge_broker TEXT
       );
       `)
-      if (!db.prepare('PRAGMA table_info(work_wait_deliveries)').all().some(column => column.name === 'attempt')) {
-        db.exec('ALTER TABLE work_wait_deliveries ADD COLUMN attempt TEXT')
+      const columns = new Set(db.prepare('PRAGMA table_info(work_wait_deliveries)').all().map(column => String(column.name)))
+      for (const [name, type] of [
+        ['attempt', 'TEXT'],
+        ['delivered_at', 'TEXT'],
+        ['renudge_status', 'TEXT'],
+        ['renudge_route', 'TEXT'],
+        ['renudge_broker', 'TEXT'],
+      ] as const) {
+        if (!columns.has(name)) db.exec(`ALTER TABLE work_wait_deliveries ADD COLUMN ${name} ${type}`)
       }
     })
   }
@@ -108,6 +124,19 @@ export class WorkWaits {
         if (receipt === 'replaced') this.dependencies.warn(`Previous work wake receipt unresolved for ${delivery.card}`)
       } catch { this.dependencies.warn(`Previous work wake receipt unavailable for ${delivery.card}`) }
     }
+    const previousRenudges = this.store.readStorage(db => db.prepare(`
+      SELECT delivery.* FROM work_wait_deliveries AS delivery
+      LEFT JOIN work_wait_index AS active ON active.card = delivery.card AND active.generation = delivery.generation
+      WHERE delivery.renudge_status = 'queued' AND active.card IS NULL
+    `).all() as unknown as Delivery[])
+    for (const delivery of previousRenudges) {
+      if (!delivery.renudge_route || !delivery.renudge_broker) continue
+      try {
+        const receipt = await this.dependencies.receipt(JSON.parse(delivery.renudge_route), JSON.parse(delivery.renudge_broker))
+        if (receipt === 'acknowledged') await this.retireRenudge(delivery)
+        if (receipt === 'replaced') this.dependencies.warn(`Previous work wake renudge receipt unresolved for ${delivery.card}`)
+      } catch { this.dependencies.warn(`Previous work wake renudge receipt unavailable for ${delivery.card}`) }
+    }
   }
 
   private async checkWait(wait: JiraEventWait) {
@@ -115,6 +144,7 @@ export class WorkWaits {
     const current = this.store.readStorage(db => readDelivery(db, id))
     if (current?.status === 'retired' || current?.status === 'obsolete') {
       await this.index(wait.cardId, wait, current.status)
+      if (current.status === 'retired') await this.checkRenudge(wait, current)
       return
     }
     const previous = current && JSON.parse(current.route) as WorkWakeRoute
@@ -192,10 +222,103 @@ export class WorkWaits {
   }
 
   private async retire(delivery: Delivery) {
+    const deliveredAt = new Date(this.now()).toISOString()
     return this.store.writeStorage(db => db.prepare(`
-      UPDATE work_wait_deliveries SET status = 'retired'
+      UPDATE work_wait_deliveries SET status = 'retired', delivered_at = COALESCE(delivered_at, ?)
       WHERE id = ? AND route = ? AND broker = ? AND approved = ? AND status = 'queued'
-    `).run(delivery.id, delivery.route, delivery.broker, inboxAttempted).changes !== 0)
+    `).run(deliveredAt, delivery.id, delivery.route, delivery.broker, inboxAttempted).changes !== 0)
+  }
+
+  private async retireRenudge(delivery: Delivery) {
+    return this.store.writeStorage(db => db.prepare(`
+      UPDATE work_wait_deliveries SET renudge_status = 'retired'
+      WHERE id = ? AND renudge_route IS ? AND renudge_broker IS ? AND renudge_status = 'queued'
+    `).run(delivery.id, delivery.renudge_route, delivery.renudge_broker).changes !== 0)
+  }
+
+  private async checkRenudge(wait: JiraEventWait, current: Delivery) {
+    if (current.renudge_status === 'retired') return
+    if (current.renudge_status === 'queued' && current.renudge_route && current.renudge_broker) {
+      let receipt: 'pending' | 'acknowledged' | 'replaced'
+      try {
+        receipt = await this.dependencies.receipt(JSON.parse(current.renudge_route), JSON.parse(current.renudge_broker))
+      } catch {
+        this.dependencies.warn(`Jira work wait renudge ${wait.cardId} receipt unavailable`)
+        return
+      }
+      if (receipt === 'acknowledged') {
+        await this.retireRenudge(current)
+        return
+      }
+      if (receipt === 'pending') return
+    }
+    if (this.respentNudgeHours <= 0) return
+    const firedAt = current.delivered_at ? Date.parse(current.delivered_at) : NaN
+    if (!Number.isFinite(firedAt) || this.now() - firedAt < this.respentNudgeHours * hourMs) return
+    let route: WorkWakeRoute | null | false
+    try {
+      route = await this.dependencies.route(wait)
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Work wait route unavailable'
+      this.dependencies.warn(`Jira work wait renudge ${wait.cardId} pending: ${reason}`)
+      return
+    }
+    if (route === false) return
+    if (!route) {
+      this.dependencies.warn(`Jira work wait renudge ${wait.cardId} pending: No current inbox route matches this card`)
+      return
+    }
+    let confirmed: JiraEventWait | null
+    try {
+      confirmed = await this.dependencies.read(wait.cardId)
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Work wait source unavailable'
+      this.dependencies.warn(`Jira work wait renudge ${wait.cardId} pending: ${reason}`)
+      return
+    }
+    if (!confirmed || confirmed.generation !== wait.generation || confirmed.owner !== wait.owner ||
+        waitTerms(confirmed.condition) !== waitTerms(wait.condition)) return
+    const previousRoute = current.renudge_route ? JSON.parse(current.renudge_route) as WorkWakeRoute : null
+    const sameBinding = previousRoute && sameRoute(previousRoute, route)
+    const binding: WorkWakeRoute = !previousRoute || !sameBinding || current.renudge_status === 'queued'
+      ? { ...route, incarnation: (previousRoute?.incarnation ?? 0) + 1 }
+      : previousRoute
+    const encoded = JSON.stringify(binding)
+    const staged = await this.store.writeStorage(db => {
+      if (current.renudge_status === null) {
+        return db.prepare(`
+          UPDATE work_wait_deliveries
+          SET renudge_status = 'pending', renudge_route = ?, renudge_broker = NULL
+          WHERE id = ? AND status = 'retired' AND renudge_status IS NULL
+        `).run(encoded, current.id).changes !== 0
+      }
+      if (current.renudge_status === 'pending') {
+        if (sameBinding) return true
+        return db.prepare(`
+          UPDATE work_wait_deliveries
+          SET renudge_route = ?, renudge_broker = NULL
+          WHERE id = ? AND status = 'retired' AND renudge_status = 'pending' AND renudge_route IS ?
+        `).run(encoded, current.id, current.renudge_route).changes !== 0
+      }
+      return db.prepare(`
+        UPDATE work_wait_deliveries
+        SET renudge_status = 'pending', renudge_route = ?, renudge_broker = NULL
+        WHERE id = ? AND status = 'retired' AND renudge_status = 'queued' AND renudge_broker IS ?
+      `).run(encoded, current.id, current.renudge_broker).changes !== 0
+    })
+    if (!staged) return
+    let published: BrokerReceipt
+    try {
+      published = await this.dependencies.publish(binding, workWaitRenudge(wait, binding, current.delivered_at!))
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Work wait renudge publish unavailable'
+      this.dependencies.warn(`Jira work wait renudge ${wait.cardId} pending: ${reason}`)
+      return
+    }
+    await this.store.writeStorage(db => db.prepare(`
+      UPDATE work_wait_deliveries SET renudge_status = 'queued', renudge_broker = ?
+      WHERE id = ? AND renudge_route = ? AND renudge_status IN ('pending', 'queued')
+    `).run(JSON.stringify(published), current.id, encoded))
   }
 
   async verify(id: string, mate: string, routeKey: string, reserve: boolean, attempt: WorkWakeAttempt): Promise<WakeVerification> {

@@ -141,3 +141,22 @@ export function workWake(wait: JiraEventWait, route: WorkWakeRoute, state: WaitS
         observed_at: state.observed_at, fresh_until: state.fresh_until }),
   }
 }
+
+export function workWaitRenudgeId(wait: JiraEventWait) {
+  return 'event:wait-renudge-' + createHash('sha256').update(JSON.stringify([wait.cardId, wait.generation])).digest('hex')
+}
+
+/** One-time reminder emitted when a delivered wait generation stays in Waiting For. */
+export function workWaitRenudge(wait: JiraEventWait, route: WorkWakeRoute, firedAt: string) {
+  return {
+    schema: 'tinstar.inbox.v1',
+    event_id: workWaitRenudgeId(wait),
+    topic: `inbox.mate.${route.mate}`,
+    kind: 'work_wait_renudge',
+    route_key: workWakeRouteKey(route),
+    observed_at: firedAt,
+    body: `This wait fired at ${firedAt} and cannot fire again. Clear it or write the next wait.\n` +
+      JSON.stringify({ card: wait.cardId, issue: wait.key, generation: wait.generation,
+        fired_at: firedAt, condition: wait.condition }),
+  }
+}

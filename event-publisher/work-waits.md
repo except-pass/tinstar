@@ -45,6 +45,8 @@ named scalar values. A source with a numeric monotonic revision can include it a
 from the same source so a delayed lower revision cannot replace current state.
 Publish `state: null` for a current observation whose state is unknown.
 The wake includes the source and exact event ID so the Mate can check the evidence.
+Wait on the real condition whenever a topic exists for it, and treat a stand-in
+such as a resource coming back as a cue to recheck, not as ready.
 Actor blockers and Event blockers without the condition marker keep their usual
 human-owned workflow.
 
@@ -56,7 +58,11 @@ A successful note is recorded by the existing `fm-inbox.sh` and acknowledged
 on the broker. Changes to the blocker, ownership,
 and leaving and re-entering Waiting For can start a new wait generation. The Mate
 or worker rechecks volatile state before acting and owns subsequent work and card
-changes.
+changes. Each wait generation fires once; if the card stays in Waiting For on
+that same generation `respentNudgeHours` after delivery (default `2`; `0`
+disables it), the coordinator delivers one follow-up reminder (`kind:
+"work_wait_renudge"`) through the Owner inbox route noting when the wait fired
+and that it cannot fire again.
 
 ## Set up the coordinator
 
@@ -92,11 +98,14 @@ found, direct delivery requires a configured Owner map.
   "reconciliation": {
     "workWaits": {
       "server": "nats://127.0.0.1:4222",
-      "routes": [{ "mate": "alpha", "home": "/srv/mates/alpha" }]
+      "routes": [{ "mate": "alpha", "home": "/srv/mates/alpha" }],
+      "respentNudgeHours": 2
     }
   }
 }
 ```
+
+Set `respentNudgeHours` to `0` to turn off the spent-wait follow-up reminder.
 
 Set `TINSTAR_WAIT_NKEY_SEED` from the engineering Clavis bundle in the coordinator's
 service environment. See the [watchdog delivery setup](../docs/features/watchdog.md#recovery-deduplication--independent-heartbeat)
@@ -148,7 +157,7 @@ database read-only, using the service's configuration directory.
 ```sh
 sqlite3 -readonly "$TINSTAR_CONFIG_HOME/card-leases.sqlite" \
   'SELECT card,generation,topic,status,reason FROM work_wait_index;' \
-  'SELECT id,card,generation,status,approved FROM work_wait_deliveries;'
+  'SELECT id,card,generation,status,approved,delivered_at,renudge_status FROM work_wait_deliveries;'
 ```
 
 Check the card's current condition, Owner, and target Mate inbox durable.
