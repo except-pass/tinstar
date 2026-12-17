@@ -516,19 +516,27 @@ def _parse_event_publisher_sources(src_out: str, prefix: str) -> tuple[list[str]
             continue
         heading, _, details = line.partition(" · ")
         source, *status = heading.split()
+        if source.startswith("jetstream:"):
+            age = next((parse_relative_age(field.removeprefix("last status update "))
+                        for field in details.split(" · ") if field.startswith("last status update ")), None)
+            if status[:-1] != ["last", "recorded", "state"] or status[-1] not in ("connected", "ok") or age is None:
+                bad.append(line[:160])
+            else:
+                liveness_ages.append(age)
+            continue
         if not status:
             continue
         health = status[-1]
         if health in ("retrying", "stopped", "stale", "error", "failed", "unconnected", "unavailable"):
             bad.append(line[:160])
             continue
-        is_relay = source.startswith(("jetstream:", "jetstream-subscriber:"))
-        if health != "ok" and not (is_relay and health == "connected"):
+        if health != "ok" and not (source.startswith("jetstream-subscriber:") and health == "connected"):
             continue
         if source.startswith("jira:") and "last signed delivery" in details and "[live]" not in status:
             continue
         ages = [age for field in details.split(" · ")
-                if (match := age_pat.fullmatch(field)) and (match.group(1).lower() == "attempt" or "[live]" in status)
+                if (match := age_pat.fullmatch(field))
+                and (match.group(1).lower() == "attempt" or "[live]" in status)
                 and (age := parse_relative_age(match.group(2))) is not None]
         if ages:
             liveness_ages.append(min(ages))
