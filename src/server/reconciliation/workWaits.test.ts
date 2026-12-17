@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CardLeases } from './cardLeases'
-import { parseWaitCondition, type JiraEventWait, type WaitState, type WorkWakeRoute } from './waitProtocol'
+import { parseWaitCondition, workWakeId, type JiraEventWait, type WaitState, type WorkWakeRoute } from './waitProtocol'
 import { WorkWaits } from './workWaits'
 import { ReconciliationSources } from './index'
 
@@ -47,7 +47,7 @@ async function fixture(initial = [jira('17')], resolveRoute?: (wait: JiraEventWa
       if (current.routeUnavailable) throw new Error('fleet snapshot is stale')
       return current.route
     }),
-    publish: vi.fn(async (_route: WorkWakeRoute, event: { event_id: string; route_key: string; body: string }) => {
+    publish: vi.fn(async (_route: WorkWakeRoute, event: { event_id: string; route_key: string; kind?: string; topic?: string; body: string }) => {
       const messageId = `${event.event_id}:${event.route_key}`
       const published = messages.get(messageId) ?? ++sequence
       messages.set(messageId, published)
@@ -110,6 +110,9 @@ describe('Jira work wait subscriptions', () => {
       fleet, workWaits: { ...workWaits, ownerRouting }, warnings: [],
     }, fetch, undefined, dir)
     await expect(conflictingLabel.workWakeRoute(mappedWait)).resolves.toBeNull()
+    await expect(conflictingLabel.workWakeRoute(mappedWait, 'renudge')).resolves.toEqual({
+      home, mate: 'hilda', task: null, spawn: null,
+    })
   })
 
   it('accepts one typed equality in an Event blocker and leaves human-only waits to their owners', () => {
@@ -291,6 +294,10 @@ describe('Jira work wait subscriptions', () => {
     }, fetch, undefined, root)
     await expect(staleSources.workWakeRoute({ ...jira('35'), owner: 'Group A', condition: benchCondition }))
       .rejects.toThrow('no fresh routing evidence')
+    await expect(staleSources.workWakeRoute(linkedCard, 'renudge')).resolves.toEqual({
+      home: alphaHome, mate: 'alpha', task: null, spawn: null,
+    })
+    await expect(staleSources.workWakeRoute(optOutCard, 'renudge')).resolves.toBe(false)
   })
 
   it('fans out already-satisfied waits and keeps one handoff per generation across restart', async () => {
@@ -532,5 +539,234 @@ describe('Jira work wait subscriptions', () => {
     expect(statuses()).toEqual([{ status: 'queued', generation: '8' }])
     const wake = transport.publish.mock.calls[0]![1]
     await expect(waits.verify(wake.event_id, route.mate, wake.route_key, false, defaultAttempt)).resolves.toMatchObject({ status: 'verified' })
+  })
+
+  it('re-nudges once after respentNudgeHours when a delivered wait stays in Waiting For and survives restarts', async () => {
+    const ownerRoute: WorkWakeRoute = { mate: 'alpha', home: '/tmp/mates/alpha', task: null, spawn: null }
+    const card: JiraEventWait = {
+      issueId: '201', cardId: 'jira:example.atlassian.net:10001:201', key: 'EXAMPLE-201',
+      generation: '8', owner: 'Group A', condition,
+    }
+    const { waits, current, transport, runtime, statuses } = await fixture([card])
+    current.route = { ...ownerRoute, task: 'linked', spawn: '1' }
+    await waits.observe(topic, source(current.now, 1))
+    await waits.reconcile()
+    const wake = transport.publish.mock.calls[0]![1]
+    await waits.verify(wake.event_id, ownerRoute.mate, wake.route_key, false, defaultAttempt)
+    await waits.verify(wake.event_id, ownerRoute.mate, wake.route_key, true, defaultAttempt)
+    current.acknowledged.add(1)
+    current.now += 60_000
+    await waits.reconcile()
+    const firedAt = new Date(current.now).toISOString()
+    expect(statuses()).toEqual([{ status: 'retired', generation: '8' }])
+
+    // Not due before respentNudgeHours (default 2 hours), even after state expires.
+    current.now += 2 * 3_600_000 - 1_000
+    await waits.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(1)
+
+    // Once due, a failed publish leaves it pending and retries with the same event_id and route_key.
+    current.now += 1_000
+    transport.publish.mockRejectedValueOnce(new Error('broker timeout'))
+    await waits.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(2)
+    const firstAttempt = transport.publish.mock.calls[1]![1]
+    expect(transport.publish.mock.calls[1]![0]).toMatchObject(ownerRoute)
+    current.route = ownerRoute
+
+    const restarted = runtime()
+    await restarted.initialize()
+    await restarted.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(3)
+    const [publishedRoute, renudge] = transport.publish.mock.calls[2]!
+    expect(publishedRoute.mate).toBe('alpha')
+    expect(renudge).toEqual(firstAttempt)
+    expect(renudge.kind).toBe('work_wait_renudge')
+    expect(renudge.topic).toBe('inbox.mate.alpha')
+    expect(renudge.event_id).toMatch(/^event:wait-renudge-[0-9a-f]{64}$/)
+    const [headline, details] = renudge.body.split('\n')
+    expect(headline).toBe(`This wait fired at ${firedAt} and cannot fire again. Clear it or write the next wait.`)
+    expect(JSON.parse(details!)).toMatchObject({ card: card.cardId, issue: card.key, generation: '8', fired_at: firedAt })
+
+    // Pending broker receipt does not republish across restarts.
+    current.now += 60_000
+    await restarted.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(3)
+
+    // Acknowledging retires the renudge permanently across restarts.
+    current.acknowledged.add(2)
+    await restarted.reconcile()
+    current.now += 5 * 3_600_000
+    const afterAck = runtime()
+    await afterAck.initialize()
+    await afterAck.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(3)
+
+    // A fresh wait generation receives its own wake and single renudge.
+    current.ack = false
+    const nextGen = { ...card, generation: '9' }
+    current.cards.set(card.cardId, nextGen)
+    await afterAck.observe(topic, source(current.now, 2))
+    await afterAck.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(4)
+    const nextWake = transport.publish.mock.calls[3]![1]
+    await afterAck.verify(nextWake.event_id, ownerRoute.mate, nextWake.route_key, false, defaultAttempt)
+    await afterAck.verify(nextWake.event_id, ownerRoute.mate, nextWake.route_key, true, defaultAttempt)
+    current.acknowledged.add(3)
+    current.now += 60_000
+    await afterAck.reconcile()
+    current.now += 2 * 3_600_000
+    await afterAck.reconcile()
+    expect(transport.publish).toHaveBeenCalledTimes(5)
+    expect(transport.publish.mock.calls[4]![1].event_id).not.toBe(renudge.event_id)
+  })
+
+  it('respects respentNudgeHours config (0 disables, custom hours delay) and owner opt-out', async () => {
+    const ownerRoute: WorkWakeRoute | false = { mate: 'alpha', home: '/tmp/mates/alpha', task: null, spawn: null }
+    let resolved: WorkWakeRoute | null | false = ownerRoute
+    const card: JiraEventWait = {
+      issueId: '202', cardId: 'jira:example.atlassian.net:10001:202', key: 'EXAMPLE-202',
+      generation: '8', owner: 'Group A', condition,
+    }
+    const dir = mkdtempSync(join(tmpdir(), 'tinstar-work-waits-cfg-'))
+    dirs.push(dir)
+    const journal = new CardLeases(dir)
+    let now = firstTime
+    const acknowledged = new Set<number>()
+    let sequence = 0
+    const warn = vi.fn()
+    const deps = {
+      list: async () => [card.cardId],
+      read: async () => card,
+      route: async () => resolved,
+      publish: vi.fn(async (_route: WorkWakeRoute, _event: { event_id: string; route_key: string; kind?: string; topic?: string; body: string }) =>
+        ({ sequence: ++sequence, streamCreated: 's1', consumerCreated: 'c1' })),
+      receipt: vi.fn(async (_route: WorkWakeRoute, receipt: { sequence: number }) =>
+        acknowledged.has(receipt.sequence) ? 'acknowledged' as const : 'pending' as const),
+      warn,
+    }
+    const disabled = new WorkWaits(journal, deps, () => now, { respentNudgeHours: 0 })
+    await disabled.initialize()
+    await disabled.observe(topic, source(now, 1))
+    await disabled.reconcile()
+    const wake = deps.publish.mock.calls[0]![1]
+    await disabled.verify(wake.event_id, 'alpha', wake.route_key, false, defaultAttempt)
+    await disabled.verify(wake.event_id, 'alpha', wake.route_key, true, defaultAttempt)
+    acknowledged.add(1)
+    now += 60_000
+    await disabled.reconcile()
+    now += 10 * 3_600_000
+    await disabled.reconcile()
+    expect(deps.publish).toHaveBeenCalledTimes(1)
+
+    // Custom 4-hour threshold waits until 4 hours have elapsed and honors owner opt-out.
+    const fourHours = new WorkWaits(journal, deps, () => now, { respentNudgeHours: 4 })
+    await fourHours.reconcile()
+    expect(deps.publish).toHaveBeenCalledTimes(2)
+    expect(deps.publish.mock.calls[1]![1].kind).toBe('work_wait_renudge')
+
+    // Owner opt-out suppresses a second card's renudge without warnings.
+    const secondCard: JiraEventWait = { ...card, issueId: '203', cardId: 'jira:example.atlassian.net:10001:203', key: 'EXAMPLE-203' }
+    const optOutDeps = {
+      ...deps,
+      list: async () => [secondCard.cardId],
+      read: async () => secondCard,
+      publish: vi.fn(async (_route: WorkWakeRoute, _event: { event_id: string; route_key: string; kind?: string; topic?: string; body: string }) =>
+        ({ sequence: ++sequence, streamCreated: 's1', consumerCreated: 'c1' })),
+      warn: vi.fn(),
+    }
+    const optOut = new WorkWaits(journal, optOutDeps, () => now, { respentNudgeHours: 2 })
+    await optOut.observe(topic, source(now, 2))
+    await optOut.reconcile()
+    const secondWake = optOutDeps.publish.mock.calls[0]![1]
+    await optOut.verify(secondWake.event_id, 'alpha', secondWake.route_key, false, defaultAttempt)
+    await optOut.verify(secondWake.event_id, 'alpha', secondWake.route_key, true, defaultAttempt)
+    acknowledged.add(sequence)
+    now += 60_000
+    await optOut.reconcile()
+    resolved = false
+    now += 3 * 3_600_000
+    await optOut.reconcile()
+    expect(optOutDeps.publish).toHaveBeenCalledTimes(1)
+    expect(optOutDeps.warn).not.toHaveBeenCalled()
+  })
+
+  it('re-publishes a replaced renudge, retires queued renudges after leaving Waiting For, and skips legacy rows without delivered_at', async () => {
+    const ownerRoute: WorkWakeRoute = { mate: 'alpha', home: '/tmp/mates/alpha', task: null, spawn: null }
+    const card: JiraEventWait = {
+      issueId: '204', cardId: 'jira:example.atlassian.net:10001:204', key: 'EXAMPLE-204',
+      generation: '8', owner: 'Group A', condition,
+    }
+    const dir = mkdtempSync(join(tmpdir(), 'tinstar-work-waits-legacy-'))
+    dirs.push(dir)
+    const journal = new CardLeases(dir)
+    const legacyCard: JiraEventWait = {
+      ...card, issueId: '999', cardId: 'jira:example.atlassian.net:10001:999', key: 'EXAMPLE-999', generation: '7',
+    }
+    // Simulate a legacy work_wait_deliveries schema before delivered_at/renudge columns existed.
+    await journal.writeStorage(db => {
+      db.exec(`
+        CREATE TABLE work_wait_states (topic TEXT PRIMARY KEY, event TEXT NOT NULL);
+        CREATE TABLE work_wait_index (card TEXT PRIMARY KEY, generation TEXT, topic TEXT, status TEXT NOT NULL, reason TEXT, updated_at TEXT NOT NULL);
+        CREATE TABLE work_wait_deliveries (
+          id TEXT PRIMARY KEY, card TEXT NOT NULL, generation TEXT NOT NULL, terms TEXT NOT NULL,
+          owner TEXT, route TEXT NOT NULL, status TEXT NOT NULL, broker TEXT, approved INTEGER NOT NULL DEFAULT 0, attempt TEXT
+        );
+      `)
+      db.prepare(`INSERT INTO work_wait_deliveries (id, card, generation, terms, owner, route, status, broker, approved)
+        VALUES (?, ?, '7', '[]', 'Group A', ?, 'retired', '{}', 1)`).run(
+        workWakeId(legacyCard), legacyCard.cardId, JSON.stringify(ownerRoute),
+      )
+    })
+
+    let now = firstTime
+    let receiptStatus: 'pending' | 'acknowledged' | 'replaced' = 'pending'
+    const cards = new Map<string, JiraEventWait>([
+      [legacyCard.cardId, legacyCard],
+      [card.cardId, card],
+    ])
+    let seq = 0
+    const warn = vi.fn()
+    const deps = {
+      list: async () => [...cards.keys()],
+      read: async (id: string) => cards.get(id) ?? null,
+      route: async () => ownerRoute,
+      publish: vi.fn(async (_route: WorkWakeRoute, _event: { event_id: string; route_key: string; kind?: string; topic?: string; body: string }) =>
+        ({ sequence: ++seq, streamCreated: 's1', consumerCreated: 'c1' })),
+      receipt: vi.fn(async () => receiptStatus),
+      warn,
+    }
+    const waits = new WorkWaits(journal, deps, () => now)
+    await waits.initialize()
+    await waits.observe(topic, source(now, 1))
+    await waits.reconcile()
+    // Deliver wake for card 204 and retire it.
+    const wake = deps.publish.mock.calls.find(([, ev]) => ev.event_id.startsWith('event:wait-') && !ev.event_id.startsWith('event:wait-renudge-'))![1]
+    await waits.verify(wake.event_id, 'alpha', wake.route_key, false, defaultAttempt)
+    await waits.verify(wake.event_id, 'alpha', wake.route_key, true, defaultAttempt)
+    receiptStatus = 'acknowledged'
+    now += 60_000
+    await waits.reconcile()
+
+    // Trigger renudge after 2 hours; legacy row without delivered_at must not renudge.
+    now += 2 * 3_600_000
+    receiptStatus = 'pending'
+    await waits.reconcile()
+    expect(deps.publish.mock.calls.some(([, ev]) => ev.event_id === workWakeId(legacyCard).replace('event:wait-', 'event:wait-renudge-'))).toBe(false)
+    const firstRenudgeCall = deps.publish.mock.calls.at(-1)![1]
+    expect(firstRenudgeCall.kind).toBe('work_wait_renudge')
+    receiptStatus = 'replaced'
+    await waits.reconcile()
+    const secondRenudgeCall = deps.publish.mock.calls.at(-1)![1]
+    expect(secondRenudgeCall.event_id).toBe(firstRenudgeCall.event_id)
+    expect(secondRenudgeCall.route_key).not.toBe(firstRenudgeCall.route_key)
+
+    // Leaving Waiting For while renudge is queued still retires renudge_status when acknowledged.
+    cards.clear()
+    receiptStatus = 'acknowledged'
+    await waits.reconcile()
+    const retiredRenudge = journal.readStorage(db =>
+      db.prepare('SELECT renudge_status FROM work_wait_deliveries WHERE card = ?').get(card.cardId) as { renudge_status: string })
+    expect(retiredRenudge.renudge_status).toBe('retired')
   })
 })

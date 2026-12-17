@@ -16,7 +16,7 @@ const wakeId = /^event:wait-[0-9a-f]{64}$/
 const routeKey = /^[0-9a-f]{64}$/
 const attemptEpoch = /^[0-9a-f-]{36}$/
 
-type InboxEvent = { schema: string; event_id: string; topic: string; body: string }
+type InboxEvent = { schema: string; event_id: string; topic: string; body: string; route_key?: string }
 type InboxReceipt = { sequence: number; streamCreated: string; consumerCreated: string }
 
 function connectWaitBroker(server: string, seed: string) {
@@ -51,6 +51,24 @@ function inboxBroker(nc: Awaited<ReturnType<typeof connect>>) {
       return consumer.ack_floor.stream_seq >= receipt.sequence ? 'acknowledged' : 'pending'
     },
   } as const
+}
+
+/** Creates a WorkWaits controller wired to the reconciliation sources and inbox broker. */
+export function createWorkWaits(sources: Pick<ReconciliationSources, 'leases' | 'jiraWork' | 'workWaitSettings' | 'workWakeRoute'>,
+  broker: {
+    publish: (mate: string, event: InboxEvent, msgID: string) => Promise<InboxReceipt>
+    receipt: (mate: string, receipt: InboxReceipt) => Promise<'pending' | 'acknowledged' | 'replaced'>
+  }, warn: (message: string) => void) {
+  const jira = sources.jiraWork!
+  const settings = sources.workWaitSettings!
+  return new WorkWaits(sources.leases, {
+    list: () => jira.eventWaitCards(),
+    read: card => jira.eventWait(card),
+    route: (wait, purpose) => sources.workWakeRoute(wait, purpose),
+    publish: (route, event) => broker.publish(route.mate, event, event.route_key ? `${event.event_id}:${event.route_key}` : event.event_id),
+    receipt: (route, receipt) => broker.receipt(route.mate, receipt),
+    warn,
+  }, Date.now, { respentNudgeHours: settings.respentNudgeHours })
 }
 
 export function startWorkWaits(sources: ReconciliationSources, seed?: string) {
@@ -92,14 +110,7 @@ export function startWorkWaits(sources: ReconciliationSources, seed?: string) {
           const states = await Promise.all(consumers.map(consumer => consumer.info()))
           return states.every(info => info.num_pending === 0 && info.num_ack_pending === 0)
         }
-        const waits = new WorkWaits(sources.leases, {
-          list: () => jira.eventWaitCards(),
-          read: card => jira.eventWait(card),
-          route: wait => sources.workWakeRoute(wait),
-          publish: (route, event) => broker.publish(route.mate, event, `${event.event_id}:${event.route_key}`),
-          receipt: (route, receipt) => broker.receipt(route.mate, receipt),
-          warn,
-        })
+        const waits = createWorkWaits(sources, broker, warn)
         await waits.initialize()
         const sweep = () => {
           if (pass || signal.aborted) return

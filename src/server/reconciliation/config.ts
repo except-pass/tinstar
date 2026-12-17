@@ -49,6 +49,7 @@ const workWaitSchema = z.object({
   routes: z.array(z.object({ mate: z.string().regex(mateToken), home: absolutePath })).min(1)
     .refine(routes => new Set(routes.map(route => route.home)).size === routes.length &&
       new Set(routes.map(route => route.mate)).size === routes.length, 'configure each mate and home once'),
+  respentNudgeHours: z.number().finite().min(0).optional(),
 })
 export type WorkWaitConfig = z.infer<typeof workWaitSchema> & { ownerRouting?: ReturnType<typeof loadOwnerRouting> }
 export interface ReconciliationConfig { fleet: FleetSource[]; notion?: z.infer<typeof notionSchema>; jira?: JiraConfig; jiraWork?: JiraWorkConfig; workWaits?: WorkWaitConfig; warnings: string[] }
@@ -86,7 +87,7 @@ export function loadReconciliationConfig(root = getConfigRoot()): Reconciliation
         if (ownerRouting && Object.values(ownerRouting.owners).some(mate => mate !== null && !routes.some(route => route.mate === mate))) {
           warnings.push('Every Jira Owner destination requires an exact work wait inbox route')
         } else {
-          workWaits = { ...parsedWaits.data, ownerRouting }
+          workWaits = { ...parsedWaits.data, respentNudgeHours: parsedWaits.data.respentNudgeHours ?? 2, ownerRouting }
         }
       } catch {
         warnings.push('Invalid private Jira Owner routing file')
