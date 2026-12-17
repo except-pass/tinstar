@@ -45,8 +45,8 @@ named scalar values. A source with a numeric monotonic revision can include it a
 from the same source so a delayed lower revision cannot replace current state.
 Publish `state: null` for a current observation whose state is unknown.
 The wake includes the source and exact event ID so the Mate can check the evidence.
-Wait on the real condition whenever a topic exists for it, and treat a stand-in
-such as a resource coming back as a cue to recheck, not as ready.
+Wait on the real condition whenever a topic exists for it. If you use a stand-in
+such as a resource coming back online, recheck the actual blocker before proceeding.
 Actor blockers and Event blockers without the condition marker keep their usual
 human-owned workflow.
 
@@ -58,11 +58,10 @@ A successful note is recorded by the existing `fm-inbox.sh` and acknowledged
 on the broker. Changes to the blocker, ownership,
 and leaving and re-entering Waiting For can start a new wait generation. The Mate
 or worker rechecks volatile state before acting and owns subsequent work and card
-changes. Each wait generation fires once; if the card stays in Waiting For on
-that same generation `respentNudgeHours` after delivery (default `2`; `0`
-disables it), the coordinator delivers one follow-up reminder (`kind:
-"work_wait_renudge"`) through the Owner inbox route noting when the wait fired
-and that it cannot fire again.
+changes. Each wait generation fires once. If the card stays in Waiting For on
+the same generation past the [configured delay](#set-up-the-coordinator), the
+coordinator sends one `work_wait_renudge` reminder telling the Owner when the
+wait fired and that it cannot fire again. Clear the blocker or write the next wait.
 
 ## Set up the coordinator
 
@@ -84,7 +83,7 @@ Every mapped inbox token needs an entry in `workWaits.routes`. Owner-routed
 wakes use the current card Owner regardless of `enabledHomes`. A `null`
 mapping opts out of direct Owner delivery.
 
-For ordinary state waits, the coordinator checks for a linked worker first.
+For the initial wake on ordinary state waits, the coordinator checks for a linked worker first.
 It uses the routed fleet home matching the Owner through the
 [TSW owner convention](../src/coordinator/tswStatusEvents.ts), or the mapped
 Owner home when there is no routed label match. If both routes exist, they
@@ -105,7 +104,14 @@ found, direct delivery requires a configured Owner map.
 }
 ```
 
-Set `respentNudgeHours` to `0` to turn off the spent-wait follow-up reminder.
+`respentNudgeHours` defaults to 2 hours from when the coordinator records the
+wake's acknowledgment. Set it to `0` to disable reminders. Wakes retired before
+the upgrade have no `delivered_at` timestamp and receive no reminder.
+
+Reminders go directly to the mapped Owner inbox without checking the fleet.
+Only when no Owner map is configured does the coordinator use the linked
+worker's home for an ordinary state wait. The reminder always addresses the
+Mate inbox without targeting a task or spawn.
 
 Set `TINSTAR_WAIT_NKEY_SEED` from the engineering Clavis bundle in the coordinator's
 service environment. See the [watchdog delivery setup](../docs/features/watchdog.md#recovery-deduplication--independent-heartbeat)
