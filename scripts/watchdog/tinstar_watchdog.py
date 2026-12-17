@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 from hashlib import sha256
 import json
@@ -29,6 +29,13 @@ from zoneinfo import ZoneInfo
 
 
 DEFAULT_PERSISTENCE_SECONDS = 900
+DEFAULT_CHECKIN_GRACE_SECONDS = 1800
+DEFAULT_EXTERNAL_ACTOR_STALL_HOURS = 4.0
+DEFAULT_UNREAD_NOTE_BUSINESS_HOURS = 2.0
+DEFAULT_BUSINESS_HOURS_TZ = "America/New_York"
+DEFAULT_BUSINESS_HOURS_START = "08:00"
+DEFAULT_BUSINESS_HOURS_END = "20:00"
+DEFAULT_BUSINESS_HOURS_DAYS = (0, 1, 2, 3, 4)
 DEFAULT_RECOVERY_COOLDOWN_SECONDS = 300
 DEFAULT_PASS_BUDGET_SECONDS = 190.0
 PASS_PERSISTENCE_RESERVE_SECONDS = 20.0
@@ -1175,6 +1182,118 @@ def _resolve_accountable_homes(
     return list(matched.values())
 
 
+_WEEKDAY_NAMES = {
+    "mon": 0, "monday": 0,
+    "tue": 1, "tuesday": 1,
+    "wed": 2, "wednesday": 2,
+    "thu": 3, "thursday": 3,
+    "fri": 4, "friday": 4,
+    "sat": 5, "saturday": 5,
+    "sun": 6, "sunday": 6,
+}
+
+
+def _parse_hhmm(raw: object, default: tuple[int, int]) -> tuple[int, int]:
+    if not isinstance(raw, str):
+        return default
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", raw)
+    if not m:
+        return default
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if (0 <= hour <= 23 and 0 <= minute <= 59) or (hour == 24 and minute == 0):
+        return hour, minute
+    return default
+
+
+def _parse_weekdays(raw: object) -> set[int]:
+    if raw is None:
+        return set(DEFAULT_BUSINESS_HOURS_DAYS)
+    days: set[int] = set()
+    for item in raw if isinstance(raw, (list, tuple, set)) else []:
+        if isinstance(item, int) and 0 <= item <= 6:
+            days.add(item)
+        elif isinstance(item, str):
+            val = _WEEKDAY_NAMES.get(item.strip().lower())
+            if val is not None:
+                days.add(val)
+    return days
+
+
+def _business_hours_spec(cfg: dict, top_cfg: dict | None = None) -> tuple[ZoneInfo, tuple[int, int], tuple[int, int], set[int]]:
+    raw = cfg.get("business_hours")
+    if not isinstance(raw, dict):
+        raw = (top_cfg or {}).get("business_hours")
+    if not isinstance(raw, dict):
+        raw = {}
+    tz_name = str(raw.get("timezone") or DEFAULT_BUSINESS_HOURS_TZ).strip()
+    tz = ZoneInfo(tz_name)
+    start_hm = _parse_hhmm(raw.get("start"), (8, 0))
+    end_hm = _parse_hhmm(raw.get("end"), (20, 0))
+    days = _parse_weekdays(raw.get("days"))
+    return tz, start_hm, end_hm, days
+
+
+def _day_window_bounds(day_date, start_hm: tuple[int, int], end_hm: tuple[int, int], tz: ZoneInfo) -> tuple[float, float]:
+    sh, sm = start_hm
+    eh, em = end_hm
+    win_start = datetime(day_date.year, day_date.month, day_date.day, sh, sm, tzinfo=tz).timestamp()
+    if eh == 24 and em == 0:
+        end_dt = datetime(day_date.year, day_date.month, day_date.day, 0, 0, tzinfo=tz) + timedelta(days=1)
+    else:
+        end_dt = datetime(day_date.year, day_date.month, day_date.day, eh, em, tzinfo=tz)
+    return win_start, end_dt.timestamp()
+
+
+def _business_seconds_between(start_ts: float, end_ts: float, spec: tuple[ZoneInfo, tuple[int, int], tuple[int, int], set[int]]) -> float:
+    if start_ts >= end_ts:
+        return 0.0
+    tz, start_hm, end_hm, days = spec
+    if start_hm >= end_hm or not days:
+        return 0.0
+    cur_date = datetime.fromtimestamp(start_ts, tz=tz).date()
+    end_date = datetime.fromtimestamp(end_ts, tz=tz).date()
+    total = 0.0
+    while cur_date <= end_date:
+        if cur_date.weekday() in days:
+            win_start, win_end = _day_window_bounds(cur_date, start_hm, end_hm, tz)
+            overlap = min(end_ts, win_end) - max(start_ts, win_start)
+            if overlap > 0:
+                total += overlap
+        cur_date += timedelta(days=1)
+    return total
+
+
+def _business_delivery_date(now: float, spec: tuple[ZoneInfo, tuple[int, int], tuple[int, int], set[int]]) -> str | None:
+    tz, start_hm, end_hm, days = spec
+    dt = datetime.fromtimestamp(now, tz=tz)
+    if dt.weekday() not in days:
+        return None
+    win_start, _ = _day_window_bounds(dt.date(), start_hm, end_hm, tz)
+    if now < win_start:
+        return None
+    return dt.date().isoformat()
+
+
+def _normalize_actor_token(value: str) -> str:
+    return re.sub(r"[\s_-]+", "", value.strip().lower())
+
+
+def _extract_waiting_actor(waiting_for: str, waiting_type: str, waiting_id: str) -> str | None:
+    kind = waiting_type.strip().lower()
+    if kind not in ("", "actor"):
+        return None
+    identity = waiting_id.strip()
+    if identity:
+        return identity
+    raw = waiting_for.strip()
+    if raw.lower().startswith("actor:"):
+        target = raw[len("actor:"):].strip()
+        return target or None
+    if kind == "actor":
+        return raw or None
+    return None
+
+
 def _matches_hidden_actor(waiting_for: str, waiting_type: str, waiting_id: str, hidden_actors: set[str]) -> bool:
     kind = waiting_type.strip().lower()
     identity = waiting_id.strip().lower()
@@ -1254,6 +1373,10 @@ def check_card_worker_reconciliation(
     home_max_age = float(cfg["home_max_age_seconds"]) if "home_max_age_seconds" in cfg else None
     stalled_worker_seconds = float(cfg.get("stalled_worker_seconds", 3600))
     hidden_actors = {str(a).strip().lower() for a in (cfg.get("hidden_request_actors") or []) if str(a).strip()}
+    external_actors = {_normalize_actor_token(str(a)) for a in (cfg.get("external_actors") or []) if str(a).strip()}
+    external_actors.discard("")
+    external_actor_stall_hours = float(cfg.get("external_actor_stall_hours", DEFAULT_EXTERNAL_ACTOR_STALL_HOURS))
+    biz_spec = _business_hours_spec(cfg)
     owner_home_map = _owner_home_map(cfg)
 
     try:
@@ -1449,6 +1572,30 @@ def check_card_worker_reconciliation(
                     check=check,
                     evidence=f"url={card_url} owner={owner or 'unowned'}",
                 ))
+            if external_actors and external_actor_stall_hours > 0:
+                actor_display = _extract_waiting_actor(waiting_for, waiting_type, waiting_id)
+                if actor_display and _normalize_actor_token(actor_display) in external_actors:
+                    edited_ts = parse_iso(card.get("last_edited_time"))
+                    if edited_ts is not None:
+                        elapsed_bh = _business_seconds_between(edited_ts, now, biz_spec) / 3600.0
+                        if elapsed_bh >= external_actor_stall_hours:
+                            elapsed_str = f"{int(elapsed_bh)}" if external_actor_stall_hours >= 1 else f"{elapsed_bh:.1f}"
+                            results.append(finding(
+                                f"waiting_external_actor_stalled:{card_id}",
+                                "warn",
+                                (
+                                    f"No update from {actor_display} in {elapsed_str} business hours on {card_key} "
+                                    f"({owner or 'unowned'}). The usual cause is a request waiting for approval in "
+                                    "the actor's own channel; ask it as a Decision on the card or re-send the request."
+                                ),
+                                check=check,
+                                evidence=(
+                                    f"url={card_url} owner={owner or 'unowned'} actor={actor_display} "
+                                    f"stalled_business_hours={elapsed_bh:.2f} threshold_hours={external_actor_stall_hours} "
+                                    f"last_edited_time={card.get('last_edited_time')}"
+                                ),
+                                **routing,
+                            ))
 
         # 3. Decision Questions outside Decision on cards that are still in play.
         has_decision_props = any(k in props for k in ("Open Decisions", "Answered Decisions", "Decisions Error"))
@@ -1836,6 +1983,124 @@ def check_ci_provider_capacity(cfg: dict, now: float, *, cmd_fn=run_cmd, deadlin
     return results
 
 
+def _parse_inbox_note_time(note_path: Path) -> tuple[float | None, str]:
+    headers: dict[str, str] = {}
+    with note_path.open("r", encoding="utf-8", errors="replace") as stream:
+        for idx, line in enumerate(stream):
+            if idx >= 64:
+                break
+            stripped = line.rstrip("\r\n")
+            if stripped == "--":
+                break
+            key, sep, val = stripped.partition("=")
+            if sep == "=":
+                headers[key.strip()] = val.strip()
+    note_id = headers.get("id") or note_path.stem
+    ts = parse_iso(headers.get("at"))
+    if ts is None:
+        for candidate in (note_id, note_path.stem):
+            m = re.match(r"^(\d+)(?:-|$)", candidate)
+            if m:
+                ts = float(m.group(1))
+                break
+    return ts, note_id
+
+
+def check_home_inbox(cfg: dict, now: float, *, top_cfg: dict | None = None) -> list[dict]:
+    if not cfg.get("enabled", True):
+        return []
+    homes = cfg.get("homes") or []
+    if not homes:
+        return []
+    check = "home_inbox"
+    threshold_hours = max(0.0, float(cfg.get("unread_note_business_hours", DEFAULT_UNREAD_NOTE_BUSINESS_HOURS)))
+    biz_spec = _business_hours_spec(cfg, top_cfg)
+    results: list[dict] = []
+
+    for entry in homes:
+        if not isinstance(entry, dict):
+            results.append(finding("home_inbox:config", "unknown", "Home inbox entry must be an object", check=check))
+            continue
+        label = str(entry.get("label") or entry.get("home") or "").strip()
+        inbox_raw = str(entry.get("inbox_path") or entry.get("path") or entry.get("inbox") or "").strip()
+        if not label or not inbox_raw:
+            results.append(finding("home_inbox:config", "unknown", "Home inbox entry missing label or inbox_path", check=check))
+            continue
+        slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", label).strip("_") or "home"
+        inbox_dir = Path(inbox_raw)
+        if not inbox_dir.exists():
+            continue
+        if not inbox_dir.is_dir():
+            results.append(finding(
+                f"home_inbox:unreadable:{slug}",
+                "unknown",
+                f"Configured inbox path for {label} is not a directory",
+                check=check,
+                preserves=[f"home_inbox:unread:{slug}"],
+            ))
+            continue
+        try:
+            note_paths = sorted(p for p in inbox_dir.glob("*.note") if p.is_file())
+        except OSError as exc:
+            results.append(finding(
+                f"home_inbox:unreadable:{slug}",
+                "unknown",
+                f"Unable to read inbox for {label}: {exc}",
+                check=check,
+                preserves=[f"home_inbox:unread:{slug}"],
+            ))
+            continue
+
+        stale_notes: list[tuple[float, str, float]] = []
+        unreadable_notes = 0
+        for note_path in note_paths:
+            try:
+                note_ts, note_id = _parse_inbox_note_time(note_path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                unreadable_notes += 1
+                continue
+            if note_ts is None:
+                continue
+            elapsed_bh = _business_seconds_between(note_ts, now, biz_spec) / 3600.0
+            if elapsed_bh > threshold_hours:
+                stale_notes.append((elapsed_bh, note_id, note_ts))
+
+        if stale_notes:
+            stale_notes.sort(key=lambda item: item[0], reverse=True)
+            oldest_bh, oldest_id, oldest_ts = stale_notes[0]
+            thr_str = f"{int(threshold_hours)}" if threshold_hours.is_integer() else f"{threshold_hours}"
+            results.append(finding(
+                f"home_inbox:unread:{slug}",
+                "warn",
+                f"Home {label} has {len(stale_notes)} unhandled inbox note(s) older than {thr_str} business hours (oldest {oldest_bh:.1f}h: {oldest_id})",
+                check=check,
+                evidence=(
+                    f"home={label} count={len(stale_notes)} oldest_note={oldest_id} "
+                    f"oldest_at={iso_utc(oldest_ts)} oldest_business_hours={oldest_bh:.2f} "
+                    f"threshold_hours={threshold_hours}"
+                ),
+            ))
+        elif unreadable_notes:
+            results.append(finding(
+                f"home_inbox:unreadable:{slug}",
+                "unknown",
+                f"Unable to read {unreadable_notes} note file(s) in inbox for {label}",
+                check=check,
+                preserves=[f"home_inbox:unread:{slug}"],
+            ))
+
+    if not results:
+        results.append(finding(
+            "home_inbox:all",
+            "ok",
+            f"All {len(homes)} configured home inbox(es) within {threshold_hours} business hour(s)",
+            check=check,
+        ))
+    return results
+
+
 def _select_recovery_commands(c_cfg: dict, failed_findings: list[dict]) -> list:
     puller_keys = {"discuss_delivery:puller_health", "discuss_delivery:puller_stale", "discuss_delivery:puller_upgrade"}
     puller_cmds = c_cfg.get("puller_recovery_commands") or []
@@ -1896,7 +2161,7 @@ def _unverified_covers_incident(result: dict, key: str, check: str) -> bool:
         "discuss_delivery:puller_health": ("discuss_delivery:puller_stale", "discuss_delivery:puller_upgrade"),
         "card_reconciliation:search_work": ("card_gap:", "orphan_worker:", "worker_", "hidden_request_wait:",
                                              "hidden_decision_", "answered_decision_", "waiting_no_checkin:",
-                                             "waiting_checkin_overdue:"),
+                                             "waiting_checkin_overdue:", "waiting_external_actor_stalled:"),
         "ci_capacity:aws_query": ("ci_capacity:",),
     }
     return result["status"] in ("fail", "unknown") and key.startswith(prefixes.get(scope, ()))
@@ -1931,13 +2196,22 @@ def evaluate_once(
 
     checks_cfg = config.get("checks") or {}
     routing_homes: list[dict] = []
+
+    def _card_recon_cfg(c: dict) -> dict:
+        merged = dict(c)
+        for opt in ("external_actors", "external_actor_stall_hours", "business_hours"):
+            if opt not in merged and opt in config:
+                merged[opt] = config[opt]
+        return merged
+
     runners = [
         ("discuss_delivery", lambda c: check_discuss_delivery(c, now, http_fn=http_fn, token_fn=read_credential, sleep_fn=sleep_fn, deadline=probe_deadline)),
         ("jira_watcher", lambda c: check_jira_watcher(c, now, cmd_fn=cmd_fn, deadline=probe_deadline)),
         ("clawson_pickup", lambda c: check_clawson_pickup(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
         ("mate_connectivity", lambda c: check_mate_connectivity(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
-        ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline, prior_incidents=prior_incidents, routing_homes=routing_homes)),
+        ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(_card_recon_cfg(c), now, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline, prior_incidents=prior_incidents, routing_homes=routing_homes)),
         ("ci_provider_capacity", lambda c, observed_at=now: check_ci_provider_capacity(c, observed_at, cmd_fn=cmd_fn, deadline=probe_deadline)),
+        ("home_inbox", lambda c: check_home_inbox(c, now, top_cfg=config)),
     ]
 
     all_findings: list[dict] = []
@@ -2036,6 +2310,17 @@ def evaluate_once(
     alerts_sent: list[dict] = []
     routed_findings: list[dict] = []
     responsible_owner = str(config.get("responsible_owner") or "configured-operator")
+    checkin_grace = max(0.0, float(delivery_cfg.get(
+        "checkin_grace_seconds",
+        config.get("checkin_grace_seconds", DEFAULT_CHECKIN_GRACE_SECONDS),
+    )))
+    ext_biz_spec = _business_hours_spec(delivery_cfg, config)
+    ext_biz_date = _business_delivery_date(now, ext_biz_spec)
+    ext_notified = state.setdefault("external_actor_notified_dates", {})
+    cutoff_date = datetime.fromtimestamp(now - 7 * 86400, tz=timezone.utc).date().isoformat()
+    for cid, d_str in list(ext_notified.items()):
+        if not isinstance(d_str, str) or d_str < cutoff_date:
+            del ext_notified[cid]
 
     # Use the shared delivery budget for eligible owner pages first.
     def should_page(f: dict) -> bool:
@@ -2089,7 +2374,31 @@ def evaluate_once(
                 continue
 
         sent_at = "alerted_at" if page_owner else "finding_delivered_at"
-        if (not page_owner or age >= persistence) and rec.get(sent_at) is None and time.monotonic() < alert_deadline:
+        required_age = persistence if page_owner else (
+            checkin_grace if key.startswith("waiting_checkin_overdue:") else 0.0
+        )
+        is_ext_stalled = key.startswith("waiting_external_actor_stalled:")
+        ext_card_id = key.split(":", 1)[1] if is_ext_stalled else ""
+        delivery_identity_ts = float(rec["first_seen_at"])
+        eligible_to_deliver = age >= required_age and time.monotonic() < alert_deadline
+        if is_ext_stalled:
+            if ext_biz_date is None or ext_notified.get(ext_card_id) == ext_biz_date:
+                eligible_to_deliver = False
+            elif rec.get("delivery_period_date") == ext_biz_date and rec.get("delivery_period_at") is not None:
+                delivery_identity_ts = float(rec["delivery_period_at"])
+            elif rec.get("delivery_period_date") is None and rec.get("finding_delivered_at") is None:
+                if not dry_run_alert:
+                    rec["delivery_period_date"] = ext_biz_date
+                    rec["delivery_period_at"] = delivery_identity_ts
+            else:
+                delivery_identity_ts = now
+                if not dry_run_alert:
+                    rec["delivery_period_date"] = ext_biz_date
+                    rec["delivery_period_at"] = delivery_identity_ts
+                    rec["finding_delivered_at"] = None
+                    rec.pop("coordinator_pending", None)
+        already_delivered = False if (is_ext_stalled and eligible_to_deliver and rec.get("delivery_period_date") != ext_biz_date and dry_run_alert) else (rec.get(sent_at) is not None)
+        if eligible_to_deliver and not already_delivered:
             if rec_info:
                 recovery_line = f"Recovery: {redact_text(str(rec_info['note']))} (verified_recovered={rec_info['verified_recovered']})"
             elif include_recovery:
@@ -2111,12 +2420,12 @@ def evaluate_once(
                 if local_home and not rec.get("coordinator_pending") and _watchdog_owner_home(delivery_cfg, f, routing_homes) == local_home:
                     label = next(row["label"] for row in reversed(routing_homes) if row["home"] == local_home)
                     delivery = _deliver_local_watchdog_finding(
-                        local_home, label, f, float(rec["first_seen_at"]), subject, body,
+                        local_home, label, f, delivery_identity_ts, subject, body,
                         cmd_fn=cmd_fn, deadline=alert_deadline, dry_run=dry_run_alert,
                     )
                 else:
                     delivery = deliver_watchdog_finding(
-                        delivery_cfg, f, float(rec["first_seen_at"]), subject, body, mcp_fn=mcp_fn,
+                        delivery_cfg, f, delivery_identity_ts, subject, body, mcp_fn=mcp_fn,
                         token_fn=lambda spec: read_credential(spec, alert_deadline), deadline=alert_deadline, dry_run=dry_run_alert,
                     )
                 if delivery.pop("pending", False):
@@ -2130,6 +2439,8 @@ def evaluate_once(
 
             if delivery["sent"] and not dry_run_alert:
                 rec[sent_at] = now
+                if is_ext_stalled and ext_biz_date is not None:
+                    ext_notified[ext_card_id] = ext_biz_date
             if routed is None:
                 alerts_sent.append({"key": key, **delivery, "subject": subject})
             else:
