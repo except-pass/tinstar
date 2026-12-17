@@ -1470,6 +1470,7 @@ class WatchdogNudgesTests(unittest.TestCase):
         # Clearing overdue check-in during default 1800s grace suppresses the overdue note completely.
         state: dict = {}
         cfg_default = {
+            "checkin_grace_seconds": 0,
             "checks": {
                 "card_worker_reconciliation": {
                     "mcp_url": "http://127.0.0.1:5297/mcp",
@@ -1587,14 +1588,10 @@ class WatchdogNudgesTests(unittest.TestCase):
         }
         deliveries: list[dict] = []
         state: dict = {}
+        recon = {"mcp_url": "http://127.0.0.1:5297/mcp"}
         cfg = {
             "external_actors": ["agent alpha"],
-            "external_actor_stall_hours": 4,
-            "checks": {
-                "card_worker_reconciliation": {
-                    "mcp_url": "http://127.0.0.1:5297/mcp",
-                }
-            },
+            "checks": {"card_worker_reconciliation": recon},
         }
 
         def mcp(_url, _token, method, arguments, **_kwargs):
@@ -1602,11 +1599,14 @@ class WatchdogNudgesTests(unittest.TestCase):
                 if not current["deliver_ok"]:
                     return 503, {}
                 deliveries.append(arguments)
+                if current.get("pending"):
+                    return 200, {"saved": False, "pending": True}
                 return 200, {"saved": True, "home": "/srv/coordinator"}
             if not current["search_ok"]:
                 return 503, {}
             return 200, {
                 "coverage": make_coverage(current["now"]),
+                "routing_homes": [{"home": "/srv/local", "label": "Team A"}],
                 "records": current["records"],
                 "total": len(current["records"]),
                 "workers": [],
@@ -1617,6 +1617,11 @@ class WatchdogNudgesTests(unittest.TestCase):
         def run(iso_at: str, *, dry_run: bool = False):
             current["now"] = wd.parse_iso(iso_at)
             return wd.evaluate_once(cfg, state, current["now"], mcp_fn=mcp, token_fn=lambda _: "tok", dry_run_alert=dry_run)
+
+        run("2026-12-14T17:00:00Z")
+        self.assertEqual(deliveries, [])
+        recon["external_actors"] = ["agent alpha"]
+        cfg["external_actor_stall_hours"] = 99
 
         # Dry run on Monday 12:00 ET must not suppress real delivery right after.
         run("2026-12-14T17:00:00Z", dry_run=True)
@@ -1662,7 +1667,7 @@ class WatchdogNudgesTests(unittest.TestCase):
         self.assertIn("waiting_external_actor_stalled:c-ext", state["incidents"])
 
         # Same-day clear + re-stall (with 1h threshold) still sends at most one note on that business day.
-        cfg["external_actor_stall_hours"] = 1
+        recon["external_actor_stall_hours"] = 1
         run("2026-12-21T14:00:00Z")  # Mon 09:00 ET -> sends 1 note for Mon 2026-12-21
         self.assertEqual(len(deliveries), 4)
         current["records"] = [
@@ -1674,6 +1679,27 @@ class WatchdogNudgesTests(unittest.TestCase):
         run("2026-12-21T16:00:00Z")  # Stalled again (>1h) same Monday -> blocked by daily cap
         self.assertIn("waiting_external_actor_stalled:c-ext", state["incidents"])
         self.assertEqual(len(deliveries), 4)
+
+        current["pending"] = True
+        run("2026-12-22T14:00:00Z")
+        self.assertEqual(len(deliveries), 5)
+        current["pending"] = False
+        recon["local_home"] = "/srv/local"
+        run("2026-12-23T14:00:00Z")
+        run("2026-12-23T15:00:00Z")
+        self.assertEqual(len(deliveries), 6)
+        self.assertEqual(deliveries[4]["first_seen_at"], deliveries[5]["first_seen_at"])
+        self.assertEqual(state["external_actor_notified_dates"]["c-ext"], "2026-12-23")
+
+    def test_home_inbox_requires_canonical_keys(self):
+        for entry in (
+            {"home": "a", "inbox_path": "missing"},
+            {"label": "a", "path": "missing"},
+            {"label": "a", "inbox": "missing"},
+        ):
+            with self.subTest(entry=entry):
+                result = wd.check_home_inbox({"homes": [entry]}, 0)
+                self.assertEqual([(f["key"], f["status"]) for f in result], [("home_inbox:config", "unknown")])
 
     def test_home_inbox_unread_notes_and_coordinator_routing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1766,6 +1792,21 @@ class WatchdogNudgesTests(unittest.TestCase):
             for d in deliveries:
                 self.assertNotIn("owner", d)
                 self.assertNotIn("worker_homes", d)
+
+            for operation in ("stat", "iterdir"):
+                original = getattr(Path, operation)
+
+                def deny_home_a(path, *args, **kwargs):
+                    if path == (note_a if operation == "stat" else inbox_a):
+                        raise PermissionError("access denied")
+                    return original(path, *args, **kwargs)
+
+                with self.subTest(operation=operation), patch.object(Path, operation, deny_home_a):
+                    result = wd.evaluate_once(full_cfg, state, now + 60, mcp_fn=mcp, token_fn=lambda _: "tok")
+                    statuses = {f["key"]: f["status"] for f in result["findings"]}
+                    self.assertEqual(statuses["home_inbox:unreadable:home-a"], "unknown")
+                    self.assertEqual(statuses["home_inbox:unread:home-b"], "warn")
+                    self.assertIn("home_inbox:unread:home-a", state["incidents"])
 
             # Unreadable inbox directory preserves existing unread incident via unknown finding.
             unreadable_file = root / "not-a-dir"

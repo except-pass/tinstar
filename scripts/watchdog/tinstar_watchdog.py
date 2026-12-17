@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1363,6 +1364,7 @@ def check_card_worker_reconciliation(
     deadline: float | None = None,
     prior_incidents=(),
     routing_homes: list[dict] | None = None,
+    top_cfg: dict | None = None,
 ) -> list[dict]:
     if routing_homes is not None:
         routing_homes.clear()
@@ -1376,7 +1378,7 @@ def check_card_worker_reconciliation(
     external_actors = {_normalize_actor_token(str(a)) for a in (cfg.get("external_actors") or []) if str(a).strip()}
     external_actors.discard("")
     external_actor_stall_hours = float(cfg.get("external_actor_stall_hours", DEFAULT_EXTERNAL_ACTOR_STALL_HOURS))
-    biz_spec = _business_hours_spec(cfg)
+    biz_spec = _business_hours_spec(cfg, top_cfg)
     owner_home_map = _owner_home_map(cfg)
 
     try:
@@ -2021,26 +2023,17 @@ def check_home_inbox(cfg: dict, now: float, *, top_cfg: dict | None = None) -> l
         if not isinstance(entry, dict):
             results.append(finding("home_inbox:config", "unknown", "Home inbox entry must be an object", check=check))
             continue
-        label = str(entry.get("label") or entry.get("home") or "").strip()
-        inbox_raw = str(entry.get("inbox_path") or entry.get("path") or entry.get("inbox") or "").strip()
+        label = str(entry.get("label") or "").strip()
+        inbox_raw = str(entry.get("inbox_path") or "").strip()
         if not label or not inbox_raw:
             results.append(finding("home_inbox:config", "unknown", "Home inbox entry missing label or inbox_path", check=check))
             continue
         slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", label).strip("_") or "home"
         inbox_dir = Path(inbox_raw)
-        if not inbox_dir.exists():
-            continue
-        if not inbox_dir.is_dir():
-            results.append(finding(
-                f"home_inbox:unreadable:{slug}",
-                "unknown",
-                f"Configured inbox path for {label} is not a directory",
-                check=check,
-                preserves=[f"home_inbox:unread:{slug}"],
-            ))
-            continue
         try:
-            note_paths = sorted(p for p in inbox_dir.glob("*.note") if p.is_file())
+            note_paths = sorted(p for p in inbox_dir.iterdir() if p.name.endswith(".note"))
+        except FileNotFoundError:
+            continue
         except OSError as exc:
             results.append(finding(
                 f"home_inbox:unreadable:{slug}",
@@ -2055,6 +2048,8 @@ def check_home_inbox(cfg: dict, now: float, *, top_cfg: dict | None = None) -> l
         unreadable_notes = 0
         for note_path in note_paths:
             try:
+                if not stat.S_ISREG(note_path.stat().st_mode):
+                    continue
                 note_ts, note_id = _parse_inbox_note_time(note_path)
             except FileNotFoundError:
                 continue
@@ -2197,19 +2192,12 @@ def evaluate_once(
     checks_cfg = config.get("checks") or {}
     routing_homes: list[dict] = []
 
-    def _card_recon_cfg(c: dict) -> dict:
-        merged = dict(c)
-        for opt in ("external_actors", "external_actor_stall_hours", "business_hours"):
-            if opt not in merged and opt in config:
-                merged[opt] = config[opt]
-        return merged
-
     runners = [
         ("discuss_delivery", lambda c: check_discuss_delivery(c, now, http_fn=http_fn, token_fn=read_credential, sleep_fn=sleep_fn, deadline=probe_deadline)),
         ("jira_watcher", lambda c: check_jira_watcher(c, now, cmd_fn=cmd_fn, deadline=probe_deadline)),
         ("clawson_pickup", lambda c: check_clawson_pickup(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
         ("mate_connectivity", lambda c: check_mate_connectivity(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
-        ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(_card_recon_cfg(c), now, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline, prior_incidents=prior_incidents, routing_homes=routing_homes)),
+        ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, top_cfg=config, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline, prior_incidents=prior_incidents, routing_homes=routing_homes)),
         ("ci_provider_capacity", lambda c, observed_at=now: check_ci_provider_capacity(c, observed_at, cmd_fn=cmd_fn, deadline=probe_deadline)),
         ("home_inbox", lambda c: check_home_inbox(c, now, top_cfg=config)),
     ]
@@ -2312,7 +2300,7 @@ def evaluate_once(
     responsible_owner = str(config.get("responsible_owner") or "configured-operator")
     checkin_grace = max(0.0, float(delivery_cfg.get(
         "checkin_grace_seconds",
-        config.get("checkin_grace_seconds", DEFAULT_CHECKIN_GRACE_SECONDS),
+        DEFAULT_CHECKIN_GRACE_SECONDS,
     )))
     ext_biz_spec = _business_hours_spec(delivery_cfg, config)
     ext_biz_date = _business_delivery_date(now, ext_biz_spec)
@@ -2381,23 +2369,19 @@ def evaluate_once(
         ext_card_id = key.split(":", 1)[1] if is_ext_stalled else ""
         delivery_identity_ts = float(rec["first_seen_at"])
         eligible_to_deliver = age >= required_age and time.monotonic() < alert_deadline
-        if is_ext_stalled:
+        already_delivered = rec.get(sent_at) is not None
+        if is_ext_stalled and eligible_to_deliver:
             if ext_biz_date is None or ext_notified.get(ext_card_id) == ext_biz_date:
                 eligible_to_deliver = False
-            elif rec.get("delivery_period_date") == ext_biz_date and rec.get("delivery_period_at") is not None:
-                delivery_identity_ts = float(rec["delivery_period_at"])
-            elif rec.get("delivery_period_date") is None and rec.get("finding_delivered_at") is None:
-                if not dry_run_alert:
-                    rec["delivery_period_date"] = ext_biz_date
-                    rec["delivery_period_at"] = delivery_identity_ts
-            else:
+            elif already_delivered:
                 delivery_identity_ts = now
+                already_delivered = False
                 if not dry_run_alert:
-                    rec["delivery_period_date"] = ext_biz_date
-                    rec["delivery_period_at"] = delivery_identity_ts
+                    rec["delivery_period_at"] = now
                     rec["finding_delivered_at"] = None
                     rec.pop("coordinator_pending", None)
-        already_delivered = False if (is_ext_stalled and eligible_to_deliver and rec.get("delivery_period_date") != ext_biz_date and dry_run_alert) else (rec.get(sent_at) is not None)
+            else:
+                delivery_identity_ts = float(rec.get("delivery_period_at") or rec["first_seen_at"])
         if eligible_to_deliver and not already_delivered:
             if rec_info:
                 recovery_line = f"Recovery: {redact_text(str(rec_info['note']))} (verified_recovered={rec_info['verified_recovered']})"
