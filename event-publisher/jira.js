@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-import { normalizeActorTarget, ownerDestination, resolveOwnerRoute, workflowCompletionTopic } from './ownerRouting.js'
+import { normalizeActorTarget, resolveOwnerRoute, workflowCompletionTopic } from './ownerRouting.js'
 import { recordStatePoll, subjectToken } from './state.js'
 
 const host = '127.0.0.1'
