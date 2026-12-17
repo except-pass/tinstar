@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-import { ownerDestination, workflowCompletionTopic } from './ownerRouting.js'
+import { normalizeActorTarget, ownerDestination, resolveOwnerRoute, workflowCompletionTopic } from './ownerRouting.js'
 import { recordStatePoll, subjectToken } from './state.js'
 
 const host = '127.0.0.1'
@@ -28,22 +28,34 @@ const tokenLike = /\b(?:ATATT|ATCTT|ntn_|secret_|sk-|github_pat_|gh[pousr]_)[a-z
 export class JiraWebhookConfigurationError extends Error {}
 
 export function jiraConfig(raw, ownerRouting) {
-  const { site, cloudId, projectId, fields, webhook = true } = raw ?? {}
+  const { site, cloudId, projectId, fields, webhook = true, dependencyNotices, suppressSelfComments = true } = raw ?? {}
   if (typeof site !== 'string' || !/^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net$/.test(site) ||
       typeof cloudId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(cloudId) ||
       !nativeId(projectId)) {
     throw new JiraWebhookConfigurationError('Jira configuration needs a Cloud site URL, cloud ID, immutable project ID')
   }
   if (typeof webhook !== 'boolean') throw new JiraWebhookConfigurationError('jira.webhook must be true or false')
+  if (dependencyNotices !== undefined && typeof dependencyNotices !== 'boolean') {
+    throw new JiraWebhookConfigurationError('jira.dependencyNotices must be true or false')
+  }
+  if (typeof suppressSelfComments !== 'boolean') {
+    throw new JiraWebhookConfigurationError('jira.suppressSelfComments must be true or false')
+  }
   if (webhook && (!fields || typeof fields !== 'object' || Array.isArray(fields) ||
       Object.keys(fields).length !== projectFields.size ||
       Object.entries(fields).some(([key, id]) => !projectFields.has(key) || typeof id !== 'string' || !customField.test(id)) ||
       new Set(Object.values(fields)).size !== Object.keys(fields).length)) {
     throw new JiraWebhookConfigurationError('Jira requires all five distinct native custom field IDs')
   }
+  const hasBlockerTarget = typeof fields?.blockerTarget === 'string' && customField.test(fields.blockerTarget)
+  if (dependencyNotices === true && !hasBlockerTarget) {
+    throw new JiraWebhookConfigurationError('jira.dependencyNotices requires fields.blockerTarget')
+  }
   const normalizedCloud = cloudId.toLowerCase()
   return {
     fields, webhook, ownerRouting,
+    dependencyNotices: dependencyNotices ?? hasBlockerTarget,
+    suppressSelfComments,
     source: {
       source_id: `jira:cloud:${normalizedCloud}:project:${projectId}`, provider: 'jira', cloud_id: normalizedCloud,
       site, project_id: String(projectId), home_path: null, type: 'ticket', coverage: 'signed-project-webhooks',
@@ -184,22 +196,244 @@ export const restrictedComment = event => event.event_type === 'ticket.comment.c
 const ownerRoutedTypes = new Set(['ticket.status.changed', 'ticket.comment.created', 'ticket.owner.changed'])
 const decisionDestinations = new Set(['Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release', 'Verify in Prod'])
 
-async function journalOwnerRoute(config, token, issue, items, events) {
-  const routable = entry => ownerRoutedTypes.has(entry.event_type) && !restrictedComment(entry)
-  if (!config.ownerRouting || !events.some(routable)) return events
-  const change = Array.isArray(items) ? items.find(item => item?.fieldId === config.fields.owner) : undefined
-  const hasNewOwner = typeof change?.toString === 'string' || (change?.toString === null && change.to == null)
-  let value = hasNewOwner ? change.toString : issue.fields[config.fields.owner]?.value
-  if (!hasNewOwner && !has(issue.fields, config.fields.owner) && token) {
-    const read = await readJiraIssue(config, token, issue.id, { includeOwner: true })
-    if (read.kind !== 'tsw') throw new Error('Jira Owner read unavailable')
-    value = read.owner
+/**
+ * Extract the Tin Star caller name from a comment's audit line, if present.
+ * @param {unknown} commentText
+ */
+export function auditCaller(commentText) {
+  if (typeof commentText !== 'string') return null
+  const lines = commentText.split('\n').map(line => line.trim()).filter(Boolean)
+  for (const candidate of [lines.at(-1), lines[0]]) {
+    if (!candidate || candidate.startsWith('>')) continue
+    const match = /^[^\n]*?\bvia Tin Star \(([^()\n]+)\)$/.exec(candidate)
+    if (match) return match[1].trim() || null
   }
-  const { owners, enabledHomes } = config.ownerRouting
-  const mate = ownerDestination(owners, typeof value === 'string' ? value : null)
-  const route = mate === undefined ? null : mate === null ? false : enabledHomes.has(mate) ? mate : undefined
-  return route === undefined ? events :
-    events.map(entry => routable(entry) ? { ...entry, jiraOwnerRoute: route } : entry)
+  return null
+}
+
+/**
+ * Match a Waiting For blocker target that starts with the changed ticket's key.
+ * @param {unknown} target
+ * @param {string} key
+ */
+export function matchesDependencyTarget(target, key) {
+  if (typeof target !== 'string') return false
+  const trimmed = target.trim()
+  if (trimmed.length < key.length || trimmed.slice(0, key.length).toUpperCase() !== key) return false
+  const suffix = trimmed.slice(key.length)
+  return suffix === '' || !/^\d/.test(suffix)
+}
+
+function isSelfAuthoredComment(entry, ownerValue) {
+  if (entry.event_type !== 'ticket.comment.created' || typeof ownerValue !== 'string' || !ownerValue.trim()) return false
+  const caller = auditCaller(entry.change?.after)
+  return caller !== null && caller === ownerValue.trim()
+}
+
+function changelogItem(items, fieldId, builtInName) {
+  if (!Array.isArray(items)) return undefined
+  return items.find(item => item?.fieldId === fieldId || (builtInName && item?.fieldtype !== 'custom' && item?.field === builtInName))
+}
+
+function changelogValue(item) {
+  if (!item) return undefined
+  if (typeof item.toString === 'string') return item.toString
+  if (item.toString === null && item.to == null) return null
+  return undefined
+}
+
+function fieldText(value, redact) {
+  if (value == null) return value === null ? null : undefined
+  if (typeof value === 'string') return redact(value)
+  const projected = redact(value)
+  return typeof projected === 'string' ? projected : undefined
+}
+
+async function actorWaitingNotice(config, token, issue, body, items, ownerValue, redact) {
+  const actors = config.ownerRouting?.actors
+  if (!actors || body?.webhookEvent !== 'jira:issue_updated' || !Array.isArray(items)) return { unmappedActors: 0 }
+  const { fields } = config
+  const statusItem = changelogItem(items, 'status', 'status')
+  const typeItem = changelogItem(items, fields.blockerType)
+  const targetItem = changelogItem(items, fields.blockerTarget)
+  const conditionItem = changelogItem(items, fields.blockerCondition)
+  const fromStatus = statusItem ? side(statusItem, 'from', redact) : undefined
+  const toStatus = statusItem ? side(statusItem, 'to', redact) : undefined
+  if (statusItem && toStatus !== undefined && toStatus !== 'Waiting For') return { unmappedActors: 0 }
+  const enteredWaitingFor = toStatus === 'Waiting For' && fromStatus !== 'Waiting For'
+  const typeChanged = typeItem !== undefined && side(typeItem, 'from', redact) !== side(typeItem, 'to', redact)
+  const targetChanged = targetItem !== undefined && side(targetItem, 'from', redact) !== side(targetItem, 'to', redact)
+  if (!enteredWaitingFor && !typeChanged && !targetChanged) return { unmappedActors: 0 }
+
+  let status = toStatus ?? (typeof issue.fields?.status?.name === 'string' ? issue.fields.status.name : undefined)
+  let blockerType = changelogValue(typeItem)
+  if (blockerType === undefined && has(issue.fields, fields.blockerType)) {
+    const raw = issue.fields[fields.blockerType]
+    blockerType = raw === null ? null : typeof raw?.value === 'string' ? raw.value : undefined
+  }
+  let blockerTarget = targetItem ? side(targetItem, 'to', redact) : undefined
+  if (blockerTarget === undefined && has(issue.fields, fields.blockerTarget)) {
+    blockerTarget = fieldText(issue.fields[fields.blockerTarget], redact)
+  }
+  let blockerCondition = conditionItem ? side(conditionItem, 'to', redact) : undefined
+  if (blockerCondition === undefined && has(issue.fields, fields.blockerCondition)) {
+    blockerCondition = fieldText(issue.fields[fields.blockerCondition], redact)
+  }
+  let owner = ownerValue
+  if ((status === undefined || blockerType === undefined || blockerTarget === undefined ||
+      blockerCondition === undefined || owner === undefined) && token) {
+    const read = await readJiraIssue(config, token, issue.id, { includeWaitFields: true })
+    if (read.kind !== 'tsw') {
+      console.error('Jira Actor wait lookup unavailable; continuing without Actor notice')
+      return { unmappedActors: 0 }
+    }
+    status ??= read.status
+    blockerType ??= read.blockerType
+    blockerTarget ??= read.blockerTarget === null ? null : fieldText(read.blockerTarget, redact)
+    blockerCondition ??= read.blockerCondition === null ? null : fieldText(read.blockerCondition, redact)
+    owner ??= read.owner
+  }
+
+  if (status !== 'Waiting For' || blockerType !== 'Actor' || typeof blockerTarget !== 'string' || !blockerTarget.trim()) {
+    return { unmappedActors: 0 }
+  }
+  const trimmedTarget = blockerTarget.trim()
+  const normalized = normalizeActorTarget(trimmedTarget)
+  const actorHome = normalized && Object.hasOwn(actors, normalized) ? actors[normalized] : undefined
+  if (!actorHome) return { unmappedActors: 1 }
+  if (!config.ownerRouting.enabledHomes.has(actorHome)) return { unmappedActors: 0 }
+
+  const previousTarget = targetItem ? side(targetItem, 'from', redact) : undefined
+  const changelogId = nativeId(body.changelog?.id)
+  const unblocksWhen = typeof blockerCondition === 'string' ? blockerCondition.trim() : ''
+  const ownerText = typeof owner === 'string' && owner.trim() ? redact(owner.trim()) : ''
+  return {
+    unmappedActors: 0,
+    event: {
+      schema: 'event-publisher.event.v1',
+      event_type: 'ticket.actor.waiting',
+      source: {
+        provider: 'jira', source_id: config.source.source_id, cloud_id: config.source.cloud_id,
+        site: config.source.site, project_id: config.source.project_id,
+        delivery_id: body._deliveryId,
+      },
+      subject: { type: 'ticket', id: `jira:ticket:${config.source.cloud_id}:${issue.id}` },
+      observed_at: body._observedAt,
+      occurred_at: eventTime(body.timestamp),
+      observation: { method: 'webhook', read_method: 'jira-admin-webhook', coverage: config.source.coverage },
+      related: [],
+      change: {
+        field: 'blockerTarget',
+        ...(previousTarget !== undefined ? { before: previousTarget } : {}),
+        after: trimmedTarget,
+        blocker_type: 'Actor',
+        actor_home: actorHome,
+        ...(ownerText ? { owner: ownerText } : {}),
+        ...(unblocksWhen ? { unblocks_when: unblocksWhen } : {}),
+      },
+      evidence: {
+        source_reference: {
+          interface: 'Jira Cloud admin webhook', issue_id: issue.id, issue_key: issue.key,
+          webhook_event: body.webhookEvent, ...(changelogId ? { changelog_id: changelogId } : {}),
+        },
+        confidence_basis: 'signed Jira delivery',
+      },
+      jiraOwnerRoute: actorHome,
+    },
+  }
+}
+
+async function journalOwnerRoute(config, token, issue, body, deliveryId, observedAt, events, redact) {
+  if (!config.ownerRouting) return { events, unrouted: 0, unmappedActors: 0 }
+  const items = body.changelog?.items
+  const routable = entry => ownerRoutedTypes.has(entry.event_type) && !restrictedComment(entry)
+  const hasRoutable = events.some(routable)
+  const hasComment = events.some(entry => entry.event_type === 'ticket.comment.created' && !restrictedComment(entry))
+  const ownerChange = changelogItem(items, config.fields.owner)
+  const hasNewOwner = typeof ownerChange?.toString === 'string' || (ownerChange?.toString === null && ownerChange.to == null)
+  let ownerValue = hasNewOwner ? ownerChange.toString : has(issue.fields, config.fields.owner) ? (issue.fields[config.fields.owner]?.value ?? null) : undefined
+  let issueStatus = typeof issue.fields?.status?.name === 'string' ? issue.fields.status.name : undefined
+  if (hasRoutable && ((ownerValue === undefined && !has(issue.fields, config.fields.owner)) || (hasComment && issueStatus === undefined)) && token) {
+    const read = await readJiraIssue(config, token, issue.id, {
+      includeOwner: ownerValue === undefined,
+      includeStatus: hasComment && issueStatus === undefined,
+    })
+    if (read.kind !== 'tsw') throw new Error('Jira Owner read unavailable')
+    if (ownerValue === undefined) ownerValue = read.owner
+    if (issueStatus === undefined && read.status !== undefined) issueStatus = read.status
+  }
+
+  let unrouted = 0
+  const routedEvents = events.map(entry => {
+    if (!routable(entry)) return entry
+    const selfComment = isSelfAuthoredComment(entry, ownerValue)
+    if (selfComment && config.suppressSelfComments) return entry
+    const { route, unrouted: entryUnrouted } = resolveOwnerRoute(config.ownerRouting, typeof ownerValue === 'string' ? ownerValue : null)
+    if (entryUnrouted) unrouted += 1
+    let next = entry
+    if (entry.event_type === 'ticket.comment.created' && (issueStatus !== undefined || selfComment)) {
+      next = {
+        ...next,
+        evidence: {
+          ...next.evidence,
+          source_reference: {
+            ...next.evidence.source_reference,
+            ...(issueStatus !== undefined ? { issue_status: issueStatus } : {}),
+            ...(selfComment ? { comment_author_is_owner: true } : {}),
+          },
+        },
+      }
+    }
+    return route === undefined ? next : { ...next, jiraOwnerRoute: route }
+  })
+
+  const statusEvent = routedEvents.find(entry => entry.event_type === 'ticket.status.changed' && typeof entry.change?.after === 'string' && entry.change.after)
+  if (statusEvent && config.dependencyNotices && config.fields?.blockerTarget && token) {
+    try {
+      const waiting = await jiraWaitingDependencies(config, token, issue.key, issue.id)
+      for (const card of waiting) {
+        const { route, unrouted: cardUnrouted } = resolveOwnerRoute(config.ownerRouting, card.owner)
+        if (route === false || route === undefined) continue
+        if (cardUnrouted) unrouted += 1
+        routedEvents.push({
+          schema: 'event-publisher.event.v1',
+          event_type: 'ticket.dependency.changed',
+          source: statusEvent.source,
+          subject: { type: 'ticket', id: `jira:ticket:${config.source.cloud_id}:${card.id}` },
+          observed_at: statusEvent.observed_at,
+          occurred_at: statusEvent.occurred_at,
+          observation: { method: 'webhook', read_method: 'jira-admin-webhook', coverage: config.source.coverage },
+          related: [],
+          change: {
+            field: 'status',
+            ...(Object.hasOwn(statusEvent.change, 'before') ? { before: statusEvent.change.before } : {}),
+            after: statusEvent.change.after,
+            dependency_issue_key: issue.key,
+            waiting_issue_key: card.key,
+          },
+          evidence: {
+            source_reference: {
+              interface: 'Jira Cloud admin webhook',
+              issue_id: card.id,
+              issue_key: card.key,
+              dependency_issue_id: issue.id,
+              dependency_issue_key: issue.key,
+              webhook_event: statusEvent.evidence.source_reference.webhook_event,
+              ...(statusEvent.evidence.source_reference.changelog_id ? { changelog_id: statusEvent.evidence.source_reference.changelog_id } : {}),
+            },
+            confidence_basis: 'signed Jira delivery',
+          },
+          jiraOwnerRoute: route,
+        })
+      }
+    } catch {
+      console.error('Jira dependency notice lookup failed; continuing')
+    }
+  }
+
+  const actorResult = await actorWaitingNotice(config, token, issue, { ...body, _deliveryId: deliveryId, _observedAt: observedAt }, items, ownerValue, redact)
+  if (actorResult.event) routedEvents.push(actorResult.event)
+  return { events: routedEvents, unrouted, unmappedActors: actorResult.unmappedActors }
 }
 
 export function jiraOwnerInbox(event) {
@@ -214,13 +448,25 @@ export function jiraOwnerInbox(event) {
   const body = JSON.stringify({ type, event_id, issue: reference.issue_key, card: subject.id, occurred_at,
     ...(reference.changelog_id ? { changelog_id: reference.changelog_id } : {}),
     ...(reference.comment_id ? { comment_id: reference.comment_id } : {}),
+    ...(reference.dependency_issue_key ? { dependency_issue: reference.dependency_issue_key } : {}),
     // A comment notification points to the source. Jira applies its own
     // visibility checks when the recipient reads it, and no comment runs as instructions.
     ...(event_type === 'ticket.comment.created' ? {} : { change }),
     ...(decision ? { transition: 'Answer Decision' } : {}),
   })
+  let headline = 'Tin Star observed a Jira event. Check the card for current details.'
+  if (type === 'ticket.dependency.changed') {
+    headline = `${reference.dependency_issue_key}, which ${reference.issue_key} waits on, moved to ${change.after}. Recheck ${reference.issue_key}.`
+  } else if (type === 'ticket.actor.waiting') {
+    const ownerPart = change.owner ? ` (${change.owner})` : ''
+    const conditionPart = typeof change.unblocks_when === 'string' && change.unblocks_when.trim()
+      ? `: ${change.unblocks_when.replace(/\s+/g, ' ').trim()}` : '.'
+    headline = `${reference.issue_key}${ownerPart} is waiting on you${conditionPart}`
+  } else if (type === 'ticket.comment.created' && reference.issue_status === 'Waiting For' && !reference.comment_author_is_owner) {
+    headline = `Someone else commented on ${reference.issue_key}, which is in Waiting For. This may be what it waits on.`
+  }
   return { schema: 'tinstar.inbox.v1', kind: 'jira_event', event_id, event_type: type,
-    topic: `inbox.mate.${event.jiraOwnerRoute}`, body: `Tin Star observed a Jira event. Check the card for current details.\n${body}` }
+    topic: `inbox.mate.${event.jiraOwnerRoute}`, body: `${headline}\n${body}` }
 }
 
 function normalize(config, body, issue, delivery, observedAt, secret) {
@@ -352,11 +598,15 @@ async function readBounded(response) {
   }
 }
 
-export async function readJiraIssue(config, token, identifier, { includeStatus = false, includeOwner = false, fetchIssue = fetch, signal } = {}) {
+export async function readJiraIssue(config, token, identifier, { includeStatus = false, includeOwner = false, includeWaitFields = false, fetchIssue = fetch, signal } = {}) {
   const requestedId = nativeId(identifier)
   if (!requestedId && (typeof identifier !== 'string' || !issueKey.test(identifier))) return { kind: 'unreadable' }
   if (!token) return { kind: 'transient' }
-  const fields = includeStatus ? 'project,key,status,updated' : includeOwner ? `project,key,${config.fields.owner}` : 'project,key'
+  const fields = includeWaitFields
+    ? ['project', 'key', 'status', config.fields.owner, config.fields.blockerType, config.fields.blockerTarget, config.fields.blockerCondition].join(',')
+    : includeOwner && includeStatus ? `project,key,status,${config.fields.owner}`
+    : includeOwner ? `project,key,${config.fields.owner}`
+    : includeStatus ? 'project,key,status,updated' : 'project,key'
   const url = `https://api.atlassian.com/ex/jira/${config.source.cloud_id}/rest/api/3/issue/${encodeURIComponent(identifier)}?fields=${fields}`
   let response
   try {
@@ -365,7 +615,7 @@ export async function readJiraIssue(config, token, identifier, { includeStatus =
     response = await fetchIssue(url, {
       method: 'GET',
       headers: { Accept: 'application/json', Authorization: `Bearer ${token}`,
-        ...(includeStatus ? { 'Accept-Language': 'en', 'X-Force-Accept-Language': 'true' } : {}) },
+        ...(includeStatus || includeWaitFields ? { 'Accept-Language': 'en', 'X-Force-Accept-Language': 'true' } : {}) },
       redirect: 'error',
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
     })
@@ -396,10 +646,23 @@ export async function readJiraIssue(config, token, identifier, { includeStatus =
     const project = nativeId(payload?.fields?.project?.id)
     if (!id || !key || !project || (requestedId ? id !== requestedId : key !== identifier)) return { kind: 'unreadable' }
     if (project !== config.source.project_id) return { kind: 'foreign' }
+    if (includeWaitFields) {
+      const ownerField = payload.fields[config.fields.owner]
+      const blockerTypeField = payload.fields[config.fields.blockerType]
+      return {
+        kind: 'tsw', id, key,
+        status: typeof payload.fields.status?.name === 'string' ? payload.fields.status.name : null,
+        owner: ownerField === null ? null : typeof ownerField?.value === 'string' ? ownerField.value : null,
+        blockerType: blockerTypeField === null ? null : typeof blockerTypeField?.value === 'string' ? blockerTypeField.value : null,
+        blockerTarget: payload.fields[config.fields.blockerTarget] ?? null,
+        blockerCondition: payload.fields[config.fields.blockerCondition] ?? null,
+      }
+    }
     if (includeOwner) {
       const field = payload.fields[config.fields.owner]
-      return field === null || typeof field?.value === 'string'
-        ? { kind: 'tsw', id, key, owner: field?.value ?? null } : { kind: 'unreadable' }
+      if (field !== null && typeof field?.value !== 'string') return { kind: 'unreadable' }
+      const status = includeStatus ? (typeof payload.fields.status?.name === 'string' ? payload.fields.status.name : null) : undefined
+      return { kind: 'tsw', id, key, owner: field?.value ?? null, ...(includeStatus ? { status } : {}) }
     }
     if (!includeStatus) return { kind: 'tsw', id, key }
     const status = payload.fields.status?.name
@@ -412,42 +675,79 @@ export async function readJiraIssue(config, token, identifier, { includeStatus =
   }
 }
 
-export async function jiraWorkflowWaits(config, token, signal, request = fetch) {
-  const { blockerType, blockerTarget } = config.fields
-  const field = blockerType.slice('customfield_'.length)
+async function* searchJiraJql(config, token, { jql, fields, errorContext, signal, request = fetch }) {
   const url = `https://api.atlassian.com/ex/jira/${config.source.cloud_id}/rest/api/3/search/jql`
-  const topics = new Set()
   const cursors = new Set()
   let nextPageToken
   do {
     const response = await request(url, {
       method: 'POST', redirect: 'error',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
-      body: JSON.stringify({
-        jql: `project = ${config.source.project_id} AND status = "Waiting For" AND cf[${field}] = "Event" ORDER BY id`,
-        fields: ['project', blockerTarget], maxResults: 100, nextPageToken,
-      }),
+      headers: {
+        Accept: 'application/json', 'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`, 'Accept-Language': 'en', 'X-Force-Accept-Language': 'true',
+      },
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
+      body: JSON.stringify({ jql, fields, maxResults: 100, nextPageToken }),
     })
     if (response.status !== 200) {
       await response.body?.cancel()
-      throw new Error('Jira workflow wait census unavailable')
+      throw new Error(`${errorContext} unavailable`)
     }
     const bytes = await readBounded(response)
     const body = bytes && JSON.parse(decoder.decode(bytes))
-    if (!Array.isArray(body?.issues)) throw new Error('Incomplete Jira workflow wait census')
+    if (!Array.isArray(body?.issues)) throw new Error(`Incomplete ${errorContext}`)
     for (const issue of body.issues) {
-      if (nativeId(issue.fields?.project?.id) !== config.source.project_id) throw new Error('Unexpected Jira workflow wait project')
-      const target = issue.fields[blockerTarget]
-      if (typeof target === 'string' && workflowCompletionTopic.test(target.trim())) topics.add(target.trim())
+      if (nativeId(issue.fields?.project?.id) !== config.source.project_id) throw new Error(`Unexpected ${errorContext} project`)
+      yield issue
     }
-    if (body.isLast === true) return topics
+    if (body.isLast === true) return
     nextPageToken = body.nextPageToken
     if (typeof nextPageToken !== 'string' || !nextPageToken || cursors.has(nextPageToken)) {
-      throw new Error('Incomplete Jira workflow wait census cursor')
+      throw new Error(`Incomplete ${errorContext} cursor`)
     }
     cursors.add(nextPageToken)
   } while (true)
+}
+
+export async function jiraWorkflowWaits(config, token, signal, request = fetch) {
+  const { blockerType, blockerTarget } = config.fields
+  const field = blockerType.slice('customfield_'.length)
+  const topics = new Set()
+  for await (const issue of searchJiraJql(config, token, {
+    jql: `project = ${config.source.project_id} AND status = "Waiting For" AND cf[${field}] = "Event" ORDER BY id`,
+    fields: ['project', blockerTarget],
+    errorContext: 'Jira workflow wait census',
+    signal,
+    request,
+  })) {
+    const target = issue.fields[blockerTarget]
+    if (typeof target === 'string' && workflowCompletionTopic.test(target.trim())) topics.add(target.trim())
+  }
+  return topics
+}
+
+async function jiraWaitingDependencies(config, token, key, sourceIssueId, { signal, request = fetch } = {}) {
+  const { owner, blockerTarget } = config.fields
+  const matches = []
+  for await (const candidate of searchJiraJql(config, token, {
+    jql: `project = ${config.source.project_id} AND status = "Waiting For" ORDER BY id`,
+    fields: ['project', owner, blockerTarget],
+    errorContext: 'Jira dependency wait search',
+    signal,
+    request,
+  })) {
+    const id = nativeId(candidate.id)
+    if (!id || id === sourceIssueId || typeof candidate.key !== 'string' || !issueKey.test(candidate.key) || candidate.key === key) {
+      continue
+    }
+    const rawTarget = candidate.fields?.[blockerTarget]
+    const target = typeof rawTarget === 'string' ? rawTarget : textOf(rawTarget, () => {})
+    if (!matchesDependencyTarget(target, key)) continue
+    const ownerField = candidate.fields?.[owner]
+    const ownerValue = typeof ownerField?.value === 'string' ? ownerField.value : null
+    matches.push({ id, key: candidate.key, owner: ownerValue })
+  }
+  return matches
 }
 
 export function jiraStateObserver(config, issueIds, token, { fetchIssue = fetch, now = () => new Date() } = {}) {
@@ -591,7 +891,10 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     // Jira uses this tenant-scoped identifier unchanged on retry.
     if (!validDeliveryId(deliveryId, secret)) return respond(res, 400)
     const notice = normalize(config, body, issue, deliveryId, new Date().toISOString(), secret)
-    notice.events = await journalOwnerRoute(config, token, issue, body.changelog?.items, notice.events)
+    const routed = await journalOwnerRoute(config, token, issue, body, deliveryId, notice.observedAt, notice.events, redact)
+    notice.events = routed.events
+    notice.unrouted = routed.unrouted
+    notice.unmappedActors = routed.unmappedActors
     journal.recordJiraDelivery(config.source.source_id, deliveryId, notice)
     respond(res, 204)
   }

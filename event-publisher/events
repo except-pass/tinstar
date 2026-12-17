@@ -316,6 +316,12 @@ function jiraEventLabel(event) {
   if (type === 'ticket.comment.created') {
     return [`comment ${evidence.source_reference.comment_id} created`, change.after == null ? '' : printable(change.after)].filter(Boolean).join(' · ')
   }
+  if (type === 'ticket.dependency.changed') {
+    return `dependency ${evidence.source_reference.dependency_issue_key} status ${printable(change.before)} → ${printable(change.after)}`
+  }
+  if (type === 'ticket.actor.waiting') {
+    return `actor ${printable(change.after)} waiting (${change.actor_home})`
+  }
   return `${change.field} ${printable(change.before)} → ${printable(change.after)}`
 }
 

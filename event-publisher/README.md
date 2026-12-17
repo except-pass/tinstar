@@ -281,10 +281,17 @@ the three Waiting For fields.
       "blockerType": "customfield_12003",
       "blockerTarget": "customfield_12004",
       "blockerCondition": "customfield_12005"
-    }
+    },
+    "dependencyNotices": true,
+    "suppressSelfComments": true
   }
 }
 ```
+
+`dependencyNotices` defaults to `true` once `fields.blockerTarget` is configured,
+and `suppressSelfComments` defaults to `true`. Set either flag to `false` to
+disable dependency-change notices or self-comment filtering without removing
+[direct Jira Owner delivery](jetstream.md#direct-jira-owner-delivery).
 
 Inject the admin webhook secret into `EVENTS_JIRA_WEBHOOK_SECRET` at process
 start from Clavis. Run `events serve` to open the fixed loopback listener at

@@ -26,19 +26,40 @@ requires a `main` destination and an explicit `null` entry.
     "Team B": "beta",
     "Individual": null
   },
+  "defaultHome": "main",
+  "actors": {
+    "alpha": "alpha",
+    "beta": "beta",
+    "externalagent": "main"
+  },
   "enabledHomes": []
 }
 ```
 
 Only homes in `enabledHomes` receive signed Jira notices directly. Explicit
-opt-outs receive no direct owner inbox delivery. The shared fact relay
-continues to publish selected Jira facts regardless of owner routing and strips
-the internal routing field from published fact frames. Unmapped or blank Owners
-produce a service alert and increment `unrouted` in `events sources`. Alert on
-new increments of this counter during and after rollout.
+opt-outs (`null`) receive no direct owner inbox delivery. Optional `defaultHome`
+must match an inbox token in `owners`: when set, a non-blank Owner absent from
+`owners` still increments `unrouted` in `events sources` and routes to
+`defaultHome` when that home is in `enabledHomes`, while blank Owners keep
+routing to no home. Optional `actors` maps normalized Actor blocker targets
+(lowercased, with spaces, hyphens, and underscores removed, and any leading
+`mate:` or `firstmate` prefix stripped) to inbox tokens. When a ticket enters
+`Waiting For` with an `Actor` blocker or changes its `Actor` target while in
+`Waiting For`, the publisher journals `ticket.actor.waiting` to the mapped
+home when enabled with `<card> (<Owner>) is waiting on you: <Unblocks When>`,
+and increments `unmapped_actors` in `events sources` for unmapped targets
+without degrading source health. When `actors` is absent, Actor blockers do not
+trigger inbox notices. The shared fact relay continues to publish selected Jira
+facts regardless of owner routing and strips the internal routing field from
+published fact frames. Unmapped or blank Owners produce a service alert and
+increment `unrouted` in `events sources`. Alert on new increments of this
+counter during and after rollout.
 Jira work waits follow the separate [work wait routing rules](work-waits.md#set-up-the-coordinator).
 
-Run one separate relay instance per home against the same journal.
+Run one separate relay instance per home against the same journal. Each
+`jira-owner` relay selects events solely by its recorded `jiraOwnerRoute`
+destination rather than by `event_type`, so status, comment, Owner, dependency,
+and Actor-waiting notices all deliver through the same per-home relay.
 
 ```json
 {
@@ -62,9 +83,21 @@ new Owner. When a routable webhook omits Owner and its changelog supplies no
 new Owner, the publisher uses the Jira read token to look up the current
 value. A failed lookup returns HTTP 503 so Jira can retry. Decision answers
 use the status change's event ID. Unrestricted comment notices carry the
-native comment ID when available. Restricted comments stay in the journal
-and are excluded from both outbound relays. Keep the bridge receipt journals
-and publisher journal through an upgrade or rollback.
+native comment ID when available. By default (`suppressSelfComments: true`),
+the publisher does not route `ticket.comment.created` when its `via Tin Star (<caller>)`
+audit line matches the ticket's Owner; status changes stay routed. When a
+ticket is in `Waiting For` and a routed comment comes from someone else, the
+inbox notice opens with
+`Someone else commented on <card>, which is in Waiting For. This may be what it waits on.`.
+By default once `fields.blockerTarget` is configured (`dependencyNotices: true`),
+routing a `ticket.status.changed` event also searches `Waiting For` tickets
+whose blocker target starts with the changed ticket's key and journals one
+`ticket.dependency.changed` notice per waiting ticket to its Owner home
+(`<X>, which <Y> waits on, moved to <status>. Recheck <Y>.`). If that search
+fails, the publisher logs a warning and continues without delaying the primary
+event. Restricted comments stay in the journal and are excluded from both
+outbound relays. Keep the bridge receipt journals and publisher journal through
+an upgrade or rollback.
 
 ### Per-home cutover
 
