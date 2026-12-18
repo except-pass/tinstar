@@ -253,6 +253,12 @@ export class ReconciliationMcp {
       }
     })
   }
+  private registerCheckWriteAccess(catalog: ReturnType<typeof createToolCatalog>, actor: string, jira: JiraWork) {
+    catalog.registerTool('check_write_access', {
+      description: 'Check whether Tin Star work tools have project write access for the supplied caller label. Makes no writes.',
+      inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, idempotentHint: true },
+    }, async () => result({ caller: actor, ...await jira.checkMateWriteAccess() }))
+  }
   private createMateServer(actor: string, jira?: JiraWork) {
     const server = new McpServer({ name: 'tinstar-mate', version: '6.0.0' })
     const catalog = createToolCatalog(server)
@@ -262,10 +268,7 @@ export class ReconciliationMcp {
         description: 'Read one work card and its recent comments through Tin Star.',
         inputSchema: mateWorkRead, annotations: { readOnlyHint: true, idempotentHint: true },
       }, async input => result(jiraWorkReadback(await jira.get(input.card_id, input.details))))
-      catalog.registerTool('check_write_access', {
-        description: 'Check whether Tin Star work tools have project write access for the supplied mate label. Makes no writes.',
-        inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, idempotentHint: true },
-      }, async () => result({ caller: actor, ...await jira.checkMateWriteAccess() }))
+      this.registerCheckWriteAccess(catalog, actor, jira)
       catalog.registerTool('update_work', {
         description: `Record a note on a Task or Epic through Tin Star, attributed to the supplied mate label. On a card you own, you can set an external blocker when none exists, submit Decision Questions for Will, or set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while it is in Waiting For. Notes are optional for these edits. Use kind:jira_edit. Retry with the same operation_id and inputs.`,
         inputSchema: mateWorkEdit,
@@ -432,6 +435,7 @@ export class ReconciliationMcp {
     }, jira ? { branch: 'jira_edit', fields: Object.keys(jiraEditSchema.shape) }
       : { branch: 'wait', fields: ['card_id', 'operation_id', ...Object.keys(waitSchema.shape), 'replace_wait'] })
     if (jira) {
+      this.registerCheckWriteAccess(catalog, actor, jira)
       const writeAnnotations = { readOnlyHint: false, idempotentHint: true, openWorldHint: true }
       catalog.registerTool('transition_work', {
         description: `Apply a named native Jira transition to one ticket. Use the requested destination for recovery and interrupt exits. Block requires blocker {type: Actor or Event, target, unblocks_when} and next_check_in (${allowDateTime ? 'YYYY-MM-DD Jira due date or ISO 8601 date-time with offset' : 'YYYY-MM-DD Jira due date'}). Supply outcome evidence, reasons or live-work disposition where applicable. Entry into Verify in Prod requires matching required and observed live revisions. Retry the same operation ID and inputs.`,

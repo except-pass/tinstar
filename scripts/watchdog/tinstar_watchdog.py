@@ -1089,66 +1089,118 @@ def check_mate_connectivity(
                 recoverable=True,
             ))
 
-    # Shared-access Jira write check via `check_write_access` (single call per shared MCP model).
+    # Jira write check via `check_write_access`: single shared caller by default,
+    # or one independent probe and finding per configured caller label.
+    raw_callers = cfg.get("jira_write_callers")
+    write_callers = list(dict.fromkeys(
+        str(label) for label in raw_callers if label is not None and str(label).strip()
+    )) if isinstance(raw_callers, (list, tuple)) else []
     write_probe_caller = cfg.get("jira_write_caller")
-    if write_probe_caller and cfg.get("mcp_url"):
-        write_caller = str(write_probe_caller)
+    if write_callers:
+        probes = [(label, f"jira_access:{label}", False) for label in write_callers]
+    elif write_probe_caller:
+        probes = [(str(write_probe_caller), "jira_access:shared", True)]
+    else:
+        probes = []
+
+    if probes and cfg.get("mcp_url"):
         try:
             token = _read_mcp_token(cfg, token_fn=token_fn)
         except PassBudgetExhausted:
-            return [*results, finding("jira_access:shared", "unknown", "Shared Jira write probe skipped: pass budget exhausted", check=check)]
+            for _, finding_key, is_shared in probes:
+                desc = "Shared Jira write probe" if is_shared else "Jira write probe"
+                results.append(finding(finding_key, "unknown", f"{desc} skipped: pass budget exhausted", check=check))
+            return results
         except Exception as exc:
-            return [*results, finding("jira_access:shared", "unknown", f"MCP credential unavailable ({type(exc).__name__})", check=check)]
-        try:
-            st, res = mcp_fn(
-                str(cfg["mcp_url"]),
-                token,
-                "check_write_access",
-                {},
-                caller=write_caller,
-                timeout=remaining_timeout(timeout, deadline),
-            )
-            if st in (401, 403):
-                results.append(finding(
-                    "jira_access:shared",
-                    "fail",
-                    f"Shared Jira write probe denied at MCP (HTTP {st})",
-                    check=check,
-                    evidence=f"caller={write_caller} http={st}",
-                ))
-            elif st != 200 or any(key in res for key in ("_http_error", "_rpc_error", "_tool_error")):
-                results.append(finding("jira_access:shared", "unknown", "Shared Jira write probe returned no permission result",
-                                       check=check, evidence=f"http={st}"))
-            elif res.get("caller") != write_caller:
-                results.append(finding(
-                    "jira_access:shared",
-                    "fail",
-                    "MCP check_write_access returned unexpected caller identity",
-                    check=check,
-                    evidence=f"expected={write_caller} actual={res.get('caller')}",
-                ))
-            else:
-                out = res.get("outcome")
-                if out == "available":
-                    results.append(finding("jira_access:shared", "ok", f"Shared Jira write access available (caller={write_caller})", check=check))
-                elif out == "denied":
+            for _, finding_key, _ in probes:
+                results.append(finding(finding_key, "unknown", f"MCP credential unavailable ({type(exc).__name__})", check=check))
+            return results
+
+        budget_exhausted = False
+        for write_caller, finding_key, is_shared in probes:
+            desc = "Shared Jira write probe" if is_shared else f"Jira write probe (caller={write_caller})"
+            if budget_exhausted:
+                results.append(finding(finding_key, "unknown", f"{desc} skipped: pass budget exhausted", check=check))
+                continue
+            try:
+                st, res = mcp_fn(
+                    str(cfg["mcp_url"]),
+                    token,
+                    "check_write_access",
+                    {},
+                    caller=write_caller,
+                    timeout=remaining_timeout(timeout, deadline),
+                )
+                if st in (401, 403):
                     results.append(finding(
-                        "jira_access:shared",
+                        finding_key,
                         "fail",
-                        f"Shared Jira write access denied ({res.get('code') or 'denied'})",
+                        f"{desc} denied at MCP (HTTP {st})",
                         check=check,
-                        evidence=json.dumps({k: res.get(k) for k in ("code", "missing", "caller") if res.get(k) is not None}),
+                        evidence=f"caller={write_caller} http={st}",
+                    ))
+                elif st != 200 or any(key in res for key in ("_http_error", "_rpc_error", "_tool_error")):
+                    results.append(finding(
+                        finding_key,
+                        "unknown",
+                        f"{desc} returned no permission result",
+                        check=check,
+                        evidence=f"http={st}" if is_shared else f"caller={write_caller} http={st}",
+                    ))
+                elif res.get("caller") != write_caller:
+                    results.append(finding(
+                        finding_key,
+                        "fail",
+                        "MCP check_write_access returned unexpected caller identity",
+                        check=check,
+                        evidence=f"expected={write_caller} actual={res.get('caller')}",
                     ))
                 else:
-                    results.append(finding(
-                        "jira_access:shared",
-                        "unknown",
-                        f"Shared Jira write access unknown ({out})",
-                        check=check,
-                        evidence=f"code={res.get('code')}",
-                    ))
-        except Exception as exc:
-            results.append(finding("jira_access:shared", "unknown", f"Jira write probe transport error ({type(exc).__name__})", check=check))
+                    out = res.get("outcome")
+                    if out == "available":
+                        ok_msg = (
+                            f"Shared Jira write access available (caller={write_caller})"
+                            if is_shared
+                            else f"Jira write access available (caller={write_caller})"
+                        )
+                        results.append(finding(finding_key, "ok", ok_msg, check=check))
+                    elif out == "denied":
+                        fail_msg = (
+                            f"Shared Jira write access denied ({res.get('code') or 'denied'})"
+                            if is_shared
+                            else f"Jira write access denied for {write_caller} ({res.get('code') or 'denied'})"
+                        )
+                        results.append(finding(
+                            finding_key,
+                            "fail",
+                            fail_msg,
+                            check=check,
+                            evidence=json.dumps({k: res.get(k) for k in ("code", "missing", "caller") if res.get(k) is not None}),
+                        ))
+                    else:
+                        unk_msg = (
+                            f"Shared Jira write access unknown ({out})"
+                            if is_shared
+                            else f"Jira write access unknown for {write_caller} ({out})"
+                        )
+                        results.append(finding(
+                            finding_key,
+                            "unknown",
+                            unk_msg,
+                            check=check,
+                            evidence=f"code={res.get('code')}" if is_shared else f"caller={write_caller} code={res.get('code')}",
+                        ))
+            except PassBudgetExhausted:
+                budget_exhausted = True
+                results.append(finding(finding_key, "unknown", f"{desc} skipped: pass budget exhausted", check=check))
+            except Exception as exc:
+                results.append(finding(
+                    finding_key,
+                    "unknown",
+                    f"Jira write probe transport error ({type(exc).__name__})",
+                    check=check,
+                    evidence="" if is_shared else f"caller={write_caller}",
+                ))
 
     return results
 
