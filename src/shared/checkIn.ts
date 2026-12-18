@@ -39,10 +39,7 @@ export function checkInTime(value: string | null, zone?: string | null): number 
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value)) return NaN
   const day = Date.parse(`${value.slice(0, 10)}T00:00:00Z`)
   if (!Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== value.slice(0, 10)) return NaN
-  return /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? Date.parse(value) : zonedTime(value, zone ?? CHECK_IN_ZONE)
-}
-export function effectiveCheckInTime(nextCheckInAt: string | null | undefined, dueDate: string | null | undefined, zone?: string | null): number {
-  return checkInTime(effectiveCheckIn(nextCheckInAt, dueDate), zone)
+  return /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? Date.parse(value.replace(/([+-]\d{2})(\d{2})$/, '$1:$2')) : zonedTime(value, zone ?? CHECK_IN_ZONE)
 }
 export function checkInKey(cardId: string, value: string, zone?: string | null): string {
   return JSON.stringify([cardId.replaceAll('-', '').toLowerCase(), new Date(checkInTime(value, zone)).toISOString()])

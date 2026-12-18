@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { checkInTime } from '../../shared/checkIn'
 import { jiraWorkIdSchema } from '../../shared/workIdentity'
 import { jiraCreationProvider } from '../../shared/workflow'
 export { jiraWorkIdentity, jiraWorkIdSchema } from '../../shared/workIdentity'
@@ -72,7 +73,7 @@ const externalBlocker = z.object({
 export type JiraExternalBlocker = z.infer<typeof externalBlocker>
 export const jiraCheckInDateSchema = z.string().date()
 const jiraCheckInDateTimeSchema = z.string().datetime({ offset: true }).refine(
-  value => Number.isFinite(Date.parse(value)),
+  value => Number.isFinite(checkInTime(value)),
   'Invalid ISO 8601 date-time with offset',
 )
 export const jiraCheckInSchema = z.union([jiraCheckInDateSchema, jiraCheckInDateTimeSchema])

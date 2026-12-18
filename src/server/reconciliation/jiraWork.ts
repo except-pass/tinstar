@@ -55,8 +55,7 @@ const calendarDate = (value: unknown): value is string => typeof value === 'stri
 const isoOffsetDateTime = (value: unknown): value is string =>
   typeof value === 'string' &&
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/.test(value) &&
-  calendarDate(value.slice(0, 10)) &&
-  Number.isFinite(Date.parse(value))
+  Number.isFinite(checkInTime(value))
 const nativeId = (id: unknown): id is string => typeof id === 'string' && /^[1-9]\d*$/.test(id)
 const property = (id: string | null, type: string, value: unknown) => ({ id, type, value, hasMore: false })
 const reviewStatus = 'Ready for Review'
@@ -1740,7 +1739,7 @@ export class JiraWork extends JiraClient {
       if (!this.config.fields.nextCheckInAt) {
         throw new JiraWorkInputError('Timestamp next_check_in requires fields.nextCheckInAt to be configured')
       }
-      const moment = Date.parse(value)
+      const moment = checkInTime(value)
       if (enforceNotPast && moment <= Date.now()) {
         throw new JiraWorkInputError('Choose a future ISO 8601 date-time with offset for the next check-in')
       }

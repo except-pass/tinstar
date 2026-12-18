@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { fixtureId, fixtureSources } from '../../../../test-fixtures/reconciliation/scenes'
-import { checkInCalendarDate, checkInCeiling, checkInKey, checkInTime, checkInIndicatorText, effectiveCheckIn, effectiveCheckInTime } from '../../../shared/checkIn'
+import { checkInCalendarDate, checkInCeiling, checkInKey, checkInTime, checkInIndicatorText, effectiveCheckIn } from '../../../shared/checkIn'
 import { inboxRequestId } from '../../../shared/ask'
 import { AskApi } from '../../ask/routes'
 import { checkInDecisions, checkInReport, checkInSettings, CheckInWatchdog, CHECK_IN_GRACE_MS } from '../checkInWatchdog'
@@ -83,8 +83,6 @@ describe('appointment clock and deterministic selection', () => {
     expect(effectiveCheckIn(null, '2026-12-18')).toBe('2026-12-18')
     expect(effectiveCheckIn('', '2026-12-18')).toBe('2026-12-18')
     expect(effectiveCheckIn(null, null)).toBeNull()
-    expect(effectiveCheckInTime('2026-12-18T14:14:00.000-0500', '2026-12-18')).toBe(Date.parse('2026-12-18T19:14:00Z'))
-    expect(effectiveCheckInTime(null, '2026-12-18')).toBe(Date.parse('2026-12-18T14:00:00Z'))
   })
   it('handles a Notion local timestamp with its explicit timezone and rejects malformed dates', () => {
     expect(checkInTime('2026-11-10T10:00:00', 'Europe/Paris')).toBe(Date.parse('2026-11-10T09:00:00Z'))

@@ -1322,26 +1322,20 @@ def _format_checkin_due(due: str) -> str:
     return due
 
 
-def _checkin_prop_value(props: dict, name: str) -> str:
-    nxt = (props.get(name) or {}).get("value")
-    raw = nxt.get("start") if isinstance(nxt, dict) else nxt
-    return str(raw or "").strip()
-
-
 def _checkin_status(card_rec: dict, props: dict, now: float) -> tuple[str, str]:
-    start_at = _checkin_prop_value(props, "Next check-in at")
-    start = start_at or _checkin_prop_value(props, "Next check-in")
-    if not start_at:
-        checkpoint = card_rec.get("checkpoint") or {}
-        cp_state = str(checkpoint.get("state") or "").lower()
-        if cp_state == "upcoming":
-            return "future", ""
-        if cp_state == "missing":
-            return "missing", ""
-        if cp_state == "overdue":
-            return "overdue", str(checkpoint.get("at") or "").strip() or start
-        if cp_state == "unknown":
-            return "unknown", ""
+    nxt = (props.get("Next check-in") or {}).get("value")
+    raw = nxt.get("start") if isinstance(nxt, dict) else nxt
+    start = str(raw or "").strip()
+    checkpoint = card_rec.get("checkpoint") or {}
+    cp_state = str(checkpoint.get("state") or "").lower()
+    if cp_state == "upcoming":
+        return "future", ""
+    if cp_state == "missing":
+        return "missing", ""
+    if cp_state == "overdue":
+        return "overdue", str(checkpoint.get("at") or "").strip() or start
+    if cp_state == "unknown":
+        return "unknown", ""
 
     if not start:
         return "missing", ""

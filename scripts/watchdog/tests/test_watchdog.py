@@ -731,6 +731,7 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
         worker_link = {"verification": "confirmed", "state": "current", "identity": {"fm_home": "/srv/home-linked"}}
         overdue_card = make_card(
             "c-over", "WORK-40", "Waiting For", owner="Team A", next_check_in="2026-12-10", links=[worker_link],
+            checkpoint={"state": "overdue", "at": "2026-12-10"},
         )
         missing_card = make_card("c-miss", "WORK-41", "Waiting For", owner="Team A", next_check_in=None)
         cfg = {
@@ -817,10 +818,10 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
         before_moment = wd.parse_iso("2026-12-10T14:30:00Z")  # 9:30 AM ET (past date-only 9 AM ET)
         at_moment = wd.parse_iso("2026-12-10T18:00:00Z")      # 1:00 PM ET
         after_moment = wd.parse_iso("2026-12-10T18:01:00Z")
-        card_from_next_prop = make_card("c-dt-1", "WORK-50", "Waiting For", owner="Team A", next_check_in="2026-12-10T18:00:00Z")
-        card_with_both = make_card("c-dt-2", "WORK-51", "Waiting For", owner="Team A", next_check_in="2026-12-10")
-        card_with_both["card"]["source"]["properties"]["Next check-in at"] = {"value": {"start": "2026-12-10T13:00:00.000-0500"}}
-        card_with_both["checkpoint"] = {"state": "overdue", "at": "2026-12-10"}
+        jira_time = "2026-12-10T13:00:00.000-0500"
+        card_from_next_prop = make_card("c-dt-1", "WORK-50", "Waiting For", owner="Team A", next_check_in=jira_time)
+        card_with_checkpoint = make_card("c-dt-2", "WORK-51", "Waiting For", owner="Team A", next_check_in=jira_time,
+                                         checkpoint={"state": "upcoming", "at": jira_time})
         cfg = {
             "checks": {
                 "card_worker_reconciliation": {
@@ -832,7 +833,7 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
             },
         }
         deliveries: list[dict] = []
-        records = [card_from_next_prop, card_with_both]
+        records = [card_from_next_prop, card_with_checkpoint]
 
         def mcp(_url, _token, method, arguments, **_kwargs):
             if method == "deliver_watchdog_finding":
@@ -859,6 +860,7 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
         self.assertEqual(deliveries, [])
 
         # After 18:00Z: one overdue finding per card; still inside 1800s grace.
+        card_with_checkpoint["card"]["checkpoint"]["state"] = "overdue"
         res_after = wd.evaluate_once(cfg, state, after_moment, mcp_fn=mcp, token_fn=lambda _: "tok")
         self.assertEqual(
             [entry["key"] for entry in res_after["routed_findings"]],
@@ -876,8 +878,8 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
             [d["finding_key"] for d in deliveries],
             ["waiting_checkin_overdue:c-dt-1", "waiting_checkin_overdue:c-dt-2"],
         )
-        self.assertIn("due 2026-12-10T18:00:00Z", deliveries[0]["body"])
-        self.assertIn("due 2026-12-10T13:00:00.000-0500", deliveries[1]["body"])
+        for delivery in deliveries:
+            self.assertIn(f"due {jira_time}", delivery["body"])
 
     def test_acceptance_6_no_false_alerts_on_idle_long_running_waiting_or_unknown(self):
         now = 1_796_084_000.0
