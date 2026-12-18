@@ -2087,13 +2087,14 @@ export class JiraWork extends JiraClient {
     })
   }
 
-  private async postTransitionAudit(id: string, note: string, deferAudit: boolean, onDispatch?: () => void,
+  private async postTransitionAudit(id: string, note: string, deferAudit: boolean,
+    onDispatch?: (baseline?: { ids: unknown[]; time: number }) => void | Promise<void>,
     rejectionContext = 'Jira confirmed the destination status but rejected the audit comment') {
     const baseline = await this.commentBaseline(id).catch(() => undefined)
     const body = jiraText(note)
     await this.checkProject(id)
     if (deferAudit && (await this.read(id)).status === 'Canceled') return false
-    onDispatch?.()
+    if (onDispatch) await onDispatch(baseline)
     const posted = await this.request(`issue/${id}/comment`, 'POST', { body }).catch(error => {
       if (isWriteRejection(error)) {
         const Rejected = deferAudit ? JiraWorkUnconfirmed : JiraAuditRejected
@@ -2762,14 +2763,25 @@ export class JiraWork extends JiraClient {
           await saveState()
         }
       }
-      const header = `Attached ${input.filename} (${bytes.byteLength} bytes) via Tin Star (${actor})`
+      const header = `Attached ${input.filename} (${bytes.byteLength} bytes) via Tin Star (${actor}) [Jira attachment ${state.attachment.id}]`
       const commentBody = input.note ? `${header}\n\n${input.note}` : header
       if (!state.comment_posted) {
-        try {
-          await this.checkComment(id, commentBody)
-        } catch (error) {
-          if (!(error instanceof JiraWorkUnconfirmed)) throw error
-          await this.postTransitionAudit(id, commentBody, false, undefined, 'Jira uploaded the attachment but rejected the provenance comment')
+        if (state.comment_dispatched && state.comment_baseline) {
+          try {
+            await this.checkComment(id, commentBody, state.comment_baseline)
+            state.comment_posted = true
+          } catch (error) {
+            if (!(error instanceof JiraWorkUnconfirmed)) throw error
+          }
+        }
+        if (!state.comment_posted) {
+          const receipt = state
+          await this.postTransitionAudit(id, commentBody, false, async baseline => {
+            if (!baseline) throw new JiraWorkUnconfirmed('Jira did not provide a provenance comment baseline')
+            receipt.comment_baseline = baseline
+            receipt.comment_dispatched = true
+            await saveState()
+          }, 'Jira uploaded the attachment but rejected the provenance comment')
         }
         state.comment_posted = true
         await saveState()

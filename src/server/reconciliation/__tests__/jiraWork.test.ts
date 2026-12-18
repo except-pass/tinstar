@@ -5406,7 +5406,7 @@ it('attaches files via attach_work with multipart upload, provenance comment, id
     expect(f.attachments.get('1')).toMatchObject({ filename: 'audit-fixture.csv', contentType: 'text/csv' })
     expect((f.attachments.get('1') as { bytes: Buffer }).bytes.equals(csvBytes)).toBe(true)
     expect(adfText(issue.comments[0].body)).toBe(
-      `Attached audit-fixture.csv (${csvBytes.byteLength} bytes) via Tin Star (Mate B)\n\n> Attached audit CSV.\n> Will: merge https://github.com/example/repo/pull/1`,
+      `Attached audit-fixture.csv (${csvBytes.byteLength} bytes) via Tin Star (Mate B) [Jira attachment 1]\n\n> Attached audit CSV.\n> Will: merge https://github.com/example/repo/pull/1`,
     )
 
     // Retry with the same operation_id (including after server restart): no second upload or comment.
@@ -5456,7 +5456,7 @@ it('attaches files via attach_work with multipart upload, provenance comment, id
       attachment: { id: '2', filename: 'summary.txt', size: summaryBytes.byteLength },
     })
     expect(adfText(issue.comments[1].body)).toBe(
-      `Attached summary.txt (${summaryBytes.byteLength} bytes) via Tin Star (Standard Caller)\n\nStandard caller artifact.`,
+      `Attached summary.txt (${summaryBytes.byteLength} bytes) via Tin Star (Standard Caller) [Jira attachment 2]\n\nStandard caller artifact.`,
     )
     expect(uploadCount()).toBe(2)
 
@@ -5480,6 +5480,11 @@ it('attaches files via attach_work with multipart upload, provenance comment, id
       filename: '../escape.txt',
       content: summaryBytes.toString('base64'),
     })).isError).toBe(true)
+    for (const label of ['Mate B', 'Standard Caller']) {
+      for (const filename of ['tinstar-contract-deadbeef.json', ' TinStar-Contract-other.csv']) {
+        expect((await call({ ...mateArgs, filename, operation_id: 'reserved-name' }, label)).isError).toBe(true)
+      }
+    }
     expect(f.requests).toHaveLength(requestsBeforeInvalid)
 
     // 5. Oversize (> 10 MiB decoded) fits inside the 16 MiB MCP route body limit and returns a clear decoded-limit error.
@@ -5556,17 +5561,17 @@ it('attaches files via attach_work with multipart upload, provenance comment, id
     })
     expect(uploadCount()).toBe(uploadsBeforeLostRetry)
 
+    const commentsBeforeCorrection = commentCount()
     f.controls.commentResponse = 'rejected'
     const commentFailArgs = {
-      card_id,
+      ...lostArgs,
       operation_id: 'comment-fail',
-      filename: 'comment-fail.csv',
-      content: summaryBytes.toString('base64'),
+      content: Buffer.from('summary\nno\n').toString('base64'),
     }
     expect(await data(commentFailArgs)).toMatchObject({
       outcome: 'partially-saved',
       code: 'unconfirmed',
-      attachment: { filename: 'comment-fail.csv', size: summaryBytes.byteLength },
+      attachment: { filename: 'lost.csv', size: summaryBytes.byteLength },
       message: expect.stringContaining('HTTP 403'),
     })
     f.controls.commentResponse = undefined
@@ -5574,9 +5579,18 @@ it('attaches files via attach_work with multipart upload, provenance comment, id
     expect(await data(commentFailArgs)).toMatchObject({
       outcome: 'saved',
       code: 'already-saved',
-      attachment: { filename: 'comment-fail.csv', size: summaryBytes.byteLength },
+      attachment: { filename: 'lost.csv', size: summaryBytes.byteLength },
     })
     expect(uploadCount()).toBe(uploadsBeforeCommentRetry)
+    expect(commentCount()).toBe(commentsBeforeCorrection + 2)
+
+    f.controls.commentResponse = 'wrong-id'
+    const ambiguousArgs = { ...lostArgs, operation_id: 'comment-ambiguous' }
+    expect(await data(ambiguousArgs)).toMatchObject({ outcome: 'partially-saved' })
+    f.controls.commentResponse = undefined
+    const commentsBeforeRetry = commentCount()
+    expect(await data(ambiguousArgs)).toMatchObject({ outcome: 'saved', code: 'already-saved' })
+    expect(commentCount()).toBe(commentsBeforeRetry)
   } finally {
     await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
   }

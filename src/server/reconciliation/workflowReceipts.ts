@@ -51,6 +51,8 @@ export interface AttachmentReceiptState {
   dispatched?: boolean
   baseline_attachment_ids?: string[]
   attachment?: { id: string; filename: string; size: number }
+  comment_dispatched?: boolean
+  comment_baseline?: { ids: unknown[]; time: number }
   comment_posted?: boolean
   rejected?: { outcome: 'not-saved'; code: 'jira-unavailable'; operation_id: string; card_id: string; message: string }
   outcome?: { attachment: { id: string; filename: string; size: number } }

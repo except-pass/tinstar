@@ -145,7 +145,7 @@ export const jiraAttachmentMaxBytes = 10 * 1024 * 1024
 const attachmentFilename = singleLine.max(255).refine(
   value => !/[/\\\0]/.test(value) && !/[\x00-\x1f\x7f]/.test(value) && value !== '.' && value !== '..',
   'Use a plain single-line filename without path separators',
-)
+).refine(value => !/^tinstar-contract-/i.test(value), 'The tinstar-contract- prefix is reserved for implementation contracts')
 
 export const jiraAttachSchema = z.object({
   card_id: jiraWorkIdSchema,
