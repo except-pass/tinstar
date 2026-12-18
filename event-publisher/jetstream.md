@@ -66,7 +66,7 @@ Jira work waits follow the separate [work wait routing rules](work-waits.md#set-
 Run one separate relay instance per home against the same journal. Each
 `jira-owner` relay selects events solely by its recorded `jiraOwnerRoute`
 destination rather than by `event_type`, so status, comment, Owner, dependency,
-and Actor-waiting notices all deliver through the same per-home relay.
+and Actor-waiting notices all deliver through the same per-home relay. Each notice body also carries `key`, the card's `owner`, its current `status`, and a Jira browse `url`, recorded when the publisher routes the event.
 
 ```json
 {

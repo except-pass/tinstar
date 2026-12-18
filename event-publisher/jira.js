@@ -355,6 +355,7 @@ async function actorWaitingNotice(config, token, issue, body, items, ownerValue,
         confidence_basis: 'signed Jira delivery',
       },
       jiraOwnerRoute: actorHome,
+      jiraOwnerNotice: { owner: ownerText || null, status: 'Waiting For' },
     },
   }
 }
@@ -400,7 +401,13 @@ async function journalOwnerRoute(config, token, issue, body, deliveryId, observe
         },
       }
     }
-    return route === undefined ? next : { ...next, jiraOwnerRoute: route }
+    if (route === undefined) return next
+    const status = entry.event_type === 'ticket.status.changed' && typeof entry.change?.after === 'string'
+      ? entry.change.after : issueStatus
+    return { ...next, jiraOwnerRoute: route, jiraOwnerNotice: {
+      owner: typeof ownerValue === 'string' && ownerValue.trim() ? redact(ownerValue.trim()) : null,
+      status: typeof status === 'string' && status ? status : null,
+    } }
   })
 
   const statusEvent = routedEvents.find(entry => entry.event_type === 'ticket.status.changed' && typeof entry.change?.after === 'string' && entry.change.after)
@@ -440,6 +447,8 @@ async function journalOwnerRoute(config, token, issue, body, deliveryId, observe
             confidence_basis: 'signed Jira delivery',
           },
           jiraOwnerRoute: route,
+          jiraOwnerNotice: { owner: typeof card.owner === 'string' && card.owner.trim() ? card.owner.trim() : null,
+            status: 'Waiting For' },
         })
       }
     } catch {
@@ -461,7 +470,13 @@ export function jiraOwnerInbox(event) {
   const decision = event_type === 'ticket.status.changed' && change.before === 'Decision' &&
     decisionDestinations.has(change.after)
   const type = decision ? 'ticket.decision.answered' : event_type
-  const body = JSON.stringify({ type, event_id, issue: reference.issue_key, card: subject.id, occurred_at,
+  const notice = event.jiraOwnerNotice ?? {}
+  const site = typeof event.source.site === 'string' ? event.source.site : null
+  const body = JSON.stringify({ type, event_id, issue: reference.issue_key, key: reference.issue_key,
+    owner: typeof notice.owner === 'string' ? notice.owner : null,
+    status: typeof notice.status === 'string' ? notice.status : null,
+    ...(site && typeof reference.issue_key === 'string' ? { url: `${site}/browse/${reference.issue_key}` } : {}),
+    card: subject.id, occurred_at,
     ...(reference.changelog_id ? { changelog_id: reference.changelog_id } : {}),
     ...(reference.comment_id ? { comment_id: reference.comment_id } : {}),
     ...(reference.dependency_issue_key ? { dependency_issue: reference.dependency_issue_key } : {}),

@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { isAbsolute, join } from 'node:path'
 
 const timeout = 15_000
+export const grokbotInboxTopic = 'inbox.mate.grokbot'
 
 export class DeliveryError extends Error {
   constructor(message, receiptId = null) {
@@ -79,6 +80,21 @@ export async function deliverWebhook({ url }, event, requestId, token) {
   }
   if (typeof event.subject?.type === 'string' && typeof event.subject.id === 'string') {
     payload.subject = { type: event.subject.type, id: event.subject.id }
+  }
+  // The Grok Bot inbox route carries Jira Owner notices whose note body holds
+  // the key, owner, status, and browse URL the dispatcher routes on. Only that
+  // topic forwards the note; every other webhook keeps the small envelope.
+  if (event.topic === grokbotInboxTopic && event.schema === 'tinstar.inbox.v1' && typeof event.body === 'string') {
+    const split = event.body.indexOf('\n')
+    const headline = split === -1 ? event.body : event.body.slice(0, split)
+    let notice
+    try {
+      notice = split === -1 ? undefined : JSON.parse(event.body.slice(split + 1))
+    } catch {
+      notice = undefined
+    }
+    payload.notice = notice && typeof notice === 'object' && !Array.isArray(notice)
+      ? { headline, ...notice } : { headline, text: split === -1 ? '' : event.body.slice(split + 1) }
   }
   let response
   try {
