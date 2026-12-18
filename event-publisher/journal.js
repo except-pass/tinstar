@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path'
 import { entityId, fleetCommand, prLinkSource, withPullRequests } from './firstmate.js'
 
 const { DatabaseSync } = /** @type {typeof import('node:sqlite')} */ (createRequire(import.meta.url)('node:sqlite'))
-import { compareReleaseVersions, pendingTagEvidence, releaseStateSource, tagRepository, tagSource } from './releaseTags.js'
+import { compareReleaseVersions, pendingTagEvidence, releaseDeployedEventId, releaseDeployedEventType, releaseStateSource, tagRepository, tagSource } from './releaseTags.js'
 import { ManualStateConflictError, manualStateEventId, manualStateReceiptSchema, manualStateSource, manualStateSourceId } from './manualState.js'
 import { migrationSource, migrationSourceId } from './routing.js'
 
@@ -577,6 +577,40 @@ export class Journal {
         AND json_extract(envelope, '$.evidence.action') IN ('moved', 'deleted', 'restored')
       LIMIT 1
     `).get(tagSource.source_id, id) !== undefined
+  }
+
+  hasEvent(eventId) {
+    return this.db.prepare('SELECT 1 FROM events WHERE event_id = ?').get(eventId) !== undefined
+  }
+
+  recordReleaseDeployed({ tag, sha, outcome, workflows, observedAt }) {
+    const id = `github:tag:${tagRepository}:${tag}`
+    const event_id = releaseDeployedEventId(tagRepository, tag)
+    const event = releaseTagEvent(
+      id,
+      tag,
+      sha,
+      observedAt,
+      releaseDeployedEventType,
+      'release deployed',
+      { after: { repo: tagRepository, tag, sha, outcome, workflows } },
+      { action: outcome },
+    )
+    event.observation = {
+      method: 'snapshot-diff',
+      read_method: 'GitHub REST GET workflow runs and tags',
+      coverage: tagSource.coverage,
+    }
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = this.db.prepare(insertEvent + ' ON CONFLICT(event_id) DO NOTHING')
+        .run(event_id, tagSource.source_id, tagSource.type, id, JSON.stringify({ ...event, event_id }))
+      this.db.exec('COMMIT')
+      return result.changes > 0
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   nextReleaseTagEvidence(now) {

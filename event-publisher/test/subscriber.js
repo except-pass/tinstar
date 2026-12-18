@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Journal } from '../journal.js'
+import { publishPage, readRelayConfig } from '../jetstream.js'
+import { releaseDeployedEventId, releaseDeployedEventType, tagRepository, tagSource } from '../releaseTags.js'
 import { deliverMessage, deliveryRequestId, readSubscriberConfig, runSubscriber } from '../subscriber.js'
 
 async function sandbox(t) {
@@ -227,4 +229,98 @@ test('subscriber configuration fixes destinations locally and disallows plaintex
   await writeFile(path, JSON.stringify({ ...base, flavor: 'webhook', topics: ['tinstar.fact.>'],
     destination: { url: 'http://example.test/events' } }))
   await rejects(readSubscriberConfig(path), /HTTPS URL/)
+})
+
+test('webhook forwards repo, tag, outcome, and workflows only for cmsandbox.release.deployed', async t => {
+  const directory = await sandbox(t)
+  const requests = []
+  const server = createServer(async (request, response) => {
+    const body = []
+    for await (const chunk of request) body.push(chunk)
+    requests.push(JSON.parse(Buffer.concat(body)))
+    response.writeHead(204).end()
+  })
+  server.listen(0, '127.0.0.1')
+  t.after(() => server.close())
+  await once(server, 'listening')
+
+  const journalPath = join(directory, 'publisher.sqlite')
+  const subPath = join(directory, 'subscriber.sqlite')
+  const relayConfigPath = join(directory, 'relay.json')
+  await writeFile(relayConfigPath, JSON.stringify({
+    name: 'release-facts', stream: 'TINSTAR_FACTS', server: 'nats://127.0.0.1:4222',
+    eventTypes: [releaseDeployedEventType],
+  }))
+  const relayConfig = await readRelayConfig(relayConfigPath)
+  const publisher = new Journal(journalPath)
+  const subscriberJournal = new Journal(subPath)
+  t.after(() => {
+    publisher.close()
+    subscriberJournal.close()
+  })
+
+  publisher.registerSources([tagSource])
+  const tag = 'v1.29.0'
+  const sha = 'b'.repeat(40)
+  const workflows = [
+    { name: 'Release production', conclusion: 'success', run_attempt: 1, run_url: `https://github.com/${tagRepository}/actions/runs/1` },
+    { name: 'Release applications', conclusion: 'success', run_attempt: 1, run_url: `https://github.com/${tagRepository}/actions/runs/2` },
+    { name: 'Release RA applications', conclusion: 'failure', run_attempt: 2, run_url: `https://github.com/${tagRepository}/actions/runs/3` },
+    { name: 'Release RA then Manager', conclusion: 'success', run_attempt: 2, run_url: `https://github.com/${tagRepository}/actions/runs/4` },
+  ]
+  publisher.recordReleaseTags({ startedAt: '2026-06-01T00:00:00Z', observedAt: '2026-06-01T00:00:05Z', tags: new Map([[tag, sha]]), reason: null })
+  publisher.recordReleaseDeployed({ tag, sha, outcome: 'partial_failure', workflows, observedAt: '2026-06-01T00:42:10Z' })
+
+  const frames = []
+  await publishPage(publisher, relayConfig,
+    { publish: async (topic, data) => frames.push({ topic, event: JSON.parse(data) }) },
+    publisher.registerRelay(relayConfig), new AbortController().signal)
+  equal(frames.length, 1)
+
+  const subConfig = {
+    name: 'release-webhook', flavor: 'webhook', stream: 'TINSTAR_FACTS',
+    topics: ['tinstar.fact.github.tag.*'], destination: { url: new URL(`http://127.0.0.1:${server.address().port}/release`) },
+  }
+  subscriberJournal.registerSubscriber(subConfig)
+  const msg = delivery(frames[0].event, { subject: frames[0].topic, seq: 1 })
+  await deliverMessage(subscriberJournal, subConfig, msg, 'test-token')
+  equal(msg.acks, 1)
+
+  const otherEvent = {
+    schema: 'event-publisher.event.v1',
+    event_id: 'event:other-fact-1',
+    topic: 'tinstar.fact.github.tag.other',
+    event_type: 'tag.other',
+    kind: 'fact',
+    observed_at: '2026-06-01T00:43:00Z',
+    subject: { type: 'tag', id: `github:tag:${tagRepository}:${tag}` },
+    change: { after: { repo: tagRepository, tag, sha, outcome: 'succeeded', workflows } },
+  }
+  const otherMsg = delivery(otherEvent, { subject: otherEvent.topic, seq: 2 })
+  await deliverMessage(subscriberJournal, subConfig, otherMsg, 'test-token')
+  equal(otherMsg.acks, 1)
+
+  equal(requests.length, 2)
+  deepEqual(requests[0], {
+    schema: 'tinstar.webhook.v1',
+    event_id: releaseDeployedEventId(tagRepository, tag),
+    topic: frames[0].topic,
+    event_type: releaseDeployedEventType,
+    kind: 'fact',
+    observed_at: '2026-06-01T00:42:10Z',
+    subject: { type: 'tag', id: `github:tag:${tagRepository}:${tag}` },
+    repo: tagRepository,
+    tag,
+    outcome: 'partial_failure',
+    workflows,
+  })
+  deepEqual(requests[1], {
+    schema: 'tinstar.webhook.v1',
+    event_id: 'event:other-fact-1',
+    topic: 'tinstar.fact.github.tag.other',
+    event_type: 'tag.other',
+    kind: 'fact',
+    observed_at: '2026-06-01T00:43:00Z',
+    subject: { type: 'tag', id: `github:tag:${tagRepository}:${tag}` },
+  })
 })

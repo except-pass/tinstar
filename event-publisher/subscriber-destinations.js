@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { isAbsolute, join } from 'node:path'
+import { releaseDeployedEventType } from './releaseTags.js'
 
 const timeout = 15_000
 export const grokbotInboxTopic = 'inbox.mate.grokbot'
@@ -72,8 +73,7 @@ export async function deliverMate({ home }, event, requestId) {
 }
 
 export async function deliverWebhook({ url }, event, requestId, token) {
-  // Keep the default forwarding envelope small. Native webhook evidence,
-  // note bodies and provider-specific fields stay inside the engineering bus.
+  // Allowlist forwarded fields so new provider data stays private by default.
   const payload = { schema: 'tinstar.webhook.v1' }
   for (const key of ['event_id', 'topic', 'event_type', 'kind', 'observed_at', 'occurred_at']) {
     if (typeof event[key] === 'string') payload[key] = event[key]
@@ -83,7 +83,7 @@ export async function deliverWebhook({ url }, event, requestId, token) {
   }
   // The Grok Bot inbox route carries Jira Owner notices whose note body holds
   // the key, owner, status, and browse URL the dispatcher routes on. Only that
-  // topic forwards the note; every other webhook keeps the small envelope.
+  // topic forwards the note.
   if (event.topic === grokbotInboxTopic && event.schema === 'tinstar.inbox.v1' && typeof event.body === 'string') {
     const split = event.body.indexOf('\n')
     const headline = split === -1 ? event.body : event.body.slice(0, split)
@@ -95,6 +95,22 @@ export async function deliverWebhook({ url }, event, requestId, token) {
     }
     payload.notice = notice && typeof notice === 'object' && !Array.isArray(notice)
       ? { headline, ...notice } : { headline, text: split === -1 ? '' : event.body.slice(split + 1) }
+  }
+  if (event.event_type === releaseDeployedEventType) {
+    const release = event.change?.after
+    if (typeof release?.repo === 'string') payload.repo = release.repo
+    if (typeof release?.tag === 'string') payload.tag = release.tag
+    if (typeof release?.outcome === 'string') payload.outcome = release.outcome
+    if (Array.isArray(release?.workflows)) {
+      payload.workflows = release.workflows
+        .filter(workflow => workflow && typeof workflow === 'object')
+        .map(({ name, conclusion, run_attempt, run_url }) => ({
+          ...(typeof name === 'string' ? { name } : {}),
+          ...(typeof conclusion === 'string' ? { conclusion } : {}),
+          ...(Number.isSafeInteger(run_attempt) ? { run_attempt } : {}),
+          ...(typeof run_url === 'string' ? { run_url } : {}),
+        }))
+    }
   }
   let response
   try {
