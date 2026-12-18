@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { isAbsolute, join } from 'node:path'
+import { releaseDeployedEventType } from './releaseTags.js'
 
 const timeout = 15_000
 export const grokbotInboxTopic = 'inbox.mate.grokbot'
@@ -95,6 +96,22 @@ export async function deliverWebhook({ url }, event, requestId, token) {
     }
     payload.notice = notice && typeof notice === 'object' && !Array.isArray(notice)
       ? { headline, ...notice } : { headline, text: split === -1 ? '' : event.body.slice(split + 1) }
+  }
+  if (event.event_type === releaseDeployedEventType) {
+    const release = event.change?.after
+    if (typeof release?.repo === 'string') payload.repo = release.repo
+    if (typeof release?.tag === 'string') payload.tag = release.tag
+    if (typeof release?.outcome === 'string') payload.outcome = release.outcome
+    if (Array.isArray(release?.workflows)) {
+      payload.workflows = release.workflows
+        .filter(workflow => workflow && typeof workflow === 'object')
+        .map(({ name, conclusion, run_attempt, run_url }) => ({
+          ...(typeof name === 'string' ? { name } : {}),
+          ...(typeof conclusion === 'string' ? { conclusion } : {}),
+          ...(Number.isSafeInteger(run_attempt) ? { run_attempt } : {}),
+          ...(typeof run_url === 'string' ? { run_url } : {}),
+        }))
+    }
   }
   let response
   try {

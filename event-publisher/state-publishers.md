@@ -119,7 +119,11 @@ Records that pass these checks emit `status: "published"` and
 `publishedRevision`. When a current tag and SHA can be reported but publication
 is unverified, the publisher emits `status: "tagged"`, omits
 `publishedRevision`, and reports partial coverage and its reason in
-`events sources`. Runtime and verification evidence stay separate.
+`events sources`. Runtime and verification evidence stay separate. For the
+latest `vX.Y.Z` tag, the tag observer also emits `cmsandbox.release.deployed`
+once all four release workflows settle; see
+[release tag observation](README.md#observe-cmsandbox-production-tags) and
+[webhook subscribers](subscribers.md#webhook).
 
 For runtime state, point `snapshotFile` at an atomically refreshed native
 `cmsandbox.release.prod-snapshot` (schema version 1, `mode: "live"`). The trusted

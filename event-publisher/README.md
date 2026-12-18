@@ -134,6 +134,26 @@ failure. Complete evidence with finished runs is checked less often.
 A tag and its Actions runs describe release activity. PROD delivery requires
 separate verification. The observer only writes to the journal.
 
+For the current latest `vX.Y.Z` tag, the tag observer also watches all four
+`fortresspower/cmsandbox` release workflows (`Release production`,
+`Release applications`, `Release RA applications`, and
+`Release RA then Manager`). It judges the three deploy workflows by their
+`push` run for the exact tag and commit SHA (using the run's latest
+`run_attempt`), and selects the latest `Release production` run for that tag
+across `push`, `workflow_run`, and `workflow_dispatch` (matched by `head_branch`
+or the tag in `display_title`). Once all three deploy runs reach a terminal
+conclusion, no matching `Release production` run is queued or in progress, and
+the latest `Release production` run was created after the last deploy run
+completed, the observer emits `cmsandbox.release.deployed` once with a stable
+`event_id` derived from `repo` and `tag`. Its `change.after` payload carries
+`repo`, `tag`, `sha`, `outcome` (`succeeded` or `partial_failure`), and
+`workflows` (`name`, `conclusion`, `run_attempt`, `run_url`). Because emission
+is strictly once per `(repo, tag)` and only the current latest tag is
+evaluated, a later rerun that changes a settled outcome does not re-emit, and a
+tag superseded by a newer `vX.Y.Z` tag before settling is not announced. See
+[JetStream webhook subscribers](subscribers.md#webhook) to forward this fact to
+an owner-operated release webhook.
+
 ```sh
 events sources
 events watch --source github --type tag

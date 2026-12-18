@@ -1,9 +1,14 @@
+import { createHash } from 'node:crypto'
 import { GitHubReadError, githubReader } from './github.js'
 import { recordStatePoll } from './state.js'
 
 export const tagRepository = 'fortresspower/cmsandbox'
 export const tagInterval = 90
 export const releaseStateInterval = 75
+export const releaseDeployedEventType = 'cmsandbox.release.deployed'
+export function releaseDeployedEventId(repo, tag) {
+  return 'event:release-deployed-' + createHash('sha256').update(JSON.stringify([repo, tag])).digest('hex')
+}
 export const tagSource = {
   source_id: 'github:cmsandbox-tags', provider: 'github', type: 'tag', mode: 'live', home_path: null,
   coverage: 'cmsandbox version tags and exact-SHA Releases evidence',
@@ -22,6 +27,16 @@ const machineCatalogTimeoutMs = 30_000
 const catalogFreshnessMs = 120_000
 const publicationWindowPostMs = 15 * 60_000
 const publicationWorkflow = '.github/workflows/release-production.yml'
+const releaseDeployWorkflows = [
+  { name: 'Release applications', path: '.github/workflows/release-applications.yml' },
+  { name: 'Release RA applications', path: '.github/workflows/release-ra-applications.yml' },
+  { name: 'Release RA then Manager', path: '.github/workflows/release-ra-manager.yml' },
+]
+const releaseRecordWorkflow = {
+  name: 'Release production',
+  path: publicationWorkflow,
+}
+const releaseProductionMaxPages = 5
 const releasesEndpoint = 'http://127.0.0.1:5281/api/releases'
 const tagPattern = /^v\d+\.\d+\.\d+$/
 export const compareReleaseVersions = (a, b) => a.localeCompare(b, 'en', { numeric: true })
@@ -29,6 +44,71 @@ const isSha = value => typeof value === 'string' && /^[a-f0-9]{40,64}$/.test(val
 const isPullUrl = url => typeof url === 'string' && /^https:\/\/github\.com\/fortresspower\/cmsandbox\/pull\/[1-9]\d*$/.test(url)
 const verifiedPull = pull => isPullUrl(pull.url) && isSha(pull.mergeSha) && pull.state === 'merged' && pull.freshness === 'fresh'
 const publicationRunsPath = tag => `repos/${tagRepository}/actions/workflows/release-production.yml/runs?event=push&branch=${encodeURIComponent(tag)}&per_page=100`
+
+function parseWorkflowRuns(body, workflowPath, { exactTotal = false, expectedEvent = null, expectedBranch = null } = {}) {
+  if (!body || !Number.isInteger(body.total_count) || !Array.isArray(body.workflow_runs) ||
+      body.workflow_runs.length > 100 || (exactTotal && body.total_count !== body.workflow_runs.length)) {
+    throw new GitHubReadError('workflow run response is unavailable')
+  }
+  const runs = body.workflow_runs.map(run => {
+    if (!Number.isSafeInteger(run?.id) || run.id < 1 || typeof run.path !== 'string' ||
+        run.path.split('@')[0] !== workflowPath || typeof run.event !== 'string' ||
+        (expectedEvent && run.event !== expectedEvent) ||
+        !(run.head_branch === null || typeof run.head_branch === 'string') ||
+        (expectedBranch && run.head_branch !== expectedBranch) ||
+        !isSha(run.head_sha) || typeof run.status !== 'string' ||
+        !(run.conclusion === null || typeof run.conclusion === 'string') ||
+        !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1 ||
+        !Number.isFinite(Date.parse(run.created_at)) || !Number.isFinite(Date.parse(run.updated_at))) {
+      throw new GitHubReadError('workflow run response is unreadable')
+    }
+    return {
+      id: run.id,
+      event: run.event,
+      headBranch: run.head_branch,
+      sha: run.head_sha,
+      displayTitle: typeof run.display_title === 'string' ? run.display_title : null,
+      name: typeof run.name === 'string' ? run.name : null,
+      status: run.status,
+      conclusion: run.conclusion,
+      runAttempt: run.run_attempt,
+      createdAt: run.created_at,
+      updatedAt: run.updated_at,
+    }
+  })
+  return { totalCount: body.total_count, runs }
+}
+
+const compareRunsByCreated = (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id - b.id
+const isTerminalRun = run => run.status === 'completed' && typeof run.conclusion === 'string' && run.conclusion.length > 0
+
+function matchesTagToken(text, tag) {
+  if (typeof text !== 'string') return false
+  let index = text.indexOf(tag)
+  while (index !== -1) {
+    const before = index === 0 ? '' : text[index - 1]
+    const after = index + tag.length === text.length ? '' : text[index + tag.length]
+    if (!/[A-Za-z0-9._-]/.test(before) && !/[A-Za-z0-9._-]/.test(after)) return true
+    index = text.indexOf(tag, index + 1)
+  }
+  return false
+}
+
+function matchesReleaseProductionRun(run, tag, sha, earliestDeployCreatedMs) {
+  if (run.event === 'push') return run.headBranch === tag && run.sha === sha
+  if (run.event !== 'workflow_run' && run.event !== 'workflow_dispatch') return false
+  if (Date.parse(run.createdAt) < earliestDeployCreatedMs - 60_000) return false
+  return run.headBranch === tag || matchesTagToken(run.displayTitle, tag) || matchesTagToken(run.name, tag)
+}
+
+function workflowResult(name, run) {
+  return {
+    name,
+    conclusion: run.conclusion,
+    run_attempt: run.runAttempt,
+    run_url: `https://github.com/${tagRepository}/actions/runs/${run.id}`,
+  }
+}
 
 function publishRunPage(body, tag) {
   if (!body || !Number.isInteger(body.total_count) || !Array.isArray(body.workflow_runs) ||
@@ -228,6 +308,92 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
   let pages = []
   let publishRunTag = null
   let publishRunCache = null
+  let deployRunTag = null
+  let deployRunCaches = new Map()
+  let releaseProdRunTag = null
+  let releaseProdRunCaches = []
+
+  async function observeReleaseDeployment(latest, journal, signal) {
+    if (!latest || signal?.aborted) return
+    if (journal.hasEvent(releaseDeployedEventId(tagRepository, latest.tag))) return
+    try {
+      if (deployRunTag !== latest.tag) {
+        deployRunTag = latest.tag
+        deployRunCaches = new Map()
+      }
+      const deployRuns = []
+      for (const workflow of releaseDeployWorkflows) {
+        if (signal?.aborted) return
+        const filename = workflow.path.split('/').at(-1)
+        const endpoint = `repos/${tagRepository}/actions/workflows/${filename}/runs?event=push&branch=${encodeURIComponent(latest.tag)}&per_page=100`
+        const sampled = await reader.sample(endpoint, deployRunCaches.get(workflow.path),
+          body => parseWorkflowRuns(body, workflow.path, { exactTotal: true, expectedEvent: 'push', expectedBranch: latest.tag }).runs,
+          signal)
+        deployRunCaches.set(workflow.path, sampled)
+        const matching = sampled.value.filter(run => run.sha === latest.sha).sort(compareRunsByCreated)
+        const selected = matching.at(-1)
+        if (!selected || !isTerminalRun(selected)) return
+        deployRuns.push({ name: workflow.name, run: selected })
+      }
+
+      const earliestDeployCreatedMs = Math.min(...deployRuns.map(({ run }) => Date.parse(run.createdAt)))
+      const lastDeployCompletedMs = Math.max(...deployRuns.map(({ run }) => Date.parse(run.updatedAt)))
+
+      // Release production is a record-only workflow triggered on tag push,
+      // workflow_dispatch, and workflow_run after the deploy workflows finish.
+      // Judging it by its tag push run alone fails when the initial push run
+      // fails before later workflow_run or workflow_dispatch record runs
+      // succeed (as seen on v1.29.0). Wait until all matching Release production
+      // runs finish and the latest one was created after the last deploy
+      // workflow completed.
+      if (releaseProdRunTag !== latest.tag) {
+        releaseProdRunTag = latest.tag
+        releaseProdRunCaches = []
+      }
+      const matchedProdRuns = []
+      for (let page = 1; page <= releaseProductionMaxPages; page++) {
+        if (signal?.aborted) return
+        const endpoint = `repos/${tagRepository}/actions/workflows/release-production.yml/runs?per_page=100&page=${page}`
+        const sampled = await reader.sample(endpoint, releaseProdRunCaches[page - 1],
+          body => parseWorkflowRuns(body, releaseRecordWorkflow.path), signal)
+        releaseProdRunCaches[page - 1] = sampled
+        const { totalCount, runs } = sampled.value
+        for (const run of runs) {
+          if (matchesReleaseProductionRun(run, latest.tag, latest.sha, earliestDeployCreatedMs)) {
+            matchedProdRuns.push(run)
+          }
+        }
+        if (runs.length < 100 || page * 100 >= totalCount ||
+            runs.some(run => Date.parse(run.createdAt) < earliestDeployCreatedMs - 60_000)) {
+          releaseProdRunCaches.length = page
+          break
+        }
+      }
+      if (signal?.aborted || !matchedProdRuns.length) return
+      if (matchedProdRuns.some(run => !isTerminalRun(run))) return
+      const latestProd = matchedProdRuns.sort(compareRunsByCreated).at(-1)
+      const prodCreatedMs = Date.parse(latestProd.createdAt)
+      if (prodCreatedMs < lastDeployCompletedMs || (prodCreatedMs === lastDeployCompletedMs && latestProd.event === 'push')) {
+        return
+      }
+
+      const workflows = [
+        workflowResult(releaseRecordWorkflow.name, latestProd),
+        ...deployRuns.map(({ name, run }) => workflowResult(name, run)),
+      ]
+      const outcome = workflows.every(workflow => workflow.conclusion === 'success') ? 'succeeded' : 'partial_failure'
+      journal.recordReleaseDeployed({
+        tag: latest.tag,
+        sha: latest.sha,
+        outcome,
+        workflows,
+        observedAt: now().toISOString(),
+      })
+    } catch (error) {
+      if (signal?.aborted || error instanceof GitHubReadError || error instanceof SyntaxError || error?.name === 'AbortError') return
+      throw error
+    }
+  }
   async function readRelease(tag, signal, awaitCatalog = false, refreshCatalog = false) {
     try {
       const url = new URL(releasesEndpoint)
@@ -289,8 +455,9 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       }
     }
     const accepted = journal.recordReleaseTags({ startedAt, observedAt: inventoryAt, tags, reason },
-      publishState ? candidate => {
+      candidate => {
         latest = candidate?.missing === 0 ? candidate : null
+        if (!publishState) return
         candidateKey = latest && `${latest.tag}/${latest.sha}`
         disputed = candidateKey && journal.hasReleaseTagConflict(candidateKey)
         const prior = journal.providerFields(releaseStateSource.source_id, releaseId)?.state
@@ -300,11 +467,11 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
           'no current release version could be verified' : 'latest version tag changed')
         recordReleaseState(journal, { startedAt: inventoryAt, observedAt: inventoryAt, latest: null, reason: why }, { inTransaction: true })
         invalidated = true
-      } : undefined)
+      })
     const target = journal.nextReleaseTagEvidence(now().toISOString())
     let healthy = accepted && !publishState
     let data
-    if (latest) {
+    if (publishState && latest) {
       data = await readRelease(latest.tag, signal, true)
       recordCatalogConflicts(data)
       if (signal?.aborted) return
@@ -333,7 +500,7 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     const enrichment = target ? await readRelease(target.tag, signal) : null
     if (accepted && target) recordCatalogConflicts(enrichment)
     if (signal?.aborted) return
-    if (latest && !disputed) {
+    if (publishState && latest && !disputed) {
       const movedInJournal = journal.hasReleaseTagMoved(latest.tag)
       const precheckAt = stateObservedAt()
       let publishRuns = null, publishRunError = null
@@ -358,6 +525,8 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       const publication = verifyPublishedRevision(latest, data, observedAt, journal.hasReleaseTagMoved(latest.tag), publishRuns, publishRunError)
       healthy = recordReleaseState(journal, { startedAt: stateStartedAt, observedAt, latest, publication })
     }
+    if (latest && !disputed) await observeReleaseDeployment(latest, journal, signal)
+    if (signal?.aborted) return
     if (!target) return healthy
     return finishEvidence(target, enrichment, signal, journal, healthy)
   }

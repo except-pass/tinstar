@@ -713,6 +713,9 @@ test('exact release publication verifies from publish-time workflow proof even a
         if (endpoint.startsWith(`repos/${tagRepository}/tags`)) {
           return { status: 200, headers: new Map([['x-ratelimit-remaining', '4000'], ['etag', '"tags"']]), body: JSON.stringify(tags) }
         }
+        if (!endpoint.startsWith(`repos/${tagRepository}/actions/workflows/release-production.yml/runs?event=push`)) {
+          return { status: 404, headers: new Map([['x-ratelimit-remaining', '4000']]), body: '{}' }
+        }
         runCalls++
         workflowAbort?.abort()
         if (workflowStatus !== 200) return { status: workflowStatus, headers: new Map([['x-ratelimit-remaining', '4000']]), body: '{}' }
