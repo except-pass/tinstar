@@ -103,14 +103,11 @@ The mate policy exposes four Tin Star work tools:
   [Jira Decision workflow](jira-work.md#answer-decision).
   Owner and assignee changes, decision answers, and other status moves retain
   their existing authority.
-- `attach_work` accepts `card_id`, `operation_id`, a plain `filename`, base64-encoded
-  `content` (at most 10 MiB decoded), and an optional `note`. Tin Star uploads the
-  file to the Jira issue attachments endpoint and posts a provenance comment
-  naming the file, its decoded byte size, and the caller label (quoting any mate
-  `note` lines). Retrying with the same `operation_id` and inputs reuses the
-  recorded outcome without uploading a second copy.
+- `attach_work` [attaches a file to Jira](jira-work.md#attach-a-file-to-jira).
+  Tin Star quotes each line of a mate's optional note in the provenance comment.
 - `check_write_access` checks Tin Star's Browse Projects, Edit Issues, Add
-  Comments and Transition Issues permissions in the configured project. `available` confirms project permissions. A 401 from MCP
+  Comments and Transition Issues permissions in the configured project. `available` confirms
+  those permissions only. The check excludes Create Attachments. A 401 from MCP
   or a `denied` result identifies access failure, and `unknown` identifies
   an unconfirmed Jira read. This check makes no writes. Separately verify a
   real write and readback on a designated disposable Jira card when enrolling
@@ -292,7 +289,7 @@ The table describes the standard catalog. See [Tin Star work tools for mates](#t
 | `get_workflow_rules()` | Current code-enforced [workflow rules and operation contracts](workflow.md) |
 | `get_work_views()` | [Deliverable reviews](workflow.md#deployed-feature-review), shared [Needs Will and advisory execution warnings](workflow.md#slice-3-shared-operational-views-and-normal-use), including [native Jira requests](reconciliation-queue.md#source-limits-and-prerequisites), and the [owner-ready request grouping](reconciliation-queue.md#owner-ready-by-repository). PR details retain the existing owner authorization boundary. |
 | `start_work(...)`, `update_work(...)` | [Shared workflow operations](workflow.md): contracts, enforced rules and partial-save handling |
-| `create_work(...)`, `transition_work(...)`, `link_work(...)`, `attach_work(...)` | [Native Jira work operations](jira-work.md#mcp-calls). See the same reference for Jira-specific `get_work`, `update_work`, and `attach_work` inputs. |
+| `create_work(...)`, `transition_work(...)`, `link_work(...)`, `attach_work(...)` | [Native Jira work operations](jira-work.md#mcp-calls). The [outbound tunnel facade](#scoped-outbound-tunnel-facade) excludes `attach_work`. See the Jira reference for `get_work` and `update_work` inputs. |
 | `next_decision()`, `answer_decision(...)`, `return_to_mate(...)` | [Jira decision-review tools](jira-work.md#jira-decision-review-tools). |
 | `submit_handoff(...)` | [Approved implementation handoffs](workflow.md#one-call-approved-implementation-handoffs): recording, assignment outcomes, full-contract retrieval and rollout requirements. |
 | `list_ui_sessions` | Window IDs and six-character codes, owner designation, surface/route/title, visibility/focus, selection, commit timestamp, source timestamp, last heartbeat and revision; no browser session secrets |
@@ -526,7 +523,7 @@ The MCP Playwright test uses an official SDK client and actual browser pages; so
 
 MCP queue traversal uses the [S4 queue API](reconciliation-queue.md), which owns readiness, deduplication, PR checks, source coverage and ordering. The [Decision Desk guide](decision-desk-foundation.md#review-and-preparation-ui) owns prepared review and its separate claim/display boundary. The [Overview reference](overview.md) owns card presentation and floor navigation. Next/previous navigation traverses verified-ready requests; verification candidates can also be opened explicitly by item ID. Navigation mutates only presentation. An answered item removed by a fresh source read stays explicitly unavailable if selected; it is never silently replaced or restored. The [queue refresh contract](reconciliation-queue.md#progressive-display-and-refresh) owns progressive HTTP display, polling, save-triggered refresh and retained evidence behavior. Production Notion credentials and other farm homes’ authorized snapshot routes remain operator prerequisites from S1–S3. The live proof’s discovery bridge is development evidence, not a production credential deployment.
 
-The `/api/reconciliation/mcp` route accepts up to 16 MiB JSON request bodies so `attach_work` can carry base64-encoded attachments up to the 10 MiB decoded limit (~13.33 MiB encoded plus JSON-RPC framing), while `/api/reconciliation/workflow` remains bounded at 2 MiB. UI registration and sync allow 16 MiB because a single accepted command expands into search focus, replay flash IDs, an acknowledgment state snapshot, and requested/rendered/visible delivery arrays. The browser sends one acknowledgment per poll to avoid multiplying those snapshots by a 32-item batch. Unsent updates coalesce per command in queue order, preserving the original commit timestamp and terminal delivery observations even when failed batches return to the queue. The large-reveal transport regression exercises a command below 256 KiB whose acknowledgment exceeds 256 KiB, including 4097 targets and a maximum-length semantic ID.
+The `/api/reconciliation/mcp` route accepts up to 16 MiB JSON request bodies to accommodate [base64 attachments](jira-work.md#attach-a-file-to-jira) and JSON-RPC framing, while `/api/reconciliation/workflow` remains bounded at 2 MiB. UI registration and sync allow 16 MiB because a single accepted command expands into search focus, replay flash IDs, an acknowledgment state snapshot, and requested/rendered/visible delivery arrays. The browser sends one acknowledgment per poll to avoid multiplying those snapshots by a 32-item batch. Unsent updates coalesce per command in queue order, preserving the original commit timestamp and terminal delivery observations even when failed batches return to the queue. The large-reveal transport regression exercises a command below 256 KiB whose acknowledgment exceeds 256 KiB, including 4097 targets and a maximum-length semantic ID.
 
 ## Session-scoped card leases
 
