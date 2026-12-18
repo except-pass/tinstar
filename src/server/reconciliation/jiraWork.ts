@@ -17,11 +17,11 @@ import { FIRST_MATE_TASKS, readWorkerLinks, type WorkerLinks } from './workerLin
 import { record } from './values'
 import {
   checkJiraTransition, decisionHeadingPattern, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
-  jiraTransitionDestination, jiraTransitions, jiraWaitSchema, jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
-  type AnswerDecisionToolInput, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
+  jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema, jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
+  type AnswerDecisionToolInput, type JiraAttach, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
   type ReturnToMateInput,
 } from './jiraWorkRules'
-import { CreationReceipts, type DecisionToolReceiptState } from './workflowReceipts'
+import { CreationReceipts, type AttachmentReceiptState, type DecisionToolReceiptState } from './workflowReceipts'
 import { tswKey, tswProjectId } from './tswSnapshot'
 import { scopeMatches, type WorkCard, type WorkData } from './workReader'
 import { jiraWorkReadback } from './workReadback'
@@ -47,7 +47,47 @@ const readCardWorkerLinks = (raw: Record<string, any>): { value: string; workerL
     workerLinks: readWorkerLinks({ type: 'rich_text', rich_text: text ? (text.match(/[\s\S]{1,2000}/g) ?? []).map(plain_text => ({ plain_text })) : [] }),
   }
 }
-const digest = (text: string) => createHash('sha256').update(text).digest('hex')
+const digest = (text: string | Uint8Array) => createHash('sha256').update(text).digest('hex')
+const attachmentMimeTypes: Record<string, string> = {
+  '.csv': 'text/csv',
+  '.json': 'application/json',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+}
+const attachmentMimeType = (filename: string) => {
+  const dot = filename.lastIndexOf('.')
+  return dot >= 0 ? attachmentMimeTypes[filename.slice(dot).toLowerCase()] ?? 'application/octet-stream' : 'application/octet-stream'
+}
+function decodeAttachmentBase64(content: string, maxBytes = jiraAttachmentMaxBytes): Buffer {
+  const cleaned = content.includes('\r') || content.includes('\n') ? content.replace(/[\r\n]/g, '') : content
+  if (!cleaned || cleaned.length % 4 !== 0) {
+    throw new JiraWorkInputError('Attachment content must be valid non-empty base64')
+  }
+  const padding = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0
+  const expectedBytes = (cleaned.length / 4) * 3 - padding
+  if (expectedBytes <= 0) {
+    throw new JiraWorkInputError('Attachment content must be non-empty')
+  }
+  if (expectedBytes > maxBytes) {
+    throw new JiraWorkInputError(`Attachment exceeds the ${maxBytes / (1024 * 1024)} MiB decoded size limit (${expectedBytes} bytes)`)
+  }
+  if (/[^A-Za-z0-9+/]/.test(cleaned.slice(0, cleaned.length - padding))) {
+    throw new JiraWorkInputError('Attachment content must be valid non-empty base64')
+  }
+  const tail = cleaned.slice(-4)
+  if (Buffer.from(tail, 'base64').toString('base64') !== tail) {
+    throw new JiraWorkInputError('Attachment content must be valid base64')
+  }
+  const decoded = Buffer.from(cleaned, 'base64')
+  if (decoded.length !== expectedBytes) {
+    throw new JiraWorkInputError('Attachment content must be valid base64')
+  }
+  return decoded
+}
 const accessDenied = (error: unknown) => error instanceof JiraWriteError && (error.status === 401 || error.status === 403)
 const nonempty = (value: unknown): value is string => typeof value === 'string' && !!value.trim()
 const calendarDate = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
@@ -2047,16 +2087,18 @@ export class JiraWork extends JiraClient {
     })
   }
 
-  private async postTransitionAudit(id: string, note: string, deferAudit: boolean, onDispatch?: () => void) {
+  private async postTransitionAudit(id: string, note: string, deferAudit: boolean,
+    onDispatch?: (baseline?: { ids: unknown[]; time: number }) => void | Promise<void>,
+    rejectionContext = 'Jira confirmed the destination status but rejected the audit comment') {
     const baseline = await this.commentBaseline(id).catch(() => undefined)
     const body = jiraText(note)
     await this.checkProject(id)
     if (deferAudit && (await this.read(id)).status === 'Canceled') return false
-    onDispatch?.()
+    if (onDispatch) await onDispatch(baseline)
     const posted = await this.request(`issue/${id}/comment`, 'POST', { body }).catch(error => {
       if (isWriteRejection(error)) {
         const Rejected = deferAudit ? JiraWorkUnconfirmed : JiraAuditRejected
-        throw new Rejected(`Jira confirmed the destination status but rejected the audit comment (HTTP ${error.status}).`)
+        throw new Rejected(`${rejectionContext} (HTTP ${error.status}).`)
       }
       return undefined
     })
@@ -2601,6 +2643,172 @@ export class JiraWork extends JiraClient {
         message: dispatched ? `Unconfirmed. Check Jira and retry with the same operation_id. ${this.message(error)}` : this.message(error),
       }
       return result
+    } finally {
+      await unlock()
+    }
+  }
+
+  private async readAttachmentInventory(id: string) {
+    const raw = await this.readExactIssue(id, 'project,attachment')
+    if (this.evictIfProjectMoved(id, raw) || raw.id !== id || raw.fields?.project?.id !== this.config.projectId) {
+      throw new JiraWorkInputError('Ticket is outside the configured Jira project')
+    }
+    if (!Array.isArray(raw.fields?.attachment)) throw new Error('Jira attachment inventory unavailable')
+    return raw.fields.attachment.map((item: Record<string, unknown>) => ({
+      id: String(item.id ?? ''),
+      filename: typeof item.filename === 'string' ? item.filename : undefined,
+      size: typeof item.size === 'number' ? item.size : undefined,
+    })).filter((item: { id: string }) => nativeId(item.id)) as Array<{ id: string; filename?: string; size?: number }>
+  }
+
+  private async findUploadedAttachment(id: string, filename: string, size: number, baselineIds: readonly string[]) {
+    const seen = new Set(baselineIds)
+    const matches = (await this.readAttachmentInventory(id)).filter(item =>
+      !seen.has(item.id) && item.filename === filename && (item.size === undefined || item.size === size))
+    return matches.length === 1 ? matches[0]!.id : undefined
+  }
+
+  async attach(input: JiraAttach, actor: string) {
+    let id: string
+    let bytes: Buffer
+    try {
+      id = this.id(input.card_id)
+      bytes = decodeAttachmentBase64(input.content)
+    } catch (error) {
+      return {
+        outcome: 'not-saved' as const,
+        code: 'invalid-work' as const,
+        operation_id: input.operation_id,
+        card_id: input.card_id,
+        message: this.message(error),
+      }
+    }
+    await mkdir(this.root, { recursive: true, mode: 0o700 })
+    const unlock = await acquireLock(join(this.root, 'jira-work-writes.lock'))
+    const key = this.receiptKey(actor, input.operation_id, 'attach_work')
+    const signature = digest(JSON.stringify({
+      card_id: input.card_id,
+      filename: input.filename,
+      contentHash: digest(bytes),
+      note: input.note ?? null,
+    }))
+    let state: AttachmentReceiptState | undefined
+    const saveState = async () => { if (state) await this.receipts.putJiraAttachment(key, state) }
+    try {
+      const revision = this.accessRevision
+      const evictionRevision = this.issueEvictionRevision
+      const prior = await this.receipts.get(key)
+      if (prior) {
+        if (prior.input !== 'attach_work' || prior.jiraAttachment?.signature !== signature) {
+          return {
+            outcome: 'not-saved' as const,
+            code: 'invalid-work' as const,
+            operation_id: input.operation_id,
+            card_id: input.card_id,
+            message: 'Operation ID was used for another attachment or different inputs',
+          }
+        }
+        if (prior.jiraAttachment.rejected) return prior.jiraAttachment.rejected
+        if (prior.jiraAttachment.outcome) {
+          const issue = await this.read(id).catch(() => undefined)
+          const base = {
+            outcome: 'saved' as const,
+            code: 'already-saved' as const,
+            operation_id: input.operation_id,
+            attachment: prior.jiraAttachment.outcome.attachment,
+          }
+          if (!issue || revision !== this.accessRevision) {
+            return { ...base, card_id: input.card_id, message: 'Current Jira card unavailable.' }
+          }
+          return { ...base, card: this.view(issue) }
+        }
+        state = { ...prior.jiraAttachment }
+      }
+      const alreadyDispatched = !!state?.dispatched
+      if (!state?.attachment) {
+        if (!state?.dispatched) {
+          await this.read(id)
+          const baseline = await this.readAttachmentInventory(id)
+          state = { signature, dispatched: true, baseline_attachment_ids: baseline.map(item => item.id) }
+          await saveState()
+          let created: unknown
+          try {
+            const response = await this.uploadAttachment(id, input.filename, bytes, attachmentMimeType(input.filename))
+            created = response.status === 204 ? undefined : await this.json(response).catch(() => undefined)
+          } catch (error) {
+            if (isWriteRejection(error)) {
+              state.rejected = {
+                outcome: 'not-saved',
+                code: 'jira-unavailable',
+                operation_id: input.operation_id,
+                card_id: input.card_id,
+                message: this.message(error),
+              }
+              await saveState()
+              return state.rejected
+            }
+            throw error
+          }
+          const createdId = (Array.isArray(created) && nativeId(created[0]?.id) ? String(created[0].id) : undefined)
+            ?? await this.findUploadedAttachment(id, input.filename, bytes.byteLength, state.baseline_attachment_ids ?? [])
+          if (!createdId) throw new JiraWorkUnconfirmed('Jira did not confirm the uploaded attachment')
+          state.attachment = { id: createdId, filename: input.filename, size: bytes.byteLength }
+          await saveState()
+        } else {
+          const matchedId = await this.findUploadedAttachment(id, input.filename, bytes.byteLength, state.baseline_attachment_ids ?? [])
+          if (!matchedId) {
+            throw new JiraWorkUnconfirmed('Jira has not confirmed the uploaded attachment; check Jira before retrying with a new operation_id')
+          }
+          state.attachment = { id: matchedId, filename: input.filename, size: bytes.byteLength }
+          await saveState()
+        }
+      }
+      const header = `Attached ${input.filename} (${bytes.byteLength} bytes) via Tin Star (${actor}) [Jira attachment ${state.attachment.id}]`
+      const commentBody = input.note ? `${header}\n\n${input.note}` : header
+      if (!state.comment_posted) {
+        if (state.comment_dispatched && state.comment_baseline) {
+          try {
+            await this.checkComment(id, commentBody, state.comment_baseline)
+            state.comment_posted = true
+          } catch (error) {
+            if (!(error instanceof JiraWorkUnconfirmed)) throw error
+          }
+        }
+        if (!state.comment_posted) {
+          const receipt = state
+          await this.postTransitionAudit(id, commentBody, false, async baseline => {
+            if (!baseline) throw new JiraWorkUnconfirmed('Jira did not provide a provenance comment baseline')
+            receipt.comment_baseline = baseline
+            receipt.comment_dispatched = true
+            await saveState()
+          }, 'Jira uploaded the attachment but rejected the provenance comment')
+        }
+        state.comment_posted = true
+        await saveState()
+      }
+      const saved = await this.read(id)
+      if (revision !== this.accessRevision) throw new JiraWorkUnconfirmed('Jira access changed during the operation')
+      await this.confirmSavedIssue(saved, evictionRevision)
+      state.outcome = { attachment: state.attachment }
+      await saveState()
+      return {
+        outcome: 'saved' as const,
+        code: alreadyDispatched ? 'already-saved' as const : 'confirmed' as const,
+        operation_id: input.operation_id,
+        attachment: state.attachment,
+        card: this.view(saved),
+      }
+    } catch (error) {
+      const dispatched = !!state?.dispatched
+      return {
+        outcome: (dispatched ? 'partially-saved' : 'not-saved') as 'partially-saved' | 'not-saved',
+        code: (error instanceof JiraWorkInputError && !dispatched ? 'invalid-work'
+          : dispatched ? 'unconfirmed' : 'jira-unavailable') as 'invalid-work' | 'unconfirmed' | 'jira-unavailable',
+        operation_id: input.operation_id,
+        card_id: input.card_id,
+        ...(state?.attachment ? { attachment: state.attachment } : {}),
+        message: dispatched ? `Unconfirmed. Check Jira and retry with the same operation_id. ${this.message(error)}` : this.message(error),
+      }
     } finally {
       await unlock()
     }

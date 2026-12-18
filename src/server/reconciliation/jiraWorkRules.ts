@@ -138,10 +138,28 @@ export const returnToMateSchema = z.object({
   reason: singleLine.max(1000),
 }).strict()
 
+// Cap decoded attachment bytes to prevent unbounded memory allocation during
+// base64 decoding, multipart upload buffering, and MCP JSON body parsing.
+export const jiraAttachmentMaxBytes = 10 * 1024 * 1024
+
+const attachmentFilename = singleLine.max(255).refine(
+  value => !/[/\\\0]/.test(value) && !/[\x00-\x1f\x7f]/.test(value) && value !== '.' && value !== '..',
+  'Use a plain single-line filename without path separators',
+).refine(value => !/^tinstar-contract-/i.test(value), 'The tinstar-contract- prefix is reserved for implementation contracts')
+
+export const jiraAttachSchema = z.object({
+  card_id: jiraWorkIdSchema,
+  operation_id: operation,
+  filename: attachmentFilename,
+  content: z.string(),
+  note: multiline.refine(value => value.length <= 2000, 'Keep note at most 2000 characters').optional(),
+}).strict()
+
 export type JiraCreate = z.infer<typeof jiraCreateSchema>
 export type JiraEdit = z.infer<typeof jiraEditSchema>
 export type JiraTransition = z.infer<typeof jiraTransitionSchema>
 export type JiraLink = z.infer<typeof jiraLinkSchema>
+export type JiraAttach = z.infer<typeof jiraAttachSchema>
 export type AnswerDecisionToolInput = z.infer<typeof answerDecisionToolSchema>
 export type ReturnToMateInput = z.infer<typeof returnToMateSchema>
 export class JiraWorkInputError extends Error {

@@ -1,5 +1,5 @@
 import type { JiraWork } from './jiraWork'
-import { answerDecisionToolSchema, jiraCreateSchema, jiraEditDateOnlySchema, jiraEditSchema, jiraLinkSchema, jiraTransitionDateOnlySchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, nextDecisionSchema, returnToMateSchema, type JiraEdit } from './jiraWorkRules'
+import { answerDecisionToolSchema, jiraAttachSchema, jiraCreateSchema, jiraEditDateOnlySchema, jiraEditSchema, jiraLinkSchema, jiraTransitionDateOnlySchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, nextDecisionSchema, returnToMateSchema, type JiraEdit } from './jiraWorkRules'
 import { jiraWorkReadback } from './workReadback'
 import { preparedRecoveryInput, preparedSubmitInput, type PreparedSubmissions } from './preparedSubmissions'
 import { preparedClaimInput, preparedReleaseInput, reviewSessionInput, type PreparedReviews } from './preparedReviews'
@@ -259,6 +259,18 @@ export class ReconciliationMcp {
       inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, idempotentHint: true },
     }, async () => result({ caller: actor, ...await jira.checkMateWriteAccess() }))
   }
+  private registerAttachWork(catalog: ReturnType<typeof createToolCatalog>, actor: string, jira: JiraWork, quoteNote: boolean) {
+    catalog.registerTool('attach_work', {
+      description: 'Attach a file (base64-encoded, up to 10 MiB decoded) to a configured Jira Task or Epic and record a provenance comment naming the file, its decoded byte size, and the caller. Retry with the same operation_id and inputs for idempotency.',
+      inputSchema: jiraAttachSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    }, async input => {
+      // Jira readers recognize control lines in comments; quote each line of a
+      // mate's free-form note so it remains visibly reported content.
+      const note = quoteNote ? input.note?.split('\n').map(line => `> ${line}`).join('\n') : input.note
+      return result(jiraWorkReadback(await jira.attach({ ...input, note }, actor)))
+    })
+  }
   private createMateServer(actor: string, jira?: JiraWork) {
     const server = new McpServer({ name: 'tinstar-mate', version: '6.0.0' })
     const catalog = createToolCatalog(server)
@@ -280,6 +292,7 @@ export class ReconciliationMcp {
         const note = input.note?.split('\n').map(line => `> ${line}`).join('\n')
         return result(jiraWorkReadback(await jira.editAsMate({ ...input, note }, actor)))
       })
+      this.registerAttachWork(catalog, actor, jira, true)
     }
     this.registerManualStateTools(server, catalog, actor, this.operatorLabels.includes(actor))
     catalog.publish()
@@ -447,6 +460,7 @@ export class ReconciliationMcp {
         description: 'Add a native Jira issue link from the ticket to a visible target key, including across projects. Inward Blocks means this ticket is blocked by the target. Remove a link by the exact ID returned by get_work. Retry the same operation ID and inputs.',
         inputSchema: jiraLinkSchema, annotations: { ...writeAnnotations, destructiveHint: true },
       }, async input => result(jiraWorkReadback(await jira.link(input, actor))))
+      this.registerAttachWork(catalog, actor, jira, false)
       catalog.registerTool('next_decision', {
         description: 'Return the next card in Decision status on the configured Jira work board with its open D-questions, options, recommendation, and card link. Cards without readable open questions include a flag and can be returned. No UI window or prepared packet required.',
         inputSchema: nextDecisionSchema, annotations: readAnnotations,
@@ -545,7 +559,9 @@ export class ReconciliationMcp {
       const authorization = String(req.headers.authorization ?? '')
       if (!secretEquals(authorization, `Bearer ${this.token}`)) return fail(res, 'FORBIDDEN', 'unauthorized', { headers, status: 401 })
       let parsed: unknown
-      try { parsed = await body(req) } catch { return fail(res, 'BAD_REQUEST', 'Invalid bounded JSON request', { headers }) }
+      // Allow 16 MiB on the MCP route so a 10 MiB decoded base64 attachment (~13.33 MiB)
+      // plus JSON-RPC framing fits, while keeping /api/reconciliation/workflow at 2 MiB.
+      try { parsed = await body(req, 16 * 1024 * 1024) } catch { return fail(res, 'BAD_REQUEST', 'Invalid bounded JSON request', { headers }) }
       // Installation-token holders supply labels for attribution and catalog selection.
       const forwarded = callerLabel.safeParse(req.headers['x-tinstar-caller'])
       const actor = forwarded.success ? forwarded.data : 'Tin Star MCP'

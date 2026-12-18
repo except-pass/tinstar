@@ -310,7 +310,7 @@ describe('manual state MCP authorization, durability, correction, expiry, and CL
     // 2. Read CLI receipt back through MCP get_state_receipt.
     const mateClient = await connect('mate-alpha')
     expect((await mateClient.listTools()).tools.map(tool => tool.name)).toEqual([
-      'get_work', 'check_write_access', 'update_work', 'publish_state', 'get_state_receipt',
+      'get_work', 'check_write_access', 'update_work', 'attach_work', 'publish_state', 'get_state_receipt',
     ])
     const mcpReadCli = parse(await mateClient.callTool({ name: 'get_state_receipt', arguments: { event_id: cliReceipt.event_id } }))
     expect(mcpReadCli.receipt).toMatchObject({

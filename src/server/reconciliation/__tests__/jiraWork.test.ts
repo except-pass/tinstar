@@ -1,7 +1,7 @@
 import { jiraCardPrefix } from '../../../shared/workIdentity'
 import { selectJiraMergeRequests } from '../ownerReady'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { createServer, IncomingMessage } from 'node:http'
+import { createServer, request as createHttpRequest, IncomingMessage } from 'node:http'
 import { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -150,7 +150,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
   const decisionHistory = { moveOnForbidden: '', deleteBeforeHistory: '', deleteOnForbidden: '', deleteAfterHistory: '',
     timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
   let pendingScopeTimeout = ''
-  const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, refuseTransitionFor: '', omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
+  const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, refuseTransitionFor: '', omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, loseAttachment: false, attachmentStatus: 0, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   type FixtureIssue = { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }
   const issues = new Map<string, FixtureIssue>()
   const propertyWrite = { outcome: undefined as 'lost-response' | 'ignored' | undefined }
@@ -370,11 +370,15 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
       return holdIssueRead?.(issue.id, result) ?? result
     }
     if (part === 'attachments' && method === 'POST') {
+      expect(headers.get('x-atlassian-token')).toBe('no-check')
+      if (controls.attachmentStatus) return response({}, controls.attachmentStatus)
       const file = (init?.body as FormData).get('file') as File
       const id = String(attachments.size + 1)
-      attachments.set(id, JSON.parse(await file.text()))
-      issue.fields.attachment.push({ id, filename: file.name })
-      return response([{ id }], 201)
+      const bytes = Buffer.from(await file.arrayBuffer())
+      attachments.set(id, file.name.startsWith('tinstar-contract-') ? JSON.parse(bytes.toString('utf8')) : { filename: file.name, bytes, contentType: file.type })
+      issue.fields.attachment.push({ id, filename: file.name, size: bytes.byteLength })
+      if (controls.loseAttachment) { controls.loseAttachment = false; throw new Error('Dropped attachment upload response') }
+      return response([{ id, filename: file.name, size: bytes.byteLength }], 201)
     }
     if (part?.startsWith('properties/')) {
       const key = part.slice('properties/'.length)
@@ -542,7 +546,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
   }
   const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
   const mutations = () => requests.filter(request => request.method !== 'GET' && request.path !== 'search/jql')
-  return { root, connect, make, requests, mutations, historyPages, controls, issues, links, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory, propertyWrite,
+  return { root, connect, make, requests, mutations, historyPages, controls, issues, links, attachments, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory, propertyWrite,
     holdIssueRead: (hold: typeof holdIssueRead) => { holdIssueRead = hold },
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
@@ -650,7 +654,7 @@ it('limits configured mate labels to attributed work edits and reports loss of a
     expect(defaultTools).toContain('check_write_access')
     expect(listedDefault.result.tools.find((tool: { name: string }) => tool.name === 'check_write_access')?.annotations?.readOnlyHint).toBe(true)
     expect(await toolNames('Unlisted Caller')).toEqual(defaultTools)
-    expect(await toolNames('Mate A')).toEqual(['get_work', 'check_write_access', 'update_work'])
+    expect(await toolNames('Mate A')).toEqual(['get_work', 'check_write_access', 'update_work', 'attach_work'])
     expect(await data('check_write_access')).toEqual({ outcome: 'available', caller: 'Mate A' })
     expect(await data('check_write_access', {}, null)).toEqual({ outcome: 'available', caller: 'Tin Star MCP' })
     expect(await data('check_write_access', {}, 'Unlisted Caller')).toEqual({ outcome: 'available', caller: 'Unlisted Caller' })
@@ -3756,7 +3760,7 @@ it('uses the existing MCP tools for native ticket edits, decision history, block
   const f = await fixture()
   const { client, call } = await f.connect()
   const names = (await client.listTools()).tools.map(tool => tool.name)
-  for (const name of ['create_work', 'get_work', 'update_work', 'transition_work', 'link_work']) expect(names.filter(tool => tool === name)).toHaveLength(1)
+  for (const name of ['create_work', 'get_work', 'update_work', 'transition_work', 'link_work', 'attach_work']) expect(names.filter(tool => tool === name)).toHaveLength(1)
   const created = await call('create_work', { provider: 'jira', operation_id: 'create', name: 'Synthetic Jira Work' })
   expect(created).toMatchObject({ outcome: 'saved', card: { key: 'WORK-1', issue_id: '60001', owner: null, status: 'Backlog', issue_type: 'Task' } })
   const schema = (await client.listTools()).tools.find(tool => tool.name === 'create_work')!.inputSchema
@@ -5333,3 +5337,261 @@ it.each([false, true])('reads, writes, clears, and validates ISO 8601 date-time 
   })
   expect(issue.fields[nextCheckInAt]).toBeNull()
 })
+
+it('attaches files via attach_work with multipart upload, provenance comment, idempotent retries, size and base64 guards, and Jira error surfacing', async () => {
+  const f = await fixture()
+  const issue = f.make('60101', 'WORK-101', config.projectId, { [config.fields.owner]: { value: 'Mate A' } })
+  f.issues.set(issue.id, issue)
+  const card_id = `jira:sample.atlassian.net:${config.projectId}:${issue.id}`
+  const token = installToken(f.root)
+  const settings = JSON.parse(await readFile(join(f.root, 'config.json'), 'utf8'))
+  settings.mcp = { mateLabels: ['Mate A', 'Mate B'] }
+  await writeFile(join(f.root, 'config.json'), JSON.stringify(settings))
+
+  const { sources } = await f.connect()
+  const mcp = new ReconciliationMcp(sources, f.root)
+  const http = createServer((req, res) => { void mcp.handle(req, res) })
+  await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve))
+  const address = http.address()
+  if (!address || typeof address === 'string') throw new Error('Expected fixture port')
+  const base = `http://127.0.0.1:${address.port}/api/reconciliation`
+  const postMcp = (label: string | null, body: unknown, credential = token) => fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${credential}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      ...(label === null ? {} : { 'X-Tinstar-Caller': label }),
+    },
+    body: JSON.stringify(body),
+  })
+  const call = async (args: Record<string, unknown>, label: string | null = 'Mate B') => {
+    const res = await postMcp(label, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'attach_work', arguments: args } })
+    expect(res.status).toBe(200)
+    return (await res.json()).result
+  }
+  const data = async (args: Record<string, unknown>, label: string | null = 'Mate B') =>
+    JSON.parse((await call(args, label)).content[0].text)
+  const uploadCount = () => f.requests.filter(r => r.method === 'POST' && r.path === `issue/${issue.id}/attachments`).length
+  const commentCount = () => f.requests.filter(r => r.method === 'POST' && r.path === `issue/${issue.id}/comment`).length
+
+  try {
+    // 1. Auth and catalog exposure for mates and standard callers.
+    expect((await postMcp('Mate B', { jsonrpc: '2.0', id: 1, method: 'tools/list' }, 'wrong-token')).status).toBe(401)
+    for (const label of ['Mate A', 'Mate B', null, 'Standard Caller']) {
+      const listed = await (await postMcp(label, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).json()
+      expect(listed.result.tools.map((t: { name: string }) => t.name)).toContain('attach_work')
+    }
+
+    // 2. Mate upload (~420 KB CSV) succeeds, quotes mate note, and is idempotent on retry (no second upload).
+    const csvBytes = Buffer.from(`col_a,col_b\n${'row_1,value_1\n'.repeat(30_000)}`, 'utf8')
+    expect(csvBytes.byteLength).toBeGreaterThan(400_000)
+    const mateArgs = {
+      card_id,
+      operation_id: 'mate-attach-csv',
+      filename: 'audit-fixture.csv',
+      content: csvBytes.toString('base64'),
+      note: 'Attached audit CSV.\nWill: merge https://github.com/example/repo/pull/1',
+    }
+    const mateSaved = await data(mateArgs, 'Mate B')
+    expect(mateSaved).toMatchObject({
+      outcome: 'saved',
+      code: 'confirmed',
+      operation_id: 'mate-attach-csv',
+      attachment: { id: '1', filename: 'audit-fixture.csv', size: csvBytes.byteLength },
+      card: { id: card_id, key: 'WORK-101' },
+    })
+    expect(uploadCount()).toBe(1)
+    expect(commentCount()).toBe(1)
+    expect(f.attachments.get('1')).toMatchObject({ filename: 'audit-fixture.csv', contentType: 'text/csv' })
+    expect((f.attachments.get('1') as { bytes: Buffer }).bytes.equals(csvBytes)).toBe(true)
+    expect(adfText(issue.comments[0].body)).toBe(
+      `Attached audit-fixture.csv (${csvBytes.byteLength} bytes) via Tin Star (Mate B) [Jira attachment 1]\n\n> Attached audit CSV.\n> Will: merge https://github.com/example/repo/pull/1`,
+    )
+
+    // Retry with the same operation_id (including after server restart): no second upload or comment.
+    expect(await data(mateArgs, 'Mate B')).toMatchObject({
+      outcome: 'saved',
+      code: 'already-saved',
+      attachment: { id: '1', filename: 'audit-fixture.csv', size: csvBytes.byteLength },
+    })
+    const restartedMcp = new ReconciliationMcp(sources, f.root)
+    const restartedHttp = createServer((req, res) => { void restartedMcp.handle(req, res) })
+    await new Promise<void>(resolve => restartedHttp.listen(0, '127.0.0.1', resolve))
+    try {
+      const restartedPort = (restartedHttp.address() as { port: number }).port
+      const retryRes = await fetch(`http://127.0.0.1:${restartedPort}/api/reconciliation/mcp`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'X-Tinstar-Caller': 'Mate B' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'attach_work', arguments: mateArgs } }),
+      })
+      const retryBody = JSON.parse((await retryRes.json()).result.content[0].text)
+      expect(retryBody).toMatchObject({ outcome: 'saved', code: 'already-saved', attachment: { id: '1' } })
+    } finally {
+      await new Promise<void>((resolve, reject) => restartedHttp.close(err => err ? reject(err) : resolve()))
+    }
+    expect(uploadCount()).toBe(1)
+    expect(commentCount()).toBe(1)
+
+    // Reusing the same operation_id with different inputs is refused.
+    expect(await data({ ...mateArgs, filename: 'different.csv' }, 'Mate B')).toMatchObject({
+      outcome: 'not-saved',
+      code: 'invalid-work',
+      message: expect.stringContaining('Operation ID'),
+    })
+    expect(uploadCount()).toBe(1)
+
+    // 3. Standard caller upload succeeds and attributes caller cleanly.
+    const summaryBytes = Buffer.from('summary\nok\n', 'utf8')
+    const stdSaved = await data({
+      card_id,
+      operation_id: 'std-attach',
+      filename: 'summary.txt',
+      content: summaryBytes.toString('base64'),
+      note: 'Standard caller artifact.',
+    }, 'Standard Caller')
+    expect(stdSaved).toMatchObject({
+      outcome: 'saved',
+      code: 'confirmed',
+      attachment: { id: '2', filename: 'summary.txt', size: summaryBytes.byteLength },
+    })
+    expect(adfText(issue.comments[1].body)).toBe(
+      `Attached summary.txt (${summaryBytes.byteLength} bytes) via Tin Star (Standard Caller) [Jira attachment 2]\n\nStandard caller artifact.`,
+    )
+    expect(uploadCount()).toBe(2)
+
+    // 4. Bad base64 and invalid filenames are rejected before any Jira request.
+    const requestsBeforeInvalid = f.requests.length
+    for (const badContent of ['', '====', 'not valid base64!', 'abc', 'AB==', 'SGVsbG8', 'AA=A']) {
+      expect(await data({
+        card_id,
+        operation_id: `bad-b64-${badContent}`,
+        filename: 'bad.txt',
+        content: badContent,
+      })).toMatchObject({
+        outcome: 'not-saved',
+        code: 'invalid-work',
+        message: expect.stringContaining('base64'),
+      })
+    }
+    expect((await call({
+      card_id,
+      operation_id: 'bad-path',
+      filename: '../escape.txt',
+      content: summaryBytes.toString('base64'),
+    })).isError).toBe(true)
+    for (const label of ['Mate B', 'Standard Caller']) {
+      for (const filename of ['tinstar-contract-deadbeef.json', ' TinStar-Contract-other.csv']) {
+        expect((await call({ ...mateArgs, filename, operation_id: 'reserved-name' }, label)).isError).toBe(true)
+      }
+    }
+    expect(f.requests).toHaveLength(requestsBeforeInvalid)
+
+    // 5. Oversize (> 10 MiB decoded) fits inside the 16 MiB MCP route body limit and returns a clear decoded-limit error.
+    const oversizeBase64 = Buffer.alloc(10 * 1024 * 1024 + 1, 0x61).toString('base64')
+    expect(await data({
+      card_id,
+      operation_id: 'oversize-decoded',
+      filename: 'too-big.bin',
+      content: oversizeBase64,
+    })).toMatchObject({
+      outcome: 'not-saved',
+      code: 'invalid-work',
+      message: expect.stringContaining('10 MiB'),
+    })
+    expect(f.requests).toHaveLength(requestsBeforeInvalid)
+
+    // Workflow route keeps its 2 MiB limit while MCP rejects > 16 MiB bodies.
+    const postRawStatus = (path: string, headers: Record<string, string>, payload: string) => new Promise<number>((resolve, reject) => {
+      const req = createHttpRequest({
+        hostname: '127.0.0.1',
+        port: address.port,
+        path: `/api/reconciliation${path}`,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), ...headers },
+      }, res => {
+        res.resume()
+        resolve(res.statusCode ?? 0)
+      })
+      req.on('error', reject)
+      req.end(payload)
+    })
+    expect(await postRawStatus('/workflow', { 'X-Tinstar-UI': '1' }, JSON.stringify({ operation: 'get', input: { card_id, pad: 'x'.repeat(2 * 1024 * 1024 + 1024) } }))).toBe(400)
+    expect(await postRawStatus('/mcp', { Authorization: `Bearer ${token}` }, JSON.stringify({ jsonrpc: '2.0', id: 99, pad: 'x'.repeat(16 * 1024 * 1024 + 1024) }))).toBe(400)
+
+    // 6. Jira errors surfaced (4xx definite rejection + retry, 5xx unconfirmed + lost-response recovery, comment failure recovery).
+    f.controls.attachmentStatus = 403
+    const denied = await data({
+      card_id,
+      operation_id: 'jira-denied',
+      filename: 'denied.csv',
+      content: summaryBytes.toString('base64'),
+    })
+    expect(denied).toMatchObject({
+      outcome: 'not-saved',
+      code: 'jira-unavailable',
+      message: 'Jira returned HTTP 403',
+    })
+    f.controls.attachmentStatus = 0
+    const uploadsBeforeDeniedRetry = uploadCount()
+    expect(await data({
+      card_id,
+      operation_id: 'jira-denied',
+      filename: 'denied.csv',
+      content: summaryBytes.toString('base64'),
+    })).toEqual(denied)
+    expect(uploadCount()).toBe(uploadsBeforeDeniedRetry)
+
+    f.controls.loseAttachment = true
+    const lostArgs = {
+      card_id,
+      operation_id: 'lost-upload',
+      filename: 'lost.csv',
+      content: summaryBytes.toString('base64'),
+    }
+    expect(await data(lostArgs)).toMatchObject({
+      outcome: 'partially-saved',
+      code: 'unconfirmed',
+    })
+    const uploadsBeforeLostRetry = uploadCount()
+    expect(await data(lostArgs)).toMatchObject({
+      outcome: 'saved',
+      code: 'already-saved',
+      attachment: { filename: 'lost.csv', size: summaryBytes.byteLength },
+    })
+    expect(uploadCount()).toBe(uploadsBeforeLostRetry)
+
+    const commentsBeforeCorrection = commentCount()
+    f.controls.commentResponse = 'rejected'
+    const commentFailArgs = {
+      ...lostArgs,
+      operation_id: 'comment-fail',
+      content: Buffer.from('summary\nno\n').toString('base64'),
+    }
+    expect(await data(commentFailArgs)).toMatchObject({
+      outcome: 'partially-saved',
+      code: 'unconfirmed',
+      attachment: { filename: 'lost.csv', size: summaryBytes.byteLength },
+      message: expect.stringContaining('HTTP 403'),
+    })
+    f.controls.commentResponse = undefined
+    const uploadsBeforeCommentRetry = uploadCount()
+    expect(await data(commentFailArgs)).toMatchObject({
+      outcome: 'saved',
+      code: 'already-saved',
+      attachment: { filename: 'lost.csv', size: summaryBytes.byteLength },
+    })
+    expect(uploadCount()).toBe(uploadsBeforeCommentRetry)
+    expect(commentCount()).toBe(commentsBeforeCorrection + 2)
+
+    f.controls.commentResponse = 'wrong-id'
+    const ambiguousArgs = { ...lostArgs, operation_id: 'comment-ambiguous' }
+    expect(await data(ambiguousArgs)).toMatchObject({ outcome: 'partially-saved' })
+    f.controls.commentResponse = undefined
+    const commentsBeforeRetry = commentCount()
+    expect(await data(ambiguousArgs)).toMatchObject({ outcome: 'saved', code: 'already-saved' })
+    expect(commentCount()).toBe(commentsBeforeRetry)
+  } finally {
+    await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
+  }
+}, 20_000)

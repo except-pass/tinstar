@@ -75,6 +75,7 @@ from a fresh `search_work` result.
 | `update_work` | Use `kind: "jira_edit"` and the ticket ID. Edit `name`, `description`, `owner`, or `assignee`. Assignee must match the exact display name of one active, assignable Jira account. MCP readback exposes the display name and omits the account ID. Use `null` to clear description or Owner where allowed. Send `add_questions` with `id`, `question` and optional `options` and `recommendation`, or `answers` with `id` and `answer`. Set `blocker` with `type`, `target` and `unblocks_when`, clear it with `null`, or add a Jira comment with `note`. |
 | `transition_work` | Supply `verb` and give `to` for verbs with several destinations. Block requires `blocker: {type, target, unblocks_when}` with type Actor or Event and `next_check_in` (`YYYY-MM-DD`, or an ISO 8601 date-time with offset when `fields.nextCheckInAt` is configured). Supply `evidence` and `reason` where relevant. Use `disposition` only for Park, Cancel, and Stop and Requeue. Entry into Verify in Prod requires identical `required_revision` and `live_revision`. The [transition rules](../../src/server/reconciliation/jiraWorkRules.ts) define allowed routes and required evidence, reasons and dispositions. |
 | `link_work` | Set `action: "add"` with `target_key`, native link type `type`, and `direction` as displayed on this ticket. Set `action: "remove"` with the native `link_id`. |
+| `attach_work` | [Attach a file to a Jira Task or Epic](#attach-a-file-to-jira) and record a provenance comment. |
 
 In each Jira search record, `records[].card.source` contains the qualified Jira
 `id`, browser `url` and Jira update timestamp in `last_edited_time`. The
@@ -109,6 +110,22 @@ Require fresh, complete `coverage.intentions` before pickup. The verdict
 includes the configured work sources. An unread Jira result page or incomplete
 issue record can prevent complete coverage. Card-level Decision verification
 warnings leave complete, fresh Jira census coverage intact.
+
+### Attach a file to Jira
+
+Call `attach_work` with `card_id`, `operation_id`, a plain `filename` without a
+path, and the nonempty file bytes encoded as standard base64 in `content`
+(up to 10 MiB decoded). Tin Star reserves filenames beginning with
+`tinstar-contract-` in any letter case for approved implementation handoffs.
+
+Tin Star returns the Jira attachment ID, filename and byte size in `attachment`.
+It posts those details and the caller label in a Jira comment, followed by
+the optional `note`.
+
+If the result is `partially-saved`, the file may already be on the ticket.
+Check Jira and retry with the same caller, operation ID and inputs. Tin Star
+checks for the dispatched upload without sending the file again and can
+finish posting the comment. A new operation ID can create a second copy.
 
 ### Start work in Jira
 
