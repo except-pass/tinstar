@@ -46,7 +46,16 @@ export interface DecisionToolReceiptState {
     remaining_open_questions?: string[]
   }
 }
-interface Receipt { input: string; cardId?: string; handoff?: HandoffReceiptState; review?: ReviewReceiptState; jiraWork?: { dispatched: boolean; staged?: boolean; destination?: string; history?: { total: number; last: string | null }; outcome?: JiraWorkOutcome }; decisionTool?: DecisionToolReceiptState; clawsonMerge?: { plan: ClawsonMergePlan; stagedCardId?: string } }
+export interface AttachmentReceiptState {
+  signature: string
+  dispatched?: boolean
+  baseline_attachment_ids?: string[]
+  attachment?: { id: string; filename: string; size: number }
+  comment_posted?: boolean
+  rejected?: { outcome: 'not-saved'; code: 'jira-unavailable'; operation_id: string; card_id: string; message: string }
+  outcome?: { attachment: { id: string; filename: string; size: number } }
+}
+interface Receipt { input: string; cardId?: string; handoff?: HandoffReceiptState; review?: ReviewReceiptState; jiraWork?: { dispatched: boolean; staged?: boolean; destination?: string; history?: { total: number; last: string | null }; outcome?: JiraWorkOutcome }; decisionTool?: DecisionToolReceiptState; jiraAttachment?: AttachmentReceiptState; clawsonMerge?: { plan: ClawsonMergePlan; stagedCardId?: string } }
 const writers = new Map<string, Promise<unknown>>()
 
 /** Creation latches and handoff reconciliation state share this receipt store.
@@ -92,6 +101,9 @@ export class CreationReceipts {
   }
   putDecisionTool(key: string, kind: 'answer_decision' | 'return_to_mate', decisionTool: DecisionToolReceiptState) {
     return this.change(values => { values[key] = { input: kind, decisionTool } })
+  }
+  putJiraAttachment(key: string, jiraAttachment: AttachmentReceiptState) {
+    return this.change(values => { values[key] = { input: 'attach_work', jiraAttachment } })
   }
   putClawsonMerge(key: string, input: string, plan: ClawsonMergePlan, stagedCardId?: string) {
     return this.change(values => {

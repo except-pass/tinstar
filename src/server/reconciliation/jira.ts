@@ -175,10 +175,18 @@ export class JiraClient {
     }
     return sections
   }
-  protected async uploadContract(issueId: string, sections: Array<{ type: string; text: string }>) {
+  protected async uploadAttachment(issueId: string, filename: string, content: Uint8Array, contentType = 'application/octet-stream') {
     const form = new FormData()
-    form.append('file', new Blob([JSON.stringify({ schema: 'tinstar.contract-sections.v1', sections })], { type: 'application/json' }), `tinstar-contract-${randomUUID()}.json`)
-    const response = await this.response(`issue/${issueId}/attachments`, { method: 'POST', headers: { 'X-Atlassian-Token': 'no-check' }, body: form })
+    form.append('file', new Blob([new Uint8Array(content)], { type: contentType }), filename)
+    return this.response(`issue/${issueId}/attachments`, { method: 'POST', headers: { 'X-Atlassian-Token': 'no-check' }, body: form })
+  }
+  protected async uploadContract(issueId: string, sections: Array<{ type: string; text: string }>) {
+    const response = await this.uploadAttachment(
+      issueId,
+      `tinstar-contract-${randomUUID()}.json`,
+      Buffer.from(JSON.stringify({ schema: 'tinstar.contract-sections.v1', sections })),
+      'application/json',
+    )
     await response.body?.cancel()
   }
   protected async json(response: Response): Promise<Record<string, any>> {
