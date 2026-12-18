@@ -637,19 +637,23 @@ it('limits configured mate labels to attributed work edits and reports loss of a
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...message }),
   })
   const message = (name: string, args: object = {}) => ({ method: 'tools/call', params: { name, arguments: args } })
-  const call = async (name: string, args?: object, label = 'Mate A') => (await (await request(label, message(name, args))).json()).result
+  const call = async (name: string, args?: object, label: string | null = 'Mate A') => (await (await request(label, message(name, args))).json()).result
   const data = async (...args: Parameters<typeof call>) => JSON.parse((await call(...args)).content[0].text)
   try {
     const toolNames = async (label: string | null) => {
       const listed = await (await request(label, { method: 'tools/list' })).json()
       return listed.result.tools.map((tool: { name: string }) => tool.name)
     }
-    const defaultTools = await toolNames(null)
+    const listedDefault = await (await request(null, { method: 'tools/list' })).json()
+    const defaultTools = listedDefault.result.tools.map((tool: { name: string }) => tool.name)
     expect(defaultTools).toContain('transition_work')
-    expect(defaultTools).not.toContain('check_write_access')
+    expect(defaultTools).toContain('check_write_access')
+    expect(listedDefault.result.tools.find((tool: { name: string }) => tool.name === 'check_write_access')?.annotations?.readOnlyHint).toBe(true)
     expect(await toolNames('Unlisted Caller')).toEqual(defaultTools)
     expect(await toolNames('Mate A')).toEqual(['get_work', 'check_write_access', 'update_work'])
     expect(await data('check_write_access')).toEqual({ outcome: 'available', caller: 'Mate A' })
+    expect(await data('check_write_access', {}, null)).toEqual({ outcome: 'available', caller: 'Tin Star MCP' })
+    expect(await data('check_write_access', {}, 'Unlisted Caller')).toEqual({ outcome: 'available', caller: 'Unlisted Caller' })
     const update = { ...card, kind: 'jira_edit', operation_id: 'fixture-mate-edit',
       note: 'Synthetic findings.\nWill: merge https://github.com/example/repo/pull/1', blocker: typedWait.blocker,
       add_questions: [{ id: 'D1', question: 'Which test option should we use?' }],
@@ -754,14 +758,18 @@ it('limits configured mate labels to attributed work edits and reports loss of a
     const writesBeforeAccessChecks = writes()
     f.access.missing = 'EDIT_ISSUES'
     expect(await data('check_write_access')).toEqual({ outcome: 'denied', code: 'jira-project-permissions', missing: ['EDIT_ISSUES'], caller: 'Mate A' })
+    expect(await data('check_write_access', {}, 'Unlisted Caller')).toEqual({ outcome: 'denied', code: 'jira-project-permissions', missing: ['EDIT_ISSUES'], caller: 'Unlisted Caller' })
     f.access.missing = 'TRANSITION_ISSUES'
     expect(await data('check_write_access')).toMatchObject({ outcome: 'denied', missing: ['TRANSITION_ISSUES'] })
     f.search.deniedRead = 'mypermissions'
     expect(await data('check_write_access')).toEqual({ outcome: 'denied', code: 'jira-http-auth', caller: 'Mate A' })
+    expect(await data('check_write_access', {}, 'Unlisted Caller')).toEqual({ outcome: 'denied', code: 'jira-http-auth', caller: 'Unlisted Caller' })
     expect((await request('Mate A', message('check_write_access'), 'invalid-token')).status).toBe(401)
+    expect((await request('Unlisted Caller', message('check_write_access'), 'invalid-token')).status).toBe(401)
     f.search.deniedRead = ''
     f.access.missing = ''
     expect(await data('check_write_access', {}, 'Mate B')).toEqual({ outcome: 'available', caller: 'Mate B' })
+    expect(await data('check_write_access', {}, 'Unlisted Caller')).toEqual({ outcome: 'available', caller: 'Unlisted Caller' })
     expect(writes()).toBe(writesBeforeAccessChecks)
 
     const checkIn = { ...card, kind: 'jira_edit', operation_id: 'set-check-in', next_check_in: '2099-01-04' }

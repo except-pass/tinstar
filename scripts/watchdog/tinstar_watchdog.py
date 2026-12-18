@@ -1089,10 +1089,8 @@ def check_mate_connectivity(
                 recoverable=True,
             ))
 
-    # Shared-access Jira write check via `check_write_access` (single call per shared MCP model).
-    write_probe_caller = cfg.get("jira_write_caller")
-    if write_probe_caller and cfg.get("mcp_url"):
-        write_caller = str(write_probe_caller)
+    write_caller = str(cfg.get("jira_write_caller") or "").strip()
+    if write_caller and cfg.get("mcp_url"):
         try:
             token = _read_mcp_token(cfg, token_fn=token_fn)
         except PassBudgetExhausted:
@@ -1147,6 +1145,8 @@ def check_mate_connectivity(
                         check=check,
                         evidence=f"code={res.get('code')}",
                     ))
+        except PassBudgetExhausted:
+            results.append(finding("jira_access:shared", "unknown", "Shared Jira write probe skipped: pass budget exhausted", check=check))
         except Exception as exc:
             results.append(finding("jira_access:shared", "unknown", f"Jira write probe transport error ({type(exc).__name__})", check=check))
 

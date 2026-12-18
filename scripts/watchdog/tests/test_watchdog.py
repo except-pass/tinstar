@@ -332,6 +332,52 @@ class MateAndSharedWriteAccessTests(unittest.TestCase):
         self.assertEqual(set(state["incidents"]), {mate_key, check + ":sources_api"})
         self.assertIn(("jira_access:shared", "ok"), {(f["key"], f["status"]) for f in result["findings"]})
 
+    def test_blank_write_caller_skips_shared_probe(self):
+        cfg = {"sources_url": "fixture", "mcp_url": "fixture", "jira_write_caller": "   "}
+        with patch.object(wd, "_read_mcp_token") as token:
+            results = wd.check_mate_connectivity(
+                cfg, 1_796_084_000.0, http_fn=lambda *a, **k: (200, {"ok": True, "data": {"fleet": []}}),
+            )
+        token.assert_not_called()
+        self.assertNotIn("jira_access:shared", [f["key"] for f in results])
+
+    def test_default_shared_write_access_recovers_and_closes_incident(self):
+        now = 1_796_084_000.0
+        check = "mate_connectivity"
+        cfg = {
+            "persistence_seconds": 0,
+            "alert": {"command": ["page"], "fallback_command": ["fallback"]},
+            "checks": {
+                check: {
+                    "sources_url": "fixture",
+                    "expected_mates": [],
+                    "mcp_url": "fixture",
+                    "jira_write_caller": "  mate-a  ",
+                }
+            },
+        }
+        state: dict = {}
+        outcome = {"outcome": "denied", "code": "jira-project-permissions", "missing": ["EDIT_ISSUES"], "caller": "mate-a"}
+
+        def fake_http(url, **kwargs):
+            return 200, {"ok": True, "data": {"fleet": []}}
+
+        def fake_mcp(url, token, method, arguments, *, caller=None, timeout=20.0):
+            self.assertEqual((method, caller), ("check_write_access", "mate-a"))
+            return 200, dict(outcome)
+
+        with patch.object(wd, "run_cmd", return_value=(0, "", "")) as command:
+            first = wd.evaluate_once(cfg, state, now, http_fn=fake_http, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
+            self.assertIn(("jira_access:shared", "fail"), {(f["key"], f["status"]) for f in first["findings"]})
+            self.assertEqual(set(state["incidents"]), {"jira_access:shared"})
+            self.assertEqual([a["key"] for a in first["alerts_sent"]], ["jira_access:shared"])
+            command.assert_called_once()
+
+            outcome = {"outcome": "available", "caller": "mate-a"}
+            second = wd.evaluate_once(cfg, state, now + 300, http_fn=fake_http, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
+            self.assertIn(("jira_access:shared", "ok"), {(f["key"], f["status"]) for f in second["findings"]})
+            self.assertEqual(state["incidents"], {})
+
 
 class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
     def test_home_routes_use_worker_then_owner_and_retry_only_unsaved_findings(self):

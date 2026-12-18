@@ -78,7 +78,11 @@ Refresh the client's tool catalog for `check_write_access`, which replaces
 `check_jira_write_access`.
 
 The shared installation token grants access to the standard MCP catalog. A
-request with a missing or unlisted `X-Tinstar-Caller` label receives that catalog.
+request with a missing or unlisted `X-Tinstar-Caller` label receives that catalog,
+which also exposes read-only `check_write_access` whenever Jira work is
+configured (echoing the supplied `X-Tinstar-Caller` label, or `Tin Star MCP`
+when omitted). The watchdog checks only shared access. Each mate must call
+`check_write_access` through its own MCP client to verify that client's access.
 Share the token only with clients trusted to use the standard catalog.
 
 A configured mate label selects the mate policy so clients can attribute work
