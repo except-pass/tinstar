@@ -70,7 +70,14 @@ const externalBlocker = z.object({
   unblocks_when: multiline,
 }).strict()
 export type JiraExternalBlocker = z.infer<typeof externalBlocker>
-export const jiraWaitSchema = z.object({ blocker: externalBlocker, next_check_in: z.string().date() }).strict()
+export const jiraCheckInDateSchema = z.string().date()
+const jiraCheckInDateTimeSchema = z.string().datetime({ offset: true }).refine(
+  value => Number.isFinite(Date.parse(value)),
+  'Invalid ISO 8601 date-time with offset',
+)
+export const jiraCheckInSchema = z.union([jiraCheckInDateSchema, jiraCheckInDateTimeSchema])
+export const jiraWaitSchema = z.object({ blocker: externalBlocker, next_check_in: jiraCheckInSchema }).strict()
+export const jiraWaitDateOnlySchema = z.object({ blocker: externalBlocker, next_check_in: jiraCheckInDateSchema }).strict()
 export type JiraWait = z.infer<typeof jiraWaitSchema>
 
 export const jiraCreateSchema = z.object({
@@ -85,13 +92,13 @@ export const jiraEditSchema = z.object({
   answers: z.array(z.object({ id: decisionId, answer: multiline }).strict()).min(1).optional(),
   blocker: externalBlocker.nullable().optional(), next_check_in: jiraWaitSchema.shape.next_check_in.optional(), note: multiline.optional(),
 }).strict()
+export const jiraEditDateOnlySchema = jiraEditSchema.extend({ next_check_in: jiraCheckInDateSchema.optional() }).strict()
 const transitionArguments = z.object({
   card_id: jiraWorkIdSchema, operation_id: operation, verb: z.enum(jiraVerbs),
   reason: multiline.optional(), evidence: multiline.optional(),
 })
 const revisions = { required_revision: singleLine.optional(), live_revision: singleLine.optional() }
-export const jiraTransitionSchema = z.union([
-  transitionArguments.extend({ verb: z.literal('Block'), ...jiraWaitSchema.shape }).strict(),
+const transitionTail = [
   transitionArguments.extend({ verb: z.literal('Deployed'), ...revisions }).strict(),
   transitionArguments.extend({ verb: z.enum(interruptVerbs), to: z.literal('Verify in Prod'), ...revisions }).strict(),
   transitionArguments.extend({ verb: z.literal('Answer Decision'), to: z.enum(decisionExits) }).strict(),
@@ -101,6 +108,14 @@ export const jiraTransitionSchema = z.union([
   transitionArguments.extend({ verb: z.enum(jiraVerbs).exclude(['Block', 'Deployed', ...interruptVerbs, ...dispositionVerbs, ...recoveryVerbs]) }).strict(
     'Revision arguments are only accepted for Deployed or an interrupt exit into Verify in Prod',
   ),
+] as const
+export const jiraTransitionSchema = z.union([
+  transitionArguments.extend({ verb: z.literal('Block'), ...jiraWaitSchema.shape }).strict(),
+  ...transitionTail,
+])
+export const jiraTransitionDateOnlySchema = z.union([
+  transitionArguments.extend({ verb: z.literal('Block'), ...jiraWaitDateOnlySchema.shape }).strict(),
+  ...transitionTail,
 ])
 export const jiraLinkSchema = z.object({
   card_id: jiraWorkIdSchema, operation_id: operation, action: z.enum(['add', 'remove']),

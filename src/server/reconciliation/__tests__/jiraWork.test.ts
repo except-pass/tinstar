@@ -125,10 +125,10 @@ it('reads one Jira Event wait and keeps its revision across unrelated and cosmet
   await expect(jira.eventWait(card)).rejects.toThrow('Jira HTTP 404')
 })
 
-async function fixture(projectId = config.projectId, withNotion = false, url = config.url) {
+async function fixture(projectId = config.projectId, withNotion = false, url = config.url, extraFields: Partial<JiraWorkConfig['fields']> = {}) {
   const root = await mkdtemp(join(tmpdir(), 'jira-work-mcp-'))
   roots.push(root)
-  const { token: _token, ...settings } = { ...config, url }
+  const { token: _token, ...settings } = { ...config, url, fields: { ...config.fields, ...extraFields } }
   const notion = { token: 'fixture-notion-token', dataSourceId: 'a'.repeat(32) }
   const notionCard = { id: 'b'.repeat(32), url: `https://www.notion.so/${'b'.repeat(32)}`, object: 'page', archived: false, last_edited_time: '2026-01-01T12:00:00Z',
     properties: {
@@ -178,7 +178,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
   const make = (id: string, key: string, project: string, fields: Record<string, any> = {}): FixtureIssue => ({
     id, key, fields: { summary: 'Fixture', status: { name: 'Backlog' }, updated: '2026-01-01T12:00:00Z',
       issuetype: { id: config.issueTypes.Task } as { id: string; name?: string }, description: null, attachment: [], duedate: null, project: { id: project }, assignee: null,
-      ...Object.fromEntries(Object.values(config.fields).map(field => [field, null])), ...fields },
+      ...Object.fromEntries(Object.values(settings.fields).map(field => [field, null])), ...fields },
     properties: Object.create(null) as Record<string, unknown>, comments: [] as any[],
   })
   issues.set('70001', make('70001', 'OTHER-1', '10002'))
@@ -5157,4 +5157,167 @@ it('attaches a native First Mate worker on In Progress and Decision without fals
     message: expect.stringContaining('Start is unavailable from To Do'),
   })
   expect(f.mutations()).toHaveLength(beforeTodo)
+})
+
+it('validates optional fields.nextCheckInAt configuration and preserves unconfigured check-in behavior', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'jira-work-checkin-cfg-'))
+  roots.push(root)
+  const duplicate = { ...config, fields: { ...config.fields, nextCheckInAt: config.fields.owner } }
+  await writeFile(join(root, 'config.json'), JSON.stringify({ reconciliation: { jira: duplicate } }))
+  expect(loadReconciliationConfig(root).jiraWork).toBeUndefined()
+
+  const configured = { ...config, fields: { ...config.fields, nextCheckInAt: 'customfield_10000' } }
+  await writeFile(join(root, 'config.json'), JSON.stringify({ reconciliation: { jira: configured } }))
+  expect(loadReconciliationConfig(root).jiraWork?.fields.nextCheckInAt).toBe('customfield_10000')
+
+  const f = await fixture()
+  const { call } = await f.connect()
+  const { card } = await call('create_work', { provider: 'jira', operation_id: 'create-unconfigured', name: 'Unconfigured check-in', owner: 'Avery' })
+  expect(card).not.toHaveProperty('next_check_in_at')
+  expect(card).not.toHaveProperty('next_check_in')
+  const issue = f.issues.get(card.issue_id)!
+  issue.fields.status = { name: 'Waiting For' }
+  const writesBefore = f.mutations().length
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id: card.id, operation_id: 'reject-ts-unconfigured',
+    next_check_in: '2099-01-04T15:00:00Z',
+  })).toMatchObject({ outcome: 'not-saved', code: 'invalid-work', message: expect.stringContaining('fields.nextCheckInAt') })
+  issue.fields.status = { name: 'In Progress' }
+  expect(await call('transition_work', {
+    card_id: card.id, operation_id: 'reject-block-ts-unconfigured', verb: 'Block',
+    blocker: typedWait.blocker, next_check_in: '2099-01-04T15:00:00Z',
+  })).toMatchObject({ outcome: 'not-saved', code: 'invalid-work', message: expect.stringContaining('fields.nextCheckInAt') })
+  expect(f.mutations()).toHaveLength(writesBefore)
+})
+
+it('reads, writes, clears, and validates ISO 8601 date-time check-ins when fields.nextCheckInAt is configured', async () => {
+  const nextCheckInAt = 'customfield_10000'
+  const f = await fixture(config.projectId, false, config.url, { nextCheckInAt })
+  const { client, call, sources } = await f.connect()
+  const { tools } = await client.listTools()
+  const ajv = addFormats(new Ajv({ strict: false }))
+  const validateUpdate = ajv.compile(tools.find(tool => tool.name === 'update_work')!.inputSchema)
+  const validateTransition = ajv.compile(tools.find(tool => tool.name === 'transition_work')!.inputSchema)
+  const cardIdFormat = `jira:${new URL(config.url).hostname}:${config.projectId}:60001`
+  expect(validateUpdate({ kind: 'jira_edit', card_id: cardIdFormat, operation_id: 's1', next_check_in: '2099-01-04T19:14:00Z' })).toBe(true)
+  expect(validateUpdate({ kind: 'jira_edit', card_id: cardIdFormat, operation_id: 's2', next_check_in: '2099-01-04T14:14:00-05:00' })).toBe(true)
+  expect(validateUpdate({ kind: 'jira_edit', card_id: cardIdFormat, operation_id: 's3', next_check_in: '2099-01-04' })).toBe(true)
+  expect(validateUpdate({ kind: 'jira_edit', card_id: cardIdFormat, operation_id: 's4', next_check_in: '2099-01-04T14:14:00' })).toBe(false)
+  expect(validateTransition({ card_id: cardIdFormat, operation_id: 's5', verb: 'Block', blocker: typedWait.blocker, next_check_in: '2099-01-04T19:14:00Z' })).toBe(true)
+
+  const { card } = await call('create_work', { provider: 'jira', operation_id: 'create-dt', name: 'Timed check-in', owner: 'Firstmate' })
+  const issue = f.issues.get(card.issue_id)!
+  issue.fields.status = { name: 'In Progress' }
+
+  // Block with an ISO 8601 date-time whose UTC date (Jan 5 03:30Z) is Jan 4 22:30 in America/New_York.
+  const blocked = await call('transition_work', {
+    card_id: card.id, operation_id: 'block-dt', verb: 'Block',
+    blocker: typedWait.blocker, next_check_in: '2099-01-05T03:30:00Z',
+  })
+  expect(blocked).toMatchObject({
+    outcome: 'saved',
+    card: {
+      status: 'Waiting For',
+      due_date: '2099-01-04',
+      next_check_in_at: '2099-01-05T03:30:00.000+0000',
+      next_check_in: '2099-01-05T03:30:00.000Z',
+    },
+  })
+  expect(issue.fields.duedate).toBe('2099-01-04')
+  expect(issue.fields[nextCheckInAt]).toBe('2099-01-05T03:30:00.000+0000')
+
+  // Reject past moment even on today's calendar date.
+  const pastMoment = new Date(Date.now() - 60_000).toISOString()
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id: card.id, operation_id: 'past-moment', next_check_in: pastMoment,
+  })).toMatchObject({ outcome: 'not-saved', code: 'invalid-work', message: expect.stringContaining('future') })
+
+  // Update via update_work with an offset timestamp (-05:00) and verify readback + search_work + checkInWatchdog.
+  const edited = await call('update_work', {
+    kind: 'jira_edit', card_id: card.id, operation_id: 'edit-dt', next_check_in: '2099-01-04T14:14:00-05:00',
+  })
+  expect(edited).toMatchObject({
+    outcome: 'saved',
+    card: {
+      due_date: '2099-01-04',
+      next_check_in_at: '2099-01-04T19:14:00.000+0000',
+      next_check_in: '2099-01-04T19:14:00.000Z',
+    },
+  })
+  expect(await call('get_work', { card_id: card.id, details: false })).toMatchObject({
+    outcome: 'available',
+    card: {
+      due_date: '2099-01-04',
+      next_check_in_at: '2099-01-04T19:14:00.000+0000',
+      next_check_in: '2099-01-04T19:14:00.000Z',
+    },
+  })
+
+  const searchTimed = await call('search_work', { owner: 'Firstmate', statuses: ['Waiting For'], refresh: true })
+  expect(searchTimed.records[0].card).toMatchObject({
+    checkpoint: { at: '2099-01-04T19:14:00.000+0000', state: 'upcoming' },
+    source: { properties: { 'Next check-in': { id: nextCheckInAt, value: { start: '2099-01-04T19:14:00.000+0000' } } } },
+  })
+  const { checkInDecisions } = await import('../checkInWatchdog')
+  const nativeCheckInSnapshot = async (at: number) => {
+    const base = await sources.checkInSnapshot(true)
+    const native = await sources.jiraWork!.observation.get(true)
+    return {
+      ...base,
+      checkIns: { ...native, status: 'fresh' as const, coverage: 'complete' as const, expiresAt: new Date(at + 60_000).toISOString() },
+    }
+  }
+  const timedBefore = Date.parse('2099-01-04T14:30:00Z')
+  expect(checkInDecisions(await nativeCheckInSnapshot(timedBefore), timedBefore).find(d => d.cardId === card.id)).toMatchObject({
+    due: false,
+    dueAt: '2099-01-04T19:14:00.000Z',
+  })
+  const timedAfter = Date.parse('2099-01-04T19:15:00Z')
+  expect(checkInDecisions(await nativeCheckInSnapshot(timedAfter), timedAfter).find(d => d.cardId === card.id)).toMatchObject({
+    due: true,
+    dueAt: '2099-01-04T19:14:00.000Z',
+  })
+
+  // Plain date write clears the date-time field and restores 09:00 America/New_York behavior.
+  const cleared = await call('update_work', {
+    kind: 'jira_edit', card_id: card.id, operation_id: 'clear-dt', next_check_in: '2099-01-06',
+  })
+  expect(cleared).toMatchObject({
+    outcome: 'saved',
+    card: {
+      due_date: '2099-01-06',
+      next_check_in_at: null,
+      next_check_in: '2099-01-06T14:00:00.000Z',
+    },
+  })
+  expect(issue.fields[nextCheckInAt]).toBeNull()
+  const searchDateOnly = await call('search_work', { owner: 'Firstmate', statuses: ['Waiting For'], refresh: true })
+  expect(searchDateOnly.records[0].card).toMatchObject({
+    checkpoint: { at: '2099-01-06', state: 'upcoming' },
+    source: { properties: { 'Next check-in': { id: 'duedate', value: { start: '2099-01-06' } } } },
+  })
+  const dateOnlyAtNineEt = Date.parse('2099-01-06T14:00:00Z')
+  expect(checkInDecisions(await nativeCheckInSnapshot(dateOnlyAtNineEt), dateOnlyAtNineEt).find(d => d.cardId === card.id)).toMatchObject({
+    due: false,
+    dueAt: '2099-01-06T14:00:00.000Z',
+  })
+  const dateOnlyAfterNineEt = Date.parse('2099-01-06T14:01:00Z')
+  expect(checkInDecisions(await nativeCheckInSnapshot(dateOnlyAfterNineEt), dateOnlyAfterNineEt).find(d => d.cardId === card.id)).toMatchObject({
+    due: true,
+    dueAt: '2099-01-06T14:00:00.000Z',
+  })
+
+  // Plain date via transition_work Block also clears an existing nextCheckInAt.
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id: card.id, operation_id: 'rearm-dt', next_check_in: '2099-01-07T15:00:00Z',
+  })).toMatchObject({ outcome: 'saved', card: { next_check_in_at: '2099-01-07T15:00:00.000+0000' } })
+  issue.fields.status = { name: 'In Progress' }
+  expect(await call('transition_work', {
+    card_id: card.id, operation_id: 'block-plain-clears-dt', verb: 'Block',
+    blocker: typedWait.blocker, next_check_in: '2099-01-08',
+  })).toMatchObject({
+    outcome: 'saved',
+    card: { status: 'Waiting For', due_date: '2099-01-08', next_check_in_at: null, next_check_in: '2099-01-08T14:00:00.000Z' },
+  })
+  expect(issue.fields[nextCheckInAt]).toBeNull()
 })

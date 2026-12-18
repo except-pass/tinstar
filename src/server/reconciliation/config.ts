@@ -34,8 +34,11 @@ const jiraWorkSchema = z.object({
   projectId: jiraId,
   issueTypes: z.object({ Task: jiraId, Epic: jiraId.optional() })
     .refine(({ Task, Epic }) => Task !== Epic, 'Jira issue type IDs must be distinct'),
-  fields: z.object({ owner: jiraFieldId, decisions: jiraFieldId, blockerType: jiraFieldId, blockerTarget: jiraFieldId, blockerCondition: jiraFieldId })
-    .refine(fields => new Set(Object.values(fields)).size === Object.keys(fields).length, 'Jira field IDs must be distinct'),
+  fields: z.object({ owner: jiraFieldId, decisions: jiraFieldId, blockerType: jiraFieldId, blockerTarget: jiraFieldId, blockerCondition: jiraFieldId, nextCheckInAt: jiraFieldId.optional() })
+    .refine(fields => {
+      const ids = Object.values(fields).filter((id): id is string => id !== undefined)
+      return new Set(ids).size === ids.length
+    }, 'Jira field IDs must be distinct'),
   blocksLinkTypeId: jiraId,
   token: z.string().min(1),
 })

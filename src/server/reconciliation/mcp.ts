@@ -1,5 +1,5 @@
 import type { JiraWork } from './jiraWork'
-import { answerDecisionToolSchema, jiraCreateSchema, jiraEditSchema, jiraLinkSchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, nextDecisionSchema, returnToMateSchema, type JiraEdit } from './jiraWorkRules'
+import { answerDecisionToolSchema, jiraCreateSchema, jiraEditDateOnlySchema, jiraEditSchema, jiraLinkSchema, jiraTransitionDateOnlySchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, nextDecisionSchema, returnToMateSchema, type JiraEdit } from './jiraWorkRules'
 import { jiraWorkReadback } from './workReadback'
 import { preparedRecoveryInput, preparedSubmitInput, type PreparedSubmissions } from './preparedSubmissions'
 import { preparedClaimInput, preparedReleaseInput, reviewSessionInput, type PreparedReviews } from './preparedReviews'
@@ -93,6 +93,8 @@ const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: J
 const callerLabel = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,99}$/)
 const mateWorkRead = getWorkSchema.pick({ details: true }).extend({ card_id: jiraWorkIdSchema }).strict()
 const mateWorkEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true })
+  .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
+const mateWorkDateOnlyEdit = jiraEditDateOnlySchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true })
   .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
 const renderedSchema = renderedObservationSchema
 const ackSchema = z.object({ command_id: z.string().max(128), scene_id: z.string().uuid(), outcome: z.enum(['applied', 'unknown-id', 'stale-revision', 'expired', 'queue-source-unavailable']), revision: z.number().int().nonnegative().optional(), applied_at: z.number().optional(), delivery: deliverySchema.optional(), state: stateSchema.optional() }).strict()
@@ -255,6 +257,7 @@ export class ReconciliationMcp {
     const server = new McpServer({ name: 'tinstar-mate', version: '6.0.0' })
     const catalog = createToolCatalog(server)
     if (jira) {
+      const allowDateTime = jira.hasNextCheckInAt
       catalog.registerTool('get_work', {
         description: 'Read one work card and its recent comments through Tin Star.',
         inputSchema: mateWorkRead, annotations: { readOnlyHint: true, idempotentHint: true },
@@ -264,8 +267,10 @@ export class ReconciliationMcp {
         inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, idempotentHint: true },
       }, async () => result({ caller: actor, ...await jira.checkMateWriteAccess() }))
       catalog.registerTool('update_work', {
-        description: 'Record a note on a Task or Epic through Tin Star, attributed to the supplied mate label. On a card you own, you can set an external blocker when none exists, submit Decision Questions for Will, or set next_check_in (YYYY-MM-DD, today or later) while it is in Waiting For. Notes are optional for these edits. Use kind:jira_edit. Retry with the same operation_id and inputs.',
-        inputSchema: mateWorkEdit, annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
+        description: `Record a note on a Task or Epic through Tin Star, attributed to the supplied mate label. On a card you own, you can set an external blocker when none exists, submit Decision Questions for Will, or set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while it is in Waiting For. Notes are optional for these edits. Use kind:jira_edit. Retry with the same operation_id and inputs.`,
+        inputSchema: mateWorkEdit,
+        ...(allowDateTime ? {} : { discoverySchema: mateWorkDateOnlyEdit }),
+        annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
       }, async input => {
         // Jira readers recognize control lines such as "Will: merge". Keep every
         // line of a mate's free-form note visibly quoted as reported content.
@@ -285,10 +290,15 @@ export class ReconciliationMcp {
     const sharedCardId = jira ? z.intersection(cardIdSchema, jiraWorkIdSchema) : cardIdSchema
     const getSchema = jira ? jiraGetSchema : getWorkSchema
     const startSchema = jira ? buildStartWorkSchema(jira.cardIdSchema) : startWorkSchema
+    const allowDateTime = !!jira?.hasNextCheckInAt
     const updateSchema = jira ? z.discriminatedUnion('kind', [
       jiraEditSchema,
       ...updateWorkSchema.options.map(option => option.extend({ card_id: sharedCardId })),
     ]) : updateWorkSchema
+    const updateDiscoverySchema = jira && !allowDateTime ? z.discriminatedUnion('kind', [
+      jiraEditDateOnlySchema,
+      ...updateWorkSchema.options.map(option => option.extend({ card_id: sharedCardId })),
+    ]) : undefined
     const [handoffCard, handoffReference] = submitHandoffSchema.shape.target.options
     const handoffSchema = jira ? submitHandoffSchema.extend({
       target: z.union([
@@ -416,7 +426,7 @@ export class ReconciliationMcp {
       audit: (cardId: string, type: string, detail: unknown) => this.leases.writeStorage(db => this.leases.auditInStorage(db, cardId, type, detail)),
       onChanged: (card: { id: string }) => this.readers.onWorkChange?.(card.id),
     }
-    catalog.registerTool('update_work', { description: (jira ? 'For native Jira use kind:jira_edit with an exact ticket ID and operation_id. Edit description, Owner or Assignee (assignable Jira display name), add D1-style questions, answer them by ID, set or clear one typed external blocker, set next_check_in (YYYY-MM-DD, today or later) while in Waiting For, or append a note. Use transition_work for status and link_work for Jira links. ' : '') + 'Shared workflow operation: submit_for_review requires deployed SHA/receipt, canonical PR/card links, live proof and scope; accept_review/request_review_changes explicitly record owner feedback. Review retries reconcile durable receipts and preserve feedback. Other operations: close_worker explicitly removes one exact First Mate home/task/spawn declaration with done/failed/absent/cancelled disposition and evidence, preserving siblings and card status; release_wait adds awaited PR URLs to a Waiting for Prod Release card without converting it to generic Waiting For. edit ordinary properties/brief/acceptance or note; assign/handoff; evidence-backed checkpoint (provisional or owner-confirmed); wait requires type (Actor/Event/Work), id, dependency, unblocks_when, follow_up_by and future next_check_in and rejects worker pickup, queue position and a check-in date alone. Supply replace_wait with the exact current entry to replace; withdraw_decision retires an exact open card-native request_id with a reason. supersede_decision also records replacement {request_id,question,requested_from,options?} with a fresh ID in the same audit note; request/answer a specific decision with declared next owner/status (source_request binds an exact First Mate home/task/id/kind; its answer is delivered through the existing receipt bridge and remains pending until acknowledgment plus source closure); complete/park with supported disposition. In Progress requires worker evidence, other asks/history survive. Returns exact saved fields and partial results. Retry identical operation_id/input; no scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: updateSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async (input: UpdateWorkInput | JiraEdit) => {
+    catalog.registerTool('update_work', { description: (jira ? `For native Jira use kind:jira_edit with an exact ticket ID and operation_id. Edit description, Owner or Assignee (assignable Jira display name), add D1-style questions, answer them by ID, set or clear one typed external blocker, set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while in Waiting For, or append a note. Use transition_work for status and link_work for Jira links. ` : '') + 'Shared workflow operation: submit_for_review requires deployed SHA/receipt, canonical PR/card links, live proof and scope; accept_review/request_review_changes explicitly record owner feedback. Review retries reconcile durable receipts and preserve feedback. Other operations: close_worker explicitly removes one exact First Mate home/task/spawn declaration with done/failed/absent/cancelled disposition and evidence, preserving siblings and card status; release_wait adds awaited PR URLs to a Waiting for Prod Release card without converting it to generic Waiting For. edit ordinary properties/brief/acceptance or note; assign/handoff; evidence-backed checkpoint (provisional or owner-confirmed); wait requires type (Actor/Event/Work), id, dependency, unblocks_when, follow_up_by and future next_check_in and rejects worker pickup, queue position and a check-in date alone. Supply replace_wait with the exact current entry to replace; withdraw_decision retires an exact open card-native request_id with a reason. supersede_decision also records replacement {request_id,question,requested_from,options?} with a fresh ID in the same audit note; request/answer a specific decision with declared next owner/status (source_request binds an exact First Mate home/task/id/kind; its answer is delivered through the existing receipt bridge and remains pending until acknowledgment plus source closure); complete/park with supported disposition. In Progress requires worker evidence, other asks/history survive. Returns exact saved fields and partial results. Retry identical operation_id/input; no scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: updateSchema, ...(updateDiscoverySchema ? { discoverySchema: updateDiscoverySchema } : {}), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async (input: UpdateWorkInput | JiraEdit) => {
       if (input.kind === 'jira_edit') return result(jiraWorkReadback(await jira?.edit(input, actor) ?? { outcome: 'not-saved', code: 'unavailable' }))
       return result(await cardCall(input, async clean => await this.readers.updateWork?.(clean, actor)) ?? { outcome: 'not-saved', code: 'unavailable' })
     }, jira ? { branch: 'jira_edit', fields: Object.keys(jiraEditSchema.shape) }
@@ -424,8 +434,10 @@ export class ReconciliationMcp {
     if (jira) {
       const writeAnnotations = { readOnlyHint: false, idempotentHint: true, openWorldHint: true }
       catalog.registerTool('transition_work', {
-        description: 'Apply a named native Jira transition to one ticket. Use the requested destination for recovery and interrupt exits. Block requires blocker {type: Actor or Event, target, unblocks_when} and next_check_in (YYYY-MM-DD Jira due date). Supply outcome evidence, reasons or live-work disposition where applicable. Entry into Verify in Prod requires matching required and observed live revisions. Retry the same operation ID and inputs.',
-        inputSchema: jiraTransitionSchema, annotations: { ...writeAnnotations, destructiveHint: false },
+        description: `Apply a named native Jira transition to one ticket. Use the requested destination for recovery and interrupt exits. Block requires blocker {type: Actor or Event, target, unblocks_when} and next_check_in (${allowDateTime ? 'YYYY-MM-DD Jira due date or ISO 8601 date-time with offset' : 'YYYY-MM-DD Jira due date'}). Supply outcome evidence, reasons or live-work disposition where applicable. Entry into Verify in Prod requires matching required and observed live revisions. Retry the same operation ID and inputs.`,
+        inputSchema: jiraTransitionSchema,
+        ...(allowDateTime ? {} : { discoverySchema: jiraTransitionDateOnlySchema }),
+        annotations: { ...writeAnnotations, destructiveHint: false },
       }, async input => result(jiraWorkReadback(await jira.transition(input, actor))))
       catalog.registerTool('link_work', {
         description: 'Add a native Jira issue link from the ticket to a visible target key, including across projects. Inward Blocks means this ticket is blocked by the target. Remove a link by the exact ID returned by get_work. Retry the same operation ID and inputs.',

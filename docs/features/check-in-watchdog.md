@@ -9,8 +9,11 @@ Only the configured Notion data source and `Owner: Firstmate` cards in
 `In Progress` or `Waiting For` qualify. Blank/invalid check-ins are not overdue.
 All other statuses, archived/trash cards and other owners are excluded.
 Date-only appointments mean **9 AM America/New_York**, including DST changes.
-Timestamp offsets and Notion's explicit date timezone are respected. At the
-exact appointment instant a card is not yet overdue.
+Timestamp offsets (both `±HH:MM` and `±HHMM`) and Notion's explicit date timezone
+are respected. For Jira cards, when optional `fields.nextCheckInAt` is configured
+and populated on the ticket, that date-time is the check-in moment; otherwise Jira's
+`duedate` applies at 9 AM America/New_York. At the exact appointment instant a card
+is not yet overdue.
 
 Eligibility uses the shared reader/cache with a Notion query filtered to
 `Owner: Firstmate` and `Status: In Progress` or `Waiting For`. Its census must

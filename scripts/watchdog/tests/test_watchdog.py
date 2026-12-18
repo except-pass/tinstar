@@ -813,6 +813,72 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
             self.assertIn("waiting_checkin_overdue:c-over", state["incidents"])
             self.assertIn("waiting_no_checkin:c-miss", state["incidents"])
 
+    def test_datetime_checkin_due_at_moment_uses_grace_and_emits_single_incident(self):
+        before_moment = wd.parse_iso("2026-12-10T14:30:00Z")  # 9:30 AM ET (past date-only 9 AM ET)
+        at_moment = wd.parse_iso("2026-12-10T18:00:00Z")      # 1:00 PM ET
+        after_moment = wd.parse_iso("2026-12-10T18:01:00Z")
+        card_from_next_prop = make_card("c-dt-1", "WORK-50", "Waiting For", owner="Team A", next_check_in="2026-12-10T18:00:00Z")
+        card_with_both = make_card("c-dt-2", "WORK-51", "Waiting For", owner="Team A", next_check_in="2026-12-10")
+        card_with_both["card"]["source"]["properties"]["Next check-in at"] = {"value": {"start": "2026-12-10T13:00:00.000-0500"}}
+        card_with_both["checkpoint"] = {"state": "overdue", "at": "2026-12-10"}
+        cfg = {
+            "checks": {
+                "card_worker_reconciliation": {
+                    "enabled": True,
+                    "mcp_url": "http://127.0.0.1:5297/mcp",
+                    "checkin_grace_seconds": 1800,
+                    "owner_home_map": {"team a": "/srv/home-a"},
+                }
+            },
+        }
+        deliveries: list[dict] = []
+        records = [card_from_next_prop, card_with_both]
+
+        def mcp(_url, _token, method, arguments, **_kwargs):
+            if method == "deliver_watchdog_finding":
+                deliveries.append(arguments)
+                return 200, {"saved": True, "home": "/srv/main"}
+            return 200, {
+                "coverage": make_coverage(after_moment),
+                "records": records,
+                "total": len(records),
+                "workers": [],
+                "worker_total": 0,
+                "next_offset": None,
+            }
+
+        state: dict = {}
+        # Past 9 AM ET on 2026-12-10, but before 18:00Z: neither card is overdue.
+        res_before = wd.evaluate_once(cfg, state, before_moment, mcp_fn=mcp, token_fn=lambda _: "tok")
+        self.assertEqual(res_before["routed_findings"], [])
+        self.assertEqual(deliveries, [])
+
+        # Exactly at 18:00Z: not yet overdue (< now).
+        res_at = wd.evaluate_once(cfg, state, at_moment, mcp_fn=mcp, token_fn=lambda _: "tok")
+        self.assertEqual(res_at["routed_findings"], [])
+        self.assertEqual(deliveries, [])
+
+        # After 18:00Z: one overdue finding per card; still inside 1800s grace.
+        res_after = wd.evaluate_once(cfg, state, after_moment, mcp_fn=mcp, token_fn=lambda _: "tok")
+        self.assertEqual(
+            [entry["key"] for entry in res_after["routed_findings"]],
+            ["waiting_checkin_overdue:c-dt-1", "waiting_checkin_overdue:c-dt-2"],
+        )
+        self.assertEqual(deliveries, [])
+
+        # Still inside grace at +1799s.
+        wd.evaluate_once(cfg, state, after_moment + 1799, mcp_fn=mcp, token_fn=lambda _: "tok")
+        self.assertEqual(deliveries, [])
+
+        # After grace (+1800s): exactly one delivery per card (no duplicate date/time note).
+        wd.evaluate_once(cfg, state, after_moment + 1800, mcp_fn=mcp, token_fn=lambda _: "tok")
+        self.assertEqual(
+            [d["finding_key"] for d in deliveries],
+            ["waiting_checkin_overdue:c-dt-1", "waiting_checkin_overdue:c-dt-2"],
+        )
+        self.assertIn("due 2026-12-10T18:00:00Z", deliveries[0]["body"])
+        self.assertIn("due 2026-12-10T13:00:00.000-0500", deliveries[1]["body"])
+
     def test_acceptance_6_no_false_alerts_on_idle_long_running_waiting_or_unknown(self):
         now = 1_796_084_000.0
         claim = {"cardId": "long1", "executionId": "w-long", "verification": "confirmed", "state": "current"}

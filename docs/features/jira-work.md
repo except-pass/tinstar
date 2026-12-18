@@ -34,7 +34,8 @@ Set `reconciliation.jira` in the server's private `TINSTAR_CONFIG_HOME/config.js
         "decisions": "customfield_11002",
         "blockerType": "customfield_11003",
         "blockerTarget": "customfield_11004",
-        "blockerCondition": "customfield_11005"
+        "blockerCondition": "customfield_11005",
+        "nextCheckInAt": "customfield_11006"
       },
       "blocksLinkTypeId": "10000"
     }
@@ -70,7 +71,7 @@ from a fresh `search_work` result.
 | `start_work` | See [Start work in Jira](#start-work-in-jira). |
 | `submit_handoff` | See [approved implementation handoffs](workflow.md#one-call-approved-implementation-handoffs). |
 | `update_work` | Use `kind: "jira_edit"` and the ticket ID. Edit `name`, `description`, `owner`, or `assignee`. Assignee must match the exact display name of one active, assignable Jira account. MCP readback exposes the display name and omits the account ID. Use `null` to clear description or Owner where allowed. Send `add_questions` with `id`, `question` and optional `options` and `recommendation`, or `answers` with `id` and `answer`. Set `blocker` with `type`, `target` and `unblocks_when`, clear it with `null`, or add a Jira comment with `note`. |
-| `transition_work` | Supply `verb` and give `to` for verbs with several destinations. Block requires `blocker: {type, target, unblocks_when}` with type Actor or Event and a date-only `next_check_in` (YYYY-MM-DD). Supply `evidence` and `reason` where relevant. Use `disposition` only for Park, Cancel, and Stop and Requeue. Entry into Verify in Prod requires identical `required_revision` and `live_revision`. The [transition rules](../../src/server/reconciliation/jiraWorkRules.ts) define allowed routes and required evidence, reasons and dispositions. |
+| `transition_work` | Supply `verb` and give `to` for verbs with several destinations. Block requires `blocker: {type, target, unblocks_when}` with type Actor or Event and `next_check_in` (`YYYY-MM-DD`, or an ISO 8601 date-time with offset when `fields.nextCheckInAt` is configured). Supply `evidence` and `reason` where relevant. Use `disposition` only for Park, Cancel, and Stop and Requeue. Entry into Verify in Prod requires identical `required_revision` and `live_revision`. The [transition rules](../../src/server/reconciliation/jiraWorkRules.ts) define allowed routes and required evidence, reasons and dispositions. |
 | `link_work` | Set `action: "add"` with `target_key`, native link type `type`, and `direction` as displayed on this ticket. Set `action: "remove"` with the native `link_id`. |
 
 In each Jira search record, `records[].card.source` contains the qualified Jira
@@ -84,8 +85,7 @@ that status and when the external blocker is absent or malformed. An absent
 blocker leaves search coverage intact. A malformed blocker keeps the readable
 card in the results and makes search coverage partial. After a confirmed repair,
 affected partial search observations can re-read Jira to determine coverage.
-Next check-in holds the Jira due date in its date-only `start` field, or is null
-when no due date is set. Last touched by shows the caller attribution saved by
+When `fields.nextCheckInAt` is configured and populated on the ticket, Next check-in holds that date-time in its `start` field; otherwise it holds the Jira due date in `start` (interpreted as 09:00 America/New_York), or is null when neither is set. Last touched by shows the caller attribution saved by
 Start work, or null when no attribution is stored. In Decision, search can also
 return `Decision Questions` with the
 [current request text](reconciliation-queue.md#source-limits-and-prerequisites).
@@ -130,10 +130,18 @@ transition is still pending, retry with the same operation ID and input.
 
 <a id="jira-check-in-edits"></a>
 
-To set or move the Jira due date while the ticket is in Waiting For, send
+To set or move the check-in while the ticket is in Waiting For, send
 `next_check_in` with `kind: "jira_edit"`. Use `YYYY-MM-DD` for today or later
-in the work board's check-in time zone (America/New_York). The confirmed edit
-returns the resulting `due_date`.
+in the work board's check-in time zone (America/New_York), or—when optional
+`fields.nextCheckInAt` is configured—a future ISO 8601 date-time with an offset
+(such as `2026-12-18T14:30:00-05:00` or `2026-12-18T19:30:00Z`). Writing a
+date-time saves `nextCheckInAt` and sets Jira `duedate` to that moment's
+calendar date in `America/New_York` so date-only views stay consistent. Writing a
+plain `YYYY-MM-DD` date sets `duedate` and clears `nextCheckInAt` so a stale
+time cannot linger. Passing a date-time when `fields.nextCheckInAt` is unset is
+rejected. The confirmed edit returns the resulting `due_date`, and when
+`fields.nextCheckInAt` is configured also returns `next_check_in_at` and the
+effective `next_check_in` moment.
 
 On Waiting For tickets, `Waiting For Type` and `Waiting For ID` expose the
 kind and target of a valid Jira blocker. When a card's external blocker fields
@@ -151,7 +159,7 @@ For transitions with an audit note, the initial call verifies the move after the
 
 On a dispatched transition retry, if Jira readback confirms the move but finds no matching audit note, Tin Star reports `saved` with a warning that the note may be missing.
 
-Block requires removal of any inward Jira Blocks link before setting an external blocker. Tin Star verifies the blocker and due date before invoking Jira's screenless transition and rereads them after the move. After a successful Block, `get_work` returns the typed `blocker` and the next check-in as `due_date`. If staging may have changed the fields without confirming the move, the response reports partial progress. An undispatched retry with the same operation ID continues a matching staged wait and preserves conflicting Jira fields. A definite transition rejection includes the Jira error so the coordinator can replan within its existing attempt limit. Inspect the ticket and correct Jira's rejection before using a new operation ID. See [Jira provisioning](#jira-provisioning) for enforcement on native Jira transitions.
+Block requires removal of any inward Jira Blocks link before setting an external blocker. Tin Star verifies the blocker and check-in fields (`duedate`, plus `nextCheckInAt` when configured) before invoking Jira's screenless transition and rereads them after the move. After a successful Block, `get_work` returns the typed `blocker`, `due_date`, and (when `fields.nextCheckInAt` is configured) `next_check_in_at` and the effective `next_check_in` moment. If staging may have changed the fields without confirming the move, the response reports partial progress. An undispatched retry with the same operation ID continues a matching staged wait and preserves conflicting Jira fields. A definite transition rejection includes the Jira error so the coordinator can replan within its existing attempt limit. Inspect the ticket and correct Jira's rejection before using a new operation ID. See [Jira provisioning](#jira-provisioning) for enforcement on native Jira transitions.
 
 A human can move a ticket between Tin Star’s pre-write project check and Jira applying the request. Restrict the service account’s write permissions to TSW to enforce the boundary at write time, while Tin Star reports an error if post-write readback finds the ticket in another project.
 
