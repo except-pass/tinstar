@@ -49,6 +49,8 @@ Owner is one Jira single select with approved names and no default. Decision Que
 
 See [Jira work waits](../../event-publisher/work-waits.md) for Event blockers that request a Mate inbox wake, and [direct Jira Owner delivery](../../event-publisher/jetstream.md#direct-jira-owner-delivery) for Owner, dependency-change, and Actor-wait inbox notices.
 
+For [timed check-ins](#jira-check-in-edits), set `fields.nextCheckInAt` to the distinct ID of the optional **Next check-in at** date-time field. Verify that the service account can read and edit it on the applicable work types. Omit the mapping to keep the integration date-only. Without it, Tin Star rejects timestamp writes.
+
 Block moves and admin-merge handoffs set Due date. Enable that field on the applicable work types and grant the service account permission to schedule work items. [Jira due-date configuration](https://support.atlassian.com/jira-software-cloud/docs/add-the-due-date-field-to-your-issues) · [Jira scheduling permission](https://support.atlassian.com/jira-software-cloud/docs/schedule-an-issue/)
 
 ## MCP calls
@@ -85,7 +87,8 @@ that status and when the external blocker is absent or malformed. An absent
 blocker leaves search coverage intact. A malformed blocker keeps the readable
 card in the results and makes search coverage partial. After a confirmed repair,
 affected partial search observations can re-read Jira to determine coverage.
-When `fields.nextCheckInAt` is configured and populated on the ticket, Next check-in holds that date-time in its `start` field; otherwise it holds the Jira due date in `start` (interpreted as 09:00 America/New_York), or is null when neither is set. Last touched by shows the caller attribution saved by
+Next check-in exposes the [effective Jira check-in](#jira-check-in-edits)
+in `start`, preserving the source date or timestamp. Last touched by shows the caller attribution saved by
 Start work, or null when no attribution is stored. In Decision, search can also
 return `Decision Questions` with the
 [current request text](reconciliation-queue.md#source-limits-and-prerequisites).
@@ -134,14 +137,19 @@ To set or move the check-in while the ticket is in Waiting For, send
 `next_check_in` with `kind: "jira_edit"`. Use `YYYY-MM-DD` for today or later
 in the work board's check-in time zone (America/New_York), or—when optional
 `fields.nextCheckInAt` is configured—a future ISO 8601 date-time with an offset
-(such as `2026-12-18T14:30:00-05:00` or `2026-12-18T19:30:00Z`). Writing a
-date-time saves `nextCheckInAt` and sets Jira `duedate` to that moment's
-calendar date in `America/New_York` so date-only views stay consistent. Writing a
-plain `YYYY-MM-DD` date sets `duedate` and clears `nextCheckInAt` so a stale
-time cannot linger. Passing a date-time when `fields.nextCheckInAt` is unset is
-rejected. The confirmed edit returns the resulting `due_date`, and when
-`fields.nextCheckInAt` is configured also returns `next_check_in_at` and the
-effective `next_check_in` moment.
+(such as `2026-12-18T14:30:00-05:00` or `2026-12-18T19:30:00Z`).
+
+When given `next_check_in`, both Block and `jira_edit` set Jira `duedate` to the supplied date or the
+timestamp's calendar date in America/New_York. A timed write also saves the
+timestamp in **Next check-in at**. A date-only write clears that field when
+configured.
+
+When mapped and populated, **Next check-in at** takes precedence over `duedate`.
+Otherwise the [date-only rule](check-in-watchdog.md) applies to `duedate`.
+With neither value, Next check-in is null. Confirmed edits and `get_work`
+return `due_date`. With the mapping they also return the raw Jira timestamp
+(`next_check_in_at`) and the effective UTC instant (`next_check_in`), each
+null when unavailable.
 
 On Waiting For tickets, `Waiting For Type` and `Waiting For ID` expose the
 kind and target of a valid Jira blocker. When a card's external blocker fields
@@ -159,7 +167,7 @@ For transitions with an audit note, the initial call verifies the move after the
 
 On a dispatched transition retry, if Jira readback confirms the move but finds no matching audit note, Tin Star reports `saved` with a warning that the note may be missing.
 
-Block requires removal of any inward Jira Blocks link before setting an external blocker. Tin Star verifies the blocker and check-in fields (`duedate`, plus `nextCheckInAt` when configured) before invoking Jira's screenless transition and rereads them after the move. After a successful Block, `get_work` returns the typed `blocker`, `due_date`, and (when `fields.nextCheckInAt` is configured) `next_check_in_at` and the effective `next_check_in` moment. If staging may have changed the fields without confirming the move, the response reports partial progress. An undispatched retry with the same operation ID continues a matching staged wait and preserves conflicting Jira fields. A definite transition rejection includes the Jira error so the coordinator can replan within its existing attempt limit. Inspect the ticket and correct Jira's rejection before using a new operation ID. See [Jira provisioning](#jira-provisioning) for enforcement on native Jira transitions.
+Block requires removal of any inward Jira Blocks link before setting an external blocker. Tin Star verifies the blocker and check-in fields (`duedate`, plus `nextCheckInAt` when configured) before invoking Jira's screenless transition and rereads them after the move. After a successful Block, `get_work` returns the typed `blocker` and [check-in fields](#jira-check-in-edits). If staging may have changed the fields without confirming the move, the response reports partial progress. An undispatched retry with the same operation ID continues a matching staged wait and preserves conflicting Jira fields. A definite transition rejection includes the Jira error so the coordinator can replan within its existing attempt limit. Inspect the ticket and correct Jira's rejection before using a new operation ID. See [Jira provisioning](#jira-provisioning) for enforcement on native Jira transitions.
 
 A human can move a ticket between Tin Star’s pre-write project check and Jira applying the request. Restrict the service account’s write permissions to TSW to enforce the boundary at write time, while Tin Star reports an error if post-write readback finds the ticket in another project.
 
