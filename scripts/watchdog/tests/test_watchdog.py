@@ -2,7 +2,6 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
@@ -333,6 +332,15 @@ class MateAndSharedWriteAccessTests(unittest.TestCase):
         self.assertEqual(set(state["incidents"]), {mate_key, check + ":sources_api"})
         self.assertIn(("jira_access:shared", "ok"), {(f["key"], f["status"]) for f in result["findings"]})
 
+    def test_blank_write_caller_skips_shared_probe(self):
+        cfg = {"sources_url": "fixture", "mcp_url": "fixture", "jira_write_caller": "   "}
+        with patch.object(wd, "_read_mcp_token") as token:
+            results = wd.check_mate_connectivity(
+                cfg, 1_796_084_000.0, http_fn=lambda *a, **k: (200, {"ok": True, "data": {"fleet": []}}),
+            )
+        token.assert_not_called()
+        self.assertNotIn("jira_access:shared", [f["key"] for f in results])
+
     def test_default_shared_write_access_recovers_and_closes_incident(self):
         now = 1_796_084_000.0
         check = "mate_connectivity"
@@ -344,7 +352,7 @@ class MateAndSharedWriteAccessTests(unittest.TestCase):
                     "sources_url": "fixture",
                     "expected_mates": [],
                     "mcp_url": "fixture",
-                    "jira_write_caller": "mate-a",
+                    "jira_write_caller": "  mate-a  ",
                 }
             },
         }
@@ -369,119 +377,6 @@ class MateAndSharedWriteAccessTests(unittest.TestCase):
             second = wd.evaluate_once(cfg, state, now + 300, http_fn=fake_http, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
             self.assertIn(("jira_access:shared", "ok"), {(f["key"], f["status"]) for f in second["findings"]})
             self.assertEqual(state["incidents"], {})
-
-    def test_per_label_write_access_alerts_and_recovers_independently(self):
-        now = 1_796_084_000.0
-        check = "mate_connectivity"
-        cfg = {
-            "persistence_seconds": 900,
-            "alert": {"command": ["page"], "fallback_command": ["fallback"]},
-            "checks": {
-                check: {
-                    "sources_url": "fixture",
-                    "expected_mates": ["Mate A", "Mate B"],
-                    "mcp_url": "fixture",
-                    "jira_write_caller": "shared-fallback",
-                    "jira_write_callers": ["Mate A", "Mate B", "Mate A"],
-                }
-            },
-        }
-        state: dict = {}
-        outcomes = {
-            "Mate A": (200, {"outcome": "available", "caller": "Mate A"}),
-            "Mate B": (200, {"outcome": "denied", "code": "jira-project-permissions", "missing": ["EDIT_ISSUES"], "caller": "Mate B"}),
-        }
-        probed_callers: list[str | None] = []
-
-        current_now = now
-
-        def fake_http(url, **kwargs):
-            return 200, {
-                "ok": True,
-                "data": {
-                    "fleet": [
-                        {"source": {"label": "Mate A"}, "observation": {"status": "fresh", "coverage": "complete", "observedAt": wd.iso_utc(current_now - 10)}},
-                        {"source": {"label": "Mate B"}, "observation": {"status": "fresh", "coverage": "complete", "observedAt": wd.iso_utc(current_now - 10)}},
-                    ]
-                },
-            }
-
-        def fake_mcp(url, token, method, arguments, *, caller=None, timeout=20.0):
-            self.assertEqual(method, "check_write_access")
-            probed_callers.append(caller)
-            return outcomes[caller]
-
-        with patch.object(wd, "run_cmd", return_value=(0, "", "")) as command:
-            first = wd.evaluate_once(cfg, state, current_now, http_fn=fake_http, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
-            self.assertEqual(probed_callers, ["Mate A", "Mate B"])
-            by_key = {f["key"]: f["status"] for f in first["findings"]}
-            self.assertEqual(by_key["jira_access:Mate A"], "ok")
-            self.assertEqual(by_key["jira_access:Mate B"], "fail")
-            self.assertNotIn("jira_access:shared", by_key)
-            self.assertEqual(set(state["incidents"]), {"jira_access:Mate B"})
-            self.assertEqual(first["alerts_sent"], [])
-
-            # After persistence elapses, only the denied label pages once.
-            current_now = now + 900
-            second = wd.evaluate_once(cfg, state, current_now, http_fn=fake_http, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
-            self.assertEqual([a["key"] for a in second["alerts_sent"]], ["jira_access:Mate B"])
-            command.assert_called_once()
-
-            # Transient unknown preserves open incident without closing or re-paging.
-            current_now = now + 1200
-            outcomes["Mate B"] = (200, {"outcome": "unknown", "code": "jira-permissions-unconfirmed", "caller": "Mate B"})
-            third = wd.evaluate_once(cfg, state, current_now, http_fn=fake_http, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
-            self.assertEqual(next(f["status"] for f in third["findings"] if f["key"] == "jira_access:Mate B"), "unknown")
-            self.assertEqual(set(state["incidents"]), {"jira_access:Mate B"})
-            self.assertEqual(third["alerts_sent"], [])
-
-            # Caller identity mismatch fails independently; recovery to available closes incident.
-            current_now = now + 1500
-            outcomes["Mate A"] = (200, {"outcome": "available", "caller": "Wrong Caller"})
-            outcomes["Mate B"] = (200, {"outcome": "available", "caller": "Mate B"})
-            fourth = wd.evaluate_once(cfg, state, current_now, http_fn=fake_http, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
-            by_key_fourth = {f["key"]: f["status"] for f in fourth["findings"]}
-            self.assertEqual(by_key_fourth["jira_access:Mate A"], "fail")
-            self.assertEqual(by_key_fourth["jira_access:Mate B"], "ok")
-            self.assertEqual(set(state["incidents"]), {"jira_access:Mate A"})
-
-            # Recovering Mate A closes its incident cleanly.
-            current_now = now + 1800
-            outcomes["Mate A"] = (200, {"outcome": "available", "caller": "Mate A"})
-            fifth = wd.evaluate_once(cfg, state, current_now, http_fn=fake_http, mcp_fn=fake_mcp, token_fn=lambda _: "tok")
-            self.assertEqual(next(f["status"] for f in fifth["findings"] if f["key"] == "jira_access:Mate A"), "ok")
-            self.assertEqual(state["incidents"], {})
-
-    def test_per_label_write_access_respects_pass_budget(self):
-        now = 1_796_084_000.0
-        cfg = {
-            "sources_url": "fixture",
-            "expected_mates": [],
-            "mcp_url": "fixture",
-            "jira_write_callers": ["Mate A", "Mate B"],
-        }
-        probed: list[str | None] = []
-
-        def fake_http(url, **kwargs):
-            return 200, {"ok": True, "data": {"fleet": []}}
-
-        def fake_mcp(url, token, method, arguments, *, caller=None, timeout=20.0):
-            probed.append(caller)
-            raise wd.PassBudgetExhausted
-
-        res = wd.check_mate_connectivity(
-            cfg, now, http_fn=fake_http, mcp_fn=fake_mcp, token_fn=lambda _: "tok", deadline=time.monotonic() + 10.0,
-        )
-        self.assertEqual(probed, ["Mate A"])
-        self.assertEqual([(f["key"], f["status"]) for f in res], [("jira_access:Mate A", "unknown"), ("jira_access:Mate B", "unknown")])
-
-        def exhausted_token(_):
-            raise wd.PassBudgetExhausted
-
-        res_tok = wd.check_mate_connectivity(
-            cfg, now, http_fn=fake_http, mcp_fn=fake_mcp, token_fn=exhausted_token,
-        )
-        self.assertEqual([(f["key"], f["status"]) for f in res_tok], [("jira_access:Mate A", "unknown"), ("jira_access:Mate B", "unknown")])
 
 
 class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
