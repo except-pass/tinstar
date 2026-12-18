@@ -9,7 +9,7 @@ import Ajv from 'ajv'
 import addFormats from 'ajv-formats'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import { loadReconciliationConfig, type JiraWorkConfig } from '../config'
 import { ReconciliationSources, handleReconciliationRequest } from '..'
 import { installToken, ReconciliationMcp } from '../mcp'
@@ -5190,10 +5190,12 @@ it('validates optional fields.nextCheckInAt configuration and preserves unconfig
   expect(f.mutations()).toHaveLength(writesBefore)
 })
 
-it('reads, writes, clears, and validates ISO 8601 date-time check-ins when fields.nextCheckInAt is configured', async () => {
+it.each([false, true])('reads, writes, clears, and validates ISO 8601 date-time check-ins when fields.nextCheckInAt is configured (withNotion=%s)', async withNotion => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  onTestFinished(() => { vi.useRealTimers() })
   const nextCheckInAt = 'customfield_10000'
-  const f = await fixture(config.projectId, false, config.url, { nextCheckInAt })
-  const { client, call, sources } = await f.connect()
+  const f = await fixture(config.projectId, withNotion, config.url, { nextCheckInAt })
+  const { client, call, sources } = await f.connect(undefined, undefined, 0)
   const { tools } = await client.listTools()
   const ajv = addFormats(new Ajv({ strict: false }))
   const validateUpdate = ajv.compile(tools.find(tool => tool.name === 'update_work')!.inputSchema)
@@ -5254,18 +5256,14 @@ it('reads, writes, clears, and validates ISO 8601 date-time check-ins when field
   })
 
   const searchTimed = await call('search_work', { owner: 'Firstmate', statuses: ['Waiting For'], refresh: true })
-  expect(searchTimed.records[0].card).toMatchObject({
+  expect(searchTimed.records.find((record: { card: { id: string } }) => record.card.id === card.id)?.card).toMatchObject({
     checkpoint: { at: '2099-01-04T19:14:00.000+0000', state: 'upcoming' },
     source: { properties: { 'Next check-in': { id: nextCheckInAt, value: { start: '2099-01-04T19:14:00.000+0000' } } } },
   })
-  const { checkInDecisions } = await import('../checkInWatchdog')
+  const { checkInDecisions, CheckInWatchdog } = await import('../checkInWatchdog')
   const nativeCheckInSnapshot = async (at: number) => {
-    const base = await sources.checkInSnapshot(true)
-    const native = await sources.jiraWork!.observation.get(true)
-    return {
-      ...base,
-      checkIns: { ...native, status: 'fresh' as const, coverage: 'complete' as const, expiresAt: new Date(at + 60_000).toISOString() },
-    }
+    vi.setSystemTime(at)
+    return sources.checkInSnapshot(true)
   }
   const timedBefore = Date.parse('2099-01-04T14:30:00Z')
   expect(checkInDecisions(await nativeCheckInSnapshot(timedBefore), timedBefore).find(d => d.cardId === card.id)).toMatchObject({
@@ -5277,6 +5275,12 @@ it('reads, writes, clears, and validates ISO 8601 date-time check-ins when field
     due: true,
     dueAt: '2099-01-04T19:14:00.000Z',
   })
+
+  const watchdog = new CheckInWatchdog(sources, f.root, async () => ({ deliveryEnabled: true }))
+  await watchdog.sweep(true)
+  await watchdog.sweep(true)
+  expect(await watchdog.rows()).toMatchObject([{ cardId: card.id, dueAt: '2099-01-04T19:14:00.000Z' }])
+  expect((await watchdog.bridgeWork()).pending).toMatchObject([{ body: expect.stringContaining(`${config.url}/browse/${issue.key}`) }])
 
   // Plain date write clears the date-time field and restores 09:00 America/New_York behavior.
   const cleared = await call('update_work', {
@@ -5292,7 +5296,7 @@ it('reads, writes, clears, and validates ISO 8601 date-time check-ins when field
   })
   expect(issue.fields[nextCheckInAt]).toBeNull()
   const searchDateOnly = await call('search_work', { owner: 'Firstmate', statuses: ['Waiting For'], refresh: true })
-  expect(searchDateOnly.records[0].card).toMatchObject({
+  expect(searchDateOnly.records.find((record: { card: { id: string } }) => record.card.id === card.id)?.card).toMatchObject({
     checkpoint: { at: '2099-01-06', state: 'upcoming' },
     source: { properties: { 'Next check-in': { id: 'duedate', value: { start: '2099-01-06' } } } },
   })

@@ -59,7 +59,7 @@ export function checkInDecisions(snapshot: CheckInSnapshot, now = Date.now()) {
       ? { via: 'firstmate', worker: { home: worker.home, task: worker.identity.task_id, attempt: worker.identity.spawn_gen }, reason: 'Exact canonical current worker with fresh live execution' }
       : { via: 'firstmate', worker: null, reason: 'First Mate must reconcile: no single verified live worker, ambiguous identity, parked/finished execution or stale source' }
     const time = appointment(card.source)
-    return { cardId: card.id, url: `https://www.notion.so/${card.id}`, status: word(card.source, 'Status'), owner: word(card.source, 'Owner'),
+    return { cardId: card.id, url: source.source?.synthetic === false && source.url ? source.url : `https://www.notion.so/${card.id}`, status: word(card.source, 'Status'), owner: word(card.source, 'Owner'),
       originalCheckpoint: text(date(card.source).start), dueAt: Number.isFinite(time) ? new Date(time).toISOString() : null,
       due: sourceFresh && eligible(card.source) && time < now,
       reason: !sourceFresh ? 'Notion source is stale, incomplete or unknown' : !eligible(card.source) ? 'Outside watchdog scope' : !Number.isFinite(time) ? 'No valid appointment' : time < now ? 'Overdue status-update appointment' : 'Appointment has not passed',
@@ -262,7 +262,7 @@ export class CheckInWatchdog {
   private async verify(row: CheckInRow): Promise<string | undefined> {
     try {
       const context = await this.sources.currentCardContext(row.cardId)
-      const card = await this.sources.currentCard(row.cardId)
+      const card = await this.sources.currentCard(row.cardId, true)
       let correction: string | undefined
       // A bounded partial read may still contain the exact complete paragraph.
       for (const block of context.blocks) {
@@ -329,7 +329,7 @@ export class CheckInWatchdog {
     const currentCards = new Map<string, Card>()
     for (const row of candidates) {
       this.deliveryCursor = observed.indexOf(row) + 1
-      try { currentCards.set(row.key, await this.sources.currentCard(row.cardId)) } catch {}
+      try { currentCards.set(row.key, await this.sources.currentCard(row.cardId, true)) } catch {}
     }
     return this.change(rows => {
       const pending: { request_id: string; inbox_request_id: string; body: string }[] = []
