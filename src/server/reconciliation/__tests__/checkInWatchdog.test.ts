@@ -184,7 +184,7 @@ describe('durable lifecycle on the existing bridge', () => {
     if (change === 'closed') h.card.in_trash = true
     h.setDeliveryEnabled(true); await h.watchdog.sweep(true)
     expect((await h.watchdog.bridgeWork()).pending).toEqual([])
-    expect(h.sources.currentCard).toHaveBeenCalledWith(h.card.id)
+    expect(h.sources.currentCard).toHaveBeenCalledWith(h.card.id, true)
     expect((await h.watchdog.rows())[0]!.state).toBe('superseded')
   })
   it('reconciles a worker link changed since detection, and names the Waiting For dependency', async () => {
