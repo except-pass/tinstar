@@ -416,7 +416,7 @@ export class ReconciliationSources {
   /** The full board can be incomplete without silencing the independent
    * Firstmate-owned active-card census. No additional timer or writer. */
   async checkInSnapshot(force = false): Promise<CheckInSnapshot> {
-    const [fleet, checkIns] = await Promise.all([this.fleetSnapshot(force), this.workReader.query({ owner: 'Firstmate', statuses: ['In Progress', 'Waiting For'] }, force, true)])
+    const [fleet, checkIns] = await Promise.all([this.fleetSnapshot(force), this.workReader.query({ owner: 'Firstmate', statuses: ['In Progress', 'Waiting For'] }, force, true, true)])
     return { generatedAt: new Date().toISOString(), scope: 'configured-homes-only', warnings: this.config.warnings,
       fleet, intentions: ageObservation(this.workReader.declarations()), checkIns: ageObservation({ ...checkIns, data: checkIns.data ? { ...checkIns.data, cards: checkIns.data.cards.filter(card => !card.source?.synthetic) } : null }) }
   }
@@ -432,7 +432,9 @@ export class ReconciliationSources {
       .finally(() => { this.sourceWriteRecoveryPass = undefined })
   }
 
-  async currentCard(id: string) { return this.workReader.card(id, true) }
+  async currentCard(id: string, includeNative = false) {
+    return includeNative && this.jiraWork?.owns(id) ? this.jiraWork.readCard(id) : this.workReader.card(id, true)
+  }
   mainWaitNotionConfig() { return this.config.notion }
   releaseTransport() { return notionReleaseTransport(this.workReader) }
   async currentCardContext(id: string) { return this.context.checkpoints(id) }

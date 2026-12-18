@@ -4,7 +4,7 @@ import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import { CHECK_IN_ZONE } from '../../shared/checkIn'
+import { checkInCalendarDate, checkInTime, effectiveCheckIn } from '../../shared/checkIn'
 import { waitLine } from '../../shared/waitingForPolicy'
 import { jiraProjectCardIdSchema } from '../../shared/workIdentity'
 import { acquireLock } from '../infra/lock'
@@ -52,8 +52,11 @@ const accessDenied = (error: unknown) => error instanceof JiraWriteError && (err
 const nonempty = (value: unknown): value is string => typeof value === 'string' && !!value.trim()
 const calendarDate = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
   Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value
+const isoOffsetDateTime = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/.test(value) &&
+  Number.isFinite(checkInTime(value))
 const nativeId = (id: unknown): id is string => typeof id === 'string' && /^[1-9]\d*$/.test(id)
-const checkInDay = new Intl.DateTimeFormat('en-CA', { timeZone: CHECK_IN_ZONE, dateStyle: 'short' })
 const property = (id: string | null, type: string, value: unknown) => ({ id, type, value, hasMore: false })
 const reviewStatus = 'Ready for Review'
 const decisionHistoryWarning = 'Verify the recorded answers and continuation in Jira. Decision history could not be confirmed.'
@@ -127,7 +130,7 @@ const decisionWriteNotApplied = (error: unknown): boolean => {
 type Link = { id: string; type_id: string; type: string; label: string; direction: 'inward' | 'outward'; target_key: string; target_id: string }
 type Issue = {
   id: string; issue_id: string; key: string; url: string; project_id: string; issue_type: string; status: string; name: string;
-  description: string; instructionText: string; owner: string | null; decisions: string; decisionDocument: any; updated_at: string; due_date: string | null; links: Link[];
+  description: string; instructionText: string; owner: string | null; decisions: string; decisionDocument: any; updated_at: string; due_date: string | null; next_check_in_at: string | null; links: Link[];
   blockerConditionText: string;
   malformedBlockerFields?: boolean;
   firstMateTasks?: ReturnType<typeof readCardWorkerLinks>;
@@ -234,21 +237,26 @@ export class JiraWork extends JiraClient {
     }
   }
 
+  get hasNextCheckInAt() { return !!this.config.fields.nextCheckInAt }
+
   private qualified(id: string) { return `jira:${this.site}:${this.config.projectId}:${id}` }
 
   private boardFields() {
-    const { owner, blockerType, blockerTarget, blockerCondition, decisions } = this.config.fields
-    return ['project', 'issuetype', 'summary', 'status', 'updated', 'duedate', owner, blockerType, blockerTarget, blockerCondition, decisions]
+    const { owner, blockerType, blockerTarget, blockerCondition, decisions, nextCheckInAt } = this.config.fields
+    return ['project', 'issuetype', 'summary', 'status', 'updated', 'duedate', owner, blockerType, blockerTarget, blockerCondition, decisions,
+      ...(nextCheckInAt ? [nextCheckInAt] : [])]
   }
 
   private boardFieldsFrom(raw: Record<string, any>, boardOnly = false, allowMissingOwner = false) {
-    const fields = raw.fields, { owner, blockerType, blockerTarget, blockerCondition, decisions } = this.config.fields
+    const fields = raw.fields, { owner, blockerType, blockerTarget, blockerCondition, decisions, nextCheckInAt } = this.config.fields
+    const rawNextCheckInAt = nextCheckInAt && fields[nextCheckInAt] != null && fields[nextCheckInAt] !== '' ? fields[nextCheckInAt] : null
     if (!nativeId(raw.id) || !nonempty(raw.key) || !/^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(raw.key) ||
       fields?.project?.id !== this.config.projectId || !nativeId(fields.issuetype?.id) ||
       !nonempty(fields.summary) || !nonempty(fields.status?.name) || !nonempty(fields.updated) ||
       !calendarDate(fields.updated.slice(0, 10)) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(fields.updated) ||
       !Number.isFinite(Date.parse(fields.updated)) ||
       (fields.duedate !== null && !calendarDate(fields.duedate)) ||
+      (rawNextCheckInAt !== null && !isoOffsetDateTime(rawNextCheckInAt)) ||
       (fields[owner] !== null && !(allowMissingOwner && fields[owner] === undefined) && !nonempty(fields[owner]?.value))) {
       throw new Error('Incomplete Jira work issue')
     }
@@ -269,7 +277,8 @@ export class JiraWork extends JiraClient {
     const delegatedTo = readWorkCardProperty(raw, 'Delegated To', '')
     const lastTouchedBy = readWorkCardProperty(raw, 'Last touched by', null).value
     const card = { issue_id: raw.id, key: raw.key, name: fields.summary as string, status: fields.status.name as string, updated_at: fields.updated as string,
-      owner: fields[owner]?.value as string ?? null, due_date: fields.duedate as string | null, decisionSummary, decisionDocument: fields[decisions],
+      owner: fields[owner]?.value as string ?? null, due_date: fields.duedate as string | null, next_check_in_at: rawNextCheckInAt as string | null,
+      decisionSummary, decisionDocument: fields[decisions],
       firstMateTasks, delegatedTo, lastTouchedBy }
     try {
       if ((fields[blockerType] !== null && !['Actor', 'Event'].includes(fields[blockerType]?.value)) ||
@@ -285,8 +294,10 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'externalBlocker' | 'blockerConditionText' | 'decisionSummary' | 'decisionDocument' | 'malformedBlockerFields' | 'firstMateTasks' | 'delegatedTo' | 'lastTouchedBy'>, signal = AbortSignal.timeout(12_000), includeDecisions = true) {
-    const { status, due_date, externalBlocker, decisionSummary } = issue
+  private async projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'next_check_in_at' | 'externalBlocker' | 'blockerConditionText' | 'decisionSummary' | 'decisionDocument' | 'malformedBlockerFields' | 'firstMateTasks' | 'delegatedTo' | 'lastTouchedBy'>, signal = AbortSignal.timeout(12_000), includeDecisions = true) {
+    const { status, due_date, next_check_in_at, externalBlocker, decisionSummary } = issue
+    const checkInValue = effectiveCheckIn(next_check_in_at, due_date)
+    const checkInField = next_check_in_at ? this.config.fields.nextCheckInAt! : 'duedate'
     const { type, target, unblocks_when } = jiraWorkReadback(externalBlocker)
     const valid = validExternalBlocker(issue)
     const blockerError = issue.malformedBlockerFields ? 'Incomplete or malformed external blocker fields'
@@ -309,7 +320,7 @@ export class JiraWork extends JiraClient {
         'Waiting For': property(this.config.fields.blockerTarget, 'rich_text', wait),
         'Waiting For Type': property(this.config.fields.blockerType, 'select', wait ? type : null),
         'Waiting For ID': property(this.config.fields.blockerTarget, 'rich_text', wait ? target : null),
-        'Next check-in': property('duedate', 'date', due_date ? { start: due_date, end: null, time_zone: null } : null),
+        'Next check-in': property(checkInField, 'date', checkInValue ? { start: checkInValue, end: null, time_zone: null } : null),
         'Next action': property(this.config.fields.blockerCondition, 'rich_text', request ? jiraWorkReadback(issue.blockerConditionText) : null),
         ...(prose.length ? { 'Decision Questions': property(this.config.fields.decisions, 'rich_text', prose.join('\n\n')),
           'Decision Question IDs': property(null, 'rich_text', JSON.stringify(questionIds)) } : {}),
@@ -633,8 +644,8 @@ export class JiraWork extends JiraClient {
       throw new JiraWorkInputError('Jira readback did not confirm the configured issue identity and project')
     }
     const projection = this.boardFieldsFrom(raw, boardOnly, !!decisionTool)
-    const { owner, decisions } = this.config.fields
-    const requiredFields = boardOnly ? [owner, decisions] : Object.values(this.config.fields)
+    const { owner, decisions, blockerType, blockerTarget, blockerCondition } = this.config.fields
+    const requiredFields = boardOnly ? [owner, decisions] : [owner, decisions, blockerType, blockerTarget, blockerCondition]
     const issueType = Object.entries(this.config.issueTypes).find(([, typeId]) => typeId === f.issuetype?.id)?.[0]
     if ((!issueType && (!allowOtherTypes || !nativeId(f.issuetype?.id))) ||
       (f.assignee !== null && (!nonempty(f.assignee?.displayName) || !nonempty(f.assignee?.accountId))) ||
@@ -727,7 +738,7 @@ export class JiraWork extends JiraClient {
 
   private view(issue: Issue, prerequisite?: JiraPrerequisite | null, followOn?: ReturnType<JiraWork['publicFollowOn']>, retryHold?: string) {
     const { decisions: canonical, decisionDocument, instructionText: _instructions, blockerConditionText: _condition, decisionSummary: _summary, externalBlocker, followOn: _followOn,
-      firstMateTasks: _workerLinks, delegatedTo: _delegatedTo, lastTouchedBy: _lastTouchedBy, ...card } = issue
+      firstMateTasks: _workerLinks, delegatedTo: _delegatedTo, lastTouchedBy: _lastTouchedBy, next_check_in_at, ...card } = issue
     let decisions = canonical
     let decision_questions, blocker
     const warnings: string[] = []
@@ -739,7 +750,13 @@ export class JiraWork extends JiraClient {
     } catch (error) { warnings.push((error as Error).message) }
     try { blocker = this.blocker(issue) } catch (error) { warnings.push((error as Error).message) }
     const { doneEpisode: _doneEpisode, ...evidence } = prerequisite ?? {}
-    return { ...card, links: issue.links.map(link => this.linkView(link)), decision_questions, decision_text: jiraWorkReadback(decisions), blocker,
+    const checkInMoment = this.config.fields.nextCheckInAt ? checkInTime(effectiveCheckIn(next_check_in_at, issue.due_date)) : NaN
+    return { ...card,
+      ...(this.config.fields.nextCheckInAt ? {
+        next_check_in_at,
+        next_check_in: Number.isFinite(checkInMoment) ? new Date(checkInMoment).toISOString() : null,
+      } : {}),
+      links: issue.links.map(link => this.linkView(link)), decision_questions, decision_text: jiraWorkReadback(decisions), blocker,
       ...(prerequisite ? { prerequisite: evidence, follow_on_hold: this.followOnHold(issue, prerequisite) ?? retryHold ?? null } : {}),
       ...(followOn ? { follow_on: followOn } : {}),
       ...(blocker === undefined ? { external_blocker_fields: externalBlocker } : {}), ...(warnings.length ? { warnings } : {}) }
@@ -1711,13 +1728,48 @@ export class JiraWork extends JiraClient {
     }, !!mergeDueDate, beforeDispatch)
   }
 
+  private parseCheckInWrite(value: string, enforceNotPast = false) {
+    if (calendarDate(value)) {
+      if (enforceNotPast && value < checkInCalendarDate(Date.now())) {
+        throw new JiraWorkInputError('Choose today or a later date (YYYY-MM-DD) for the next check-in')
+      }
+      return { isDateTime: false as const, dueDate: value, nextCheckInAt: null, moment: checkInTime(value) }
+    }
+    if (isoOffsetDateTime(value)) {
+      if (!this.config.fields.nextCheckInAt) {
+        throw new JiraWorkInputError('Timestamp next_check_in requires fields.nextCheckInAt to be configured')
+      }
+      const moment = checkInTime(value)
+      if (enforceNotPast && moment <= Date.now()) {
+        throw new JiraWorkInputError('Choose a future ISO 8601 date-time with offset for the next check-in')
+      }
+      return {
+        isDateTime: true as const,
+        dueDate: checkInCalendarDate(moment),
+        nextCheckInAt: new Date(moment).toISOString().replace('Z', '+0000'),
+        moment,
+      }
+    }
+    throw new JiraWorkInputError(this.config.fields.nextCheckInAt
+      ? 'Choose a valid YYYY-MM-DD date or ISO 8601 date-time with offset for the next check-in'
+      : 'Choose today or a later date (YYYY-MM-DD) for the next check-in')
+  }
+
+  private checkInMatches(issue: Pick<Issue, 'due_date' | 'next_check_in_at'>, expected: ReturnType<JiraWork['parseCheckInWrite']>) {
+    if (issue.due_date !== expected.dueDate) return false
+    if (!this.config.fields.nextCheckInAt) return true
+    if (!expected.isDateTime) return issue.next_check_in_at === null
+    return issue.next_check_in_at !== null && checkInTime(issue.next_check_in_at) === expected.moment
+  }
+
   private checkEdit(issue: Issue, input: JiraEdit, assigneeId: string | undefined) {
     const equal = (actual: unknown, expected: unknown) => expected === undefined || isDeepStrictEqual(actual, expected)
     const questions = input.add_questions || input.answers ? readJiraDecisions(issue.decisions) : []
     const blocker = input.blocker === undefined ? undefined : input.blocker ?? { type: null, target: '', unblocks_when: '' }
+    const expectedCheckIn = input.next_check_in === undefined ? undefined : this.parseCheckInWrite(input.next_check_in)
     if (!equal(issue.name, input.name) || !equal(issue.description, input.description === null ? '' : input.description) ||
       !equal(issue.owner, input.owner) || !equal(issue.assignee_id, assigneeId) || !equal(issue.externalBlocker, blocker) ||
-      !equal(issue.due_date, input.next_check_in) ||
+      (expectedCheckIn && !this.checkInMatches(issue, expectedCheckIn)) ||
       input.add_questions?.some(question => {
         const saved = questions.find(item => item.id === question.id)
         return saved?.question !== question.question || !isDeepStrictEqual(saved.options ?? [], question.options ?? [])
@@ -1957,11 +2009,10 @@ export class JiraWork extends JiraClient {
         return attempt.confirm(current)
       }
       if (mate && beforeWrite) await beforeWrite(this.view(current), current.decisions)
+      let checkIn: ReturnType<JiraWork['parseCheckInWrite']> | undefined
       if (input.next_check_in !== undefined) {
         if (current.status !== 'Waiting For') throw new JiraWorkInputError('Change the next check-in date only while the ticket is in Waiting For')
-        if (!calendarDate(input.next_check_in) || input.next_check_in < checkInDay.format()) {
-          throw new JiraWorkInputError('Choose today or a later date (YYYY-MM-DD) for the next check-in')
-        }
+        checkIn = this.parseCheckInWrite(input.next_check_in, true)
       }
       if (input.description !== undefined && !input.description?.trim() && current.status === 'Queued') {
         throw new JiraWorkInputError('Return this ticket to To Do before clearing its instructions and success condition')
@@ -1975,7 +2026,10 @@ export class JiraWork extends JiraClient {
       if (assigneeId !== undefined) fields.assignee = { accountId: assigneeId }
       if (input.description !== undefined) fields.description = input.description === null ? null : jiraText(input.description)
       if (input.blocker !== undefined) Object.assign(fields, this.blockerFields(input.blocker))
-      if (input.next_check_in !== undefined) fields.duedate = input.next_check_in
+      if (checkIn) {
+        fields.duedate = checkIn.dueDate
+        if (mapping.nextCheckInAt) fields[mapping.nextCheckInAt] = checkIn.nextCheckInAt
+      }
       if (input.add_questions || input.answers) fields[mapping.decisions] = this.editDecisionDocument(current, input)
       if (!mate && beforeWrite) {
         const latest = await this.read(id)
@@ -2034,9 +2088,14 @@ export class JiraWork extends JiraClient {
       const id = this.id(input.card_id)
       const note = this.transitionAudit(input, actor)
       const wait = input.verb === 'Block' ? jiraWaitSchema.safeParse({ blocker: input.blocker, next_check_in: input.next_check_in }) : undefined
-      if (wait && !wait.success) throw new JiraWorkInputError('Block requires a typed external blocker and a next_check_in date (YYYY-MM-DD)')
+      if (wait && !wait.success) {
+        throw new JiraWorkInputError(this.config.fields.nextCheckInAt
+          ? 'Block requires a typed external blocker and a next_check_in date (YYYY-MM-DD) or ISO 8601 date-time with offset'
+          : 'Block requires a typed external blocker and a next_check_in date (YYYY-MM-DD)')
+      }
+      const waitCheckIn = wait ? this.parseCheckInWrite(wait.data.next_check_in) : undefined
       const waitMatches = (issue: Issue) => !wait || (!this.nativeBlockers(issue).length &&
-        isDeepStrictEqual(issue.externalBlocker, wait.data.blocker) && issue.due_date === wait.data.next_check_in)
+        isDeepStrictEqual(issue.externalBlocker, wait.data.blocker) && this.checkInMatches(issue, waitCheckIn!))
       const readDestination = async (destination: string, history?: JiraHistoryCursor) => {
         const issue = await this.read(id)
         if (input.verb === 'Answer Decision') {
@@ -2086,7 +2145,11 @@ export class JiraWork extends JiraClient {
         // A screenless Jira transition accepts only the transition ID. Commit
         // and verify the complete wait while still in the source status.
         await attempt.stage(() => this.request(`issue/${id}`, 'PUT', {
-          fields: { ...this.blockerFields(wait.data.blocker), duedate: wait.data.next_check_in },
+          fields: {
+            ...this.blockerFields(wait.data.blocker),
+            duedate: waitCheckIn!.dueDate,
+            ...(this.config.fields.nextCheckInAt ? { [this.config.fields.nextCheckInAt]: waitCheckIn!.nextCheckInAt } : {}),
+          },
         }))
         const staged = await this.read(id)
         if (!waitMatches(staged)) throw new JiraWorkUnconfirmed('Jira did not confirm the blocker and next check-in before Block')

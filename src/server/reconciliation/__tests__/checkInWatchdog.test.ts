@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { fixtureId, fixtureSources } from '../../../../test-fixtures/reconciliation/scenes'
-import { checkInCeiling, checkInKey, checkInTime, checkInIndicatorText } from '../../../shared/checkIn'
+import { checkInCalendarDate, checkInCeiling, checkInKey, checkInTime, checkInIndicatorText, effectiveCheckIn } from '../../../shared/checkIn'
 import { inboxRequestId } from '../../../shared/ask'
 import { AskApi } from '../../ask/routes'
 import { checkInDecisions, checkInReport, checkInSettings, CheckInWatchdog, CHECK_IN_GRACE_MS } from '../checkInWatchdog'
@@ -71,9 +71,18 @@ describe('appointment clock and deterministic selection', () => {
     ['2026-03-07', '2026-03-07T14:00:00Z'], ['2026-03-08', '2026-03-08T13:00:00Z'],
     ['2026-11-01', '2026-11-01T14:00:00Z'], ['2026-10-31', '2026-10-31T13:00:00Z'],
     ['2026-11-10T10:00:00-05:00', '2026-11-10T15:00:00Z'], ['2026-11-10T17:00:00+02:00', '2026-11-10T15:00:00Z'],
+    ['2026-11-10T10:00:00.000-0500', '2026-11-10T15:00:00Z'], ['2026-11-10T15:00:00.000+0000', '2026-11-10T15:00:00Z'],
     ['2026-11-10T10:00:00', '2026-11-10T15:00:00Z'],
   ])('interprets %s independently of host timezone', (value, expected) => {
     expect(checkInTime(value)).toBe(Date.parse(expected))
+  })
+  it('computes effective check-in moments and America/New_York calendar dates', () => {
+    expect(checkInCalendarDate(Date.parse('2026-12-19T03:30:00Z'))).toBe('2026-12-18')
+    expect(checkInCalendarDate(Date.parse('2026-07-10T04:30:00Z'))).toBe('2026-07-10')
+    expect(effectiveCheckIn('2026-12-18T19:14:00Z', '2026-12-18')).toBe('2026-12-18T19:14:00Z')
+    expect(effectiveCheckIn(null, '2026-12-18')).toBe('2026-12-18')
+    expect(effectiveCheckIn('', '2026-12-18')).toBe('2026-12-18')
+    expect(effectiveCheckIn(null, null)).toBeNull()
   })
   it('handles a Notion local timestamp with its explicit timezone and rejects malformed dates', () => {
     expect(checkInTime('2026-11-10T10:00:00', 'Europe/Paris')).toBe(Date.parse('2026-11-10T09:00:00Z'))
@@ -175,7 +184,7 @@ describe('durable lifecycle on the existing bridge', () => {
     if (change === 'closed') h.card.in_trash = true
     h.setDeliveryEnabled(true); await h.watchdog.sweep(true)
     expect((await h.watchdog.bridgeWork()).pending).toEqual([])
-    expect(h.sources.currentCard).toHaveBeenCalledWith(h.card.id)
+    expect(h.sources.currentCard).toHaveBeenCalledWith(h.card.id, true)
     expect((await h.watchdog.rows())[0]!.state).toBe('superseded')
   })
   it('reconciles a worker link changed since detection, and names the Waiting For dependency', async () => {

@@ -5,17 +5,18 @@ The existing fleet source-refresh interval calls the watchdog; it runs at most
 once every five minutes, skipping an overlapping scan. There is no separate
 service, model call, browser timer, or Notion writer for this feature.
 
-Only the configured Notion data source and `Owner: Firstmate` cards in
-`In Progress` or `Waiting For` qualify. Blank/invalid check-ins are not overdue.
-All other statuses, archived/trash cards and other owners are excluded.
+The watchdog checks configured Notion and native Jira sources for cards with
+`Owner: Firstmate` in `In Progress` or `Waiting For`. It excludes archived and
+trashed cards. Blank or invalid check-ins are never overdue.
 Date-only appointments mean **9 AM America/New_York**, including DST changes.
-Timestamp offsets and Notion's explicit date timezone are respected. At the
-exact appointment instant a card is not yet overdue.
+The watchdog respects timestamp offsets (both `±HH:MM` and `±HHMM`) and
+Notion's explicit date timezone. See [Jira check-ins](jira-work.md#jira-check-in-edits)
+for how Jira selects the appointment. A card becomes overdue only after that instant.
 
-Eligibility uses the shared reader/cache with a Notion query filtered to
-`Owner: Firstmate` and `Status: In Progress` or `Waiting For`. Its census must
-be complete and fresh; it does not inherit broader queries’ pagination or
-unrelated relation coverage. See the [workflow read contracts](workflow.md#read-contracts)
+The shared reader caches a query scoped to that owner and those statuses.
+Eligibility requires fresh, complete coverage across the configured sources.
+Broader queries’ pagination and unrelated relation coverage do not affect it.
+See the [workflow read contracts](workflow.md#read-contracts)
 for caching and coverage. The worker identity graph reuses the cached default
 operational declarations when available, without fetching historical cards or
 requiring a broader scan. Incomplete or unavailable declaration coverage routes
@@ -69,16 +70,17 @@ request and immutable body. One outstanding original request and at most one
 follow-up exist per appointment. Failed deliveries retry automatically through
 the same bridge. There is no separate retry daemon.
 
-The existing periodic sweep performs an uncached GET of the exact Notion page
-and verifies both page ID and configured data source before reserving an offer.
+Before reserving an offer, the periodic sweep rereads the exact Jira ticket
+or Notion page without using cached data. For Notion it verifies both the page
+ID and the configured data source.
 Changed owner, status, checkpoint, trash or archive suppress the original
-request on the next sweep. Each sweep attempts at most three candidate pages
-and rotates so one failed page does not starve the rest. External reads run
-outside the serialized writer so slow Notion responses do not hold up receipt
-ingestion or card indicators. Before freezing a delivery, the writer reloads the
+request on the next sweep. Each sweep attempts at most three cards and rotates
+so one failed read does not starve the rest. External reads run outside the
+serialized writer so slow responses do not hold up receipt ingestion or card
+indicators. Before freezing a delivery, the writer reloads the
 ledger and reconciles the preflight result against current request and receipt
 state. The authenticated bridge GET reads only the persisted offers and current
-receipts; it never reads Notion, refreshes the fleet, or waits for an in-flight
+receipts; it never queries Jira or Notion, refreshes the fleet, or waits for an in-flight
 sweep. A restart retains the reserved ID and body; older stores without a
 reservation become eligible after the next sweep. A suppressed appointment
 never silently acquires another request ID.

@@ -1,6 +1,17 @@
 /** Check-ins are appointments. Date-only appointments are 9 AM New York,
  * including on DST transition days; never use the server's local timezone. */
 export const CHECK_IN_ZONE = 'America/New_York'
+const checkInDayFormat = new Intl.DateTimeFormat('en-CA', { timeZone: CHECK_IN_ZONE, year: 'numeric', month: '2-digit', day: '2-digit' })
+export function checkInCalendarDate(at: number): string {
+  const parts = checkInDayFormat.formatToParts(at), part = (name: string) => parts.find(p => p.type === name)!.value
+  return `${part('year')}-${part('month')}-${part('day')}`
+}
+export function effectiveCheckIn(nextCheckInAt: string | null | undefined, dueDate: string | null | undefined): string | null {
+  const at = nextCheckInAt?.trim()
+  if (at) return at
+  const date = dueDate?.trim()
+  return date || null
+}
 export function zonedTime(value: string, zone = CHECK_IN_ZONE): number {
   const target = Date.parse(`${value}Z`)
   if (!Number.isFinite(target)) return NaN
@@ -28,7 +39,7 @@ export function checkInTime(value: string | null, zone?: string | null): number 
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value)) return NaN
   const day = Date.parse(`${value.slice(0, 10)}T00:00:00Z`)
   if (!Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== value.slice(0, 10)) return NaN
-  return /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? Date.parse(value) : zonedTime(value, zone ?? CHECK_IN_ZONE)
+  return /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? Date.parse(value.replace(/([+-]\d{2})(\d{2})$/, '$1:$2')) : zonedTime(value, zone ?? CHECK_IN_ZONE)
 }
 export function checkInKey(cardId: string, value: string, zone?: string | null): string {
   return JSON.stringify([cardId.replaceAll('-', '').toLowerCase(), new Date(checkInTime(value, zone)).toISOString()])

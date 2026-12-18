@@ -1323,6 +1323,9 @@ def _format_checkin_due(due: str) -> str:
 
 
 def _checkin_status(card_rec: dict, props: dict, now: float) -> tuple[str, str]:
+    nxt = (props.get("Next check-in") or {}).get("value")
+    raw = nxt.get("start") if isinstance(nxt, dict) else nxt
+    start = str(raw or "").strip()
     checkpoint = card_rec.get("checkpoint") or {}
     cp_state = str(checkpoint.get("state") or "").lower()
     if cp_state == "upcoming":
@@ -1330,13 +1333,10 @@ def _checkin_status(card_rec: dict, props: dict, now: float) -> tuple[str, str]:
     if cp_state == "missing":
         return "missing", ""
     if cp_state == "overdue":
-        return "overdue", checkpoint["at"]
+        return "overdue", str(checkpoint.get("at") or "").strip() or start
     if cp_state == "unknown":
         return "unknown", ""
 
-    nxt = (props.get("Next check-in") or {}).get("value")
-    raw = nxt.get("start") if isinstance(nxt, dict) else nxt
-    start = str(raw or "").strip()
     if not start:
         return "missing", ""
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", start):
