@@ -141,13 +141,14 @@ For the current latest `vX.Y.Z` tag, the tag observer also watches all four
 `push` run for the exact tag and commit SHA (using the run's latest
 `run_attempt`), and selects the latest `Release production` run for that tag
 across `push`, `workflow_run`, and `workflow_dispatch` (matched by `head_branch`
-or the tag in `display_title`). Once all three deploy runs reach a terminal
-conclusion, no matching `Release production` run is queued or in progress, and
-the latest `Release production` run was created after the last deploy run
+or the tag in `display_title`). Once all matching runs have settled and
+the latest `Release production` attempt started after the last deploy run
 completed, the observer emits `cmsandbox.release.deployed` once with a stable
 `event_id` derived from `repo` and `tag`. Its `change.after` payload carries
-`repo`, `tag`, `sha`, `outcome` (`succeeded` or `partial_failure`), and
-`workflows` (`name`, `conclusion`, `run_attempt`, `run_url`). Because emission
+`repo`, `tag`, `sha`, `outcome`, and
+`workflows` (`name`, `conclusion`, `run_attempt`, `run_url`). The outcome is
+`succeeded` when all four workflows succeed, `failed` when none of the three
+deploy workflows succeed, and `partial_failure` otherwise. Because emission
 is strictly once per `(repo, tag)` and only the current latest tag is
 evaluated, a later rerun that changes a settled outcome does not re-emit, and a
 tag superseded by a newer `vX.Y.Z` tag before settling is not announced. See

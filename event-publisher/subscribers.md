@@ -81,8 +81,10 @@ fields:
   with the first line as `headline` and the parsed JSON notice (`key`, `owner`,
   `status`, `url`, and the existing fields) merged beside it.
 - On `cmsandbox.release.deployed`, the bridge also forwards `repo`, `tag`,
-  `outcome` (`"succeeded"` or `"partial_failure"`), and `workflows` (each item
-  carrying `name`, `conclusion`, `run_attempt`, and `run_url`).
+  `outcome`, and `workflows` (each item carrying `name`, `conclusion`,
+  `run_attempt`, and `run_url`). The outcome is `succeeded` when all four
+  workflows succeed, `failed` when none of the three deploy workflows succeed
+  (regardless of the Release production result), and `partial_failure` otherwise.
 
 Every other webhook topic keeps the small envelope. A 2xx response means endpoint acceptance.
 For retries across an interrupted POST or local receipt write, the endpoint

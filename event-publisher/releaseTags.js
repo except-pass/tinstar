@@ -59,6 +59,7 @@ function parseWorkflowRuns(body, workflowPath, { exactTotal = false, expectedEve
         !isSha(run.head_sha) || typeof run.status !== 'string' ||
         !(run.conclusion === null || typeof run.conclusion === 'string') ||
         !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1 ||
+        (run.run_started_at != null && (typeof run.run_started_at !== 'string' || !Number.isFinite(Date.parse(run.run_started_at)))) ||
         !Number.isFinite(Date.parse(run.created_at)) || !Number.isFinite(Date.parse(run.updated_at))) {
       throw new GitHubReadError('workflow run response is unreadable')
     }
@@ -73,13 +74,15 @@ function parseWorkflowRuns(body, workflowPath, { exactTotal = false, expectedEve
       conclusion: run.conclusion,
       runAttempt: run.run_attempt,
       createdAt: run.created_at,
+      attemptStartMs: Math.max(Date.parse(run.created_at), Date.parse(run.run_started_at ?? run.created_at)),
       updatedAt: run.updated_at,
     }
   })
   return { totalCount: body.total_count, runs }
 }
 
-const compareRunsByCreated = (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id - b.id
+const compareAttempts = (a, b) => a.attemptStartMs - b.attemptStartMs ||
+  Date.parse(a.updatedAt) - Date.parse(b.updatedAt) || a.id - b.id
 const isTerminalRun = run => run.status === 'completed' && typeof run.conclusion === 'string' && run.conclusion.length > 0
 
 function matchesTagToken(text, tag) {
@@ -322,6 +325,7 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
         deployRunCaches = new Map()
       }
       const deployRuns = []
+      const matchingDeployRuns = []
       for (const workflow of releaseDeployWorkflows) {
         if (signal?.aborted) return
         const filename = workflow.path.split('/').at(-1)
@@ -330,22 +334,15 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
           body => parseWorkflowRuns(body, workflow.path, { exactTotal: true, expectedEvent: 'push', expectedBranch: latest.tag }).runs,
           signal)
         deployRunCaches.set(workflow.path, sampled)
-        const matching = sampled.value.filter(run => run.sha === latest.sha).sort(compareRunsByCreated)
-        const selected = matching.at(-1)
-        if (!selected || !isTerminalRun(selected)) return
-        deployRuns.push({ name: workflow.name, run: selected })
+        const matching = sampled.value.filter(run => run.sha === latest.sha).sort(compareAttempts)
+        if (!matching.length || matching.some(run => !isTerminalRun(run))) return
+        matchingDeployRuns.push(...matching)
+        deployRuns.push({ name: workflow.name, run: matching.at(-1) })
       }
 
-      const earliestDeployCreatedMs = Math.min(...deployRuns.map(({ run }) => Date.parse(run.createdAt)))
-      const lastDeployCompletedMs = Math.max(...deployRuns.map(({ run }) => Date.parse(run.updatedAt)))
+      const earliestDeployCreatedMs = Math.min(...matchingDeployRuns.map(run => Date.parse(run.createdAt)))
+      const lastDeployCompletedMs = Math.max(...matchingDeployRuns.map(run => Date.parse(run.updatedAt)))
 
-      // Release production is a record-only workflow triggered on tag push,
-      // workflow_dispatch, and workflow_run after the deploy workflows finish.
-      // Judging it by its tag push run alone fails when the initial push run
-      // fails before later workflow_run or workflow_dispatch record runs
-      // succeed (as seen on v1.29.0). Wait until all matching Release production
-      // runs finish and the latest one was created after the last deploy
-      // workflow completed.
       if (releaseProdRunTag !== latest.tag) {
         releaseProdRunTag = latest.tag
         releaseProdRunCaches = []
@@ -363,25 +360,26 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
             matchedProdRuns.push(run)
           }
         }
-        if (runs.length < 100 || page * 100 >= totalCount ||
+        if ((page - 1) * 100 + runs.length === totalCount ||
             runs.some(run => Date.parse(run.createdAt) < earliestDeployCreatedMs - 60_000)) {
           releaseProdRunCaches.length = page
           break
         }
+        if (runs.length < 100 || page === releaseProductionMaxPages) return
       }
       if (signal?.aborted || !matchedProdRuns.length) return
       if (matchedProdRuns.some(run => !isTerminalRun(run))) return
-      const latestProd = matchedProdRuns.sort(compareRunsByCreated).at(-1)
-      const prodCreatedMs = Date.parse(latestProd.createdAt)
-      if (prodCreatedMs < lastDeployCompletedMs || (prodCreatedMs === lastDeployCompletedMs && latestProd.event === 'push')) {
-        return
-      }
+      const latestProd = matchedProdRuns.sort(compareAttempts).at(-1)
+      if (latestProd.attemptStartMs < lastDeployCompletedMs ||
+          (latestProd.attemptStartMs === lastDeployCompletedMs && latestProd.event === 'push' && latestProd.runAttempt === 1)) return
 
       const workflows = [
         workflowResult(releaseRecordWorkflow.name, latestProd),
         ...deployRuns.map(({ name, run }) => workflowResult(name, run)),
       ]
-      const outcome = workflows.every(workflow => workflow.conclusion === 'success') ? 'succeeded' : 'partial_failure'
+      const outcome = workflows.every(workflow => workflow.conclusion === 'success')
+        ? 'succeeded'
+        : deployRuns.some(({ run }) => run.conclusion === 'success') ? 'partial_failure' : 'failed'
       journal.recordReleaseDeployed({
         tag: latest.tag,
         sha: latest.sha,
@@ -457,9 +455,9 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     const accepted = journal.recordReleaseTags({ startedAt, observedAt: inventoryAt, tags, reason },
       candidate => {
         latest = candidate?.missing === 0 ? candidate : null
-        if (!publishState) return
         candidateKey = latest && `${latest.tag}/${latest.sha}`
         disputed = candidateKey && journal.hasReleaseTagConflict(candidateKey)
+        if (!publishState) return
         const prior = journal.providerFields(releaseStateSource.source_id, releaseId)?.state
         const sameTag = latest && prior?.tag === latest.tag && prior.revision === latest.sha
         if (!disputed && latest && (!prior || sameTag)) return

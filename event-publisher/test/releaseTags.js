@@ -808,6 +808,9 @@ test('cmsandbox.release.deployed paginates Release production and matches workfl
       display_title: `Release production — ${tag} (record only)`,
     }),
   ]
+  let productionRuns = [...page1, ...page2, ...Array.from({ length: 399 }, (_, i) => ({
+    ...unrelatedMainRun(701000 + i), created_at: '2026-06-01T02:15:00Z',
+  })), { ...page2[0], id: 702000, status: 'queued', conclusion: null, created_at: '2026-06-01T02:10:00Z' }]
   const deployRuns = {
     'release-applications.yml': workflowRun({
       id: 700001, path: '.github/workflows/release-applications.yml',
@@ -836,7 +839,7 @@ test('cmsandbox.release.deployed paginates Release production and matches workfl
         const workflow = /\/actions\/workflows\/([^/]+)\/runs/.exec(url.pathname)?.[1]
         if (workflow === 'release-production.yml') {
           const page = Number(url.searchParams.get('page') ?? '1')
-          return github({ total_count: 101, workflow_runs: page === 1 ? page1 : page2 })
+          return github({ total_count: productionRuns.length, workflow_runs: productionRuns.slice((page - 1) * 100, page * 100) })
         }
         const run = deployRuns[workflow]
         return github({ total_count: run ? 1 : 0, workflow_runs: run ? [run] : [] })
@@ -845,6 +848,9 @@ test('cmsandbox.release.deployed paginates Release production and matches workfl
   })
 
   await fixture.poll(observe)
+  equal(fixture.events().some(event => event.event_type === releaseDeployedEventType), false)
+  productionRuns = [...page1, ...page2]
+  await fixture.poll(observe)
   const events = fixture.events().filter(event => event.event_type === releaseDeployedEventType)
   equal(events.length, 1)
   equal(events[0].change.after.outcome, 'succeeded')
@@ -852,4 +858,59 @@ test('cmsandbox.release.deployed paginates Release production and matches workfl
 
   const { stdout } = await exec(cli, ['replay', '--source', 'github', '--type', 'tag', '--db', fixture.path])
   match(stdout, /github\/tag fortresspower\/cmsandbox v1\.32\.0 .*release deployed · succeeded/)
+})
+
+test('cmsandbox.release.deployed waits for undisputed, settled reruns and reports failed when no deploy succeeds', async t => {
+  const fixture = await setup(t)
+  fixture.register()
+  const tag = 'v1.33.0'
+  const key = `${tag}/${head}`
+  const started = '2026-06-01T00:00:00Z'
+  const completed = '2026-06-01T00:10:00Z'
+  const applications = workflowRun({
+    id: 1, path: '.github/workflows/release-applications.yml', head_branch: tag,
+    created_at: started, updated_at: completed, conclusion: 'failure', run_attempt: 2,
+  })
+  applications.run_started_at = '2026-06-01T00:05:00Z'
+  const pending = { ...applications, id: 2, created_at: '2026-06-01T00:01:00Z', run_started_at: null,
+    run_attempt: 1, status: 'queued', conclusion: null, updated_at: '2026-06-01T00:02:00Z' }
+  const production = { ...applications, id: 5, path: '.github/workflows/release-production.yml',
+    run_attempt: 1, run_started_at: completed, updated_at: '2026-06-01T00:11:00Z', conclusion: 'success' }
+  const runs = [
+    applications, pending,
+    { ...applications, id: 3, path: '.github/workflows/release-ra-applications.yml', conclusion: 'cancelled' },
+    { ...applications, id: 4, path: '.github/workflows/release-ra-manager.yml' },
+    production,
+    { ...production, id: 6, created_at: '2026-06-01T00:03:00Z', run_started_at: null,
+      updated_at: '2026-06-01T00:04:00Z', conclusion: 'failure' },
+  ]
+  let workflowReads = 0
+  const observe = releaseTagObserver({
+    now: fixture.now,
+    reader: githubReader({ now: fixture.now, get: async endpoint => {
+      if (endpoint.startsWith(`repos/${tagRepository}/tags`)) return github([row(tag)])
+      workflowReads++
+      const rows = runs.filter(run => endpoint.includes('/' + run.path.split('/').at(-1) + '/runs'))
+      return github({ total_count: rows.length, workflow_runs: rows })
+    } }),
+  })
+  const events = () => fixture.events().filter(event => event.event_type === releaseDeployedEventType)
+  await fixture.poll(journal => journal.markReleaseTagConflict(key, () => {}))
+  await fixture.poll(observe)
+  equal(workflowReads, 0)
+  await fixture.poll(journal => journal.clearReleaseTagConflict(key))
+  production.run_attempt = 2
+  await fixture.poll(observe)
+  equal(events().length, 0)
+  Object.assign(pending, { status: 'completed', conclusion: 'success' })
+  production.run_attempt = 1
+  await fixture.poll(observe)
+  equal(events().length, 0)
+  production.run_attempt = 2
+  await fixture.poll(observe)
+  equal(events().length, 1)
+  const { outcome, workflows } = events()[0].change.after
+  equal(outcome, 'failed')
+  deepEqual(workflows.map(run => run.conclusion), ['success', 'failure', 'cancelled', 'failure'])
+  deepEqual(workflows.map(run => run.run_attempt), [2, 2, 2, 2])
 })
