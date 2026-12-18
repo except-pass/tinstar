@@ -73,8 +73,7 @@ export async function deliverMate({ home }, event, requestId) {
 }
 
 export async function deliverWebhook({ url }, event, requestId, token) {
-  // Keep the default forwarding envelope small. Native webhook evidence,
-  // note bodies and provider-specific fields stay inside the engineering bus.
+  // Allowlist forwarded fields so new provider data stays private by default.
   const payload = { schema: 'tinstar.webhook.v1' }
   for (const key of ['event_id', 'topic', 'event_type', 'kind', 'observed_at', 'occurred_at']) {
     if (typeof event[key] === 'string') payload[key] = event[key]
@@ -84,7 +83,7 @@ export async function deliverWebhook({ url }, event, requestId, token) {
   }
   // The Grok Bot inbox route carries Jira Owner notices whose note body holds
   // the key, owner, status, and browse URL the dispatcher routes on. Only that
-  // topic forwards the note; every other webhook keeps the small envelope.
+  // topic forwards the note.
   if (event.topic === grokbotInboxTopic && event.schema === 'tinstar.inbox.v1' && typeof event.body === 'string') {
     const split = event.body.indexOf('\n')
     const headline = split === -1 ? event.body : event.body.slice(0, split)

@@ -72,41 +72,33 @@ Live delivery requires the owner's approved ingress and credential.
 ```
 
 The bridge sends a POST with `Authorization: Bearer` and a stable
-`Idempotency-Key`. It forwards event ID, topic, kind, event type, observation
-times, and subject type and ID when present. Native evidence, provider-specific
-fields, and note text stay on the bus. Two event routes forward additional
-fields:
+`Idempotency-Key`. The `tinstar.webhook.v1` payload includes `event_id`, topic,
+kind, event type, observation times, and subject type and ID when present.
+By default, native evidence, provider-specific fields, and note text stay
+on the bus. Two routes forward additional fields.
 
 - On `inbox.mate.grokbot`, a `tinstar.inbox.v1` notice also forwards `notice`,
   with the first line as `headline` and the parsed JSON notice (`key`, `owner`,
   `status`, `url`, and the existing fields) merged beside it.
-- On `cmsandbox.release.deployed`, the bridge also forwards `repo`, `tag`,
-  `outcome`, and `workflows` (each item carrying `name`, `conclusion`,
-  `run_attempt`, and `run_url`). The outcome is `succeeded` when all four
-  workflows succeed, `failed` when none of the three deploy workflows succeed
-  (regardless of the Release production result), and `partial_failure` otherwise.
+- For `event_type` equal to `cmsandbox.release.deployed`, the bridge adds
+  top-level `repo`, `tag`, `outcome`, and `workflows`. Each workflow includes
+  `name`, `conclusion`, `run_attempt`, and `run_url`. See the
+  [release observer](README.md#observe-cmsandbox-production-tags) for how it
+  determines `succeeded`, `partial_failure`, or `failed`.
 
-Every other webhook topic keeps the small envelope. A 2xx response means endpoint acceptance.
+A 2xx response means endpoint acceptance.
 For retries across an interrupted POST or local receipt write, the endpoint
 must honor the idempotency key. The configured exact URL is the destination
 allowlist. Use HTTPS for remote destinations. Loopback HTTP supports a
 controlled local proof. Redirects are rejected.
 
-To forward `cmsandbox.release.deployed` facts to an owner-operated release
-webhook, select `cmsandbox.release.deployed` in a `fact` relay and subscribe
-a webhook durable to `tinstar.fact.github.tag.*` on `TINSTAR_FACTS` with a
-placeholder or operator-approved endpoint URL:
-
-```json
-{
-  "name": "release-webhook",
-  "flavor": "webhook",
-  "server": "nats://127.0.0.1:14222",
-  "stream": "TINSTAR_FACTS",
-  "topics": ["tinstar.fact.github.tag.*"],
-  "destination": {"url": "https://release-webhook.example.invalid/events"}
-}
-```
+To forward release facts, include `cmsandbox.release.deployed` in the
+`eventTypes` of a `fact` relay with permission to publish GitHub tag subjects.
+Use the webhook configuration above with a separate durable name, the
+approved release endpoint, and `"topics": ["tinstar.fact.github.tag.*"]` on
+`TINSTAR_FACTS`. This filter matches **all GitHub tag facts** on the stream.
+Approve that scope before enabling delivery. Receivers can identify release
+events by `event_type`.
 
 ## Broker and bridge setup
 

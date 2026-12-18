@@ -107,8 +107,9 @@ linked-PR observer's quota reserve and backoff. See
 [release state setup](state-publishers.md#release-and-deployment) to also
 publish the current release state.
 
-The first complete inventory records all current tags as a silent baseline.
-Restarting with the same inventory produces no new events. Subsequent
+The first complete inventory establishes a baseline without emitting
+`tag.pushed`. An unchanged inventory produces no new ref events on restart.
+The latest tag can still qualify for a deployment event on either pass. Subsequent
 `tag.pushed` events name the repository, tag, commit SHA and time the publisher
 observed it. A move to a SHA with no recorded push emits a push with action
 `moved` and the previous SHA in `change.before`. Returning to an already
@@ -134,17 +135,23 @@ failure. Complete evidence with finished runs is checked less often.
 A tag and its Actions runs describe release activity. PROD delivery requires
 separate verification. The observer only writes to the journal.
 
-For the current latest `vX.Y.Z` tag, the tag observer also watches all four
-`fortresspower/cmsandbox` release workflows (`Release production`,
-`Release applications`, `Release RA applications`, and
-`Release RA then Manager`). It judges the three deploy workflows by their
-`push` run for the exact tag and commit SHA (using the run's latest
-`run_attempt`), and selects the latest `Release production` run for that tag
-across `push`, `workflow_run`, and `workflow_dispatch` (matched by `head_branch`
-or the tag in `display_title`). Once all matching runs have settled and
-the latest `Release production` attempt started after the last deploy run
-completed, the observer emits `cmsandbox.release.deployed` once with a stable
-`event_id` derived from `repo` and `tag`. Its `change.after` payload carries
+For the latest `vX.Y.Z` tag, the observer checks three deploy workflows in
+`fortresspower/cmsandbox` — `Release applications`, `Release RA applications`,
+and `Release RA then Manager`. Each requires a `push` run for the exact tag
+and commit SHA. The fourth workflow, `Release production`, accepts the same
+`push` match or a `workflow_run` or `workflow_dispatch` with the tag as
+`head_branch` or as a distinct token in `display_title` or `name`. These
+non-push runs must have been created no earlier than one minute before
+the first matching deploy run.
+
+The observer waits for all matching runs to finish and uses the latest
+attempt by start time for each workflow. The latest `Release production`
+attempt must start at or after the last deploy update (`updated_at`).
+An initial `push` attempt must start strictly later. The observer withholds
+the event if the tag and SHA are disputed or the workflow search is incomplete.
+
+The journal records `cmsandbox.release.deployed` once per repository and tag
+with a stable `event_id` derived from `repo` and `tag`. Its `change.after` payload carries
 `repo`, `tag`, `sha`, `outcome`, and
 `workflows` (`name`, `conclusion`, `run_attempt`, `run_url`). The outcome is
 `succeeded` when all four workflows succeed, `failed` when none of the three
