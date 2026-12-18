@@ -74,7 +74,7 @@ Live delivery requires the owner's approved ingress and credential.
 The bridge sends a POST with `Authorization: Bearer` and a stable
 `Idempotency-Key`. It forwards event ID, topic, kind, event type, observation
 times, and subject type and ID when present. Native evidence, provider-specific
-fields, and note text stay on the bus. A 2xx response means endpoint acceptance.
+fields, and note text stay on the bus. The one exception is the Grok Bot inbox topic `inbox.mate.grokbot`: for a `tinstar.inbox.v1` notice on that topic, the bridge also forwards the note as `notice`, with the first line as `headline` and the parsed JSON notice (`key`, `owner`, `status`, `url`, and the existing fields) merged beside it. Every other webhook topic keeps the small envelope. A 2xx response means endpoint acceptance.
 For retries across an interrupted POST or local receipt write, the endpoint
 must honor the idempotency key. The configured exact URL is the destination
 allowlist. Use HTTPS for remote destinations. Loopback HTTP supports a
