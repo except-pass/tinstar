@@ -188,6 +188,8 @@ export class ReconciliationSources {
   }
 
   get workWaitSettings() { return this.config.workWaits }
+  get tswTendSettings() { return this.config.tswTend }
+  hasLiveWorkerForTend(cardId: string) { return this.hasLiveDecisionWorker(cardId) }
 
   private ownerWakeRoute(wait: JiraEventWait): WorkWakeRoute | null | false {
     const { ownerRouting, routes } = this.config.workWaits!

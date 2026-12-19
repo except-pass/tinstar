@@ -343,6 +343,42 @@ to Waiting for Prod Release, and confirms the required revision is live before
 moving it to Verify in Prod. The owner records the passing production check
 before moving the card to Done.
 
+## Deterministic Jira tend filter and handler
+
+Configure `reconciliation.tswTend` in the server's private `TINSTAR_CONFIG_HOME/config.json` to coalesce rapid `ticket.status.changed` bursts on `TINSTAR_FACTS`, run mechanical board rules in Tin Star through `JiraWork` provenance and `operation_id` receipts, and publish `ticket.tend.wake` facts on `tinstar.fact.jira.tend.<encoded-subject>` only when PM judgment or teammate messaging is needed. All examples below use placeholders:
+
+```json
+{
+  "reconciliation": {
+    "tswTend": {
+      "enabled": true,
+      "dryRun": true,
+      "server": "nats://127.0.0.1:4222",
+      "stream": "TINSTAR_FACTS",
+      "durable": "tsw-tend",
+      "filterSubject": "tinstar.fact.jira.ticket.>",
+      "projectKeys": ["PROJ"],
+      "debounceMs": 20000,
+      "fields": {
+        "flagged": "customfield_11007",
+        "flaggedValue": "Impediment",
+        "parent": "parent"
+      },
+      "transitions": {
+        "epicClose": { "name": "Close", "id": "99", "to": "Done" },
+        "resolveWait": { "name": "Resolve Wait", "id": "22", "to": "Queued" }
+      },
+      "teammates": ["teammate-a", "teammate-b"],
+      "ownerReviewers": ["Owner Name"],
+      "neverQueue": ["PROJ-999"],
+      "deferredLabels": ["deferred", "defer", "on-hold"]
+    }
+  }
+}
+```
+
+`dryRun` defaults to `true`, logging intended Jira writes and wakes without executing them until explicitly set to `false`. Set `TINSTAR_TEND_NKEY_SEED` (or reuse `TINSTAR_WAIT_NKEY_SEED`) with pull-consumer access to `TINSTAR_FACTS` (`durable`: `tsw-tend`, `filter_subject`: `tinstar.fact.jira.ticket.>`) and publish access to `tinstar.fact.jira.tend.>`.
+
 ## Local smoke check
 
 ```sh

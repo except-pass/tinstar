@@ -15,6 +15,7 @@ import { DecisionDeskApi } from './reconciliation/decisionDeskApi'
 import { FirstmateUpdates } from './reconciliation/firstmateUpdates'
 import { WaitingOnMain, mainWaitNotifier } from './reconciliation/waitingOnMain'
 import { startWorkWaits } from './reconciliation/workWaitRuntime'
+import { startTswTend } from './reconciliation/tswTendRuntime'
 import { CheckInWatchdog } from './reconciliation/checkInWatchdog'
 import { ReleasesApi } from './releases/routes'
 import { ReleaseAutomationWriter } from './releases/writer'
@@ -82,8 +83,11 @@ export function startServer(opts: ServerOptions) {
 
   const reconciliation = new ReconciliationSources()
   const waitBrokerSeed = process.env.TINSTAR_WAIT_NKEY_SEED?.trim()
+  const tendBrokerSeed = process.env.TINSTAR_TEND_NKEY_SEED?.trim() || waitBrokerSeed
   delete process.env.TINSTAR_WAIT_NKEY_SEED
+  delete process.env.TINSTAR_TEND_NKEY_SEED
   const stopWorkWaits = startWorkWaits(reconciliation, waitBrokerSeed)
+  const stopTswTend = startTswTend(reconciliation, tendBrokerSeed)
   const recoverSourceWrites = () => { void reconciliation.recoverSourceWrites().catch(() => log.warn('workflow', 'Source write recovery unavailable; reservations retained for the next pass')) }
   const sourceWriteRecoveryTimer = setInterval(recoverSourceWrites, 60_000)
   sourceWriteRecoveryTimer.unref()
@@ -157,6 +161,7 @@ export function startServer(opts: ServerOptions) {
   })
   const shutdown = async () => {
     stopWorkWaits()
+    stopTswTend()
     clearInterval(sourceWriteRecoveryTimer)
     clearInterval(mainWaitTimer)
     quota.stop()

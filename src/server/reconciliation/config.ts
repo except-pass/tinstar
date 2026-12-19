@@ -2,9 +2,15 @@ import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { loadOwnerRouting, mateToken } from '../../../event-publisher/ownerRouting.js'
+import { natsName } from '../../../event-publisher/jetstream.js'
 import { getConfigRoot } from '../configRoot'
 
 const absolutePath = z.string().refine(isAbsolute, 'expected an absolute path')
+const natsServerUrl = z.string().refine(value => {
+  const url = URL.parse(value)
+  return !!url && ['nats:', 'tls:'].includes(url.protocol) && !!url.hostname &&
+    !url.username && !url.password && !url.search && !url.hash && (!url.pathname || url.pathname === '/')
+}, 'expected a credential-free NATS server URL')
 const fleetSource = z.object({
   home: absolutePath,
   label: z.string().optional(),
@@ -44,18 +50,43 @@ const jiraWorkSchema = z.object({
 })
 export type JiraWorkConfig = z.infer<typeof jiraWorkSchema>
 const workWaitSchema = z.object({
-  server: z.string().refine(value => {
-    const url = URL.parse(value)
-    return !!url && ['nats:', 'tls:'].includes(url.protocol) && !!url.hostname &&
-      !url.username && !url.password && !url.search && !url.hash && (!url.pathname || url.pathname === '/')
-  }, 'expected a credential-free NATS server URL'),
+  server: natsServerUrl,
   routes: z.array(z.object({ mate: z.string().regex(mateToken), home: absolutePath })).min(1)
     .refine(routes => new Set(routes.map(route => route.home)).size === routes.length &&
       new Set(routes.map(route => route.mate)).size === routes.length, 'configure each mate and home once'),
   respentNudgeHours: z.number().finite().min(0).optional(),
 })
 export type WorkWaitConfig = z.infer<typeof workWaitSchema> & { ownerRouting?: ReturnType<typeof loadOwnerRouting> }
-export interface ReconciliationConfig { fleet: FleetSource[]; notion?: z.infer<typeof notionSchema>; jira?: JiraConfig; jiraWork?: JiraWorkConfig; workWaits?: WorkWaitConfig; warnings: string[] }
+const tendTransitionSchema = z.object({
+  id: jiraId.optional(),
+  name: z.string().trim().min(1).optional(),
+  to: z.string().trim().min(1).optional(),
+}).refine(value => value.id !== undefined || value.name !== undefined, 'Specify a transition name or ID')
+const tswTendSchema = z.object({
+  enabled: z.boolean().default(true),
+  dryRun: z.boolean().default(true),
+  server: natsServerUrl.optional(),
+  stream: z.string().regex(natsName).default('TINSTAR_FACTS'),
+  durable: z.string().regex(natsName).default('tsw-tend'),
+  filterSubject: z.string().trim().min(1).default('tinstar.fact.jira.ticket.>'),
+  projectKeys: z.array(z.string().regex(/^[A-Z][A-Z0-9_]*$/)).min(1),
+  debounceMs: z.number().int().min(0).max(300_000).default(20_000),
+  fields: z.object({
+    flagged: jiraFieldId.optional(),
+    flaggedValue: z.string().trim().min(1).default('Impediment'),
+    parent: z.string().trim().min(1).default('parent'),
+  }).default({}),
+  transitions: z.object({
+    epicClose: tendTransitionSchema.default({ name: 'Close' }),
+    resolveWait: tendTransitionSchema.default({ name: 'Resolve Wait', to: 'Queued' }),
+  }).default({}),
+  teammates: z.array(z.string().trim().min(1)).default([]),
+  ownerReviewers: z.array(z.string().trim().min(1)).default([]),
+  neverQueue: z.array(z.string().trim().min(1)).default([]),
+  deferredLabels: z.array(z.string().trim().min(1)).default(['deferred', 'defer', 'on-hold']),
+})
+export type TswTendConfig = Omit<z.infer<typeof tswTendSchema>, 'server'> & { server: string }
+export interface ReconciliationConfig { fleet: FleetSource[]; notion?: z.infer<typeof notionSchema>; jira?: JiraConfig; jiraWork?: JiraWorkConfig; workWaits?: WorkWaitConfig; tswTend?: TswTendConfig; warnings: string[] }
 
 export function loadReconciliationConfig(root = getConfigRoot()): ReconciliationConfig {
   try {
@@ -79,9 +110,11 @@ export function loadReconciliationConfig(root = getConfigRoot()): Reconciliation
     const parsedJira = jiraSchema.optional().safeParse(workMode ? undefined : credentials)
     const parsedWork = jiraWorkSchema.optional().safeParse(workMode ? credentials : undefined)
     const parsedWaits = workWaitSchema.optional().safeParse(raw.reconciliation?.workWaits)
+    const parsedTend = tswTendSchema.optional().safeParse(raw.reconciliation?.tswTend)
     if (!parsedJira.success) warnings.push('Invalid Jira pilot settings; configure the authorized TSSPIKE site/project and credentials')
     if (!parsedWork.success) warnings.push('Invalid Jira work settings; check cloud/project, native field and issue type IDs, and the service token')
     if (!parsedWaits.success) warnings.push('Invalid work wait settings; check the broker and exact mate routes')
+    if (!parsedTend.success) warnings.push('Invalid Jira tend settings; check projectKeys, field IDs, transition settings, and broker URL')
     let workWaits: WorkWaitConfig | undefined
     if (parsedWaits.success && parsedWaits.data) {
       try {
@@ -96,8 +129,14 @@ export function loadReconciliationConfig(root = getConfigRoot()): Reconciliation
         warnings.push('Invalid private Jira Owner routing file')
       }
     }
+    let tswTend: TswTendConfig | undefined
+    if (parsedTend.success && parsedTend.data?.enabled) {
+      const server = parsedTend.data.server ?? workWaits?.server
+      if (!server) warnings.push('Invalid Jira tend settings; configure server or workWaits.server')
+      else tswTend = { ...parsedTend.data, server }
+    }
     return { fleet, notion: parsedNotion.success ? parsedNotion.data : undefined, jira: parsedJira.success ? parsedJira.data : undefined,
-      jiraWork: parsedWork.success ? parsedWork.data : undefined, workWaits, warnings }
+      jiraWork: parsedWork.success ? parsedWork.data : undefined, workWaits, tswTend, warnings }
   } catch (error) {
     return { fleet: [], warnings: [(error as NodeJS.ErrnoException).code === 'ENOENT'
       ? 'Tin Star config.json is absent; sources are not configured' : 'Tin Star config.json could not be read'] }

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { isAbsolute, join } from 'node:path'
 import { releaseDeployedEventType } from './releaseTags.js'
+import { extractTendWakeWebhookFields, tendWakeEventType } from './tendWake.js'
 
 const timeout = 15_000
 export const grokbotInboxTopic = 'inbox.mate.grokbot'
@@ -111,6 +112,9 @@ export async function deliverWebhook({ url }, event, requestId, token) {
           ...(typeof run_url === 'string' ? { run_url } : {}),
         }))
     }
+  }
+  if (event.event_type === tendWakeEventType) {
+    Object.assign(payload, extractTendWakeWebhookFields(event))
   }
   let response
   try {
