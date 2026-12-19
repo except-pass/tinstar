@@ -225,7 +225,7 @@ EVENTS_NATS_NKEY_SEED="$(clavis get tinstar/jetstream-hulk.seed)" \
   --db /home/farm/srv/event-publisher/data/journal.sqlite
 ```
 
-The [Hulk config](deploy/hulk-jira-relay.json) selects Jira status change facts
+The [Hulk config](deploy/hulk-jira-relay.json) selects Jira status and Unblocks When change facts
 regardless of [direct Jira Owner delivery](#direct-jira-owner-delivery) and
 strips internal owner-routing metadata from published fact frames.
 Adding an event type to the relay selection requires an approved

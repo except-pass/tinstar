@@ -47,18 +47,6 @@ export function extractTendWakeWebhookFields(event) {
     if (typeof wake.parent_epic.status === 'string') parent.status = wake.parent_epic.status
     if (Object.keys(parent).length) fields.parent_epic = parent
   }
-  if (Array.isArray(wake.matched_dependents)) {
-    fields.matched_dependents = wake.matched_dependents
-      .filter(item => item && typeof item === 'object' && !Array.isArray(item))
-      .map(item => ({
-        ...(typeof item.key === 'string' ? { key: item.key } : {}),
-        ...(typeof item.status === 'string' ? { status: item.status } : {}),
-        ...(item.owner === null || typeof item.owner === 'string' ? { owner: item.owner } : {}),
-        ...(item.waiting_for_type === null || typeof item.waiting_for_type === 'string' ? { waiting_for_type: item.waiting_for_type } : {}),
-        ...(item.waiting_for_target_id === null || typeof item.waiting_for_target_id === 'string' ? { waiting_for_target_id: item.waiting_for_target_id } : {}),
-        ...(item.unblocks_when === null || typeof item.unblocks_when === 'string' ? { unblocks_when: item.unblocks_when } : {}),
-        ...(typeof item.reason === 'string' ? { reason: item.reason } : {}),
-      }))
-  }
+  if (typeof wake.flagged === 'boolean') fields.flagged = wake.flagged
   return fields
 }

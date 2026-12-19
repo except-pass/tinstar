@@ -60,8 +60,9 @@ export type WorkWaitConfig = z.infer<typeof workWaitSchema> & { ownerRouting?: R
 const tendTransitionSchema = z.object({
   id: jiraId.optional(),
   name: z.string().trim().min(1).optional(),
-  to: z.string().trim().min(1).optional(),
-}).refine(value => value.id !== undefined || value.name !== undefined, 'Specify a transition name or ID')
+})
+const hasTransition = (value: { id?: string; name?: string }) => value.id !== undefined || value.name !== undefined
+const transitionMessage = 'Specify a transition name or ID'
 const tswTendSchema = z.object({
   enabled: z.boolean().default(true),
   dryRun: z.boolean().default(true),
@@ -77,13 +78,12 @@ const tswTendSchema = z.object({
     parent: z.string().trim().min(1).default('parent'),
   }).default({}),
   transitions: z.object({
-    epicClose: tendTransitionSchema.default({ name: 'Close' }),
-    resolveWait: tendTransitionSchema.default({ name: 'Resolve Wait', to: 'Queued' }),
+    epicClose: tendTransitionSchema.extend({ to: z.string().trim().min(1).optional() }).refine(hasTransition, transitionMessage).default({ name: 'Close' }),
+    resolveWait: tendTransitionSchema.refine(hasTransition, transitionMessage).default({ name: 'Resolve Wait' }),
   }).default({}),
   teammates: z.array(z.string().trim().min(1)).default([]),
   ownerReviewers: z.array(z.string().trim().min(1)).default([]),
   neverQueue: z.array(z.string().trim().min(1)).default([]),
-  deferredLabels: z.array(z.string().trim().min(1)).default(['deferred', 'defer', 'on-hold']),
 })
 export type TswTendConfig = Omit<z.infer<typeof tswTendSchema>, 'server'> & { server: string }
 export interface ReconciliationConfig { fleet: FleetSource[]; notion?: z.infer<typeof notionSchema>; jira?: JiraConfig; jiraWork?: JiraWorkConfig; workWaits?: WorkWaitConfig; tswTend?: TswTendConfig; warnings: string[] }

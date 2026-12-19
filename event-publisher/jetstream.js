@@ -50,7 +50,7 @@ export async function readRelayConfig(path) {
     throw new RelayConfigurationError(`workflow-state relays require ${workflowStateStream}`)
   }
   if (kind === 'fact' && (!Array.isArray(eventTypes) || eventTypes.length === 0 ||
-      eventTypes.some(type => typeof type !== 'string' || !eventTypePattern.test(type)))) {
+      eventTypes.some(type => typeof type !== 'string' || (type !== 'ticket.blockerCondition.changed' && !eventTypePattern.test(type))))) {
     throw new RelayConfigurationError('eventTypes must list exact journal event types')
   }
   if (kind !== 'fact' && eventTypes !== undefined) {

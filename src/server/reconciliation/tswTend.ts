@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { matchesDependencyTarget } from '../../../event-publisher/jira.js'
 import { tendWakeEventId, tendWakeEventType, tendWakeTopic } from '../../../event-publisher/tendWake.js'
-import { releasePull } from '../../shared/pullIdentity'
+import { pullUrlPattern, releasePull } from '../../shared/pullIdentity'
 import type { TswTendConfig } from './config'
 import type { TendIssue } from './jiraWork'
 
@@ -21,15 +21,12 @@ export type TendWakeReason =
   | 'teammate_wait'
   | 'teammate_queued'
   | 'ambiguous_dependent'
+  | 'resolve_failed'
 
 export type TendDropReason =
   | 'non_project'
-  | 'ignored_event_type'
-  | 'in_progress_live_worker'
   | 'routine_in_progress'
-  | 'worker_opened_decision'
   | 'routine_decision'
-  | 'deferred_todo'
   | 'routine_todo'
   | 'routine_backlog'
   | 'waiting_for_validated'
@@ -38,10 +35,9 @@ export type TendDropReason =
   | 'routine_terminal'
   | 'routine_no_op'
 
-export interface TicketStatusEvent {
+export type TendEvent = {
   schema: string
   event_id: string
-  event_type: string
   observed_at?: string
   occurred_at?: string | null
   source?: {
@@ -54,25 +50,23 @@ export interface TicketStatusEvent {
     type: string
     id: string
   }
-  change: {
-    field: string
-    before?: unknown
-    after: string
-  }
   evidence?: {
     source_reference?: {
       issue_id?: string
       issue_key?: string
     }
   }
-}
+} & (
+  | { event_type: 'ticket.status.changed'; change: { field: 'status'; before?: unknown; after: string } }
+  | { event_type: 'ticket.blockerCondition.changed'; change: { field: 'blockerCondition'; before?: unknown; after?: unknown } }
+)
 
 export interface SettledStatusBurst {
   subjectId: string
   issueId: string
   issueKey: string | null
   fromStatus: string | null
-  toStatus: string
+  toStatus: string | null
   lastEventId: string
   occurredAt: string
   eventCount: number
@@ -113,6 +107,7 @@ export interface TendWakeFact {
       reason: TendWakeReason
       detail: string
       related_key?: string
+      flagged?: boolean
     }
   }
 }
@@ -127,11 +122,17 @@ export interface TendActionRecord {
 export interface TendEvaluationResult {
   key: string | null
   fromStatus: string | null
-  toStatus: string
+  toStatus: string | null
   effectiveToStatus: string
   actions: TendActionRecord[]
   wakes: TendWakeFact[]
   dropped: TendDropReason | null
+}
+
+type TendWriteResult = { outcome: string; code?: string; message?: string }
+
+function requireSaved(result: TendWriteResult) {
+  if (result.outcome !== 'saved') throw new Error(result.message ?? result.code ?? result.outcome)
 }
 
 export interface TendJiraAdapter {
@@ -142,8 +143,8 @@ export interface TendJiraAdapter {
   readonly blocksLinkTypeId: string
   readTendIssue(
     identifier: string,
-    options?: { flaggedField?: string; parentField?: string; includeCommentUrls?: boolean },
-  ): Promise<TendIssue>
+    options?: { flaggedField?: string; parentField?: string; commentStatuses?: ReadonlySet<string> },
+  ): Promise<TendIssue | null>
   setTendFlag(
     cardId: string,
     operationId: string,
@@ -151,7 +152,7 @@ export interface TendJiraAdapter {
     flaggedField: string,
     flaggedValue: string,
     actor: string,
-  ): Promise<unknown>
+  ): Promise<TendWriteResult>
   epicChildren(epicKey: string): Promise<Array<{ id: string; key: string; status: string; issueTypeId: string | null }>>
   closeTendEpic(
     cardId: string,
@@ -159,14 +160,15 @@ export interface TendJiraAdapter {
     transition: { id?: string; name?: string; to?: string },
     comment: string,
     actor: string,
-  ): Promise<unknown>
+  ): Promise<TendWriteResult>
   waitingForTendCards(options?: { flaggedField?: string; parentField?: string; waitingStatus?: string }): Promise<TendIssue[]>
+  offersResolveWait(cardId: string, preferred: { id?: string; name?: string }): Promise<boolean>
   clearWaitAndFlagForTend(
     cardId: string,
     operationId: string,
     options: { clearBlocker: boolean; clearFlagField?: string },
     actor: string,
-  ): Promise<unknown>
+  ): Promise<TendWriteResult>
   transition(
     input: { card_id: string; operation_id: string; verb: 'Resolve Wait'; to: 'Queued'; evidence: string },
     actor: string,
@@ -174,13 +176,12 @@ export interface TendJiraAdapter {
     deferAudit?: boolean,
     handoffPreflight?: undefined,
     preferredTransition?: { id?: string; name?: string },
-  ): Promise<{ outcome: string; message?: string }>
+  ): Promise<TendWriteResult>
 }
 
 export interface TendRuntimeDependencies {
   jira: TendJiraAdapter
   config: TswTendConfig
-  hasLiveWorker?: (cardId: string) => Promise<boolean>
   publishWake: (wake: TendWakeFact) => Promise<void>
   log?: (message: string, detail?: Record<string, unknown>) => void
   now?: () => number
@@ -188,7 +189,6 @@ export interface TendRuntimeDependencies {
 
 const issueKeyPattern = /^([A-Z][A-Z0-9_]*)-[1-9]\d*$/
 const prTokenPattern = /\b([\w.-]+\/[\w.-]+#[1-9]\d*)\b/gi
-const prUrlPattern = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?:[/?#][^\s)>\]"']*)?/gi
 const keyTokenPattern = /\b([A-Z][A-Z0-9_]*-[1-9]\d*)\b/g
 
 function normalizeName(value: string | null | undefined): string {
@@ -233,23 +233,22 @@ function parseIssueIdFromSubject(subjectId: string): string | null {
   return match?.[1] ?? null
 }
 
-export function parseTicketStatusEvent(raw: unknown): TicketStatusEvent | null {
+export function parseTendEvent(raw: unknown): TendEvent | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const candidate = raw as Record<string, any>
   if (candidate.schema !== 'event-publisher.event.v1' ||
-    candidate.event_type !== 'ticket.status.changed' ||
     typeof candidate.event_id !== 'string' ||
     candidate.subject?.type !== 'ticket' ||
     typeof candidate.subject?.id !== 'string' ||
-    candidate.change?.field !== 'status' ||
-    typeof candidate.change?.after !== 'string') {
+    !((candidate.event_type === 'ticket.status.changed' && candidate.change?.field === 'status' && typeof candidate.change.after === 'string') ||
+      (candidate.event_type === 'ticket.blockerCondition.changed' && candidate.change?.field === 'blockerCondition'))) {
     return null
   }
-  return candidate as TicketStatusEvent
+  return candidate as TendEvent
 }
 
 export function isInConfiguredProject(
-  event: TicketStatusEvent,
+  event: TendEvent,
   jira: Pick<TendJiraAdapter, 'cloudId' | 'projectId'>,
   projectKeys: readonly string[],
 ): boolean {
@@ -266,7 +265,7 @@ export function isInConfiguredProject(
 
 function extractPrIds(text: string): Set<string> {
   const ids = new Set<string>()
-  for (const match of text.match(prUrlPattern) ?? []) {
+  for (const match of text.match(pullUrlPattern) ?? []) {
     const pull = releasePull(match)
     if (pull) ids.add(pull.id)
   }
@@ -307,20 +306,6 @@ export type DependentClassification =
   | { kind: 'satisfied'; reason: string }
   | { kind: 'ambiguous'; reason: string }
 
-function parseStructuredEventWait(candidate: TendIssue): { target: string; field: string; equals: unknown } | null {
-  if (candidate.externalBlocker.type !== 'Event') return null
-  const firstLine = candidate.externalBlocker.unblocks_when.split(/\r?\n/)[0]?.trim() ?? ''
-  const match = /^tinstar-wait-v1\s+(\{.*\})$/.exec(firstLine)
-  if (!match) return null
-  try {
-    const parsed = JSON.parse(match[1]!) as { field?: unknown; equals?: unknown }
-    if (typeof parsed.field !== 'string' || !Object.hasOwn(parsed, 'equals')) return null
-    return { target: candidate.externalBlocker.target.trim(), field: parsed.field, equals: parsed.equals }
-  } catch {
-    return null
-  }
-}
-
 function expectedWaitSatisfied(unblocksWhen: string, triggerStatus: string): 'satisfied' | 'unsatisfied' | 'ambiguous' {
   const lower = unblocksWhen.toLowerCase()
   const mentionsCompound = /\b(?:and|also|plus|unless)\b|[?]/.test(lower)
@@ -346,12 +331,14 @@ export function classifyDependentMatch(
   candidate: TendIssue,
   trigger: TendIssue,
   triggerStatus: string,
-  cloudId: string,
   site: string,
   blocksLinkTypeId: string,
 ): DependentClassification {
   const blockerTarget = candidate.externalBlocker.target
   const unblocksWhen = candidate.externalBlocker.unblocks_when
+  if (/^tinstar-wait-v1\b/.test(unblocksWhen.trimStart())) {
+    return { kind: 'unsatisfied', reason: 'Managed by WorkWaits' }
+  }
   const targetMatches = matchesTextMention(blockerTarget, trigger, site)
   const conditionMatches = matchesTextMention(unblocksWhen, trigger, site)
   const inwardBlocks = candidate.links.filter(link => link.direction === 'inward' && link.type_id === blocksLinkTypeId)
@@ -361,25 +348,14 @@ export function classifyDependentMatch(
     return { kind: 'no_match' }
   }
 
-  const structuredWait = parseStructuredEventWait(candidate)
-  if (structuredWait) {
-    const encodedTicketTopic = `tinstar.state.jira.ticket.${Buffer.from(ticketSubjectId(cloudId, trigger.issueId)).toString('base64url')}`
-    if (structuredWait.target !== encodedTicketTopic || structuredWait.field !== 'status') {
-      return { kind: 'unsatisfied', reason: 'Managed by tinstar-wait-v1 external state wait' }
-    }
-    if (structuredWait.equals !== triggerStatus) {
-      return { kind: 'unsatisfied', reason: `Waiting for status ${String(structuredWait.equals)}, currently ${triggerStatus}` }
-    }
-  } else {
-    if (triggerStatus === 'Canceled') {
-      return { kind: 'ambiguous', reason: `${trigger.key} moved to Canceled; dependent wait needs judgment` }
-    }
-    if (candidate.externalBlocker.type === 'Actor' && !targetMatches) {
-      return { kind: 'ambiguous', reason: `Actor wait (${blockerTarget || 'unnamed'}) mentions ${trigger.key}` }
-    }
-    if (candidate.externalBlocker.type === 'Actor' && targetMatches && unblocksWhen.trim() && expectedWaitSatisfied(unblocksWhen, triggerStatus) === 'ambiguous') {
-      return { kind: 'ambiguous', reason: `Actor wait on ${trigger.key} has conditional unblock text` }
-    }
+  if (linkMatches && triggerStatus !== 'Done') {
+    return { kind: 'unsatisfied', reason: `Blocked by ${trigger.key}, which is ${triggerStatus}` }
+  }
+  if (triggerStatus === 'Canceled') {
+    return { kind: 'ambiguous', reason: `${trigger.key} moved to Canceled; dependent wait needs judgment` }
+  }
+  if (candidate.externalBlocker.type === 'Actor' && !targetMatches) {
+    return { kind: 'ambiguous', reason: `Actor wait (${blockerTarget || 'unnamed'}) mentions ${trigger.key}` }
   }
 
   const otherNativeBlockers = inwardBlocks.filter(link => link.target_id !== trigger.issueId && link.target_key !== trigger.key)
@@ -403,19 +379,13 @@ export function classifyDependentMatch(
     return { kind: 'ambiguous', reason: `Wait references additional PR(s): ${otherPrs.join(', ')}` }
   }
 
-  if (!structuredWait) {
-    if (linkMatches && !targetMatches && !conditionMatches) {
-      if (triggerStatus !== 'Done') {
-        return { kind: 'unsatisfied', reason: `Blocked by ${trigger.key}, which is ${triggerStatus} (not Done)` }
-      }
-    } else {
-      const stageResult = expectedWaitSatisfied(unblocksWhen, triggerStatus)
-      if (stageResult === 'unsatisfied') {
-        return { kind: 'unsatisfied', reason: `Condition not yet satisfied at ${triggerStatus}` }
-      }
-      if (stageResult === 'ambiguous') {
-        return { kind: 'ambiguous', reason: `Unblocks When requires judgment for ${trigger.key} -> ${triggerStatus}` }
-      }
+  if (targetMatches || conditionMatches) {
+    const stageResult = expectedWaitSatisfied(unblocksWhen, triggerStatus)
+    if (stageResult === 'unsatisfied') {
+      return { kind: 'unsatisfied', reason: `Condition not yet satisfied at ${triggerStatus}` }
+    }
+    if (stageResult === 'ambiguous') {
+      return { kind: 'ambiguous', reason: `Unblocks When requires judgment for ${trigger.key} -> ${triggerStatus}` }
     }
   }
 
@@ -429,16 +399,6 @@ export function classifyDependentMatch(
     return { kind: 'ambiguous', reason: 'Dependent card has open or unreadable Decision Questions' }
   }
   return { kind: 'satisfied', reason: `${trigger.key} reached ${triggerStatus}` }
-}
-
-function isFutureDate(value: string | null, nowMs: number): boolean {
-  if (!value) return false
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    const today = new Date(nowMs).toISOString().slice(0, 10)
-    return value > today
-  }
-  const parsed = Date.parse(value)
-  return Number.isFinite(parsed) && parsed > nowMs
 }
 
 export class TswTendHandler {
@@ -499,6 +459,7 @@ export class TswTendHandler {
           parent_epic: issue.parent ? { key: issue.parent.key, status: issue.parent.status ?? 'Unknown' } : null,
           reason,
           detail,
+          ...(reason === 'resolve_failed' && issue.flagged !== null ? { flagged: issue.flagged } : {}),
           ...(relatedKey ? { related_key: relatedKey } : {}),
         },
       },
@@ -542,35 +503,20 @@ export class TswTendHandler {
       if (blankCondition) this.log('Waiting For card has blank Unblocks When, but fields.flagged is unconfigured', { key: issue.key })
       return
     }
-    if (blankCondition && issue.flagged === false) {
-      actions.push({ action: 'set_flag', key: issue.key, dryRun: config.dryRun, detail: 'Unblocks When is blank' })
-      if (config.dryRun) {
-        this.log('dry-run: would set yellow Flag', { key: issue.key, field: flaggedField })
-        return
-      }
-      await jira.setTendFlag(
-        issue.cardId,
-        tendOperationId('flag', issue.issueId, lastEventId, 'set'),
-        true,
-        flaggedField,
-        config.fields.flaggedValue,
-        TEND_ACTOR,
-      )
-    } else if (!blankCondition && issue.flagged === true) {
-      actions.push({ action: 'clear_flag', key: issue.key, dryRun: config.dryRun, detail: 'Unblocks When is filled' })
-      if (config.dryRun) {
-        this.log('dry-run: would clear yellow Flag', { key: issue.key, field: flaggedField })
-        return
-      }
-      await jira.setTendFlag(
-        issue.cardId,
-        tendOperationId('flag', issue.issueId, lastEventId, 'clear'),
-        false,
-        flaggedField,
-        config.fields.flaggedValue,
-        TEND_ACTOR,
-      )
+    if (issue.flagged === null || issue.flagged === blankCondition) return
+    const verb = blankCondition ? 'set' : 'clear'
+    if (config.dryRun) {
+      this.log(`dry-run: would ${verb} yellow Flag`, { key: issue.key, field: flaggedField })
+    } else {
+      requireSaved(await jira.setTendFlag(
+        issue.cardId, tendOperationId('flag', issue.issueId, lastEventId, verb),
+        blankCondition, flaggedField, config.fields.flaggedValue, TEND_ACTOR,
+      ))
     }
+    actions.push({
+      action: blankCondition ? 'set_flag' : 'clear_flag', key: issue.key, dryRun: config.dryRun,
+      detail: blankCondition ? 'Unblocks When is blank' : 'Unblocks When is filled',
+    })
   }
 
   private async handleFinishedEpic(issue: TendIssue, lastEventId: string, actions: TendActionRecord[]) {
@@ -593,19 +539,15 @@ export class TswTendHandler {
     const closeTransition = config.transitions.epicClose
     this.assertSafeTransition(closeTransition.name ?? 'Close', closeTransition.to ?? 'Done', { key: parent.key, issueId: parent.id })
 
-    actions.push({ action: 'close_epic', key: parent.key, dryRun: config.dryRun, detail: comment })
     if (config.dryRun) {
       this.log('dry-run: would close finished Epic', { epic: parent.key, comment })
-      return
+    } else {
+      const epicCardId = `jira:${new URL(jira.jiraSite).hostname}:${jira.projectId}:${parent.id}`
+      requireSaved(await jira.closeTendEpic(
+        epicCardId, tendOperationId('close-epic', parent.id, lastEventId), closeTransition, comment, TEND_ACTOR,
+      ))
     }
-    const epicCardId = `jira:${new URL(jira.jiraSite).hostname}:${jira.projectId}:${parent.id}`
-    await jira.closeTendEpic(
-      epicCardId,
-      tendOperationId('close-epic', parent.id, lastEventId),
-      closeTransition,
-      comment,
-      TEND_ACTOR,
-    )
+    actions.push({ action: 'close_epic', key: parent.key, dryRun: config.dryRun, detail: comment })
   }
 
   private async handleDependents(
@@ -628,7 +570,6 @@ export class TswTendHandler {
         candidate,
         issue,
         effectiveTo,
-        jira.cloudId,
         jira.jiraSite,
         jira.blocksLinkTypeId,
       )
@@ -642,68 +583,55 @@ export class TswTendHandler {
         })
         continue
       }
+      const wakeDependent = (reason: 'ambiguous_dependent' | 'resolve_failed', detail: string) =>
+        this.emitOrLogWake(this.buildWakeFact(
+          candidate, candidate.status, candidate.status, reason, detail, lastEventId, occurredAt, issue.issueId, issue.key,
+        ), actions, wakes)
       if (match.kind === 'ambiguous') {
-        const wake = this.buildWakeFact(
-          candidate,
-          candidate.status,
-          candidate.status,
-          'ambiguous_dependent',
-          match.reason,
-          lastEventId,
-          occurredAt,
-          issue.issueId,
-          issue.key,
-        )
-        await this.emitOrLogWake(wake, actions, wakes)
+        await wakeDependent('ambiguous_dependent', match.reason)
         continue
       }
 
       const evidence = `Dependency ${issue.key} reached ${effectiveTo}; resolved wait to Queued.`
       this.assertSafeTransition('Resolve Wait', 'Queued', candidate)
-      actions.push({ action: 'resolve_wait', key: candidate.key, dryRun: config.dryRun, detail: evidence })
-      if (config.dryRun) {
-        this.log('dry-run: would Resolve Wait to Queued', { key: candidate.key, trigger: issue.key, evidence })
+      if (!await jira.offersResolveWait(candidate.cardId, config.transitions.resolveWait)) {
+        await wakeDependent('resolve_failed', 'Resolve Wait to Queued is unavailable. Wait fields were left intact.')
         continue
       }
-      const opBase = tendOperationId('resolve', candidate.issueId, lastEventId)
-      if (candidate.externalPresent || candidate.flagged === true) {
-        await jira.clearWaitAndFlagForTend(
-          candidate.cardId,
-          `${opBase}:clr`,
-          {
-            clearBlocker: candidate.externalPresent,
-            clearFlagField: candidate.flagged ? config.fields.flagged : undefined,
-          },
-          TEND_ACTOR,
-        )
+      if (config.dryRun) {
+        this.log('dry-run: would Resolve Wait to Queued', { key: candidate.key, trigger: issue.key, evidence })
+      } else {
+        const opBase = tendOperationId('resolve', candidate.issueId, lastEventId)
+        const clearFlagField = candidate.flagged ? config.fields.flagged : undefined
+        const clearing = candidate.externalPresent || !!clearFlagField
+        if (clearing) {
+          const result = await jira.clearWaitAndFlagForTend(
+            candidate.cardId, `${opBase}:clr`, { clearBlocker: candidate.externalPresent, clearFlagField }, TEND_ACTOR,
+          )
+          if (result.code === 'invalid-work') {
+            await wakeDependent('ambiguous_dependent', result.message ?? result.code)
+            continue
+          }
+          requireSaved(result)
+        }
+        try {
+          const result = await jira.transition(
+            { card_id: candidate.cardId, operation_id: `${opBase}:res`, verb: 'Resolve Wait', to: 'Queued', evidence },
+            TEND_ACTOR, undefined, false, undefined, config.transitions.resolveWait,
+          )
+          if (!clearing && result.code === 'invalid-work') {
+            await wakeDependent('ambiguous_dependent', result.message ?? result.code)
+            continue
+          }
+          requireSaved(result)
+        } catch (error) {
+          if (!clearing) throw error
+          await wakeDependent('resolve_failed', `Resolve Wait failed after clearing fields. ${error instanceof Error ? error.message : String(error)}`)
+          continue
+        }
       }
-      const res = await jira.transition(
-        {
-          card_id: candidate.cardId,
-          operation_id: `${opBase}:res`,
-          verb: 'Resolve Wait',
-          to: 'Queued',
-          evidence,
-        },
-        TEND_ACTOR,
-        undefined,
-        false,
-        undefined,
-        config.transitions.resolveWait,
-      )
-      if (res.outcome !== 'saved') {
-        throw new Error(`Resolve Wait failed on ${candidate.key}: ${res.message ?? res.outcome}`)
-      }
+      actions.push({ action: 'resolve_wait', key: candidate.key, dryRun: config.dryRun, detail: evidence })
     }
-  }
-
-  private async hasLiveWorkerSignal(issue: TendIssue): Promise<boolean> {
-    if (issue.firstMateTasks.workerLinks.status === 'valid' && issue.firstMateTasks.workerLinks.tasks.length > 0) return true
-    if (issue.assignee || issue.lastTouchedBy) return true
-    if (this.deps.hasLiveWorker) {
-      return await this.deps.hasLiveWorker(issue.cardId).catch(() => false)
-    }
-    return false
   }
 
   async evaluateAndHandle(burst: SettledStatusBurst): Promise<TendEvaluationResult> {
@@ -714,22 +642,26 @@ export class TswTendHandler {
     const issue = await jira.readTendIssue(burst.issueId, {
       flaggedField: config.fields.flagged,
       parentField: config.fields.parent,
-      includeCommentUrls: DEPENDENT_TRIGGER_STATUSES.has(burst.toStatus),
+      commentStatuses: burst.toStatus === null ? undefined : DEPENDENT_TRIGGER_STATUSES,
     })
 
-    if (!config.projectKeys.includes(issue.projectKey)) {
+    if (!issue || !config.projectKeys.includes(issue.projectKey)) {
       return {
-        key: issue.key,
-        fromStatus: burst.fromStatus,
-        toStatus: burst.toStatus,
-        effectiveToStatus: issue.status,
-        actions,
-        wakes,
-        dropped: 'non_project',
+        key: issue?.key ?? burst.issueKey, fromStatus: burst.fromStatus, toStatus: burst.toStatus,
+        effectiveToStatus: issue?.status ?? burst.toStatus ?? 'Unknown', actions, wakes, dropped: 'non_project',
       }
     }
 
     const effectiveTo = issue.status
+    if (effectiveTo === 'Waiting For') {
+      await this.handleWaitingForValidation(issue, burst.lastEventId, actions)
+    }
+    if (burst.toStatus === null) {
+      return {
+        key: issue.key, fromStatus: null, toStatus: null, effectiveToStatus: effectiveTo, actions, wakes,
+        dropped: effectiveTo === 'Waiting For' ? 'waiting_for_validated' : 'routine_no_op',
+      }
+    }
     if (effectiveTo !== burst.toStatus) {
       this.log('Issue status moved after burst settled; evaluating live status', {
         key: issue.key,
@@ -738,9 +670,6 @@ export class TswTendHandler {
       })
     }
 
-    if (effectiveTo === 'Waiting For') {
-      await this.handleWaitingForValidation(issue, burst.lastEventId, actions)
-    }
     if (TERMINAL_STATUSES.has(effectiveTo)) {
       await this.handleFinishedEpic(issue, burst.lastEventId, actions)
     }
@@ -791,78 +720,38 @@ export class TswTendHandler {
       return { key: issue.key, fromStatus: burst.fromStatus, toStatus: burst.toStatus, effectiveToStatus: effectiveTo, actions, wakes, dropped: wakes.length ? null : 'routine_queued' }
     }
 
-    if (effectiveTo === 'In Progress') {
-      const live = Boolean(issue.owner) && await this.hasLiveWorkerSignal(issue)
-      return {
-        key: issue.key,
-        fromStatus: burst.fromStatus,
-        toStatus: burst.toStatus,
-        effectiveToStatus: effectiveTo,
-        actions,
-        wakes,
-        dropped: wakes.length ? null : (live ? 'in_progress_live_worker' : 'routine_in_progress'),
-      }
-    }
-
-    if (effectiveTo === 'Decision') {
-      const hasOpenQuestions = issue.decisionSummary.error === null && issue.decisionSummary.open.length > 0
-      const workerOpened = hasOpenQuestions && (Boolean(issue.owner) || await this.hasLiveWorkerSignal(issue))
-      return {
-        key: issue.key,
-        fromStatus: burst.fromStatus,
-        toStatus: burst.toStatus,
-        effectiveToStatus: effectiveTo,
-        actions,
-        wakes,
-        dropped: wakes.length ? null : (workerOpened ? 'worker_opened_decision' : 'routine_decision'),
-      }
-    }
-
-    if (effectiveTo === 'To Do') {
-      const deferred = isNeverQueueCard(issue, config.neverQueue) ||
-        issue.labels.some(label => config.deferredLabels.some(d => d.toLowerCase() === label.toLowerCase())) ||
-        isFutureDate(issue.dueDate, this.now()) ||
-        isFutureDate(issue.nextCheckInAt, this.now())
-      return {
-        key: issue.key,
-        fromStatus: burst.fromStatus,
-        toStatus: burst.toStatus,
-        effectiveToStatus: effectiveTo,
-        actions,
-        wakes,
-        dropped: wakes.length ? null : (deferred ? 'deferred_todo' : 'routine_todo'),
-      }
-    }
-
-    if (effectiveTo === 'Backlog') {
-      return { key: issue.key, fromStatus: burst.fromStatus, toStatus: burst.toStatus, effectiveToStatus: effectiveTo, actions, wakes, dropped: wakes.length ? null : 'routine_backlog' }
-    }
-
-    if (TERMINAL_STATUSES.has(effectiveTo)) {
-      return { key: issue.key, fromStatus: burst.fromStatus, toStatus: burst.toStatus, effectiveToStatus: effectiveTo, actions, wakes, dropped: wakes.length ? null : 'routine_terminal' }
-    }
-
-    return { key: issue.key, fromStatus: burst.fromStatus, toStatus: burst.toStatus, effectiveToStatus: effectiveTo, actions, wakes, dropped: wakes.length ? null : 'routine_no_op' }
+    const dropped = effectiveTo === 'In Progress' ? 'routine_in_progress'
+      : effectiveTo === 'Decision' ? 'routine_decision'
+      : effectiveTo === 'To Do' ? 'routine_todo'
+      : effectiveTo === 'Backlog' ? 'routine_backlog'
+      : TERMINAL_STATUSES.has(effectiveTo) ? 'routine_terminal' : 'routine_no_op'
+    return { key: issue.key, fromStatus: burst.fromStatus, toStatus: burst.toStatus, effectiveToStatus: effectiveTo, actions, wakes, dropped: wakes.length ? null : dropped }
   }
 }
 
-interface PendingBurst {
-  subjectId: string
-  issueId: string
-  issueKey: string | null
-  fromStatus: string | null
-  toStatus: string
-  lastEventId: string
-  occurredAt: string
-  eventCount: number
+interface Delivery {
+  ack: () => Promise<void>
+  nak: (delayMs?: number) => void
+  working?: () => void
+}
+
+function notifyBroker(handle: Delivery, delay?: number) {
+  try {
+    if (delay === undefined) handle.working?.()
+    else handle.nak(delay)
+  } catch { return }
+}
+
+interface PendingBurst extends SettledStatusBurst {
   firstEnqueuedAt: number
-  handles: Array<{ ack: () => Promise<void>; nak: (delayMs?: number) => void; working?: () => void }>
+  handles: Delivery[]
   timer: ReturnType<typeof setTimeout>
 }
 
 export class TswTendDebouncer {
   private readonly pending = new Map<string, PendingBurst>()
-  private readonly inFlight = new Set<Promise<void>>()
+  private readonly inFlight = new Map<string, Promise<void>>()
+  private readonly active = new Set<Delivery>()
   private readonly maxWaitMs: number
   private heartbeatTimer?: ReturnType<typeof setInterval>
   private closed = false
@@ -877,29 +766,30 @@ export class TswTendDebouncer {
   }
 
   private ensureHeartbeat() {
-    if (this.heartbeatTimer || this.debounceMs < 2_000) return
+    if (this.heartbeatTimer) return
     const intervalMs = Math.min(10_000, Math.max(1_000, Math.floor(this.debounceMs / 2)))
     this.heartbeatTimer = setInterval(() => {
+      for (const handle of this.active) notifyBroker(handle)
       for (const entry of this.pending.values()) {
-        for (const item of entry.handles) item.working?.()
+        for (const item of entry.handles) notifyBroker(item)
       }
     }, intervalMs)
     this.heartbeatTimer.unref?.()
   }
 
   private stopHeartbeatIfIdle() {
-    if (this.pending.size === 0 && this.heartbeatTimer) {
+    if (this.pending.size === 0 && !this.active.size && this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer)
       this.heartbeatTimer = undefined
     }
   }
 
   enqueue(
-    event: TicketStatusEvent,
-    handle: { ack: () => Promise<void>; nak: (delayMs?: number) => void; working?: () => void } = { ack: async () => {}, nak: () => {} },
+    event: TendEvent,
+    handle: Delivery = { ack: async () => {}, nak: () => {} },
   ) {
     if (this.closed) {
-      handle.nak(1000)
+      notifyBroker(handle, 1000)
       return
     }
     const issueId = event.evidence?.source_reference?.issue_id ?? parseIssueIdFromSubject(event.subject.id)
@@ -910,6 +800,13 @@ export class TswTendDebouncer {
     const subjectId = event.subject.id
     const occurredAt = event.occurred_at ?? event.observed_at ?? new Date().toISOString()
     const issueKey = event.evidence?.source_reference?.issue_key ?? null
+    if (event.event_type === 'ticket.blockerCondition.changed') {
+      void this.dispatch({
+        subjectId, issueId, issueKey, occurredAt, lastEventId: event.event_id, eventCount: 1,
+        fromStatus: null, toStatus: null,
+      }, [handle])
+      return
+    }
     const existing = this.pending.get(subjectId)
     if (existing) {
       clearTimeout(existing.timer)
@@ -919,7 +816,7 @@ export class TswTendDebouncer {
       if (issueKey) existing.issueKey = issueKey
       existing.eventCount += 1
       existing.handles.push(handle)
-      for (const item of existing.handles) item.working?.()
+      for (const item of existing.handles) notifyBroker(item)
       const elapsed = Date.now() - existing.firstEnqueuedAt
       const delay = Math.max(0, Math.min(this.debounceMs, this.maxWaitMs - elapsed))
       existing.timer = setTimeout(() => { void this.flushKey(subjectId) }, delay)
@@ -945,43 +842,42 @@ export class TswTendDebouncer {
     this.ensureHeartbeat()
   }
 
-  private async flushKey(subjectId: string) {
+  private flushKey(subjectId: string) {
     const entry = this.pending.get(subjectId)
     if (!entry) return
     clearTimeout(entry.timer)
     this.pending.delete(subjectId)
-    this.stopHeartbeatIfIdle()
+    const { timer: _timer, firstEnqueuedAt: _firstEnqueuedAt, handles, ...burst } = entry
+    return this.dispatch(burst, handles)
+  }
 
-    const burst: SettledStatusBurst = {
-      subjectId: entry.subjectId,
-      issueId: entry.issueId,
-      issueKey: entry.issueKey,
-      fromStatus: entry.fromStatus,
-      toStatus: entry.toStatus,
-      lastEventId: entry.lastEventId,
-      occurredAt: entry.occurredAt,
-      eventCount: entry.eventCount,
-    }
+  private async dispatch(burst: SettledStatusBurst, handles: Delivery[]) {
+    for (const handle of handles) this.active.add(handle)
+    this.ensureHeartbeat()
+    const previous = this.inFlight.get(burst.subjectId)
     const run = (async () => {
+      if (previous) await previous
       try {
         await this.onSettled(burst)
-        await Promise.all(entry.handles.map(h => h.ack()))
+        await Promise.all(handles.map(h => h.ack()))
       } catch (error) {
         this.onError(error, burst)
-        for (const h of entry.handles) h.nak(5_000)
+        for (const handle of handles) notifyBroker(handle, 5_000)
       }
     })()
-    this.inFlight.add(run)
+    this.inFlight.set(burst.subjectId, run)
     try {
       await run
     } finally {
-      this.inFlight.delete(run)
+      for (const handle of handles) this.active.delete(handle)
+      if (this.inFlight.get(burst.subjectId) === run) this.inFlight.delete(burst.subjectId)
+      this.stopHeartbeatIfIdle()
     }
   }
 
   async flushAll() {
     await Promise.all([...this.pending.keys()].map(key => this.flushKey(key)))
-    await Promise.all([...this.inFlight])
+    await Promise.all(this.inFlight.values())
   }
 
   async close({ nakPending = true } = {}) {
@@ -989,12 +885,12 @@ export class TswTendDebouncer {
     for (const entry of this.pending.values()) {
       clearTimeout(entry.timer)
       if (nakPending) {
-        for (const h of entry.handles) h.nak(1_000)
+        for (const h of entry.handles) notifyBroker(h, 1_000)
       }
     }
     this.pending.clear()
     this.stopHeartbeatIfIdle()
-    await Promise.all([...this.inFlight])
+    await Promise.all(this.inFlight.values())
   }
 
   get pendingCount() {

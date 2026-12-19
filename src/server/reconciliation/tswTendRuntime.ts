@@ -2,7 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { connect, nkeyAuthenticator } from '@nats-io/transport-node'
 import { jetstream } from '@nats-io/jetstream'
 import type { ReconciliationSources } from './index'
-import { isInConfiguredProject, parseTicketStatusEvent, TswTendDebouncer, TswTendHandler } from './tswTend'
+import { isInConfiguredProject, parseTendEvent, TswTendDebouncer, TswTendHandler } from './tswTend'
 import { log } from '../logger'
 
 function connectTendBroker(server: string, seed: string) {
@@ -18,7 +18,7 @@ function connectTendBroker(server: string, seed: string) {
   })
 }
 
-export function startTswTend(sources: Pick<ReconciliationSources, 'jiraWork' | 'tswTendSettings' | 'hasLiveWorkerForTend'>, seed?: string) {
+export function startTswTend(sources: Pick<ReconciliationSources, 'jiraWork' | 'tswTendSettings'>, seed?: string) {
   const settings = sources.tswTendSettings
   if (!settings) return () => {}
   const jira = sources.jiraWork
@@ -49,7 +49,6 @@ export function startTswTend(sources: Pick<ReconciliationSources, 'jiraWork' | '
         const handler = new TswTendHandler({
           jira,
           config: settings,
-          hasLiveWorker: cardId => sources.hasLiveWorkerForTend(cardId),
           publishWake: async wake => {
             await js.publish(wake.topic, Buffer.from(JSON.stringify(wake)), {
               msgID: wake.event_id,
@@ -96,12 +95,12 @@ export function startTswTend(sources: Pick<ReconciliationSources, 'jiraWork' | '
               await message.ackAck({ timeout: 5_000 }).catch(() => {})
               continue
             }
-            const statusEvent = parseTicketStatusEvent(parsed)
-            if (!statusEvent || !isInConfiguredProject(statusEvent, jira, settings.projectKeys)) {
+            const tendEvent = parseTendEvent(parsed)
+            if (!tendEvent || !isInConfiguredProject(tendEvent, jira, settings.projectKeys)) {
               await message.ackAck({ timeout: 5_000 }).catch(() => {})
               continue
             }
-            debouncer.enqueue(statusEvent, {
+            debouncer.enqueue(tendEvent, {
               ack: async () => {
                 if (!(await message.ackAck({ timeout: 5_000 }))) {
                   throw new Error('Broker did not confirm tend message acknowledgment')

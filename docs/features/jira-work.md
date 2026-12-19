@@ -366,16 +366,17 @@ Configure `reconciliation.tswTend` in the server's private `TINSTAR_CONFIG_HOME/
       },
       "transitions": {
         "epicClose": { "name": "Close", "id": "99", "to": "Done" },
-        "resolveWait": { "name": "Resolve Wait", "id": "22", "to": "Queued" }
+        "resolveWait": { "name": "Resolve Wait", "id": "22" }
       },
       "teammates": ["teammate-a", "teammate-b"],
       "ownerReviewers": ["Owner Name"],
-      "neverQueue": ["PROJ-999"],
-      "deferredLabels": ["deferred", "defer", "on-hold"]
+      "neverQueue": ["PROJ-999"]
     }
   }
 }
 ```
+
+The Jira relay also forwards `ticket.blockerCondition.changed` to `TINSTAR_FACTS`. These edits only refresh the Waiting For flag and leave status bursts untouched. In Progress, Decision, and To Do are unconditional drops. WorkWaits owns structured waits. Tend checks that Resolve Wait to Queued is available before clearing a wait. If unavailable or the transition fails after clearing, a `resolve_failed` wake includes the original wait fields, flag when known, dependency key, and error.
 
 `dryRun` defaults to `true`, logging intended Jira writes and wakes without executing them until explicitly set to `false`. Set `TINSTAR_TEND_NKEY_SEED` (or reuse `TINSTAR_WAIT_NKEY_SEED`) with pull-consumer access to `TINSTAR_FACTS` (`durable`: `tsw-tend`, `filter_subject`: `tinstar.fact.jira.ticket.>`) and publish access to `tinstar.fact.jira.tend.>`.
 

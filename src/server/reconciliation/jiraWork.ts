@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { checkInCalendarDate, checkInTime, effectiveCheckIn } from '../../shared/checkIn'
-import { releasePull } from '../../shared/pullIdentity'
+import { pullUrlPattern, releasePull } from '../../shared/pullIdentity'
 import { waitLine } from '../../shared/waitingForPolicy'
 import { jiraProjectCardIdSchema } from '../../shared/workIdentity'
 import { acquireLock } from '../infra/lock'
@@ -211,9 +211,6 @@ export interface TendIssue {
   owner: string | null
   assignee: string | null
   assigneeId: string | null
-  labels: string[]
-  dueDate: string | null
-  nextCheckInAt: string | null
   description: string
   instructionText: string
   externalBlocker: { type: string | null; target: string; unblocks_when: string }
@@ -222,15 +219,12 @@ export interface TendIssue {
   parent: { id: string; key: string; projectId: string | null; issueTypeId: string | null; issueTypeName: string | null; status: string | null } | null
   links: Link[]
   decisionSummary: { open: string[]; answered: string[]; error: string | null }
-  firstMateTasks: ReturnType<typeof readCardWorkerLinks>
-  lastTouchedBy: string | null
   prUrls: string[]
 }
 function extractPullUrls(texts: readonly string[]): string[] {
   const urls = new Set<string>()
-  const pattern = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?:[/?#][^\s)>\]"']*)?/gi
   for (const source of texts) {
-    for (const match of source.match(pattern) ?? []) {
+    for (const match of source.match(pullUrlPattern) ?? []) {
       const pull = releasePull(match)
       if (pull) urls.add(pull.url)
     }
@@ -2998,7 +2992,7 @@ export class JiraWork extends JiraClient {
     extraTexts: readonly string[] = [],
   ): TendIssue {
     const f = raw.fields ?? {}
-    const { owner, blockerType, blockerTarget, blockerCondition, decisions, nextCheckInAt } = this.config.fields
+    const { owner, blockerType, blockerTarget, blockerCondition, decisions } = this.config.fields
     if (!nativeId(raw.id) || !nonempty(raw.key) || !/^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(raw.key) ||
       f.project?.id !== this.config.projectId || !nonempty(f.status?.name) || !nonempty(f.summary)) {
       throw new Error('Incomplete Jira tend issue')
@@ -3045,7 +3039,6 @@ export class JiraWork extends JiraClient {
     const blockerConditionText = text(f[blockerCondition])
     const externalBlocker = { type: blockerTypeValue, target: blockerTargetText, unblocks_when: blockerConditionText }
     const externalPresent = Boolean(blockerTypeValue || blockerTargetText.trim() || blockerConditionText.trim())
-    const rawNextCheckInAt = nextCheckInAt && f[nextCheckInAt] != null && f[nextCheckInAt] !== '' ? String(f[nextCheckInAt]) : null
     return {
       cardId: this.qualified(raw.id),
       issueId: raw.id,
@@ -3060,9 +3053,6 @@ export class JiraWork extends JiraClient {
       owner: typeof f[owner]?.value === 'string' ? f[owner].value : null,
       assignee: typeof f.assignee?.displayName === 'string' ? f.assignee.displayName : null,
       assigneeId: typeof f.assignee?.accountId === 'string' ? f.assignee.accountId : null,
-      labels: Array.isArray(f.labels) ? f.labels.filter((label: unknown): label is string => typeof label === 'string') : [],
-      dueDate: typeof f.duedate === 'string' ? f.duedate : null,
-      nextCheckInAt: rawNextCheckInAt,
       description,
       instructionText,
       externalBlocker,
@@ -3071,43 +3061,49 @@ export class JiraWork extends JiraClient {
       parent,
       links,
       decisionSummary,
-      firstMateTasks: readCardWorkerLinks(raw),
-      lastTouchedBy: readWorkCardProperty(raw, 'Last touched by', null).value,
       prUrls: extractPullUrls([description, ...extraTexts]),
     }
   }
 
   async readTendIssue(
     identifier: string,
-    options: { flaggedField?: string; parentField?: string; includeCommentUrls?: boolean } = {},
+    options: { flaggedField?: string; parentField?: string; commentStatuses?: ReadonlySet<string> } = {},
     signal?: AbortSignal,
-  ): Promise<TendIssue> {
-    const isId = nativeId(identifier)
-    if (isId) await this.checkProject(identifier, signal)
+  ): Promise<TendIssue | null> {
     const parentField = options.parentField || 'parent'
     const fields = [
       ...new Set([
         ...this.boardFields(),
         'assignee',
-        'labels',
         'description',
         'issuelinks',
         parentField,
         ...(options.flaggedField ? [options.flaggedField] : []),
       ]),
     ]
-    const raw = await this.readExactIssue(identifier, fields.join(','), signal, {
-      properties: [followOnProperty, ...workCardProperties].join(','),
-    })
-    if (this.evictIfProjectMoved(raw.id, raw) || raw.fields?.project?.id !== this.config.projectId) {
-      throw new JiraWorkInputError('Jira tend readback did not confirm the configured project')
+    try {
+      if (nativeId(identifier)) await this.checkProject(identifier, signal)
+      const raw = await this.readExactIssue(identifier, fields.join(','), signal)
+      if (this.evictIfProjectMoved(raw.id, raw)) return null
+      const comments = options.commentStatuses?.has(raw.fields?.status?.name)
+        ? (await this.notes(raw.id, 0, signal)).comments.flatMap(comment => comment.body ?? [])
+        : []
+      return this.projectTendIssue(raw, options, comments)
+    } catch (error) {
+      if (error instanceof JiraWorkIssueUnavailable || (error instanceof JiraWriteError && error.status === 404)) return null
+      throw error
     }
-    let commentTexts: string[] = []
-    if (options.includeCommentUrls) {
-      const page = await this.notes(raw.id, 0, signal).catch(() => ({ comments: [] as Array<{ body?: string }> }))
-      commentTexts = page.comments.flatMap(comment => typeof comment.body === 'string' ? [comment.body] : [])
+  }
+
+  async offersResolveWait(cardId: string, preferred: { id?: string; name?: string }) {
+    const id = this.id(cardId)
+    try {
+      const response = await this.request(`issue/${id}/transitions`)
+      return !!offeredTransition(response.transitions, 'Resolve Wait', 'Queued', preferred)
+    } catch (error) {
+      if (error instanceof JiraWriteError && error.status === 404) return false
+      throw error
     }
-    return this.projectTendIssue(raw, options, commentTexts)
   }
 
   async setTendFlag(
@@ -3128,7 +3124,9 @@ export class JiraWork extends JiraClient {
         if (this.evictIfProjectMoved(id, raw) || raw.id !== id || raw.fields?.project?.id !== this.config.projectId) {
           throw new JiraWorkInputError('Ticket is outside the configured Jira project')
         }
-        return Array.isArray(raw.fields?.[flaggedField]) && raw.fields[flaggedField].length > 0
+        const value = raw.fields[flaggedField]
+        if (value !== null && !Array.isArray(value)) throw new JiraWorkUnconfirmed('Jira did not return the flag state')
+        return value !== null && value.length > 0
       }
       const currentFlagged = await readFlag()
       if (attempt.dispatched) {
@@ -3254,7 +3252,6 @@ export class JiraWork extends JiraClient {
       ...new Set([
         ...this.boardFields(),
         'assignee',
-        'labels',
         'description',
         'issuelinks',
         parentField,
@@ -3268,7 +3265,6 @@ export class JiraWork extends JiraClient {
       const result = await this.request('search/jql', 'POST', {
         jql: `project = ${this.config.projectId} AND status = ${JSON.stringify(waitingStatus)} ORDER BY id`,
         fields,
-        properties: [followOnProperty, ...workCardProperties],
         maxResults: 100,
         ...(cursor ? { nextPageToken: cursor } : {}),
       }, signal)
@@ -3303,21 +3299,19 @@ export class JiraWork extends JiraClient {
       if (options.clearBlocker && this.externalPresent(current)) Object.assign(fields, this.blockerFields(null))
       if (options.clearFlagField) fields[options.clearFlagField] = null
       if (!Object.keys(fields).length) return attempt.confirm(current)
-      if (attempt.dispatched) {
-        if (options.clearBlocker && this.externalPresent(current)) {
-          throw new JiraWorkUnconfirmed('Jira did not confirm clearing the external blocker')
-        }
-        return attempt.confirm(current)
+      let saved = current
+      if (!attempt.dispatched) {
+        await attempt.dispatch()
+        await this.request(`issue/${id}`, 'PUT', { fields })
+        saved = await this.read(id)
       }
-      await attempt.dispatch()
-      await this.request(`issue/${id}`, 'PUT', { fields })
-      const saved = await this.read(id)
       if (options.clearBlocker && this.externalPresent(saved)) {
         throw new JiraWorkUnconfirmed('Jira did not confirm clearing the external blocker')
       }
       if (options.clearFlagField) {
         const rawFlag = await this.readExactIssue(id, ['project', options.clearFlagField].join(','))
-        if (Array.isArray(rawFlag.fields?.[options.clearFlagField]) && rawFlag.fields[options.clearFlagField].length > 0) {
+        const flag = rawFlag.fields?.[options.clearFlagField]
+        if (flag !== null && !(Array.isArray(flag) && flag.length === 0)) {
           throw new JiraWorkUnconfirmed('Jira did not confirm clearing the flag')
         }
       }
