@@ -4,6 +4,7 @@ import { tendWakeEventId, tendWakeEventType, tendWakeTopic } from '../../../even
 import { pullUrlPattern, releasePull } from '../../shared/pullIdentity'
 import type { TswTendConfig } from './config'
 import type { TendIssue } from './jiraWork'
+import { jiraWorkReadback } from './workReadback'
 
 export const TEND_ACTOR = 'Tin Star Tend'
 
@@ -318,7 +319,6 @@ function expectedWaitSatisfied(unblocksWhen: string, triggerStatus: string): 'sa
   const matchedStages = stageMatchers.filter(stage => stage.pattern.test(lower))
   if (matchedStages.length > 1) return 'ambiguous'
   if (matchedStages.length === 1) {
-    if (mentionsCompound && triggerStatus !== 'Done') return 'ambiguous'
     return matchedStages[0]!.satisfiedBy.includes(triggerStatus)
       ? (mentionsCompound ? 'ambiguous' : 'satisfied')
       : 'unsatisfied'
@@ -348,11 +348,11 @@ export function classifyDependentMatch(
     return { kind: 'no_match' }
   }
 
-  if (linkMatches && triggerStatus !== 'Done') {
-    return { kind: 'unsatisfied', reason: `Blocked by ${trigger.key}, which is ${triggerStatus}` }
-  }
   if (triggerStatus === 'Canceled') {
     return { kind: 'ambiguous', reason: `${trigger.key} moved to Canceled; dependent wait needs judgment` }
+  }
+  if (linkMatches && triggerStatus !== 'Done') {
+    return { kind: 'unsatisfied', reason: `Blocked by ${trigger.key}, which is ${triggerStatus}` }
   }
   if (candidate.externalBlocker.type === 'Actor' && !targetMatches) {
     return { kind: 'ambiguous', reason: `Actor wait (${blockerTarget || 'unnamed'}) mentions ${trigger.key}` }
@@ -446,7 +446,7 @@ export class TswTendHandler {
       },
       change: {
         field: 'tend',
-        after: {
+        after: jiraWorkReadback({
           key: issue.key,
           url: issue.url,
           from_status: fromStatus,
@@ -461,7 +461,7 @@ export class TswTendHandler {
           detail,
           ...(reason === 'resolve_failed' && issue.flagged !== null ? { flagged: issue.flagged } : {}),
           ...(relatedKey ? { related_key: relatedKey } : {}),
-        },
+        }),
       },
     }
   }
@@ -608,6 +608,10 @@ export class TswTendHandler {
           const result = await jira.clearWaitAndFlagForTend(
             candidate.cardId, `${opBase}:clr`, { clearBlocker: candidate.externalPresent, clearFlagField }, TEND_ACTOR,
           )
+          if (result.outcome === 'partially-saved') {
+            await wakeDependent('resolve_failed', `Could not confirm clearing wait fields. ${result.message ?? result.code ?? result.outcome}`)
+            continue
+          }
           if (result.code === 'invalid-work') {
             await wakeDependent('ambiguous_dependent', result.message ?? result.code)
             continue

@@ -574,6 +574,39 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     })
   })
 
+  it('publishes a redacted recovery wake with the original wait when clearing is unconfirmed', async () => {
+    const trigger = makeIssue({ status: 'Done' })
+    const wait = makeIssue({
+      issueId: '102', key: 'PROJ-102', status: 'Waiting For', flagged: true, externalPresent: true,
+      owner: 'token=sample-owner', assignee: 'token=sample-assignee',
+      externalBlocker: {
+        type: 'Event', target: 'https://example.test/proof?sig=sample-signature&token=sample-target',
+        unblocks_when: `${trigger.key} Done token=sample-condition https://example.test/result#sig=sample-result`,
+      },
+    })
+    const { adapter, calls } = makeAdapter(new Map([trigger, wait].map(item => [item.issueId, item])))
+    adapter.clearWaitAndFlagForTend = async () => ({
+      outcome: 'partially-saved', code: 'unconfirmed',
+      message: 'Readback failed token=sample-error https://example.test/log?signature=sample-log',
+    })
+    const wakes: TendWakeFact[] = []
+    const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: async wake => { wakes.push(wake) } })
+    const result = await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
+    expect(calls.some(call => call.method === 'transition')).toBe(false)
+    expect(result.actions.map(action => action.action)).toEqual(['emit_wake'])
+    expect(wakes).toHaveLength(1)
+    const expected = {
+      reason: 'resolve_failed', key: wait.key, related_key: trigger.key, flagged: true,
+      owner: 'token=[credential omitted]', assignee: 'token=[credential omitted]',
+      waiting_for_type: 'Event', waiting_for_target_id: 'https://example.test/proof',
+      unblocks_when: `${trigger.key} Done token=[credential omitted] https://example.test/result`,
+      detail: expect.stringContaining('Readback failed token=[credential omitted] https://example.test/log'),
+    }
+    expect(wakes[0]!.change.after).toMatchObject(expected)
+    expect(extractTendWakeWebhookFields(wakes[0]!)).toMatchObject(expected)
+    expect(JSON.stringify(result)).not.toContain('sample-')
+  })
+
   it('isolates invalid native transitions while retrying transient failures', async () => {
     const trigger = makeIssue({ status: 'Done' })
     const waits = ['102', '103'].map(issueId => makeIssue({
@@ -601,9 +634,41 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     }
     wait.links = [{ id: '1', type_id: blocksLinkTypeId, type: 'Blocks', label: 'is blocked by', direction: 'inward',
       target_key: trigger.key, target_id: trigger.issueId }]
-    for (const status of ['Ready for Review', 'Verify in Prod', 'Waiting for Prod Release', 'Canceled']) {
+    for (const status of ['Ready for Review', 'Verify in Prod', 'Waiting for Prod Release']) {
       wait.externalBlocker = { type: 'Event', target: trigger.key, unblocks_when: trigger.key + ' ' + status }
       expect(classifyDependentMatch(wait, trigger, status, site, blocksLinkTypeId).kind).toBe('unsatisfied')
+    }
+    expect(classifyDependentMatch(wait, trigger, 'Canceled', site, blocksLinkTypeId).kind).toBe('ambiguous')
+  })
+
+  it('wakes for a canceled native prerequisite without clearing or queueing the dependent', async () => {
+    const trigger = makeIssue({ status: 'Canceled' })
+    const wait = makeIssue({
+      issueId: '102', key: 'PROJ-102', status: 'Waiting For',
+      links: [{ id: '1', type_id: blocksLinkTypeId, type: 'Blocks', label: 'is blocked by', direction: 'inward',
+        target_key: trigger.key, target_id: trigger.issueId }],
+    })
+    const { adapter, calls } = makeAdapter(new Map([trigger, wait].map(item => [item.issueId, item])))
+    const publishWake = vi.fn()
+    const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake })
+    await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Canceled'))
+    expect(calls).toEqual([])
+    expect(publishWake).toHaveBeenCalledWith(expect.objectContaining({
+      change: { field: 'tend', after: expect.objectContaining({ reason: 'ambiguous_dependent', key: wait.key, related_key: trigger.key }) },
+    }))
+  })
+
+  it.each([
+    ['merged', 'Ready for Review', 'Waiting for Prod Release'],
+    ['deployed', 'Waiting for Prod Release', 'Verify in Prod'],
+    ['Done', 'Verify in Prod', 'Done'],
+  ])('defers judgment on compound waits until %s', (stage, earlier, reached) => {
+    const trigger = makeIssue({ prUrls: ['https://github.com/org/repo/pull/77'] })
+    for (const target of [trigger.key, 'org/repo#77']) {
+      const wait = makeIssue({ issueId: '102', key: 'PROJ-102', status: 'Waiting For',
+        externalBlocker: { type: 'Event', target, unblocks_when: `When ${stage} and smoke tests pass` } })
+      expect(classifyDependentMatch(wait, trigger, earlier, site, blocksLinkTypeId).kind).toBe('unsatisfied')
+      expect(classifyDependentMatch(wait, trigger, reached, site, blocksLinkTypeId).kind).toBe('ambiguous')
     }
   })
 
