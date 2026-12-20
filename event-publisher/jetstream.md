@@ -304,7 +304,7 @@ Serena are recorded. Perform this rollout after merge.
 
 ## Facts and recovery
 
-Fact subjects have the form
+Journal relay fact subjects have the form
 `tinstar.fact.<provider>.<subject-type>.<base64url(UTF-8 subject-id)>`.
 The payload carries the existing versioned event envelope and the additional
 `kind: "fact"` and `topic` fields. A Jira status transition is historical
@@ -340,7 +340,11 @@ and the owner's First Mate bridges, all owner-operated with the same TSW
 visibility as Hulk journal readers. This restriction applies to management
 API retrieval and replay as well as live delivery. JetStream retains facts
 within the stream's 30-day and 256 MiB limits. Facts that age out or are evicted
-under the size limit remain available from the journal.
+under the size limit remain available from the journal for relayed events.
+The [Jira tend handler](../docs/features/jira-work.md#deterministic-jira-tend-filter-and-handler)
+publishes wakes directly to JetStream. Replaying the journal restores the
+input events only. Tend reads live Jira state, so replay cannot reproduce
+the original wakes reliably.
 
 Before recreating or replacing any stream in this runbook, follow the
 [subscriber recovery steps](subscribers.md#stream-recovery).

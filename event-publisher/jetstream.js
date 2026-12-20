@@ -28,6 +28,15 @@ export function connectBroker(server, name, inboxPrefix, seed) {
     reconnect: false, timeout: 5000, pingInterval: 10_000 })
 }
 
+/**
+ * Fact relays omit the kind discriminator after validation.
+ * @returns {Promise<{name: string, server: string, stream: string} & (
+ *   {kind?: never, eventTypes: Set<string>} |
+ *   {kind: 'state', subjectPrefixes: string[], eventTypes?: never} |
+ *   {kind: 'jira-owner', mate: string, eventTypes?: never} |
+ *   {kind: 'inbox' | 'workflow-state', eventTypes?: never}
+ * )>}
+ */
 export async function readRelayConfig(path) {
   if (!path) throw new RelayConfigurationError('set --config')
   let config

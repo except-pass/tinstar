@@ -345,7 +345,7 @@ before moving the card to Done.
 
 ## Deterministic Jira tend filter and handler
 
-Configure `reconciliation.tswTend` in the server's private `TINSTAR_CONFIG_HOME/config.json` to coalesce rapid `ticket.status.changed` bursts on `TINSTAR_FACTS`, run mechanical board rules in Tin Star through `JiraWork` provenance and `operation_id` receipts, and publish `ticket.tend.wake` facts on `tinstar.fact.jira.tend.<encoded-subject>` only when PM judgment or teammate messaging is needed. All examples below use placeholders:
+With [Jira work mode](#private-server-configuration) enabled, add `reconciliation.tswTend` alongside `reconciliation.jira` on the standalone server. Replace the example project key, field and transition IDs, names and exclusions with the board's values. Populate `neverQueue` with issue keys or numeric issue IDs before enabling live writes. It defaults to an empty list.
 
 ```json
 {
@@ -376,9 +376,17 @@ Configure `reconciliation.tswTend` in the server's private `TINSTAR_CONFIG_HOME/
 }
 ```
 
-The Jira relay also forwards `ticket.blockerCondition.changed` to `TINSTAR_FACTS`. These edits only refresh the Waiting For flag and leave status bursts untouched. In Progress, Decision, and To Do are unconditional drops. WorkWaits owns structured waits. Tend checks that Resolve Wait to Queued is available before clearing a wait. If unavailable or the transition fails after clearing, a `resolve_failed` wake includes the original wait fields, flag when known, dependency key, and error.
+Provision an explicit-ack pull consumer matching the configured stream, durable and filter for the [Jira relay](../../event-publisher/jetstream.md#start-the-relay-on-hulk). Set `TINSTAR_TEND_NKEY_SEED` or reuse `TINSTAR_WAIT_NKEY_SEED` if it has the required permissions. The consumer needs consumer info, pull and acknowledgment access, subscriptions to `_INBOX.tinstar_tsw_tend.>` and publish access to `tinstar.fact.jira.tend.>`.
 
-`dryRun` defaults to `true`, logging intended Jira writes and wakes without executing them until explicitly set to `false`. Set `TINSTAR_TEND_NKEY_SEED` (or reuse `TINSTAR_WAIT_NKEY_SEED`) with pull-consumer access to `TINSTAR_FACTS` (`durable`: `tsw-tend`, `filter_subject`: `tinstar.fact.jira.ticket.>`) and publish access to `tinstar.fact.jira.tend.>`.
+Tend groups `ticket.status.changed` events by issue until the debounce window passes without another status change. It takes the starting status from the first event and reads the current status from Jira. Separate Unblocks When edits (`ticket.blockerCondition.changed`) only refresh the Waiting For flag and leave the timer untouched.
+
+- **Waiting For** uses `fields.flagged` to set the yellow flag when Unblocks When is blank and clear it when filled. Omit the field to disable flag writes.
+- **Done or Canceled** closes an open parent Epic with a summary comment when all its children are Done or Canceled.
+- **Done, Canceled, Ready for Review, Verify in Prod and Waiting for Prod Release** trigger a search for Waiting For cards referencing the issue or its pull requests. Tend skips `neverQueue` cards and leaves structured waits to WorkWaits. A native blocker must reach Done. Cancellation or an ambiguous match calls for PM judgment. For a satisfied wait, tend checks that Resolve Wait to Queued is available before clearing fields. If the transition is unavailable, clearing is unconfirmed or the transition fails after clearing, a `resolve_failed` wake carries the original wait fields, flag when known, triggering key and error.
+
+Tend also requests PM review for Ready for Review cards with no assignee or an assignee in `ownerReviewers`. It requests teammate messaging when a configured teammate owns a Queued card or is the target on entry to Waiting For. A Highest-priority card labeled `VPP` can also wake PM Bot on entry to Waiting For when Unblocks When explicitly requests judgment or a decision. Routine In Progress, Decision and To Do changes produce no wake.
+
+By default, `dryRun` logs intended actions and acknowledges processed events without writing to Jira or publishing wakes. Switching to `false` applies to subsequent deliveries. Live writes use JiraWork provenance and operation receipts. Configure the [webhook subscriber](../../event-publisher/subscribers.md#webhook) separately to deliver `ticket.tend.wake` facts to PM Bot.
 
 ## Local smoke check
 
