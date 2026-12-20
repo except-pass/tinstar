@@ -17,8 +17,9 @@ import { mergePublication } from './ownerRequestEvidence'
 import { FIRST_MATE_TASKS, readWorkerLinks, type WorkerLinks } from './workerLinks'
 import { record } from './values'
 import {
-  checkJiraTransition, decisionHeadingPattern, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
-  jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema, jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
+  checkJiraTransition, decisionHeadingPattern, decisionTrailingBlankLines, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
+  hasLeadingDecisionFormatChars, leadingDecisionFormatChars, jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
+  jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
   type AnswerDecisionToolInput, type JiraAttach, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
   type ReturnToMateInput,
 } from './jiraWorkRules'
@@ -1911,20 +1912,26 @@ export class JiraWork extends JiraClient {
   private editDecisionDocument(issue: Issue, input: JiraEdit) {
     const desired = readJiraDecisions(editJiraDecisions(issue.decisions, input))
     const original = issue.decisionDocument
-    if (original == null || typeof original === 'string') return jiraText(formatJiraDecisions(desired))
+    const headings = [...issue.decisions.matchAll(decisionHeadingPattern)]
+    if (original == null || typeof original === 'string' || !headings.length) {
+      return jiraText(formatJiraDecisions(desired))
+    }
     const added = new Set(input.add_questions?.map(question => question.id))
     const answers = new Map(desired.filter(item => !added.has(item.id) && input.answers?.some(answer => answer.id === item.id))
       .map(item => [item.id, item.answer!]))
-    const headings = [...issue.decisions.matchAll(decisionHeadingPattern)]
     const edits = headings.flatMap((heading, index) => {
       const answer = answers.get(heading[1]!)
       if (answer === undefined) return []
-      const status = heading.index + heading[1]!.length + 2
-      const end = heading.index + issue.decisions.slice(heading.index, headings[index + 1]?.index).replace(/(?:\n[ \t]*)+$/, '').length
+      const status = heading.index + heading[0].indexOf('[') + 1
+      const end = heading.index + issue.decisions.slice(heading.index, headings[index + 1]?.index).replace(decisionTrailingBlankLines, '').length
       const lines = answer.split('\n')
-      return [{ start: status, end: status + 4, answer: undefined },
-        { start: end, end, answer: lines.map((line, i) => ({ type: 'text', text: i ? `    ${line}` : `  Answer: ${line}` })) }]
+      return [{ start: status, end: status + 4, replacement: 'Answered', answer: undefined },
+        { start: end, end, replacement: '', answer: lines.map((line, i) => ({ type: 'text', text: i ? `    ${line}` : `  Answer: ${line}` })) }]
     })
+    for (const match of issue.decisions.matchAll(leadingDecisionFormatChars)) {
+      edits.push({ start: match.index, end: match.index + match[0].length, replacement: '', answer: undefined })
+    }
+    edits.sort((a, b) => a.start - b.start)
     const rewrite = (node: any, start: number, blockAnswer?: number): any[] => {
       const end = start + decisionText(node).length
       if (!edits.some(edit => edit.start <= end && edit.end >= start)) return [node]
@@ -1945,14 +1952,14 @@ export class JiraWork extends JiraClient {
             offset = edit.start
           } else if (edit.start < end && edit.end > start) {
             append(value.slice(offset - start, Math.max(offset, edit.start) - start))
-            if (edit.start >= start) append('Answered')
+            if (edit.start >= start) append(edit.replacement)
             offset = Math.min(end, edit.end)
           }
         }
         append(value.slice(offset - start))
         if (codeBlock) {
           const rewritten = parts.map(part => part.text).join('')
-          return [rewritten === value ? node : { ...node, content: [{ type: 'text', text: rewritten }] }]
+          return [rewritten === value ? node : { ...node, content: rewritten ? [{ type: 'text', text: rewritten }] : [] }]
         }
         return parts.length === 1 && parts[0].text === value ? [node] : parts
       }
@@ -1973,9 +1980,13 @@ export class JiraWork extends JiraClient {
     }
     const [doc] = rewrite(original, 0)
     const content = [...doc.content ?? []]
-    if (added.size) content.push(...jiraText(formatJiraDecisions(desired.filter(item => added.has(item.id)))).content)
+    if (added.size) {
+      if (content.length && !decisionText(doc).endsWith('\n')) content.push({ type: 'paragraph', content: [] })
+      content.push(...jiraText(formatJiraDecisions(desired.filter(item => added.has(item.id)))).content)
+    }
     const result = { ...doc, content }
-    if (!isDeepStrictEqual(readJiraDecisions(decisionText(result)), desired)) {
+    const written = decisionText(result)
+    if (hasLeadingDecisionFormatChars(written) || !isDeepStrictEqual(readJiraDecisions(written), desired)) {
       throw new JiraWorkInputError('Could not safely update the Jira Decision document')
     }
     return result
