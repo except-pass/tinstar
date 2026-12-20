@@ -1063,10 +1063,32 @@ describe('JiraWork tend integration', () => {
       const id = String(90 + index)
       db[id] = { id, key: `PROJ-${id}`, fields: { ...fields, ...overrides } }
     }
+    db['94'] = { id: '94', key: 'PROJ-94', fields: {
+      ...fields, issuetype: { id: '10109', name: 'Bug' }, customfield_11005: 'Wait until PROJ-101 is Done',
+    } }
     await handler.evaluateAndHandle(burst)
     expect(wakes.map(wake => wake.change.after.reason)).toEqual([...unsupported.map(() => 'ambiguous_dependent'), 'review_needed'])
     expect(requests.filter(request => /issue\/9\d(?:\/|$)/.test(request))).toEqual([])
     expect(fields.status.name).toBe('Queued')
+  })
+
+  it.each(['Done', 'Canceled'])('defers unsupported native and PR waits until %s', async terminal => {
+    const { db, handler, burst, wakes, requests } = setup()
+    const fields = { ...db['102'].fields, issuetype: { id: '10109', name: 'Bug' } }
+    db['102'].fields = { ...fields, customfield_11005: 'Done' }
+    db['103'] = { id: '103', key: 'PROJ-103', fields: {
+      ...fields, customfield_11003: null, customfield_11004: null, customfield_11005: null,
+      issuelinks: [{ id: '1', type: { id: blocksLinkTypeId, name: 'Blocks', inward: 'is blocked by' },
+        inwardIssue: { id: '101', key: 'PROJ-101' } }],
+    } }
+    db['101'].fields.parent = null
+    for (const status of ['Ready for Review', 'Waiting for Prod Release', 'Verify in Prod', terminal]) {
+      db['101'].fields.status = { name: status }
+      await handler.evaluateAndHandle({ ...burst, lastEventId: status, toStatus: status })
+      const dependents = wakes.filter(wake => wake.change.after.reason === 'ambiguous_dependent')
+      expect(dependents.map(wake => wake.change.after.key)).toEqual(status === terminal ? ['PROJ-102', 'PROJ-103'] : [])
+    }
+    expect(requests.filter(request => /issue\/10[23](?:\/|$)/.test(request))).toEqual([])
   })
 
   it('executes setTendFlag, closeTendEpic, and Resolve Wait through JiraWork provenance and receipts', async () => {
