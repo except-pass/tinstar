@@ -343,6 +343,50 @@ to Waiting for Prod Release, and confirms the required revision is live before
 moving it to Verify in Prod. The owner records the passing production check
 before moving the card to Done.
 
+## Deterministic Jira tend filter and handler
+
+With [Jira work mode](#private-server-configuration) enabled, add `reconciliation.tswTend` alongside `reconciliation.jira` on the standalone server. Replace the example project key, field and transition IDs, names and exclusions with the board's values. Populate `neverQueue` with issue keys or numeric issue IDs before enabling live writes. It defaults to an empty list.
+
+```json
+{
+  "reconciliation": {
+    "tswTend": {
+      "enabled": true,
+      "dryRun": true,
+      "server": "nats://127.0.0.1:4222",
+      "stream": "TINSTAR_FACTS",
+      "durable": "tsw-tend",
+      "filterSubject": "tinstar.fact.jira.ticket.>",
+      "projectKeys": ["PROJ"],
+      "debounceMs": 20000,
+      "fields": {
+        "flagged": "customfield_11007",
+        "flaggedValue": "Impediment"
+      },
+      "transitions": {
+        "epicClose": { "name": "Close", "id": "99", "to": "Done" },
+        "resolveWait": { "name": "Resolve Wait", "id": "22" }
+      },
+      "teammates": ["teammate-a", "teammate-b"],
+      "ownerReviewers": ["Owner Name"],
+      "neverQueue": ["PROJ-999"]
+    }
+  }
+}
+```
+
+Provision an explicit-ack pull consumer matching the configured stream, durable and filter for the [Jira relay](../../event-publisher/jetstream.md#start-the-relay-on-hulk). Set `TINSTAR_TEND_NKEY_SEED` or reuse `TINSTAR_WAIT_NKEY_SEED` if it has the required permissions. The consumer needs consumer info, pull and acknowledgment access, subscriptions to `_INBOX.tinstar_tsw_tend.>` and publish access to `tinstar.fact.jira.tend.>`.
+
+Tend groups `ticket.status.changed` events by issue until the debounce window passes without another status change. It takes the starting status from the first event and reads the current status from Jira. Separate Unblocks When edits (`ticket.blockerCondition.changed`) only refresh the Waiting For flag and leave the timer untouched.
+
+- **Waiting For** uses `fields.flagged` to set the yellow flag when Unblocks When is blank and clear it when filled. Omit the field to disable flag writes.
+- **Done or Canceled** closes an open parent Epic with a summary comment when all its children are Done or Canceled.
+- **Done, Canceled, Ready for Review, Verify in Prod and Waiting for Prod Release** trigger a search for Waiting For cards referencing the issue or its pull requests. Tend skips `neverQueue` cards and leaves structured waits to WorkWaits. A native blocker must reach Done. Cancellation or an ambiguous match calls for PM judgment. For a satisfied wait, tend checks that Resolve Wait to Queued is available before clearing fields. If the transition is unavailable, clearing is unconfirmed or the transition fails after clearing, a `resolve_failed` wake carries the original wait fields, flag when known, triggering key and error.
+
+Tend also requests PM review for Ready for Review cards with no assignee or an assignee in `ownerReviewers`. It requests teammate messaging when a configured teammate owns a Queued card or is the target on entry to Waiting For. Routine In Progress, Decision and To Do changes produce no wake.
+
+By default, `dryRun` logs intended actions and acknowledges processed events without writing to Jira or publishing wakes. Switching to `false` applies to subsequent deliveries. Live writes use JiraWork provenance and operation receipts. Configure the [webhook subscriber](../../event-publisher/subscribers.md#webhook) separately to deliver `ticket.tend.wake` facts to PM Bot.
+
 ## Local smoke check
 
 ```sh

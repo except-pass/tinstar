@@ -28,6 +28,15 @@ export function connectBroker(server, name, inboxPrefix, seed) {
     reconnect: false, timeout: 5000, pingInterval: 10_000 })
 }
 
+/**
+ * Fact relays omit the kind discriminator after validation.
+ * @returns {Promise<{name: string, server: string, stream: string} & (
+ *   {kind?: never, eventTypes: Set<string>} |
+ *   {kind: 'state', subjectPrefixes: string[], eventTypes?: never} |
+ *   {kind: 'jira-owner', mate: string, eventTypes?: never} |
+ *   {kind: 'inbox' | 'workflow-state', eventTypes?: never}
+ * )>}
+ */
 export async function readRelayConfig(path) {
   if (!path) throw new RelayConfigurationError('set --config')
   let config
@@ -50,7 +59,7 @@ export async function readRelayConfig(path) {
     throw new RelayConfigurationError(`workflow-state relays require ${workflowStateStream}`)
   }
   if (kind === 'fact' && (!Array.isArray(eventTypes) || eventTypes.length === 0 ||
-      eventTypes.some(type => typeof type !== 'string' || !eventTypePattern.test(type)))) {
+      eventTypes.some(type => typeof type !== 'string' || (type !== 'ticket.blockerCondition.changed' && !eventTypePattern.test(type))))) {
     throw new RelayConfigurationError('eventTypes must list exact journal event types')
   }
   if (kind !== 'fact' && eventTypes !== undefined) {
@@ -100,6 +109,7 @@ function relayFrame(journal, config, event) {
   }
   if (!config.eventTypes.has(event.event_type) || event.stateObservation || event.inboxDelivery || restrictedComment(event)) return
   const { jiraOwnerRoute: _, jiraOwnerNotice: _notice, ...fact } = event
+  if (fact.event_type === 'ticket.blockerCondition.changed') fact.change = { field: 'blockerCondition' }
   return { ...fact, kind: 'fact', topic: factTopic(event) }
 }
 

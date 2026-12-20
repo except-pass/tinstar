@@ -8,6 +8,7 @@ import { test } from 'node:test'
 import { Journal } from '../journal.js'
 import { publishPage, readRelayConfig } from '../jetstream.js'
 import { releaseDeployedEventId, releaseDeployedEventType, tagRepository, tagSource } from '../releaseTags.js'
+import { tendWakeEventId, tendWakeEventType, tendWakeTopic } from '../tendWake.js'
 import { deliverMessage, deliveryRequestId, readSubscriberConfig, runSubscriber } from '../subscriber.js'
 
 async function sandbox(t) {
@@ -322,5 +323,87 @@ test('webhook forwards repo, tag, outcome, and workflows only for cmsandbox.rele
     kind: 'fact',
     observed_at: '2026-06-01T00:43:00Z',
     subject: { type: 'tag', id: `github:tag:${tagRepository}:${tag}` },
+  })
+})
+
+test('webhook forwards enriched tend wake fields only for ticket.tend.wake', async t => {
+  const directory = await sandbox(t)
+  const requests = []
+  const server = createServer(async (request, response) => {
+    const body = []
+    for await (const chunk of request) body.push(chunk)
+    requests.push(JSON.parse(Buffer.concat(body)))
+    response.writeHead(204).end()
+  })
+  server.listen(0, '127.0.0.1')
+  t.after(() => server.close())
+  await once(server, 'listening')
+
+  const subJournal = new Journal(join(directory, 'subscriber.sqlite'))
+  t.after(() => subJournal.close())
+
+  const subConfig = {
+    name: 'tend-webhook', flavor: 'webhook', stream: 'TINSTAR_FACTS',
+    topics: ['tinstar.fact.jira.tend.*'], destination: { url: new URL(`http://127.0.0.1:${server.address().port}/tend`) },
+  }
+  subJournal.registerSubscriber(subConfig)
+
+  const subjectId = 'jira:ticket:cloud-1:1001'
+  const topic = tendWakeTopic(subjectId)
+  const eventId = tendWakeEventId(['cloud-1', '1001', 'evt-1', 'review_needed'])
+  const wakeEvent = {
+    schema: 'event-publisher.event.v1',
+    event_id: eventId,
+    topic,
+    event_type: tendWakeEventType,
+    kind: 'fact',
+    observed_at: '2026-12-19T12:00:00Z',
+    occurred_at: '2026-12-19T11:59:50Z',
+    subject: { type: 'ticket', id: subjectId },
+    change: {
+      field: 'tend',
+      after: {
+        key: 'PROJ-12',
+        url: 'https://example.atlassian.net/browse/PROJ-12',
+        from_status: 'In Progress',
+        to_status: 'Ready for Review',
+        owner: 'team-alpha',
+        assignee: null,
+        waiting_for_type: null,
+        waiting_for_target_id: null,
+        unblocks_when: null,
+        parent_epic: { key: 'PROJ-1', status: 'In Progress' },
+        reason: 'review_needed',
+        detail: 'Ready for Review with no named reviewer',
+        ignored_private_field: 'must-not-leak',
+      },
+    },
+  }
+  const msg = delivery(wakeEvent, { subject: topic, seq: 1 })
+  await deliverMessage(subJournal, subConfig, msg, 'test-token')
+  equal(msg.acks, 1)
+
+  equal(requests.length, 1)
+  deepEqual(requests[0], {
+    schema: 'tinstar.webhook.v1',
+    event_id: eventId,
+    topic,
+    event_type: tendWakeEventType,
+    kind: 'fact',
+    observed_at: '2026-12-19T12:00:00Z',
+    occurred_at: '2026-12-19T11:59:50Z',
+    subject: { type: 'ticket', id: subjectId },
+    key: 'PROJ-12',
+    url: 'https://example.atlassian.net/browse/PROJ-12',
+    from_status: 'In Progress',
+    to_status: 'Ready for Review',
+    owner: 'team-alpha',
+    assignee: null,
+    waiting_for_type: null,
+    waiting_for_target_id: null,
+    unblocks_when: null,
+    parent_epic: { key: 'PROJ-1', status: 'In Progress' },
+    reason: 'review_needed',
+    detail: 'Ready for Review with no named reviewer',
   })
 })

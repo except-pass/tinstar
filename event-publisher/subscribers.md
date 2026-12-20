@@ -75,7 +75,7 @@ The bridge sends a POST with `Authorization: Bearer` and a stable
 `Idempotency-Key`. The `tinstar.webhook.v1` payload includes `event_id`, topic,
 kind, event type, observation times, and subject type and ID when present.
 By default, native evidence, provider-specific fields, and note text stay
-on the bus. Two routes forward additional fields.
+on the bus. Three routes forward additional fields.
 
 - On `inbox.mate.grokbot`, a `tinstar.inbox.v1` notice also forwards `notice`,
   with the first line as `headline` and the parsed JSON notice (`key`, `owner`,
@@ -85,6 +85,13 @@ on the bus. Two routes forward additional fields.
   `name`, `conclusion`, `run_attempt`, and `run_url`. See the
   [release observer](README.md#observe-cmsandbox-production-tags) for how it
   determines `succeeded`, `partial_failure`, or `failed`.
+- For `event_type` equal to `ticket.tend.wake`, the bridge adds top-level
+  `key`, `url`, `from_status`, `to_status`, `owner`, `assignee`,
+  `waiting_for_type`, `waiting_for_target_id`, `unblocks_when`, `parent_epic`,
+  `reason`, `detail`, and optional `related_key` and `flagged`.
+  Use `"topics": ["tinstar.fact.jira.tend.*"]` on `TINSTAR_FACTS` when
+  switching a tend webhook subscriber from raw `tinstar.fact.jira.ticket.>`
+  facts to deterministic tend wakes.
 
 A 2xx response means endpoint acceptance.
 For retries across an interrupted POST or local receipt write, the endpoint

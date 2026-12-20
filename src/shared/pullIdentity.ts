@@ -10,3 +10,5 @@ export function releasePull(value: string): PullIdentity | null {
     return { id: `${repository}#${number}`, repository, number, url: `https://github.com/${repository}/pull/${number}` }
   } catch { return null }
 }
+
+export const pullUrlPattern = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*\b/gi
