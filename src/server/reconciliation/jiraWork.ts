@@ -18,7 +18,8 @@ import { FIRST_MATE_TASKS, readWorkerLinks, type WorkerLinks } from './workerLin
 import { record } from './values'
 import {
   checkJiraTransition, decisionHeadingPattern, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
-  jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema, jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
+  hasLeadingDecisionFormatChars, jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
+  jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
   type AnswerDecisionToolInput, type JiraAttach, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
   type ReturnToMateInput,
 } from './jiraWorkRules'
@@ -1911,7 +1912,9 @@ export class JiraWork extends JiraClient {
   private editDecisionDocument(issue: Issue, input: JiraEdit) {
     const desired = readJiraDecisions(editJiraDecisions(issue.decisions, input))
     const original = issue.decisionDocument
-    if (original == null || typeof original === 'string') return jiraText(formatJiraDecisions(desired))
+    if (original == null || typeof original === 'string' || hasLeadingDecisionFormatChars(issue.decisions)) {
+      return jiraText(formatJiraDecisions(desired))
+    }
     const added = new Set(input.add_questions?.map(question => question.id))
     const answers = new Map(desired.filter(item => !added.has(item.id) && input.answers?.some(answer => answer.id === item.id))
       .map(item => [item.id, item.answer!]))

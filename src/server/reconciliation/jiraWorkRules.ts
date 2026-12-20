@@ -170,10 +170,15 @@ const answeredState = 'Answered(?:(?:\\s|:|-|,|\\()[^\\]\\n]*)?'
 const header = new RegExp(`^(D[1-9]\\d*) \\[(Open|${answeredState})\\]: (.*)$`)
 const decisionBlockSplit = new RegExp(`\\n(?:[ \t]{0,3}\\r?\\n)*(?=D[1-9]\\d* \\[(?:Open|${answeredState})\\]:)`)
 export const decisionHeadingPattern = new RegExp(`^(D[1-9]\\d*) \\[(?:Open|${answeredState})\\]: `, 'gm')
+const leadingDecisionFormatChars = /^[\u200B\u200C\u200D\u2060\uFEFF]+/
+const stripLeadingDecisionFormatChars = (line: string) => line.replace(leadingDecisionFormatChars, '')
+export const hasLeadingDecisionFormatChars = (text: string) =>
+  text.split('\n').some(line => leadingDecisionFormatChars.test(line))
 
 function decisionBlocks(text: string) {
-  if (!text.trim()) return []
-  return text.split(decisionBlockSplit).map(block => {
+  const normalized = text.split('\n').map(stripLeadingDecisionFormatChars).join('\n')
+  if (!normalized.trim()) return []
+  return normalized.split(decisionBlockSplit).map(block => {
     const [first = '', ...lines] = block.replace(/(?:\n[ \t]{0,3}\r?)+$/, '').split('\n')
     const match = header.exec(first.replace(/\r$/, ''))
     if (!match) throw new JiraWorkInputError('Decision Questions must use D1 [Open]: … headers and labeled options or answers.')

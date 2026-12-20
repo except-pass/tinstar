@@ -5044,6 +5044,98 @@ it('accepts letter-prefixed add_questions options and names offending Decision Q
   expect(failed.message).toContain('Expected "Option: ..."')
 })
 
+it('parses Decision Questions lines with leading zero-width format characters and rewrites them clean', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const { card: { id: card_id } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-zw-decisions', name: 'Zero-width decisions', owner: 'Avery', description: 'Check parser.',
+  })
+  const issue = f.issues.get('60001')!
+  const storedWithInvisiblePrefix = [
+    '\u200BD1 [Answered]: Choose an approach?',
+    '\u200C    Clarify scope across modules.',
+    '\u200D  Option: (A) Primary path',
+    '\u2060    Keep existing schema.',
+    '\uFEFF  Recommendation: (A) Primary path',
+    '\u200C  Answer: (A) Primary path',
+    '\u200C    First continuation line.',
+    '\u200C    Second continuation line.',
+    '',
+    '\u200CD2 [Open]: Confirm rollout window?',
+    '\u200C  Option: Standard window',
+  ].join('\n')
+  issue.fields[config.fields.decisions] = jiraText(storedWithInvisiblePrefix)
+
+  const edited = await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'add-after-zw-answered',
+    answers: [{ id: 'D2', answer: 'Standard window' }],
+    add_questions: [{ id: 'D3', question: 'Follow-up check?', options: ['A: Proceed', 'B: Hold'] }],
+  })
+  expect(edited).toMatchObject({
+    outcome: 'saved',
+    card: {
+      decision_questions: [
+        {
+          id: 'D1',
+          question: 'Choose an approach?\nClarify scope across modules.',
+          options: ['(A) Primary path\nKeep existing schema.'],
+          recommendation: '(A) Primary path',
+          answer: '(A) Primary path\nFirst continuation line.\nSecond continuation line.',
+        },
+        {
+          id: 'D2',
+          question: 'Confirm rollout window?',
+          options: ['Standard window'],
+          answer: 'Standard window',
+        },
+        { id: 'D3', question: 'Follow-up check?', options: ['A: Proceed', 'B: Hold'] },
+      ],
+    },
+  })
+
+  const written = adfText(issue.fields[config.fields.decisions])
+  expect(written).not.toMatch(/[\u200B\u200C\u200D\u2060\uFEFF]/)
+  expect(written).toBe([
+    'D1 [Answered]: Choose an approach?',
+    '    Clarify scope across modules.',
+    '  Option: (A) Primary path',
+    '    Keep existing schema.',
+    '  Recommendation: (A) Primary path',
+    '  Answer: (A) Primary path',
+    '    First continuation line.',
+    '    Second continuation line.',
+    '',
+    'D2 [Answered]: Confirm rollout window?',
+    '  Option: Standard window',
+    '  Answer: Standard window',
+    '',
+    'D3 [Open]: Follow-up check?',
+    '  Option: A: Proceed',
+    '  Option: B: Hold',
+  ].join('\n'))
+
+  expect(await call('get_work', { card_id })).toMatchObject({
+    outcome: 'available',
+    card: { decision_questions: edited.card.decision_questions },
+  })
+
+  issue.fields[config.fields.decisions] = jiraText([
+    'D1 [Answered]: Choose an approach?',
+    '  Option: (A) Primary path',
+    '\u200C  Invalid: Not a field line',
+    '  Answer: (A) Primary path',
+  ].join('\n'))
+  const invalid = await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'add-after-still-invalid',
+    add_questions: [{ id: 'D2', question: 'Follow-up check?' }],
+  })
+  expect(invalid).toMatchObject({
+    outcome: 'not-saved',
+    message: expect.stringContaining('Invalid Decision Questions line in D1: "  Invalid: Not a field line"'),
+  })
+  expect(invalid.message).toContain('Expected "Option: ...", "Recommendation: ...", or "Answer: ..." at column 0 or indented 2 spaces, or a 4-space indented continuation line.')
+})
+
 it('attaches a native First Mate worker on In Progress and Decision without false partial readback', async () => {
   const f = await fixture()
   const home = '/fixture/work-crew'
