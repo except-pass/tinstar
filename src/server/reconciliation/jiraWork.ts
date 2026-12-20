@@ -1912,13 +1912,13 @@ export class JiraWork extends JiraClient {
   private editDecisionDocument(issue: Issue, input: JiraEdit) {
     const desired = readJiraDecisions(editJiraDecisions(issue.decisions, input))
     const original = issue.decisionDocument
-    if (original == null || typeof original === 'string') {
+    const headings = [...issue.decisions.matchAll(decisionHeadingPattern)]
+    if (original == null || typeof original === 'string' || !headings.length) {
       return jiraText(formatJiraDecisions(desired))
     }
     const added = new Set(input.add_questions?.map(question => question.id))
     const answers = new Map(desired.filter(item => !added.has(item.id) && input.answers?.some(answer => answer.id === item.id))
       .map(item => [item.id, item.answer!]))
-    const headings = [...issue.decisions.matchAll(decisionHeadingPattern)]
     const edits = headings.flatMap((heading, index) => {
       const answer = answers.get(heading[1]!)
       if (answer === undefined) return []
@@ -1959,7 +1959,7 @@ export class JiraWork extends JiraClient {
         append(value.slice(offset - start))
         if (codeBlock) {
           const rewritten = parts.map(part => part.text).join('')
-          return [rewritten === value ? node : { ...node, content: [{ type: 'text', text: rewritten }] }]
+          return [rewritten === value ? node : { ...node, content: rewritten ? [{ type: 'text', text: rewritten }] : [] }]
         }
         return parts.length === 1 && parts[0].text === value ? [node] : parts
       }

@@ -168,18 +168,19 @@ export class JiraWorkInputError extends Error {
 
 const answeredState = 'Answered(?:(?:\\s|:|-|,|\\()[^\\]\\n]*)?'
 const header = new RegExp(`^(D[1-9]\\d*) \\[(Open|${answeredState})\\]: (.*)$`)
-const decisionBlockSplit = new RegExp(`\\n(?:[ \t]{0,3}\\r?\\n)*(?=D[1-9]\\d* \\[(?:Open|${answeredState})\\]:)`)
+const decisionBlankLine = /[ \t]{0,3}\r?/.source
+const decisionBlockSplit = new RegExp(`\\n(?:${decisionBlankLine}\\n)*(?=D[1-9]\\d* \\[(?:Open|${answeredState})\\]:)`)
 const decisionFormatChar = /[\u200B\u200C\u200D\u2060\uFEFF]/.source
 export const leadingDecisionFormatChars = new RegExp(`^${decisionFormatChar}+`, 'gm')
 export const decisionHeadingPattern = new RegExp(`^${decisionFormatChar}*(D[1-9]\\d*) \\[(?:Open|${answeredState})\\]: `, 'gm')
-export const decisionTrailingBlankLines = new RegExp(`(?:\\n${decisionFormatChar}*[ \\t]*)+$`)
+export const decisionTrailingBlankLines = new RegExp(`(?:\\n${decisionFormatChar}*${decisionBlankLine})+$`)
 export const hasLeadingDecisionFormatChars = (text: string) => text.search(leadingDecisionFormatChars) !== -1
 
 function decisionBlocks(text: string) {
   const normalized = text.replace(leadingDecisionFormatChars, '')
   if (!normalized.trim()) return []
   return normalized.split(decisionBlockSplit).map(block => {
-    const [first = '', ...lines] = block.replace(/(?:\n[ \t]{0,3}\r?)+$/, '').split('\n')
+    const [first = '', ...lines] = block.replace(decisionTrailingBlankLines, '').split('\n')
     const match = header.exec(first.replace(/\r$/, ''))
     if (!match) throw new JiraWorkInputError('Decision Questions must use D1 [Open]: … headers and labeled options or answers.')
     const [, id, state = '', prompt] = match
