@@ -1582,7 +1582,7 @@ export class JiraWork extends JiraClient {
   }
 
   private async mutate<T extends (ReturnType<JiraWork['saved']> & { message?: string }) | { outcome: 'card-canceled' }, R = never>(
-    verb: string, input: WriteInput, actor: string, run: (attempt: Attempt) => Promise<T>, retryRateLimit = false, preflight?: () => Promise<unknown>,
+    verb: string, input: WriteInput, actor: string, run: (attempt: Attempt) => Promise<T>, writePolicy?: 'handoff' | 'tend', preflight?: () => Promise<unknown>,
     replaySaved?: (cardId: string, warning?: string) => Promise<R>,
   ) {
     const key = this.receiptKey(actor, input.operation_id)
@@ -1658,21 +1658,28 @@ export class JiraWork extends JiraClient {
         },
       })
     } catch (error) {
-      if (retryRateLimit && sent && error instanceof JiraWriteError && error.method === 'POST' && error.status === 429) {
+      const tend = writePolicy === 'tend'
+      if (tend && sent && isWriteRejection(error) && error.status === 429) {
+        await this.receipts.putJiraWork(key, verb, false)
+        return { outcome: 'not-saved' as const, code: 'jira-unavailable' as const, operation_id: input.operation_id, message: this.message(error) }
+      }
+      if (writePolicy === 'handoff' && sent && error instanceof JiraWriteError && error.method === 'POST' && error.status === 429) {
         await this.receipts.putJiraWork(key, verb, false)
         return { outcome: 'partially-saved' as const, code: 'unconfirmed' as const, operation_id: input.operation_id, message: 'Jira rate-limited the handoff. Retry the same operation.' }
       }
       const rejected = sent && isWriteRejection(error)
+      const auditRejected = error instanceof JiraAuditRejected &&
+        !(tend && error.cause instanceof JiraWriteError && error.cause.status === 429)
       const unconfirmed = (pending || staged) && !rejected
       const result = {
         outcome: unconfirmed || staged ? 'partially-saved' as const : 'not-saved' as const,
-        code: error instanceof JiraWorkInputError && !pending ? 'invalid-work' as const
+        code: (error instanceof JiraWorkInputError && !pending) || (tend && (rejected || auditRejected)) ? 'invalid-work' as const
           : unconfirmed ? 'unconfirmed' as const : 'jira-unavailable' as const,
         operation_id: input.operation_id, ...(!rejected && cardId ? { card_id: cardId } : {}),
         message: staged ? `Blocker and next check-in may have been saved. Check Jira. ${this.message(error)}`
           : unconfirmed ? `Unconfirmed. Check Jira. ${this.message(error)}` : this.message(error),
       }
-      if (rejected || error instanceof JiraCreateContradiction || error instanceof JiraAuditRejected) {
+      if (rejected || error instanceof JiraCreateContradiction || auditRejected) {
         await this.receipts.putJiraWork(key, verb, true, result, staged)
       }
       return result
@@ -1808,7 +1815,7 @@ export class JiraWork extends JiraClient {
         throw new JiraWorkUnconfirmed('Jira did not confirm the merge handoff fields and due date')
       }
       return attempt.confirm(issue)
-    }, !!mergeDueDate, beforeDispatch)
+    }, mergeDueDate ? 'handoff' : undefined, beforeDispatch)
   }
 
   private parseCheckInWrite(value: string, enforceNotPast = false) {
@@ -2141,7 +2148,7 @@ export class JiraWork extends JiraClient {
     const posted = await this.request(`issue/${id}/comment`, 'POST', { body }).catch(error => {
       if (isWriteRejection(error)) {
         const Rejected = deferAudit ? JiraWorkUnconfirmed : JiraAuditRejected
-        throw new Rejected(`${rejectionContext} (HTTP ${error.status}).`)
+        throw new Rejected(`${rejectionContext} (HTTP ${error.status}).`, { cause: error })
       }
       return undefined
     })
@@ -2253,7 +2260,7 @@ export class JiraWork extends JiraClient {
         throw new JiraWorkUnconfirmed('Jira ticket was canceled before the audit comment could be posted')
       }
       return attempt.confirm(await readDestination(to, history))
-    }, !!handoffPreflight, handoffPreflight, async (cardId, warning): Promise<(ReturnType<JiraWork['saved']> & { message?: string }) |
+    }, handoffPreflight ? 'handoff' : preferredTransition ? 'tend' : undefined, handoffPreflight, async (cardId, warning): Promise<(ReturnType<JiraWork['saved']> & { message?: string }) |
       { outcome: 'saved'; code: 'already-saved'; message: string }> => {
       const revision = this.accessRevision
       const issue = await this.read(this.id(cardId)).catch(() => undefined)
@@ -3143,7 +3150,7 @@ export class JiraWork extends JiraClient {
       const savedFlagged = await readFlag()
       if (savedFlagged !== flagged) throw new JiraWorkUnconfirmed('Jira did not confirm the updated flag state')
       return { outcome: 'saved' as const, code: 'confirmed' as const, card_id: cardId, flagged: savedFlagged } as any
-    })
+    }, 'tend')
   }
 
   async epicChildren(epicKey: string, signal = AbortSignal.timeout(20_000)) {
@@ -3239,7 +3246,7 @@ export class JiraWork extends JiraClient {
         throw new JiraWorkUnconfirmed('Jira Epic was canceled before the summary comment could be posted')
       }
       return { outcome: 'saved' as const, code: 'confirmed' as const, card_id: cardId, key: saved.key, status: saved.status } as any
-    })
+    }, 'tend')
   }
 
   async waitingForTendCards(
@@ -3316,6 +3323,6 @@ export class JiraWork extends JiraClient {
         }
       }
       return attempt.confirm(saved)
-    })
+    }, 'tend')
   }
 }

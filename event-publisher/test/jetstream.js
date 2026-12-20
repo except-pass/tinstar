@@ -34,6 +34,24 @@ async function tempDirectory(t) {
   return dir
 }
 
+test('blocker edits relay only the field name while status changes retain both values', async t => {
+  const journal = new Journal(join(await tempDirectory(t), 'journal.sqlite'))
+  t.after(() => journal.close())
+  journal.registerSources([{ ...source, home_path: null }])
+  const relay = await readRelayConfig(new URL('../deploy/hulk-jira-relay.json', import.meta.url))
+  const change = { field: 'blockerCondition', before: 'https://example.test/file?sig=old', after: 'https://example.test/file#signature=new' }
+  record(journal, 'edit', 'ticket.blockerCondition.changed', { change })
+  record(journal, 'move', 'ticket.status.changed')
+  const frames = []
+  const publish = async (_, bytes) => { frames.push(JSON.parse(bytes)) }
+  await publishPage(journal, relay, { publish }, journal.registerRelay(relay), signal)
+  deepEqual(frames.map(frame => frame.change), [
+    { field: 'blockerCondition' },
+    { field: 'status', before: 'In Progress', after: 'Done' },
+  ])
+  deepEqual(journal.events()[0].change, change)
+})
+
 test('lost publish acknowledgment preserves the journal ID and cannot skip a fact', async t => {
   const path = join(await tempDirectory(t), 'journal.sqlite')
   let journal = new Journal(path)

@@ -100,6 +100,7 @@ function relayFrame(journal, config, event) {
   }
   if (!config.eventTypes.has(event.event_type) || event.stateObservation || event.inboxDelivery || restrictedComment(event)) return
   const { jiraOwnerRoute: _, jiraOwnerNotice: _notice, ...fact } = event
+  if (fact.event_type === 'ticket.blockerCondition.changed') fact.change = { field: 'blockerCondition' }
   return { ...fact, kind: 'fact', topic: factTopic(event) }
 }
 

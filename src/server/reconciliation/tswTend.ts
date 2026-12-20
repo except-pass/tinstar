@@ -317,14 +317,11 @@ function expectedWaitSatisfied(unblocksWhen: string, triggerStatus: string): 'sa
     { pattern: /\b(?:done|closed|completed|finished)\b/, satisfiedBy: ['Done'] },
   ]
   const matchedStages = stageMatchers.filter(stage => stage.pattern.test(lower))
-  if (matchedStages.length > 1) return 'ambiguous'
-  if (matchedStages.length === 1) {
-    return matchedStages[0]!.satisfiedBy.includes(triggerStatus)
-      ? (mentionsCompound ? 'ambiguous' : 'satisfied')
-      : 'unsatisfied'
-  }
-  if (triggerStatus !== 'Done') return 'unsatisfied'
-  return mentionsCompound ? 'ambiguous' : 'satisfied'
+  const reached = matchedStages.length
+    ? matchedStages.some(stage => stage.satisfiedBy.includes(triggerStatus))
+    : triggerStatus === 'Done'
+  if (!reached) return 'unsatisfied'
+  return mentionsCompound || matchedStages.length > 1 ? 'ambiguous' : 'satisfied'
 }
 
 export function classifyDependentMatch(
@@ -353,6 +350,9 @@ export function classifyDependentMatch(
   }
   if (linkMatches && triggerStatus !== 'Done') {
     return { kind: 'unsatisfied', reason: `Blocked by ${trigger.key}, which is ${triggerStatus}` }
+  }
+  if (candidate.externalPresent && !targetMatches && !conditionMatches) {
+    return { kind: 'ambiguous', reason: `External wait is unrelated to the completed blocker ${trigger.key}` }
   }
   if (candidate.externalBlocker.type === 'Actor' && !targetMatches) {
     return { kind: 'ambiguous', reason: `Actor wait (${blockerTarget || 'unnamed'}) mentions ${trigger.key}` }
@@ -495,6 +495,15 @@ export class TswTendHandler {
     }
   }
 
+  private confirmedWrite(result: TendWriteResult, key: string, action: string) {
+    if (result.code === 'invalid-work') {
+      this.log('Jira rejected tend action', { key, action, detail: jiraWorkReadback(result.message) })
+      return false
+    }
+    requireSaved(result)
+    return true
+  }
+
   private async handleWaitingForValidation(issue: TendIssue, lastEventId: string, actions: TendActionRecord[]) {
     const { config, jira } = this.deps
     const flaggedField = config.fields.flagged
@@ -508,10 +517,11 @@ export class TswTendHandler {
     if (config.dryRun) {
       this.log(`dry-run: would ${verb} yellow Flag`, { key: issue.key, field: flaggedField })
     } else {
-      requireSaved(await jira.setTendFlag(
+      const result = await jira.setTendFlag(
         issue.cardId, tendOperationId('flag', issue.issueId, lastEventId, verb),
         blankCondition, flaggedField, config.fields.flaggedValue, TEND_ACTOR,
-      ))
+      )
+      if (!this.confirmedWrite(result, issue.key, `${verb}_flag`)) return
     }
     actions.push({
       action: blankCondition ? 'set_flag' : 'clear_flag', key: issue.key, dryRun: config.dryRun,
@@ -524,6 +534,8 @@ export class TswTendHandler {
     const parent = issue.parent
     if (!parent) return
     if (parent.projectId && parent.projectId !== jira.projectId) return
+    const projectKey = issueKeyPattern.exec(parent.key)?.[1]
+    if (!projectKey || !config.projectKeys.includes(projectKey)) return
     const isEpic = jira.epicIssueTypeId
       ? parent.issueTypeId === jira.epicIssueTypeId
       : parent.issueTypeName === 'Epic'
@@ -543,9 +555,10 @@ export class TswTendHandler {
       this.log('dry-run: would close finished Epic', { epic: parent.key, comment })
     } else {
       const epicCardId = `jira:${new URL(jira.jiraSite).hostname}:${jira.projectId}:${parent.id}`
-      requireSaved(await jira.closeTendEpic(
+      const result = await jira.closeTendEpic(
         epicCardId, tendOperationId('close-epic', parent.id, lastEventId), closeTransition, comment, TEND_ACTOR,
-      ))
+      )
+      if (!this.confirmedWrite(result, parent.key, 'close_epic')) return
     }
     actions.push({ action: 'close_epic', key: parent.key, dryRun: config.dryRun, detail: comment })
   }

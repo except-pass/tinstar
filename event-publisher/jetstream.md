@@ -228,6 +228,8 @@ EVENTS_NATS_NKEY_SEED="$(clavis get tinstar/jetstream-hulk.seed)" \
 The [Hulk config](deploy/hulk-jira-relay.json) selects Jira status and Unblocks When change facts
 regardless of [direct Jira Owner delivery](#direct-jira-owner-delivery) and
 strips internal owner-routing metadata from published fact frames.
+Unblocks When facts identify the changed field and omit both text values.
+The tend consumer reads the current condition from Jira.
 Adding an event type to the relay selection requires an approved
 publisher change that covers the event type and its audience. Fixture events
 always stay local. The relay name also sets the reply prefix
