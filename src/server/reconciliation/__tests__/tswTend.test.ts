@@ -64,6 +64,7 @@ function makeIssue(overrides: Partial<TendIssue> = {}): TendIssue {
   const issueId = overrides.issueId ?? '101'
   const key = overrides.key ?? 'PROJ-101'
   return {
+    vppPriority: false,
     unsupportedReason: null,
     cardId: `jira:example.atlassian.net:${projectId}:${issueId}`,
     issueId,
@@ -845,7 +846,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
 })
 
 describe('JiraWork tend integration', () => {
-  function setup() {
+  function setup(resolveNames: string[] = []) {
     const dir = mkdtempSync(join(tmpdir(), 'tsw-tend-jw-'))
     tempDirs.push(dir)
     mkdirSync(dir, { recursive: true })
@@ -969,7 +970,7 @@ describe('JiraWork tend integration', () => {
         const record = db[transMatch[1]!]
         if (method === 'GET') {
           if (transMatch[1] === '50') return jsonRes({ transitions: [{ id: '99', name: 'Close', to: { name: 'Done' }, isAvailable: true }] })
-          if (transMatch[1] === '102') return jsonRes({ transitions: [{ id: '22', name: 'Resolve Wait', to: { name: 'Queued' }, isAvailable: true }] })
+          if (transMatch[1] === '102') return jsonRes({ transitions: [{ id: '22', name: resolveNames.shift() ?? 'Resolve Wait', to: { name: 'Queued' }, isAvailable: true }] })
         }
         if (method === 'POST') {
           if (transMatch[1] === '50' && body.transition?.id === '99') record.fields.status = { name: 'Done' }
@@ -1009,6 +1010,34 @@ describe('JiraWork tend integration', () => {
     const burst = makeBurst(makeIssue({ issueId: '101', key: 'PROJ-101', status: 'Done' }), 'Queued', 'In Progress', 'evt-done-101')
     return { handler, jiraWork, burst, db, wakes, rejections, requests }
   }
+
+  it.each(['preflight', 'dispatch'])('rejects an Accept Final collision at %s', async phase => {
+    const { handler, burst, db, requests, wakes } = setup(phase === 'preflight' ? ['Accept Final'] : ['Resolve Wait', 'Accept Final'])
+    await handler.evaluateAndHandle(burst)
+    expect(db['102'].fields.status.name).toBe('Waiting For')
+    expect(requests).not.toContain('POST issue/102/transitions')
+    expect(requests).not.toContain('POST issue/102/comment')
+    if (phase === 'preflight') expect(requests).not.toContain('PUT issue/102')
+    expect(wakes.map(wake => wake.change.after.reason)).toEqual(['resolve_failed'])
+  })
+
+  it('publishes a VPP judgment wake only for an explicit priority decision request', async () => {
+    const { handler, db, wakes } = setup()
+    const fields = db['102'].fields
+    const burst = makeBurst(makeIssue({ issueId: '102', key: 'PROJ-102' }), 'In Progress', 'Waiting For')
+    Object.assign(fields, { labels: ['VPP'], priority: { name: 'Highest' }, customfield_11004: 'vendor' })
+    await handler.evaluateAndHandle(burst)
+    fields.customfield_11005 = jiraText('Need Will to decide which vendor to select. No progress possible without a new Decision Question.')
+    fields.labels = []
+    await handler.evaluateAndHandle({ ...burst, lastEventId: 'other-project-work' })
+    expect(wakes).toHaveLength(0)
+    fields.labels = ['VPP']
+    await handler.evaluateAndHandle({ ...burst, lastEventId: 'decision' })
+    expect(wakes.map(wake => wake.change.after)).toMatchObject([{
+      key: 'PROJ-102', from_status: 'In Progress', to_status: 'Waiting For', reason: 'vpp_judgment',
+      unblocks_when: expect.stringContaining('Need Will to decide'),
+    }])
+  })
 
   it('retries transient flag, epic and native Resolve Wait requests with the same operation IDs', async () => {
     const { handler, jiraWork, db, burst, rejections, requests } = setup()

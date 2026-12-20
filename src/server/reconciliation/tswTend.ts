@@ -18,6 +18,7 @@ const DEPENDENT_TRIGGER_STATUSES = new Set([
 ])
 
 export type TendWakeReason =
+  | 'vpp_judgment'
   | 'review_needed'
   | 'teammate_wait'
   | 'teammate_queued'
@@ -720,7 +721,14 @@ export class TswTendHandler {
           actions,
           wakes,
         )
-        return { key: issue.key, fromStatus: burst.fromStatus, toStatus: burst.toStatus, effectiveToStatus: effectiveTo, actions, wakes, dropped: null }
+        } else if (burst.fromStatus !== 'Waiting For' && issue.vppPriority &&
+        /\b(?:needs? Will to decide|needs? Will['’]s decision|PM judge?ment needed|needs? a new Decision Question)\b/i.test(issue.externalBlocker.unblocks_when)) {
+        const detail = 'Highest-priority VPP wait requests PM judgment or a decision from Will'
+        await this.emitOrLogWake(
+          this.buildWakeFact(issue, burst.fromStatus, effectiveTo, 'vpp_judgment', detail, burst.lastEventId, burst.occurredAt),
+          actions,
+          wakes,
+        )
       }
       return { key: issue.key, fromStatus: burst.fromStatus, toStatus: burst.toStatus, effectiveToStatus: effectiveTo, actions, wakes, dropped: wakes.length ? null : 'waiting_for_validated' }
     }

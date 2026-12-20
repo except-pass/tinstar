@@ -208,6 +208,7 @@ type Attempt = {
 }
 type WriteInput = JiraCreate | JiraEdit | JiraTransition | JiraLink | { card_id?: string; operation_id: string }
 export interface TendIssue {
+  vppPriority: boolean
   unsupportedReason: string | null
   cardId: string
   issueId: string
@@ -264,6 +265,7 @@ const followOnBasis = (issue: Issue) => ({
 
 function offeredTransition(offers: TransitionOffer[] | undefined, verb: JiraTransition['verb'], to: string, preferred?: { id?: string; name?: string }) {
   const candidates = offers?.filter(candidate => {
+    if (preferred && candidate.name === 'Accept Final') return false
     const matches = preferred?.id ? candidate.id === preferred.id : candidate.name === (preferred?.name ?? verb)
     return matches && candidate.to?.name === to && candidate.isAvailable !== false
   })
@@ -3059,6 +3061,7 @@ export class JiraWork extends JiraClient {
       unblocks_when: text(f[blockerCondition]),
     }
     return {
+      vppPriority: f.priority?.name === 'Highest' && Array.isArray(f.labels) && f.labels.includes('VPP'),
       unsupportedReason: work ? null : 'Dependent has an unsupported Jira issue type or incomplete work fields',
       cardId: this.qualified(raw.id),
       issueId: raw.id,
@@ -3097,6 +3100,8 @@ export class JiraWork extends JiraClient {
         'assignee',
         'description',
         'issuelinks',
+        'priority',
+        'labels',
         parentField,
         ...(options.flaggedField ? [options.flaggedField] : []),
       ]),
