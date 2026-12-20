@@ -64,7 +64,6 @@ function makeIssue(overrides: Partial<TendIssue> = {}): TendIssue {
   const issueId = overrides.issueId ?? '101'
   const key = overrides.key ?? 'PROJ-101'
   return {
-    vppPriority: false,
     unsupportedReason: null,
     cardId: `jira:example.atlassian.net:${projectId}:${issueId}`,
     issueId,
@@ -1019,24 +1018,6 @@ describe('JiraWork tend integration', () => {
     expect(requests).not.toContain('POST issue/102/comment')
     if (phase === 'preflight') expect(requests).not.toContain('PUT issue/102')
     expect(wakes.map(wake => wake.change.after.reason)).toEqual(['resolve_failed'])
-  })
-
-  it('publishes a VPP judgment wake only for an explicit priority decision request', async () => {
-    const { handler, db, wakes } = setup()
-    const fields = db['102'].fields
-    const burst = makeBurst(makeIssue({ issueId: '102', key: 'PROJ-102' }), 'In Progress', 'Waiting For')
-    Object.assign(fields, { labels: ['VPP'], priority: { name: 'Highest' }, customfield_11004: 'vendor' })
-    await handler.evaluateAndHandle(burst)
-    fields.customfield_11005 = jiraText('Need Will to decide which vendor to select. No progress possible without a new Decision Question.')
-    fields.labels = []
-    await handler.evaluateAndHandle({ ...burst, lastEventId: 'other-project-work' })
-    expect(wakes).toHaveLength(0)
-    fields.labels = ['VPP']
-    await handler.evaluateAndHandle({ ...burst, lastEventId: 'decision' })
-    expect(wakes.map(wake => wake.change.after)).toMatchObject([{
-      key: 'PROJ-102', from_status: 'In Progress', to_status: 'Waiting For', reason: 'vpp_judgment',
-      unblocks_when: expect.stringContaining('Need Will to decide'),
-    }])
   })
 
   it('retries transient flag, epic and native Resolve Wait requests with the same operation IDs', async () => {
