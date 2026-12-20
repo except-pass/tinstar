@@ -169,14 +169,14 @@ export class JiraWorkInputError extends Error {
 const answeredState = 'Answered(?:(?:\\s|:|-|,|\\()[^\\]\\n]*)?'
 const header = new RegExp(`^(D[1-9]\\d*) \\[(Open|${answeredState})\\]: (.*)$`)
 const decisionBlockSplit = new RegExp(`\\n(?:[ \t]{0,3}\\r?\\n)*(?=D[1-9]\\d* \\[(?:Open|${answeredState})\\]:)`)
-export const decisionHeadingPattern = new RegExp(`^(D[1-9]\\d*) \\[(?:Open|${answeredState})\\]: `, 'gm')
-const leadingDecisionFormatChars = /^[\u200B\u200C\u200D\u2060\uFEFF]+/
-const stripLeadingDecisionFormatChars = (line: string) => line.replace(leadingDecisionFormatChars, '')
-export const hasLeadingDecisionFormatChars = (text: string) =>
-  text.split('\n').some(line => leadingDecisionFormatChars.test(line))
+const decisionFormatChar = /[\u200B\u200C\u200D\u2060\uFEFF]/.source
+export const leadingDecisionFormatChars = new RegExp(`^${decisionFormatChar}+`, 'gm')
+export const decisionHeadingPattern = new RegExp(`^${decisionFormatChar}*(D[1-9]\\d*) \\[(?:Open|${answeredState})\\]: `, 'gm')
+export const decisionTrailingBlankLines = new RegExp(`(?:\\n${decisionFormatChar}*[ \\t]*)+$`)
+export const hasLeadingDecisionFormatChars = (text: string) => text.search(leadingDecisionFormatChars) !== -1
 
 function decisionBlocks(text: string) {
-  const normalized = text.split('\n').map(stripLeadingDecisionFormatChars).join('\n')
+  const normalized = text.replace(leadingDecisionFormatChars, '')
   if (!normalized.trim()) return []
   return normalized.split(decisionBlockSplit).map(block => {
     const [first = '', ...lines] = block.replace(/(?:\n[ \t]{0,3}\r?)+$/, '').split('\n')

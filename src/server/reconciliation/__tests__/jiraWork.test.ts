@@ -5044,6 +5044,33 @@ it('accepts letter-prefixed add_questions options and names offending Decision Q
   expect(failed.message).toContain('Expected "Option: ..."')
 })
 
+it('cleans zero-width prefixes while preserving Jira decision links, cards and code blocks', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const created = await call('create_work', { provider: 'jira', operation_id: 'create', name: 'Rich decisions' })
+  const issue = f.issues.get('60001')!
+  const line = (text: string) => ({ type: 'text', text })
+  const link = { ...line('  Option: East'), marks: [{ type: 'link', attrs: { href: 'https://example.test/east' } }] }
+  const card = { type: 'blockCard', attrs: { url: 'https://example.test/details' } }
+  const code = { type: 'codeBlock', attrs: { language: 'text' }, content: [line('\u200CD2 [Answered]: Why?\n\u2060  Answer: Keep it.')] }
+  issue.fields[config.fields.decisions] = { type: 'doc', version: 1, content: [
+    { type: 'paragraph', content: [line('\u200BD1 [Open]: Where?'), { type: 'hardBreak' },
+      line('\u200C'), { ...link, text: '\u200D' + link.text }] },
+    card, ...jiraText('\uFEFF').content, code,
+  ] }
+  expect(await call('update_work', { kind: 'jira_edit', card_id: created.card.id, operation_id: 'edit',
+    answers: [{ id: 'D1', answer: 'East' }], add_questions: [{ id: 'D3', question: 'When?' }],
+  })).toMatchObject({ outcome: 'saved' })
+  const [first, ...rest] = issue.fields[config.fields.decisions].content
+  expect(adfText(first)).toBe('D1 [Answered]: Where?\n  Option: East')
+  expect(first.content).toContainEqual(link)
+  expect(rest).toEqual([
+    card, ...jiraText('  Answer: East\n').content,
+    { ...code, content: [line('D2 [Answered]: Why?\n  Answer: Keep it.')] },
+    ...jiraText('\nD3 [Open]: When?').content,
+  ])
+})
+
 it('parses Decision Questions lines with leading zero-width format characters and rewrites them clean', async () => {
   const f = await fixture()
   const { call } = await f.connect()
