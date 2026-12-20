@@ -345,6 +345,7 @@ export function classifyDependentMatch(
     return { kind: 'no_match' }
   }
 
+  if (candidate.unsupportedReason) return { kind: 'ambiguous', reason: candidate.unsupportedReason }
   if (triggerStatus === 'Canceled') {
     return { kind: 'ambiguous', reason: `${trigger.key} moved to Canceled; dependent wait needs judgment` }
   }

@@ -64,6 +64,7 @@ function makeIssue(overrides: Partial<TendIssue> = {}): TendIssue {
   const issueId = overrides.issueId ?? '101'
   const key = overrides.key ?? 'PROJ-101'
   return {
+    unsupportedReason: null,
     cardId: `jira:example.atlassian.net:${projectId}:${issueId}`,
     issueId,
     key,
@@ -844,7 +845,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
 })
 
 describe('JiraWork tend integration', () => {
-  it('executes setTendFlag, closeTendEpic, and Resolve Wait through JiraWork provenance and receipts', async () => {
+  function setup() {
     const dir = mkdtempSync(join(tmpdir(), 'tsw-tend-jw-'))
     tempDirs.push(dir)
     mkdirSync(dir, { recursive: true })
@@ -927,7 +928,8 @@ describe('JiraWork tend integration', () => {
       },
     }
 
-    const rejections = new Map<string, number>()
+    const rejections = new Map<string, number | Error>()
+    const requests: string[] = []
     const fetcher = async (input: string, init?: RequestInit): Promise<Response> => {
       const url = new URL(input)
       const path = url.pathname.replace(`/ex/jira/${cloudId}/rest/api/3/`, '')
@@ -936,9 +938,11 @@ describe('JiraWork tend integration', () => {
       const jsonRes = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } })
 
       const request = `${method} ${path}`
+      requests.push(request)
       const rejection = rejections.get(request)
       if (rejection) {
         rejections.delete(request)
+        if (rejection instanceof Error) throw rejection
         return jsonRes({}, rejection)
       }
       if (path === 'search/jql' && method === 'POST') {
@@ -946,7 +950,7 @@ describe('JiraWork tend integration', () => {
           return jsonRes({ issues: [db['101']], isLast: true })
         }
         if (String(body.jql).includes('status = "Waiting For"')) {
-          return jsonRes({ issues: db['102'].fields.status.name === 'Waiting For' ? [db['102']] : [], isLast: true })
+          return jsonRes({ issues: Object.values(db).filter(row => row.fields.status.name === 'Waiting For'), isLast: true })
         }
         return jsonRes({ issues: [], isLast: true })
       }
@@ -1003,6 +1007,70 @@ describe('JiraWork tend integration', () => {
     })
 
     const burst = makeBurst(makeIssue({ issueId: '101', key: 'PROJ-101', status: 'Done' }), 'Queued', 'In Progress', 'evt-done-101')
+    return { handler, jiraWork, burst, db, wakes, rejections, requests }
+  }
+
+  it('retries transient flag, epic and native Resolve Wait requests with the same operation IDs', async () => {
+    const { handler, jiraWork, db, burst, rejections, requests } = setup()
+    const wait = db['102'].fields
+    Object.assign(wait, { customfield_11003: null, customfield_11004: null, customfield_11005: null })
+    wait.issuelinks = [{ id: '1', type: { id: blocksLinkTypeId, name: 'Blocks', inward: 'is blocked by' },
+      inwardIssue: { id: '101', key: 'PROJ-101' } }]
+    const clearFlag = () => jiraWork.setTendFlag(makeIssue({ issueId: '102' }).cardId, 'retry-clear-flag', false, flaggedField, 'Impediment', 'test')
+    for (const failure of [503, 408, new Error('connection lost')]) {
+      rejections.set('PUT issue/102', failure)
+      expect(await clearFlag()).toMatchObject({ outcome: 'not-saved', code: 'jira-unavailable' })
+    }
+    expect((await clearFlag()).outcome).toBe('saved')
+    expect(wait[flaggedField]).toBeNull()
+    rejections.set('POST issue/50/transitions', 503)
+    await expect(handler.evaluateAndHandle(burst)).rejects.toThrow('503')
+    rejections.set('POST issue/102/transitions', 503)
+    await expect(handler.evaluateAndHandle(burst)).rejects.toThrow('503')
+    expect(db['50'].fields.status.name).toBe('Done')
+    expect(wait.status.name).toBe('Waiting For')
+    await handler.evaluateAndHandle(burst)
+    expect(wait.status.name).toBe('Queued')
+    for (const id of ['50', '102']) {
+      expect(requests.filter(request => request === `POST issue/${id}/transitions`)).toHaveLength(2)
+    }
+  })
+
+  it('retries a clear only when the request could not have reached Jira', async () => {
+    const { jiraWork, rejections, requests } = setup()
+    const clear = () => jiraWork.clearWaitAndFlagForTend(makeIssue({ issueId: '102' }).cardId,
+      'retry-clear', { clearBlocker: true, clearFlagField: flaggedField }, 'test')
+    rejections.set('PUT issue/102', Object.assign(new Error('connect failed'), { code: 'ECONNREFUSED' }))
+    expect(await clear()).toMatchObject({ outcome: 'not-saved', code: 'jira-unavailable' })
+    rejections.set('PUT issue/102', new Error('response timed out'))
+    expect(await clear()).toMatchObject({ outcome: 'partially-saved', code: 'unconfirmed' })
+    expect((await clear()).outcome).toBe('partially-saved')
+    expect(requests.filter(request => request === 'PUT issue/102')).toHaveLength(2)
+  })
+
+  it('isolates unsupported matching waits before preflight and continues to valid dependents and review', async () => {
+    const { db, handler, burst, wakes, requests } = setup()
+    db['101'].fields.status = { name: 'Ready for Review' }
+    const fields = { ...db['102'].fields, customfield_11004: 'PROJ-101', customfield_11005: 'Ready for Review' }
+    db['102'].fields = fields
+    const unsupported = [
+      { issuetype: { id: '10109', name: 'Bug' } },
+      { customfield_11003: { value: 'Vendor' } },
+      { customfield_11004: jiraText('PROJ-101') },
+      { assignee: { displayName: 'teammate-a' } },
+    ]
+    for (const [index, overrides] of unsupported.entries()) {
+      const id = String(90 + index)
+      db[id] = { id, key: `PROJ-${id}`, fields: { ...fields, ...overrides } }
+    }
+    await handler.evaluateAndHandle(burst)
+    expect(wakes.map(wake => wake.change.after.reason)).toEqual([...unsupported.map(() => 'ambiguous_dependent'), 'review_needed'])
+    expect(requests.filter(request => /issue\/9\d(?:\/|$)/.test(request))).toEqual([])
+    expect(fields.status.name).toBe('Queued')
+  })
+
+  it('executes setTendFlag, closeTendEpic, and Resolve Wait through JiraWork provenance and receipts', async () => {
+    const { handler, jiraWork, db, burst, wakes, rejections } = setup()
     rejections.set('POST issue/50/transitions', 429)
     await expect(handler.evaluateAndHandle(burst)).rejects.toThrow('429')
     const res = await handler.evaluateAndHandle(burst)
