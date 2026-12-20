@@ -75,7 +75,6 @@ const tswTendSchema = z.object({
   fields: z.object({
     flagged: jiraFieldId.optional(),
     flaggedValue: z.string().trim().min(1).default('Impediment'),
-    parent: z.string().trim().min(1).default('parent'),
   }).default({}),
   transitions: z.object({
     epicClose: tendTransitionSchema.extend({ to: z.string().trim().min(1).optional() }).refine(hasTransition, transitionMessage).default({ name: 'Close' }),

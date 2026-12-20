@@ -47,7 +47,6 @@ function makeConfig(overrides: Partial<TswTendConfig> = {}): TswTendConfig {
     fields: {
       flagged: flaggedField,
       flaggedValue: 'Impediment',
-      parent: 'parent',
     },
     transitions: {
       epicClose: { name: 'Close', id: '99', to: 'Done' },
@@ -719,6 +718,29 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       expect(classifyDependentMatch(wait, trigger, earlier, site, blocksLinkTypeId).kind).toBe('unsatisfied')
       expect(classifyDependentMatch(wait, trigger, reached, site, blocksLinkTypeId).kind).toBe('ambiguous')
     }
+  })
+
+  it('defers Actor and multi-blocker judgment until the requested stage', () => {
+    const trigger = makeIssue({ prUrls: ['https://github.com/org/repo/pull/77'] })
+    const waiting = { issueId: '102', key: 'PROJ-102', status: 'Waiting For', externalPresent: true }
+    const waits = [
+      makeIssue({ ...waiting, externalBlocker: { type: 'Actor', target: 'Will', unblocks_when: 'Will to sign off after PROJ-101 is Done' } }),
+      makeIssue({
+        ...waiting,
+        externalBlocker: { type: 'Event', target: trigger.key, unblocks_when: 'Wait until Done' },
+        links: [{ id: '5001', type_id: blocksLinkTypeId, type: 'Blocks', label: 'is blocked by', direction: 'inward', target_key: 'PROJ-99', target_id: '99' }],
+      }),
+      makeIssue({ ...waiting, externalBlocker: { type: 'Event', target: trigger.key, unblocks_when: 'Wait for PROJ-101 and PROJ-99 to be Done' } }),
+    ]
+    for (const wait of waits) {
+      for (const status of ['Ready for Review', 'Waiting for Prod Release', 'Verify in Prod']) {
+        expect(classifyDependentMatch(wait, trigger, status, site, blocksLinkTypeId).kind).toBe('unsatisfied')
+      }
+      expect(classifyDependentMatch(wait, trigger, 'Done', site, blocksLinkTypeId).kind).toBe('ambiguous')
+    }
+    const pulls = makeIssue({ ...waiting, externalBlocker: { type: 'Event', target: 'org/repo#77', unblocks_when: 'Both org/repo#77 and org/repo#78 merged' } })
+    expect(classifyDependentMatch(pulls, trigger, 'Ready for Review', site, blocksLinkTypeId).kind).toBe('unsatisfied')
+    expect(classifyDependentMatch(pulls, trigger, 'Waiting for Prod Release', site, blocksLinkTypeId).kind).toBe('ambiguous')
   })
 
   it('classifies Ready for Review satisfied waits vs Done-only waits accurately', () => {

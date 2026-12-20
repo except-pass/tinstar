@@ -361,8 +361,7 @@ With [Jira work mode](#private-server-configuration) enabled, add `reconciliatio
       "debounceMs": 20000,
       "fields": {
         "flagged": "customfield_11007",
-        "flaggedValue": "Impediment",
-        "parent": "parent"
+        "flaggedValue": "Impediment"
       },
       "transitions": {
         "epicClose": { "name": "Close", "id": "99", "to": "Done" },

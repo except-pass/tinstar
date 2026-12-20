@@ -3020,7 +3020,7 @@ export class JiraWork extends JiraClient {
 
   private projectTendIssue(
     raw: Record<string, any>,
-    options: { flaggedField?: string; parentField?: string } = {},
+    options: { flaggedField?: string } = {},
     extraTexts: readonly string[] = [],
   ): TendIssue {
     const f = raw.fields ?? {}
@@ -3040,8 +3040,7 @@ export class JiraWork extends JiraClient {
     const instructionText = work?.instructionText ?? text(f.description, 'omit')
     const decisionSummary = work?.decisionSummary ?? { open: [], answered: [], error: 'unavailable' }
     const links = work?.links ?? issueLinks(f.issuelinks)
-    const parentKey = options.parentField || 'parent'
-    const rawParent = f[parentKey]
+    const rawParent = f.parent
     const parent = rawParent && nativeId(rawParent.id) && typeof rawParent.key === 'string' ? {
       id: rawParent.id as string,
       key: rawParent.key as string,
@@ -3088,17 +3087,16 @@ export class JiraWork extends JiraClient {
 
   async readTendIssue(
     identifier: string,
-    options: { flaggedField?: string; parentField?: string; commentStatuses?: ReadonlySet<string> } = {},
+    options: { flaggedField?: string; commentStatuses?: ReadonlySet<string> } = {},
     signal?: AbortSignal,
   ): Promise<TendIssue | null> {
-    const parentField = options.parentField || 'parent'
     const fields = [
       ...new Set([
         ...this.boardFields(),
         'assignee',
         'description',
         'issuelinks',
-        parentField,
+        'parent',
         ...(options.flaggedField ? [options.flaggedField] : []),
       ]),
     ]
@@ -3264,18 +3262,17 @@ export class JiraWork extends JiraClient {
   }
 
   async waitingForTendCards(
-    options: { flaggedField?: string; parentField?: string; waitingStatus?: string } = {},
+    options: { flaggedField?: string; waitingStatus?: string } = {},
     signal = AbortSignal.timeout(20_000),
   ): Promise<TendIssue[]> {
     const waitingStatus = options.waitingStatus ?? 'Waiting For'
-    const parentField = options.parentField || 'parent'
     const fields = [
       ...new Set([
         ...this.boardFields(),
         'assignee',
         'description',
         'issuelinks',
-        parentField,
+        'parent',
         ...(options.flaggedField ? [options.flaggedField] : []),
       ]),
     ]

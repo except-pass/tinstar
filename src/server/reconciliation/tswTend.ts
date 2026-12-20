@@ -144,7 +144,7 @@ export interface TendJiraAdapter {
   readonly blocksLinkTypeId: string
   readTendIssue(
     identifier: string,
-    options?: { flaggedField?: string; parentField?: string; commentStatuses?: ReadonlySet<string> },
+    options?: { flaggedField?: string; commentStatuses?: ReadonlySet<string> },
   ): Promise<TendIssue | null>
   setTendFlag(
     cardId: string,
@@ -162,7 +162,7 @@ export interface TendJiraAdapter {
     comment: string,
     actor: string,
   ): Promise<TendWriteResult>
-  waitingForTendCards(options?: { flaggedField?: string; parentField?: string; waitingStatus?: string }): Promise<TendIssue[]>
+  waitingForTendCards(options?: { flaggedField?: string; waitingStatus?: string }): Promise<TendIssue[]>
   offersResolveWait(cardId: string, preferred: { id?: string; name?: string }): Promise<boolean>
   clearWaitAndFlagForTend(
     cardId: string,
@@ -351,6 +351,10 @@ export function classifyDependentMatch(
   if (linkMatches && triggerStatus !== 'Done') {
     return { kind: 'unsatisfied', reason: `Blocked by ${trigger.key}, which is ${triggerStatus}` }
   }
+  const stageResult = targetMatches || conditionMatches ? expectedWaitSatisfied(unblocksWhen, triggerStatus) : null
+  if (stageResult === 'unsatisfied') {
+    return { kind: 'unsatisfied', reason: `Condition not yet satisfied at ${triggerStatus}` }
+  }
   if (candidate.externalPresent && !targetMatches && !conditionMatches) {
     return { kind: 'ambiguous', reason: `External wait is unrelated to the completed blocker ${trigger.key}` }
   }
@@ -379,14 +383,8 @@ export function classifyDependentMatch(
     return { kind: 'ambiguous', reason: `Wait references additional PR(s): ${otherPrs.join(', ')}` }
   }
 
-  if (targetMatches || conditionMatches) {
-    const stageResult = expectedWaitSatisfied(unblocksWhen, triggerStatus)
-    if (stageResult === 'unsatisfied') {
-      return { kind: 'unsatisfied', reason: `Condition not yet satisfied at ${triggerStatus}` }
-    }
-    if (stageResult === 'ambiguous') {
-      return { kind: 'ambiguous', reason: `Unblocks When requires judgment for ${trigger.key} -> ${triggerStatus}` }
-    }
+  if (stageResult === 'ambiguous') {
+    return { kind: 'ambiguous', reason: `Unblocks When requires judgment for ${trigger.key} -> ${triggerStatus}` }
   }
 
   if (candidate.unsupportedReason) return { kind: 'ambiguous', reason: candidate.unsupportedReason }
@@ -575,7 +573,6 @@ export class TswTendHandler {
     const { config, jira } = this.deps
     const waitingCards = await jira.waitingForTendCards({
       flaggedField: config.fields.flagged,
-      parentField: config.fields.parent,
       waitingStatus: 'Waiting For',
     })
     for (const candidate of waitingCards) {
@@ -659,7 +656,6 @@ export class TswTendHandler {
 
     const issue = await jira.readTendIssue(burst.issueId, {
       flaggedField: config.fields.flagged,
-      parentField: config.fields.parent,
       commentStatuses: burst.toStatus === null ? undefined : DEPENDENT_TRIGGER_STATUSES,
     })
 
