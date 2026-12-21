@@ -82,7 +82,7 @@ function renderAdfInline(content: unknown[], render: (node: unknown) => string):
 
 /** Read plain ADF without treating ordinary prose as workflow evidence. Unknown
  * structures make the read fail rather than proving a receipt is absent. */
-export function adfText(value: unknown, allowUnsupported: boolean | 'omit' = false, linkDestinations = false, decisionContinuations = false): string {
+export function adfText(value: unknown, allowUnsupported: boolean | 'omit' = false, linkDestinations = false, decisionContinuations = false, headingPrefix = ''): string {
   if (value == null) return ''
   const node = record(value), type = node.type
   if (type === 'text') {
@@ -112,8 +112,8 @@ export function adfText(value: unknown, allowUnsupported: boolean | 'omit' = fal
     Array.isArray(only.marks) && only.marks.some(mark => record(mark).type === 'link' && record(record(mark).attrs).href === only.text)
   const indent = decisionContinuations && type === 'paragraph' && content.length === 1 && (only.type === 'inlineCard' || autoLink)
   const inline = ['paragraph', 'heading', 'codeBlock'].includes(String(type))
-  const render = (item: unknown) => adfText(item, allowUnsupported, linkDestinations, decisionContinuations)
-  return (indent ? '    ' : '') + (inline && linkDestinations
+  const render = (item: unknown) => adfText(item, allowUnsupported, linkDestinations, decisionContinuations, headingPrefix)
+  return (type === 'heading' ? headingPrefix : indent ? '    ' : '') + (inline && linkDestinations
     ? renderAdfInline(content, render)
     : content.map(render).join(inline ? '' : '\n'))
 }

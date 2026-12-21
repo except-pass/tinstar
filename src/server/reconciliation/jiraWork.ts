@@ -3061,7 +3061,8 @@ export class JiraWork extends JiraClient {
     }
     const issueType = work?.issue_type ?? String(f.issuetype?.name ?? f.issuetype?.id ?? 'Unknown')
     const description = work?.description ?? text(f.description)
-    const instructionText = work?.instructionText ?? text(f.description, 'omit')
+    // Keep Jira section boundaries for tend's Markdown-aware requirements check.
+    const instructionText = typeof f.description === 'string' ? f.description : adfText(f.description, 'omit', false, false, '## ')
     const decisionSummary = work?.decisionSummary ?? { open: [], answered: [], error: 'unavailable' }
     const links = tendIssueLinks(f.issuelinks)
     const dueDate = work?.due_date ?? (typeof f.duedate === 'string' && f.duedate.trim() ? f.duedate.trim() : null)

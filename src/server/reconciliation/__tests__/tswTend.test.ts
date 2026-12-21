@@ -1463,6 +1463,16 @@ describe('JiraWork tend integration', () => {
   })
 
   it.each([
+    {
+      type: 'doc', version: 1,
+      content: [
+        ...jiraText('Instructions: Run the import.\nSuccess criteria:').content,
+        { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Notes (PM only)' }] },
+        ...jiraText('Contact the PM.').content,
+      ],
+    },
+    'Instructions: Run the import.\nSuccess criteria:\n## Notes (PM only)!\nContact the PM.',
+    'Instructions: Run the import.\nSuccess criteria:\nNotes (PM only)\nContact the PM.',
     'Investigate the import.',
     'Success criteria: ten rows appear.',
     'Instructions: Investigate the import. Success criteria: TBD',
@@ -1486,7 +1496,7 @@ describe('JiraWork tend integration', () => {
   ])('defers incomplete work to PM before writing Jira: %s', async description => {
     const { db, handler, burst, requests, wakes } = setup()
     db['101'].fields.parent = null
-    db['102'].fields.description = jiraText(description)
+    db['102'].fields.description = typeof description === 'string' ? jiraText(description) : description
     await handler.evaluateAndHandle(burst)
 
     expect(db['102'].fields.status.name).toBe('Waiting For')
@@ -1498,6 +1508,7 @@ describe('JiraWork tend integration', () => {
 
   it.each([
     'Instructions: Run the import.\nSuccess criteria: All ten rows appear.',
+    '## Instructions\nRun the import.\n## Success criteria\nAll ten rows appear.',
     'Instructions\nRun the import.\nSuccess criteria\nAll ten rows appear.\nNotes\nContact the PM.',
     'Run the import. Verify all ten rows appear.',
     'Run the import. Success means all ten rows appear.',
