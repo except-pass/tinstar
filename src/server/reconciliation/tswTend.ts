@@ -338,7 +338,7 @@ function hasInstructionsAndSuccessCriteria(text: string): boolean {
   return [work, criteria].every(section => {
     // A separate heading (including Context or Notes) starts unrelated content.
     const [content] = (section ?? '').split(/^[ \t]*#{1,6}(?:[ \t]|$)|(?:^|[.!?\n])\s*\p{L}[\p{L} \t-]*:|\n[ \t]*\p{L}[^\r\n.!?]*\r?$/mu, 1)
-    const words = content.match(/[\p{L}\p{N}]+/gu)?.join(' ')
+    const words = content!.match(/[\p{L}\p{N}]+/gu)?.join(' ')
     if (!words || /^(?:pending|none|missing|n a|not (?:yet|provided|defined|specified|available|applicable))\b/i.test(words)) return false
     return !/^(?:to be (?:determined|defined|decided|confirmed)|no (?:instructions|success criteria|acceptance criteria|criteria))\b/i.test(words)
   })
