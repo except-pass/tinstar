@@ -148,7 +148,7 @@ export interface TendJiraAdapter {
     identifier: string,
     options?: { flaggedField?: string; commentStatuses?: ReadonlySet<string> },
   ): Promise<TendIssue | null>
-  readTendComments(issueId: string): Promise<string[]>
+  readTendComments(issueId: string): Promise<(string | undefined)[]>
   setTendFlag(
     cardId: string,
     operationId: string,
@@ -327,6 +327,13 @@ function expectedWaitSatisfied(unblocksWhen: string, triggerStatus: string): 'sa
   return mentionsCompound || matchedStages.length > 1 ? 'ambiguous' : 'satisfied'
 }
 
+// Free-form descriptions without a distinct success condition need PM judgment.
+function hasInstructionsAndSuccessCriteria(text: string): boolean {
+  const [instructions, criteria] = text.split(/(?:^|[.!?\n])\s*(?:success\s+(?:criteria|condition|means)|acceptance criteria|verify)\b\s*:?\s*/i)
+  if (!instructions || !criteria || /\b(?:TBD|TODO|TBC)\b/i.test(text)) return false
+  return /[\p{L}\p{N}]/u.test(instructions.replace(/^\s*instructions\s*:/i, '')) && /[\p{L}\p{N}]/u.test(criteria)
+}
+
 export function classifyDependentMatch(
   candidate: TendIssue,
   trigger: TendIssue,
@@ -394,8 +401,8 @@ export function classifyDependentMatch(
   if (!candidate.owner) {
     return { kind: 'ambiguous', reason: 'Dependent card has no Owner for Queued' }
   }
-  if (!candidate.instructionText.trim()) {
-    return { kind: 'ambiguous', reason: 'Dependent card lacks instructions/description for Queued' }
+  if (!hasInstructionsAndSuccessCriteria(candidate.instructionText)) {
+    return { kind: 'ambiguous', reason: 'Dependent card lacks clear instructions or success criteria for Queued' }
   }
   if (candidate.decisionSummary.error || candidate.decisionSummary.open.length > 0) {
     return { kind: 'ambiguous', reason: 'Dependent card has open or unreadable Decision Questions' }
@@ -683,6 +690,10 @@ export class TswTendHandler {
       }
       if (compiledPhrases.length > 0) {
         const comments = await jira.readTendComments(candidate.issueId)
+        if (!comments.every(comment => comment !== undefined)) {
+          await wakeDependent('ambiguous_dependent', 'Cannot check restricted Jira comments for hold phrases')
+          continue
+        }
         let commentHold: string | null = null
         for (const comment of comments) {
           commentHold = matchHoldPhrase(comment, compiledPhrases)

@@ -3117,13 +3117,13 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  async readTendComments(issueId: string, signal = AbortSignal.timeout(20_000)): Promise<string[]> {
-    const comments: string[] = []
+  async readTendComments(issueId: string, signal = AbortSignal.timeout(20_000)): Promise<(string | undefined)[]> {
+    const comments: (string | undefined)[] = []
     let startAt = 0
     for (let page = 0; page < 20; page++) {
       const batch = await this.notes(issueId, startAt, signal)
       for (const comment of batch.comments) {
-        if (comment.body) comments.push(comment.body)
+        comments.push(comment.body)
       }
       startAt += batch.comments.length
       if (startAt >= batch.total || !batch.comments.length) return comments
@@ -3153,7 +3153,7 @@ export class JiraWork extends JiraClient {
       const comments = options.commentStatuses?.has(raw.fields?.status?.name)
         ? await this.readTendComments(raw.id, signal)
         : []
-      return this.projectTendIssue(raw, options, comments)
+      return this.projectTendIssue(raw, options, comments.filter(body => body !== undefined))
     } catch (error) {
       if (error instanceof JiraWorkIssueUnavailable || (error instanceof JiraWriteError && error.status === 404)) return null
       throw error

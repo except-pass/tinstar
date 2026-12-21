@@ -79,8 +79,8 @@ function makeIssue(overrides: Partial<TendIssue> = {}): TendIssue {
     owner: 'team-alpha',
     assignee: null,
     assigneeId: null,
-    description: 'Complete the task and attach verification.',
-    instructionText: 'Complete the task and attach verification.',
+    description: 'Run the import. Verify all ten rows appear.',
+    instructionText: 'Run the import. Verify all ten rows appear.',
     externalBlocker: { type: null, target: '', unblocks_when: '' },
     externalPresent: false,
     dueDate: '2026-12-25',
@@ -1215,7 +1215,7 @@ describe('JiraWork tend integration', () => {
           updated: '2026-12-19T12:00:00.000Z',
           duedate: '2026-12-25',
           assignee: null,
-          description: jiraText('Resume after PROJ-101'),
+          description: jiraText('Run the import. Success means all ten rows appear.'),
           issuelinks: [],
           parent: null,
           customfield_11001: { value: 'team-alpha' },
@@ -1460,6 +1460,43 @@ describe('JiraWork tend integration', () => {
     db['103'].fields.project = { id: '99999', key: 'OTHER' }
     expect((await handler.evaluateAndHandle(edit)).dropped).toBe('non_project')
     expect((await handler.evaluateAndHandle({ ...edit, issueId: '404' })).dropped).toBe('non_project')
+  })
+
+  it.each([
+    'Investigate the import.',
+    'Success criteria: ten rows appear.',
+    'Instructions: Investigate the import. Success criteria: TBD',
+    'Instructions: TBD. Success criteria: All ten rows appear.',
+  ])('defers incomplete work to PM before writing Jira: %s', async description => {
+    const { db, handler, burst, requests, wakes } = setup()
+    db['101'].fields.parent = null
+    db['102'].fields.description = jiraText(description)
+    await handler.evaluateAndHandle(burst)
+
+    expect(db['102'].fields.status.name).toBe('Waiting For')
+    expect(requests.filter(r => !r.startsWith('GET ') && r.includes('issue/102'))).toEqual([])
+    expect(wakes.map(w => w.change.after)).toMatchObject([
+      { key: 'PROJ-102', reason: 'ambiguous_dependent', detail: expect.stringContaining('instructions or success criteria') },
+    ])
+  })
+
+  it('defers restricted comments to PM without disclosing their contents', async () => {
+    const { db, jiraWork, burst, requests, wakes } = setup()
+    db['101'].fields.parent = null
+    db['102'].comments = [{ body: jiraText('Park this card.'), visibility: { type: 'role', value: 'Managers' } }]
+    const handler = new TswTendHandler({
+      jira: jiraWork,
+      config: makeConfig({ dryRun: false, holdPhrases: ['park'] }),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    await handler.evaluateAndHandle(burst)
+
+    expect(db['102'].fields.status.name).toBe('Waiting For')
+    expect(requests.filter(r => !r.startsWith('GET ') && r.includes('issue/102'))).toEqual([])
+    expect(wakes.map(w => w.change.after)).toMatchObject([
+      { key: 'PROJ-102', reason: 'ambiguous_dependent', detail: 'Cannot check restricted Jira comments for hold phrases' },
+    ])
+    expect(JSON.stringify(wakes)).not.toContain('Park this card.')
   })
 
   it('reads Relates target status, blank Event check-in, and comments through JiraWork for hold checks', async () => {
