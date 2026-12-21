@@ -17,7 +17,7 @@ import { mergePublication } from './ownerRequestEvidence'
 import { FIRST_MATE_TASKS, readWorkerLinks, type WorkerLinks } from './workerLinks'
 import { record } from './values'
 import {
-  checkJiraTransition, decisionFormatChars, decisionHeadingPattern, decisionTrailingBlankLines, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
+  checkJiraTransition, decisionHeadingPattern, normalizedDecisionLines, decisionTrailingBlankLines, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
   hasLeadingDecisionFormatChars, leadingDecisionFormatChars, jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
   jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
   type AnswerDecisionToolInput, type JiraAttach, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
@@ -1928,17 +1928,13 @@ export class JiraWork extends JiraClient {
     const cleanup: { start: number; end: number; replacement: string; answer: undefined }[] = []
     const ends = headings.map((heading, index) =>
       heading.index + issue.decisions.slice(heading.index, headings[index + 1]?.index).replace(decisionTrailingBlankLines, '').length)
-    let block = -1
+    const lines = normalizedDecisionLines(issue.decisions)
     let offset = 0
-    const normalized = issue.decisions.split('\n').map(line => {
-      const start = offset
+    for (const [index, line] of issue.decisions.split('\n').entries()) {
+      if (line !== lines[index]) cleanup.push({ start: offset, end: offset + line.length, replacement: lines[index]!, answer: undefined })
       offset += line.length + 1
-      if (start === headings[block + 1]?.index) block++
-      if (block < 0 || start >= ends[block]! || line === '    ' || line.replace(decisionFormatChars, '').trim()) return line
-      cleanup.push({ start, end: start + line.length, replacement: '    ', answer: undefined })
-      return '    '
-    }).join('\n')
-    const desired = readJiraDecisions(editJiraDecisions(normalized, input))
+    }
+    const desired = readJiraDecisions(editJiraDecisions(issue.decisions, input))
     if (original == null || typeof original === 'string' || !headings.length) {
       return jiraText(formatJiraDecisions(desired))
     }

@@ -5044,7 +5044,7 @@ it('accepts letter-prefixed add_questions options and names offending Decision Q
   expect(failed.message).toContain('Expected "Option: ..."')
 })
 
-it.each(['', '\u200C', '\n\u200B\n'])('adds the first Jira decision to an empty ADF field %j', async value => {
+it.each(['', '\u200C', '\n\u200B\n', ' \u200C\t\u00A0'])('adds the first Jira decision to an empty ADF field %j', async value => {
   const f = await fixture()
   const { call } = await f.connect()
   const created = await call('create_work', { provider: 'jira', operation_id: 'create', name: 'Empty decisions' })
@@ -5056,6 +5056,22 @@ it.each(['', '\u200C', '\n\u200B\n'])('adds the first Jira decision to an empty 
   expect(issue.fields[config.fields.decisions]).toEqual(jiraText('D1 [Open]: Proceed?'))
 })
 
+it('distinguishes Decision paragraph breaks from field and question separators', () => {
+  const text = [
+    'D1 [Answered]: Which?', '  Answer: Gradual', '', '\u200C', '  Option: First',
+    ' \u200C', '\u00A0', 'D2 [Answered]: Why?', '  Answer: Safe', '    \u200C',
+    '      ', '    Details', '\t\t\t\t', '  Recommendation: Wait', '    \u200C', '    Until ready',
+    'D3 [Answered]: When?', '  Answer: Later', ' \u200C',
+  ].join('\n')
+  const expected = [
+    { id: 'D1', question: 'Which?', answer: 'Gradual', options: ['First'] },
+    { id: 'D2', question: 'Why?', answer: 'Safe\n\n  \nDetails', recommendation: 'Wait\n\nUntil ready' },
+    { id: 'D3', question: 'When?', answer: 'Later' },
+  ]
+  expect(readJiraDecisions(text)).toEqual(expected)
+  expect(readJiraDecisions(formatJiraDecisions(expected))).toEqual(expected)
+})
+
 it('places Jira answers after continuations and before CRLF and code block separators', async () => {
   const f = await fixture()
   const { call } = await f.connect()
@@ -5063,14 +5079,14 @@ it('places Jira answers after continuations and before CRLF and code block separ
   const issue = f.issues.get('60001')!
   const code = { type: 'codeBlock', attrs: { language: 'text' }, content: [{ type: 'text', text: '\u200C' }] }
   issue.fields[config.fields.decisions] = { type: 'doc', version: 1, content: [
-    ...jiraText('D1 [Open]: First?\n\u200C    \nD2 [Open]: Second?\r\n\u200C\r').content,
+    ...jiraText('D1 [Open]: First?\n\u200C    \nD2 [Open]: Second?\r\n \u200C\n\u00A0\n\t\t\t\t\n\u200C\r').content,
     code, ...jiraText('D3 [Open]: Third?').content,
   ] }
   expect(await call('update_work', { kind: 'jira_edit', card_id: created.card.id, operation_id: 'answer',
     answers: [{ id: 'D1', answer: 'Yes' }, { id: 'D2', answer: 'No' }],
   })).toMatchObject({ outcome: 'saved' })
   const written = issue.fields[config.fields.decisions]
-  expect(adfText(written)).toBe('D1 [Answered]: First?\n    \n  Answer: Yes\nD2 [Answered]: Second?\r\n  Answer: No\n\r\n\nD3 [Open]: Third?')
+  expect(adfText(written)).toBe('D1 [Answered]: First?\n    \n  Answer: Yes\nD2 [Answered]: Second?\r\n  Answer: No\n \u200C\n\u00A0\n\t\t\t\t\n\r\n\nD3 [Open]: Third?')
   expect(written.content).toContainEqual({ ...code, content: [] })
 })
 

@@ -168,18 +168,40 @@ export class JiraWorkInputError extends Error {
 
 const answeredState = 'Answered(?:(?:\\s|:|-|,|\\()[^\\]\\n]*)?'
 const header = new RegExp(`^(D[1-9]\\d*) \\[(Open|${answeredState})\\]: (.*)$`)
-const decisionBlankLine = /[ \t]{0,3}\r?/.source
-const decisionBlockSplit = new RegExp(`\\n(?:${decisionBlankLine}\\n)*(?=D[1-9]\\d* \\[(?:Open|${answeredState})\\]:)`)
+const decisionBlockSplit = new RegExp(`\\n(?=D[1-9]\\d* \\[(?:Open|${answeredState})\\]:)`)
 const decisionFormatChar = /[\u200B\u200C\u200D\u2060\uFEFF]/.source
-export const decisionFormatChars = new RegExp(decisionFormatChar, 'g')
+const decisionFormatChars = new RegExp(decisionFormatChar, 'g')
 export const leadingDecisionFormatChars = new RegExp(`^${decisionFormatChar}+`, 'gm')
 export const decisionHeadingPattern = new RegExp(`^${decisionFormatChar}*(D[1-9]\\d*) \\[(?:Open|${answeredState})\\]: `, 'gm')
-export const decisionTrailingBlankLines = new RegExp(`(?:\\n${decisionFormatChar}*${decisionBlankLine})+$`)
+const decisionBlankLine = `(?!${decisionFormatChar}* {4})(?:(?!\\n)[\\s${decisionFormatChar.slice(1, -1)}])*`
+export const decisionTrailingBlankLines = new RegExp(`(?:\\n${decisionBlankLine})+$`)
 export const hasLeadingDecisionFormatChars = (text: string) => text.search(leadingDecisionFormatChars) !== -1
 
+const decisionField = /^(?:  )?(Option|Recommendation|Answer): ([^\n]*)$/
+
+export function normalizedDecisionLines(text: string) {
+  const lines = text.split('\n')
+  let pending = 0
+  let answer = false
+  for (const [index, raw] of lines.entries()) {
+    const line = raw.replace(leadingDecisionFormatChars, '')
+    const visible = line.replace(decisionFormatChars, '')
+    const continuation = line.startsWith('    ')
+    if (!continuation && !visible.trim()) continue
+    const field = decisionField.exec(line)
+    if (continuation || field) {
+      for (let i = pending; i < index; i++) lines[i] = continuation || !answer ? '    ' : ''
+    }
+    if (!continuation) answer = field?.[1] === 'Answer'
+    else if (!visible.trim() && (!answer || raw !== visible)) lines[index] = '    '
+    pending = index + 1
+  }
+  return lines
+}
+
 function decisionBlocks(text: string) {
-  const normalized = text.replace(leadingDecisionFormatChars, '')
-  if (!normalized.trim()) return []
+  if (!text.replace(decisionFormatChars, '').trim()) return []
+  const normalized = normalizedDecisionLines(text).join('\n').replace(leadingDecisionFormatChars, '')
   return normalized.split(decisionBlockSplit).map(block => {
     const [first = '', ...lines] = block.replace(decisionTrailingBlankLines, '').split('\n')
     const match = header.exec(first.replace(/\r$/, ''))
@@ -204,15 +226,14 @@ function decisionBlocks(text: string) {
     }
     let questionText = current.value
     for (const line of lines) {
-      const field = /^(?:  )?(Option|Recommendation|Answer): ([^\n]*)$/.exec(line)
+      const field = decisionField.exec(line)
       if (field) {
         if (current.kind === 'question') questionText = current.value
         flush()
         const kind = field[1] === 'Option' ? 'option' : field[1] === 'Recommendation' ? 'recommendation' : 'answer'
         current = { kind, value: kind === 'answer' ? field[2] ?? '' : (field[2] ?? '').replace(/\r$/, '') }
       } else if (line.startsWith('    ')) current.value += '\n' + (current.kind === 'answer' ? line.slice(4) : line.slice(4).replace(/\r$/, ''))
-      else if (!line.replace(decisionFormatChars, '').trim()) current.value += '\n'
-      else {
+      else if (line.replace(decisionFormatChars, '').trim()) {
         const preview = line.replace(/\r$/, '')
         const shown = preview.length > 120 ? `${preview.slice(0, 120)}...` : preview
         throw new JiraWorkInputError(
