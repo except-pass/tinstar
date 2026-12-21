@@ -450,10 +450,12 @@ coverage remains explicit; unavailable inventory never erases an explicit ask.
 A changed inventory head cannot inherit passing checks for another head.
 
 `operationalExceptions` includes the [worker lifecycle exceptions](../notion-worker-links.md#spawn-card-and-backlog-closure-exceptions),
-which can have a null `cardId` and identify the worker by `executionId`, as well
-as Waiting For cards carrying the configured Jira tend validation label (default
-`missing-unblock-condition`) with the card ID, title, `missing_unblock_condition` state and a plain
-reason. Its card execution warnings cover observed In Progress cards.
+which can have a null `cardId` and identify the worker by `executionId`.
+Waiting For cards carrying the [Jira tend validation label](jira-work.md#deterministic-jira-tend-filter-and-handler)
+appear with their card ID, title, `missing_unblock_condition` state and a plain reason.
+Desk shows **Missing Unblocks When** under **Waiting For**.
+
+Card execution warnings cover observed In Progress cards.
 Exact native declarations reuse the existing home/task/generation references;
 current external reports retain their consumer provenance. Each linked source
 uses its published expiry (file snapshots already allow five minutes, including

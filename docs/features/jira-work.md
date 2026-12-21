@@ -381,17 +381,19 @@ With [Jira work mode](#private-server-configuration) enabled, add `reconciliatio
 
 Provision an explicit-ack pull consumer matching the configured stream, durable and filter for the [Jira relay](../../event-publisher/jetstream.md#start-the-relay-on-hulk). Set `TINSTAR_TEND_NKEY_SEED` or reuse `TINSTAR_WAIT_NKEY_SEED` if it has the required permissions. The consumer needs consumer info, pull and acknowledgment access, subscriptions to `_INBOX.tinstar_tsw_tend.>` and publish access to `tinstar.fact.jira.tend.>`.
 
-Tend groups `ticket.status.changed` events by issue until the debounce window passes without another status change. It takes the starting status from the first event and reads the current status from Jira. Separate Unblocks When edits (`ticket.blockerCondition.changed`) only refresh the Waiting For validation label and leave the timer untouched.
+Tend groups `ticket.status.changed` events by issue until the debounce window passes without another status change. It takes the starting status from the first event and reads the current status from Jira. Separate Unblocks When edits (`ticket.blockerCondition.changed`) trigger validation without resetting the timer.
 
-- **Waiting For** uses `missingUnblockLabel` (default `missing-unblock-condition`) to add only that label and wake the PM agent with `missing_unblock_condition` when Unblocks When is blank, and remove only that label (without waking) when filled or when the card leaves Waiting For. Other labels and the yellow Jira Flag (`fields.flagged`) are never written. Cards in Waiting For carrying the validation label surface in `operationalExceptions`.
+- **Waiting For** with blank Unblocks When causes tend to add the label named by `missingUnblockLabel` (default `missing-unblock-condition`). Reserve this label for validation. Tend wakes the PM agent with `missing_unblock_condition` when it confirms the addition. New events for an already labelled card do not repeat that wake. Filling in Unblocks When or leaving Waiting For removes only this label without a validation wake.
 - **Done or Canceled** closes an open parent Epic with a summary comment when all its children are Done or Canceled.
 - **Done, Canceled, Ready for Review, Verify in Prod and Waiting for Prod Release** trigger a search for Waiting For cards referencing the issue or its pull requests. Tend leaves structured waits to WorkWaits. A native blocker must reach Done.
+
+Reserve the yellow Jira Flag for intentional holds. Set `fields.flagged` to the board’s Flag field ID so tend can detect them. Omitting it disables the Flag check while label validation continues. Tend never sets or clears the Flag and treats existing flags as holds regardless of why they were set.
 
 In the following cases, tend wakes the PM agent with the reason and leaves the waiting card unchanged.
 
 - `held_dependent` takes precedence for a `neverQueue` card when the match is satisfied or ambiguous.
 - `ambiguous_dependent` covers cancellation, additional blocking links, other cards or pull requests named in the wait, a blank Owner, open or unreadable Decision Questions, and unclear instructions or success criteria.
-- For an otherwise satisfied wait, `held_dependent` covers cards with the yellow Jira Flag set (`fields.flagged`), Epics, owners in `holdOwners`, Event waits with neither `duedate` nor `fields.nextCheckInAt`, and `Relates` links in either direction unless the linked card is known to be Done or Canceled. A match for `holdPhrases` in the description, Unblocks When or comments also triggers this wake. If a restricted comment prevents the phrase check, tend sends `ambiguous_dependent`.
+- For an otherwise satisfied wait, `held_dependent` covers cards with the yellow Jira Flag set (`fields.flagged`), Epics, owners in `holdOwners`, Event waits with neither `duedate` nor `fields.nextCheckInAt`, and `Relates` links in either direction unless the linked card is known to be Done or Canceled. A match for `holdPhrases` in the description, Unblocks When or comments also triggers this wake. If Jira omits the configured Flag field, returns an unreadable value or restricts a comment needed for the phrase check, tend sends `ambiguous_dependent`.
 
 Write the instructions before a distinct success condition in the description, for example `Run the import. Success means all ten rows appear.` Context alone and placeholders such as `Pending`, `TBD` or `To be determined` are insufficient. A new section heading, including a Jira heading or an underlined Markdown heading, ends the preceding section.
 
