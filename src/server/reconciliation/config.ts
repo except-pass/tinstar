@@ -83,6 +83,8 @@ const tswTendSchema = z.object({
   teammates: z.array(z.string().trim().min(1)).default([]),
   ownerReviewers: z.array(z.string().trim().min(1)).default([]),
   neverQueue: z.array(z.string().trim().min(1)).default([]),
+  holdOwners: z.array(z.string().trim().min(1)).default([]),
+  holdPhrases: z.array(z.string().trim().min(1)).default([]),
 })
 export type TswTendConfig = Omit<z.infer<typeof tswTendSchema>, 'server'> & { server: string }
 export interface ReconciliationConfig { fleet: FleetSource[]; notion?: z.infer<typeof notionSchema>; jira?: JiraConfig; jiraWork?: JiraWorkConfig; workWaits?: WorkWaitConfig; tswTend?: TswTendConfig; warnings: string[] }

@@ -55,6 +55,8 @@ function makeConfig(overrides: Partial<TswTendConfig> = {}): TswTendConfig {
     teammates: ['teammate-a', 'teammate-b'],
     ownerReviewers: ['Owner Name'],
     neverQueue: ['PROJ-999'],
+    holdOwners: [],
+    holdPhrases: [],
     ...overrides,
   }
 }
@@ -77,10 +79,12 @@ function makeIssue(overrides: Partial<TendIssue> = {}): TendIssue {
     owner: 'team-alpha',
     assignee: null,
     assigneeId: null,
-    description: 'Complete the task and attach verification.',
-    instructionText: 'Complete the task and attach verification.',
+    description: 'Run the import. Verify all ten rows appear.',
+    instructionText: 'Run the import. Verify all ten rows appear.',
     externalBlocker: { type: null, target: '', unblocks_when: '' },
     externalPresent: false,
+    dueDate: '2026-12-25',
+    nextCheckInAt: null,
     flagged: false,
     parent: null,
     links: [],
@@ -127,7 +131,10 @@ function makeBurst(issue: TendIssue, fromStatus: string | null, toStatus: string
 
 function makeAdapter(
   issues: Map<string, TendIssue>,
-  { epicChildrenMap = new Map<string, Array<{ id: string; key: string; status: string; issueTypeId: string | null }>>() } = {},
+  {
+    epicChildrenMap = new Map<string, Array<{ id: string; key: string; status: string; issueTypeId: string | null }>>(),
+    commentsMap = new Map<string, string[]>(),
+  } = {},
 ) {
   const calls: Array<{ method: string; args: unknown[] }> = []
   const adapter: TendJiraAdapter = {
@@ -140,6 +147,9 @@ function makeAdapter(
       const found = issues.get(identifier) ?? [...issues.values()].find(item => item.key === identifier)
       if (!found) throw new Error(`Missing issue ${identifier}`)
       return found
+    },
+    async readTendComments(issueId) {
+      return commentsMap.get(issueId) ?? []
     },
     async setTendFlag(cardId, operationId, flagged, field, value, actor) {
       calls.push({ method: 'setTendFlag', args: [cardId, operationId, flagged, field, value, actor] })
@@ -194,6 +204,28 @@ describe('tswTend config', () => {
       projectKeys: ['PROJ'],
       teammates: ['teammate-a'],
       neverQueue: ['PROJ-999'],
+      holdOwners: [],
+      holdPhrases: [],
+    })
+  })
+
+  it('loads holdOwners and holdPhrases when configured', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tsw-tend-cfg-holds-'))
+    tempDirs.push(dir)
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({
+      reconciliation: {
+        workWaits: { server: 'nats://127.0.0.1:4222', routes: [{ mate: 'alpha', home: '/srv/alpha' }] },
+        tswTend: {
+          projectKeys: ['PROJ'],
+          holdOwners: ['Hold Owner'],
+          holdPhrases: ['park', 'not today'],
+        },
+      },
+    }))
+    const cfg = loadReconciliationConfig(dir)
+    expect(cfg.tswTend).toMatchObject({
+      holdOwners: ['Hold Owner'],
+      holdPhrases: ['park', 'not today'],
     })
   })
 
@@ -573,20 +605,267 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     expect(res.actions).toContainEqual(expect.objectContaining({ action: 'resolve_wait', key: 'PROJ-11', dryRun: false }))
     expect(res.actions).toContainEqual(expect.objectContaining({ action: 'resolve_wait', key: 'PROJ-12', dryRun: false }))
     expect(res.actions).toContainEqual(expect.objectContaining({ action: 'resolve_wait', key: 'PROJ-13', dryRun: false }))
-    expect(res.actions).toContainEqual(expect.objectContaining({ action: 'skip_never_queue', key: 'PROJ-999' }))
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: 'emit_wake', key: 'PROJ-999', detail: 'held_dependent: never-Queue' }))
     // Never queued PROJ-999 and never called Accept Final
     expect(calls.some(c => JSON.stringify(c.args).includes('PROJ-999') || JSON.stringify(c.args).includes(':999'))).toBe(false)
     expect(calls.some(c => JSON.stringify(c.args).includes('Accept Final'))).toBe(false)
     // Cleared external blocker/flag before Resolve Wait on PROJ-11 and PROJ-12
     expect(calls.filter(c => c.method === 'clearWaitAndFlagForTend')).toHaveLength(2)
     expect(calls.filter(c => c.method === 'transition')).toHaveLength(3)
-    // Woke PM Bot only for ambiguous PROJ-14
+    // Woke PM Bot for never-Queue PROJ-999 and ambiguous PROJ-14
+    expect(wakes).toHaveLength(2)
+    expect(wakes.map(w => w.change.after)).toMatchObject([
+      { key: 'PROJ-999', related_key: 'PROJ-10', reason: 'held_dependent', detail: 'never-Queue' },
+      { key: 'PROJ-14', related_key: 'PROJ-10', reason: 'ambiguous_dependent' },
+    ])
+  })
+
+  it('emits held_dependent with detail never-Queue and performs no Jira writes for neverQueue dependents', async () => {
+    const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done' })
+    const neverQueueWait = makeIssue({
+      issueId: '999',
+      key: 'PROJ-999',
+      status: 'Waiting For',
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done' },
+      externalPresent: true,
+    })
+    const { adapter, calls } = makeAdapter(new Map([trigger, neverQueueWait].map(i => [i.issueId, i])))
+    const readComments = vi.spyOn(adapter, 'readTendComments')
+    const wakes: TendWakeFact[] = []
+    const handler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig({ holdPhrases: ['park'] }),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    const res = await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
+    expect(calls).toEqual([])
+    expect(readComments).not.toHaveBeenCalled()
+    expect(res.actions).toEqual([{ action: 'emit_wake', key: 'PROJ-999', dryRun: false, detail: 'held_dependent: never-Queue' }])
     expect(wakes).toHaveLength(1)
     expect(wakes[0]!.change.after).toMatchObject({
-      key: 'PROJ-14',
+      key: 'PROJ-999',
       related_key: 'PROJ-10',
-      reason: 'ambiguous_dependent',
+      reason: 'held_dependent',
+      detail: 'never-Queue',
     })
+  })
+
+  it('holds satisfied dependents owned by holdOwners with no Jira write and one held_dependent wake', async () => {
+    const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done' })
+    const heldByOwner = makeIssue({
+      issueId: '11',
+      key: 'PROJ-11',
+      status: 'Waiting For',
+      owner: 'hold-owner',
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done' },
+      externalPresent: true,
+    })
+    const { adapter, calls } = makeAdapter(new Map([trigger, heldByOwner].map(i => [i.issueId, i])))
+    const readComments = vi.spyOn(adapter, 'readTendComments')
+    const wakes: TendWakeFact[] = []
+    const handler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig({ holdOwners: ['Hold Owner'], holdPhrases: ['park'] }),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
+    expect(calls).toEqual([])
+    expect(readComments).not.toHaveBeenCalled()
+    expect(wakes).toHaveLength(1)
+    expect(wakes[0]!.change.after).toMatchObject({
+      key: 'PROJ-11',
+      related_key: 'PROJ-10',
+      reason: 'held_dependent',
+      detail: expect.stringContaining('hold-owner'),
+    })
+  })
+
+  it('holds Event waits with no check-in date and resolves Event waits with nextCheckInAt', async () => {
+    const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done' })
+    const noCheckIn = makeIssue({
+      issueId: '11',
+      key: 'PROJ-11',
+      status: 'Waiting For',
+      dueDate: null,
+      nextCheckInAt: null,
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done' },
+      externalPresent: true,
+    })
+    const { adapter, calls } = makeAdapter(new Map([trigger, noCheckIn].map(i => [i.issueId, i])))
+    const wakes: TendWakeFact[] = []
+    const handler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig(),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
+    expect(calls).toEqual([])
+    expect(wakes).toHaveLength(1)
+    expect(wakes[0]!.change.after).toMatchObject({
+      key: 'PROJ-11',
+      related_key: 'PROJ-10',
+      reason: 'held_dependent',
+      detail: expect.stringContaining('check-in'),
+    })
+
+    // With nextCheckInAt present (even when dueDate is null), the wait resolves normally.
+    noCheckIn.nextCheckInAt = '2026-12-26T15:00:00+0000'
+    wakes.length = 0
+    const res = await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done', 'evt-2'))
+    expect(wakes).toHaveLength(0)
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: 'resolve_wait', key: 'PROJ-11' }))
+  })
+
+  it('holds Epic dependents with no Jira write and one held_dependent wake', async () => {
+    const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done' })
+    const epicWait = makeIssue({
+      issueId: '11',
+      key: 'PROJ-11',
+      issueTypeId: '10101',
+      issueType: 'Epic',
+      status: 'Waiting For',
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done' },
+      externalPresent: true,
+    })
+    const { adapter, calls } = makeAdapter(new Map([trigger, epicWait].map(i => [i.issueId, i])))
+    const wakes: TendWakeFact[] = []
+    const handler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig(),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
+    expect(calls).toEqual([])
+    expect(wakes).toHaveLength(1)
+    expect(wakes[0]!.change.after).toMatchObject({
+      key: 'PROJ-11',
+      related_key: 'PROJ-10',
+      reason: 'held_dependent',
+      detail: expect.stringContaining('Epic'),
+    })
+  })
+
+  it('holds dependents with open inward or outward Relates links and allows Done/Canceled Relates links', async () => {
+    const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done' })
+    const openInwardRelates = makeIssue({
+      issueId: '11',
+      key: 'PROJ-11',
+      status: 'Waiting For',
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done' },
+      externalPresent: true,
+      links: [{ id: '6001', type_id: '10001', type: 'Relates', label: 'relates to', direction: 'inward', target_key: 'PROJ-88', target_id: '88', target_status: 'In Progress' }],
+    })
+    const openOutwardRelates = makeIssue({
+      issueId: '12',
+      key: 'PROJ-12',
+      status: 'Waiting For',
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done' },
+      externalPresent: true,
+      links: [{ id: '6002', type_id: '10001', type: 'Relates', label: 'relates to', direction: 'outward', target_key: 'PROJ-89', target_id: '89', target_status: 'Queued' }],
+    })
+    const closedRelates = makeIssue({
+      issueId: '13',
+      key: 'PROJ-13',
+      status: 'Waiting For',
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done' },
+      externalPresent: true,
+      links: [
+        { id: '6003', type_id: '10001', type: 'Relates', label: 'relates to', direction: 'inward', target_key: 'PROJ-90', target_id: '90', target_status: 'Done' },
+        { id: '6004', type_id: '10001', type: 'Relates', label: 'relates to', direction: 'outward', target_key: 'PROJ-91', target_id: '91', target_status: 'Canceled' },
+      ],
+    })
+    const { adapter, calls } = makeAdapter(new Map([trigger, openInwardRelates, openOutwardRelates, closedRelates].map(i => [i.issueId, i])))
+    const wakes: TendWakeFact[] = []
+    const handler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig(),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    const res = await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
+    expect(calls.filter(c => JSON.stringify(c.args).includes(':11') || JSON.stringify(c.args).includes(':12'))).toEqual([])
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: 'resolve_wait', key: 'PROJ-13' }))
+    expect(wakes).toHaveLength(2)
+    expect(wakes.map(w => w.change.after)).toMatchObject([
+      { key: 'PROJ-11', related_key: 'PROJ-10', reason: 'held_dependent', detail: expect.stringContaining('PROJ-88') },
+      { key: 'PROJ-12', related_key: 'PROJ-10', reason: 'held_dependent', detail: expect.stringContaining('PROJ-89') },
+    ])
+  })
+
+  it.each([
+    ['description', { description: 'Please PARK this until next sprint.' }],
+    ['Unblocks When', { externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done (not today)' } }],
+    ['comment', {}],
+  ])('holds satisfied dependents matching holdPhrases in %s and only reads comments when otherwise satisfied', async (source, overrides) => {
+    const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done' })
+    const heldCard = makeIssue({
+      issueId: '11',
+      key: 'PROJ-11',
+      status: 'Waiting For',
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done' },
+      externalPresent: true,
+      ...overrides,
+    })
+    const unsatisfiedCard = makeIssue({
+      issueId: '12',
+      key: 'PROJ-12',
+      status: 'Waiting For',
+      externalBlocker: { type: 'Event', target: 'PROJ-99', unblocks_when: 'PROJ-99 Done' },
+      externalPresent: true,
+    })
+    const commentsMap = source === 'comment'
+      ? new Map([['11', ['Hold check: NOT   TODAY until verified.']]])
+      : new Map<string, string[]>()
+    const { adapter, calls } = makeAdapter(new Map([trigger, heldCard, unsatisfiedCard].map(i => [i.issueId, i])), { commentsMap })
+    const readComments = vi.spyOn(adapter, 'readTendComments')
+    const wakes: TendWakeFact[] = []
+    const handler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig({ holdPhrases: ['park', 'not today'] }),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
+    expect(calls).toEqual([])
+    expect(wakes).toHaveLength(1)
+    expect(wakes[0]!.change.after).toMatchObject({
+      key: 'PROJ-11',
+      related_key: 'PROJ-10',
+      reason: 'held_dependent',
+      detail: expect.stringContaining(source),
+    })
+    if (source === 'comment') {
+      expect(readComments).toHaveBeenCalledTimes(1)
+      expect(readComments).toHaveBeenCalledWith('11')
+    } else {
+      expect(readComments).not.toHaveBeenCalled()
+    }
+  })
+
+  it('resolves an unheld satisfied dependent even when holdOwners, holdPhrases, closed Relates links, and partial-word matches are present', async () => {
+    const prUrl = 'https://github.com/org/design-system/pull/77'
+    const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done', prUrls: [prUrl] })
+    const unheld = makeIssue({
+      issueId: '11',
+      key: 'PROJ-11',
+      status: 'Waiting For',
+      owner: 'team-alpha',
+      description: 'Update parking signage after PROJ-10 finishes.',
+      externalBlocker: { type: 'Event', target: prUrl, unblocks_when: 'PROJ-10 Done' },
+      externalPresent: true,
+      links: [{ id: '6005', type_id: '10001', type: 'Relates', label: 'relates to', direction: 'outward', target_key: 'PROJ-90', target_id: '90', target_status: 'Done' }],
+    })
+    const { adapter, calls } = makeAdapter(new Map([trigger, unheld].map(i => [i.issueId, i])), {
+      commentsMap: new Map([['11', ['This was redesigned earlier and is ready to proceed.']]]),
+    })
+    const wakes: TendWakeFact[] = []
+    const handler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig({ holdOwners: ['Hold Owner'], holdPhrases: ['park', 'design', 'not today'] }),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    const res = await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
+    expect(wakes).toHaveLength(0)
+    expect(res.actions).toContainEqual(expect.objectContaining({ action: 'resolve_wait', key: 'PROJ-11' }))
+    expect(calls.some(c => c.method === 'transition')).toBe(true)
   })
 
   it.each(['unavailable', 'rejected', 'thrown', 'clear failure'])('handles Resolve Wait failure (%s)', async failure => {
@@ -936,7 +1215,7 @@ describe('JiraWork tend integration', () => {
           updated: '2026-12-19T12:00:00.000Z',
           duedate: '2026-12-25',
           assignee: null,
-          description: jiraText('Resume after PROJ-101'),
+          description: jiraText('Run the import. Success means all ten rows appear.'),
           issuelinks: [],
           parent: null,
           customfield_11001: { value: 'team-alpha' },
@@ -1181,5 +1460,142 @@ describe('JiraWork tend integration', () => {
     db['103'].fields.project = { id: '99999', key: 'OTHER' }
     expect((await handler.evaluateAndHandle(edit)).dropped).toBe('non_project')
     expect((await handler.evaluateAndHandle({ ...edit, issueId: '404' })).dropped).toBe('non_project')
+  })
+
+  it.each([
+    {
+      type: 'doc', version: 1,
+      content: [
+        ...jiraText('Instructions: Run the import.\nSuccess criteria:').content,
+        { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Notes (PM only)' }] },
+        ...jiraText('Contact the PM.').content,
+      ],
+    },
+    'Instructions: Run the import.\nSuccess criteria:\n## Notes (PM only)!\nContact the PM.',
+    'Instructions: Run the import.\nSuccess criteria:\nNotes (PM only)\nContact the PM.',
+    'Instructions: Run the import.\nSuccess criteria:\nWhat happens next?\n---\nContact the PM.',
+    'Instructions:\nNotes (PM only)!\n===\nContact the PM.\nSuccess criteria: Ten rows appear.',
+    'Investigate the import.',
+    'Success criteria: ten rows appear.',
+    'Instructions: Investigate the import. Success criteria: TBD',
+    'Instructions: TBD. Success criteria: All ten rows appear.',
+    'Instructions: Run import. Success criteria: missing',
+    'Instructions: None. Success criteria: Ten rows appear.',
+    'Instructions: Run import. Success criteria: N/A',
+    'Instructions\nSuccess criteria: Ten rows appear.',
+    'Instructions: Run import. Success criteria: Not provided.',
+    'Instructions: Not yet defined. Success criteria: Ten rows appear.',
+    'Instructions: Run import. Success criteria: [missing]',
+    'Context: monthly import.\nInstructions:\nSuccess criteria: Ten rows appear.',
+    'Instructions: Run import. Success criteria: None yet.',
+    'Context: The monthly import runs at midnight.\nSuccess criteria: All ten rows appear.',
+    'Instructions: Run the import.\nSuccess criteria:\nNotes: Contact the PM.',
+    'Instructions: Run the import.\nSuccess criteria:\nNotes\nContact the PM.',
+    'Instructions: Run the import.\nSuccess criteria: Pending.',
+    'Instructions\nAdditional information\nContact the PM.\nSuccess criteria: Ten rows appear.',
+    'Instructions: Run the import.\nSuccess criteria: To be determined.',
+    'Instructions: Run the import.\nSuccess criteria: No success criteria supplied.',
+  ])('defers incomplete work to PM before writing Jira: %s', async description => {
+    const { db, handler, burst, requests, wakes } = setup()
+    db['101'].fields.parent = null
+    db['102'].fields.description = typeof description === 'string' ? jiraText(description) : description
+    await handler.evaluateAndHandle(burst)
+
+    expect(db['102'].fields.status.name).toBe('Waiting For')
+    expect(requests.filter(r => !r.startsWith('GET ') && r.includes('issue/102'))).toEqual([])
+    expect(wakes.map(w => w.change.after)).toMatchObject([
+      { key: 'PROJ-102', reason: 'ambiguous_dependent', detail: expect.stringContaining('instructions or success criteria') },
+    ])
+  })
+
+  it.each([
+    'Instructions: Run the import.\nSuccess criteria: All ten rows appear.',
+    '## Instructions\nRun the import.\n## Success criteria\nAll ten rows appear.',
+    'Instructions\nRun the import.\nSuccess criteria\nAll ten rows appear.\nNotes\nContact the PM.',
+    'Instructions\n===\nRun the import.\nSuccess criteria\n---\nAll ten rows appear.\nWhat happens next?\n---\nContact the PM.',
+    'Run the import. Verify all ten rows appear.',
+    'Run the import. Success means all ten rows appear.',
+  ])('queues complete work: %s', async description => {
+    const { db, handler, burst } = setup()
+    db['101'].fields.parent = null
+    db['102'].fields.description = jiraText(description)
+    await handler.evaluateAndHandle(burst)
+
+    expect(db['102'].fields.status.name).toBe('Queued')
+  })
+
+  it('defers restricted comments to PM without disclosing their contents', async () => {
+    const { db, jiraWork, burst, requests, wakes } = setup()
+    db['101'].fields.parent = null
+    db['102'].comments = [{ body: jiraText('Park this card.'), visibility: { type: 'role', value: 'Managers' } }]
+    const handler = new TswTendHandler({
+      jira: jiraWork,
+      config: makeConfig({ dryRun: false, holdPhrases: ['park'] }),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    await handler.evaluateAndHandle(burst)
+
+    expect(db['102'].fields.status.name).toBe('Waiting For')
+    expect(requests.filter(r => !r.startsWith('GET ') && r.includes('issue/102'))).toEqual([])
+    expect(wakes.map(w => w.change.after)).toMatchObject([
+      { key: 'PROJ-102', reason: 'ambiguous_dependent', detail: 'Cannot check restricted Jira comments for hold phrases' },
+    ])
+    expect(JSON.stringify(wakes)).not.toContain('Park this card.')
+  })
+
+  it('reads Relates target status, blank Event check-in, and comments through JiraWork for hold checks', async () => {
+    const { db, jiraWork, burst, requests } = setup()
+    db['101'].fields.parent = null
+    // Card 102 has a comment matching holdPhrases
+    db['102'].comments = [{ body: jiraText('Hold note: park until review.') }]
+    // Card 103 is an Event wait with no duedate
+    db['103'] = {
+      ...db['102'],
+      id: '103',
+      key: 'PROJ-103',
+      fields: {
+        ...db['102'].fields,
+        duedate: null,
+        customfield_11004: 'PROJ-101',
+        customfield_11005: jiraText('Done'),
+      },
+      comments: [],
+    }
+    // Card 104 has an open Relates link
+    db['104'] = {
+      ...db['102'],
+      id: '104',
+      key: 'PROJ-104',
+      fields: {
+        ...db['102'].fields,
+        customfield_11004: 'PROJ-101',
+        customfield_11005: jiraText('Done'),
+        issuelinks: [{
+          id: '7001',
+          type: { id: '10001', name: 'Relates', inward: 'relates to', outward: 'relates to' },
+          outwardIssue: { id: '105', key: 'PROJ-105', fields: { status: { name: 'In Progress' } } },
+        }],
+      },
+      comments: [],
+    }
+
+    const wakes: TendWakeFact[] = []
+    const handler = new TswTendHandler({
+      jira: jiraWork,
+      config: makeConfig({ dryRun: false, holdPhrases: ['park'] }),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    await handler.evaluateAndHandle(burst)
+
+    expect(requests.some(r => r.startsWith('PUT ') || r.startsWith('POST issue/102') || r.startsWith('POST issue/103') || r.startsWith('POST issue/104'))).toBe(false)
+    // Only 102 needed comment readback because 103 and 104 were already held before reading comments
+    expect(requests).toContain('GET issue/102/comment')
+    expect(requests).not.toContain('GET issue/103/comment')
+    expect(requests).not.toContain('GET issue/104/comment')
+    expect(wakes.map(w => w.change.after)).toMatchObject([
+      { key: 'PROJ-102', reason: 'held_dependent', detail: 'Hold phrase "park" found in comment' },
+      { key: 'PROJ-103', reason: 'held_dependent', detail: 'Event wait has no check-in date' },
+      { key: 'PROJ-104', reason: 'held_dependent', detail: 'Open Relates link to PROJ-105 (In Progress)' },
+    ])
   })
 })

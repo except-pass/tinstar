@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { matchesDependencyTarget } from '../../../event-publisher/jira.js'
 import { tendWakeEventId, tendWakeEventType, tendWakeTopic } from '../../../event-publisher/tendWake.js'
+import { effectiveCheckIn } from '../../shared/checkIn'
 import { pullUrlPattern, releasePull } from '../../shared/pullIdentity'
 import type { TswTendConfig } from './config'
 import type { TendIssue } from './jiraWork'
@@ -22,6 +23,7 @@ export type TendWakeReason =
   | 'teammate_wait'
   | 'teammate_queued'
   | 'ambiguous_dependent'
+  | 'held_dependent'
   | 'resolve_failed'
 
 export type TendDropReason =
@@ -114,7 +116,7 @@ export interface TendWakeFact {
 }
 
 export interface TendActionRecord {
-  action: 'set_flag' | 'clear_flag' | 'close_epic' | 'resolve_wait' | 'emit_wake' | 'skip_never_queue'
+  action: 'set_flag' | 'clear_flag' | 'close_epic' | 'resolve_wait' | 'emit_wake'
   key: string
   dryRun: boolean
   detail: string
@@ -146,6 +148,7 @@ export interface TendJiraAdapter {
     identifier: string,
     options?: { flaggedField?: string; commentStatuses?: ReadonlySet<string> },
   ): Promise<TendIssue | null>
+  readTendComments(issueId: string): Promise<(string | undefined)[]>
   setTendFlag(
     cardId: string,
     operationId: string,
@@ -324,6 +327,23 @@ function expectedWaitSatisfied(unblocksWhen: string, triggerStatus: string): 'sa
   return mentionsCompound || matchedStages.length > 1 ? 'ambiguous' : 'satisfied'
 }
 
+// Free-form descriptions without a distinct success condition need PM judgment.
+function hasInstructionsAndSuccessCriteria(text: string): boolean {
+  // Normalize Setext headings before splitting so punctuation cannot hide a section boundary.
+  const normalized = text.replace(/^[ \t]*(\S[^\r\n]*)\r?\n[ \t]*(?:=+|-+)[ \t]*$/gm, '## $1')
+  const [instructions, criteria] = normalized.split(/(?:^|(?<=[.!?\n]))\s*(?:#{1,6}[ \t]+)?(?:success\s+(?:criteria|condition|means)|acceptance criteria|verify)\b[ \t]*:?/i)
+  if (!instructions || !criteria || /\b(?:TBD|TODO|TBC)\b/i.test(text)) return false
+  // Context before an explicit Instructions heading cannot supply the work.
+  const work = instructions.split(/(?:^|[.!?\n])\s*(?:#{1,6}[ \t]+)?instructions\b[ \t]*:?/i).at(-1)
+  return [work, criteria].every(section => {
+    // A separate heading (including Context or Notes) starts unrelated content.
+    const [content] = (section ?? '').split(/^[ \t]*#{1,6}(?:[ \t]|$)|(?:^|[.!?\n])\s*\p{L}[\p{L} \t-]*:|\n[ \t]*\p{L}[^\r\n.!?]*\r?$/mu, 1)
+    const words = content!.match(/[\p{L}\p{N}]+/gu)?.join(' ')
+    if (!words || /^(?:pending|none|missing|n a|not (?:yet|provided|defined|specified|available|applicable))\b/i.test(words)) return false
+    return !/^(?:to be (?:determined|defined|decided|confirmed)|no (?:instructions|success criteria|acceptance criteria|criteria))\b/i.test(words)
+  })
+}
+
 export function classifyDependentMatch(
   candidate: TendIssue,
   trigger: TendIssue,
@@ -391,13 +411,91 @@ export function classifyDependentMatch(
   if (!candidate.owner) {
     return { kind: 'ambiguous', reason: 'Dependent card has no Owner for Queued' }
   }
-  if (!candidate.instructionText.trim()) {
-    return { kind: 'ambiguous', reason: 'Dependent card lacks instructions/description for Queued' }
+  if (!hasInstructionsAndSuccessCriteria(candidate.instructionText)) {
+    return { kind: 'ambiguous', reason: 'Dependent card lacks clear instructions or success criteria for Queued' }
   }
   if (candidate.decisionSummary.error || candidate.decisionSummary.open.length > 0) {
     return { kind: 'ambiguous', reason: 'Dependent card has open or unreadable Decision Questions' }
   }
   return { kind: 'satisfied', reason: `${trigger.key} reached ${triggerStatus}` }
+}
+
+function isEpicIssue(
+  issue: { issueTypeId?: string | null; issueTypeName?: string | null },
+  epicIssueTypeId?: string,
+): boolean {
+  return epicIssueTypeId
+    ? issue.issueTypeId === epicIssueTypeId
+    : issue.issueTypeName === 'Epic'
+}
+
+interface CompiledHoldPhrase {
+  phrase: string
+  pattern: RegExp
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function compileHoldPhrases(phrases: readonly string[]): CompiledHoldPhrase[] {
+  const compiled: CompiledHoldPhrase[] = []
+  for (const raw of phrases) {
+    const phrase = raw.trim()
+    if (!phrase) continue
+    const body = phrase.split(/\s+/).map(escapeRegExp).join('\\s+')
+    const start = /^\w/.test(phrase) ? '\\b' : '(?<!\\S)'
+    const end = /\w$/.test(phrase) ? '\\b' : '(?!\\S)'
+    compiled.push({ phrase, pattern: new RegExp(`${start}${body}${end}`, 'i') })
+  }
+  return compiled
+}
+
+function matchHoldPhrase(text: string, compiledPhrases: readonly CompiledHoldPhrase[]): string | null {
+  if (!text.trim() || !compiledPhrases.length) return null
+  for (const { phrase, pattern } of compiledPhrases) {
+    if (pattern.test(text)) return phrase
+  }
+  return null
+}
+
+function evaluateDependentHold(
+  candidate: TendIssue,
+  trigger: TendIssue,
+  triggerStatus: string,
+  config: Pick<TswTendConfig, 'holdOwners'>,
+  compiledPhrases: readonly CompiledHoldPhrase[],
+  epicIssueTypeId?: string,
+): string | null {
+  if (matchesConfiguredName(candidate.owner, config.holdOwners)) {
+    return `Owner matches holdOwners (${candidate.owner})`
+  }
+  if (candidate.externalBlocker.type === 'Event' && !effectiveCheckIn(candidate.nextCheckInAt, candidate.dueDate)) {
+    return 'Event wait has no check-in date'
+  }
+  if (isEpicIssue({ issueTypeId: candidate.issueTypeId, issueTypeName: candidate.issueType }, epicIssueTypeId)) {
+    return 'Dependent card is an Epic'
+  }
+  const openRelates = candidate.links.flatMap(link => {
+    if (link.type.trim().toLowerCase() !== 'relates') return []
+    const status = (link.target_id === trigger.issueId || link.target_key === trigger.key)
+      ? triggerStatus
+      : link.target_status
+    if (status && TERMINAL_STATUSES.has(status)) return []
+    return [status ? `${link.target_key} (${status})` : link.target_key]
+  })
+  if (openRelates.length > 0) {
+    return `Open Relates link to ${openRelates.join(', ')}`
+  }
+  const textFields: Array<{ source: string; text: string }> = [
+    { source: 'description', text: candidate.description },
+    { source: 'Unblocks When', text: candidate.externalBlocker.unblocks_when },
+  ]
+  for (const { source, text } of textFields) {
+    const phrase = matchHoldPhrase(text, compiledPhrases)
+    if (phrase) return `Hold phrase "${phrase}" found in ${source}`
+  }
+  return null
 }
 
 export class TswTendHandler {
@@ -535,10 +633,7 @@ export class TswTendHandler {
     if (parent.projectId && parent.projectId !== jira.projectId) return
     const projectKey = issueKeyPattern.exec(parent.key)?.[1]
     if (!projectKey || !config.projectKeys.includes(projectKey)) return
-    const isEpic = jira.epicIssueTypeId
-      ? parent.issueTypeId === jira.epicIssueTypeId
-      : parent.issueTypeName === 'Epic'
-    if (!isEpic) return
+    if (!isEpicIssue(parent, jira.epicIssueTypeId)) return
     if (parent.status && TERMINAL_STATUSES.has(parent.status)) return
 
     const children = await jira.epicChildren(parent.key)
@@ -571,6 +666,7 @@ export class TswTendHandler {
     wakes: TendWakeFact[],
   ) {
     const { config, jira } = this.deps
+    const compiledPhrases = compileHoldPhrases(config.holdPhrases)
     const waitingCards = await jira.waitingForTendCards({
       flaggedField: config.fields.flagged,
       waitingStatus: 'Waiting For',
@@ -585,22 +681,38 @@ export class TswTendHandler {
         jira.blocksLinkTypeId,
       )
       if (match.kind === 'no_match' || match.kind === 'unsatisfied') continue
-      if (isNeverQueueCard(candidate, config.neverQueue)) {
-        actions.push({
-          action: 'skip_never_queue',
-          key: candidate.key,
-          dryRun: config.dryRun,
-          detail: `Skipped never-Queue dependent of ${issue.key}: ${match.reason}`,
-        })
-        continue
-      }
-      const wakeDependent = (reason: 'ambiguous_dependent' | 'resolve_failed', detail: string) =>
+      const wakeDependent = (reason: 'ambiguous_dependent' | 'held_dependent' | 'resolve_failed', detail: string) =>
         this.emitOrLogWake(this.buildWakeFact(
           candidate, candidate.status, candidate.status, reason, detail, lastEventId, occurredAt, issue.issueId, issue.key,
         ), actions, wakes)
+      if (isNeverQueueCard(candidate, config.neverQueue)) {
+        await wakeDependent('held_dependent', 'never-Queue')
+        continue
+      }
       if (match.kind === 'ambiguous') {
         await wakeDependent('ambiguous_dependent', match.reason)
         continue
+      }
+      const syncHold = evaluateDependentHold(candidate, issue, effectiveTo, config, compiledPhrases, jira.epicIssueTypeId)
+      if (syncHold) {
+        await wakeDependent('held_dependent', syncHold)
+        continue
+      }
+      if (compiledPhrases.length > 0) {
+        const comments = await jira.readTendComments(candidate.issueId)
+        if (!comments.every(comment => comment !== undefined)) {
+          await wakeDependent('ambiguous_dependent', 'Cannot check restricted Jira comments for hold phrases')
+          continue
+        }
+        let commentHold: string | null = null
+        for (const comment of comments) {
+          commentHold = matchHoldPhrase(comment, compiledPhrases)
+          if (commentHold) break
+        }
+        if (commentHold) {
+          await wakeDependent('held_dependent', `Hold phrase "${commentHold}" found in comment`)
+          continue
+        }
       }
 
       const evidence = `Dependency ${issue.key} reached ${effectiveTo}; resolved wait to Queued.`

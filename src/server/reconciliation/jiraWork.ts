@@ -170,14 +170,25 @@ const decisionWriteNotApplied = (error: unknown): boolean => {
     (error instanceof Error && error.cause !== undefined && decisionWriteNotApplied(error.cause))
 }
 type Link = { id: string; type_id: string; type: string; label: string; direction: 'inward' | 'outward'; target_key: string; target_id: string }
-function issueLinks(value: unknown): Link[] {
+export type TendLink = Link & { target_status?: string | null }
+function issueLinkEntries(value: unknown): Array<{ link: Link; targetStatus: string | null }> {
   if (!Array.isArray(value)) return []
-  return value.flatMap((link): Link[] => {
-    const direction = link?.inwardIssue ? 'inward' : 'outward'
-    const target = link?.[direction + 'Issue']
-    if (!nativeId(link?.id) || !nativeId(link.type?.id) || !nativeId(target?.id) || typeof target.key !== 'string') return []
-    return [{ id: link.id, type_id: link.type.id, type: link.type.name, label: link.type[direction], direction, target_key: target.key, target_id: target.id }]
+  return value.flatMap(raw => {
+    const direction = raw?.inwardIssue ? 'inward' : 'outward'
+    const target = raw?.[direction + 'Issue']
+    if (!nativeId(raw?.id) || !nativeId(raw.type?.id) || !nativeId(target?.id) || typeof target.key !== 'string') return []
+    const link: Link = { id: raw.id, type_id: raw.type.id, type: raw.type.name, label: raw.type[direction], direction, target_key: target.key, target_id: target.id }
+    const targetStatus = typeof target.fields?.status?.name === 'string' && target.fields.status.name.trim()
+      ? target.fields.status.name.trim()
+      : null
+    return [{ link, targetStatus }]
   })
+}
+function issueLinks(value: unknown): Link[] {
+  return issueLinkEntries(value).map(entry => entry.link)
+}
+function tendIssueLinks(value: unknown): TendLink[] {
+  return issueLinkEntries(value).map(({ link, targetStatus }) => targetStatus ? { ...link, target_status: targetStatus } : link)
 }
 type Issue = {
   id: string; issue_id: string; key: string; url: string; project_id: string; issue_type: string; status: string; name: string;
@@ -227,9 +238,11 @@ export interface TendIssue {
   instructionText: string
   externalBlocker: { type: string | null; target: string; unblocks_when: string }
   externalPresent: boolean
+  dueDate: string | null
+  nextCheckInAt: string | null
   flagged: boolean | null
   parent: { id: string; key: string; projectId: string | null; issueTypeId: string | null; issueTypeName: string | null; status: string | null } | null
-  links: Link[]
+  links: TendLink[]
   decisionSummary: { open: string[]; answered: string[]; error: string | null }
   prUrls: string[]
 }
@@ -3035,7 +3048,7 @@ export class JiraWork extends JiraClient {
     extraTexts: readonly string[] = [],
   ): TendIssue {
     const f = raw.fields ?? {}
-    const { owner, blockerType, blockerTarget, blockerCondition } = this.config.fields
+    const { owner, blockerType, blockerTarget, blockerCondition, nextCheckInAt: nextCheckInAtField } = this.config.fields
     if (!nativeId(raw.id) || !nonempty(raw.key) || !/^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(raw.key) ||
       f.project?.id !== this.config.projectId || !nonempty(f.status?.name) || !nonempty(f.summary)) {
       throw new Error('Incomplete Jira tend issue')
@@ -3048,9 +3061,16 @@ export class JiraWork extends JiraClient {
     }
     const issueType = work?.issue_type ?? String(f.issuetype?.name ?? f.issuetype?.id ?? 'Unknown')
     const description = work?.description ?? text(f.description)
-    const instructionText = work?.instructionText ?? text(f.description, 'omit')
+    // Keep Jira section boundaries for tend's Markdown-aware requirements check.
+    const instructionText = typeof f.description === 'string' ? f.description : adfText(f.description, 'omit', false, false, '## ')
     const decisionSummary = work?.decisionSummary ?? { open: [], answered: [], error: 'unavailable' }
-    const links = work?.links ?? issueLinks(f.issuelinks)
+    const links = tendIssueLinks(f.issuelinks)
+    const dueDate = work?.due_date ?? (typeof f.duedate === 'string' && f.duedate.trim() ? f.duedate.trim() : null)
+    const nextCheckInAt = work?.next_check_in_at ?? (
+      nextCheckInAtField && typeof f[nextCheckInAtField] === 'string' && f[nextCheckInAtField].trim()
+        ? f[nextCheckInAtField].trim()
+        : null
+    )
     const rawParent = f.parent
     const parent = rawParent && nativeId(rawParent.id) && typeof rawParent.key === 'string' ? {
       id: rawParent.id as string,
@@ -3088,12 +3108,28 @@ export class JiraWork extends JiraClient {
       instructionText,
       externalBlocker,
       externalPresent: this.externalPresent({ externalBlocker }),
+      dueDate,
+      nextCheckInAt,
       flagged,
       parent,
       links,
       decisionSummary,
       prUrls: extractPullUrls([description, ...extraTexts]),
     }
+  }
+
+  async readTendComments(issueId: string, signal = AbortSignal.timeout(20_000)): Promise<(string | undefined)[]> {
+    const comments: (string | undefined)[] = []
+    let startAt = 0
+    for (let page = 0; page < 20; page++) {
+      const batch = await this.notes(issueId, startAt, signal)
+      for (const comment of batch.comments) {
+        comments.push(comment.body)
+      }
+      startAt += batch.comments.length
+      if (startAt >= batch.total || !batch.comments.length) return comments
+    }
+    throw new Error('Jira comment search exceeded pagination budget')
   }
 
   async readTendIssue(
@@ -3116,9 +3152,9 @@ export class JiraWork extends JiraClient {
       const raw = await this.readExactIssue(identifier, fields.join(','), signal)
       if (this.evictIfProjectMoved(raw.id, raw)) return null
       const comments = options.commentStatuses?.has(raw.fields?.status?.name)
-        ? (await this.notes(raw.id, 0, signal)).comments.flatMap(comment => comment.body ?? [])
+        ? await this.readTendComments(raw.id, signal)
         : []
-      return this.projectTendIssue(raw, options, comments)
+      return this.projectTendIssue(raw, options, comments.filter(body => body !== undefined))
     } catch (error) {
       if (error instanceof JiraWorkIssueUnavailable || (error instanceof JiraWriteError && error.status === 404)) return null
       throw error
