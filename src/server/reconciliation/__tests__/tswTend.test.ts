@@ -478,7 +478,12 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
 
     // Already-labelled card does not re-write or re-wake
     blankWait.labels.push('missing-unblock-condition')
-    const res1b = await handler.evaluateAndHandle(makeBurst(blankWait, 'In Progress', 'Waiting For', 'evt-repeat'))
+    const freshHandler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig(),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    const res1b = await freshHandler.evaluateAndHandle(makeBurst(blankWait, 'In Progress', 'Waiting For', 'evt-repeat'))
     expect(res1b.actions).toEqual([])
     expect(wakes).toHaveLength(1)
 
@@ -590,7 +595,12 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     })
 
     adapter.closeTendEpic = async () => ({ outcome: 'not-saved', message: 'Unavailable' })
-    await expect(handler.evaluateAndHandle(makeBurst(childDone, 'In Progress', 'Done'))).rejects.toThrow('Unavailable')
+    const retryHandler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig(),
+      publishWake: async () => {},
+    })
+    await expect(retryHandler.evaluateAndHandle(makeBurst(childDone, 'In Progress', 'Done'))).rejects.toThrow('Unavailable')
 
     // Skip when another child is still active
     const childNotFinished = makeIssue({
@@ -625,7 +635,8 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     await handler.evaluateAndHandle(burst)
     expect(children).not.toHaveBeenCalled()
     parent.key = 'PROJ-50'
-    expect((await handler.evaluateAndHandle(burst)).actions).toEqual([])
+    const handlerAfterKeyFix = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: vi.fn() })
+    expect((await handlerAfterKeyFix.evaluateAndHandle(burst)).actions).toEqual([])
     expect(close).toHaveBeenCalledTimes(1)
     expect(scan).toHaveBeenCalledTimes(2)
   })
@@ -840,7 +851,12 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     // With nextCheckInAt present (even when dueDate is null), the wait resolves normally.
     noCheckIn.nextCheckInAt = '2026-12-26T15:00:00+0000'
     wakes.length = 0
-    const res = await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done', 'evt-2'))
+    const handlerWithCheckIn = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig(),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    const res = await handlerWithCheckIn.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done', 'evt-2'))
     expect(wakes).toHaveLength(0)
     expect(res.actions).toContainEqual(expect.objectContaining({ action: 'resolve_wait', key: 'PROJ-11' }))
   })
@@ -1075,7 +1091,8 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const result = await handler.evaluateAndHandle(burst)
     expect(result.actions.map(action => action.action)).toEqual(['emit_wake', 'resolve_wait'])
     transition.mockResolvedValueOnce({ outcome: 'partially-saved', code: 'unconfirmed' })
-    await expect(handler.evaluateAndHandle(burst)).rejects.toThrow('unconfirmed')
+    const retryHandler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: vi.fn() })
+    await expect(retryHandler.evaluateAndHandle(burst)).rejects.toThrow('unconfirmed')
   })
 
   it('leaves structured waits to WorkWaits and requires Done for native blockers', () => {
@@ -1271,6 +1288,221 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       owner: 'Teammate-B',
       reason: 'teammate_queued',
     })
+  })
+
+  it('drops a late status burst ending at the same effective status after a live override with already_evaluated', async () => {
+    vi.useFakeTimers()
+    const issue = makeIssue({
+      issueId: '310',
+      key: 'PROJ-310',
+      status: 'Ready for Review',
+      owner: 'team-alpha',
+      assignee: null,
+    })
+    const { adapter, calls } = makeAdapter(new Map([[issue.issueId, issue]]))
+    const scan = vi.spyOn(adapter, 'waitingForTendCards')
+    const setLabel = vi.spyOn(adapter, 'setTendLabel')
+    const wakes: TendWakeFact[] = []
+    const results: Array<Awaited<ReturnType<TswTendHandler['evaluateAndHandle']>>> = []
+    const handler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig(),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    const debouncer = new TswTendDebouncer(20_000, async burst => {
+      results.push(await handler.evaluateAndHandle(burst))
+    })
+
+    // First burst settles at In Progress while Jira has already moved to Ready for Review.
+    debouncer.enqueue(makeStatusEvent('310', 'PROJ-310', 'Queued', 'In Progress', 'evt-1'))
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    // The late In Progress -> Ready for Review event arrives after the flush and forms a second burst.
+    debouncer.enqueue(makeStatusEvent('310', 'PROJ-310', 'In Progress', 'Ready for Review', 'evt-2'))
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    expect(results).toHaveLength(2)
+    expect(results[0]!.dropped).toBeNull()
+    expect(results[0]!.effectiveToStatus).toBe('Ready for Review')
+    expect(results[1]).toMatchObject({
+      key: 'PROJ-310',
+      fromStatus: 'In Progress',
+      toStatus: 'Ready for Review',
+      effectiveToStatus: 'Ready for Review',
+      actions: [],
+      wakes: [],
+      dropped: 'already_evaluated',
+    })
+    expect(wakes).toHaveLength(1)
+    expect(wakes[0]!.change.after).toMatchObject({
+      key: 'PROJ-310',
+      from_status: 'Queued',
+      to_status: 'Ready for Review',
+      reason: 'review_needed',
+    })
+    expect(scan).toHaveBeenCalledTimes(1)
+    expect(setLabel).not.toHaveBeenCalled()
+    expect(calls).toEqual([])
+    await debouncer.close()
+  })
+
+  it('re-evaluates a card after a real move away and back (A -> B, then B -> C -> B)', async () => {
+    vi.useFakeTimers()
+    const issue = makeIssue({
+      issueId: '311',
+      key: 'PROJ-311',
+      status: 'Ready for Review',
+      owner: 'team-alpha',
+      assignee: null,
+    })
+    const { adapter } = makeAdapter(new Map([[issue.issueId, issue]]))
+    const wakes: TendWakeFact[] = []
+    const results: Array<Awaited<ReturnType<TswTendHandler['evaluateAndHandle']>>> = []
+    const handler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig(),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    const debouncer = new TswTendDebouncer(20_000, async burst => {
+      results.push(await handler.evaluateAndHandle(burst))
+    })
+
+    // A -> B (Queued -> Ready for Review)
+    debouncer.enqueue(makeStatusEvent('311', 'PROJ-311', 'Queued', 'Ready for Review', 'evt-ab'))
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    // B -> C (Ready for Review -> In Progress)
+    issue.status = 'In Progress'
+    debouncer.enqueue(makeStatusEvent('311', 'PROJ-311', 'Ready for Review', 'In Progress', 'evt-bc'))
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    // C -> B (In Progress -> Ready for Review)
+    issue.status = 'Ready for Review'
+    debouncer.enqueue(makeStatusEvent('311', 'PROJ-311', 'In Progress', 'Ready for Review', 'evt-cb'))
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    expect(results.map(r => r.dropped)).toEqual([null, 'routine_in_progress', null])
+    expect(wakes).toHaveLength(2)
+    expect(wakes.map(w => w.change.after)).toMatchObject([
+      { key: 'PROJ-311', from_status: 'Queued', to_status: 'Ready for Review', reason: 'review_needed' },
+      { key: 'PROJ-311', from_status: 'In Progress', to_status: 'Ready for Review', reason: 'review_needed' },
+    ])
+    await debouncer.close()
+  })
+
+  it.each([
+    ['Ready for Review', 'review_needed'],
+    ['Waiting For', 'teammate_wait'],
+  ])('wakes once for a live return to %s before the return event arrives', async (status, reason) => {
+    const config = makeConfig()
+    const issue = makeIssue({
+      status,
+      externalBlocker: { type: 'Actor', target: config.teammates[0]!, unblocks_when: 'Approved' },
+    })
+    const { adapter } = makeAdapter(new Map([[issue.issueId, issue]]))
+    const wakes: TendWakeFact[] = []
+    const handler = new TswTendHandler({ jira: adapter, config, publishWake: async wake => { wakes.push(wake) } })
+
+    await handler.evaluateAndHandle(makeBurst(issue, 'Queued', status, 'entry'))
+    const returned = await handler.evaluateAndHandle(makeBurst(issue, status, 'In Progress', 'departure'))
+    const late = await handler.evaluateAndHandle(makeBurst(issue, 'In Progress', status, 'return'))
+
+    expect(returned.dropped).toBeNull()
+    expect(late.dropped).toBe('already_evaluated')
+    expect(wakes.map(wake => wake.change.after.reason)).toEqual([reason, reason])
+  })
+
+  it('removes the label added by a blocker edit during a brief wait', async () => {
+    const issue = makeIssue()
+    const config = makeConfig()
+    const { adapter, calls } = makeAdapter(new Map([[issue.issueId, issue]]))
+    const handler = new TswTendHandler({ jira: adapter, config, publishWake: async () => {} })
+    const debouncer = new TswTendDebouncer(config.debounceMs, async burst => {
+      await handler.evaluateAndHandle(burst)
+    })
+    await handler.evaluateAndHandle(makeBurst(issue, 'Queued', issue.status))
+    const departure = makeStatusEvent(issue.issueId, issue.key, issue.status, 'Waiting For')
+    issue.status = 'Waiting For'
+    debouncer.enqueue(departure)
+    const edited = await handler.evaluateAndHandle({ ...makeBurst(issue, null, issue.status, 'edit'), toStatus: null })
+    expect(edited.actions[0]?.action).toBe('add_label')
+    issue.labels = [config.missingUnblockLabel]
+    issue.status = 'In Progress'
+    debouncer.enqueue(makeStatusEvent(issue.issueId, issue.key, 'Waiting For', issue.status))
+    await debouncer.flushAll()
+    await debouncer.close()
+
+    expect(calls.filter(call => call.method === 'setTendLabel').map(call => call.args[3])).toEqual([true, false])
+  })
+
+  it('keeps separate Unblocks When edits running the label rule while dropping duplicate status bursts', async () => {
+    vi.useFakeTimers()
+    const issue = makeIssue({
+      issueId: '312',
+      key: 'PROJ-312',
+      status: 'Waiting For',
+      labels: [],
+      externalBlocker: { type: 'Actor', target: 'teammate-a', unblocks_when: '' },
+    })
+    const { adapter, calls } = makeAdapter(new Map([[issue.issueId, issue]]))
+    const wakes: TendWakeFact[] = []
+    const results: Array<Awaited<ReturnType<TswTendHandler['evaluateAndHandle']>>> = []
+    const handler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig(),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    const debouncer = new TswTendDebouncer(20_000, async burst => {
+      results.push(await handler.evaluateAndHandle(burst))
+    })
+
+    // First status burst evaluates Waiting For: adds label + missing_unblock_condition + teammate_wait.
+    debouncer.enqueue(makeStatusEvent('312', 'PROJ-312', 'In Progress', 'Waiting For', 'evt-status-1'))
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(wakes).toHaveLength(2)
+    issue.labels = ['missing-unblock-condition']
+
+    // Duplicate status burst ending at Waiting For is dropped with no rules, wakes, or writes.
+    debouncer.enqueue(makeStatusEvent('312', 'PROJ-312', 'In Progress', 'Waiting For', 'evt-status-2'))
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(results.at(-1)?.dropped).toBe('already_evaluated')
+    expect(wakes).toHaveLength(2)
+    expect(calls).toHaveLength(1)
+
+    // Separate Unblocks When edit still runs the label rule.
+    issue.externalBlocker.unblocks_when = 'PROJ-10 Done'
+    const fillEdit = parseTendEvent({
+      ...makeStatusEvent('312', 'PROJ-312', 'In Progress', 'Waiting For', 'evt-edit-fill'),
+      event_type: 'ticket.blockerCondition.changed',
+      change: { field: 'blockerCondition', after: 'PROJ-10 Done' },
+    })!
+    debouncer.enqueue(fillEdit)
+    await debouncer.flushAll()
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).toMatchObject({ method: 'setTendLabel', args: [issue.cardId, expect.any(String), 'missing-unblock-condition', false, 'Tin Star Tend'] })
+    issue.labels = []
+
+    // Clearing Unblocks When again still runs the label rule and wakes missing_unblock_condition.
+    issue.externalBlocker.unblocks_when = ''
+    const clearEdit = parseTendEvent({
+      ...makeStatusEvent('312', 'PROJ-312', 'In Progress', 'Waiting For', 'evt-edit-clear'),
+      event_type: 'ticket.blockerCondition.changed',
+      change: { field: 'blockerCondition', after: null },
+    })!
+    debouncer.enqueue(clearEdit)
+    await debouncer.flushAll()
+    expect(calls).toHaveLength(3)
+    expect(calls[2]).toMatchObject({ method: 'setTendLabel', args: [issue.cardId, expect.any(String), 'missing-unblock-condition', true, 'Tin Star Tend'] })
+    expect(wakes).toHaveLength(3)
+    expect(wakes[2]!.change.after.reason).toBe('missing_unblock_condition')
+
+    // Another duplicate status burst for Waiting For is still dropped as already_evaluated.
+    debouncer.enqueue(makeStatusEvent('312', 'PROJ-312', 'In Progress', 'Waiting For', 'evt-status-3'))
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(results.at(-1)?.dropped).toBe('already_evaluated')
+    expect(wakes).toHaveLength(3)
+    expect(calls).toHaveLength(3)
+    await debouncer.close()
   })
 })
 
