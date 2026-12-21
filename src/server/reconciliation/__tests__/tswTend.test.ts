@@ -153,6 +153,7 @@ function makeAdapter(
     async readTendComments(issueId) {
       return commentsMap.get(issueId) ?? []
     },
+    async writeDispatched() { return false },
     async setTendLabel(cardId, operationId, label, present, actor) {
       const issue = [...issues.values()].find(item => item.cardId === cardId)
       if (issue?.labels.includes(label) === present) return { outcome: 'saved', code: 'already-saved' }
@@ -1274,7 +1275,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
 })
 
 describe('JiraWork tend integration', () => {
-  function setup(resolveNames: string[] = []) {
+  function setup(resolveNames: string[] = [], labelResponseError?: number | Error) {
     const dir = mkdtempSync(join(tmpdir(), 'tsw-tend-jw-'))
     tempDirs.push(dir)
     mkdirSync(dir, { recursive: true })
@@ -1398,6 +1399,8 @@ describe('JiraWork tend integration', () => {
               if (typeof op.remove === 'string') labels = labels.filter((l: string) => l !== op.remove)
             }
             record.fields.labels = labels
+            if (labelResponseError instanceof Error) throw labelResponseError
+            if (labelResponseError) return jsonRes({}, labelResponseError)
           }
           return new Response(null, { status: 204 })
         }
@@ -1621,6 +1624,22 @@ describe('JiraWork tend integration', () => {
     expect(wakes.map(w => w.change.after)).toMatchObject([
       { key: 'PROJ-102', reason: 'ambiguous_dependent', detail: expect.stringContaining('Flag') },
     ])
+  })
+
+  it.each([408, 503, new Error('connection lost')])('confirms applied label changes after a lost PUT response (%s)', async failure => {
+    const { handler, db, requests, wakes } = setup([], failure)
+    const edit = { ...makeBurst(makeIssue({ issueId: '102', key: 'PROJ-102' }), null, 'Waiting For'), toStatus: null }
+    for (const present of [true, false]) {
+      db['102'].fields.customfield_11005 = present ? null : jiraText('Ready')
+      const event = { ...edit, lastEventId: present ? 'blank' : 'filled' }
+      await expect(handler.evaluateAndHandle(event)).rejects.toThrow()
+      expect(db['102'].fields.labels.includes('missing-unblock-condition')).toBe(present)
+      const replay = await handler.evaluateAndHandle(event)
+      expect(replay.actions.map(action => action.action)).toEqual(present ? ['add_label', 'emit_wake'] : ['remove_label'])
+      expect((await handler.evaluateAndHandle({ ...event, lastEventId: 'fresh-' + event.lastEventId })).actions).toEqual([])
+    }
+    expect(requests.filter(r => r === 'PUT issue/102')).toHaveLength(2)
+    expect(wakes.map(wake => wake.change.after.reason)).toEqual(['missing_unblock_condition'])
   })
 
   it('retries a failed label wake with the same ID without rewriting or waking for a fresh event', async () => {

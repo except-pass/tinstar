@@ -1686,7 +1686,8 @@ export class JiraWork extends JiraClient {
             const retryable = isWriteRejection(error) ? error.status === 429
               : verb !== 'tend-clear-wait' || decisionWriteNotApplied(error)
             if (retryable) {
-              await this.receipts.putJiraWork(key, verb, false)
+              const uncertainLabel = verb === 'tend-label' && !decisionWriteNotApplied(error)
+              await this.receipts.putJiraWork(key, verb, uncertainLabel, undefined, false, uncertainLabel ? 'unconfirmed-label' : undefined)
               pending = false
               sent = false
             }
@@ -3207,7 +3208,7 @@ export class JiraWork extends JiraClient {
       if (currentlyPresent === present) {
         return { outcome: 'saved' as const, code: attempt.dispatched ? 'confirmed' : 'already-saved', card_id: cardId, labels: currentLabels } as any
       }
-      if (attempt.dispatched) throw new JiraWorkUnconfirmed('Jira did not confirm the requested label state')
+      if (attempt.dispatched && attempt.destination !== 'unconfirmed-label') throw new JiraWorkUnconfirmed('Jira did not confirm the requested label state')
       await attempt.dispatch()
       await attempt.write(`issue/${id}`, 'PUT', {
         update: { labels: [present ? { add: label } : { remove: label }] },

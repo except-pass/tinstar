@@ -150,6 +150,7 @@ export interface TendJiraAdapter {
     options?: { flaggedField?: string; commentStatuses?: ReadonlySet<string> },
   ): Promise<TendIssue | null>
   readTendComments(issueId: string): Promise<(string | undefined)[]>
+  writeDispatched(actor: string, operationId: string): Promise<boolean>
   setTendLabel(
     cardId: string,
     operationId: string,
@@ -614,7 +615,8 @@ export class TswTendHandler {
     const label = config.missingUnblockLabel
     const hasLabel = issue.labels.includes(label)
     const shouldHaveLabel = issue.status === 'Waiting For' && !issue.externalBlocker.unblocks_when.trim()
-    if (hasLabel === shouldHaveLabel && (config.dryRun || !shouldHaveLabel)) return
+    const operationId = tendOperationId('label', issue.issueId, burst.lastEventId, shouldHaveLabel ? 'add' : 'remove')
+    if (hasLabel === shouldHaveLabel && (config.dryRun || !await jira.writeDispatched(TEND_ACTOR, operationId))) return
     const action = shouldHaveLabel ? 'add_label' : 'remove_label'
     const detail = shouldHaveLabel
       ? `Added ${label} (Unblocks When is blank)`
@@ -626,7 +628,7 @@ export class TswTendHandler {
     } else {
       const result = await jira.setTendLabel(
         issue.cardId,
-        tendOperationId('label', issue.issueId, burst.lastEventId, shouldHaveLabel ? 'add' : 'remove'),
+        operationId,
         label,
         shouldHaveLabel,
         TEND_ACTOR,
