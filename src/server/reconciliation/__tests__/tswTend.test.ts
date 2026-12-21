@@ -1390,6 +1390,51 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     await debouncer.close()
   })
 
+  it.each([
+    ['Ready for Review', 'review_needed'],
+    ['Waiting For', 'teammate_wait'],
+  ])('wakes once for a live return to %s before the return event arrives', async (status, reason) => {
+    const config = makeConfig()
+    const issue = makeIssue({
+      status,
+      externalBlocker: { type: 'Actor', target: config.teammates[0]!, unblocks_when: 'Approved' },
+    })
+    const { adapter } = makeAdapter(new Map([[issue.issueId, issue]]))
+    const wakes: TendWakeFact[] = []
+    const handler = new TswTendHandler({ jira: adapter, config, publishWake: async wake => { wakes.push(wake) } })
+
+    await handler.evaluateAndHandle(makeBurst(issue, 'Queued', status, 'entry'))
+    const returned = await handler.evaluateAndHandle(makeBurst(issue, status, 'In Progress', 'departure'))
+    const late = await handler.evaluateAndHandle(makeBurst(issue, 'In Progress', status, 'return'))
+
+    expect(returned.dropped).toBeNull()
+    expect(late.dropped).toBe('already_evaluated')
+    expect(wakes.map(wake => wake.change.after.reason)).toEqual([reason, reason])
+  })
+
+  it('removes the label added by a blocker edit during a brief wait', async () => {
+    const issue = makeIssue()
+    const config = makeConfig()
+    const { adapter, calls } = makeAdapter(new Map([[issue.issueId, issue]]))
+    const handler = new TswTendHandler({ jira: adapter, config, publishWake: async () => {} })
+    const debouncer = new TswTendDebouncer(config.debounceMs, async burst => {
+      await handler.evaluateAndHandle(burst)
+    })
+    await handler.evaluateAndHandle(makeBurst(issue, 'Queued', issue.status))
+    const departure = makeStatusEvent(issue.issueId, issue.key, issue.status, 'Waiting For')
+    issue.status = 'Waiting For'
+    debouncer.enqueue(departure)
+    const edited = await handler.evaluateAndHandle({ ...makeBurst(issue, null, issue.status, 'edit'), toStatus: null })
+    expect(edited.actions[0]?.action).toBe('add_label')
+    issue.labels = [config.missingUnblockLabel]
+    issue.status = 'In Progress'
+    debouncer.enqueue(makeStatusEvent(issue.issueId, issue.key, 'Waiting For', issue.status))
+    await debouncer.flushAll()
+    await debouncer.close()
+
+    expect(calls.filter(call => call.method === 'setTendLabel').map(call => call.args[3])).toEqual([true, false])
+  })
+
   it('keeps separate Unblocks When edits running the label rule while dropping duplicate status bursts', async () => {
     vi.useFakeTimers()
     const issue = makeIssue({

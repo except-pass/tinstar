@@ -811,7 +811,11 @@ export class TswTendHandler {
     }
 
     const effectiveTo = issue.status
-    if (burst.toStatus !== null && this.lastEvaluatedStatus.get(issue.issueId) === effectiveTo) {
+    const sameStatus = this.lastEvaluatedStatus.get(issue.issueId) === effectiveTo
+    const returnedToStart = burst.fromStatus === effectiveTo && burst.toStatus !== effectiveTo
+    if (burst.toStatus === null) {
+      if (!sameStatus) this.lastEvaluatedStatus.delete(issue.issueId)
+    } else if (sameStatus && !returnedToStart) {
       return {
         key: issue.key,
         fromStatus: burst.fromStatus,
@@ -877,7 +881,8 @@ export class TswTendHandler {
     }
 
     if (effectiveTo === 'Waiting For') {
-      if (burst.fromStatus !== 'Waiting For' && matchesConfiguredName(issue.externalBlocker.target, config.teammates)) {
+      if ((burst.fromStatus !== effectiveTo || burst.toStatus !== effectiveTo)
+        && matchesConfiguredName(issue.externalBlocker.target, config.teammates)) {
         const detail = `Entered Waiting For targeting teammate (${issue.externalBlocker.target.trim()})`
         await this.emitOrLogWake(
           this.buildWakeFact(issue, burst.fromStatus, effectiveTo, 'teammate_wait', detail, burst.lastEventId, burst.occurredAt),

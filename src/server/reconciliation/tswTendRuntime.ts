@@ -33,30 +33,31 @@ export function startTswTend(sources: Pick<ReconciliationSources, 'jiraWork' | '
   const warn = (message: string, detail?: Record<string, unknown>) => log.warn('tsw-tend', message, detail)
 
   const loop = async () => {
+    let js: ReturnType<typeof jetstream>
+    const handler = new TswTendHandler({
+      jira,
+      config: settings,
+      publishWake: async wake => {
+        await js.publish(wake.topic, Buffer.from(JSON.stringify(wake)), {
+          msgID: wake.event_id,
+          expect: { streamName: settings.stream },
+        })
+      },
+      log: info,
+    })
     let backoff = 1_000
     while (!signal.aborted) {
       let nc: Awaited<ReturnType<typeof connect>> | undefined
       let debouncer: TswTendDebouncer | undefined
       try {
         nc = await connectTendBroker(settings.server, seed)
-        const js = jetstream(nc, { timeout: 5_000, checkAPI: false })
+        js = jetstream(nc, { timeout: 5_000, checkAPI: false })
         const consumer = await js.consumers.get(settings.stream, settings.durable)
         const { config } = await consumer.info()
         const filters = config.filter_subjects ?? (config.filter_subject ? [config.filter_subject] : [])
         if (config.ack_policy !== 'explicit' || config.deliver_subject || !filters.includes(settings.filterSubject)) {
           throw new Error('Incompatible Jira tend durable consumer')
         }
-        const handler = new TswTendHandler({
-          jira,
-          config: settings,
-          publishWake: async wake => {
-            await js.publish(wake.topic, Buffer.from(JSON.stringify(wake)), {
-              msgID: wake.event_id,
-              expect: { streamName: settings.stream },
-            })
-          },
-          log: info,
-        })
         debouncer = new TswTendDebouncer(
           settings.debounceMs,
           async burst => {
