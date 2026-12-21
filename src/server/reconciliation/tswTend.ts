@@ -329,15 +329,15 @@ function expectedWaitSatisfied(unblocksWhen: string, triggerStatus: string): 'sa
 
 // Free-form descriptions without a distinct success condition need PM judgment.
 function hasInstructionsAndSuccessCriteria(text: string): boolean {
-  const [instructions, criteria] = text.split(/(?:^|[.!?\n])\s*(?:success\s+(?:criteria|condition|means)|acceptance criteria|verify)\b\s*:?\s*/i)
+  const [instructions, criteria] = text.split(/(?:^|(?<=[.!?\n]))\s*(?:success\s+(?:criteria|condition|means)|acceptance criteria|verify)\b[ \t]*:?/i)
   if (!instructions || !criteria || /\b(?:TBD|TODO|TBC)\b/i.test(text)) return false
   // Context before an explicit Instructions heading cannot supply the work.
-  const work = instructions.split(/(?:^|[.!?\n])\s*instructions\b\s*:?/i).at(-1)
+  const work = instructions.split(/(?:^|[.!?\n])\s*instructions\b[ \t]*:?/i).at(-1)
   return [work, criteria].every(section => {
     // A separate heading (including Context or Notes) starts unrelated content.
-    const [content] = (section ?? '').split(/(?:^|[.!?\n])\s*\p{L}[\p{L} \t-]*:/u, 1)
+    const [content] = (section ?? '').split(/(?:^|[.!?\n])\s*\p{L}[\p{L} \t-]*:|\n[ \t]*\p{L}[\p{L}\p{N} \t&/-]*\r?$/mu, 1)
     const words = content.match(/[\p{L}\p{N}]+/gu)?.join(' ')
-    if (!words || /^(?:none|missing|n a|not (?:yet|provided|defined|specified|available|applicable))\b/i.test(words)) return false
+    if (!words || /^(?:pending|none|missing|n a|not (?:yet|provided|defined|specified|available|applicable))\b/i.test(words)) return false
     return !/^(?:to be (?:determined|defined|decided|confirmed)|no (?:instructions|success criteria|acceptance criteria|criteria))\b/i.test(words)
   })
 }

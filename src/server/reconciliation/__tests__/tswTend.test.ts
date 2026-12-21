@@ -1478,6 +1478,9 @@ describe('JiraWork tend integration', () => {
     'Instructions: Run import. Success criteria: None yet.',
     'Context: The monthly import runs at midnight.\nSuccess criteria: All ten rows appear.',
     'Instructions: Run the import.\nSuccess criteria:\nNotes: Contact the PM.',
+    'Instructions: Run the import.\nSuccess criteria:\nNotes\nContact the PM.',
+    'Instructions: Run the import.\nSuccess criteria: Pending.',
+    'Instructions\nAdditional information\nContact the PM.\nSuccess criteria: Ten rows appear.',
     'Instructions: Run the import.\nSuccess criteria: To be determined.',
     'Instructions: Run the import.\nSuccess criteria: No success criteria supplied.',
   ])('defers incomplete work to PM before writing Jira: %s', async description => {
@@ -1495,6 +1498,7 @@ describe('JiraWork tend integration', () => {
 
   it.each([
     'Instructions: Run the import.\nSuccess criteria: All ten rows appear.',
+    'Instructions\nRun the import.\nSuccess criteria\nAll ten rows appear.\nNotes\nContact the PM.',
     'Run the import. Verify all ten rows appear.',
     'Run the import. Success means all ten rows appear.',
   ])('queues complete work: %s', async description => {
