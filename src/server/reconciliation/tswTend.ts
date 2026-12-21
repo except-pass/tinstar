@@ -334,8 +334,11 @@ function hasInstructionsAndSuccessCriteria(text: string): boolean {
   // Context before an explicit Instructions heading cannot supply the work.
   const work = instructions.split(/(?:^|[.!?\n])\s*instructions\b\s*:?/i).at(-1)
   return [work, criteria].every(section => {
-    const words = section?.match(/[\p{L}\p{N}]+/gu)?.join(' ')
-    return words && !/^(?:none|missing|n a|not (?:yet|provided|defined|specified|available|applicable))\b/i.test(words)
+    // A separate heading (including Context or Notes) starts unrelated content.
+    const [content] = (section ?? '').split(/(?:^|[.!?\n])\s*\p{L}[\p{L} \t-]*:/u, 1)
+    const words = content.match(/[\p{L}\p{N}]+/gu)?.join(' ')
+    if (!words || /^(?:none|missing|n a|not (?:yet|provided|defined|specified|available|applicable))\b/i.test(words)) return false
+    return !/^(?:to be (?:determined|defined|decided|confirmed)|no (?:instructions|success criteria|acceptance criteria|criteria))\b/i.test(words)
   })
 }
 

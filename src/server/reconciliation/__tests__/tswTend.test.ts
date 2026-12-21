@@ -1476,6 +1476,10 @@ describe('JiraWork tend integration', () => {
     'Instructions: Run import. Success criteria: [missing]',
     'Context: monthly import.\nInstructions:\nSuccess criteria: Ten rows appear.',
     'Instructions: Run import. Success criteria: None yet.',
+    'Context: The monthly import runs at midnight.\nSuccess criteria: All ten rows appear.',
+    'Instructions: Run the import.\nSuccess criteria:\nNotes: Contact the PM.',
+    'Instructions: Run the import.\nSuccess criteria: To be determined.',
+    'Instructions: Run the import.\nSuccess criteria: No success criteria supplied.',
   ])('defers incomplete work to PM before writing Jira: %s', async description => {
     const { db, handler, burst, requests, wakes } = setup()
     db['101'].fields.parent = null
@@ -1487,6 +1491,19 @@ describe('JiraWork tend integration', () => {
     expect(wakes.map(w => w.change.after)).toMatchObject([
       { key: 'PROJ-102', reason: 'ambiguous_dependent', detail: expect.stringContaining('instructions or success criteria') },
     ])
+  })
+
+  it.each([
+    'Instructions: Run the import.\nSuccess criteria: All ten rows appear.',
+    'Run the import. Verify all ten rows appear.',
+    'Run the import. Success means all ten rows appear.',
+  ])('queues complete work: %s', async description => {
+    const { db, handler, burst } = setup()
+    db['101'].fields.parent = null
+    db['102'].fields.description = jiraText(description)
+    await handler.evaluateAndHandle(burst)
+
+    expect(db['102'].fields.status.name).toBe('Queued')
   })
 
   it('defers restricted comments to PM without disclosing their contents', async () => {
