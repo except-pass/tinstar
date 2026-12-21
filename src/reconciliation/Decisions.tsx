@@ -324,7 +324,17 @@ export function DecisionCardContext({ id, showLink = true, readOnly = false }: {
 }
 function ExecutionWarnings({ warnings, onFocus, canFocus }: { warnings: import('../server/reconciliation/workflowViews').ExecutionWarning[] | undefined; onFocus: (id: string) => void; canFocus: (id: string) => boolean }) {
   if (!warnings?.length) return null
-  return <details><summary>Worker evidence</summary>{warnings.map(warning => <article key={warning.executionId ? `${warning.executionId}:${warning.title}` : warning.cardId}><button type="button" disabled={!warning.cardId || !canFocus(warning.cardId)} onClick={() => { if (warning.cardId) onFocus(warning.cardId) }}>{warning.title}</button>{' '}<strong>{warning.executionId ? 'Home backlog needs attention' : warning.state === 'unknown' ? 'Execution unknown' : 'No running linked worker observed'}</strong>{warning.reasons.map(reason => <p key={reason}>{decodeRequestText(reason)}</p>)}</article>)}</details>
+  const validation = warnings.filter(warning => warning.state === 'missing_unblock_condition')
+  const workers = warnings.filter(warning => warning.state !== 'missing_unblock_condition')
+  const renderWarning = (warning: typeof workers[number]) => <article key={warning.executionId ? `${warning.executionId}:${warning.title}` : warning.cardId}>
+    <button type="button" disabled={!warning.cardId || !canFocus(warning.cardId)} onClick={() => { if (warning.cardId) onFocus(warning.cardId) }}>{warning.title}</button>{' '}
+    <strong>{warning.state === 'missing_unblock_condition' ? 'Missing Unblocks When' : warning.executionId ? 'Home backlog needs attention' : warning.state === 'unknown' ? 'Execution unknown' : 'No running linked worker observed'}</strong>
+    {warning.reasons.map(reason => <p key={reason}>{decodeRequestText(reason)}</p>)}
+  </article>
+  return <>
+    {!!validation.length && <details><summary>Waiting For</summary>{validation.map(renderWarning)}</details>}
+    {!!workers.length && <details><summary>Worker evidence</summary>{workers.map(renderWarning)}</details>}
+  </>
 }
 
 /** Formal published choices use the same workflow operation as MCP. A saved

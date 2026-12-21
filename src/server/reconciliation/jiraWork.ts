@@ -3085,10 +3085,8 @@ export class JiraWork extends JiraClient {
       issueTypeName: typeof rawParent.fields?.issuetype?.name === 'string' ? rawParent.fields.issuetype.name as string : null,
       status: typeof rawParent.fields?.status?.name === 'string' ? rawParent.fields.status.name as string : null,
     } : null
-    const flaggedField = options.flaggedField
-    const flagged = flaggedField && Object.hasOwn(f, flaggedField)
-      ? Array.isArray(f[flaggedField]) && f[flaggedField].length > 0
-      : null
+    const rawFlag = options.flaggedField ? f[options.flaggedField] : undefined
+    const flagged = Array.isArray(rawFlag) ? rawFlag.length > 0 : rawFlag === null ? false : null
     const labels = Array.isArray(f.labels)
       ? f.labels.filter((label: unknown): label is string => typeof label === 'string')
       : []
@@ -3206,13 +3204,10 @@ export class JiraWork extends JiraClient {
       }
       const currentLabels = await readLabels()
       const currentlyPresent = currentLabels.includes(label)
-      if (attempt.dispatched) {
-        if (currentlyPresent !== present) throw new JiraWorkUnconfirmed('Jira did not confirm the requested label state')
-        return { outcome: 'saved' as const, code: 'already-saved' as const, card_id: cardId, labels: currentLabels } as any
-      }
       if (currentlyPresent === present) {
-        return { outcome: 'saved' as const, code: 'already-saved' as const, card_id: cardId, labels: currentLabels } as any
+        return { outcome: 'saved' as const, code: attempt.dispatched ? 'confirmed' : 'already-saved', card_id: cardId, labels: currentLabels } as any
       }
+      if (attempt.dispatched) throw new JiraWorkUnconfirmed('Jira did not confirm the requested label state')
       await attempt.dispatch()
       await attempt.write(`issue/${id}`, 'PUT', {
         update: { labels: [present ? { add: label } : { remove: label }] },

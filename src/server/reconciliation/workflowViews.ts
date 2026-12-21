@@ -6,7 +6,7 @@ import { declaredLinks } from './scene'
 import { lifecycleDetector } from './workerLifecycle'
 
 export interface ExecutionWarning {
-  cardId: string | null; title: string; state: 'no-running-worker' | 'unknown'; reasons: string[]
+  cardId: string | null; title: string; state: 'no-running-worker' | 'unknown' | 'missing_unblock_condition'; reasons: string[]
   executionId?: string
   sources: Array<{ home: string; observedAt: string | null; expiresAt: string | null; status: string }>
 }
@@ -31,7 +31,7 @@ export function executionWarnings(
     return [{
       cardId: card.id,
       title: String(card.source.properties.Name?.value ?? card.id),
-      state: 'unknown' as const,
+      state: 'missing_unblock_condition' as const,
       reasons: [`Waiting For card is missing Unblocks When (label: ${missingUnblockLabel})`],
       sources: [],
     }]

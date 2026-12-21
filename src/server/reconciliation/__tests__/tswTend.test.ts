@@ -154,6 +154,8 @@ function makeAdapter(
       return commentsMap.get(issueId) ?? []
     },
     async setTendLabel(cardId, operationId, label, present, actor) {
+      const issue = [...issues.values()].find(item => item.cardId === cardId)
+      if (issue?.labels.includes(label) === present) return { outcome: 'saved', code: 'already-saved' }
       calls.push({ method: 'setTendLabel', args: [cardId, operationId, label, present, actor] })
       return { outcome: 'saved' }
     },
@@ -1609,6 +1611,32 @@ describe('JiraWork tend integration', () => {
     expect((await handler.evaluateAndHandle({ ...edit, issueId: '404' })).dropped).toBe('non_project')
   })
 
+  it.each([undefined, 'malformed'])('leaves wait fields intact when Flag is unreadable (%s)', async value => {
+    const { db, handler, burst, wakes, requests } = setup()
+    db['101'].fields.parent = null
+    if (value === undefined) delete db['102'].fields[flaggedField]
+    else db['102'].fields[flaggedField] = value
+    await handler.evaluateAndHandle(burst)
+    expect(requests.some(r => r.startsWith('PUT ') || r.startsWith('POST issue/102'))).toBe(false)
+    expect(wakes.map(w => w.change.after)).toMatchObject([
+      { key: 'PROJ-102', reason: 'ambiguous_dependent', detail: expect.stringContaining('Flag') },
+    ])
+  })
+
+  it('retries a failed label wake with the same ID without rewriting or waking for a fresh event', async () => {
+    const { jiraWork, db, requests } = setup()
+    db['102'].fields.customfield_11005 = null
+    const publishWake = vi.fn<(wake: TendWakeFact) => Promise<void>>().mockResolvedValue(undefined).mockRejectedValueOnce(new Error('publish failed'))
+    const handler = new TswTendHandler({ jira: jiraWork, config: makeConfig({ dryRun: false }), publishWake })
+    const edit = { ...makeBurst(makeIssue({ issueId: '102', key: 'PROJ-102' }), null, 'Waiting For'), toStatus: null }
+    await expect(handler.evaluateAndHandle(edit)).rejects.toThrow('publish failed')
+    await handler.evaluateAndHandle(edit)
+    await handler.evaluateAndHandle({ ...edit, lastEventId: 'fresh' })
+    expect(requests.filter(r => r.startsWith('PUT issue/102'))).toHaveLength(1)
+    expect(publishWake).toHaveBeenCalledTimes(2)
+    expect(publishWake.mock.calls[1]![0].event_id).toBe(publishWake.mock.calls[0]![0].event_id)
+  })
+
   it('keeps a flagged dependent held in JiraWork integration even after Unblocks When is filled, and never writes Flag', async () => {
     const { db, handler, burst, wakes, requests } = setup()
     db['101'].fields.parent = null
@@ -1838,7 +1866,7 @@ describe('JiraWork tend integration', () => {
       {
         cardId: `jira:example.atlassian.net:${projectId}:102`,
         title: 'Waiting card without unblock condition',
-        state: 'unknown',
+        state: 'missing_unblock_condition',
         reasons: ['Waiting For card is missing Unblocks When (label: missing-unblock-condition)'],
         sources: [],
       },

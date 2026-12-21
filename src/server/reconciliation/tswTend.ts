@@ -614,7 +614,7 @@ export class TswTendHandler {
     const label = config.missingUnblockLabel
     const hasLabel = issue.labels.includes(label)
     const shouldHaveLabel = issue.status === 'Waiting For' && !issue.externalBlocker.unblocks_when.trim()
-    if (hasLabel === shouldHaveLabel) return
+    if (hasLabel === shouldHaveLabel && (config.dryRun || !shouldHaveLabel)) return
     const action = shouldHaveLabel ? 'add_label' : 'remove_label'
     const detail = shouldHaveLabel
       ? `Added ${label} (Unblocks When is blank)`
@@ -631,7 +631,7 @@ export class TswTendHandler {
         shouldHaveLabel,
         TEND_ACTOR,
       )
-      if (!this.confirmedWrite(result, issue.key, action)) return
+      if (!this.confirmedWrite(result, issue.key, action) || result.code === 'already-saved') return
     }
     actions.push({ action, key: issue.key, dryRun: config.dryRun, detail })
     if (shouldHaveLabel) {
@@ -721,6 +721,10 @@ export class TswTendHandler {
       const syncHold = evaluateDependentHold(candidate, issue, effectiveTo, config, compiledPhrases, jira.epicIssueTypeId)
       if (syncHold) {
         await wakeDependent('held_dependent', syncHold)
+        continue
+      }
+      if (config.fields.flagged && candidate.flagged === null) {
+        await wakeDependent('ambiguous_dependent', 'Cannot read the Jira Flag field to check for a hold')
         continue
       }
       if (compiledPhrases.length > 0) {

@@ -220,7 +220,7 @@ it('surfaces labelled Waiting For cards in operationalExceptions with cardId and
   expect(found).toHaveLength(1)
   expect(found[0]).toMatchObject({
     cardId: waitingCard.id,
-    state: 'unknown',
+    state: 'missing_unblock_condition',
     reasons: [expect.stringContaining('missing-unblock-condition')],
     sources: [],
   })
