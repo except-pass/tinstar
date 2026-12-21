@@ -14,7 +14,7 @@ import { loadReconciliationConfig, type JiraWorkConfig } from '../config'
 import { ReconciliationSources, handleReconciliationRequest } from '..'
 import { installToken, ReconciliationMcp } from '../mcp'
 import { buildQueue } from '../queue'
-import { jiraTransitions, jiraVerbs } from '../jiraWorkRules'
+import { formatJiraDecisions, jiraTransitions, jiraVerbs, readJiraDecisions } from '../jiraWorkRules'
 import { JiraWork } from '../jiraWork'
 import { NotionApi } from '../notionApi'
 import { followOnProperty } from '../jiraFollowOn'
@@ -5191,6 +5191,92 @@ it('parses Decision Questions lines with leading zero-width format characters an
     message: expect.stringContaining('Invalid Decision Questions line in D1: "  Invalid: Not a field line"'),
   })
   expect(invalid.message).toContain('Expected "Option: ...", "Recommendation: ...", or "Answer: ..." at column 0 or indented 2 spaces, or a 4-space indented continuation line.')
+})
+
+it('preserves blank and zero-width-only paragraph break lines inside Decision Questions and round-trips cleanly', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const { card: { id: card_id } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-paragraph-breaks', name: 'Decision paragraph breaks', owner: 'Avery', description: 'Check paragraphs.',
+  })
+  const issue = f.issues.get('60001')!
+  const storedWithParagraphs = [
+    'D1 [Open]: Confirm first step?',
+    '  Option: Keep current schedule',
+    '\u200C',
+    '    Applies to stage one.',
+    '  Recommendation: Keep current schedule',
+    '  ',
+    '    No migration needed.',
+    '',
+    'D2 [Answered]: Choose rollout scope?',
+    '    First paragraph of question.',
+    '\u200C',
+    '    Second paragraph of question.',
+    '',
+    '    Third paragraph of question.',
+    '  Option: (A) Gradual rollout',
+    '  Option: (B) Single cutover',
+    '  Answer: (A) Gradual rollout',
+    '\u200C',
+    '    Start with group one.',
+    '  ',
+    '    Expand after verification.',
+  ].join('\n')
+  issue.fields[config.fields.decisions] = jiraText(storedWithParagraphs)
+
+  const edited = await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'add-after-paragraph-breaks',
+    add_questions: [{ id: 'D3', question: 'Follow-up check?\n\nVerify logs after rollout.', options: ['A: Proceed', 'B: Hold'] }],
+  })
+  const expectedD1 = {
+    id: 'D1',
+    question: 'Confirm first step?',
+    options: ['Keep current schedule\n\nApplies to stage one.'],
+    recommendation: 'Keep current schedule\n\nNo migration needed.',
+  }
+  const expectedD2 = {
+    id: 'D2',
+    question: 'Choose rollout scope?\nFirst paragraph of question.\n\nSecond paragraph of question.\n\nThird paragraph of question.',
+    options: ['(A) Gradual rollout', '(B) Single cutover'],
+    answer: '(A) Gradual rollout\n\nStart with group one.\n\nExpand after verification.',
+  }
+  const expectedD3 = {
+    id: 'D3',
+    question: 'Follow-up check?\n\nVerify logs after rollout.',
+    options: ['A: Proceed', 'B: Hold'],
+  }
+  expect(edited).toMatchObject({
+    outcome: 'saved',
+    card: { decision_questions: [expectedD1, expectedD2, expectedD3] },
+  })
+
+  const written = adfText(issue.fields[config.fields.decisions])
+  expect(written).not.toMatch(/[\u200B\u200C\u200D\u2060\uFEFF]/)
+  expect(await call('get_work', { card_id })).toMatchObject({
+    outcome: 'available',
+    card: { decision_questions: [expectedD1, expectedD2, expectedD3] },
+  })
+
+  const formatted = formatJiraDecisions(edited.card.decision_questions)
+  expect(formatted).not.toMatch(/[\u200B\u200C\u200D\u2060\uFEFF]/)
+  expect(readJiraDecisions(formatted)).toEqual([expectedD1, expectedD2, expectedD3])
+
+  issue.fields[config.fields.decisions] = jiraText([
+    'D1 [Answered]: Choose rollout scope?',
+    '    First paragraph.',
+    '\u200C',
+    'Unindented invalid continuation.',
+    '  Answer: Proceed',
+  ].join('\n'))
+  const invalid = await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'add-after-invalid-paragraph-line',
+    add_questions: [{ id: 'D2', question: 'Follow-up?' }],
+  })
+  expect(invalid).toMatchObject({
+    outcome: 'not-saved',
+    message: expect.stringContaining('Invalid Decision Questions line in D1: "Unindented invalid continuation."'),
+  })
 })
 
 it('attaches a native First Mate worker on In Progress and Decision without false partial readback', async () => {
