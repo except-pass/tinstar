@@ -331,7 +331,9 @@ function expectedWaitSatisfied(unblocksWhen: string, triggerStatus: string): 'sa
 function hasInstructionsAndSuccessCriteria(text: string): boolean {
   const [instructions, criteria] = text.split(/(?:^|[.!?\n])\s*(?:success\s+(?:criteria|condition|means)|acceptance criteria|verify)\b\s*:?\s*/i)
   if (!instructions || !criteria || /\b(?:TBD|TODO|TBC)\b/i.test(text)) return false
-  return /[\p{L}\p{N}]/u.test(instructions.replace(/^\s*instructions\s*:/i, '')) && /[\p{L}\p{N}]/u.test(criteria)
+  return [instructions.replace(/^\s*instructions\b\s*:?/i, ''), criteria].every(section =>
+    /[\p{L}\p{N}]/u.test(section) && !/^\s*(?:none|missing|n\/a)[.!?\s]*$/i.test(section),
+  )
 }
 
 export function classifyDependentMatch(

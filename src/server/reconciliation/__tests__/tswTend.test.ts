@@ -1467,6 +1467,10 @@ describe('JiraWork tend integration', () => {
     'Success criteria: ten rows appear.',
     'Instructions: Investigate the import. Success criteria: TBD',
     'Instructions: TBD. Success criteria: All ten rows appear.',
+    'Instructions: Run import. Success criteria: missing',
+    'Instructions: None. Success criteria: Ten rows appear.',
+    'Instructions: Run import. Success criteria: N/A',
+    'Instructions\nSuccess criteria: Ten rows appear.',
   ])('defers incomplete work to PM before writing Jira: %s', async description => {
     const { db, handler, burst, requests, wakes } = setup()
     db['101'].fields.parent = null
