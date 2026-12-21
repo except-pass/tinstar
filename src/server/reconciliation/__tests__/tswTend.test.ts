@@ -794,7 +794,6 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
   it.each([
     ['description', { description: 'Please PARK this until next sprint.' }],
     ['Unblocks When', { externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done (not today)' } }],
-    ['Waiting For target', { externalBlocker: { type: 'Event', target: 'PROJ-10 defer-later', unblocks_when: 'PROJ-10 Done' } }],
     ['comment', {}],
   ])('holds satisfied dependents matching holdPhrases in %s and only reads comments when otherwise satisfied', async (source, overrides) => {
     const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done' })
@@ -821,7 +820,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
       jira: adapter,
-      config: makeConfig({ holdPhrases: ['park', 'not today', 'defer-later'] }),
+      config: makeConfig({ holdPhrases: ['park', 'not today'] }),
       publishWake: async wake => { wakes.push(wake) },
     })
     await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
@@ -842,14 +841,15 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
   })
 
   it('resolves an unheld satisfied dependent even when holdOwners, holdPhrases, closed Relates links, and partial-word matches are present', async () => {
-    const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done' })
+    const prUrl = 'https://github.com/org/design-system/pull/77'
+    const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done', prUrls: [prUrl] })
     const unheld = makeIssue({
       issueId: '11',
       key: 'PROJ-11',
       status: 'Waiting For',
       owner: 'team-alpha',
       description: 'Update parking signage after PROJ-10 finishes.',
-      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done' },
+      externalBlocker: { type: 'Event', target: prUrl, unblocks_when: 'PROJ-10 Done' },
       externalPresent: true,
       links: [{ id: '6005', type_id: '10001', type: 'Relates', label: 'relates to', direction: 'outward', target_key: 'PROJ-90', target_id: '90', target_status: 'Done' }],
     })

@@ -473,7 +473,6 @@ function evaluateDependentHold(
   const textFields: Array<{ source: string; text: string }> = [
     { source: 'description', text: candidate.description },
     { source: 'Unblocks When', text: candidate.externalBlocker.unblocks_when },
-    { source: 'Waiting For target', text: candidate.externalBlocker.target },
   ]
   for (const { source, text } of textFields) {
     const phrase = matchHoldPhrase(text, compiledPhrases)
