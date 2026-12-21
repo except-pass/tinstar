@@ -171,7 +171,7 @@ const header = new RegExp(`^(D[1-9]\\d*) \\[(Open|${answeredState})\\]: (.*)$`)
 const decisionBlankLine = /[ \t]{0,3}\r?/.source
 const decisionBlockSplit = new RegExp(`\\n(?:${decisionBlankLine}\\n)*(?=D[1-9]\\d* \\[(?:Open|${answeredState})\\]:)`)
 const decisionFormatChar = /[\u200B\u200C\u200D\u2060\uFEFF]/.source
-const decisionFormatChars = new RegExp(decisionFormatChar, 'g')
+export const decisionFormatChars = new RegExp(decisionFormatChar, 'g')
 export const leadingDecisionFormatChars = new RegExp(`^${decisionFormatChar}+`, 'gm')
 export const decisionHeadingPattern = new RegExp(`^${decisionFormatChar}*(D[1-9]\\d*) \\[(?:Open|${answeredState})\\]: `, 'gm')
 export const decisionTrailingBlankLines = new RegExp(`(?:\\n${decisionFormatChar}*${decisionBlankLine})+$`)

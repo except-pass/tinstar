@@ -5082,21 +5082,21 @@ it('cleans zero-width prefixes while preserving Jira decision links, cards and c
   const line = (text: string) => ({ type: 'text', text })
   const link = { ...line('  Option: East'), marks: [{ type: 'link', attrs: { href: 'https://example.test/east' } }] }
   const card = { type: 'blockCard', attrs: { url: 'https://example.test/details' } }
-  const code = { type: 'codeBlock', attrs: { language: 'text' }, content: [line('\u200CD2 [Answered]: Why?\n\u2060  Answer: Keep it.')] }
+  const code = { type: 'codeBlock', attrs: { language: 'text' }, content: [line('\u200CD2 [Answered]: Why?\n\n    Details.\n\u2060  Answer: Keep it.')] }
   issue.fields[config.fields.decisions] = { type: 'doc', version: 1, content: [
     { type: 'paragraph', content: [line('\u200BD1 [Open]: Where?'), { type: 'hardBreak' },
-      line('\u200C'), { ...link, text: '\u200D' + link.text }] },
+      { type: 'hardBreak' }, line('\u200C'), { ...link, text: '\u200D' + link.text }] },
     card, ...jiraText('\uFEFF').content, code,
   ] }
   expect(await call('update_work', { kind: 'jira_edit', card_id: created.card.id, operation_id: 'edit',
     answers: [{ id: 'D1', answer: 'East' }], add_questions: [{ id: 'D3', question: 'When?' }],
   })).toMatchObject({ outcome: 'saved' })
   const [first, ...rest] = issue.fields[config.fields.decisions].content
-  expect(adfText(first)).toBe('D1 [Answered]: Where?\n  Option: East')
+  expect(adfText(first)).toBe('D1 [Answered]: Where?\n    \n  Option: East')
   expect(first.content).toContainEqual(link)
   expect(rest).toEqual([
     card, ...jiraText('  Answer: East\n').content,
-    { ...code, content: [line('D2 [Answered]: Why?\n  Answer: Keep it.')] },
+    { ...code, content: [line('D2 [Answered]: Why?\n    \n    Details.\n  Answer: Keep it.')] },
     ...jiraText('\nD3 [Open]: When?').content,
   ])
 })
@@ -5203,7 +5203,7 @@ it('preserves blank and zero-width-only paragraph break lines inside Decision Qu
   const storedWithParagraphs = [
     'D1 [Open]: Confirm first step?',
     '  Option: Keep current schedule',
-    '\u200C',
+    ' \u200C',
     '    Applies to stage one.',
     '  Recommendation: Keep current schedule',
     '  ',
@@ -5220,7 +5220,7 @@ it('preserves blank and zero-width-only paragraph break lines inside Decision Qu
     '  Answer: (A) Gradual rollout',
     '\u200C',
     '    Start with group one.',
-    '  ',
+    '    \u200C ',
     '    Expand after verification.',
   ].join('\n')
   issue.fields[config.fields.decisions] = jiraText(storedWithParagraphs)
@@ -5252,6 +5252,8 @@ it('preserves blank and zero-width-only paragraph break lines inside Decision Qu
   })
 
   const written = adfText(issue.fields[config.fields.decisions])
+  expect(written).toBe(formatJiraDecisions([expectedD1, expectedD2, expectedD3]))
+  expect(readJiraDecisions(written)).toEqual([expectedD1, expectedD2, expectedD3])
   expect(written).not.toMatch(/[\u200B\u200C\u200D\u2060\uFEFF]/)
   expect(await call('get_work', { card_id })).toMatchObject({
     outcome: 'available',
