@@ -347,7 +347,7 @@ before moving the card to Done.
 
 ## Deterministic Jira tend filter and handler
 
-With [Jira work mode](#private-server-configuration) enabled, add `reconciliation.tswTend` alongside `reconciliation.jira` on the standalone server. Replace the example project key, field and transition IDs, names and exclusions with the board's values. Populate `neverQueue` with issue keys or numeric issue IDs before enabling live writes. It defaults to an empty list.
+With [Jira work mode](#private-server-configuration) enabled, add `reconciliation.tswTend` alongside `reconciliation.jira` on the standalone server. Replace the example project key, field and transition IDs, names and exclusions with the board's values. Populate `neverQueue` with issue keys or numeric issue IDs, `holdOwners` with owner names whose cards should not auto-queue, and `holdPhrases` with case-insensitive word-boundary hold phrases before enabling live writes. All three default to empty lists.
 
 ```json
 {
@@ -371,7 +371,9 @@ With [Jira work mode](#private-server-configuration) enabled, add `reconciliatio
       },
       "teammates": ["teammate-a", "teammate-b"],
       "ownerReviewers": ["Owner Name"],
-      "neverQueue": ["PROJ-999"]
+      "neverQueue": ["PROJ-999"],
+      "holdOwners": ["Hold Owner"],
+      "holdPhrases": ["park", "not today"]
     }
   }
 }
@@ -383,7 +385,7 @@ Tend groups `ticket.status.changed` events by issue until the debounce window pa
 
 - **Waiting For** uses `fields.flagged` to set the yellow flag when Unblocks When is blank and clear it when filled. Omit the field to disable flag writes.
 - **Done or Canceled** closes an open parent Epic with a summary comment when all its children are Done or Canceled.
-- **Done, Canceled, Ready for Review, Verify in Prod and Waiting for Prod Release** trigger a search for Waiting For cards referencing the issue or its pull requests. Tend skips `neverQueue` cards and leaves structured waits to WorkWaits. A native blocker must reach Done. Cancellation or an ambiguous match calls for PM judgment. For a satisfied wait, tend checks that Resolve Wait to Queued is available before clearing fields. If the transition is unavailable, clearing is unconfirmed or the transition fails after clearing, a `resolve_failed` wake carries the original wait fields, flag when known, triggering key and error.
+- **Done, Canceled, Ready for Review, Verify in Prod and Waiting for Prod Release** trigger a search for Waiting For cards referencing the issue or its pull requests. Tend leaves structured waits to WorkWaits. A native blocker must reach Done. Cancellation or an ambiguous match calls for PM judgment. Held satisfied dependents—`neverQueue` cards, cards owned by `holdOwners`, Event waits with no check-in (`duedate` and `fields.nextCheckInAt` both blank), Epics, cards with an open `Relates` link (not Done or Canceled), or cards whose description, Unblocks When, Waiting For target or comments match `holdPhrases`—receive no Jira write and emit a `held_dependent` wake with the hold detail. For an unheld satisfied wait, tend checks that Resolve Wait to Queued is available before clearing fields. If the transition is unavailable, clearing is unconfirmed or the transition fails after clearing, a `resolve_failed` wake carries the original wait fields, flag when known, triggering key and error.
 
 Tend also requests PM review for Ready for Review cards with no assignee or an assignee in `ownerReviewers`. It requests teammate messaging when a configured teammate owns a Queued card or is the target on entry to Waiting For. Routine In Progress, Decision and To Do changes produce no wake.
 
