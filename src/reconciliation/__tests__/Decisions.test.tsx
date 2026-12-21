@@ -832,3 +832,20 @@ it('shows both lifecycle exceptions for a cardless worker without offering an in
   expect(screen.getByText(/close it in its home backlog/)).toBeVisible()
   expect(screen.getAllByText('Home backlog needs attention')).toHaveLength(2)
 })
+
+it('shows missing Unblocks When separately from worker evidence', () => {
+  const queue = fixtureQueue()
+  queue.operationalExceptions = [
+    { cardId: fixtureId(1), title: 'Waiting card', state: 'missing_unblock_condition', reasons: [], sources: [] },
+    { cardId: fixtureId(2), title: 'Worker card', state: 'unknown', reasons: [], sources: [] },
+  ]
+  workspace.value.queue = queue
+  render(<Decisions />)
+  fireEvent.click(screen.getByText('Some sources need verification'))
+  fireEvent.click(screen.getByText('Technical diagnostics'))
+  const waiting = screen.getByText('Waiting For', { selector: 'summary' })
+  fireEvent.click(waiting)
+  expect(screen.getByText('Missing Unblocks When')).toBeVisible()
+  expect(screen.getByText('Waiting card').closest('details')).toBe(waiting.closest('details'))
+  expect(screen.getByText('Execution unknown').closest('details')).toBe(screen.getByText('Worker evidence').closest('details'))
+})

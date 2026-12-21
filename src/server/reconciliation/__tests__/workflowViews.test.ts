@@ -205,3 +205,33 @@ it('projects typed publications only onto their exact open source, preserving ge
   projected = needsWill(base, scene, contexts, null, new Map())
   expect(projected[0]!.proposal).toBeUndefined()
 })
+
+it('surfaces labelled Waiting For cards in operationalExceptions with cardId and a plain reason', () => {
+  const scene = fixtureScene({ now })
+  const waitingCard = scene.cards[0]!
+  waitingCard.source.properties.Status = { id: 'status', type: 'status', value: 'Waiting For', hasMore: false }
+  waitingCard.source.properties.Labels = { id: 'labels', type: 'multi_select', value: ['other-label', 'missing-unblock-condition'], hasMore: false }
+  const cleanWaiting = scene.cards[1]!
+  cleanWaiting.source.properties.Status = { id: 'status', type: 'status', value: 'Waiting For', hasMore: false }
+  cleanWaiting.source.properties.Labels = { id: 'labels', type: 'multi_select', value: ['other-label'], hasMore: false }
+
+  const warnings = executionWarnings(scene, now)
+  const found = warnings.filter(warning => warning.cardId === waitingCard.id)
+  expect(found).toHaveLength(1)
+  expect(found[0]).toMatchObject({
+    cardId: waitingCard.id,
+    state: 'missing_unblock_condition',
+    reasons: [expect.stringContaining('missing-unblock-condition')],
+    sources: [],
+  })
+  expect(warnings.some(warning => warning.cardId === cleanWaiting.id)).toBe(false)
+
+  // Honours custom configured label name and ignores non-Waiting-For cards
+  const customWarnings = executionWarnings(scene, now, 'custom-unblock-label')
+  expect(customWarnings.some(warning => warning.cardId === waitingCard.id)).toBe(false)
+  cleanWaiting.source.properties.Labels = { id: 'labels', type: 'multi_select', value: ['custom-unblock-label'], hasMore: false }
+  expect(executionWarnings(scene, now, 'custom-unblock-label').find(w => w.cardId === cleanWaiting.id)).toMatchObject({
+    cardId: cleanWaiting.id,
+    reasons: [expect.stringContaining('custom-unblock-label')],
+  })
+})

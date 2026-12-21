@@ -395,7 +395,7 @@ export class ReconciliationSources {
     queue.counts = Object.fromEntries(['ready-now', 'needs-readiness-verification', 'future-or-conditional'].map(readiness => [readiness, queue.items.filter(item => item.readiness === readiness).length]))
     queue.warnings.push(warning)
     if (!authorized) queue.warnings.push('PR details require owner authorization')
-    queue.operationalExceptions = executionWarnings(scene)
+    queue.operationalExceptions = executionWarnings(scene, Date.now(), this.config.tswTend?.missingUnblockLabel)
     const ownerReady = entry.value?.ownerReady
     if (ownerReady) queue.ownerReady = {
       ...ownerReady, warnings: [...ownerReady.warnings, warning],
@@ -983,7 +983,7 @@ export class ReconciliationSources {
     const projected = new Map(queue.needsWill.map(item => [item.id, item]))
     queue.items = queue.items.map(item => projected.get(item.id) ?? item)
     queue.counts = Object.fromEntries(['ready-now', 'needs-readiness-verification', 'future-or-conditional'].map(readiness => [readiness, queue.items.filter(item => item.readiness === readiness).length]))
-    queue.operationalExceptions = executionWarnings(scene)
+    queue.operationalExceptions = executionWarnings(scene, Date.now(), this.config.tswTend?.missingUnblockLabel)
     if (pullRead) queue.pullCoverage = { repositories: pullRead.repositories, warnings: pullRead.warnings, associationsComplete: pullRead.associationsComplete }
     else if (!authorized) queue.warnings.push('PR details require owner authorization')
     else queue.warnings.push('PR state unverified: inventory unavailable; explicit asks are retained without a verified waiting-on-merge conclusion.')

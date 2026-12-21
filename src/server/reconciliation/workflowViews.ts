@@ -6,13 +6,17 @@ import { declaredLinks } from './scene'
 import { lifecycleDetector } from './workerLifecycle'
 
 export interface ExecutionWarning {
-  cardId: string | null; title: string; state: 'no-running-worker' | 'unknown'; reasons: string[]
+  cardId: string | null; title: string; state: 'no-running-worker' | 'unknown' | 'missing_unblock_condition'; reasons: string[]
   executionId?: string
   sources: Array<{ home: string; observedAt: string | null; expiresAt: string | null; status: string }>
 }
 /** Warnings only. Inspect the declared sources separately: a slow/unrelated
  * home cannot prove absence, or hide a known running worker elsewhere. */
-export function executionWarnings(scene: FloorScene, now = Date.now()): ExecutionWarning[] {
+export function executionWarnings(
+  scene: FloorScene,
+  now = Date.now(),
+  missingUnblockLabel = 'missing-unblock-condition',
+): ExecutionWarning[] {
   const lifecycle: ExecutionWarning[] = scene.findings.filter(finding => finding.workerLinkDetectors?.some(lifecycleDetector)).flatMap(finding => {
     const worker = scene.executions.find(worker => finding.executionIds.includes(worker.id))
     if (!worker) return []
@@ -20,7 +24,19 @@ export function executionWarnings(scene: FloorScene, now = Date.now()): Executio
       title: `${worker.identity.task_id}: ${finding.workerLinkDetectors!.includes('terminal-in-flight') ? 'Close home backlog' : 'Invalid spawn card'}`,
       state: 'unknown' as const, reasons: [finding.reason], sources: [{ home: worker.home, ...worker.observation }] }]
   })
-  return [...lifecycle, ...scene.cards.flatMap(card => {
+  const waitingUnblockWarnings: ExecutionWarning[] = scene.cards.flatMap(card => {
+    if (card.source.archived || card.source.in_trash || card.source.properties.Status?.value !== 'Waiting For') return []
+    const labels = card.source.properties.Labels?.value
+    if (!Array.isArray(labels) || !labels.includes(missingUnblockLabel)) return []
+    return [{
+      cardId: card.id,
+      title: String(card.source.properties.Name?.value ?? card.id),
+      state: 'missing_unblock_condition' as const,
+      reasons: [`Waiting For card is missing Unblocks When (label: ${missingUnblockLabel})`],
+      sources: [],
+    }]
+  })
+  return [...lifecycle, ...waitingUnblockWarnings, ...scene.cards.flatMap(card => {
     if (card.source.archived || card.source.in_trash || card.source.properties.Status?.value !== 'In Progress') return []
     const reasons: string[] = [], sources: ExecutionWarning['sources'] = []
     const conflicting = scene.findings.some(finding => finding.cardIds.includes(card.id) && finding.workerLinkDetectors?.some(detector => ['duplicate-primary', 'spawn-evidence', 'invalid-record'].includes(detector)))

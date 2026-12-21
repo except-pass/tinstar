@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readRelayConfig } from '../../../../event-publisher/jetstream.js'
 import { extractTendWakeWebhookFields, tendWakeEventType, tendWakeTopic } from '../../../../event-publisher/tendWake.js'
 import { loadReconciliationConfig, type JiraWorkConfig, type TswTendConfig } from '../config'
+import { ReconciliationSources } from '../index'
 import { JiraWork, type TendIssue } from '../jiraWork'
 import { jiraText } from '../jira'
 import {
@@ -44,9 +45,9 @@ function makeConfig(overrides: Partial<TswTendConfig> = {}): TswTendConfig {
     filterSubject: 'tinstar.fact.jira.ticket.>',
     projectKeys: [projectKey],
     debounceMs: 20_000,
+    missingUnblockLabel: 'missing-unblock-condition',
     fields: {
       flagged: flaggedField,
-      flaggedValue: 'Impediment',
     },
     transitions: {
       epicClose: { name: 'Close', id: '99', to: 'Done' },
@@ -85,6 +86,7 @@ function makeIssue(overrides: Partial<TendIssue> = {}): TendIssue {
     externalPresent: false,
     dueDate: '2026-12-25',
     nextCheckInAt: null,
+    labels: [],
     flagged: false,
     parent: null,
     links: [],
@@ -151,8 +153,11 @@ function makeAdapter(
     async readTendComments(issueId) {
       return commentsMap.get(issueId) ?? []
     },
-    async setTendFlag(cardId, operationId, flagged, field, value, actor) {
-      calls.push({ method: 'setTendFlag', args: [cardId, operationId, flagged, field, value, actor] })
+    async writeDispatched() { return false },
+    async setTendLabel(cardId, operationId, label, present, actor) {
+      const issue = [...issues.values()].find(item => item.cardId === cardId)
+      if (issue?.labels.includes(label) === present) return { outcome: 'saved', code: 'already-saved' }
+      calls.push({ method: 'setTendLabel', args: [cardId, operationId, label, present, actor] })
       return { outcome: 'saved' }
     },
     async epicChildren(epicKey) {
@@ -166,8 +171,8 @@ function makeAdapter(
       return [...issues.values()].filter(item => item.status === 'Waiting For')
     },
     async offersResolveWait() { return true },
-    async clearWaitAndFlagForTend(cardId, operationId, options, actor) {
-      calls.push({ method: 'clearWaitAndFlagForTend', args: [cardId, operationId, options, actor] })
+    async clearWaitForTend(cardId, operationId, options, actor) {
+      calls.push({ method: 'clearWaitForTend', args: [cardId, operationId, options, actor] })
       return { outcome: 'saved' }
     },
     async transition(input, actor, _before, _defer, _preflight, preferred) {
@@ -201,12 +206,41 @@ describe('tswTend config', () => {
       stream: 'TINSTAR_FACTS',
       durable: 'tsw-tend',
       debounceMs: 20_000,
+      missingUnblockLabel: 'missing-unblock-condition',
       projectKeys: ['PROJ'],
       teammates: ['teammate-a'],
       neverQueue: ['PROJ-999'],
       holdOwners: [],
       holdPhrases: [],
     })
+  })
+
+  it('loads custom missingUnblockLabel and rejects whitespace in label names', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tsw-tend-cfg-label-'))
+    tempDirs.push(dir)
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({
+      reconciliation: {
+        workWaits: { server: 'nats://127.0.0.1:4222', routes: [{ mate: 'alpha', home: '/srv/alpha' }] },
+        tswTend: {
+          projectKeys: ['PROJ'],
+          missingUnblockLabel: 'needs-unblock-text',
+        },
+      },
+    }))
+    expect(loadReconciliationConfig(dir).tswTend?.missingUnblockLabel).toBe('needs-unblock-text')
+
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({
+      reconciliation: {
+        workWaits: { server: 'nats://127.0.0.1:4222', routes: [{ mate: 'alpha', home: '/srv/alpha' }] },
+        tswTend: {
+          projectKeys: ['PROJ'],
+          missingUnblockLabel: 'invalid label',
+        },
+      },
+    }))
+    const bad = loadReconciliationConfig(dir)
+    expect(bad.tswTend).toBeUndefined()
+    expect(bad.warnings.some(w => w.includes('Invalid Jira tend settings'))).toBe(true)
   })
 
   it('loads holdOwners and holdPhrases when configured', () => {
@@ -305,7 +339,7 @@ describe('TswTendDebouncer and project filtering', () => {
     await debouncer.close()
   })
 
-  it('relays blocker edits and validates the live flag without disturbing the status timer', async () => {
+  it('relays blocker edits and validates the live label without disturbing the status timer', async () => {
     const config = await readRelayConfig('event-publisher/deploy/hulk-jira-relay.json')
     expect(config.eventTypes).toEqual(new Set(['ticket.status.changed', 'ticket.blockerCondition.changed']))
     vi.useFakeTimers()
@@ -326,22 +360,30 @@ describe('TswTendDebouncer and project filtering', () => {
     })!
     debouncer.enqueue(edit(null))
     await vi.advanceTimersByTimeAsync(100)
-    issue.flagged = true
+    expect(publishWake).toHaveBeenCalledTimes(1)
+    expect(publishWake.mock.calls[0]![0].change.after.reason).toBe('missing_unblock_condition')
+    issue.labels = ['missing-unblock-condition']
     issue.externalBlocker.unblocks_when = 'Ready'
     debouncer.enqueue(edit('Ready'))
     await vi.advanceTimersByTimeAsync(100)
-    expect(calls.map(call => call.args[2])).toEqual([true, false])
-    expect(publishWake).not.toHaveBeenCalled()
-    issue.flagged = false
+    expect(calls.map(call => [call.method, call.args[2], call.args[3]])).toEqual([
+      ['setTendLabel', 'missing-unblock-condition', true],
+      ['setTendLabel', 'missing-unblock-condition', false],
+    ])
+    expect(publishWake).toHaveBeenCalledTimes(1)
+    issue.labels = []
     await vi.advanceTimersByTimeAsync(800)
     expect(settled.filter(item => item.toStatus !== null)).toMatchObject([{ eventCount: 1, lastEventId: status.event_id }])
-    expect(publishWake).toHaveBeenCalledTimes(1)
+    expect(publishWake).toHaveBeenCalledTimes(2)
+    expect(publishWake.mock.calls[1]![0].change.after.reason).toBe('teammate_wait')
     const scan = vi.spyOn(adapter, 'waitingForTendCards')
     issue.status = 'Ready for Review'
+    issue.labels = ['missing-unblock-condition']
     debouncer.enqueue(edit('Later'))
     await debouncer.flushAll()
     expect(scan).not.toHaveBeenCalled()
-    expect(publishWake).toHaveBeenCalledTimes(1)
+    expect(calls.at(-1)).toMatchObject({ method: 'setTendLabel', args: [issue.cardId, expect.any(String), 'missing-unblock-condition', false, 'Tin Star Tend'] })
+    expect(publishWake).toHaveBeenCalledTimes(2)
     await debouncer.close()
   })
 
@@ -383,20 +425,34 @@ describe('TswTendDebouncer and project filtering', () => {
 })
 
 describe('TswTendHandler mechanical rules, drops, and wakes', () => {
-  it('Waiting For validation sets yellow Flag when Unblocks When is blank and clears when filled', async () => {
+  it('Waiting For validation adds label and wakes when Unblocks When is blank, removes label without waking when filled, and removes label on leaving Waiting For', async () => {
     const blankWait = makeIssue({
       status: 'Waiting For',
       flagged: false,
+      labels: ['keep-existing'],
       externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: '' },
     })
-    const filledFlagged = makeIssue({
+    const filledLabelled = makeIssue({
       issueId: '102',
       key: 'PROJ-102',
       status: 'Waiting For',
       flagged: true,
+      labels: ['keep-existing', 'missing-unblock-condition'],
       externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'Wait until PROJ-10 is Done.' },
     })
-    const { adapter, calls } = makeAdapter(new Map([[blankWait.issueId, blankWait], [filledFlagged.issueId, filledFlagged]]))
+    const leftWaiting = makeIssue({
+      issueId: '103',
+      key: 'PROJ-103',
+      status: 'In Progress',
+      flagged: true,
+      labels: ['keep-existing', 'missing-unblock-condition'],
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: '' },
+    })
+    const { adapter, calls } = makeAdapter(new Map([
+      [blankWait.issueId, blankWait],
+      [filledLabelled.issueId, filledLabelled],
+      [leftWaiting.issueId, leftWaiting],
+    ]))
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
       jira: adapter,
@@ -405,43 +461,76 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     })
 
     const res1 = await handler.evaluateAndHandle(makeBurst(blankWait, 'In Progress', 'Waiting For'))
-    expect(res1.actions).toContainEqual(expect.objectContaining({ action: 'set_flag', key: 'PROJ-101', dryRun: false }))
-    expect(calls[0]).toMatchObject({ method: 'setTendFlag', args: [blankWait.cardId, expect.any(String), true, flaggedField, 'Impediment', 'Tin Star Tend'] })
-    expect(wakes).toHaveLength(0)
+    expect(res1.dropped).toBeNull()
+    expect(res1.actions).toEqual([
+      expect.objectContaining({ action: 'add_label', key: 'PROJ-101', dryRun: false }),
+      expect.objectContaining({ action: 'emit_wake', key: 'PROJ-101', dryRun: false, detail: expect.stringContaining('missing_unblock_condition') }),
+    ])
+    expect(calls[0]).toMatchObject({ method: 'setTendLabel', args: [blankWait.cardId, expect.any(String), 'missing-unblock-condition', true, 'Tin Star Tend'] })
+    expect(wakes).toHaveLength(1)
+    expect(wakes[0]!.change.after).toMatchObject({
+      key: 'PROJ-101',
+      from_status: 'In Progress',
+      to_status: 'Waiting For',
+      reason: 'missing_unblock_condition',
+      detail: expect.stringContaining('missing-unblock-condition'),
+    })
 
-    const res2 = await handler.evaluateAndHandle(makeBurst(filledFlagged, 'In Progress', 'Waiting For'))
-    expect(res2.actions).toContainEqual(expect.objectContaining({ action: 'clear_flag', key: 'PROJ-102', dryRun: false }))
-    expect(calls[1]).toMatchObject({ method: 'setTendFlag', args: [filledFlagged.cardId, expect.any(String), false, flaggedField, 'Impediment', 'Tin Star Tend'] })
+    // Already-labelled card does not re-write or re-wake
+    blankWait.labels.push('missing-unblock-condition')
+    const res1b = await handler.evaluateAndHandle(makeBurst(blankWait, 'In Progress', 'Waiting For', 'evt-repeat'))
+    expect(res1b.actions).toEqual([])
+    expect(wakes).toHaveLength(1)
+
+    const res2 = await handler.evaluateAndHandle(makeBurst(filledLabelled, 'In Progress', 'Waiting For'))
+    expect(res2.actions).toEqual([expect.objectContaining({ action: 'remove_label', key: 'PROJ-102', dryRun: false })])
+    expect(calls[1]).toMatchObject({ method: 'setTendLabel', args: [filledLabelled.cardId, expect.any(String), 'missing-unblock-condition', false, 'Tin Star Tend'] })
+    expect(wakes).toHaveLength(1)
+
+    const res3 = await handler.evaluateAndHandle(makeBurst(leftWaiting, 'Waiting For', 'In Progress'))
+    expect(res3.dropped).toBe('routine_in_progress')
+    expect(res3.actions).toEqual([expect.objectContaining({ action: 'remove_label', key: 'PROJ-103', dryRun: false })])
+    expect(calls[2]).toMatchObject({ method: 'setTendLabel', args: [leftWaiting.cardId, expect.any(String), 'missing-unblock-condition', false, 'Tin Star Tend'] })
+    expect(wakes).toHaveLength(1)
+    expect(calls.every(c => c.method === 'setTendLabel')).toBe(true)
   })
 
-  it.each([false, true])('rejects unconfirmed flag changes from flagged=%s', async flagged => {
-    const issue = makeIssue({ status: 'Waiting For', flagged,
-      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: flagged ? 'Ready' : '' } })
+  it.each([false, true])('rejects unconfirmed label changes from labelled=%s', async labelled => {
+    const issue = makeIssue({ status: 'Waiting For', labels: labelled ? ['missing-unblock-condition'] : [],
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: labelled ? 'Ready' : '' } })
     const { adapter } = makeAdapter(new Map([[issue.issueId, issue]]))
-    adapter.setTendFlag = async () => ({ outcome: 'partially-saved', code: 'unconfirmed' })
+    adapter.setTendLabel = async () => ({ outcome: 'partially-saved', code: 'unconfirmed' })
     const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: vi.fn() })
     await expect(handler.evaluateAndHandle(makeBurst(issue, 'Queued', issue.status))).rejects.toThrow('unconfirmed')
   })
 
-  it.each([true, false])('continues to teammate wakes after a permanent flag rejection (flagged=%s)', async flagged => {
-    const issue = makeIssue({ status: 'Waiting For', flagged,
-      externalBlocker: { type: 'Actor', target: 'teammate-a', unblocks_when: flagged ? 'Ready' : '' } })
+  it.each([true, false])('continues to teammate wakes after a permanent label rejection (labelled=%s)', async labelled => {
+    const issue = makeIssue({ status: 'Waiting For', labels: labelled ? ['missing-unblock-condition'] : [],
+      externalBlocker: { type: 'Actor', target: 'teammate-a', unblocks_when: labelled ? 'Ready' : '' } })
     const { adapter } = makeAdapter(new Map([[issue.issueId, issue]]))
-    adapter.setTendFlag = async () => ({ outcome: 'not-saved', code: 'invalid-work', message: 'Rejected' })
+    adapter.setTendLabel = async () => ({ outcome: 'not-saved', code: 'invalid-work', message: 'Rejected' })
     const log = vi.fn()
     const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: vi.fn(), log })
     const result = await handler.evaluateAndHandle(makeBurst(issue, 'Queued', issue.status))
     expect(result.actions.map(action => action.action)).toEqual(['emit_wake'])
+    expect(result.wakes.map(w => w.change.after.reason)).toEqual(['teammate_wait'])
     expect(log).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ key: issue.key, detail: 'Rejected' }))
   })
 
-  it('Waiting For validation logs intended write without mutating in dry-run mode', async () => {
+  it('Waiting For validation logs both add and remove in dry-run mode without writing Jira or publishing wakes', async () => {
     const blankWait = makeIssue({
       status: 'Waiting For',
-      flagged: false,
+      labels: [],
       externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: '   ' },
     })
-    const { adapter, calls } = makeAdapter(new Map([[blankWait.issueId, blankWait]]))
+    const filledLabelled = makeIssue({
+      issueId: '102',
+      key: 'PROJ-102',
+      status: 'Waiting For',
+      labels: ['missing-unblock-condition'],
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done' },
+    })
+    const { adapter, calls } = makeAdapter(new Map([[blankWait.issueId, blankWait], [filledLabelled.issueId, filledLabelled]]))
     const wakes: TendWakeFact[] = []
     const logs: string[] = []
     const handler = new TswTendHandler({
@@ -450,11 +539,20 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       publishWake: async wake => { wakes.push(wake) },
       log: msg => { logs.push(msg) },
     })
-    const res = await handler.evaluateAndHandle(makeBurst(blankWait, 'In Progress', 'Waiting For'))
+    const resAdd = await handler.evaluateAndHandle(makeBurst(blankWait, 'In Progress', 'Waiting For'))
     expect(calls).toHaveLength(0)
     expect(wakes).toHaveLength(0)
-    expect(res.actions).toContainEqual(expect.objectContaining({ action: 'set_flag', key: 'PROJ-101', dryRun: true }))
-    expect(logs.some(line => line.includes('dry-run'))).toBe(true)
+    expect(resAdd.actions).toEqual([
+      expect.objectContaining({ action: 'add_label', key: 'PROJ-101', dryRun: true }),
+      expect.objectContaining({ action: 'emit_wake', key: 'PROJ-101', dryRun: true, detail: expect.stringContaining('missing_unblock_condition') }),
+    ])
+    expect(logs.some(line => line.includes('dry-run: would add validation label'))).toBe(true)
+
+    const resRemove = await handler.evaluateAndHandle(makeBurst(filledLabelled, 'In Progress', 'Waiting For'))
+    expect(calls).toHaveLength(0)
+    expect(wakes).toHaveLength(0)
+    expect(resRemove.actions).toEqual([expect.objectContaining({ action: 'remove_label', key: 'PROJ-102', dryRun: true })])
+    expect(logs.some(line => line.includes('dry-run: would remove validation label'))).toBe(true)
   })
 
   it('closes parent Epic with Close transition and summary comment only when all children are Done or Canceled', async () => {
@@ -560,7 +658,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       issueId: '11',
       key: 'PROJ-11',
       status: 'Waiting For',
-      flagged: true,
+      flagged: false,
       externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'Unblocks when PROJ-10 is Done.' },
       externalPresent: true,
     })
@@ -609,8 +707,8 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     // Never queued PROJ-999 and never called Accept Final
     expect(calls.some(c => JSON.stringify(c.args).includes('PROJ-999') || JSON.stringify(c.args).includes(':999'))).toBe(false)
     expect(calls.some(c => JSON.stringify(c.args).includes('Accept Final'))).toBe(false)
-    // Cleared external blocker/flag before Resolve Wait on PROJ-11 and PROJ-12
-    expect(calls.filter(c => c.method === 'clearWaitAndFlagForTend')).toHaveLength(2)
+    // Cleared external blocker before Resolve Wait on PROJ-11 and PROJ-12
+    expect(calls.filter(c => c.method === 'clearWaitForTend')).toHaveLength(2)
     expect(calls.filter(c => c.method === 'transition')).toHaveLength(3)
     // Woke PM Bot for never-Queue PROJ-999 and ambiguous PROJ-14
     expect(wakes).toHaveLength(2)
@@ -618,6 +716,37 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       { key: 'PROJ-999', related_key: 'PROJ-10', reason: 'held_dependent', detail: 'never-Queue' },
       { key: 'PROJ-14', related_key: 'PROJ-10', reason: 'ambiguous_dependent' },
     ])
+  })
+
+  it('holds flagged satisfied dependents even with filled Unblocks When, emitting one held_dependent wake naming Flag and writing nothing', async () => {
+    const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done' })
+    const flaggedWait = makeIssue({
+      issueId: '11',
+      key: 'PROJ-11',
+      status: 'Waiting For',
+      flagged: true,
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done' },
+      externalPresent: true,
+    })
+    const { adapter, calls } = makeAdapter(new Map([trigger, flaggedWait].map(i => [i.issueId, i])))
+    const readComments = vi.spyOn(adapter, 'readTendComments')
+    const wakes: TendWakeFact[] = []
+    const handler = new TswTendHandler({
+      jira: adapter,
+      config: makeConfig({ holdPhrases: ['park'] }),
+      publishWake: async wake => { wakes.push(wake) },
+    })
+    const res = await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
+    expect(calls).toEqual([])
+    expect(readComments).not.toHaveBeenCalled()
+    expect(res.actions).toEqual([{ action: 'emit_wake', key: 'PROJ-11', dryRun: false, detail: 'held_dependent: Jira Flag is set' }])
+    expect(wakes).toHaveLength(1)
+    expect(wakes[0]!.change.after).toMatchObject({
+      key: 'PROJ-11',
+      related_key: 'PROJ-10',
+      reason: 'held_dependent',
+      detail: expect.stringContaining('Flag'),
+    })
   })
 
   it('emits held_dependent with detail never-Queue and performs no Jira writes for neverQueue dependents', async () => {
@@ -871,12 +1000,12 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
   it.each(['unavailable', 'rejected', 'thrown', 'clear failure'])('handles Resolve Wait failure (%s)', async failure => {
     const trigger = makeIssue({ status: 'Done' })
     const wait = makeIssue({
-      issueId: '102', key: 'PROJ-102', status: 'Waiting For', flagged: true, externalPresent: true,
+      issueId: '102', key: 'PROJ-102', status: 'Waiting For', flagged: false, externalPresent: true,
       externalBlocker: { type: 'Event', target: trigger.key, unblocks_when: 'Done' },
     })
     const { adapter, calls } = makeAdapter(new Map([trigger, wait].map(item => [item.issueId, item])))
     adapter.offersResolveWait = async () => failure !== 'unavailable'
-    if (failure === 'clear failure') adapter.clearWaitAndFlagForTend = async () => ({ outcome: 'not-saved', code: 'jira-unavailable' })
+    if (failure === 'clear failure') adapter.clearWaitForTend = async () => ({ outcome: 'not-saved', code: 'jira-unavailable' })
     const transition = vi.spyOn(adapter, 'transition').mockImplementation(async () => {
       if (failure === 'thrown') throw new Error('timeout')
       return { outcome: 'not-saved', code: 'invalid-work', message: 'rejected' }
@@ -890,10 +1019,10 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       return
     }
     expect((await result).actions.map(action => action.action)).toEqual(['emit_wake'])
-    expect(calls.filter(call => call.method === 'clearWaitAndFlagForTend')).toHaveLength(failure === 'unavailable' ? 0 : 1)
+    expect(calls.filter(call => call.method === 'clearWaitForTend')).toHaveLength(failure === 'unavailable' ? 0 : 1)
     expect(transition).toHaveBeenCalledTimes(failure === 'unavailable' ? 0 : 1)
     expect(extractTendWakeWebhookFields(wakes[0]!)).toMatchObject({
-      reason: 'resolve_failed', key: wait.key, related_key: trigger.key, flagged: true,
+      reason: 'resolve_failed', key: wait.key, related_key: trigger.key, flagged: false,
       waiting_for_target_id: trigger.key, waiting_for_type: 'Event', unblocks_when: 'Done',
       detail: expect.stringContaining(failure === 'thrown' ? 'timeout' : failure),
     })
@@ -902,7 +1031,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
   it('publishes a redacted recovery wake with the original wait when clearing is unconfirmed', async () => {
     const trigger = makeIssue({ status: 'Done' })
     const wait = makeIssue({
-      issueId: '102', key: 'PROJ-102', status: 'Waiting For', flagged: true, externalPresent: true,
+      issueId: '102', key: 'PROJ-102', status: 'Waiting For', flagged: false, externalPresent: true,
       owner: 'token=sample-owner', assignee: 'token=sample-assignee',
       externalBlocker: {
         type: 'Event', target: 'https://example.test/proof?sig=sample-signature&token=sample-target',
@@ -910,7 +1039,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       },
     })
     const { adapter, calls } = makeAdapter(new Map([trigger, wait].map(item => [item.issueId, item])))
-    adapter.clearWaitAndFlagForTend = async () => ({
+    adapter.clearWaitForTend = async () => ({
       outcome: 'partially-saved', code: 'unconfirmed',
       message: 'Readback failed token=sample-error https://example.test/log?signature=sample-log',
     })
@@ -921,7 +1050,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     expect(result.actions.map(action => action.action)).toEqual(['emit_wake'])
     expect(wakes).toHaveLength(1)
     const expected = {
-      reason: 'resolve_failed', key: wait.key, related_key: trigger.key, flagged: true,
+      reason: 'resolve_failed', key: wait.key, related_key: trigger.key, flagged: false,
       owner: 'token=[credential omitted]', assignee: 'token=[credential omitted]',
       waiting_for_type: 'Event', waiting_for_target_id: 'https://example.test/proof',
       unblocks_when: `${trigger.key} Done token=[credential omitted] https://example.test/result`,
@@ -1146,7 +1275,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
 })
 
 describe('JiraWork tend integration', () => {
-  function setup(resolveNames: string[] = []) {
+  function setup(resolveNames: string[] = [], labelResponseError?: number | Error) {
     const dir = mkdtempSync(join(tmpdir(), 'tsw-tend-jw-'))
     tempDirs.push(dir)
     mkdirSync(dir, { recursive: true })
@@ -1223,7 +1352,8 @@ describe('JiraWork tend integration', () => {
           customfield_11003: { value: 'Event' },
           customfield_11004: 'https://github.com/org/repo/pull/77/checks',
           customfield_11005: jiraText('Wait until merged'),
-          [flaggedField]: [{ value: 'Impediment' }],
+          labels: ['keep-other-label'],
+          [flaggedField]: null,
         },
         properties: {},
       },
@@ -1262,6 +1392,16 @@ describe('JiraWork tend integration', () => {
         if (method === 'GET') return jsonRes(record)
         if (method === 'PUT') {
           Object.assign(record.fields, body.fields ?? {})
+          if (Array.isArray(body.update?.labels)) {
+            let labels = [...(record.fields.labels ?? [])]
+            for (const op of body.update.labels) {
+              if (typeof op.add === 'string' && !labels.includes(op.add)) labels.push(op.add)
+              if (typeof op.remove === 'string') labels = labels.filter((l: string) => l !== op.remove)
+            }
+            record.fields.labels = labels
+            if (labelResponseError instanceof Error) throw labelResponseError
+            if (labelResponseError) return jsonRes({}, labelResponseError)
+          }
           return new Response(null, { status: 204 })
         }
       }
@@ -1321,19 +1461,20 @@ describe('JiraWork tend integration', () => {
     expect(wakes.map(wake => wake.change.after.reason)).toEqual(['resolve_failed'])
   })
 
-  it('retries transient flag, epic and native Resolve Wait requests with the same operation IDs', async () => {
+  it('retries transient label, epic and native Resolve Wait requests with the same operation IDs', async () => {
     const { handler, jiraWork, db, burst, rejections, requests } = setup()
     const wait = db['102'].fields
     Object.assign(wait, { customfield_11003: null, customfield_11004: null, customfield_11005: null })
     wait.issuelinks = [{ id: '1', type: { id: blocksLinkTypeId, name: 'Blocks', inward: 'is blocked by' },
       inwardIssue: { id: '101', key: 'PROJ-101' } }]
-    const clearFlag = () => jiraWork.setTendFlag(makeIssue({ issueId: '102' }).cardId, 'retry-clear-flag', false, flaggedField, 'Impediment', 'test')
+    wait.labels = ['keep-other-label', 'missing-unblock-condition']
+    const removeLabel = () => jiraWork.setTendLabel(makeIssue({ issueId: '102' }).cardId, 'retry-remove-label', 'missing-unblock-condition', false, 'test')
     for (const failure of [503, 408, new Error('connection lost')]) {
       rejections.set('PUT issue/102', failure)
-      expect(await clearFlag()).toMatchObject({ outcome: 'not-saved', code: 'jira-unavailable' })
+      expect(await removeLabel()).toMatchObject({ outcome: 'not-saved', code: 'jira-unavailable' })
     }
-    expect((await clearFlag()).outcome).toBe('saved')
-    expect(wait[flaggedField]).toBeNull()
+    expect((await removeLabel()).outcome).toBe('saved')
+    expect(wait.labels).toEqual(['keep-other-label'])
     rejections.set('POST issue/50/transitions', 503)
     await expect(handler.evaluateAndHandle(burst)).rejects.toThrow('503')
     rejections.set('POST issue/102/transitions', 503)
@@ -1349,8 +1490,8 @@ describe('JiraWork tend integration', () => {
 
   it('retries a clear only when the request could not have reached Jira', async () => {
     const { jiraWork, rejections, requests } = setup()
-    const clear = () => jiraWork.clearWaitAndFlagForTend(makeIssue({ issueId: '102' }).cardId,
-      'retry-clear', { clearBlocker: true, clearFlagField: flaggedField }, 'test')
+    const clear = () => jiraWork.clearWaitForTend(makeIssue({ issueId: '102' }).cardId,
+      'retry-clear', { clearBlocker: true }, 'test')
     rejections.set('PUT issue/102', Object.assign(new Error('connect failed'), { code: 'ECONNREFUSED' }))
     expect(await clear()).toMatchObject({ outcome: 'not-saved', code: 'jira-unavailable' })
     rejections.set('PUT issue/102', new Error('response timed out'))
@@ -1402,8 +1543,8 @@ describe('JiraWork tend integration', () => {
     expect(requests.filter(request => /issue\/10[23](?:\/|$)/.test(request))).toEqual([])
   })
 
-  it('executes setTendFlag, closeTendEpic, and Resolve Wait through JiraWork provenance and receipts', async () => {
-    const { handler, jiraWork, db, burst, wakes, rejections } = setup()
+  it('executes setTendLabel, closeTendEpic, and Resolve Wait through JiraWork provenance and receipts without touching Flag', async () => {
+    const { handler, jiraWork, db, burst, wakes, rejections, requests } = setup()
     rejections.set('POST issue/50/transitions', 429)
     await expect(handler.evaluateAndHandle(burst)).rejects.toThrow('429')
     const res = await handler.evaluateAndHandle(burst)
@@ -1425,29 +1566,40 @@ describe('JiraWork tend integration', () => {
         customfield_11003: { value: 'Event' },
         customfield_11004: 'external-wait',
         customfield_11005: null,
-        [flaggedField]: null,
+        labels: ['keep-other-label'],
+        [flaggedField]: [{ value: 'Impediment' }],
       },
     }
     const edit = { ...makeBurst(makeIssue({ issueId: '103', key: 'PROJ-103' }), null, 'Waiting For', 'evt-wait-103'), toStatus: null }
     rejections.set('PUT issue/103', 403)
     expect((await handler.evaluateAndHandle({ ...edit, lastEventId: 'forbidden' })).actions).toEqual([])
-    expect(db['103'].fields[flaggedField]).toBeNull()
+    expect(db['103'].fields.labels).toEqual(['keep-other-label'])
+    expect(db['103'].fields[flaggedField]).toEqual([{ value: 'Impediment' }])
     rejections.set('PUT issue/103', 429)
     await expect(handler.evaluateAndHandle(edit)).rejects.toThrow('429')
-    const flagRes = await handler.evaluateAndHandle(edit)
+    const labelRes = await handler.evaluateAndHandle(edit)
+    expect(db['103'].fields.labels).toEqual(['keep-other-label', 'missing-unblock-condition'])
     expect(db['103'].fields[flaggedField]).toEqual([{ value: 'Impediment' }])
-    expect(flagRes.actions).toContainEqual(expect.objectContaining({ action: 'set_flag', key: 'PROJ-103' }))
+    expect(labelRes.actions).toEqual([
+      expect.objectContaining({ action: 'add_label', key: 'PROJ-103' }),
+      expect.objectContaining({ action: 'emit_wake', key: 'PROJ-103', detail: expect.stringContaining('missing_unblock_condition') }),
+    ])
+    expect(wakes.map(w => w.change.after)).toMatchObject([
+      { key: 'PROJ-103', reason: 'missing_unblock_condition' },
+    ])
     db['103'].fields.customfield_11005 = jiraText('Ready')
     await handler.evaluateAndHandle({ ...edit, lastEventId: 'edit-filled' })
-    expect(db['103'].fields[flaggedField]).toBeNull()
-    expect(wakes).toEqual([])
-    const retryClear = () => jiraWork.clearWaitAndFlagForTend(makeIssue({ issueId: '103' }).cardId,
-      'retry-flag', { clearBlocker: false, clearFlagField: flaggedField }, 'test')
+    expect(db['103'].fields.labels).toEqual(['keep-other-label'])
+    // Existing yellow Flag was never touched by adding or removing the validation label
+    expect(db['103'].fields[flaggedField]).toEqual([{ value: 'Impediment' }])
+    expect(wakes).toHaveLength(1)
+    expect(requests.some(r => r.includes(flaggedField))).toBe(false)
+    const retryClear = () => jiraWork.clearWaitForTend(makeIssue({ issueId: '103' }).cardId,
+      'retry-clear-blocker', { clearBlocker: true }, 'test')
     rejections.set('PUT issue/103', 429)
     expect(await retryClear()).toMatchObject({ outcome: 'not-saved', code: 'jira-unavailable' })
     expect((await retryClear()).outcome).toBe('saved')
-    db['103'].fields[flaggedField] = [{ value: 'Impediment' }]
-    expect((await retryClear()).outcome).toBe('partially-saved')
+    expect(db['103'].fields[flaggedField]).toEqual([{ value: 'Impediment' }])
     db['102'].fields.status = { name: 'Waiting For' }
     const resolve = (operation_id: string) => jiraWork.transition({
       card_id: makeIssue({ issueId: '102' }).cardId, operation_id, verb: 'Resolve Wait', to: 'Queued', evidence: 'Dependency completed',
@@ -1460,6 +1612,63 @@ describe('JiraWork tend integration', () => {
     db['103'].fields.project = { id: '99999', key: 'OTHER' }
     expect((await handler.evaluateAndHandle(edit)).dropped).toBe('non_project')
     expect((await handler.evaluateAndHandle({ ...edit, issueId: '404' })).dropped).toBe('non_project')
+  })
+
+  it.each([undefined, 'malformed'])('leaves wait fields intact when Flag is unreadable (%s)', async value => {
+    const { db, handler, burst, wakes, requests } = setup()
+    db['101'].fields.parent = null
+    if (value === undefined) delete db['102'].fields[flaggedField]
+    else db['102'].fields[flaggedField] = value
+    await handler.evaluateAndHandle(burst)
+    expect(requests.some(r => r.startsWith('PUT ') || r.startsWith('POST issue/102'))).toBe(false)
+    expect(wakes.map(w => w.change.after)).toMatchObject([
+      { key: 'PROJ-102', reason: 'ambiguous_dependent', detail: expect.stringContaining('Flag') },
+    ])
+  })
+
+  it.each([408, 503, new Error('connection lost')])('confirms applied label changes after a lost PUT response (%s)', async failure => {
+    const { handler, db, requests, wakes } = setup([], failure)
+    const edit = { ...makeBurst(makeIssue({ issueId: '102', key: 'PROJ-102' }), null, 'Waiting For'), toStatus: null }
+    for (const present of [true, false]) {
+      db['102'].fields.customfield_11005 = present ? null : jiraText('Ready')
+      const event = { ...edit, lastEventId: present ? 'blank' : 'filled' }
+      await expect(handler.evaluateAndHandle(event)).rejects.toThrow()
+      expect(db['102'].fields.labels.includes('missing-unblock-condition')).toBe(present)
+      const replay = await handler.evaluateAndHandle(event)
+      expect(replay.actions.map(action => action.action)).toEqual(present ? ['add_label', 'emit_wake'] : ['remove_label'])
+      expect((await handler.evaluateAndHandle({ ...event, lastEventId: 'fresh-' + event.lastEventId })).actions).toEqual([])
+    }
+    expect(requests.filter(r => r === 'PUT issue/102')).toHaveLength(2)
+    expect(wakes.map(wake => wake.change.after.reason)).toEqual(['missing_unblock_condition'])
+  })
+
+  it('retries a failed label wake with the same ID without rewriting or waking for a fresh event', async () => {
+    const { jiraWork, db, requests } = setup()
+    db['102'].fields.customfield_11005 = null
+    const publishWake = vi.fn<(wake: TendWakeFact) => Promise<void>>().mockResolvedValue(undefined).mockRejectedValueOnce(new Error('publish failed'))
+    const handler = new TswTendHandler({ jira: jiraWork, config: makeConfig({ dryRun: false }), publishWake })
+    const edit = { ...makeBurst(makeIssue({ issueId: '102', key: 'PROJ-102' }), null, 'Waiting For'), toStatus: null }
+    await expect(handler.evaluateAndHandle(edit)).rejects.toThrow('publish failed')
+    await handler.evaluateAndHandle(edit)
+    await handler.evaluateAndHandle({ ...edit, lastEventId: 'fresh' })
+    expect(requests.filter(r => r.startsWith('PUT issue/102'))).toHaveLength(1)
+    expect(publishWake).toHaveBeenCalledTimes(2)
+    expect(publishWake.mock.calls[1]![0].event_id).toBe(publishWake.mock.calls[0]![0].event_id)
+  })
+
+  it('keeps a flagged dependent held in JiraWork integration even after Unblocks When is filled, and never writes Flag', async () => {
+    const { db, handler, burst, wakes, requests } = setup()
+    db['101'].fields.parent = null
+    db['102'].fields[flaggedField] = [{ value: 'Impediment' }]
+    db['102'].fields.customfield_11005 = jiraText('Wait until merged')
+    await handler.evaluateAndHandle(burst)
+
+    expect(db['102'].fields.status.name).toBe('Waiting For')
+    expect(db['102'].fields[flaggedField]).toEqual([{ value: 'Impediment' }])
+    expect(requests.some(r => r.startsWith('PUT ') || r.startsWith('POST issue/102'))).toBe(false)
+    expect(wakes.map(w => w.change.after)).toMatchObject([
+      { key: 'PROJ-102', related_key: 'PROJ-101', reason: 'held_dependent', detail: expect.stringContaining('Flag') },
+    ])
   })
 
   it.each([
@@ -1596,6 +1805,90 @@ describe('JiraWork tend integration', () => {
       { key: 'PROJ-102', reason: 'held_dependent', detail: 'Hold phrase "park" found in comment' },
       { key: 'PROJ-103', reason: 'held_dependent', detail: 'Event wait has no check-in date' },
       { key: 'PROJ-104', reason: 'held_dependent', detail: 'Open Relates link to PROJ-105 (In Progress)' },
+    ])
+  })
+
+  it('surfaces a labelled Waiting For JiraWork card in ReconciliationSources operationalExceptions', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tsw-tend-exc-'))
+    tempDirs.push(dir)
+    const jiraConfig: JiraWorkConfig = {
+      mode: 'work',
+      url: site,
+      cloudId,
+      projectId,
+      issueTypes: { Task: '10100', Epic: '10101' },
+      fields: {
+        owner: 'customfield_11001',
+        decisions: 'customfield_11002',
+        blockerType: 'customfield_11003',
+        blockerTarget: 'customfield_11004',
+        blockerCondition: 'customfield_11005',
+      },
+      blocksLinkTypeId,
+      token: 'test-jira-token',
+    }
+    const waitingIssue = {
+      id: '102',
+      key: 'PROJ-102',
+      fields: {
+        project: { id: projectId, key: projectKey },
+        issuetype: { id: '10100', name: 'Task' },
+        status: { name: 'Waiting For' },
+        summary: 'Waiting card without unblock condition',
+        updated: '2026-12-19T12:00:00.000Z',
+        duedate: '2026-12-25',
+        labels: ['missing-unblock-condition'],
+        customfield_11001: { value: 'team-alpha' },
+        customfield_11002: jiraText(''),
+        customfield_11003: { value: 'Event' },
+        customfield_11004: 'external-wait',
+        customfield_11005: null,
+      },
+      properties: {},
+    }
+    const cleanIssue = {
+      ...waitingIssue,
+      id: '103',
+      key: 'PROJ-103',
+      fields: {
+        ...waitingIssue.fields,
+        summary: 'Waiting card with unblock condition',
+        labels: ['unrelated-label'],
+        customfield_11005: jiraText('Condition is filled'),
+      },
+    }
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = new URL(String(input))
+      const path = url.pathname.replace(`/ex/jira/${cloudId}/rest/api/3/`, '')
+      const jsonRes = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } })
+      if (path === 'mypermissions') {
+        const requested = (url.searchParams.get('permissions') ?? '').split(',').filter(Boolean)
+        return jsonRes({ permissions: Object.fromEntries(requested.map(key => [key, { havePermission: true }])) })
+      }
+      if (path === 'search/jql' && (init?.method ?? 'GET') === 'POST') {
+        const body = JSON.parse(String(init?.body))
+        if (String(body.jql).includes('issuetype IN')) {
+          return jsonRes({ issues: [waitingIssue, cleanIssue], isLast: true })
+        }
+        return jsonRes({ issues: [], isLast: true })
+      }
+      return jsonRes({}, 404)
+    }
+    const sources = new ReconciliationSources(
+      { fleet: [], jiraWork: jiraConfig, tswTend: makeConfig(), warnings: [] },
+      fetcher,
+      undefined,
+      dir,
+    )
+    const queue = await sources.queue(undefined, undefined, true, 'read', 'summary')
+    expect(queue.operationalExceptions).toEqual([
+      {
+        cardId: `jira:example.atlassian.net:${projectId}:102`,
+        title: 'Waiting card without unblock condition',
+        state: 'missing_unblock_condition',
+        reasons: ['Waiting For card is missing Unblocks When (label: missing-unblock-condition)'],
+        sources: [],
+      },
     ])
   })
 })
