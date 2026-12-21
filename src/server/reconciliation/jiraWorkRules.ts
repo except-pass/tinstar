@@ -193,7 +193,7 @@ export function normalizedDecisionLines(text: string) {
       for (let i = pending; i < index; i++) lines[i] = continuation || !answer ? '    ' : ''
     }
     if (!continuation) answer = field?.[1] === 'Answer'
-    else if (!visible.trim() && (!answer || raw !== visible)) lines[index] = '    '
+    else if (!visible.trim() && (!answer || /[^ ]/.test(raw))) lines[index] = '    '
     pending = index + 1
   }
   return lines

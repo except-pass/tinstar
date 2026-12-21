@@ -5237,6 +5237,9 @@ it('preserves blank and zero-width-only paragraph break lines inside Decision Qu
     '\u200C',
     '    Start with group one.',
     '    \u200C ',
+    '    \t',
+    '      ',
+    '    \u00A0',
     '    Expand after verification.',
   ].join('\n')
   issue.fields[config.fields.decisions] = jiraText(storedWithParagraphs)
@@ -5255,7 +5258,7 @@ it('preserves blank and zero-width-only paragraph break lines inside Decision Qu
     id: 'D2',
     question: 'Choose rollout scope?\nFirst paragraph of question.\n\nSecond paragraph of question.\n\nThird paragraph of question.',
     options: ['(A) Gradual rollout', '(B) Single cutover'],
-    answer: '(A) Gradual rollout\n\nStart with group one.\n\nExpand after verification.',
+    answer: '(A) Gradual rollout\n\nStart with group one.\n\n\n  \n\nExpand after verification.',
   }
   const expectedD3 = {
     id: 'D3',
