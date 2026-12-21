@@ -29,6 +29,7 @@ export type TendWakeReason =
 
 export type TendDropReason =
   | 'non_project'
+  | 'already_evaluated'
   | 'routine_in_progress'
   | 'routine_decision'
   | 'routine_todo'
@@ -505,6 +506,7 @@ function evaluateDependentHold(
 export class TswTendHandler {
   private readonly now: () => number
   private readonly log: (message: string, detail?: Record<string, unknown>) => void
+  private readonly lastEvaluatedStatus = new Map<string, string>()
 
   constructor(private readonly deps: TendRuntimeDependencies) {
     this.now = deps.now ?? Date.now
@@ -809,6 +811,18 @@ export class TswTendHandler {
     }
 
     const effectiveTo = issue.status
+    if (burst.toStatus !== null && this.lastEvaluatedStatus.get(issue.issueId) === effectiveTo) {
+      return {
+        key: issue.key,
+        fromStatus: burst.fromStatus,
+        toStatus: burst.toStatus,
+        effectiveToStatus: effectiveTo,
+        actions,
+        wakes,
+        dropped: 'already_evaluated',
+      }
+    }
+
     await this.handleWaitingForLabel(issue, burst, actions, wakes)
     if (burst.toStatus === null) {
       return {
@@ -816,6 +830,20 @@ export class TswTendHandler {
         dropped: wakes.length ? null : effectiveTo === 'Waiting For' ? 'waiting_for_validated' : 'routine_no_op',
       }
     }
+
+    const result = await this.evaluateStatusBurst(issue, burst, effectiveTo, actions, wakes)
+    this.lastEvaluatedStatus.set(issue.issueId, effectiveTo)
+    return result
+  }
+
+  private async evaluateStatusBurst(
+    issue: TendIssue,
+    burst: SettledStatusBurst,
+    effectiveTo: string,
+    actions: TendActionRecord[],
+    wakes: TendWakeFact[],
+  ): Promise<TendEvaluationResult> {
+    const { config } = this.deps
     if (effectiveTo !== burst.toStatus) {
       this.log('Issue status moved after burst settled; evaluating live status', {
         key: issue.key,
