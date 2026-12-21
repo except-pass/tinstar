@@ -14,7 +14,7 @@ import { loadReconciliationConfig, type JiraWorkConfig } from '../config'
 import { ReconciliationSources, handleReconciliationRequest } from '..'
 import { installToken, ReconciliationMcp } from '../mcp'
 import { buildQueue } from '../queue'
-import { jiraTransitions, jiraVerbs } from '../jiraWorkRules'
+import { formatJiraDecisions, jiraTransitions, jiraVerbs, readJiraDecisions } from '../jiraWorkRules'
 import { JiraWork } from '../jiraWork'
 import { NotionApi } from '../notionApi'
 import { followOnProperty } from '../jiraFollowOn'
@@ -5044,7 +5044,7 @@ it('accepts letter-prefixed add_questions options and names offending Decision Q
   expect(failed.message).toContain('Expected "Option: ..."')
 })
 
-it.each(['', '\u200C', '\n\u200B\n'])('adds the first Jira decision to an empty ADF field %j', async value => {
+it.each(['', '\u200C', '\n\u200B\n', ' \u200C\t\u00A0'])('adds the first Jira decision to an empty ADF field %j', async value => {
   const f = await fixture()
   const { call } = await f.connect()
   const created = await call('create_work', { provider: 'jira', operation_id: 'create', name: 'Empty decisions' })
@@ -5056,6 +5056,22 @@ it.each(['', '\u200C', '\n\u200B\n'])('adds the first Jira decision to an empty 
   expect(issue.fields[config.fields.decisions]).toEqual(jiraText('D1 [Open]: Proceed?'))
 })
 
+it('distinguishes Decision paragraph breaks from field and question separators', () => {
+  const text = [
+    'D1 [Answered]: Which?', '  Answer: Gradual', '', '\u200C', '  Option: First',
+    ' \u200C', '\u00A0', 'D2 [Answered]: Why?', '  Answer: Safe', '    \u200C',
+    '      ', '    Details', '\t\t\t\t', '  Recommendation: Wait', '    \u200C', '    Until ready',
+    'D3 [Answered]: When?', '  Answer: Later', ' \u200C',
+  ].join('\n')
+  const expected = [
+    { id: 'D1', question: 'Which?', answer: 'Gradual', options: ['First'] },
+    { id: 'D2', question: 'Why?', answer: 'Safe\n\n  \nDetails', recommendation: 'Wait\n\nUntil ready' },
+    { id: 'D3', question: 'When?', answer: 'Later' },
+  ]
+  expect(readJiraDecisions(text)).toEqual(expected)
+  expect(readJiraDecisions(formatJiraDecisions(expected))).toEqual(expected)
+})
+
 it('places Jira answers after continuations and before CRLF and code block separators', async () => {
   const f = await fixture()
   const { call } = await f.connect()
@@ -5063,14 +5079,14 @@ it('places Jira answers after continuations and before CRLF and code block separ
   const issue = f.issues.get('60001')!
   const code = { type: 'codeBlock', attrs: { language: 'text' }, content: [{ type: 'text', text: '\u200C' }] }
   issue.fields[config.fields.decisions] = { type: 'doc', version: 1, content: [
-    ...jiraText('D1 [Open]: First?\n\u200C    \nD2 [Open]: Second?\r\n\u200C\r').content,
+    ...jiraText('D1 [Open]: First?\n\u200C    \nD2 [Open]: Second?\r\n \u200C\n\u00A0\n\t\t\t\t\n\u200C\r').content,
     code, ...jiraText('D3 [Open]: Third?').content,
   ] }
   expect(await call('update_work', { kind: 'jira_edit', card_id: created.card.id, operation_id: 'answer',
     answers: [{ id: 'D1', answer: 'Yes' }, { id: 'D2', answer: 'No' }],
   })).toMatchObject({ outcome: 'saved' })
   const written = issue.fields[config.fields.decisions]
-  expect(adfText(written)).toBe('D1 [Answered]: First?\n    \n  Answer: Yes\nD2 [Answered]: Second?\r\n  Answer: No\n\r\n\nD3 [Open]: Third?')
+  expect(adfText(written)).toBe('D1 [Answered]: First?\n    \n  Answer: Yes\nD2 [Answered]: Second?\r\n  Answer: No\n \u200C\n\u00A0\n\t\t\t\t\n\r\n\nD3 [Open]: Third?')
   expect(written.content).toContainEqual({ ...code, content: [] })
 })
 
@@ -5082,21 +5098,21 @@ it('cleans zero-width prefixes while preserving Jira decision links, cards and c
   const line = (text: string) => ({ type: 'text', text })
   const link = { ...line('  Option: East'), marks: [{ type: 'link', attrs: { href: 'https://example.test/east' } }] }
   const card = { type: 'blockCard', attrs: { url: 'https://example.test/details' } }
-  const code = { type: 'codeBlock', attrs: { language: 'text' }, content: [line('\u200CD2 [Answered]: Why?\n\u2060  Answer: Keep it.')] }
+  const code = { type: 'codeBlock', attrs: { language: 'text' }, content: [line('\u200CD2 [Answered]: Why?\n\n    Details.\n\u2060  Answer: Keep it.')] }
   issue.fields[config.fields.decisions] = { type: 'doc', version: 1, content: [
     { type: 'paragraph', content: [line('\u200BD1 [Open]: Where?'), { type: 'hardBreak' },
-      line('\u200C'), { ...link, text: '\u200D' + link.text }] },
+      { type: 'hardBreak' }, line('\u200C'), { ...link, text: '\u200D' + link.text }] },
     card, ...jiraText('\uFEFF').content, code,
   ] }
   expect(await call('update_work', { kind: 'jira_edit', card_id: created.card.id, operation_id: 'edit',
     answers: [{ id: 'D1', answer: 'East' }], add_questions: [{ id: 'D3', question: 'When?' }],
   })).toMatchObject({ outcome: 'saved' })
   const [first, ...rest] = issue.fields[config.fields.decisions].content
-  expect(adfText(first)).toBe('D1 [Answered]: Where?\n  Option: East')
+  expect(adfText(first)).toBe('D1 [Answered]: Where?\n    \n  Option: East')
   expect(first.content).toContainEqual(link)
   expect(rest).toEqual([
     card, ...jiraText('  Answer: East\n').content,
-    { ...code, content: [line('D2 [Answered]: Why?\n  Answer: Keep it.')] },
+    { ...code, content: [line('D2 [Answered]: Why?\n    \n    Details.\n  Answer: Keep it.')] },
     ...jiraText('\nD3 [Open]: When?').content,
   ])
 })
@@ -5191,6 +5207,97 @@ it('parses Decision Questions lines with leading zero-width format characters an
     message: expect.stringContaining('Invalid Decision Questions line in D1: "  Invalid: Not a field line"'),
   })
   expect(invalid.message).toContain('Expected "Option: ...", "Recommendation: ...", or "Answer: ..." at column 0 or indented 2 spaces, or a 4-space indented continuation line.')
+})
+
+it('preserves blank and zero-width-only paragraph break lines inside Decision Questions and round-trips cleanly', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const { card: { id: card_id } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-paragraph-breaks', name: 'Decision paragraph breaks', owner: 'Avery', description: 'Check paragraphs.',
+  })
+  const issue = f.issues.get('60001')!
+  const storedWithParagraphs = [
+    'D1 [Open]: Confirm first step?',
+    '  Option: Keep current schedule',
+    ' \u200C',
+    '    Applies to stage one.',
+    '  Recommendation: Keep current schedule',
+    '  ',
+    '    No migration needed.',
+    '',
+    'D2 [Answered]: Choose rollout scope?',
+    '    First paragraph of question.',
+    '\u200C',
+    '    Second paragraph of question.',
+    '',
+    '    Third paragraph of question.',
+    '  Option: (A) Gradual rollout',
+    '  Option: (B) Single cutover',
+    '  Answer: (A) Gradual rollout',
+    '\u200C',
+    '    Start with group one.',
+    '    \u200C ',
+    '    \t',
+    '      ',
+    '    \u00A0',
+    '    Expand after verification.',
+  ].join('\n')
+  issue.fields[config.fields.decisions] = jiraText(storedWithParagraphs)
+
+  const edited = await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'add-after-paragraph-breaks',
+    add_questions: [{ id: 'D3', question: 'Follow-up check?\n\nVerify logs after rollout.', options: ['A: Proceed', 'B: Hold'] }],
+  })
+  const expectedD1 = {
+    id: 'D1',
+    question: 'Confirm first step?',
+    options: ['Keep current schedule\n\nApplies to stage one.'],
+    recommendation: 'Keep current schedule\n\nNo migration needed.',
+  }
+  const expectedD2 = {
+    id: 'D2',
+    question: 'Choose rollout scope?\nFirst paragraph of question.\n\nSecond paragraph of question.\n\nThird paragraph of question.',
+    options: ['(A) Gradual rollout', '(B) Single cutover'],
+    answer: '(A) Gradual rollout\n\nStart with group one.\n\n\n  \n\nExpand after verification.',
+  }
+  const expectedD3 = {
+    id: 'D3',
+    question: 'Follow-up check?\n\nVerify logs after rollout.',
+    options: ['A: Proceed', 'B: Hold'],
+  }
+  expect(edited).toMatchObject({
+    outcome: 'saved',
+    card: { decision_questions: [expectedD1, expectedD2, expectedD3] },
+  })
+
+  const written = adfText(issue.fields[config.fields.decisions])
+  expect(written).toBe(formatJiraDecisions([expectedD1, expectedD2, expectedD3]))
+  expect(readJiraDecisions(written)).toEqual([expectedD1, expectedD2, expectedD3])
+  expect(written).not.toMatch(/[\u200B\u200C\u200D\u2060\uFEFF]/)
+  expect(await call('get_work', { card_id })).toMatchObject({
+    outcome: 'available',
+    card: { decision_questions: [expectedD1, expectedD2, expectedD3] },
+  })
+
+  const formatted = formatJiraDecisions(edited.card.decision_questions)
+  expect(formatted).not.toMatch(/[\u200B\u200C\u200D\u2060\uFEFF]/)
+  expect(readJiraDecisions(formatted)).toEqual([expectedD1, expectedD2, expectedD3])
+
+  issue.fields[config.fields.decisions] = jiraText([
+    'D1 [Answered]: Choose rollout scope?',
+    '    First paragraph.',
+    '\u200C',
+    'Unindented invalid continuation.',
+    '  Answer: Proceed',
+  ].join('\n'))
+  const invalid = await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'add-after-invalid-paragraph-line',
+    add_questions: [{ id: 'D2', question: 'Follow-up?' }],
+  })
+  expect(invalid).toMatchObject({
+    outcome: 'not-saved',
+    message: expect.stringContaining('Invalid Decision Questions line in D1: "Unindented invalid continuation."'),
+  })
 })
 
 it('attaches a native First Mate worker on In Progress and Decision without false partial readback', async () => {

@@ -17,7 +17,7 @@ import { mergePublication } from './ownerRequestEvidence'
 import { FIRST_MATE_TASKS, readWorkerLinks, type WorkerLinks } from './workerLinks'
 import { record } from './values'
 import {
-  checkJiraTransition, decisionHeadingPattern, decisionTrailingBlankLines, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
+  checkJiraTransition, decisionHeadingPattern, normalizedDecisionLines, decisionTrailingBlankLines, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
   hasLeadingDecisionFormatChars, leadingDecisionFormatChars, jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
   jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
   type AnswerDecisionToolInput, type JiraAttach, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
@@ -1923,9 +1923,18 @@ export class JiraWork extends JiraClient {
   }
 
   private editDecisionDocument(issue: Issue, input: JiraEdit) {
-    const desired = readJiraDecisions(editJiraDecisions(issue.decisions, input))
     const original = issue.decisionDocument
     const headings = [...issue.decisions.matchAll(decisionHeadingPattern)]
+    const cleanup: { start: number; end: number; replacement: string; answer: undefined }[] = []
+    const ends = headings.map((heading, index) =>
+      heading.index + issue.decisions.slice(heading.index, headings[index + 1]?.index).replace(decisionTrailingBlankLines, '').length)
+    const lines = normalizedDecisionLines(issue.decisions)
+    let offset = 0
+    for (const [index, line] of issue.decisions.split('\n').entries()) {
+      if (line !== lines[index]) cleanup.push({ start: offset, end: offset + line.length, replacement: lines[index]!, answer: undefined })
+      offset += line.length + 1
+    }
+    const desired = readJiraDecisions(editJiraDecisions(issue.decisions, input))
     if (original == null || typeof original === 'string' || !headings.length) {
       return jiraText(formatJiraDecisions(desired))
     }
@@ -1936,18 +1945,22 @@ export class JiraWork extends JiraClient {
       const answer = answers.get(heading[1]!)
       if (answer === undefined) return []
       const status = heading.index + heading[0].indexOf('[') + 1
-      const end = heading.index + issue.decisions.slice(heading.index, headings[index + 1]?.index).replace(decisionTrailingBlankLines, '').length
+      const end = ends[index]!
       const lines = answer.split('\n')
       return [{ start: status, end: status + 4, replacement: 'Answered', answer: undefined },
         { start: end, end, replacement: '', answer: lines.map((line, i) => ({ type: 'text', text: i ? `    ${line}` : `  Answer: ${line}` })) }]
     })
+    edits.push(...cleanup)
     for (const match of issue.decisions.matchAll(leadingDecisionFormatChars)) {
+      if (cleanup.some(edit => edit.start === match.index)) continue
       edits.push({ start: match.index, end: match.index + match[0].length, replacement: '', answer: undefined })
     }
     edits.sort((a, b) => a.start - b.start)
+    const emptyLine = (at: number) => cleanup.some(edit => edit.start === at && edit.end === at)
     const rewrite = (node: any, start: number, blockAnswer?: number): any[] => {
       const end = start + decisionText(node).length
       if (!edits.some(edit => edit.start <= end && edit.end >= start)) return [node]
+      if (node.type === 'hardBreak' && emptyLine(start)) return [{ type: 'text', text: '    ' }, node]
       if (node.type === 'text' || node.type === 'codeBlock') {
         const codeBlock = node.type === 'codeBlock'
         const value = codeBlock ? decisionText(node) : node.text
@@ -1963,7 +1976,7 @@ export class JiraWork extends JiraClient {
             if (codeBlock) append('\n' + edit.answer.map(line => line.text).join('\n'))
             else parts.push(...edit.answer.flatMap(line => [{ type: 'hardBreak' }, line]))
             offset = edit.start
-          } else if (edit.start < end && edit.end > start) {
+          } else if (edit.start < end && (edit.end > start || edit.start === start)) {
             append(value.slice(offset - start, Math.max(offset, edit.start) - start))
             if (edit.start >= start) append(edit.replacement)
             offset = Math.min(end, edit.end)
@@ -1971,17 +1984,20 @@ export class JiraWork extends JiraClient {
         }
         append(value.slice(offset - start))
         if (codeBlock) {
+          if (emptyLine(end)) append('    ')
           const rewritten = parts.map(part => part.text).join('')
           return [rewritten === value ? node : { ...node, content: rewritten ? [{ type: 'text', text: rewritten }] : [] }]
         }
         return parts.length === 1 && parts[0].text === value ? [node] : parts
       }
+      const inline = node.type === 'paragraph' || node.type === 'heading'
+      if (inline && start === end && emptyLine(start)) return [{ ...node, content: [{ type: 'text', text: '    ' }] }]
       if (!Array.isArray(node.content)) {
         const insertion = edits.find(edit => edit.answer && edit.start !== blockAnswer && edit.start === start + decisionText(node).length)
         return insertion ? [node, ...insertion.answer!.flatMap(line => [{ type: 'hardBreak' }, line])] : [node]
       }
       let offset = start
-      const separator = ['paragraph', 'heading', 'codeBlock'].includes(node.type) ? 0 : 1
+      const separator = inline ? 0 : 1
       const content = node.content.flatMap((child: { type?: string }) => {
         const end = offset + decisionText(child).length
         const answer = node.type === 'doc' && child.type !== 'codeBlock' ? edits.find(edit => edit.answer && edit.start === end) : undefined
@@ -1989,6 +2005,7 @@ export class JiraWork extends JiraClient {
         offset = end + separator
         return answer ? [...result, ...answer.answer!.map(line => ({ type: 'paragraph', content: [line] }))] : result
       })
+      if (inline && emptyLine(end)) content.push({ type: 'text', text: '    ' })
       return [{ ...node, content }]
     }
     const [doc] = rewrite(original, 0)
