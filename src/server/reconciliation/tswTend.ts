@@ -22,6 +22,7 @@ export type TendWakeReason =
   | 'review_needed'
   | 'teammate_wait'
   | 'teammate_queued'
+  | 'missing_unblock_condition'
   | 'ambiguous_dependent'
   | 'held_dependent'
   | 'resolve_failed'
@@ -116,7 +117,7 @@ export interface TendWakeFact {
 }
 
 export interface TendActionRecord {
-  action: 'set_flag' | 'clear_flag' | 'close_epic' | 'resolve_wait' | 'emit_wake'
+  action: 'add_label' | 'remove_label' | 'close_epic' | 'resolve_wait' | 'emit_wake'
   key: string
   dryRun: boolean
   detail: string
@@ -149,12 +150,11 @@ export interface TendJiraAdapter {
     options?: { flaggedField?: string; commentStatuses?: ReadonlySet<string> },
   ): Promise<TendIssue | null>
   readTendComments(issueId: string): Promise<(string | undefined)[]>
-  setTendFlag(
+  setTendLabel(
     cardId: string,
     operationId: string,
-    flagged: boolean,
-    flaggedField: string,
-    flaggedValue: string,
+    label: string,
+    present: boolean,
     actor: string,
   ): Promise<TendWriteResult>
   epicChildren(epicKey: string): Promise<Array<{ id: string; key: string; status: string; issueTypeId: string | null }>>
@@ -167,10 +167,10 @@ export interface TendJiraAdapter {
   ): Promise<TendWriteResult>
   waitingForTendCards(options?: { flaggedField?: string; waitingStatus?: string }): Promise<TendIssue[]>
   offersResolveWait(cardId: string, preferred: { id?: string; name?: string }): Promise<boolean>
-  clearWaitAndFlagForTend(
+  clearWaitForTend(
     cardId: string,
     operationId: string,
-    options: { clearBlocker: boolean; clearFlagField?: string },
+    options: { clearBlocker: boolean },
     actor: string,
   ): Promise<TendWriteResult>
   transition(
@@ -467,6 +467,9 @@ function evaluateDependentHold(
   compiledPhrases: readonly CompiledHoldPhrase[],
   epicIssueTypeId?: string,
 ): string | null {
+  if (candidate.flagged) {
+    return 'Jira Flag is set'
+  }
   if (matchesConfiguredName(candidate.owner, config.holdOwners)) {
     return `Owner matches holdOwners (${candidate.owner})`
   }
@@ -574,7 +577,7 @@ export class TswTendHandler {
     })
     wakes.push(wake)
     if (dryRun) {
-      this.log('dry-run: would emit PM Bot tend wake', { key: after.key, reason: after.reason, detail: after.detail })
+      this.log('dry-run: would emit PM agent tend wake', { key: after.key, reason: after.reason, detail: after.detail })
       return
     }
     await this.deps.publishWake(wake)
@@ -601,29 +604,51 @@ export class TswTendHandler {
     return true
   }
 
-  private async handleWaitingForValidation(issue: TendIssue, lastEventId: string, actions: TendActionRecord[]) {
+  private async handleWaitingForLabel(
+    issue: TendIssue,
+    burst: SettledStatusBurst,
+    actions: TendActionRecord[],
+    wakes: TendWakeFact[],
+  ) {
     const { config, jira } = this.deps
-    const flaggedField = config.fields.flagged
-    const blankCondition = !issue.externalBlocker.unblocks_when.trim()
-    if (!flaggedField) {
-      if (blankCondition) this.log('Waiting For card has blank Unblocks When, but fields.flagged is unconfigured', { key: issue.key })
-      return
-    }
-    if (issue.flagged === null || issue.flagged === blankCondition) return
-    const verb = blankCondition ? 'set' : 'clear'
+    const label = config.missingUnblockLabel
+    const hasLabel = issue.labels.includes(label)
+    const shouldHaveLabel = issue.status === 'Waiting For' && !issue.externalBlocker.unblocks_when.trim()
+    if (hasLabel === shouldHaveLabel) return
+    const action = shouldHaveLabel ? 'add_label' : 'remove_label'
+    const detail = shouldHaveLabel
+      ? `Added ${label} (Unblocks When is blank)`
+      : issue.status === 'Waiting For'
+        ? `Removed ${label} (Unblocks When is filled)`
+        : `Removed ${label} (status is ${issue.status})`
     if (config.dryRun) {
-      this.log(`dry-run: would ${verb} yellow Flag`, { key: issue.key, field: flaggedField })
+      this.log(`dry-run: would ${shouldHaveLabel ? 'add' : 'remove'} validation label`, { key: issue.key, label })
     } else {
-      const result = await jira.setTendFlag(
-        issue.cardId, tendOperationId('flag', issue.issueId, lastEventId, verb),
-        blankCondition, flaggedField, config.fields.flaggedValue, TEND_ACTOR,
+      const result = await jira.setTendLabel(
+        issue.cardId,
+        tendOperationId('label', issue.issueId, burst.lastEventId, shouldHaveLabel ? 'add' : 'remove'),
+        label,
+        shouldHaveLabel,
+        TEND_ACTOR,
       )
-      if (!this.confirmedWrite(result, issue.key, `${verb}_flag`)) return
+      if (!this.confirmedWrite(result, issue.key, action)) return
     }
-    actions.push({
-      action: blankCondition ? 'set_flag' : 'clear_flag', key: issue.key, dryRun: config.dryRun,
-      detail: blankCondition ? 'Unblocks When is blank' : 'Unblocks When is filled',
-    })
+    actions.push({ action, key: issue.key, dryRun: config.dryRun, detail })
+    if (shouldHaveLabel) {
+      await this.emitOrLogWake(
+        this.buildWakeFact(
+          issue,
+          burst.fromStatus,
+          issue.status,
+          'missing_unblock_condition',
+          `Waiting For card is missing Unblocks When (label: ${label})`,
+          burst.lastEventId,
+          burst.occurredAt,
+        ),
+        actions,
+        wakes,
+      )
+    }
   }
 
   private async handleFinishedEpic(issue: TendIssue, lastEventId: string, actions: TendActionRecord[]) {
@@ -725,11 +750,10 @@ export class TswTendHandler {
         this.log('dry-run: would Resolve Wait to Queued', { key: candidate.key, trigger: issue.key, evidence })
       } else {
         const opBase = tendOperationId('resolve', candidate.issueId, lastEventId)
-        const clearFlagField = candidate.flagged ? config.fields.flagged : undefined
-        const clearing = candidate.externalPresent || !!clearFlagField
+        const clearing = candidate.externalPresent
         if (clearing) {
-          const result = await jira.clearWaitAndFlagForTend(
-            candidate.cardId, `${opBase}:clr`, { clearBlocker: candidate.externalPresent, clearFlagField }, TEND_ACTOR,
+          const result = await jira.clearWaitForTend(
+            candidate.cardId, `${opBase}:clr`, { clearBlocker: true }, TEND_ACTOR,
           )
           if (result.outcome === 'partially-saved') {
             await wakeDependent('resolve_failed', `Could not confirm clearing wait fields. ${result.message ?? result.code ?? result.outcome}`)
@@ -779,13 +803,11 @@ export class TswTendHandler {
     }
 
     const effectiveTo = issue.status
-    if (effectiveTo === 'Waiting For') {
-      await this.handleWaitingForValidation(issue, burst.lastEventId, actions)
-    }
+    await this.handleWaitingForLabel(issue, burst, actions, wakes)
     if (burst.toStatus === null) {
       return {
         key: issue.key, fromStatus: null, toStatus: null, effectiveToStatus: effectiveTo, actions, wakes,
-        dropped: effectiveTo === 'Waiting For' ? 'waiting_for_validated' : 'routine_no_op',
+        dropped: wakes.length ? null : effectiveTo === 'Waiting For' ? 'waiting_for_validated' : 'routine_no_op',
       }
     }
     if (effectiveTo !== burst.toStatus) {
@@ -803,7 +825,7 @@ export class TswTendHandler {
       await this.handleDependents(issue, effectiveTo, burst.lastEventId, burst.occurredAt, actions, wakes)
     }
 
-    // Evaluate whether PM Bot needs to wake for this card itself.
+    // Evaluate whether the PM agent needs to wake for this card itself.
     if (effectiveTo === 'Ready for Review') {
       const noNamedReviewer = !issue.assignee || matchesConfiguredName(issue.assignee, config.ownerReviewers)
       if (noNamedReviewer) {

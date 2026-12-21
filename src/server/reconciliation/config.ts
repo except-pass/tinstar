@@ -72,9 +72,9 @@ const tswTendSchema = z.object({
   filterSubject: z.string().trim().min(1).default('tinstar.fact.jira.ticket.>'),
   projectKeys: z.array(z.string().regex(/^[A-Z][A-Z0-9_]*$/)).min(1),
   debounceMs: z.number().int().min(0).max(300_000).default(20_000),
+  missingUnblockLabel: z.string().trim().min(1).regex(/^\S+$/, 'Jira labels cannot contain whitespace').default('missing-unblock-condition'),
   fields: z.object({
     flagged: jiraFieldId.optional(),
-    flaggedValue: z.string().trim().min(1).default('Impediment'),
   }).default({}),
   transitions: z.object({
     epicClose: tendTransitionSchema.extend({ to: z.string().trim().min(1).optional() }).refine(hasTransition, transitionMessage).default({ name: 'Close' }),
