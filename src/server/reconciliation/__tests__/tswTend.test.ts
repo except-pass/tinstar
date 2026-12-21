@@ -1473,6 +1473,8 @@ describe('JiraWork tend integration', () => {
     },
     'Instructions: Run the import.\nSuccess criteria:\n## Notes (PM only)!\nContact the PM.',
     'Instructions: Run the import.\nSuccess criteria:\nNotes (PM only)\nContact the PM.',
+    'Instructions: Run the import.\nSuccess criteria:\nWhat happens next?\n---\nContact the PM.',
+    'Instructions:\nNotes (PM only)!\n===\nContact the PM.\nSuccess criteria: Ten rows appear.',
     'Investigate the import.',
     'Success criteria: ten rows appear.',
     'Instructions: Investigate the import. Success criteria: TBD',
@@ -1510,6 +1512,7 @@ describe('JiraWork tend integration', () => {
     'Instructions: Run the import.\nSuccess criteria: All ten rows appear.',
     '## Instructions\nRun the import.\n## Success criteria\nAll ten rows appear.',
     'Instructions\nRun the import.\nSuccess criteria\nAll ten rows appear.\nNotes\nContact the PM.',
+    'Instructions\n===\nRun the import.\nSuccess criteria\n---\nAll ten rows appear.\nWhat happens next?\n---\nContact the PM.',
     'Run the import. Verify all ten rows appear.',
     'Run the import. Success means all ten rows appear.',
   ])('queues complete work: %s', async description => {

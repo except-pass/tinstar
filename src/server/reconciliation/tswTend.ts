@@ -329,7 +329,9 @@ function expectedWaitSatisfied(unblocksWhen: string, triggerStatus: string): 'sa
 
 // Free-form descriptions without a distinct success condition need PM judgment.
 function hasInstructionsAndSuccessCriteria(text: string): boolean {
-  const [instructions, criteria] = text.split(/(?:^|(?<=[.!?\n]))\s*(?:#{1,6}[ \t]+)?(?:success\s+(?:criteria|condition|means)|acceptance criteria|verify)\b[ \t]*:?/i)
+  // Normalize Setext headings before splitting so punctuation cannot hide a section boundary.
+  const normalized = text.replace(/^[ \t]*(\S[^\r\n]*)\r?\n[ \t]*(?:=+|-+)[ \t]*$/gm, '## $1')
+  const [instructions, criteria] = normalized.split(/(?:^|(?<=[.!?\n]))\s*(?:#{1,6}[ \t]+)?(?:success\s+(?:criteria|condition|means)|acceptance criteria|verify)\b[ \t]*:?/i)
   if (!instructions || !criteria || /\b(?:TBD|TODO|TBC)\b/i.test(text)) return false
   // Context before an explicit Instructions heading cannot supply the work.
   const work = instructions.split(/(?:^|[.!?\n])\s*(?:#{1,6}[ \t]+)?instructions\b[ \t]*:?/i).at(-1)
