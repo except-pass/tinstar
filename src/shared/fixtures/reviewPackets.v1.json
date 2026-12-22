@@ -1,0 +1,1567 @@
+{
+  "schema": "tinstar.review-packet.v1",
+  "packets": [
+    {
+      "schema": "tinstar.review-packet.v1",
+      "card_key": "DEMO-101",
+      "card_title": "Add idempotency key check to export CSV endpoint",
+      "review_cycle_id": "rc-101-1",
+      "contract_version": "c9f1a2b3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcde",
+      "build": {
+        "kind": "backend",
+        "revision": "rev-101-a",
+        "url": "https://demo.example.com/builds/rev-101-a"
+      },
+      "packet_version": "pkt-1",
+      "assembled_at": "2026-12-22T14:00:00Z",
+      "import_kind": "live",
+      "related_cards": [],
+      "plan": [
+        {
+          "criterion_id": "AC-01",
+          "outcome": {
+            "given": "An authenticated API client sends duplicate export requests with the same idempotency key",
+            "when": "The second POST /api/exports call arrives within 24 hours",
+            "expect": "The server returns the original export job ID without queueing a duplicate job",
+            "fails_if": "A second export job is created or HTTP 500 is returned"
+          },
+          "method": "automated_test",
+          "setup": {
+            "environment": "isolated-ci-api",
+            "role": "api-client",
+            "data": "Seeded tenant fixture with 50 sample export rows",
+            "equipment": "Node 22 test runner",
+            "steps": [
+              "Send POST /api/exports with Idempotency-Key: k-1",
+              "Repeat identical POST /api/exports with Idempotency-Key: k-1",
+              "Query export jobs table and confirm row count is 1"
+            ]
+          },
+          "proof_required": "Independent integration test log showing deduplicated job count and matching response payloads",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": [
+            "Verify export queue metrics stay flat for 15 minutes after release"
+          ]
+        },
+        {
+          "criterion_id": "AC-02",
+          "outcome": {
+            "given": "A client reuses an idempotency key with a different filter payload",
+            "when": "The conflicting request reaches POST /api/exports",
+            "expect": "The server responds with HTTP 409 and preserves the original job",
+            "fails_if": "The request overwrites the earlier job or returns HTTP 200"
+          },
+          "method": "automated_test",
+          "setup": {
+            "environment": "isolated-ci-api",
+            "role": "api-client",
+            "data": "Existing job for Idempotency-Key: k-1",
+            "equipment": "Node 22 test runner",
+            "steps": [
+              "Send POST /api/exports with Idempotency-Key: k-1 and altered date range",
+              "Assert HTTP 409 conflict response"
+            ]
+          },
+          "proof_required": "Test runner assertion output for conflict status code",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": []
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "ev-101-1",
+          "criterion_ids": ["AC-01", "AC-02"],
+          "source": {
+            "kind": "ci_run",
+            "id": "ci-run-4401",
+            "url": "https://demo.example.com/ci/runs/4401"
+          },
+          "captured_at": "2026-12-22T13:52:00Z",
+          "environment": "isolated-ci-api",
+          "role": "inspector-runner",
+          "build_revision": "rev-101-a",
+          "reported_by": "inspector:review-bot",
+          "access": {
+            "status": "available",
+            "reason": null
+          },
+          "media": [
+            {
+              "kind": "log",
+              "url": "https://demo.example.com/ci/runs/4401/export-idempotency.log",
+              "caption": "Independent integration run: 2/2 idempotency tests passed on rev-101-a"
+            }
+          ]
+        }
+      ],
+      "findings": [
+        {
+          "criterion_id": "AC-01",
+          "state": "pass",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T13:55:00Z",
+          "evidence_ids": ["ev-101-1"],
+          "note": "Independent test run confirmed single job creation on duplicate key."
+        },
+        {
+          "criterion_id": "AC-02",
+          "state": "pass",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T13:55:00Z",
+          "evidence_ids": ["ev-101-1"],
+          "note": "Independent test run confirmed HTTP 409 on payload mismatch."
+        }
+      ],
+      "recommendation": {
+        "action": "accept",
+        "destination": "Done",
+        "eligible": true,
+        "blockers": [],
+        "remaining_question": null,
+        "intent": "Accept the backend export idempotency fix backed by full independent integration proof.",
+        "unmet_criterion_ids": []
+      },
+      "tin_snip": null,
+      "owner_choice": null,
+      "playback_position_s": 0,
+      "evidence_requests": []
+    },
+    {
+      "schema": "tinstar.review-packet.v1",
+      "card_key": "DEMO-102",
+      "card_title": "Align settings screen spacing with approved mobile layout",
+      "review_cycle_id": "rc-102-1",
+      "contract_version": "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcd01",
+      "build": {
+        "kind": "app",
+        "revision": "rev-102-m",
+        "url": "https://demo.example.com/builds/rev-102-m"
+      },
+      "packet_version": "pkt-1",
+      "assembled_at": "2026-12-22T14:02:00Z",
+      "import_kind": "live",
+      "related_cards": [],
+      "plan": [
+        {
+          "criterion_id": "AC-01",
+          "outcome": {
+            "given": "The settings screen renders on a narrow mobile viewport",
+            "when": "All sections are expanded",
+            "expect": "No horizontal overflow or clipped labels occur",
+            "fails_if": "Any label truncates mid-word or horizontal scroll appears"
+          },
+          "method": "independent_test",
+          "setup": {
+            "environment": "mobile-sim-390",
+            "role": "signed-in-user",
+            "data": "Default sample profile",
+            "equipment": "390x844 phone simulator",
+            "steps": [
+              "Open Settings screen",
+              "Expand all sections and measure bounding boxes"
+            ]
+          },
+          "proof_required": "Automated layout bounds check with zero overflow",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": []
+        },
+        {
+          "criterion_id": "AC-02",
+          "outcome": {
+            "given": "Side-by-side comparison of the approved prototype and current app build",
+            "when": "The owner reviews the header rhythm and card padding",
+            "expect": "Visual spacing and typography feel balanced and faithful to the prototype",
+            "fails_if": "Spacing feels cramped or deviates noticeably from the prototype"
+          },
+          "method": "visual_parity",
+          "setup": {
+            "environment": "mobile-sim-390",
+            "role": "owner",
+            "data": "Default sample profile",
+            "equipment": "390x844 phone simulator",
+            "steps": [
+              "Capture Settings screenshot on rev-102-m",
+              "Place beside approved prototype screenshot"
+            ]
+          },
+          "proof_required": "Side-by-side screenshot comparison for owner visual judgment",
+          "reviewer": "owner:demo-owner",
+          "owner_reserved": "Only the owner may judge whether visual spacing matches the approved prototype.",
+          "release_checks": []
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "ev-102-1",
+          "criterion_ids": ["AC-01", "AC-02"],
+          "source": {
+            "kind": "browser_capture",
+            "id": "cap-2021",
+            "url": "https://demo.example.com/captures/cap-2021"
+          },
+          "captured_at": "2026-12-22T13:58:00Z",
+          "environment": "mobile-sim-390",
+          "role": "signed-in-user",
+          "build_revision": "rev-102-m",
+          "reported_by": "inspector:review-bot",
+          "access": {
+            "status": "available",
+            "reason": null
+          },
+          "media": [
+            {
+              "kind": "image_comparison",
+              "url": "https://demo.example.com/captures/cap-2021/side-by-side.png",
+              "caption": "Prototype (left) vs rev-102-m app build (right)"
+            }
+          ]
+        }
+      ],
+      "findings": [
+        {
+          "criterion_id": "AC-01",
+          "state": "pass",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T13:59:00Z",
+          "evidence_ids": ["ev-102-1"],
+          "note": "Layout bounds check passed with zero horizontal overflow."
+        },
+        {
+          "criterion_id": "AC-02",
+          "state": "unknown",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T13:59:00Z",
+          "evidence_ids": ["ev-102-1"],
+          "note": "Side-by-side image captured; visual judgment is reserved for the owner."
+        }
+      ],
+      "recommendation": {
+        "action": "needs_owner",
+        "destination": "Waiting for Prod Release",
+        "eligible": false,
+        "blockers": ["Owner visual parity judgment required for AC-02"],
+        "remaining_question": "Does the updated settings spacing on rev-102-m match your approved prototype?",
+        "intent": "Compare the new settings layout against the approved prototype and decide whether to ship.",
+        "unmet_criterion_ids": ["AC-02"]
+      },
+      "tin_snip": {
+        "snip_id": "snip-102",
+        "source_packet_version": "pkt-1",
+        "media_url": "https://demo.example.com/snips/snip-102.mp4",
+        "poster_url": "https://demo.example.com/snips/snip-102.png",
+        "duration_s": 18,
+        "captions": [
+          {
+            "start_s": 0,
+            "end_s": 9,
+            "text": "Settings screen on rev-102-m compared with the approved prototype."
+          },
+          {
+            "start_s": 9,
+            "end_s": 18,
+            "text": "Automated overflow checks passed; waiting on owner visual sign-off."
+          }
+        ],
+        "chapters": [
+          {
+            "chapter_id": "ch-102-1",
+            "card_key": "DEMO-102",
+            "title": "Settings layout comparison",
+            "start_s": 0,
+            "end_s": 18,
+            "criterion_ids": ["AC-02"],
+            "open_question": "Does the updated settings spacing on rev-102-m match your approved prototype?"
+          }
+        ]
+      },
+      "owner_choice": null,
+      "playback_position_s": 0,
+      "evidence_requests": []
+    },
+    {
+      "schema": "tinstar.review-packet.v1",
+      "card_key": "DEMO-103",
+      "card_title": "Handle offline queue flush on reconnect",
+      "review_cycle_id": "rc-103-1",
+      "contract_version": "b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcd02",
+      "build": {
+        "kind": "app",
+        "revision": "rev-103-c",
+        "url": "https://demo.example.com/builds/rev-103-c"
+      },
+      "packet_version": "pkt-1",
+      "assembled_at": "2026-12-22T14:04:00Z",
+      "import_kind": "live",
+      "related_cards": [],
+      "plan": [
+        {
+          "criterion_id": "AC-01",
+          "outcome": {
+            "given": "Three actions are queued while offline",
+            "when": "Network connectivity returns",
+            "expect": "All three actions flush in FIFO order without duplicates",
+            "fails_if": "Actions flush out of order or duplicate on retry"
+          },
+          "method": "automated_test",
+          "setup": {
+            "environment": "isolated-ci-app",
+            "role": "signed-in-user",
+            "data": "3 queued offline mutations",
+            "equipment": "Headless simulator",
+            "steps": [
+              "Disable network and enqueue 3 mutations",
+              "Restore network and inspect server log"
+            ]
+          },
+          "proof_required": "Server request trace showing FIFO flush on rev-103-c",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": []
+        },
+        {
+          "criterion_id": "AC-02",
+          "outcome": {
+            "given": "A real device drops Wi-Fi mid-flush",
+            "when": "The device reconnects after 30 seconds",
+            "expect": "Pending items recover without user error banner",
+            "fails_if": "Queue stalls or shows permanent failure"
+          },
+          "method": "lab_capture",
+          "setup": {
+            "environment": "staging-lab-device",
+            "role": "field-user",
+            "data": "Staging test account",
+            "equipment": "Lab phone + programmable Wi-Fi toggle",
+            "steps": [
+              "Trigger flush and drop Wi-Fi mid-request",
+              "Restore Wi-Fi and record screen + device logs"
+            ]
+          },
+          "proof_required": "Device recording and reconnect log from staging lab",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": []
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "ev-103-1",
+          "criterion_ids": ["AC-01"],
+          "source": {
+            "kind": "attachment",
+            "id": "att-901",
+            "url": null
+          },
+          "captured_at": "2026-12-22T13:40:00Z",
+          "environment": "isolated-ci-app",
+          "role": "signed-in-user",
+          "build_revision": "rev-103-c",
+          "reported_by": "worker:builder-1",
+          "access": {
+            "status": "inaccessible",
+            "reason": "Private attachment link returned HTTP 403 to Inspector reader"
+          },
+          "media": []
+        }
+      ],
+      "findings": [
+        {
+          "criterion_id": "AC-01",
+          "state": "inaccessible",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T14:03:00Z",
+          "evidence_ids": ["ev-103-1"],
+          "note": "Worker attached trace att-901, but Inspector could not read it (HTTP 403)."
+        },
+        {
+          "criterion_id": "AC-02",
+          "state": "missing",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T14:03:00Z",
+          "evidence_ids": [],
+          "note": "No device reconnect recording or log found on card or CI."
+        }
+      ],
+      "recommendation": {
+        "action": "gathering",
+        "destination": null,
+        "eligible": false,
+        "blockers": [
+          "AC-01 proof att-901 is inaccessible",
+          "AC-02 device reconnect proof is missing"
+        ],
+        "remaining_question": "Can the lab run capture the mid-flush Wi-Fi drop trace and make att-901 readable?",
+        "intent": "Collect missing mid-flush reconnect proof and restore access to the FIFO trace.",
+        "unmet_criterion_ids": ["AC-01", "AC-02"]
+      },
+      "tin_snip": {
+        "snip_id": "snip-103",
+        "source_packet_version": "pkt-1",
+        "media_url": null,
+        "poster_url": null,
+        "duration_s": 12,
+        "captions": [
+          {
+            "start_s": 0,
+            "end_s": 12,
+            "text": "Proof missing for mid-flush reconnect; FIFO trace attachment is inaccessible."
+          }
+        ],
+        "chapters": [
+          {
+            "chapter_id": "ch-103-1",
+            "card_key": "DEMO-103",
+            "title": "Missing reconnect proof",
+            "start_s": 0,
+            "end_s": 12,
+            "criterion_ids": ["AC-01", "AC-02"],
+            "open_question": "Can the lab run capture the mid-flush Wi-Fi drop trace and make att-901 readable?"
+          }
+        ]
+      },
+      "owner_choice": {
+        "kind": "more_evidence",
+        "request_text": "Capture a lab phone clip of Wi-Fi dropping mid-flush and reconnecting on rev-103-c.",
+        "prefilled_from": "AC-02",
+        "confirmed_at": "2026-12-22T14:05:00Z"
+      },
+      "playback_position_s": 4.5,
+      "evidence_requests": [
+        {
+          "request_id": "req-103-1",
+          "card_key": "DEMO-103",
+          "review_cycle_id": "rc-103-1",
+          "text": "Capture a lab phone clip of Wi-Fi dropping mid-flush and reconnecting on rev-103-c.",
+          "requested_at": "2026-12-22T14:05:00Z",
+          "state": "open",
+          "result": null
+        }
+      ]
+    },
+    {
+      "schema": "tinstar.review-packet.v1",
+      "card_key": "DEMO-104",
+      "card_title": "Persist checkout discount coupon across step navigation",
+      "review_cycle_id": "rc-104-1",
+      "contract_version": "c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcd03",
+      "build": {
+        "kind": "web",
+        "revision": "rev-shared-405",
+        "url": "https://demo.example.com/builds/rev-shared-405"
+      },
+      "packet_version": "pkt-1",
+      "assembled_at": "2026-12-22T14:06:00Z",
+      "import_kind": "live",
+      "related_cards": [
+        {
+          "key": "DEMO-105",
+          "reason": "same fix"
+        }
+      ],
+      "plan": [
+        {
+          "criterion_id": "AC-01",
+          "outcome": {
+            "given": "A user applies a valid coupon on step 1 of checkout",
+            "when": "They navigate to step 2 and back to step 1",
+            "expect": "The coupon code and discount remain applied",
+            "fails_if": "Discount resets to zero on back navigation"
+          },
+          "method": "automated_test",
+          "setup": {
+            "environment": "staging-web",
+            "role": "shopper",
+            "data": "Cart with 1 item and coupon SAVE10",
+            "equipment": "Playwright browser runner",
+            "steps": [
+              "Apply coupon SAVE10 on step 1",
+              "Advance to step 2 and return to step 1"
+            ]
+          },
+          "proof_required": "Browser test recording and DOM assertion for SAVE10 discount",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": []
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "ev-shared-1",
+          "criterion_ids": ["AC-01"],
+          "source": {
+            "kind": "browser_capture",
+            "id": "pw-5510",
+            "url": "https://demo.example.com/ci/pw-5510"
+          },
+          "captured_at": "2026-12-22T13:50:00Z",
+          "environment": "staging-web",
+          "role": "shopper",
+          "build_revision": "rev-shared-405",
+          "reported_by": "inspector:review-bot",
+          "access": {
+            "status": "available",
+            "reason": null
+          },
+          "media": [
+            {
+              "kind": "video",
+              "url": "https://demo.example.com/ci/pw-5510/journey.mp4",
+              "caption": "Checkout journey covering DEMO-104 coupon persistence and DEMO-105 tax recalculation"
+            }
+          ]
+        }
+      ],
+      "findings": [
+        {
+          "criterion_id": "AC-01",
+          "state": "pass",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T14:04:00Z",
+          "evidence_ids": ["ev-shared-1"],
+          "note": "Coupon SAVE10 persisted across step 1 -> step 2 -> step 1 navigation."
+        }
+      ],
+      "recommendation": {
+        "action": "accept",
+        "destination": "Waiting for Prod Release",
+        "eligible": true,
+        "blockers": [],
+        "remaining_question": null,
+        "intent": "Accept coupon persistence fix while sibling DEMO-105 stays separate.",
+        "unmet_criterion_ids": []
+      },
+      "tin_snip": null,
+      "owner_choice": null,
+      "playback_position_s": 0,
+      "evidence_requests": []
+    },
+    {
+      "schema": "tinstar.review-packet.v1",
+      "card_key": "DEMO-105",
+      "card_title": "Recalculate tax immediately when shipping state changes",
+      "review_cycle_id": "rc-105-1",
+      "contract_version": "d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcd04",
+      "build": {
+        "kind": "web",
+        "revision": "rev-shared-405",
+        "url": "https://demo.example.com/builds/rev-shared-405"
+      },
+      "packet_version": "pkt-1",
+      "assembled_at": "2026-12-22T14:06:00Z",
+      "import_kind": "live",
+      "related_cards": [
+        {
+          "key": "DEMO-104",
+          "reason": "same fix"
+        }
+      ],
+      "plan": [
+        {
+          "criterion_id": "AC-01",
+          "outcome": {
+            "given": "A shopper already has a coupon applied on checkout step 2",
+            "when": "They change the shipping state from a tax-free state to a taxed state",
+            "expect": "Displayed tax and order total update immediately before submit",
+            "fails_if": "Old tax value remains displayed after state change"
+          },
+          "method": "automated_test",
+          "setup": {
+            "environment": "staging-web",
+            "role": "shopper",
+            "data": "Cart with coupon SAVE10",
+            "equipment": "Playwright browser runner",
+            "steps": [
+              "Change shipping state selector on step 2",
+              "Inspect live tax summary line"
+            ]
+          },
+          "proof_required": "Browser test showing updated tax line on state change",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": []
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "ev-shared-1",
+          "criterion_ids": ["AC-01"],
+          "source": {
+            "kind": "browser_capture",
+            "id": "pw-5510",
+            "url": "https://demo.example.com/ci/pw-5510"
+          },
+          "captured_at": "2026-12-22T13:50:00Z",
+          "environment": "staging-web",
+          "role": "shopper",
+          "build_revision": "rev-shared-405",
+          "reported_by": "inspector:review-bot",
+          "access": {
+            "status": "available",
+            "reason": null
+          },
+          "media": [
+            {
+              "kind": "video",
+              "url": "https://demo.example.com/ci/pw-5510/journey.mp4",
+              "caption": "Checkout journey showing stale tax line after shipping state change"
+            }
+          ]
+        }
+      ],
+      "findings": [
+        {
+          "criterion_id": "AC-01",
+          "state": "fail",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T14:04:00Z",
+          "evidence_ids": ["ev-shared-1"],
+          "note": "Tax line stayed at $0.00 after switching shipping state until full page reload."
+        }
+      ],
+      "recommendation": {
+        "action": "return",
+        "destination": "Queued",
+        "eligible": false,
+        "blockers": ["AC-01 failed: tax line did not recalculate on shipping state change"],
+        "remaining_question": "Return DEMO-105 to fix tax recalculation while keeping DEMO-104 eligible?",
+        "intent": "Return DEMO-105 for tax recalculation failure observed on the shared checkout build.",
+        "unmet_criterion_ids": ["AC-01"]
+      },
+      "tin_snip": null,
+      "owner_choice": null,
+      "playback_position_s": 0,
+      "evidence_requests": []
+    },
+    {
+      "schema": "tinstar.review-packet.v1",
+      "card_key": "DEMO-106",
+      "card_title": "Cache dashboard summary query for 60 seconds",
+      "review_cycle_id": "rc-106-2",
+      "contract_version": "e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcd05",
+      "build": {
+        "kind": "backend",
+        "revision": "rev-106-v2",
+        "url": "https://demo.example.com/builds/rev-106-v2"
+      },
+      "packet_version": "pkt-2",
+      "assembled_at": "2026-12-22T14:08:00Z",
+      "import_kind": "live",
+      "related_cards": [],
+      "plan": [
+        {
+          "criterion_id": "AC-01",
+          "outcome": {
+            "given": "Two dashboard summary requests arrive within 60 seconds for the same workspace",
+            "when": "The second GET /api/summary request executes",
+            "expect": "Cache hit serves the summary in under 20 ms without a database query",
+            "fails_if": "A second database query runs or stale cross-tenant data leaks"
+          },
+          "method": "automated_test",
+          "setup": {
+            "environment": "isolated-ci-api",
+            "role": "workspace-member",
+            "data": "Two isolated workspaces",
+            "equipment": "Node 22 benchmark harness",
+            "steps": [
+              "Warm cache on workspace A",
+              "Measure second call latency and SQL query count"
+            ]
+          },
+          "proof_required": "Benchmark output on current build revision rev-106-v2",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": []
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "ev-106-old",
+          "criterion_ids": ["AC-01"],
+          "source": {
+            "kind": "ci_run",
+            "id": "ci-run-4310",
+            "url": "https://demo.example.com/ci/runs/4310"
+          },
+          "captured_at": "2026-12-22T11:20:00Z",
+          "environment": "isolated-ci-api",
+          "role": "inspector-runner",
+          "build_revision": "rev-106-v1",
+          "reported_by": "inspector:review-bot",
+          "access": {
+            "status": "available",
+            "reason": null
+          },
+          "media": [
+            {
+              "kind": "log",
+              "url": "https://demo.example.com/ci/runs/4310/bench.log",
+              "caption": "Previous benchmark run on superseded build rev-106-v1"
+            }
+          ]
+        }
+      ],
+      "findings": [
+        {
+          "criterion_id": "AC-01",
+          "state": "stale",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T14:07:00Z",
+          "evidence_ids": ["ev-106-old"],
+          "note": "Build rev-106-v1 was replaced by rev-106-v2; earlier benchmark proof is stale."
+        }
+      ],
+      "recommendation": {
+        "action": "gathering",
+        "destination": null,
+        "eligible": false,
+        "blockers": ["Existing proof was captured on rev-106-v1, replaced by rev-106-v2"],
+        "remaining_question": "Waiting for fresh cache benchmark on rev-106-v2 before review.",
+        "intent": "Re-verify dashboard cache behavior against replacement build rev-106-v2.",
+        "unmet_criterion_ids": ["AC-01"]
+      },
+      "tin_snip": null,
+      "owner_choice": null,
+      "playback_position_s": 0,
+      "evidence_requests": []
+    },
+    {
+      "schema": "tinstar.review-packet.v1",
+      "card_key": "DEMO-107",
+      "card_title": "Export legacy audit report in CSV format",
+      "review_cycle_id": "rc-107-1",
+      "contract_version": null,
+      "build": {
+        "kind": "web",
+        "revision": "rev-107-w",
+        "url": "https://demo.example.com/builds/rev-107-w"
+      },
+      "packet_version": "pkt-1",
+      "assembled_at": "2026-12-22T14:10:00Z",
+      "import_kind": "inferred",
+      "related_cards": [],
+      "plan": [
+        {
+          "criterion_id": "AC-01",
+          "outcome": {
+            "given": "An admin exports the audit table in Chrome",
+            "when": "They click Download CSV",
+            "expect": "A valid UTF-8 CSV file downloads with header row and all filtered rows",
+            "fails_if": "Download fails or drops filtered rows"
+          },
+          "method": "independent_test",
+          "setup": {
+            "environment": "staging-web",
+            "role": "admin",
+            "data": "25 audit events",
+            "equipment": "Desktop Chrome",
+            "steps": [
+              "Apply date filter and click Download CSV",
+              "Parse downloaded file"
+            ]
+          },
+          "proof_required": "Browser download check and parsed row count",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": []
+        },
+        {
+          "criterion_id": "AC-02",
+          "outcome": {
+            "given": "An admin opens the same export in legacy Safari",
+            "when": "They click Download CSV",
+            "expect": "CSV downloads cleanly with .csv extension",
+            "fails_if": "File opens inline as plain text instead of downloading"
+          },
+          "method": "manual_check",
+          "setup": {
+            "environment": "desktop-safari",
+            "role": "admin",
+            "data": "25 audit events",
+            "equipment": "macOS Safari",
+            "steps": [
+              "Click Download CSV in Safari"
+            ]
+          },
+          "proof_required": "Safari download confirmation",
+          "reviewer": "owner:demo-owner",
+          "owner_reserved": null,
+          "release_checks": []
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "ev-107-1",
+          "criterion_ids": ["AC-01"],
+          "source": {
+            "kind": "browser_capture",
+            "id": "pw-5599",
+            "url": "https://demo.example.com/ci/pw-5599"
+          },
+          "captured_at": "2026-12-22T14:01:00Z",
+          "environment": "staging-web",
+          "role": "admin",
+          "build_revision": "rev-107-w",
+          "reported_by": "inspector:review-bot",
+          "access": {
+            "status": "available",
+            "reason": null
+          },
+          "media": [
+            {
+              "kind": "log",
+              "url": "https://demo.example.com/ci/pw-5599/csv.txt",
+              "caption": "Parsed 25/25 CSV rows in Chrome"
+            }
+          ]
+        }
+      ],
+      "findings": [
+        {
+          "criterion_id": "AC-01",
+          "state": "pass",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T14:09:00Z",
+          "evidence_ids": ["ev-107-1"],
+          "note": "Chrome export downloaded valid 25-row CSV."
+        },
+        {
+          "criterion_id": "AC-02",
+          "state": "waived",
+          "basis": "independent",
+          "verifier": "owner:demo-owner",
+          "checked_at": "2026-12-22T14:09:30Z",
+          "evidence_ids": [],
+          "note": "One-time waiver recorded for Safari download behavior on this legacy card.",
+          "waiver": {
+            "source": "DEMO-107 comment #412 by owner:demo-owner at 2026-12-22T14:09:30Z",
+            "scope": "One-time waiver for Safari inline-preview quirk on rc-107-1 only; does not waive future builds or other cards."
+          }
+        }
+      ],
+      "recommendation": {
+        "action": "needs_owner",
+        "destination": "Waiting for Prod Release",
+        "eligible": false,
+        "blockers": ["AC-02 relies on a one-time waiver and stays outside batch acceptance"],
+        "remaining_question": "Confirm shipping DEMO-107 with the one-time Safari waiver recorded on rc-107-1?",
+        "intent": "Confirm one-time Safari waiver on inferred legacy card DEMO-107.",
+        "unmet_criterion_ids": ["AC-02"]
+      },
+      "tin_snip": null,
+      "owner_choice": {
+        "kind": "later",
+        "position_s": 7.2
+      },
+      "playback_position_s": 7.2,
+      "evidence_requests": []
+    },
+    {
+      "schema": "tinstar.review-packet.v1",
+      "card_key": "DEMO-108",
+      "card_title": "Add rate-limit headers to webhook delivery endpoint",
+      "review_cycle_id": "rc-108-1",
+      "contract_version": "f60718293a4b5c6d7e8f90123456789abcdef0123456789abcd06",
+      "build": {
+        "kind": "backend",
+        "revision": "rev-108-b",
+        "url": "https://demo.example.com/builds/rev-108-b"
+      },
+      "packet_version": "pkt-2",
+      "assembled_at": "2026-12-22T14:12:00Z",
+      "import_kind": "live",
+      "related_cards": [],
+      "plan": [
+        {
+          "criterion_id": "AC-01",
+          "outcome": {
+            "given": "A webhook endpoint approaches its per-minute quota",
+            "when": "A delivery succeeds or receives 429",
+            "expect": "X-RateLimit-Remaining and Retry-After headers are populated accurately",
+            "fails_if": "Headers are absent or Retry-After is negative"
+          },
+          "method": "automated_test",
+          "setup": {
+            "environment": "isolated-ci-api",
+            "role": "webhook-sender",
+            "data": "Quota set to 5 requests/min",
+            "equipment": "Node 22 test runner",
+            "steps": [
+              "Send 6 requests in a burst",
+              "Inspect headers on responses 5 and 6"
+            ]
+          },
+          "proof_required": "HTTP header trace for burst requests 1..6 on rev-108-b",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": []
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "ev-108-2",
+          "criterion_ids": ["AC-01"],
+          "source": {
+            "kind": "ci_run",
+            "id": "ci-run-4418",
+            "url": "https://demo.example.com/ci/runs/4418"
+          },
+          "captured_at": "2026-12-22T14:11:00Z",
+          "environment": "isolated-ci-api",
+          "role": "inspector-runner",
+          "build_revision": "rev-108-b",
+          "reported_by": "inspector:review-bot",
+          "access": {
+            "status": "available",
+            "reason": null
+          },
+          "media": [
+            {
+              "kind": "log",
+              "url": "https://demo.example.com/ci/runs/4418/headers.log",
+              "caption": "Answered request: X-RateLimit-Remaining decremented 4..0 and Retry-After: 42 on 429"
+            }
+          ]
+        }
+      ],
+      "findings": [
+        {
+          "criterion_id": "AC-01",
+          "state": "pass",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T14:11:30Z",
+          "evidence_ids": ["ev-108-2"],
+          "note": "Answered follow-up evidence request with full header trace on rev-108-b."
+        }
+      ],
+      "recommendation": {
+        "action": "accept",
+        "destination": "Done",
+        "eligible": true,
+        "blockers": [],
+        "remaining_question": null,
+        "intent": "Accept rate-limit header fix after answered evidence request supplied full trace.",
+        "unmet_criterion_ids": []
+      },
+      "tin_snip": null,
+      "owner_choice": {
+        "kind": "ship",
+        "destination": "Done"
+      },
+      "playback_position_s": 0,
+      "evidence_requests": [
+        {
+          "request_id": "req-108-1",
+          "card_key": "DEMO-108",
+          "review_cycle_id": "rc-108-1",
+          "text": "Attach raw HTTP headers from the 6-request burst test on rev-108-b.",
+          "requested_at": "2026-12-22T14:00:00Z",
+          "state": "answered",
+          "result": {
+            "evidence_ids": ["ev-108-2"],
+            "blocker": null
+          }
+        }
+      ]
+    },
+    {
+      "schema": "tinstar.review-packet.v1",
+      "card_key": "DEMO-109",
+      "card_title": "Validate worker-reported benchmark and blocked hardware check",
+      "review_cycle_id": "rc-109-1",
+      "contract_version": "0718293a4b5c6d7e8f90123456789abcdef0123456789abcd07",
+      "build": {
+        "kind": "backend",
+        "revision": "rev-109-d",
+        "url": "https://demo.example.com/builds/rev-109-d"
+      },
+      "packet_version": "pkt-1",
+      "assembled_at": "2026-12-22T14:15:00Z",
+      "import_kind": "live",
+      "related_cards": [],
+      "plan": [
+        {
+          "criterion_id": "AC-01",
+          "outcome": {
+            "given": "Batch importer processes 10,000 rows",
+            "when": "Import completes",
+            "expect": "Total runtime stays under 5 seconds with zero dropped rows",
+            "fails_if": "Runtime exceeds 5 seconds or any row drops"
+          },
+          "method": "automated_test",
+          "setup": {
+            "environment": "staging-api",
+            "role": "importer",
+            "data": "10,000 synthetic CSV rows",
+            "equipment": "Staging API container",
+            "steps": [
+              "Run batch import job",
+              "Verify row count and elapsed duration"
+            ]
+          },
+          "proof_required": "Independent benchmark run on staging-api",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": []
+        },
+        {
+          "criterion_id": "AC-02",
+          "outcome": {
+            "given": "Lab device queue is clear",
+            "when": "Real hardware telemetry feed runs",
+            "expect": "Telemetry ingestion parses packets without errors",
+            "fails_if": "Parser drops frames"
+          },
+          "method": "lab_capture",
+          "setup": {
+            "environment": "staging-lab-rig",
+            "role": "lab-runner",
+            "data": "Live telemetry fixture",
+            "equipment": "Lab rig B",
+            "steps": [
+              "Stream 60s telemetry fixture into staging"
+            ]
+          },
+          "proof_required": "Real lab rig packet log",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": []
+        },
+        {
+          "criterion_id": "AC-03",
+          "outcome": {
+            "given": "Worker runs end-to-end smoke check",
+            "when": "Real external webhook target is unreachable",
+            "expect": "Only a real staging webhook target proves delivery",
+            "fails_if": "Mocked stub is used instead of real staging endpoint"
+          },
+          "method": "independent_test",
+          "setup": {
+            "environment": "staging-api",
+            "role": "webhook-sender",
+            "data": "Staging endpoint URL",
+            "equipment": "Staging cluster",
+            "steps": [
+              "Send delivery to staging receiver"
+            ]
+          },
+          "proof_required": "Real staging receiver receipt",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": []
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "ev-109-worker",
+          "criterion_ids": ["AC-01"],
+          "source": {
+            "kind": "worker_report",
+            "id": "comment-701",
+            "url": "https://demo.example.com/cards/DEMO-109#comment-701"
+          },
+          "captured_at": "2026-12-22T13:30:00Z",
+          "environment": "local-dev",
+          "role": "developer",
+          "build_revision": "rev-109-d",
+          "reported_by": "worker:builder-2",
+          "access": {
+            "status": "available",
+            "reason": null
+          },
+          "media": []
+        },
+        {
+          "evidence_id": "ev-109-sub",
+          "criterion_ids": ["AC-03"],
+          "source": {
+            "kind": "ci_run",
+            "id": "ci-run-4420",
+            "url": "https://demo.example.com/ci/runs/4420"
+          },
+          "captured_at": "2026-12-22T14:13:00Z",
+          "environment": "isolated-ci-api",
+          "role": "inspector-runner",
+          "build_revision": "rev-109-d",
+          "reported_by": "inspector:review-bot",
+          "access": {
+            "status": "available",
+            "reason": null
+          },
+          "media": []
+        }
+      ],
+      "findings": [
+        {
+          "criterion_id": "AC-01",
+          "state": "pass",
+          "basis": "reported",
+          "verifier": "worker:builder-2",
+          "checked_at": "2026-12-22T13:30:00Z",
+          "evidence_ids": ["ev-109-worker"],
+          "note": "Worker reported 10,000 rows imported locally; not yet independently verified."
+        },
+        {
+          "criterion_id": "AC-02",
+          "state": "blocked",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T14:14:00Z",
+          "evidence_ids": [],
+          "note": "Lab rig B is currently reserved by another maintenance window."
+        },
+        {
+          "criterion_id": "AC-03",
+          "state": "substitute",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T14:14:30Z",
+          "evidence_ids": ["ev-109-sub"],
+          "note": "Only a local mock server check ran instead of the required staging webhook receiver."
+        }
+      ],
+      "recommendation": {
+        "action": "return",
+        "destination": "Queued",
+        "eligible": false,
+        "blockers": [
+          "AC-01 is worker-reported only",
+          "AC-02 is blocked on lab rig B",
+          "AC-03 used a substitute mock check"
+        ],
+        "remaining_question": "Return DEMO-109 until staging webhook delivery runs without a mock?",
+        "intent": "Do not treat worker-reported or substitute checks as independent proof.",
+        "unmet_criterion_ids": ["AC-01", "AC-02", "AC-03"]
+      },
+      "tin_snip": null,
+      "owner_choice": {
+        "kind": "request_changes",
+        "reason": "Replace the mock webhook check with a real staging receiver trace before re-submitting.",
+        "confirmed_at": "2026-12-22T14:16:00Z"
+      },
+      "playback_position_s": 0,
+      "evidence_requests": [
+        {
+          "request_id": "req-109-1",
+          "card_key": "DEMO-109",
+          "review_cycle_id": "rc-109-1",
+          "text": "Run real lab rig B telemetry ingestion on rev-109-d.",
+          "requested_at": "2026-12-22T14:14:00Z",
+          "state": "blocked",
+          "result": {
+            "evidence_ids": [],
+            "blocker": "Lab rig B occupied by scheduled maintenance"
+          }
+        }
+      ]
+    },
+    {
+      "schema": "tinstar.review-packet.v1",
+      "card_key": "DEMO-110",
+      "card_title": "Add health-check grace period before rolling restart",
+      "review_cycle_id": "rc-110-1",
+      "contract_version": "18293a4b5c6d7e8f90123456789abcdef0123456789abcd08",
+      "build": {
+        "kind": "backend",
+        "revision": "rev-110-a",
+        "url": "https://demo.example.com/builds/rev-110-a"
+      },
+      "packet_version": "pkt-1",
+      "assembled_at": "2026-12-22T14:14:00Z",
+      "import_kind": "live",
+      "related_cards": [],
+      "plan": [
+        {
+          "criterion_id": "AC-01",
+          "outcome": {
+            "given": "A service worker restarts during deploy",
+            "when": "The readiness probe runs within the 15-second grace period",
+            "expect": "Load balancer drains existing connections before terminating",
+            "fails_if": "In-flight requests drop with HTTP 502"
+          },
+          "method": "automated_test",
+          "setup": {
+            "environment": "staging-cluster",
+            "role": "operator",
+            "data": "Simulated 20 req/s stream",
+            "equipment": "Staging API pod",
+            "steps": [
+              "Start 20 req/s load",
+              "Trigger rolling restart and verify zero 502 responses"
+            ]
+          },
+          "proof_required": "Load test summary showing 0 dropped requests during rolling restart",
+          "reviewer": "inspector:review-bot",
+          "owner_reserved": null,
+          "release_checks": [
+            "Confirm zero 502 spikes during production rollout"
+          ]
+        }
+      ],
+      "evidence": [
+        {
+          "evidence_id": "ev-110-1",
+          "criterion_ids": ["AC-01"],
+          "source": {
+            "kind": "ci_run",
+            "id": "ci-run-4425",
+            "url": "https://demo.example.com/ci/runs/4425"
+          },
+          "captured_at": "2026-12-22T14:12:00Z",
+          "environment": "staging-cluster",
+          "role": "inspector-runner",
+          "build_revision": "rev-110-a",
+          "reported_by": "inspector:review-bot",
+          "access": {
+            "status": "available",
+            "reason": null
+          },
+          "media": [
+            {
+              "kind": "log",
+              "url": "https://demo.example.com/ci/runs/4425/drain.log",
+              "caption": "300/300 requests succeeded during rolling restart on rev-110-a"
+            }
+          ]
+        }
+      ],
+      "findings": [
+        {
+          "criterion_id": "AC-01",
+          "state": "pass",
+          "basis": "independent",
+          "verifier": "inspector:review-bot",
+          "checked_at": "2026-12-22T14:13:00Z",
+          "evidence_ids": ["ev-110-1"],
+          "note": "Zero HTTP 502 responses recorded during rolling restart."
+        }
+      ],
+      "recommendation": {
+        "action": "accept",
+        "destination": "Waiting for Prod Release",
+        "eligible": true,
+        "blockers": [],
+        "remaining_question": null,
+        "intent": "Accept rolling restart grace period fix ready for production release.",
+        "unmet_criterion_ids": []
+      },
+      "tin_snip": null,
+      "owner_choice": null,
+      "playback_position_s": 0,
+      "evidence_requests": []
+    }
+  ],
+  "clips": [
+    {
+      "snip_id": "snip-multi-checkout",
+      "source_packet_version": "pkt-1",
+      "media_url": "https://demo.example.com/snips/snip-multi-checkout.mp4",
+      "poster_url": "https://demo.example.com/snips/snip-multi-checkout.png",
+      "duration_s": 34,
+      "captions": [
+        {
+          "start_s": 0,
+          "end_s": 16,
+          "text": "DEMO-104: Coupon SAVE10 persists when navigating from step 2 back to step 1."
+        },
+        {
+          "start_s": 16,
+          "end_s": 34,
+          "text": "DEMO-105: Switching shipping state leaves tax at $0.00 until manual reload."
+        }
+      ],
+      "chapters": [
+        {
+          "chapter_id": "ch-multi-1",
+          "card_key": "DEMO-104",
+          "title": "Coupon persistence across steps",
+          "start_s": 0,
+          "end_s": 16,
+          "criterion_ids": ["AC-01"],
+          "open_question": null
+        },
+        {
+          "chapter_id": "ch-multi-2",
+          "card_key": "DEMO-105",
+          "title": "Tax recalculation on state change",
+          "start_s": 16,
+          "end_s": 34,
+          "criterion_ids": ["AC-01"],
+          "open_question": "Return DEMO-105 to fix stale tax display while keeping DEMO-104 eligible?"
+        }
+      ]
+    }
+  ],
+  "evidence_requests": [
+    {
+      "request_id": "req-103-1",
+      "card_key": "DEMO-103",
+      "review_cycle_id": "rc-103-1",
+      "text": "Capture a lab phone clip of Wi-Fi dropping mid-flush and reconnecting on rev-103-c.",
+      "requested_at": "2026-12-22T14:05:00Z",
+      "state": "open",
+      "result": null
+    },
+    {
+      "request_id": "req-108-1",
+      "card_key": "DEMO-108",
+      "review_cycle_id": "rc-108-1",
+      "text": "Attach raw HTTP headers from the 6-request burst test on rev-108-b.",
+      "requested_at": "2026-12-22T14:00:00Z",
+      "state": "answered",
+      "result": {
+        "evidence_ids": ["ev-108-2"],
+        "blocker": null
+      }
+    }
+  ],
+  "batch_selections": [
+    {
+      "selection_id": "sel-20261222-1",
+      "snapshot_id": "snap-20261222-1415",
+      "filter": {
+        "eligible_only": true
+      },
+      "items": [
+        {
+          "card_key": "DEMO-101",
+          "review_cycle_id": "rc-101-1",
+          "contract_version": "c9f1a2b3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcde",
+          "packet_version": "pkt-1",
+          "build_revision": "rev-101-a",
+          "verb": "Accept Final",
+          "destination": "Done"
+        },
+        {
+          "card_key": "DEMO-104",
+          "review_cycle_id": "rc-104-1",
+          "contract_version": "c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcd03",
+          "packet_version": "pkt-1",
+          "build_revision": "rev-shared-405",
+          "verb": "Accept Review",
+          "destination": "Waiting for Prod Release"
+        },
+        {
+          "card_key": "DEMO-108",
+          "review_cycle_id": "rc-108-1",
+          "contract_version": "f60718293a4b5c6d7e8f90123456789abcdef0123456789abcd06",
+          "packet_version": "pkt-2",
+          "build_revision": "rev-108-b",
+          "verb": "Accept Final",
+          "destination": "Done"
+        },
+        {
+          "card_key": "DEMO-110",
+          "review_cycle_id": "rc-110-1",
+          "contract_version": "18293a4b5c6d7e8f90123456789abcdef0123456789abcd08",
+          "packet_version": "pkt-1",
+          "build_revision": "rev-110-a",
+          "verb": "Accept Review",
+          "destination": "Waiting for Prod Release"
+        }
+      ]
+    }
+  ],
+  "approval_records": [
+    {
+      "operation_id": "op-approve-20261222-1",
+      "selection_id": "sel-20261222-1",
+      "approved_by": "owner:demo-owner",
+      "recommended_by": "inspector:review-bot",
+      "approved_at": "2026-12-22T14:20:00Z",
+      "items": [
+        {
+          "card_key": "DEMO-101",
+          "review_cycle_id": "rc-101-1",
+          "verb": "Accept Final",
+          "destination": "Done",
+          "result": "accepted",
+          "reason": null,
+          "receipt": "jira:transition:88001",
+          "read_back_at": "2026-12-22T14:20:02Z"
+        },
+        {
+          "card_key": "DEMO-104",
+          "review_cycle_id": "rc-104-1",
+          "verb": "Accept Review",
+          "destination": "Waiting for Prod Release",
+          "result": "skipped",
+          "reason": "Build revision changed during server-side revalidation",
+          "receipt": null,
+          "read_back_at": null
+        },
+        {
+          "card_key": "DEMO-108",
+          "review_cycle_id": "rc-108-1",
+          "verb": "Accept Final",
+          "destination": "Done",
+          "result": "failed",
+          "reason": "Workflow rejected transition: required release note missing",
+          "receipt": null,
+          "read_back_at": null
+        },
+        {
+          "card_key": "DEMO-110",
+          "review_cycle_id": "rc-110-1",
+          "verb": "Accept Review",
+          "destination": "Waiting for Prod Release",
+          "result": "uncertain",
+          "reason": "HTTP timeout after transition POST; readback required before retry",
+          "receipt": "op-approve-20261222-1:DEMO-110",
+          "read_back_at": null
+        }
+      ]
+    }
+  ],
+  "queue_reports": [
+    {
+      "snapshot_id": "snap-20261222-1415",
+      "taken_at": "2026-12-22T14:15:30Z",
+      "coverage": {
+        "complete": false,
+        "expected": 12,
+        "read": 9,
+        "reason": "Paging interrupted at offset 9: upstream read rate limit (HTTP 429)"
+      },
+      "counts": {
+        "found": 5,
+        "inaccessible": 1,
+        "incomplete": 1,
+        "stale": 1,
+        "failed": 1
+      },
+      "cards": [
+        {
+          "card_key": "DEMO-101",
+          "card_title": "Add idempotency key check to export CSV endpoint",
+          "review_cycle_id": "rc-101-1",
+          "packet_version": "pkt-1",
+          "build_revision": "rev-101-a",
+          "read_status": "found",
+          "recommended_action": "accept",
+          "destination": "Done",
+          "eligible": true,
+          "unmet_count": 0,
+          "error": null
+        },
+        {
+          "card_key": "DEMO-102",
+          "card_title": "Align settings screen spacing with approved mobile layout",
+          "review_cycle_id": "rc-102-1",
+          "packet_version": "pkt-1",
+          "build_revision": "rev-102-m",
+          "read_status": "found",
+          "recommended_action": "needs_owner",
+          "destination": "Waiting for Prod Release",
+          "eligible": false,
+          "unmet_count": 1,
+          "error": null
+        },
+        {
+          "card_key": "DEMO-103",
+          "card_title": "Handle offline queue flush on reconnect",
+          "review_cycle_id": "rc-103-1",
+          "packet_version": "pkt-1",
+          "build_revision": "rev-103-c",
+          "read_status": "inaccessible",
+          "recommended_action": "gathering",
+          "destination": null,
+          "eligible": false,
+          "unmet_count": 2,
+          "error": "Attachment att-901 returned HTTP 403"
+        },
+        {
+          "card_key": "DEMO-104",
+          "card_title": "Persist checkout discount coupon across step navigation",
+          "review_cycle_id": "rc-104-1",
+          "packet_version": "pkt-1",
+          "build_revision": "rev-shared-405",
+          "read_status": "found",
+          "recommended_action": "accept",
+          "destination": "Waiting for Prod Release",
+          "eligible": true,
+          "unmet_count": 0,
+          "error": null
+        },
+        {
+          "card_key": "DEMO-105",
+          "card_title": "Recalculate tax immediately when shipping state changes",
+          "review_cycle_id": "rc-105-1",
+          "packet_version": "pkt-1",
+          "build_revision": "rev-shared-405",
+          "read_status": "found",
+          "recommended_action": "return",
+          "destination": "Queued",
+          "eligible": false,
+          "unmet_count": 1,
+          "error": null
+        },
+        {
+          "card_key": "DEMO-106",
+          "card_title": "Cache dashboard summary query for 60 seconds",
+          "review_cycle_id": "rc-106-2",
+          "packet_version": "pkt-2",
+          "build_revision": "rev-106-v2",
+          "read_status": "stale",
+          "recommended_action": "gathering",
+          "destination": null,
+          "eligible": false,
+          "unmet_count": 1,
+          "error": "Proof captured on superseded rev-106-v1"
+        },
+        {
+          "card_key": "DEMO-107",
+          "card_title": "Export legacy audit report in CSV format",
+          "review_cycle_id": "rc-107-1",
+          "packet_version": "pkt-1",
+          "build_revision": "rev-107-w",
+          "read_status": "incomplete",
+          "recommended_action": "needs_owner",
+          "destination": "Waiting for Prod Release",
+          "eligible": false,
+          "unmet_count": 1,
+          "error": null
+        },
+        {
+          "card_key": "DEMO-108",
+          "card_title": "Add rate-limit headers to webhook delivery endpoint",
+          "review_cycle_id": "rc-108-1",
+          "packet_version": "pkt-2",
+          "build_revision": "rev-108-b",
+          "read_status": "found",
+          "recommended_action": "accept",
+          "destination": "Done",
+          "eligible": true,
+          "unmet_count": 0,
+          "error": null
+        },
+        {
+          "card_key": "DEMO-111",
+          "card_title": "Verify invoice PDF pagination",
+          "review_cycle_id": null,
+          "packet_version": null,
+          "build_revision": null,
+          "read_status": "failed",
+          "recommended_action": null,
+          "destination": null,
+          "eligible": false,
+          "unmet_count": 0,
+          "error": "Card fetch failed with HTTP 502; card kept visible in report"
+        }
+      ]
+    }
+  ]
+}
