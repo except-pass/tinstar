@@ -1,5 +1,5 @@
-import type { JiraWork } from './jiraWork'
-import { answerDecisionToolSchema, jiraAttachSchema, jiraCreateSchema, jiraEditDateOnlySchema, jiraEditSchema, jiraLinkSchema, jiraTransitionDateOnlySchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, nextDecisionSchema, returnToMateSchema, type JiraEdit } from './jiraWorkRules'
+import { JiraAttachmentNotFoundError, JiraAttachmentTooLargeError, type JiraWork } from './jiraWork'
+import { answerDecisionToolSchema, jiraAttachSchema, jiraAttachmentMaxBytes, jiraCreateSchema, jiraEditDateOnlySchema, jiraEditSchema, jiraLinkSchema, jiraTransitionDateOnlySchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, nextDecisionSchema, returnToMateSchema, type JiraEdit } from './jiraWorkRules'
 import { jiraWorkReadback } from './workReadback'
 import { preparedRecoveryInput, preparedSubmitInput, type PreparedSubmissions } from './preparedSubmissions'
 import { preparedClaimInput, preparedReleaseInput, reviewSessionInput, type PreparedReviews } from './preparedReviews'
@@ -542,7 +542,8 @@ export class ReconciliationMcp {
   async handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     const path = (req.url ?? '').split('?')[0]
     const report = path === '/api/reconciliation/worker-links/report'
-    if (!report && path !== '/api/reconciliation/mcp' && path !== '/api/reconciliation/ui' && path !== '/api/reconciliation/workflow') return false
+    const attachments = path === '/api/reconciliation/attachments'
+    if (!report && !attachments && path !== '/api/reconciliation/mcp' && path !== '/api/reconciliation/ui' && path !== '/api/reconciliation/workflow') return false
     const allowlist = currentOriginAllowlist()
     const headers = { ...resolveCorsHeaders({ origin: req.headers.origin, allowlist }), 'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Tinstar-UI, X-Tinstar-Caller, MCP-Protocol-Version', 'Cache-Control': 'no-store' }
     if (!privatePeer(req.socket.remoteAddress) || req.headers.origin && !allowlist.includes(req.headers.origin)) return fail(res, 'FORBIDDEN', 'Unauthorized private interface', { headers })
@@ -552,6 +553,67 @@ export class ReconciliationMcp {
       if (!secretEquals(String(req.headers.authorization ?? ''), `Bearer ${this.token}`)) return fail(res, 'FORBIDDEN', 'unauthorized', { headers, status: 401 })
       if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Read-only endpoint; use GET', { headers, status: 405 })
       return ok(res, await this.readers.workerLinkReport(), { headers })
+    }
+    if (attachments) {
+      const authHeaders = { ...headers, Vary: 'Tailscale-User-Login, Origin' }
+      const bearerAuthorized = Boolean(this.token && secretEquals(String(req.headers.authorization ?? ''), `Bearer ${this.token}`))
+      const ownerAuthorized = bearerAuthorized ? true : Boolean(await this.readers.authorizePulls?.(req))
+      if (!ownerAuthorized) return fail(res, 'FORBIDDEN', 'Signed-in Tin Star authorization required', { headers: authHeaders, status: 401 })
+      if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Read-only endpoint; use GET', { headers: authHeaders, status: 405 })
+      const jira = this.readers.jiraWork
+      if (!jira) return fail(res, 'BACKEND_UNAVAILABLE', 'Jira work attachments unavailable', { headers: authHeaders, status: 503 })
+      const query = new URL(req.url ?? '/', 'http://local').searchParams
+      const cardId = query.get('card_id') ?? ''
+      if (!jira.cardIdSchema.safeParse(cardId).success) {
+        return fail(res, 'BAD_REQUEST', 'Valid Jira card_id is required', { headers: authHeaders })
+      }
+      const attachmentId = query.get('attachment_id')
+      try {
+        if (!attachmentId) {
+          const list = jiraWorkReadback(await jira.listAttachments(cardId))
+          return ok(res, { card_id: cardId, attachments: list }, { headers: authHeaders })
+        }
+        if (!/^[1-9]\d*$/.test(attachmentId)) {
+          return fail(res, 'BAD_REQUEST', 'Valid attachment_id is required', { headers: authHeaders })
+        }
+        const maxParam = query.get('max_bytes')
+        let maxBytes = jiraAttachmentMaxBytes
+        if (maxParam !== null) {
+          const parsedMax = Number(maxParam)
+          if (!Number.isInteger(parsedMax) || parsedMax < 1) {
+            return fail(res, 'BAD_REQUEST', 'max_bytes must be a positive integer', { headers: authHeaders })
+          }
+          maxBytes = Math.min(parsedMax, jiraAttachmentMaxBytes)
+        }
+        const { attachment, content } = await jira.readAttachmentContent(cardId, attachmentId, maxBytes)
+        const activeContent = new Set(['text/html', 'application/xhtml+xml', 'image/svg+xml', 'application/javascript', 'text/javascript'])
+        const contentType = activeContent.has(attachment.mime_type.toLowerCase().split(';')[0]!.trim())
+          ? 'application/octet-stream'
+          : attachment.mime_type
+        const safeName = jiraWorkReadback(attachment.filename).replace(/["\\\r\n]/g, '_')
+        res.writeHead(200, {
+          ...authHeaders,
+          'Content-Type': contentType,
+          'Content-Length': String(content.byteLength),
+          'Content-Disposition': `attachment; filename="${safeName}"`,
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+          'X-Attachment-Id': attachment.id,
+          'X-Attachment-Name': safeName,
+          'X-Attachment-Size': String(attachment.size),
+          ...(attachment.created_at ? { 'X-Attachment-Created-At': attachment.created_at } : {}),
+        })
+        res.end(content)
+        return true
+      } catch (error) {
+        if (error instanceof JiraAttachmentNotFoundError) return fail(res, 'NOT_FOUND', error.message, { headers: authHeaders })
+        if (error instanceof JiraAttachmentTooLargeError) return fail(res, 'BAD_REQUEST', error.message, { headers: authHeaders, status: 413 })
+        if (error instanceof Error && error.name === 'JiraWorkInputError') return fail(res, 'BAD_REQUEST', error.message, { headers: authHeaders })
+        const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 0
+        if (status === 401 || status === 403) return fail(res, 'FORBIDDEN', 'Jira attachment access denied', { headers: authHeaders, status: 403 })
+        if (status === 404) return fail(res, 'NOT_FOUND', 'Attachment not found', { headers: authHeaders })
+        return fail(res, 'BACKEND_UNAVAILABLE', 'Jira attachment read unavailable', { headers: authHeaders, status: 502 })
+      }
     }
     if (req.method !== 'POST') return fail(res, 'BAD_REQUEST', 'Use POST', { headers, status: 405 })
     if (path.endsWith('/mcp')) {

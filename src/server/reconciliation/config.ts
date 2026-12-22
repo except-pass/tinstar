@@ -66,6 +66,7 @@ const transitionMessage = 'Specify a transition name or ID'
 const tswTendSchema = z.object({
   enabled: z.boolean().default(true),
   dryRun: z.boolean().default(true),
+  assembleReviewPacket: z.boolean().optional(),
   server: natsServerUrl.optional(),
   stream: z.string().regex(natsName).default('TINSTAR_FACTS'),
   durable: z.string().regex(natsName).default('tsw-tend'),
