@@ -92,6 +92,7 @@ function createJiraFixture() {
     rejectNextTransitionStatus: 0,
     denyResolveWait: false,
     loseTransitionResponse: false,
+    rejectNextAudit: false,
     loseEditResponse: false,
   }
 
@@ -321,6 +322,10 @@ function createJiraFixture() {
         return response({ startAt: 0, total: issue.comments.length, comments: issue.comments })
       }
       if (method === 'POST') {
+        if (controls.rejectNextAudit) {
+          controls.rejectNextAudit = false
+          return response({}, 503)
+        }
         const id = String(++nextCommentId)
         issue.comments.unshift({
           id,
@@ -342,7 +347,8 @@ function createJiraFixture() {
     if (sub === 'changelog') {
       const startAt = Number(url.searchParams.get('startAt') ?? '0')
       const values = history.get(issue.id) ?? []
-      return response({ startAt, total: values.length, values: values.slice(startAt, startAt + 100) })
+      const maxResults = Number(url.searchParams.get('maxResults') ?? 100)
+      return response({ startAt, total: values.length, values: values.slice(startAt, startAt + maxResults) })
     }
 
     throw new Error(`Unexpected Jira subresource: ${method} ${path}`)
@@ -528,6 +534,53 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
       expect(await run()).toMatchObject({ outcome: 'saved', status: 'armed', wait: { wait_generation: '3' } })
       expect(s.eventer.store.listListeners().filter(l => l.operation_id === args.operation_id)).toHaveLength(1)
       expect(s.jiraFixture.requests.filter(r => r.method === 'PUT' && r.path === `issue/${issue.id}`)).toHaveLength(stage === 'put' ? 2 : 1)
+    }
+  })
+
+  it('confirms a dropped manual Block response and repairs only a missing audit', async () => {
+    const s = await setupStack()
+    const alpha = await s.connect(s.alphaAuth)
+    for (const rejectAudit of [false, true]) {
+      const issue = s.jiraFixture.addIssue()
+      const args = {
+        card_id: s.cardId(issue.id), operation_id: `op-manual-drop-${rejectAudit}`, verb: 'Block',
+        blocker, next_check_in: '2099-02-01',
+        manual_exception: { condition: 'External approval', reason: 'Offline review', owner: 'mate-alpha' },
+      }
+      const run = async () => parse(await alpha.callTool({ name: 'transition_work', arguments: args }))
+      s.jiraFixture.controls.loseTransitionResponse = true
+      s.jiraFixture.controls.rejectNextAudit = rejectAudit
+      expect(await run()).toMatchObject(rejectAudit ? { outcome: 'partially-saved', code: 'unconfirmed' } : { outcome: 'saved' })
+      expect(issue.comments).toHaveLength(rejectAudit ? 0 : 1)
+      expect(await run()).toMatchObject({ outcome: 'saved', code: 'already-saved', manual_exception: { wait_generation: '3' } })
+      expect(issue.comments).toHaveLength(1)
+      expect(s.jiraFixture.requests.filter(r => r.method === 'PUT' && r.path === `issue/${issue.id}`)).toHaveLength(1)
+      expect(s.jiraFixture.requests.filter(r => r.method === 'POST' && r.path === `issue/${issue.id}/transitions`)).toHaveLength(1)
+    }
+  })
+
+  it('keeps listener retries paused during failed pre-reads after dropped PUT and POST responses', async () => {
+    const s = await setupStack()
+    const alpha = await s.connect(s.alphaAuth)
+    for (const stage of ['put', 'post']) {
+      const issue = s.jiraFixture.addIssue()
+      const args = block(s.cardId(issue.id), `op-listener-drop-${stage}`)
+      const run = async () => parse(await alpha.callTool({ name: 'transition_work', arguments: args }))
+      if (stage === 'put') s.jiraFixture.controls.loseEditResponse = true
+      else s.jiraFixture.controls.loseTransitionResponse = true
+      const pending = await run()
+      expect(pending).toMatchObject({ outcome: 'partially-saved', status: 'paused', pending_phase: 'listener_pending' })
+      const writes = () => s.jiraFixture.requests.filter(r => r.method !== 'GET' && r.path.startsWith(`issue/${issue.id}`))
+      const count = writes().length
+      s.jiraFixture.controls.unavailableReads = 1
+      expect(await run()).toMatchObject({
+        outcome: 'partially-saved', code: 'unconfirmed', status: 'paused', pending_phase: 'listener_pending',
+        listener: { listener_id: pending.listener.listener_id }, repair: expect.stringContaining(args.operation_id),
+      })
+      expect(writes()).toHaveLength(count)
+      expect(await run()).toMatchObject({ outcome: 'saved', listener_id: pending.listener.listener_id, status: 'armed', wait: { wait_generation: '3' } })
+      expect(writes().map(r => r.method)).toEqual(['PUT', 'POST'])
+      expect(s.eventer.store.listListeners().filter(l => l.operation_id === args.operation_id)).toHaveLength(1)
     }
   })
 

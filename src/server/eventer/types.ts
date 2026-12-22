@@ -307,7 +307,6 @@ export interface CardWaitAdapter {
     expected_from_status: string
     expected_owner: string | null
     expected_pre_wait_generation: string | null
-    already_staged_or_written?: boolean
   }): Promise<CardWaitWriteResult>
   readBackCardWait(cardId: string, expectedBlocker: CardWaitBlocker, expectedNextCheckIn: string): Promise<
     | { status: 'confirmed'; wait_generation: string; card_key: string; owner: string | null; card: unknown }

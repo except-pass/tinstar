@@ -367,7 +367,6 @@ export class EventerService {
         expected_from_status: pre.status,
         expected_owner: pre.owner,
         expected_pre_wait_generation: pre.wait_generation,
-        already_staged_or_written: pre.matches_requested_wait,
       })
       if (write.outcome !== 'saved') return { ...write, operation_id: input.operation_id, card_id: input.card_id }
       const nowIso = new Date(this.now()).toISOString()
@@ -735,64 +734,59 @@ export class EventerService {
 
     // Step 3 & Step 4: write card conditionally, then read it back.
     if (intent.phase === 'listener_pending') {
-      const preCheck = await adapter.readPreWaitCard(intent.card_id, intent.blocker, intent.next_check_in).catch(() => null)
-      if (preCheck && preCheck.owner !== intent.expected_owner) return this.failChangedWait(intent, 'Card owner changed before arming.')
-      let waitGen: string
-      let cardKey = intent.card_key
-
-      if (preCheck && preCheck.status === 'Waiting For' && preCheck.matches_requested_wait &&
-          preCheck.wait_generation) {
-        waitGen = preCheck.wait_generation
-        cardKey = preCheck.card_key
-        cardViewForResponse = preCheck.card_view
-      } else {
-        const write = await adapter.writeConditionalBlockWait({
-          card_id: intent.card_id,
+      const pendingWrite = (message: string) => {
+        const pendingErr = this.store.recordCardWaitPendingError(input.operation_id, message, this.now())
+        return {
+          outcome: 'partially-saved' as const,
+          code: 'unconfirmed' as const,
           operation_id: input.operation_id,
-          actor: input.actor,
-          blocker: intent.blocker,
-          next_check_in: intent.next_check_in,
-          reason: input.reason,
-          evidence: input.evidence,
-          expected_from_status: intent.expected_from_status,
-          expected_owner: intent.expected_owner,
-          expected_pre_wait_generation: intent.pre_wait_generation,
-          already_staged_or_written: Boolean(preCheck && preCheck.status === intent.expected_from_status && preCheck.matches_requested_wait),
-        })
-        if (write.outcome !== 'saved') {
-          if (write.code === 'invalid-work' || write.code === 'owner-only') {
-            const failed = this.store.failCardWaitIntent(input.operation_id, write.message, this.now())
-            return {
-              outcome: write.outcome,
-              code: write.code,
-              operation_id: input.operation_id,
-              card_id: input.card_id,
-              status: 'failed_to_arm' as const,
-              status_reason: write.message,
-              message: write.message,
-              ...(failed.listener ? { listener: failed.listener } : {}),
-              repair: 'Inspect the card and fix the precondition before retrying with a new operation_id.',
-            }
-          }
-          const pendingErr = this.store.recordCardWaitPendingError(input.operation_id, write.message, this.now())
+          card_id: input.card_id,
+          status: pendingErr.listener?.status ?? 'paused',
+          pending_phase: 'listener_pending',
+          status_reason: message,
+          message,
+          ...(pendingErr.listener ? { listener: pendingErr.listener } : {}),
+          repair: `Retry transition_work with the same operation_id "${input.operation_id}" and arguments to confirm the card write and arm the listener without a second registration.`,
+        }
+      }
+      let preCheck
+      try {
+        preCheck = await adapter.readPreWaitCard(intent.card_id, intent.blocker, intent.next_check_in)
+      } catch (error) {
+        return pendingWrite(error instanceof Error ? error.message : 'Unable to confirm Jira card before Block.')
+      }
+      if (preCheck.owner !== intent.expected_owner) return this.failChangedWait(intent, 'Card owner changed before arming.')
+      const write = await adapter.writeConditionalBlockWait({
+        card_id: intent.card_id,
+        operation_id: input.operation_id,
+        actor: input.actor,
+        blocker: intent.blocker,
+        next_check_in: intent.next_check_in,
+        reason: input.reason,
+        evidence: input.evidence,
+        expected_from_status: intent.expected_from_status,
+        expected_owner: intent.expected_owner,
+        expected_pre_wait_generation: preCheck.matches_requested_wait ? preCheck.wait_generation : intent.pre_wait_generation,
+      })
+      if (write.outcome !== 'saved') {
+        if (write.code === 'invalid-work' || write.code === 'owner-only') {
+          const failed = this.store.failCardWaitIntent(input.operation_id, write.message, this.now())
           return {
-            outcome: 'partially-saved' as const,
-            code: 'unconfirmed' as const,
+            outcome: write.outcome,
+            code: write.code,
             operation_id: input.operation_id,
             card_id: input.card_id,
-            status: pendingErr.listener?.status ?? 'paused',
-            pending_phase: 'listener_pending',
+            status: 'failed_to_arm' as const,
             status_reason: write.message,
             message: write.message,
-            ...(pendingErr.listener ? { listener: pendingErr.listener } : {}),
-            repair: `Retry transition_work with the same operation_id "${input.operation_id}" and arguments to confirm the card write and arm the listener without a second registration.`,
+            ...(failed.listener ? { listener: failed.listener } : {}),
+            repair: 'Inspect the card and fix the precondition before retrying with a new operation_id.',
           }
         }
-        waitGen = write.wait_generation
-        cardKey = write.card_key
-        if (write.owner !== intent.expected_owner) return this.failChangedWait(intent, 'Card owner changed before arming.')
-        cardViewForResponse = write.card
+        return pendingWrite(write.message)
       }
+      if (write.owner !== intent.expected_owner) return this.failChangedWait(intent, 'Card owner changed before arming.')
+      cardViewForResponse = write.card
 
       try {
         await this.onCardWaitStep?.('after_card_write', input.operation_id)
@@ -813,7 +807,7 @@ export class EventerService {
         }
       }
 
-      const written = this.store.markCardWaitWritten(input.operation_id, waitGen, cardKey, this.now())
+      const written = this.store.markCardWaitWritten(input.operation_id, write.wait_generation, write.card_key, this.now())
       intent = written.intent
 
       try {

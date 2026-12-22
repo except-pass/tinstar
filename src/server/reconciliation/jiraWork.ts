@@ -1697,11 +1697,12 @@ export class JiraWork extends JiraClient {
           try {
             await write()
           } catch (error) {
-            if (isWriteRejection(error) || writePolicy === 'block') {
+            if (isWriteRejection(error)) {
               await this.receipts.putJiraWork(key, verb, false, undefined, previouslyStaged)
               staged = previouslyStaged
               throw error
             }
+            if (writePolicy === 'block') throw error
           }
         },
         dispatch: async (to, cursor, reason) => {
@@ -1716,7 +1717,7 @@ export class JiraWork extends JiraClient {
           try {
             await this.request(path, method, body)
           } catch (error) {
-            if (writePolicy === 'block' && (!isWriteRejection(error) || error.status === 429)) {
+            if (writePolicy === 'block' && isWriteRejection(error) && error.status === 429) {
               await this.receipts.putJiraWork(key, verb, false, undefined, staged)
               pending = false
               sent = false
@@ -1745,7 +1746,7 @@ export class JiraWork extends JiraClient {
             await this.receipts.putJiraWork(key, verb, true, { outcome: 'saved', card_id: issue.id, ...(warning ? { message: warning } : {}) })
             if (revision !== this.accessRevision) throw new JiraWorkUnconfirmed('Jira access changed during the operation')
           }
-          const result = { ...this.saved(issue, dispatched), ...(warning ? { message: warning } : {}) }
+          const result = { ...this.saved(issue, dispatched && !sent), ...(warning ? { message: warning } : {}) }
           this.recordConfirmedCard(card, evictionRevision)
           return result
         },
@@ -1758,7 +1759,7 @@ export class JiraWork extends JiraClient {
       }
       const rejected = sent && isWriteRejection(error)
       const auditRejected = error instanceof JiraAuditRejected &&
-        !(tend && error.cause instanceof JiraWriteError && error.cause.status === 429)
+        !((tend || writePolicy === 'block') && error.cause instanceof JiraWriteError && error.cause.status === 429)
       const unconfirmed = (pending || staged) && !rejected
       const repairOp = verb.startsWith('repair-open-marker:')
       const result = {
@@ -2549,6 +2550,8 @@ export class JiraWork extends JiraClient {
       !this.requireWaitRegistration
       ? unmonitoredEventWaitNotice
       : undefined
+    const writePolicy = handoffPreflight ? 'handoff' : preferredTransition ? 'tend'
+      : options.suppressWaitChangeHook && input.verb === 'Block' ? 'block' : undefined
     return this.mutate('transition', input, actor, async attempt => {
       const id = this.id(input.card_id)
       const note = this.transitionAudit(input, actor)
@@ -2577,7 +2580,24 @@ export class JiraWork extends JiraClient {
         if (!waitMatches(issue)) throw new JiraWorkUnconfirmed('Jira did not confirm the blocker and next check-in')
         return issue
       }
-      if (attempt.dispatched) {
+      if (attempt.dispatched && writePolicy === 'block') {
+        const current = await this.read(id)
+        if (!waitMatches(current)) throw new JiraWorkUnconfirmed('Jira no longer has the staged blocker and next check-in')
+        if (current.status === 'Waiting For') {
+          try {
+            await this.checkComment(id, note)
+          } catch (error) {
+            if (!note || !(error instanceof JiraWorkUnconfirmed)) throw error
+            await this.postTransitionAudit(id, note, false)
+            return attempt.confirm(await readDestination('Waiting For'))
+          }
+          return attempt.confirm(current)
+        }
+        if (attempt.history) {
+          const { changes } = await this.statusHistory(current.id, attempt.history, AbortSignal.timeout(2_000))
+          if (changes.length) throw new JiraWorkUnconfirmed('Jira changed after Block was dispatched')
+        }
+      } else if (attempt.dispatched) {
         const destination = attempt.destination ?? jiraTransitionDestination(input)
         if (!destination) throw new JiraWorkUnconfirmed('Jira did not confirm the requested destination status')
         try {
@@ -2609,7 +2629,7 @@ export class JiraWork extends JiraClient {
         await beforeWrite(this.view(current, prerequisite, followOn), current.decisions)
       }
       if (wait && !waitMatches(current)) {
-        if (attempt.staged) throw new JiraWorkInputError('The staged wait no longer matches Jira. Check the blocker and next check-in before starting a new operation.')
+        if (attempt.dispatched || (attempt.staged && writePolicy !== 'block')) throw new JiraWorkInputError('The staged wait no longer matches Jira. Check the blocker and next check-in before starting a new operation.')
         // A screenless Jira transition accepts only the transition ID. Commit
         // and verify the complete wait while still in the source status.
         await attempt.stage(() => this.request(`issue/${id}`, 'PUT', {
@@ -2625,7 +2645,8 @@ export class JiraWork extends JiraClient {
           throw new JiraWorkInputError('Jira ticket changed after saving the wait fields. Check the ticket before retrying Block.')
         }
       }
-      const history = input.verb === 'Answer Decision' ? await this.statusHistoryCursor(current.id, AbortSignal.timeout(2_000)) : undefined
+      const history = input.verb === 'Answer Decision' || writePolicy === 'block'
+        ? await this.statusHistoryCursor(current.id, AbortSignal.timeout(2_000)) : undefined
       const change = !options.suppressWaitChangeHook && (current.status === 'Waiting For' || to === 'Waiting For')
         ? `Jira ${input.verb} transition (${current.status} -> ${to}); old wait listener ended` : undefined
       await attempt.dispatch(to === requested ? undefined : to, history, change)
@@ -2639,7 +2660,7 @@ export class JiraWork extends JiraClient {
       }
       const verifiedSaved = await readDestination(to, history)
       return attempt.confirm(verifiedSaved, unmonitoredWarning)
-    }, handoffPreflight ? 'handoff' : preferredTransition ? 'tend' : options.suppressWaitChangeHook && input.verb === 'Block' ? 'block' : undefined, handoffPreflight, async (cardId, warning): Promise<(ReturnType<JiraWork['saved']> & { message?: string }) |
+    }, writePolicy, handoffPreflight, async (cardId, warning): Promise<(ReturnType<JiraWork['saved']> & { message?: string }) |
       { outcome: 'saved'; code: 'already-saved'; message: string }> => {
       const revision = this.accessRevision
       const issue = await this.read(this.id(cardId)).catch(() => undefined)
@@ -3887,7 +3908,6 @@ export class JiraWork extends JiraClient {
     expected_from_status: string
     expected_owner: string | null
     expected_pre_wait_generation: string | null
-    already_staged_or_written?: boolean
   }): Promise<CardWaitWriteResult> {
     const input: JiraTransition = {
       card_id: params.card_id,
@@ -3900,20 +3920,15 @@ export class JiraWork extends JiraClient {
     }
     const id = this.id(params.card_id)
     const beforeWrite: BeforeWrite = async current => {
-      if (current.status === 'Waiting For') {
-        return
-      }
       if (current.status !== params.expected_from_status) {
         throw new JiraWorkInputError(`Card status changed from ${params.expected_from_status} to ${current.status} before Block write.`)
       }
       if (current.owner !== params.expected_owner) {
         throw new JiraWorkInputError(`Card owner changed from ${params.expected_owner ?? 'none'} to ${current.owner ?? 'none'} before Block write.`)
       }
-      if (!params.already_staged_or_written) {
-        const preGen = (await this.readWaitGeneration(id)) ?? null
-        if (preGen !== params.expected_pre_wait_generation) {
-          throw new JiraWorkInputError('Card wait state changed before Block write; retry with a new operation_id.')
-        }
+      const preGen = (await this.readWaitGeneration(id)) ?? null
+      if (preGen !== params.expected_pre_wait_generation) {
+        throw new JiraWorkInputError('Card wait state changed before Block write; retry with a new operation_id.')
       }
     }
     const result = await this.transition(
