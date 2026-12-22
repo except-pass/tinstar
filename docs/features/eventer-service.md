@@ -6,7 +6,7 @@ Self-service `publish`, scheduled observers, and the full external source catalo
 
 ## Configuration ("no configuration, nothing to do")
 
-Nothing starts by itself unless `reconciliation.eventer` is configured in `<TINSTAR_CONFIG_HOME>/config.json`:
+The standalone backend starts Eventer only when `reconciliation.eventer` is configured in `<TINSTAR_CONFIG_HOME>/config.json`:
 
 - Without `reconciliation.eventer`:
   - No SQLite store is opened.
@@ -71,9 +71,9 @@ Example configuration using invented stand-in targets:
 ### Caller Identity (Option A)
 
 - Each caller home has an owner-only (`0600`) key file containing `Bearer <token>` (at least 32 non-whitespace characters, distinct from `mcp-token`), configured in `mcp.callerGrants`.
-- Requests supply both `Authorization: Bearer <mcp-token>`, `X-Tinstar-Caller: <callerId>`, and `X-Tinstar-Caller-Authorization: Bearer <token>`.
-- `config.json` and key files are re-read on every call; replacing a key file takes effect immediately without restarting the server.
-- Without a configured key, `events` and read-only `subscriptions` (`list`, `inspect`) still work, while `wake_me` registrations fail with `status: "failed_to_arm"` explaining what is missing.
+- For a proven MCP caller, send `Authorization: Bearer <mcp-token>`, `X-Tinstar-Caller: <callerId>`, and `X-Tinstar-Caller-Authorization: Bearer <token>`.
+- The backend rereads caller grants and key files on each MCP subscription call. Restart the backend after changing Eventer settings or mate labels.
+- Without a configured key, `events` and read-only `subscriptions` (`list`, `inspect`) still work, but all subscription mutations require proof. Unverified registrations fail with `status: "failed_to_arm"` explaining what is missing.
 - `wake_me` always derives its recipient from the proven caller identity; attempting to target a different home is refused.
 - `resolve_wait` and `card_binding` are refused in this PR; binding to Jira card waits is a separate downstream task.
 
@@ -85,7 +85,9 @@ Both the MCP tools (`events`, `subscriptions`) and the CLI (`tinstar events ...`
   - When `history` is called with filters (`family`, `event_type`, `kind`), a page can contain fewer entries than `limit`; `next_cursor` always advances past all scanned entries in the page.
 - `subscriptions`: `create`, `list`, `inspect`, `pause`, `resume`, `cancel`, `redeliver`
 
-Repeating `create` with the same `operation_id` and parameters returns the existing watch without registering a duplicate; reusing an `operation_id` with different parameters is refused as a conflict.
+For `create`, supply `operation_id`, `label`, `condition`, `lifetime` and `watch_action`. The CLI accepts the same JSON object via `--input`. It runs locally as `cli` and checks ownership of the configuration directory and file on Unix. For CLI `wake_me`, configure a mate named `cli` or a fallback target with ID `target:cli`. The running backend handles ongoing evaluation and retries.
+
+While the watch is retained, repeating the same `create` request returns the existing watch without triggering another delivery attempt. Different parameters conflict. Use a fresh operation ID for each new watch because pruning a closed watch also removes its operation record.
 
 ## Read-Only Feed Routes
 
@@ -99,6 +101,8 @@ Reading or replaying the feed never sends, retries, or acknowledges deliveries.
 
 ## Cutover Guards and Storage
 
+Set `journalPath` to the local publisher journal and `relayName` to the matching relay to show [relay accounting](../../event-publisher/jetstream.md#facts-and-recovery) in `tinstar events sources`. Configure `broker` to consume incoming facts and states.
+
 - **Single shared JetStream consumer per stream**: uses one pull consumer per upstream stream (`eventer-facts`, `eventer-states`, `eventer-workflows`), never per-subscription consumers.
 - **Atomic SQLite reservation**: one-time match reservations and delivery rows commit in a single `BEGIN IMMEDIATE` transaction (`PRAGMA synchronous = FULL`), so deadlines cannot cancel an already-reserved delivery.
 - **Independent delivery state**: failures are retried per delivery with the same `action_id` and `idempotency_key`; non-retryable HTTP `4xx` responses (e.g. `400`) park cleanly for inspection and authorized `redeliver`; receiver `acceptance` and `execution.status` stay separate.
@@ -108,15 +112,15 @@ Reading or replaying the feed never sends, retries, or acknowledges deliveries.
 
 If the service connects with `TINSTAR_EVENTER_NKEY_SEED` or falls back to `TINSTAR_WAIT_NKEY_SEED`, that NATS login needs permissions on the following subjects:
 
-- Reply inbox for JetStream control requests, pull fetches, and acks: `_INBOX.tinstar_eventer.*` (plus `_INBOX.*` and `$JS.ACK.>`)
-- Upstream JetStream streams (`TINSTAR_FACTS` with durable `eventer-facts` on `tinstar.fact.>`, `TINSTAR_STATES` with durable `eventer-states` on `tinstar.state.>`, and `TINSTAR_WORKFLOW_STATES` with durable `eventer-workflows` on `workflow.state.>` / configured workflow prefix):
+- Subscribe to `_INBOX.tinstar_eventer.>` for control replies and pull deliveries. Pull inboxes use multiple tokens after the prefix.
+- Publish JetStream requests for the upstream streams (`TINSTAR_FACTS` with durable `eventer-facts` on `tinstar.fact.>`, `TINSTAR_STATES` with durable `eventer-states` on `tinstar.state.>`, and `TINSTAR_WORKFLOW_STATES` with durable `eventer-workflows` on `tinstar.coordinator.workflow.>`):
   - `$JS.API.STREAM.INFO.<stream>`
   - `$JS.API.CONSUMER.INFO.<stream>.<durable>`
   - `$JS.API.CONSUMER.CREATE.<stream>.<durable>` and `$JS.API.CONSUMER.CREATE.<stream>.<durable>.>`
   - `$JS.API.CONSUMER.MSG.NEXT.<stream>.<durable>`
-  - Subscribe to `tinstar.fact.>`, `tinstar.state.>`, and workflow state subjects
-- Downstream inbox stream (`TINSTAR_INBOX`):
+  - Publish acknowledgments to `$JS.ACK.<stream>.<durable>.>` for each consumer.
+- Publish requests and messages for the downstream inbox stream (`TINSTAR_INBOX`):
   - `$JS.API.STREAM.INFO.TINSTAR_INBOX`, `$JS.API.CONSUMER.INFO.TINSTAR_INBOX.*`
   - Publish to `inbox.mate.>`
 
-Permission or connection errors on these subjects surface in `events(action="sources")` as an unhealthy `eventer:broker` source (`health: "unavailable"`).
+Check `events(action="sources")` for upstream connection failures (`eventer:broker` becomes `unavailable`). For inbox failures, inspect the affected delivery with `subscriptions(action="inspect", listener_id=...)`.

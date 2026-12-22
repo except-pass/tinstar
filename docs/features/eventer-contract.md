@@ -2,7 +2,7 @@
 
 Shared v1 schemas, validation rules, and invented replay fixture for the Eventer subscription feed and monitor. Defined in [eventer.ts](../../src/shared/eventer.ts) with invented sample records in [eventer.fixture.json](../../src/shared/eventer.fixture.json).
 
-This first slice publishes only the shared contract, replay examples, and accounting tests. It adds no MCP tools, sends no wakes or webhooks, and changes no existing delivery path.
+See the [Eventer service guide](eventer-service.md) for persistence, MCP and CLI usage, caller verification, delivery and feed access.
 
 ## Contract overview
 
@@ -48,8 +48,5 @@ Predicate filters may address `environment`, `subject.type`, `subject.id`, `sour
 
 ## What is not covered yet
 
-- **Eventer backend service & persistence**: The SQLite subscription/timer/delivery engine, single shared JetStream consumers, and cutover guards for legacy wait/tend paths are deferred to subsequent service PRs.
-- **MCP tools & CLI**: The `events`, `publish`, and `subscriptions` MCP/CLI interfaces are not implemented yet.
 - **Waiting For integration & monitor UI**: Binding Jira waits directly during Waiting For transitions and rendering the live four-column monitor are separate downstream tasks.
-- **Authentication rollout**: `caller.verification` distinguishes `proven` from `declared` callers in the schema; enforcing per-caller credentials for direct MCP callers is deferred to the service implementation.
 - **Unconnected external sources**: Unlinked PR feeds, deployment audit lifecycle events, and external partner/utility/device signals remain unconnected until dedicated observers or `publish` workflows are added.

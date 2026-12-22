@@ -52,7 +52,7 @@ each request to `/api/reconciliation/mcp`. Only Tin Star talks to Jira.
 In the backend's private `config.json`, list the exact mate labels in
 `mcp.mateLabels`, then restart the backend. Tin Star registers the Jira work
 tools when a work project is configured. Without a work project, the mate
-catalog opens only when manual state is configured.
+catalog opens when manual state or [Eventer](eventer-service.md) is configured.
 
 ```json
 {
@@ -284,6 +284,7 @@ The table describes the standard catalog. See [Tin Star work tools for mates](#t
 
 | Tool | Result |
 | --- | --- |
+| `events(...)`, `subscriptions(...)` | [Event discovery and durable watches](eventer-service.md) when configured. The tunnel forwards both tools. |
 | `search_work(...)` | Scoped, paginated work properties, UI search predicates, links, evidence and coverage without a browser |
 | `get_work(...)` | Exact configured-board card, bounded body/comments, linked worker/PR evidence and freshness without a browser |
 | `get_workflow_rules()` | Current code-enforced [workflow rules and operation contracts](workflow.md) |
@@ -360,7 +361,7 @@ post with the usual unlabelled permissions, but cannot [accept reviews](jira-wor
 Answers, comments, audits and receipts carry no owner attribution.
 
 Everyone sharing the owner's verified connection counts as the owner. Other
-caller labels remain self-declared among holders of the installation token.
+caller labels remain self-declared for PR attribution. [Eventer caller grants](eventer-service.md#caller-identity-option-a) are separate from PR grants.
 
 `list_prs` and `get_pr` retain the shared PR Operations repository/owner scope
 and bounded outputs. The grant gives no browser API access, merge, GitHub PR
