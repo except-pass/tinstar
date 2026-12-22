@@ -6,6 +6,8 @@ import { produceClip } from './produceClip'
 import type {
   ClipRegistry,
   FfmpegExecutor,
+  LockMode,
+  MemoryLimitWrapper,
   ProduceClipResult,
   ProducedClipRecord,
   ProducerAccessChecker,
@@ -151,6 +153,11 @@ export interface ReconcileClipsOptions {
   preferOriginalRange?: boolean
   checkAccess?: ProducerAccessChecker
   ffmpegExec?: FfmpegExecutor
+  detectMemoryLimiter?: () => MemoryLimitWrapper | null
+  lockFilePath?: string
+  lockMode?: LockMode
+  lockWaitTimeoutMs?: number
+  jobTimeoutMs?: number
   now?: () => string
 }
 
@@ -184,6 +191,11 @@ export async function reconcileClipsForCards(
       preferOriginalRange: options.preferOriginalRange,
       checkAccess: options.checkAccess,
       ffmpegExec: options.ffmpegExec,
+      detectMemoryLimiter: options.detectMemoryLimiter,
+      lockFilePath: options.lockFilePath,
+      lockMode: options.lockMode,
+      lockWaitTimeoutMs: options.lockWaitTimeoutMs,
+      jobTimeoutMs: options.jobTimeoutMs,
       now: options.now,
     })
     results.push(res)

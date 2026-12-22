@@ -12,13 +12,26 @@ export {
   stripCuesInSilentStretches,
 } from './captionsAndNarration'
 export {
+  ClipJobBusyError,
+  ClipResourceLimitError,
+  ClipTimeoutError,
+  DEFAULT_CLIP_JOB_TIMEOUT_MS,
+  DEFAULT_LOCK_WAIT_TIMEOUT_MS,
+  DEFAULT_MACHINE_LOCK_PATH,
+  MAX_CLIP_MEMORY_BYTES,
+  MAX_CLIP_THREADS,
   MAX_OUTPUT_CLIP_DURATION_S,
+  createMemoryLimitedFfmpegExecutor,
   cutClipWithOriginalTiming,
+  defaultDetectMemoryLimiter,
   defaultFfmpegExecutor,
   extractPosterFrame,
   isDirectlyRangePlayable,
   resolveFfmpegBinary,
+  withMachineClipLock,
+  writeFileAtomic,
   writeSummaryPosterSvg,
+  type ClipJobRunOptions,
 } from './ffmpegRunner'
 export { produceClip } from './produceClip'
 export {
@@ -42,6 +55,8 @@ export type {
   ClipRegistry,
   FfmpegExecResult,
   FfmpegExecutor,
+  LockMode,
+  MemoryLimitWrapper,
   PlaybackMode,
   ProduceClipOptions,
   ProduceClipResult,

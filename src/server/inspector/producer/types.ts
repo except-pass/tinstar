@@ -145,9 +145,20 @@ export interface ProduceClipResult {
 export interface FfmpegExecResult {
   exitCode: number
   stderr: string
+  timedOut?: boolean
 }
 
-export type FfmpegExecutor = (args: string[]) => Promise<FfmpegExecResult>
+export type FfmpegExecutor = (
+  args: string[],
+  options?: { timeoutMs?: number },
+) => Promise<FfmpegExecResult>
+
+export type MemoryLimitWrapper = (
+  binary: string,
+  args: string[],
+) => { command: string; args: string[]; kind: 'prlimit' | 'systemd-run' }
+
+export type LockMode = 'wait' | 'fail_fast'
 
 export interface ProduceClipOptions {
   directions: ProducerDirections
@@ -161,8 +172,18 @@ export interface ProduceClipOptions {
   preferOriginalRange?: boolean
   /** Access check run before reading/cutting any source media. */
   checkAccess?: ProducerAccessChecker
-  /** Optional custom ffmpeg executor (defaults to node_modules/ffmpeg-static/ffmpeg). */
+  /** Optional custom ffmpeg executor (defaults to memory-limited node_modules/ffmpeg-static/ffmpeg). */
   ffmpegExec?: FfmpegExecutor
+  /** Optional memory-limit wrapper detector (returns null when no 2GB limiter is available). */
+  detectMemoryLimiter?: () => MemoryLimitWrapper | null
+  /** Lock path shared across processes on the machine. */
+  lockFilePath?: string
+  /** Whether a second parallel clip job waits or returns busy immediately. Defaults to 'wait'. */
+  lockMode?: LockMode
+  /** Max time to wait for an active machine lock in 'wait' mode. */
+  lockWaitTimeoutMs?: number
+  /** Timeout for an individual ffmpeg job before killing the process group. */
+  jobTimeoutMs?: number
   now?: () => string
 }
 

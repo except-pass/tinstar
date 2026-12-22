@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   chapterPresentationSchema,
@@ -22,6 +22,7 @@ import {
   cutClipWithOriginalTiming,
   extractPosterFrame,
   isDirectlyRangePlayable,
+  writeFileAtomic,
   writeSummaryPosterSvg,
 } from './ffmpegRunner'
 import type {
@@ -189,11 +190,11 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
 
     const vttFilename = `${clipKey}-${chapterDir.chapter_id}.vtt`
     const vttPath = join(outputDir, vttFilename)
-    writeFileSync(vttPath, formatWebVtt(timed_captions), 'utf8')
+    writeFileAtomic(vttPath, formatWebVtt(timed_captions))
 
     const cuesFilename = `${clipKey}-${chapterDir.chapter_id}.cues.json`
     const cuesPath = join(outputDir, cuesFilename)
-    writeFileSync(
+    writeFileAtomic(
       cuesPath,
       JSON.stringify(
         {
@@ -207,7 +208,6 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
         null,
         2,
       ),
-      'utf8',
     )
 
     const chapterSources = chapterDir.source_evidence_ids
@@ -287,6 +287,11 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
                 outputPath: join(outputDir, cutFilename),
                 keepAudio: chapterDir.keep_original_audio ?? videoSrc.has_original_audio ?? true,
                 ffmpegExec: options.ffmpegExec,
+                detectMemoryLimiter: options.detectMemoryLimiter,
+                lockFilePath: options.lockFilePath,
+                lockMode: options.lockMode,
+                lockWaitTimeoutMs: options.lockWaitTimeoutMs,
+                jobTimeoutMs: options.jobTimeoutMs,
               })
               chapterMediaUrl = joinPublicUrl(publicBaseUrl, cutFilename)
             } else {
@@ -307,6 +312,11 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
                 timeS: posterTime,
                 outputPath: join(outputDir, posterFilename),
                 ffmpegExec: options.ffmpegExec,
+                detectMemoryLimiter: options.detectMemoryLimiter,
+                lockFilePath: options.lockFilePath,
+                lockMode: options.lockMode,
+                lockWaitTimeoutMs: options.lockWaitTimeoutMs,
+                jobTimeoutMs: options.jobTimeoutMs,
               })
               chapterPosterUrl = joinPublicUrl(publicBaseUrl, posterFilename)
             }

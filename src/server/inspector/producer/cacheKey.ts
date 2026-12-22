@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { writeFileAtomic } from './ffmpegRunner'
 import type { ClipRegistry, ProducedClipRecord, ProducerDirections } from './types'
 
 function canonicalize(value: unknown): unknown {
@@ -124,11 +124,9 @@ export class FileClipRegistry implements ClipRegistry {
   }
 
   private flush(): void {
-    mkdirSync(dirname(this.indexPath), { recursive: true })
-    writeFileSync(
+    writeFileAtomic(
       this.indexPath,
       JSON.stringify({ records: this.memory.listAll() }, null, 2),
-      'utf8',
     )
   }
 }
