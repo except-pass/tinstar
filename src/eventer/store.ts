@@ -1,4 +1,5 @@
 import {
+  hasIncompleteCoverage,
   eventerDeltaSchema,
   eventerHistoryResumeSchema,
   eventerSnapshotSchema,
@@ -534,6 +535,11 @@ export function applyDelta(
         else listeners.push(stored)
         break
       }
+      case 'card_removed': {
+        const idx = cards.findIndex(item => item.card.card_id === change.card_id)
+        if (idx >= 0) cards.splice(idx, 1)
+        break
+      }
       case 'card_wait_changed': {
         const nextCard = change.card
         const idx = cards.findIndex(item => item.card.card_id === nextCard.card_id)
@@ -572,7 +578,7 @@ export function applyDelta(
   if (coverage) {
     const nextStatus = gaps.length > 0
       ? 'coverage_gap'
-      : sources.some(s => s.health !== 'ok' || !s.journal_accounting)
+      : sources.some(hasIncompleteCoverage)
         ? 'partial'
         : sources.length && delta.changes.some(change => change.kind === 'source_health_changed')
           ? 'complete'
@@ -699,7 +705,7 @@ export function applyHistoryResume(
   const gaps = mergeGaps(state.gaps, resume.coverage.gaps)
   const sources = resume.coverage.sources.length ? resume.coverage.sources : state.sources
   const status = gaps.length ? 'coverage_gap'
-    : sources.some(source => source.health !== 'ok' || !source.journal_accounting) ? 'partial'
+    : sources.some(hasIncompleteCoverage) ? 'partial'
     : resume.coverage.status
   const pulses = recordPulses(state.pulses, resume.entries, nowMs)
 

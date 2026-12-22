@@ -161,7 +161,7 @@ export function boardObservationToSync(
   const bySourceId = new Map<string, BoardSourceSync>()
   for (const src of rawSources) {
     const { sourceId, provider } = sourceMetaFor(src.source)
-    const health = sourceHealthValue(src)
+    const health = sourceHealthValue({ ...ageObservation({ ...src, data: null }, nowMs), hasMore: src.hasMore })
     const reason = src.error ?? (
       health === 'ok' ? null
         : health === 'stale' ? 'Board data is stale'

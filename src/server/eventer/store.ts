@@ -6,6 +6,8 @@ import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import {
   EVENTER_CONTRACT_SCHEMA,
   eventerCardWaitSchema,
+  hasIncompleteCoverage,
+  isBoardSource,
   reconcileJournalAccounting,
   type EventerCaller,
   type EventerCardWait,
@@ -199,7 +201,7 @@ function canonicalCardSignature(card: EventerCardWait): string {
 
 function effectiveBoardSourceHealth(source: EventerSourceHealth, nowMs: number): EventerSourceHealth {
   if (
-    source.source_id.startsWith('board:') &&
+    isBoardSource(source) &&
     source.health === 'ok' &&
     source.fresh_until !== null &&
     Date.parse(source.fresh_until) <= nowMs
@@ -2116,6 +2118,30 @@ export class EventerStore {
     }
   }
 
+  removeJiraCards(cardId: string | null, nowMs = this.now()) {
+    const delta = this.inTx(() => {
+      const rows = this.db.prepare(`
+        DELETE FROM eventer_cards WHERE source_id = 'board:jira' AND (? IS NULL OR card_id = ?)
+        RETURNING card_id
+      `).all(cardId, cardId) as Array<{ card_id: string }>
+      if (!rows.length) return null
+      const changes: EventerChange[] = rows.map(({ card_id }) => ({ kind: 'card_removed', card_id }))
+      const retained = this.db.prepare(`
+        SELECT d.sequence, c.key, json_extract(c.value, '$.card.card_id') AS card_id
+        FROM eventer_deltas d, json_each(d.delta_json, '$.changes') c
+        WHERE json_extract(c.value, '$.kind') = 'card_wait_changed'
+          AND json_extract(c.value, '$.card.card_id') IN (SELECT value FROM json_each(?))
+      `).all(JSON.stringify(rows.map(row => row.card_id))) as Array<{ sequence: number; key: number; card_id: string }>
+      const redact = this.db.prepare(`
+        UPDATE eventer_deltas SET delta_json = json_set(delta_json, ?, json_object('kind', 'card_removed', 'card_id', ?))
+        WHERE sequence = ?
+      `)
+      for (const row of retained) redact.run(`$.changes[${row.key}]`, row.card_id, row.sequence)
+      return this.appendDelta(changes, new Date(nowMs).toISOString(), nowMs)
+    })
+    if (delta) this.emitDeltas([delta])
+  }
+
   syncBoardCards(
     sources: readonly BoardSourceSync[],
     nowMs = this.now(),
@@ -2147,9 +2173,7 @@ export class EventerStore {
           last_observed_at: src.last_observed_at,
           last_success_at: src.last_success_at ?? prevSource?.last_success_at ?? null,
           fresh_until: src.fresh_until,
-          journal_accounting: src.health === 'ok'
-            ? { from_position: 0, journal_position: 0, forwarded: 0, not_selected: 0, restricted: 0 }
-            : (prevSource?.journal_accounting ?? null),
+          journal_accounting: null,
         }
         const sourceChanged = !prevSource ||
           prevSource.health !== sourceHealth.health ||
@@ -2253,7 +2277,7 @@ export class EventerStore {
     let status: EventerCoverageSummary['status'] = 'complete'
     if (allGaps.length > 0) status = 'coverage_gap'
     else if (sources.some(s => s.health === 'partial')) status = 'partial'
-    else if (sources.some(s => s.health !== 'ok' || s.journal_accounting === null)) status = 'unknown'
+    else if (sources.some(hasIncompleteCoverage)) status = 'unknown'
 
     const latestObservedMs = sources
       .map(s => s.last_observed_at ? Date.parse(s.last_observed_at) : NaN)

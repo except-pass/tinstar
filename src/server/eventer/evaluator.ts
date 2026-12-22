@@ -1,3 +1,4 @@
+import { isBoardSource } from '../../shared/eventer'
 import type {
   EventerCompositePart,
   EventerCondition,
@@ -403,8 +404,9 @@ function isSourceHealthyFor(
     }
     return null
   }
-  if (source) return checkOne(source) ?? { ok: true, status: 'complete', reason: null }
-  const relevant = [...sourceHealth.values()].filter(s => family === undefined || s.family === family || s.source_id === 'eventer:broker')
+  if (source && !isBoardSource(source)) return checkOne(source) ?? { ok: true, status: 'complete', reason: null }
+  const relevant = [...sourceHealth.values()].filter(s => !isBoardSource(s) &&
+    (family === undefined || s.family === family || s.source_id === 'eventer:broker'))
   if (!relevant.length) {
     return { ok: false, status: 'source_missing', reason: family ? `No configured source for family ${family}` : 'No configured sources' }
   }

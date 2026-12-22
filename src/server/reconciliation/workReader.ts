@@ -1,3 +1,4 @@
+import { log } from '../logger'
 import type { CardLeases, SourceWriteIntent } from './cardLeases'
 import type { ReconciliationConfig } from './config'
 import { NotionCardBoardMismatch, notionObservation, notionPageId, readNotionCard, type WorkScope } from './notion'
@@ -42,7 +43,12 @@ export const scopeMatches = (card: WorkCard, scope: WorkScope) => {
 export class WorkReader {
   leases?: CardLeases
   onConfirmed?: (card: WorkCard) => void
-  onBoardObservation?: (observation: Observation<WorkData>) => void
+  private observer?: (observation: Observation<WorkData>, removed?: string | null) => void
+  get onBoardObservation() { return this.observer }
+  set onBoardObservation(observer: WorkReader['observer']) {
+    this.observer = observer
+    if (observer) this.notifyBoardObservation(undefined, true)
+  }
   private queries = new Map<string, { scope: WorkScope; includePilot: boolean; observation: CachedObservation<WorkData> }>()
   private cards = new Map<string, { until: number; value: Promise<WorkCard>; background: boolean }>()
   private known = new Map<string, { card: WorkCard; observedAt: string }>()
@@ -51,10 +57,45 @@ export class WorkReader {
   readonly jira?: JiraAdapter
   constructor(readonly config: ReconciliationConfig['notion'], readonly api: NotionApi, jira?: ReconciliationConfig['jira'], private readonly native?: JiraWork) {
     if (jira) this.jira = new JiraAdapter(jira, api.fetch, api.backgroundFetch, api.parallelFetch)
-    if (this.native) this.native.onObservationChanged = () => this.notifyBoardObservation()
+    if (this.native) this.native.onObservationChanged = removed => this.notifyBoardObservation(removed)
   }
-  private notifyBoardObservation() {
-    this.onBoardObservation?.(ageObservation(this.declarations(true)))
+  private notifyBoardObservation(removed?: string | null, initial = false) {
+    const observer = this.observer
+    if (!observer) return
+    const revision = this.native?.accessRevision
+    const eviction = this.native?.issueEvictionRevision
+    const reads = this.boardReads()
+    const publish = async () => {
+      if (observer !== this.observer || revision !== this.native?.accessRevision || eviction !== this.native?.issueEvictionRevision) return
+      try {
+        const data = reads.find(([, read]) => read.data)?.[1].data
+        await observer({
+          ...(reads[0]?.[1] ?? this.pendingObservation()),
+          sources: reads.map(([source, read]) => ({ ...sourceCoverage(source, read), hasMore: read.data?.hasMore })),
+          data: data ? { ...data, cards: reads.flatMap(([source, read]) =>
+            read.data?.cards.filter(card => source === 'jira' || (source === 'jira-pilot') === !!card.source?.synthetic) ?? []) } : null,
+        }, removed)
+      } catch {
+        log.warn('eventer', 'Unable to update waiting cards from board observation')
+      }
+    }
+    if (initial || removed !== undefined) void publish()
+    else setImmediate(publish)
+  }
+
+  private boardReads() {
+    const key = scopeKey({})
+    const full = this.queries.get(key)?.observation.peek()
+    const notion = this.queries.get(`notion:${key}`)?.observation.peek()
+    const pending = this.pendingObservation()
+    const reads: Array<[string, Observation<WorkData>]> = []
+    if (this.config) {
+      const latest = notion && (!full || notion.attemptedAt >= full.attemptedAt) ? notion : full
+      reads.push(['notion', latest ?? pending])
+    }
+    if (this.jira) reads.push(['jira-pilot', full ?? pending])
+    if (this.native) reads.push(['jira', this.native.observation.peek() ?? pending])
+    return reads
   }
   private board(scope: WorkScope, force: boolean, background: boolean, includePilot = true) {
     const key = !includePilot && this.jira ? `notion:${scopeKey(scope)}` : scopeKey(scope)
@@ -94,7 +135,11 @@ export class WorkReader {
   async workerLinkQuery(declaredKeys: Promise<readonly string[]>, force = false, scope: WorkScope = {}, includePilot = false, broaderDeclarations = false) {
     const native = this.native
     const boardRead = this.board(scope, force, false, includePilot)
-    if (!native) return { intentions: await boardRead, jiraDispatch: undefined, declarationIntentions: undefined }
+    if (!native) {
+      const intentions = await boardRead
+      if (scopeKey(scope) === scopeKey({})) this.notifyBoardObservation()
+      return { intentions, jiraDispatch: undefined, declarationIntentions: undefined }
+    }
     const revision = native.accessRevision, evictionRevision = native.issueEvictionRevision
     const scoped = native.observationFor(scope)
     const [board, jira, exact, fullBoard, fullJira] = await Promise.all([
@@ -164,11 +209,14 @@ export class WorkReader {
       data: data && { ...data, cards: [...board?.data?.cards ?? [], ...jira.data?.cards.filter(card => scopeMatches(card, scope)) ?? []],
         hasMore: !complete, scope: 'Configured work sources', unverifiedReviewCount: jira.data?.unverifiedReviewCount } }
   }
-  declarations(includeNative = false): Observation<WorkData> {
-    const pending = {
+  private pendingObservation(): Observation<WorkData> {
+    return {
       status: 'unknown' as const, coverage: 'unknown' as const, data: null,
       observedAt: null, attemptedAt: new Date().toISOString(), expiresAt: null, error: 'Broader declaration coverage is unavailable',
     }
+  }
+  declarations(includeNative = false): Observation<WorkData> {
+    const pending = this.pendingObservation()
     const board = this.queries.get(scopeKey({}))?.observation.peek() ?? pending
     return includeNative && this.native
       ? this.combine({}, this.config || this.jira ? board : null, this.native.observation.peek() ?? pending) : board

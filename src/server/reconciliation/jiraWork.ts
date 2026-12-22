@@ -309,7 +309,7 @@ export class JiraWork extends JiraClient {
   private readonly confirmed = new Map<string, { card: WorkCard; until: number }>()
   accessRevision = 0
   issueEvictionRevision = 0
-  onObservationChanged?: () => void
+  onObservationChanged?: (removed?: string | null) => void
   private readonly issueEvictions = new Map<string, { revision: number; readmitted: boolean }>()
   private readonly scoped = new Map<string, { scope: WorkScope; observation: CachedObservation<WorkData> }>()
   private reviewHistoryCursor?: string
@@ -554,7 +554,7 @@ export class JiraWork extends JiraClient {
     this.ownerRequests.discard()
     for (const { observation } of this.scoped.values()) observation.discard()
     this.onAccessDenied?.()
-    this.onObservationChanged?.()
+    this.onObservationChanged?.(null)
   }
 
   readonly observation = this.observeProject()
@@ -701,7 +701,7 @@ export class JiraWork extends JiraClient {
     for (const { observation } of this.scoped.values()) observation.updateData(remove)
     this.ownerRequests.updateData(issues => issues.filter(issue => issue.id !== cardId))
     this.onIssueEvicted?.()
-    this.onObservationChanged?.()
+    this.onObservationChanged?.(cardId)
   }
 
   issueEvictedSince(cardId: string, revision: number) {

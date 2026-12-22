@@ -221,8 +221,9 @@ export class EventerService {
     return this.store.isCardWaitClaimed(cardId, generation)
   }
 
-  syncBoardObservation(observation: Observation<WorkData>): void {
+  syncBoardObservation(observation: Observation<WorkData>, removed?: string | null): void {
     const nowMs = this.now()
+    if (removed !== undefined) this.store.removeJiraCards(removed, nowMs)
     this.store.syncBoardCards(boardObservationToSync(observation, nowMs), nowMs)
   }
 

@@ -1,10 +1,12 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createRequire } from 'node:module'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import { eventerSnapshotSchema } from '../../../shared/eventer'
+import { log } from '../../logger'
+import { JiraWork } from '../../reconciliation/jiraWork'
 import { NotionApi } from '../../reconciliation/notionApi'
 import type { Observation } from '../../reconciliation/observation'
 import { WorkReader, type WorkCard, type WorkData } from '../../reconciliation/workReader'
@@ -133,7 +135,119 @@ function makeBoardObservation(
   }
 }
 
+function makeService(dir: string) {
+  return new EventerService({
+    dbPath: join(dir, 'eventer.sqlite'),
+    retention: { maxEvents: 100, maxDeltas: 500, maxAgeMs: 86_400_000, processedRetentionMs: 86_400_000, closedWatchRetentionMs: 86_400_000 },
+    targets: [],
+    delivery: { maxAttempts: 3, initialBackoffMs: 100, maxBackoffMs: 1000, timeoutMs: 1000 },
+  }, { configRoot: dir, now: () => T0 })
+}
+
+const afterPublish = () => new Promise<void>(resolve => setImmediate(resolve))
+
 describe('EventerStore waiting cards sync & freshness', () => {
+  it.each([401, 403, 404, 200])('removes inaccessible Jira cards on HTTP %i or project move, including after restart', async status => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-access-'))
+    dirs.push(dir)
+    const service = makeService(dir)
+    const jira = new JiraWork({
+      mode: 'work', url: 'https://sample.atlassian.net', cloudId: '5bac40b8-c168-4931-90d1-2c8dfe15c6ea',
+      projectId: '10001', token: 'fixture', issueTypes: { Task: '10100', Epic: '10101' },
+      fields: { owner: 'customfield_11001', decisions: 'customfield_11002', blockerType: 'customfield_11003',
+        blockerTarget: 'customfield_11004', blockerCondition: 'customfield_11005' }, blocksLinkTypeId: '10000',
+    }, dir, async () => Response.json({ id: '90101', fields: { project: { id: '10002' } } }, { status }))
+    const reader = new WorkReader(undefined, new NotionApi(fetch), undefined, jira)
+    const cards = ['90101', '90102'].map(issueId => ({
+      ...makeJiraWorkCard({ issueId }), id: `jira:sample.atlassian.net:10001:${issueId}`,
+    }))
+    service.syncBoardObservation(makeBoardObservation(cards, { withSources: true }))
+    reader.onBoardObservation = (obs, removed) => service.syncBoardObservation(obs, removed)
+    expect(service.store.getSnapshot().cards.map(card => card.freshness)).toEqual(['stale', 'stale'])
+    const removedIds: string[] = []
+    service.store.subscribeDeltas(delta => {
+      for (const change of delta.changes) if (change.kind === 'card_removed') removedIds.push(change.card_id)
+    })
+    await expect(jira.readCard(cards[0]!.id)).rejects.toThrow()
+    const denied = status === 401 || status === 403
+    const remaining = denied ? [] : [cards[1]!.id]
+    expect(removedIds.sort()).toEqual(cards.slice(0, denied ? 2 : 1).map(card => card.id))
+    expect(service.store.getSnapshot().cards.map(card => card.card_id)).toEqual(remaining)
+    service.stop()
+    const reopened = makeService(dir)
+    expect(reopened.store.getSnapshot().cards.map(card => card.card_id)).toEqual(remaining)
+    const replay = reopened.store.getDeltasAfter('ev:seq:0')
+    expect(replay.ok).toBe(true)
+    if (replay.ok) {
+      const replayed = replay.deltas.flatMap(delta => delta.changes.flatMap(change =>
+        change.kind === 'card_wait_changed' ? [change.card.card_id] : []))
+      expect(replayed.some(id => removedIds.includes(id))).toBe(false)
+    }
+    reopened.stop()
+  })
+
+  it.each(['jira', undefined] as const)('separates board health from %s event absence and journal coverage', family => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-coverage-'))
+    dirs.push(dir)
+    const service = makeService(dir)
+    const { store } = service
+    service.syncBoardObservation(makeBoardObservation([], { withSources: true }))
+    const arm = (operation_id: string, now: number) => store.registerWatch({
+      operation_id, label: 'Missing event',
+      condition: { type: 'missing_expected_event', family, event_type: 'heartbeat', filters: [],
+        window_ms: 10000, deadline_at: iso(now + 10000), require_complete_coverage: true },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Missing heartbeat' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: { recipient: { target_id: 'target:mate:mate-alpha', kind: 'mate', mate: 'mate-alpha',
+        home: '/tmp/mate-alpha', display_name: 'mate-alpha' } },
+    }, now)
+    arm('board-only', T0)
+    expect(store.processTicks(T0 + 10000).deliveries).toHaveLength(0)
+    store.syncJournalAccounting([{
+      source_id: 'jira:events', family: 'jira', provider: 'jira', health: 'ok', reason: null,
+      last_observed_at: iso(T0), last_success_at: iso(T0), fresh_until: iso(T0 + 200000),
+      journal_accounting: { from_position: 0, journal_position: 0, forwarded: 0, not_selected: 0, restricted: 0 },
+    }], 0, T0 + 110000)
+    arm('with-stream', T0 + 110000)
+    expect(store.processTicks(T0 + 120000).deliveries).toHaveLength(1)
+    const coverage = store.getCoverageSummary(T0 + 120000)
+    expect(coverage.sources.find(source => source.source_id === 'board:jira')).toMatchObject({ health: 'stale', journal_accounting: null })
+    expect(coverage.gaps).toEqual([])
+    service.stop()
+  })
+
+  it('ages each source before deciding whether missing cards may be removed', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-expiry-'))
+    dirs.push(dir)
+    const service = makeService(dir)
+    service.syncBoardObservation(makeBoardObservation([makeJiraWorkCard(), makeJiraWorkCard({ issueId: '90102' })], { withSources: true }))
+    const next = makeBoardObservation([makeJiraWorkCard()], { withSources: true })
+    next.sources!.push({ ...next.sources![0]!, source: 'notion' })
+    next.sources![0]!.expiresAt = iso(T0)
+    service.syncBoardObservation(next)
+    const snapshot = service.store.getSnapshot()
+    expect(snapshot.cards.map(card => card.freshness)).toEqual(['stale', 'stale'])
+    expect(snapshot.coverage.sources.find(source => source.source_id === 'board:notion')?.health).toBe('ok')
+    service.stop()
+  })
+
+  it('defers failing observers until after reads and confirmations and warns once per failure', async () => {
+    const reader = new WorkReader(undefined, new NotionApi(fetch))
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {})
+    try {
+      const observer = vi.fn(() => { throw new Error('busy') })
+      reader.onBoardObservation = observer
+      expect(warn).toHaveBeenCalledTimes(1)
+      await reader.query()
+      reader.confirm(makeJiraWorkCard())
+      expect(observer).toHaveBeenCalledTimes(1)
+      await afterPublish()
+      expect(observer).toHaveBeenCalledTimes(3)
+      expect(warn).toHaveBeenCalledTimes(3)
+    } finally { warn.mockRestore() }
+  })
+
   it('fills snapshot.cards from waiting board cards, marks unwired vs wired, and redacts credentials', () => {
     const dir = mkdtempSync(join(tmpdir(), 'eventer-cards-'))
     dirs.push(dir)
@@ -337,15 +451,14 @@ describe('EventerStore waiting cards sync & freshness', () => {
     store.close()
   })
 
-  it('wires WorkReader normal read cycles into EventerService without extra requests', async () => {
+  it.each([
+    { workerLink: false, pilot: false },
+    { workerLink: true, pilot: false },
+    { workerLink: true, pilot: true },
+  ])('publishes Notion reads without extra requests (workerLink=$workerLink, pilot=$pilot)', async ({ workerLink, pilot }) => {
     const dir = mkdtempSync(join(tmpdir(), 'eventer-reader-hook-'))
     dirs.push(dir)
-    const service = new EventerService({
-      dbPath: join(dir, 'eventer.sqlite'),
-      retention: { maxEvents: 100, maxDeltas: 500, maxAgeMs: 86_400_000, processedRetentionMs: 86_400_000, closedWatchRetentionMs: 86_400_000 },
-      targets: [],
-      delivery: { maxAttempts: 3, initialBackoffMs: 100, maxBackoffMs: 1000, timeoutMs: 1000 },
-    }, { configRoot: dir, now: () => T0 })
+    const service = makeService(dir)
 
     let fetchCount = 0
     const fetcher: typeof fetch = async (input) => {
@@ -390,9 +503,14 @@ describe('EventerStore waiting cards sync & freshness', () => {
       }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }
 
-    const reader = new WorkReader({ dataSourceId: 'ds-demo', token: 'demo-token' }, new NotionApi(fetcher))
+    const reader = new WorkReader({ dataSourceId: 'ds-demo', token: 'demo-token' }, new NotionApi(fetcher),
+      pilot ? { url: 'https://fortresspower-jira.atlassian.net', projectId: '10638', email: 'demo', token: 'demo' } : undefined)
     reader.onBoardObservation = obs => service.syncBoardObservation(obs)
-    await reader.query()
+    expect(service.store.getSnapshot().coverage.status).toBe('unknown')
+    expect(fetchCount).toBe(0)
+    if (workerLink) await reader.workerLinkQuery(Promise.resolve([]))
+    else await reader.query()
+    await afterPublish()
 
     expect(fetchCount).toBe(2) // schema + single query page; zero extra requests from Eventer
     const snap = service.store.getSnapshot(T0)

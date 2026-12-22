@@ -514,6 +514,10 @@ export const eventerSourceHealthSchema = z.object({
 }).strict()
 export type EventerSourceHealth = z.infer<typeof eventerSourceHealthSchema>
 
+export const isBoardSource = (source: EventerSourceHealth) => source.source_id.startsWith('board:')
+export const hasIncompleteCoverage = (source: EventerSourceHealth) =>
+  source.health !== 'ok' || (!isBoardSource(source) && !source.journal_accounting)
+
 export const eventerCoverageGapSchema = z.object({
   gap_id: identifier,
   source_id: identifier.nullable(),
@@ -606,7 +610,7 @@ export const eventerCoverageSummarySchema = z.object({
   if ((status === 'coverage_gap') !== (gaps.length > 0)) {
     ctx.addIssue({ code: 'custom', path: ['gaps'], message: 'Coverage status must agree with reported gaps' })
   }
-  if (status === 'complete' && sources.some(source => source.health !== 'ok' || !source.journal_accounting)) {
+  if (status === 'complete' && sources.some(hasIncompleteCoverage)) {
     ctx.addIssue({ code: 'custom', path: ['sources'], message: 'Complete coverage requires healthy sources with accounting' })
   }
 })
@@ -635,6 +639,7 @@ export const eventerChangeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('event_evaluated'), entry: eventerHistoryEntrySchema }).strict(),
   z.object({ kind: z.literal('state_updated'), state: eventerStateObservationSchema }).strict(),
   z.object({ kind: z.literal('listener_changed'), listener: eventerListenerSchema }).strict(),
+  z.object({ kind: z.literal('card_removed'), card_id: identifier }).strict(),
   z.object({ kind: z.literal('card_wait_changed'), card: eventerCardWaitSchema }).strict(),
   z.object({ kind: z.literal('delivery_updated'), delivery: eventerDeliverySchema }).strict(),
   z.object({ kind: z.literal('source_health_changed'), source: eventerSourceHealthSchema }).strict(),
@@ -740,6 +745,7 @@ export function reconcileJournalAccounting(
   const gaps: EventerCoverageGap[] = []
 
   for (const source of sources) {
+    if (isBoardSource(source)) continue
     const acc = source.journal_accounting
     if (!acc || source.health !== 'ok') {
       gaps.push({
