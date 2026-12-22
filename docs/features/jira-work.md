@@ -349,6 +349,8 @@ before moving the card to Done.
 
 ## Deterministic Jira tend filter and handler
 
+The optional `reconciliation.tswTend.assembleReviewPacket` setting defaults to false. When enabled, a Ready for Review event assembles a read-only packet, logs only a summary, and stores nothing.
+
 With [Jira work mode](#private-server-configuration) enabled, add `reconciliation.tswTend` alongside `reconciliation.jira` on the standalone server. Replace the example project key, field and transition IDs, names and exclusions with the board's values. Populate `neverQueue` with issue keys or numeric issue IDs, `holdOwners` with owner names whose cards should not auto-queue, and `holdPhrases` with case-insensitive word-boundary hold phrases before enabling live writes. All three default to empty lists.
 
 ```json

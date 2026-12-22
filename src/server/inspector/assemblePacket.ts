@@ -1,3 +1,4 @@
+import { jiraWorkReadback } from '../reconciliation/workReadback'
 import { createHash } from 'node:crypto'
 import {
   REVIEW_PACKET_SCHEMA,
@@ -87,8 +88,7 @@ export interface InspectorContractInput {
   revision_id?: string | null
   hash?: string | null
   verification_plan?: VerificationPlan | null
-  changed_criterion_ids?: string[]
-  acceptance_criteria?: string[]
+  criterion_changed_at?: Record<string, string | null>
 }
 
 export interface AssembleReviewPacketInput {
@@ -120,11 +120,11 @@ export interface AssembleReviewPacketInput {
 
 const SHORT_LABEL_MAX = 256
 const URL_PATTERN = /https?:\/\/[^\s<>)"']+/gi
-const CRITERION_ID_PATTERN = /\bAC-\d{1,4}\b/gi
 const CONTRACT_ATTACHMENT_PATTERN = /^tinstar-contract-[a-f0-9-]+\.json$/i
 const ATTACHED_COMMENT_PATTERN = /^Attached\s+(.+?)\s+\((\d+)\s+bytes\)\s+via\s+Tin\s+Star\s+\(([^)]+)\)\s+\[Jira attachment (\d+)\]/m
-const WAIVER_PATTERN = /\bwaive(?:d|r)?\b[:\s-]*(.*)$/im
-const SHA_PATTERN = /\b(?:build|rev(?:ision)?|sha|commit|head)\s*[:=]\s*([A-Za-z0-9._-]{4,64})\b/i
+const WAIVER_PATTERN = /^[ \t]*(?:waiver granted|waived|waive|waiver)[ \t]*:[ \t]*(?!no\b|not\b|denied\b|none\b|requested\b)(\S.*)$/im
+const SHA_PATTERN = /\b(?:build|revision|sha|commit|merged?)(?:[ \t]*[:=][ \t]*|[ \t]+)([A-Za-z0-9._-]{1,64})\b/gi
+const ROLE_PATTERN = /\brole\s*[:=]\s*([\w.-]+)/i
 const ENV_PATTERN = /\benv(?:ironment)?\s*[:=]\s*([A-Za-z0-9._-]{2,64})\b/i
 const PR_URL_PATTERN = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/i
 
@@ -168,13 +168,16 @@ function extractUrls(text: string): string[] {
   return urls
 }
 
-function extractCriterionIds(text: string, validIds: ReadonlySet<string>): string[] {
-  const found: string[] = []
-  for (const match of text.match(CRITERION_ID_PATTERN) ?? []) {
-    const upper = match.toUpperCase()
-    if (validIds.has(upper) && !found.includes(upper)) found.push(upper)
-  }
-  return found
+function criterionMatcher(validIds: ReadonlySet<string>) {
+  const alternatives = [...validIds].sort((a, b) => b.length - a.length)
+    .map(id => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const pattern = new RegExp(`(?<![\\w-])(?:${alternatives.join('|')})(?![\\w-])`, 'g')
+  return (text: string) => validIds.size ? [...new Set(text.match(pattern) ?? [])] : []
+}
+
+function hasFailure(text: string): boolean {
+  const results = text.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?fail(?:ed)?\b/gi, '')
+  return /\bFAIL\b|\bFAILED\b/.test(results) || /\b(?:tests?|checks?|verification|result|status|outcome|\d+)\s*[:=-]?\s+fail(?:ed)?\b|^\s*fail(?:ed)?\b|\bfailed with\b/im.test(results)
 }
 
 function inferEnvironment(text: string): string {
@@ -200,15 +203,29 @@ function isPlausibleBuildToken(token: string): boolean {
 }
 
 function inferBuildFromText(text: string): { revision: string | null; url: string | null } {
-  const sha = SHA_PATTERN.exec(text)?.[1] ?? null
-  const pr = PR_URL_PATTERN.exec(text)?.[0] ?? null
-  const safePr = safeHttpOrRelativeUrl(pr)
-  if (sha && isPlausibleBuildToken(sha)) return { revision: clampLabel(sha), url: safePr }
-  const bareHex = /\b([a-f0-9]{7,40})\b/.exec(text)
-  if (bareHex && (/\b(?:commit|sha|head|merged|build|deployed)\b/i.test(text) || safePr)) {
-    return { revision: bareHex[1]!, url: safePr }
+  const pr = safeHttpOrRelativeUrl(PR_URL_PATTERN.exec(text)?.[0])
+  const commit = /https?:\/\/[^\s/]+\/[^\s?#]+?\/commits?\/([a-f0-9]{7,40})\b/i.exec(text)
+  for (const match of text.matchAll(SHA_PATTERN)) {
+    if (isPlausibleBuildToken(match[1]!)) return { revision: match[1]!, url: pr }
   }
-  return { revision: null, url: safePr }
+  if (commit) return { revision: commit[1]!, url: safeHttpOrRelativeUrl(commit[0]) }
+  return { revision: pr ? clampLabel(pr) : null, url: pr }
+}
+
+function statedCriteria(description: string): string[] {
+  const lines: string[] = []
+  let active = false
+  for (const raw of description.split(/\r?\n/)) {
+    const line = raw.trim().replace(/\*\*/g, '')
+    if (/^(?:#+\s*)?(?:acceptance(?: criteria)?|success(?: criteria)?|done[- ]when)\s*:?$/i.test(line)) {
+      active = true
+    } else if (/^#|^[^\d*•-].*:$/.test(line) || /^Tin Star /i.test(line)) {
+      active = false
+    } else if (active && line) {
+      lines.push(line.replace(/^(?:[-*•]|\d+[.)])?\s*(?:\[[ xX]\])?\s*/, ''))
+    }
+  }
+  return lines.filter(Boolean)
 }
 
 function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: InspectorContractInput | null): PlanCriterion[] {
@@ -233,24 +250,12 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
     }))
   }
 
-  const fromAcceptance = (contract?.acceptance_criteria ?? [])
-    .map(line => line.trim())
-    .filter(Boolean)
-
-  const lines = fromAcceptance.length
-    ? fromAcceptance
-    : (card.description ?? '')
-      .split(/\r?\n/)
-      .map(line => line.trim())
-      .filter(line => /^(?:[-*•]|\d+[.)]|\[[ xX]\]|AC-\d+)/i.test(line))
-      .map(line => line.replace(/^(?:[-*•]|\d+[.)]|\[[ xX]\])\s*/, '').trim())
-      .filter(Boolean)
-
-  const rawCriteria = lines.length ? lines.slice(0, 20) : [card.title.trim()]
+  const lines = statedCriteria(card.description ?? '')
+  const rawCriteria = lines.length ? lines : ['The card states no criteria.']
   const reviewer = clampLabel(card.assignee ? `owner:${card.assignee}` : 'owner:review')
   return rawCriteria.map((text, index) => {
     const idMatch = /^(AC-\d+)\b[:\s-]*(.*)$/i.exec(text)
-    const criterionId = idMatch ? idMatch[1]!.toUpperCase() : `AC-${String(index + 1).padStart(2, '0')}`
+    const criterionId = !lines.length ? 'no-criteria' : idMatch ? idMatch[1]!.toUpperCase() : `AC-${String(index + 1).padStart(2, '0')}`
     const body = (idMatch?.[2]?.trim() || text).slice(0, 12000)
     return {
       criterion_id: criterionId,
@@ -279,6 +284,7 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
 function resolveReviewCycleId(input: AssembleReviewPacketInput, fallbackTimestamp: string): string {
   const reviewEntries = (input.status_history ?? [])
     .filter(change => change.to === 'Ready for Review' || change.to === 'Review')
+    .sort((a, b) => Date.parse(a.occurred_at) - Date.parse(b.occurred_at))
   const latest = reviewEntries.at(-1)
   if (latest) {
     const suffix = latest.entry_id ? latest.entry_id : normalizeIsoDateTime(latest.occurred_at, fallbackTimestamp)
@@ -295,11 +301,9 @@ function resolveReviewCycleId(input: AssembleReviewPacketInput, fallbackTimestam
 
 function resolveBuild(
   input: AssembleReviewPacketInput,
-  plan: readonly PlanCriterion[],
 ): ReviewBuild {
   if (input.build) return input.build
-  const sortedComments = [...input.comments.items].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
-  for (const comment of sortedComments) {
+  for (const comment of [...input.comments.items].reverse()) {
     if (comment.build_revision) {
       return {
         kind: 'deliverable',
@@ -310,33 +314,15 @@ function resolveBuild(
     const inferred = inferBuildFromText(comment.body)
     if (inferred.revision) {
       return {
-        kind: inferred.url ? 'pr' : 'deliverable',
+        kind: inferred.url && PR_URL_PATTERN.test(inferred.url) ? 'pr' : 'deliverable',
         revision: inferred.revision,
         url: inferred.url ?? safeHttpOrRelativeUrl(input.card.url),
       }
     }
   }
-  const planBuild = input.contract?.verification_plan?.criteria.find(c => c.setup.build)?.setup.build
-  if (planBuild) {
-    return {
-      kind: 'planned',
-      revision: clampLabel(planBuild),
-      url: safeHttpOrRelativeUrl(input.card.url),
-    }
-  }
-  for (const criterion of plan) {
-    const maybeBuild = (criterion.setup as { build?: unknown }).build
-    if (typeof maybeBuild === 'string' && maybeBuild.trim()) {
-      return {
-        kind: 'planned',
-        revision: clampLabel(maybeBuild),
-        url: safeHttpOrRelativeUrl(input.card.url),
-      }
-    }
-  }
   const fromDesc = inferBuildFromText(input.card.description ?? '')
   return {
-    kind: fromDesc.url ? 'pr' : 'card',
+    kind: fromDesc.url && PR_URL_PATTERN.test(fromDesc.url) ? 'pr' : 'card',
     revision: fromDesc.revision ?? 'unidentified',
     url: fromDesc.url ?? safeHttpOrRelativeUrl(input.card.url),
   }
@@ -356,8 +342,8 @@ function isIndependentComment(comment: InspectorComment): boolean {
 function isProofBearingComment(comment: InspectorComment): boolean {
   if (comment.kind && comment.kind !== 'note') return true
   if (isRoutineStatusComment(comment.body)) return false
-  if (ATTACHED_COMMENT_PATTERN.test(comment.body)) return true
-  if (/\b(?:Submit for Review|Verification|Verified|Test(?:s)?\s+pass|Tests?\s+fail|FAIL|PASS|waive|screenshot|evidence|proof)\b/i.test(comment.body)) {
+  if (ATTACHED_COMMENT_PATTERN.test(comment.body) || WAIVER_PATTERN.test(comment.body)) return true
+  if (/\b(?:Submit for Review|Verification|Verified|Test(?:s)?\s+pass|Tests?\s+fail|FAIL(?:ED)?|PASS(?:ED)?|waive[dr]?|screenshot|evidence|proof)\b/i.test(comment.body)) {
     return true
   }
   return extractUrls(comment.body).length > 0
@@ -393,13 +379,16 @@ interface ParsedSignal {
 export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPacket {
   const assembledAt = normalizeIsoDateTime(input.assembled_at, new Date().toISOString())
   const fallbackTime = normalizeIsoDateTime(input.card.updated_at, assembledAt)
+  input = { ...input, comments: { ...input.comments, items: input.comments.items
+    .map(c => ({ ...c, created_at: normalizeIsoDateTime(c.created_at, fallbackTime) }))
+    .sort((a, b) => a.created_at.localeCompare(b.created_at)) } }
   const importKind = input.contract?.verification_plan ? 'live' : 'inferred'
   const plan = inferPlanFromCard(input.card, input.contract)
-  const validCriteria = new Set(plan.map(criterion => criterion.criterion_id))
-  const singleCriterionId = plan.length === 1 ? plan[0]!.criterion_id : null
-  const build = resolveBuild(input, plan)
+  const validCriteria = new Set(plan.filter(c => importKind === 'live' || c.criterion_id !== 'no-criteria').map(c => c.criterion_id))
+  const extractCriterionIds = criterionMatcher(validCriteria)
+  const singleCriterionId = validCriteria.size === 1 ? plan[0]!.criterion_id : null
+  const build = resolveBuild(input)
   const reviewCycleId = resolveReviewCycleId(input, fallbackTime)
-  const changedCriteria = new Set(input.contract?.changed_criterion_ids ?? [])
 
   const relatedMap = new Map<string, RelatedCard>()
   for (const link of input.card.links ?? []) {
@@ -416,7 +405,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
   }
   const relatedCards = [...relatedMap.values()]
 
-  const attachmentProvenanceCriteria = new Map<string, string[]>()
+  const provenance = new Map<string, { ids: string[]; build: string; environment: string; role: string }>()
   const evidence: EvidenceItem[] = []
   const signals: ParsedSignal[] = []
   const seenEvidenceIds = new Set<string>()
@@ -427,40 +416,23 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
   }
 
   for (const comment of input.comments.items) {
-    const capturedAt = normalizeIsoDateTime(comment.created_at, fallbackTime)
+    const capturedAt = comment.created_at
     const attachedMatch = ATTACHED_COMMENT_PATTERN.exec(comment.body)
-    const explicitCriteria = comment.criterion_ids?.filter(id => validCriteria.has(id))
-    const textCriteria = extractCriterionIds(comment.body, validCriteria)
-    const criterionIds = explicitCriteria?.length
-      ? explicitCriteria
-      : textCriteria.length
-        ? textCriteria
-        : isProofBearingComment(comment)
-          ? (singleCriterionId ? [singleCriterionId] : plan.map(c => c.criterion_id))
-          : []
-
-    if (attachedMatch) {
-      const attachmentId = attachedMatch[4]!
-      attachmentProvenanceCriteria.set(attachmentId, criterionIds)
-      if (input.attachments.status === 'available') {
-        // The actual attachment inventory carries this attachment cleanly below.
-        continue
-      }
-    }
-
     if (!isProofBearingComment(comment)) continue
+    const textCriteria = extractCriterionIds(comment.body)
+    const criterionIds = comment.criterion_ids?.filter(id => validCriteria.has(id))
+      ?? (textCriteria.length || !singleCriterionId ? textCriteria : [singleCriterionId])
 
     const independent = isIndependentComment(comment)
     const basis: FindingBasis = independent ? 'independent' : 'reported'
     const urls = extractUrls(comment.body)
-    const inferredBuild = inferBuildFromText(comment.body)
-    const commentBuild = comment.build_revision
-      ? clampLabel(comment.build_revision)
-      : inferredBuild.revision ?? (/\bSubmit for Review\b/i.test(comment.body) && build.revision !== 'unidentified'
-        ? build.revision
-        : 'unreported')
+    const commentBuild = clampLabel(comment.build_revision ?? inferBuildFromText(comment.body).revision ?? 'unreported')
     const environment = clampLabel(comment.environment ?? inferEnvironment(comment.body))
-    const role = clampLabel(comment.role ?? (independent ? 'independent-reviewer' : comment.kind === 'waiver' ? 'owner' : 'worker'))
+    const role = clampLabel(comment.role ?? ROLE_PATTERN.exec(comment.body)?.[1] ?? (independent ? 'independent-reviewer' : comment.kind === 'waiver' ? 'owner' : 'worker'))
+    if (attachedMatch && input.attachments.status === 'available' && input.attachments.items.some(a => a.id === attachedMatch[4])) {
+      provenance.set(attachedMatch[4]!, { ids: criterionIds, build: commentBuild, environment, role })
+      continue
+    }
     const reportedBy = clampLabel(
       comment.verifier
       ?? comment.author
@@ -469,7 +441,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     )
     const isAttachmentRef = Boolean(attachedMatch)
     const accessInaccessible = comment.access_status === 'inaccessible'
-      || (isAttachmentRef && input.attachments.status !== 'available')
+      || isAttachmentRef
       || /\b(?:HTTP\s*40[13]|inaccessible|access\s+denied)\b/i.test(comment.body)
     const accessReason = comment.access_status === 'inaccessible'
       ? (comment.access_reason ?? 'Evidence link or attachment was inaccessible')
@@ -515,31 +487,21 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
 
     let outcome: ParsedSignal['outcome'] = 'info'
     let waiver: FindingWaiver | undefined
-    if (comment.kind === 'waiver' && comment.waiver) {
+    const scope = WAIVER_PATTERN.exec(comment.body)?.[1]?.trim()
+    if (accessInaccessible) {
+      outcome = 'inaccessible'
+    } else if (comment.outcome === 'fail' || hasFailure(comment.body)) {
+      outcome = 'fail'
+    } else if (comment.kind === 'waiver' && comment.waiver) {
       outcome = 'waived'
       waiver = comment.waiver
-    } else if (comment.kind === 'waiver' || WAIVER_PATTERN.test(comment.body)) {
-      const scopeMatch = WAIVER_PATTERN.exec(comment.body)?.[1]?.trim()
-      if (scopeMatch) {
-        outcome = 'waived'
-        waiver = {
-          source: clampLabel(`${reportedBy} (comment ${comment.id})`),
-          scope: scopeMatch.slice(0, 1000),
-        }
-      }
-    } else if (accessInaccessible) {
-      outcome = 'inaccessible'
+    } else if (scope && !/\b(?:denied|rejected|revoked|not granted|not approved)\b/i.test(scope)) {
+      outcome = 'waived'
+      waiver = { source: clampLabel(`${reportedBy} (comment ${comment.id})`), scope: scope.slice(0, 1000) }
     } else if (comment.outcome === 'blocked' || comment.kind === 'blocker') {
       outcome = 'blocked'
     } else if (comment.outcome === 'substitute' || comment.kind === 'substitute' || /\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(comment.body)) {
       outcome = 'substitute'
-    } else if (
-      comment.outcome === 'fail'
-      || /^\s*(?:status|result|outcome|check|test|verification)\s*[:=-]\s*(?:fail|failed)\b/im.test(comment.body)
-      || (/\b(?:tests?\s+failed|check\s+failed|verification\s+failed|failed\s+with)\b/i.test(comment.body)
-        && !/\b(?:0|zero|no)\s+(?:tests?\s+)?failed\b/i.test(comment.body))
-    ) {
-      outcome = 'fail'
     } else if (comment.outcome === 'pass' || /\b(?:PASS(?:ED)?|verified\s+correct|all\s+\d+\s+(?:tests?|checks?)\s+pass)\b/i.test(comment.body)) {
       outcome = 'pass'
     }
@@ -563,24 +525,18 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     for (const att of input.attachments.items) {
       if (CONTRACT_ATTACHMENT_PATTERN.test(att.filename)) continue
       const capturedAt = normalizeIsoDateTime(att.created_at, fallbackTime)
-      const fromText = att.content_text ? extractCriterionIds(att.content_text, validCriteria) : []
-      const fromName = extractCriterionIds(att.filename, validCriteria)
-      const fromProv = attachmentProvenanceCriteria.get(att.id) ?? []
-      const explicit = att.criterion_ids?.filter(id => validCriteria.has(id)) ?? []
-      const criterionIds = explicit.length
-        ? explicit
-        : fromText.length
-          ? fromText
-          : fromName.length
-            ? fromName
-            : fromProv.length
-              ? fromProv
-              : (singleCriterionId ? [singleCriterionId] : plan.map(c => c.criterion_id))
+      const fromText = att.content_text ? extractCriterionIds(att.content_text) : []
+      const fromName = extractCriterionIds(att.filename)
+      const ref = provenance.get(att.id)
+      const tags = [fromText, fromName, ref?.ids].find(ids => ids?.length)
+      const criterionIds = att.criterion_ids?.filter(id => validCriteria.has(id)) ?? tags ?? (singleCriterionId ? [singleCriterionId] : [])
       const attUrl = safeHttpOrRelativeUrl(att.url)
         ?? safeHttpOrRelativeUrl(`/api/reconciliation/attachments?card_id=${encodeURIComponent(input.card.id)}&attachment_id=${encodeURIComponent(att.id)}`)
-      const attBuild = clampLabel(att.build_revision ?? (att.content_text ? inferBuildFromText(att.content_text).revision ?? 'unreported' : 'unreported'))
-      const environment = clampLabel(att.environment ?? (att.content_text ? inferEnvironment(att.content_text) : 'unspecified'))
-      const role = clampLabel(att.role ?? (att.basis === 'independent' ? 'independent-reviewer' : 'worker'))
+      const text = att.content_text ?? ''
+      const attBuild = clampLabel(att.build_revision ?? inferBuildFromText(text).revision ?? ref?.build ?? 'unreported')
+      const inferredEnv = inferEnvironment(text)
+      const environment = clampLabel(att.environment ?? (inferredEnv === 'unspecified' ? ref?.environment ?? inferredEnv : inferredEnv))
+      const role = clampLabel(att.role ?? ROLE_PATTERN.exec(text)?.[1] ?? ref?.role ?? (att.basis === 'independent' ? 'independent-reviewer' : 'worker'))
       const reportedBy = clampLabel(att.author ?? 'worker:attachment')
       const evidenceId = clampLabel(`att-${att.id}`)
       const isAvailable = att.access === 'available'
@@ -612,7 +568,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       let outcome: ParsedSignal['outcome'] = isAvailable ? 'info' : 'inaccessible'
       if (isAvailable) {
         if (att.outcome) outcome = att.outcome
-        else if (att.content_text && /\b(?:FAIL(?:ED)?|error)\b/i.test(att.content_text)) outcome = 'fail'
+        else if (hasFailure(text)) outcome = 'fail'
         else if (att.content_text && /\b(?:PASS(?:ED)?|OK)\b/i.test(att.content_text)) outcome = 'pass'
       }
       signals.push({
@@ -630,103 +586,59 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         accessReason: isAvailable ? null : (att.access_reason ?? 'Attachment inaccessible'),
       })
     }
-  } else if (!signals.some(signal => signal.accessStatus === 'inaccessible')) {
-    // Attachments could not be listed on the live server yet. Record an explicit
-    // inaccessible inventory item so attachment gaps are never labeled missing.
-    pushEvidence({
-      evidence_id: 'att-inventory',
-      criterion_ids: plan.map(c => c.criterion_id),
-      source: { kind: 'jira_attachment', id: 'inventory', url: null },
-      captured_at: assembledAt,
-      environment: 'unspecified',
-      role: 'reader',
-      build_revision: build.revision,
-      reported_by: 'inspector:reader',
-      access: {
-        status: 'inaccessible',
-        reason: input.attachments.reason,
-      },
-      media: [],
-    })
   }
 
+  signals.sort((a, b) => a.capturedAt.localeCompare(b.capturedAt))
   const findings: ReviewFinding[] = plan.map(criterion => {
     const cid = criterion.criterion_id
     const matchedSignals = signals.filter(s => s.criterionIds.includes(cid))
-    const matchedEvidence = evidence.filter(ev => ev.criterion_ids.includes(cid) && ev.evidence_id !== 'att-inventory')
-    const matchedEvidenceIds = matchedEvidence.map(ev => ev.evidence_id)
-
-    if (changedCriteria.has(cid)) {
-      return {
-        criterion_id: cid,
-        state: 'stale' as FindingState,
-        basis: 'independent',
-        verifier: 'inspector:assembler',
-        checked_at: assembledAt,
-        evidence_ids: matchedEvidenceIds,
-        note: `Criterion ${cid} changed in the latest contract revision; prior evidence is marked stale.`,
-      }
-    }
-
-    const waiverSignal = [...matchedSignals].reverse().find(s => s.outcome === 'waived' && s.waiver)
-    if (waiverSignal?.waiver) {
-      return {
-        criterion_id: cid,
-        state: 'waived',
-        basis: waiverSignal.basis,
-        verifier: waiverSignal.verifier,
-        checked_at: waiverSignal.capturedAt,
-        evidence_ids: [waiverSignal.evidenceId],
-        note: waiverSignal.note,
-        waiver: waiverSignal.waiver,
-      }
-    }
-
-    const blockedSignal = [...matchedSignals].reverse().find(s => s.outcome === 'blocked')
-    if (blockedSignal) {
-      return {
-        criterion_id: cid,
-        state: 'blocked',
-        basis: blockedSignal.basis,
-        verifier: blockedSignal.verifier,
-        checked_at: blockedSignal.capturedAt,
-        evidence_ids: [blockedSignal.evidenceId],
-        note: blockedSignal.note,
-      }
-    }
-
+    const changes = input.contract?.criterion_changed_at
+    const changedAt = changes && Object.hasOwn(changes, cid) ? Date.parse(changes[cid] ?? '') : undefined
     const currentSignals = matchedSignals.filter(s =>
-      build.revision === 'unidentified'
-        ? s.buildRevision !== 'superseded'
-        : !isEvidenceStaleForBuild({ build_revision: s.buildRevision }, build.revision),
+      (changedAt === undefined || Date.parse(s.capturedAt) >= changedAt)
+      && (s.buildRevision === 'unreported' || build.revision === 'unidentified'
+        || !isEvidenceStaleForBuild({ build_revision: s.buildRevision }, build.revision)),
     )
-
-    // If evidence existed for this criterion on an older build, and no current build evidence exists, mark stale.
-    if (matchedSignals.length > 0 && currentSignals.length === 0 && build.revision !== 'unidentified') {
+    if (matchedSignals.length && !currentSignals.length) {
+      const unknown = changedAt !== undefined && !Number.isFinite(changedAt)
       return {
         criterion_id: cid,
-        state: 'stale',
+        state: unknown ? 'unknown' : 'stale',
         basis: 'independent',
         verifier: 'inspector:assembler',
         checked_at: assembledAt,
-        evidence_ids: matchedEvidenceIds,
-        note: `Existing evidence was captured on an older build (${matchedSignals.map(s => s.buildRevision).join(', ')}) replaced by ${build.revision}.`,
+        evidence_ids: matchedSignals.map(s => s.evidenceId),
+        note: unknown ? 'Contract revision time unavailable.' : `Evidence predates the criterion revision or targets a different build than ${build.revision}.`,
+      }
+    }
+    const currentInaccessible = currentSignals.filter(s => s.accessStatus === 'inaccessible')
+    const available = currentSignals.filter(s => s.accessStatus === 'available')
+    const latestCheck = [...available].reverse().find(s => s.basis === 'independent'
+      && (s.outcome === 'fail' || (s.outcome === 'pass' && s.buildRevision !== 'unreported' && build.revision !== 'unidentified')))
+    const currentAvailable = latestCheck ? available.slice(available.indexOf(latestCheck)) : available
+    const exception = [...currentAvailable].reverse().find(s => s.outcome === 'waived' || s.outcome === 'blocked')
+    if (exception) {
+      return {
+        criterion_id: cid,
+        state: exception.waiver ? 'waived' : 'blocked',
+        basis: exception.basis,
+        verifier: exception.verifier,
+        checked_at: exception.capturedAt,
+        evidence_ids: [exception.evidenceId],
+        note: exception.note,
+        ...(exception.waiver ? { waiver: exception.waiver } : {}),
       }
     }
 
-    const currentInaccessible = currentSignals.filter(s => s.accessStatus === 'inaccessible')
-    const currentAvailable = currentSignals.filter(s => s.accessStatus === 'available')
-
-    const independentFail = [...currentAvailable].reverse().find(s => s.basis === 'independent' && s.outcome === 'fail')
-    if (independentFail) {
+    if (latestCheck?.outcome === 'fail') {
       return {
         criterion_id: cid,
         state: 'fail',
         basis: 'independent',
-        verifier: independentFail.verifier,
-        checked_at: independentFail.capturedAt,
-        evidence_ids: [independentFail.evidenceId],
-        note: independentFail.note,
+        verifier: latestCheck.verifier,
+        checked_at: latestCheck.capturedAt,
+        evidence_ids: [latestCheck.evidenceId],
+        note: latestCheck.note,
       }
     }
 
@@ -744,7 +656,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     }
 
     const substituteSignal = [...currentAvailable].reverse().find(s => s.outcome === 'substitute')
-    if (substituteSignal && !currentAvailable.some(s => s.basis === 'independent' && s.outcome === 'pass')) {
+    if (substituteSignal) {
       return {
         criterion_id: cid,
         state: 'substitute',
@@ -769,16 +681,15 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       }
     }
 
-    const independentPass = [...currentAvailable].reverse().find(s => s.basis === 'independent' && s.outcome === 'pass')
-    if (independentPass && build.revision !== 'unidentified') {
+    if (latestCheck?.outcome === 'pass') {
       return {
         criterion_id: cid,
         state: 'pass',
         basis: 'independent',
-        verifier: independentPass.verifier,
-        checked_at: independentPass.capturedAt,
-        evidence_ids: [independentPass.evidenceId],
-        note: independentPass.note,
+        verifier: latestCheck.verifier,
+        checked_at: latestCheck.capturedAt,
+        evidence_ids: [latestCheck.evidenceId],
+        note: latestCheck.note,
       }
     }
 
@@ -795,7 +706,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       }
     }
 
-    const reportedPass = [...currentAvailable].reverse().find(s => s.basis === 'reported' && s.outcome === 'pass')
+    const reportedPass = [...currentAvailable].reverse().find(s => s.basis === 'reported' && s.outcome === 'pass' && s.buildRevision !== 'unreported')
     if (reportedPass) {
       return {
         criterion_id: cid,
@@ -824,11 +735,11 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     if (input.attachments.status !== 'available') {
       return {
         criterion_id: cid,
-        state: 'inaccessible',
+        state: 'unknown',
         basis: 'independent',
         verifier: 'inspector:assembler',
         checked_at: assembledAt,
-        evidence_ids: seenEvidenceIds.has('att-inventory') ? ['att-inventory'] : matchedEvidenceIds,
+        evidence_ids: [],
         note: `Attachments not readable yet (${input.attachments.reason}); cannot mark proof missing.`,
       }
     }
@@ -854,7 +765,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       verifier: 'inspector:assembler',
       checked_at: assembledAt,
       evidence_ids: [],
-      note: `No matching proof for ${cid} was found in comments or attachments.`,
+      note: !validCriteria.size ? criterion.outcome.expect : `No matching proof for ${cid} was found in comments or attachments.`,
     }
   })
 
@@ -914,7 +825,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       ...(input.attachments.status !== 'available' ? { attachments_reason: input.attachments.reason } : {}),
     },
   }
-  const validated = reviewPacketSchema.parse(enriched)
+  const validated = reviewPacketSchema.parse(jiraWorkReadback(enriched))
   // Double-check shared helper consistency
   if (validated.recommendation.eligible && !isPacketEligibleForBatch(validated)) {
     validated.recommendation.eligible = false
@@ -1033,63 +944,34 @@ export interface BuildQueueReportInput {
   entries: QueueReportEntryInput[]
 }
 
-function classifyPacketReadStatus(packet: ReviewPacket): {
-  read_status: QueueReportCard['read_status']
-  error: string | null
-} {
-  const coverageNotes = (packet as ReviewPacket & {
-    coverage_notes?: {
-      comments_complete?: boolean
-      comments_reason?: string
-      attachments_status?: string
-      attachments_reason?: string
-    }
-  }).coverage_notes
-
-  const stale = packet.findings.filter(f => f.state === 'stale')
-  if (stale.length > 0) {
-    return {
-      read_status: 'stale',
-      error: stale.map(f => `${f.criterion_id}: ${f.note}`).join('; ').slice(0, 1000),
-    }
+function classifyPacketReadStatus(packet: ReviewPacket) {
+  const coverage = packet.coverage_notes as {
+    comments_complete: boolean
+    comments_reason?: string
+    attachments_status: string
+    attachments_reason?: string
+  } | undefined
+  const gaps: string[] = []
+  if (coverage?.comments_complete === false) gaps.push(coverage.comments_reason ?? 'Comments truncated')
+  if (coverage && coverage.attachments_status !== 'available') {
+    gaps.push(`Attachments unknown: ${coverage.attachments_reason ?? 'not readable yet'}`)
   }
-
-  const inaccessible = packet.findings.filter(f => f.state === 'inaccessible')
-  if (inaccessible.length > 0 || coverageNotes?.attachments_status === 'not_readable_yet' || coverageNotes?.attachments_status === 'unavailable') {
-    const reason = inaccessible.length > 0
-      ? inaccessible.map(f => `${f.criterion_id}: ${f.note}`).join('; ')
-      : (coverageNotes?.attachments_reason ?? 'Attachments not readable yet')
-    return {
-      read_status: 'inaccessible',
-      error: reason.slice(0, 1000),
-    }
-  }
-
-  const incomplete = packet.findings.filter(f =>
-    f.state === 'missing'
-    || f.state === 'blocked'
-    || f.state === 'substitute'
-    || f.state === 'waived'
+  const found = packet.evidence.some(e => e.access.status === 'available')
+  const inaccessible = packet.evidence.some(e => e.access.status === 'inaccessible')
+    || packet.findings.some(f => f.state === 'inaccessible')
+  const stale = packet.findings.some(f => f.state === 'stale')
+  const incomplete = (!found && !inaccessible && !stale) || coverage?.comments_complete === false || packet.findings.some(f =>
+    ['missing', 'blocked', 'substitute', 'waived'].includes(f.state)
     || (f.state === 'pass' && f.basis === 'reported')
-    || (f.state === 'unknown' && packet.plan.find(c => c.criterion_id === f.criterion_id)?.owner_reserved === null),
-  )
-  if (incomplete.length > 0 || coverageNotes?.comments_complete === false || (packet.import_kind === 'inferred' && packet.recommendation.unmet_criterion_ids.length > 0)) {
-    const parts: string[] = []
-    if (coverageNotes?.comments_complete === false) {
-      parts.push(coverageNotes.comments_reason ?? 'Comments truncated')
-    }
-    if (incomplete.length > 0) {
-      parts.push(incomplete.map(f => `${f.criterion_id}:${f.state}`).join(', '))
-    } else if (packet.import_kind === 'inferred' && packet.recommendation.unmet_criterion_ids.length > 0) {
-      parts.push('Inferred legacy criteria remain unmet')
-    }
-    return {
-      read_status: 'incomplete',
-      error: parts.length ? parts.join('; ').slice(0, 1000) : null,
-    }
-  }
-
-  return { read_status: 'found', error: null }
+    || (f.state === 'unknown' && packet.plan.find(c => c.criterion_id === f.criterion_id)?.owner_reserved === null))
+  const read_status: QueueReportCard['read_status'] = stale ? 'stale' : inaccessible ? 'inaccessible'
+    : incomplete ? 'incomplete' : 'found'
+  const details = [
+    ...gaps,
+    ...packet.evidence.filter(e => e.access.status === 'inaccessible').map(e => e.access.reason),
+    ...packet.findings.filter(f => f.state !== 'pass' || f.basis === 'reported').map(f => `${f.criterion_id} ${f.state}: ${f.note}`),
+  ]
+  return { found, inaccessible, stale, incomplete, read_status, gaps, error: details.join('; ').slice(0, 1000) || null }
 }
 
 /** Build a `QueueReport` with explicit coverage and per-card read counts. */
@@ -1097,12 +979,15 @@ export function buildQueueReport(input: BuildQueueReportInput): QueueReport {
   const takenAt = normalizeIsoDateTime(input.taken_at, new Date().toISOString())
   const seen = new Set<string>()
   const cards: QueueReportCard[] = []
+  const counts = { found: 0, inaccessible: 0, incomplete: 0, stale: 0, failed: 0 }
+  const gaps: string[] = []
 
   for (const entry of input.entries) {
     if (seen.has(entry.card_key)) continue
     seen.add(entry.card_key)
 
     if (!entry.packet) {
+      counts.failed++
       cards.push({
         card_key: clampLabel(entry.card_key),
         card_title: entry.card_title.trim() || entry.card_key,
@@ -1119,7 +1004,12 @@ export function buildQueueReport(input: BuildQueueReportInput): QueueReport {
       continue
     }
 
-    const { read_status, error } = classifyPacketReadStatus(entry.packet)
+    const status = classifyPacketReadStatus(entry.packet)
+    const { read_status, error } = status
+    for (const key of ['found', 'inaccessible', 'incomplete', 'stale'] as const) {
+      if (status[key]) counts[key]++
+    }
+    if (status.gaps.length) gaps.push(`${entry.packet.card_key}: ${status.gaps.join('; ')}`)
     cards.push({
       card_key: entry.packet.card_key,
       card_title: entry.packet.card_title,
@@ -1135,37 +1025,30 @@ export function buildQueueReport(input: BuildQueueReportInput): QueueReport {
     })
   }
 
-  const counts = {
-    found: cards.filter(c => c.read_status === 'found').length,
-    inaccessible: cards.filter(c => c.read_status === 'inaccessible').length,
-    incomplete: cards.filter(c => c.read_status === 'incomplete').length,
-    stale: cards.filter(c => c.read_status === 'stale').length,
-    failed: cards.filter(c => c.read_status === 'failed').length,
-  }
-
   const read = cards.length
   const shortfall = input.expected !== null && read < input.expected
-  const complete = input.paging_complete && counts.failed === 0 && !shortfall
+  const complete = !gaps.length && input.paging_complete && counts.failed === 0 && !shortfall
   const coverageReason = complete
     ? null
     : [
       input.paging_reason,
+      ...gaps,
       shortfall ? `Read ${read} of ${input.expected} expected cards` : null,
       counts.failed > 0 ? `${counts.failed} card read(s) failed` : null,
     ].filter(Boolean).join('; ') || 'Incomplete queue coverage'
 
-  return queueReportSchema.parse({
+  return queueReportSchema.parse(jiraWorkReadback({
     snapshot_id: clampLabel(input.snapshot_id),
     taken_at: takenAt,
     coverage: {
       complete,
       expected: input.expected,
       read,
-      reason: coverageReason,
+      reason: coverageReason?.slice(0, 12000) ?? null,
     },
     counts,
     cards,
-  })
+  }))
 }
 
 /** Render a concise plain-text Markdown summary with counts first and one short line per card. */

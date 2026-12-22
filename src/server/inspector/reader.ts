@@ -9,7 +9,8 @@ import type {
 } from './assemblePacket'
 import { assembleReviewPacket, buildQueueReport } from './assemblePacket'
 import type { QueueReport, ReviewPacket } from '../../shared/reviewPacket'
-import type { VerificationPlan } from '../../shared/workflow'
+import { verificationPlanSchema } from '../../shared/workflow'
+import { jiraWorkReadback } from '../reconciliation/workReadback'
 import type { JiraAttachmentSummary, JiraWork } from '../reconciliation/jiraWork'
 
 const TEXT_ATTACHMENT_BYTES_LIMIT = 64 * 1024
@@ -32,7 +33,6 @@ export interface InspectorQueueReadOptions {
   snapshot_id: string
   concurrency?: number
   read_attachment_previews?: boolean
-  attachments_not_readable_reason?: string
   now?: () => string
 }
 
@@ -105,20 +105,21 @@ export async function runWithConcurrency<T, R>(
 }
 
 function parseContractReadback(raw: unknown): InspectorContractInput | null {
-  if (!raw || typeof raw !== 'object') return null
+  if (!raw || typeof raw !== 'object') throw new Error('Invalid contract response')
   const obj = raw as Record<string, unknown>
-  if (obj.outcome !== 'available') return null
-  const manifest = (obj.manifest && typeof obj.manifest === 'object' ? obj.manifest : {}) as Record<string, unknown>
-  const plan = obj.verification_plan as VerificationPlan | undefined
-  const changed = Array.isArray(obj.changed_criterion_ids)
-    ? obj.changed_criterion_ids.filter((id): id is string => typeof id === 'string')
-    : undefined
+  if (obj.outcome === 'unavailable' && obj.reason === 'No completed contract with that version'
+    && Array.isArray(obj.versions) && obj.versions.length === 0) return null
+  if (obj.outcome !== 'available' || !obj.manifest) {
+    throw new Error(`Contract read failed (${obj.code ?? obj.outcome}): ${obj.message ?? obj.reason ?? 'Missing manifest'}`)
+  }
+  const manifest = obj.manifest as Record<string, unknown>
+  const changed = obj.criterion_changed_at as InspectorContractInput['criterion_changed_at']
   return {
     version: typeof manifest.version === 'string' ? manifest.version : null,
     revision_id: typeof manifest.revision_id === 'string' ? manifest.revision_id : null,
     hash: typeof manifest.hash === 'string' ? manifest.hash : null,
-    verification_plan: plan ?? null,
-    changed_criterion_ids: changed,
+    verification_plan: obj.verification_plan == null ? null : verificationPlanSchema.parse(obj.verification_plan),
+    criterion_changed_at: changed,
   }
 }
 
@@ -133,7 +134,6 @@ export class InspectorReader {
     cardId: string,
     options: {
       readAttachmentPreviews?: boolean
-      attachmentsNotReadableReason?: string
       now?: () => string
     } = {},
   ): Promise<ReviewPacket> {
@@ -143,10 +143,10 @@ export class InspectorReader {
     }
     const card = issueResult.card
     const notesResult = await this.jira.allNotes(cardId)
-    const contractRaw = this.contracts
-      ? await this.contracts.readImplementationContract(cardId, { offset: 0, limit: 200 }).catch(() => null)
+    const contract = this.contracts
+      ? parseContractReadback(await this.contracts.readImplementationContract(cardId, { offset: 0, limit: 200 }))
       : null
-    const historyResult = await this.jira.statusHistory(cardId).catch(() => null)
+    const historyResult = await this.jira.statusHistory(cardId)
     const attachmentsState = await this.readAttachments(cardId, options)
 
     const comments: InspectorComment[] = notesResult.comments.map(comment => ({
@@ -156,7 +156,7 @@ export class InspectorReader {
       author_id: comment.author_id ?? null,
     }))
 
-    const statusHistory: InspectorStatusChange[] = (historyResult?.changes ?? [])
+    const statusHistory: InspectorStatusChange[] = historyResult.changes
       .filter(change => change.field === 'status')
       .map(change => ({
         from: change.from,
@@ -180,7 +180,7 @@ export class InspectorReader {
         description: card.description,
         links: card.links as InspectorCardLink[],
       },
-      contract: parseContractReadback(contractRaw),
+      contract,
       comments: {
         items: comments,
         complete: notesResult.complete,
@@ -190,16 +190,13 @@ export class InspectorReader {
       status_history: statusHistory,
       assembled_at: options.now?.(),
     }
-    return assembleReviewPacket(input)
+    return assembleReviewPacket(jiraWorkReadback(input))
   }
 
   private async readAttachments(
     cardId: string,
-    options: { readAttachmentPreviews?: boolean; attachmentsNotReadableReason?: string },
+    options: { readAttachmentPreviews?: boolean },
   ): Promise<AttachmentReadState> {
-    if (options.attachmentsNotReadableReason) {
-      return { status: 'not_readable_yet', reason: options.attachmentsNotReadableReason }
-    }
     let list: JiraAttachmentSummary[]
     try {
       list = await this.jira.listAttachments(cardId)
@@ -246,7 +243,6 @@ export class InspectorReader {
       try {
         const packet = await this.readCard(target.id, {
           readAttachmentPreviews: options.read_attachment_previews,
-          attachmentsNotReadableReason: options.attachments_not_readable_reason,
           now: options.now,
         })
         return { target, packet, error: null as string | null }
@@ -280,76 +276,4 @@ export class InspectorReader {
 
     return { report, packets: validPackets }
   }
-}
-
-export interface McpGetWorkPayload {
-  outcome: string
-  message?: string
-  card?: {
-    id: string
-    issue_id: string
-    key: string
-    name: string
-    status: string
-    url: string
-    updated_at: string
-    owner: string | null
-    assignee: string | null
-    description: string
-    links?: InspectorCardLink[]
-  }
-  comments?: Array<{
-    id: string
-    body?: string
-    created_at: string
-    author_id?: string
-  }>
-  more_comments?: boolean
-  implementation_contract?: unknown
-}
-
-/** Assemble a `ReviewPacket` from a read-only `get_work` MCP response. */
-export function assemblePacketFromMcpGetWork(
-  payload: McpGetWorkPayload,
-  options: {
-    attachments?: AttachmentReadState
-    assembled_at?: string
-  } = {},
-): ReviewPacket {
-  if (payload.outcome !== 'available' || !payload.card) {
-    throw new Error(payload.message ?? 'MCP card payload unavailable')
-  }
-  const comments: InspectorComment[] = (payload.comments ?? []).map(comment => ({
-    id: String(comment.id),
-    body: comment.body ?? '',
-    created_at: comment.created_at,
-    author_id: comment.author_id ?? null,
-  }))
-  const complete = payload.more_comments !== true
-  const attachments: AttachmentReadState = options.attachments ?? {
-    status: 'not_readable_yet',
-    reason: 'Attachments not readable yet via MCP (attachment read route not deployed on live server)',
-  }
-  return assembleReviewPacket({
-    card: {
-      id: payload.card.id,
-      key: payload.card.key,
-      title: payload.card.name,
-      status: payload.card.status,
-      url: payload.card.url,
-      updated_at: payload.card.updated_at,
-      owner: payload.card.owner,
-      assignee: payload.card.assignee,
-      description: payload.card.description,
-      links: payload.card.links ?? [],
-    },
-    contract: parseContractReadback(payload.implementation_contract),
-    comments: {
-      items: comments,
-      complete,
-      truncated_reason: complete ? null : 'get_work returned more_comments=true; comments truncated at 50',
-    },
-    attachments,
-    assembled_at: options.assembled_at,
-  })
 }

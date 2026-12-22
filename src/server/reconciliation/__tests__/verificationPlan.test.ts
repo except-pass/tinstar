@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest'
+import { assembleReviewPacket } from '../../inspector/assemblePacket'
+import { describe, expect, it } from 'vitest'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,7 +21,7 @@ import { WorkflowContent } from '../workflowContent'
 import { WorkflowOperations } from '../workflow'
 import { WorkReader } from '../workReader'
 import { NotionApi } from '../notionApi'
-import { JIRA_SYNTHETIC_LABEL, JiraAdapter } from '../jira'
+import { JIRA_SYNTHETIC_LABEL } from '../jira'
 import { jiraCardPrefix } from '../../../shared/workIdentity'
 import type { JiraConfig } from '../config'
 
@@ -160,7 +161,7 @@ function createSyntheticJiraFixture() {
       updated: '2026-12-22T15:00:00.000Z',
       labels: [JIRA_SYNTHETIC_LABEL],
       description: { type: 'doc', version: 1, content: [] },
-      attachment: [] as Array<{ id: string; filename: string }>,
+      attachment: [] as Array<{ id: string; filename: string; created: string }>,
       duedate: null,
       customfield_10015: null,
     },
@@ -187,7 +188,7 @@ function createSyntheticJiraFixture() {
       const file = (init?.body as FormData).get('file') as File
       const aid = String(nextAttachmentId++)
       attachments.set(aid, JSON.parse(await file.text()))
-      issue.fields.attachment.push({ id: aid, filename: file.name })
+      issue.fields.attachment.push({ id: aid, filename: file.name, created: new Date(Date.UTC(2026, 11, 22, 15, Number(aid) - 2000)).toISOString() })
       return Response.json([{ id: aid, filename: file.name }])
     }
     if (path === `issue/${issueId}` && method === 'GET') return Response.json(issue)
@@ -237,6 +238,11 @@ describe('verification plan in implementation handoff', () => {
     expect(contract.plan).toBeUndefined()
     expect(extractVerificationPlan(contract.text)).toBeNull()
     expect(contract.text).not.toContain('# Verification plan')
+    const quoted = implementationContract({ ...baseInput, spec_markdown: renderVerificationPlan(samplePlan) }, 'Fixture')
+    expect(extractVerificationPlan(quoted.text, quoted.manifest)).toBeNull()
+    const actual = { ...samplePlan, criteria: samplePlan.criteria.slice(0, 1) }
+    const planned = implementationContract({ ...baseInput, verification_plan: actual, decisions: [renderVerificationPlan(samplePlan)] }, 'Fixture')
+    expect(extractVerificationPlan(planned.text, planned.manifest)).toEqual(actual)
   })
 
   it('renders and losslessly extracts the verification plan and identifies only changed criteria across revisions', () => {
@@ -340,6 +346,25 @@ describe('verification plan in implementation handoff', () => {
         verification_plan: amendedPlan,
         changed_criterion_ids: ['AC-03'],
       })
+      const third = await workflow.submitHandoff({
+        ...initialInput, revision_id: 'rev-3', expected_contract_hash: readRevised.manifest.hash,
+        verification_plan: { ...amendedPlan, criteria: amendedPlan.criteria.map(c =>
+          c.criterion_id === 'AC-01' ? { ...c, proof_required: 'New screenshot' } : c) },
+      }, 'ChatGPT')
+      expect(third.outcome).toBe('saved')
+      const latest = await workflow.readImplementationContract(jira.cardId, { offset: 0, limit: 50 }) as any
+      expect(latest.criterion_changed_at['AC-03']).toBe(readRevised.criterion_changed_at['AC-03'])
+      expect(Date.parse(latest.criterion_changed_at['AC-01'])).toBeGreaterThan(Date.parse(latest.criterion_changed_at['AC-03']))
+      const packet = assembleReviewPacket({
+        card: { id: jira.cardId, key: 'TSSPIKE-710', title: initialInput.title, status: 'Review', updated_at: '2026-12-22T18:00:00Z' },
+        contract: latest,
+        comments: { complete: true, items: [
+          { id: '1', body: 'Independent check AC-03 PASS build: rev-3', created_at: '2026-12-22T14:00:00Z' },
+          { id: '2', body: 'Independent check AC-01 PASS build: rev-3', created_at: '2026-12-22T17:00:00Z' },
+        ] },
+        attachments: { status: 'available', items: [] },
+      })
+      expect(packet.findings.map(f => f.state)).toEqual(['pass', 'missing', 'stale', 'missing'])
       // Prior version remains readable
       const readOld = await workflow.readImplementationContract(jira.cardId, {
         revision: (first.record as any).spec_version,

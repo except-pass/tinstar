@@ -1,5 +1,5 @@
 import { JiraAttachmentNotFoundError, JiraAttachmentTooLargeError, type JiraWork } from './jiraWork'
-import { answerDecisionToolSchema, jiraAttachSchema, jiraAttachmentMaxBytes, jiraCreateSchema, jiraEditDateOnlySchema, jiraEditSchema, jiraLinkSchema, jiraTransitionDateOnlySchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, nextDecisionSchema, returnToMateSchema, type JiraEdit } from './jiraWorkRules'
+import { JiraWorkInputError, answerDecisionToolSchema, jiraAttachSchema, jiraAttachmentMaxBytes, jiraCreateSchema, jiraEditDateOnlySchema, jiraEditSchema, jiraLinkSchema, jiraTransitionDateOnlySchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, nextDecisionSchema, returnToMateSchema, type JiraEdit } from './jiraWorkRules'
 import { jiraWorkReadback } from './workReadback'
 import { preparedRecoveryInput, preparedSubmitInput, type PreparedSubmissions } from './preparedSubmissions'
 import { preparedClaimInput, preparedReleaseInput, reviewSessionInput, type PreparedReviews } from './preparedReviews'
@@ -587,10 +587,11 @@ export class ReconciliationMcp {
         }
         const { attachment, content } = await jira.readAttachmentContent(cardId, attachmentId, maxBytes)
         const activeContent = new Set(['text/html', 'application/xhtml+xml', 'image/svg+xml', 'application/javascript', 'text/javascript'])
+        const printable = (value: string) => value.replace(/[^ -~]/g, '_')
         const contentType = activeContent.has(attachment.mime_type.toLowerCase().split(';')[0]!.trim())
           ? 'application/octet-stream'
-          : attachment.mime_type
-        const safeName = jiraWorkReadback(attachment.filename).replace(/["\\\r\n]/g, '_')
+          : printable(attachment.mime_type)
+        const safeName = printable(jiraWorkReadback(attachment.filename)).replace(/["\\\r\n]/g, '_')
         res.writeHead(200, {
           ...authHeaders,
           'Content-Type': contentType,
@@ -598,17 +599,17 @@ export class ReconciliationMcp {
           'Content-Disposition': `attachment; filename="${safeName}"`,
           'X-Content-Type-Options': 'nosniff',
           'Content-Security-Policy': "default-src 'none'; sandbox",
-          'X-Attachment-Id': attachment.id,
+          'X-Attachment-Id': printable(attachment.id),
           'X-Attachment-Name': safeName,
           'X-Attachment-Size': String(attachment.size),
-          ...(attachment.created_at ? { 'X-Attachment-Created-At': attachment.created_at } : {}),
+          ...(attachment.created_at ? { 'X-Attachment-Created-At': printable(attachment.created_at) } : {}),
         })
         res.end(content)
         return true
       } catch (error) {
         if (error instanceof JiraAttachmentNotFoundError) return fail(res, 'NOT_FOUND', error.message, { headers: authHeaders })
         if (error instanceof JiraAttachmentTooLargeError) return fail(res, 'BAD_REQUEST', error.message, { headers: authHeaders, status: 413 })
-        if (error instanceof Error && error.name === 'JiraWorkInputError') return fail(res, 'BAD_REQUEST', error.message, { headers: authHeaders })
+        if (error instanceof JiraWorkInputError) return fail(res, 'BAD_REQUEST', error.message, { headers: authHeaders })
         const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 0
         if (status === 401 || status === 403) return fail(res, 'FORBIDDEN', 'Jira attachment access denied', { headers: authHeaders, status: 403 })
         if (status === 404) return fail(res, 'NOT_FOUND', 'Attachment not found', { headers: authHeaders })

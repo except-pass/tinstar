@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   assembleReviewPacket,
-  assemblePacketFromMcpGetWork,
   attachSharedFixLinks,
   buildQueueReport,
   formatQueueReportMarkdown,
@@ -20,7 +19,7 @@ import {
 import type { VerificationPlan } from '../../../shared/workflow'
 import { JiraWork } from '../../reconciliation/jiraWork'
 import type { JiraWorkConfig } from '../../reconciliation/config'
-import { installToken, ReconciliationMcp } from '../../reconciliation/mcp'
+import { ReconciliationMcp } from '../../reconciliation/mcp'
 import { seedOriginAllowlist } from '../../api/originAllowlist'
 import { buildQueue } from '../../reconciliation/queue'
 import { fixtureQueue, fixtureScene } from '../../../../test-fixtures/reconciliation/scenes'
@@ -187,7 +186,7 @@ describe('Inspector assembler', () => {
       attachments: { status: 'not_readable_yet', reason: 'Attachments not readable yet' },
       assembled_at: '2026-12-22T14:05:00Z',
     })
-    expect(notReadablePacket.findings.map(f => f.state)).toEqual(['inaccessible', 'inaccessible'])
+    expect(notReadablePacket.findings.map(f => f.state)).toEqual(['unknown', 'unknown'])
 
     // When comments are truncated, never call unverified criteria "missing"
     const truncatedComments = assembleReviewPacket({
@@ -229,7 +228,7 @@ describe('Inspector assembler', () => {
       contract: {
         hash: 'c'.repeat(64),
         verification_plan: ownerPlan,
-        changed_criterion_ids: ['AC-06'],
+        criterion_changed_at: { 'AC-06': '2026-12-22T13:15:00Z' },
       },
       build: { kind: 'web', revision: 'rev-2', url: 'https://demo.example.com/builds/rev-2' },
       comments: {
@@ -318,7 +317,7 @@ describe('Inspector assembler', () => {
         title: 'Legacy review card',
         status: 'Ready for Review',
         updated_at: '2026-12-22T12:00:00Z',
-        description: '1. Export CSV works\n2. Totals match',
+        description: '- unrelated\n## Acceptance criteria\n1. Export CSV works\n2. Totals match\n## Notes\n- unrelated',
       },
       comments: { items: [], complete: true },
       attachments: { status: 'available', items: [] },
@@ -446,9 +445,9 @@ describe('Inspector assembler', () => {
       read: 3,
       reason: 'Paging interrupted at offset 3 (HTTP 429); Read 3 of 4 expected cards; 1 card read(s) failed',
     })
-    expect(report.counts).toEqual({ found: 1, inaccessible: 0, incomplete: 0, stale: 1, failed: 1 })
+    expect(report.counts).toEqual({ found: 2, inaccessible: 0, incomplete: 0, stale: 1, failed: 1 })
     const md = formatQueueReportMarkdown(report)
-    expect(md).toContain('Counts: found=1 inaccessible=0 incomplete=0 stale=1 failed=1')
+    expect(md).toContain('Counts: found=2 inaccessible=0 incomplete=0 stale=1 failed=1')
     expect(md).toContain('DEMO-106 | stale |')
   })
 
@@ -463,7 +462,7 @@ describe('Inspector assembler', () => {
     }))
     const commentsPage2 = [{
       id: '1050',
-      body: '[independent check] AC-01 PASS build: rev-9',
+      body: '[independent check] AC-01 PASS build: rev-9 token=private-value https://example.org/proof?sig=hidden-signature',
       created: '2026-12-22T13:55:00.000Z',
       author: { accountId: 'inspector:review-bot' },
     }]
@@ -540,6 +539,13 @@ describe('Inspector assembler', () => {
       { expected: 6, paging_complete: true },
       { snapshot_id: 'snap-reader-1', concurrency: 8, read_attachment_previews: true },
     )
+    expect(JSON.stringify(packets)).not.toMatch(/private-value|hidden-signature/)
+    const failed = await new InspectorReader(jira, {
+      readImplementationContract: async () => ({ outcome: 'unavailable', code: 'source-unavailable', message: 'secret=private-value' }),
+    }).readQueue(targets.slice(0, 1), { expected: 1, paging_complete: true }, { snapshot_id: 'failed' })
+    expect(failed.report.counts.failed).toBe(1)
+    expect(failed.report.cards[0]?.error).toContain('source-unavailable')
+    expect(JSON.stringify(failed)).not.toContain('private-value')
     expect(maxConcurrent).toBeLessThanOrEqual(4)
     expect(packets).toHaveLength(6)
     expect(report.counts.found).toBe(6)
@@ -547,27 +553,80 @@ describe('Inspector assembler', () => {
     expect(packets[0]!.evidence.some(ev => ev.evidence_id === 'att-501')).toBe(true)
   })
 
-  it('assembles MCP get_work payloads honestly without marking unreadable attachments missing', () => {
-    const packet = assemblePacketFromMcpGetWork({
-      outcome: 'available',
-      card: {
-        id: 'jira:example.atlassian.net:10001:425',
-        issue_id: '425',
-        key: 'DEMO-425',
-        name: 'Sample MCP card',
-        status: 'Ready for Review',
-        url: 'https://example.atlassian.net/browse/DEMO-425',
-        updated_at: '2026-12-22T14:00:00.000Z',
-        owner: 'Firstmate',
-        assignee: null,
-        description: '1. Behavior check',
-        links: [],
-      },
-      comments: [],
-      more_comments: true,
+  const card = { id: '101', key: 'DEMO-101', title: 'Legacy title', status: 'Review', updated_at: '2026-12-22T14:00:00Z' }
+  const old = '2026-12-22T12:00:00Z'
+  const recent = '2026-12-22T13:00:00Z'
+  const attachment = { id: '11', filename: 'proof.png', size: 12, mime_type: 'image/png', created_at: old, author: null, access: 'available' as const }
+
+  it('keeps untagged evidence unmapped and resolves custom IDs and newest submissions', () => {
+    const plan = { ...basePlan, criteria: [{ ...basePlan.criteria[0]!, criterion_id: 'ui.1+' }, basePlan.criteria[1]!] }
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: plan },
+      comments: { complete: true, items: [
+        { id: '3', body: 'Submit for Review build: rev-2', created_at: recent },
+        { id: '2', body: 'Independent check ui.1+ PASS build: rev-2', created_at: recent },
+        { id: '1', body: 'Submit for Review build: rev-1', created_at: old },
+        { id: '0', body: 'Independent check PASS build: rev-2', created_at: old },
+      ] },
+      attachments: { status: 'available', items: [attachment] },
     })
-    expect(packet.import_kind).toBe('inferred')
-    expect(packet.findings[0]?.state).toBe('inaccessible')
+    expect(packet.review_cycle_id).toBe('rc-DEMO-101-c3')
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'missing'])
+    expect(packet.evidence.filter(e => e.evidence_id !== 'comment-2').every(e => !e.criterion_ids.length)).toBe(true)
+  })
+
+  it('retains attachment provenance, separates unreported builds and ignores zero failures', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [
+        { id: '1', body: 'Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\nAC-01 build: rev-2 env: lab role: tester', created_at: old },
+        { id: '2', body: 'Independent check AC-02 PASS', created_at: recent },
+        { id: '3', body: 'Independent check AC-01 PASS build: rev-2', created_at: old },
+      ] },
+      attachments: { status: 'available', items: [attachment, { ...attachment, id: '12', created_at: recent, content_text: 'AC-01 0 failed "error": null' }] },
+    })
+    expect(packet.evidence.find(e => e.evidence_id === 'att-11')).toMatchObject({ criterion_ids: ['AC-01'], build_revision: 'rev-2', environment: 'lab', role: 'tester' })
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'unknown'])
+  })
+
+  it('respects later checks, negative waiver language and independent report buckets', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [
+        { id: '4', body: 'Independent check AC-01 PASS build: rev-2', created_at: recent },
+        { id: '3', body: 'Cannot waive AC-02 — FAIL build: rev-2', created_at: recent },
+        { id: '2', body: 'Waiver: AC-01 build: rev-2', created_at: old },
+        { id: '1', body: 'AC-01 blocked build: rev-1', kind: 'blocker', created_at: old },
+      ] },
+      attachments: { status: 'not_readable_yet', reason: 'Inventory unavailable' },
+    })
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'fail'])
+    const report = buildQueueReport({ snapshot_id: 'example', expected: 1, paging_complete: true, entries: [{ card_key: card.key, card_title: card.title, packet }] })
+    expect(report.counts).toMatchObject({ found: 1, inaccessible: 0 })
+    expect(report.coverage.complete).toBe(false)
+    expect(report.coverage.reason).toContain('Attachments unknown')
+  })
+
+  it('counts overlapping evidence states once per card', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      build: { kind: 'web', revision: 'rev-2', url: null },
+      comments: { complete: true, items: [{ id: '1', body: 'AC-01 PASS commit 1234567', created_at: old }] },
+      attachments: { status: 'available', items: [{ ...attachment, access: 'inaccessible' }] },
+    })
+    const entry = { card_key: card.key, card_title: card.title, packet }
+    const report = buildQueueReport({ snapshot_id: 'counts', expected: 1, paging_complete: true, entries: [entry, entry] })
+    expect(report.counts).toEqual({ found: 1, inaccessible: 1, incomplete: 1, stale: 1, failed: 0 })
+  })
+
+  it('does not infer criteria or a build from unrelated lists, dates or IDs', () => {
+    const packet = assembleReviewPacket({
+      card: { ...card, description: '- Run 123456789\n- deployed 20261222' },
+      comments: { complete: true, items: [{ id: '1', created_at: old, body: 'Independent check PASS build pending account 12345678' }] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.build.revision).toBe('unidentified')
+    expect(packet.findings[0]).toMatchObject({ state: 'missing', note: 'The card states no criteria.' })
   })
 })
 
@@ -586,7 +645,7 @@ describe('Signed-in read-only attachment route', () => {
           fields: {
             project: { id: '10001', key: 'DEMO' },
             attachment: [
-              { id: '701', filename: 'report.html', mimeType: 'text/html', size: 12, created: '2026-12-22T12:00:00Z', author: { displayName: 'worker-a' } },
+              { id: '701', filename: 'report\u202fPM.html', mimeType: 'text/html', size: 12, created: '2026-12-22T12:00:00Z', author: { displayName: 'worker-a' } },
               { id: '702', filename: 'huge.bin', mimeType: 'application/octet-stream', size: 20 * 1024 * 1024, created: '2026-12-22T12:00:00Z', author: { displayName: 'worker-a' } },
             ],
           },
@@ -638,7 +697,7 @@ describe('Signed-in read-only attachment route', () => {
     expect(listJson.data.attachments).toHaveLength(2)
     expect(listJson.data.attachments[0]).toMatchObject({
       id: '701',
-      filename: 'report.html',
+      filename: 'report\u202fPM.html',
       mime_type: 'text/html',
       size: 12,
       author: 'worker-a',
@@ -650,7 +709,7 @@ describe('Signed-in read-only attachment route', () => {
     })
     expect(contentRes.status).toBe(200)
     expect(contentRes.headers.get('content-type')).toBe('application/octet-stream')
-    expect(contentRes.headers.get('content-disposition')).toBe('attachment; filename="report.html"')
+    expect(contentRes.headers.get('content-disposition')).toBe('attachment; filename="report_PM.html"')
     expect(contentRes.headers.get('x-content-type-options')).toBe('nosniff')
     expect(contentRes.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox")
     expect(await contentRes.text()).toBe('<b>hello</b>')

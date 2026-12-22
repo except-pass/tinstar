@@ -15,11 +15,9 @@ export {
 
 export {
   InspectorReader,
-  assemblePacketFromMcpGetWork,
   attachSharedFixLinks,
   runWithConcurrency,
   type InspectorCardTarget,
   type InspectorContractReader,
   type InspectorQueueReadOptions,
-  type McpGetWorkPayload,
 } from './reader'

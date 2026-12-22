@@ -54,17 +54,14 @@ export function renderVerificationPlan(plan: VerificationPlan): string {
 }
 
 /** Extract the structured verification plan from an assembled contract text, or null for legacy contracts without a plan. */
-export function extractVerificationPlan(contractText: string): VerificationPlan | null {
-  const lines = contractText.split('\n')
-  for (let index = lines.length - 1; index >= 0; index--) {
-    const line = lines[index]!
-    if (!line.startsWith(verificationPlanPrefix)) continue
-    try {
-      const parsed = verificationPlanSchema.safeParse(JSON.parse(line.slice(verificationPlanPrefix.length)))
-      if (parsed.success) return parsed.data
-    } catch { /* ignore malformed trailing marker and continue searching earlier lines */ }
-  }
-  return null
+export function extractVerificationPlan(text: string, manifest?: ContractManifest): VerificationPlan | null {
+  const section = manifest
+    ? text.slice(manifest.spec_offset + manifest.spec_length).split('\n\n# Approved decisions\n', 1)[0]!
+    : text
+  const marker = section.trimEnd().split('\n').at(-1)
+  if (!section.includes('# Verification plan\n') || !marker?.startsWith(verificationPlanPrefix)) return null
+  const plan = verificationPlanSchema.parse(JSON.parse(marker.slice(verificationPlanPrefix.length)))
+  return section.trimEnd().endsWith(renderVerificationPlan(plan).trimEnd()) ? plan : null
 }
 
 function normalizeCriterionForDiff(criterion: VerificationPlanCriterion) {
@@ -166,26 +163,35 @@ export class ImplementationContracts {
     if (inventory.sections.filter(block => block.text === completeText(manifest)).length !== 1)
       return { outcome: 'partially-saved', code: 'contract-incomplete', complete_response: false, verified: false, manifest,
         reason: 'Contract completion metadata is missing, changed or duplicated; inspect this exact version' }
-    const { chunks } = this.verify(inventory.sections, manifest)
-    const fullText = chunks.map(chunk => chunk.text).join('')
-    const verificationPlan = extractVerificationPlan(fullText)
-    const previousManifest = manifest.previous_hash
-      ? inventory.versions.find(row => row.hash === manifest.previous_hash)
-      : undefined
-    let previousPlan: VerificationPlan | null = null
-    if (previousManifest && inventory.sections.filter(block => block.text === completeText(previousManifest)).length === 1) {
-      try {
-        previousPlan = extractVerificationPlan(this.verify(inventory.sections, previousManifest).text)
-      } catch { /* retain verificationPlan without diff if prior chunks are unavailable */ }
+    const { chunks, text } = this.verify(inventory.sections, manifest)
+    const verificationPlan = extractVerificationPlan(text, manifest)
+    const changedAt = new Map<string, string | null>()
+    let changedCriterionIds: string[] = []
+    let current = manifest
+    let plan = verificationPlan
+    let index = inventory.versions.indexOf(current)
+    while (plan && current.previous_hash) {
+      const previous = inventory.versions.slice(0, index).reverse().find(row => row.hash === current.previous_hash)
+      if (!previous || inventory.sections.filter(block => block.text === completeText(previous)).length !== 1) {
+        throw new ContractError('contract-incomplete', 'Previous contract revision unavailable')
+      }
+      const prior = extractVerificationPlan(this.verify(inventory.sections, previous).text, previous)
+      const changed = changedCriteriaBetweenPlans(prior, plan)
+      if (current === manifest) changedCriterionIds = [...changed]
+      const completion = completeText(current)
+      const timestamp = inventory.sections.find(block => block.text === completion)?.createdAt
+      for (const id of changed) {
+        if (!changedAt.has(id)) changedAt.set(id, timestamp ?? null)
+      }
+      current = previous
+      index = inventory.versions.indexOf(current)
+      plan = prior
     }
-    const changedCriterionIds = verificationPlan && previousManifest
-      ? [...changedCriteriaBetweenPlans(previousPlan, verificationPlan)]
-      : []
     const page = chunks.slice(options.offset, options.offset + options.limit)
     return { outcome: 'available', manifest, verified: true, encoding: 'UTF-8', normalization: 'none',
       chunks: page, next_offset: options.offset + page.length < chunks.length ? options.offset + page.length : null,
       complete_response: options.offset === 0 && page.length === chunks.length,
-      ...(verificationPlan ? { verification_plan: verificationPlan, ...(previousManifest ? { changed_criterion_ids: changedCriterionIds } : {}) } : {}),
+      ...(verificationPlan ? { verification_plan: verificationPlan, ...(manifest.previous_hash ? { changed_criterion_ids: changedCriterionIds, criterion_changed_at: Object.fromEntries(changedAt) } : {}) } : {}),
       versions: inventory.versions.map(row => ({ version: row.version, revision_id: row.revision_id, hash: row.hash, block_id: row.block_id })) }
   }
   async write(id: string, contract: ReturnType<typeof implementationContract>, state: HandoffReceiptState, save: () => Promise<void>) {
