@@ -28,6 +28,7 @@ import { SceneSessions, secretEquals } from './sessions'
 import { buildStartWorkSchema, cardIdSchema, waitSchema, searchWorkSchema, getWorkSchema, startWorkSchema, updateWorkSchema, submitHandoffSchema, leaseTokenSchema, workflowRules, type SubmitHandoffInput, type StartWorkInput, type UpdateWorkInput } from '../../shared/workflow'
 import type { WorkerLinkReport } from './workerLinkReport'
 import { registerDomainReadTools, type DomainReadTools } from './domainReads'
+import { authorizePrReadGrant } from './prReadGrant'
 import { createToolCatalog } from './toolCatalog'
 import { SessionProbe } from './sessionProbe'
 import type { CockpitFleet } from '../fleet/cockpit'
@@ -629,8 +630,11 @@ export class ReconciliationMcp {
       // plus JSON-RPC framing fits, while keeping /api/reconciliation/workflow at 2 MiB.
       try { parsed = await body(req, 16 * 1024 * 1024) } catch { return fail(res, 'BAD_REQUEST', 'Invalid bounded JSON request', { headers }) }
       // Installation-token holders supply labels for attribution and catalog selection.
+      // Honor owner-chatgpt only when the request carries a valid owner grant proof.
       const forwarded = callerLabel.safeParse(req.headers['x-tinstar-caller'])
-      const actor = forwarded.success ? forwarded.data : mcpDefaultActor
+      const actor = forwarded.success && (forwarded.data !== ownerCallerActor || await authorizePrReadGrant(req, this.root))
+        ? forwarded.data
+        : mcpDefaultActor
       const mate = forwarded.success && this.mateLabels.includes(actor)
       const jira = this.readers.jiraWork
       if (mate && !jira && !this.manualState) return fail(res, 'CONFIG_UNAVAILABLE', 'Tin Star mate work tools require a configured work project', { headers })

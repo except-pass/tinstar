@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { randomBytes } from 'node:crypto'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { ReconciliationMcp, type PresentationReaders } from '../mcp'
@@ -345,7 +346,7 @@ it('refuses MCP update_work accept_review for non-owner callers while preserving
     const port = (server.address() as { port: number }).port, base = `http://127.0.0.1:${port}`
     seedOriginAllowlist(port)
     const token = (await readFile(join(f.root, 'mcp-token'), 'utf8')).trim()
-    const callMcp = async (args: Record<string, unknown>, caller?: string) => {
+    const callMcp = async (args: Record<string, unknown>, caller?: string, proof?: string) => {
       const res = await fetch(`${base}/api/reconciliation/mcp`, {
         method: 'POST',
         headers: {
@@ -353,6 +354,7 @@ it('refuses MCP update_work accept_review for non-owner callers while preserving
           Accept: 'application/json, text/event-stream',
           Authorization: `Bearer ${token}`,
           ...(caller ? { 'X-Tinstar-Caller': caller } : {}),
+          ...(proof ? { 'X-Tinstar-Caller-Authorization': proof } : {}),
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'update_work', arguments: args } }),
       })
@@ -362,6 +364,16 @@ it('refuses MCP update_work accept_review for non-owner callers while preserving
 
     const patchesBefore = f.patches.length
     const commentsBefore = f.comments.length
+    const ownerToken = randomBytes(32).toString('hex')
+    const ownerTokenFile = join(f.root, 'owner-caller-token')
+    await writeFile(ownerTokenFile, `Bearer ${ownerToken}\n`, { mode: 0o600 })
+    const saveGrant = async (granted: boolean) => {
+      await writeFile(join(f.root, 'config.json'), JSON.stringify({
+        ask: { ownerLogins: ['owner@example.test'], bridgeToken: randomBytes(32).toString('hex') },
+        mcp: { prReadGrants: granted ? [{ callerId: 'owner-chatgpt', callerTokenFile: ownerTokenFile, ownerLogin: 'owner@example.test' }] : [] },
+      }))
+    }
+
     for (const caller of ['Firstmate', 'Agent Alpha', 'Tin Star UI', undefined]) {
       expect(await callMcp({
         kind: 'accept_review',
@@ -372,6 +384,44 @@ it('refuses MCP update_work accept_review for non-owner callers while preserving
         remaining_scope: [],
         scope_complete: true,
       }, caller)).toMatchObject({
+        outcome: 'not-saved',
+        code: 'owner-only',
+        message: expect.stringContaining('Only the owner'),
+      })
+    }
+    await saveGrant(false)
+    for (const [label, proof] of [
+      ['no-grant-no-proof', undefined],
+      ['no-grant-with-proof', `Bearer ${ownerToken}`],
+    ] as const) {
+      expect(await callMcp({
+        kind: 'accept_review',
+        operation_id: `refuse-owner-${label}`,
+        card_id: id,
+        submission_key: review.submission_key,
+        feedback: 'Should be refused without grant',
+        remaining_scope: [],
+        scope_complete: true,
+      }, 'owner-chatgpt', proof)).toMatchObject({
+        outcome: 'not-saved',
+        code: 'owner-only',
+        message: expect.stringContaining('Only the owner'),
+      })
+    }
+    await saveGrant(true)
+    for (const [label, proof] of [
+      ['missing-proof', undefined],
+      ['wrong-proof', 'Bearer wrong-owner-proof'],
+    ] as const) {
+      expect(await callMcp({
+        kind: 'accept_review',
+        operation_id: `refuse-owner-${label}`,
+        card_id: id,
+        submission_key: review.submission_key,
+        feedback: 'Should be refused without valid proof',
+        remaining_scope: [],
+        scope_complete: true,
+      }, 'owner-chatgpt', proof)).toMatchObject({
         outcome: 'not-saved',
         code: 'owner-only',
         message: expect.stringContaining('Only the owner'),
@@ -391,7 +441,7 @@ it('refuses MCP update_work accept_review for non-owner callers while preserving
       scope_complete: false,
     }, 'Firstmate')).toMatchObject({ outcome: 'saved' })
 
-    // Re-submit for review and verify owner-chatgpt succeeds over MCP.
+    // Re-submit for review and verify owner-chatgpt succeeds over MCP with valid proof.
     f.raw.properties.Status.status.name = 'In Progress'
     await workflow.update({ ...submit('resubmit-for-owner-mcp'), review: { ...review, submission_key: 'sub-owner-mcp', deployed_sha: head, proof: { ...review.proof, tested_sha: head } } }, 'Firstmate')
     expect(await callMcp({
@@ -402,7 +452,7 @@ it('refuses MCP update_work accept_review for non-owner callers while preserving
       feedback: 'Owner MCP accepted',
       remaining_scope: [],
       scope_complete: true,
-    }, 'owner-chatgpt')).toMatchObject({ outcome: 'saved' })
+    }, 'owner-chatgpt', `Bearer ${ownerToken}`)).toMatchObject({ outcome: 'saved' })
     expect(f.raw.properties.Status.status.name).toBe('Done')
 
     // Re-submit for review and verify owner UI route still accepts.
