@@ -1614,9 +1614,37 @@ export class EventerStore {
     }
     const rows = this.db.prepare('SELECT delta_json FROM eventer_deltas WHERE sequence > ? ORDER BY sequence ASC')
       .all(seq) as Array<{ delta_json: string }>
+    const deltas = rows.map(r => JSON.parse(r.delta_json) as EventerDelta)
+    if (deltas.length > 0 && deltas[0]!.sequence > seq + 1) {
+      const gap: EventerCoverageGap = {
+        gap_id: `gap:feed:${seq}:${deltas[0]!.sequence}`,
+        source_id: null,
+        reason: 'dropped_events',
+        expected_count: deltas[0]!.sequence - seq,
+        accounted_count: 1,
+        missing_count: deltas[0]!.sequence - seq - 1,
+        from_cursor: afterCursor,
+        to_cursor: deltas[0]!.cursor,
+        detected_at: nowIso,
+        detail: `Feed sequence gap between ${afterCursor} and ${deltas[0]!.cursor}`,
+      }
+      return {
+        ok: false,
+        resume: {
+          status: 'history_gap',
+          schema: EVENTER_CONTRACT_SCHEMA,
+          server_time: nowIso,
+          requested_cursor: afterCursor,
+          gap,
+          retention,
+          rebuild_required: true,
+          entries: [],
+        },
+      }
+    }
     return {
       ok: true,
-      deltas: rows.map(r => JSON.parse(r.delta_json) as EventerDelta),
+      deltas,
     }
   }
 
