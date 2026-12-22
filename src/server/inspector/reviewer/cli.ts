@@ -197,11 +197,17 @@ export async function runInspectorCli(
       await mkdir(dirname(values.log), { recursive: true })
     }
 
+    // Blind replay must use strictly as-of pre-decision inputs with zero live post-decision reads.
+    const replayRunnerOptions: ReviewerRunnerOptions = {
+      model: runnerOptions.model,
+      timeoutMs: runnerOptions.timeoutMs,
+    }
+
     const report = await runBlindReplay(episodes, {
       playbook,
       teachingKeys,
       dateCutoff: values['date-cutoff'] ?? null,
-      runnerOptions,
+      runnerOptions: replayRunnerOptions,
       onEpisodeComplete: async row => {
         if (values.log) {
           await appendFile(values.log, JSON.stringify(row) + '\n', { encoding: 'utf8', mode: 0o600 })
