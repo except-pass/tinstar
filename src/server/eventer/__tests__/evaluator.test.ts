@@ -1,0 +1,591 @@
+import { describe, expect, it } from 'vitest'
+import type {
+  EventerCondition,
+  EventerFact,
+  EventerLifetime,
+  EventerListener,
+  EventerSourceHealth,
+  EventerStateObservation,
+} from '../../../shared/eventer'
+import { evaluateWatch } from '../evaluator'
+import { createInitialProgress, type StoredWatch } from '../types'
+
+const T0 = Date.parse('2026-10-15T14:00:00Z')
+const iso = (ms: number) => new Date(ms).toISOString()
+
+function makeWatch(
+  condition: EventerCondition,
+  lifetime: EventerLifetime = { kind: 'once' },
+  overrides: Partial<StoredWatch> = {},
+): StoredWatch {
+  const listener: EventerListener = {
+    listener_id: 'sub-test-1',
+    revision: 1,
+    operation_id: 'op-test-1',
+    caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+    family: 'ci',
+    label: 'Truth table watch',
+    condition,
+    lifetime,
+    armed_at: iso(T0),
+    status: 'armed',
+    status_reason: null,
+    action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Wake on match' },
+    card_binding: null,
+    partial_state: null,
+  }
+  return {
+    listener,
+    armed_at_ms: T0,
+    armed_after_seq: 10,
+    progress: createInitialProgress(),
+    due_at_ms: null,
+    ...overrides,
+  }
+}
+
+function makeFact(overrides: Partial<EventerFact> = {}): EventerFact {
+  return {
+    kind: 'fact',
+    event_id: 'evt-1',
+    source_id: 'ci:runner',
+    environment: 'staging',
+    family: 'ci',
+    event_type: 'build.completed',
+    subject: { type: 'build', id: 'build-1' },
+    observed_at: iso(T0 + 1000),
+    occurred_at: iso(T0 + 1000),
+    timing_honesty: 'source_occurred',
+    summary: 'Build completed',
+    evidence_pointer: 'ci:runner#1',
+    fields: { passed: true, branch: 'main' },
+    ...overrides,
+  }
+}
+
+function makeState(overrides: Partial<EventerStateObservation> = {}): EventerStateObservation {
+  return {
+    kind: 'state',
+    event_id: 'state-1',
+    source_id: 'lab:bench',
+    environment: 'lab',
+    family: 'resource',
+    topic: 'tinstar.state.lab.bench-north',
+    subject: { type: 'resource', id: 'bench-north' },
+    observed_at: iso(T0),
+    fresh_until: iso(T0 + 60_000),
+    revision: 1,
+    freshness: 'fresh',
+    state: { calibrated: true, temp: 22 },
+    summary: 'Bench calibrated',
+    evidence_pointer: 'lab:bench#1',
+    ...overrides,
+  }
+}
+
+function okSource(sourceId = 'ci:runner', family: EventerSourceHealth['family'] = 'ci', freshUntil: string | null = iso(T0 + 3600_000)): EventerSourceHealth {
+  return {
+    source_id: sourceId,
+    provider: sourceId.split(':')[0]!,
+    family,
+    health: 'ok',
+    reason: null,
+    last_observed_at: iso(T0),
+    last_success_at: iso(T0),
+    fresh_until: freshUntil,
+    journal_accounting: null,
+  }
+}
+
+describe('Eventer pure evaluator truth table', () => {
+  it('1. next_occurrence enforces registration boundary, duplicates, late facts, and exact deadlines', () => {
+    const cond: EventerCondition = {
+      type: 'next_occurrence',
+      family: 'github',
+      event_type: 'pr.merged',
+      filters: [{ field: 'base_branch', op: 'eq', value: 'main' }],
+    }
+    const watch = makeWatch(cond, {
+      kind: 'once_with_deadline',
+      deadline_at: iso(T0 + 60_000),
+      notify_on_timeout: true,
+    })
+
+    // Prior sequence (<= armed_after_seq) -> ignored
+    const preSeq = evaluateWatch(watch, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'evt-pre-seq', family: 'github', event_type: 'pr.merged', fields: { base_branch: 'main' } }),
+      sequence: 10,
+      currentStates: new Map(),
+    }, T0 + 1000)
+    expect(preSeq.reservation).toBeNull()
+    expect(preSeq.outcome?.result).toBe('no_match')
+
+    // Prior occurred_at (< armed_at) even at higher sequence -> ignored
+    const preTime = evaluateWatch(watch, {
+      kind: 'fact',
+      event: makeFact({
+        event_id: 'evt-pre-time',
+        family: 'github',
+        event_type: 'pr.merged',
+        occurred_at: iso(T0 - 1),
+        observed_at: iso(T0 + 500),
+        fields: { base_branch: 'main' },
+      }),
+      sequence: 11,
+      currentStates: new Map(),
+    }, T0 + 1000)
+    expect(preTime.reservation).toBeNull()
+
+    // Exact registration instant (occurred_at === armed_at) -> matches
+    const atReg = evaluateWatch(watch, {
+      kind: 'fact',
+      event: makeFact({
+        event_id: 'evt-at-reg',
+        family: 'github',
+        event_type: 'pr.merged',
+        occurred_at: iso(T0),
+        observed_at: iso(T0),
+        fields: { base_branch: 'main' },
+      }),
+      sequence: 11,
+      currentStates: new Map(),
+    }, T0)
+    expect(atReg.nextStatus).toBe('matched')
+    expect(atReg.reservation?.cause).toBe('match')
+
+    // Repeat event_id in recurring watch -> deduplicated
+    const recurring = makeWatch(cond, { kind: 'until_cancelled' })
+    const first = evaluateWatch(recurring, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'evt-dup', family: 'github', event_type: 'pr.merged', fields: { base_branch: 'main' } }),
+      sequence: 11,
+      currentStates: new Map(),
+    }, T0 + 1000)
+    expect(first.reservation?.matchEventId).toBe('evt-dup')
+    const dupWatch: StoredWatch = { ...recurring, progress: first.progress }
+    const second = evaluateWatch(dupWatch, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'evt-dup', family: 'github', event_type: 'pr.merged', fields: { base_branch: 'main' } }),
+      sequence: 12,
+      currentStates: new Map(),
+    }, T0 + 2000)
+    expect(second.reservation).toBeNull()
+    expect(second.outcome?.reason).toContain('Duplicate')
+
+    // Late fact arriving at exact deadline_at wins over timeout
+    const atDeadline = evaluateWatch(watch, {
+      kind: 'fact',
+      event: makeFact({
+        event_id: 'evt-late',
+        family: 'github',
+        event_type: 'pr.merged',
+        occurred_at: iso(T0 + 30_000),
+        observed_at: iso(T0 + 60_000),
+        fields: { base_branch: 'main' },
+      }),
+      sequence: 12,
+      currentStates: new Map(),
+    }, T0 + 60_000)
+    expect(atDeadline.nextStatus).toBe('matched')
+    expect(atDeadline.reservation?.cause).toBe('match')
+
+    // Already matched watch ignores subsequent deadline tick
+    const matchedWatch: StoredWatch = {
+      ...watch,
+      listener: { ...watch.listener, status: atDeadline.nextStatus },
+      progress: atDeadline.progress,
+    }
+    const tickAfterMatch = evaluateWatch(matchedWatch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: new Map(),
+      coverageGaps: [],
+    }, T0 + 60_000)
+    expect(tickAfterMatch.nextStatus).toBe('matched')
+    expect(tickAfterMatch.reservation).toBeNull()
+  })
+
+  it('2. current_state checks fresh truth at registration, suppresses unchanged repeats, ignores out-of-order, and refuses stale truth', () => {
+    const cond: EventerCondition = {
+      type: 'current_state',
+      topic: 'tinstar.state.lab.bench-north',
+      filters: [{ field: 'calibrated', op: 'eq', value: true }],
+    }
+    const freshTrue = makeState()
+    const watch = makeWatch(cond, { kind: 'until_cancelled' })
+
+    // Fresh already-true state at registration matches immediately
+    const regMatch = evaluateWatch(watch, {
+      kind: 'registration_check',
+      currentStates: new Map([[freshTrue.topic, freshTrue]]),
+      sourceHealth: new Map(),
+    }, T0)
+    expect(regMatch.reservation?.cause).toBe('match')
+    expect(regMatch.nextStatus).toBe('armed')
+
+    // Repeated unchanged truth does not refire
+    let current: StoredWatch = { ...watch, progress: regMatch.progress }
+    const repeat = evaluateWatch(current, {
+      kind: 'state',
+      state: makeState({ event_id: 'state-2', revision: 2, observed_at: iso(T0 + 5000), fresh_until: iso(T0 + 65_000) }),
+      sequence: 11,
+      currentStates: new Map(),
+    }, T0 + 5000)
+    expect(repeat.reservation).toBeNull()
+    expect(repeat.outcome?.result).toBe('no_match')
+
+    // Out-of-order older revision ignored
+    current = { ...current, progress: repeat.progress }
+    const older = evaluateWatch(current, {
+      kind: 'state',
+      state: makeState({ event_id: 'state-0', revision: 1, observed_at: iso(T0), state: { calibrated: false } }),
+      sequence: 12,
+      currentStates: new Map(),
+    }, T0 + 6000)
+    expect(older.progress.last_state_matched).toBe(true)
+
+    // Stale state does NOT claim no_match and does NOT reset edge state
+    const stale = evaluateWatch(current, {
+      kind: 'state',
+      state: makeState({ event_id: 'state-3', revision: 3, observed_at: iso(T0 + 10_000), freshness: 'stale', state: { calibrated: false } }),
+      sequence: 13,
+      currentStates: new Map(),
+    }, T0 + 10_000)
+    expect(stale.evaluationStatus).toBe('source_stale')
+    expect(stale.outcome?.result).toBe('unknown')
+    expect(stale.progress.last_state_matched).toBe(true)
+
+    // Transition false -> true refires
+    const turnedFalse = evaluateWatch(current, {
+      kind: 'state',
+      state: makeState({ event_id: 'state-4', revision: 4, observed_at: iso(T0 + 15_000), fresh_until: iso(T0 + 75_000), state: { calibrated: false } }),
+      sequence: 14,
+      currentStates: new Map(),
+    }, T0 + 15_000)
+    expect(turnedFalse.progress.last_state_matched).toBe(false)
+    current = { ...current, progress: turnedFalse.progress }
+    const refired = evaluateWatch(current, {
+      kind: 'state',
+      state: makeState({ event_id: 'state-5', revision: 5, observed_at: iso(T0 + 20_000), fresh_until: iso(T0 + 80_000), state: { calibrated: true } }),
+      sequence: 15,
+      currentStates: new Map(),
+    }, T0 + 20_000)
+    expect(refired.reservation?.cause).toBe('match')
+    expect(refired.reservation?.matchEventId).toBe('state-5')
+
+    // Expired fresh_until at exact boundary (now === fresh_until) -> source_stale, no match
+    const oneShot = makeWatch(cond, { kind: 'once' })
+    const expiredReg = evaluateWatch(oneShot, {
+      kind: 'registration_check',
+      currentStates: new Map([[freshTrue.topic, freshTrue]]),
+      sourceHealth: new Map(),
+    }, T0 + 60_000)
+    expect(expiredReg.reservation).toBeNull()
+    expect(expiredReg.evaluationStatus).toBe('source_stale')
+  })
+
+  it('3. all_of (AND) tracks partial progress, handles out-of-order events, and enforces window limits', () => {
+    const cond: EventerCondition = {
+      type: 'all_of',
+      parts: [
+        { kind: 'event_in_window', part_id: 'part-a', window_ms: 10_000, family: 'ci', event_type: 'a.done', filters: [] },
+        { kind: 'event_in_window', part_id: 'part-b', window_ms: 10_000, family: 'ci', event_type: 'b.done', filters: [] },
+        { kind: 'current_truth', part_id: 'part-c', topic: 'tinstar.state.lab.bench-north', filters: [{ field: 'calibrated', op: 'eq', value: true }] },
+      ],
+    }
+    const watch = makeWatch(cond, { kind: 'once' })
+    const freshState = makeState()
+    const states = new Map([[freshState.topic, freshState]])
+
+    // Event B arrives first -> partial
+    const step1 = evaluateWatch(watch, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'evt-b', event_type: 'b.done', occurred_at: iso(T0 + 5000), observed_at: iso(T0 + 5000) }),
+      sequence: 11,
+      currentStates: states,
+    }, T0 + 5000)
+    expect(step1.reservation).toBeNull()
+    expect(step1.outcome?.result).toBe('partial')
+    expect(step1.outcome?.satisfied_parts).toEqual(['part-b', 'part-c'])
+    expect(step1.outcome?.pending_parts).toEqual(['part-a'])
+
+    // Out-of-order earlier event A arrives within overlapping window -> matches!
+    const step2 = evaluateWatch({ ...watch, progress: step1.progress }, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'evt-a', event_type: 'a.done', occurred_at: iso(T0 + 1000), observed_at: iso(T0 + 6000) }),
+      sequence: 12,
+      currentStates: states,
+    }, T0 + 6000)
+    expect(step2.nextStatus).toBe('matched')
+    expect(step2.reservation?.cause).toBe('match')
+
+    // Expired window on tick clears part-b
+    const expiredTick = evaluateWatch({ ...watch, progress: step1.progress }, {
+      kind: 'tick',
+      currentStates: states,
+      sourceHealth: new Map(),
+      coverageGaps: [],
+    }, T0 + 15_001)
+    expect(expiredTick.nextPartialState?.satisfied_parts).toEqual(['part-c'])
+    expect(expiredTick.nextPartialState?.pending_parts).toEqual(['part-a', 'part-b'])
+  })
+
+  it('4. any_of (OR) matches on any event_in_window or current_truth part', () => {
+    const cond: EventerCondition = {
+      type: 'any_of',
+      parts: [
+        { kind: 'event_in_window', part_id: 'ci-pass', window_ms: 60_000, family: 'ci', event_type: 'ci.passed', filters: [] },
+        { kind: 'current_truth', part_id: 'override', topic: 'tinstar.state.lab.bench-north', filters: [{ field: 'override', op: 'eq', value: true }] },
+      ],
+    }
+    const watch = makeWatch(cond, { kind: 'once' })
+    const matched = evaluateWatch(watch, {
+      kind: 'state',
+      state: makeState({ event_id: 'state-ov', state: { override: true } }),
+      sequence: 11,
+      currentStates: new Map(),
+    }, T0 + 1000)
+    expect(matched.nextStatus).toBe('matched')
+    expect(matched.reservation?.cause).toBe('match')
+  })
+
+  it('5. date_time handles mode at vs not_before and fires once at exact instant', () => {
+    const targetIso = iso(T0 + 30_000)
+    const atWatch = makeWatch({
+      type: 'date_time',
+      at: targetIso,
+      timezone: 'America/New_York',
+      mode: 'at',
+    })
+    const early = evaluateWatch(atWatch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: new Map(),
+      coverageGaps: [],
+    }, T0 + 29_999)
+    expect(early.reservation).toBeNull()
+
+    const exact = evaluateWatch(atWatch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: new Map(),
+      coverageGaps: [],
+    }, T0 + 30_000)
+    expect(exact.nextStatus).toBe('matched')
+    expect(exact.reservation?.cause).toBe('match')
+
+    // not_before in the past fires immediately on registration_check
+    const notBeforeWatch = makeWatch({
+      type: 'date_time',
+      at: iso(T0 - 5000),
+      timezone: 'UTC',
+      mode: 'not_before',
+    })
+    const reg = evaluateWatch(notBeforeWatch, {
+      kind: 'registration_check',
+      currentStates: new Map(),
+      sourceHealth: new Map(),
+    }, T0)
+    expect(reg.nextStatus).toBe('matched')
+    expect(reg.reservation?.cause).toBe('match')
+  })
+
+  it('6. missing_expected_event distinguishes genuine absence from stale or missing coverage', () => {
+    const cond: EventerCondition = {
+      type: 'missing_expected_event',
+      family: 'ci',
+      event_type: 'heartbeat',
+      filters: [],
+      window_ms: 60_000,
+      deadline_at: iso(T0 + 60_000),
+      require_complete_coverage: true,
+    }
+    const watch = makeWatch(cond, { kind: 'once' })
+
+    // Healthy source, no heartbeat -> matches at deadline
+    const healthyMap = new Map([['ci:runner', okSource('ci:runner', 'ci', iso(T0 + 120_000))]])
+    const absent = evaluateWatch(watch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: healthyMap,
+      coverageGaps: [],
+    }, T0 + 60_000)
+    expect(absent.nextStatus).toBe('matched')
+    expect(absent.reservation?.cause).toBe('match')
+
+    // Stale source -> NEVER proves absence
+    const staleMap = new Map([['ci:runner', { ...okSource('ci:runner', 'ci'), health: 'stale' as const, reason: 'Heartbeat poller stale' }]])
+    const stale = evaluateWatch(watch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: staleMap,
+      coverageGaps: [],
+    }, T0 + 60_000)
+    expect(stale.reservation).toBeNull()
+    expect(stale.nextStatus).toBe('expired')
+    expect(stale.evaluationStatus).toBe('source_stale')
+    expect(stale.outcome?.result).toBe('unknown')
+
+    // Heartbeat observed at exact deadline -> does not fire missing_expected_event
+    const seen = evaluateWatch(watch, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'hb-1', event_type: 'heartbeat', occurred_at: iso(T0 + 60_000), observed_at: iso(T0 + 60_000) }),
+      sequence: 11,
+      currentStates: new Map(),
+      sourceHealth: okSource('ci:runner', 'ci'),
+    }, T0 + 60_000)
+    const afterSeen = evaluateWatch({ ...watch, progress: seen.progress }, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: healthyMap,
+      coverageGaps: [],
+    }, T0 + 60_000)
+    expect(afterSeen.reservation).toBeNull()
+    expect(afterSeen.nextStatus).toBe('expired')
+  })
+
+  it('7. count supports 7 consecutive ET daily rounds, interrupted streaks, duplicates, out-of-order, and distinct mode', () => {
+    // Start before DST fallback in America/New_York (Nov 1 2026) to verify calendar-day accuracy
+    const dstStart = Date.parse('2026-10-29T12:00:00-04:00')
+    const dailyCond: EventerCondition = {
+      type: 'count',
+      mode: 'consecutive',
+      target_count: 7,
+      timezone: 'America/New_York',
+      calendar_period: 'day',
+      family: 'resource',
+      event_type: 'round.completed',
+      filters: [{ field: 'clean', op: 'eq', value: true }],
+      reset_on: [{ field: 'clean', op: 'eq', value: false }],
+    }
+    let watch = makeWatch(dailyCond, { kind: 'once' }, { armed_at_ms: dstStart })
+    watch.listener.armed_at = iso(dstStart)
+
+    // 6 clean days do not fire; 7th clean day fires!
+    for (let day = 0; day < 7; day++) {
+      const ts = dstStart + day * 86_400_000
+      const res = evaluateWatch(watch, {
+        kind: 'fact',
+        event: makeFact({
+          event_id: `round-${day}`,
+          family: 'resource',
+          event_type: 'round.completed',
+          occurred_at: iso(ts),
+          observed_at: iso(ts),
+          fields: { clean: true },
+        }),
+        sequence: 11 + day,
+        currentStates: new Map(),
+      }, ts)
+      if (day < 6) {
+        expect(res.reservation).toBeNull()
+        expect(res.outcome?.result).toBe('partial')
+        expect(res.nextPartialState?.count).toBe(day + 1)
+        watch = { ...watch, progress: res.progress }
+      } else {
+        expect(res.nextStatus).toBe('matched')
+        expect(res.reservation?.cause).toBe('match')
+      }
+    }
+
+    // Interrupted streak by reset_on
+    let interrupted = makeWatch(dailyCond, { kind: 'once' }, { armed_at_ms: dstStart })
+    for (let day = 0; day < 4; day++) {
+      const ts = dstStart + day * 86_400_000
+      const res = evaluateWatch(interrupted, {
+        kind: 'fact',
+        event: makeFact({
+          event_id: `int-${day}`,
+          family: 'resource',
+          event_type: 'round.completed',
+          occurred_at: iso(ts),
+          observed_at: iso(ts),
+          fields: { clean: day !== 2 },
+        }),
+        sequence: 11 + day,
+        currentStates: new Map(),
+      }, ts)
+      interrupted = { ...interrupted, progress: res.progress }
+      if (day === 2) expect(res.outcome?.result).toBe('reset')
+      if (day === 3) expect(res.nextPartialState?.count).toBe(1)
+    }
+
+    // Distinct count with rolling window
+    const distinctWatch = makeWatch({
+      type: 'count',
+      mode: 'distinct',
+      target_count: 2,
+      distinct_by: 'device',
+      window_ms: 10_000,
+      family: 'resource',
+      event_type: 'ping',
+      filters: [],
+    })
+    const d1 = evaluateWatch(distinctWatch, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'p1', family: 'resource', event_type: 'ping', occurred_at: iso(T0), observed_at: iso(T0), fields: { device: 'a' } }),
+      sequence: 11,
+      currentStates: new Map(),
+    }, T0)
+    const d1Dup = evaluateWatch({ ...distinctWatch, progress: d1.progress }, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'p2', family: 'resource', event_type: 'ping', occurred_at: iso(T0 + 2000), observed_at: iso(T0 + 2000), fields: { device: 'a' } }),
+      sequence: 12,
+      currentStates: new Map(),
+    }, T0 + 2000)
+    expect(d1Dup.reservation).toBeNull()
+    expect(d1Dup.nextPartialState?.count).toBe(1)
+    const d2 = evaluateWatch({ ...distinctWatch, progress: d1Dup.progress }, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'p3', family: 'resource', event_type: 'ping', occurred_at: iso(T0 + 10_000), observed_at: iso(T0 + 10_000), fields: { device: 'b' } }),
+      sequence: 13,
+      currentStates: new Map(),
+    }, T0 + 10_000)
+    expect(d2.nextStatus).toBe('matched')
+  })
+
+  it('8. enforces until_date expiry and paused watches', () => {
+    const cond: EventerCondition = { type: 'next_occurrence', family: 'ci', event_type: 'job.ok', filters: [] }
+    const untilDate = makeWatch(cond, { kind: 'until_date', expires_at: iso(T0 + 10_000) })
+
+    // Match before expires_at keeps status armed for recurring matches
+    const m1 = evaluateWatch(untilDate, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'j1', event_type: 'job.ok', occurred_at: iso(T0 + 5000), observed_at: iso(T0 + 5000) }),
+      sequence: 11,
+      currentStates: new Map(),
+    }, T0 + 5000)
+    expect(m1.nextStatus).toBe('armed')
+    expect(m1.reservation?.cause).toBe('match')
+
+    // At exact expires_at -> expired, no match
+    const m2 = evaluateWatch({ ...untilDate, progress: m1.progress }, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'j2', event_type: 'job.ok', occurred_at: iso(T0 + 10_000), observed_at: iso(T0 + 10_000) }),
+      sequence: 12,
+      currentStates: new Map(),
+    }, T0 + 10_000)
+    expect(m2.reservation).toBeNull()
+
+    const tickExpire = evaluateWatch({ ...untilDate, progress: m1.progress }, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: new Map(),
+      coverageGaps: [],
+    }, T0 + 10_000)
+    expect(tickExpire.nextStatus).toBe('expired')
+
+    // Paused watch does not evaluate
+    const paused = makeWatch(cond, { kind: 'until_cancelled' })
+    paused.listener.status = 'paused'
+    const pRes = evaluateWatch(paused, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'j3', event_type: 'job.ok' }),
+      sequence: 11,
+      currentStates: new Map(),
+    }, T0 + 1000)
+    expect(pRes.evaluationStatus).toBe('not_evaluated')
+    expect(pRes.reservation).toBeNull()
+  })
+})

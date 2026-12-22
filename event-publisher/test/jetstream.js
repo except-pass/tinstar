@@ -270,3 +270,34 @@ test('jira-owner relay selects by recorded route across dependency and actor not
     ['ticket.actor.waiting', 'WORK-3 (Group A) is waiting on you: Check the build'],
   ])
 })
+
+test('relay tracks per-source forwarded, not_selected, and restricted counts without exposing restricted payloads', async t => {
+  const path = join(await tempDirectory(t), 'journal.sqlite')
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources([{ ...source, home_path: null }])
+  record(journal, 'sel-1', 'ticket.status.changed')
+  record(journal, 'unsel-1', 'ticket.created')
+  record(journal, 'restr-1', 'ticket.comment.created', {
+    change: { field: 'comment', after: null },
+    evidence: {
+      source_reference: { issue_id: '456', issue_key: 'DEMO-456', comment_id: 'c-1', comment_visibility_restricted: true },
+    },
+  })
+  const published = []
+  await publishPage(journal, config, {
+    publish: async (topic, bytes) => published.push({ topic, payload: JSON.parse(bytes) }),
+  }, journal.registerRelay(config), signal)
+
+  equal(published.length, 1)
+  const accounting = journal.relaySourceAccounting(config.name)
+  equal(accounting.length, 1)
+  equal(accounting[0].source_id, source.source_id)
+  equal(accounting[0].forwarded, 1)
+  equal(accounting[0].not_selected, 1)
+  equal(accounting[0].restricted, 1)
+  equal(accounting[0].from_position, 0)
+  equal(accounting[0].journal_position, 3)
+  equal(journal.totalEventCount(), 3)
+  equal(JSON.stringify(accounting).includes('DEMO-456'), false)
+})
