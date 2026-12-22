@@ -1,5 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { FormatBlockView } from './FormatBlockView'
+import {
+  getActiveNarrationCue,
+  isTimeInSilentStretch,
+  type ChapterPresentation,
+  type PresentationFormat,
+} from './presentation'
 import type { TinSnip, TinSnipChapter } from './types'
 
 interface ClipPlayerProps {
@@ -10,12 +17,22 @@ interface ClipPlayerProps {
   captionsOn?: boolean
   activeChapterId?: string | null
   restoreNonce?: number
+  chapterPresentation?: ChapterPresentation | null
   onPausedChange: (paused: boolean) => void
   onCaptionsChange?: (captionsOn: boolean) => void
   onActiveChapterChange?: (chapterId: string) => void
   onPositionChange: (posS: number) => void
   onOpenEvidence: (criterionId: string | null, chapterId: string | null) => void
   onSelectChapterCard?: (cardKey: string) => void
+}
+
+const FORMAT_LABELS: Record<PresentationFormat, string> = {
+  demonstration: 'Demo',
+  before_after: 'Before / After',
+  reference_actual: 'Ref / Actual',
+  measurement: 'Metrics',
+  sequence: 'Sequence',
+  evidence_summary: 'Summary',
 }
 
 function formatTime(sec: number): string {
@@ -33,6 +50,7 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
   captionsOn: controlledCaptionsOn,
   activeChapterId = null,
   restoreNonce = 0,
+  chapterPresentation = null,
   onPausedChange,
   onCaptionsChange,
   onActiveChapterChange,
@@ -52,6 +70,19 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
   const [zoomOpen, setZoomOpen] = useState(false)
   const [zoomScale, setZoomScale] = useState<1 | 1.5 | 2>(1.5)
   const [videoFailed, setVideoFailed] = useState(false)
+  const [muted, setMuted] = useState(true)
+  const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null)
+
+  const blocks = chapterPresentation?.blocks ?? []
+  const activeBlock = useMemo(
+    () => blocks.find((b) => b.block_id === selectedBlockId) ?? blocks[0] ?? null,
+    [blocks, selectedBlockId],
+  )
+
+  useEffect(() => {
+    setSelectedBlockId(null)
+    setMuted(true)
+  }, [cardKey, chapterPresentation?.chapter_id])
 
   const cardChapter = useMemo(
     () =>
@@ -117,9 +148,22 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
     return () => window.clearInterval(id)
   }, [videoFailed, paused, snip.duration_s, onPositionChange])
 
-  const activeCaption = useMemo(
-    () => snip.captions.find((c) => currentTime >= c.start_s && currentTime < c.end_s) ?? null,
-    [snip.captions, currentTime],
+  const activeCaption = useMemo(() => {
+    const sourceCaptions =
+      activeBlock && activeBlock.timed_captions.length > 0
+        ? activeBlock.timed_captions
+        : snip.captions
+    return sourceCaptions.find((c) => currentTime >= c.start_s && currentTime < c.end_s) ?? null
+  }, [activeBlock, snip.captions, currentTime])
+
+  const silentStretch = useMemo(
+    () => (activeBlock ? isTimeInSilentStretch(activeBlock.silent_stretches, currentTime) : null),
+    [activeBlock, currentTime],
+  )
+
+  const activeNarration = useMemo(
+    () => (activeBlock ? getActiveNarrationCue(activeBlock, currentTime) : null),
+    [activeBlock, currentTime],
   )
 
   const handleTimeUpdate = () => {
@@ -186,9 +230,56 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
         </button>
       </div>
 
-      {/* Main Media Frame — shrinks cleanly on short browser viewports without clipping controls */}
-      <div className="relative mx-auto w-full overflow-hidden rounded-xl border border-slate-700/70 bg-surface-base h-[clamp(132px,29dvh,280px)]">
-        {!videoFailed ? (
+      {/* Format Switcher Pills when a chapter holds multiple presentation formats */}
+      {blocks.length > 1 && (
+        <div
+          className="tinsnips-no-scrollbar flex items-center gap-1.5 overflow-x-auto"
+          role="tablist"
+          aria-label="Chapter presentation formats"
+          data-testid="format-switcher"
+        >
+          {blocks.map((blk) => {
+            const isSel = activeBlock?.block_id === blk.block_id
+            return (
+              <button
+                key={blk.block_id}
+                type="button"
+                role="tab"
+                aria-selected={isSel}
+                onClick={() => setSelectedBlockId(blk.block_id)}
+                className={`min-h-[44px] shrink-0 rounded-lg border px-2.5 text-[11px] font-semibold ${
+                  isSel
+                    ? 'border-[#61e3db] bg-[#143437] text-[#61e3db]'
+                    : 'border-slate-700 bg-surface-raised text-ink-mid'
+                }`}
+                data-testid={`format-tab-${blk.format}`}
+              >
+                {FORMAT_LABELS[blk.format]}
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Main Media Frame — renders active format block or falls back to base clip */}
+      <div className="relative mx-auto w-full overflow-hidden rounded-xl border border-slate-700/70 bg-surface-base h-[clamp(144px,31dvh,300px)]">
+        {activeBlock && !videoFailed ? (
+          <FormatBlockView
+            block={activeBlock}
+            paused={paused}
+            currentTime={currentTime}
+            posterUrl={snip.poster_url}
+            videoRef={videoRef}
+            muted={muted}
+            onToggleMuted={() => setMuted((m) => !m)}
+            onSeek={handleSeek}
+            onTimeUpdate={(t) => {
+              setCurrentTime(t)
+              onPositionChange(t)
+            }}
+            onVideoError={() => setVideoFailed(true)}
+          />
+        ) : !videoFailed ? (
           <video
             ref={videoRef}
             key={snip.snip_id}
@@ -218,7 +309,23 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
         )}
       </div>
 
-      {/* Off-Picture Live Captions Strip */}
+      {/* Silent-Narration Indicator / Narration Cue / Live Captions */}
+      {silentStretch && (
+        <div
+          className="rounded-lg border border-amber-400/40 bg-[#211f1b] px-2.5 py-1 text-center text-[11px] font-semibold text-[#ffcd85]"
+          data-testid="silent-narration-badge"
+        >
+          Narration silent — judging original audio ({silentStretch.reason})
+        </div>
+      )}
+      {!silentStretch && activeNarration && (
+        <div
+          className="rounded-lg border border-[#234048] bg-[#10272c] px-2.5 py-1 text-center text-[11px] text-[#edf9f9]"
+          data-testid="narration-cue-strip"
+        >
+          {activeNarration.text}
+        </div>
+      )}
       {captionsOn && (
         <div
           className="min-h-[36px] flex items-center justify-center rounded-lg border border-slate-800 bg-surface-base px-2.5 py-1 text-center text-xs leading-snug text-ink-high"
@@ -331,7 +438,10 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
           type="button"
           onClick={() => {
             onPausedChange(true)
-            onOpenEvidence(cardChapter?.criterion_ids[0] ?? null, cardChapter?.chapter_id ?? null)
+            onOpenEvidence(
+              activeBlock?.criterion_ids[0] ?? cardChapter?.criterion_ids[0] ?? null,
+              cardChapter?.chapter_id ?? null,
+            )
           }}
           className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-2 text-xs font-semibold text-primary active:bg-surface-hover"
           data-testid="clip-evidence-btn"

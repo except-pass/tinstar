@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getCardDestination } from './adapter'
 import { ClipPlayer } from './ClipPlayer'
+import { resolvePacketOverlay } from './contextBuilder'
+import type { PacketPresentationOverlay } from './presentation'
 import { SkipSheet } from './SkipSheet'
 import type { CardReviewState, OwnerChoice, ReviewPacket } from './types'
 
 interface TinSnipsFeedViewProps {
   packets: ReviewPacket[]
   cardStates: Record<string, CardReviewState>
+  presentationOverlays?: Record<string, PacketPresentationOverlay>
   activeKey: string | null
   selectedCount: number
   paused: boolean
@@ -97,6 +100,7 @@ function choicePill(packet: ReviewPacket, state: CardReviewState | undefined): {
 export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
   packets,
   cardStates,
+  presentationOverlays,
   activeKey,
   selectedCount,
   paused,
@@ -136,6 +140,23 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
     () => feedCards.find((p) => p.card_key === activeKey) ?? feedCards[0] ?? null,
     [feedCards, activeKey],
   )
+
+  const currentOverlay = useMemo(
+    () =>
+      currentPacket
+        ? resolvePacketOverlay(currentPacket, presentationOverlays)
+        : null,
+    [currentPacket, presentationOverlays],
+  )
+
+  const currentChapterPresentation = useMemo(() => {
+    if (!currentOverlay) return null
+    if (activeChapterId) {
+      const byId = currentOverlay.chapters.find((c) => c.chapter_id === activeChapterId)
+      if (byId) return byId
+    }
+    return currentOverlay.chapters[0] ?? null
+  }, [currentOverlay, activeChapterId])
 
   const [skipOpen, setSkipOpen] = useState(false)
   const [skipSnapshotPosS, setSkipSnapshotPosS] = useState(0)
@@ -527,6 +548,11 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
                 {currentPacket.group_title}
               </span>
             )}
+            {currentPacket.is_real_footage && (
+              <span className="rounded border border-amber-400/40 bg-amber-400/15 px-2 py-0.5 text-[11px] font-semibold text-amber-200">
+                Real footage, simulated review
+              </span>
+            )}
             {currentPacket.build.replaced_revision && (
               <span className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
                 Build replaced ({currentPacket.build.replaced_revision} → {currentPacket.build.revision})
@@ -681,6 +707,7 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
           captionsOn={captionsOn}
           activeChapterId={activeChapterId}
           restoreNonce={restoreNonce}
+          chapterPresentation={currentChapterPresentation}
           onPausedChange={onPausedChange}
           onCaptionsChange={onCaptionsChange}
           onActiveChapterChange={(chId) => onActiveChapterChange(chId)}

@@ -4,18 +4,39 @@ import {
   SAMPLE_GROUPS,
   SAMPLE_LATER_ARRIVAL_PACKET,
 } from './sampleData'
+import type { PacketPresentationOverlay } from './presentation'
 import type {
   ApprovalRecord,
   BatchSelection,
+  CardGroup,
   CardReviewState,
   QueueFilterKey,
+  QueueReport,
   ReturnRecord,
   ReviewPacket,
   TinSnipsAdapter,
   TinSnipsWorkspaceState,
 } from './types'
 
-const STORAGE_KEY = 'tinsnips.prototype.sample.v1'
+interface PrivateTinSnipsBundle {
+  packets: ReviewPacket[]
+  groups?: CardGroup[]
+  queue_report?: QueueReport
+  presentationOverlays?: Record<string, PacketPresentationOverlay>
+}
+
+function getPrivateBundle(): PrivateTinSnipsBundle | null {
+  const g = globalThis as { __TINSNIPS_PRIVATE_DATA__?: PrivateTinSnipsBundle }
+  const b = g.__TINSNIPS_PRIVATE_DATA__
+  if (!b || !Array.isArray(b.packets) || b.packets.length === 0) return null
+  return b
+}
+
+function getStorageKey(): string {
+  return getPrivateBundle()
+    ? 'tinsnips.prototype.sample.v2:private'
+    : 'tinsnips.prototype.sample.v2:invented'
+}
 
 function buildDefaultCardStates(packets: ReviewPacket[]): Record<string, CardReviewState> {
   const states: Record<string, CardReviewState> = {}
@@ -30,18 +51,27 @@ function buildDefaultCardStates(packets: ReviewPacket[]): Record<string, CardRev
 }
 
 export function createInitialSampleState(): TinSnipsWorkspaceState {
-  const packets = INITIAL_SAMPLE_PACKETS.map((p) => structuredClone(p))
+  const priv = getPrivateBundle()
+  const packets = (priv ? priv.packets : INITIAL_SAMPLE_PACKETS).map((p) => structuredClone(p))
+  const groups = (priv?.groups ?? SAMPLE_GROUPS).map((g) => ({ ...g }))
+  const queueReport = priv?.queue_report
+    ? structuredClone(priv.queue_report)
+    : structuredClone(INITIAL_QUEUE_REPORT)
+
   return {
-    snapshot_id: INITIAL_QUEUE_REPORT.snapshot_id,
+    snapshot_id: queueReport.snapshot_id,
     packets,
-    groups: SAMPLE_GROUPS.map((g) => ({ ...g })),
-    queue_report: structuredClone(INITIAL_QUEUE_REPORT),
+    groups,
+    queue_report: queueReport,
     selected_keys: [],
     card_states: buildDefaultCardStates(packets),
+    presentation_overlays: priv?.presentationOverlays
+      ? structuredClone(priv.presentationOverlays)
+      : undefined,
     active_filter: 'all',
     search_query: '',
     current_page: 1,
-    active_exception_key: packets.find((p) => p.snip && !p.recommendation.eligible)?.card_key ?? 'DEMO-1',
+    active_exception_key: packets.find((p) => p.snip && !p.recommendation.eligible)?.card_key ?? packets[0]?.card_key ?? 'DEMO-1',
     last_approval: null,
     last_return: null,
     later_arrival_injected: false,
@@ -115,7 +145,7 @@ export class SampleTinSnipsAdapter implements TinSnipsAdapter {
 
   loadInitialState(): TinSnipsWorkspaceState {
     try {
-      const raw = globalThis.localStorage?.getItem(STORAGE_KEY)
+      const raw = globalThis.localStorage?.getItem(getStorageKey())
       if (!raw) return createInitialSampleState()
       const parsed = JSON.parse(raw) as Partial<TinSnipsWorkspaceState>
       if (!parsed || !Array.isArray(parsed.packets) || !parsed.card_states) {
@@ -125,6 +155,7 @@ export class SampleTinSnipsAdapter implements TinSnipsAdapter {
       return {
         ...fallback,
         ...parsed,
+        presentation_overlays: fallback.presentation_overlays ?? parsed.presentation_overlays,
         selected_keys: Array.isArray(parsed.selected_keys) ? parsed.selected_keys : [],
       }
     } catch {
@@ -134,7 +165,7 @@ export class SampleTinSnipsAdapter implements TinSnipsAdapter {
 
   persistState(state: TinSnipsWorkspaceState): void {
     try {
-      globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(state))
+      globalThis.localStorage?.setItem(getStorageKey(), JSON.stringify(state))
     } catch {
       // Ignore storage quota errors in prototype mode.
     }

@@ -187,4 +187,36 @@ describe('TinSnips prototype flow', () => {
     fireEvent.click(screen.getByTestId('feed-back-btn'))
     expect(screen.getByTestId('approve-selected-btn')).toHaveTextContent('Approve selected (5)')
   })
+
+  it('renders all six presentation formats in the feed without mixing reconstruction into proof', () => {
+    render(<TinSnipsApp />)
+    fireEvent.click(screen.getByTestId('open-tinsnips-btn'))
+
+    // DEMO-1: before_after (slider/auto-wipe/side-by-side) and reference_actual
+    expect(screen.getByTestId('format-before-after')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('ba-mode-auto_wipe'))
+    fireEvent.click(screen.getByTestId('ba-mode-side_by_side'))
+    fireEvent.click(screen.getByTestId('format-tab-reference_actual'))
+    expect(screen.getByTestId('format-reference-actual')).toBeInTheDocument()
+
+    // DEMO-4: demonstration + measurement (threshold only where defined)
+    fireEvent.click(screen.getByTestId('strip-card-DEMO-4'))
+    expect(screen.getByTestId('format-demonstration')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('format-tab-measurement'))
+    expect(screen.getByTestId('format-measurement')).toBeInTheDocument()
+    expect(screen.getByTestId('measurement-row-contrast-ratio')).toHaveTextContent('Threshold:')
+    expect(screen.getByTestId('measurement-row-announce-ms')).not.toHaveTextContent('Threshold:')
+
+    // DEMO-7: sequence with decisive step highlighted
+    fireEvent.click(screen.getByTestId('strip-card-DEMO-7'))
+    expect(screen.getByTestId('format-sequence')).toBeInTheDocument()
+    expect(screen.getByTestId('sequence-decisive-step-2')).toHaveTextContent('Decisive')
+
+    // DEMO-11: evidence_summary fallback when media is missing
+    fireEvent.click(screen.getByTestId('strip-card-DEMO-11'))
+    expect(screen.getByTestId('format-evidence-summary')).toBeInTheDocument()
+    expect(screen.getByTestId('format-evidence-summary')).toHaveTextContent(
+      'Media missing — shown as summary only (not proven)',
+    )
+  })
 })

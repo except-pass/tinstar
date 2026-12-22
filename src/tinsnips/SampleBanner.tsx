@@ -3,9 +3,14 @@ import React from 'react'
 interface SampleBannerProps {
   onResetSample: () => void
   isSample: boolean
+  hasRealFootage?: boolean
 }
 
-export const SampleBanner: React.FC<SampleBannerProps> = ({ onResetSample, isSample }) => {
+export const SampleBanner: React.FC<SampleBannerProps> = ({
+  onResetSample,
+  isSample,
+  hasRealFootage = false,
+}) => {
   if (!isSample) return null
   return (
     <header
@@ -18,7 +23,9 @@ export const SampleBanner: React.FC<SampleBannerProps> = ({ onResetSample, isSam
             TinSnips
           </span>
           <p className="text-[11px] leading-tight font-medium text-amber-200">
-            Sample. Nothing here changes a real card.
+            {hasRealFootage
+              ? 'Real footage, simulated review. Nothing here changes a real card.'
+              : 'Sample. Nothing here changes a real card.'}
           </p>
         </div>
         <button

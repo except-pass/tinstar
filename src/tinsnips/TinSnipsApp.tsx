@@ -476,9 +476,18 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
     ? state.packets.find((p) => p.card_key === detailTarget.cardKey) ?? null
     : null
 
+  const hasRealFootage = useMemo(
+    () => state.packets.some((p) => Boolean(p.is_real_footage)),
+    [state.packets],
+  )
+
   return (
     <div className={`tinsnips-root ${view === 'feed' ? 'tinsnips-feed-shell' : ''}`}>
-      <SampleBanner onResetSample={handleResetSample} isSample={adapter.isSample} />
+      <SampleBanner
+        onResetSample={handleResetSample}
+        isSample={adapter.isSample}
+        hasRealFootage={hasRealFootage}
+      />
 
       <main className={view === 'feed' ? 'flex-1 min-h-0 flex flex-col' : ''}>
         {view === 'summary' ? (
@@ -537,6 +546,7 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
           <TinSnipsFeedView
             packets={state.packets}
             cardStates={state.card_states}
+            presentationOverlays={state.presentation_overlays}
             activeKey={state.active_exception_key}
             selectedCount={state.selected_keys.length}
             paused={feedPaused}
