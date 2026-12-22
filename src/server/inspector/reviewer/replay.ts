@@ -14,6 +14,37 @@ import type {
 } from './types'
 
 const MIN_ACCURACY_SAMPLE_SIZE = 20
+export const FREE_TEXT_SENTENCE_CAP = 40
+
+const CRITERIA_INLINE_HEADING_TERMS = String.raw`Acceptance(?:\s+criteria)?|Criteria|Done\s+when|Requirements?|Expected(?:\s+(?:behavior|result|output|outcome))?|To\s*do|Scope(?:\s*\/\s*Instructions)?|Review\s+evidence`
+const CRITERIA_STANDALONE_HEADING_TERMS = String.raw`${CRITERIA_INLINE_HEADING_TERMS}|Fix|Do`
+
+const BACKGROUND_HEADING_RE =
+  /^(?:#+\s+|\*{1,2})?(?:Background|Context|Problem|Symptom|Where(?:\s+found)?|History|References|Related(?:\s+cards?)?|Notes?|Parent card|Source conversation|Observed|Environment|Current behavior|Existing behavior)\*{0,2}\s*(?::.*|\*{0,2})$/i
+
+const CRITERIA_LIST_HEADING_RE = new RegExp(
+  String.raw`^(?:#+\s+|\*{1,2})?(?:${CRITERIA_STANDALONE_HEADING_TERMS})\*{0,2}\s*:?\*{0,2}$`,
+  'i',
+)
+
+const CRITERIA_INLINE_HEADING_RE = new RegExp(
+  String.raw`^(?:#+\s+|\*{1,2})?(?:${CRITERIA_INLINE_HEADING_TERMS})\*{0,2}\s*:\*{0,2}\s*(.+)$`,
+  'i',
+)
+
+const ACTION_HEADING_RE =
+  /^(?:#+\s+|\*{1,2})?(?:Constraints|Goal|Objective)\*{0,2}\s*(?::.*|\*{0,2})$/i
+
+function matchCriteriaHeadingLine(line: string): { matched: true; inlineRest: string | null } | { matched: false } {
+  if (CRITERIA_LIST_HEADING_RE.test(line)) {
+    return { matched: true, inlineRest: null }
+  }
+  const inline = CRITERIA_INLINE_HEADING_RE.exec(line)
+  if (inline?.[1]?.trim()) {
+    return { matched: true, inlineRest: inline[1].trim() }
+  }
+  return { matched: false }
+}
 
 function extractSectionLines(text: string, headingRe: RegExp): string[] {
   const lines = text.split(/\r?\n/)
@@ -26,10 +57,45 @@ function extractSectionLines(text: string, headingRe: RegExp): string[] {
       continue
     }
     if (!line) continue
-    if (/^#+\s+/.test(line) || /^(?:Background|Constraints|Scope\s*\/\s*Instructions|Goal|Parent card|Source conversation|Objective|Do|Done when|Acceptance criteria|Review evidence)\s*(?::|$)/i.test(line)) break
+    if (/^#+\s+/.test(line) || BACKGROUND_HEADING_RE.test(line) || ACTION_HEADING_RE.test(line) || matchCriteriaHeadingLine(line).matched) break
     collected.push(line)
   }
   return collected
+}
+
+function extractCriteriaSectionItems(text: string): string[] {
+  const lines = text.split(/\r?\n/)
+  const items: string[] = []
+  let buffer: string[] = []
+  let inSection = false
+  const flush = () => {
+    if (buffer.length > 0) {
+      items.push(...splitListOrClauses(buffer))
+      buffer = []
+    }
+  }
+  for (const raw of lines) {
+    const line = raw.trim()
+    const headingMatch = matchCriteriaHeadingLine(line)
+    if (headingMatch.matched) {
+      flush()
+      inSection = true
+      if (headingMatch.inlineRest) {
+        buffer.push(headingMatch.inlineRest)
+      }
+      continue
+    }
+    if (!inSection) continue
+    if (!line) continue
+    if (/^#+\s+/.test(line) || BACKGROUND_HEADING_RE.test(line) || ACTION_HEADING_RE.test(line)) {
+      flush()
+      inSection = false
+      continue
+    }
+    buffer.push(line)
+  }
+  flush()
+  return items
 }
 
 function splitListOrClauses(lines: string[]): string[] {
@@ -48,70 +114,103 @@ function splitListOrClauses(lines: string[]): string[] {
   return items.filter(Boolean)
 }
 
+function splitFreeTextSentences(text: string): string[] {
+  const sentences: string[] = []
+  for (const rawLine of text.split(/\r?\n+/)) {
+    const line = rawLine.trim().replace(/^(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()
+    if (!line) continue
+    for (const part of line.split(/(?<=[.!?])\s+/)) {
+      const clean = part.trim()
+      if (clean) sentences.push(clean)
+    }
+  }
+  return sentences
+}
+
+export type CriterionSourceKind = 'contract' | 'listed' | 'title' | 'free_text'
+
 /**
  * Extract every real acceptance criterion from the card's contract or description
- * in the card's own words. Never invents a verdict or searches for pass/fail keywords.
+ * in the card's own words. Contract and listed criteria stay unchanged; free-text
+ * descriptions list the card title first followed by every sentence (up to 40,
+ * flagging overflow when longer so acceptance is blocked rather than silently cut).
  */
 export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
   const { asOfInput } = episode
   if (asOfInput.verificationPlan.length > 0) {
-    return asOfInput.verificationPlan
+    return asOfInput.verificationPlan.map(criterion => ({
+      ...criterion,
+      source_kind: (criterion as PlanCriterion & { source_kind?: CriterionSourceKind }).source_kind ?? 'contract',
+    }))
   }
 
-  const criteriaTexts: string[] = []
+  const tagged: Array<{
+    text: string
+    sourceKind: CriterionSourceKind
+    freeTextOverflow?: { total: number; cap: number }
+  }> = []
 
-  // 1. Structured markdown contract `# Acceptance criteria`
+  // 1. Structured markdown contract `# Acceptance criteria` (unchanged)
   if (asOfInput.contractText) {
     const contractAc = extractSectionLines(asOfInput.contractText, /^#+\s*Acceptance criteria\b/i)
-    criteriaTexts.push(...splitListOrClauses(contractAc))
-    if (criteriaTexts.length === 0) {
+    for (const text of splitListOrClauses(contractAc)) {
+      tagged.push({ text, sourceKind: 'contract' })
+    }
+    if (tagged.length === 0) {
       const objective = extractSectionLines(asOfInput.contractText, /^#+\s*Objective\b/i)
-      criteriaTexts.push(...splitListOrClauses(objective))
-    }
-  }
-
-  // 2. Description sections: `Done when:`, `Acceptance criteria:`, `Review evidence:`, `Do:`, numbered/bulleted lists
-  const desc = asOfInput.description.trim()
-  if (criteriaTexts.length === 0 && desc && !/^Read the verified implementation contract/i.test(desc)) {
-    const doneWhen = extractSectionLines(desc, /^(?:#+\s+)?(?:Done when|Acceptance criteria|Review evidence)\s*:?$/i)
-    if (doneWhen.length > 0) {
-      criteriaTexts.push(...splitListOrClauses(doneWhen))
-    }
-    const doItems = extractSectionLines(desc, /^(?:#+\s+)?(?:Do|Scope\s*\/\s*Instructions)\s*:?$/i)
-    if (doItems.length > 0) {
-      criteriaTexts.push(...splitListOrClauses(doItems))
-    }
-    if (criteriaTexts.length === 0) {
-      const listItems = splitListOrClauses(desc.split(/\r?\n/).map(l => l.trim()).filter(Boolean))
-      if (listItems.length > 1) {
-        criteriaTexts.push(...listItems)
-      } else {
-        const sentences = desc
-          .split(/(?<=[.!?])\s+/)
-          .map(s => s.trim())
-          .filter(s => s.length >= 12)
-        if (sentences.length > 0) {
-          criteriaTexts.push(...sentences.slice(0, 8))
-        }
+      for (const text of splitListOrClauses(objective)) {
+        tagged.push({ text, sourceKind: 'contract' })
       }
     }
   }
 
-  // 3. Fallback to card title + submission stated scope if card body is minimal
-  if (criteriaTexts.length === 0) {
-    criteriaTexts.push(asOfInput.cardTitle)
+  // 2. Description sections with a criteria/action heading count as listed; unheaded bullets become free-text sentences
+  const desc = asOfInput.description.trim()
+  if (tagged.length === 0 && desc && !/^Read the verified implementation contract/i.test(desc)) {
+    for (const text of extractCriteriaSectionItems(desc)) {
+      tagged.push({ text, sourceKind: 'listed' })
+    }
+    if (tagged.length === 0) {
+      // Free text (including bullets without a criteria heading): always add card title first, then every sentence up to FREE_TEXT_SENTENCE_CAP.
+      const sentences = splitFreeTextSentences(desc)
+      const overflow = sentences.length > FREE_TEXT_SENTENCE_CAP
+        ? { total: sentences.length, cap: FREE_TEXT_SENTENCE_CAP }
+        : undefined
+      tagged.push({
+        text: asOfInput.cardTitle,
+        sourceKind: 'title',
+        ...(overflow ? { freeTextOverflow: overflow } : {}),
+      })
+      for (const sentence of sentences.slice(0, FREE_TEXT_SENTENCE_CAP)) {
+        if (sentence.toLowerCase() === asOfInput.cardTitle.trim().toLowerCase()) continue
+        tagged.push({ text: sentence, sourceKind: 'free_text' })
+      }
+    }
   }
 
-  const deduped = [...new Set(criteriaTexts.map(s => s.slice(0, 1000)))]
-  return deduped.map((text, index) => {
+  // 3. Fallback to card title when card body is minimal or absent
+  if (tagged.length === 0) {
+    tagged.push({ text: asOfInput.cardTitle, sourceKind: 'title' })
+  }
+
+  const seen = new Set<string>()
+  const deduped: typeof tagged = []
+  for (const item of tagged) {
+    const clean = item.text.slice(0, 1000)
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    deduped.push({ ...item, text: clean })
+  }
+
+  return deduped.map((item, index) => {
     const id = `AC-${String(index + 1).padStart(2, '0')}`
     return {
       criterion_id: id,
       outcome: {
         given: `Card ${episode.cardKey} (${asOfInput.cardTitle})`,
         when: 'Independent review verifies this criterion against card evidence',
-        expect: text,
-        fails_if: `Criterion not proven or contradicted by evidence: ${text}`,
+        expect: item.text,
+        fails_if: `Criterion not proven or contradicted by evidence: ${item.text}`,
       },
       method: 'independent_check',
       setup: {
@@ -119,12 +218,14 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
         role: 'inspector',
         data: asOfInput.cardTitle,
         equipment: 'read-only card history and authorized checks',
-        steps: [`Verify criterion in card's words: ${text}`],
+        steps: [`Verify criterion in card's words: ${item.text}`],
       },
-      proof_required: text,
+      proof_required: item.text,
       reviewer: 'inspector:gpt-6.3-astra',
       owner_reserved: null,
       release_checks: [],
+      source_kind: item.sourceKind,
+      ...(item.freeTextOverflow ? { free_text_overflow: item.freeTextOverflow } : {}),
     }
   })
 }
@@ -232,6 +333,7 @@ export async function runBlindReplay(
   const cases: BlindReplayCaseResult[] = []
   const unreconstructableCases: Array<{ cardKey: string; episodeId: string; reason: string }> = []
   const missedCriticalByCategory: Record<string, number> = {}
+  const relatedMissedCriticalByCategory: Record<string, number> = {}
 
   const teachingSet = new Set(options.teachingKeys)
   const excludedKeys = new Set<string>()
@@ -270,14 +372,14 @@ export async function runBlindReplay(
 
   for (const episode of sorted) {
     const prior = priorByEpisodeId.get(episode.episodeId)
-    if (excludedKeys.has(episode.cardKey)) {
+    if (teachingSet.has(episode.cardKey)) {
       const row: BlindReplayCaseResult = {
         episodeId: episode.episodeId,
         cardKey: episode.cardKey,
         productScope: episode.productScope,
         episodeDate: episode.episodeDate,
         splitBucket: 'teaching',
-        isTeachingCase: teachingSet.has(episode.cardKey),
+        isTeachingCase: true,
         reconstructable: episode.reconstructable,
         unreconstructableReason: episode.unreconstructableReason,
         groundTruthAction: episode.groundTruth?.action ?? null,
@@ -286,24 +388,31 @@ export async function runBlindReplay(
         predictedVerb: null,
         outcomeCategory: 'excluded_teaching',
         defectCategory: null,
-        notes: 'Teaching case or related work excluded from held-out blind evaluation.',
+        notes: 'Teaching case excluded from held-out blind evaluation.',
       }
       cases.push(row)
       if (prior?.outcomeCategory !== row.outcomeCategory) await options.onEpisodeComplete?.(row)
       continue
     }
 
+    const splitBucket: 'related_to_teaching' | 'held_out' = excludedKeys.has(episode.cardKey)
+      ? 'related_to_teaching'
+      : 'held_out'
+
     if (options.dateCutoff && decisionTime(episode) < Date.parse(options.dateCutoff)) continue
 
     if (!episode.reconstructable || episode.excluded || !episode.groundTruth || !Number.isFinite(decisionTime(episode))) {
       const reason = episode.unreconstructableReason ?? episode.exclusionReason ?? 'Missing reconstructable pre-decision context'
-      unreconstructableCases.push({ cardKey: episode.cardKey, episodeId: episode.episodeId, reason })
+      if (splitBucket === 'held_out') {
+        unreconstructableCases.push({ cardKey: episode.cardKey, episodeId: episode.episodeId, reason })
+      }
       const row: BlindReplayCaseResult = {
         episodeId: episode.episodeId,
         cardKey: episode.cardKey,
         productScope: episode.productScope,
         episodeDate: episode.episodeDate,
-        splitBucket: 'held_out',
+        splitBucket,
+        isTeachingCase: false,
         reconstructable: false,
         unreconstructableReason: reason,
         groundTruthAction: episode.groundTruth?.action ?? null,
@@ -315,14 +424,17 @@ export async function runBlindReplay(
         notes: reason,
       }
       cases.push(row)
-      if (prior?.outcomeCategory !== row.outcomeCategory) await options.onEpisodeComplete?.(row)
+      if (prior?.outcomeCategory !== row.outcomeCategory || prior?.splitBucket !== row.splitBucket) {
+        await options.onEpisodeComplete?.(row)
+      }
       continue
     }
 
-    if (prior && prior.splitBucket === 'held_out' && prior.reconstructable && prior.outcomeCategory !== 'not_reviewed') {
+    if (prior && prior.splitBucket === splitBucket && prior.reconstructable && prior.outcomeCategory !== 'not_reviewed') {
       cases.push(prior)
       if (prior.outcomeCategory === 'wrong_accept' && prior.defectCategory) {
-        missedCriticalByCategory[prior.defectCategory] = (missedCriticalByCategory[prior.defectCategory] ?? 0) + 1
+        const target = splitBucket === 'held_out' ? missedCriticalByCategory : relatedMissedCriticalByCategory
+        target[prior.defectCategory] = (target[prior.defectCategory] ?? 0) + 1
       }
       continue
     }
@@ -333,7 +445,8 @@ export async function runBlindReplay(
         cardKey: episode.cardKey,
         productScope: episode.productScope,
         episodeDate: episode.episodeDate,
-        splitBucket: 'held_out',
+        splitBucket,
+        isTeachingCase: false,
         reconstructable: true,
         unreconstructableReason: null,
         groundTruthAction: episode.groundTruth.action,
@@ -375,6 +488,11 @@ export async function runBlindReplay(
       verdict = await reviewSinglePacket(
         {
           packet,
+          cardId: episode.cardId,
+          cardDescription: episode.asOfInput.description,
+          cardUrl: episode.sourceUrl,
+          contractIncomplete: episode.asOfInput.contractIncomplete,
+          contractText: episode.asOfInput.contractText,
           submittedAt: episode.asOfInput.submittedAt,
           recentComments: episode.asOfInput.priorComments,
           playbookLessons: lessons,
@@ -400,7 +518,8 @@ export async function runBlindReplay(
         cardKey: episode.cardKey,
         productScope: episode.productScope,
         episodeDate: episode.episodeDate,
-        splitBucket: 'held_out',
+        splitBucket,
+        isTeachingCase: false,
         reconstructable: true,
         unreconstructableReason: null,
         groundTruthAction: episode.groundTruth.action,
@@ -427,7 +546,8 @@ export async function runBlindReplay(
     if (gtIsReject && predAction === 'accept') {
       outcomeCategory = 'wrong_accept'
       defectCategory = gt.interpretation
-      missedCriticalByCategory[defectCategory] = (missedCriticalByCategory[defectCategory] ?? 0) + 1
+      const target = splitBucket === 'held_out' ? missedCriticalByCategory : relatedMissedCriticalByCategory
+      target[defectCategory] = (target[defectCategory] ?? 0) + 1
     } else if (gtIsAccept && predAction === 'return') {
       outcomeCategory = 'unnecessary_return'
     } else if (predAction === 'needs_owner' || predAction === 'gathering') {
@@ -445,7 +565,8 @@ export async function runBlindReplay(
       cardKey: episode.cardKey,
       productScope: episode.productScope,
       episodeDate: episode.episodeDate,
-      splitBucket: 'held_out',
+      splitBucket,
+      isTeachingCase: false,
       reconstructable: true,
       unreconstructableReason: null,
       groundTruthAction: gt.action,
@@ -461,8 +582,8 @@ export async function runBlindReplay(
   }
 
   const heldOut = cases.filter(c => c.splitBucket === 'held_out' && c.reconstructable && c.outcomeCategory !== 'not_reviewed')
-  const notReviewedCount = cases.filter(c => c.outcomeCategory === 'not_reviewed').length
-  const teachingExcludedCount = cases.filter(c => c.outcomeCategory === 'excluded_teaching').length
+  const notReviewedCount = cases.filter(c => c.splitBucket === 'held_out' && c.outcomeCategory === 'not_reviewed').length
+  const teachingExcludedCount = cases.filter(c => c.splitBucket === 'teaching' && c.outcomeCategory === 'excluded_teaching').length
   const wrongAccepts = heldOut.filter(c => c.outcomeCategory === 'wrong_accept').length
   const unnecessaryReturns = heldOut.filter(c => c.outcomeCategory === 'unnecessary_return').length
   const abstentions = heldOut.filter(c => c.outcomeCategory === 'abstention').length
@@ -470,6 +591,23 @@ export async function runBlindReplay(
   const correctReturns = heldOut.filter(c => c.outcomeCategory === 'correct_return').length
   const missedCriticalDefects = wrongAccepts
   const accuracySupported = heldOut.length >= MIN_ACCURACY_SAMPLE_SIZE
+
+  const relatedCases = cases.filter(c => c.splitBucket === 'related_to_teaching')
+  const relatedEvaluated = relatedCases.filter(c => c.reconstructable && c.outcomeCategory !== 'not_reviewed')
+  const relatedWrongAccepts = relatedEvaluated.filter(c => c.outcomeCategory === 'wrong_accept').length
+  const relatedToTeachingMetrics = {
+    totalCount: relatedCases.length,
+    evaluatedCount: relatedEvaluated.length,
+    notReviewedCount: relatedCases.filter(c => c.outcomeCategory === 'not_reviewed').length,
+    unreconstructableCount: relatedCases.filter(c => !c.reconstructable).length,
+    correctAccepts: relatedEvaluated.filter(c => c.outcomeCategory === 'correct_accept').length,
+    correctReturns: relatedEvaluated.filter(c => c.outcomeCategory === 'correct_return').length,
+    wrongAccepts: relatedWrongAccepts,
+    unnecessaryReturns: relatedEvaluated.filter(c => c.outcomeCategory === 'unnecessary_return').length,
+    abstentions: relatedEvaluated.filter(c => c.outcomeCategory === 'abstention').length,
+    missedCriticalDefects: relatedWrongAccepts,
+    missedCriticalByCategory: relatedMissedCriticalByCategory,
+  }
 
   return {
     generatedAt: (options.now ?? (() => new Date().toISOString()))(),
@@ -495,6 +633,7 @@ export async function runBlindReplay(
       accuracyStatement: accuracySupported
         ? `${correctAccepts + correctReturns}/${heldOut.length} exact decisions (${abstentions} abstentions)`
         : `Sample too small (${heldOut.length} held-out reviewed episodes < ${MIN_ACCURACY_SAMPLE_SIZE}) to claim an accuracy percentage`,
+      relatedToTeachingMetrics,
     },
     unreconstructableCases,
     cases,
@@ -540,6 +679,31 @@ export function formatReplayReportMarkdown(
     lines.push('- None')
   } else {
     for (const c of heldOutRows) {
+      lines.push(`- ${c.cardKey} (${c.episodeDate}) | gt=${c.groundTruthAction ?? 'none'} | pred=${c.predictedVerb ?? 'none'} | ${c.outcomeCategory} | ${c.notes}`)
+    }
+  }
+
+  const relMetrics = m.relatedToTeachingMetrics
+  const relRows = report.cases.filter(c => c.splitBucket === 'related_to_teaching')
+  lines.push('', '## Related to Teaching Examples (separate group, never counted in strict unseen metrics)')
+  if (relMetrics) {
+    lines.push(
+      `- Total related-to-teaching episodes: ${relMetrics.totalCount}`,
+      `- Evaluated by model: ${relMetrics.evaluatedCount}`,
+      `- Not reviewed (model failure / quota): ${relMetrics.notReviewedCount}`,
+      `- Unreconstructable / excluded: ${relMetrics.unreconstructableCount}`,
+      `- Correct accepts: ${relMetrics.correctAccepts}`,
+      `- Correct returns: ${relMetrics.correctReturns}`,
+      `- Wrong accepts: ${relMetrics.wrongAccepts}`,
+      `- Unnecessary returns: ${relMetrics.unnecessaryReturns}`,
+      `- Abstentions (needs_owner / gathering): ${relMetrics.abstentions}`,
+      `- Missed critical defects: ${relMetrics.missedCriticalDefects}`,
+    )
+  }
+  if (relRows.length === 0) {
+    lines.push('- None')
+  } else {
+    for (const c of relRows) {
       lines.push(`- ${c.cardKey} (${c.episodeDate}) | gt=${c.groundTruthAction ?? 'none'} | pred=${c.predictedVerb ?? 'none'} | ${c.outcomeCategory} | ${c.notes}`)
     }
   }

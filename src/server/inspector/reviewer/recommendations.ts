@@ -66,29 +66,44 @@ export async function readLoggedRecommendations(logPath: string): Promise<Logged
 }
 
 /**
- * Re-evaluate a previously computed verdict against fresh comments. Any later
- * comment that conflicts with old proof cancels an accept recommendation.
+ * Re-evaluate a previously computed verdict against fresh comments. Later
+ * owner comments, new faults, or withdrawn claims cancel an accept recommendation
+ * and name both the comment and what in it matters. Same-worker comments that
+ * only narrow a claim are recorded without cancelling by themselves.
  */
 export function applyConflictingComments(
   verdict: InspectorVerdict,
   comments: RawWorkComment[],
   proofTimestampIso: string | null,
   flagged = false,
+  submitterAuthorId?: string | null,
 ): InspectorVerdict {
-  const freshConflicts = detectConflictingComments(comments, proofTimestampIso, flagged)
-  if (freshConflicts.length === 0) return verdict
+  const allFresh = detectConflictingComments(comments, proofTimestampIso, flagged, submitterAuthorId)
+  if (allFresh.length === 0) return verdict
 
   const existingIds = new Set(verdict.conflicting_comments.map(c => c.comment_id))
   const combined = [
     ...verdict.conflicting_comments,
-    ...freshConflicts.filter(c => !existingIds.has(c.comment_id)),
+    ...allFresh.filter(c => !existingIds.has(c.comment_id)),
   ]
-  const first = combined[0]!
+  const cancelling = combined.filter(c => c.cancels_recommendation)
+  if (cancelling.length === 0) {
+    return {
+      ...verdict,
+      conflicting_comments: combined,
+    }
+  }
+
+  const first = cancelling[0]!
   const blockers = [
     `Later conflicting comment ${first.comment_id}: ${first.summary}`,
     ...verdict.recommendation.blockers.filter(b => !b.includes(first.comment_id)),
   ]
-  const question = `Conflicting comment (${first.comment_id}) conflicts with earlier proof: ${first.summary}. Hold or return?`
+  const wasPositive = verdict.recommendation.action === 'accept'
+  const reasonText = wasPositive
+    ? `Cancelled positive proposal due to comment ${first.comment_id}: ${first.summary}`
+    : `Hold due to later comment ${first.comment_id}: ${first.summary}`
+  const question = `Later comment ${first.comment_id} (${first.summary}) conflicts with earlier proof. Hold or return?`
 
   return {
     ...verdict,
@@ -98,13 +113,15 @@ export function applyConflictingComments(
       eligible: false,
       blockers,
       remaining_question: question,
-      intent: `Cancelled prior recommendation due to later conflict (${first.comment_id}).`,
+      intent: reasonText.slice(0, 1000),
       unmet_criterion_ids: verdict.recommendation.unmet_criterion_ids,
     },
     proposed_verb: 'Hold / Needs Owner',
     proposed_next_status: 'Ready for Review (Hold)',
-    short_reason: `Cancelled prior recommendation: ${first.summary}`,
-    exact_consequence: `Dry-run hold: ${verdict.card_key} removed from batch acceptance because later comment ${first.comment_id} conflicts with earlier proof.`,
+    short_reason: reasonText.slice(0, 1000),
+    exact_consequence: wasPositive
+      ? `Dry-run hold: ${verdict.card_key} removed from batch acceptance because later comment ${first.comment_id} (${first.summary}) conflicts with earlier proof.`
+      : `Dry-run hold: ${verdict.card_key} requires owner review due to later comment ${first.comment_id} (${first.summary}).`,
     conflicting_comments: combined,
     exception_record: {
       needed: true,
@@ -131,6 +148,7 @@ export interface BuildQueueAuditInput {
   failedCards?: FailedQueueCardInput[]
   routingExcluded?: Array<{ card_key: string; card_title: string; source_url: string; reason: string }>
   quotaNotReviewed?: Array<{ card_key: string; card_title: string; source_url: string; reason: string }>
+  additionalUnavailableSources?: UnavailableSourceNotice[]
 }
 
 /**
@@ -146,6 +164,8 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
     if (!sourceIndex.has(key)) sourceIndex.set(key, notice)
   }
 
+  for (const src of input.additionalUnavailableSources ?? []) registerSource(src)
+
   for (const verdict of input.verdicts) {
     const meta = input.cardMetaByKey.get(verdict.card_key)
     for (const src of verdict.unavailable_sources) registerSource(src)
@@ -153,6 +173,12 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
     const hasInaccessible = verdict.unavailable_sources.length > 0
       || verdict.findings.some(f => f.state === 'inaccessible')
     const hasStale = verdict.findings.some(f => f.state === 'stale')
+    const backgroundContext = verdict.findings
+      .filter(f => f.state === 'context')
+      .map(f => ({
+        criterion_id: f.criterion_id,
+        reason: f.note || 'read as background, not judged',
+      }))
 
     cards.push({
       card_key: verdict.card_key,
@@ -171,6 +197,9 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       proposed_next_action: verdict.exception_record.proposed_next_action,
       conflicting_comments: verdict.conflicting_comments,
       unavailable_sources: verdict.unavailable_sources,
+      ...(backgroundContext.length > 0 ? { background_context: backgroundContext } : {}),
+      ...(verdict.limits_named_by_reviewer?.length ? { limits_named_by_reviewer: verdict.limits_named_by_reviewer } : {}),
+      ...(verdict.relied_owner_decisions?.length ? { relied_owner_decisions: verdict.relied_owner_decisions } : {}),
     })
   }
 
@@ -267,7 +296,9 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       routing_excluded: cards.filter(c => c.proposed_verb === 'Exclude (Routing)').length,
       read_failed_or_unavailable: cards.filter(c => c.proposed_verb === 'Unavailable').length,
       not_reviewed: cards.filter(c => c.proposed_verb === 'Not Reviewed').length,
-      cancelled_by_conflicting_comment: cards.filter(c => c.conflicting_comments.length > 0).length,
+      cancelled_by_conflicting_comment: cards.filter(c =>
+        c.conflicting_comments.some(cc => cc.cancels_recommendation) && /^cancelled\b/i.test(c.short_reason),
+      ).length,
       quota_not_reviewed: (input.quotaNotReviewed ?? []).length,
     },
     unavailable_sources: [...sourceIndex.values()],
@@ -305,13 +336,51 @@ export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
 
   for (const card of report.cards) {
     const link = [...new Set([card.source_url, ...card.proof_links.map(proof => proof.url)].filter(Boolean))].join(' | ') || 'no-link'
-    const conflictTag = card.conflicting_comments.length
-      ? ` [CONFLICT CANCELLED: ${card.conflicting_comments[0]!.comment_id}]`
+    const cancellingConflict = card.conflicting_comments.find(c => c.cancels_recommendation)
+    const conflictTag = cancellingConflict
+      ? (/^cancelled\b/i.test(card.short_reason)
+          ? ` [CONFLICT CANCELLED: ${cancellingConflict.comment_id}]`
+          : ` [CONFLICT HOLD: ${cancellingConflict.comment_id}]`)
       : ''
     const shortTag = card.awaiting_short ? ' [awaiting short]' : ''
+    const bgTag = card.background_context?.length
+      ? ` [read as background, not judged: ${card.background_context.map(b => b.criterion_id).join(', ')}]`
+      : ''
     lines.push(
-      `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate} | ${card.short_reason}${conflictTag}${shortTag} | ${link}`,
+      `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate} | ${card.short_reason}${conflictTag}${shortTag}${bgTag} | ${link}`,
     )
+  }
+
+  const cardsWithBackground = report.cards.filter(card => card.background_context?.length)
+  if (cardsWithBackground.length > 0) {
+    lines.push('', '## Background Context (read as background, not judged)')
+    for (const card of cardsWithBackground) {
+      for (const item of card.background_context!) {
+        lines.push(`- ${card.card_key} (${item.criterion_id}): read as background, not judged — ${item.reason}`)
+      }
+    }
+  }
+
+  const cardsWithLimits = report.cards.filter(card => card.limits_named_by_reviewer?.length)
+  if (cardsWithLimits.length > 0) {
+    lines.push('', '## Limits named by the reviewer')
+    for (const card of cardsWithLimits) {
+      for (const item of card.limits_named_by_reviewer!) {
+        for (const sentence of item.sentences) {
+          lines.push(`- ${card.card_key} (${item.criterion_id}): ${sentence}`)
+        }
+      }
+    }
+  }
+
+  const cardsWithDecisions = report.cards.filter(card => card.relied_owner_decisions?.length)
+  if (cardsWithDecisions.length > 0) {
+    lines.push('', '## Relied Owner Decisions')
+    for (const card of cardsWithDecisions) {
+      for (const item of card.relied_owner_decisions!) {
+        lines.push(`- ${card.card_key} (${item.criterion_id}): relies on the recorded owner decision ${item.number} of ${item.date}`)
+      }
+    }
   }
 
   lines.push('', '## Exceptions')

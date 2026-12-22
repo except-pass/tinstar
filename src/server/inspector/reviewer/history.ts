@@ -8,20 +8,25 @@ import type {
   RawStatusChange,
   RawWorkCardRecord,
   RawWorkComment,
+  RecordedOwnerDecision,
   ReviewEpisode,
 } from './types'
 
 const OWNER_RECEIPT_RE = /^(Accept Review|Accept Final|Reject Review)\s+via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
 const SUBMIT_REVIEW_RE = /^Submit for Review\s+via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
-const ANSWER_DECISION_RE = /^Answer Decision\s*(?:\([^)]+\))?\s*via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
+const ANSWER_DECISION_RE = /^Answer Decision\s*(?:\((?<decisionId>[^)]+)\))?\s*via Tin Star\s*\((?<actor>[^)]+)\)(?:\r?\n(?<rest>[\s\S]*))?$/i
 const URL_RE = /https?:\/\/[^\s)>"']+/g
 
-const CONFLICT_PATTERNS: Array<{ re: RegExp; label: string }> = [
+const ALWAYS_CANCEL_CONFLICT_PATTERNS: Array<{ re: RegExp; label: string }> = [
   { re: /\bblocker\b/i, label: 'blocker' },
   { re: /\bprod(?:uction)?\s+hold\b|\bdo\s+not\s+(?:release|deploy|merge|ship)\b/i, label: 'production hold' },
-  { re: /\bfailed\s+in\s+prod|\bregression\b|\breverted?\b/i, label: 'regression or failure' },
-  { re: /\bcorrection\s+to\b|\bnot\s+merged\b|\bcancelled\b/i, label: 'later correction' },
-  { re: /\bnot\s+verified\b|\bfailed\s+site\s+lookup\b|\bwould\s+remove\s+every\b/i, label: 'critical defect or missing check' },
+  { re: /\bfailed\s+in\s+prod|\bregression\b|\breverted?\b|\bfailed\s+site\s+lookup\b|\bwould\s+remove\s+every\b|\bnew\s+(?:fault|bug|failure|defect)\b|\bbroken\b|\bdid\s+not\s+pass\b|\bfails\s+(?:in|on|to|check|test)\b/i, label: 'new fault or regression' },
+  { re: /\bnot\s+merged\b|\bcancelled\b|\bwithdrawn?\b|\bretract(?:ed|ing)?\b|\bdo\s+not\s+accept\b|\bclaim\s+(?:is\s+)?(?:invalid|false|wrong)\b|\bno\s+longer\s+(?:valid|passing|working)\b/i, label: 'withdrawn claim' },
+]
+
+const NARROWING_OR_CORRECTION_PATTERNS: Array<{ re: RegExp; label: string }> = [
+  { re: /\bcorrection(?:\s+to)?\b|\bclarif(?:y|ication)\b|\bonly\s+tested\b|\bwhat\s+was\s+tested\b|\bdid\s+not\s+test\b|\blimited\s+to\b|\bnarrows?\b/i, label: 'scope correction' },
+  { re: /\bnot\s+verified\b/i, label: 'unverified aspect' },
 ]
 
 function fieldLines(body: string | undefined): { reason: string | null; evidence: string | null } {
@@ -174,19 +179,78 @@ export function detectScopeMarkers(comments: RawWorkComment[], description: stri
   }
 }
 
+function isOwnerAuthoredComment(body: string): boolean {
+  const receipt = body.match(OWNER_RECEIPT_RE)
+  if (receipt && classifyOwnerSource(receipt[2]!, body) === 'owner-chatgpt') return true
+  return /^Owner(?:\s+words)?:/im.test(body)
+}
+
 /**
- * Scan comments strictly newer than `proofTimestampMs` for later blockers, holds,
- * regressions, or corrections that conflict with earlier DEV/CI proof.
+ * Extract recorded owner decisions (`Answer Decision (Dn) via Tin Star (...)`)
+ * that pass `classifyOwnerSource`, leaving other owner-signed text unclear.
+ */
+export function extractRecordedOwnerDecisions(
+  comments: RawWorkComment[],
+  cardUrl?: string | null,
+): RecordedOwnerDecision[] {
+  const byNumber = new Map<string, RecordedOwnerDecision>()
+  let fallbackIndex = 0
+  for (const comment of comments) {
+    const body = comment.body?.trim()
+    if (!body) continue
+    const match = ANSWER_DECISION_RE.exec(body)
+    if (!match) continue
+    const actor = match.groups?.actor ?? ''
+    if (classifyOwnerSource(actor, body) !== 'owner-chatgpt') continue
+    fallbackIndex++
+    const number = match.groups?.decisionId?.trim() || `D${fallbackIndex}`
+    const rest = match.groups?.rest ?? ''
+    const optionMatch = rest.match(/^(?:Chosen option|Option|Choice|Decision):\s*(.+)$/im)
+    const ownerWordsMatch = rest.match(/^Owner words:\s*(.+)$/im)
+    const commentLink = cardUrl?.trim()
+      ? `${cardUrl.trim().replace(/[?#].*$/, '')}?focusedCommentId=${encodeURIComponent(comment.id)}`
+      : null
+    const entry: RecordedOwnerDecision = {
+      number,
+      date: comment.created_at,
+      chosen_option: optionMatch?.[1]?.trim() ?? null,
+      owner_words: ownerWordsMatch?.[1]?.trim() ?? rest.trim(),
+      comment_id: comment.id,
+      ...(commentLink ? { comment_link: commentLink } : {}),
+    }
+    const key = number.toUpperCase()
+    const prev = byNumber.get(key)
+    const prevMs = prev ? Date.parse(prev.date) : NaN
+    const curMs = Date.parse(entry.date)
+    if (!prev || !(Number.isFinite(prevMs) && Number.isFinite(curMs) && prevMs > curMs)) {
+      byNumber.set(key, entry)
+    }
+  }
+  return [...byNumber.values()]
+}
+
+/**
+ * Scan comments strictly newer than `proofTimestampIso` for later blockers, holds,
+ * regressions, withdrawn claims, owner comments, or same-worker narrowing notes.
+ * Same-worker comments that only correct/narrow what was tested are surfaced with
+ * `cancels_recommendation: false` so they are shown to the model without
+ * cancelling by themselves.
  */
 export function detectConflictingComments(
   comments: RawWorkComment[],
   proofTimestampIso: string | null,
   flagged = false,
+  submitterAuthorId?: string | null,
 ): ConflictingCommentFinding[] {
   const proofMs = proofTimestampIso ? Date.parse(proofTimestampIso) : -Infinity
   const findings: ConflictingCommentFinding[] = []
 
   const sorted = [...comments].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+  const latestSubmission = [...sorted]
+    .reverse()
+    .find(c => SUBMIT_REVIEW_RE.test((c.body ?? '').trim()))
+  const effectiveSubmitterAuthorId = submitterAuthorId ?? latestSubmission?.author_id ?? null
+
   for (const comment of sorted) {
     const body = (comment.body ?? '').trim()
     if (!body) continue
@@ -198,19 +262,33 @@ export function detectConflictingComments(
     if (/^(Accept Review|Accept Final)\s+via Tin Star/i.test(body)) continue
     if (/^Submit for Review\s+via Tin Star/i.test(body)) continue
 
-    const matched = CONFLICT_PATTERNS.find(pattern => pattern.re.test(body))
-    if (!matched) continue
+    const alwaysMatch = ALWAYS_CANCEL_CONFLICT_PATTERNS.find(pattern => pattern.re.test(body))
+    const narrowingMatch = NARROWING_OR_CORRECTION_PATTERNS.find(pattern => pattern.re.test(body))
+    const decision = body.match(ANSWER_DECISION_RE)
+    const recordedDecision = decision && classifyOwnerSource(decision.groups?.actor ?? '', body) === 'owner-chatgpt'
+    const ownerAuthored = recordedDecision || isOwnerAuthoredComment(body)
 
-    const firstLine = body.split('\n')[0]?.trim() ?? matched.label
+    if (!alwaysMatch && !narrowingMatch && !(ownerAuthored && /\b(?:hold|reject|wait|question|concern|issue|stop)\b/i.test(body))) {
+      continue
+    }
+
+    const explicitHold = /\b(?:hold|reject|wait|stop)\b/i.test(body)
+    const differentWorker = Boolean(effectiveSubmitterAuthorId && comment.author_id && comment.author_id !== effectiveSubmitterAuthorId)
+    const cancelsRecommendation = Boolean(alwaysMatch)
+      || (recordedDecision ? explicitHold : ownerAuthored || differentWorker)
+    const label = alwaysMatch?.label
+      ?? (ownerAuthored ? 'owner comment' : narrowingMatch?.label ?? 'later note')
+    const firstLine = body.split('\n')[0]?.trim() ?? label
+
     findings.push({
       comment_id: comment.id,
       created_at: comment.created_at,
-      summary: `${matched.label}: ${firstLine.slice(0, 220)}`,
-      cancels_recommendation: true,
+      summary: `${label}: ${firstLine.slice(0, 220)}`,
+      cancels_recommendation: cancelsRecommendation,
     })
   }
 
-  if (flagged && findings.length === 0) {
+  if (flagged && !findings.some(f => f.cancels_recommendation)) {
     findings.push({
       comment_id: 'card-flag',
       created_at: new Date().toISOString(),
@@ -229,6 +307,26 @@ function parsePlanCriteriaFromContract(record: RawWorkCardRecord): PlanCriterion
   if (!Array.isArray(criteria)) return []
   return criteria
     .filter((item): item is PlanCriterion => !!item && typeof item === 'object' && typeof (item as PlanCriterion).criterion_id === 'string')
+}
+
+function isContractNewerThanDecision(record: RawWorkCardRecord, decisionMs: number): boolean {
+  const contract = record.implementation_contract
+  if (!contract || !Number.isFinite(decisionMs)) return false
+  const candidateTimestamps: Array<string | null | undefined> = [
+    contract.created_at,
+    contract.approved_at,
+    contract.updated_at,
+    contract.manifest?.created_at,
+    contract.manifest?.approved_at,
+    contract.manifest?.updated_at,
+    ...Object.values(contract.criterion_changed_at ?? {}),
+  ]
+  for (const ts of candidateTimestamps) {
+    if (!ts) continue
+    const parsed = Date.parse(ts)
+    if (Number.isFinite(parsed) && parsed > decisionMs) return true
+  }
+  return false
 }
 
 export function normalizeCommentsChronological(comments: RawWorkComment[] | undefined): RawWorkComment[] {
@@ -289,6 +387,7 @@ export function reconstructReviewEpisodes(
   const isTeachingCase = options.teachingKeys?.has(cardKey) ?? false
   const syntheticCheck = isSyntheticOrFixture(record)
   const comments = normalizeCommentsChronological(record.comments)
+  const contractIncomplete = record.implementation_contract?.next_offset != null
   const contractText = record.implementation_contract?.chunks?.map(c => c.text).join('') ?? null
   const verificationPlan = parsePlanCriteriaFromContract(record)
   const labels = Array.isArray(record.card.labels) ? record.card.labels : []
@@ -315,6 +414,7 @@ export function reconstructReviewEpisodes(
         labels,
         description: record.card.description ?? '',
         contractText,
+        contractIncomplete,
         verificationPlan,
         priorComments: [],
         linkedUrls: [],
@@ -366,7 +466,7 @@ export function reconstructReviewEpisodes(
       const body = comment.body ?? ''
       const match = body.match(ANSWER_DECISION_RE)
       if (!match) continue
-      const actor = match[1]!.trim()
+      const actor = (match.groups?.actor ?? '').trim()
       if (classifyOwnerSource(actor, body) !== 'owner-chatgpt') continue
       const ownerWords = body.match(/^Owner words:\s*(.+)$/m)?.[1]?.trim() ?? ''
       if (!ownerWords) continue
@@ -430,7 +530,10 @@ export function reconstructReviewEpisodes(
       unreconstructableReason = 'No pre-decision submission, contract, or description available as of decision time'
     }
 
-    const asOfTexts = [record.card.description, contractText, ...priorComments.map(c => c.body)]
+    const contractAllowed = !isContractNewerThanDecision(record, decisionMs)
+    const episodeContractText = contractAllowed ? contractText : null
+    const episodeVerificationPlan = contractAllowed ? verificationPlan : []
+    const asOfTexts = [record.card.description, episodeContractText, ...priorComments.map(c => c.body)]
     const markers = detectScopeMarkers(priorComments, record.card.description, false)
 
     episodes.push({
@@ -440,7 +543,10 @@ export function reconstructReviewEpisodes(
       cardTitle,
       sourceUrl,
       productScope,
-      relatedKeys: extractRelatedKeys(cardKey, asOfTexts, allowedProjects),
+      relatedKeys: extractRelatedKeys(cardKey, [
+        ...asOfTexts,
+        ...(record.card.links ?? []).map(l => l.target_key),
+      ], allowedProjects),
       episodeDate: event.comment.created_at.slice(0, 10),
       reconstructable,
       unreconstructableReason,
@@ -453,11 +559,12 @@ export function reconstructReviewEpisodes(
         productScope,
         labels,
         description: record.card.description ?? '',
-        contractText,
-        verificationPlan,
+        contractText: episodeContractText,
+        contractIncomplete: contractAllowed && contractIncomplete,
+        verificationPlan: episodeVerificationPlan,
         priorComments,
         linkedUrls: extractUrls(asOfTexts),
-        buildRevision: record.implementation_contract?.manifest?.revision_id ?? null,
+        buildRevision: contractAllowed ? (record.implementation_contract?.manifest?.revision_id ?? null) : null,
         submittedAt: submission?.comment.created_at ?? null,
         submittedBy: submission?.match?.[1]?.trim() ?? null,
         submissionReason: subFields.reason,
@@ -501,7 +608,10 @@ export function reconstructReviewEpisodes(
         cardTitle,
         sourceUrl,
         productScope,
-        relatedKeys: extractRelatedKeys(cardKey, asOfTexts, allowedProjects),
+        relatedKeys: extractRelatedKeys(cardKey, [
+          ...asOfTexts,
+          ...(record.card.links ?? []).map(l => l.target_key),
+        ], allowedProjects),
         episodeDate: (submission?.comment.created_at ?? record.card.last_edited_time ?? new Date().toISOString()).slice(0, 10),
         reconstructable: !(record.more_comments && windowComments.length === 0),
         unreconstructableReason: record.more_comments && windowComments.length === 0
@@ -517,6 +627,7 @@ export function reconstructReviewEpisodes(
           labels,
           description: record.card.description ?? '',
           contractText,
+          contractIncomplete,
           verificationPlan,
           priorComments: windowComments,
           linkedUrls: extractUrls(asOfTexts),
@@ -580,8 +691,8 @@ export function inventoryOwnerSources(records: RawWorkCardRecord[]): OwnerSource
         continue
       }
       const decision = body.match(ANSWER_DECISION_RE)
-      if (decision && classifyOwnerSource(decision[1]!, body) === 'owner-chatgpt') {
-        const fields = fieldLines(decision[2])
+      if (decision && classifyOwnerSource(decision.groups?.actor ?? '', body) === 'owner-chatgpt') {
+        const fields = fieldLines(decision.groups?.rest)
         items.push({
           cardKey,
           commentId: comment.id,

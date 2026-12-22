@@ -19,7 +19,7 @@ import { record } from './values'
 import {
   checkJiraTransition, decisionHeadingPattern, normalizedDecisionLines, decisionTrailingBlankLines, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
   hasLeadingDecisionFormatChars, isOwnerReviewActor, leadingDecisionFormatChars, jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
-  jiraWorkIdentity, JiraWorkInputError, ownerOnlyAcceptRefusal, readJiraDecisions,
+  jiraWorkIdentity, JiraWorkInputError, ownerOnlyAcceptRefusal, planDecisionOpenMarkerRepair, readJiraDecisions, verifyDecisionOpenMarkerRepair,
   type AnswerDecisionToolInput, type JiraAttach, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
   type ReturnToMateInput,
 } from './jiraWorkRules'
@@ -32,6 +32,7 @@ import { parseWaitCondition, sameWaitComparison, type JiraEventWait } from './wa
 import { followOnActor, followOnHistoryType, followOnProperty, followOnReceipt, type FollowOnQueueResult, type FollowOnReceipt, type JiraPrerequisite } from './jiraFollowOn'
 
 const createProperty = 'tinstar.work.create'
+const jiraCommentMaxChars = 32_767
 const workCardProperties = [jiraPropertyKey(FIRST_MATE_TASKS), jiraPropertyKey('Delegated To'), jiraPropertyKey('Last touched by')] as const
 const readWorkCardProperty = (raw: Record<string, any>, name: string, fallback: string | null) => {
   const stored = raw.properties?.[jiraPropertyKey(name)]
@@ -1736,12 +1737,14 @@ export class JiraWork extends JiraClient {
       const auditRejected = error instanceof JiraAuditRejected &&
         !(tend && error.cause instanceof JiraWriteError && error.cause.status === 429)
       const unconfirmed = (pending || staged) && !rejected
+      const repairOp = verb.startsWith('repair-open-marker:')
       const result = {
         outcome: unconfirmed || staged ? 'partially-saved' as const : 'not-saved' as const,
         code: (error instanceof JiraWorkInputError && !pending) || (tend && (rejected || auditRejected)) ? 'invalid-work' as const
           : unconfirmed ? 'unconfirmed' as const : 'jira-unavailable' as const,
         operation_id: input.operation_id, ...(!rejected && cardId ? { card_id: cardId } : {}),
-        message: staged ? `Blocker and next check-in may have been saved. Check Jira. ${this.message(error)}`
+        message: staged && !pending
+          ? `${repairOp ? 'Backup comment may have been saved; Decision Questions was not changed.' : 'Blocker and next check-in may have been saved.'} Check Jira. ${this.message(error)}`
           : unconfirmed ? `Unconfirmed. Check Jira. ${this.message(error)}` : this.message(error),
       }
       if (rejected || error instanceof JiraCreateContradiction || auditRejected) {
@@ -2172,9 +2175,218 @@ export class JiraWork extends JiraClient {
     return { ...edit, card: this.view(current) }
   }
 
+  private insertDecisionMarkerInAdf(doc: unknown, insertOffset: number, marker: string) {
+    const visit = (node: unknown, start: number): { node: unknown; inserted: boolean } => {
+      if (!node || typeof node !== 'object' || Array.isArray(node)) return { node, inserted: false }
+      const obj = node as Record<string, unknown>
+      const type = String(obj.type ?? '')
+      if (type === 'text') {
+        if (typeof obj.text !== 'string') return { node, inserted: false }
+        const end = start + obj.text.length
+        if (insertOffset < start || insertOffset >= end) return { node, inserted: false }
+        if (Array.isArray(obj.marks) && obj.marks.some(mark => record(mark).type === 'link')) {
+          throw new JiraWorkInputError('Cannot repair a Decision header inside a hyperlink')
+        }
+        const local = insertOffset - start
+        return { node: { ...obj, text: obj.text.slice(0, local) + marker + obj.text.slice(local) }, inserted: true }
+      }
+      if (!Array.isArray(obj.content)) return { node, inserted: false }
+      const content = obj.content as unknown[]
+      const only = record(content[0])
+      const autoLink = only.type === 'text' && typeof only.text === 'string' && /^https?:\/\/\S+$/i.test(only.text) &&
+        Array.isArray(only.marks) && only.marks.some(mark => record(mark).type === 'link' && record(record(mark).attrs).href === only.text)
+      const indent = type === 'paragraph' && content.length === 1 && (only.type === 'inlineCard' || autoLink)
+      const inline = ['paragraph', 'heading', 'codeBlock'].includes(type)
+      const separator = inline ? 0 : 1
+      let offset = start + (indent ? 4 : 0)
+      let inserted = false
+      const updated = content.map(child => {
+        const len = decisionText(child).length
+        let nextChild = child
+        if (!inserted && insertOffset >= offset && insertOffset < offset + len) {
+          const res = visit(child, offset)
+          nextChild = res.node
+          inserted = res.inserted
+        }
+        offset += len + separator
+        return nextChild
+      })
+      return inserted ? { node: { ...obj, content: updated }, inserted: true } : { node, inserted: false }
+    }
+    const result = visit(doc, 0)
+    if (!result.inserted) {
+      throw new JiraWorkInputError('Could not safely locate the plain text header for the missing [Open] marker')
+    }
+    return result.node
+  }
+
+  private verifyAdfSingleMarkerInsertion(oldDoc: unknown, newDoc: unknown, marker = ' [Open]') {
+    let diffs = 0
+    const walk = (a: unknown, b: unknown) => {
+      if (a === b) return
+      if (Array.isArray(a) || Array.isArray(b)) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+          throw new JiraWorkInputError('Repaired Jira Decision document structure differs from original')
+        }
+        for (let i = 0; i < a.length; i++) walk(a[i], b[i])
+        return
+      }
+      if (!a || !b || typeof a !== 'object' || typeof b !== 'object') {
+        throw new JiraWorkInputError('Repaired Jira Decision document value differs from original')
+      }
+      const objA = a as Record<string, unknown>, objB = b as Record<string, unknown>
+      const keysA = Object.keys(objA), keysB = Object.keys(objB)
+      if (!isDeepStrictEqual(keysA, keysB)) {
+        throw new JiraWorkInputError('Repaired Jira Decision document keys differ from original')
+      }
+      if (objA.type === 'text' && objB.type === 'text' && typeof objA.text === 'string' && typeof objB.text === 'string') {
+        for (const key of keysA) {
+          if (key !== 'text' && !isDeepStrictEqual(objA[key], objB[key])) {
+            throw new JiraWorkInputError('Repaired Jira Decision text formatting differs from original')
+          }
+        }
+        if (objA.text !== objB.text) {
+          diffs++
+          if (diffs > 1 || objB.text.length !== objA.text.length + marker.length) {
+            throw new JiraWorkInputError('Repaired Jira Decision document modified more than one text piece')
+          }
+          let matches = false
+          for (let idx = objB.text.indexOf(marker); idx !== -1; idx = objB.text.indexOf(marker, idx + 1)) {
+            if (objB.text.slice(0, idx) + objB.text.slice(idx + marker.length) === objA.text) {
+              matches = true
+              break
+            }
+          }
+          if (!matches) throw new JiraWorkInputError('Repaired Jira Decision text piece differs outside the inserted marker')
+        }
+        return
+      }
+      for (const key of keysA) walk(objA[key], objB[key])
+    }
+    walk(oldDoc, newDoc)
+    if (diffs !== 1) throw new JiraWorkInputError('Repaired Jira Decision document did not modify exactly one text piece')
+  }
+
+  private async repairOpenMarker(id: string, input: JiraEdit, actor: string, attempt: Attempt) {
+    const repairId = input.repair_open_marker!
+    const checkBackupComment = async (expectedHash: string) => {
+      const accountId = await this.serviceAccountId()
+      const first = await this.notes(id)
+      let current = first
+      let offset = 0
+      for (;;) {
+        if (current.comments.some(comment =>
+          comment.author_id === accountId && comment.body !== undefined && digest(comment.body) === expectedHash)) {
+          return
+        }
+        offset += current.comments.length
+        if (offset >= first.total) break
+        current = await this.notes(id, offset)
+        if (current.total !== first.total) throw new Error('Jira comments changed during readback')
+      }
+      throw new JiraWorkUnconfirmed('Jira did not confirm the backup comment')
+    }
+
+    if (attempt.dispatched) {
+      const [expectedFieldHash, backupCommentHash] = (attempt.destination ?? '').split(':')
+      if (!expectedFieldHash || !backupCommentHash) {
+        throw new JiraWorkUnconfirmed('Jira repair receipt is incomplete')
+      }
+      await checkBackupComment(backupCommentHash)
+      const current = await this.read(id)
+      if (digest(current.decisions) !== expectedFieldHash) {
+        throw new JiraWorkUnconfirmed('Jira did not confirm the repaired Decision Questions field')
+      }
+      readJiraDecisions(current.decisions)
+      return attempt.confirm(current)
+    }
+
+    const current = await this.read(id)
+    if (current.decisionDocument != null && typeof current.decisionDocument !== 'string' &&
+      (typeof current.decisionDocument !== 'object' || current.decisionDocument.type !== 'doc' ||
+        !Array.isArray(current.decisionDocument.content))) {
+      throw new JiraWorkInputError('Incomplete Jira Decision Questions')
+    }
+    const oldText = current.decisions
+    const plan = planDecisionOpenMarkerRepair(oldText, repairId)
+    const repairedDocument = typeof current.decisionDocument === 'string'
+      ? plan.repairedText
+      : this.insertDecisionMarkerInAdf(current.decisionDocument, plan.insertOffset, ' [Open]')
+    const expectedText = decisionText(repairedDocument)
+    const expectedParsed = verifyDecisionOpenMarkerRepair(oldText, expectedText, repairId, plan.insertOffset)
+    if (typeof current.decisionDocument !== 'string') {
+      this.verifyAdfSingleMarkerInsertion(current.decisionDocument, repairedDocument)
+    }
+
+    const backupComment = `Decision Questions backup before repairing [Open] marker on ${repairId} via Tin Star (${actor})\nOperation: ${input.operation_id}\n\n${oldText}`
+    if (backupComment.length > jiraCommentMaxChars) {
+      throw new JiraWorkInputError('Decision Questions text is too long to back up in one Jira comment; nothing was changed')
+    }
+
+    let postedCommentId: string | undefined
+    let baseline: { ids: unknown[]; time: number } | undefined
+    if (!attempt.staged) {
+      baseline = await this.commentBaseline(id)
+      const body = jiraText(backupComment)
+      await this.checkProject(id)
+      await attempt.stage(async () => {
+        const posted = await this.request(`issue/${id}/comment`, 'POST', { body })
+        if (nativeId(posted?.id)) postedCommentId = posted.id
+      })
+    }
+    if (postedCommentId || baseline) {
+      await this.checkComment(id, backupComment, postedCommentId ?? baseline)
+    } else {
+      try {
+        await this.checkComment(id, backupComment)
+      } catch (error) {
+        if (!(error instanceof JiraWorkUnconfirmed)) throw error
+        const retryBaseline = await this.commentBaseline(id)
+        const body = jiraText(backupComment)
+        await this.checkProject(id)
+        const posted = await this.request(`issue/${id}/comment`, 'POST', { body })
+        await this.checkComment(id, backupComment, nativeId(posted?.id) ? posted.id : retryBaseline)
+      }
+    }
+
+    const latest = await this.read(id)
+    if (latest.decisions !== oldText || !isDeepStrictEqual(latest.decisionDocument, current.decisionDocument)) {
+      throw new JiraWorkInputError('Decision Questions changed between reading and writing; nothing was changed in the field')
+    }
+
+    const expectedFieldHash = digest(expectedText)
+    const backupCommentHash = digest(backupComment)
+    await attempt.dispatch(`${expectedFieldHash}:${backupCommentHash}`)
+    await this.request(`issue/${id}`, 'PUT', { fields: { [this.config.fields.decisions]: repairedDocument } })
+    const saved = await this.read(id)
+    if (saved.decisions !== expectedText) {
+      throw new JiraWorkUnconfirmed('Jira did not confirm the repaired Decision Questions field')
+    }
+    if (!isDeepStrictEqual(readJiraDecisions(saved.decisions), expectedParsed)) {
+      throw new JiraWorkUnconfirmed('Jira readback of repaired Decision Questions did not match expected entries')
+    }
+    return attempt.confirm(saved)
+  }
+
   edit(input: JiraEdit, actor: string, beforeWrite?: BeforeWrite, mate = false) {
-    return this.mutate(mate ? `mate-edit:${digest(JSON.stringify(input))}` : 'edit', input, actor, async attempt => {
+    if (input.repair_open_marker !== undefined && (mate ||
+      [input.name, input.owner, input.assignee, input.description, input.blocker, input.add_questions, input.answers, input.next_check_in, input.note].some(value => value !== undefined))) {
+      return Promise.resolve({
+        outcome: 'not-saved' as const,
+        code: 'invalid-work' as const,
+        operation_id: input.operation_id,
+        card_id: input.card_id,
+        message: 'repair_open_marker cannot be combined with other edits',
+      })
+    }
+    const verb = input.repair_open_marker !== undefined
+      ? `repair-open-marker:${digest(JSON.stringify({ card_id: input.card_id, repair_open_marker: input.repair_open_marker }))}`
+      : mate ? `mate-edit:${digest(JSON.stringify(input))}` : 'edit'
+    return this.mutate(verb, input, actor, async attempt => {
       const id = this.id(input.card_id)
+      if (input.repair_open_marker !== undefined) {
+        return this.repairOpenMarker(id, input, actor, attempt)
+      }
       const note = input.note ? `${input.note}\n\nRecorded via Tin Star (${actor})` : undefined
       if (!note && [input.name, input.owner, input.assignee, input.description, input.blocker, input.add_questions, input.answers, input.next_check_in].every(value => value === undefined)) {
         throw new JiraWorkInputError('Supply a ticket edit or comment')

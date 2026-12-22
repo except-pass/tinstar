@@ -2,6 +2,9 @@ import { z } from 'zod'
 import {
   evidenceItemSchema,
   evidenceRequestSchema,
+  findingBasisSchema,
+  findingStates,
+  findingWaiverSchema,
   planCriterionSchema,
   reviewFindingSchema,
   reviewPacketSchema,
@@ -34,6 +37,15 @@ export interface RawStatusChange {
   to: string | null
 }
 
+export interface RawCardLink {
+  id?: string
+  type_id?: string
+  type?: string
+  label?: string
+  direction?: string
+  target_key?: string
+}
+
 export interface RawWorkCardRecord {
   outcome?: string
   card: {
@@ -50,6 +62,7 @@ export interface RawWorkCardRecord {
     last_edited_time?: string
     flagged?: boolean
     waiting_for?: string | null
+    links?: RawCardLink[]
     source?: {
       provider?: string
       displayKey?: string
@@ -62,10 +75,23 @@ export interface RawWorkCardRecord {
   more_comments?: boolean
   changelog?: RawStatusChange[]
   implementation_contract?: {
+    next_offset?: number | null
     outcome?: string
     chunks?: Array<{ index?: number; text: string }>
     verification_plan?: unknown
-    manifest?: { version?: string; hash?: string; revision_id?: string }
+    created_at?: string
+    approved_at?: string
+    updated_at?: string
+    criterion_changed_at?: Record<string, string | null>
+    manifest?: {
+      version?: string
+      hash?: string
+      revision_id?: string
+      previous_hash?: string | null
+      created_at?: string
+      approved_at?: string
+      updated_at?: string
+    }
   }
   pull_requests?: Array<{ url: string; status?: string; head?: string }>
   warnings?: string[]
@@ -106,6 +132,7 @@ export interface EpisodeAsOfInput {
   productScope: string
   labels: string[]
   description: string
+  contractIncomplete?: boolean
   contractText: string | null
   verificationPlan: PlanCriterion[]
   priorComments: RawWorkComment[]
@@ -205,8 +232,41 @@ export const falsifyingCheckResultSchema = z.enum([
   'stale',
   'waived',
   'owner_reserved',
+  'background_context',
 ])
 export type FalsifyingCheckResult = z.infer<typeof falsifyingCheckResultSchema>
+
+export const inspectorFindingStateSchema = z.enum([...findingStates, 'context'])
+export type InspectorFindingState = z.infer<typeof inspectorFindingStateSchema>
+
+export const inspectorFindingSchema = z.object({
+  criterion_id: z.string().trim().min(1).max(256),
+  state: inspectorFindingStateSchema,
+  basis: findingBasisSchema,
+  verifier: z.string().trim().min(1).max(256).nullable(),
+  checked_at: z.string().datetime({ offset: true }).nullable(),
+  evidence_ids: z.array(z.string().trim().min(1).max(256)),
+  note: z.string().max(12000),
+  remaining_gap: z.string().trim().min(1).max(1000).nullable().optional(),
+  owner_decision_ref: z.string().trim().min(1).max(128).nullable().optional(),
+  waiver: findingWaiverSchema.nullable().optional(),
+}).passthrough().superRefine((value, ctx) => {
+  if (value.state === 'waived' && !value.waiver) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['waiver'],
+      message: 'Waived findings must include waiver source and scope',
+    })
+  }
+  if (value.state !== 'waived' && value.waiver) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['waiver'],
+      message: 'Waiver details are allowed only when finding state is waived',
+    })
+  }
+})
+export type InspectorFinding = z.infer<typeof inspectorFindingSchema>
 
 export const falsifyingCheckSchema = z.object({
   criterion_id: z.string().trim().min(1).max(128),
@@ -270,8 +330,17 @@ export const inspectorVerdictSchema = z.object({
   exact_consequence: z.string().trim().min(1).max(1000),
   proof_links: z.array(proofLinkSchema),
   falsifying_tests: z.array(falsifyingCheckSchema),
-  findings: z.array(reviewFindingSchema),
+  findings: z.array(inspectorFindingSchema),
   omitted_criteria_caught: z.array(z.string().trim().min(1).max(500)).default([]),
+  limits_named_by_reviewer: z.array(z.object({
+    criterion_id: z.string().trim().min(1).max(256),
+    sentences: z.array(z.string().trim().min(1).max(2000)).min(1),
+  })).default([]).optional(),
+  relied_owner_decisions: z.array(z.object({
+    criterion_id: z.string().trim().min(1).max(256),
+    number: z.string().trim().min(1).max(64),
+    date: z.string().trim().min(1).max(128),
+  })).default([]).optional(),
   conflicting_comments: z.array(conflictingCommentSchema).default([]),
   unavailable_sources: z.array(unavailableSourceSchema).default([]),
   effort_saved_estimate: z.string().trim().min(1).max(256),
@@ -293,8 +362,54 @@ export const inspectorVerdictSchema = z.object({
 })
 export type InspectorVerdict = z.infer<typeof inspectorVerdictSchema>
 
+export interface OpenedImageAttachment {
+  attachmentId: string
+  number: number
+  filename: string
+  createdAt: string | null
+  mimeType: string
+  bytes: number
+  path: string
+  evidenceId: string
+}
+
+export interface OpenedTextAttachment {
+  attachmentId: string
+  number: number
+  filename: string
+  createdAt: string | null
+  author: string | null
+  bytes: number
+  totalChars: number
+  shownChars: number
+  truncatedNotice: string | null
+  content: string
+  evidenceId: string
+}
+
+export interface RecordedOwnerDecision {
+  number: string
+  date: string
+  chosen_option: string | null
+  owner_words: string
+  comment_id: string
+  comment_link?: string
+}
+
 export interface ReviewerPacketContext {
   packet: ReviewPacket
+  cardId?: string | null
+  cardUrl?: string | null
+  cardLinks?: RawCardLink[]
+  cardDescription?: string | null
+  contractIncomplete?: boolean
+  contractText?: string | null
+  attachedImages?: OpenedImageAttachment[]
+  attachedTextFiles?: OpenedTextAttachment[]
+  videoRecordingCount?: number
+  pictureSelectionSummary?: string | null
+  unopenedLinkedCards?: string[]
+  submitterAuthorId?: string | null
   flagged?: boolean
   submittedAt?: string | null
   recentComments?: RawWorkComment[]
@@ -310,6 +425,7 @@ export interface ReviewerPacketContext {
     browserAllowedToday: boolean
     externalCheckerAvailable: boolean
     labQueueAvailable: boolean
+    attachmentsServerAvailable?: boolean
   }
 }
 
@@ -318,7 +434,7 @@ export interface BlindReplayCaseResult {
   cardKey: string
   productScope: string
   episodeDate: string
-  splitBucket: 'teaching' | 'held_out'
+  splitBucket: 'teaching' | 'related_to_teaching' | 'held_out'
   isTeachingCase?: boolean
   reconstructable: boolean
   unreconstructableReason: string | null
@@ -340,6 +456,20 @@ export interface BlindReplayCaseResult {
   notes: string
 }
 
+export interface RelatedToTeachingMetrics {
+  totalCount: number
+  evaluatedCount: number
+  notReviewedCount: number
+  unreconstructableCount: number
+  correctAccepts: number
+  correctReturns: number
+  wrongAccepts: number
+  unnecessaryReturns: number
+  abstentions: number
+  missedCriticalDefects: number
+  missedCriticalByCategory: Record<string, number>
+}
+
 export interface BlindReplayMetrics {
   totalEpisodes: number
   teachingExcludedCount: number
@@ -355,6 +485,7 @@ export interface BlindReplayMetrics {
   missedCriticalByCategory: Record<string, number>
   accuracySupported: boolean
   accuracyStatement: string
+  relatedToTeachingMetrics?: RelatedToTeachingMetrics
 }
 
 export interface BlindReplayReport {
@@ -386,6 +517,9 @@ export interface QueueAuditCardLine {
   proposed_next_action: string | null
   conflicting_comments: ConflictingCommentFinding[]
   unavailable_sources: UnavailableSourceNotice[]
+  background_context?: Array<{ criterion_id: string; reason: string }>
+  limits_named_by_reviewer?: Array<{ criterion_id: string; sentences: string[] }>
+  relied_owner_decisions?: Array<{ criterion_id: string; number: string; date: string }>
 }
 
 export interface QueueAuditReport {
