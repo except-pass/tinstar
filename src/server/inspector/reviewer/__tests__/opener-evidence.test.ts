@@ -3622,7 +3622,7 @@ describe('Recorded decision safeguards', () => {
 
   it.each([
     { gap: { remaining_gap: 'Desktop still needs proof' }, eligible: false },
-    { gap: { disclosed: 'defect' }, eligible: false },
+    { gap: { disclosed: 'defect' as const }, eligible: false },
     { gap: { needs_browser: true }, eligible: false },
     { gap: {}, eligible: true },
   ])('checks recorded waiver eligibility for $gap', async ({ gap, eligible }) => {
@@ -3650,7 +3650,7 @@ describe('Recorded decision safeguards', () => {
 
   it.each([
     { remaining_gap: 'Mobile path is unverified' },
-    { disclosed: 'defect' },
+    { disclosed: 'defect' as const },
     { needs_browser: true },
     { follow_up_card: 'DEMO-200' },
   ])('does not settle a substitute with %o', async gap => {
@@ -4194,7 +4194,7 @@ describe('Points 23-26: untested vs defect, relayed answers, owner-only question
     expect(unknownQuestionFor.recommendation.eligible).toBe(false)
 
     // 3. Every code-set hold stays Hold / Needs Owner even when model sets proposed_action='gathering' and question_for='worker'
-    const workerGatheringDraft = () => makeDraft({
+    const workerGatheringDraft = async () => makeDraft({
       proposed_action: 'gathering',
       doubt: true,
       question_for: 'worker',
