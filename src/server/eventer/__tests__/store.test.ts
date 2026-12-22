@@ -1332,16 +1332,58 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     expect(event?.summary).toBe(summary)
   })
 
-  it('humanizes workflow conclusions with and without a workflow name', () => {
-    const topic = 'tinstar.state.github.workflow.run'
-    const state = {
-      schema: 'tinstar.state.v1', topic, event_id: 'run', source_id: 'github:workflow-completion',
+  it('humanizes workflow and check conclusions with and without a workflow name or topic run number', () => {
+    const genericTopic = 'tinstar.state.github.workflow.run'
+    const numberedTopic = 'tinstar.state.github.workflow.1234567890'
+    const baseState = {
+      schema: 'tinstar.state.v1', topic: genericTopic, event_id: 'run', source_id: 'github:workflow-completion',
       observed_at: iso(T0), fresh_until: iso(T0 + 1000), state: { conclusion: 'timed_out' },
     }
-    expect(normalizeIncomingEvent(topic, state, iso(T0))?.summary).toBe('Workflow run timed out')
-    expect(normalizeIncomingEvent(topic, {
-      ...state, evidence: { source_reference: { workflow: 'Build' } },
-    }, iso(T0))?.summary).toBe('Workflow Build timed out')
+    expect(normalizeIncomingEvent(genericTopic, baseState, iso(T0))?.summary).toBe('CI run timed out')
+    expect(normalizeIncomingEvent(genericTopic, {
+      ...baseState, evidence: { source_reference: { workflow: 'Build' } },
+    }, iso(T0))?.summary).toBe('CI: Build timed out')
+
+    for (const [conclusion, expected] of [
+      ['success', 'passed'],
+      ['failure', 'failed'],
+      ['cancelled', 'was cancelled'],
+      ['timed_out', 'timed out'],
+      ['action_required', 'needs action'],
+      ['skipped', 'was skipped'],
+    ] as const) {
+      expect(normalizeIncomingEvent(numberedTopic, {
+        ...baseState,
+        topic: numberedTopic,
+        state: { conclusion },
+      }, iso(T0))?.summary).toBe(`CI run 1234567890 ${expected}`)
+      expect(normalizeIncomingEvent(numberedTopic, {
+        ...baseState,
+        topic: numberedTopic,
+        state: { conclusion },
+        evidence: { source_reference: { workflow: 'Deploy' } },
+      }, iso(T0))?.summary).toBe(`CI: Deploy ${expected}`)
+    }
+
+    for (const [stateStr, expected] of [
+      ['success', 'passed'],
+      ['failure', 'failed'],
+      ['cancelled', 'were cancelled'],
+      ['timed_out', 'timed out'],
+      ['action_required', 'need action'],
+      ['skipped', 'were skipped'],
+    ] as const) {
+      expect(normalizeIncomingEvent('tinstar.fact.github.pr', {
+        schema: 'event-publisher.event.v1',
+        event_id: `pr-check-${stateStr}`,
+        event_type: 'pr.checks.observed',
+        change: { after: { state: stateStr } },
+        evidence: { source_reference: { repository: 'example/app', number: 42 } },
+        source: { provider: 'github', mode: 'live' },
+        subject: { type: 'pr', id: 'github:pr:example/app#42' },
+        observed_at: iso(T0),
+      }, iso(T0))?.summary).toBe(`app PR #42 checks ${expected}`)
+    }
   })
 
   it('produces plain human summaries without internal names, accepts source-part environments, and suppresses unchanged state repeats', async () => {
