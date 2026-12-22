@@ -351,6 +351,52 @@ describe('history reconstruction and exclusions', () => {
     }])
     expect(negatives).toEqual([])
   })
+
+  it('never exposes raw account ids as recorder and falls back to mate name from text or "a mate"', () => {
+    const rawId = '712020:1a2b3c4d-5e6f-7890-abcd-ef1234567890'
+    const rawHex = '5e4b2c1a9f8e7d0012345678'
+    const records = extractRelayedOwnerAnswers([
+      {
+        id: '31',
+        created_at: '2026-01-05T10:00:00Z',
+        author_id: rawId,
+        body: 'Owner said: "Accept the staging run log."',
+      },
+      {
+        id: '32',
+        created_at: '2026-01-05T11:00:00Z',
+        author_id: rawHex,
+        body: 'Recorded by Maya: Owner said: "Waive legacy check on dev."',
+      },
+      {
+        id: '33',
+        created_at: '2026-01-06T09:00:00Z',
+        author_id: rawId,
+        body: 'Owner said (recorded by Sam): "Run full mobile check before release."',
+      },
+    ])
+    expect(records.map(r => r.recorder)).toEqual(['a mate', 'Maya', 'Sam'])
+
+    const contradicted = evaluateRelayedOwnerAnswer(records[0]!, [
+      {
+        id: '31',
+        created_at: '2026-01-05T10:00:00Z',
+        author_id: rawId,
+        body: 'Owner said: "Accept the staging run log."',
+      },
+      {
+        id: '34',
+        created_at: '2026-01-06T12:00:00Z',
+        author_id: rawHex,
+        body: 'Owner said: "Do not accept the staging run log; run prod check."',
+      },
+    ])
+    expect(contradicted.status).toBe('contradicted')
+    if (contradicted.status === 'contradicted') {
+      expect(contradicted.otherRecorder).toBe('a mate')
+      expect(contradicted.otherRecorder).not.toContain(rawHex)
+    }
+  })
 })
 
 describe('versioned playbook governance', () => {

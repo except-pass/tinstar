@@ -4986,7 +4986,7 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     expect(contradicted.open_question).not.toContain('T09:00:00Z')
     expect(contradicted.open_question).not.toContain('T16:45:00Z')
 
-    // 4d. With an action beyond the quoted words (shows both the record and what was done)
+    // 4d. With an action DONE beyond the quoted words (explicit field; shows both the record and what was done)
     const beyondWords = await reviewSinglePacket(
       {
         packet: makePacket({ card_key: 'DEMO-804D' }),
@@ -5010,7 +5010,8 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
             waiver_source: null,
             follow_up_card: null,
             follow_up_status: null,
-            remaining_gap: 'Skipped desktop check too',
+            remaining_gap: null,
+            action_beyond_owner_words: 'Skipped desktop check too',
             owner_decision_ref: 'D1',
             note: 'Worker skipped desktop check as well.',
           }],
@@ -5782,5 +5783,411 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     expect(mateContradiction.proposed_verb).toBe('Hold / Needs Owner')
     expect(mateContradiction.open_question).toContain("Recorded (2026-01-05, worker-alex): 'Accept staging proxy log'")
     expect(mateContradiction.open_question).toContain("Contradiction (2026-01-06, worker-bob): 'Do not accept proxy log; run live check'")
+  })
+
+  it('gathers evidence without owner question when gap next to counting quote has no action_beyond_owner_words', async () => {
+    const countingQuote = [{
+      id: '840',
+      created_at: '2026-01-05T10:00:00Z',
+      author_id: 'worker-alex',
+      body: 'Answer Decision (D1) via Tin Star (worker-alex)\nOwner words: Skip mobile screenshot check.',
+    }]
+    for (const state of ['substitute', 'waived'] as const) {
+      const missingProofGap = await reviewSinglePacket(
+        {
+          packet: makePacket({ card_key: `DEMO-840-${state}` }),
+          recentComments: countingQuote,
+        },
+        {
+          invokeModel: async () => makeDraft({
+            findings: [{
+              criterion_id: 'AC-01',
+              state,
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              disclosed: 'none',
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              remaining_gap: 'Desktop screenshot log missing',
+              action_beyond_owner_words: null,
+              owner_decision_ref: 'D1',
+              note: 'Missing desktop screenshot log.',
+            }],
+            proposed_action: 'gathering',
+            doubt: true,
+            question_for: 'worker',
+            question_kind: null,
+            open_question: 'Attach the desktop screenshot log.',
+            short_reason: 'Missing desktop screenshot log.',
+          }),
+        },
+      )
+      expect(missingProofGap.recommendation.eligible).toBe(false)
+      expect(missingProofGap.proposed_verb).toBe('Gather Evidence')
+      expect(missingProofGap.open_question).toBe('Attach the desktop screenshot log.')
+      expect(missingProofGap.open_question).not.toContain('Does the')
+    }
+  })
+
+  it('drops confirms_earlier_answer and unmarked relayed-record questions unless code found contradiction, missing date, or beyond-words', async () => {
+    const countingQuote = [{
+      id: '850',
+      created_at: '2026-01-05T10:00:00Z',
+      author_id: 'worker-alex',
+      body: 'Owner answer to D1 (2026-01-05, in chat): "Accept staging proxy proof for webhook checks."',
+    }]
+
+    // 1. Explicitly marked confirms_earlier_answer next to missing evidence -> Gather Evidence, drops owner confirmation question
+    const twoPartPlan = [
+      makePacket().plan[0]!,
+      {
+        ...makePacket().plan[0]!,
+        criterion_id: 'AC-02',
+        outcome: { given: 'g', when: 'w', expect: 'Audit log written', fails_if: 'missing' },
+      },
+    ]
+    const droppedMarked = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-850A', plan: twoPartPlan }), recentComments: countingQuote },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [
+            {
+              criterion_id: 'AC-01',
+              state: 'substitute',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              disclosed: 'none',
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              remaining_gap: null,
+              action_beyond_owner_words: null,
+              owner_decision_ref: 'D1',
+              note: 'Uses D1.',
+            },
+            {
+              criterion_id: 'AC-02',
+              state: 'unknown',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              disclosed: 'none',
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              remaining_gap: 'Audit log artifact missing',
+              action_beyond_owner_words: null,
+              owner_decision_ref: null,
+              note: 'Audit log proof missing.',
+            },
+          ],
+          proposed_action: 'needs_owner',
+          doubt: true,
+          question_for: 'owner',
+          question_kind: 'confirms_earlier_answer',
+          open_question: 'Can you confirm the scope of the approval?',
+          short_reason: 'Check approval scope.',
+        }),
+      },
+    )
+    expect(droppedMarked.proposed_verb).toBe('Gather Evidence')
+    expect(droppedMarked.open_question).not.toContain('confirm the scope')
+    expect(droppedMarked.open_question).toContain('Audit log')
+
+    // 2. Unquoted record + confirms_earlier_answer + missing evidence -> Gather Evidence, unquoted record remarked in notes
+    const droppedWithUnquoted = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-850B' }),
+        recentComments: [{
+          id: '851',
+          created_at: '2026-01-05T10:00:00Z',
+          author_id: 'worker-alex',
+          body: 'Answer Decision (D1) via Tin Star (worker-alex)\nChosen option: B - Use staging log',
+        }],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'unknown',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: 'Staging log missing',
+            action_beyond_owner_words: null,
+            owner_decision_ref: 'D1',
+            note: 'References D1.',
+          }],
+          proposed_action: 'needs_owner',
+          doubt: true,
+          question_for: 'owner',
+          question_kind: 'confirms_earlier_answer',
+          open_question: 'Can you confirm the unquoted record is covered by your later decisions?',
+          short_reason: 'Confirm unquoted record.',
+        }),
+      },
+    )
+    expect(droppedWithUnquoted.proposed_verb).toBe('Gather Evidence')
+    expect(droppedWithUnquoted.findings[0]?.note).toContain('Recorded without the words of the owner: Chosen option: B - Use staging log')
+    expect(droppedWithUnquoted.open_question).not.toContain('unquoted record')
+
+    // 3. Unmarked question_kind relying on a relayed record while evidence is missing -> treated as confirms_earlier_answer -> Gather Evidence
+    const droppedUnmarkedRelayed = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-850C', plan: twoPartPlan }), recentComments: countingQuote },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [
+            {
+              criterion_id: 'AC-01',
+              state: 'substitute',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              disclosed: 'none',
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              remaining_gap: null,
+              action_beyond_owner_words: null,
+              owner_decision_ref: 'D1',
+              note: 'Uses D1.',
+            },
+            {
+              criterion_id: 'AC-02',
+              state: 'unknown',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              disclosed: 'none',
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              remaining_gap: 'Audit log excerpt missing',
+              action_beyond_owner_words: null,
+              owner_decision_ref: null,
+              note: 'Need audit log.',
+            },
+          ],
+          proposed_action: 'needs_owner',
+          doubt: true,
+          question_for: 'owner',
+          question_kind: null,
+          open_question: 'Do you confirm the added scope?',
+          short_reason: 'Confirm added scope.',
+        }),
+      },
+    )
+    expect(droppedUnmarkedRelayed.proposed_verb).toBe('Gather Evidence')
+    expect(droppedUnmarkedRelayed.open_question).not.toContain('Do you confirm the added scope')
+
+    // 4. confirms_earlier_answer STILL holds for owner when code itself found a contradiction
+    const keptOnContradiction = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-850D' }),
+        recentComments: [
+          countingQuote[0]!,
+          {
+            id: '852',
+            created_at: '2026-01-06T10:00:00Z',
+            author_id: 'worker-bob',
+            body: 'Owner answer to D1 (2026-01-06, in chat): "Do not accept staging proxy proof."',
+          },
+        ],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            action_beyond_owner_words: null,
+            owner_decision_ref: 'D1',
+            note: 'Uses D1.',
+          }],
+          proposed_action: 'needs_owner',
+          doubt: true,
+          question_for: 'owner',
+          question_kind: 'confirms_earlier_answer',
+          open_question: 'Can you confirm D1?',
+          short_reason: 'Contradiction check.',
+        }),
+      },
+    )
+    expect(keptOnContradiction.proposed_verb).toBe('Hold / Needs Owner')
+    expect(keptOnContradiction.open_question).toContain('Contradiction')
+
+    // 5. Explicit new_decision keeps the owner question and Hold / Needs Owner
+    const keptNewDecision = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-850E', plan: twoPartPlan }), recentComments: countingQuote },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [
+            {
+              criterion_id: 'AC-01',
+              state: 'substitute',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              disclosed: 'none',
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              remaining_gap: null,
+              action_beyond_owner_words: null,
+              owner_decision_ref: 'D1',
+              note: 'Uses D1.',
+            },
+            {
+              criterion_id: 'AC-02',
+              state: 'unknown',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              disclosed: 'none',
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              remaining_gap: null,
+              action_beyond_owner_words: null,
+              owner_decision_ref: null,
+              note: 'Scope option open.',
+            },
+          ],
+          proposed_action: 'needs_owner',
+          doubt: true,
+          question_for: 'owner',
+          question_kind: 'new_decision',
+          open_question: 'Should audit log cover exports too?',
+          short_reason: 'New scope decision needed.',
+        }),
+      },
+    )
+    expect(keptNewDecision.proposed_verb).toBe('Hold / Needs Owner')
+    expect(keptNewDecision.open_question).toBe('Should audit log cover exports too?')
+  })
+
+  it('never leaks raw account ids into questions or notes, using mate name from comment text or "a mate"', async () => {
+    const rawAccountA = '712020:1a2b3c4d-5e6f-7890-abcd-ef1234567890'
+    const rawAccountB = '557058:deadbeef-1234-5678-9abc-def012345678'
+
+    // 1. Accepted record with raw account_id and no mate name -> "a mate"
+    const cleanAccept = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-860A' }),
+        recentComments: [{
+          id: '860',
+          created_at: '2026-01-05T10:00:00Z',
+          author_id: rawAccountA,
+          body: 'Owner said: "Accept the proxy log."',
+        }],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            action_beyond_owner_words: null,
+            owner_decision_ref: '860',
+            note: 'Uses quote.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          question_for: null,
+          question_kind: null,
+          open_question: null,
+          short_reason: 'Accepted under relayed quote.',
+        }),
+      },
+    )
+    expect(cleanAccept.recommendation.eligible).toBe(true)
+    expect(cleanAccept.relied_owner_decisions?.[0]?.recorded_by).toBe('a mate')
+    expect(cleanAccept.findings[0]?.note).toContain('recorded by a mate')
+    expect(JSON.stringify(cleanAccept)).not.toContain(rawAccountA)
+
+    // 2. Contradiction where comment 1 names mate Maya in text and comment 2 has raw account id with no text name -> Maya and "a mate"
+    const noRawInContradiction = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-860B' }),
+        recentComments: [
+          {
+            id: '861',
+            created_at: '2026-01-05T10:00:00Z',
+            author_id: rawAccountA,
+            body: 'Recorded by Maya: Owner said: "Skip live device check."',
+          },
+          {
+            id: '862',
+            created_at: '2026-01-06T12:00:00Z',
+            author_id: rawAccountB,
+            body: 'Owner said: "Do not skip live device check; run it before merge."',
+          },
+        ],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'waived',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            action_beyond_owner_words: null,
+            owner_decision_ref: '861',
+            note: 'Uses Maya note.',
+          }],
+          proposed_action: 'needs_owner',
+          doubt: true,
+          question_for: 'owner',
+          question_kind: 'confirms_earlier_answer',
+          open_question: 'Which applies?',
+          short_reason: 'Conflict.',
+        }),
+      },
+    )
+    expect(noRawInContradiction.proposed_verb).toBe('Hold / Needs Owner')
+    expect(noRawInContradiction.open_question).toContain('Recorded (2026-01-05, Maya):')
+    expect(noRawInContradiction.open_question).toContain('Contradiction (2026-01-06, a mate):')
+    expect(noRawInContradiction.open_question).not.toContain(rawAccountA)
+    expect(noRawInContradiction.open_question).not.toContain(rawAccountB)
+    expect(noRawInContradiction.findings[0]?.note).not.toContain(rawAccountA)
+    expect(noRawInContradiction.findings[0]?.note).not.toContain(rawAccountB)
   })
 })

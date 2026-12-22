@@ -596,13 +596,81 @@ function isDecisionRestStatusOnly(rest: string): boolean {
   return meaningfulLines.length > 0 && meaningfulLines.every(l => isStatusOnlyRelayedStatement(l))
 }
 
+const RAW_ACCOUNT_ID_RE =
+  /^(?:\d+:[0-9a-z-]+|(?:accountid|account|acct|usr|uid|qm|ug|ari):[0-9a-z._:-]+|(?:accountid|account|acct|user|usr|uid)[_-](?=[0-9a-z_-]*\d)[0-9a-z_-]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d{3,}|[UW][A-Z0-9]{7,})$/i
+
+const GENERIC_NON_RECORDER_RE =
+  /^(?:owner(?:-chatgpt)?|the\s+owner|chat|in\s+chat|email|phone|call|meeting|slack|zoom|teams|whatsapp|sms|coordinator|the\s+coordinator|unknown|someone(?:\s+else)?|later\s+comment|a\s+mate|mate|worker|D\d+|\d{4}-\d{2}-\d{2}.*)$/i
+
+export function isRawAccountId(value: string | null | undefined): boolean {
+  const v = value?.trim() ?? ''
+  if (!v) return false
+  return RAW_ACCOUNT_ID_RE.test(v)
+}
+
+export function sanitizeRecorderName(
+  value: string | null | undefined,
+  fallback = 'a mate',
+): string {
+  const trimmed = value?.trim() ?? ''
+  if (!trimmed || isRawAccountId(trimmed)) return fallback
+  return trimmed
+}
+
+function isUsableMateName(
+  candidate: string | null | undefined,
+  ownerName?: string | null,
+): string | null {
+  const cleaned = candidate?.replace(/\s+/g, ' ').trim() ?? ''
+  if (!cleaned || cleaned.length > 60) return null
+  if (isRawAccountId(cleaned) || GENERIC_NON_RECORDER_RE.test(cleaned)) return null
+  const customOwner = ownerName?.trim().toLowerCase()
+  if (customOwner && cleaned.toLowerCase() === customOwner) return null
+  return cleaned
+}
+
+function extractMateNameFromCommentText(
+  body: string,
+  ownerName?: string | null,
+): string | null {
+  const unquoted = stripQuotedSpans(body, findQuotedSpans(body))
+  const byLine = unquoted.match(/^(?:Recorded|Relayed|Noted|Submitted|Written|Posted)\s+by\s+(?<name>[^:\n]+?)\s*:/im)?.groups?.name
+  const fromByLine = isUsableMateName(byLine, ownerName)
+  if (fromByLine) return fromByLine
+
+  const inParens = unquoted.match(/\(\s*(?:recorded|relayed|noted|submitted|written|posted)\s+by\s+(?<name>[^)\n,:;]+)\)/i)?.groups?.name
+  const fromParens = isUsableMateName(inParens, ownerName)
+  if (fromParens) return fromParens
+
+  const labelLine = unquoted.match(/^\s*(?:Mate|Recorder|Written\s+by|Posted\s+by|Recorded\s+by|Relayed\s+by|Noted\s+by)\s*:\s*(?<name>[^\n]+)$/im)?.groups?.name
+  const fromLabelLine = isUsableMateName(labelLine, ownerName)
+  if (fromLabelLine) return fromLabelLine
+
+  const actorVerb = unquoted.match(/^\s*(?<name>[A-Z][A-Za-z0-9._-]*(?:\s+[A-Z][A-Za-z0-9._-]*)?)\s+(?:noted|recorded|relayed|wrote|reported)\s*:/m)?.groups?.name
+  const fromActorVerb = isUsableMateName(actorVerb, ownerName)
+  if (fromActorVerb) return fromActorVerb
+
+  const signature = unquoted.match(/(?:^|\n)\s*(?:—|--|-)\s*(?<name>[A-Z][A-Za-z0-9._-]*(?:\s+[A-Z][A-Za-z0-9._-]*)?)\s*$/)?.groups?.name
+  const fromSignature = isUsableMateName(signature, ownerName)
+  if (fromSignature) return fromSignature
+
+  return null
+}
+
 function resolveTrustedRecorder(
   viaActor: string | null,
   authorId: string | undefined,
+  body?: string,
+  ownerName?: string | null,
 ): string | null {
-  if (viaActor?.trim()) return viaActor.trim()
-  if (authorId?.trim()) return authorId.trim()
-  return null
+  const trimmedVia = viaActor?.trim() ?? ''
+  const trimmedAuthor = authorId?.trim() ?? ''
+  if (!trimmedVia && !trimmedAuthor) return null
+  if (trimmedVia && !isRawAccountId(trimmedVia)) return trimmedVia
+  const fromText = body ? extractMateNameFromCommentText(body, ownerName) : null
+  if (fromText) return fromText
+  if (trimmedAuthor && !isRawAccountId(trimmedAuthor)) return trimmedAuthor
+  return 'a mate'
 }
 
 export interface ExtractRelayedOptions {
@@ -679,7 +747,7 @@ export function extractRelayedOwnerAnswers(
     if (decision) {
       const actor = (decision.groups?.actor ?? '').trim()
       if (classifyOwnerSource(actor, body) === 'owner-chatgpt') continue
-      const recorder = resolveTrustedRecorder(actor, comment.author_id)
+      const recorder = resolveTrustedRecorder(actor, comment.author_id, body, options.ownerName)
       if (!recorder) continue
       const rest = decision.groups?.rest ?? ''
       const decisionId = decision.groups?.decisionId?.trim().toUpperCase() || null
@@ -728,7 +796,7 @@ export function extractRelayedOwnerAnswers(
       continue
     }
 
-    const recorder = resolveTrustedRecorder(viaActor, comment.author_id)
+    const recorder = resolveTrustedRecorder(viaActor, comment.author_id, body, options.ownerName)
     if (!recorder) continue
 
     const bodyWithoutHeader = viaHeader?.groups?.rest?.trim() || body
@@ -1125,8 +1193,9 @@ export function evaluateRelayedOwnerAnswer(
 
     const decision = ANSWER_DECISION_RE.exec(body)
     if (decision) {
-      const laterActor = (decision.groups?.actor ?? '').trim() || comment.author_id?.trim() || 'later comment'
-      const isOwnerChannelDecision = classifyOwnerSource(laterActor, body) === 'owner-chatgpt'
+      const rawActor = (decision.groups?.actor ?? '').trim()
+      const isOwnerChannelDecision = classifyOwnerSource(rawActor, body) === 'owner-chatgpt'
+      const laterActor = resolveTrustedRecorder(rawActor || null, comment.author_id, body, options.ownerName) ?? 'a mate'
       const laterDecisionId = decision.groups?.decisionId?.trim().toUpperCase() || null
       const rest = decision.groups?.rest ?? ''
       const laterHeaderRef = extractDecisionRefFromText(rest.split(/\r?\n/, 1)[0] ?? '')
@@ -1160,7 +1229,7 @@ export function evaluateRelayedOwnerAnswer(
           laterText: reason,
           laterFullText: reason,
           laterDate: comment.created_at,
-          laterRecorder: receipt[2]!.trim(),
+          laterRecorder: sanitizeRecorderName(receipt[2]!.trim()),
           laterCommentId: comment.id,
           isRejectReceipt: /^Reject Review$/i.test(action),
         })
@@ -1204,7 +1273,7 @@ export function evaluateRelayedOwnerAnswer(
         laterText: otherText,
         laterFullText: body,
         laterDate: comment.created_at,
-        laterRecorder: viaActor || comment.author_id?.trim() || 'later comment',
+        laterRecorder: resolveTrustedRecorder(viaActor || null, comment.author_id, body, options.ownerName) ?? 'a mate',
         laterCommentId: comment.id,
       })
       if (hit) return hit
@@ -1223,7 +1292,7 @@ export function evaluateRelayedOwnerAnswer(
         status: 'contradicted',
         otherText: withdrawnLine,
         otherDate: comment.created_at,
-        otherRecorder: viaActor || comment.author_id?.trim() || 'later comment',
+        otherRecorder: resolveTrustedRecorder(viaActor || null, comment.author_id, body, options.ownerName) ?? 'a mate',
         otherCommentId: comment.id,
       }
     }
