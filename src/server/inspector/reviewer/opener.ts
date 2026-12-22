@@ -27,7 +27,7 @@ const COMMENT_ID_RE = /\b(?:focusedCommentId|comment(?:Id)?)[\s:#=-]+([1-9]\d*)\
 const FOLLOW_UP_STATEMENT_RE =
   /\b(?:follow[- ]?up|follow[- ]?on|moved?\s+to|tracked\s+(?:separately\s+)?(?:in|under|on|at|as)|split\s+(?:to|into|off(?:\s+to|\s+into)?)|separate\s+(?:card|ticket|issue)|superseded\s+by|replaced\s+by|deferred\s+to|handed\s+off\s+to|remains?\s+(?:with|in|on|under)|fixed\s+(?:in|under|on)|opened\s+(?:as|in|under)|filed\s+(?:as|in|under))\b/i
 const WANTS_CARD_RE =
-  /\b(?:(?:linked|related|parent|child|follow[- ]?up|follow[- ]?on|separate|other|another|referenced|blocking|blocked|prerequisite|named|mentioned)\s+(?:jira\s+)?(?:cards?|tickets?|issues?)|jira\s+(?:cards?|tickets?)|(?:open|read|inspect|fetch)\s+(?:the\s+)?(?:cards?|tickets?))\b/i
+  /\b(?:linked|related)\s+(?:jira\s+)?(?:cards?|tickets?|issues?)\b/i
 const WANTS_RUN_RE = /\b(?:actions?\s+runs?|workflow\s+runs?|github\s+(?:actions?\s+)?runs?|ci\s+runs?)\b/i
 const WANTS_PICTURE_RE = /\b(?:pictures?|images?|screenshots?|photos?)\b/i
 const WANTS_TEXT_FILE_RE = /\b(?:attachments?|files?|logs?|txt|csv|json|markdown|readings?|outputs?)\b/i

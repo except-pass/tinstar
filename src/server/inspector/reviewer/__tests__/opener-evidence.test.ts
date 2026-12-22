@@ -380,6 +380,70 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
     expect(res?.resolvedEvidenceRequest?.evidence_ids).toEqual(['opened-pr-demo/app-42'])
   })
 
+  it('requires "linked" or "related" before "card", "ticket", or "issue" and ignores plain "issues" or "card"', async () => {
+    const packet = makePacket({ card_key: 'DEMO-113' })
+    const jiraReader = vi.fn(async (key: string) => ({ card: { id: key, key } }))
+    const opener = createReadOnlyEvidenceOpener({
+      jiraReader,
+      recentComments: [
+        { id: '1', created_at: '2026-12-20T12:00:00Z', body: 'PR https://github.com/demo/app/pull/43 (see DEMO-114)' },
+      ],
+      pullReader: async () => ({
+        viewText: 'PR #43',
+        checksText: 'pass',
+        diffText: 'diff --git a/a.ts b/a.ts\n+const ok = true',
+        changedFiles: ['a.ts'],
+      }),
+    })
+
+    for (const text of [
+      'Check the PR diff for timeout issues',
+      'Inspect the card PR diff for https://github.com/demo/app/pull/43',
+    ]) {
+      const res = await opener({
+        packet,
+        openEvidenceRequest: {
+          request_id: 'req-plain',
+          card_key: 'DEMO-113',
+          review_cycle_id: 'rc-100-1',
+          text,
+          requested_at: '2026-12-20T12:00:00Z',
+          state: 'open',
+          result: null,
+        },
+        missingCriterionIds: [],
+        sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+      })
+      expect(res?.resolvedEvidenceRequest?.state).toBe('answered')
+      expect(res?.resolvedEvidenceRequest?.evidence_ids).toEqual(['opened-pr-demo/app-43'])
+      expect(jiraReader).not.toHaveBeenCalled()
+    }
+
+    for (const text of [
+      'Check the linked card',
+      'Check the related ticket',
+      'Check the linked issue',
+    ]) {
+      const res = await opener({
+        packet,
+        openEvidenceRequest: {
+          request_id: 'req-linked',
+          card_key: 'DEMO-113',
+          review_cycle_id: 'rc-100-1',
+          text,
+          requested_at: '2026-12-20T12:00:00Z',
+          state: 'open',
+          result: null,
+        },
+        missingCriterionIds: [],
+        sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+      })
+      expect(res?.resolvedEvidenceRequest?.state).toBe('answered')
+      expect(res?.resolvedEvidenceRequest?.evidence_ids).toContain('opened-card-DEMO-114')
+    }
+    expect(jiraReader).toHaveBeenCalledTimes(3)
+  })
+
   it('handles opened follow-up cards by follow_up_status: reported_fixed, unclear, unfixed, second failure, and gathering draft with fail finding', async () => {
     const twoCriterionPacket = makePacket({
       card_key: 'DEMO-115',
