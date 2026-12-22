@@ -1,6 +1,7 @@
 import { jiraCardPrefix } from '../../../shared/workIdentity'
 import { selectJiraMergeRequests } from '../ownerReady'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
 import { createServer, request as createHttpRequest, IncomingMessage } from 'node:http'
 import { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -5866,8 +5867,8 @@ it('restricts Accept Review and Accept Final to owner caller paths while keeping
   const { call: pmCall, client: pmClient, sources } = await f.connect('Firstmate')
 
   const { tools } = await pmClient.listTools()
-  expect(tools.find(t => t.name === 'transition_work')?.description).toContain('caller labels are self-declared')
-  expect(tools.find(t => t.name === 'update_work')?.description).toContain('caller labels are self-declared')
+  expect(tools.find(t => t.name === 'transition_work')?.description).toContain('the owner-chatgpt caller name and the owner connection’s credential proof')
+  expect(tools.find(t => t.name === 'update_work')?.description).toContain('the owner-chatgpt caller name and the owner connection’s credential proof')
 
   // Agent callers can still Submit for Review and Reject Review.
   expect(await pmCall('transition_work', {
@@ -5887,7 +5888,7 @@ it('restricts Accept Review and Accept Final to owner caller paths while keeping
     const address = http.address()
     if (!address || typeof address === 'string') throw new Error('Expected fixture port')
     const token = installToken(f.root)
-    const callOverHttp = async (name: string, args: Record<string, unknown>, callerHeader?: string) => {
+    const callOverHttp = async (name: string, args: Record<string, unknown>, callerHeader?: string, proof?: string) => {
       const res = await fetch(`http://127.0.0.1:${address.port}/api/reconciliation/mcp`, {
         method: 'POST',
         headers: {
@@ -5895,11 +5896,24 @@ it('restricts Accept Review and Accept Final to owner caller paths while keeping
           Accept: 'application/json, text/event-stream',
           Authorization: `Bearer ${token}`,
           ...(callerHeader ? { 'X-Tinstar-Caller': callerHeader } : {}),
+          ...(proof ? { 'X-Tinstar-Caller-Authorization': proof } : {}),
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
       })
       const payload = await res.json() as { result: { content: Array<{ text: string }> } }
       return JSON.parse(payload.result.content[0]!.text)
+    }
+
+    const ownerToken = randomBytes(32).toString('hex')
+    const ownerTokenFile = join(f.root, 'owner-caller-token')
+    await writeFile(ownerTokenFile, `Bearer ${ownerToken}\n`, { mode: 0o600 })
+    const baseSettings = JSON.parse(await readFile(join(f.root, 'config.json'), 'utf8'))
+    const saveGrant = async (granted: boolean) => {
+      await writeFile(join(f.root, 'config.json'), JSON.stringify({
+        ...baseSettings,
+        ask: { ownerLogins: ['owner@example.test'], bridgeToken: randomBytes(32).toString('hex') },
+        mcp: { ...(baseSettings.mcp ?? {}), prReadGrants: granted ? [{ callerId: 'owner-chatgpt', callerTokenFile: ownerTokenFile, ownerLogin: 'owner@example.test' }] : [] },
+      }))
     }
 
     const refusedCallers: Array<{ label: string; header?: string }> = [
@@ -5943,6 +5957,46 @@ it('restricts Accept Review and Accept Final to owner caller paths while keeping
         message: expect.stringContaining('Only the owner'),
       })
     }
+
+    // Without a matching grant or valid proof, owner-chatgpt is treated as unlabelled (Tin Star MCP) and refused.
+    const checkOwnerRefused = async (tag: string, proof?: string) => {
+      for (const verb of ['Accept Review', 'Accept Final'] as const) {
+        const opId = `refuse-owner-${tag}-${verb}`
+        expect(await callOverHttp('transition_work', {
+          card_id,
+          operation_id: opId,
+          verb,
+          evidence: 'Demo evidence',
+        }, 'owner-chatgpt', proof)).toMatchObject({
+          outcome: 'not-saved',
+          code: 'owner-only',
+          operation_id: opId,
+          card_id,
+          message: expect.stringContaining('Only the owner'),
+        })
+        expect(await jira.writeDispatched('owner-chatgpt', opId)).toBe(false)
+        expect(await jira.writeDispatched('Tin Star MCP', opId)).toBe(false)
+      }
+      expect(await callOverHttp('update_work', {
+        kind: 'accept_review',
+        card_id: `${jiraCardPrefix}60901`,
+        operation_id: `refuse-owner-accept-review-${tag}`,
+        submission_key: 'demo-sub',
+        feedback: 'Unverified owner tried to accept',
+        remaining_scope: [],
+        scope_complete: true,
+      }, 'owner-chatgpt', proof)).toMatchObject({
+        outcome: 'not-saved',
+        code: 'owner-only',
+        message: expect.stringContaining('Only the owner'),
+      })
+    }
+    await checkOwnerRefused('no-grant-no-proof')
+    await checkOwnerRefused('no-grant-with-proof', `Bearer ${ownerToken}`)
+    await saveGrant(true)
+    await checkOwnerRefused('missing-proof')
+    await checkOwnerRefused('wrong-proof', 'Bearer wrong-owner-proof')
+
     for (const verb of ['Accept Review', 'Accept Final'] as const) {
       const operation_id = `ui-direct-${verb}`
       expect(await jira.transition({
@@ -5965,23 +6019,23 @@ it('restricts Accept Review and Accept Final to owner caller paths while keeping
       reason: 'Missing a check in demo.',
     })).toMatchObject({ outcome: 'saved', card: { status: 'Queued' } })
 
-    // Re-enter Ready for Review and verify owner-chatgpt succeeds for Accept Review.
+    // Re-enter Ready for Review and verify owner-chatgpt succeeds for Accept Review with valid proof.
     issue.fields.status = { name: 'Ready for Review' }
     expect(await callOverHttp('transition_work', {
       card_id,
       operation_id: 'owner-accept-review',
       verb: 'Accept Review',
       evidence: 'Owner accepted demo output.',
-    }, 'owner-chatgpt')).toMatchObject({ outcome: 'saved', card: { status: 'Waiting for Prod Release' } })
+    }, 'owner-chatgpt', `Bearer ${ownerToken}`)).toMatchObject({ outcome: 'saved', card: { status: 'Waiting for Prod Release' } })
 
-    // Reset to Ready for Review and verify owner-chatgpt succeeds for Accept Final.
+    // Reset to Ready for Review and verify owner-chatgpt succeeds for Accept Final with valid proof.
     issue.fields.status = { name: 'Ready for Review' }
     expect(await callOverHttp('transition_work', {
       card_id,
       operation_id: 'owner-accept-final',
       verb: 'Accept Final',
       evidence: 'Owner verified demo output.',
-    }, 'owner-chatgpt')).toMatchObject({ outcome: 'saved', card: { status: 'Done' } })
+    }, 'owner-chatgpt', `Bearer ${ownerToken}`)).toMatchObject({ outcome: 'saved', card: { status: 'Done' } })
   } finally {
     await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
   }

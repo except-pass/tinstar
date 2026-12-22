@@ -2266,8 +2266,9 @@ export class JiraWork extends JiraClient {
   }
 
   transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }) {
-    // Guard against agent callers accidentally accepting a review; caller labels
-    // are self-declared so this prevents mistakes rather than proving identity.
+    // MCP review acceptance requires the owner-chatgpt caller name and the owner connection’s
+    // credential proof. Without valid proof, MCP treats owner-chatgpt calls as unlabelled.
+    // Other caller labels remain self-declared.
     if ((input.verb === 'Accept Review' || input.verb === 'Accept Final') && !isOwnerReviewActor(actor)) {
       return Promise.resolve(ownerOnlyAcceptRefusal(input.operation_id, input.card_id))
     }

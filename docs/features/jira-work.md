@@ -113,15 +113,12 @@ warnings leave complete, fresh Jira census coverage intact.
 
 ### Owner-only review acceptance
 
-In the standard MCP catalog, only the `owner-chatgpt` caller label can use
-`transition_work` with `Accept Review` or `Accept Final`, or `update_work` with
-`kind: "accept_review"`. Other callers, including `Tin Star UI` and unlabelled
-requests (`Tin Star MCP`), receive `not-saved` with `code: "owner-only"` before
-any write or receipt. Agents can still submit for review and reject a review.
-
-The `X-Tinstar-Caller` label is self-declared, so this check prevents accidental
-acceptance without verifying identity. The browser review button saves through
-the separate `/api/reconciliation/workflow` route.
+In the standard MCP catalog, only a [verified `owner-chatgpt` caller](reconciliation-mcp.md#pr-and-release-reads-slice-b)
+can use `transition_work` with `Accept Review` or `Accept Final`, or `update_work`
+with `kind: "accept_review"`. All other callers, including unlabelled requests,
+receive `not-saved` with `code: "owner-only"` before any write or receipt.
+Agents can still submit for review and reject a review. The browser review
+button saves through the separate `/api/reconciliation/workflow` route.
 
 ### Attach a file to Jira
 

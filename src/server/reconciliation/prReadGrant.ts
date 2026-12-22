@@ -13,8 +13,9 @@ const grantsSchema = z.array(z.object({
   ownerLogin: z.string().min(1),
 }))
 
-/** Only list_prs/get_pr use this authority. Re-read configuration and credentials
- * on every call so deletion/rotation revokes even an already connected client.
+/** Private PR reads (list_prs/get_pr) and honoring the owner-chatgpt MCP
+ * caller name use this authority. Re-read configuration and credentials on
+ * every call so deletion/rotation revokes even an already connected client.
  * Both credentials are required: an install-token holder must not impersonate
  * a granted caller by forging its ID or the browser's owner header. */
 export async function authorizePrReadGrant(req?: IncomingMessage, root = getConfigRoot()): Promise<boolean> {
