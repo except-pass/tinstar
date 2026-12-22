@@ -229,7 +229,15 @@ export const eventerConditionSchema = z.discriminatedUnion('type', [
   dateTimeConditionSchema,
   missingExpectedEventConditionSchema,
   countConditionSchema,
-])
+]).superRefine((condition, ctx) => {
+  if (condition.type === 'count' && condition.mode === 'distinct' && !condition.distinct_by) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['distinct_by'],
+      message: 'count with mode distinct requires distinct_by',
+    })
+  }
+})
 export type EventerCondition = z.infer<typeof eventerConditionSchema>
 
 export const eventerLifetimeSchema = z.discriminatedUnion('kind', [
@@ -252,7 +260,16 @@ export type EventerLifetime = z.infer<typeof eventerLifetimeSchema>
 export const eventerListenerActionSchema = z.object({
   kind: z.enum(['wake_me', 'notify', 'webhook', 'resolve_wait']),
   target_id: identifier,
-}).strict()
+  message: bodyText.optional(),
+}).strict().superRefine((action, ctx) => {
+  if (action.kind !== 'resolve_wait' && !action.message) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['message'],
+      message: `${action.kind} action requires a message`,
+    })
+  }
+})
 export type EventerListenerAction = z.infer<typeof eventerListenerActionSchema>
 
 export const eventerListenerSchema = z.object({
@@ -266,6 +283,7 @@ export const eventerListenerSchema = z.object({
   lifetime: eventerLifetimeSchema,
   armed_at: isoDateTime,
   status: z.enum(['armed', 'paused', 'matched', 'timed_out', 'expired', 'cancelled', 'failed_to_arm']),
+  status_reason: bodyText.nullable(),
   action: eventerListenerActionSchema,
   card_binding: z.object({
     card_id: identifier,
@@ -279,7 +297,23 @@ export const eventerListenerSchema = z.object({
     target_count: posInt.optional(),
     window_expires_at: isoDateTime.nullable().optional(),
   }).strict().nullable(),
-}).strict()
+}).strict().superRefine((listener, ctx) => {
+  if (listener.status === 'failed_to_arm' && !listener.status_reason) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['status_reason'],
+      message: 'failed_to_arm listener requires status_reason',
+    })
+  }
+  if ((listener.action.kind === 'wake_me' || listener.action.kind === 'resolve_wait') &&
+      listener.caller.verification !== 'proven') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['caller', 'verification'],
+      message: `${listener.action.kind} requires a proven caller identity`,
+    })
+  }
+})
 export type EventerListener = z.infer<typeof eventerListenerSchema>
 
 export const eventerWaitingOnSchema = z.object({
@@ -367,7 +401,8 @@ export const eventerDeliverySchema = z.object({
   action_id: identifier,
   listener_id: identifier,
   listener_revision: posInt,
-  match_event_id: identifier,
+  cause: z.enum(['match', 'timeout']),
+  match_event_id: identifier.nullable(),
   card_id: identifier.nullable(),
   card_key: shortLabel.nullable(),
   owner: shortLabel.nullable(),
@@ -375,7 +410,7 @@ export const eventerDeliverySchema = z.object({
   recipient: eventerRecipientTargetSchema,
   status: z.enum(['pending', 'retrying', 'accepted', 'parked', 'obsolete']),
   parked_reason: bodyText.nullable(),
-  attempts: z.array(eventerDeliveryAttemptSchema).min(1),
+  attempts: z.array(eventerDeliveryAttemptSchema),
   // Receiver acceptance and carried-out execution are distinct facts.
   acceptance: z.object({
     accepted: z.boolean(),
@@ -390,13 +425,29 @@ export const eventerDeliverySchema = z.object({
     summary: bodyText.nullable(),
   }).strict(),
 }).strict().superRefine((delivery, ctx) => {
-  const actionIds = new Set(delivery.attempts.map(a => a.action_id))
-  if (actionIds.size !== 1 || !actionIds.has(delivery.action_id)) {
+  if (delivery.match_event_id === null && delivery.cause !== 'timeout') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['match_event_id'],
+      message: 'match_event_id may be null only when cause is timeout',
+    })
+  }
+  if (delivery.status !== 'pending' && delivery.status !== 'obsolete' && delivery.attempts.length === 0) {
     ctx.addIssue({
       code: 'custom',
       path: ['attempts'],
-      message: 'All delivery attempts must share the single logical action_id',
+      message: `Delivery with status ${delivery.status} requires at least one attempt`,
     })
+  }
+  if (delivery.attempts.length > 0) {
+    const actionIds = new Set(delivery.attempts.map(a => a.action_id))
+    if (actionIds.size !== 1 || !actionIds.has(delivery.action_id)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['attempts'],
+        message: 'All delivery attempts must share the single logical action_id',
+      })
+    }
   }
   if (!delivery.acceptance.accepted && delivery.execution.status === 'carried_out') {
     ctx.addIssue({

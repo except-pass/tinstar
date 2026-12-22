@@ -13,6 +13,8 @@ import {
   eventerHistoryEntrySchema,
   eventerHistoryResumeSchema,
   eventerLifetimeSchema,
+  eventerListenerActionSchema,
+  eventerListenerSchema,
   eventerReplayFixtureBundleSchema,
   eventerSnapshotSchema,
   reconcileJournalAccounting,
@@ -192,6 +194,127 @@ describe('eventer v1 contract schemas and replay fixture', () => {
     const badDelivery = structuredClone(bundle.snapshot.deliveries[0]!)
     badDelivery.acceptance = { accepted: false, accepted_at: null, receipt_id: null, via: null }
     expect(() => eventerDeliverySchema.parse(badDelivery)).toThrow()
+  })
+
+  it('requires message on wake_me, notify, and webhook actions, but leaves it optional on resolve_wait', () => {
+    for (const kind of ['wake_me', 'notify', 'webhook'] as const) {
+      expect(() => eventerListenerActionSchema.parse({ kind, target_id: 'target:mate:mate-alpha' })).toThrow()
+      expect(eventerListenerActionSchema.parse({
+        kind,
+        target_id: 'target:mate:mate-alpha',
+        message: 'Resume the demo verification check',
+      }).message).toBe('Resume the demo verification check')
+    }
+    expect(eventerListenerActionSchema.parse({
+      kind: 'resolve_wait',
+      target_id: 'target:mate:mate-alpha',
+    }).kind).toBe('resolve_wait')
+  })
+
+  it('requires status_reason when a listener is failed_to_arm', () => {
+    const base = structuredClone(bundle.snapshot.listeners[0]!)
+    base.status = 'failed_to_arm'
+    expect(() => eventerListenerSchema.parse({ ...base, status_reason: null })).toThrow()
+    expect(eventerListenerSchema.parse({
+      ...base,
+      status_reason: 'Caller identity is not authorized to wake mate-alpha',
+    }).status_reason).toBe('Caller identity is not authorized to wake mate-alpha')
+  })
+
+  it('requires proven caller verification for wake_me and resolve_wait', () => {
+    const wakeListener = structuredClone(bundle.snapshot.listeners[0]!)
+    wakeListener.caller = { id: 'mate-alpha', kind: 'mate', verification: 'declared' }
+    expect(() => eventerListenerSchema.parse(wakeListener)).toThrow()
+
+    const resolveListener = structuredClone(bundle.snapshot.listeners.find(l => l.action.kind === 'resolve_wait')!)
+    resolveListener.caller = { id: 'mate-beta', kind: 'mate', verification: 'declared' }
+    expect(() => eventerListenerSchema.parse(resolveListener)).toThrow()
+  })
+
+  it('allows pending and obsolete deliveries with zero attempts, while requiring attempts for other statuses', () => {
+    const pendingDelivery = {
+      delivery_id: 'del-pending-1',
+      action_id: 'act-pending-1',
+      listener_id: 'sub-demo-102',
+      listener_revision: 1,
+      cause: 'match' as const,
+      match_event_id: 'evt-match-pending-1',
+      card_id: null,
+      card_key: null,
+      owner: null,
+      waiting_on: null,
+      recipient: bundle.snapshot.targets[1]!,
+      status: 'pending' as const,
+      parked_reason: null,
+      attempts: [],
+      acceptance: { accepted: false, accepted_at: null, receipt_id: null, via: null },
+      execution: { status: 'not_started' as const, observed_at: null, evidence_pointer: null, summary: null },
+    }
+    expect(eventerDeliverySchema.parse(pendingDelivery).status).toBe('pending')
+    expect(eventerDeliverySchema.parse({ ...pendingDelivery, status: 'obsolete' }).status).toBe('obsolete')
+    for (const status of ['retrying', 'accepted', 'parked'] as const) {
+      expect(() => eventerDeliverySchema.parse({ ...pendingDelivery, status })).toThrow()
+    }
+  })
+
+  it('allows null match_event_id only for timeout deliveries', () => {
+    const timeoutDelivery = {
+      delivery_id: 'del-timeout-1',
+      action_id: 'act-timeout-1',
+      listener_id: 'sub-demo-101',
+      listener_revision: 1,
+      cause: 'timeout' as const,
+      match_event_id: null,
+      card_id: 'jira:demo.atlassian.invalid:10001:90101',
+      card_key: 'DEMO-101',
+      owner: 'mate-alpha',
+      waiting_on: bundle.snapshot.cards[0]!.waiting_on,
+      recipient: bundle.snapshot.targets[1]!,
+      status: 'accepted' as const,
+      parked_reason: null,
+      attempts: [
+        {
+          attempt: 1,
+          action_id: 'act-timeout-1',
+          idempotency_key: 'idem-timeout-1',
+          attempted_at: '2026-10-22T14:00:01Z',
+          outcome: 'accepted' as const,
+          http_status: null,
+          receipt_id: 'note-timeout-1',
+          error: null,
+        },
+      ],
+      acceptance: {
+        accepted: true,
+        accepted_at: '2026-10-22T14:00:01Z',
+        receipt_id: 'note-timeout-1',
+        via: 'fm-inbox',
+      },
+      execution: { status: 'not_started' as const, observed_at: null, evidence_pointer: null, summary: null },
+    }
+    expect(eventerDeliverySchema.parse(timeoutDelivery).cause).toBe('timeout')
+    expect(() => eventerDeliverySchema.parse({ ...timeoutDelivery, cause: 'match' })).toThrow()
+  })
+
+  it('requires distinct_by when count condition uses mode distinct', () => {
+    expect(() => eventerConditionSchema.parse({
+      type: 'count',
+      mode: 'distinct',
+      target_count: 3,
+      family: 'ci',
+      event_type: 'build.passed',
+      filters: [],
+    })).toThrow()
+
+    expect(eventerConditionSchema.parse({
+      type: 'count',
+      mode: 'distinct',
+      target_count: 3,
+      distinct_by: 'subject.id',
+      family: 'ci',
+      event_type: 'build.passed',
+      filters: [],
+    })).toMatchObject({ type: 'count', mode: 'distinct', distinct_by: 'subject.id' })
   })
 })
 

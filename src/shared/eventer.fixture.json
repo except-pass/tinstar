@@ -121,9 +121,11 @@
         },
         "armed_at": "2026-10-15T13:55:00Z",
         "status": "matched",
+        "status_reason": null,
         "action": {
           "kind": "wake_me",
-          "target_id": "target:worker:mate-alpha:demo-task-401"
+          "target_id": "target:worker:mate-alpha:demo-task-401",
+          "message": "PR #412 merged into main; resume controller retry verification."
         },
         "card_binding": {
           "card_id": "jira:demo.atlassian.invalid:10001:90101",
@@ -153,9 +155,11 @@
         "lifetime": { "kind": "once" },
         "armed_at": "2026-10-15T13:55:00Z",
         "status": "armed",
+        "status_reason": null,
         "action": {
           "kind": "wake_me",
-          "target_id": "target:mate:mate-beta"
+          "target_id": "target:mate:mate-beta",
+          "message": "North bench calibrated; recheck setup and resume DEMO-102."
         },
         "card_binding": {
           "card_id": "jira:demo.atlassian.invalid:10001:90102",
@@ -186,9 +190,11 @@
         "lifetime": { "kind": "once" },
         "armed_at": "2026-10-15T13:55:00Z",
         "status": "matched",
+        "status_reason": null,
         "action": {
           "kind": "wake_me",
-          "target_id": "target:mate:mate-alpha"
+          "target_id": "target:mate:mate-alpha",
+          "message": "Nightly batch passed; resume DEMO-103."
         },
         "card_binding": {
           "card_id": "jira:demo.atlassian.invalid:10001:90103",
@@ -236,6 +242,7 @@
         "lifetime": { "kind": "once" },
         "armed_at": "2026-10-15T13:55:00Z",
         "status": "armed",
+        "status_reason": null,
         "action": {
           "kind": "resolve_wait",
           "target_id": "target:mate:mate-beta"
@@ -273,9 +280,11 @@
         "lifetime": { "kind": "once" },
         "armed_at": "2026-10-15T13:55:00Z",
         "status": "matched",
+        "status_reason": null,
         "action": {
           "kind": "wake_me",
-          "target_id": "target:mate:mate-gamma"
+          "target_id": "target:mate:mate-gamma",
+          "message": "Firmware release note posted for group A; verify FW-201..205."
         },
         "card_binding": {
           "card_id": "jira:demo.atlassian.invalid:10001:90105",
@@ -306,9 +315,11 @@
         "lifetime": { "kind": "once" },
         "armed_at": "2026-10-15T13:55:00Z",
         "status": "matched",
+        "status_reason": null,
         "action": {
           "kind": "wake_me",
-          "target_id": "target:mate:mate-gamma"
+          "target_id": "target:mate:mate-gamma",
+          "message": "Firmware release note posted for group B; verify FW-206."
         },
         "card_binding": {
           "card_id": "jira:demo.atlassian.invalid:10001:90106",
@@ -342,9 +353,11 @@
         },
         "armed_at": "2026-10-15T13:55:00Z",
         "status": "armed",
+        "status_reason": null,
         "action": {
           "kind": "webhook",
-          "target_id": "target:endpoint:demo-hooks"
+          "target_id": "target:endpoint:demo-hooks",
+          "message": "Forward release-updates bulletin to webhook sink."
         },
         "card_binding": null,
         "partial_state": null
@@ -818,6 +831,7 @@
         "action_id": "act-demo-101",
         "listener_id": "sub-demo-101",
         "listener_revision": 1,
+        "cause": "match",
         "match_event_id": "evt-pr-412-merge",
         "card_id": "jira:demo.atlassian.invalid:10001:90101",
         "card_key": "DEMO-101",
@@ -869,6 +883,7 @@
         "action_id": "act-demo-103",
         "listener_id": "sub-demo-103",
         "listener_revision": 1,
+        "cause": "match",
         "match_event_id": "evt-nightly-batch-1",
         "card_id": "jira:demo.atlassian.invalid:10001:90103",
         "card_key": "DEMO-103",
@@ -917,6 +932,7 @@
         "action_id": "act-demo-105",
         "listener_id": "sub-demo-105",
         "listener_revision": 1,
+        "cause": "match",
         "match_event_id": "evt-fw-release-240",
         "card_id": "jira:demo.atlassian.invalid:10001:90105",
         "card_key": "DEMO-105",
@@ -965,6 +981,7 @@
         "action_id": "act-demo-106",
         "listener_id": "sub-demo-106",
         "listener_revision": 1,
+        "cause": "match",
         "match_event_id": "evt-fw-release-240",
         "card_id": "jira:demo.atlassian.invalid:10001:90106",
         "card_key": "DEMO-106",
@@ -1013,6 +1030,7 @@
         "action_id": "act-direct-201",
         "listener_id": "sub-direct-201",
         "listener_revision": 2,
+        "cause": "match",
         "match_event_id": "evt-bulletin-1",
         "card_id": null,
         "card_key": null,
