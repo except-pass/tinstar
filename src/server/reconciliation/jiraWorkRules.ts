@@ -119,30 +119,43 @@ export const jiraWaitManualExceptionSchema = z.object({
 }).strict()
 export type JiraWaitManualException = z.infer<typeof jiraWaitManualExceptionSchema>
 
+export const unmonitoredEventWaitNotice = 'No Eventer listener is registered for this Event wait; nobody is listening for it.'
+
 function hasForbiddenBrokerSubject(topic: string): boolean {
   return topic.includes('*') || topic.includes('>') || topic.startsWith('$JS.') || topic.startsWith('_INBOX.')
 }
 
-export function validateCardWaitBlockInput(input: {
-  blocker: JiraExternalBlocker
-  next_check_in: string
-  listener?: JiraWaitListener
-  manual_exception?: JiraWaitManualException
-}, nowMs = Date.now()): void {
+function rejectHandWrittenWaitMarker(blocker: JiraExternalBlocker): void {
+  if (/^tinstar-wait-v1\b/i.test(blocker.unblocks_when.trimStart()) ||
+      /^tinstar-wait-v1\b/i.test(blocker.target.trimStart())) {
+    throw new JiraWorkInputError('Do not supply hand-written tinstar-wait-v1 markers; supply a typed listener.condition instead.')
+  }
+}
+
+export function validateCardWaitBlockInput(
+  input: {
+    blocker: JiraExternalBlocker
+    next_check_in: string
+    listener?: JiraWaitListener
+    manual_exception?: JiraWaitManualException
+  },
+  nowOrOptions: number | { nowMs?: number; requireWaitRegistration?: boolean } = {},
+): void {
+  const nowMs = typeof nowOrOptions === 'number' ? nowOrOptions : (nowOrOptions.nowMs ?? Date.now())
+  const requireWaitRegistration = typeof nowOrOptions === 'number' ? true : (nowOrOptions.requireWaitRegistration ?? true)
   if (input.listener && input.manual_exception) {
     throw new JiraWorkInputError('Supply either listener or manual_exception on Block, not both.')
   }
   if (input.manual_exception && input.blocker.type !== 'Event') {
     throw new JiraWorkInputError('manual_exception is only valid for Event waits.')
   }
-  if (/^tinstar-wait-v1\b/i.test(input.blocker.unblocks_when.trimStart()) ||
-      /^tinstar-wait-v1\b/i.test(input.blocker.target.trimStart())) {
-    throw new JiraWorkInputError('Do not supply hand-written tinstar-wait-v1 markers; supply a typed listener.condition instead.')
+  if (requireWaitRegistration || input.listener || input.manual_exception) {
+    rejectHandWrittenWaitMarker(input.blocker)
   }
-  if (input.blocker.type === 'Event' && !input.listener && !input.manual_exception) {
+  if (requireWaitRegistration && input.blocker.type === 'Event' && !input.listener && !input.manual_exception) {
     throw new JiraWorkInputError('A new Event wait requires either listener registration fields or an explicit manual_exception naming the unobservable condition, reason, owner, and future check-in.')
   }
-  if (input.blocker.type === 'Event' || input.listener || input.manual_exception) {
+  if ((requireWaitRegistration && input.blocker.type === 'Event') || input.listener || input.manual_exception) {
     const checkInMs = checkInTime(input.next_check_in)
     if (!Number.isFinite(checkInMs) || checkInMs <= nowMs) {
       throw new JiraWorkInputError('A new Event or registered wait requires next_check_in to be in the future.')
@@ -163,6 +176,41 @@ export function validateCardWaitBlockInput(input: {
   }
 }
 
+export function validateEventBlockerEditInput(
+  input: {
+    blocker?: JiraExternalBlocker | null
+    next_check_in?: string
+    listener?: JiraWaitListener
+    manual_exception?: JiraWaitManualException
+  },
+  options: { nowMs?: number; requireWaitRegistration?: boolean; blockerChanged?: boolean } = {},
+): void {
+  const nowMs = options.nowMs ?? Date.now()
+  const requireWaitRegistration = options.requireWaitRegistration ?? false
+  const blockerChanged = options.blockerChanged ?? true
+  if (input.listener && input.manual_exception) {
+    throw new JiraWorkInputError('Supply either listener or manual_exception, not both.')
+  }
+  if (input.listener) {
+    throw new JiraWorkInputError('Registering a live listener on a card wait requires transition_work Block; on update_work use manual_exception for an unobservable Event wait.')
+  }
+  if (input.manual_exception && input.blocker?.type !== 'Event') {
+    throw new JiraWorkInputError('manual_exception is only valid when setting an Event blocker.')
+  }
+  if (input.blocker && (requireWaitRegistration || input.manual_exception)) {
+    rejectHandWrittenWaitMarker(input.blocker)
+  }
+  if (input.manual_exception && input.next_check_in !== undefined) {
+    const checkInMs = checkInTime(input.next_check_in)
+    if (!Number.isFinite(checkInMs) || checkInMs <= nowMs) {
+      throw new JiraWorkInputError('manual_exception requires next_check_in to be in the future.')
+    }
+  }
+  if (requireWaitRegistration && blockerChanged && input.blocker?.type === 'Event' && !input.manual_exception) {
+    throw new JiraWorkInputError('A new Event wait requires either listener registration fields (via transition_work Block) or an explicit manual_exception naming the unobservable condition, reason, and accountable owner.')
+  }
+}
+
 export const jiraCreateSchema = z.object({
   provider: jiraCreationProvider.default('jira'), operation_id: operation, name: singleLine.max(255), owner: singleLine.optional(),
   description: multiline.optional(), issue_type: issueType.optional(),
@@ -175,6 +223,8 @@ export const jiraEditSchema = z.object({
   answers: z.array(z.object({ id: decisionId, answer: multiline }).strict()).min(1).optional(),
   repair_open_marker: decisionId.optional(),
   blocker: externalBlocker.nullable().optional(), next_check_in: jiraWaitSchema.shape.next_check_in.optional(), note: multiline.optional(),
+  listener: jiraWaitListenerSchema.optional(),
+  manual_exception: jiraWaitManualExceptionSchema.optional(),
 }).strict()
 export const jiraEditDateOnlySchema = jiraEditSchema.extend({ next_check_in: jiraCheckInDateSchema.optional() }).strict()
 const transitionArguments = z.object({
@@ -525,7 +575,7 @@ export function jiraTransitionDestination(input: JiraTransition) {
 }
 
 type State = { status: string; owner: string | null; instructionText: string; decisions: string; blocker: boolean }
-export function checkJiraTransition(current: State, input: JiraTransition, options: { skipBlockWaitPolicy?: boolean } = {}) {
+export function checkJiraTransition(current: State, input: JiraTransition, options: { skipBlockWaitPolicy?: boolean; requireWaitRegistration?: boolean } = {}) {
   const [from, destinations] = jiraTransitions[input.verb]
   const to = jiraTransitionDestination(input)
   if (!to || !from.includes(current.status as JiraStatus)) {
@@ -558,7 +608,7 @@ export function checkJiraTransition(current: State, input: JiraTransition, optio
     if (!items.length || items.some(item => item.answer === undefined)) throw new JiraWorkInputError('All Decision questions must be answered before leaving Decision with Answer Decision')
   }
   if (input.verb === 'Block' && !options.skipBlockWaitPolicy) {
-    validateCardWaitBlockInput(input)
+    validateCardWaitBlockInput(input, { requireWaitRegistration: options.requireWaitRegistration ?? false })
   }
   if (input.verb === 'Resolve Wait' && current.blocker) throw new JiraWorkInputError('Clear the primary blocker after it resolves')
   return to

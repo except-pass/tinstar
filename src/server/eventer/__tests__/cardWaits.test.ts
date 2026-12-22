@@ -353,6 +353,9 @@ async function setupStack(options: {
   neverQueue?: string[]
   flaggedField?: string
   nowMs?: number
+  mateLabels?: string[]
+  includeEventer?: boolean
+  requireWaitRegistration?: boolean | 'omitted'
 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'eventer-card-waits-'))
   dirs.push(root)
@@ -379,9 +382,13 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-%s","saved":tr
 `, { mode: 0o700 })
   }
 
+  const includeEventer = options.includeEventer ?? true
+  const reqWait = options.requireWaitRegistration ?? true
+  const mateLabels = options.mateLabels ?? []
+
   const cfg = {
     mcp: {
-      mateLabels: [],
+      mateLabels,
       operatorLabels: ['operator-main'],
       callerGrants: [
         { callerId: 'mate-alpha', callerTokenFile: alphaTokenFile, kind: 'mate', mate: 'mate-alpha', home: mateAlphaHome },
@@ -399,14 +406,19 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-%s","saved":tr
         holdOwners: options.holdOwners ?? [],
         holdPhrases: options.holdPhrases ?? [],
       },
-      eventer: {
-        retention: { maxEvents: 200, maxDeltas: 1000, maxAgeMs: null, processedRetentionMs: null, closedWatchRetentionMs: null },
-        targets: [
-          { target_id: 'target:mate:mate-alpha', kind: 'mate', mate: 'mate-alpha', home: mateAlphaHome, local: true },
-          { target_id: 'target:mate:mate-beta', kind: 'mate', mate: 'mate-beta', home: mateBetaHome, local: true },
-        ],
-        delivery: { maxAttempts: 5, initialBackoffMs: 100, maxBackoffMs: 1000, timeoutMs: 2000 },
-      },
+      ...(includeEventer
+        ? {
+            eventer: {
+              ...(reqWait === 'omitted' ? {} : { requireWaitRegistration: reqWait }),
+              retention: { maxEvents: 200, maxDeltas: 1000, maxAgeMs: null, processedRetentionMs: null, closedWatchRetentionMs: null },
+              targets: [
+                { target_id: 'target:mate:mate-alpha', kind: 'mate', mate: 'mate-alpha', home: mateAlphaHome, local: true },
+                { target_id: 'target:mate:mate-beta', kind: 'mate', mate: 'mate-beta', home: mateBetaHome, local: true },
+              ],
+              delivery: { maxAttempts: 5, initialBackoffMs: 100, maxBackoffMs: 1000, timeoutMs: 2000 },
+            },
+          }
+        : {}),
     },
   }
   writeFileSync(join(root, 'config.json'), JSON.stringify(cfg), { mode: 0o600 })
@@ -423,12 +435,14 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-%s","saved":tr
     callerGrantIds: cfg.mcp.callerGrants,
   })
 
-  const eventer = new EventerService(loaded.eventer!, {
-    configRoot: root,
-    now: () => nowMs,
-    cardWaitAdapter: makeAdapter(),
-    onCardWaitStep: options.onCardWaitStep,
-  })
+  const eventer = loaded.eventer
+    ? new EventerService(loaded.eventer, {
+        configRoot: root,
+        now: () => nowMs,
+        cardWaitAdapter: makeAdapter(),
+        onCardWaitStep: options.onCardWaitStep,
+      })
+    : undefined
 
   const mcp = new ReconciliationMcp({
     jiraWork,
@@ -465,7 +479,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-%s","saved":tr
     loaded,
     jiraFixture,
     jiraWork,
-    eventer,
+    eventer: eventer!,
     mcp,
     mateAlphaHome,
     mateBetaHome,
@@ -1525,6 +1539,172 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
     await s.eventer.dispatcher.drainDue(s.getNow())
 
     expect(claimedDep.fields.status.name).toBe('Queued')
-    expect(s.eventer.store.listDeliveriesForListener(rClaimedDep.listener_id)[0]?.status).toBe('accepted')
+    expect(s.eventer!.store.listDeliveriesForListener(rClaimedDep.listener_id)[0]?.status).toBe('accepted')
+  })
+
+  it('Rollout safety (requireWaitRegistration): no eventer block, default false, and true across full and mate tool entries', { timeout: 20_000 }, async () => {
+    const sampleBlocker = { type: 'Event' as const, target: 'org/demo-app#77', unblocks_when: 'PR 77 merges' }
+    const sampleCondition = {
+      type: 'next_occurrence' as const,
+      family: 'github' as const,
+      event_type: 'pr.merged',
+      filters: [{ field: 'pr_number', op: 'eq' as const, value: 77 }],
+    }
+
+    for (const mode of ['no_eventer', 'default_false', 'explicit_false', 'true'] as const) {
+      const s = await setupStack({
+        mateLabels: ['mate-alpha'],
+        includeEventer: mode !== 'no_eventer',
+        requireWaitRegistration: mode === 'default_false' ? 'omitted' : mode === 'true',
+      })
+      if (mode === 'no_eventer') {
+        expect(s.loaded.eventer).toBeUndefined()
+      } else {
+        expect(s.loaded.eventer?.requireWaitRegistration).toBe(mode === 'true')
+      }
+
+      // Full tool client (not in mateLabels) and Mate tool client (mate-alpha in mateLabels)
+      const fullClient = await s.connect({ 'X-Tinstar-Caller': 'coordinator' })
+      const provenFullClient = await s.connect({ 'X-Tinstar-Caller': 'mate-beta', 'X-Tinstar-Caller-Authorization': s.betaAuth['X-Tinstar-Caller-Authorization'] })
+      const mateClient = await s.connect({ 'X-Tinstar-Caller': 'mate-alpha' })
+
+      const fullListed = (await fullClient.listTools()).tools.map(t => t.name)
+      const mateListed = (await mateClient.listTools()).tools.map(t => t.name)
+      expect(fullListed).toContain('transition_work')
+      expect(mateListed).not.toContain('transition_work')
+      expect(mateListed).toContain('update_work')
+
+      // 1. Bare Event wait WITHOUT listener or manual_exception
+      const iFullBare = s.jiraFixture.addIssue({ id: '90801', key: 'DEMO-801', owner: 'mate-beta' })
+      const rFullBare = parse(await fullClient.callTool({
+        name: 'transition_work',
+        arguments: {
+          card_id: s.cardId(iFullBare.id),
+          operation_id: `op-full-bare-${mode}`,
+          verb: 'Block',
+          blocker: sampleBlocker,
+          next_check_in: '2099-03-01',
+        },
+      }))
+
+      const iMateBare = s.jiraFixture.addIssue({ id: '90802', key: 'DEMO-802', owner: 'mate-alpha', status: 'To Do' })
+      const rMateBare = parse(await mateClient.callTool({
+        name: 'update_work',
+        arguments: {
+          kind: 'jira_edit',
+          card_id: s.cardId(iMateBare.id),
+          operation_id: `op-mate-bare-${mode}`,
+          blocker: sampleBlocker,
+        },
+      }))
+
+      const iFullEditBare = s.jiraFixture.addIssue({ id: '90805', key: 'DEMO-805', owner: 'mate-beta', status: 'To Do' })
+      const rFullEditBare = parse(await fullClient.callTool({
+        name: 'update_work',
+        arguments: {
+          kind: 'jira_edit',
+          card_id: s.cardId(iFullEditBare.id),
+          operation_id: `op-full-edit-bare-${mode}`,
+          blocker: sampleBlocker,
+        },
+      }))
+
+      if (mode === 'true') {
+        expect(rFullBare).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
+        expect(rMateBare).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
+        expect(rFullEditBare).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
+      } else {
+        expect(rFullBare).toMatchObject({
+          outcome: 'saved',
+          card: { status: 'Waiting For', blocker: sampleBlocker },
+          message: expect.stringContaining('nobody is listening'),
+        })
+        expect(rMateBare).toMatchObject({
+          outcome: 'saved',
+          card: { blocker: sampleBlocker },
+          message: expect.stringContaining('nobody is listening'),
+        })
+        expect(rFullEditBare).toMatchObject({
+          outcome: 'saved',
+          card: { blocker: sampleBlocker },
+          message: expect.stringContaining('nobody is listening'),
+        })
+      }
+
+      // 2. Supplied listener on full tool & manual_exception on BOTH full and mate tools
+      const iFullListener = s.jiraFixture.addIssue({ id: '90803', key: 'DEMO-803', owner: 'mate-beta' })
+      const rFullListener = parse(await provenFullClient.callTool({
+        name: 'transition_work',
+        arguments: {
+          card_id: s.cardId(iFullListener.id),
+          operation_id: `op-full-listener-${mode}`,
+          verb: 'Block',
+          blocker: sampleBlocker,
+          next_check_in: '2099-03-01',
+          listener: { condition: sampleCondition },
+        },
+      }))
+      if (mode === 'no_eventer') {
+        expect(rFullListener).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
+      } else {
+        expect(rFullListener).toMatchObject({
+          outcome: 'saved',
+          listener: { status: 'armed' },
+        })
+      }
+
+      const iMateExc = s.jiraFixture.addIssue({ id: '90804', key: 'DEMO-804', owner: 'mate-alpha', status: 'To Do' })
+      const rMateExc = parse(await mateClient.callTool({
+        name: 'update_work',
+        arguments: {
+          kind: 'jira_edit',
+          card_id: s.cardId(iMateExc.id),
+          operation_id: `op-mate-exc-${mode}`,
+          blocker: sampleBlocker,
+          manual_exception: {
+            condition: 'Manual partner signoff',
+            reason: 'No event publisher available',
+            owner: 'mate-alpha',
+          },
+        },
+      }))
+      expect(rMateExc).toMatchObject({
+        outcome: 'saved',
+        card: { blocker: sampleBlocker },
+      })
+      if (mode !== 'no_eventer') {
+        expect(rMateExc).toMatchObject({
+          manual_exception: {
+            card_key: 'DEMO-804',
+            owner: 'mate-alpha',
+          },
+        })
+      }
+
+      const iFullExc = s.jiraFixture.addIssue({ id: '90806', key: 'DEMO-806', owner: 'mate-beta' })
+      const rFullExc = parse(await provenFullClient.callTool({
+        name: 'transition_work',
+        arguments: {
+          card_id: s.cardId(iFullExc.id),
+          operation_id: `op-full-exc-${mode}`,
+          verb: 'Block',
+          blocker: sampleBlocker,
+          next_check_in: '2099-03-01',
+          manual_exception: {
+            condition: 'Manual release signoff',
+            reason: 'Offline signoff',
+            owner: 'mate-beta',
+          },
+        },
+      }))
+      if (mode === 'no_eventer') {
+        expect(rFullExc).toMatchObject({ outcome: 'not-saved', code: 'invalid-work' })
+      } else {
+        expect(rFullExc).toMatchObject({
+          outcome: 'saved',
+          manual_exception: { card_key: 'DEMO-806', owner: 'mate-beta' },
+        })
+      }
+    }
   })
 })

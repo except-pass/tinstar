@@ -111,7 +111,7 @@ export function startServer(opts: ServerOptions) {
   if (eventer) {
     reconciliation.isCardWaitClaimedByEventer = (cardId, generation) => eventer.isCardWaitClaimed(cardId, generation)
     if (reconciliation.jiraWork) {
-      reconciliation.jiraWork.enforceEventerForEventWait = true
+      reconciliation.jiraWork.requireWaitRegistration = eventer.requireWaitRegistration
       reconciliation.jiraWork.setWaitChangeListener(({ cardId, reason }) => {
         eventer.retireCardWait(cardId, reason)
       })

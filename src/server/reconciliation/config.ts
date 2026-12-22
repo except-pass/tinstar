@@ -133,6 +133,7 @@ const eventerSchema = z.object({
   dbPath: absolutePath.optional(),
   journalPath: absolutePath.optional(),
   relayName: z.string().trim().min(1).max(256).optional(),
+  requireWaitRegistration: z.boolean().default(false),
   retention: z.object({
     maxEvents: z.number().int().min(1).max(100_000).default(1000),
     maxDeltas: z.number().int().min(1).max(500_000).default(5000),

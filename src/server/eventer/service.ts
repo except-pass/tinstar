@@ -200,6 +200,10 @@ export class EventerService {
     })
   }
 
+  get requireWaitRegistration(): boolean {
+    return this.config.requireWaitRegistration
+  }
+
   setCardWaitAdapter(adapter: CardWaitAdapter): void {
     this.cardWaitAdapter = adapter
   }

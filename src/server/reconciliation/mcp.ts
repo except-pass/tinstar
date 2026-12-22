@@ -114,9 +114,9 @@ type CardInput<T> = T extends unknown ? Omit<T, 'lease_token'> : never
 const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] })
 const callerLabel = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,99}$/)
 const mateWorkRead = getWorkSchema.pick({ details: true }).extend({ card_id: jiraWorkIdSchema }).strict()
-const mateWorkEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true })
+const mateWorkEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true, listener: true, manual_exception: true })
   .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
-const mateWorkDateOnlyEdit = jiraEditDateOnlySchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true })
+const mateWorkDateOnlyEdit = jiraEditDateOnlySchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true, listener: true, manual_exception: true })
   .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
 const renderedSchema = renderedObservationSchema
 const ackSchema = z.object({ command_id: z.string().max(128), scene_id: z.string().uuid(), outcome: z.enum(['applied', 'unknown-id', 'stale-revision', 'expired', 'queue-source-unavailable']), revision: z.number().int().nonnegative().optional(), applied_at: z.number().optional(), delivery: deliverySchema.optional(), state: stateSchema.optional() }).strict()
@@ -199,7 +199,7 @@ export class ReconciliationMcp {
     this.manualState = manualState
     if (this.eventer && this.readers.jiraWork) {
       const jira = this.readers.jiraWork
-      jira.enforceEventerForEventWait = true
+      jira.requireWaitRegistration = this.eventer.requireWaitRegistration
       jira.setWaitChangeListener(({ cardId, reason }) => {
         this.eventer?.retireCardWait(cardId, reason)
       })
@@ -218,6 +218,29 @@ export class ReconciliationMcp {
     }
     // MCP config trouble degrades this interface only; source viewing still works.
     try { this.token = installToken(root) } catch { this.token = null }
+  }
+  private recordEditManualException<T extends Record<string, unknown>>(res: T, input: Pick<JiraEdit, 'operation_id' | 'card_id' | 'blocker' | 'next_check_in' | 'manual_exception'>, actor: string): T {
+    if (!this.eventer || res.outcome !== 'saved' || !input.manual_exception || !input.blocker) return res
+    const card = 'card' in res && res.card && typeof res.card === 'object'
+      ? res.card as { key?: string; due_date?: string | null; wait_generation?: string | null }
+      : undefined
+    if (!card?.key) return res
+    const nowMs = this.now().getTime()
+    const record = this.eventer.store.recordManualWaitException({
+      operation_id: input.operation_id,
+      card_id: input.card_id,
+      card_key: card.key,
+      wait_generation: card.wait_generation ?? 'edit',
+      blocker: input.blocker,
+      condition: input.manual_exception.condition,
+      reason: input.manual_exception.reason,
+      owner: input.manual_exception.owner,
+      next_check_in: input.next_check_in ?? card.due_date ?? 'unspecified',
+      recorded_by: actor,
+      recorded_at: new Date(nowMs).toISOString(),
+      active: true,
+    }, nowMs)
+    return { ...res, manual_exception: record }
   }
   private registerManualStateTools(server: McpServer, catalog: ReturnType<typeof createToolCatalog>, actor: string, authorized: boolean) {
     const manualState = this.manualState
@@ -361,7 +384,8 @@ export class ReconciliationMcp {
         // Jira readers recognize control lines such as "Will: merge". Keep every
         // line of a mate's free-form note visibly quoted as reported content.
         const note = input.note?.split('\n').map(line => `> ${line}`).join('\n')
-        return result(jiraWorkReadback(await jira.editAsMate({ ...input, note }, actor)))
+        const saved = await jira.editAsMate({ ...input, note }, actor)
+        return result(jiraWorkReadback(this.recordEditManualException(saved, input, actor)))
       })
       this.registerAttachWork(catalog, actor, jira, true)
     }
@@ -515,7 +539,10 @@ export class ReconciliationMcp {
       onChanged: (card: { id: string }) => this.readers.onWorkChange?.(card.id),
     }
     catalog.registerTool('update_work', { description: (jira ? `For native Jira use kind:jira_edit with an exact ticket ID and operation_id. Edit description, Owner or Assignee (assignable Jira display name), add D1-style questions, answer them by ID, repair one entry missing its [Open] marker with repair_open_marker (use alone, without a note, to save the exact prior field text in a comment before repair), set or clear one typed external blocker, set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while in Waiting For, or append a note. Use transition_work for status and link_work for Jira links. ` : '') + 'Shared workflow operation: submit_for_review requires deployed SHA/receipt, canonical PR/card links, live proof and scope; accept_review/request_review_changes explicitly record owner feedback. accept_review requires the owner-chatgpt caller name and the owner connection’s credential proof and returns not-saved (code: owner-only) for other callers. Without valid proof, Tin Star treats owner-chatgpt calls as unlabelled. Other caller labels remain self-declared. The browser review button uses the separate /api/reconciliation/workflow route. Review retries reconcile durable receipts and preserve feedback. Other operations: close_worker explicitly removes one exact First Mate home/task/spawn declaration with done/failed/absent/cancelled disposition and evidence, preserving siblings and card status; release_wait adds awaited PR URLs to a Waiting for Prod Release card without converting it to generic Waiting For. edit ordinary properties/brief/acceptance or note; assign/handoff; evidence-backed checkpoint (provisional or owner-confirmed); wait requires type (Actor/Event/Work), id, dependency, unblocks_when, follow_up_by and future next_check_in and rejects worker pickup, queue position and a check-in date alone. Supply replace_wait with the exact current entry to replace; withdraw_decision retires an exact open card-native request_id with a reason. supersede_decision also records replacement {request_id,question,requested_from,options?} with a fresh ID in the same audit note; request/answer a specific decision with declared next owner/status (source_request binds an exact First Mate home/task/id/kind; its answer is delivered through the existing receipt bridge and remains pending until acknowledgment plus source closure); complete/park with supported disposition. In Progress requires worker evidence, other asks/history survive. Returns exact saved fields and partial results. Retry identical operation_id/input; no scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: updateSchema, ...(updateDiscoverySchema ? { discoverySchema: updateDiscoverySchema } : {}), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async (input: UpdateWorkInput | JiraEdit) => {
-      if (input.kind === 'jira_edit') return result(jiraWorkReadback(await jira?.edit(input, actor) ?? { outcome: 'not-saved', code: 'unavailable' }))
+      if (input.kind === 'jira_edit') {
+        const saved = jira ? await jira.edit(input, actor) : { outcome: 'not-saved' as const, code: 'unavailable' as const }
+        return result(jiraWorkReadback(this.recordEditManualException(saved, input, actor)))
+      }
       if (input.kind === 'accept_review' && !isOwnerReviewActor(actor)) {
         return result({ ...ownerOnlyAcceptRefusal(input.operation_id, input.card_id), saved_fields: [] })
       }
@@ -531,7 +558,16 @@ export class ReconciliationMcp {
         ...(allowDateTime ? {} : { discoverySchema: jiraTransitionDateOnlySchema }),
         annotations: { ...writeAnnotations, destructiveHint: false },
       }, async input => {
-        if (input.verb === 'Block' && this.eventer && (input.listener || input.manual_exception || input.blocker.type === 'Event')) {
+        if (input.verb === 'Block' && (input.listener || input.manual_exception || (input.blocker.type === 'Event' && this.eventer?.requireWaitRegistration))) {
+          if (!this.eventer) {
+            return result({
+              outcome: 'not-saved',
+              code: 'invalid-work',
+              operation_id: input.operation_id,
+              card_id: input.card_id,
+              message: 'Eventer is not configured; listener registration and manual_exception require an eventer block.',
+            })
+          }
           const caller = await resolveEventerCaller(request, actor, {
             root: this.root,
             mateLabels: this.mateLabels,
