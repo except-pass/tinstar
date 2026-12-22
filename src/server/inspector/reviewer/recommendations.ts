@@ -1,0 +1,325 @@
+import { appendFile, readFile } from 'node:fs/promises'
+import { detectConflictingComments } from './history'
+import type {
+  InspectorVerdict,
+  QueueAuditCardLine,
+  QueueAuditReport,
+  RawWorkComment,
+  UnavailableSourceNotice,
+} from './types'
+
+export interface LoggedRecommendationEntry {
+  logged_at: string
+  card_key: string
+  review_cycle_id: string
+  build_revision: string
+  proposed_verb: InspectorVerdict['proposed_verb']
+  proposed_next_status: string
+  batch_eligible: boolean
+  owner_acted_at: string | null
+  verdict: InspectorVerdict
+}
+
+/**
+ * Append a recommendation with its logged timestamp before the owner acts.
+ * Fails loudly if a provided `ownerActedAt` already precedes `logged_at`.
+ */
+export async function logRecommendationBeforeOwnerAction(
+  logPath: string,
+  verdict: InspectorVerdict,
+  buildRevision: string,
+  ownerActedAt: string | null = null,
+): Promise<LoggedRecommendationEntry> {
+  if (ownerActedAt && Date.parse(verdict.logged_at) > Date.parse(ownerActedAt)) {
+    throw new Error(`Recommendation for ${verdict.card_key} was logged after owner action (${verdict.logged_at} > ${ownerActedAt})`)
+  }
+  const entry: LoggedRecommendationEntry = {
+    logged_at: verdict.logged_at,
+    card_key: verdict.card_key,
+    review_cycle_id: verdict.review_cycle_id,
+    build_revision: buildRevision,
+    proposed_verb: verdict.proposed_verb,
+    proposed_next_status: verdict.proposed_next_status,
+    batch_eligible: verdict.recommendation.eligible,
+    owner_acted_at: ownerActedAt,
+    verdict,
+  }
+  await appendFile(logPath, JSON.stringify(entry) + '\n', { encoding: 'utf8', mode: 0o600 })
+  return entry
+}
+
+export async function readLoggedRecommendations(logPath: string): Promise<LoggedRecommendationEntry[]> {
+  try {
+    const raw = await readFile(logPath, 'utf8')
+    return raw.split('\n').filter(Boolean).map(line => JSON.parse(line) as LoggedRecommendationEntry)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+}
+
+/**
+ * Re-evaluate a previously computed verdict against fresh comments. Any later
+ * comment that conflicts with old proof cancels an accept recommendation.
+ */
+export function applyConflictingComments(
+  verdict: InspectorVerdict,
+  comments: RawWorkComment[],
+  proofTimestampIso: string | null,
+  flagged = false,
+): InspectorVerdict {
+  const freshConflicts = detectConflictingComments(comments, proofTimestampIso, flagged)
+  if (freshConflicts.length === 0) return verdict
+
+  const existingIds = new Set(verdict.conflicting_comments.map(c => c.comment_id))
+  const combined = [
+    ...verdict.conflicting_comments,
+    ...freshConflicts.filter(c => !existingIds.has(c.comment_id)),
+  ]
+  const first = combined[0]!
+  const blockers = [
+    `Later conflicting comment ${first.comment_id}: ${first.summary}`,
+    ...verdict.recommendation.blockers.filter(b => !b.includes(first.comment_id)),
+  ]
+  const question = `Conflicting comment (${first.comment_id}) conflicts with earlier proof: ${first.summary}. Hold or return?`
+
+  return {
+    ...verdict,
+    recommendation: {
+      action: 'needs_owner',
+      destination: null,
+      eligible: false,
+      blockers,
+      remaining_question: question,
+      intent: `Cancelled prior recommendation due to later conflict (${first.comment_id}).`,
+      unmet_criterion_ids: verdict.recommendation.unmet_criterion_ids,
+    },
+    proposed_verb: 'Hold / Needs Owner',
+    proposed_next_status: 'Ready for Review (Hold)',
+    short_reason: `Cancelled prior recommendation: ${first.summary}`,
+    exact_consequence: `Dry-run hold: ${verdict.card_key} removed from batch acceptance because later comment ${first.comment_id} conflicts with earlier proof.`,
+    conflicting_comments: combined,
+    exception_record: {
+      needed: true,
+      key_question: question,
+      relevant_evidence: verdict.proof_links.map(l => `${l.label}: ${l.url}`),
+      proposed_next_action: 'Hold / Needs Owner',
+    },
+  }
+}
+
+export interface FailedQueueCardInput {
+  card_key: string
+  card_title: string
+  source_url: string
+  read_status: 'inaccessible' | 'incomplete' | 'stale' | 'failed'
+  error: string
+}
+
+export interface BuildQueueAuditInput {
+  snapshotId: string
+  takenAt: string
+  verdicts: InspectorVerdict[]
+  cardMetaByKey: Map<string, { card_title: string; source_url: string }>
+  failedCards?: FailedQueueCardInput[]
+  routingExcluded?: Array<{ card_key: string; card_title: string; source_url: string; reason: string }>
+  quotaNotReviewed?: Array<{ card_key: string; card_title: string; source_url: string; reason: string }>
+}
+
+/**
+ * Build a complete queue accounting report ensuring every card stays visible
+ * even when a read, tool, or quota fails.
+ */
+export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditReport {
+  const cards: QueueAuditCardLine[] = []
+  const sourceIndex = new Map<string, UnavailableSourceNotice>()
+
+  const registerSource = (notice: UnavailableSourceNotice) => {
+    const key = `${notice.source}::${notice.reason}`
+    if (!sourceIndex.has(key)) sourceIndex.set(key, notice)
+  }
+
+  for (const verdict of input.verdicts) {
+    const meta = input.cardMetaByKey.get(verdict.card_key)
+    for (const src of verdict.unavailable_sources) registerSource(src)
+
+    const hasInaccessible = verdict.unavailable_sources.length > 0
+      || verdict.findings.some(f => f.state === 'inaccessible')
+    const hasStale = verdict.findings.some(f => f.state === 'stale')
+
+    cards.push({
+      card_key: verdict.card_key,
+      card_title: meta?.card_title ?? verdict.card_key,
+      source_url: meta?.source_url ?? verdict.proof_links[0]?.url ?? '',
+      read_status: hasStale ? 'stale' : hasInaccessible ? 'inaccessible' : 'found',
+      proposed_verb: verdict.proposed_verb,
+      proposed_next_status: verdict.proposed_next_status,
+      batch_eligible: verdict.recommendation.eligible,
+      short_reason: verdict.short_reason,
+      exact_consequence: verdict.exact_consequence,
+      proof_links: verdict.proof_links,
+      effort_saved_estimate: verdict.effort_saved_estimate,
+      awaiting_short: verdict.exception_record.needed,
+      exception_question: verdict.exception_record.key_question,
+      conflicting_comments: verdict.conflicting_comments,
+      unavailable_sources: verdict.unavailable_sources,
+    })
+  }
+
+  for (const excluded of input.routingExcluded ?? []) {
+    cards.push({
+      card_key: excluded.card_key,
+      card_title: excluded.card_title,
+      source_url: excluded.source_url,
+      read_status: 'found',
+      proposed_verb: 'Exclude (Routing)',
+      proposed_next_status: 'Unchanged (routing move only)',
+      batch_eligible: false,
+      short_reason: excluded.reason,
+      exact_consequence: 'Excluded from review queue recommendations.',
+      proof_links: excluded.source_url ? [{ label: excluded.card_key, url: excluded.source_url, kind: 'card' }] : [],
+      effort_saved_estimate: '~2 min skipped noise',
+      awaiting_short: false,
+      exception_question: null,
+      conflicting_comments: [],
+      unavailable_sources: [],
+    })
+  }
+
+  for (const failed of input.failedCards ?? []) {
+    const notice: UnavailableSourceNotice = {
+      source: `card:${failed.card_key}`,
+      reason: failed.error,
+      blocked_action: 'read card evidence',
+    }
+    registerSource(notice)
+    cards.push({
+      card_key: failed.card_key,
+      card_title: failed.card_title,
+      source_url: failed.source_url,
+      read_status: failed.read_status,
+      proposed_verb: 'Unavailable',
+      proposed_next_status: null,
+      batch_eligible: false,
+      short_reason: failed.error,
+      exact_consequence: 'Kept visible in report with read failure; zero actions proposed.',
+      proof_links: failed.source_url ? [{ label: failed.card_key, url: failed.source_url, kind: 'card' }] : [],
+      effort_saved_estimate: '0 min (read failed)',
+      awaiting_short: false,
+      exception_question: null,
+      conflicting_comments: [],
+      unavailable_sources: [notice],
+    })
+  }
+
+  for (const unreviewed of input.quotaNotReviewed ?? []) {
+    const notice: UnavailableSourceNotice = {
+      source: 'model_quota',
+      reason: unreviewed.reason,
+      blocked_action: 'headless model review',
+    }
+    registerSource(notice)
+    cards.push({
+      card_key: unreviewed.card_key,
+      card_title: unreviewed.card_title,
+      source_url: unreviewed.source_url,
+      read_status: 'incomplete',
+      proposed_verb: 'Unavailable',
+      proposed_next_status: null,
+      batch_eligible: false,
+      short_reason: `Not reviewed (stopped on quota): ${unreviewed.reason}`,
+      exact_consequence: 'Kept visible in report; re-run when model quota recovers.',
+      proof_links: unreviewed.source_url ? [{ label: unreviewed.card_key, url: unreviewed.source_url, kind: 'card' }] : [],
+      effort_saved_estimate: '0 min (quota stopped)',
+      awaiting_short: false,
+      exception_question: null,
+      conflicting_comments: [],
+      unavailable_sources: [notice],
+    })
+  }
+
+  cards.sort((a, b) => a.card_key.localeCompare(b.card_key, undefined, { numeric: true }))
+
+  return {
+    snapshot_id: input.snapshotId,
+    taken_at: input.takenAt,
+    total_cards_accounted: cards.length,
+    counts: {
+      accept_final: cards.filter(c => c.proposed_verb === 'Accept Final').length,
+      accept_review: cards.filter(c => c.proposed_verb === 'Accept Review').length,
+      batch_eligible: cards.filter(c => c.batch_eligible).length,
+      exceptions_awaiting_short: cards.filter(c => c.awaiting_short).length,
+      return_to_worker: cards.filter(c => c.proposed_verb === 'Reject Review').length,
+      gathering: cards.filter(c => c.proposed_verb === 'Gather Evidence').length,
+      needs_owner: cards.filter(c => c.proposed_verb === 'Hold / Needs Owner').length,
+      routing_excluded: cards.filter(c => c.proposed_verb === 'Exclude (Routing)').length,
+      read_failed_or_unavailable: cards.filter(c => c.proposed_verb === 'Unavailable').length,
+      cancelled_by_conflicting_comment: cards.filter(c => c.conflicting_comments.length > 0).length,
+      quota_not_reviewed: (input.quotaNotReviewed ?? []).length,
+    },
+    unavailable_sources: [...sourceIndex.values()],
+    cards,
+  }
+}
+
+/**
+ * Render the plain private report (counts first, one short line per card,
+ * exceptions, and unavailable sources).
+ */
+export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
+  const { counts } = report
+  const lines: string[] = [
+    `# Inspector Queue Report (${report.snapshot_id})`,
+    `Taken at: ${report.taken_at}`,
+    `Mode: dry-run (zero Jira writes, zero messages, zero releases, zero new cards)`,
+    '',
+    '## Counts',
+    `- Distinct cards accounted for: ${report.total_cards_accounted}`,
+    `- Accept Final (Done, batch-eligible): ${counts.accept_final}`,
+    `- Accept Review (Waiting for Prod Release, batch-eligible): ${counts.accept_review}`,
+    `- Total batch-eligible: ${counts.batch_eligible}`,
+    `- Exceptions awaiting short: ${counts.exceptions_awaiting_short}`,
+    `- Reject Review / Return to worker: ${counts.return_to_worker}`,
+    `- Gather Evidence: ${counts.gathering}`,
+    `- Hold / Needs Owner: ${counts.needs_owner}`,
+    `- Cancelled by later conflicting comment: ${counts.cancelled_by_conflicting_comment}`,
+    `- Routing excluded: ${counts.routing_excluded}`,
+    `- Read failed / unavailable / quota skipped: ${counts.read_failed_or_unavailable}`,
+    '',
+    '## Cards (one line per card)',
+  ]
+
+  for (const card of report.cards) {
+    const link = card.proof_links[0]?.url ?? card.source_url ?? 'no-link'
+    const conflictTag = card.conflicting_comments.length
+      ? ` [CONFLICT CANCELLED: ${card.conflicting_comments[0]!.comment_id}]`
+      : ''
+    const shortTag = card.awaiting_short ? ' [awaiting short]' : ''
+    lines.push(
+      `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate} | ${card.short_reason}${conflictTag}${shortTag} | ${link}`,
+    )
+  }
+
+  lines.push('', '## Cards Needing Browser Check (not checked today)')
+  const browserCards = report.cards.filter(card =>
+    card.unavailable_sources.some(src => src.source === 'browser'),
+  )
+  if (browserCards.length === 0) {
+    lines.push('- None')
+  } else {
+    for (const card of browserCards) {
+      lines.push(`- ${card.card_key}: ${card.card_title} (${card.source_url || 'no-link'})`)
+    }
+  }
+
+  lines.push('', '## Unavailable sources')
+  if (report.unavailable_sources.length === 0) {
+    lines.push('- None')
+  } else {
+    for (const src of report.unavailable_sources) {
+      lines.push(`- ${src.source}: ${src.reason} (blocked: ${src.blocked_action})`)
+    }
+  }
+
+  return lines.join('\n') + '\n'
+}
