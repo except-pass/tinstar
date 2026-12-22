@@ -1,0 +1,318 @@
+import { describe, expect, it } from 'vitest'
+import fixtureBundle from '../../shared/eventer.fixture.json'
+import {
+  eventerReplayFixtureBundleSchema,
+  type EventerDelta,
+  type EventerHistoryEntry,
+  type EventerSnapshot,
+} from '../../shared/eventer'
+import {
+  applyDelta,
+  applyHistoryResume,
+  applySnapshot,
+  cardNodeKey,
+  checkStaleness,
+  createInitialMonitorState,
+  deriveActivePath,
+  deriveBackgroundEdges,
+  deriveSummaryCounts,
+  formatEntryVerdict,
+  listenerNodeKey,
+  MAX_ACTIVE_ANIMATIONS,
+  MAX_RETAINED_EVENTS,
+  selectMonitorItem,
+  setFollowingLatest,
+  STALE_FEED_TIMEOUT_MS,
+  targetNodeKey,
+} from '../store'
+
+const bundle = eventerReplayFixtureBundleSchema.parse(fixtureBundle)
+const T0 = Date.parse('2026-10-15T14:05:00Z')
+
+function makeEntry(seq: number, matched = false): EventerHistoryEntry {
+  const sec = String(seq % 60).padStart(2, '0')
+  const min = String(Math.floor(seq / 60) % 60).padStart(2, '0')
+  const hr = String(Math.floor(seq / 3600) % 24).padStart(2, '0')
+  const ts = `2026-10-15T${hr}:${min}:${sec}Z`
+  return {
+    cursor: `ev:seq:${seq}`,
+    sequence: seq,
+    recorded_at: ts,
+    kind: 'fact',
+    event: {
+      kind: 'fact',
+      event_id: `evt-long-${seq}`,
+      source_id: 'github:linked-pulls',
+      environment: 'prod',
+      family: 'github',
+      event_type: matched ? 'pr.merged' : 'pr.updated',
+      subject: { type: 'pr', id: `github:pr:acme-iot/field-controller#${seq}` },
+      observed_at: ts,
+      occurred_at: ts,
+      timing_honesty: 'source_occurred',
+      summary: `Synthetic event #${seq}`,
+      evidence_pointer: null,
+    },
+    evaluation_status: 'complete',
+    outcome_summary: matched ? 'matched' : 'no_match',
+    outcomes: matched
+      ? [
+          {
+            listener_id: 'sub-demo-101',
+            listener_revision: 1,
+            result: 'matched',
+            reason: 'Matched',
+            satisfied_parts: ['pr.merged'],
+            pending_parts: [],
+            card_key: 'DEMO-101',
+            delivery_id: 'del-demo-101',
+          },
+        ]
+      : [],
+    affected_card_keys: matched ? ['DEMO-101'] : [],
+    delivery_ids: matched ? ['del-demo-101'] : [],
+    gap: null,
+  }
+}
+
+describe('EventerMonitor pure store', () => {
+  it('loads the five shared fixture cases without inventing listeners or cards', () => {
+    const { ok, state } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
+    expect(ok).toBe(true)
+    expect(state.hasSnapshot).toBe(true)
+    expect(state.status).toBe('live')
+    expect(state.cards).toHaveLength(7)
+    expect(state.listeners).toHaveLength(7)
+    expect(state.history).toHaveLength(6)
+
+    const counts = deriveSummaryCounts(state)
+    expect(counts.totalRetained).toBe(6)
+    // ev:seq:1 (PR update) and ev:seq:3 (gateway online) are complete no_match
+    expect(counts.unmatchedRetained).toBe(2)
+    expect(counts.notEvaluatedRetained).toBe(0)
+
+    // Unwired/manual card DEMO-107 stays visible with no background listener wire
+    const bgEdges = deriveBackgroundEdges(state)
+    expect(bgEdges.some(e => e.toKey === cardNodeKey('jira:demo.atlassian.invalid:10001:90107') && e.stageSpan === 'li-ca')).toBe(false)
+
+    // Direct listener sub-direct-201 wires straight to target:endpoint:demo-hooks without an invented card
+    expect(
+      bgEdges.some(
+        e => e.fromKey === listenerNodeKey('sub-direct-201') && e.toKey === targetNodeKey('target:endpoint:demo-hooks') && e.stageSpan === 'li-wo',
+      ),
+    ).toBe(true)
+
+    // Case 1: PR #412 update miss fades at listener stage
+    const missPr = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:1', replay: true }))
+    expect(missPr.isReplay).toBe(true)
+    expect(missPr.missGroupId).toBe('code_ci')
+    expect(missPr.activeEdges).toHaveLength(0)
+
+    // Case 1: PR #412 merge reaches worker target with carried_out execution
+    const hitPr = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:2', replay: true }))
+    expect(hitPr.missGroupId).toBeNull()
+    expect(hitPr.hitKeys).toContain(targetNodeKey('target:worker:mate-alpha:demo-task-401'))
+    expect(formatEntryVerdict(bundle.snapshot.recent_history[1]!, state.deliveries).text).toContain('carried out')
+
+    // Case 2: Gateway online misses unrelated wait
+    const missDevice = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:3', replay: true }))
+    expect(missDevice.missGroupId).toBe('lab_ops')
+    expect(missDevice.outcomeLabel).toBe('No match')
+
+    // Case 3: Nightly batch satisfies DEMO-103 (accepted, execution not_started) and leaves DEMO-104 partial
+    const batchPath = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:4', replay: true }))
+    expect(batchPath.hitKeys).toContain(cardNodeKey('jira:demo.atlassian.invalid:10001:90103'))
+    expect(batchPath.halfKeys).toContain(cardNodeKey('jira:demo.atlassian.invalid:10001:90104'))
+    expect(batchPath.hitKeys).not.toContain(cardNodeKey('jira:demo.atlassian.invalid:10001:90104'))
+    expect(batchPath.outcomeLabel).toContain('DEMO-103 matched')
+    expect(batchPath.outcomeLabel).toContain('DEMO-104 still waiting')
+    expect(formatEntryVerdict(bundle.snapshot.recent_history[3]!, state.deliveries).text).toBe('DEMO-103 matched · DEMO-104 held')
+
+    // Case 4: Firmware release note satisfies both DEMO-105 and DEMO-106
+    const fwPath = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:5', replay: true }))
+    expect(fwPath.hitKeys).toContain(cardNodeKey('jira:demo.atlassian.invalid:10001:90105'))
+    expect(fwPath.hitKeys).toContain(cardNodeKey('jira:demo.atlassian.invalid:10001:90106'))
+    expect(fwPath.hitKeys).toContain(targetNodeKey('target:mate:mate-gamma'))
+
+    // Case 5: Direct webhook bulletin routes straight from listener to endpoint without an invented card
+    const directPath = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:6', replay: true }))
+    expect(directPath.activeEdges.some(e => e.stageSpan === 'li-wo' && e.toKey === targetNodeKey('target:endpoint:demo-hooks'))).toBe(true)
+    expect(directPath.activeEdges.some(e => e.stageSpan === 'li-ca')).toBe(false)
+    expect(formatEntryVerdict(bundle.snapshot.recent_history[5]!, state.deliveries).text).toContain('accepted')
+  })
+
+  it('distinguishes not_evaluated from no_match on delta arrival and requests history on cursor mismatch', () => {
+    const { state: s1 } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
+
+    // Matching previous_cursor applies cleanly
+    const { action, state: s2 } = applyDelta(s1, bundle.deltas[0], T0 + 30_000)
+    expect(action).toBe('applied')
+    expect(s2.history).toHaveLength(7)
+    const counts = deriveSummaryCounts(s2)
+    expect(counts.unmatchedRetained).toBe(2)
+    expect(counts.notEvaluatedRetained).toBe(1)
+
+    // Out-of-order delta (previous_cursor !== current cursor) refuses to apply and requests history catch-up
+    const gapDelta: EventerDelta = {
+      ...bundle.deltas[0]!,
+      previous_cursor: 'ev:seq:99',
+      cursor: 'ev:seq:100',
+      sequence: 100,
+    }
+    const resGap = applyDelta(s2, gapDelta, T0 + 40_000)
+    expect(resGap.action).toBe('need_history')
+    expect(resGap.state.cursor).toBe('ev:seq:7')
+  })
+
+  it('deduplicates repeated deltas, events, and deliveries', () => {
+    const { state: s1 } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
+    const { state: s2 } = applyDelta(s1, bundle.deltas[0], T0 + 1000)
+
+    // Replaying exact same delta cursor is a noop
+    const dupCursor = applyDelta(s2, bundle.deltas[0], T0 + 2000)
+    expect(dupCursor.action).toBe('noop')
+    expect(dupCursor.state.history).toHaveLength(7)
+
+    // A new cursor carrying an already-seen event_id updates in place instead of duplicating the row
+    const duplicateEventDelta: EventerDelta = {
+      schema: 'tinstar.eventer.v1',
+      server_time: '2026-10-15T14:05:45Z',
+      previous_cursor: 'ev:seq:7',
+      cursor: 'ev:seq:8',
+      sequence: 8,
+      replay_side_effects: false,
+      changes: [
+        {
+          kind: 'event_evaluated',
+          entry: {
+            ...bundle.deltas[0]!.changes[0]!.kind === 'event_evaluated' ? bundle.deltas[0]!.changes[0]!.entry : makeEntry(7),
+            cursor: 'ev:seq:8',
+            sequence: 8,
+            evaluation_status: 'complete',
+            outcome_summary: 'no_match',
+          },
+        },
+      ],
+    }
+    const dupEvt = applyDelta(s2, duplicateEventDelta, T0 + 3000)
+    expect(dupEvt.action).toBe('applied')
+    expect(dupEvt.state.history).toHaveLength(7)
+    expect(dupEvt.state.history[6]!.outcome_summary).toBe('no_match')
+  })
+
+  it('handles expired_cursor, history_gap, and malformed payloads without blanking last good state', () => {
+    const { state: s1 } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
+
+    // Malformed snapshot retains last good state and appends warning
+    const badSnap = applySnapshot(s1, { broken: true }, T0 + 1000)
+    expect(badSnap.ok).toBe(false)
+    expect(badSnap.state.hasSnapshot).toBe(true)
+    expect(badSnap.state.cards).toHaveLength(7)
+    expect(badSnap.state.parseWarnings).toHaveLength(1)
+
+    // Malformed delta retains last good state and appends warning
+    const badDelta = applyDelta(badSnap.state, { schema: 'wrong' }, T0 + 2000)
+    expect(badDelta.action).toBe('warn')
+    expect(badDelta.state.cards).toHaveLength(7)
+    expect(badDelta.state.parseWarnings).toHaveLength(2)
+
+    // History gap resume records gap and requests snapshot rebuild when rebuild_required is true
+    const gapResume = applyHistoryResume(s1, bundle.resume_examples[1], 'after', T0 + 3000)
+    expect(gapResume.action).toBe('rebuild_snapshot')
+    expect(gapResume.state.gaps).toHaveLength(1)
+    expect(gapResume.state.coverage?.status).toBe('coverage_gap')
+
+    // Expired cursor resume records retention notice and triggers rebuild_snapshot
+    const expiredResume = applyHistoryResume(s1, bundle.resume_examples[2], 'after', T0 + 4000)
+    expect(expiredResume.action).toBe('rebuild_snapshot')
+    expect(expiredResume.state.retentionNotice).toContain('retention floor')
+    expect(expiredResume.state.cursor).toBeNull()
+  })
+
+  it('marks feed stale after 45s silence and clears animations', () => {
+    const { state: s1 } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
+    expect(s1.pulses.length).toBeGreaterThan(0)
+    expect(checkStaleness(s1, T0 + STALE_FEED_TIMEOUT_MS - 1).status).toBe('live')
+
+    const staleState = checkStaleness(s1, T0 + STALE_FEED_TIMEOUT_MS)
+    expect(staleState.status).toBe('stale')
+    expect(staleState.pulses).toEqual([])
+    expect(staleState.lastReliableAt).toBe(bundle.snapshot.server_time)
+  })
+
+  it('preserves historical wiring on replay after a listener or card is reassigned, and keeps ended items dimmed until next snapshot', () => {
+    let { state } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
+
+    // Reassign card DEMO-101 to mate-beta and mark listener sub-demo-101 cancelled at rev 2
+    const updatedCard = { ...bundle.snapshot.cards[0]!, owner: 'mate-beta', status: 'In Progress' }
+    const updatedListener = { ...bundle.snapshot.listeners[0]!, revision: 2, status: 'cancelled' as const }
+    const delta: EventerDelta = {
+      schema: 'tinstar.eventer.v1',
+      server_time: '2026-10-15T14:06:00Z',
+      previous_cursor: 'ev:seq:6',
+      cursor: 'ev:seq:7',
+      sequence: 7,
+      replay_side_effects: false,
+      changes: [
+        { kind: 'card_wait_changed', card: updatedCard },
+        { kind: 'listener_changed', listener: updatedListener },
+      ],
+    }
+    state = applyDelta(state, delta, T0 + 60_000).state
+
+    // Ended listener and card stay in place marked ended until next snapshot
+    expect(state.listeners[0]!.ended).toBe(true)
+    expect(state.cards[0]!.ended).toBe(true)
+
+    // Replaying ev:seq:2 still routes to original worker target target:worker:mate-alpha:demo-task-401 (not mate-beta!)
+    const replay = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:2', replay: true }))
+    expect(replay.hitKeys).toContain(targetNodeKey('target:worker:mate-alpha:demo-task-401'))
+    expect(replay.hitKeys).not.toContain(targetNodeKey('target:mate:mate-beta'))
+
+    // New snapshot removes items no longer present
+    const slimSnap: EventerSnapshot = {
+      ...bundle.snapshot,
+      snapshot_watermark: { cursor: 'ev:seq:8', sequence: 8, captured_at: '2026-10-15T14:07:00Z' },
+      listeners: bundle.snapshot.listeners.slice(1),
+      cards: bundle.snapshot.cards.slice(1),
+    }
+    const rebuilt = applySnapshot(state, slimSnap, T0 + 120_000).state
+    expect(rebuilt.listeners.some(l => l.listener.listener_id === 'sub-demo-101')).toBe(false)
+    expect(rebuilt.cards.some(c => c.card.card_id === 'jira:demo.atlassian.invalid:10001:90101')).toBe(false)
+  })
+
+  it('keeps history, deliveries, historical listeners, and pulses bounded over thousands of events', () => {
+    let { state } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
+    state = setFollowingLatest(state, false)
+
+    // Feed 5,000 events across 500 batched deltas (10 events each)
+    let prevCursor = state.cursor!
+    let seq = state.sequence!
+    for (let batch = 0; batch < 500; batch++) {
+      const entries: EventerHistoryEntry[] = []
+      for (let j = 0; j < 10; j++) {
+        seq++
+        entries.push(makeEntry(seq, j % 5 === 0))
+      }
+      const nextCursor = `ev:seq:${seq}`
+      const delta: EventerDelta = {
+        schema: 'tinstar.eventer.v1',
+        server_time: '2026-10-15T15:00:00Z',
+        previous_cursor: prevCursor,
+        cursor: nextCursor,
+        sequence: seq,
+        replay_side_effects: false,
+        changes: entries.map(entry => ({ kind: 'event_evaluated' as const, entry })),
+      }
+      state = applyDelta(state, delta, T0 + batch * 100).state
+      prevCursor = nextCursor
+    }
+
+    expect(state.history.length).toBe(MAX_RETAINED_EVENTS)
+    expect(state.retentionEvictedCount).toBeGreaterThan(4000)
+    expect(state.pulses.length).toBeLessThanOrEqual(MAX_ACTIVE_ANIMATIONS)
+    expect(Object.keys(state.historicalListeners).length).toBeLessThanOrEqual(20)
+    expect(Object.keys(state.deliveries).length).toBeLessThanOrEqual(10)
+    expect(state.visibleLogLimit).toBeLessThanOrEqual(MAX_RETAINED_EVENTS)
+  })
+})

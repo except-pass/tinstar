@@ -1,0 +1,1357 @@
+import {
+  eventerDeltaSchema,
+  eventerHistoryResumeSchema,
+  eventerSnapshotSchema,
+  type EventerCardWait,
+  type EventerCoverageGap,
+  type EventerCoverageSummary,
+  type EventerDelivery,
+  type EventerFamily,
+  type EventerHistoryEntry,
+  type EventerListener,
+  type EventerRecipientTarget,
+  type EventerRetention,
+  type EventerSourceHealth,
+  type EventerStateObservation,
+} from '../shared/eventer'
+
+/** Maximum history entries kept in memory so long-running wall sessions stay bounded. */
+export const MAX_RETAINED_EVENTS = 1000
+
+/** Maximum log rows rendered in the DOM at one time; older retained rows load on demand. */
+export const LOG_PAGE_SIZE = 100
+
+/** Maximum simultaneous path animations; bursts coalesce visual pulses without dropping log rows. */
+export const MAX_ACTIVE_ANIMATIONS = 8
+
+/** Maximum items rendered expanded per group before showing an explicit "+N more" control. */
+export const MAX_GROUP_VISIBLE_ITEMS = 12
+
+/** Maximum recent event nodes rendered per topic group in the Events column before "+N more". */
+export const MAX_EVENT_GROUP_ITEMS = 5
+
+/** Maximum parse warnings kept in memory. */
+export const MAX_PARSE_WARNINGS = 10
+
+/** Maximum coverage gaps kept in memory. */
+export const MAX_RETAINED_GAPS = 100
+
+/** Stream silence threshold matching feed-routes.md (heartbeats arrive at least every 15s). */
+export const STALE_FEED_TIMEOUT_MS = 45_000
+
+export type FeedConnectionStatus = 'connecting' | 'live' | 'stale' | 'offline' | 'unavailable'
+
+export interface TopicGroupDef {
+  id: 'reviews' | 'code_ci' | 'lab_ops' | 'team' | 'timed'
+  label: string
+  shortLabel: string
+  logLabel: string
+  families: readonly EventerFamily[]
+}
+
+export const TOPIC_GROUPS: readonly TopicGroupDef[] = [
+  {
+    id: 'reviews',
+    label: 'Jira & reviews',
+    shortLabel: 'Reviews',
+    logLabel: 'Jira',
+    families: ['jira', 'firstmate', 'routing'],
+  },
+  {
+    id: 'code_ci',
+    label: 'Code & CI',
+    shortLabel: 'Code & CI',
+    logLabel: 'CI / GitHub',
+    families: ['github', 'ci', 'release', 'deployment'],
+  },
+  {
+    id: 'lab_ops',
+    label: 'Lab & operations',
+    shortLabel: 'Lab & ops',
+    logLabel: 'Lab / Ops',
+    families: ['guardian', 'resource'],
+  },
+  {
+    id: 'team',
+    label: 'Partner & team',
+    shortLabel: 'Team',
+    logLabel: 'Team',
+    families: ['partner', 'team'],
+  },
+  {
+    id: 'timed',
+    label: 'Time & evidence',
+    shortLabel: 'Timed',
+    logLabel: 'Timer',
+    families: ['timer'],
+  },
+] as const
+
+const FAMILY_TO_GROUP = new Map<EventerFamily, TopicGroupDef>(
+  TOPIC_GROUPS.flatMap(group => group.families.map(family => [family, group] as const)),
+)
+
+export function topicGroupForFamily(family: EventerFamily): TopicGroupDef {
+  return FAMILY_TO_GROUP.get(family) ?? TOPIC_GROUPS[0]!
+}
+
+export interface StoredListener {
+  listener: EventerListener
+  ended: boolean
+}
+
+export interface StoredCard {
+  card: EventerCardWait
+  ended: boolean
+}
+
+export interface EventPulse {
+  id: string
+  cursor: string
+  startedAtMs: number
+  coalescedCount: number
+}
+
+export type MonitorSelection =
+  | { kind: 'none' }
+  | { kind: 'event'; cursor: string; replay: boolean }
+  | { kind: 'listener'; listenerId: string }
+  | { kind: 'card'; cardId: string }
+  | { kind: 'target'; targetId: string }
+
+export interface EventerMonitorState {
+  status: FeedConnectionStatus
+  statusDetail: string | null
+  hasSnapshot: boolean
+  serverTime: string | null
+  lastReliableAt: string | null
+  lastReceivedAtMs: number | null
+  cursor: string | null
+  sequence: number | null
+  retention: EventerRetention | null
+  retentionNotice: string | null
+  retentionEvictedCount: number
+  coverage: EventerCoverageSummary | null
+  gaps: EventerCoverageGap[]
+  sources: EventerSourceHealth[]
+  listeners: StoredListener[]
+  /** Historical listener snapshots keyed by `${listener_id}@${revision}` for accurate replay after reassignment. */
+  historicalListeners: Record<string, EventerListener>
+  cards: StoredCard[]
+  targets: EventerRecipientTarget[]
+  currentStates: Record<string, EventerStateObservation>
+  deliveries: Record<string, EventerDelivery>
+  history: EventerHistoryEntry[]
+  parseWarnings: string[]
+  pulses: EventPulse[]
+  selection: MonitorSelection
+  followingLatest: boolean
+  heldAtCount: number
+  visibleLogLimit: number
+}
+
+export function createInitialMonitorState(): EventerMonitorState {
+  return {
+    status: 'connecting',
+    statusDetail: null,
+    hasSnapshot: false,
+    serverTime: null,
+    lastReliableAt: null,
+    lastReceivedAtMs: null,
+    cursor: null,
+    sequence: null,
+    retention: null,
+    retentionNotice: null,
+    retentionEvictedCount: 0,
+    coverage: null,
+    gaps: [],
+    sources: [],
+    listeners: [],
+    historicalListeners: {},
+    cards: [],
+    targets: [],
+    currentStates: {},
+    deliveries: {},
+    history: [],
+    parseWarnings: [],
+    pulses: [],
+    selection: { kind: 'none' },
+    followingLatest: true,
+    heldAtCount: 0,
+    visibleLogLimit: LOG_PAGE_SIZE,
+  }
+}
+
+export function isListenerEnded(status: EventerListener['status']): boolean {
+  return status !== 'armed' && status !== 'paused'
+}
+
+export function isCardEnded(status: string): boolean {
+  return status !== 'Waiting For'
+}
+
+function listenerRevisionKey(listenerId: string, revision: number): string {
+  return `${listenerId}@${revision}`
+}
+
+function appendWarning(warnings: readonly string[], warning: string): string[] {
+  const next = [...warnings, warning]
+  return next.length > MAX_PARSE_WARNINGS ? next.slice(next.length - MAX_PARSE_WARNINGS) : next
+}
+
+function mergeGaps(
+  existing: readonly EventerCoverageGap[],
+  incoming: readonly EventerCoverageGap[],
+): EventerCoverageGap[] {
+  const byId = new Map<string, EventerCoverageGap>()
+  for (const gap of existing) byId.set(gap.gap_id, gap)
+  for (const gap of incoming) byId.set(gap.gap_id, gap)
+  const values = [...byId.values()]
+  return values.length > MAX_RETAINED_GAPS ? values.slice(values.length - MAX_RETAINED_GAPS) : values
+}
+
+function pruneHistoricalListeners(
+  history: readonly EventerHistoryEntry[],
+  currentListeners: readonly StoredListener[],
+  existingHistorical: Record<string, EventerListener>,
+): Record<string, EventerListener> {
+  const needed = new Set<string>()
+  for (const entry of history) {
+    for (const outcome of entry.outcomes) {
+      needed.add(listenerRevisionKey(outcome.listener_id, outcome.listener_revision))
+    }
+  }
+  const next: Record<string, EventerListener> = {}
+  for (const item of currentListeners) {
+    const key = listenerRevisionKey(item.listener.listener_id, item.listener.revision)
+    if (needed.has(key)) next[key] = item.listener
+  }
+  for (const key of needed) {
+    if (!next[key] && existingHistorical[key]) {
+      next[key] = existingHistorical[key]!
+    }
+  }
+  return next
+}
+
+function pruneDeliveries(
+  history: readonly EventerHistoryEntry[],
+  deliveries: Record<string, EventerDelivery>,
+  extraIds: readonly string[] = [],
+): Record<string, EventerDelivery> {
+  const needed = new Set<string>(extraIds)
+  for (const entry of history) {
+    for (const id of entry.delivery_ids) needed.add(id)
+    for (const outcome of entry.outcomes) {
+      if (outcome.delivery_id) needed.add(outcome.delivery_id)
+    }
+  }
+  const next: Record<string, EventerDelivery> = {}
+  for (const [id, delivery] of Object.entries(deliveries)) {
+    if (needed.has(id)) next[id] = delivery
+  }
+  return next
+}
+
+function upsertHistoryEntries(
+  current: readonly EventerHistoryEntry[],
+  incoming: readonly EventerHistoryEntry[],
+  previousEvicted: number,
+): { history: EventerHistoryEntry[]; evictedDelta: number; addedCount: number } {
+  const entries = [...current]
+  const byCursor = new Map<string, number>()
+  const byEventId = new Map<string, number>()
+  entries.forEach((entry, index) => {
+    byCursor.set(entry.cursor, index)
+    if (entry.event) byEventId.set(entry.event.event_id, index)
+  })
+
+  let addedCount = 0
+  for (const item of incoming) {
+    const existingIdx = byCursor.get(item.cursor) ?? (item.event ? byEventId.get(item.event.event_id) : undefined)
+    if (existingIdx !== undefined) {
+      const prev = entries[existingIdx]!
+      const mergedDeliveryIds = Array.from(new Set([...prev.delivery_ids, ...item.delivery_ids]))
+      entries[existingIdx] = { ...item, delivery_ids: mergedDeliveryIds }
+      byCursor.set(item.cursor, existingIdx)
+      if (item.event) byEventId.set(item.event.event_id, existingIdx)
+    } else {
+      const idx = entries.length
+      entries.push(item)
+      byCursor.set(item.cursor, idx)
+      if (item.event) byEventId.set(item.event.event_id, idx)
+      addedCount++
+    }
+  }
+
+  entries.sort((a, b) => a.sequence - b.sequence || a.cursor.localeCompare(b.cursor))
+
+  let evictedDelta = 0
+  let bounded = entries
+  if (entries.length > MAX_RETAINED_EVENTS) {
+    evictedDelta = entries.length - MAX_RETAINED_EVENTS
+    bounded = entries.slice(evictedDelta)
+  }
+
+  return {
+    history: bounded,
+    evictedDelta: previousEvicted + evictedDelta > previousEvicted ? evictedDelta : 0,
+    addedCount,
+  }
+}
+
+function recordPulses(
+  existing: readonly EventPulse[],
+  newEntries: readonly EventerHistoryEntry[],
+  nowMs: number,
+): EventPulse[] {
+  const active = existing.filter(pulse => nowMs - pulse.startedAtMs < 5_000)
+  if (newEntries.length === 0) return active
+
+  const next = [...active]
+  if (next.length + newEntries.length <= MAX_ACTIVE_ANIMATIONS) {
+    for (const entry of newEntries) {
+      next.push({
+        id: `pulse:${entry.cursor}:${nowMs}`,
+        cursor: entry.cursor,
+        startedAtMs: nowMs,
+        coalescedCount: 1,
+      })
+    }
+    return next
+  }
+
+  // Group visual pulses during bursts while keeping every event in the log.
+  const latest = newEntries[newEntries.length - 1]!
+  const grouped: EventPulse = {
+    id: `pulse:${latest.cursor}:${nowMs}`,
+    cursor: latest.cursor,
+    startedAtMs: nowMs,
+    coalescedCount: newEntries.length,
+  }
+  const keepSlots = Math.max(0, MAX_ACTIVE_ANIMATIONS - 1)
+  return [...next.slice(next.length - keepSlots), grouped]
+}
+
+export function applySnapshot(
+  state: EventerMonitorState,
+  raw: unknown,
+  nowMs: number,
+): { state: EventerMonitorState; ok: boolean } {
+  const parsed = eventerSnapshotSchema.safeParse(raw)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    const reason = issue ? `${issue.path.join('.') || 'snapshot'}: ${issue.message}` : 'Invalid snapshot payload'
+    return {
+      ok: false,
+      state: {
+        ...state,
+        parseWarnings: appendWarning(state.parseWarnings, `Ignored malformed snapshot (${reason})`),
+      },
+    }
+  }
+
+  const snap = parsed.data
+  const listeners: StoredListener[] = snap.listeners.map(listener => ({
+    listener,
+    ended: isListenerEnded(listener.status),
+  }))
+  const cards: StoredCard[] = snap.cards.map(card => ({
+    card,
+    ended: isCardEnded(card.status),
+  }))
+  const targetById = new Map<string, EventerRecipientTarget>()
+  for (const target of snap.targets) targetById.set(target.target_id, target)
+  for (const delivery of snap.deliveries) {
+    if (!targetById.has(delivery.recipient.target_id)) {
+      targetById.set(delivery.recipient.target_id, delivery.recipient)
+    }
+  }
+
+  const currentStates: Record<string, EventerStateObservation> = {}
+  for (const obs of snap.current_states) currentStates[obs.topic] = obs
+
+  const deliveries: Record<string, EventerDelivery> = {}
+  for (const delivery of snap.deliveries) deliveries[delivery.delivery_id] = delivery
+
+  const { history, evictedDelta } = upsertHistoryEntries([], snap.recent_history, 0)
+  const historicalListeners = pruneHistoricalListeners(history, listeners, {})
+  const gaps = mergeGaps([], snap.coverage.gaps)
+  const latestCursor = history[history.length - 1]?.cursor ?? null
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      status: 'live',
+      statusDetail: null,
+      hasSnapshot: true,
+      serverTime: snap.server_time,
+      lastReliableAt: snap.server_time,
+      lastReceivedAtMs: nowMs,
+      cursor: snap.snapshot_watermark.cursor,
+      sequence: snap.snapshot_watermark.sequence,
+      retention: snap.retention,
+      retentionNotice: null,
+      retentionEvictedCount: evictedDelta,
+      coverage: snap.coverage,
+      gaps,
+      sources: snap.coverage.sources,
+      listeners,
+      historicalListeners,
+      cards,
+      targets: [...targetById.values()],
+      currentStates,
+      deliveries,
+      history,
+      pulses: latestCursor ? [{ id: `pulse:${latestCursor}:${nowMs}`, cursor: latestCursor, startedAtMs: nowMs, coalescedCount: 1 }] : [],
+      heldAtCount: state.followingLatest ? history.length : Math.min(state.heldAtCount, history.length),
+    },
+  }
+}
+
+export type DeltaApplyAction = 'applied' | 'noop' | 'need_history' | 'warn'
+
+export function applyDelta(
+  state: EventerMonitorState,
+  raw: unknown,
+  nowMs: number,
+): { state: EventerMonitorState; action: DeltaApplyAction } {
+  const parsed = eventerDeltaSchema.safeParse(raw)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    const reason = issue ? `${issue.path.join('.') || 'delta'}: ${issue.message}` : 'Invalid delta payload'
+    return {
+      action: 'warn',
+      state: {
+        ...state,
+        parseWarnings: appendWarning(state.parseWarnings, `Ignored malformed delta (${reason})`),
+      },
+    }
+  }
+
+  const delta = parsed.data
+
+  if (delta.cursor === state.cursor) {
+    return {
+      action: 'noop',
+      state: {
+        ...state,
+        status: 'live',
+        statusDetail: null,
+        serverTime: delta.server_time,
+        lastReliableAt: delta.server_time,
+        lastReceivedAtMs: nowMs,
+      },
+    }
+  }
+
+  if (state.cursor === null || delta.previous_cursor !== state.cursor) {
+    return { action: 'need_history', state }
+  }
+
+  const listeners = [...state.listeners]
+  const cards = [...state.cards]
+  const targets = [...state.targets]
+  const currentStates = { ...state.currentStates }
+  let deliveries = { ...state.deliveries }
+  const sources = [...state.sources]
+  let gaps = [...state.gaps]
+  let coverage = state.coverage
+  const historicalListeners = { ...state.historicalListeners }
+  const incomingEntries: EventerHistoryEntry[] = []
+  const newDeliveries: Array<{ delivery: EventerDelivery }> = []
+  const liveDeliveryIds: string[] = []
+
+  for (const item of listeners) {
+    historicalListeners[listenerRevisionKey(item.listener.listener_id, item.listener.revision)] = item.listener
+  }
+
+  for (const change of delta.changes) {
+    switch (change.kind) {
+      case 'event_evaluated': {
+        incomingEntries.push(change.entry)
+        break
+      }
+      case 'state_updated': {
+        currentStates[change.state.topic] = change.state
+        break
+      }
+      case 'listener_changed': {
+        const nextListener = change.listener
+        historicalListeners[listenerRevisionKey(nextListener.listener_id, nextListener.revision)] = nextListener
+        const idx = listeners.findIndex(item => item.listener.listener_id === nextListener.listener_id)
+        const stored: StoredListener = { listener: nextListener, ended: isListenerEnded(nextListener.status) }
+        if (idx >= 0) listeners[idx] = stored
+        else listeners.push(stored)
+        break
+      }
+      case 'card_wait_changed': {
+        const nextCard = change.card
+        const idx = cards.findIndex(item => item.card.card_id === nextCard.card_id)
+        const stored: StoredCard = { card: nextCard, ended: isCardEnded(nextCard.status) }
+        if (idx >= 0) cards[idx] = stored
+        else cards.push(stored)
+        break
+      }
+      case 'delivery_updated': {
+        const nextDelivery = change.delivery
+        deliveries[nextDelivery.delivery_id] = nextDelivery
+        liveDeliveryIds.push(nextDelivery.delivery_id)
+        newDeliveries.push({ delivery: nextDelivery })
+        if (!targets.some(t => t.target_id === nextDelivery.recipient.target_id)) {
+          targets.push(nextDelivery.recipient)
+        }
+        break
+      }
+      case 'source_health_changed': {
+        const idx = sources.findIndex(s => s.source_id === change.source.source_id)
+        if (idx >= 0) sources[idx] = change.source
+        else sources.push(change.source)
+        break
+      }
+      case 'coverage_gap_recorded': {
+        gaps = mergeGaps(gaps, [change.gap])
+        break
+      }
+    }
+  }
+
+  const { history, evictedDelta, addedCount } = upsertHistoryEntries(state.history, incomingEntries, state.retentionEvictedCount)
+
+  // Ensure delivery updates also attach their delivery_id to any matching retained history entry.
+  if (newDeliveries.length > 0) {
+    for (const { delivery } of newDeliveries) {
+      if (!delivery.match_event_id) continue
+      const idx = history.findIndex(entry => entry.event?.event_id === delivery.match_event_id)
+      if (idx >= 0) {
+        const existing = history[idx]!
+        if (!existing.delivery_ids.includes(delivery.delivery_id)) {
+          history[idx] = { ...existing, delivery_ids: [...existing.delivery_ids, delivery.delivery_id] }
+        }
+      }
+    }
+  }
+
+  if (coverage) {
+    const nextStatus = gaps.length > 0
+      ? 'coverage_gap'
+      : sources.some(s => s.health !== 'ok' || !s.journal_accounting)
+        ? 'partial'
+        : coverage.status
+    coverage = { ...coverage, status: nextStatus, gaps, sources }
+  }
+
+  const prunedHistorical = pruneHistoricalListeners(history, listeners, historicalListeners)
+  deliveries = pruneDeliveries(history, deliveries, liveDeliveryIds)
+  const pulses = recordPulses(state.pulses, incomingEntries, nowMs)
+
+  return {
+    action: 'applied',
+    state: {
+      ...state,
+      status: 'live',
+      statusDetail: null,
+      serverTime: delta.server_time,
+      lastReliableAt: delta.server_time,
+      lastReceivedAtMs: nowMs,
+      cursor: delta.cursor,
+      sequence: delta.sequence,
+      coverage,
+      gaps,
+      sources,
+      listeners,
+      historicalListeners: prunedHistorical,
+      cards,
+      targets,
+      currentStates,
+      deliveries,
+      history,
+      retentionEvictedCount: state.retentionEvictedCount + evictedDelta,
+      pulses,
+      heldAtCount: state.followingLatest ? history.length : state.heldAtCount,
+      visibleLogLimit: !state.followingLatest && addedCount > 0
+        ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedCount)
+        : state.visibleLogLimit,
+    },
+  }
+}
+
+export type HistoryResumeAction = 'connect_stream' | 'fetch_more' | 'rebuild_snapshot' | 'retry_later' | 'warn'
+
+export function applyHistoryResume(
+  state: EventerMonitorState,
+  raw: unknown,
+  direction: 'after' | 'before',
+  nowMs: number,
+): { state: EventerMonitorState; action: HistoryResumeAction; nextCursor?: string | null } {
+  const parsed = eventerHistoryResumeSchema.safeParse(raw)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    const reason = issue ? `${issue.path.join('.') || 'history'}: ${issue.message}` : 'Invalid history resume payload'
+    return {
+      action: 'warn',
+      state: {
+        ...state,
+        parseWarnings: appendWarning(state.parseWarnings, `Ignored malformed history response (${reason})`),
+      },
+    }
+  }
+
+  const resume = parsed.data
+  if (resume.status === 'unknown') {
+    return {
+      action: 'retry_later',
+      state: {
+        ...state,
+        status: 'stale',
+        statusDetail: resume.reason,
+        serverTime: resume.server_time,
+        pulses: [],
+      },
+    }
+  }
+
+  if (resume.status === 'expired_cursor') {
+    return {
+      action: 'rebuild_snapshot',
+      state: {
+        ...state,
+        retention: resume.retention,
+        retentionNotice: resume.reason,
+        serverTime: resume.server_time,
+        cursor: null,
+        pulses: [],
+      },
+    }
+  }
+
+  if (resume.status === 'history_gap') {
+    const gaps = mergeGaps(state.gaps, [resume.gap])
+    const { history, evictedDelta, addedCount } = upsertHistoryEntries(state.history, resume.entries, state.retentionEvictedCount)
+    const coverage = state.coverage
+      ? { ...state.coverage, status: 'coverage_gap' as const, gaps }
+      : { status: 'coverage_gap' as const, lag_ms: null, gaps, sources: state.sources }
+    const lastEntry = resume.entries[resume.entries.length - 1]
+    return {
+      action: resume.rebuild_required ? 'rebuild_snapshot' : 'connect_stream',
+      state: {
+        ...state,
+        status: 'live',
+        statusDetail: null,
+        serverTime: resume.server_time,
+        lastReliableAt: resume.server_time,
+        lastReceivedAtMs: nowMs,
+        retention: resume.retention,
+        gaps,
+        coverage,
+        history,
+        retentionEvictedCount: state.retentionEvictedCount + evictedDelta,
+        cursor: !resume.rebuild_required && lastEntry ? lastEntry.cursor : state.cursor,
+        sequence: !resume.rebuild_required && lastEntry ? lastEntry.sequence : state.sequence,
+        historicalListeners: pruneHistoricalListeners(history, state.listeners, state.historicalListeners),
+        deliveries: pruneDeliveries(history, state.deliveries),
+        heldAtCount: state.followingLatest ? history.length : state.heldAtCount,
+        visibleLogLimit: !state.followingLatest && addedCount > 0
+          ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedCount)
+          : state.visibleLogLimit,
+      },
+    }
+  }
+
+  // status === 'ok'
+  const { history, evictedDelta, addedCount } = upsertHistoryEntries(state.history, resume.entries, state.retentionEvictedCount)
+  const lastEntry = resume.entries[resume.entries.length - 1]
+  const gaps = mergeGaps(state.gaps, resume.coverage.gaps)
+  const pulses = direction === 'after' ? recordPulses(state.pulses, resume.entries, nowMs) : state.pulses
+
+  const nextCursor = direction === 'after'
+    ? (resume.next_cursor ?? lastEntry?.cursor ?? state.cursor)
+    : state.cursor
+  const nextSequence = direction === 'after' && lastEntry
+    ? lastEntry.sequence
+    : state.sequence
+
+  return {
+    action: resume.has_more ? 'fetch_more' : 'connect_stream',
+    nextCursor: resume.next_cursor,
+    state: {
+      ...state,
+      status: 'live',
+      statusDetail: null,
+      serverTime: resume.server_time,
+      lastReliableAt: resume.server_time,
+      lastReceivedAtMs: nowMs,
+      retention: resume.retention,
+      coverage: resume.coverage,
+      gaps,
+      sources: resume.coverage.sources,
+      history,
+      retentionEvictedCount: state.retentionEvictedCount + evictedDelta,
+      cursor: nextCursor,
+      sequence: nextSequence,
+      historicalListeners: pruneHistoricalListeners(history, state.listeners, state.historicalListeners),
+      deliveries: pruneDeliveries(history, state.deliveries),
+      pulses,
+      heldAtCount: state.followingLatest ? history.length : state.heldAtCount,
+      visibleLogLimit: !state.followingLatest && addedCount > 0
+        ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedCount)
+        : state.visibleLogLimit,
+    },
+  }
+}
+
+export function recordHeartbeat(state: EventerMonitorState, nowMs: number): EventerMonitorState {
+  return {
+    ...state,
+    status: state.hasSnapshot ? 'live' : state.status,
+    statusDetail: state.hasSnapshot ? null : state.statusDetail,
+    lastReceivedAtMs: nowMs,
+  }
+}
+
+export function checkStaleness(state: EventerMonitorState, nowMs: number): EventerMonitorState {
+  if (state.status !== 'live' || state.lastReceivedAtMs === null) return state
+  if (nowMs - state.lastReceivedAtMs < STALE_FEED_TIMEOUT_MS) return state
+  return {
+    ...state,
+    status: 'stale',
+    statusDetail: 'No feed heartbeat in the last 45s; reconnecting automatically.',
+    pulses: [],
+  }
+}
+
+export function markUnavailable(
+  state: EventerMonitorState,
+  detail = 'Event feed not available',
+): EventerMonitorState {
+  return {
+    ...state,
+    status: 'unavailable',
+    statusDetail: detail,
+    pulses: [],
+  }
+}
+
+export function markOffline(
+  state: EventerMonitorState,
+  detail = 'Feed connection offline; reconnecting automatically.',
+): EventerMonitorState {
+  return {
+    ...state,
+    status: 'offline',
+    statusDetail: detail,
+    pulses: [],
+  }
+}
+
+export function markConnecting(state: EventerMonitorState): EventerMonitorState {
+  return {
+    ...state,
+    status: 'connecting',
+    statusDetail: null,
+  }
+}
+
+export function setFollowingLatest(state: EventerMonitorState, following: boolean): EventerMonitorState {
+  return {
+    ...state,
+    followingLatest: following,
+    heldAtCount: following ? state.history.length : state.heldAtCount,
+    visibleLogLimit: following ? LOG_PAGE_SIZE : state.visibleLogLimit,
+  }
+}
+
+export function showOlderLogEntries(state: EventerMonitorState, increment = LOG_PAGE_SIZE): EventerMonitorState {
+  return {
+    ...state,
+    visibleLogLimit: Math.min(state.history.length, state.visibleLogLimit + increment),
+  }
+}
+
+export function selectMonitorItem(state: EventerMonitorState, selection: MonitorSelection): EventerMonitorState {
+  const followingLatest = selection.kind === 'event' && selection.replay ? false : state.followingLatest
+  const heldAtCount = selection.kind === 'event' && selection.replay && state.followingLatest
+    ? state.history.length
+    : state.heldAtCount
+  return {
+    ...state,
+    selection,
+    followingLatest,
+    heldAtCount,
+  }
+}
+
+// --- Pure selectors / view-model derivation ---
+
+export interface MonitorSummaryCounts {
+  totalRetained: number
+  unmatchedRetained: number
+  notEvaluatedRetained: number
+  newSincePause: number
+  visibleLogStart: number
+  hiddenOlderRetained: number
+  isRetentionBounded: boolean
+}
+
+export function deriveSummaryCounts(state: EventerMonitorState): MonitorSummaryCounts {
+  const totalRetained = state.history.length
+  let unmatchedRetained = 0
+  let notEvaluatedRetained = 0
+  for (const entry of state.history) {
+    if (entry.kind === 'coverage_gap') continue
+    if (entry.outcome_summary === 'no_match') unmatchedRetained++
+    else if (entry.evaluation_status !== 'complete' || entry.outcome_summary === 'not_evaluated' || entry.outcome_summary === 'unknown') {
+      notEvaluatedRetained++
+    }
+  }
+  const visibleLogStart = Math.max(0, totalRetained - state.visibleLogLimit)
+  const newSincePause = state.followingLatest ? 0 : Math.max(0, totalRetained - state.heldAtCount)
+  const isRetentionBounded =
+    state.retentionEvictedCount > 0 ||
+    (state.retention?.oldest_sequence !== null && state.retention?.oldest_sequence !== undefined && state.retention.oldest_sequence > 1)
+  return {
+    totalRetained,
+    unmatchedRetained,
+    notEvaluatedRetained,
+    newSincePause,
+    visibleLogStart,
+    hiddenOlderRetained: visibleLogStart,
+    isRetentionBounded,
+  }
+}
+
+export interface WiringEdge {
+  id: string
+  fromKey: string
+  toKey: string
+  tone: 'cold' | 'job' | 'blue' | 'hot' | 'mid' | 'err'
+  stageSpan: 'ev-li' | 'li-ca' | 'ca-wo' | 'li-wo'
+  active: boolean
+  miss?: boolean
+}
+
+export interface ActivePathModel {
+  entry: EventerHistoryEntry | null
+  isReplay: boolean
+  focusedKeys: string[]
+  hitKeys: string[]
+  halfKeys: string[]
+  errKeys: string[]
+  activeEdges: WiringEdge[]
+  missGroupId: TopicGroupDef['id'] | null
+  missUncertain: boolean
+  headline: string
+  outcomeLabel: string
+  outcomeTone: 'hot' | 'mid' | 'blue' | 'dim' | 'err'
+}
+
+export function cardNodeKey(cardId: string): string {
+  return `card:${cardId}`
+}
+
+export function listenerNodeKey(listenerId: string): string {
+  return `listener:${listenerId}`
+}
+
+export function targetNodeKey(targetId: string): string {
+  return `target:${targetId}`
+}
+
+export function eventNodeKey(cursor: string): string {
+  return `event:${cursor}`
+}
+
+export function resolveCardByKeyOrId(cards: readonly StoredCard[], idOrKey: string | null): EventerCardWait | null {
+  if (!idOrKey) return null
+  return cards.find(c => c.card.card_id === idOrKey || c.card.card_key === idOrKey)?.card ?? null
+}
+
+export function resolveListenerForOutcome(
+  state: EventerMonitorState,
+  listenerId: string,
+  revision: number,
+): EventerListener | null {
+  return (
+    state.historicalListeners[listenerRevisionKey(listenerId, revision)] ??
+    state.listeners.find(l => l.listener.listener_id === listenerId)?.listener ??
+    null
+  )
+}
+
+export function deriveBackgroundEdges(state: EventerMonitorState): WiringEdge[] {
+  const edges: WiringEdge[] = []
+  const listenerMap = new Map(state.listeners.map(l => [l.listener.listener_id, l.listener]))
+  const cardByKeyOrId = new Map<string, EventerCardWait>()
+  for (const c of state.cards) {
+    cardByKeyOrId.set(c.card.card_id, c.card)
+    cardByKeyOrId.set(c.card.card_key, c.card)
+  }
+  const targetIds = new Set(state.targets.map(t => t.target_id))
+
+  // Only verified listeners wire to cards or direct targets. Never invent a wire from card.wait_text.
+  for (const { listener } of state.listeners) {
+    if (listener.card_binding) {
+      const boundCard = cardByKeyOrId.get(listener.card_binding.card_id) ?? cardByKeyOrId.get(listener.card_binding.card_key)
+      if (boundCard) {
+        edges.push({
+          id: `bg:li-ca:${listener.listener_id}:${boundCard.card_id}`,
+          fromKey: listenerNodeKey(listener.listener_id),
+          toKey: cardNodeKey(boundCard.card_id),
+          tone: 'cold',
+          stageSpan: 'li-ca',
+          active: false,
+        })
+      }
+    } else if (targetIds.has(listener.action.target_id)) {
+      // Direct listener -> target route without an intermediate card.
+      edges.push({
+        id: `bg:li-wo:${listener.listener_id}:${listener.action.target_id}`,
+        fromKey: listenerNodeKey(listener.listener_id),
+        toKey: targetNodeKey(listener.action.target_id),
+        tone: 'job',
+        stageSpan: 'li-wo',
+        active: false,
+      })
+    }
+  }
+
+  // Card -> owner / linked recipient targets (trace real relations only).
+  const seenCardTarget = new Set<string>()
+  for (const { card } of state.cards) {
+    for (const listenerId of card.listener_ids) {
+      const listener = listenerMap.get(listenerId)
+      if (listener && targetIds.has(listener.action.target_id)) {
+        const target = state.targets.find(t => t.target_id === listener.action.target_id)
+        const key = `${card.card_id}->${listener.action.target_id}`
+        if (!seenCardTarget.has(key)) {
+          seenCardTarget.add(key)
+          edges.push({
+            id: `bg:ca-wo:${key}`,
+            fromKey: cardNodeKey(card.card_id),
+            toKey: targetNodeKey(listener.action.target_id),
+            tone: target?.kind === 'worker' ? 'job' : 'cold',
+            stageSpan: 'ca-wo',
+            active: false,
+          })
+        }
+      }
+    }
+    if (card.owner) {
+      const mateTarget = state.targets.find(t => t.kind === 'mate' && t.mate === card.owner)
+      if (mateTarget) {
+        const key = `${card.card_id}->${mateTarget.target_id}`
+        if (!seenCardTarget.has(key)) {
+          seenCardTarget.add(key)
+          edges.push({
+            id: `bg:ca-wo:${key}`,
+            fromKey: cardNodeKey(card.card_id),
+            toKey: targetNodeKey(mateTarget.target_id),
+            tone: 'cold',
+            stageSpan: 'ca-wo',
+            active: false,
+          })
+        }
+      }
+    }
+  }
+
+  return edges
+}
+
+export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
+  const empty: ActivePathModel = {
+    entry: null,
+    isReplay: false,
+    focusedKeys: [],
+    hitKeys: [],
+    halfKeys: [],
+    errKeys: [],
+    activeEdges: [],
+    missGroupId: null,
+    missUncertain: false,
+    headline: state.hasSnapshot ? 'Waiting for events' : 'No snapshot loaded',
+    outcomeLabel: state.hasSnapshot ? 'Idle' : 'Unavailable',
+    outcomeTone: 'dim',
+  }
+
+  if (state.selection.kind === 'listener') {
+    const selectedListenerId = state.selection.listenerId
+    const item = state.listeners.find(l => l.listener.listener_id === selectedListenerId)?.listener
+    if (!item) return empty
+    const focusedKeys = [listenerNodeKey(item.listener_id)]
+    const hitKeys: string[] = []
+    const halfKeys: string[] = []
+    const activeEdges: WiringEdge[] = []
+    if (item.card_binding) {
+      const card = resolveCardByKeyOrId(state.cards, item.card_binding.card_id) ?? resolveCardByKeyOrId(state.cards, item.card_binding.card_key)
+      if (card) {
+        const tone = item.partial_state ? 'mid' : 'hot'
+        if (item.partial_state) halfKeys.push(cardNodeKey(card.card_id))
+        else hitKeys.push(cardNodeKey(card.card_id))
+        activeEdges.push({
+          id: `sel:li-ca:${item.listener_id}:${card.card_id}`,
+          fromKey: listenerNodeKey(item.listener_id),
+          toKey: cardNodeKey(card.card_id),
+          tone,
+          stageSpan: 'li-ca',
+          active: true,
+        })
+        if (!item.partial_state && state.targets.some(t => t.target_id === item.action.target_id)) {
+          hitKeys.push(targetNodeKey(item.action.target_id))
+          activeEdges.push({
+            id: `sel:ca-wo:${card.card_id}:${item.action.target_id}`,
+            fromKey: cardNodeKey(card.card_id),
+            toKey: targetNodeKey(item.action.target_id),
+            tone: 'hot',
+            stageSpan: 'ca-wo',
+            active: true,
+          })
+        }
+      }
+    } else if (state.targets.some(t => t.target_id === item.action.target_id)) {
+      hitKeys.push(targetNodeKey(item.action.target_id))
+      activeEdges.push({
+        id: `sel:li-wo:${item.listener_id}:${item.action.target_id}`,
+        fromKey: listenerNodeKey(item.listener_id),
+        toKey: targetNodeKey(item.action.target_id),
+        tone: 'hot',
+        stageSpan: 'li-wo',
+        active: true,
+      })
+    }
+    return {
+      entry: null,
+      isReplay: false,
+      focusedKeys,
+      hitKeys,
+      halfKeys,
+      errKeys: item.status === 'failed_to_arm' ? [listenerNodeKey(item.listener_id)] : [],
+      activeEdges,
+      missGroupId: null,
+      missUncertain: false,
+      headline: item.label,
+      outcomeLabel: item.status === 'failed_to_arm' ? 'Failed to arm' : item.partial_state ? 'Partial gate' : item.status,
+      outcomeTone: item.status === 'failed_to_arm' ? 'err' : item.partial_state ? 'mid' : 'blue',
+    }
+  }
+
+  if (state.selection.kind === 'card') {
+    const card = resolveCardByKeyOrId(state.cards, state.selection.cardId)
+    if (!card) return empty
+    const focusedKeys = [cardNodeKey(card.card_id)]
+    const hitKeys: string[] = []
+    const halfKeys: string[] = []
+    const activeEdges: WiringEdge[] = []
+    for (const lid of card.listener_ids) {
+      const listener = state.listeners.find(l => l.listener.listener_id === lid)?.listener
+      if (!listener) continue
+      const tone = listener.partial_state ? 'mid' : 'hot'
+      if (listener.partial_state) halfKeys.push(listenerNodeKey(lid))
+      else hitKeys.push(listenerNodeKey(lid))
+      activeEdges.push({
+        id: `sel:li-ca:${lid}:${card.card_id}`,
+        fromKey: listenerNodeKey(lid),
+        toKey: cardNodeKey(card.card_id),
+        tone,
+        stageSpan: 'li-ca',
+        active: true,
+      })
+    }
+    const ownerTarget = card.owner ? state.targets.find(t => t.kind === 'mate' && t.mate === card.owner) : undefined
+    if (ownerTarget) {
+      hitKeys.push(targetNodeKey(ownerTarget.target_id))
+      activeEdges.push({
+        id: `sel:ca-wo:${card.card_id}:${ownerTarget.target_id}`,
+        fromKey: cardNodeKey(card.card_id),
+        toKey: targetNodeKey(ownerTarget.target_id),
+        tone: 'hot',
+        stageSpan: 'ca-wo',
+        active: true,
+      })
+    }
+    return {
+      entry: null,
+      isReplay: false,
+      focusedKeys,
+      hitKeys,
+      halfKeys,
+      errKeys: [],
+      activeEdges,
+      missGroupId: null,
+      missUncertain: false,
+      headline: `${card.card_key} · ${card.title}`,
+      outcomeLabel: card.wiring_status === 'wired' ? card.wait_type : `${card.wait_type} · ${card.wiring_status}`,
+      outcomeTone: card.wiring_status === 'unwired' || card.wiring_status === 'exception' ? 'mid' : 'blue',
+    }
+  }
+
+  if (state.selection.kind === 'target') {
+    const selectedTargetId = state.selection.targetId
+    const target = state.targets.find(t => t.target_id === selectedTargetId)
+    if (!target) return empty
+    const focusedKeys = [targetNodeKey(target.target_id)]
+    const hitKeys: string[] = []
+    const activeEdges: WiringEdge[] = []
+    for (const delivery of Object.values(state.deliveries)) {
+      if (delivery.recipient.target_id !== target.target_id) continue
+      if (delivery.card_id) {
+        const card = resolveCardByKeyOrId(state.cards, delivery.card_id)
+        if (card) {
+          hitKeys.push(cardNodeKey(card.card_id))
+          activeEdges.push({
+            id: `sel:ca-wo:${card.card_id}:${target.target_id}`,
+            fromKey: cardNodeKey(card.card_id),
+            toKey: targetNodeKey(target.target_id),
+            tone: 'hot',
+            stageSpan: 'ca-wo',
+            active: true,
+          })
+        }
+      } else {
+        hitKeys.push(listenerNodeKey(delivery.listener_id))
+        activeEdges.push({
+          id: `sel:li-wo:${delivery.listener_id}:${target.target_id}`,
+          fromKey: listenerNodeKey(delivery.listener_id),
+          toKey: targetNodeKey(target.target_id),
+          tone: 'hot',
+          stageSpan: 'li-wo',
+          active: true,
+        })
+      }
+    }
+    return {
+      entry: null,
+      isReplay: false,
+      focusedKeys,
+      hitKeys,
+      halfKeys: [],
+      errKeys: [],
+      activeEdges,
+      missGroupId: null,
+      missUncertain: false,
+      headline: target.display_name,
+      outcomeLabel: target.kind,
+      outcomeTone: 'blue',
+    }
+  }
+
+  // Default or selected event (replay or latest event)
+  const selectedCursor = state.selection.kind === 'event' ? state.selection.cursor : null
+  const selectedEvent = selectedCursor !== null
+    ? state.history.find(h => h.cursor === selectedCursor) ?? null
+    : state.history[state.history.length - 1] ?? null
+  if (!selectedEvent) return empty
+
+  const isReplay = state.selection.kind === 'event' && state.selection.replay
+  if (selectedEvent.kind === 'coverage_gap') {
+    return {
+      entry: selectedEvent,
+      isReplay,
+      focusedKeys: [eventNodeKey(selectedEvent.cursor)],
+      hitKeys: [],
+      halfKeys: [],
+      errKeys: [],
+      activeEdges: [],
+      missGroupId: null,
+      missUncertain: true,
+      headline: selectedEvent.gap?.detail ?? 'Coverage gap recorded',
+      outcomeLabel: 'Coverage gap',
+      outcomeTone: 'err',
+    }
+  }
+
+  const evt = selectedEvent.event
+  const group = evt ? topicGroupForFamily(evt.family) : TOPIC_GROUPS[0]!
+  const evKey = eventNodeKey(selectedEvent.cursor)
+  const focusedKeys = [evKey]
+  const hitKeys: string[] = []
+  const halfKeys: string[] = []
+  const errKeys: string[] = []
+  const activeEdges: WiringEdge[] = []
+
+  const uncertain = selectedEvent.evaluation_status !== 'complete' ||
+    selectedEvent.outcome_summary === 'not_evaluated' ||
+    selectedEvent.outcome_summary === 'unknown'
+
+  const matchedOrPartial = selectedEvent.outcomes.filter(
+    o => o.result === 'matched' || o.result === 'partial',
+  )
+
+  if (matchedOrPartial.length === 0) {
+    return {
+      entry: selectedEvent,
+      isReplay,
+      focusedKeys,
+      hitKeys,
+      halfKeys,
+      errKeys,
+      activeEdges,
+      missGroupId: group.id,
+      missUncertain: uncertain,
+      headline: evt?.summary ?? 'Event recorded',
+      outcomeLabel: uncertain ? 'Not evaluated' : 'No match',
+      outcomeTone: uncertain ? 'blue' : 'mid',
+    }
+  }
+
+  const matchedCards = new Set<string>()
+  const partialCards = new Set<string>()
+  const reachedTargets = new Set<string>()
+
+  for (const outcome of matchedOrPartial) {
+    const isPartial = outcome.result === 'partial'
+    const liKey = listenerNodeKey(outcome.listener_id)
+    if (isPartial) halfKeys.push(liKey)
+    else hitKeys.push(liKey)
+
+    activeEdges.push({
+      id: `act:ev-li:${selectedEvent.cursor}:${outcome.listener_id}`,
+      fromKey: evKey,
+      toKey: liKey,
+      tone: isPartial ? 'mid' : 'blue',
+      stageSpan: 'ev-li',
+      active: true,
+    })
+
+    const delivery = outcome.delivery_id ? state.deliveries[outcome.delivery_id] : undefined
+    const historicalListener = resolveListenerForOutcome(state, outcome.listener_id, outcome.listener_revision)
+    const cardKeyOrId = outcome.card_key ?? delivery?.card_id ?? delivery?.card_key ?? historicalListener?.card_binding?.card_id ?? null
+    const card = resolveCardByKeyOrId(state.cards, cardKeyOrId)
+
+    if (card) {
+      const caKey = cardNodeKey(card.card_id)
+      if (isPartial) {
+        halfKeys.push(caKey)
+        partialCards.add(card.card_key)
+      } else {
+        hitKeys.push(caKey)
+        matchedCards.add(card.card_key)
+      }
+      activeEdges.push({
+        id: `act:li-ca:${outcome.listener_id}:${card.card_id}`,
+        fromKey: liKey,
+        toKey: caKey,
+        tone: isPartial ? 'mid' : 'hot',
+        stageSpan: 'li-ca',
+        active: true,
+      })
+
+      if (!isPartial && delivery) {
+        const woKey = targetNodeKey(delivery.recipient.target_id)
+        if (delivery.status === 'parked') errKeys.push(woKey)
+        else hitKeys.push(woKey)
+        reachedTargets.add(delivery.recipient.display_name)
+        activeEdges.push({
+          id: `act:ca-wo:${card.card_id}:${delivery.recipient.target_id}:${delivery.delivery_id}`,
+          fromKey: caKey,
+          toKey: woKey,
+          tone: delivery.status === 'parked' ? 'err' : 'hot',
+          stageSpan: 'ca-wo',
+          active: true,
+        })
+      }
+    } else if (!isPartial && delivery) {
+      // Direct delivery without an invented card.
+      const woKey = targetNodeKey(delivery.recipient.target_id)
+      if (delivery.status === 'parked') errKeys.push(woKey)
+      else hitKeys.push(woKey)
+      reachedTargets.add(delivery.recipient.display_name)
+      activeEdges.push({
+        id: `act:li-wo:${outcome.listener_id}:${delivery.recipient.target_id}:${delivery.delivery_id}`,
+        fromKey: liKey,
+        toKey: woKey,
+        tone: delivery.status === 'parked' ? 'err' : 'hot',
+        stageSpan: 'li-wo',
+        active: true,
+      })
+    }
+  }
+
+  let outcomeLabel: string
+  let outcomeTone: ActivePathModel['outcomeTone'] = 'hot'
+  if (partialCards.size > 0 && matchedCards.size > 0) {
+    outcomeLabel = `${[...matchedCards].join(', ')} matched · ${[...partialCards].join(', ')} still waiting`
+    outcomeTone = 'mid'
+  } else if (partialCards.size > 0) {
+    outcomeLabel = `${[...partialCards].join(', ')} partial gate`
+    outcomeTone = 'mid'
+  } else if (reachedTargets.size > 0) {
+    const cardsLabel = matchedCards.size > 0 ? [...matchedCards].join(', ') : 'Direct'
+    outcomeLabel = `${cardsLabel} → ${[...reachedTargets].join(', ')}`
+    outcomeTone = 'hot'
+  } else {
+    outcomeLabel = `${[...matchedCards].join(', ') || 'Listener'} matched`
+    outcomeTone = 'hot'
+  }
+
+  return {
+    entry: selectedEvent,
+    isReplay,
+    focusedKeys,
+    hitKeys,
+    halfKeys,
+    errKeys,
+    activeEdges,
+    missGroupId: null,
+    missUncertain: false,
+    headline: evt?.summary ?? 'Event recorded',
+    outcomeLabel,
+    outcomeTone,
+  }
+}
+
+export function formatEntryVerdict(
+  entry: EventerHistoryEntry,
+  deliveries: Record<string, EventerDelivery>,
+): { text: string; tone: 'hot' | 'mid' | 'blue' | 'none' | 'err' } {
+  if (entry.kind === 'coverage_gap') {
+    return { text: entry.gap?.reason.replaceAll('_', ' ') ?? 'Coverage gap', tone: 'err' }
+  }
+  if (entry.evaluation_status !== 'complete' || entry.outcome_summary === 'not_evaluated' || entry.outcome_summary === 'unknown') {
+    return {
+      text: entry.evaluation_status === 'not_evaluated' ? 'Not evaluated' : entry.evaluation_status.replaceAll('_', ' '),
+      tone: 'blue',
+    }
+  }
+  if (entry.outcome_summary === 'no_match') {
+    return { text: 'No match', tone: 'none' }
+  }
+
+  const matched = entry.outcomes.filter(o => o.result === 'matched')
+  const partial = entry.outcomes.filter(o => o.result === 'partial')
+  const entryDeliveries = entry.delivery_ids
+    .map(id => deliveries[id])
+    .filter((d): d is EventerDelivery => !!d)
+
+  if (partial.length > 0 && matched.length > 0) {
+    const hitCards = matched.map(o => o.card_key ?? 'direct').join(', ')
+    const heldCards = partial.map(o => o.card_key ?? 'gate').join(', ')
+    return { text: `${hitCards} matched · ${heldCards} held`, tone: 'mid' }
+  }
+  if (partial.length > 0) {
+    return { text: `${partial.map(o => o.card_key ?? 'gate').join(', ')} partial`, tone: 'mid' }
+  }
+
+  const targets = [...new Set(entryDeliveries.map(d => d.recipient.display_name))]
+  const cards = [...new Set(matched.map(o => o.card_key).filter((k): k is string => !!k))]
+  const prefix = cards.length > 0 ? cards.join(', ') : 'Direct'
+  const dest = targets.length > 0 ? targets.join(', ') : 'matched'
+
+  if (entryDeliveries.some(d => d.status === 'parked')) {
+    return { text: `${prefix} → ${dest} · parked`, tone: 'err' }
+  }
+  if (entryDeliveries.some(d => d.status === 'retrying')) {
+    return { text: `${prefix} → ${dest} · retrying`, tone: 'mid' }
+  }
+  if (entryDeliveries.some(d => d.status === 'pending')) {
+    return { text: `${prefix} → ${dest} · pending`, tone: 'blue' }
+  }
+  if (entryDeliveries.length > 0 && entryDeliveries.every(d => d.execution.status === 'carried_out')) {
+    return { text: `${prefix} → ${dest} · carried out`, tone: 'hot' }
+  }
+  if (entryDeliveries.some(d => d.acceptance.accepted)) {
+    return { text: `${prefix} → ${dest} · accepted`, tone: 'hot' }
+  }
+  return { text: `${prefix} → ${dest}`, tone: 'hot' }
+}
