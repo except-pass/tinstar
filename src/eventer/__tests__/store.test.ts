@@ -499,6 +499,28 @@ describe('EventerMonitor pure store', () => {
     expect(state.visibleLogLimit).toBeLessThanOrEqual(MAX_RETAINED_EVENTS)
   })
 
+  it.each(['accepted', 'parked'] as const)('finishes a %s replay without a live card or direct wire', status => {
+    const original = bundle.snapshot.deliveries[0]!
+    const delivery = status === 'accepted' ? original : {
+      ...original, status, parked_reason: 'Receiver unavailable',
+      acceptance: { accepted: false, accepted_at: null, receipt_id: null, via: null },
+      execution: { status: 'not_started', observed_at: null, evidence_pointer: null, summary: null },
+    }
+    const { state } = applySnapshot(createInitialMonitorState(), {
+      ...bundle.snapshot, cards: [], deliveries: [delivery], recent_history: [bundle.snapshot.recent_history[1]],
+    }, T0)
+    const path = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:2', replay: true }))
+    const recipient = targetNodeKey(original.recipient.target_id)
+    const keys = status === 'parked' ? 'errKeys' : 'hitKeys'
+    expect(path.activeEdges.map(edge => edge.stageSpan)).toEqual(['ev-li'])
+    expect(deriveActivePathAtProgress(path, 1)[keys]).not.toContain(recipient)
+    for (const time of [1.1, 3.41, 4]) {
+      const view = deriveActivePathAtProgress(path, time)
+      expect(view.stageStatusText).toBe(path.outcomeLabel)
+      expect(view[keys]).toContain(recipient)
+    }
+  })
+
   it('lights stages sequentially by path progress and highlights listener/card/mate selections as a still picture', () => {
     const { state } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
     const matchPath = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:2', replay: true }))

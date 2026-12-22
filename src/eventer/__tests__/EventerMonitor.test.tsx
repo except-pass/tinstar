@@ -188,6 +188,53 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     expect(within(container.querySelector<HTMLElement>('.ev-detail')!).getByText('sub-demo-101')).toBeInTheDocument()
   })
 
+  it.each(['no_match', 'reset', 'not_evaluated', 'unknown'] as const)(
+    'shows the explicit %s result and reason without presenting a live card as matched',
+    result => {
+      const miss = bundle.snapshot.recent_history[0]!
+      const registration = bundle.snapshot.recent_history[1]!.outcomes[0]!
+      const incomplete = result === 'not_evaluated' || result === 'unknown'
+      const reason = `Recorded reason for ${result}`
+      const snapshot: EventerSnapshot = {
+        ...bundle.snapshot,
+        recent_history: [{
+          ...miss,
+          evaluation_status: incomplete ? 'not_evaluated' : 'complete',
+          outcome_summary: incomplete ? 'not_evaluated' : 'no_match',
+          outcomes: [{ ...registration, result, reason, delivery_id: null, satisfied_parts: [] }],
+        }],
+      }
+      const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+      fireEvent.click(container.querySelector('.ev-entry')!)
+      const detail = within(screen.getByRole('region', { name: 'Selected item details' }))
+      expect(detail.getByText(`DEMO-101 · ${result}`)).toBeInTheDocument()
+      expect(detail.getByText(reason)).toBeInTheDocument()
+      expect(detail.queryByText('Wiring status')).not.toBeInTheDocument()
+    },
+  )
+
+  it('keeps a reset separate from a match on the same card', () => {
+    const hit = bundle.snapshot.recent_history[1]!
+    const listener = { ...bundle.snapshot.listeners[0]!, listener_id: 'second-listener' }
+    const snapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      listeners: [...bundle.snapshot.listeners, listener],
+      recent_history: [{
+        ...hit,
+        outcomes: [...hit.outcomes, {
+          ...hit.outcomes[0]!, listener_id: listener.listener_id, result: 'reset',
+          delivery_id: null, reason: 'Count window expired', satisfied_parts: [],
+        }],
+      }],
+    }
+    const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+    fireEvent.click(container.querySelector('.ev-entry')!)
+    const detail = within(screen.getByRole('region', { name: 'Selected item details' }))
+    expect(detail.getByText('wired (1 listener)')).toBeInTheDocument()
+    expect(detail.getByText('DEMO-101 · reset')).toBeInTheDocument()
+    expect(detail.getByText('Count window expired')).toBeInTheDocument()
+  })
+
   it('replays delivery facts after a resolved card and its listener leave the snapshot', () => {
     const snapshot = { ...bundle.snapshot, cards: [], listeners: [] }
     const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)

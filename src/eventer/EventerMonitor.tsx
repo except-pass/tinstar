@@ -365,8 +365,10 @@ export function EventerMonitor({
     const tick = (now: number) => {
       if (!startMs) startMs = now
       const elapsed = (now - startMs) / 1000
-      setAnimClock(elapsed)
-      if (elapsed < 3.4) {
+      if (elapsed >= 3.4) {
+        setAnimClock(4)
+      } else {
+        setAnimClock(elapsed)
         rafId = requestAnimationFrame(tick)
       }
     }

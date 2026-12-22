@@ -906,11 +906,18 @@ export function deliveryCardRef(state: EventerMonitorState, delivery: EventerDel
   return delivery.card_key ?? binding?.card_key ?? delivery.card_id
 }
 
+function isMatchedOrPartial(outcome: EventerListenerOutcome): boolean {
+  return outcome.result === 'matched' || outcome.result === 'partial'
+}
+
 export function resolveOutcome(state: EventerMonitorState, entry: EventerHistoryEntry, outcome: EventerListenerOutcome) {
-  const delivery = outcome.delivery_id ? state.deliveries[outcome.delivery_id] : entryDeliveriesFor(state, entry)
-    .find(d => d.listener_id === outcome.listener_id && d.listener_revision === outcome.listener_revision)
   const listener = resolveListenerForOutcome(state, outcome.listener_id, outcome.listener_revision)
   const binding = listener?.card_binding
+  if (!isMatchedOrPartial(outcome)) {
+    return { outcome, listener, cardKey: outcome.card_key ?? binding?.card_key, card: null, delivery: undefined }
+  }
+  const delivery = outcome.delivery_id ? state.deliveries[outcome.delivery_id] : entryDeliveriesFor(state, entry)
+    .find(d => d.listener_id === outcome.listener_id && d.listener_revision === outcome.listener_revision)
   const card = resolveCardByKeyOrId(state.cards, outcome.card_key ?? delivery?.card_id ?? delivery?.card_key ?? binding?.card_id ?? null)
   const cardKey = outcome.card_key ?? delivery?.card_key ?? binding?.card_key ?? card?.card_key ?? delivery?.card_id
   return { outcome, delivery, listener, card, cardKey }
@@ -1040,37 +1047,23 @@ export interface ProgressivePathView {
 }
 
 export function deriveActivePathAtProgress(activePath: ActivePathModel, progressSeconds: number): ProgressivePathView {
-  if (activePath.isStaticInspection || progressSeconds >= 4) {
-    return {
-      focusedKeys: activePath.focusedKeys,
-      hitKeys: activePath.hitKeys,
-      halfKeys: activePath.halfKeys,
-      errKeys: activePath.errKeys,
-      stageStatusText: activePath.outcomeLabel,
-    }
+  const complete = {
+    focusedKeys: activePath.focusedKeys,
+    hitKeys: activePath.hitKeys,
+    halfKeys: activePath.halfKeys,
+    errKeys: activePath.errKeys,
+    stageStatusText: activePath.outcomeLabel,
   }
-
-  if (activePath.missGroupId !== null || activePath.activeEdges.length === 0) {
-    const done = progressSeconds >= 1.1
-    return {
-      focusedKeys: activePath.focusedKeys,
-      hitKeys: [],
-      halfKeys: [],
-      errKeys: [],
-      stageStatusText: done ? activePath.outcomeLabel : 'Incoming',
-    }
-  }
+  if (activePath.isStaticInspection || progressSeconds >= 4) return complete
 
   const hitKeys = new Set<string>()
   const halfKeys = new Set<string>()
   const errKeys = new Set<string>()
-  let hasStage2 = false
-  let hasStage3 = false
+  let doneThreshold = 1.1
 
   for (const edge of activePath.activeEdges) {
     const finish = edge.stageSpan === 'ev-li' ? 1 : edge.stageSpan === 'li-ca' || edge.stageSpan === 'li-wo' ? 2 : 3.05
-    if (edge.stageSpan === 'li-ca' || edge.stageSpan === 'li-wo') hasStage2 = true
-    if (edge.stageSpan === 'ca-wo') hasStage3 = true
+    doneThreshold = Math.max(doneThreshold, finish)
     if (progressSeconds >= finish) {
       if (edge.tone === 'mid') halfKeys.add(edge.toKey)
       else if (edge.tone === 'err') errKeys.add(edge.toKey)
@@ -1078,11 +1071,9 @@ export function deriveActivePathAtProgress(activePath: ActivePathModel, progress
     }
   }
 
-  const doneThreshold = hasStage3 ? 3.05 : hasStage2 ? 2 : 1.1
+  if (progressSeconds >= doneThreshold) return complete
   let stageStatusText: string
-  if (progressSeconds >= doneThreshold) {
-    stageStatusText = activePath.outcomeLabel
-  } else if (progressSeconds < 1) {
+  if (progressSeconds < 1 || activePath.activeEdges.length === 0) {
     stageStatusText = 'Incoming'
   } else if (progressSeconds < 2) {
     stageStatusText = 'Listener matched'
@@ -1479,9 +1470,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
 
   const uncertain = selectedEvent.evaluation_status !== 'complete'
 
-  const matchedOrPartial = selectedEvent.outcomes.filter(
-    o => o.result === 'matched' || o.result === 'partial',
-  )
+  const matchedOrPartial = selectedEvent.outcomes.filter(isMatchedOrPartial)
 
   if (matchedOrPartial.length === 0) {
     return {
@@ -1598,7 +1587,7 @@ export function formatEntryVerdict(
   }
   if (entry.evaluation_status === 'complete') return routeVerdict(entry, state)
   const label = evaluationLabel(entry)
-  if (!entry.outcomes.some(o => o.result === 'matched' || o.result === 'partial')) {
+  if (!entry.outcomes.some(isMatchedOrPartial)) {
     return { text: label, routePart: label, statusPart: null, tone: 'blue' }
   }
   const route = routeVerdict(entry, state)
