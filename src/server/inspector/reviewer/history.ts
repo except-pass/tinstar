@@ -218,7 +218,7 @@ function parsePlanCriteriaFromContract(record: RawWorkCardRecord): PlanCriterion
     .filter((item): item is PlanCriterion => !!item && typeof item === 'object' && typeof (item as PlanCriterion).criterion_id === 'string')
 }
 
-function normalizeCommentsChronological(comments: RawWorkComment[] | undefined): RawWorkComment[] {
+export function normalizeCommentsChronological(comments: RawWorkComment[] | undefined): RawWorkComment[] {
   if (!Array.isArray(comments)) return []
   return [...comments].sort((a, b) => {
     const ta = Date.parse(a.created_at)

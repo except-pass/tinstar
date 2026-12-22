@@ -12,6 +12,7 @@ import {
   type ReviewPacket,
 } from '../../../shared/reviewPacket'
 import { detectConflictingComments } from './history'
+import { formatRelevantEvidence } from './recommendations'
 import {
   INSPECTOR_VERDICT_SCHEMA,
   inspectorVerdictSchema,
@@ -361,20 +362,16 @@ export const spawnCodexHeadlessReviewer: HeadlessModelInvoker = async ({
 function collectProofLinks(packet: ReviewPacket): ProofLink[] {
   const links: ProofLink[] = []
   const seen = new Set<string>()
-  if (packet.build.url && !seen.has(packet.build.url)) {
-    seen.add(packet.build.url)
-    links.push({ label: `build:${packet.build.revision}`, url: packet.build.url, kind: 'build' })
+  const add = (url: string | null, label: string, kind: string) => {
+    if (!url || seen.has(url)) return
+    seen.add(url)
+    links.push({ url, label: label.slice(0, 256), kind: kind.slice(0, 64) })
   }
+  add(packet.build.url, `build:${packet.build.revision}`, 'build')
   for (const item of packet.evidence) {
-    if (item.source.url && !seen.has(item.source.url)) {
-      seen.add(item.source.url)
-      links.push({ label: item.evidence_id, url: item.source.url, kind: item.source.kind })
-    }
+    add(item.source.url, item.evidence_id, item.source.kind)
     for (const media of item.media) {
-      if (media.url && !seen.has(media.url)) {
-        seen.add(media.url)
-        links.push({ label: `${item.evidence_id}:${media.kind}`, url: media.url, kind: media.kind })
-      }
+      add(media.url, `${item.evidence_id}:${media.kind}`, media.kind)
     }
   }
   return links
@@ -807,6 +804,7 @@ export async function reviewSinglePacket(
         : packet.recommendation.remaining_question ?? `How should ${packet.card_key} proceed on ${unmetIds.join(', ') || 'open items'}?`
     ).slice(0, 1000)
 
+  const proofLinks = collectProofLinks(packet)
   return inspectorVerdictSchema.parse({
     schema: INSPECTOR_VERDICT_SCHEMA,
     card_key: packet.card_key,
@@ -824,7 +822,7 @@ export async function reviewSinglePacket(
     proposed_next_status: proposedNextStatus,
     short_reason: shortReason,
     exact_consequence: exactConsequence,
-    proof_links: collectProofLinks(packet),
+    proof_links: proofLinks,
     falsifying_tests: falsifyingTests,
     findings: finalFindings,
     omitted_criteria_caught: [...omittedCriteriaCaught],
@@ -836,7 +834,7 @@ export async function reviewSinglePacket(
     exception_record: {
       needed: !canAccept,
       key_question: openQuestion,
-      relevant_evidence: collectProofLinks(packet).map(l => `${l.label}: ${l.url}`),
+      relevant_evidence: proofLinks.map(formatRelevantEvidence),
       proposed_next_action: canAccept ? null : (draft.proposed_next_action ?? proposedVerb),
     },
     evidence_request_resolution: evidenceRequestResolution,

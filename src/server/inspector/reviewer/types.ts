@@ -319,6 +319,7 @@ export interface BlindReplayCaseResult {
   productScope: string
   episodeDate: string
   splitBucket: 'teaching' | 'held_out'
+  isTeachingCase?: boolean
   reconstructable: boolean
   unreconstructableReason: string | null
   groundTruthAction: EpisodeOwnerAction | null

@@ -2,11 +2,18 @@ import { appendFile, readFile } from 'node:fs/promises'
 import { detectConflictingComments } from './history'
 import type {
   InspectorVerdict,
+  ProofLink,
   QueueAuditCardLine,
   QueueAuditReport,
   RawWorkComment,
   UnavailableSourceNotice,
 } from './types'
+
+export function formatRelevantEvidence({ label, url }: ProofLink): string {
+  if (url.length > 500) return label
+  if (url.length >= 498) return url
+  return `${label.slice(0, 498 - url.length)}: ${url}`
+}
 
 export interface LoggedRecommendationEntry {
   logged_at: string
@@ -102,7 +109,7 @@ export function applyConflictingComments(
     exception_record: {
       needed: true,
       key_question: question,
-      relevant_evidence: verdict.proof_links.map(l => `${l.label}: ${l.url}`),
+      relevant_evidence: verdict.proof_links.map(formatRelevantEvidence),
       proposed_next_action: 'Hold / Needs Owner',
     },
   }

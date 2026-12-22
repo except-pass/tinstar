@@ -1250,3 +1250,98 @@ describe('review context isolation', () => {
     }
   })
 })
+
+describe('review evidence and replay boundaries', () => {
+  it('reads linked receipts and later notes without borrowing a closed cycle on the judged card', async () => {
+    const packet = makeBasePacket()
+    const submission = { id: '801', created_at: '2026-12-10T10:00:00Z', body: 'Submit for Review via Tin Star (worker)' }
+    const receipt = { id: '802', created_at: '2026-12-10T11:00:00Z', body: 'Accept Final via Tin Star (owner-chatgpt)' }
+    const note = { id: '803', created_at: '2026-12-10T12:00:00Z', body: 'Deployment complete' }
+    const opener = createReadOnlyEvidenceOpener({
+      jiraReader: async key => key === packet.card_key
+        ? { card: { id: key, key }, comments: [submission, { ...receipt, body: 'Reject Review via Tin Star (owner-chatgpt)' }] }
+        : { card: { id: key, key, status: 'Done' }, comments: key === 'DEMO-42' ? [receipt, submission] : [note, receipt, submission] },
+    })
+    const read = (text: string) => opener({
+      packet, missingCriterionIds: [],
+      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+      openEvidenceRequest: {
+        request_id: 'sample', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+        requested_at: packet.assembled_at, text, state: 'open', result: null,
+      },
+    })
+    for (const key of ['DEMO-42', 'DEMO-43']) {
+      const result = await read(`Read ${key} comment 802`)
+      expect(result?.resolvedEvidenceRequest?.state).toBe('answered')
+      expect(result?.newEvidence[0]?.opened_comment_ids).toEqual(['802'])
+    }
+    expect((await read('Read DEMO-43'))?.newEvidence[0]?.opened_comment_ids).toEqual(['801', '802', '803'])
+    const closed = await read('Read comment 801')
+    expect(closed?.resolvedEvidenceRequest?.state).toBe('blocked')
+    expect(closed?.newEvidence[0]?.opened_comment_ids).toEqual([])
+  })
+
+  it('keeps the same one-hop teaching split on resume and ignores technical tokens', async () => {
+    const episodes = ['DEMO-60', 'DEMO-61', 'DEMO-62', 'DEMO-63'].map((key, i) =>
+      reconstructReviewEpisodes({
+        card: { id: key, key, description: 'Done when:\n- Preserve UTF-8 on HTTP-409' },
+        comments: [{
+          id: '1', created_at: `2026-12-12T1${i}:00:00Z`,
+          body: 'Accept Final via Tin Star (owner-chatgpt)\nReason: ' +
+            ['See DEMO-61', 'See DEMO-62', 'Earlier result', 'Later result'][i],
+        }],
+      })[0]!)
+    const playbook = seedDefaultPlaybook()
+    playbook.entries[0]!.summary = 'Retain UTF-8 formatting'
+    const prompts: string[] = []
+    const options = {
+      playbook, teachingKeys: new Set(['DEMO-60']),
+      runnerOptions: { invokeModel: async ({ prompt }: { prompt: string }) => { prompts.push(prompt); return makeDraft() } },
+    }
+    const fresh = await runBlindReplay(episodes, options)
+    expect(fresh.metrics.heldOutEvaluatedCount).toBe(2)
+    expect(prompts[1]).toContain('Earlier result')
+    expect(prompts[1]).toContain('Retain UTF-8 formatting')
+    expect(prompts[1]).toContain('"related_cards": []')
+    const resumed = await runBlindReplay(episodes, { ...options, teachingKeys: new Set(), priorResults: fresh.cases })
+    expect(resumed.splitPolicy).toEqual(fresh.splitPolicy)
+    expect(resumed.cases).toEqual(fresh.cases)
+    expect(resumed.metrics).toEqual(fresh.metrics)
+    expect(prompts).toHaveLength(2)
+  })
+
+  it('keeps complete proof URLs and bounded exception text and reader errors', async () => {
+    const packet = makeBasePacket()
+    const source = packet.evidence[0]!
+    const url = 'https://example.invalid/'.padEnd(492, 'a')
+    const longUrl = url + 'b'.repeat(100)
+    source.source = { ...source.source, url: longUrl, kind: 's'.repeat(100) }
+    source.media = [{ kind: 'm'.repeat(256), url, caption: 'Result' }]
+    packet.evidence_requests = [{
+      request_id: 'sample', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+      requested_at: packet.assembled_at, text: 'Read DEMO-42', state: 'open', result: null,
+    }]
+    for (const message of ['  ', '  ' + 'x'.repeat(1100)]) {
+      const verdict = await reviewSinglePacket({ packet }, {
+        invokeModel: passModel,
+        independentCheck: createReadOnlyEvidenceOpener({
+          jiraReader: async key => ({ card: { id: key, key }, outcome: 'unavailable', message }),
+        }),
+      })
+      const reason = verdict.unavailable_sources.find(item => item.source === 'card:DEMO-42')?.reason
+      expect(reason).toBe(verdict.evidence_request_resolution?.blocker)
+      if (message.trim()) expect(reason).toHaveLength(1000)
+      else expect(reason).toBe('Linked card unavailable via read-only get_work')
+      expect(verdict.proof_links[1]).toMatchObject({ url: longUrl, kind: 's'.repeat(64) })
+      expect(verdict.proof_links[2]?.label).toHaveLength(256)
+      expect(verdict.proof_links[2]?.kind).toHaveLength(64)
+      const relevant = verdict.exception_record.relevant_evidence
+      expect(relevant[1]).toBe(source.evidence_id)
+      expect(relevant[2]).toBe(source.evidence_id.slice(0, 6) + ': ' + url)
+      const cancelled = applyConflictingComments(verdict, [
+        { id: '1', created_at: packet.assembled_at, body: 'Production hold' },
+      ], null)
+      expect(cancelled.exception_record.relevant_evidence).toEqual(relevant)
+    }
+  })
+})

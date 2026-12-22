@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
-import { reconstructReviewEpisodes } from './history'
+import { normalizeCommentsChronological, reconstructReviewEpisodes } from './history'
 import type { IndependentCheckHandler } from './runner'
 import type { RawWorkCardRecord, RawWorkComment, UnavailableSourceNotice } from './types'
 
@@ -18,6 +18,7 @@ const MAX_BODY_CHARS = 3_000
 const MAX_CHECKS_CHARS = 2_500
 const MAX_CAPTION_CHARS = 4_000
 const MAX_COMMENT_CHARS = 1_500
+const CARD_UNAVAILABLE = 'Linked card unavailable via read-only get_work'
 
 function clip(text: string, maxChars: number): string {
   const clean = text.trim()
@@ -235,7 +236,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       } catch (error) {
         unavailableSources.push({
           source: `github:${pr.repo}#${pr.number}`,
-          reason: clip(error instanceof Error ? error.message : String(error), 1000),
+          reason: clip(error instanceof Error ? error.message : String(error), 1000) || 'Could not open requested PR proof',
           blocked_action: 'read-only PR inspection',
         })
       }
@@ -251,13 +252,15 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         if (!record || record.outcome === 'unavailable') {
           unavailableSources.push({
             source: `card:${linkedKey}`,
-            reason: record?.message ?? 'Linked card unavailable via read-only get_work',
+            reason: clip(record?.message ?? '', 1000) || CARD_UNAVAILABLE,
             blocked_action: 'read-only linked card inspection',
           })
           continue
         }
-        const cardComments = local ? comments : reconstructReviewEpisodes(record, { includeOpenEpisode: true })
-          .at(-1)?.asOfInput.priorComments ?? []
+        const cardComments = linkedKey !== packet.card_key
+          ? normalizeCommentsChronological(record.comments)
+          : recentComments ?? reconstructReviewEpisodes(record, { includeOpenEpisode: true })
+            .find(episode => episode.episodeId.endsWith(':open'))?.asOfInput.priorComments ?? []
         const cited = cardComments.filter(c => citedCommentIds.has(c.id))
         const recent = openEvidenceRequest && cited.length ? [] : cardComments.slice(-MAX_COMMENTS_PER_LINKED_CARD)
         const selected = [...new Map([...cited, ...recent].map(c => [c.id, c])).values()]
@@ -301,7 +304,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       } catch (error) {
         unavailableSources.push({
           source: `card:${linkedKey}`,
-          reason: clip(error instanceof Error ? error.message : String(error), 1000),
+          reason: clip(error instanceof Error ? error.message : String(error), 1000) || CARD_UNAVAILABLE,
           blocked_action: 'read-only linked card inspection',
         })
       }
