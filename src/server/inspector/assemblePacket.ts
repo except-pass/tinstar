@@ -501,14 +501,12 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
 
     let outcome: ParsedSignal['outcome'] = 'info'
     let waiver: FindingWaiver | undefined
-    const waiverMatch = WAIVER_PATTERN.exec(comment.body)
-    const scope = waiverMatch?.[1]?.trim()
-    const activeWaiverScope = scope && !/\b(?:denied|rejected|revoked|not granted|not approved)\b/i.test(scope)
-      ? scope
-      : null
-    const outsideWaiverBody = activeWaiverScope && waiverMatch
-      ? `${comment.body.slice(0, waiverMatch.index)}${comment.body.slice(waiverMatch.index + waiverMatch[0].length)}`
-      : comment.body
+    const scopes: string[] = []
+    const outsideWaiverBody = comment.body.replace(new RegExp(WAIVER_PATTERN, 'gim'), (line, scope: string) => {
+      if (/\b(?:denied|rejected|revoked|not granted|not approved)\b/i.test(scope)) return line
+      scopes.push(scope.trim())
+      return ''
+    })
     const bodyVerdict = outsideWaiverBody === comment.body ? verdict : textVerdict(outsideWaiverBody)
     if (accessInaccessible) {
       outcome = 'inaccessible'
@@ -527,14 +525,16 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     } else if (comment.kind === 'waiver' && comment.waiver) {
       outcome = 'waived'
       waiver = comment.waiver
-    } else if (bodyVerdict === 'fail') {
-      outcome = 'fail'
-    } else if (activeWaiverScope) {
-      outcome = 'waived'
-      waiver = { source: clampLabel(`${reportedBy} (comment ${comment.id})`), scope: activeWaiverScope.slice(0, 1000) }
     } else if (comment.kind === 'blocker') {
       outcome = 'blocked'
-    } else if (comment.kind === 'substitute' || bodyVerdict === 'substitute') {
+    } else if (comment.kind === 'substitute') {
+      outcome = 'substitute'
+    } else if (bodyVerdict === 'fail') {
+      outcome = 'fail'
+    } else if (scopes.length) {
+      outcome = 'waived'
+      waiver = { source: clampLabel(`${reportedBy} (comment ${comment.id})`), scope: scopes.join('\n').slice(0, 1000) }
+    } else if (bodyVerdict === 'substitute') {
       outcome = 'substitute'
     } else if (attachedMatch && input.attachments.status === 'available' && !attachment) {
       outcome = 'missing'
@@ -620,33 +620,35 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
   }
 
   signals.sort((a, b) => a.capturedAt.localeCompare(b.capturedAt))
+  const firstCurrent = signals.findIndex(s => s.buildRevision === build.revision)
   const findings: ReviewFinding[] = plan.map(criterion => {
     const cid = criterion.criterion_id
-    const matchedSignals = signals.filter(s => s.criterionIds.includes(cid))
     const changes = input.contract?.criterion_changed_at
     const changedAt = changes && Object.hasOwn(changes, cid) ? Date.parse(changes[cid] ?? '') : undefined
-    const currentSignals: ParsedSignal[] = []
+    const activeSignals: ParsedSignal[] = []
     const staleSignals: ParsedSignal[] = []
-    for (const signal of matchedSignals) {
-      const current = (changedAt === undefined || Date.parse(signal.capturedAt) >= changedAt)
-        && (signal.buildRevision === 'unreported' || build.revision === 'unidentified'
-          || !isEvidenceStaleForBuild({ build_revision: signal.buildRevision }, build.revision))
-      if (current) currentSignals.push(signal)
-      else staleSignals.push(signal)
+    let hasOldBuild = false
+    for (const [index, signal] of signals.entries()) {
+      if (!signal.criterionIds.includes(cid)) continue
+      const wrongBuild = build.revision !== 'unidentified' && signal.buildRevision !== 'unreported'
+        && isEvidenceStaleForBuild({ build_revision: signal.buildRevision }, build.revision)
+      if (wrongBuild) {
+        hasOldBuild = true
+        if (firstCurrent < 0 || index < firstCurrent) activeSignals.length = 0
+      }
+      if (!wrongBuild && (changedAt === undefined || Date.parse(signal.capturedAt) >= changedAt)) {
+        activeSignals.push(signal)
+      } else {
+        staleSignals.push(signal)
+      }
     }
-    const buildStale = staleSignals.filter(s => build.revision !== 'unidentified'
-      && s.buildRevision !== 'unreported'
-      && isEvidenceStaleForBuild({ build_revision: s.buildRevision }, build.revision))
-    const latestBuildStale = buildStale.at(-1)
-    const activeSignals = latestBuildStale
-      ? currentSignals.filter(s => s.buildRevision !== 'unreported' || s.capturedAt >= latestBuildStale.capturedAt)
-      : currentSignals
     const latestStale = staleSignals.at(-1)
     const hasCurrentVerdict = activeSignals.some(s => s.outcome !== 'info'
       && (s.outcome !== 'pass' || s.buildRevision !== 'unreported'))
-    const hasNewProof = latestBuildStale
-      ? activeSignals.some(s => s.hasProof && s.buildRevision === build.revision)
-      : Boolean(latestStale) && activeSignals.some(s => s.hasProof)
+    const priorBuildResolved = staleSignals.some(s => s.buildRevision === build.revision
+      && (s.hasProof || !['info', 'missing', 'inaccessible'].includes(s.outcome)))
+    const hasNewProof = activeSignals.some(s => s.hasProof
+      && (!hasOldBuild || priorBuildResolved || s.buildRevision === build.revision))
     if (latestStale && !hasCurrentVerdict && !hasNewProof) {
       const unknown = changedAt !== undefined && !Number.isFinite(changedAt)
       return {
