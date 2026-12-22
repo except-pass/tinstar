@@ -9,6 +9,7 @@ import { CardLeases, CardLeaseError, leaseCaller, leaseFailure, withLeaseCaller 
 import { renderedObservationSchema, deliverySchema } from '../../shared/presentationObservation'
 import { organizedGroups } from '../../shared/floorOrganization'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { isIP } from 'node:net'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -34,6 +35,7 @@ import { SessionProbe } from './sessionProbe'
 import type { CockpitFleet } from '../fleet/cockpit'
 import { loadReviewHomes } from '../fleet/reviewHomes.mjs'
 import { homeLabel } from '../../shared/reconciliationLabels'
+import { log } from '../logger'
 
 export function installToken(root = getConfigRoot()) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
@@ -52,6 +54,20 @@ export function privatePeer(address = '') {
   if (ip === '::1' || ip.startsWith('127.')) return true
   const match = /^100\.(\d+)\.\d+\.\d+$/.exec(ip)
   return !!match && Number(match[1]) >= 64 && Number(match[1]) <= 127 || /^fd7a:115c:a1e0:/i.test(ip)
+}
+function isLoopbackAddress(ip: string): boolean {
+  return ip === '::1' || (isIP(ip) === 4 && ip.startsWith('127.'))
+}
+export function attachmentClientAddress(req: Pick<IncomingMessage, 'headers' | 'socket'>): string {
+  const socketAddress = (req.socket?.remoteAddress ?? '').replace(/^::ffff:/, '')
+  if (isLoopbackAddress(socketAddress)) {
+    const forwarded = req.headers['x-forwarded-for']
+    if (typeof forwarded === 'string') {
+      const candidate = forwarded.trim().replace(/^::ffff:/, '')
+      if (isIP(candidate) !== 0) return candidate
+    }
+  }
+  return socketAddress || 'unknown'
 }
 async function body(req: IncomingMessage, limit = 2 * 1024 * 1024) {
   const chunks: Buffer[] = []; let size = 0
@@ -563,61 +579,105 @@ export class ReconciliationMcp {
       const bearerAuthorized = Boolean(this.token && secretEquals(String(req.headers.authorization ?? ''), `Bearer ${this.token}`))
       const ownerAuthorized = bearerAuthorized ? true : Boolean(await this.readers.authorizePulls?.(req))
       if (!ownerAuthorized) return fail(res, 'FORBIDDEN', 'Signed-in Tin Star authorization required', { headers: authHeaders, status: 401 })
-      if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Read-only endpoint; use GET', { headers: authHeaders, status: 405 })
+      const auth = bearerAuthorized ? 'server-token' : 'owner-session'
+      const address = attachmentClientAddress(req)
       const jira = this.readers.jiraWork
-      if (!jira) return fail(res, 'BACKEND_UNAVAILABLE', 'Jira work attachments unavailable', { headers: authHeaders, status: 503 })
       const query = new URL(req.url ?? '/', 'http://local').searchParams
-      const cardId = query.get('card_id') ?? ''
-      if (!jira.cardIdSchema.safeParse(cardId).success) {
-        return fail(res, 'BAD_REQUEST', 'Valid Jira card_id is required', { headers: authHeaders })
-      }
-      const attachmentId = query.get('attachment_id')
+      const rawCardId = query.get('card_id') ?? ''
+      const card = (jira?.cardIdSchema ?? jiraWorkIdSchema).safeParse(rawCardId).success
+        ? rawCardId
+        : (rawCardId ? 'invalid' : 'none')
+      const rawAttachmentId = query.get('attachment_id')
+      const attachment = rawAttachmentId === null || rawAttachmentId === ''
+        ? 'list'
+        : (/^[1-9]\d*$/.test(rawAttachmentId) ? rawAttachmentId : 'invalid')
+      let outcome: 'served' | 'not found' | 'too large' | 'refused' | 'failed' = 'failed'
       try {
-        if (!attachmentId) {
-          const list = jiraWorkReadback(await jira.listAttachments(cardId))
-          return ok(res, { card_id: cardId, attachments: list }, { headers: authHeaders })
+        if (req.method !== 'GET') {
+          outcome = 'refused'
+          return fail(res, 'BAD_REQUEST', 'Read-only endpoint; use GET', { headers: authHeaders, status: 405 })
         }
-        if (!/^[1-9]\d*$/.test(attachmentId)) {
-          return fail(res, 'BAD_REQUEST', 'Valid attachment_id is required', { headers: authHeaders })
+        if (!jira) {
+          outcome = 'failed'
+          return fail(res, 'BACKEND_UNAVAILABLE', 'Jira work attachments unavailable', { headers: authHeaders, status: 503 })
         }
-        const maxParam = query.get('max_bytes')
-        let maxBytes = jiraAttachmentMaxBytes
-        if (maxParam !== null) {
-          const parsedMax = Number(maxParam)
-          if (!Number.isInteger(parsedMax) || parsedMax < 1) {
-            return fail(res, 'BAD_REQUEST', 'max_bytes must be a positive integer', { headers: authHeaders })
+        if (!jira.cardIdSchema.safeParse(rawCardId).success) {
+          outcome = 'refused'
+          return fail(res, 'BAD_REQUEST', 'Valid Jira card_id is required', { headers: authHeaders })
+        }
+        try {
+          if (!rawAttachmentId) {
+            const list = jiraWorkReadback(await jira.listAttachments(rawCardId))
+            outcome = 'served'
+            return ok(res, { card_id: rawCardId, attachments: list }, { headers: authHeaders })
           }
-          maxBytes = Math.min(parsedMax, jiraAttachmentMaxBytes)
+          if (!/^[1-9]\d*$/.test(rawAttachmentId)) {
+            outcome = 'refused'
+            return fail(res, 'BAD_REQUEST', 'Valid attachment_id is required', { headers: authHeaders })
+          }
+          const maxParam = query.get('max_bytes')
+          let maxBytes = jiraAttachmentMaxBytes
+          if (maxParam !== null) {
+            const parsedMax = Number(maxParam)
+            if (!Number.isInteger(parsedMax) || parsedMax < 1) {
+              outcome = 'refused'
+              return fail(res, 'BAD_REQUEST', 'max_bytes must be a positive integer', { headers: authHeaders })
+            }
+            maxBytes = Math.min(parsedMax, jiraAttachmentMaxBytes)
+          }
+          const { attachment: meta, content } = await jira.readAttachmentContent(rawCardId, rawAttachmentId, maxBytes)
+          const activeContent = new Set(['text/html', 'application/xhtml+xml', 'image/svg+xml', 'application/javascript', 'text/javascript'])
+          const printable = (value: string) => value.replace(/[^ -~]/g, '_')
+          const contentType = activeContent.has(meta.mime_type.toLowerCase().split(';')[0]!.trim())
+            ? 'application/octet-stream'
+            : printable(meta.mime_type)
+          const safeName = printable(jiraWorkReadback(meta.filename)).replace(/["\\\r\n]/g, '_')
+          res.writeHead(200, {
+            ...authHeaders,
+            'Content-Type': contentType,
+            'Content-Length': String(content.byteLength),
+            'Content-Disposition': `attachment; filename="${safeName}"`,
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'; sandbox",
+            'X-Attachment-Id': printable(meta.id),
+            'X-Attachment-Name': safeName,
+            'X-Attachment-Size': String(meta.size),
+            ...(meta.created_at ? { 'X-Attachment-Created-At': printable(meta.created_at) } : {}),
+          })
+          res.end(content)
+          outcome = 'served'
+          return true
+        } catch (error) {
+          if (error instanceof JiraAttachmentNotFoundError) {
+            outcome = 'not found'
+            return fail(res, 'NOT_FOUND', error.message, { headers: authHeaders })
+          }
+          if (error instanceof JiraAttachmentTooLargeError) {
+            outcome = 'too large'
+            return fail(res, 'BAD_REQUEST', error.message, { headers: authHeaders, status: 413 })
+          }
+          if (error instanceof JiraWorkInputError) {
+            outcome = 'refused'
+            return fail(res, 'BAD_REQUEST', error.message, { headers: authHeaders })
+          }
+          const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 0
+          if (status === 401 || status === 403) {
+            outcome = 'refused'
+            return fail(res, 'FORBIDDEN', 'Jira attachment access denied', { headers: authHeaders, status: 403 })
+          }
+          if (status === 404) {
+            outcome = 'not found'
+            return fail(res, 'NOT_FOUND', 'Attachment not found', { headers: authHeaders })
+          }
+          outcome = 'failed'
+          return fail(res, 'BACKEND_UNAVAILABLE', 'Jira attachment read unavailable', { headers: authHeaders, status: 502 })
         }
-        const { attachment, content } = await jira.readAttachmentContent(cardId, attachmentId, maxBytes)
-        const activeContent = new Set(['text/html', 'application/xhtml+xml', 'image/svg+xml', 'application/javascript', 'text/javascript'])
-        const printable = (value: string) => value.replace(/[^ -~]/g, '_')
-        const contentType = activeContent.has(attachment.mime_type.toLowerCase().split(';')[0]!.trim())
-          ? 'application/octet-stream'
-          : printable(attachment.mime_type)
-        const safeName = printable(jiraWorkReadback(attachment.filename)).replace(/["\\\r\n]/g, '_')
-        res.writeHead(200, {
-          ...authHeaders,
-          'Content-Type': contentType,
-          'Content-Length': String(content.byteLength),
-          'Content-Disposition': `attachment; filename="${safeName}"`,
-          'X-Content-Type-Options': 'nosniff',
-          'Content-Security-Policy': "default-src 'none'; sandbox",
-          'X-Attachment-Id': printable(attachment.id),
-          'X-Attachment-Name': safeName,
-          'X-Attachment-Size': String(attachment.size),
-          ...(attachment.created_at ? { 'X-Attachment-Created-At': printable(attachment.created_at) } : {}),
-        })
-        res.end(content)
-        return true
-      } catch (error) {
-        if (error instanceof JiraAttachmentNotFoundError) return fail(res, 'NOT_FOUND', error.message, { headers: authHeaders })
-        if (error instanceof JiraAttachmentTooLargeError) return fail(res, 'BAD_REQUEST', error.message, { headers: authHeaders, status: 413 })
-        if (error instanceof JiraWorkInputError) return fail(res, 'BAD_REQUEST', error.message, { headers: authHeaders })
-        const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 0
-        if (status === 401 || status === 403) return fail(res, 'FORBIDDEN', 'Jira attachment access denied', { headers: authHeaders, status: 403 })
-        if (status === 404) return fail(res, 'NOT_FOUND', 'Attachment not found', { headers: authHeaders })
-        return fail(res, 'BACKEND_UNAVAILABLE', 'Jira attachment read unavailable', { headers: authHeaders, status: 502 })
+      } finally {
+        try {
+          log.info('reconciliation.attachments', 'attachment_read', { card, attachment, address, auth, result: outcome })
+        } catch {
+          // Best-effort audit log must never alter the HTTP response.
+        }
       }
     }
     if (req.method !== 'POST') return fail(res, 'BAD_REQUEST', 'Use POST', { headers, status: 405 })
