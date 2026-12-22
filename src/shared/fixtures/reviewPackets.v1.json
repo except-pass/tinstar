@@ -862,8 +862,7 @@
       },
       "tin_snip": null,
       "owner_choice": {
-        "kind": "later",
-        "position_s": 7.2
+        "kind": "later"
       },
       "playback_position_s": 7.2,
       "evidence_requests": []
@@ -1326,6 +1325,18 @@
         "evidence_ids": ["ev-108-2"],
         "blocker": null
       }
+    },
+    {
+      "request_id": "req-109-1",
+      "card_key": "DEMO-109",
+      "review_cycle_id": "rc-109-1",
+      "text": "Run real lab rig B telemetry ingestion on rev-109-d.",
+      "requested_at": "2026-12-22T14:14:00Z",
+      "state": "blocked",
+      "result": {
+        "evidence_ids": [],
+        "blocker": "Lab rig B occupied by scheduled maintenance"
+      }
     }
   ],
   "batch_selections": [
@@ -1433,11 +1444,11 @@
       "coverage": {
         "complete": false,
         "expected": 12,
-        "read": 9,
-        "reason": "Paging interrupted at offset 9: upstream read rate limit (HTTP 429)"
+        "read": 10,
+        "reason": "Paging interrupted at offset 10: upstream read rate limit (HTTP 429)"
       },
       "counts": {
-        "found": 5,
+        "found": 6,
         "inaccessible": 1,
         "incomplete": 1,
         "stale": 1,
@@ -1544,6 +1555,19 @@
           "read_status": "found",
           "recommended_action": "accept",
           "destination": "Done",
+          "eligible": true,
+          "unmet_count": 0,
+          "error": null
+        },
+        {
+          "card_key": "DEMO-110",
+          "card_title": "Add health-check grace period before rolling restart",
+          "review_cycle_id": "rc-110-1",
+          "packet_version": "pkt-1",
+          "build_revision": "rev-110-a",
+          "read_status": "found",
+          "recommended_action": "accept",
+          "destination": "Waiting for Prod Release",
           "eligible": true,
           "unmet_count": 0,
           "error": null

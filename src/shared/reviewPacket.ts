@@ -6,13 +6,24 @@ const nonEmptyText = z.string().trim().min(1).max(12000)
 const shortLabel = z.string().trim().min(1).max(256)
 const isoDateTime = z.string().datetime({ offset: true })
 const nullableText = z.string().trim().min(1).max(12000).nullable()
+const nullableUrl = z.string().trim().min(1).max(2048).refine(value => {
+  if (value.charCodeAt(0) < 32 || value.startsWith('//') || value.includes('\\') || /[\t\r\n]/.test(value)) return false
+  try {
+    const absolute = /^[a-z][a-z\d+.-]*:/i.test(value)
+    const url = new URL(value, absolute ? undefined : 'https://review.invalid')
+    return (url.protocol === 'https:' || url.protocol === 'http:') &&
+      !url.username && !url.password && (absolute || url.origin === 'https://review.invalid')
+  } catch {
+    return false
+  }
+}, 'Expected a credential-free HTTP(S) URL or same-origin path').nullable()
 const nonNegSeconds = z.number().finite().min(0)
 const nonNegInt = z.number().int().min(0)
 
 export const reviewBuildSchema = z.object({
   kind: shortLabel,
   revision: shortLabel,
-  url: nullableText.optional().default(null),
+  url: nullableUrl.optional().default(null),
 }).passthrough()
 export type ReviewBuild = z.infer<typeof reviewBuildSchema>
 
@@ -54,7 +65,7 @@ export type PlanCriterion = z.infer<typeof planCriterionSchema>
 export const evidenceSourceSchema = z.object({
   kind: shortLabel,
   id: shortLabel,
-  url: nullableText,
+  url: nullableUrl,
 }).passthrough()
 export type EvidenceSource = z.infer<typeof evidenceSourceSchema>
 
@@ -74,7 +85,7 @@ export type EvidenceAccess = z.infer<typeof evidenceAccessSchema>
 
 export const evidenceMediaSchema = z.object({
   kind: shortLabel,
-  url: nullableText,
+  url: nullableUrl,
   caption: z.string().max(4000),
 }).passthrough()
 export type EvidenceMedia = z.infer<typeof evidenceMediaSchema>
@@ -160,6 +171,12 @@ export const reviewRecommendationSchema = z.object({
   intent: nonEmptyText,
   unmet_criterion_ids: z.array(shortLabel),
 }).passthrough().superRefine((value, ctx) => {
+  if (value.eligible && value.destination === null) {
+    ctx.addIssue({ code: 'custom', path: ['destination'], message: 'Eligible recommendations need a destination' })
+  }
+  if (value.eligible && value.blockers.length > 0) {
+    ctx.addIssue({ code: 'custom', path: ['blockers'], message: 'Eligible recommendations cannot have blockers' })
+  }
   if (value.eligible && value.action !== 'accept') {
     ctx.addIssue({
       code: 'custom',
@@ -214,8 +231,8 @@ export type TinSnipChapter = z.infer<typeof tinSnipChapterSchema>
 export const tinSnipSchema = z.object({
   snip_id: shortLabel,
   source_packet_version: shortLabel,
-  media_url: nullableText,
-  poster_url: nullableText,
+  media_url: nullableUrl,
+  poster_url: nullableUrl,
   duration_s: nonNegSeconds,
   captions: z.array(tinSnipCaptionSchema),
   chapters: z.array(tinSnipChapterSchema).min(1),
@@ -229,7 +246,6 @@ export const ownerChoiceSchema = z.discriminatedUnion('kind', [
   }).passthrough(),
   z.object({
     kind: z.literal('later'),
-    position_s: nonNegSeconds,
   }).passthrough(),
   z.object({
     kind: z.literal('more_evidence'),
@@ -260,6 +276,12 @@ export const evidenceRequestSchema = z.object({
   state: z.enum(['open', 'answered', 'blocked']),
   result: evidenceRequestResultSchema.nullable(),
 }).passthrough().superRefine((value, ctx) => {
+  if (value.state === 'open' && value.result !== null) {
+    ctx.addIssue({ code: 'custom', path: ['result'], message: 'Open requests cannot have a result' })
+  }
+  if (value.state === 'answered' && value.result?.blocker) {
+    ctx.addIssue({ code: 'custom', path: ['result', 'blocker'], message: 'Answered requests cannot have a blocker' })
+  }
   if (value.state === 'answered' && (!value.result || value.result.evidence_ids.length === 0)) {
     ctx.addIssue({
       code: 'custom',
@@ -280,6 +302,18 @@ export type EvidenceRequest = z.infer<typeof evidenceRequestSchema>
 export const importKindSchema = z.enum(['live', 'inferred'])
 export type ImportKind = z.infer<typeof importKindSchema>
 
+function uniqueBy<K extends string>(key: K) {
+  return (items: Record<K, string>[], ctx: z.RefinementCtx) => {
+    const seen = new Set<string>()
+    for (const [index, item] of items.entries()) {
+      if (seen.has(item[key])) {
+        ctx.addIssue({ code: 'custom', path: [index, key], message: `Duplicate ${key}: ${item[key]}` })
+      }
+      seen.add(item[key])
+    }
+  }
+}
+
 export const reviewPacketSchema = z.object({
   schema: z.literal(REVIEW_PACKET_SCHEMA),
   card_key: shortLabel,
@@ -287,61 +321,29 @@ export const reviewPacketSchema = z.object({
   review_cycle_id: shortLabel,
   contract_version: nullableText,
   build: reviewBuildSchema,
-  deliverable: nullableText.optional(),
   packet_version: shortLabel,
   assembled_at: isoDateTime,
   import_kind: importKindSchema,
   related_cards: z.array(relatedCardSchema).default([]),
-  plan: z.array(planCriterionSchema).min(1),
-  evidence: z.array(evidenceItemSchema),
-  findings: z.array(reviewFindingSchema),
+  plan: z.array(planCriterionSchema).min(1).superRefine(uniqueBy('criterion_id')),
+  evidence: z.array(evidenceItemSchema).superRefine(uniqueBy('evidence_id')),
+  findings: z.array(reviewFindingSchema).superRefine(uniqueBy('criterion_id')),
   recommendation: reviewRecommendationSchema,
   tin_snip: tinSnipSchema.nullable().optional(),
   owner_choice: ownerChoiceSchema.nullable().default(null),
   playback_position_s: nonNegSeconds.default(0),
-  evidence_requests: z.array(evidenceRequestSchema).default([]),
+  evidence_requests: z.array(evidenceRequestSchema).superRefine(uniqueBy('request_id')).default([]),
 }).passthrough().superRefine((packet, ctx) => {
-  const planIds = new Set<string>()
-  for (const [index, criterion] of packet.plan.entries()) {
-    if (planIds.has(criterion.criterion_id)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['plan', index, 'criterion_id'],
-        message: `Duplicate criterion_id in plan: ${criterion.criterion_id}`,
-      })
+  for (const [index, request] of packet.evidence_requests.entries()) {
+    for (const key of ['card_key', 'review_cycle_id'] as const) {
+      if (request[key] !== packet[key]) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['evidence_requests', index, key],
+          message: `Request ${key} must match the packet`,
+        })
+      }
     }
-    planIds.add(criterion.criterion_id)
-  }
-
-  const evidenceIds = new Set<string>()
-  for (const [index, item] of packet.evidence.entries()) {
-    if (evidenceIds.has(item.evidence_id)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['evidence', index, 'evidence_id'],
-        message: `Duplicate evidence_id in packet: ${item.evidence_id}`,
-      })
-    }
-    evidenceIds.add(item.evidence_id)
-  }
-
-  const findingIds = new Set<string>()
-  for (const [index, finding] of packet.findings.entries()) {
-    if (!planIds.has(finding.criterion_id)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['findings', index, 'criterion_id'],
-        message: `Finding references unknown criterion_id: ${finding.criterion_id}`,
-      })
-    }
-    if (findingIds.has(finding.criterion_id)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['findings', index, 'criterion_id'],
-        message: `Duplicate finding for criterion_id: ${finding.criterion_id}`,
-      })
-    }
-    findingIds.add(finding.criterion_id)
   }
 })
 export type ReviewPacket = z.infer<typeof reviewPacketSchema>
@@ -363,8 +365,8 @@ export type BatchSelectionItem = z.infer<typeof batchSelectionItemSchema>
 export const batchSelectionSchema = z.object({
   selection_id: shortLabel,
   snapshot_id: shortLabel,
-  filter: z.union([z.string(), z.record(z.unknown())]).nullable(),
-  items: z.array(batchSelectionItemSchema),
+  filter: z.record(z.unknown()).nullable(),
+  items: z.array(batchSelectionItemSchema).superRefine(uniqueBy('card_key')),
 }).passthrough()
 export type BatchSelection = z.infer<typeof batchSelectionSchema>
 
@@ -402,7 +404,7 @@ export const approvalRecordSchema = z.object({
   approved_by: shortLabel,
   recommended_by: shortLabel,
   approved_at: isoDateTime,
-  items: z.array(approvalItemSchema),
+  items: z.array(approvalItemSchema).superRefine(uniqueBy('card_key')),
 }).passthrough().superRefine((value, ctx) => {
   if (value.approved_by === value.recommended_by) {
     ctx.addIssue({
@@ -420,6 +422,9 @@ export const queueCoverageSchema = z.object({
   read: nonNegInt,
   reason: nullableText,
 }).passthrough().superRefine((value, ctx) => {
+  if (value.complete && value.expected !== null && value.read < value.expected) {
+    ctx.addIssue({ code: 'custom', path: ['complete'], message: 'Queue coverage falls short of expected cards' })
+  }
   if (!value.complete && !value.reason) {
     ctx.addIssue({
       code: 'custom',
@@ -435,7 +440,7 @@ export const queueReportCountsSchema = z.object({
   inaccessible: nonNegInt,
   incomplete: nonNegInt,
   stale: nonNegInt,
-  failed: nonNegInt.optional().default(0),
+  failed: nonNegInt,
 }).passthrough()
 export type QueueReportCounts = z.infer<typeof queueReportCountsSchema>
 
@@ -451,7 +456,14 @@ export const queueReportCardSchema = z.object({
   eligible: z.boolean(),
   unmet_count: nonNegInt,
   error: nullableText,
-}).passthrough()
+}).passthrough().superRefine((card, ctx) => {
+  if (card.read_status === 'failed' && card.error === null) {
+    ctx.addIssue({ code: 'custom', path: ['error'], message: 'Failed reads must include an error' })
+  }
+  if (card.eligible && card.read_status !== 'found') {
+    ctx.addIssue({ code: 'custom', path: ['eligible'], message: 'Only found cards can be eligible' })
+  }
+})
 export type QueueReportCard = z.infer<typeof queueReportCardSchema>
 
 export const queueReportSchema = z.object({
@@ -459,7 +471,7 @@ export const queueReportSchema = z.object({
   taken_at: isoDateTime,
   coverage: queueCoverageSchema,
   counts: queueReportCountsSchema,
-  cards: z.array(queueReportCardSchema),
+  cards: z.array(queueReportCardSchema).superRefine(uniqueBy('card_key')),
 }).passthrough()
 export type QueueReport = z.infer<typeof queueReportSchema>
 
@@ -481,7 +493,7 @@ export function isEvidenceStaleForBuild(
 ): boolean {
   const expected = buildRevision.trim()
   if (!expected) return true
-  return evidence.build_revision !== expected
+  return evidence.build_revision.trim() !== expected
 }
 
 /**
@@ -506,7 +518,7 @@ export function isCriterionProven(packet: ReviewPacket, criterionId: string): bo
   const evidenceById = new Map(packet.evidence.map(item => [item.evidence_id, item]))
   return finding.evidence_ids.every(id => {
     const item = evidenceById.get(id)
-    if (!item || item.access.status !== 'available') return false
+    if (!item || !item.criterion_ids.includes(criterionId) || item.access.status !== 'available') return false
     return !isEvidenceStaleForBuild(item, packet.build.revision)
   })
 }
@@ -532,8 +544,6 @@ export function isPacketEligibleForBatch(packet: ReviewPacket): boolean {
   if (packet.evidence_requests.some(req => req.state === 'open' || req.state === 'blocked')) {
     return false
   }
-  if (packet.owner_choice && packet.owner_choice.kind !== 'ship') {
-    return false
-  }
-  return true
+  return packet.owner_choice === null ||
+    (packet.owner_choice.kind === 'ship' && packet.owner_choice.destination === recommendation.destination)
 }

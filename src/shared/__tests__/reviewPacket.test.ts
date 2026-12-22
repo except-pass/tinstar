@@ -4,12 +4,17 @@ import {
   REVIEW_PACKET_SCHEMA,
   approvalRecordSchema,
   batchSelectionSchema,
+  evidenceMediaSchema,
   evidenceRequestSchema,
+  evidenceSourceSchema,
   findingStates,
   isCriterionProven,
   isEvidenceStaleForBuild,
   isPacketEligibleForBatch,
+  queueReportCardSchema,
   queueReportSchema,
+  reviewBuildSchema,
+  reviewRecommendationSchema,
   reviewPacketFixtureBundleSchema,
   reviewPacketSchema,
   tinSnipSchema,
@@ -101,6 +106,119 @@ describe('reviewPacket schema and fixtures', () => {
     expect(report.cards.some(card => card.read_status === 'failed')).toBe(true)
   })
 
+  it.each([
+    [reviewBuildSchema.shape.url],
+    [evidenceSourceSchema.shape.url],
+    [evidenceMediaSchema.shape.url],
+    [tinSnipSchema.shape.media_url],
+    [tinSnipSchema.shape.poster_url],
+  ])('limits review URL field %# to safe links', schema => {
+    for (const url of [null, 'http://example.org', 'https://example.org/a', '/api/a', './clips/a.mp4',
+      '/'.padEnd(2048, 'a')]) {
+      expect(schema.safeParse(url).success).toBe(true)
+    }
+    for (const url of ['javascript:alert(1)', 'data:text/plain,x', 'file:///tmp/a', '//host', '/\\host',
+      'https://user:pass@host', 'http://user@host', 'https://:pass@host', '/'.padEnd(2049, 'a')]) {
+      expect(schema.safeParse(url).success).toBe(false)
+    }
+  })
+
+  it('uses build for documents and preserves playback when staged for later', () => {
+    const packet = reviewPacketSchema.parse({
+      ...byCard('DEMO-107'),
+      build: { kind: 'document', revision: 'draft-1' },
+    })
+    expect(packet.build.kind).toBe('document')
+    expect(packet.owner_choice).toEqual({ kind: 'later' })
+    expect(packet.playback_position_s).toBe(7.2)
+  })
+
+  it('keeps sample requests and selected cards consistent with packets and snapshots', () => {
+    expect(bundle.evidence_requests).toEqual(bundle.packets.flatMap(packet => packet.evidence_requests))
+    for (const selection of bundle.batch_selections) {
+      const report = bundle.queue_reports.find(row => row.snapshot_id === selection.snapshot_id)!
+      expect(report.coverage.read).toBe(report.cards.length)
+      expect(report.counts.found).toBe(report.cards.filter(card => card.read_status === 'found').length)
+      for (const { card_key, review_cycle_id, packet_version, build_revision, destination } of selection.items) {
+        const identity = { card_key, review_cycle_id, packet_version, build_revision, destination }
+        expect(report.cards).toContainEqual(expect.objectContaining({ ...identity, eligible: true }))
+      }
+    }
+  })
+
+  it('requires unique request IDs within the same card and cycle', () => {
+    const packet = byCard('DEMO-103')
+    const request = packet.evidence_requests[0]!
+    for (const evidence_requests of [[request, request], [{ ...request, card_key: 'other' }],
+      [{ ...request, review_cycle_id: 'other' }]]) {
+      expect(reviewPacketSchema.safeParse({ ...packet, evidence_requests }).success).toBe(false)
+    }
+  })
+
+  it('rejects results on open requests and blockers on answers', () => {
+    const result = { evidence_ids: ['ev-1'], blocker: null }
+    const request = bundle.evidence_requests[0]!
+    expect(evidenceRequestSchema.safeParse({ ...request, state: 'open', result }).success).toBe(false)
+    expect(evidenceRequestSchema.safeParse({
+      ...request, state: 'answered', result: { ...result, blocker: 'offline' },
+    }).success).toBe(false)
+  })
+
+  it('requires eligible recommendations to have a destination and no blockers', () => {
+    const rec = byCard('DEMO-101').recommendation
+    expect(reviewRecommendationSchema.safeParse({ ...rec, destination: null }).success).toBe(false)
+    expect(reviewRecommendationSchema.safeParse({ ...rec, blockers: ['waiting'] }).success).toBe(false)
+  })
+
+  it('requires explicit queue failures and honest coverage and eligibility', () => {
+    const report = bundle.queue_reports[0]!
+    const coverage = { ...report.coverage, complete: true }
+    expect(queueReportSchema.safeParse({ ...report, coverage }).success).toBe(false)
+    expect(queueReportSchema.safeParse({
+      ...report, counts: { ...report.counts, failed: undefined },
+    }).success).toBe(false)
+    for (const card of report.cards) {
+      if (card.read_status === 'failed') {
+        expect(queueReportCardSchema.safeParse({ ...card, error: null }).success).toBe(false)
+      }
+      if (card.read_status !== 'found') {
+        expect(queueReportCardSchema.safeParse({ ...card, eligible: true }).success).toBe(false)
+      }
+    }
+  })
+
+  it('rejects duplicate cards in queues, selections and approvals', () => {
+    const report = bundle.queue_reports[0]!
+    const selection = bundle.batch_selections[0]!
+    const approval = bundle.approval_records[0]!
+    expect(queueReportSchema.safeParse({ ...report, cards: [...report.cards, report.cards[0]] }).success).toBe(false)
+    expect(batchSelectionSchema.safeParse({
+      ...selection, items: [...selection.items, selection.items[0]],
+    }).success).toBe(false)
+    expect(approvalRecordSchema.safeParse({
+      ...approval, items: [...approval.items, approval.items[0]],
+    }).success).toBe(false)
+  })
+
+  it('accepts only objects or null as batch filters', () => {
+    const selection = bundle.batch_selections[0]!
+    expect(batchSelectionSchema.safeParse({ ...selection, filter: null }).success).toBe(true)
+    expect(batchSelectionSchema.safeParse({ ...selection, filter: 'eligible' }).success).toBe(false)
+  })
+
+  it('keeps dangling references and clip overruns readable', () => {
+    const packet = byCard('DEMO-101')
+    const parsed = reviewPacketSchema.parse({
+      ...packet,
+      findings: [{ ...packet.findings[0], criterion_id: 'unknown' },
+        { ...packet.findings[1], evidence_ids: ['missing'] }],
+      evidence: [{ ...packet.evidence[0], criterion_ids: ['unknown'] }],
+      tin_snip: { ...bundle.clips[0], duration_s: 0 },
+    })
+    expect(unmetCriteria(parsed)).toEqual(packet.plan)
+    expect(isCriterionProven(parsed, 'unknown')).toBe(false)
+  })
+
   it('allows unknown extra fields without breaking readers', () => {
     const extended = {
       ...byCard('DEMO-101'),
@@ -140,6 +258,7 @@ describe('reviewPacket schema and fixtures', () => {
 
 describe('pure reviewPacket helpers', () => {
   it('checks isEvidenceStaleForBuild against the current build revision', () => {
+    expect(isEvidenceStaleForBuild({ build_revision: ' rev ' }, 'rev ')).toBe(false)
     const staleCard = byCard('DEMO-106')
     const oldEvidence = staleCard.evidence[0]!
     expect(isEvidenceStaleForBuild(oldEvidence, staleCard.build.revision)).toBe(true)
@@ -188,6 +307,25 @@ describe('pure reviewPacket helpers', () => {
     expect(isCriterionProven(stalePass, 'AC-01')).toBe(false)
   })
 
+  it('requires every linked item to identify the proven criterion', () => {
+    const packet = byCard('DEMO-101')
+    const mislinked = reviewPacketSchema.parse({
+      ...packet,
+      evidence: packet.evidence.map(item => ({ ...item, criterion_ids: ['AC-01'] })),
+    })
+    expect(isCriterionProven(mislinked, 'AC-02')).toBe(false)
+    expect(unmetCriteria(mislinked)).toEqual([packet.plan[1]])
+    expect(isPacketEligibleForBatch(mislinked)).toBe(false)
+  })
+
+  it('requires a staged ship destination to match the recommendation', () => {
+    const packet = byCard('DEMO-101')
+    expect(isPacketEligibleForBatch({
+      ...packet, owner_choice: { kind: 'ship', destination: 'Waiting for Prod Release' },
+    })).toBe(false)
+    expect(isPacketEligibleForBatch({ ...packet, owner_choice: { kind: 'ship', destination: 'Done' } })).toBe(true)
+  })
+
   it('returns unmet criteria in plan order via unmetCriteria', () => {
     expect(unmetCriteria(byCard('DEMO-101'))).toEqual([])
     expect(unmetCriteria(byCard('DEMO-102')).map(c => c.criterion_id)).toEqual(['AC-02'])
@@ -219,7 +357,7 @@ describe('pure reviewPacket helpers', () => {
     // A staged skip disposition (later / more_evidence / request_changes) removes eligibility
     const skippedPacket: ReviewPacket = {
       ...byCard('DEMO-101'),
-      owner_choice: { kind: 'later', position_s: 0 },
+      owner_choice: { kind: 'later' },
     }
     expect(isPacketEligibleForBatch(skippedPacket)).toBe(false)
   })
