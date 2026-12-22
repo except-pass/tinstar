@@ -1,6 +1,10 @@
-import type { ReviewPacket } from '../../../shared/reviewPacket'
+import type { PlanCriterion, ReviewPacket } from '../../../shared/reviewPacket'
 import { retrievePlaybookLessons } from './playbook'
-import { reviewSinglePacket, type ReviewerRunnerOptions } from './runner'
+import {
+  QuotaRefusalError,
+  reviewSinglePacket,
+  type ReviewerRunnerOptions,
+} from './runner'
 import type {
   BlindReplayCaseResult,
   BlindReplayReport,
@@ -10,42 +14,136 @@ import type {
 
 const MIN_ACCURACY_SAMPLE_SIZE = 20
 
+function extractSectionLines(text: string, headingRe: RegExp): string[] {
+  const lines = text.split(/\r?\n/)
+  const collected: string[] = []
+  let inSection = false
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (!inSection) {
+      if (headingRe.test(line)) inSection = true
+      continue
+    }
+    if (!line) {
+      if (collected.length > 0) break
+      continue
+    }
+    if (/^#\s+/.test(line) || /^(?:Background|Constraints|Scope\s*\/\s*Instructions|Goal|Parent card|Source conversation)\b/i.test(line)) {
+      break
+    }
+    collected.push(line)
+  }
+  return collected
+}
+
+function splitListOrClauses(lines: string[]): string[] {
+  const items: string[] = []
+  let current = ''
+  for (const line of lines) {
+    const isItemStart = /^(?:\d+[.)]\s+|[-*•]\s+|D\d+\s*[:.-]\s+|[A-Z][a-zA-Z /-]{2,30}:\s+)/.test(line)
+    if (isItemStart) {
+      if (current) items.push(current.trim())
+      current = line.replace(/^(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()
+    } else {
+      current = current ? `${current} ${line}` : line
+    }
+  }
+  if (current) items.push(current.trim())
+  return items.filter(Boolean)
+}
+
 /**
- * Build a strictly blind packet from a historical episode's as-of inputs.
- * Zero post-decision comments, zero owner answers, and zero hindsight edits
- * are included in the returned packet.
+ * Extract every real acceptance criterion from the card's contract or description
+ * in the card's own words. Never invents a verdict or searches for pass/fail keywords.
  */
-export function buildBlindPacketFromEpisode(episode: ReviewEpisode): ReviewPacket {
+export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
   const { asOfInput } = episode
-  const preCommentsText = asOfInput.priorComments.map(c => c.body ?? '').join('\n')
-  const scopeText = `${asOfInput.cardTitle}\n${asOfInput.description}\n${asOfInput.submissionReason ?? ''}\n${asOfInput.submissionEvidence ?? ''}\n${preCommentsText}`
-  const needsBrowser = /\bbrowser\b|\bplaywright\b|\bchrome\b|\bscreenshot\b|\bvisual\b/i.test(scopeText)
+  if (asOfInput.verificationPlan.length > 0) {
+    return asOfInput.verificationPlan
+  }
 
-  const plan = asOfInput.verificationPlan.length > 0
-    ? asOfInput.verificationPlan
-    : [{
-        criterion_id: 'AC-01',
-        outcome: {
-          given: `Card ${episode.cardKey} is submitted for review`,
-          when: 'Independent evidence is checked against the card scope',
-          expect: asOfInput.submissionReason ?? asOfInput.cardTitle,
-          fails_if: 'Scope is incomplete, a required check timed out/failed, or independent proof is missing',
-        },
-        method: needsBrowser ? 'browser_capture' : 'independent_test',
-        setup: {
-          environment: asOfInput.productScope,
-          role: 'inspector',
-          data: asOfInput.description.slice(0, 400) || asOfInput.cardTitle,
-          equipment: needsBrowser ? 'browser' : 'as-of artifacts',
-          steps: ['Inspect pre-decision comments, contract scope, and linked build/PR evidence'],
-        },
-        proof_required: asOfInput.submissionEvidence ?? 'Independent proof matching full card scope',
-        reviewer: 'inspector:blind-replay',
-        owner_reserved: null,
-        release_checks: [],
-      }]
+  const criteriaTexts: string[] = []
 
+  // 1. Structured markdown contract `# Acceptance criteria`
+  if (asOfInput.contractText) {
+    const contractAc = extractSectionLines(asOfInput.contractText, /^#+\s*Acceptance criteria\b/i)
+    criteriaTexts.push(...splitListOrClauses(contractAc))
+    if (criteriaTexts.length === 0) {
+      const objective = extractSectionLines(asOfInput.contractText, /^#+\s*Objective\b/i)
+      criteriaTexts.push(...splitListOrClauses(objective))
+    }
+  }
+
+  // 2. Description sections: `Done when:`, `Acceptance criteria:`, `Review evidence:`, `Do:`, numbered/bulleted lists
+  const desc = asOfInput.description.trim()
+  if (criteriaTexts.length === 0 && desc && !/^Read the verified implementation contract/i.test(desc)) {
+    const doneWhen = extractSectionLines(desc, /^(?:Done when|Acceptance criteria|Review evidence)\s*:?$/i)
+    if (doneWhen.length > 0) {
+      criteriaTexts.push(...splitListOrClauses(doneWhen))
+    }
+    const doItems = extractSectionLines(desc, /^(?:Do|Scope\s*\/\s*Instructions)\s*:?$/i)
+    if (doItems.length > 0) {
+      criteriaTexts.push(...splitListOrClauses(doItems))
+    }
+    if (criteriaTexts.length === 0) {
+      const listItems = splitListOrClauses(desc.split(/\r?\n/).map(l => l.trim()).filter(Boolean))
+      if (listItems.length > 1) {
+        criteriaTexts.push(...listItems)
+      } else {
+        const sentences = desc
+          .split(/(?<=[.!?])\s+/)
+          .map(s => s.trim())
+          .filter(s => s.length >= 12)
+        if (sentences.length > 0) {
+          criteriaTexts.push(...sentences.slice(0, 8))
+        }
+      }
+    }
+  }
+
+  // 3. Fallback to card title + submission stated scope if card body is minimal
+  if (criteriaTexts.length === 0) {
+    criteriaTexts.push(asOfInput.cardTitle)
+  }
+
+  const deduped = [...new Set(criteriaTexts.map(s => s.slice(0, 1000)))]
+  return deduped.map((text, index) => {
+    const id = `AC-${String(index + 1).padStart(2, '0')}`
+    return {
+      criterion_id: id,
+      outcome: {
+        given: `Card ${episode.cardKey} (${asOfInput.cardTitle})`,
+        when: 'Independent review verifies this criterion against card evidence',
+        expect: text,
+        fails_if: `Criterion not proven or contradicted by evidence: ${text}`,
+      },
+      method: 'independent_check',
+      setup: {
+        environment: asOfInput.productScope,
+        role: 'inspector',
+        data: asOfInput.cardTitle,
+        equipment: 'read-only card history and authorized checks',
+        steps: [`Verify criterion in card's words: ${text}`],
+      },
+      proof_required: text,
+      reviewer: 'inspector:gpt-6.3-astra',
+      owner_reserved: null,
+      release_checks: [],
+    }
+  })
+}
+
+/**
+ * Build a strictly factual ReviewPacket from a card episode: real acceptance
+ * criteria in the card's words, linked evidence (initially unopened/inaccessible),
+ * and worker-reported claims kept strictly `basis: 'reported'`. Zero word-search
+ * heuristics and zero fabricated `'independent'` findings.
+ */
+export function buildPacketFromEpisode(episode: ReviewEpisode): ReviewPacket {
+  const { asOfInput } = episode
+  const plan = extractCardCriteria(episode)
   const buildRevision = asOfInput.buildRevision ?? `asof-${episode.episodeDate}`
+
   const evidence = asOfInput.linkedUrls.map((url, idx) => ({
     evidence_id: `ev-${episode.cardKey}-${idx + 1}`,
     criterion_ids: plan.map(p => p.criterion_id),
@@ -56,87 +154,28 @@ export function buildBlindPacketFromEpisode(episode: ReviewEpisode): ReviewPacke
     },
     captured_at: asOfInput.submittedAt ?? asOfInput.asOfTime,
     environment: asOfInput.productScope,
-    role: 'as-of-evidence',
+    role: 'submitted-link',
     build_revision: buildRevision,
-    reported_by: asOfInput.submittedBy ?? 'worker:unknown',
+    reported_by: asOfInput.submittedBy ?? 'worker:reported',
     access: {
-      status: 'available' as const,
-      reason: null,
+      status: 'inaccessible' as const,
+      reason: 'External link not opened by Inspector run',
     },
     media: [],
   }))
 
-  // Mark independent pass only when non-worker independent evidence exists AND no timeout/scope failure/missing proof is present in pre-decision text.
-  const preText = [
-    asOfInput.description,
-    asOfInput.submissionReason ?? '',
-    asOfInput.submissionEvidence ?? '',
-    ...asOfInput.priorComments.map(c => c.body ?? ''),
-  ].join('\n')
-
-  const hasUnverifiedOrTimeout = /\bnot\s+verified\b|\btimed?\s*out\b|\bmissing\b|\bfailed\b|\bno\s+proof\b/i.test(preText)
-  const hasIndependentCheck = /\bindependent\b|\bverifier\s+pass\b|\blab[- ]queue\b|\bchecker\b|\breal[- ](?:phone|device|hardware)\b|\bcheck_write_access\b/i.test(preText)
-  const hasExplicitWaiver = /\bwaiv(?:e|ed|er)\b/i.test(preText)
-
-  const findings = plan.map(criterion => {
-    if (hasExplicitWaiver) {
-      return {
-        criterion_id: criterion.criterion_id,
-        state: 'waived' as const,
-        basis: 'independent' as const,
-        verifier: 'owner:as-of',
-        checked_at: asOfInput.asOfTime,
-        evidence_ids: [],
-        note: 'As-of pre-decision context references a waiver.',
-        waiver: {
-          source: `${episode.cardKey} as-of ${episode.episodeDate}`,
-          scope: 'Episode-scoped waiver only',
-        },
-      }
-    }
-    if (hasUnverifiedOrTimeout) {
-      return {
-        criterion_id: criterion.criterion_id,
-        state: 'fail' as const,
-        basis: 'independent' as const,
-        verifier: 'inspector:blind-replay',
-        checked_at: asOfInput.asOfTime,
-        evidence_ids: evidence.map(e => e.evidence_id),
-        note: 'Pre-decision record shows unverified, failed, or timed-out step.',
-      }
-    }
-    if (needsBrowser) {
-      return {
-        criterion_id: criterion.criterion_id,
-        state: 'inaccessible' as const,
-        basis: 'independent' as const,
-        verifier: 'inspector:blind-replay',
-        checked_at: asOfInput.asOfTime,
-        evidence_ids: evidence.map(e => e.evidence_id),
-        note: 'Browser check required; not verified independently on this machine.',
-      }
-    }
-    if (hasIndependentCheck && evidence.length > 0) {
-      return {
-        criterion_id: criterion.criterion_id,
-        state: 'pass' as const,
-        basis: 'independent' as const,
-        verifier: 'inspector:blind-replay',
-        checked_at: asOfInput.asOfTime,
-        evidence_ids: evidence.map(e => e.evidence_id),
-        note: 'Independent pre-decision evidence linked in episode.',
-      }
-    }
-    return {
-      criterion_id: criterion.criterion_id,
-      state: 'pass' as const,
-      basis: 'reported' as const,
-      verifier: asOfInput.submittedBy ?? 'worker:reported',
-      checked_at: asOfInput.asOfTime,
-      evidence_ids: evidence.map(e => e.evidence_id),
-      note: 'Only worker-reported submission text present prior to decision.',
-    }
-  })
+  // Worker claims stay `reported` and `unknown` until the model + opened checks evaluate them.
+  const findings = plan.map(criterion => ({
+    criterion_id: criterion.criterion_id,
+    state: 'unknown' as const,
+    basis: 'reported' as const,
+    verifier: asOfInput.submittedBy ?? null,
+    checked_at: null,
+    evidence_ids: evidence.map(e => e.evidence_id),
+    note: asOfInput.submissionReason
+      ? `Worker submission claim: ${asOfInput.submissionReason}`
+      : 'No independent verification opened yet.',
+  }))
 
   return {
     schema: 'tinstar.review-packet.v1',
@@ -149,7 +188,7 @@ export function buildBlindPacketFromEpisode(episode: ReviewEpisode): ReviewPacke
       revision: buildRevision,
       url: episode.sourceUrl,
     },
-    packet_version: 'pkt-blind-1',
+    packet_version: 'pkt-card-1',
     assembled_at: asOfInput.asOfTime,
     import_kind: 'inferred',
     related_cards: episode.relatedKeys.map(key => ({ key, reason: 'mentioned' })),
@@ -162,8 +201,8 @@ export function buildBlindPacketFromEpisode(episode: ReviewEpisode): ReviewPacke
       eligible: false,
       blockers: [],
       remaining_question: null,
-      intent: `Blind as-of evaluation for ${episode.cardKey}`,
-      unmet_criterion_ids: [],
+      intent: `Pending independent model review for ${episode.cardKey}`,
+      unmet_criterion_ids: plan.map(p => p.criterion_id),
     },
     tin_snip: null,
     owner_choice: null,
@@ -172,17 +211,22 @@ export function buildBlindPacketFromEpisode(episode: ReviewEpisode): ReviewPacke
   }
 }
 
+/** Backward-compatible alias for blind replay callers. */
+export const buildBlindPacketFromEpisode = buildPacketFromEpisode
+
 export interface BlindReplayOptions {
   playbook: PlaybookStore
   teachingKeys: ReadonlySet<string>
   dateCutoff?: string | null
   runnerOptions?: ReviewerRunnerOptions
   now?: () => string
+  onEpisodeComplete?: (result: BlindReplayCaseResult) => Promise<void> | void
 }
 
 /**
  * Run a blind replay on unseen, reconstructable historical episodes split by
- * related work and date, never feeding teaching cards or post-decision text.
+ * related work and date using a fresh headless model run per card. Never feeds
+ * teaching cards or post-decision text into the model input.
  */
 export async function runBlindReplay(
   episodes: ReviewEpisode[],
@@ -193,7 +237,6 @@ export async function runBlindReplay(
   const unreconstructableCases: Array<{ cardKey: string; episodeId: string; reason: string }> = []
   const missedCriticalByCategory: Record<string, number> = {}
 
-  // Track related cards already evaluated in the same split so related-work leakage stays visible.
   const teachingSet = new Set<string>(options.teachingKeys)
   const priorAcceptedExamples: Array<{
     card_key: string
@@ -203,9 +246,11 @@ export async function runBlindReplay(
     summary: string
   }> = []
 
+  let quotaStoppedReason: string | null = null
+
   for (const episode of sorted) {
     if (episode.isTeachingCase || teachingSet.has(episode.cardKey)) {
-      cases.push({
+      const row: BlindReplayCaseResult = {
         episodeId: episode.episodeId,
         cardKey: episode.cardKey,
         productScope: episode.productScope,
@@ -220,12 +265,13 @@ export async function runBlindReplay(
         outcomeCategory: 'excluded_teaching',
         defectCategory: null,
         notes: 'Named teaching case excluded from held-out blind evaluation.',
-      })
+      }
+      cases.push(row)
+      await options.onEpisodeComplete?.(row)
       continue
     }
 
     if (options.dateCutoff && episode.episodeDate < options.dateCutoff) {
-      // Earlier episodes form historical context only, never held-out test leakage into later dates.
       if (episode.reconstructable && episode.groundTruth && !episode.excluded) {
         priorAcceptedExamples.push({
           card_key: episode.cardKey,
@@ -241,7 +287,7 @@ export async function runBlindReplay(
     if (!episode.reconstructable || episode.excluded || !episode.groundTruth) {
       const reason = episode.unreconstructableReason ?? episode.exclusionReason ?? 'Missing reconstructable pre-decision context'
       unreconstructableCases.push({ cardKey: episode.cardKey, episodeId: episode.episodeId, reason })
-      cases.push({
+      const row: BlindReplayCaseResult = {
         episodeId: episode.episodeId,
         cardKey: episode.cardKey,
         productScope: episode.productScope,
@@ -256,39 +302,89 @@ export async function runBlindReplay(
         outcomeCategory: 'unreconstructable',
         defectCategory: null,
         notes: reason,
-      })
+      }
+      cases.push(row)
+      await options.onEpisodeComplete?.(row)
       continue
     }
 
-    const packet = buildBlindPacketFromEpisode(episode)
+    if (quotaStoppedReason) {
+      const row: BlindReplayCaseResult = {
+        episodeId: episode.episodeId,
+        cardKey: episode.cardKey,
+        productScope: episode.productScope,
+        episodeDate: episode.episodeDate,
+        splitBucket: 'held_out',
+        reconstructable: true,
+        unreconstructableReason: null,
+        groundTruthAction: episode.groundTruth.action,
+        groundTruthInterpretation: episode.groundTruth.interpretation,
+        predictedAction: null,
+        predictedVerb: 'Not Reviewed',
+        outcomeCategory: 'not_reviewed',
+        defectCategory: null,
+        notes: `not reviewed: stopped on quota (${quotaStoppedReason})`,
+      }
+      cases.push(row)
+      await options.onEpisodeComplete?.(row)
+      continue
+    }
+
+    const packet = buildPacketFromEpisode(episode)
     const lessons = retrievePlaybookLessons(options.playbook, {
       productScope: episode.productScope,
       text: `${episode.cardTitle} ${episode.asOfInput.description}`,
       asOf: episode.asOfInput.asOfTime,
     })
-    // Exclude any example from a related card key to preserve the related-work split!
     const relatedSet = new Set([episode.cardKey, ...episode.relatedKeys])
     const blindExamples = priorAcceptedExamples
       .filter(ex => !relatedSet.has(ex.card_key) && ex.product_scope === episode.productScope)
       .slice(-3)
 
-    const verdict = await reviewSinglePacket(
-      {
-        packet,
-        recentComments: episode.asOfInput.priorComments,
-        playbookLessons: lessons,
-        relatedExamples: blindExamples,
-        sourceAvailability: {
-          browserAllowedToday: false,
-          externalCheckerAvailable: false,
-          labQueueAvailable: false,
+    let verdict
+    try {
+      verdict = await reviewSinglePacket(
+        {
+          packet,
+          recentComments: episode.asOfInput.priorComments,
+          playbookLessons: lessons,
+          relatedExamples: blindExamples,
+          sourceAvailability: {
+            browserAllowedToday: false,
+            externalCheckerAvailable: false,
+            labQueueAvailable: false,
+          },
         },
-      },
-      {
-        ...options.runnerOptions,
-        now: () => episode.asOfInput.asOfTime,
-      },
-    )
+        {
+          ...options.runnerOptions,
+          now: () => episode.asOfInput.asOfTime,
+        },
+      )
+    } catch (error) {
+      if (error instanceof QuotaRefusalError) {
+        quotaStoppedReason = error.message
+      }
+      const reason = error instanceof Error ? error.message : String(error)
+      const row: BlindReplayCaseResult = {
+        episodeId: episode.episodeId,
+        cardKey: episode.cardKey,
+        productScope: episode.productScope,
+        episodeDate: episode.episodeDate,
+        splitBucket: 'held_out',
+        reconstructable: true,
+        unreconstructableReason: null,
+        groundTruthAction: episode.groundTruth.action,
+        groundTruthInterpretation: episode.groundTruth.interpretation,
+        predictedAction: null,
+        predictedVerb: 'Not Reviewed',
+        outcomeCategory: 'not_reviewed',
+        defectCategory: null,
+        notes: `not reviewed: ${reason}`,
+      }
+      cases.push(row)
+      await options.onEpisodeComplete?.(row)
+      continue
+    }
 
     const gt = episode.groundTruth
     const gtIsAccept = gt.action === 'Accept Review' || gt.action === 'Accept Final'
@@ -314,7 +410,7 @@ export async function runBlindReplay(
       outcomeCategory = 'abstention'
     }
 
-    cases.push({
+    const row: BlindReplayCaseResult = {
       episodeId: episode.episodeId,
       cardKey: episode.cardKey,
       productScope: episode.productScope,
@@ -329,9 +425,10 @@ export async function runBlindReplay(
       outcomeCategory,
       defectCategory,
       notes: verdict.short_reason,
-    })
+    }
+    cases.push(row)
+    await options.onEpisodeComplete?.(row)
 
-    // Only append to causal example pool AFTER grading this episode.
     priorAcceptedExamples.push({
       card_key: episode.cardKey,
       product_scope: episode.productScope,
@@ -341,7 +438,8 @@ export async function runBlindReplay(
     })
   }
 
-  const heldOut = cases.filter(c => c.splitBucket === 'held_out' && c.reconstructable)
+  const heldOut = cases.filter(c => c.splitBucket === 'held_out' && c.reconstructable && c.outcomeCategory !== 'not_reviewed')
+  const notReviewedCount = cases.filter(c => c.outcomeCategory === 'not_reviewed').length
   const teachingExcludedCount = cases.filter(c => c.outcomeCategory === 'excluded_teaching').length
   const wrongAccepts = heldOut.filter(c => c.outcomeCategory === 'wrong_accept').length
   const unnecessaryReturns = heldOut.filter(c => c.outcomeCategory === 'unnecessary_return').length
@@ -368,12 +466,13 @@ export async function runBlindReplay(
       wrongAccepts,
       unnecessaryReturns,
       abstentions,
+      notReviewedCount,
       missedCriticalDefects,
       missedCriticalByCategory,
       accuracySupported,
       accuracyStatement: accuracySupported
         ? `${correctAccepts + correctReturns}/${heldOut.length} exact decisions (${abstentions} abstentions)`
-        : `Sample too small (${heldOut.length} held-out episodes < ${MIN_ACCURACY_SAMPLE_SIZE}) to claim an accuracy percentage`,
+        : `Sample too small (${heldOut.length} held-out reviewed episodes < ${MIN_ACCURACY_SAMPLE_SIZE}) to claim an accuracy percentage`,
     },
     unreconstructableCases,
     cases,
@@ -401,7 +500,8 @@ export function formatReplayReportMarkdown(
     '## Blind Replay Metrics',
     `- Total episodes inspected: ${m.totalEpisodes}`,
     `- Teaching episodes excluded: ${m.teachingExcludedCount}`,
-    `- Held-out reconstructable episodes evaluated: ${m.heldOutEvaluatedCount}`,
+    `- Held-out reconstructable episodes evaluated by model: ${m.heldOutEvaluatedCount}`,
+    `- Held-out episodes not reviewed (model failure / quota): ${m.notReviewedCount}`,
     `- Unreconstructable / excluded episodes: ${m.unreconstructableCount}`,
     `- Correct accepts: ${m.correctAccepts}`,
     `- Correct returns: ${m.correctReturns}`,
@@ -411,8 +511,18 @@ export function formatReplayReportMarkdown(
     `- Missed critical defects: ${m.missedCriticalDefects}`,
     `- Accuracy note: ${m.accuracyStatement}`,
     '',
-    '## Missed Critical Defects by Category',
+    '## Held-Out Case Results',
   )
+  const heldOutRows = report.cases.filter(c => c.splitBucket === 'held_out')
+  if (heldOutRows.length === 0) {
+    lines.push('- None')
+  } else {
+    for (const c of heldOutRows) {
+      lines.push(`- ${c.cardKey} (${c.episodeDate}) | gt=${c.groundTruthAction ?? 'none'} | pred=${c.predictedVerb ?? 'none'} | ${c.outcomeCategory} | ${c.notes}`)
+    }
+  }
+
+  lines.push('', '## Missed Critical Defects by Category')
   const defectEntries = Object.entries(m.missedCriticalByCategory)
   if (defectEntries.length === 0) {
     lines.push('- None')

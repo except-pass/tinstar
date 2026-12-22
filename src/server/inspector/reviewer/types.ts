@@ -248,6 +248,7 @@ export const proposedVerbSchema = z.enum([
   'Hold / Needs Owner',
   'Gather Evidence',
   'Exclude (Routing)',
+  'Not Reviewed',
 ])
 export type ProposedVerb = z.infer<typeof proposedVerbSchema>
 
@@ -275,6 +276,8 @@ export const inspectorVerdictSchema = z.object({
   conflicting_comments: z.array(conflictingCommentSchema).default([]),
   unavailable_sources: z.array(unavailableSourceSchema).default([]),
   effort_saved_estimate: z.string().trim().min(1).max(256),
+  doubt: z.boolean().default(false),
+  open_question: z.string().trim().min(1).max(1000).nullable().default(null),
   exception_record: exceptionRecordSchema,
   evidence_request_resolution: z.object({
     request_id: z.string().trim().min(1).max(128),
@@ -326,6 +329,7 @@ export interface BlindReplayCaseResult {
     | 'wrong_accept'
     | 'unnecessary_return'
     | 'abstention'
+    | 'not_reviewed'
     | 'missed_critical_defect'
     | 'unreconstructable'
     | 'excluded_teaching'
@@ -343,6 +347,7 @@ export interface BlindReplayMetrics {
   wrongAccepts: number
   unnecessaryReturns: number
   abstentions: number
+  notReviewedCount: number
   missedCriticalDefects: number
   missedCriticalByCategory: Record<string, number>
   accuracySupported: boolean
@@ -393,6 +398,7 @@ export interface QueueAuditReport {
     needs_owner: number
     routing_excluded: number
     read_failed_or_unavailable: number
+    not_reviewed: number
     cancelled_by_conflicting_comment: number
     quota_not_reviewed: number
   }
