@@ -1235,13 +1235,6 @@ export interface EvidenceOpenerDeps {
 }
 
 /**
- * Create a bounded read-only evidence opener that reads:
- * 1. Pull requests (description, merge info, changed files, named checks, and file-prioritized diff)
- * 2. Commits (PR merge commits and commits named in comments, listing their runs)
- * 3. GitHub Actions runs (post-merge runs of cited workflows first, reserving >= 2 cited runs, then word match; plus attempt 1 jobs on reruns)
- * 4. GitHub Actions job logs (direct job link > card word match > attempt-1 failure, up to 4 logs)
- * 5. Attached PNG/JPEG/WebP pictures (checked by content, newest first)
- * 6. Linked Jira cards and exact cited comments (ranked with follow-ups first)
  * Every opened item records exact provenance (`opened_scope`) so metadata-only
  * reads never masquerade as behavioral proof.
  */

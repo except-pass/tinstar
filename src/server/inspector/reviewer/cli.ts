@@ -120,7 +120,7 @@ async function completeContract(mcpToolPath: string, cardId: string, first: RawW
   let nextOffset: number | null | undefined = firstContract.next_offset
   const revision = firstContract.manifest?.version
   for (let page = 1; page < MAX_CONTRACT_PAGES && typeof nextOffset === 'number'; page++) {
-    const nextRecord = await callMcpGetWork(mcpToolPath, {
+    const nextRecord: RawWorkCardRecord | null = await callMcpGetWork(mcpToolPath, {
       card_id: cardId,
       details: false,
       implementation_contract: {
@@ -129,7 +129,7 @@ async function completeContract(mcpToolPath: string, cardId: string, first: RawW
         ...(revision ? { revision } : {}),
       },
     }).catch(() => null)
-    const nextContract = nextRecord?.implementation_contract
+    const nextContract: RawWorkCardRecord['implementation_contract'] = nextRecord?.implementation_contract
     if (!nextContract || nextContract.outcome !== 'available') break
     const pageChunks = nextContract.chunks ?? []
     if (pageChunks.length === 0) break
