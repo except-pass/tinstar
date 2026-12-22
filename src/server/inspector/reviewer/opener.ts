@@ -8,6 +8,7 @@ import { cardProjects, normalizeCommentsChronological, reconstructReviewEpisodes
 import type { IndependentCheckHandler } from './runner'
 import type {
   OpenedImageAttachment,
+  OpenedTextAttachment,
   RawCardLink,
   RawWorkCardRecord,
   RawWorkComment,
@@ -29,6 +30,7 @@ const WANTS_CARD_RE =
   /\b(?:(?:linked|related|parent|child|follow[- ]?up|follow[- ]?on|separate|other|another|referenced|blocking|blocked|prerequisite|named|mentioned)\s+(?:jira\s+)?(?:cards?|tickets?|issues?)|jira\s+(?:cards?|tickets?)|(?:open|read|inspect|fetch)\s+(?:the\s+)?(?:cards?|tickets?))\b/i
 const WANTS_RUN_RE = /\b(?:actions?\s+runs?|workflow\s+runs?|github\s+(?:actions?\s+)?runs?|ci\s+runs?)\b/i
 const WANTS_PICTURE_RE = /\b(?:pictures?|images?|screenshots?|photos?)\b/i
+const WANTS_TEXT_FILE_RE = /\b(?:attachments?|files?|logs?|txt|csv|json|markdown|readings?|outputs?)\b/i
 
 const MAX_PRS_PER_CARD = 3
 const MAX_RUNS_PER_CARD = 8
@@ -40,6 +42,10 @@ const MAX_COMMITS_PER_CARD = 6
 const MAX_LINKED_CARDS = 6
 const MAX_PICTURES_PER_CARD = 8
 export const MAX_PICTURE_BYTES = 5 * 1024 * 1024
+const MAX_TEXT_FILES_PER_CARD = 6
+export const MAX_TEXT_ATTACHMENT_BYTES = 200 * 1024
+export const MAX_TEXT_ATTACHMENT_CHARS = 12_000
+export const MAX_TOTAL_TEXT_ATTACHMENT_CHARS = 40_000
 const GITHUB_READ_TIMEOUT_MS = 20_000
 const ATTACHMENT_READ_TIMEOUT_MS = 20_000
 const MAX_COMMENTS_PER_LINKED_CARD = 6
@@ -54,6 +60,7 @@ const MAX_COMMENT_CHARS = 1_500
 const CARD_UNAVAILABLE = 'Linked card unavailable via read-only get_work'
 const NON_IMAGE_EXTENSIONS = /\.(?:txt|log|json|csv|md|pdf|zip|tar|gz|html|htm|xml|svg|yml|yaml)$/i
 const IMAGE_EXTENSIONS = /\.(?:png|jpe?g|webp)$/i
+const TEXT_FILE_EXTENSIONS = /\.(?:txt|log|md|csv|json)$/i
 
 function clip(text: string, maxChars: number): string {
   const clean = text.trim()
@@ -227,6 +234,8 @@ export interface PullReadbackResult {
   changedFiles: string[]
   mergeCommit?: string | null
   mergedAt?: string | null
+  lastCommit?: string | null
+  mergedBy?: string | null
 }
 
 export interface RunJobInfo {
@@ -362,7 +371,7 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
     execFileAsync('gh-axi', ['pr', 'view', prNumber, '--repo', repo, '--full'], { timeout: GITHUB_READ_TIMEOUT_MS }),
     execFileAsync('gh-axi', ['pr', 'checks', prNumber, '--repo', repo], { timeout: GITHUB_READ_TIMEOUT_MS }),
     execFileAsync('gh-axi', ['pr', 'diff', prNumber, '--repo', repo], { timeout: GITHUB_READ_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 }),
-    execFileAsync('gh', ['pr', 'view', prNumber, '--repo', repo, '--json', 'mergeCommit,mergedAt'], { timeout: GITHUB_READ_TIMEOUT_MS }),
+    execFileAsync('gh', ['pr', 'view', prNumber, '--repo', repo, '--json', 'mergeCommit,mergedAt,headRefOid,mergedBy'], { timeout: GITHUB_READ_TIMEOUT_MS }),
   ])
 
   if (viewRes.status !== 'fulfilled') {
@@ -371,11 +380,20 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
 
   let mergeCommit: string | null = null
   let mergedAt: string | null = null
+  let lastCommit: string | null = null
+  let mergedBy: string | null = null
   if (metaRes.status === 'fulfilled') {
     try {
-      const meta = JSON.parse(metaRes.value.stdout) as { mergeCommit?: { oid?: string | null } | null; mergedAt?: string | null }
+      const meta = JSON.parse(metaRes.value.stdout) as {
+        mergeCommit?: { oid?: string | null } | null
+        mergedAt?: string | null
+        headRefOid?: string | null
+        mergedBy?: { login?: string | null } | null
+      }
       mergeCommit = meta.mergeCommit?.oid ?? null
       mergedAt = meta.mergedAt ?? null
+      lastCommit = meta.headRefOid ?? null
+      mergedBy = meta.mergedBy?.login ?? null
     } catch {
       // Optional merge metadata fallback stays null if unparseable
     }
@@ -392,6 +410,8 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
     changedFiles,
     mergeCommit,
     mergedAt,
+    lastCommit,
+    mergedBy,
   }
 }
 
@@ -1156,6 +1176,20 @@ function isCandidatePictureAttachment(att: AttachmentMeta): boolean {
   return false
 }
 
+function isCandidateTextAttachment(att: AttachmentMeta): boolean {
+  if (/^tinstar-contract-/i.test(att.filename)) return false
+  return TEXT_FILE_EXTENSIONS.test(att.filename.trim())
+}
+
+function decodeValidUtf8Text(bytes: Uint8Array): string | null {
+  if (bytes.byteLength === 0 || bytes.includes(0)) return null
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    return null
+  }
+}
+
 export interface EvidenceOpenerDeps {
   allowedProjects?: ReadonlySet<string>
   recentComments?: RawWorkComment[]
@@ -1203,8 +1237,171 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
   }) => {
     const comments = recentComments ?? []
     const request = openEvidenceRequest?.text
-    const prs = collectOrderedPullUrls(packet, comments, cardDescription, contractText, request)
-    const runs = collectOrderedRunUrls(packet, comments, cardDescription, contractText, request)
+    const requestText = request?.replace(PR_URL_RE, '').replace(RUN_URL_RE, '') ?? ''
+    const wantsPull = /\b(?:PRs?|pull requests?|diffs?)\b/i.test(requestText)
+    const wantsRun = WANTS_RUN_RE.test(requestText)
+    const wantsCard = WANTS_CARD_RE.test(requestText)
+    const wantsPicture = WANTS_PICTURE_RE.test(requestText)
+    const wantsTextFile = WANTS_TEXT_FILE_RE.test(requestText)
+    const linkedEvidence = /\blinked evidence\b/i.test(requestText)
+
+    const newEvidence: EvidenceItem[] = []
+    const unavailableSources: UnavailableSourceNotice[] = []
+    const openedImages: OpenedImageAttachment[] = []
+    const openedTextFiles: OpenedTextAttachment[] = []
+    const openedCardKeys = new Set<string>()
+    const allCriteria = packet.plan.map(c => c.criterion_id)
+
+    // List attachments once (if configured) and open up to MAX_TEXT_FILES_PER_CARD text files first
+    // so links inside worker-supplied text files to PRs, commits, or runs are followed like comments.
+    const shouldListAttachments = Boolean(attachmentReader && cardId)
+      && (!openEvidenceRequest || wantsPicture || wantsTextFile || linkedEvidence)
+    let sortedAttachments: AttachmentMeta[] | null = null
+    if (shouldListAttachments && attachmentReader && cardId) {
+      try {
+        const rawList = await attachmentReader.list(cardId)
+        sortedAttachments = [...rawList].sort((a, b) => {
+          const ta = Date.parse(a.created_at ?? '')
+          const tb = Date.parse(b.created_at ?? '')
+          if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
+          if (Number.isFinite(tb) && !Number.isFinite(ta)) return 1
+          if (Number.isFinite(ta) && !Number.isFinite(tb)) return -1
+          return Number(b.id) - Number(a.id)
+        })
+      } catch (error) {
+        unavailableSources.push({
+          source: `attachments:${packet.card_key}`,
+          reason: clip(error instanceof Error ? error.message : String(error), 1000) || 'Could not list card attachments',
+          blocked_action: 'read-only card attachment inspection',
+        })
+      }
+    }
+
+    const textAttachmentComments: RawWorkComment[] = []
+    const shouldFetchTextFiles = Boolean(sortedAttachments && cardId)
+      && (!openEvidenceRequest || wantsTextFile || linkedEvidence)
+    if (shouldFetchTextFiles && sortedAttachments && attachmentReader && cardId) {
+      let remainingTextBudget = MAX_TOTAL_TEXT_ATTACHMENT_CHARS
+      for (const att of sortedAttachments) {
+        if (!isCandidateTextAttachment(att)) continue
+        if (openedTextFiles.length >= MAX_TEXT_FILES_PER_CARD) {
+          unavailableSources.push({
+            source: `attachment:${att.id}:${att.filename}`,
+            reason: `Text file not opened: exceeded ${MAX_TEXT_FILES_PER_CARD}-file limit per card`,
+            blocked_action: 'read-only text attachment inspection',
+          })
+          continue
+        }
+        if (typeof att.size === 'number' && att.size > MAX_TEXT_ATTACHMENT_BYTES) {
+          unavailableSources.push({
+            source: `attachment:${att.id}:${att.filename}`,
+            reason: `Text file exceeds 200 KB limit (${att.size} bytes > ${MAX_TEXT_ATTACHMENT_BYTES} bytes)`,
+            blocked_action: 'read-only text attachment inspection',
+          })
+          continue
+        }
+        try {
+          const bytes = await attachmentReader.download(cardId, att.id, MAX_TEXT_ATTACHMENT_BYTES)
+          if (bytes.byteLength === 0 || bytes.byteLength > MAX_TEXT_ATTACHMENT_BYTES) {
+            unavailableSources.push({
+              source: `attachment:${att.id}:${att.filename}`,
+              reason: bytes.byteLength === 0
+                ? 'Text attachment is empty'
+                : `Text file exceeds 200 KB limit (${bytes.byteLength} bytes > ${MAX_TEXT_ATTACHMENT_BYTES} bytes)`,
+              blocked_action: 'read-only text attachment inspection',
+            })
+            continue
+          }
+          const decoded = decodeValidUtf8Text(bytes)
+          if (decoded === null) {
+            unavailableSources.push({
+              source: `attachment:${att.id}:${att.filename}`,
+              reason: 'Attachment content is not valid UTF-8 text (binary or contains NUL bytes)',
+              blocked_action: 'read-only text attachment inspection',
+            })
+            continue
+          }
+          const masked = maskLogSecrets(decoded)
+          const totalChars = masked.length
+          const allowedForFile = Math.min(MAX_TEXT_ATTACHMENT_CHARS, remainingTextBudget)
+          if (allowedForFile <= 0) {
+            unavailableSources.push({
+              source: `attachment:${att.id}:${att.filename}`,
+              reason: `Text file skipped: exceeded ${MAX_TOTAL_TEXT_ATTACHMENT_CHARS}-character total budget (cut, 0 of ${totalChars} characters shown)`,
+              blocked_action: 'read-only text attachment inspection',
+            })
+            continue
+          }
+          const shownContent = totalChars > allowedForFile ? masked.slice(0, allowedForFile) : masked
+          const truncatedNotice = totalChars > allowedForFile
+            ? `cut, ${shownContent.length} of ${totalChars} characters shown`
+            : null
+          remainingTextBudget = Math.max(0, remainingTextBudget - shownContent.length)
+
+          const fileNumber = openedTextFiles.length + 1
+          const evidenceId = `opened-text-attachment-${att.id}`
+          const baseAttachmentUrl = serverUrl
+            ? `${serverUrl.replace(/\/+$/, '')}/api/reconciliation/attachments?card_id=${encodeURIComponent(cardId)}&attachment_id=${encodeURIComponent(att.id)}`
+            : null
+
+          textAttachmentComments.push({
+            id: `text-attachment-${att.id}`,
+            created_at: att.created_at ?? '',
+            author_id: att.author ?? undefined,
+            body: masked,
+          })
+          openedTextFiles.push({
+            attachmentId: att.id,
+            number: fileNumber,
+            filename: att.filename,
+            createdAt: att.created_at ?? null,
+            author: att.author ?? null,
+            bytes: bytes.byteLength,
+            totalChars,
+            shownChars: shownContent.length,
+            truncatedNotice,
+            content: shownContent,
+            evidenceId,
+          })
+
+          const labelHeader = `Text file #${fileNumber}: ${att.filename} (date: ${att.created_at ?? 'unknown'}, author: ${att.author ?? 'unknown'}, supplied by the worker${truncatedNotice ? `, ${truncatedNotice}` : ''})`
+          const fullCaption = `${labelHeader}\n${shownContent}${truncatedNotice ? `\n[${truncatedNotice}]` : ''}`
+          newEvidence.push(evidenceItemSchema.parse({
+            evidence_id: evidenceId,
+            criterion_ids: allCriteria,
+            source: {
+              kind: 'text_attachment_readback',
+              id: `attachment:${att.id}`,
+              url: baseAttachmentUrl,
+            },
+            captured_at: normalizeIsoTimestamp(att.created_at),
+            environment: 'jira-attachment-read-only',
+            role: 'inspector-attachment-reader',
+            build_revision: packet.build.revision,
+            reported_by: 'inspector:attachment',
+            access: { status: 'available', reason: null },
+            media: chunkCaptionMedia('text_attachment', baseAttachmentUrl, fullCaption),
+            opened_scope: 'text_attachment_readback',
+            attachment_id: att.id,
+            attachment_filename: att.filename,
+            attachment_created_at: att.created_at ?? null,
+            attachment_author: att.author ?? null,
+            supplied_by: 'worker',
+            ...(truncatedNotice ? { truncated_notice: truncatedNotice } : {}),
+          }))
+        } catch (error) {
+          unavailableSources.push({
+            source: `attachment:${att.id}:${att.filename}`,
+            reason: clip(error instanceof Error ? error.message : String(error), 1000) || 'Could not read text attachment',
+            blocked_action: 'read-only text attachment inspection',
+          })
+        }
+      }
+    }
+
+    const linkSearchComments = [...comments, ...textAttachmentComments]
+    const prs = collectOrderedPullUrls(packet, linkSearchComments, cardDescription, contractText, request)
+    const runs = collectOrderedRunUrls(packet, linkSearchComments, cardDescription, contractText, request)
     const projects = new Set([
       ...cardProjects([packet.card_key]),
       ...(deps.allowedProjects ?? []),
@@ -1214,37 +1411,30 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       keys: selectedKeys,
       allNamedKeys,
       citedCommentIds,
-    } = collectLinkedCardKeys(packet, comments, projects, cardLinks, cardDescription, contractText, request)
+    } = collectLinkedCardKeys(packet, linkSearchComments, projects, cardLinks, cardDescription, contractText, request)
     const keys = [...selectedKeys]
 
-    const requestText = request?.replace(PR_URL_RE, '').replace(RUN_URL_RE, '') ?? ''
-    const wantsPull = /\b(?:PRs?|pull requests?|diffs?)\b/i.test(requestText)
-    const wantsRun = WANTS_RUN_RE.test(requestText)
-    const wantsCard = WANTS_CARD_RE.test(requestText)
-    const wantsPicture = WANTS_PICTURE_RE.test(requestText)
-    const linkedEvidence = /\blinked evidence\b/i.test(requestText)
     if (!prs.length && (wantsPull || linkedEvidence)) {
-      prs.push(...collectOrderedPullUrls(packet, comments, cardDescription, contractText))
+      prs.push(...collectOrderedPullUrls(packet, linkSearchComments, cardDescription, contractText))
     }
     if (!runs.length && (wantsRun || linkedEvidence)) {
-      runs.push(...collectOrderedRunUrls(packet, comments, cardDescription, contractText))
+      runs.push(...collectOrderedRunUrls(packet, linkSearchComments, cardDescription, contractText))
     }
     if (!keys.length && (wantsCard || linkedEvidence)) {
-      keys.push(...collectLinkedCardKeys(packet, comments, projects, cardLinks, cardDescription, contractText).keys)
+      keys.push(...collectLinkedCardKeys(packet, linkSearchComments, projects, cardLinks, cardDescription, contractText).keys)
     }
     const missingTarget = (wantsPull && !prs.length) || (wantsRun && !runs.length) || (wantsCard && !keys.length)
-    const noTarget = openEvidenceRequest && !prs.length && !runs.length && !keys.length && !(wantsPicture && attachmentReader && cardId)
+    const noTarget = openEvidenceRequest
+      && !prs.length
+      && !runs.length
+      && !keys.length
+      && !(wantsPicture && attachmentReader && cardId)
+      && !(wantsTextFile && attachmentReader && cardId)
     if (noTarget && missingCriterionIds.length) {
-      prs.push(...collectOrderedPullUrls(packet, comments, cardDescription, contractText))
-      runs.push(...collectOrderedRunUrls(packet, comments, cardDescription, contractText))
-      keys.push(...collectLinkedCardKeys(packet, comments, projects, cardLinks, cardDescription, contractText).keys)
+      prs.push(...collectOrderedPullUrls(packet, linkSearchComments, cardDescription, contractText))
+      runs.push(...collectOrderedRunUrls(packet, linkSearchComments, cardDescription, contractText))
+      keys.push(...collectLinkedCardKeys(packet, linkSearchComments, projects, cardLinks, cardDescription, contractText).keys)
     }
-
-    const newEvidence: EvidenceItem[] = []
-    const unavailableSources: UnavailableSourceNotice[] = []
-    const openedImages: OpenedImageAttachment[] = []
-    const openedCardKeys = new Set<string>()
-    const allCriteria = packet.plan.map(c => c.criterion_id)
 
     // 1. Open up to MAX_PRS_PER_CARD pull requests
     const namedFileCorpus = [
@@ -1252,7 +1442,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       packet.card_title,
       cardDescription ?? '',
       contractText ?? '',
-      ...comments.map(c => c.body ?? ''),
+      ...linkSearchComments.map(c => c.body ?? ''),
       ...packet.plan.map(p => `${p.outcome.expect} ${p.proof_required}`),
       ...packet.findings.map(f => f.note),
     ].join('\n')
@@ -1260,6 +1450,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     const selectedPrs = prs.slice(0, MAX_PRS_PER_CARD)
     let remainingTotalDiffBudget = MAX_TOTAL_DIFF_CHARS
     const openedPrMeta: Array<{ repo: string; mergeCommit: string | null; mergedAt: string | null }> = []
+    const prLastCommits = new Map<string, Set<string>>()
 
     for (let prIdx = 0; prIdx < selectedPrs.length; prIdx++) {
       const pr = selectedPrs[prIdx]!
@@ -1267,7 +1458,14 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         const readback = await pullReader(pr.repo, pr.number)
         const mergeCommit = readback.mergeCommit ?? null
         const mergedAt = readback.mergedAt ?? null
+        const lastCommit = readback.lastCommit ?? null
+        const mergedBy = readback.mergedBy ?? null
         openedPrMeta.push({ repo: pr.repo, mergeCommit, mergedAt })
+        if (lastCommit) {
+          const set = prLastCommits.get(pr.repo) ?? new Set<string>()
+          set.add(lastCommit.toLowerCase())
+          prLastCommits.set(pr.repo, set)
+        }
 
         const prBudget = Math.floor(remainingTotalDiffBudget / (selectedPrs.length - prIdx))
         const diffSelection = readback.diffText
@@ -1283,11 +1481,17 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         const media: EvidenceItem['media'] = [
           ...chunkCaptionMedia('pr_view', pr.url, boundedViewText),
         ]
-        if (mergeCommit || mergedAt) {
+        if (mergeCommit || mergedAt || lastCommit || mergedBy) {
+          const mergeMetaParts = [
+            `Merge commit: ${mergeCommit ?? 'none'}`,
+            `Merged at: ${mergedAt ?? 'not merged'}`,
+            lastCommit ? `Last branch commit: ${lastCommit}` : null,
+            mergedBy ? `Merged by: ${mergedBy}` : null,
+          ].filter(Boolean)
           media.push({
             kind: 'pr_merge',
             url: pr.url,
-            caption: clip(`Merge commit: ${mergeCommit ?? 'none'} | Merged at: ${mergedAt ?? 'not merged'}`, MAX_CAPTION_CHARS),
+            caption: clip(mergeMetaParts.join(' | '), MAX_CAPTION_CHARS),
           })
         }
         if (readback.checksText) {
@@ -1337,6 +1541,8 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           changed_files: readback.changedFiles,
           merge_commit: mergeCommit,
           merged_at: mergedAt,
+          ...(lastCommit ? { last_commit: lastCommit } : {}),
+          ...(mergedBy ? { merged_by: mergedBy } : {}),
           cut_diff_files: diffSelection.cutFiles,
           omitted_diff_files: diffSelection.omittedFiles,
         }))
@@ -1370,7 +1576,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
 
     const shouldFollowCommits = Boolean(commitRunsReader) && (!openEvidenceRequest || wantsRun || linkedEvidence)
     if (shouldFollowCommits && commitRunsReader) {
-      const commitTargets = extractCommitTargets(comments, openedPrMeta, request)
+      const commitTargets = extractCommitTargets(linkSearchComments, openedPrMeta, request)
       const resolvedSeen = new Set<string>()
       for (const target of commitTargets) {
         try {
@@ -1380,10 +1586,13 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           resolvedSeen.add(fullKey)
 
           const mergeMs = repoMergeMs.get(target.repo) ?? latestMergeMs
+          const lastCommitSet = prLastCommits.get(target.repo)
           const runLines = readback.runs.map(r => {
             const start = r.startedAt ?? r.createdAt
             const startMs = start ? Date.parse(start) : NaN
             const beforeMerge = Number.isFinite(mergeMs) && Number.isFinite(startMs) && startMs < mergeMs
+            const sha = r.headSha ?? readback.commitSha
+            const isPrLastCommit = Boolean(sha && lastCommitSet?.has(sha.toLowerCase()))
             if (r.runId) {
               commitDiscoveredRuns.push({
                 repo: target.repo,
@@ -1394,7 +1603,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
                 workflowName: r.workflowName,
                 displayTitle: r.displayTitle,
                 startedAt: start,
-                headSha: r.headSha ?? readback.commitSha,
+                headSha: sha,
               })
             }
             return [
@@ -1403,7 +1612,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
               `branch=${r.headBranch ?? 'unknown'}`,
               `attempt=${r.attempt ?? 1}${(r.attempt ?? 1) > 1 ? ' (rerun > 1)' : ''}`,
               `result=${r.conclusion ?? r.status}`,
-              `start=${start ?? 'unknown'}${beforeMerge ? ' [before the merge]' : ''}`,
+              `start=${start ?? 'unknown'}${beforeMerge ? ' [before the merge]' : ''}${isPrLastCommit ? ' [last commit of the pull request]' : ''}`,
               r.url ?? `https://github.com/${target.repo}/actions/runs/${r.runId}`,
             ].join(' | ')
           })
@@ -1638,6 +1847,8 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       criterionIds: string[]
       isDirect: boolean
       wordScore: number
+      isCitedRun: boolean
+      runJobCount: number
       isAttempt1Failure: boolean
       orderIndex: number
     }
@@ -1664,11 +1875,19 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       const mergeMs = repoMergeMs.get(run.repo) ?? latestMergeMs
       const startMs = startTime ? Date.parse(startTime) : NaN
       const beforeMerge = Number.isFinite(mergeMs) && Number.isFinite(startMs) && startMs < mergeMs
+      const isPrLastCommit = Boolean(
+        readback.headSha && prLastCommits.get(run.repo)?.has(readback.headSha.toLowerCase()),
+      )
       const attemptNum = readback.attempt ?? 1
       const attemptNote = attemptNum > 1
         ? `${attemptNum} (rerun: attempt > 1 — not a first-attempt pass)`
         : String(attemptNum)
       const resolvedRunUrl = readback.url ?? run.url
+
+      const timingNotes = [
+        beforeMerge ? 'before the merge' : null,
+        isPrLastCommit ? 'last commit of the pull request' : null,
+      ].filter(Boolean)
 
       const summaryText = [
         `Workflow: ${readback.workflowName ?? 'unknown'}`,
@@ -1679,7 +1898,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         `Branch: ${readback.headBranch ?? 'unknown'}`,
         `Commit: ${readback.headSha ?? 'unknown'}`,
         `Start time: ${startTime ?? 'unknown'}`,
-        beforeMerge ? 'Timing: before the merge' : null,
+        timingNotes.length > 0 ? `Timing: ${timingNotes.join(', ')}` : null,
       ].filter(Boolean).join(' | ')
 
       const targetedJobs = run.jobIds.length
@@ -1715,7 +1934,9 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         ...chunkCaptionMedia('run_jobs', resolvedRunUrl, jobsText),
       ]
 
-      const registerJobCandidate = (job: RunJobInfo, jobAttempt: number) => {
+      const isCitedRun = run.citedOrder !== null
+      const runJobCount = Math.max(1, readback.jobs.length)
+      const registerJobCandidate = (job: RunJobInfo, jobAttempt: number, fromCitedAttempt = true) => {
         if (!job.id) return
         const jKey = `${run.repo}#${job.id}`
         const isDirect = run.jobIds.includes(job.id)
@@ -1725,6 +1946,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         const existing = jobLogCandidates.get(jKey)
         if (existing) {
           existing.isDirect = existing.isDirect || isDirect
+          existing.isCitedRun = existing.isCitedRun || (isCitedRun && fromCitedAttempt)
           existing.isAttempt1Failure = existing.isAttempt1Failure || isAttempt1Failure
           return
         }
@@ -1740,17 +1962,19 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           criterionIds: run.criterionIds,
           isDirect,
           wordScore,
+          isCitedRun: isCitedRun && fromCitedAttempt,
+          runJobCount,
           isAttempt1Failure,
           orderIndex: jobCandidateOrder++,
         })
       }
 
       for (const job of readback.jobs) {
-        registerJobCandidate(job, attemptNum)
+        registerJobCandidate(job, attemptNum, true)
       }
       if (attemptNum > 1 && readback.attempt1Jobs) {
         for (const a1Job of readback.attempt1Jobs) {
-          registerJobCandidate(a1Job, 1)
+          registerJobCandidate(a1Job, 1, false)
         }
       }
       for (const directJobId of run.jobIds) {
@@ -1768,6 +1992,8 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             criterionIds: run.criterionIds,
             isDirect: true,
             wordScore: 0,
+            isCitedRun,
+            runJobCount,
             isAttempt1Failure: false,
             orderIndex: jobCandidateOrder++,
           })
@@ -1797,6 +2023,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         run_trigger: readback.event,
         run_started_at: startTime,
         before_merge: beforeMerge,
+        ...(isPrLastCommit ? { is_pr_last_commit: true } : {}),
         run_jobs: readback.jobs.map(j => ({
           id: j.id,
           name: j.name,
@@ -1820,16 +2047,18 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       }))
     }
 
-    // 2b. Read up to MAX_JOB_LOGS_PER_CARD job logs (direct > card word match > attempt-1 failure)
+    // 2b. Read up to MAX_JOB_LOGS_PER_CARD job logs:
+    // named job > word match > jobs of cited runs (including successful, fewest jobs first) > failed first attempts
     if (jobLogReader && jobLogCandidates.size > 0) {
       const rankedJobLogs = [...jobLogCandidates.values()]
-        .filter(j => j.isDirect || j.wordScore > 0 || j.isAttempt1Failure)
+        .filter(j => j.isDirect || j.wordScore > 0 || j.isCitedRun || j.isAttempt1Failure)
         .sort((a, b) => {
-          const tier = (c: JobLogCandidate) => (c.isDirect ? 0 : c.wordScore > 0 ? 1 : 2)
+          const tier = (c: JobLogCandidate) => (c.isDirect ? 0 : c.wordScore > 0 ? 1 : c.isCitedRun ? 2 : 3)
           const tA = tier(a)
           const tB = tier(b)
           if (tA !== tB) return tA - tB
           if (tA === 1 && a.wordScore !== b.wordScore) return b.wordScore - a.wordScore
+          if (tA === 2 && a.runJobCount !== b.runJobCount) return a.runJobCount - b.runJobCount
           if (a.beforeMerge !== b.beforeMerge) return a.beforeMerge ? 1 : -1
           return a.orderIndex - b.orderIndex
         })
@@ -1950,122 +2179,105 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     }
 
     // 4. Open up to MAX_PICTURES_PER_CARD PNG/JPEG/WebP attachments (newest first)
-    const shouldFetchPictures = Boolean(attachmentReader && cardId)
+    const shouldFetchPictures = Boolean(sortedAttachments && cardId)
       && (!openEvidenceRequest || wantsPicture || linkedEvidence)
-    if (shouldFetchPictures && attachmentReader && cardId) {
-      try {
-        const rawList = await attachmentReader.list(cardId)
-        const sorted = [...rawList].sort((a, b) => {
-          const ta = Date.parse(a.created_at ?? '')
-          const tb = Date.parse(b.created_at ?? '')
-          if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
-          if (Number.isFinite(tb) && !Number.isFinite(ta)) return 1
-          if (Number.isFinite(ta) && !Number.isFinite(tb)) return -1
-          return Number(b.id) - Number(a.id)
-        })
-        for (const att of sorted) {
-          if (!isCandidatePictureAttachment(att)) continue
-          if (openedImages.length >= MAX_PICTURES_PER_CARD) {
-            unavailableSources.push({
-              source: `attachment:${att.id}:${att.filename}`,
-              reason: `Picture not opened: exceeded ${MAX_PICTURES_PER_CARD}-picture limit per card`,
-              blocked_action: 'read-only picture attachment inspection',
-            })
-            continue
-          }
-          if (typeof att.size === 'number' && att.size > MAX_PICTURE_BYTES) {
-            unavailableSources.push({
-              source: `attachment:${att.id}:${att.filename}`,
-              reason: `Picture exceeds 5 MB limit (${att.size} bytes > ${MAX_PICTURE_BYTES} bytes)`,
-              blocked_action: 'read-only picture attachment inspection',
-            })
-            continue
-          }
-          try {
-            const bytes = await attachmentReader.download(cardId, att.id, MAX_PICTURE_BYTES)
-            if (bytes.byteLength === 0 || bytes.byteLength > MAX_PICTURE_BYTES) {
-              unavailableSources.push({
-                source: `attachment:${att.id}:${att.filename}`,
-                reason: bytes.byteLength === 0
-                  ? 'Picture attachment is empty'
-                  : `Picture exceeds 5 MB limit (${bytes.byteLength} bytes > ${MAX_PICTURE_BYTES} bytes)`,
-                blocked_action: 'read-only picture attachment inspection',
-              })
-              continue
-            }
-            const format = detectImageFormat(bytes)
-            if (!format) {
-              unavailableSources.push({
-                source: `attachment:${att.id}:${att.filename}`,
-                reason: 'Attachment content is not a valid PNG, JPEG, or WebP picture',
-                blocked_action: 'read-only picture attachment inspection',
-              })
-              continue
-            }
-            const pictureNumber = openedImages.length + 1
-            const fileName = `pic-${String(pictureNumber).padStart(2, '0')}.${format.ext}`
-            const savedPath = tempDir ? join(tempDir, fileName) : ''
-            if (tempDir) {
-              writeFileSync(savedPath, bytes, { mode: 0o600 })
-            }
-            const evidenceId = `opened-image-${att.id}`
-            const baseAttachmentUrl = serverUrl
-              ? `${serverUrl.replace(/\/+$/, '')}/api/reconciliation/attachments?card_id=${encodeURIComponent(cardId)}&attachment_id=${encodeURIComponent(att.id)}`
-              : null
-            openedImages.push({
-              attachmentId: att.id,
-              number: pictureNumber,
-              filename: att.filename,
-              createdAt: att.created_at ?? null,
-              mimeType: format.mimeType,
-              bytes: bytes.byteLength,
-              path: savedPath,
-              evidenceId,
-            })
-            newEvidence.push(evidenceItemSchema.parse({
-              evidence_id: evidenceId,
-              criterion_ids: allCriteria,
-              source: {
-                kind: 'image_attachment_readback',
-                id: `attachment:${att.id}`,
-                url: baseAttachmentUrl,
-              },
-              captured_at: normalizeIsoTimestamp(att.created_at),
-              environment: 'jira-attachment-read-only',
-              role: 'inspector-attachment-reader',
-              build_revision: packet.build.revision,
-              reported_by: 'inspector:attachment',
-              access: { status: 'available', reason: null },
-              media: [
-                {
-                  kind: 'image_attachment',
-                  url: baseAttachmentUrl,
-                  caption: clip(
-                    `Picture #${pictureNumber}: ${att.filename} (date: ${att.created_at ?? 'unknown'}, type: ${format.mimeType}, size: ${bytes.byteLength} bytes)`,
-                    MAX_CAPTION_CHARS,
-                  ),
-                },
-              ],
-              opened_scope: 'image_attachment_readback',
-              attachment_id: att.id,
-              attachment_filename: att.filename,
-              attachment_created_at: att.created_at ?? null,
-              picture_number: pictureNumber,
-            }))
-          } catch (error) {
-            unavailableSources.push({
-              source: `attachment:${att.id}:${att.filename}`,
-              reason: clip(error instanceof Error ? error.message : String(error), 1000) || 'Could not read picture attachment',
-              blocked_action: 'read-only picture attachment inspection',
-            })
-          }
+    if (shouldFetchPictures && sortedAttachments && attachmentReader && cardId) {
+      for (const att of sortedAttachments) {
+        if (!isCandidatePictureAttachment(att)) continue
+        if (openedImages.length >= MAX_PICTURES_PER_CARD) {
+          unavailableSources.push({
+            source: `attachment:${att.id}:${att.filename}`,
+            reason: `Picture not opened: exceeded ${MAX_PICTURES_PER_CARD}-picture limit per card`,
+            blocked_action: 'read-only picture attachment inspection',
+          })
+          continue
         }
-      } catch (error) {
-        unavailableSources.push({
-          source: `attachments:${packet.card_key}`,
-          reason: clip(error instanceof Error ? error.message : String(error), 1000) || 'Could not list card picture attachments',
-          blocked_action: 'read-only picture attachment inspection',
-        })
+        if (typeof att.size === 'number' && att.size > MAX_PICTURE_BYTES) {
+          unavailableSources.push({
+            source: `attachment:${att.id}:${att.filename}`,
+            reason: `Picture exceeds 5 MB limit (${att.size} bytes > ${MAX_PICTURE_BYTES} bytes)`,
+            blocked_action: 'read-only picture attachment inspection',
+          })
+          continue
+        }
+        try {
+          const bytes = await attachmentReader.download(cardId, att.id, MAX_PICTURE_BYTES)
+          if (bytes.byteLength === 0 || bytes.byteLength > MAX_PICTURE_BYTES) {
+            unavailableSources.push({
+              source: `attachment:${att.id}:${att.filename}`,
+              reason: bytes.byteLength === 0
+                ? 'Picture attachment is empty'
+                : `Picture exceeds 5 MB limit (${bytes.byteLength} bytes > ${MAX_PICTURE_BYTES} bytes)`,
+              blocked_action: 'read-only picture attachment inspection',
+            })
+            continue
+          }
+          const format = detectImageFormat(bytes)
+          if (!format) {
+            unavailableSources.push({
+              source: `attachment:${att.id}:${att.filename}`,
+              reason: 'Attachment content is not a valid PNG, JPEG, or WebP picture',
+              blocked_action: 'read-only picture attachment inspection',
+            })
+            continue
+          }
+          const pictureNumber = openedImages.length + 1
+          const fileName = `pic-${String(pictureNumber).padStart(2, '0')}.${format.ext}`
+          const savedPath = tempDir ? join(tempDir, fileName) : ''
+          if (tempDir) {
+            writeFileSync(savedPath, bytes, { mode: 0o600 })
+          }
+          const evidenceId = `opened-image-${att.id}`
+          const baseAttachmentUrl = serverUrl
+            ? `${serverUrl.replace(/\/+$/, '')}/api/reconciliation/attachments?card_id=${encodeURIComponent(cardId)}&attachment_id=${encodeURIComponent(att.id)}`
+            : null
+          openedImages.push({
+            attachmentId: att.id,
+            number: pictureNumber,
+            filename: att.filename,
+            createdAt: att.created_at ?? null,
+            mimeType: format.mimeType,
+            bytes: bytes.byteLength,
+            path: savedPath,
+            evidenceId,
+          })
+          newEvidence.push(evidenceItemSchema.parse({
+            evidence_id: evidenceId,
+            criterion_ids: allCriteria,
+            source: {
+              kind: 'image_attachment_readback',
+              id: `attachment:${att.id}`,
+              url: baseAttachmentUrl,
+            },
+            captured_at: normalizeIsoTimestamp(att.created_at),
+            environment: 'jira-attachment-read-only',
+            role: 'inspector-attachment-reader',
+            build_revision: packet.build.revision,
+            reported_by: 'inspector:attachment',
+            access: { status: 'available', reason: null },
+            media: [
+              {
+                kind: 'image_attachment',
+                url: baseAttachmentUrl,
+                caption: clip(
+                  `Picture #${pictureNumber}: ${att.filename} (date: ${att.created_at ?? 'unknown'}, type: ${format.mimeType}, size: ${bytes.byteLength} bytes)`,
+                  MAX_CAPTION_CHARS,
+                ),
+              },
+            ],
+            opened_scope: 'image_attachment_readback',
+            attachment_id: att.id,
+            attachment_filename: att.filename,
+            attachment_created_at: att.created_at ?? null,
+            picture_number: pictureNumber,
+          }))
+        } catch (error) {
+          unavailableSources.push({
+            source: `attachment:${att.id}:${att.filename}`,
+            reason: clip(error instanceof Error ? error.message : String(error), 1000) || 'Could not read picture attachment',
+            blocked_action: 'read-only picture attachment inspection',
+          })
+        }
       }
     }
 
@@ -2074,7 +2286,9 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     if (openEvidenceRequest) {
       const pictureRequirementMet = !wantsPicture
         || (openedImages.length > 0 && !unavailableSources.some(s => s.source.startsWith('attachment')))
-      const answered = !noTarget && !missingTarget && pictureRequirementMet
+      const textFileRequirementMet = !wantsTextFile
+        || (openedTextFiles.length > 0 && !unavailableSources.some(s => s.source.startsWith('attachment')))
+      const answered = !noTarget && !missingTarget && pictureRequirementMet && textFileRequirementMet
         && newEvidence.length > 0 && newEvidence.length >= prs.length + runs.length + keys.length
         && newEvidence.every(item => item.opened_scope !== 'pr_metadata_only')
         && [...citedCommentIds].every(id => newEvidence.some(item =>
@@ -2083,18 +2297,19 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         newEvidence,
         unavailableSources,
         openedImages,
+        openedTextFiles,
         unopenedLinkedCards,
         resolvedEvidenceRequest: {
           request_id: openEvidenceRequest.request_id,
           state: answered ? 'answered' : 'blocked',
           evidence_ids: noTarget ? [] : newEvidence.map(item => item.evidence_id),
           blocker: answered ? null : noTarget
-            ? 'No openable PR, run, card, picture or comment identified for this request'
+            ? 'No openable PR, run, card, picture, text file, or comment identified for this request'
             : unavailableSources[0]?.reason ?? 'Could not open all requested proof',
         },
       }
     }
     if (newEvidence.length === 0 && unavailableSources.length === 0 && unopenedLinkedCards.length === 0) return null
-    return { newEvidence, unavailableSources, openedImages, unopenedLinkedCards }
+    return { newEvidence, unavailableSources, openedImages, openedTextFiles, unopenedLinkedCards }
   }
 }

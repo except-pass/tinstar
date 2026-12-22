@@ -199,6 +199,7 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       unavailable_sources: verdict.unavailable_sources,
       ...(backgroundContext.length > 0 ? { background_context: backgroundContext } : {}),
       ...(verdict.limits_named_by_reviewer?.length ? { limits_named_by_reviewer: verdict.limits_named_by_reviewer } : {}),
+      ...(verdict.relied_owner_decisions?.length ? { relied_owner_decisions: verdict.relied_owner_decisions } : {}),
     })
   }
 
@@ -368,6 +369,16 @@ export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
         for (const sentence of item.sentences) {
           lines.push(`- ${card.card_key} (${item.criterion_id}): ${sentence}`)
         }
+      }
+    }
+  }
+
+  const cardsWithDecisions = report.cards.filter(card => card.relied_owner_decisions?.length)
+  if (cardsWithDecisions.length > 0) {
+    lines.push('', '## Relied Owner Decisions')
+    for (const card of cardsWithDecisions) {
+      for (const item of card.relied_owner_decisions!) {
+        lines.push(`- ${card.card_key} (${item.criterion_id}): relies on the recorded owner decision ${item.number} of ${item.date}`)
       }
     }
   }

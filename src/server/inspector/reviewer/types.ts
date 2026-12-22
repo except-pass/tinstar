@@ -246,6 +246,7 @@ export const inspectorFindingSchema = z.object({
   evidence_ids: z.array(z.string().trim().min(1).max(256)),
   note: z.string().max(12000),
   remaining_gap: z.string().trim().min(1).max(1000).nullable().optional(),
+  owner_decision_ref: z.string().trim().min(1).max(128).nullable().optional(),
   waiver: findingWaiverSchema.nullable().optional(),
 }).passthrough().superRefine((value, ctx) => {
   if (value.state === 'waived' && !value.waiver) {
@@ -333,6 +334,11 @@ export const inspectorVerdictSchema = z.object({
     criterion_id: z.string().trim().min(1).max(256),
     sentences: z.array(z.string().trim().min(1).max(2000)).min(1),
   })).default([]).optional(),
+  relied_owner_decisions: z.array(z.object({
+    criterion_id: z.string().trim().min(1).max(256),
+    number: z.string().trim().min(1).max(64),
+    date: z.string().trim().min(1).max(128),
+  })).default([]).optional(),
   conflicting_comments: z.array(conflictingCommentSchema).default([]),
   unavailable_sources: z.array(unavailableSourceSchema).default([]),
   effort_saved_estimate: z.string().trim().min(1).max(256),
@@ -365,13 +371,38 @@ export interface OpenedImageAttachment {
   evidenceId: string
 }
 
+export interface OpenedTextAttachment {
+  attachmentId: string
+  number: number
+  filename: string
+  createdAt: string | null
+  author: string | null
+  bytes: number
+  totalChars: number
+  shownChars: number
+  truncatedNotice: string | null
+  content: string
+  evidenceId: string
+}
+
+export interface RecordedOwnerDecision {
+  number: string
+  date: string
+  chosen_option: string | null
+  owner_words: string
+  comment_id: string
+  comment_link: string | null
+}
+
 export interface ReviewerPacketContext {
   packet: ReviewPacket
   cardId?: string | null
+  cardUrl?: string | null
   cardLinks?: RawCardLink[]
   cardDescription?: string | null
   contractText?: string | null
   attachedImages?: OpenedImageAttachment[]
+  attachedTextFiles?: OpenedTextAttachment[]
   unopenedLinkedCards?: string[]
   submitterAuthorId?: string | null
   flagged?: boolean
@@ -483,6 +514,7 @@ export interface QueueAuditCardLine {
   unavailable_sources: UnavailableSourceNotice[]
   background_context?: Array<{ criterion_id: string; reason: string }>
   limits_named_by_reviewer?: Array<{ criterion_id: string; sentences: string[] }>
+  relied_owner_decisions?: Array<{ criterion_id: string; number: string; date: string }>
 }
 
 export interface QueueAuditReport {

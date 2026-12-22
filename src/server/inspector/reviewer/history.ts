@@ -8,12 +8,13 @@ import type {
   RawStatusChange,
   RawWorkCardRecord,
   RawWorkComment,
+  RecordedOwnerDecision,
   ReviewEpisode,
 } from './types'
 
 const OWNER_RECEIPT_RE = /^(Accept Review|Accept Final|Reject Review)\s+via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
 const SUBMIT_REVIEW_RE = /^Submit for Review\s+via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
-const ANSWER_DECISION_RE = /^Answer Decision\s*(?:\([^)]+\))?\s*via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
+const ANSWER_DECISION_RE = /^Answer Decision\s*(?:\((?<decisionId>[^)]+)\))?\s*via Tin Star\s*\((?<actor>[^)]+)\)(?:\r?\n(?<rest>[\s\S]*))?$/i
 const URL_RE = /https?:\/\/[^\s)>"']+/g
 
 const ALWAYS_CANCEL_CONFLICT_PATTERNS: Array<{ re: RegExp; label: string }> = [
@@ -182,8 +183,43 @@ function isOwnerAuthoredComment(body: string): boolean {
   const receipt = body.match(OWNER_RECEIPT_RE)
   if (receipt && classifyOwnerSource(receipt[2]!, body) === 'owner-chatgpt') return true
   const decision = body.match(ANSWER_DECISION_RE)
-  if (decision && classifyOwnerSource(decision[1]!, body) === 'owner-chatgpt') return true
+  if (decision && classifyOwnerSource(decision.groups?.actor ?? '', body) === 'owner-chatgpt') return true
   return /^Owner(?:\s+words)?:/im.test(body)
+}
+
+/**
+ * Extract recorded owner decisions (`Answer Decision (Dn) via Tin Star (...)`)
+ * that pass `classifyOwnerSource`, leaving other owner-signed text unclear.
+ */
+export function extractRecordedOwnerDecisions(
+  comments: RawWorkComment[],
+  cardUrl?: string | null,
+): RecordedOwnerDecision[] {
+  const decisions: RecordedOwnerDecision[] = []
+  for (const comment of comments) {
+    const body = comment.body?.trim()
+    if (!body) continue
+    const match = ANSWER_DECISION_RE.exec(body)
+    if (!match) continue
+    const actor = match.groups?.actor ?? ''
+    if (classifyOwnerSource(actor, body) !== 'owner-chatgpt') continue
+    const number = match.groups?.decisionId?.trim() || `D${decisions.length + 1}`
+    const rest = match.groups?.rest ?? ''
+    const optionMatch = rest.match(/^(?:Chosen option|Option|Choice|Decision):\s*(.+)$/im)
+    const ownerWordsMatch = rest.match(/^Owner words:\s*(.+)$/im)
+    const commentLink = cardUrl?.trim()
+      ? `${cardUrl.trim().replace(/[?#].*$/, '')}?focusedCommentId=${encodeURIComponent(comment.id)}`
+      : (comment.id ? `comment:${comment.id}` : null)
+    decisions.push({
+      number,
+      date: comment.created_at,
+      chosen_option: optionMatch?.[1]?.trim() ?? null,
+      owner_words: ownerWordsMatch?.[1]?.trim() ?? rest.trim(),
+      comment_id: comment.id,
+      comment_link: commentLink,
+    })
+  }
+  return decisions
 }
 
 /**
@@ -644,8 +680,8 @@ export function inventoryOwnerSources(records: RawWorkCardRecord[]): OwnerSource
         continue
       }
       const decision = body.match(ANSWER_DECISION_RE)
-      if (decision && classifyOwnerSource(decision[1]!, body) === 'owner-chatgpt') {
-        const fields = fieldLines(decision[2])
+      if (decision && classifyOwnerSource(decision.groups?.actor ?? '', body) === 'owner-chatgpt') {
+        const fields = fieldLines(decision.groups?.rest)
         items.push({
           cardKey,
           commentId: comment.id,
