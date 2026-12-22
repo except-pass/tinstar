@@ -14,6 +14,7 @@ import { test } from 'node:test'
 import { githubObserver, githubSource } from '../github.js'
 import { publishPage, runRelay } from '../jetstream.js'
 import { jiraConfig, startJiraWebhook } from '../jira.js'
+import { tagSource } from '../releaseTags.js'
 import {
   BusyTracker,
   describeJournalFault,
@@ -429,6 +430,142 @@ Server.prototype.listen = function (port, host) {
   } finally {
     check.close()
   }
+
+  // Signed deliveries that are ignored or refused log delivery id and reason.
+  const signAndPost = async (deliveryId, bodyText) => fetch(url, {
+    method: 'POST',
+    body: bodyText,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(deliveryId === null ? {} : { 'X-Atlassian-Webhook-Identifier': deliveryId }),
+      'X-Hub-Signature': 'sha256=' + createHmac('sha256', secret).update(bodyText).digest('hex'),
+    },
+  })
+  const ignoredComment = JSON.stringify({
+    timestamp: Date.UTC(2026, 0, 1, 12, 1),
+    webhookEvent: 'comment_updated',
+    issue: {
+      id: '98765', key: 'WORK-1', self: `${jiraRaw.site}/rest/api/2/issue/98765`,
+      fields: { project: { id: jiraRaw.projectId } },
+    },
+    comment: { id: '11', body: 'edited' },
+  })
+  equal((await signAndPost('ignored-comment-1', ignoredComment)).status, 204)
+  equal((await signAndPost('foreign-proj-1', JSON.stringify({
+    timestamp: Date.UTC(2026, 0, 1, 12, 2),
+    webhookEvent: 'comment_created',
+    issue: { id: '98765', key: 'WORK-1', fields: { project: { id: '99999' } } },
+    comment: { id: '12', body: 'foreign' },
+  }))).status, 403)
+  equal((await signAndPost('bad-json-1', '{not json')).status, 400)
+  equal((await signAndPost(null, payload)).status, 400)
+  await sleep(50)
+  match(stderr, /ignored-comment-1.*unhandled webhookEvent comment_updated/)
+  match(stderr, /foreign-proj-1.*403/)
+  match(stderr, /bad-json-1.*invalid JSON body/)
+  match(stderr, /invalid-or-missing.*invalid delivery identifier/)
+})
+
+test('GitHub full-read watermark prevents immediate re-read on restart within 10 minutes', async t => {
+  const dir = await sandbox(t)
+  const dbPath = join(dir, 'journal.sqlite')
+  const journal = new Journal(dbPath)
+  t.after(() => journal.close())
+
+  // 1. githubObserver records last_full_read_at only on a complete healthy pass (deferred === 0).
+  journal.registerSources([githubSource, {
+    source_id: 'firstmate:home:gh:task', provider: 'firstmate', type: 'task', home_id: 'gh',
+    home_path: '/tmp/gh', mode: 'live', coverage: 'active-backlog', command: 'tasks-axi',
+  }])
+  journal.record({
+    source: { source_id: 'firstmate:home:gh:task', type: 'task', home_id: 'gh', mode: 'live', coverage: 'active-backlog', command: 'tasks-axi' },
+    started_at: '2026-12-01T00:00:00.000Z',
+    observed_at: '2026-12-01T00:00:01.000Z',
+    health: 'ok',
+    entries: [{ id: 'firstmate:task:gh:t1', fields: { state: 'queued' }, related: [], evidence: { task_id: 't1', state_source: 'tasks-axi' } }],
+    pullRequests: {
+      links: new Map([['t1', ['https://github.com/example/repo/pull/1']]]),
+      started_at: '2026-12-01T00:00:01.000Z',
+      generated_at: '2026-12-01T00:00:02.000Z',
+      observed_at: '2026-12-01T00:00:02.000Z',
+    },
+  })
+  const prBody = {
+    number: 1, base: { repo: { full_name: 'example/repo' } }, state: 'open', merged: false,
+    merge_commit_sha: 'a'.repeat(40), draft: false, head: { sha: 'b'.repeat(40) }, updated_at: '2026-12-01T00:00:00.000Z',
+  }
+  const observe = githubObserver({
+    repositories: ['example/repo'],
+    get: async path => ({
+      status: 200,
+      headers: new Map([['etag', '"e1"'], ['x-ratelimit-remaining', '4000']]),
+      body: JSON.stringify(path.includes('/pulls/') ? prBody : { total_count: 0, check_runs: [] }),
+    }),
+  })
+  equal(await observe(journal), true)
+  ok(journal.lastFullReadAt([githubSource.source_id]), 'githubSource full read timestamp persisted')
+
+  // tagSource reports its last_success_at via lastFullReadAt.
+  journal.registerSources([tagSource])
+  equal(journal.lastFullReadAt([tagSource.source_id]), null)
+  journal.recordReleaseTags({
+    startedAt: '2026-12-01T00:00:00.000Z',
+    observedAt: '2026-12-01T00:01:00.000Z',
+    tags: new Map([['v1.0.0', 'a'.repeat(40)]]),
+    reason: null,
+  })
+  equal(journal.lastFullReadAt([tagSource.source_id]), '2026-12-01T00:01:00.000Z')
+
+  // 2. pollProvider waits initialDelayMs before first poll and keeps normal interval afterwards.
+  const waits = []
+  let runs = 0
+  const ctrl = new AbortController()
+  await pollProvider(() => {
+    runs++
+    if (runs === 2) ctrl.abort()
+    return true
+  }, journal, 60, ctrl.signal, {
+    initialDelayMs: 540_000,
+    wait: async (ms, sig) => {
+      waits.push(ms)
+      if (sig.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' })
+    },
+  })
+  equal(runs, 2)
+  deepEqual(waits, [540_000, 60_000])
+
+  // 3. Restarting `events serve` within 10 minutes of a completed tag read does not re-call `gh`.
+  const ghLog = join(dir, 'gh-calls.log')
+  const fakeBin = join(dir, 'bin')
+  await mkdir(fakeBin)
+  await writeFile(join(fakeBin, 'gh'), `#!/bin/sh
+echo "$@" >> ${JSON.stringify(ghLog)}
+exit 1
+`, { mode: 0o700 })
+  await writeFile(ghLog, '')
+  const recentDbPath = join(dir, 'recent-tags.sqlite')
+  const recent = new Journal(recentDbPath)
+  recent.registerSources([tagSource])
+  const twoMinutesAgo = new Date(Date.now() - 120_000).toISOString()
+  recent.recordReleaseTags({
+    startedAt: twoMinutesAgo,
+    observedAt: twoMinutesAgo,
+    tags: new Map([['v1.0.0', 'a'.repeat(40)]]),
+    reason: null,
+  })
+  recent.close()
+  const serveCfg = join(dir, 'tags-serve.json')
+  await writeFile(serveCfg, JSON.stringify({ homes: [], github: { cmsandboxTags: true } }))
+  const restarted = spawn(process.execPath, [cli, 'serve', '--config', serveCfg, '--db', recentDbPath], {
+    env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  await sleep(600)
+  restarted.kill('SIGTERM')
+  const [exitCode] = await once(restarted, 'exit')
+  equal(exitCode, 0)
+  const { readFile } = await import('node:fs/promises')
+  equal(await readFile(ghLog, 'utf8'), '', 'gh must not be called on restart within 10 minutes of last completed full read')
 })
 
 test('real faults end the CLI with distinct clear messages naming the fault', async t => {

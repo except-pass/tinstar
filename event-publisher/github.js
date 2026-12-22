@@ -218,6 +218,6 @@ export function githubObserver({ repositories = [], get, now = () => new Date(),
     if (health === 'unconnected') reason = 'no allowlisted PR links in the accepted live task backlog'
     return retryJournalBusy(() => journal.recordProviderPoll(githubSource, {
       startedAt, observedAt: now().toISOString(), entries, health, reason, counts,
-    }, githubDiff), { signal, tracker: journal?.busyTracker })
+    }, githubDiff, { fullRead: health === 'ok' && counts.deferred === 0 }), { signal, tracker: journal?.busyTracker })
   }
 }

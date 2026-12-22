@@ -10,8 +10,12 @@ export async function pause(ms, signal) {
 }
 
 export async function pollProvider(observe, journal, interval, signal, {
-  fromStart = false, now = () => performance.now(), wait = pause,
+  fromStart = false, initialDelayMs = 0, now = () => performance.now(), wait = pause,
 } = {}) {
+  if (interval && initialDelayMs > 0 && !signal?.aborted) {
+    await wait(initialDelayMs, signal)
+  }
+  if (signal?.aborted) return false
   do {
     const start = now()
     let healthy

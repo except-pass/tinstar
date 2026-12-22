@@ -177,11 +177,21 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
   let providerError
   let scratch, listener
   const busyMaxWaitMs = interval ? Infinity : 30_000
-  const startProvider = (observe, seconds, fromStart = false) => {
-    jobs.push(pollProvider(observe, journal, interval ? seconds : null, controller.signal, { fromStart }).catch(error => {
+  const githubRestartCooldownMs = 10 * 60_000
+  const startProvider = (observe, seconds, { fromStart = false, initialDelayMs = 0 } = {}) => {
+    jobs.push(pollProvider(observe, journal, interval ? seconds : null, controller.signal, { fromStart, initialDelayMs }).catch(error => {
       providerError ??= error
       controller.abort()
     }))
+  }
+  const githubInitialDelay = async sourceIds => {
+    if (!interval) return 0
+    const last = await retryJournalBusy(
+      () => journal.lastFullReadAt(sourceIds),
+      { signal: controller.signal, tracker: journal.busyTracker, maxWaitMs: busyMaxWaitMs },
+    )
+    const lastMs = last ? Date.parse(last) : NaN
+    return Number.isFinite(lastMs) ? Math.max(0, lastMs + githubRestartCooldownMs - Date.now()) : 0
   }
   try {
     if (homes.length) scratch = await mkdtemp(join(tmpdir(), 'event-publisher-'))
@@ -205,12 +215,18 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
     )
     if (deployment && !controller.signal.aborted) startProvider(observeDeploymentEndpoint, interval)
     if (production && !controller.signal.aborted) startProvider(productionObserver(production), productionInterval)
-    if (tags && !controller.signal.aborted) startProvider(releaseTagObserver({ reader, publishState: releaseState }), releaseState ? releaseStateInterval : tagInterval, releaseState)
+    if (tags && !controller.signal.aborted) {
+      const initialDelayMs = await githubInitialDelay([tagSource.source_id])
+      startProvider(releaseTagObserver({ reader, publishState: releaseState }), releaseState ? releaseStateInterval : tagInterval,
+        { fromStart: releaseState, initialDelayMs })
+    }
     if (workflows.length && !controller.signal.aborted) {
-      startProvider(workflowRunObserver(workflows, reader, { activeWaits: signal => jiraWorkflowWaits(jira, readToken.trim(), signal) }), workflowInterval)
+      const initialDelayMs = await githubInitialDelay(workflows.flatMap(workflowRunSources).map(source => source.source_id))
+      startProvider(workflowRunObserver(workflows, reader, { activeWaits: signal => jiraWorkflowWaits(jira, readToken.trim(), signal) }),
+        workflowInterval, { initialDelayMs })
     }
     if (jiraStateIds.length && !controller.signal.aborted) {
-      startProvider(jiraStateObserver(jira, jiraStateIds, readToken?.trim()), jiraStateInterval, true)
+      startProvider(jiraStateObserver(jira, jiraStateIds, readToken?.trim()), jiraStateInterval, { fromStart: true })
     }
     if (guardian && !controller.signal.aborted) startProvider(guardianObserver(guardian, guardianToken), guardianInterval)
     for (const home of lifecycle?.homes ?? []) {
@@ -261,7 +277,8 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
       // The first forge pass uses accepted task links. Later network reads run
       // on their own cadence so timeouts never delay First Mate or block Jira.
       if (observeGitHub && !controller.signal.aborted) {
-        startProvider(observeGitHub, githubInterval)
+        const initialDelayMs = await githubInitialDelay([githubSource.source_id])
+        startProvider(observeGitHub, githubInterval, { initialDelayMs })
         observeGitHub = null
       }
       // Always pause after a slow pass as well. Never overlap collector passes.

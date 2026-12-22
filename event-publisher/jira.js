@@ -895,6 +895,8 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     res.writeHead(status, status >= 400 ? { Connection: 'close' } : {})
     res.end()
   }
+  const safeDeliveryLabel = id => validDeliveryId(id, secret) ? id : '[invalid-or-missing]'
+  const safeEventLabel = name => typeof name === 'string' && /^[a-zA-Z0-9:._-]{1,64}$/.test(name) ? name : '[invalid]'
   const receive = async (req, res) => {
     // Jira's signed admin webhook posts /webhooks/jira?triggeredByUser=<account id>.
     const requestPath = (req.url ?? '').split('?')[0]
@@ -914,24 +916,42 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     }
     if (!timingSafeEqual(hash.digest(), Buffer.from(signature[1], 'hex'))) return respond(res, 401)
 
+    const deliveryId = req.headers['x-atlassian-webhook-identifier']
+    const safeId = safeDeliveryLabel(deliveryId)
+    req._safeDeliveryId = safeId
     let body
     try {
       body = JSON.parse(decoder.decode(Buffer.concat(chunks)))
     } catch {
+      console.error(`events: Jira webhook delivery ${safeId} refused (400): invalid JSON body`)
       return respond(res, 400)
     }
-    const deliveryId = req.headers['x-atlassian-webhook-identifier']
     if (linkEvents.has(body?.webhookEvent)) {
-      if (!validDeliveryId(deliveryId, secret)) return respond(res, 400)
+      if (!validDeliveryId(deliveryId, secret)) {
+        console.error('events: Jira webhook delivery [invalid-or-missing] refused (400): invalid delivery identifier')
+        return respond(res, 400)
+      }
       const outcome = await acceptLink(deliveryId, body)
       if (outcome.notice) await withBusyRetry(() => journal.recordJiraDelivery(config.source.source_id, deliveryId, outcome.notice))
+      if (outcome.status >= 400) {
+        console.error(`events: Jira webhook delivery ${safeId} refused (${outcome.status}): link lookup unavailable or malformed`)
+      }
       return respond(res, outcome.status)
     }
-    if (!acceptedEvents.has(body?.webhookEvent)) return respond(res, 204)
+    if (!acceptedEvents.has(body?.webhookEvent)) {
+      console.error(`events: Jira webhook delivery ${safeId} ignored (204): unhandled webhookEvent ${safeEventLabel(body?.webhookEvent)}`)
+      return respond(res, 204)
+    }
     const issue = scopedIssue(config, body.issue)
-    if (!issue) return respond(res, 403)
+    if (!issue) {
+      console.error(`events: Jira webhook delivery ${safeId} refused (403): issue outside configured project or site`)
+      return respond(res, 403)
+    }
     // Jira uses this tenant-scoped identifier unchanged on retry.
-    if (!validDeliveryId(deliveryId, secret)) return respond(res, 400)
+    if (!validDeliveryId(deliveryId, secret)) {
+      console.error('events: Jira webhook delivery [invalid-or-missing] refused (400): invalid delivery identifier')
+      return respond(res, 400)
+    }
     const notice = normalize(config, body, issue, deliveryId, new Date().toISOString(), secret)
     const routed = await journalOwnerRoute(config, token, issue, body, deliveryId, notice.observedAt, notice.events, redact)
     notice.events = routed.events
@@ -944,7 +964,8 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     void receive(req, res).catch(error => {
       if (!isJournalBusyError(error) && error.name !== 'AbortError') {
         const fault = describeJournalFault(error)
-        if (fault) console.error(`events: Jira webhook storage failed: ${fault}`)
+        const reason = fault ?? (error?.message === 'Jira Owner read unavailable' ? 'Jira Owner read unavailable' : 'webhook processing failed')
+        console.error(`events: Jira webhook delivery ${req._safeDeliveryId ?? '[unknown]'} failed (503): ${reason}`)
       }
       if (!res.destroyed && !res.headersSent) respond(res, 503)
     })

@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS sources (
   last_snapshot_id TEXT,
   last_success_at TEXT,
   last_generated_at TEXT,
+  last_full_read_at TEXT,
   health TEXT NOT NULL DEFAULT 'pending',
   reason TEXT,
   counts TEXT
@@ -249,6 +250,8 @@ function isSchemaCurrent(db) {
     db.prepare("SELECT name FROM sqlite_schema WHERE type IN ('table', 'index')").all().map(row => row.name),
   )
   if (!expectedSchemaObjects.every(name => existing.has(name))) return false
+  const sourceCols = new Set(db.prepare('PRAGMA table_info(sources)').all().map(column => String(column.name)))
+  if (!sourceCols.has('last_full_read_at')) return false
   const relayCols = new Set(db.prepare('PRAGMA table_info(jetstream_relays)').all().map(column => String(column.name)))
   return relayCols.has('accounting_from_seq') && relayCols.has('accounting_started_at')
 }
@@ -280,8 +283,12 @@ function openJournal(path, readOnly) {
           if (!isSchemaCurrent(db)) {
             const hadConflicts = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'release_tag_conflicts'").get()
             const hadAccounting = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'jetstream_relay_source_accounting'").get()
+            const sourceCols = new Set(db.prepare('PRAGMA table_info(sources)').all().map(c => String(c.name)))
             const relayCols = new Set(db.prepare('PRAGMA table_info(jetstream_relays)').all().map(c => String(c.name)))
             db.exec(schema)
+            if (sourceCols.size > 0 && !sourceCols.has('last_full_read_at')) {
+              db.exec('ALTER TABLE sources ADD COLUMN last_full_read_at TEXT')
+            }
             if (relayCols.size > 0 && !relayCols.has('accounting_from_seq')) {
               db.exec('ALTER TABLE jetstream_relays ADD COLUMN accounting_from_seq INTEGER NOT NULL DEFAULT 0')
             }
@@ -946,7 +953,7 @@ export class Journal {
     }
   }
 
-  recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries, health, reason, counts }, diff, { inTransaction = false, previousBatchAt } = {}) {
+  recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries, health, reason, counts }, diff, { inTransaction = false, previousBatchAt, fullRead = false } = {}) {
     const runPoll = () => {
       const previous = this.db.prepare('SELECT last_attempt_at, last_generated_at, reason, counts FROM sources WHERE source_id = ?').get(source.source_id)
       if (!previous) throw new Error('observation source was not registered')
@@ -1027,10 +1034,11 @@ export class Journal {
         this.db.prepare(`
           UPDATE sources SET last_attempt_at = ?, health = ?, reason = ?, counts = ?,
             last_snapshot_id = COALESCE(?, last_snapshot_id), last_success_at = COALESCE(?, last_success_at),
-            last_generated_at = COALESCE(?, last_generated_at)
+            last_generated_at = COALESCE(?, last_generated_at),
+            last_full_read_at = COALESCE(?, last_full_read_at)
           WHERE source_id = ?
         `).run(observedAt, health, reason, JSON.stringify(counts), accepted ? snapshot : null,
-          accepted ? observedAt : null, generatedAt ?? null, source.source_id)
+          accepted ? observedAt : null, generatedAt ?? null, fullRead ? observedAt : null, source.source_id)
       } else health = 'stale'
       return health === 'ok' || health === 'unconnected'
     }
@@ -1404,6 +1412,20 @@ export class Journal {
       }
       return { ...source, ...health, counts }
     })
+  }
+
+  lastFullReadAt(sourceIds) {
+    if (!sourceIds?.length) return null
+    const select = this.db.prepare('SELECT last_full_read_at, last_success_at FROM sources WHERE source_id = ?')
+    let earliest = null
+    for (const sourceId of sourceIds) {
+      const row = select.get(sourceId)
+      // tagSource updates last_success_at in recordReleaseTags on every completed full inventory.
+      const at = row?.last_full_read_at ?? (sourceId === tagSource.source_id ? row?.last_success_at : null)
+      if (!at || !Number.isFinite(Date.parse(at))) return null
+      if (earliest === null || at < earliest) earliest = at
+    }
+    return earliest
   }
 
   tail() {

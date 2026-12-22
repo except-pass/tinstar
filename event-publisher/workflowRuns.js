@@ -185,7 +185,7 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
     reason,
     partial: reason !== null,
     emptyHealthy: true,
-  }), { signal, tracker: journal?.busyTracker })
+  }, { fullRead: reason === null }), { signal, tracker: journal?.busyTracker })
 }
 
 export function workflowRunObserver(workflows, reader, { now = () => new Date(), activeWaits } = {}) {
@@ -314,7 +314,8 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
       const accepted = await retryJournalBusy(
         () => recordStatePoll(journal, source, { startedAt, observedAt: now().toISOString(),
           generatedAt: caughtUp ? scanStarted : undefined, maxAgeMs: 3 * workflowInterval * 1000,
-          samples: [...samples.values()], reason, partial: reason !== null, emptyHealthy: true }),
+          samples: [...samples.values()], reason, partial: reason !== null, emptyHealthy: true },
+        { fullRead: caughtUp && reason === null }),
         { signal, tracker: journal?.busyTracker },
       )
       await retryJournalBusy(
