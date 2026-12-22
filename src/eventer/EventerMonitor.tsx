@@ -1187,8 +1187,10 @@ export function EventerMonitor({
                               aria-label={`Inspect listener ${listener.label} (${listener.status})`}
                               onClick={() => select({ kind: 'listener', listenerId: listener.listener_id })}
                             >
-                              <span className="ev-long">{listener.label}</span>
-                              <span className="ev-short">{shortLabelText(listener.label, 14)}</span>
+                              <span className="ev-row-label">
+                                <span className="ev-long">{listener.label}</span>
+                                <span className="ev-short">{shortLabelText(listener.label, 14)}</span>
+                              </span>
                               {listener.status === 'failed_to_arm' && <span className="ev-tag ev-tag-err">failed</span>}
                               {partialText && <span className="ev-tag ev-tag-warn">{partialText}</span>}
                               {!listener.card_binding && <span className="ev-tag ev-tag-blue">direct</span>}
@@ -1239,8 +1241,10 @@ export function EventerMonitor({
                             onClick={() => select({ kind: 'card', cardId: card.card_id })}
                           >
                             <span className="ev-id">{shortCardNumber(card.card_key)}</span>
-                            <span className="ev-long">{card.title}</span>
-                            <span className="ev-short">{shortLabelText(card.title, 12)}</span>
+                            <span className="ev-row-label">
+                              <span className="ev-long">{card.title}</span>
+                              <span className="ev-short">{shortLabelText(card.title, 12)}</span>
+                            </span>
                             {old && <span className="ev-tag ev-tag-warn">Old</span>}
                             {card.wiring_status === 'unwired' && <span className="ev-tag ev-tag-warn">Not wired</span>}
                             {card.wiring_status === 'manual' && <span className="ev-tag">Manual</span>}

@@ -1206,4 +1206,51 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     expect(boundary).toHaveTextContent('Older entries were removed')
     expect(boundary.textContent).not.toMatch(/sequence|50|Retention limit/i)
   })
+
+  it('clamps listener labels and card titles to two lines while keeping full text in title and details', () => {
+    const longListenerLabel = 'Wait for very long listener condition ' + 'segment '.repeat(12) + 'final'
+    const longCardTitle = 'Long card title awaiting verification ' + 'detail '.repeat(12) + 'done'
+    const listener = {
+      ...bundle.snapshot.listeners[1]!,
+      listener_id: 'sub-clamp-1',
+      label: longListenerLabel,
+      status: 'armed' as const,
+      card_binding: {
+        card_id: 'jira:demo.atlassian.invalid:10001:93001',
+        card_key: 'DEMO-931',
+        wait_generation: 'gen-931',
+      },
+    }
+    const card = {
+      ...bundle.snapshot.cards[0]!,
+      card_id: 'jira:demo.atlassian.invalid:10001:93001',
+      card_key: 'DEMO-931',
+      title: longCardTitle,
+      listener_ids: ['sub-clamp-1'],
+    }
+    const monitorStyles = readFileSync('src/eventer/eventerMonitor.css', 'utf8')
+    const { container } = render(
+      <>
+        <style>{monitorStyles}</style>
+        <StaticEventerMonitor snapshot={{ ...bundle.snapshot, listeners: [listener], cards: [card] }} />
+      </>,
+    )
+
+    const liBtn = container.querySelector('[data-node-key="listener:sub-clamp-1"]') as HTMLElement
+    const caBtn = container.querySelector(`[data-node-key="card:${card.card_id}"]`) as HTMLElement
+    const liLabelEl = liBtn.querySelector('.ev-row-label') as HTMLElement
+    const caLabelEl = caBtn.querySelector('.ev-row-label') as HTMLElement
+
+    expect(getComputedStyle(liLabelEl).webkitLineClamp).toBe('2')
+    expect(getComputedStyle(caLabelEl).webkitLineClamp).toBe('2')
+    expect(getComputedStyle(liLabelEl).overflow).toBe('hidden')
+    expect(getComputedStyle(caLabelEl).overflow).toBe('hidden')
+    expect(liBtn.getAttribute('title')).toContain(longListenerLabel)
+    expect(caBtn.getAttribute('title')).toContain(longCardTitle)
+
+    fireEvent.click(liBtn)
+    const detail = screen.getByRole('region', { name: 'Selected item details' })
+    expect(detail).toHaveTextContent(longListenerLabel)
+    expect(detail).toHaveTextContent(longCardTitle)
+  })
 })
