@@ -1371,15 +1371,15 @@ describe('Criterion 6: related_to_teaching group in blind replay', () => {
 })
 
 describe('Point 8 & 9: PR diff prioritization/budget, commit following, and run facts', () => {
-  it('reads up to 12k PR view, 40k/PR and 80k total prioritized whole-file diffs, names cut/omitted files, and keeps large prompts on stdin', async () => {
+  it('reads up to 12k PR view, shares 80k total prioritized whole-file diffs across PRs, names cut/omitted files, and keeps large prompts on stdin', async () => {
     const longView = 'PR-BODY-' + 'V'.repeat(11_500) + '-END'
     const makeDiffFile = (path: string, bodyLen: number) =>
       `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n+${'x'.repeat(bodyLen)}`
 
-    // Total diff > 40,000 chars so docs/extra.md is cut and package-lock.json (generated/lock) is left out
+    // Total diff exceeds PR1's 1/3 share (26,666 chars) so docs/extra.md is cut and package-lock.json is left out
     const pr1Diff = [
       makeDiffFile('package-lock.json', 22_000),
-      makeDiffFile('docs/guide.md', 12_000),
+      makeDiffFile('docs/guide.md', 7_000),
       makeDiffFile('docs/extra.md', 12_000),
       makeDiffFile('tsconfig.json', 3_000),
       makeDiffFile('src/core.test.ts', 4_000),
@@ -1388,7 +1388,7 @@ describe('Point 8 & 9: PR diff prioritization/budget, commit following, and run 
     ].join('\n')
 
     const pr2Diff = makeDiffFile('src/second.ts', 39_500)
-    const pr3Diff = makeDiffFile('src/third.ts', 10_000) // total cap 80,000 reached after PR1+PR2 (~79.5k), leaving ~500 for PR3
+    const pr3Diff = makeDiffFile('src/third.ts', 40_000)
 
     const opener = createReadOnlyEvidenceOpener({
       pullReader: async (_repo, prNumber) => {
@@ -2272,13 +2272,14 @@ describe('Point 10 & 11: cited workflow run ranking, attempt 1 jobs, and job log
     expect(combinedCaption).not.toContain('supersecrettoken12345')
     expect(combinedCaption).not.toContain('\u001b[')
     expect(combinedCaption).not.toContain('direct-target\tRun checks\t')
-    // Card-matched line comes before assertion/general test lines
+    // Chosen lines are printed in original file order; failed assertion + neighbours and card-matched result lines survive within 8000 chars
     const cardIdx = combinedCaption.indexOf('✓ widget e2e flow passes')
     const assertIdx = combinedCaption.indexOf('AssertionError: expected false to be true')
-    expect(cardIdx).toBeGreaterThan(-1)
-    expect(assertIdx).toBeGreaterThan(cardIdx)
+    expect(assertIdx).toBeGreaterThan(-1)
+    expect(cardIdx).toBeGreaterThan(assertIdx)
     expect(combinedCaption).toContain('context before failure')
     expect(combinedCaption).toContain('context after failure')
+    expect(combinedCaption).toMatch(/\d+ more result lines not shown/)
 
     // Unreadable job 50 recorded as unavailable
     expect(result?.unavailableSources.some(u => u.source === 'github-job-log:acme/demo#50')).toBe(true)
@@ -2305,5 +2306,248 @@ describe('Point 10 & 11: cited workflow run ranking, attempt 1 jobs, and job log
     expect(prompts[0]).toContain('attempt > 1')
     expect(prompts[0]).toContain('job_log_readback')
     expect(prompts[0]).toContain('"not shown"')
+  })
+})
+
+describe('Point 12 & 13: whole PR diff budget sharing and unheaded bullet criteria rules', () => {
+  it('lets a single PR use up to the entire 80,000-character diff budget and carries unused budget across PRs within 80,000 total', async () => {
+    const makeDiffFile = (path: string, bodyLen: number) =>
+      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n+${'d'.repeat(bodyLen)}`
+
+    const singleLargeDiff = [
+      makeDiffFile('docs/notes.md', 30_000),
+      makeDiffFile('src/first.ts', 25_000),
+      makeDiffFile('src/second.ts', 17_000),
+    ].join('\n') // ~72k > old 40k per-PR cap, <= 80k total budget
+
+    const singleOpener = createReadOnlyEvidenceOpener({
+      pullReader: async () => ({
+        viewText: 'Single large PR',
+        checksText: 'green',
+        diffText: singleLargeDiff,
+        changedFiles: ['docs/notes.md', 'src/first.ts', 'src/second.ts'],
+        mergeCommit: 'abc123',
+        mergedAt: '2026-12-20T10:00:00Z',
+      }),
+      commitRunsReader: async (_repo, sha) => ({ commitSha: sha, runs: [] }),
+    })
+
+    const singleRes = await singleOpener({
+      packet: makePacket({ card_key: 'DEMO-401', card_title: 'Large single PR change' }),
+      recentComments: [{ id: '1', created_at: '2026-12-20T10:05:00Z', body: 'https://github.com/acme/demo/pull/101' }],
+      missingCriterionIds: ['AC-01'],
+    })
+
+    const prEv = singleRes?.newEvidence.find(e => e.evidence_id === 'opened-pr-acme/demo-101') as Record<string, unknown>
+    expect(prEv.cut_diff_files).toEqual([])
+    expect(prEv.omitted_diff_files).toEqual([])
+    const diffText = (prEv.media as Array<{ kind: string; caption: string }>)
+      .filter(m => m.kind === 'pr_diff')
+      .map(m => m.caption)
+      .join('\n')
+    expect(diffText).toContain('src/first.ts')
+    expect(diffText).toContain('src/second.ts')
+    expect(diffText).toContain('docs/notes.md')
+
+    // Two PRs: 4k small PR1 leaves ~76k for large PR2 within 80k total
+    const twoPrOpener = createReadOnlyEvidenceOpener({
+      pullReader: async (_repo, num) => ({
+        viewText: `PR ${num}`,
+        checksText: 'green',
+        diffText: num === '1' ? makeDiffFile('src/small.ts', 4_000) : makeDiffFile('src/big.ts', 70_000),
+        changedFiles: [num === '1' ? 'src/small.ts' : 'src/big.ts'],
+        mergeCommit: null,
+        mergedAt: null,
+      }),
+      commitRunsReader: async (_repo, sha) => ({ commitSha: sha, runs: [] }),
+    })
+    const twoRes = await twoPrOpener({
+      packet: makePacket({ card_key: 'DEMO-402', card_title: 'Two PRs sharing budget' }),
+      recentComments: [{
+        id: '1',
+        created_at: '2026-12-20T10:05:00Z',
+        body: 'https://github.com/acme/demo/pull/1 https://github.com/acme/demo/pull/2',
+      }],
+      missingCriterionIds: ['AC-01'],
+    })
+    const pr2Ev = twoRes?.newEvidence.find(e => e.evidence_id === 'opened-pr-acme/demo-2') as Record<string, unknown>
+    expect(pr2Ev.cut_diff_files).toEqual([])
+    expect(pr2Ev.omitted_diff_files).toEqual([])
+  })
+
+  it('treats bullets without a criteria heading as free-text sentences (allowing background with reason, refusing directives/requirements, requiring direct proof for title) while keeping criteria-headed bullets listed', async () => {
+    // 1. Card with only a description and four past-fact bullets -> all 4 bullets become background context, and title still needs direct proof beyond PR alone
+    const [pastFactsEp] = reconstructReviewEpisodes({
+      outcome: 'available',
+      card: {
+        id: 'jira:demo:1:403',
+        key: 'DEMO-403',
+        name: 'Restore API upload sign-in flow',
+        description: [
+          'The upload job stopped working last week:',
+          '- its sign-in had expired',
+          '- since 2 December the API returns 403',
+          '- the batch ran on the staging node',
+          '- another team noticed the alert on Friday',
+        ].join('\n'),
+      },
+    }, { includeOpenEpisode: true })
+
+    const pastCriteria = extractCardCriteria(pastFactsEp!) as Array<{ outcome: { expect: string }; source_kind?: string }>
+    expect(pastCriteria[0]?.source_kind).toBe('title')
+    expect(pastCriteria.slice(1).every(c => c.source_kind === 'free_text')).toBe(true)
+    expect(pastCriteria.map(c => c.outcome.expect)).toEqual([
+      'Restore API upload sign-in flow',
+      'The upload job stopped working last week:',
+      'its sign-in had expired',
+      'since 2 December the API returns 403',
+      'the batch ran on the staging node',
+      'another team noticed the alert on Friday',
+    ])
+
+    const pastPacket = buildPacketFromEpisode(pastFactsEp!)
+    pastPacket.evidence = [{
+      evidence_id: 'opened-pr-403',
+      criterion_ids: pastPacket.plan.map(c => c.criterion_id),
+      source: { kind: 'pr_readback', id: 'acme/demo#403', url: 'https://github.com/acme/demo/pull/403' },
+      captured_at: pastPacket.assembled_at,
+      environment: 'github-read-only',
+      role: 'inspector-gh-axi',
+      build_revision: pastPacket.build.revision,
+      reported_by: 'inspector:gh-axi',
+      access: { status: 'available', reason: null },
+      media: [{ kind: 'pr_diff', url: 'https://github.com/acme/demo/pull/403', caption: '+refreshToken()' }],
+      opened_scope: 'pr_full_readback',
+    }]
+
+    const pastVerdict = await reviewSinglePacket(
+      { packet: pastPacket },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: pastPacket.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            hypothesis: 'Fails',
+            check_attempted: 'Opened PR',
+            result: 'confirmed_true',
+            evidence_ids: ['opened-pr-403'],
+            note: 'Checked',
+          })),
+          findings: pastPacket.plan.map((c, idx) => (idx === 0
+            ? { criterion_id: c.criterion_id, state: 'pass', basis: 'independent', evidence_ids: ['opened-pr-403'], opened_proof: 'PR merged', needs_browser: false, worker_disclosed_gap: false, waiver_source: null, follow_up_card: null, follow_up_status: null, note: 'PR looks right' }
+            : { criterion_id: c.criterion_id, state: 'context', basis: 'reported', evidence_ids: [], opened_proof: null, needs_browser: false, worker_disclosed_gap: false, waiver_source: null, follow_up_card: null, follow_up_status: null, note: 'Reports past fact before fix' })),
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+          short_reason: 'Accepted',
+        }),
+      },
+    )
+
+    expect(pastVerdict.findings[0]?.state).toBe('unknown') // title cannot pass on PR alone when all other bullets are context
+    expect(pastVerdict.findings.slice(1).every(f => f.state === 'context')).toBe(true)
+    expect(pastVerdict.recommendation.action).not.toBe('accept')
+
+    // 2. Unheaded bullets with Fix:/Change:, imperatives, requirement words, or missing context reason are refused
+    const [directiveEp] = reconstructReviewEpisodes({
+      outcome: 'available',
+      card: {
+        id: 'jira:demo:1:403b',
+        key: 'DEMO-403B',
+        name: 'Refresh upload token cleanly',
+        description: [
+          '- Fix: refresh token automatically',
+          '- Change: rotate session header',
+          '- Add backoff on 403',
+          '- Should retry once after refresh',
+        ].join('\n'),
+      },
+    }, { includeOpenEpisode: true })
+    const directivePacket = buildPacketFromEpisode(directiveEp!)
+    const directiveVerdict = await reviewSinglePacket(
+      { packet: directivePacket },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: directivePacket.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            hypothesis: 'Fails',
+            check_attempted: 'Check',
+            result: 'missing_proof',
+            evidence_ids: [],
+            note: 'Checked',
+          })),
+          findings: directivePacket.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            state: 'context',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            note: 'Attempted background classification',
+          })),
+        }),
+      },
+    )
+    expect(directiveVerdict.findings.every(f => f.state === 'unknown')).toBe(true)
+
+    // 3. Bullets under recognized action/criteria headings stay listed (so context is refused)
+    for (const heading of ['Acceptance:', 'Criteria:', 'Done when:', 'Requirements:', 'Expected:', 'To do:', 'Fix:', 'Scope:']) {
+      const [ep] = reconstructReviewEpisodes({
+        outcome: 'available',
+        card: {
+          id: `jira:demo:1:${heading}`,
+          key: 'DEMO-404',
+          name: 'Headed criteria check',
+          description: `${heading}\n- Return HTTP 200 after refresh`,
+        },
+      }, { includeOpenEpisode: true })
+      const criteria = extractCardCriteria(ep!) as Array<{ outcome: { expect: string }; source_kind?: string }>
+      expect(criteria).toHaveLength(1)
+      expect(criteria[0]?.source_kind).toBe('listed')
+      expect(criteria[0]?.outcome.expect).toBe('Return HTTP 200 after refresh')
+    }
+  })
+
+  it('ignores >5%-frequency build spam, recognizes unnumbered result lines, keeps totals, preserves file order, and states omitted result count', () => {
+    const compileSpam = Array.from({ length: 160 }, (_, i) =>
+      `job\tbuild\t2026-12-20T12:00:00Z Compiling AlphaCore file_${i}.ts (` + 'p'.repeat(60) + ')',
+    )
+    const manyPassing = Array.from({ length: 110 }, (_, i) =>
+      `job\ttest\t2026-12-20T12:01:00Z ✓ unrelated module spec ${i} ` + 'x'.repeat(50),
+    )
+    const rawLog = [
+      ...compileSpam,
+      'job\ttest\t2026-12-20T12:02:00Z collector sync detail with two words',
+      'job\ttest\t2026-12-20T12:02:01Z PASS src/delta.test.ts',
+      'job\ttest\t2026-12-20T12:02:02Z collector checks passed',
+      'job\ttest\t2026-12-20T12:02:03Z build succeeded',
+      ...manyPassing,
+      'job\ttest\t2026-12-20T12:03:00Z Tests 162 passed',
+    ].join('\n')
+
+    const excerpt = selectJobLogExcerpt(rawLog, {
+      jobId: '777',
+      jobName: 'ci-build',
+      runId: '501',
+      attempt: 1,
+      commit: 'deadbeef0002',
+      cardTokens: new Set(['alpha', 'collector', 'sync']),
+    })
+
+    expect(excerpt.length).toBeLessThanOrEqual(8000)
+    // "alpha" occurred in >5% of lines so compile spam was excluded
+    expect(excerpt).not.toContain('Compiling AlphaCore')
+    // Recognizes unnumbered result lines and keeps totals even when many individual passing specs are omitted
+    expect(excerpt).toContain('PASS src/delta.test.ts')
+    expect(excerpt).toContain('collector checks passed')
+    expect(excerpt).toContain('build succeeded')
+    expect(excerpt).toContain('Tests 162 passed')
+    expect(excerpt).toMatch(/\d+ more result lines not shown/)
+    // Prints chosen lines in original file order (early detail -> PASS -> collector checks passed -> Tests 162 passed)
+    expect(excerpt.indexOf('PASS src/delta.test.ts')).toBeLessThan(excerpt.indexOf('collector checks passed'))
+    expect(excerpt.indexOf('collector checks passed')).toBeLessThan(excerpt.indexOf('Tests 162 passed'))
   })
 })

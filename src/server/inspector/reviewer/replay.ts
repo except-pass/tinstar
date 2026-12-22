@@ -17,12 +17,13 @@ const MIN_ACCURACY_SAMPLE_SIZE = 20
 export const FREE_TEXT_SENTENCE_CAP = 40
 
 const BACKGROUND_HEADING_RE =
-  /^(?:#+\s+)?(?:Background|Context|Problem|Symptom|Where(?:\s+found)?|History|References|Related(?:\s+cards?)?|Notes?|Parent card|Source conversation|Observed|Environment|Current behavior|Existing behavior)\s*(?::|$)/i
+  /^(?:#+\s+|\*{1,2})?(?:Background|Context|Problem|Symptom|Where(?:\s+found)?|History|References|Related(?:\s+cards?)?|Notes?|Parent card|Source conversation|Observed|Environment|Current behavior|Existing behavior)\s*:?\*{0,2}$/i
+
+const CRITERIA_LIST_HEADING_RE =
+  /^(?:#+\s+|\*{1,2})?(?:Acceptance(?:\s+criteria)?|Criteria|Done\s+when|Requirements?|Expected(?:\s+(?:behavior|result|output|outcome))?|To\s*do|Fix|Scope(?:\s*\/\s*Instructions)?|Do|Review\s+evidence)\s*:?\*{0,2}$/i
 
 const ACTION_HEADING_RE =
-  /^(?:#+\s+)?(?:Constraints|Scope\s*\/\s*Instructions|Goal|Objective|Do|Done when|Acceptance criteria|Review evidence)\s*(?::|$)/i
-
-const EXPLICIT_LIST_START_RE = /^(?:\d+[.)]\s+|[-*•]\s+|D\d+\s*[:.-]\s+)/
+  /^(?:#+\s+|\*{1,2})?(?:Constraints|Goal|Objective)\s*:?\*{0,2}$/i
 
 function extractSectionLines(text: string, headingRe: RegExp): string[] {
   const lines = text.split(/\r?\n/)
@@ -35,10 +36,41 @@ function extractSectionLines(text: string, headingRe: RegExp): string[] {
       continue
     }
     if (!line) continue
-    if (/^#+\s+/.test(line) || BACKGROUND_HEADING_RE.test(line) || ACTION_HEADING_RE.test(line)) break
+    if (/^#+\s+/.test(line) || BACKGROUND_HEADING_RE.test(line) || ACTION_HEADING_RE.test(line) || CRITERIA_LIST_HEADING_RE.test(line)) break
     collected.push(line)
   }
   return collected
+}
+
+function extractCriteriaSectionItems(text: string, headingRe: RegExp): string[] {
+  const lines = text.split(/\r?\n/)
+  const items: string[] = []
+  let buffer: string[] = []
+  let inSection = false
+  const flush = () => {
+    if (buffer.length > 0) {
+      items.push(...splitListOrClauses(buffer))
+      buffer = []
+    }
+  }
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (headingRe.test(line)) {
+      flush()
+      inSection = true
+      continue
+    }
+    if (!inSection) continue
+    if (!line) continue
+    if (/^#+\s+/.test(line) || BACKGROUND_HEADING_RE.test(line) || ACTION_HEADING_RE.test(line)) {
+      flush()
+      inSection = false
+      continue
+    }
+    buffer.push(line)
+  }
+  flush()
+  return items
 }
 
 function splitListOrClauses(lines: string[]): string[] {
@@ -60,7 +92,7 @@ function splitListOrClauses(lines: string[]): string[] {
 function splitFreeTextSentences(text: string): string[] {
   const sentences: string[] = []
   for (const rawLine of text.split(/\r?\n+/)) {
-    const line = rawLine.trim()
+    const line = rawLine.trim().replace(/^(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()
     if (!line) continue
     for (const part of line.split(/(?<=[.!?])\s+/)) {
       const clean = part.trim()
@@ -107,39 +139,26 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
     }
   }
 
-  // 2. Description sections (`Done when:`, `Acceptance criteria:`, `Review evidence:`, `Do:`, explicit lists)
+  // 2. Description sections with a criteria/action heading count as listed; unheaded bullets become free-text sentences
   const desc = asOfInput.description.trim()
   if (tagged.length === 0 && desc && !/^Read the verified implementation contract/i.test(desc)) {
-    const doneWhen = extractSectionLines(desc, /^(?:#+\s+)?(?:Done when|Acceptance criteria|Review evidence)\s*:?$/i)
-    for (const text of splitListOrClauses(doneWhen)) {
-      tagged.push({ text, sourceKind: 'listed' })
-    }
-    const doItems = extractSectionLines(desc, /^(?:#+\s+)?(?:Do|Scope\s*\/\s*Instructions)\s*:?$/i)
-    for (const text of splitListOrClauses(doItems)) {
+    for (const text of extractCriteriaSectionItems(desc, CRITERIA_LIST_HEADING_RE)) {
       tagged.push({ text, sourceKind: 'listed' })
     }
     if (tagged.length === 0) {
-      const rawLines = desc.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
-      const hasExplicitList = rawLines.some(line => EXPLICIT_LIST_START_RE.test(line))
-      if (hasExplicitList) {
-        for (const text of splitListOrClauses(rawLines)) {
-          tagged.push({ text, sourceKind: 'listed' })
-        }
-      } else {
-        // Free text only: always add the card title first, then every sentence up to FREE_TEXT_SENTENCE_CAP.
-        const sentences = splitFreeTextSentences(desc)
-        const overflow = sentences.length > FREE_TEXT_SENTENCE_CAP
-          ? { total: sentences.length, cap: FREE_TEXT_SENTENCE_CAP }
-          : undefined
-        tagged.push({
-          text: asOfInput.cardTitle,
-          sourceKind: 'title',
-          ...(overflow ? { freeTextOverflow: overflow } : {}),
-        })
-        for (const sentence of sentences.slice(0, FREE_TEXT_SENTENCE_CAP)) {
-          if (sentence.toLowerCase() === asOfInput.cardTitle.trim().toLowerCase()) continue
-          tagged.push({ text: sentence, sourceKind: 'free_text' })
-        }
+      // Free text (including bullets without a criteria heading): always add card title first, then every sentence up to FREE_TEXT_SENTENCE_CAP.
+      const sentences = splitFreeTextSentences(desc)
+      const overflow = sentences.length > FREE_TEXT_SENTENCE_CAP
+        ? { total: sentences.length, cap: FREE_TEXT_SENTENCE_CAP }
+        : undefined
+      tagged.push({
+        text: asOfInput.cardTitle,
+        sourceKind: 'title',
+        ...(overflow ? { freeTextOverflow: overflow } : {}),
+      })
+      for (const sentence of sentences.slice(0, FREE_TEXT_SENTENCE_CAP)) {
+        if (sentence.toLowerCase() === asOfInput.cardTitle.trim().toLowerCase()) continue
+        tagged.push({ text: sentence, sourceKind: 'free_text' })
       }
     }
   }

@@ -581,9 +581,11 @@ export function maskLogSecrets(text: string): string {
 
 const ANSI_ESCAPE_RE = /[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><~]/g
 const TEST_RESULT_LINE_RE =
-  /[✔✓✗✖]|^\s*(?:ok|not ok)\b|\b(?:\d+\s+(?:passed|passing|failed|failing|skipped|pending|todo|tests?|assertions?)|(?:Tests?|Test Files?|Specs?|Assertions?)\s+\d+\s+(?:passed|failed)|PASS\b|FAIL\b|ELIFECYCLE\b)/i
+  /[✔✓✗✖]|^\s*(?:ok|not ok)\b|\b(?:\d+\s+(?:passed|passing|failed|failing|skipped|pending|todo|tests?|assertions?)|(?:Tests?|Test Files?|Specs?|Assertions?)\s+\d+\s+(?:passed|failed)|(?:checks?|tests?|specs?|suites?|jobs?)\s+(?:passed|failed)|All\b.{0,80}\b(?:passed|passing)|build\s+(?:succeeded|failed)|(?:PASS|FAIL)\s+\S+|ELIFECYCLE\b)|^\s*(?:PASS|FAIL)\b/i
+const TEST_TOTAL_LINE_RE =
+  /\b(?:(?:Test Files?|Tests?|Specs?|Assertions?|Snapshots?)\s+\d+\s+(?:passed|failed|skipped)|(?:\d+\s+(?:passed|passing|failed|failing|skipped)(?:\s*\(\d+\))?)|All\b.{0,80}\b(?:passed|passing)|build\s+(?:succeeded|failed)|Totals?:)\b/i
 const FAILED_ASSERTION_LINE_RE =
-  /\b(?:AssertionError|Assertion failed|Expected:|Received:|FAIL\b|not ok\b|Exception:|Traceback)|[✗✖]/i
+  /\b(?:AssertionError|Assertion failed|Expected:|Received:|FAIL\b|not ok\b|Exception:|Traceback|build failed)\b|[✗✖]|\b(?:checks?|tests?|specs?|suites?|jobs?)\s+failed\b/i
 
 export function selectJobLogExcerpt(
   rawLog: string,
@@ -612,48 +614,98 @@ export function selectJobLogExcerpt(
     .filter(line => line.trim().length > 0)
 
   const totalLines = cleanedLines.length
-  const cardMatchedIndices: number[] = []
-  const cardMatchedSet = new Set<number>()
-  const otherSelectedSet = new Set<number>()
+  const lowerLines = cleanedLines.map(line => line.toLowerCase())
 
-  for (let i = 0; i < cleanedLines.length; i++) {
-    const lower = cleanedLines[i]!.toLowerCase()
-    const sharesCardWord = [...meta.cardTokens].some(tok => lower.includes(tok))
-    if (sharesCardWord) {
-      cardMatchedIndices.push(i)
-      cardMatchedSet.add(i)
+  // Exclude overly frequent tokens (> 5% of log lines) so noisy build output does not crowd out proof.
+  const tokenLineCounts = new Map<string, number>()
+  for (const tok of meta.cardTokens) {
+    let count = 0
+    for (const lower of lowerLines) {
+      if (lower.includes(tok)) count++
     }
-    if (TEST_RESULT_LINE_RE.test(cleanedLines[i]!)) {
-      otherSelectedSet.add(i)
+    if (count > 0) tokenLineCounts.set(tok, count)
+  }
+  const activeTokens = [...meta.cardTokens].filter(tok => {
+    const count = tokenLineCounts.get(tok) ?? 0
+    return count > 0 && !(count > 2 && totalLines > 0 && count / totalLines > 0.05)
+  })
+
+  const matchCounts = lowerLines.map(lower => {
+    let distinct = 0
+    for (const tok of activeTokens) {
+      if (lower.includes(tok)) distinct++
     }
+    return distinct
+  })
+
+  const isResultLine = cleanedLines.map(line => TEST_RESULT_LINE_RE.test(line))
+  const isTotalLine = cleanedLines.map(line => TEST_TOTAL_LINE_RE.test(line))
+  const resultIndices: number[] = []
+  const failedNeighborSet = new Set<number>()
+
+  for (let i = 0; i < totalLines; i++) {
+    if (isResultLine[i]) resultIndices.push(i)
     if (FAILED_ASSERTION_LINE_RE.test(cleanedLines[i]!)) {
-      for (let ctx = Math.max(0, i - 2); ctx <= Math.min(cleanedLines.length - 1, i + 2); ctx++) {
-        otherSelectedSet.add(ctx)
+      for (let ctx = Math.max(0, i - 2); ctx <= Math.min(totalLines - 1, i + 2); ctx++) {
+        failedNeighborSet.add(ctx)
       }
     }
   }
 
-  const orderedIndices = [
-    ...cardMatchedIndices,
-    ...[...otherSelectedSet].filter(i => !cardMatchedSet.has(i)).sort((a, b) => a - b),
-  ]
+  // Order of selection:
+  // 1. Failed tests and assertions with their +/- 2 neighbours
+  // 2. Result lines sharing >= 1 active card word (more distinct words first)
+  // 3. Other result lines (totals kept first, then remaining results in line order)
+  // 4. Other lines sharing >= 1 active card word (more distinct words first)
+  const tier1 = [...failedNeighborSet].sort((a, b) => a - b)
+  const pickedFrom = new Set<number>(tier1)
+
+  const tier2 = resultIndices
+    .filter(i => !pickedFrom.has(i) && matchCounts[i]! > 0)
+    .sort((a, b) => matchCounts[b]! - matchCounts[a]! || a - b)
+  for (const i of tier2) pickedFrom.add(i)
+
+  const tier3Totals = resultIndices.filter(i => !pickedFrom.has(i) && isTotalLine[i])
+  for (const i of tier3Totals) pickedFrom.add(i)
+
+  const tier3Rest = resultIndices.filter(i => !pickedFrom.has(i))
+  for (const i of tier3Rest) pickedFrom.add(i)
+
+  const tier4: number[] = []
+  for (let i = 0; i < totalLines; i++) {
+    if (!pickedFrom.has(i) && matchCounts[i]! > 0) tier4.push(i)
+  }
+  tier4.sort((a, b) => matchCounts[b]! - matchCounts[a]! || a - b)
+
+  const prioritizedIndices = [...tier1, ...tier2, ...tier3Totals, ...tier3Rest, ...tier4]
 
   const headerPrefix = (n: number) =>
     `selected lines, ${n} of ${totalLines} | job=${meta.jobName} (${meta.jobId}) | run=${meta.runId} | attempt=${meta.attempt} | commit=${meta.commit ?? 'unknown'}`
   const headerOverhead = headerPrefix(totalLines).length + 1
-  const bodyBudget = Math.max(0, MAX_JOB_LOG_CHARS - headerOverhead)
+  const omittedNoticeReserve = resultIndices.length > 0 ? `\n${resultIndices.length} more result lines not shown`.length : 0
+  const bodyBudget = Math.max(0, MAX_JOB_LOG_CHARS - headerOverhead - omittedNoticeReserve)
 
-  const pickedLines: string[] = []
+  const chosenIndices: number[] = []
   let usedChars = 0
-  for (const idx of orderedIndices) {
+  for (const idx of prioritizedIndices) {
     const line = cleanedLines[idx]!
-    const cost = (pickedLines.length > 0 ? 1 : 0) + line.length
+    const cost = (chosenIndices.length > 0 ? 1 : 0) + line.length
     if (usedChars + cost > bodyBudget) break
-    pickedLines.push(line)
+    chosenIndices.push(idx)
     usedChars += cost
   }
 
-  return [headerPrefix(pickedLines.length), ...pickedLines].join('\n')
+  // Always print chosen lines in their original file order.
+  chosenIndices.sort((a, b) => a - b)
+  const chosenSet = new Set(chosenIndices)
+  const omittedResultCount = resultIndices.filter(i => !chosenSet.has(i)).length
+  const parts = [
+    headerPrefix(chosenIndices.length),
+    ...chosenIndices.map(i => cleanedLines[i]!),
+    ...(omittedResultCount > 0 ? [`${omittedResultCount} more result lines not shown`] : []),
+  ]
+
+  return parts.join('\n')
 }
 
 export const defaultCommitRunsReader: CommitRunsReader = async (repo, commitRef) => {
@@ -1205,17 +1257,19 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       ...packet.findings.map(f => f.note),
     ].join('\n')
 
+    const selectedPrs = prs.slice(0, MAX_PRS_PER_CARD)
     let remainingTotalDiffBudget = MAX_TOTAL_DIFF_CHARS
     const openedPrMeta: Array<{ repo: string; mergeCommit: string | null; mergedAt: string | null }> = []
 
-    for (const pr of prs.slice(0, MAX_PRS_PER_CARD)) {
+    for (let prIdx = 0; prIdx < selectedPrs.length; prIdx++) {
+      const pr = selectedPrs[prIdx]!
       try {
         const readback = await pullReader(pr.repo, pr.number)
         const mergeCommit = readback.mergeCommit ?? null
         const mergedAt = readback.mergedAt ?? null
         openedPrMeta.push({ repo: pr.repo, mergeCommit, mergedAt })
 
-        const prBudget = Math.min(MAX_PR_DIFF_CHARS, remainingTotalDiffBudget)
+        const prBudget = Math.floor(remainingTotalDiffBudget / (selectedPrs.length - prIdx))
         const diffSelection = readback.diffText
           ? selectPrioritizedDiff(readback.diffText, prBudget, namedFileCorpus)
           : { diff: '', includedWholeFiles: [], cutFiles: [], omittedFiles: [] }
