@@ -119,20 +119,21 @@ A waiver or substitute can settle a criterion through an exact recorded owner
 decision reference only if no required proof, worker-disclosed defect or
 untested part, or required browser check remains outstanding.
 
-When the worker states that a part was not tested (or moved work to another
-card that is still open), the finding stays `unknown` with `reported` basis
-rather than `fail`. If untested parts are all that remain unproven, the
-reviewer proposes `Hold / Needs Owner` (`Not tested: ... Test it first, or
-accept without it?`); if other proof is also missing, it proposes
-`Gather Evidence` and names the untested parts; named defects still propose
+When the worker states that a part was not tested, the finding stays
+`unknown` with `reported` basis. If only untested parts remain unproven, the
+reviewer proposes `Hold / Needs Owner` (`Should <what> be tested first, or do
+you accept without it?`). If other proof is also missing, it proposes
+`Gather Evidence` and names the untested parts. Named defects still lead to
 `Reject Review`.
 
 Quotes of an owner answer recorded through someone else are never treated as
 owner authority and are masked for secrets and checked for injected
 instructions. When a card is not independently proven and carries such a
 quote, the reviewer holds and asks the owner to confirm the masked quote with
-its date and recorder. Holds whose only open question is for the worker
-become `Gather Evidence`, while code-enforced holds (owner-reserved steps,
+its date and recorder using `Is it right that you answered on <date>: <quote>
+(recorded by <name>)?`. Long quotes and part names are shortened with an
+ellipsis, with the full text kept in the notes. Holds whose only open
+question is for the worker become `Gather Evidence`, while code-enforced holds (owner-reserved steps,
 owner holds, conflicting comments, unconfirmed waivers, and injected
 instructions) stay holds. Each proposal keeps at most one plain-sentence
 question of at most 25 words without criterion or comment numbers, preserving

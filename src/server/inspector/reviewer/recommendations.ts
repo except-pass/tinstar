@@ -26,7 +26,7 @@ export function stripTechnicalIdsFromQuestion(text: string, criterionIds: readon
     const trimmed = id.trim()
     if (!trimmed) continue
     const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    cleaned = cleaned.replace(new RegExp(`(?:\\b(?:for|on|in|to|of)\\s+)?\\(?${escaped}\\)?(?:\\s*[:\\-])?`, 'gi'), ' ')
+    cleaned = cleaned.replace(new RegExp(`(?:\\b(?:for|on|in|to|of)\\s+)?\\(?(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])\\)?(?:\\s*[:\\-])?`, 'giu'), ' ')
   }
   cleaned = cleaned
     .replace(/(?:\b(?:for|on|in|to|of)\s+)?\(?\b(?:AC|OMITTED)-\d+\b\)?(?:\s*[:\-])?/gi, ' ')
@@ -61,10 +61,15 @@ export function shortenWordsWithoutCutting(
     kept.push(word)
   }
   if (kept.length === 0) {
-    return normalized.slice(0, maxChars)
+    return ellipsis.length <= maxChars ? ellipsis : ''
   }
   const joined = kept.join(' ').replace(/[,;:\-]+$/, '')
-  return `${joined || kept.join(' ')}${ellipsis}`.slice(0, maxChars)
+  return `${joined || kept.join(' ')}${ellipsis}`
+}
+
+export function questionFragment(text: string, maxWords: number, maxChars = 300): string {
+  const plain = text.replace(/[!?]+|\.+(?=\s|$)/g, ' ').trim()
+  return shortenWordsWithoutCutting(plain, maxChars, maxWords, '…')
 }
 
 /**
@@ -81,18 +86,15 @@ export function formatPlainQuestion(
   if (!normalized) return null
 
   const stripped = stripTechnicalIdsFromQuestion(normalized, options.criterionIds)
-  const source = stripped || normalized
-  const sentences = source
-    .split(/(?<=[.!?])\s+/)
+  if (!stripped) return null
+  const sentences = stripped
+    .split(/(?<=[.!])\s+|(?<=\?)\s*/)
     .map(s => s.trim())
     .filter(Boolean)
-  const firstQuestion = sentences.find(s => s.endsWith('?')) ?? sentences[0] ?? source
-  const words = firstQuestion.split(/\s+/).filter(Boolean)
-  if (words.length <= maxWords) {
-    return firstQuestion.slice(0, maxChars)
-  }
-  const endsWithQuestion = firstQuestion.endsWith('?')
-  return shortenWordsWithoutCutting(firstQuestion, maxChars, maxWords, endsWithQuestion ? '...?' : '...')
+  const firstQuestion = sentences.find(s => s.endsWith('?')) ?? sentences[0] ?? stripped
+  const suffix = firstQuestion.endsWith('?') ? '...?' : '...'
+  const result = shortenWordsWithoutCutting(firstQuestion, maxChars, maxWords, suffix)
+  return result && result !== suffix ? result : null
 }
 
 export function formatRelevantEvidence({ label, url }: ProofLink): string {
@@ -189,12 +191,14 @@ export function applyConflictingComments(
   const reasonText = wasPositive
     ? `Cancelled positive proposal due to comment ${first.comment_id}: ${first.summary}`
     : `Hold due to later comment ${first.comment_id}: ${first.summary}`
+  const summary = stripTechnicalIdsFromQuestion(first.summary, verdict.findings.map(f => f.criterion_id))
   const question = formatPlainQuestion(
-    `Does the later comment (${first.summary}) require a hold or return?`,
+    `Does the later comment (${questionFragment(summary, 16)}) require a hold or return?`,
   ) ?? 'Does the later comment require a hold or return?'
 
   return {
     ...verdict,
+    open_question: question,
     recommendation: {
       action: 'needs_owner',
       destination: null,

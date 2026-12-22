@@ -161,6 +161,63 @@ function makeDraft(overrides: Partial<ModelVerdictDraftInput> = {}): ModelVerdic
 
 const passModel: HeadlessModelInvoker = async () => makeDraft()
 
+describe('disclosure precedence', () => {
+  it.each(['context', 'waived', 'substitute'] as const)('prevents %s from overriding disclosures', async state => {
+    const packet = makeBasePacket()
+    const criterion = packet.plan[0]!
+    packet.plan.push(Object.assign({}, criterion, {
+      criterion_id: 'AC-02', source_kind: 'free_text',
+      outcome: { ...criterion.outcome, expect: 'Mobile layout uses the cached grid.' },
+    }))
+    for (const disclosed of ['untested', 'defect'] as const) {
+      const draft = makeDraft()
+      draft.findings.push({
+        ...draft.findings[0]!, criterion_id: 'AC-02', state, disclosed, evidence_ids: [],
+        opened_proof: null, note: 'Mobile layout', needs_browser: disclosed === 'untested',
+        remaining_gap: 'Mobile layout? Desktop! Check again.',
+      })
+      const verdict = await reviewSinglePacket({ packet }, { invokeModel: async () => draft })
+      expect(verdict.recommendation.eligible).toBe(false)
+      expect(verdict.findings[1]?.basis).toBe('reported')
+      if (disclosed === 'untested') {
+        expect(verdict.proposed_verb).toBe('Hold / Needs Owner')
+        expect(verdict.findings[1]?.state).toBe('unknown')
+        expect(verdict.findings[1]?.note).toContain('no browser allowed')
+        expect(verdict.unavailable_sources).toContainEqual(expect.objectContaining({ source: 'browser' }))
+        expect(verdict.findings[1]?.note).toContain('Mobile layout? Desktop! Check again.')
+        expect(verdict.open_question).toBe('Should Mobile layout be tested first, or do you accept without it?')
+      } else {
+        expect(verdict.findings[1]?.state).toBe('fail')
+        expect(verdict.proposed_verb).toBe('Reject Review')
+      }
+    }
+  })
+
+  it('recognizes untested notes when the draft omits the finding or disclosure', async () => {
+    const packet = makeBasePacket()
+    packet.findings[0]!.note = 'Mobile layout was not tested'
+    const finding = makeDraft().findings[0]!
+    delete finding.disclosed
+    finding.note = 'Did not test on Safari'
+    for (const findings of [[], [finding]]) {
+      const verdict = await reviewSinglePacket({ packet }, { invokeModel: async () => makeDraft({ findings }) })
+      expect(verdict.proposed_verb).toBe('Hold / Needs Owner')
+      expect(verdict.findings[0]).toMatchObject({ state: 'unknown', basis: 'reported' })
+    }
+  })
+
+  it('preserves an independent failure without a disclosure field', async () => {
+    const draft = makeDraft()
+    const finding = draft.findings[0]!
+    delete finding.disclosed
+    finding.state = 'fail'
+    finding.note = 'Two jobs were created'
+    const verdict = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+    expect(verdict.findings[0]).toMatchObject({ state: 'fail', basis: 'independent' })
+    expect(verdict.proposed_verb).toBe('Reject Review')
+  })
+})
+
 describe('structural no-write guarantee and security guards', () => {
   it('inspects tool list and credentials to prove no card-write tool or credential exists in reviewer sandbox', () => {
     const cleanEnv = buildSanitizedReviewerEnv({
@@ -1257,7 +1314,7 @@ describe('review context isolation', () => {
     const held = await review()
     expect(held.recommendation.eligible).toBe(false)
     expect(held.omitted_criteria_caught).toEqual([long.slice(0, 500)])
-    expect(held.open_question).toHaveLength(1000)
+    expect(held.open_question).toBeNull()
     expect(held.exception_record.proposed_next_action).toHaveLength(1000)
     expect(held.falsifying_tests[0]?.note).toHaveLength(2000)
     expect(held.falsifying_tests[0]?.hypothesis).toHaveLength(2000)
