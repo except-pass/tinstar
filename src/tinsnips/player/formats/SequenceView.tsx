@@ -1,5 +1,6 @@
 import React from 'react'
 import type { SequenceBlock } from '../../presentation'
+import { activeSequenceStep } from '../access'
 
 interface SequenceViewProps {
   block: SequenceBlock
@@ -14,15 +15,7 @@ export const SequenceView: React.FC<SequenceViewProps> = ({
   onSeek,
   onOpenOriginal,
 }) => {
-  const activeStepId = (() => {
-    let chosen: string | null = null
-    for (const step of block.steps) {
-      if (step.timestamp_s !== null && step.timestamp_s <= currentTime) {
-        chosen = step.step_id
-      }
-    }
-    return chosen ?? block.steps[0]?.step_id ?? null
-  })()
+  const activeStep = activeSequenceStep(block, currentTime)
 
   return (
     <div
@@ -46,10 +39,11 @@ export const SequenceView: React.FC<SequenceViewProps> = ({
 
       <ol className="space-y-1.5">
         {block.steps.map((step) => {
-          const isActive = step.step_id === activeStepId
+          const isActive = step === activeStep
           return (
             <li
               key={step.step_id}
+              aria-current={isActive ? 'step' : undefined}
               className={`rounded-lg border p-2 transition-colors ${
                 step.decisive
                   ? 'border-amber-400/60 bg-amber-400/10'

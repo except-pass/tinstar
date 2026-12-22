@@ -331,6 +331,17 @@ describe('Chapter production boundaries', () => {
     expect(denied.record.access_rule.allowed).toBe(false)
   })
 
+  it('leaves the full recording jump unset without a decisive moment', async () => {
+    const input = demoInput()
+    const chapter = input.directions.chapters[0]!
+    chapter.original_time_range = null
+    delete chapter.decisive_moment_s
+    const { record } = await produceClip(input)
+    expect(record.chapters[0]?.chapter.blocks[0]).toMatchObject({
+      format: 'demonstration', original_time_range: null, jump_to_original_s: null,
+    })
+  })
+
   it('cuts local-only media without a range and respects null and undefined overrides', async () => {
     const input = demoInput()
     input.sources[0]!.public_or_private_url = null

@@ -1,4 +1,4 @@
-import type { PresentationBlock } from '../presentation'
+import type { PresentationBlock, SequenceBlock, SequenceStep } from '../presentation'
 import type {
   ChapterFallbackNotice,
   PlaybackAccessChecker,
@@ -104,6 +104,29 @@ export function checkChapterAccessSyncOrPending(
   return { syncResult: result, promise: null }
 }
 
+export function activeSequenceStep(block: SequenceBlock, time: number): SequenceStep | undefined {
+  let active: SequenceStep | undefined
+  for (const step of block.steps) {
+    const stamp = step.timestamp_s
+    if (stamp !== null && stamp <= time && stamp >= (active?.timestamp_s ?? 0)) {
+      active = step
+    }
+  }
+  return active ?? block.steps.find((step) => step.decisive && step.timestamp_s !== null) ??
+    block.steps.find((step) => step.timestamp_s !== null) ?? block.steps[0]
+}
+
+export function blockSourceTimeS(block: PresentationBlock, localTimeS: number): number {
+  const time = Math.max(0, localTimeS)
+  if (block.original_time_range) {
+    const { start_s, end_s } = block.original_time_range
+    return Math.min(end_s, start_s + time)
+  }
+  if (block.format === 'demonstration' && time === 0) return block.jump_to_original_s ?? time
+  if (block.format === 'sequence') return activeSequenceStep(block, time)?.timestamp_s ?? time
+  return time
+}
+
 /**
  * Maps a chapter-relative playback time back to the exact original source timestamp.
  */
@@ -113,30 +136,7 @@ export function resolveSourceTimeS(
   block?: PresentationBlock,
 ): number {
   const targetBlock = block ?? primaryBlock(chapter)
-  const clampedLocal = Math.max(0, localTimeS)
-  if (!targetBlock) return clampedLocal
-
-  if (targetBlock.original_time_range) {
-    const { start_s, end_s } = targetBlock.original_time_range
-    const mapped = start_s + clampedLocal
-    return end_s > start_s ? Math.min(end_s, mapped) : start_s
-  }
-
-  if (targetBlock.format === 'demonstration' && targetBlock.jump_to_original_s !== null) {
-    return targetBlock.jump_to_original_s
-  }
-
-  if (targetBlock.format === 'sequence') {
-    const active =
-      targetBlock.steps.find(
-        (s) => s.timestamp_s !== null && s.timestamp_s >= clampedLocal,
-      ) ?? targetBlock.steps.find((s) => s.decisive && s.timestamp_s !== null)
-    if (active && active.timestamp_s !== null) {
-      return active.timestamp_s
-    }
-  }
-
-  return clampedLocal
+  return targetBlock ? blockSourceTimeS(targetBlock, localTimeS) : Math.max(0, localTimeS)
 }
 
 export function resolveBlockSourceUrl(

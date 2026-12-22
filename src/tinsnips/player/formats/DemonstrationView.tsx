@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { isTimeInSilentStretch, type DemonstrationBlock } from '../../presentation'
+import { blockSourceTimeS } from '../access'
 
 interface DemonstrationViewProps {
   block: DemonstrationBlock
@@ -31,13 +32,11 @@ export const DemonstrationView: React.FC<DemonstrationViewProps> = ({
   const rangeStart = block.original_time_range?.start_s ?? 0
   const rangeEnd = block.original_time_range?.end_s ?? 0
   const hasRange = block.original_time_range !== null && rangeEnd > rangeStart
-  const targetSourceTime = hasRange
-    ? Math.min(rangeEnd, rangeStart + Math.max(0, currentTime))
-    : Math.max(0, currentTime)
+  const targetSourceTime = blockSourceTimeS(block, currentTime)
 
   const mediaStart = block.media_start_s ?? rangeStart
   const mediaEnd = mediaStart + rangeEnd - rangeStart
-  const mediaTime = hasRange ? mediaStart + (targetSourceTime - rangeStart) : targetSourceTime
+  const mediaTime = hasRange ? mediaStart + (targetSourceTime - rangeStart) : Math.max(0, currentTime)
 
   const silentStretch = isTimeInSilentStretch(block.silent_stretches, currentTime)
 

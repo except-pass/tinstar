@@ -404,3 +404,40 @@ it('opens the primary demonstration at the latest seek while preserving explicit
     block_id: measurement.block_id, source_url: './metrics', source_time_s: 3,
   }))
 })
+
+it('uses the decisive moment only at zero and follows full recording playback after seeking', () => {
+  const item = structuredClone(buildSampleChapters()[1]!)
+  const demo = item.chapter.blocks[0]!
+  if (demo.format !== 'demonstration') throw new Error('Expected demonstration')
+  demo.original_time_range = null
+  demo.jump_to_original_s = 2
+  item.duration_s = 18
+  const jump = vi.fn()
+  render(<TinSnipsPlayer chapters={[item]} accessChecker={allowAllAccess} onSourceJump={jump} />)
+  const video = screen.getByTestId('demo-video') as HTMLVideoElement
+  fireEvent.loadedMetadata(video)
+  expect(video.currentTime).toBe(0)
+  fireEvent.click(screen.getByText('Original @ 0:02'))
+  expect(jump).toHaveBeenLastCalledWith(expect.objectContaining({ source_time_s: 2 }))
+  fireEvent.change(screen.getByTestId('player-seek-input'), { target: { value: '12' } })
+  fireEvent.click(screen.getByText('Original @ 0:12'))
+  expect(jump).toHaveBeenLastCalledWith(expect.objectContaining({ source_time_s: 12 }))
+  fireEvent.click(screen.getByTestId('player-open-original-btn'))
+  expect(jump).toHaveBeenNthCalledWith(3, expect.objectContaining({ source_time_s: 12 }))
+})
+
+it('jumps to the highlighted sequence step before, between and after timestamps', () => {
+  const item = structuredClone(buildSampleChapters()[2]!)
+  const sequence = item.chapter.blocks[0]!
+  if (sequence.format !== 'sequence') throw new Error('Expected sequence')
+  sequence.original_time_range = null
+  const jump = vi.fn()
+  const ref = createRef<TinSnipsPlayerHandle>()
+  render(<TinSnipsPlayer ref={ref} chapters={[item]} accessChecker={allowAllAccess} onSourceJump={jump} />)
+  for (const [time, step, stamp] of [[0, 2, 3.2], [0.4, 1, 0.4], [4, 2, 3.2], [7, 3, 6], [1, 1, 0.4]] as const) {
+    act(() => ref.current!.seek(time))
+    expect(screen.getByTestId(`sequence-step-step-${step}`)).toHaveAttribute('aria-current', 'step')
+    fireEvent.click(screen.getByTestId(`sequence-open-original-${sequence.block_id}`))
+    expect(jump).toHaveBeenLastCalledWith(expect.objectContaining({ source_time_s: stamp }))
+  }
+})

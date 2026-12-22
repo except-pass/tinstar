@@ -386,9 +386,7 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
               focus_area: chapterDir.focus_area ?? null,
               jump_to_original_url: videoSrc.public_or_private_url ?? chapterMediaUrl,
               jump_to_original_s:
-                chapterDir.decisive_moment_s ??
-                chapterDir.original_time_range?.start_s ??
-                0,
+                chapterDir.decisive_moment_s ?? chapterDir.original_time_range?.start_s ?? null,
             }
             blocks.push(demoBlock)
           } catch (error) {
