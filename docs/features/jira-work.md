@@ -145,17 +145,21 @@ session. The response lists attachment metadata. Add the numeric
 integer `max_bytes` can lower the server limit. Oversized downloads return
 HTTP 413 without a partial file.
 
-Each request that passes sign-in writes one `reconciliation.attachments` `INFO`
-line to `server.log` (under the Tin Star config root) and standard output with
-the timestamp, `card`, `attachment` (`list` or the numeric attachment ID),
-caller `address`, `auth` method (`server-token` or `owner-session`), and
-`result` (`served`, `not found`, `too large`, `refused`, or `failed`), without
-logging file content, filenames, tokens, authorization headers, or source error
-text. `X-Forwarded-For` is trusted only when the socket connection arrives from
-loopback and the header contains a single valid IP address (otherwise the
-socket address, or `unknown` when unavailable, is recorded); another process on
-the same machine could still send `X-Forwarded-For` itself. Log write failures
-never alter the HTTP response.
+For each request that passes sign-in, Tin Star writes one
+`[INFO] [reconciliation.attachments] attachment_read` line to standard output
+and to `server.log` under the Tin Star config root. The line includes a UTC
+timestamp, the Jira `card` ID, the numeric `attachment` ID, the caller’s
+`address`, the `auth` method (`server-token` or `owner-session`), and the
+`result` (`served`, `not found`, `too large`, `refused`, or `failed`).
+Missing or empty IDs appear as `none` for the card and `list` for the
+attachment. Malformed IDs appear as `invalid`.
+
+Tin Star uses the socket address or `unknown` if unavailable. It accepts a
+single valid IP address from `X-Forwarded-For` only on loopback connections.
+A local process can supply that header just as the private network proxy can.
+
+The line excludes file content, filenames, tokens, authorization headers, and
+source error text. Log write failures never alter the HTTP response.
 
 ### Start work in Jira
 
