@@ -9,19 +9,27 @@ See the [Eventer service guide](eventer-service.md) for persistence, MCP and CLI
 | Piece | Schema / Export | Purpose |
 | --- | --- | --- |
 | **Snapshot & watermark** | `eventerSnapshotSchema` | Point-in-time read of `listeners`, `cards`, `targets`, `current_states`, bounded `recent_history`, `deliveries`, `coverage`, `retention`, and the exact `snapshot_watermark` cursor/sequence where incremental deltas begin. |
-| **Ordered deltas** | `eventerDeltaSchema` | Ordered changes (`event_evaluated`, `state_updated`, `listener_changed`, `card_wait_changed`, `delivery_updated`, `source_health_changed`, `coverage_gap_recorded`) anchored to `previous_cursor -> cursor` with `replay_side_effects: false`. |
+| **Ordered deltas** | `eventerDeltaSchema` | Ordered changes defined by [`eventerChangeSchema`](../../src/shared/eventer.ts) anchored to `previous_cursor -> cursor` with `replay_side_effects: false`. |
 | **Bounded history & resume** | `eventerHistoryResumeSchema` | Cursor-based catch-up returning `ok`, `expired_cursor`, `history_gap`, or `unknown`. |
 | **Facts vs state** | `eventerFactSchema`, `eventerStateObservationSchema` | Separates incoming facts (`kind: 'fact'`, `occurred_at` nullable with `timing_honesty`) from state observations (`kind: 'state'`, `topic`, `fresh_until`, `freshness`, nullable `state`). |
 | **Listeners, conditions & lifetimes** | `eventerListenerSchema`, `eventerConditionSchema`, `eventerLifetimeSchema` | Seven condition types (`next_occurrence`, `current_state`, `all_of`, `any_of`, `date_time`, `missing_expected_event`, `count`), four lifetimes (`once`, `once_with_deadline`, `until_date`, `until_cancelled`), separate `caller.verification` (`proven` vs `declared`, with `wake_me` and `resolve_wait` requiring `proven`), `status_reason`, action `message`, and nullable `card_binding`. |
 | **Evaluation history** | `eventerHistoryEntrySchema` | One record per logical event, with all listener outcomes, including zero matches and partial multi-condition progress (`satisfied_parts`, `pending_parts`). |
 | **Cards, targets & deliveries** | `eventerCardWaitSchema`, `eventerRecipientTargetSchema`, `eventerDeliverySchema` | Keeps card `owner`, `waiting_on`, and actual `recipient` (`mate`, `worker` with `home`/`task_id`/`spawn_gen`/`liveness`, `bot`, `endpoint`) distinct, tracks `cause` (`match` vs `timeout`), allows `pending` deliveries before their first attempt, and separates receiver `acceptance` from `execution` (`carried_out`). |
-| **Coverage & journal accounting** | `eventerSourceHealthSchema`, `eventerCoverageGapSchema`, `reconcileJournalAccounting` | Tracks per-source `journal_accounting` (`from_position`, `journal_position`, `forwarded`, `not_selected`, `restricted`) without exposing restricted payloads, and reports source and count discrepancies as coverage gaps. |
+| **Coverage & journal accounting** | `eventerSourceHealthSchema`, `eventerCoverageGapSchema`, `reconcileJournalAccounting` | Tracks event stream `journal_accounting` (`from_position`, `journal_position`, `forwarded`, `not_selected`, `restricted`) without exposing restricted payloads, and reports source and count discrepancies as coverage gaps. |
 
 Predicate filters may address `environment`, `subject.type`, `subject.id`, `source_id`, and the keys inside `fields` or `state`.
 
 ## State observations in history
 
 Eventer records the first observation for a topic and each change to its state values. A newer observation with unchanged values refreshes the current state and still goes through listener evaluation. It produces no history row or `event_evaluated` change unless it matches a listener. If registration, resume or deferred evaluation later matches an unrecorded observation, Eventer records it then so the delivery’s `match_event_id` points to its history entry.
+
+## Board waits
+
+The snapshot includes last known `Waiting For` cards even when no listener is bound. A `card_wait_changed` delta adds or updates a wait by `card_id`. A status other than `Waiting For` ends the wait and subsequent snapshots omit it. Absence alone ends a wait only after a fresh, complete read of its source. Treat omitted card `freshness` as unknown.
+
+When Jira denies project access or Tin Star evicts a Jira issue, Eventer replaces affected wait payloads in retained deltas with `card_removed` and sends the removal live. Discard the card by ID even if its wait already ended.
+
+`board:*` entries in `coverage.sources` describe board reads. They have no journal accounting and play no part in evaluating `missing_expected_event`.
 
 ## Distinguishing unknown from zero
 
