@@ -1038,13 +1038,39 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     // Whole batch leaves ZERO gaps
     expect(store.getSnapshot(now).coverage.gaps).toEqual([])
 
-    // Bare guardian / unknown deployment / unknown provider without env or topic or floor -> refused under Point 11
+    // Guardian state with environment named in source_id (e.g. guardian:lab:<serial>) is accepted with that environment,
+    // while bare guardian / unknown environment / unknown deployment without env or topic or floor remain refused
+    const guardianBySourceId = normalizeIncomingEvent('tinstar.state.guardian.G-DEMO-1', {
+      schema: 'tinstar.state.v1',
+      kind: 'state',
+      event_id: 'e24-guardian-source-env',
+      topic: 'tinstar.state.guardian.G-DEMO-1',
+      source_id: String(gSrc.source_id),
+      observed_at: nowIso,
+      fresh_until: freshIso,
+      state: { online: true },
+    }, nowIso)
+    expect(guardianBySourceId).toMatchObject({
+      kind: 'state',
+      environment: 'lab',
+      summary: 'Gateway G-DEMO-1 is online',
+    })
     expect(normalizeIncomingEvent('tinstar.state.guardian.G-DEMO-1', {
       schema: 'tinstar.state.v1',
       kind: 'state',
       event_id: 'e24-guardian-no-env',
       topic: 'tinstar.state.guardian.G-DEMO-1',
-      source_id: String(gSrc.source_id),
+      source_id: 'guardian:G-DEMO-1',
+      observed_at: nowIso,
+      fresh_until: freshIso,
+      state: { online: true },
+    }, nowIso)).toBeNull()
+    expect(normalizeIncomingEvent('tinstar.state.guardian.G-DEMO-1', {
+      schema: 'tinstar.state.v1',
+      kind: 'state',
+      event_id: 'e24-guardian-unknown-env',
+      topic: 'tinstar.state.guardian.G-DEMO-1',
+      source_id: 'guardian:mars:G-DEMO-1',
       observed_at: nowIso,
       fresh_until: freshIso,
       state: { online: true },
@@ -1201,14 +1227,14 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     expect(normalizedDeploy?.kind).toBe('fact')
     expect(normalizedDeploy?.environment).toBe('prod')
 
-    // Non-/api/deployment deployment event or deployment.gate_failed without env still refused
+    //Non-/api/deployment deployment event or deployment.gate_failed without env still refused
     expect(normalizeIncomingEvent('tinstar.fact.deployment.other', {
       schema: 'event-publisher.event.v1',
       event_id: 'e27-other-deploy-endpoint',
       event_type: 'deployment.revision.changed',
       source: { provider: 'deployment', source_id: 'deployment:other', mode: 'live' },
       subject: { type: 'deployment', id: 'other' },
-      observed_at: iso(depNow),
+      observed_at: nowIso,
       change: { field: 'revision', before: sha1, after: sha2 },
       evidence: { source_reference: { endpoint: 'http://127.0.0.1:9999/other' } },
     }, iso(depNow))).toBeNull()
@@ -1218,10 +1244,346 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       event_type: 'deployment.gate_failed',
       source: { provider: 'deployment', source_id: 'deployment:other', mode: 'live' },
       subject: { type: 'deployment', id: 'other' },
-      observed_at: iso(depNow),
+      observed_at: nowIso,
       evidence: { source_reference: { endpoint: 'http://127.0.0.1:5281/api/deployment' } },
     }, iso(depNow))).toBeNull()
 
+    store.close()
+  })
+
+  it('produces plain human summaries without internal names, accepts source-part environments, and suppresses unchanged state repeats', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-readable-'))
+    dirs.push(dir)
+    const now = T0
+    const stalePastIso = iso(now - 60_000)
+    const freshIso = iso(now + 120_000)
+    const store = new EventerStore({ dbPath: join(dir, 'eventer-readable.sqlite'), now: () => now })
+
+    const hex64 = 'c'.repeat(64)
+    const wfTopic = `tinstar.coordinator.workflow.${hex64}.${hex64}.${hex64}`
+    const ticketTopic = `tinstar.state.jira.ticket.${subjectToken('jira:ticket:demo:12')}`
+
+    const samples: Array<{ subject: string; payload: Record<string, unknown>; expectedSummary: string; expectedEnv?: string }> = [
+      {
+        subject: 'tinstar.fact.jira.ticket.demo12',
+        expectedSummary: 'DEMO-12: Decision to Queued',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          kind: 'fact',
+          event_id: 'evt-readable-status',
+          event_type: 'ticket.status.changed',
+          source: { provider: 'jira', source_id: 'jira:cloud:demo:project:10001' },
+          subject: { type: 'ticket', id: 'jira:ticket:demo:12' },
+          observed_at: iso(now),
+          occurred_at: iso(now - 500),
+          change: { field: 'status', before: 'Decision', after: 'Queued' },
+          evidence: { source_reference: { issue_id: '12', issue_key: 'DEMO-12' } },
+        },
+      },
+      {
+        subject: 'tinstar.fact.jira.ticket.demo12',
+        expectedSummary: 'DEMO-12: Blocker updated',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          kind: 'fact',
+          event_id: 'evt-readable-blocker',
+          event_type: 'ticket.blockerCondition.changed',
+          source: { provider: 'jira', source_id: 'jira:cloud:demo:project:10001' },
+          subject: { type: 'ticket', id: 'jira:ticket:demo:12' },
+          observed_at: iso(now),
+          occurred_at: iso(now),
+          change: { field: 'blockerCondition' },
+          evidence: { source_reference: { issue_id: '12', issue_key: 'DEMO-12' } },
+        },
+      },
+      {
+        subject: `tinstar.fact.jira.tend.${subjectToken('jira:ticket:demo:12')}`,
+        expectedSummary: 'DEMO-12: Waiting card needs unblock condition',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          kind: 'fact',
+          event_id: 'evt-readable-tend',
+          event_type: 'ticket.tend.wake',
+          source: { provider: 'jira', source_id: 'jira:cloud:demo:project:10001' },
+          subject: { type: 'ticket', id: 'jira:ticket:demo:12' },
+          observed_at: iso(now),
+          occurred_at: iso(now),
+          change: { field: 'tend', after: { key: 'DEMO-12', to_status: 'Waiting For', reason: 'missing_unblock_condition' } },
+        },
+      },
+      {
+        subject: 'tinstar.fact.github.release.v140',
+        expectedSummary: 'Release v1.4.0 deployed',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          kind: 'fact',
+          event_id: 'evt-readable-release',
+          event_type: 'cmsandbox.release.deployed',
+          source: { provider: 'github', source_id: 'github:example-tags', mode: 'live' },
+          subject: { type: 'tag', id: 'github:tag:example/repo:v1.4.0' },
+          observed_at: iso(now),
+          occurred_at: null,
+          change: { after: { repo: 'example/repo', tag: 'v1.4.0', outcome: 'succeeded' } },
+          evidence: { source_reference: { repository: 'example/repo', tag: 'v1.4.0' }, action: 'succeeded' },
+        },
+      },
+      {
+        subject: 'tinstar.state.release.example.prod',
+        expectedSummary: 'Release v1.4.0 is published',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'st-readable-release',
+          topic: 'tinstar.state.release.example.prod',
+          source_id: 'github:example-release-state',
+          observed_at: iso(now),
+          fresh_until: stalePastIso,
+          state: { tag: 'v1.4.0', revision: 'd'.repeat(40), status: 'published' },
+        },
+      },
+      {
+        subject: ticketTopic,
+        expectedSummary: 'DEMO-12 is Canceled',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'st-readable-ticket',
+          topic: ticketTopic,
+          source_id: 'jira:cloud:demo:project:10001:state',
+          observed_at: iso(now),
+          fresh_until: stalePastIso,
+          revision: 123456,
+          state: { status: 'Canceled' },
+          evidence: { source_reference: { issue_key: 'DEMO-12' } },
+        },
+      },
+      {
+        subject: 'tinstar.state.guardian.G-100',
+        expectedSummary: 'Gateway G-100 is online',
+        expectedEnv: 'lab',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'st-readable-guardian',
+          topic: 'tinstar.state.guardian.G-100',
+          source_id: 'guardian:lab:G-100',
+          observed_at: iso(now),
+          fresh_until: freshIso,
+          revision: 999999,
+          state: { online: true },
+          subject: { type: 'guardian', id: 'guardian:lab:G-100' },
+          evidence: { source_reference: { site_id: '100', serial: 'G-100' } },
+        },
+      },
+      {
+        subject: wfTopic,
+        expectedSummary: 'Workflow deployment updated',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'st-readable-workflow',
+          topic: wfTopic,
+          source_id: 'github:workflow-deployment',
+          observed_at: iso(now),
+          fresh_until: stalePastIso,
+          state: { revision: 'e'.repeat(64) },
+        },
+      },
+      {
+        subject: 'tinstar.fact.ci.custom_internal_signal',
+        expectedSummary: 'CI event recorded',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          kind: 'fact',
+          event_id: 'evt-readable-unknown-fact',
+          event_type: 'custom.internal_v2.signal',
+          source: { provider: 'ci', source_id: 'ci:runner', environment: 'staging' },
+          subject: { type: 'job', id: 'internal-job-9999' },
+          observed_at: iso(now),
+          occurred_at: iso(now),
+        },
+      },
+      {
+        subject: 'tinstar.state.staging.mystery',
+        expectedSummary: 'System status updated',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'st-readable-unknown-state',
+          topic: 'tinstar.state.staging.mystery',
+          source_id: 'custom:staging:node-1',
+          observed_at: iso(now),
+          fresh_until: stalePastIso,
+          state: { value: 'ok' },
+        },
+      },
+    ]
+
+    for (const sample of samples) {
+      const normalized = normalizeIncomingEvent(sample.subject, sample.payload, iso(now))
+      expect(normalized).not.toBeNull()
+      expect(normalized?.summary).toBe(sample.expectedSummary)
+      expect(normalized?.summary).not.toMatch(/\(stale\)|tinstar\.|amly|internal_v2|internal-job-9999|[a-f0-9]{20,}/i)
+      if (sample.expectedEnv) expect(normalized?.environment).toBe(sample.expectedEnv)
+    }
+
+    // Criterion 3: unknown environment on state is refused and counted as coverage gap
+    const gapRes = await processStreamMessage('TINSTAR_STATES', {
+      subject: 'tinstar.state.guardian.G-999',
+      seq: 801,
+      info: { deliveryCount: 1 },
+      json: () => ({
+        schema: 'tinstar.state.v1',
+        kind: 'state',
+        event_id: 'st-guardian-bad-env',
+        topic: 'tinstar.state.guardian.G-999',
+        source_id: 'guardian:unknown:G-999',
+        observed_at: iso(now),
+        fresh_until: freshIso,
+        state: { online: true },
+      }),
+      async ackAck() { return true },
+      nak() {},
+    }, store, now)
+    expect(gapRes).toBe('gap')
+    expect(store.getSnapshot(now).coverage.gaps).toHaveLength(1)
+
+    // Criterion 2: unchanged state repeats update current state + freshness without adding log rows;
+    // real changes (including known -> missing/unavailable) and matching repeats ARE recorded.
+    const deltas: EventerDelta[] = []
+    const unsub = store.subscribeDeltas(d => deltas.push(d))
+    const gw1 = normalizeIncomingEvent('tinstar.state.guardian.G-100', samples[6]!.payload, iso(now))!
+    expect(gw1.kind).toBe('state')
+    if (gw1.kind !== 'state') throw new Error('Expected state')
+
+    const firstIngest = store.ingestState(gw1, now)
+    expect(firstIngest.entry).not.toBeNull()
+
+    // Repeat with new revision (measurement time) and extended fresh_until -> suppressed from history
+    const repeat1 = store.ingestState({
+      ...gw1,
+      event_id: 'st-readable-guardian-2',
+      observed_at: iso(now + 10_000),
+      fresh_until: iso(now + 130_000),
+      revision: 1000005,
+    }, now + 10_000)
+    expect(repeat1.duplicate).toBe(false)
+    expect(repeat1.entry).toBeNull()
+
+    // Repeat after previous fresh_until expired, confirming same values -> also suppressed
+    const repeatAfterExpiry = store.ingestState({
+      ...gw1,
+      event_id: 'st-readable-guardian-3',
+      observed_at: iso(now + 150_000),
+      fresh_until: iso(now + 270_000),
+      revision: 1000150,
+    }, now + 150_000)
+    expect(repeatAfterExpiry.entry).toBeNull()
+
+    // Current state and source freshness WERE updated
+    const snapAfterRepeats = store.getSnapshot(now + 150_000)
+    const gwCurrent = snapAfterRepeats.current_states.find(s => s.topic === 'tinstar.state.guardian.G-100')
+    expect(gwCurrent?.event_id).toBe('st-readable-guardian-3')
+    expect(gwCurrent?.fresh_until).toBe(iso(now + 270_000))
+    const gwSource = snapAfterRepeats.coverage.sources.find(s => s.source_id === 'guardian:lab:G-100')
+    expect(gwSource?.fresh_until).toBe(iso(now + 270_000))
+    expect(gwSource?.health).toBe('ok')
+    expect(snapAfterRepeats.recent_history.filter(h => h.event?.kind === 'state' && h.event.topic === 'tinstar.state.guardian.G-100')).toHaveLength(1)
+    expect(deltas.some(d => d.changes.some(c => c.kind === 'state_updated'))).toBe(true)
+
+    // Change from known to missing/unavailable IS recorded; repeated missing is suppressed; recovery IS recorded
+    const wentMissing = store.ingestState({
+      ...gw1,
+      event_id: 'st-readable-guardian-missing-1',
+      observed_at: iso(now + 160_000),
+      fresh_until: iso(now + 280_000),
+      revision: null,
+      freshness: 'missing',
+      state: null,
+      summary: 'Gateway G-100 status unavailable',
+    }, now + 160_000)
+    expect(wentMissing.entry).not.toBeNull()
+    const repeatMissing = store.ingestState({
+      ...gw1,
+      event_id: 'st-readable-guardian-missing-2',
+      observed_at: iso(now + 170_000),
+      fresh_until: iso(now + 290_000),
+      revision: null,
+      freshness: 'missing',
+      state: null,
+      summary: 'Gateway G-100 status unavailable',
+    }, now + 170_000)
+    expect(repeatMissing.entry).toBeNull()
+
+    // Now arm a current_state listener while state is missing, recover to online -> recorded,
+    // and test a stale->fresh repeat making a listener match -> recorded so delivery points to its event!
+    store.registerWatch({
+      operation_id: 'op-gw-online',
+      label: 'Gateway online',
+      condition: { type: 'current_state', topic: 'tinstar.state.guardian.G-100', filters: [{ field: 'online', op: 'eq', value: true }] },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'GW online' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now + 175_000)
+
+    const recovered = store.ingestState({
+      ...gw1,
+      event_id: 'st-readable-guardian-recover',
+      observed_at: iso(now + 180_000),
+      fresh_until: iso(now + 300_000),
+      revision: 1000180,
+    }, now + 180_000)
+    expect(recovered.entry).not.toBeNull()
+    expect(recovered.deliveries).toHaveLength(1)
+
+    // Repeat that makes a listener match when state was previously stale
+    store.ingestState({
+      kind: 'state',
+      event_id: 'st-bench-stale',
+      source_id: 'lab:bench',
+      environment: 'lab',
+      family: 'resource',
+      topic: 'tinstar.state.lab.bench-repeat',
+      subject: { type: 'resource', id: 'bench-repeat' },
+      observed_at: iso(now + 190_000),
+      fresh_until: iso(now + 195_000),
+      revision: 1,
+      freshness: 'stale',
+      state: { calibrated: true },
+      summary: 'Lab bench is calibrated',
+      evidence_pointer: null,
+    }, now + 190_000)
+    store.registerWatch({
+      operation_id: 'op-bench-fresh-repeat',
+      label: 'Bench fresh match on repeat',
+      condition: { type: 'current_state', topic: 'tinstar.state.lab.bench-repeat', filters: [{ field: 'calibrated', op: 'eq', value: true }] },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Bench ready' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now + 196_000)
+    const matchingRepeat = store.ingestState({
+      kind: 'state',
+      event_id: 'st-bench-fresh-repeat',
+      source_id: 'lab:bench',
+      environment: 'lab',
+      family: 'resource',
+      topic: 'tinstar.state.lab.bench-repeat',
+      subject: { type: 'resource', id: 'bench-repeat' },
+      observed_at: iso(now + 200_000),
+      fresh_until: iso(now + 260_000),
+      revision: 2,
+      freshness: 'fresh',
+      state: { calibrated: true },
+      summary: 'Lab bench is calibrated',
+      evidence_pointer: null,
+    }, now + 200_000)
+    expect(matchingRepeat.deliveries).toHaveLength(1)
+    expect(matchingRepeat.entry).not.toBeNull()
+    expect(store.inspectHistoryEntry(matchingRepeat.deliveries[0]!.match_event_id!)).not.toBeNull()
+
+    unsub()
     store.close()
   })
 })

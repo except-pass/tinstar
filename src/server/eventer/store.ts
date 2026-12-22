@@ -132,6 +132,21 @@ function summaryFromOutcomes(
   return 'no_match'
 }
 
+function stateValuesEqual(
+  a: EventerStateObservation['state'],
+  b: EventerStateObservation['state'],
+): boolean {
+  if (a === b) return true
+  if (a === null || b === null) return false
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (const key of keysA) {
+    if (!Object.hasOwn(b, key) || !Object.is(a[key], b[key])) return false
+  }
+  return true
+}
+
 function canonicalConditionSignature(input: WatchRegistrationInput): string {
   return JSON.stringify({
     label: input.label,
@@ -1263,6 +1278,10 @@ export class EventerStore {
       const observedMs = Date.parse(state.observed_at)
       const freshUntilMs = Date.parse(state.fresh_until)
       const existingStateRow = this.db.prepare('SELECT * FROM eventer_states WHERE topic = ?').get(state.topic) as Record<string, unknown> | undefined
+      const prevState = existingStateRow
+        ? JSON.parse(String(existingStateRow.state_json)) as EventerStateObservation
+        : null
+      const isUnchangedRepeat = prevState !== null && stateValuesEqual(prevState.state, state.state)
       const isNewerState = !existingStateRow || (
         (state.revision === null || existingStateRow.revision === null || state.revision >= Number(existingStateRow.revision)) &&
         observedMs >= Number(existingStateRow.observed_at_ms)
@@ -1383,6 +1402,15 @@ export class EventerStore {
             delivery_id: createdDelivery?.delivery_id ?? null,
           })
         }
+      }
+
+      const hasMatch = deliveries.length > 0 || outcomes.some(o => o.result === 'matched')
+      if (isUnchangedRepeat && !hasMatch) {
+        if (extraChanges.length > 0) {
+          emitDelta = this.appendDelta(extraChanges, nowIso, nowMs)
+        }
+        this.pruneRetention(nowMs)
+        return { duplicate: false, entry: null, deliveries }
       }
 
       const affectedCardKeys = [...new Set(outcomes.map(o => o.card_key).filter((k): k is string => k !== null))]
