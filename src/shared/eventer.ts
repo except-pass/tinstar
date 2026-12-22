@@ -105,7 +105,11 @@ export const eventerStateObservationSchema = z.object({
   state: z.record(shortLabel, scalarSchema).nullable(),
   summary: bodyText,
   evidence_pointer: shortLabel.nullable(),
-}).strict()
+}).strict().superRefine(({ freshness, state }, ctx) => {
+  if (state !== null && ['missing', 'unknown', 'expired'].includes(freshness)) {
+    ctx.addIssue({ code: 'custom', path: ['state'], message: 'Unavailable current state must be null' })
+  }
+})
 export type EventerStateObservation = z.infer<typeof eventerStateObservationSchema>
 
 // --- Caller identity (separates caller identity from verification proof) ---
@@ -144,6 +148,15 @@ export const eventerPredicateFilterSchema = z.object({
   if (filter.op === 'in' && !Array.isArray(filter.value)) {
     ctx.addIssue({ code: 'custom', path: ['value'], message: 'in filter requires an array of scalar values' })
   }
+  if (filter.op !== 'in' && Array.isArray(filter.value)) {
+    ctx.addIssue({ code: 'custom', path: ['value'], message: 'Only in accepts an array' })
+  }
+  if (['gt', 'gte', 'lt', 'lte'].includes(filter.op) && typeof filter.value === 'boolean') {
+    ctx.addIssue({ code: 'custom', path: ['value'], message: 'Ordered comparisons require a number or string' })
+  }
+  if (filter.op === 'contains' && typeof filter.value !== 'string') {
+    ctx.addIssue({ code: 'custom', path: ['value'], message: 'contains requires a string' })
+  }
 })
 export type EventerPredicateFilter = z.infer<typeof eventerPredicateFilterSchema>
 
@@ -180,14 +193,19 @@ export const eventerCompositePartSchema = z.discriminatedUnion('kind', [
 ])
 export type EventerCompositePart = z.infer<typeof eventerCompositePartSchema>
 
+const compositePartsSchema = z.array(eventerCompositePartSchema).min(2).refine(
+  parts => new Set(parts.map(part => part.part_id)).size === parts.length,
+  'Composite part IDs must be unique',
+)
+
 const allOfConditionSchema = z.object({
   type: z.literal('all_of'),
-  parts: z.array(eventerCompositePartSchema).min(2),
+  parts: compositePartsSchema,
 }).strict()
 
 const anyOfConditionSchema = z.object({
   type: z.literal('any_of'),
-  parts: z.array(eventerCompositePartSchema).min(2),
+  parts: compositePartsSchema,
 }).strict()
 
 const dateTimeConditionSchema = z.object({
@@ -439,15 +457,19 @@ export const eventerDeliverySchema = z.object({
       message: `Delivery with status ${delivery.status} requires at least one attempt`,
     })
   }
-  if (delivery.attempts.length > 0) {
-    const actionIds = new Set(delivery.attempts.map(a => a.action_id))
-    if (actionIds.size !== 1 || !actionIds.has(delivery.action_id)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['attempts'],
-        message: 'All delivery attempts must share the single logical action_id',
-      })
+  delivery.attempts.forEach((attempt, index, attempts) => {
+    if (attempt.action_id !== delivery.action_id || attempt.idempotency_key !== attempts[0]!.idempotency_key) {
+      ctx.addIssue({ code: 'custom', path: ['attempts', index], message: 'Retries must preserve action_id and idempotency_key' })
     }
+    if (index > 0 && attempt.attempt <= attempts[index - 1]!.attempt) {
+      ctx.addIssue({ code: 'custom', path: ['attempts', index, 'attempt'], message: 'Attempt numbers must increase' })
+    }
+  })
+  if ((delivery.status === 'accepted') !== delivery.acceptance.accepted) {
+    ctx.addIssue({ code: 'custom', path: ['status'], message: 'Delivery status must agree with receiver acceptance' })
+  }
+  if (delivery.status === 'parked' && !delivery.parked_reason) {
+    ctx.addIssue({ code: 'custom', path: ['parked_reason'], message: 'Parked deliveries require a reason' })
   }
   if (!delivery.acceptance.accepted && delivery.execution.status === 'carried_out') {
     ctx.addIssue({
@@ -494,7 +516,7 @@ export type EventerSourceHealth = z.infer<typeof eventerSourceHealthSchema>
 export const eventerCoverageGapSchema = z.object({
   gap_id: identifier,
   source_id: identifier.nullable(),
-  reason: z.enum(['dropped_events', 'history_evicted', 'source_unavailable', 'source_stale', 'unobserved_window']),
+  reason: z.enum(['dropped_events', 'over_accounted', 'history_evicted', 'source_unavailable', 'source_stale', 'unobserved_window']),
   expected_count: nonNegInt.nullable(),
   accounted_count: nonNegInt.nullable(),
   missing_count: nonNegInt.nullable(),
@@ -530,35 +552,28 @@ export const eventerHistoryEntrySchema = z.object({
   delivery_ids: z.array(identifier),
   gap: eventerCoverageGapSchema.nullable(),
 }).strict().superRefine((entry, ctx) => {
-  if (entry.kind === 'coverage_gap' && !entry.gap) {
-    ctx.addIssue({ code: 'custom', path: ['gap'], message: 'coverage_gap entry requires gap details' })
-  }
-  if (entry.kind !== 'coverage_gap' && !entry.event) {
-    ctx.addIssue({ code: 'custom', path: ['event'], message: 'fact/state entry requires event payload' })
-  }
-  if (entry.outcome_summary === 'no_match') {
-    if (entry.evaluation_status !== 'complete') {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['evaluation_status'],
-        message: 'no_match cannot be reported unless evaluation_status is complete',
-      })
+  if (entry.kind === 'coverage_gap') {
+    if (!entry.gap || entry.event || entry.outcome_summary !== 'coverage_gap' ||
+        entry.evaluation_status === 'complete' || entry.outcomes.length > 0) {
+      ctx.addIssue({ code: 'custom', path: ['gap'], message: 'Coverage gaps require gap details and cannot report event results' })
     }
-    if (entry.outcomes.some(o => o.result === 'matched' || o.result === 'partial')) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['outcomes'],
-        message: 'no_match cannot contain matched or partial listener outcomes',
-      })
-    }
+    return
+  }
+  if (entry.event?.kind !== entry.kind || entry.gap || entry.outcome_summary === 'coverage_gap') {
+    ctx.addIssue({ code: 'custom', path: ['event'], message: 'Event payload and summary must agree with the entry kind' })
+  }
+  const incomplete = (result: string) => result === 'unknown' || result === 'not_evaluated'
+  if (entry.evaluation_status === 'complete' &&
+      (incomplete(entry.outcome_summary) || entry.outcomes.some(o => incomplete(o.result)))) {
+    ctx.addIssue({ code: 'custom', path: ['outcomes'], message: 'Complete evaluation requires known results' })
+  }
+  if (entry.outcome_summary === 'no_match' && (entry.evaluation_status !== 'complete' ||
+      entry.outcomes.some(o => o.result !== 'no_match' && o.result !== 'reset'))) {
+    ctx.addIssue({ code: 'custom', path: ['outcome_summary'], message: 'no_match requires complete evaluation without matches or partial progress' })
   }
   if (entry.evaluation_status === 'not_evaluated' &&
-      (entry.outcome_summary === 'no_match' || entry.outcome_summary === 'matched')) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['outcome_summary'],
-      message: 'not_evaluated event must not claim matched or no_match',
-    })
+      (!incomplete(entry.outcome_summary) || entry.outcomes.some(o => !incomplete(o.result)))) {
+    ctx.addIssue({ code: 'custom', path: ['outcomes'], message: 'Unevaluated events cannot claim listener results' })
   }
 })
 export type EventerHistoryEntry = z.infer<typeof eventerHistoryEntrySchema>
@@ -570,7 +585,15 @@ export const eventerRetentionSchema = z.object({
   newest_sequence: nonNegInt.nullable(),
   max_events: posInt,
   max_age_ms: posInt.nullable(),
-}).strict()
+}).strict().superRefine(({ oldest_cursor, oldest_sequence, newest_cursor, newest_sequence }, ctx) => {
+  if ((oldest_cursor === null) !== (oldest_sequence === null) ||
+      (newest_cursor === null) !== (newest_sequence === null) ||
+      (oldest_sequence === null) !== (newest_sequence === null)) {
+    ctx.addIssue({ code: 'custom', message: 'Retention requires both cursor and sequence bounds or none' })
+  } else if (oldest_sequence !== null && newest_sequence !== null && oldest_sequence > newest_sequence) {
+    ctx.addIssue({ code: 'custom', path: ['oldest_sequence'], message: 'Retention bounds are reversed' })
+  }
+})
 export type EventerRetention = z.infer<typeof eventerRetentionSchema>
 
 export const eventerCoverageSummarySchema = z.object({
@@ -578,7 +601,14 @@ export const eventerCoverageSummarySchema = z.object({
   lag_ms: nonNegInt.nullable(),
   gaps: z.array(eventerCoverageGapSchema),
   sources: z.array(eventerSourceHealthSchema),
-}).strict()
+}).strict().superRefine(({ status, gaps, sources }, ctx) => {
+  if ((status === 'coverage_gap') !== (gaps.length > 0)) {
+    ctx.addIssue({ code: 'custom', path: ['gaps'], message: 'Coverage status must agree with reported gaps' })
+  }
+  if (status === 'complete' && sources.some(source => source.health !== 'ok' || !source.journal_accounting)) {
+    ctx.addIssue({ code: 'custom', path: ['sources'], message: 'Complete coverage requires healthy sources with accounting' })
+  }
+})
 export type EventerCoverageSummary = z.infer<typeof eventerCoverageSummarySchema>
 
 export const eventerSnapshotSchema = z.object({
@@ -659,7 +689,20 @@ export const eventerHistoryResumeSchema = z.discriminatedUnion('status', [
     server_time: isoDateTime,
     reason: bodyText,
   }).strict(),
-])
+]).superRefine((resume, ctx) => {
+  if (resume.status !== 'ok') return
+  const { entries, cursor, next_cursor, has_more } = resume
+  const last = entries[entries.length - 1]
+  if (has_more && (!next_cursor || next_cursor === cursor)) {
+    ctx.addIssue({ code: 'custom', path: ['next_cursor'], message: 'More pages require an advancing cursor' })
+  }
+  if (next_cursor !== null && next_cursor !== (last?.cursor ?? cursor)) {
+    ctx.addIssue({ code: 'custom', path: ['next_cursor'], message: 'Cursor must reflect the last returned entry' })
+  }
+  if (entries.some((entry, i) => entry.cursor === cursor || (i > 0 && entry.sequence <= entries[i - 1]!.sequence))) {
+    ctx.addIssue({ code: 'custom', path: ['entries'], message: 'Resume entries must advance in sequence after the requested cursor' })
+  }
+})
 export type EventerHistoryResume = z.infer<typeof eventerHistoryResumeSchema>
 
 export const eventerReplayFixtureBundleSchema = z.object({
@@ -695,23 +738,23 @@ export function reconcileJournalAccounting(
 
   for (const source of sources) {
     const acc = source.journal_accounting
-    if (!acc) {
-      if (source.health !== 'unconnected') {
-        gaps.push({
-          gap_id: `gap:missing-accounting:${source.source_id}`,
-          source_id: source.source_id,
-          reason: source.health === 'stale' ? 'source_stale' : 'source_unavailable',
-          expected_count: null,
-          accounted_count: null,
-          missing_count: null,
-          from_cursor: null,
-          to_cursor: null,
-          detected_at: nowIso,
-          detail: `Source ${source.source_id} has no journal accounting checkpoint`,
-        })
-      }
-      continue
+    if (!acc || source.health !== 'ok') {
+      gaps.push({
+        gap_id: `gap:source:${source.source_id}`,
+        source_id: source.source_id,
+        reason: source.health === 'stale' ? 'source_stale'
+          : source.health === 'partial' || source.health === 'unknown' ? 'unobserved_window' : 'source_unavailable',
+        expected_count: null,
+        accounted_count: null,
+        missing_count: null,
+        from_cursor: null,
+        to_cursor: null,
+        detected_at: nowIso,
+        detail: acc ? `Source ${source.source_id} is ${source.health}`
+          : `Source ${source.source_id} has no journal accounting checkpoint`,
+      })
     }
+    if (!acc) continue
     forwardedTotal += acc.forwarded
     notSelectedTotal += acc.not_selected
     restrictedTotal += acc.restricted
@@ -723,10 +766,10 @@ export function reconcileJournalAccounting(
     gaps.push({
       gap_id: `gap:journal-mismatch:${accountedTotal}:${expectedJournalTotal}`,
       source_id: null,
-      reason: 'dropped_events',
+      reason: delta > 0 ? 'dropped_events' : 'over_accounted',
       expected_count: expectedJournalTotal,
       accounted_count: accountedTotal,
-      missing_count: Math.max(0, delta),
+      missing_count: delta > 0 ? delta : null,
       from_cursor: null,
       to_cursor: null,
       detected_at: nowIso,

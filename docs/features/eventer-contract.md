@@ -31,7 +31,7 @@ Predicate filters may address `environment`, `subject.type`, `subject.id`, `sour
 1. **Initial load**: A reader fetches one `EventerSnapshot` (`eventerSnapshotSchema`), records `snapshot_watermark.cursor` (and `snapshot_watermark.sequence`), and renders the current state, listeners, cards, targets, deliveries, and bounded `recent_history`.
 2. **Incremental catch-up**: On reconnect, the reader requests changes or history after its last processed `cursor`.
    - `status: 'ok'`: Apply ordered entries/deltas up to `next_cursor` without re-triggering any side effects (`replay_side_effects: false`).
-   - `status: 'history_gap'`: Render the reported `gap` boundary visibly (`coverage.status === 'coverage_gap'`) rather than pretending continuity; rebuild from a fresh snapshot when `rebuild_required` is `true`.
+   - For `status: 'history_gap'`, display the response’s `gap` and fetch a fresh snapshot when `rebuild_required` is true. The monitor reflects the gap through the snapshot’s `coverage.status === 'coverage_gap'`.
    - `status: 'expired_cursor'`: The cursor precedes `retention.oldest_cursor`. Discard incremental resume, show the retention boundary notice, and fetch a fresh `EventerSnapshot` from the server.
    - `status: 'unknown'`: Surface an explicit stale/offline banner with the last reliable server timestamp until a healthy response arrives.
 

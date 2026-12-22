@@ -9,13 +9,17 @@ import fixtureBundle from '../eventer.fixture.json'
 import {
   EVENTER_CONTRACT_SCHEMA,
   eventerConditionSchema,
+  eventerCoverageSummarySchema,
   eventerDeliverySchema,
   eventerHistoryEntrySchema,
   eventerHistoryResumeSchema,
   eventerLifetimeSchema,
   eventerListenerActionSchema,
   eventerListenerSchema,
+  eventerPredicateFilterSchema,
   eventerReplayFixtureBundleSchema,
+  eventerRetentionSchema,
+  eventerStateObservationSchema,
   eventerSnapshotSchema,
   reconcileJournalAccounting,
   type EventerHistoryEntry,
@@ -108,6 +112,106 @@ describe('eventer v1 contract schemas and replay fixture', () => {
       entry: { evaluation_status: 'not_evaluated', outcome_summary: 'not_evaluated' },
     })
     expect(resume_examples.map(r => r.status)).toEqual(['ok', 'history_gap', 'expired_cursor'])
+  })
+
+  it('reports unhealthy sources independently of their last checkpoint', () => {
+    const { coverage, server_time } = bundle.snapshot
+    const source = coverage.sources[0]!
+    for (const health of ['partial', 'unknown', 'unavailable', 'stale', 'unconnected'] as const) {
+      for (const journal_accounting of [source.journal_accounting, null]) {
+        const sources = [{ ...source, health, journal_accounting }]
+        const total = journal_accounting?.forwarded ?? 0
+        const { status, gaps, accountedTotal } = reconcileJournalAccounting(sources, total, server_time)
+        expect(accountedTotal).toBe(total)
+        expect(status).toBe('coverage_gap')
+        expect(gaps).toMatchObject([{ source_id: source.source_id, missing_count: null }])
+        expect(eventerCoverageSummarySchema.safeParse({ ...coverage, sources, status, gaps }).success).toBe(true)
+        expect(eventerCoverageSummarySchema.safeParse({ ...coverage, sources }).success).toBe(false)
+      }
+    }
+    const { gaps } = reconcileJournalAccounting([source], 1, server_time)
+    expect(gaps).toMatchObject([{ reason: 'over_accounted', accounted_count: 2, expected_count: 1, missing_count: null }])
+    expect(eventerCoverageSummarySchema.safeParse({ ...coverage, gaps }).success).toBe(false)
+    expect(eventerCoverageSummarySchema.safeParse({ ...coverage, status: 'coverage_gap' }).success).toBe(false)
+  })
+
+  it('keeps unavailable state and unevaluated outcomes distinct from known results', () => {
+    const state = bundle.snapshot.current_states[0]!
+    for (const freshness of ['unknown', 'missing', 'expired']) {
+      expect(eventerStateObservationSchema.safeParse({ ...state, freshness, state: null }).success).toBe(true)
+      expect(eventerStateObservationSchema.safeParse({ ...state, freshness, state: { online: false, count: 0 } }).success).toBe(false)
+    }
+    const fact = bundle.snapshot.recent_history[0]!
+    const match = bundle.snapshot.recent_history[1]!
+    for (const result of ['unknown', 'not_evaluated']) {
+      const outcomes = [{ ...match.outcomes[0]!, result }]
+      for (const entry of [fact, match]) {
+        expect(eventerHistoryEntrySchema.safeParse({ ...entry, outcomes }).success).toBe(false)
+      }
+    }
+    const gap = fixtureBundle.resume_examples[1]!.gap
+    const boundary = {
+      ...fact, kind: 'coverage_gap', event: null, gap,
+      evaluation_status: 'partial_coverage', outcome_summary: 'coverage_gap',
+    }
+    expect(eventerHistoryEntrySchema.safeParse(boundary).success).toBe(true)
+    for (const invalid of [
+      { ...fact, evaluation_status: 'not_evaluated', outcome_summary: 'partial' },
+      { ...fact, kind: 'state' }, { ...fact, event: state }, { ...fact, gap },
+      { ...fact, outcome_summary: 'coverage_gap' }, { ...boundary, event: fact.event },
+      { ...boundary, evaluation_status: 'complete', outcome_summary: 'no_match' },
+    ]) expect(eventerHistoryEntrySchema.safeParse(invalid).success).toBe(false)
+  })
+
+  it('resumes with the delta entry and requires coherent continuation and retention bounds', () => {
+    const page = bundle.resume_examples[0]!
+    const change = bundle.deltas[0]!.changes[0]!
+    if (page.status !== 'ok' || change.kind !== 'event_evaluated') throw new Error('Expected event replay')
+    expect(page.entries).toEqual([change.entry])
+    expect(page.next_cursor).toBe(change.entry.cursor)
+    for (const invalid of [
+      { ...page, entries: [] }, { ...page, next_cursor: null, has_more: true },
+      { ...page, next_cursor: page.cursor }, { ...page, entries: [change.entry, change.entry] },
+    ]) expect(eventerHistoryResumeSchema.safeParse(invalid).success).toBe(false)
+    expect(eventerHistoryResumeSchema.safeParse({ ...page, entries: [], next_cursor: page.cursor }).success).toBe(true)
+    for (const key of ['oldest_cursor', 'newest_cursor', 'oldest_sequence', 'newest_sequence']) {
+      expect(eventerRetentionSchema.safeParse({ ...page.retention, [key]: null }).success).toBe(false)
+    }
+    expect(eventerRetentionSchema.safeParse({ ...page.retention, oldest_sequence: 8 }).success).toBe(false)
+  })
+
+  it('preserves retry identity, attempt order and acceptance across delivery statuses', () => {
+    const delivery = bundle.snapshot.deliveries.find(d => d.attempts.length === 2)!
+    const first = delivery.attempts[0]!
+    const second = delivery.attempts[1]!
+    for (const attempts of [
+      [first, { ...second, idempotency_key: 'other-key' }],
+      [first, { ...second, action_id: 'other-action' }],
+      [first, { ...second, attempt: first.attempt }], [second, first],
+    ]) expect(eventerDeliverySchema.safeParse({ ...delivery, attempts }).success).toBe(false)
+    for (const status of ['pending', 'retrying', 'parked', 'obsolete']) {
+      expect(eventerDeliverySchema.safeParse({ ...delivery, status, parked_reason: 'Unavailable' }).success).toBe(false)
+    }
+    const failed = { ...delivery, attempts: [first], acceptance: { accepted: false, accepted_at: null, receipt_id: null, via: null } }
+    expect(eventerDeliverySchema.safeParse(failed).success).toBe(false)
+    expect(eventerDeliverySchema.safeParse({ ...failed, status: 'parked' }).success).toBe(false)
+    expect(eventerDeliverySchema.safeParse({ ...failed, status: 'parked', parked_reason: 'Unavailable' }).success).toBe(true)
+  })
+
+  it('validates filter operands and unique composite part IDs', () => {
+    const valid = (op: string, value: unknown) => eventerPredicateFilterSchema.safeParse({ field: 'sample', op, value }).success
+    for (const op of ['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'contains']) expect(valid(op, [1])).toBe(false)
+    for (const op of ['gt', 'gte', 'lt', 'lte']) {
+      expect(valid(op, true)).toBe(false)
+      expect(valid(op, 1)).toBe(true)
+    }
+    expect(valid('in', [1])).toBe(true)
+    expect(valid('contains', 1)).toBe(false)
+    expect(valid('contains', 'demo')).toBe(true)
+    const part = { kind: 'event_in_window', part_id: 'demo', window_ms: 1000, filters: [] }
+    for (const type of ['all_of', 'any_of']) {
+      expect(eventerConditionSchema.safeParse({ type, parts: [part, part] }).success).toBe(false)
+    }
   })
 
   it('validates all seven condition types and all four lifetimes separately', () => {

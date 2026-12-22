@@ -1145,7 +1145,34 @@
         "gaps": [],
         "sources": []
       },
-      "entries": []
+      "entries": [
+        {
+          "cursor": "ev:seq:7",
+          "sequence": 7,
+          "recorded_at": "2026-10-15T14:05:30Z",
+          "kind": "fact",
+          "event": {
+            "kind": "fact",
+            "event_id": "evt-unverified-source-7",
+            "source_id": "partner:feed",
+            "environment": "staging",
+            "family": "partner",
+            "event_type": "partner.signal.received",
+            "subject": { "type": "partner_msg", "id": "msg-77" },
+            "observed_at": "2026-10-15T14:05:30Z",
+            "occurred_at": null,
+            "timing_honesty": "observed_only",
+            "summary": "Partner feed event arrived while evaluator state was stale",
+            "evidence_pointer": "partner:feed#77"
+          },
+          "evaluation_status": "not_evaluated",
+          "outcome_summary": "not_evaluated",
+          "outcomes": [],
+          "affected_card_keys": [],
+          "delivery_ids": [],
+          "gap": null
+        }
+      ]
     },
     {
       "status": "history_gap",
