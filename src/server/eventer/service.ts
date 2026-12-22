@@ -271,15 +271,17 @@ export class EventerService {
     if (!adapter) return
     for (const intent of this.store.listRecoverableCardWaitIntents()) {
       if (intent.phase !== 'card_written' && intent.phase !== 'listener_pending') continue
-      const readBack = await adapter.readBackCardWait(intent.card_id, intent.blocker, intent.next_check_in)
+      const readBack = await adapter.readBackCardWait(intent.card_id, intent.blocker, intent.next_check_in,
+        intent.phase === 'listener_pending' ? intent : undefined)
       if (readBack.status === 'unavailable') continue
       if (readBack.status === 'not_waiting') {
         if (intent.phase === 'card_written') {
           this.failChangedWait(intent, readBack.reason)
         } else {
           const pre = await adapter.readPreWaitCard(intent.card_id, intent.blocker, intent.next_check_in).catch(() => null)
-          if (pre && (pre.status !== intent.expected_from_status || pre.owner !== intent.expected_owner)) {
-            this.failChangedWait(intent, 'Card status or owner changed before wait write completed.')
+          if (pre && (pre.status !== intent.expected_from_status || pre.owner !== intent.expected_owner ||
+              (!pre.matches_requested_wait && pre.wait_generation !== intent.pre_wait_generation))) {
+            this.failChangedWait(intent, readBack.reason)
           }
         }
         continue
@@ -766,7 +768,7 @@ export class EventerService {
         evidence: input.evidence,
         expected_from_status: intent.expected_from_status,
         expected_owner: intent.expected_owner,
-        expected_pre_wait_generation: preCheck.matches_requested_wait ? preCheck.wait_generation : intent.pre_wait_generation,
+        expected_pre_wait_generation: intent.pre_wait_generation,
       })
       if (write.outcome !== 'saved') {
         if (write.code === 'invalid-work' || write.code === 'owner-only') {

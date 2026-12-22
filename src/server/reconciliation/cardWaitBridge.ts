@@ -85,8 +85,8 @@ export function createJiraCardWaitAdapter(options: JiraCardWaitBridgeOptions): C
       return jiraWork.writeConditionalBlockWait(params)
     },
 
-    readBackCardWait(cardId, expectedBlocker, expectedNextCheckIn) {
-      return jiraWork.readBackCardWait(cardId, expectedBlocker, expectedNextCheckIn)
+    readBackCardWait(cardId, expectedBlocker, expectedNextCheckIn, pending) {
+      return jiraWork.readBackCardWait(cardId, expectedBlocker, expectedNextCheckIn, pending)
     },
 
     async recheckCardWait(params) {

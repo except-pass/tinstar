@@ -30,7 +30,7 @@ import { jiraWorkReadback } from './workReadback'
 import type { WorkScope } from './notion'
 import { parseWaitCondition, sameWaitComparison, type JiraEventWait } from './waitProtocol'
 import { followOnActor, followOnHistoryType, followOnProperty, followOnReceipt, type FollowOnQueueResult, type FollowOnReceipt, type JiraPrerequisite } from './jiraFollowOn'
-import type { CardWaitBlocker, CardWaitWriteResult, PreWaitCardSnapshot } from '../eventer/types'
+import type { CardWaitBlocker, CardWaitIntent, CardWaitWriteResult, PreWaitCardSnapshot } from '../eventer/types'
 
 const createProperty = 'tinstar.work.create'
 const jiraCommentMaxChars = 32_767
@@ -281,7 +281,7 @@ const followOnQueueCycle = (changes: JiraTrackedChange[], receipt: FollowOnRecei
   return cycle.length === 1 && isFollowOnQueue(cycle[0]!, receipt) ? cycle[0] : undefined
 }
 const coordinatorReviewNote = (body: string) => /^Operation: tsw-[a-f0-9]{64}-edit-review(?:-(?:attempt-\d+|retry-1))*$/m.test(body)
-type BeforeWrite = (current: JiraWorkCard, decisions: string) => void | Promise<void>
+type BeforeWrite = (current: JiraWorkCard, decisions: string, stagedWait?: boolean) => void | Promise<void>
 type TransitionOffer = { name?: unknown; to?: { name?: unknown }; isAvailable?: boolean; id?: unknown }
 type FollowOnCandidate = { id: string; key: string; operationId?: string }
 const followOnBasis = (issue: Issue) => ({
@@ -1335,10 +1335,16 @@ export class JiraWork extends JiraClient {
   }
 
   async readWaitGeneration(id: string, signal = AbortSignal.timeout(20_000)): Promise<string | undefined> {
+    return (await this.readWaitRevision(id, signal)).generation
+  }
+
+  private async readWaitRevision(id: string, signal = AbortSignal.timeout(20_000)) {
     const { owner, blockerType, blockerTarget, blockerCondition } = this.config.fields
     const revisionFields = new Set(['status', owner, blockerType, blockerTarget, blockerCondition])
     let offset = 0
     let generation: string | undefined
+    let previous: string | null = null
+    let stageAuthor: string | undefined
     for (let page = 0; page < 20; page++) {
       const history = await this.request(`issue/${id}/changelog?startAt=${offset}&maxResults=100`, 'GET', undefined, signal)
       if (history.startAt !== offset || !Number.isSafeInteger(history.total) || !Array.isArray(history.values)) {
@@ -1346,16 +1352,22 @@ export class JiraWork extends JiraClient {
       }
       for (const entry of history.values) {
         if (!nativeId(entry.id) || !Array.isArray(entry.items)) throw new Error('Incomplete Jira wait revision')
-        if (entry.items.some((item: ReviewChange) => {
+        const changes = entry.items.filter((item: ReviewChange) => {
           const field = item.fieldId ?? item.field ?? ''
           if (!revisionFields.has(field)) return false
           if (item.fromString === item.toString) return item.from !== item.to
           if (typeof item.fromString !== 'string' || typeof item.toString !== 'string') return true
           return field !== blockerCondition || !sameWaitComparison(item.fromString, item.toString)
-        })) generation = entry.id
+        })
+        if (changes.length) {
+          previous = generation ?? null
+          generation = entry.id
+          stageAuthor = changes.every((item: ReviewChange) => !['status', owner].includes(item.fieldId ?? item.field ?? ''))
+            ? entry.author?.accountId : undefined
+        }
       }
       offset += history.values.length
-      if (offset === history.total) return generation
+      if (offset === history.total) return { generation, previous, stageAuthor }
       if (!history.values.length || offset > history.total) break
     }
     throw new Error('Incomplete Jira wait history')
@@ -1760,14 +1772,18 @@ export class JiraWork extends JiraClient {
       const rejected = sent && isWriteRejection(error)
       const auditRejected = error instanceof JiraAuditRejected &&
         !((tend || writePolicy === 'block') && error.cause instanceof JiraWriteError && error.cause.status === 429)
+      const invalid = writePolicy === 'block'
+        ? (error instanceof JiraWorkInputError && !(error instanceof JiraWorkIssueUnavailable)) ||
+          (isWriteRejection(error) && error.status !== 429) || auditRejected
+        : (error instanceof JiraWorkInputError && !pending) || (tend && (rejected || auditRejected))
       const unconfirmed = (pending || staged) && !rejected
       const repairOp = verb.startsWith('repair-open-marker:')
       const result = {
         outcome: unconfirmed || staged ? 'partially-saved' as const : 'not-saved' as const,
-        code: (error instanceof JiraWorkInputError && !pending) || (tend && (rejected || auditRejected)) ? 'invalid-work' as const
+        code: invalid ? 'invalid-work' as const
           : unconfirmed ? 'unconfirmed' as const : 'jira-unavailable' as const,
         operation_id: input.operation_id, ...(!rejected && cardId ? { card_id: cardId } : {}),
-        message: staged && !pending
+        message: invalid && writePolicy === 'block' ? this.message(error) : staged && !pending
           ? `${repairOp ? 'Backup comment may have been saved; Decision Questions was not changed.' : 'Blocker and next check-in may have been saved.'} Check Jira. ${this.message(error)}`
           : unconfirmed ? `Unconfirmed. Check Jira. ${this.message(error)}` : this.message(error),
       }
@@ -2526,7 +2542,20 @@ export class JiraWork extends JiraClient {
     return { outcome: result.outcome, dispatched }
   }
 
-  transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }, options: { suppressWaitChangeHook?: boolean } = {}) {
+  private async verifyBlockHistory(cardId: string, history: JiraHistoryCursor | undefined, waiting: boolean, source?: string) {
+    if (!history) throw new JiraWorkInputError('Block dispatch history is missing. Inspect the wait before registering again.')
+    const { changes } = await this.statusHistory(cardId, history, AbortSignal.timeout(2_000))
+    const moves = changes.filter(change => change.field !== 'assignee')
+    if (!waiting && !moves.length) return
+    const move = moves[0]
+    if (!waiting || moves.length !== 1 || move?.field !== 'status' || !move.byService ||
+        move.to !== 'Waiting For' || (source && source !== 'Waiting For' && move.from !== source)) {
+      throw new JiraWorkInputError('Jira status or owner changed after Block was dispatched.')
+    }
+    return move.entryId
+  }
+
+  transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }, options: { suppressWaitChangeHook?: boolean; blockSource?: string } = {}) {
     // MCP review acceptance requires the owner-chatgpt caller name and the owner connection’s
     // credential proof. Without valid proof, MCP treats owner-chatgpt calls as unlabelled.
     // Other caller labels remain self-declared.
@@ -2582,8 +2611,11 @@ export class JiraWork extends JiraClient {
       }
       if (attempt.dispatched && writePolicy === 'block') {
         const current = await this.read(id)
-        if (!waitMatches(current)) throw new JiraWorkUnconfirmed('Jira no longer has the staged blocker and next check-in')
-        if (current.status === 'Waiting For') {
+        if (!waitMatches(current)) throw new JiraWorkInputError('Jira no longer has the staged blocker and next check-in')
+        const waiting = current.status === 'Waiting For'
+        const generation = await this.verifyBlockHistory(current.id, attempt.history, waiting, options.blockSource)
+        if (waiting) {
+          if (generation !== await this.readWaitGeneration(id)) throw new JiraWorkInputError('The dispatched wait was replaced.')
           try {
             await this.checkComment(id, note)
           } catch (error) {
@@ -2592,10 +2624,6 @@ export class JiraWork extends JiraClient {
             return attempt.confirm(await readDestination('Waiting For'))
           }
           return attempt.confirm(current)
-        }
-        if (attempt.history) {
-          const { changes } = await this.statusHistory(current.id, attempt.history, AbortSignal.timeout(2_000))
-          if (changes.length) throw new JiraWorkUnconfirmed('Jira changed after Block was dispatched')
         }
       } else if (attempt.dispatched) {
         const destination = attempt.destination ?? jiraTransitionDestination(input)
@@ -2626,7 +2654,7 @@ export class JiraWork extends JiraClient {
       if (beforeWrite) {
         // The status coordinator verifies the candidate again immediately before Start.
         const followOn = input.verb === 'Start' && current.followOn ? this.publicFollowOn(current.followOn) : undefined
-        await beforeWrite(this.view(current, prerequisite, followOn), current.decisions)
+        await beforeWrite(this.view(current, prerequisite, followOn), current.decisions, attempt.staged && waitMatches(current))
       }
       if (wait && !waitMatches(current)) {
         if (attempt.dispatched || (attempt.staged && writePolicy !== 'block')) throw new JiraWorkInputError('The staged wait no longer matches Jira. Check the blocker and next check-in before starting a new operation.')
@@ -3861,6 +3889,7 @@ export class JiraWork extends JiraClient {
     cardId: string,
     expectedBlocker: CardWaitBlocker,
     expectedNextCheckIn: string,
+    pending?: CardWaitIntent,
   ): Promise<
     | { status: 'confirmed'; wait_generation: string; card_key: string; owner: string | null; card: unknown }
     | { status: 'not_waiting'; reason: string }
@@ -3881,6 +3910,12 @@ export class JiraWork extends JiraClient {
       const waitGeneration = await this.readWaitGeneration(id)
       if (!waitGeneration) {
         return { status: 'unavailable', reason: 'Jira wait generation could not be verified yet' }
+      }
+      if (pending) {
+        const receipt = (await this.receipts.get(this.receiptKey(pending.caller.id, pending.operation_id)))?.jiraWork
+        if (!receipt?.dispatched || receipt.outcome) throw new JiraWorkInputError('No successful Block dispatch for this wait.')
+        const generation = await this.verifyBlockHistory(cardId, receipt.history, true, pending.expected_from_status)
+        if (generation !== waitGeneration) throw new JiraWorkInputError('The dispatched wait was replaced.')
       }
       return {
         status: 'confirmed',
@@ -3919,15 +3954,17 @@ export class JiraWork extends JiraClient {
       ...(params.evidence ? { evidence: params.evidence } : {}),
     }
     const id = this.id(params.card_id)
-    const beforeWrite: BeforeWrite = async current => {
+    const beforeWrite: BeforeWrite = async (current, _decisions, stagedWait) => {
       if (current.status !== params.expected_from_status) {
         throw new JiraWorkInputError(`Card status changed from ${params.expected_from_status} to ${current.status} before Block write.`)
       }
       if (current.owner !== params.expected_owner) {
         throw new JiraWorkInputError(`Card owner changed from ${params.expected_owner ?? 'none'} to ${current.owner ?? 'none'} before Block write.`)
       }
-      const preGen = (await this.readWaitGeneration(id)) ?? null
-      if (preGen !== params.expected_pre_wait_generation) {
+      const revision = await this.readWaitRevision(id)
+      if ((revision.generation ?? null) !== params.expected_pre_wait_generation &&
+          !(stagedWait && revision.previous === params.expected_pre_wait_generation &&
+            revision.stageAuthor && revision.stageAuthor === await this.serviceAccountId())) {
         throw new JiraWorkInputError('Card wait state changed before Block write; retry with a new operation_id.')
       }
     }
@@ -3938,7 +3975,7 @@ export class JiraWork extends JiraClient {
       false,
       undefined,
       undefined,
-      { suppressWaitChangeHook: true },
+      { suppressWaitChangeHook: true, blockSource: params.expected_from_status },
     )
     if (result.outcome !== 'saved') {
       return {

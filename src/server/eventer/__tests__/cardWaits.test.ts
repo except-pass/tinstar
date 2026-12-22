@@ -92,7 +92,8 @@ function createJiraFixture() {
     rejectNextTransitionStatus: 0,
     denyResolveWait: false,
     loseTransitionResponse: false,
-    rejectNextAudit: false,
+    rejectNextAudit: 0,
+    rejectNextStage: 0,
     loseEditResponse: false,
   }
 
@@ -251,6 +252,11 @@ function createJiraFixture() {
         })
       }
       if (method === 'PUT') {
+        if (controls.rejectNextStage) {
+          const status = controls.rejectNextStage
+          controls.rejectNextStage = 0
+          return response({}, status)
+        }
         const changes: Array<{ field?: string; fieldId?: string; fromString: string | null; toString: string | null }> = []
         for (const [k, v] of Object.entries(body?.fields ?? {})) {
           const prev = issue.fields[k]
@@ -323,8 +329,9 @@ function createJiraFixture() {
       }
       if (method === 'POST') {
         if (controls.rejectNextAudit) {
-          controls.rejectNextAudit = false
-          return response({}, 503)
+          const status = controls.rejectNextAudit
+          controls.rejectNextAudit = 0
+          return response({}, status)
         }
         const id = String(++nextCommentId)
         issue.comments.unshift({
@@ -549,7 +556,7 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
       }
       const run = async () => parse(await alpha.callTool({ name: 'transition_work', arguments: args }))
       s.jiraFixture.controls.loseTransitionResponse = true
-      s.jiraFixture.controls.rejectNextAudit = rejectAudit
+      s.jiraFixture.controls.rejectNextAudit = rejectAudit ? 503 : 0
       expect(await run()).toMatchObject(rejectAudit ? { outcome: 'partially-saved', code: 'unconfirmed' } : { outcome: 'saved' })
       expect(issue.comments).toHaveLength(rejectAudit ? 0 : 1)
       expect(await run()).toMatchObject({ outcome: 'saved', code: 'already-saved', manual_exception: { wait_generation: '3' } })
@@ -582,6 +589,89 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
       expect(writes().map(r => r.method)).toEqual(['PUT', 'POST'])
       expect(s.eventer.store.listListeners().filter(l => l.operation_id === args.operation_id)).toHaveLength(1)
     }
+  })
+
+  it('releases the wait claim on permanent stage, transition and audit rejections', async () => {
+    const s = await setupStack()
+    const alpha = await s.connect(s.alphaAuth)
+    for (const step of ['rejectNextStage', 'rejectNextTransitionStatus', 'rejectNextAudit'] as const) {
+      const issue = s.jiraFixture.addIssue()
+      const args = { ...block(s.cardId(issue.id), `op-denied-${step}`), reason: 'Awaiting approval' }
+      s.jiraFixture.controls[step] = step === 'rejectNextStage' ? 400 : 403
+      const run = async () => parse(await alpha.callTool({ name: 'transition_work', arguments: args }))
+      expect(await run()).toMatchObject({ code: 'invalid-work', status: 'failed_to_arm' })
+      expect(s.eventer.store.getCardWaitIntent(args.operation_id)?.phase).toBe('failed')
+      expect(s.eventer.isCardWaitClaimed(args.card_id, '3')).toBe(false)
+      const writes = () => s.jiraFixture.requests.filter(r => r.method !== 'GET')
+      const count = writes().length
+      expect(await run()).toMatchObject({ code: 'invalid-work', status: 'failed_to_arm' })
+      expect(writes()).toHaveLength(count)
+    }
+  })
+
+  it('keeps rate-limited Block writes retryable across staging, transition and audit', async () => {
+    const s = await setupStack()
+    const alpha = await s.connect(s.alphaAuth)
+    for (const step of ['rejectNextStage', 'rejectNextTransitionStatus', 'rejectNextAudit'] as const) {
+      const issue = s.jiraFixture.addIssue()
+      const args = { ...block(s.cardId(issue.id), `op-throttled-${step}`), reason: 'Awaiting approval' }
+      s.jiraFixture.controls[step] = 429
+      const run = async () => parse(await alpha.callTool({ name: 'transition_work', arguments: args }))
+      expect(await run()).toMatchObject({ code: 'unconfirmed', status: 'paused' })
+      expect(await run()).toMatchObject({ outcome: 'saved', status: 'armed', wait: { wait_generation: '3' } })
+      expect(issue.comments).toHaveLength(1)
+    }
+  })
+
+  it('fails dispatched retries on cancellation, changed fields, re-entry and restored ownership', async () => {
+    const s = await setupStack()
+    const alpha = await s.connect(s.alphaAuth)
+    for (const drift of ['cancel', 'blocker', 'reentry', 'owner', 'startup']) {
+      const issue = s.jiraFixture.addIssue()
+      const args = block(s.cardId(issue.id), `op-dispatch-drift-${drift}`)
+      const run = async () => parse(await alpha.callTool({ name: 'transition_work', arguments: args }))
+      if (drift === 'cancel' || drift === 'blocker') s.jiraFixture.controls.rejectNextTransitionStatus = 503
+      else s.jiraFixture.controls.loseTransitionResponse = true
+      expect(await run()).toMatchObject({ status: 'paused' })
+      const change = (fieldId: string, fromString: string, toString: string) =>
+        s.jiraFixture.appendHistory(issue.id, [{ fieldId, fromString, toString }])
+      if (drift === 'cancel') {
+        issue.fields.status.name = 'Canceled'
+        change('status', 'In Progress', 'Canceled')
+      } else if (drift === 'blocker') {
+        issue.fields[jiraConfig.fields.blockerTarget] = 'org/demo-app#72'
+        change(jiraConfig.fields.blockerTarget, blocker.target, 'org/demo-app#72')
+      } else if (drift === 'owner') {
+        change(jiraConfig.fields.owner, 'mate-alpha', 'mate-beta')
+        change(jiraConfig.fields.owner, 'mate-beta', 'mate-alpha')
+      } else {
+        change('status', 'Waiting For', 'In Progress')
+        change('status', 'In Progress', 'Waiting For')
+      }
+      if (drift === 'startup') await s.eventer.recoverPendingCardWaits()
+      else expect(await run()).toMatchObject({ code: 'invalid-work', status: 'failed_to_arm' })
+      expect(s.eventer.store.getCardWaitIntent(args.operation_id)?.phase).toBe('failed')
+      expect(s.eventer.isCardWaitClaimed(args.card_id, '5')).toBe(false)
+      expect(s.jiraFixture.requests.filter(r => r.method === 'POST' && r.path === `issue/${issue.id}/transitions`)).toHaveLength(1)
+    }
+  })
+
+  it('rejects a matching blocker staged by someone else before the first PUT', async () => {
+    const s = await setupStack({ onCardWaitStep(step) { if (step === 'after_pending') throw new Error('Interrupted') } })
+    const alpha = await s.connect(s.alphaAuth)
+    const issue = s.jiraFixture.addIssue()
+    const args = block(s.cardId(issue.id), 'op-pre-stage-drift')
+    const run = async () => parse(await alpha.callTool({ name: 'transition_work', arguments: args }))
+    expect(await run()).toMatchObject({ status: 'paused' })
+    const fields = jiraConfig.fields
+    issue.fields[fields.blockerType] = { value: blocker.type }
+    issue.fields[fields.blockerTarget] = blocker.target
+    issue.fields[fields.blockerCondition] = blocker.unblocks_when
+    issue.fields.duedate = args.next_check_in
+    s.jiraFixture.appendHistory(issue.id, [{ fieldId: fields.blockerTarget, fromString: null, toString: blocker.target }])
+    expect(await run()).toMatchObject({ code: 'invalid-work', status: 'failed_to_arm' })
+    expect(s.eventer.isCardWaitClaimed(args.card_id, '2')).toBe(false)
+    expect(s.jiraFixture.requests.filter(r => r.method !== 'GET' && r.path.startsWith(`issue/${issue.id}`))).toHaveLength(0)
   })
 
   it('rejects reassignment and confirmed generation drift during recovery and retry', async () => {
