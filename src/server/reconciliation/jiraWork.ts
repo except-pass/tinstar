@@ -3912,7 +3912,7 @@ export class JiraWork extends JiraClient {
         return { status: 'unavailable', reason: 'Jira wait generation could not be verified yet' }
       }
       if (pending) {
-        const receipt = (await this.receipts.get(this.receiptKey(pending.caller.id, pending.operation_id)))?.jiraWork
+        const receipt = (await this.receipts.get(this.receiptKey(pending.jira_actor, pending.operation_id)))?.jiraWork
         if (!receipt?.dispatched || receipt.outcome) throw new JiraWorkInputError('No successful Block dispatch for this wait.')
         const generation = await this.verifyBlockHistory(cardId, receipt.history, true, pending.expected_from_status)
         if (generation !== waitGeneration) throw new JiraWorkInputError('The dispatched wait was replaced.')

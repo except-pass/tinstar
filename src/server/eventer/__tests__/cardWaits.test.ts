@@ -365,6 +365,7 @@ function createJiraFixture() {
 }
 
 async function setupStack(options: {
+  alphaCallerId?: string
   onCardWaitStep?: (step: CardWaitFaultStep, operationId: string) => void | Promise<void>
   holdPhrases?: string[]
   holdOwners?: string[]
@@ -379,6 +380,7 @@ async function setupStack(options: {
   dirs.push(root)
 
   const mcpToken = installToken(root)
+  const alphaCallerId = options.alphaCallerId ?? 'mate-alpha'
   const alphaToken = randomBytes(32).toString('hex')
   const alphaTokenFile = join(root, 'alpha.key')
   writeFileSync(alphaTokenFile, `Bearer ${alphaToken}\n`, { mode: 0o600 })
@@ -409,7 +411,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-%s","saved":tr
       mateLabels,
       operatorLabels: ['operator-main'],
       callerGrants: [
-        { callerId: 'mate-alpha', callerTokenFile: alphaTokenFile, kind: 'mate', mate: 'mate-alpha', home: mateAlphaHome },
+        { callerId: alphaCallerId, callerTokenFile: alphaTokenFile, kind: 'mate', mate: 'mate-alpha', home: mateAlphaHome },
         { callerId: 'mate-beta', callerTokenFile: betaTokenFile, kind: 'mate', mate: 'mate-beta', home: mateBetaHome },
       ],
     },
@@ -488,7 +490,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-%s","saved":tr
     return client
   }
 
-  const alphaAuth = { 'X-Tinstar-Caller': 'mate-alpha', 'X-Tinstar-Caller-Authorization': `Bearer ${alphaToken}` }
+  const alphaAuth = { 'X-Tinstar-Caller': alphaCallerId, 'X-Tinstar-Caller-Authorization': `Bearer ${alphaToken}` }
   const betaAuth = { 'X-Tinstar-Caller': 'mate-beta', 'X-Tinstar-Caller-Authorization': `Bearer ${betaToken}` }
   const cardId = (issueId: string) => `jira:demo.atlassian.net:${jiraConfig.projectId}:${issueId}`
 
@@ -672,6 +674,44 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
     expect(await run()).toMatchObject({ code: 'invalid-work', status: 'failed_to_arm' })
     expect(s.eventer.isCardWaitClaimed(args.card_id, '2')).toBe(false)
     expect(s.jiraFixture.requests.filter(r => r.method !== 'GET' && r.path.startsWith(`issue/${issue.id}`))).toHaveLength(0)
+  })
+
+  it('recovers a Jira receipt under its write actor while preserving the proven listener caller', async () => {
+    const callerId = 'fleet:alpha'
+    const s = await setupStack({
+      alphaCallerId: callerId,
+      onCardWaitStep(step) { if (step === 'after_card_write') throw new Error('Interrupted') },
+    })
+    const alpha = await s.connect(s.alphaAuth)
+    const manual = {
+      card_id: s.cardId(s.jiraFixture.addIssue().id), operation_id: 'op-actor-manual', verb: 'Block',
+      blocker, next_check_in: '2099-02-01',
+      manual_exception: { condition: 'External approval', reason: 'Offline review', owner: 'mate-alpha' },
+    }
+    for (const code of ['confirmed', 'already-saved']) {
+      expect(parse(await alpha.callTool({ name: 'transition_work', arguments: manual }))).toMatchObject({
+        outcome: 'saved', code, manual_exception: { recorded_by: 'Tin Star MCP' },
+      })
+    }
+
+    const issue = s.jiraFixture.addIssue()
+    const args = block(s.cardId(issue.id), 'op-actor-recovery')
+    const interrupted = parse(await alpha.callTool({ name: 'transition_work', arguments: args }))
+    expect(interrupted).toMatchObject({ pending_phase: 'listener_pending', status: 'paused' })
+    s.eventer.stop()
+    const recovered = new EventerService(s.loaded.eventer!, {
+      configRoot: s.root, now: s.getNow, cardWaitAdapter: s.makeAdapter(),
+    })
+    try {
+      await recovered.recoverPendingCardWaits()
+      expect(recovered.store.getCardWaitIntent(args.operation_id)?.phase).toBe('armed')
+      expect(recovered.store.getListener(interrupted.listener.listener_id)).toMatchObject({
+        status: 'armed', caller: { id: callerId, verification: 'proven' }, action: { target_id: 'target:mate:mate-alpha' },
+      })
+      expect(s.jiraFixture.requests.filter(r => r.method === 'POST' && r.path === `issue/${issue.id}/transitions`)).toHaveLength(1)
+    } finally {
+      recovered.stop()
+    }
   })
 
   it('rejects reassignment and confirmed generation drift during recovery and retry', async () => {

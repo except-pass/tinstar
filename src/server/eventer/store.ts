@@ -360,6 +360,7 @@ export class EventerStore {
 
       CREATE TABLE IF NOT EXISTS eventer_card_wait_intents (
         operation_id TEXT PRIMARY KEY,
+        jira_actor TEXT,
         request_signature TEXT NOT NULL,
         card_id TEXT NOT NULL,
         issue_id TEXT NOT NULL,
@@ -402,6 +403,9 @@ export class EventerStore {
         active INTEGER NOT NULL DEFAULT 1
       );
     `)
+    if (!this.db.prepare('PRAGMA table_info(eventer_card_wait_intents)').all().some(column => column.name === 'jira_actor')) {
+      this.db.exec('ALTER TABLE eventer_card_wait_intents ADD COLUMN jira_actor TEXT')
+    }
     const delCols = new Set(this.db.prepare('PRAGMA table_info(eventer_deliveries)').all().map(c => String(c.name)))
     if (!delCols.has('broker_receipt_json')) {
       this.db.exec('ALTER TABLE eventer_deliveries ADD COLUMN broker_receipt_json TEXT')
@@ -709,8 +713,10 @@ export class EventerStore {
   }
 
   private rowToCardWaitIntent(row: Record<string, unknown>): CardWaitIntent {
+    const caller = JSON.parse(String(row.caller_json)) as EventerCaller
     return {
       operation_id: String(row.operation_id),
+      jira_actor: String(row.jira_actor ?? caller.id),
       request_signature: String(row.request_signature),
       card_id: String(row.card_id),
       issue_id: String(row.issue_id),
@@ -722,7 +728,7 @@ export class EventerStore {
       blocker: JSON.parse(String(row.blocker_json)) as CardWaitBlocker,
       next_check_in: String(row.next_check_in),
       listener_id: String(row.listener_id),
-      caller: JSON.parse(String(row.caller_json)) as EventerCaller,
+      caller,
       family: String(row.family) as EventerFamily,
       label: String(row.label),
       condition: JSON.parse(String(row.condition_json)) as EventerCondition,
@@ -1287,6 +1293,7 @@ export class EventerStore {
   writeCardWaitIntent(
     input: {
       operation_id: string
+      jira_actor: string
       card_id: string
       issue_id: string
       card_key: string
@@ -1371,14 +1378,15 @@ export class EventerStore {
 
       this.db.prepare(`
         INSERT INTO eventer_card_wait_intents (
-          operation_id, request_signature, card_id, issue_id, card_key,
+          operation_id, jira_actor, request_signature, card_id, issue_id, card_key,
           expected_from_status, expected_owner, pre_wait_generation, wait_generation,
           blocker_json, next_check_in, listener_id, caller_json, family, label,
           condition_json, lifetime_json, action_json, target_json, waiting_on_json,
           phase, status_reason, armed_after_seq, armed_at_ms, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent_written', NULL, NULL, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent_written', NULL, NULL, NULL, ?, ?)
       `).run(
         input.operation_id,
+        input.jira_actor,
         signature,
         input.card_id,
         input.issue_id,

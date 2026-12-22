@@ -179,6 +179,7 @@ export interface CardWaitBlocker {
 
 export interface CardWaitIntent {
   operation_id: string
+  jira_actor: string
   request_signature: string
   card_id: string
   issue_id: string

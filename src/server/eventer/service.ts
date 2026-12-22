@@ -337,7 +337,7 @@ export class EventerService {
       }
     }
 
-    const conflict = this.store.manualWaitConflict(input, caller.id)
+    const conflict = this.store.manualWaitConflict(input, input.actor)
     if (conflict) return conflict
 
     // Explicit manual exception (no Eventer listener registered).
@@ -382,7 +382,7 @@ export class EventerService {
         reason: input.manual_exception.reason,
         owner: input.manual_exception.owner,
         next_check_in: input.next_check_in,
-        recorded_by: caller.id,
+        recorded_by: input.actor,
         recorded_at: nowIso,
         active: true,
       }, this.now())
@@ -547,6 +547,7 @@ export class EventerService {
         // Step 1: write the intent durably.
         const written = this.store.writeCardWaitIntent({
           operation_id: input.operation_id,
+          jira_actor: input.actor,
           card_id: input.card_id,
           issue_id: pre.issue_id,
           card_key: pre.card_key,
@@ -616,6 +617,7 @@ export class EventerService {
       try {
         const checked = this.store.writeCardWaitIntent({
           operation_id: input.operation_id,
+          jira_actor: existingIntent.jira_actor,
           card_id: input.card_id,
           issue_id: existingIntent.issue_id,
           card_key: existingIntent.card_key,
@@ -761,7 +763,7 @@ export class EventerService {
       const write = await adapter.writeConditionalBlockWait({
         card_id: intent.card_id,
         operation_id: input.operation_id,
-        actor: input.actor,
+        actor: intent.jira_actor,
         blocker: intent.blocker,
         next_check_in: intent.next_check_in,
         reason: input.reason,
