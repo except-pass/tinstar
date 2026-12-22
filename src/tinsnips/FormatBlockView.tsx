@@ -317,7 +317,7 @@ const ReferenceActualView: React.FC<{ block: ReferenceActualBlock }> = ({ block 
         <img
           src={block.reference.media_url}
           alt={block.reference.label}
-          className="h-28 w-full rounded bg-black object-contain"
+          className="h-auto max-h-[360px] w-full rounded bg-black object-contain"
         />
         {block.reference.notes && (
           <p className="text-[11px] leading-tight text-ink-mid">{block.reference.notes}</p>
@@ -333,7 +333,7 @@ const ReferenceActualView: React.FC<{ block: ReferenceActualBlock }> = ({ block 
         <img
           src={block.actual.media_url}
           alt={block.actual.label}
-          className="h-28 w-full rounded bg-black object-contain"
+          className="h-auto max-h-[360px] w-full rounded bg-black object-contain"
         />
         {block.actual.notes && (
           <p className="text-[11px] leading-tight text-ink-mid">{block.actual.notes}</p>

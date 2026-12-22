@@ -387,57 +387,62 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
       {(snip.chapters.length > 1 || hasPlayableVideo) && (
         <div className="flex flex-col gap-1" data-testid="chapter-progress">
           <div className="flex w-full items-stretch gap-1">
-            {snip.chapters.map((ch) => {
-              const span = Math.max(0.5, ch.end_s - ch.start_s)
-              const widthPct = (span / snip.duration_s) * 100
-              const isCardChapter = ch.card_key === cardKey
-              const chapterFill =
-                currentTime <= ch.start_s
-                  ? 0
-                  : currentTime >= ch.end_s
-                    ? 100
-                    : ((currentTime - ch.start_s) / span) * 100
+            {(() => {
+              const allSameCard =
+                snip.chapters.length > 1 && snip.chapters.every((c) => c.card_key === cardKey)
+              return snip.chapters.map((ch) => {
+                const span = Math.max(0.5, ch.end_s - ch.start_s)
+                const widthPct = (span / snip.duration_s) * 100
+                const isActiveChapter = ch.chapter_id === cardChapter?.chapter_id
+                const isTimed = ch.end_s > ch.start_s
+                const chapterFill =
+                  currentTime <= ch.start_s
+                    ? 0
+                    : currentTime >= ch.end_s
+                      ? 100
+                      : ((currentTime - ch.start_s) / span) * 100
 
-              return (
-                <button
-                  key={ch.chapter_id}
-                  type="button"
-                  onClick={() => handleChapterTap(ch)}
-                  style={{ width: `${widthPct}%` }}
-                  className={`group flex min-h-[44px] flex-col justify-center rounded-md border px-2 py-1 text-left transition-colors ${
-                    isCardChapter
-                      ? 'border-primary/60 bg-primary/10'
-                      : 'border-slate-700/70 bg-surface-panel'
-                  }`}
-                  data-testid={`chapter-${ch.card_key}`}
-                >
-                  <div className="flex items-center justify-between gap-1 text-[11px] leading-tight">
-                    <span
-                      className={`truncate font-semibold ${
-                        isCardChapter ? 'text-primary' : 'text-ink-mid'
-                      }`}
-                    >
-                      {ch.title}
-                    </span>
-                    {hasPlayableVideo && (
-                      <span className="tinsnips-mono shrink-0 text-[10px] text-ink-low">
-                        {formatTime(ch.start_s)}
-                      </span>
-                    )}
-                  </div>
-                  {hasPlayableVideo && (
-                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                      <div
-                        className={`h-full transition-all duration-150 ${
-                          isCardChapter ? 'bg-primary' : 'bg-slate-400'
+                return (
+                  <button
+                    key={ch.chapter_id}
+                    type="button"
+                    onClick={() => handleChapterTap(ch)}
+                    style={allSameCard ? undefined : { width: `${widthPct}%` }}
+                    className={`group flex min-h-[44px] ${allSameCard ? 'flex-1 min-w-0' : ''} flex-col justify-center rounded-md border px-2 py-1 text-left transition-colors ${
+                      isActiveChapter
+                        ? 'border-primary/60 bg-primary/10'
+                        : 'border-slate-700/70 bg-surface-panel'
+                    }`}
+                    data-testid={allSameCard ? `chapter-${ch.chapter_id}` : `chapter-${ch.card_key}`}
+                  >
+                    <div className="flex items-center justify-between gap-1 text-[11px] leading-tight">
+                      <span
+                        className={`truncate font-semibold ${
+                          isActiveChapter ? 'text-primary' : 'text-ink-mid'
                         }`}
-                        style={{ width: `${chapterFill}%` }}
-                      />
+                      >
+                        {ch.title}
+                      </span>
+                      {hasPlayableVideo && isTimed && (
+                        <span className="tinsnips-mono shrink-0 text-[10px] text-ink-low">
+                          {formatTime(ch.start_s)}
+                        </span>
+                      )}
                     </div>
-                  )}
-                </button>
-              )
-            })}
+                    {hasPlayableVideo && isTimed && (
+                      <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                        <div
+                          className={`h-full transition-all duration-150 ${
+                            isActiveChapter ? 'bg-primary' : 'bg-slate-400'
+                          }`}
+                          style={{ width: `${chapterFill}%` }}
+                        />
+                      </div>
+                    )}
+                  </button>
+                )
+              })
+            })()}
           </div>
           {snip.chapters.length === 1 && hasPlayableVideo && (
             <input

@@ -1,5 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react'
+import { useState } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ClipPlayer } from '../../src/tinsnips/ClipPlayer'
 import { TinSnipsApp } from '../../src/tinsnips/TinSnipsApp'
 
 describe('TinSnips prototype flow', () => {
@@ -270,5 +272,130 @@ describe('TinSnips prototype flow', () => {
     expect(screen.getByTestId('format-evidence-summary')).toHaveTextContent(
       'Clip render unavailable — honest packet summary',
     )
+  })
+
+  it('switches cleanly between two chapters on the same card including reference_actual', () => {
+    const ch1 = {
+      chapter_id: 'ch-demo-1',
+      card_key: 'DEMO-99',
+      criterion_ids: ['AC-01'],
+      blocks: [
+        {
+          block_id: 'blk-demo-vid',
+          tab_label: 'Recording',
+          format: 'demonstration' as const,
+          title: 'Demo clip',
+          summary: 'Clip summary',
+          source_evidence_ids: ['ev-1'],
+          criterion_ids: ['AC-01'],
+          original_time_range: null,
+          timed_captions: [],
+          narration_cues: [],
+          silent_stretches: [],
+          evidence_categories: ['visual' as const],
+          media_url: './clips/snip-01.mp4',
+          poster_url: './clips/snip-01-poster.png',
+          has_original_audio: false,
+          focus_area: null,
+          jump_to_original_url: null,
+          jump_to_original_s: null,
+        },
+      ],
+    }
+    const ch2 = {
+      chapter_id: 'ch-demo-design',
+      card_key: 'DEMO-99',
+      criterion_ids: ['AC-01'],
+      blocks: [
+        {
+          block_id: 'blk-demo-ref',
+          tab_label: 'Design check',
+          format: 'reference_actual' as const,
+          title: 'Design check',
+          summary: 'Top comparison',
+          source_evidence_ids: ['ev-1'],
+          criterion_ids: ['AC-01'],
+          original_time_range: null,
+          timed_captions: [],
+          narration_cues: [],
+          silent_stretches: [],
+          evidence_categories: ['visual' as const],
+          reference: {
+            label: 'Supplied design',
+            revision: 'Spec',
+            media_kind: 'image' as const,
+            media_url: './clips/snip-01-poster.png',
+            poster_url: null,
+            notes: null,
+          },
+          actual: {
+            label: 'Demo page',
+            revision: 'Demo',
+            media_kind: 'image' as const,
+            media_url: './clips/snip-01-poster.png',
+            poster_url: null,
+            notes: null,
+          },
+          differences: ['Demo adds a status pill above the title.'],
+        },
+      ],
+    }
+    const snip = {
+      snip_id: 'snip-demo-99',
+      source_packet_version: 'v1',
+      media_url: './clips/snip-01.mp4',
+      poster_url: './clips/snip-01-poster.png',
+      duration_s: 30,
+      captions: [],
+      chapters: [
+        {
+          chapter_id: 'ch-demo-1',
+          card_key: 'DEMO-99',
+          title: 'Clip excerpt',
+          start_s: 0,
+          end_s: 30,
+          criterion_ids: ['AC-01'],
+          open_question: null,
+        },
+        {
+          chapter_id: 'ch-demo-design',
+          card_key: 'DEMO-99',
+          title: 'Design check',
+          start_s: 0,
+          end_s: 0,
+          criterion_ids: ['AC-01'],
+          open_question: 'Compare views',
+        },
+      ],
+    }
+
+    function Harness() {
+      const [activeId, setActiveId] = useState<string | null>(null)
+      const [paused, setPaused] = useState(true)
+      const pres = activeId === 'ch-demo-design' ? ch2 : ch1
+      return (
+        <ClipPlayer
+          snip={snip}
+          cardKey="DEMO-99"
+          initialPositionS={0}
+          paused={paused}
+          activeChapterId={activeId}
+          chapterPresentation={pres}
+          onPausedChange={setPaused}
+          onActiveChapterChange={setActiveId}
+          onPositionChange={vi.fn()}
+          onOpenEvidence={vi.fn()}
+        />
+      )
+    }
+
+    render(<Harness />)
+    expect(screen.getByTestId('format-demonstration')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('chapter-ch-demo-design'))
+    expect(screen.getByTestId('format-reference-actual')).toBeInTheDocument()
+    expect(screen.getByText('Supplied design')).toBeInTheDocument()
+    expect(screen.getByText('Demo page')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('chapter-ch-demo-1'))
+    expect(screen.getByTestId('format-demonstration')).toBeInTheDocument()
   })
 })
