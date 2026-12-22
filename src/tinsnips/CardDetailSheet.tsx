@@ -29,7 +29,6 @@ interface CardDetailSheetProps {
 
 function checkStatusMeta(
   finding: ReviewFinding | undefined,
-  hasGap: boolean,
 ): { label: string; cls: string } {
   if (!finding) {
     return {
@@ -39,12 +38,6 @@ function checkStatusMeta(
   }
   switch (finding.state as FindingState) {
     case 'pass':
-      if (hasGap) {
-        return {
-          label: 'Needs check',
-          cls: 'bg-[#352c20] text-[#ffcd85] border border-[#5b482c]',
-        }
-      }
       return {
         label: finding.basis === 'independent' ? 'Verified pass' : 'Reported pass',
         cls: 'bg-[#163330] text-[#8ce3cd] border border-[#2a5c55]',
@@ -708,8 +701,12 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
               const detail = ctx.check_details[crit.criterion_id]
               const gapText =
                 detail?.gap ??
-                (finding && finding.state !== 'pass' ? finding.note : null)
-              const badge = checkStatusMeta(finding, Boolean(gapText))
+                (finding && finding.state !== 'pass'
+                  ? finding.note
+                  : finding?.basis !== 'independent'
+                    ? 'Not checked by the Inspector.'
+                    : null)
+              const badge = checkStatusMeta(finding)
               const isFocused = focusedCriterionId === crit.criterion_id
 
               return (
@@ -756,9 +753,9 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
                       <div className="ts-rev-caps text-[10px]">Inspector result</div>
                       <p className="mt-0.5 text-[#d1dce6]">
                         {detail?.inspector_result ??
-                          (finding
-                            ? `${finding.basis} · ${finding.state}: ${finding.note}`
-                            : 'Pending Inspector verification.')}
+                          (finding?.basis === 'independent'
+                            ? `${finding.state}: ${finding.note}`
+                            : 'Not checked by the Inspector')}
                       </p>
                       {finding?.state === 'waived' && finding.waiver && (
                         <p className="mt-1 text-xs text-[#ffcd85]">

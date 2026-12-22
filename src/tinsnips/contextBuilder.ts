@@ -24,15 +24,18 @@ function buildFallbackContext(packet: ReviewPacket): CardContext {
       worker_observation: ev
         ? `${ev.reported_by} captured ${ev.source.kind} (${ev.evidence_id}) on ${ev.build_revision} in ${ev.environment}.`
         : 'No worker evidence item recorded for this criterion.',
-      inspector_result: finding
-        ? `${finding.basis === 'independent' ? 'Independent check' : 'Worker report'} (${finding.state}): ${finding.note}`
-        : 'No Inspector finding recorded yet.',
+      inspector_result:
+        finding?.basis === 'independent'
+          ? `Independent check (${finding.state}): ${finding.note}`
+          : 'Not checked by the Inspector',
       gap:
         finding && finding.state !== 'pass'
           ? finding.note
-          : packet.recommendation.unmet_criterion_ids.includes(crit.criterion_id)
-            ? packet.recommendation.remaining_question ?? 'Verification incomplete.'
-            : null,
+          : finding?.basis !== 'independent'
+            ? 'Not checked by the Inspector.'
+            : packet.recommendation.unmet_criterion_ids.includes(crit.criterion_id)
+              ? packet.recommendation.remaining_question ?? 'Verification incomplete.'
+              : null,
       source_label: ev ? `${ev.evidence_id} (${ev.source.kind})` : 'No source attached',
       source_url: ev?.source.url ?? mediaItem?.url ?? null,
       source_unavailable_reason:
