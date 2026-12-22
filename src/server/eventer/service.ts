@@ -1178,7 +1178,7 @@ export class EventerService {
         }
       }
       if (input.card_binding !== undefined && input.card_binding !== null) {
-        const reason = 'Claiming a Jira card wait is not enabled yet; card wait binding belongs to a later task.'
+        const reason = 'Standalone subscriptions refuse card_binding. For a Jira card wait, use transition_work with verb Block and a listener.'
         return {
           ok: false as const,
           outcome: 'refused' as const,
@@ -1186,11 +1186,11 @@ export class EventerService {
           code: 'card_binding_disabled',
           status_reason: reason,
           message: reason,
-          what_to_do: 'Omit card_binding or wait for card-wait binding support.',
+          what_to_do: 'Omit card_binding for a standalone subscription.',
         }
       }
       if (input.watch_action.kind === 'resolve_wait') {
-        const reason = 'resolve_wait action is not enabled yet; card wait binding belongs to a later task.'
+        const reason = 'Standalone subscriptions refuse resolve_wait. To resolve a card wait, use transition_work with verb Block and listener.action set to resolve_wait.'
         return {
           ok: false as const,
           outcome: 'refused' as const,

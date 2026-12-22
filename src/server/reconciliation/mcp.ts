@@ -355,7 +355,7 @@ export class ReconciliationMcp {
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async input => result(eventer.eventsTool(input)))
     catalog.registerTool('subscriptions', {
-      description: 'Create, list, inspect, pause, resume, cancel, and redeliver Eventer watches. Repeat the same operation_id for idempotency. wake_me requires a proven caller identity (Option A caller key) and targets only that proven identity. resolve_wait is refused until card wait binding lands.',
+      description: 'Create, list, inspect, pause, resume, cancel, and redeliver Eventer watches. Repeat the same operation_id for idempotency. wake_me requires a proven caller identity (Option A caller key) and targets only that proven identity. Standalone subscriptions refuse card_binding and resolve_wait. For card waits, use transition_work with verb Block and a listener.',
       inputSchema: subscriptionsToolSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async input => {
