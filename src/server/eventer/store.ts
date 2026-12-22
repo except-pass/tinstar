@@ -51,6 +51,7 @@ export interface EventerStoreOptions {
 
 export interface StoredDeliveryRecord {
   delivery: EventerDelivery
+  idempotency_key: string
   action_kind: EventerListenerAction['kind']
   message: string
   webhook_token_file: string | null
@@ -435,6 +436,7 @@ export class EventerStore {
     }
     return {
       delivery,
+      idempotency_key: String(row.idempotency_key),
       action_kind: String(row.action_kind) as EventerListenerAction['kind'],
       message: String(row.message),
       webhook_token_file: row.webhook_token_file === null ? null : String(row.webhook_token_file),
