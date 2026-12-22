@@ -403,6 +403,8 @@ export interface ReviewerPacketContext {
   contractText?: string | null
   attachedImages?: OpenedImageAttachment[]
   attachedTextFiles?: OpenedTextAttachment[]
+  videoRecordingCount?: number
+  pictureSelectionSummary?: string | null
   unopenedLinkedCards?: string[]
   submitterAuthorId?: string | null
   flagged?: boolean

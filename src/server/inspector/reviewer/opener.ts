@@ -40,8 +40,9 @@ const JOB_LOG_TIMEOUT_MS = 30_000
 const JOB_LOG_MAX_BYTES = 20 * 1024 * 1024
 const MAX_COMMITS_PER_CARD = 6
 const MAX_LINKED_CARDS = 6
-const MAX_PICTURES_PER_CARD = 8
+const MAX_PICTURES_PER_CARD = 24
 export const MAX_PICTURE_BYTES = 5 * 1024 * 1024
+export const MAX_TOTAL_PICTURE_BYTES = 40 * 1024 * 1024
 const MAX_TEXT_FILES_PER_CARD = 6
 export const MAX_TEXT_ATTACHMENT_BYTES = 200 * 1024
 export const MAX_TEXT_ATTACHMENT_CHARS = 12_000
@@ -58,8 +59,9 @@ const MAX_CAPTION_CHARS = 4_000
 const MAX_MEDIA_CHUNK_CHARS = 3_900
 const MAX_COMMENT_CHARS = 1_500
 const CARD_UNAVAILABLE = 'Linked card unavailable via read-only get_work'
-const NON_IMAGE_EXTENSIONS = /\.(?:txt|log|json|csv|md|pdf|zip|tar|gz|html|htm|xml|svg|yml|yaml)$/i
+const NON_IMAGE_EXTENSIONS = /\.(?:txt|log|json|csv|md|pdf|zip|tar|gz|html|htm|xml|svg|yml|yaml|mp4|webm|mov)$/i
 const IMAGE_EXTENSIONS = /\.(?:png|jpe?g|webp)$/i
+const VIDEO_EXTENSIONS = /\.(?:mp4|webm|mov)$/i
 const TEXT_FILE_EXTENSIONS = /\.(?:txt|log|md|csv|json)$/i
 
 function clip(text: string, maxChars: number): string {
@@ -1181,6 +1183,29 @@ function isCandidateTextAttachment(att: AttachmentMeta): boolean {
   return TEXT_FILE_EXTENSIONS.test(att.filename.trim())
 }
 
+function isCandidateVideoAttachment(att: AttachmentMeta): boolean {
+  const mime = (att.mime_type ?? '').toLowerCase().split(';')[0]!.trim()
+  return VIDEO_EXTENSIONS.test(att.filename.trim()) || mime.startsWith('video/')
+}
+
+function isNamedPicture(att: AttachmentMeta, corpusLower: string): boolean {
+  const fileLower = att.filename.trim().toLowerCase()
+  if (fileLower && corpusLower.includes(fileLower)) return true
+  const idClean = att.id.trim().toLowerCase()
+  if (!idClean) return false
+  const escapedId = idClean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  if (new RegExp(`(?:attachment[_ ]?(?:id)?|picture|image|pic)\\s*[:=#]?\\s*#?${escapedId}\\b`, 'i').test(corpusLower)) {
+    return true
+  }
+  if (new RegExp(`#${escapedId}\\b`, 'i').test(corpusLower)) {
+    return true
+  }
+  if (idClean.length >= 3 && new RegExp(`\\b${escapedId}\\b`, 'i').test(corpusLower)) {
+    return true
+  }
+  return false
+}
+
 function decodeValidUtf8Text(bytes: Uint8Array): string | null {
   if (bytes.byteLength === 0 || bytes.includes(0)) return null
   try {
@@ -1251,6 +1276,8 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     const openedTextFiles: OpenedTextAttachment[] = []
     const openedCardKeys = new Set<string>()
     const allCriteria = packet.plan.map(c => c.criterion_id)
+    let videoRecordingCount = 0
+    let pictureSelectionSummary: string | null = null
 
     // List attachments once (if configured) and open up to MAX_TEXT_FILES_PER_CARD text files first
     // so links inside worker-supplied text files to PRs, commits, or runs are followed like comments.
@@ -2178,18 +2205,47 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       }
     }
 
-    // 4. Open up to MAX_PICTURES_PER_CARD PNG/JPEG/WebP attachments (newest first)
+    // 4. Open up to MAX_PICTURES_PER_CARD (24) PNG/JPEG/WebP attachments up to MAX_TOTAL_PICTURE_BYTES (40 MB)
+    // Prioritizing pictures named in newest submission or a criterion, then newest first; note videos cleanly.
     const shouldFetchPictures = Boolean(sortedAttachments && cardId)
       && (!openEvidenceRequest || wantsPicture || linkedEvidence)
     if (shouldFetchPictures && sortedAttachments && attachmentReader && cardId) {
-      for (const att of sortedAttachments) {
-        if (!isCandidatePictureAttachment(att)) continue
+      const videoAttachments = sortedAttachments.filter(isCandidateVideoAttachment)
+      if (videoAttachments.length > 0) {
+        videoRecordingCount = videoAttachments.length
+        unavailableSources.push({
+          source: `attachments:${packet.card_key}:recordings`,
+          reason: `${videoRecordingCount} recordings attached, this Inspector cannot watch recordings`,
+          blocked_action: 'read-only picture attachment inspection',
+        })
+      }
+
+      const rawPictureCandidates = sortedAttachments.filter(
+        att => !isCandidateVideoAttachment(att) && isCandidatePictureAttachment(att),
+      )
+      const newestSubmissionComment = [...comments]
+        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+        .find(c => /^Submit for Review\s+via Tin Star\b/i.test((c.body ?? '').trim()))
+      const namedPictureCorpus = [
+        newestSubmissionComment?.body ?? '',
+        request ?? '',
+        ...packet.plan.map(p => `${p.outcome.expect} ${p.proof_required} ${p.setup.data} ${p.setup.steps.join(' ')}`),
+      ].join('\n').toLowerCase()
+
+      const pictureCandidates = [
+        ...rawPictureCandidates.filter(att => isNamedPicture(att, namedPictureCorpus)),
+        ...rawPictureCandidates.filter(att => !isNamedPicture(att, namedPictureCorpus)),
+      ]
+
+      let totalOpenedPictureBytes = 0
+      let skippedLimitCount = 0
+      let hitCountCap = false
+      let hitTotalByteCap = false
+
+      for (const att of pictureCandidates) {
         if (openedImages.length >= MAX_PICTURES_PER_CARD) {
-          unavailableSources.push({
-            source: `attachment:${att.id}:${att.filename}`,
-            reason: `Picture not opened: exceeded ${MAX_PICTURES_PER_CARD}-picture limit per card`,
-            blocked_action: 'read-only picture attachment inspection',
-          })
+          skippedLimitCount++
+          hitCountCap = true
           continue
         }
         if (typeof att.size === 'number' && att.size > MAX_PICTURE_BYTES) {
@@ -2198,6 +2254,11 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             reason: `Picture exceeds 5 MB limit (${att.size} bytes > ${MAX_PICTURE_BYTES} bytes)`,
             blocked_action: 'read-only picture attachment inspection',
           })
+          continue
+        }
+        if (typeof att.size === 'number' && totalOpenedPictureBytes + att.size > MAX_TOTAL_PICTURE_BYTES) {
+          skippedLimitCount++
+          hitTotalByteCap = true
           continue
         }
         try {
@@ -2212,6 +2273,11 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             })
             continue
           }
+          if (totalOpenedPictureBytes + bytes.byteLength > MAX_TOTAL_PICTURE_BYTES) {
+            skippedLimitCount++
+            hitTotalByteCap = true
+            continue
+          }
           const format = detectImageFormat(bytes)
           if (!format) {
             unavailableSources.push({
@@ -2221,6 +2287,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             })
             continue
           }
+          totalOpenedPictureBytes += bytes.byteLength
           const pictureNumber = openedImages.length + 1
           const fileName = `pic-${String(pictureNumber).padStart(2, '0')}.${format.ext}`
           const savedPath = tempDir ? join(tempDir, fileName) : ''
@@ -2279,15 +2346,30 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           })
         }
       }
+
+      if (pictureCandidates.length > 0 && (skippedLimitCount > 0 || openedImages.length < pictureCandidates.length)) {
+        const capReasons = [
+          hitCountCap ? `max ${MAX_PICTURES_PER_CARD} pictures` : null,
+          hitTotalByteCap ? `max ${MAX_TOTAL_PICTURE_BYTES / (1024 * 1024)} MB total` : null,
+        ].filter(Boolean).join(', ')
+        pictureSelectionSummary = `Opened ${openedImages.length} of ${pictureCandidates.length} pictures${capReasons ? ` (${capReasons})` : ''}`
+        if (skippedLimitCount > 0) {
+          unavailableSources.push({
+            source: `attachments:${packet.card_key}:pictures`,
+            reason: pictureSelectionSummary,
+            blocked_action: 'read-only picture attachment inspection',
+          })
+        }
+      }
     }
 
     const unopenedLinkedCards = allNamedKeys.filter(key => key !== packet.card_key && !openedCardKeys.has(key))
 
     if (openEvidenceRequest) {
       const pictureRequirementMet = !wantsPicture
-        || (openedImages.length > 0 && !unavailableSources.some(s => s.source.startsWith('attachment')))
+        || (openedImages.length > 0 && !unavailableSources.some(s => s.source.startsWith('attachment:') && !s.source.endsWith(':pictures') && !s.source.endsWith(':recordings')))
       const textFileRequirementMet = !wantsTextFile
-        || (openedTextFiles.length > 0 && !unavailableSources.some(s => s.source.startsWith('attachment')))
+        || (openedTextFiles.length > 0 && !unavailableSources.some(s => s.source.startsWith('attachment:') && !s.source.endsWith(':pictures') && !s.source.endsWith(':recordings')))
       const answered = !noTarget && !missingTarget && pictureRequirementMet && textFileRequirementMet
         && newEvidence.length > 0 && newEvidence.length >= prs.length + runs.length + keys.length
         && newEvidence.every(item => item.opened_scope !== 'pr_metadata_only')
@@ -2298,6 +2380,8 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         unavailableSources,
         openedImages,
         openedTextFiles,
+        videoRecordingCount,
+        pictureSelectionSummary,
         unopenedLinkedCards,
         resolvedEvidenceRequest: {
           request_id: openEvidenceRequest.request_id,
@@ -2310,6 +2394,14 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       }
     }
     if (newEvidence.length === 0 && unavailableSources.length === 0 && unopenedLinkedCards.length === 0) return null
-    return { newEvidence, unavailableSources, openedImages, openedTextFiles, unopenedLinkedCards }
+    return {
+      newEvidence,
+      unavailableSources,
+      openedImages,
+      openedTextFiles,
+      videoRecordingCount,
+      pictureSelectionSummary,
+      unopenedLinkedCards,
+    }
   }
 }

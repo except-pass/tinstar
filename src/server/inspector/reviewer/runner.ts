@@ -245,6 +245,8 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     : null
   const images = context.attachedImages ?? []
   const textFiles = context.attachedTextFiles ?? []
+  const videoRecordingCount = context.videoRecordingCount ?? 0
+  const pictureSelectionSummary = context.pictureSelectionSummary ?? null
   const unopenedLinkedCards = context.unopenedLinkedCards ?? []
   const recordedOwnerDecisions = extractRecordedOwnerDecisions(
     context.recentComments ?? [],
@@ -291,6 +293,10 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
       : []),
     ...(freeTextOverflow
       ? ['', `Free-text description notice: The description has ${freeTextOverflow.total} sentences, exceeding the ${freeTextOverflow.cap}-sentence cap; acceptance is blocked until the remaining text or a structured contract is reviewed.`]
+      : []),
+    ...(pictureSelectionSummary ? ['', `Picture attachment summary: ${pictureSelectionSummary}`] : []),
+    ...(videoRecordingCount > 0
+      ? ['', `${videoRecordingCount} recordings attached, this Inspector cannot watch recordings`]
       : []),
     ...(images.length
       ? [
@@ -397,6 +403,8 @@ export interface IndependentCheckAttemptResult {
   updatedFindings?: ReviewFinding[]
   openedImages?: OpenedImageAttachment[]
   openedTextFiles?: OpenedTextAttachment[]
+  videoRecordingCount?: number
+  pictureSelectionSummary?: string | null
   unopenedLinkedCards?: string[]
   resolvedEvidenceRequest?: {
     request_id: string
@@ -630,6 +638,8 @@ export async function reviewSinglePacket(
     let evidenceRequestResolution: InspectorVerdict['evidence_request_resolution'] = null
     let attachedImages: OpenedImageAttachment[] = context.attachedImages ?? []
     let attachedTextFiles: OpenedTextAttachment[] = context.attachedTextFiles ?? []
+    let videoRecordingCount = context.videoRecordingCount ?? 0
+    let pictureSelectionSummary: string | null = context.pictureSelectionSummary ?? null
     let attemptUnopenedLinkedCards: string[] = []
 
     if ((initialUnproven.length > 0 || openEvidenceRequest) && options.independentCheck) {
@@ -663,6 +673,12 @@ export async function reviewSinglePacket(
         }
         if (attempt.openedTextFiles?.length) {
           attachedTextFiles = attempt.openedTextFiles
+        }
+        if (typeof attempt.videoRecordingCount === 'number' && attempt.videoRecordingCount > 0) {
+          videoRecordingCount = attempt.videoRecordingCount
+        }
+        if (attempt.pictureSelectionSummary) {
+          pictureSelectionSummary = attempt.pictureSelectionSummary
         }
         if (attempt.unopenedLinkedCards?.length) {
           attemptUnopenedLinkedCards = attempt.unopenedLinkedCards
@@ -730,6 +746,8 @@ export async function reviewSinglePacket(
       sourceAvailability,
       attachedImages,
       attachedTextFiles,
+      videoRecordingCount,
+      pictureSelectionSummary,
       unopenedLinkedCards,
     })
     const schema = zodToJsonSchema(modelVerdictDraftSchema, { $refStrategy: 'none' }) as Record<string, unknown>
