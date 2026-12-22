@@ -21,6 +21,7 @@ import {
   findLinkedCardKeyForWorker,
   formatEntryVerdict,
   formatMonitorTime,
+  formatSelectionOutcomeLabel,
   formatTimeZoneLabel,
   listenerNodeKey,
   MAX_ACTIVE_ANIMATIONS,
@@ -385,5 +386,29 @@ describe('EventerMonitor pure store', () => {
     expect(formatMonitorTime(otherDay, refNow)).toBe('Oct 16 03:17:05')
     expect(formatMonitorTime(sameDay, refNow)).not.toMatch(/AM|PM/i)
     expect(formatTimeZoneLabel(sameDay, refNow).length).toBeGreaterThan(0)
+  })
+
+  it('formats listener, card, and target headline labels consistently through one helper', () => {
+    const { state } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
+
+    const armedPath = deriveActivePath(selectMonitorItem(state, { kind: 'listener', listenerId: 'sub-demo-102' }))
+    expect(armedPath.outcomeLabel).toBe('Armed')
+    expect(formatSelectionOutcomeLabel({ kind: 'listener', listener: { ...bundle.snapshot.listeners[1]!, status: 'paused' } })).toBe('Paused')
+
+    const eventCardPath = deriveActivePath(selectMonitorItem(state, { kind: 'card', cardId: 'jira:demo.atlassian.invalid:10001:90101' }))
+    expect(eventCardPath.outcomeLabel).toBe('Waiting for event')
+
+    const personCardPath = deriveActivePath(selectMonitorItem(state, { kind: 'card', cardId: 'jira:demo.atlassian.invalid:10001:90102' }))
+    expect(personCardPath.outcomeLabel).toBe('Waiting for a person')
+
+    const manualCardPath = deriveActivePath(selectMonitorItem(state, { kind: 'card', cardId: 'jira:demo.atlassian.invalid:10001:90107' }))
+    expect(manualCardPath.outcomeLabel).toBe('Waiting for a vendor · manual')
+
+    const targetPath = deriveActivePath(selectMonitorItem(state, { kind: 'target', targetId: 'target:mate:mate-alpha' }))
+    expect(targetPath.outcomeLabel).toBe('First Mate')
+
+    const verdict = formatEntryVerdict(bundle.snapshot.recent_history[1]!, state.deliveries)
+    expect(verdict.routePart).toBe('DEMO-101 → demo-task-401 (mate-alpha)')
+    expect(verdict.statusPart).toBe('· carried out')
   })
 })

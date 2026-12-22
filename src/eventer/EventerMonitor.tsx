@@ -863,7 +863,10 @@ export function EventerMonitor({
                           >
                             <span>
                               <span className="ev-ev-title">{evt.summary}</span>
-                              <small>{verdict.text}</small>
+                              <small>
+                                <span className="ev-ev-route">{verdict.routePart}</span>
+                                {verdict.statusPart && <span className="ev-ev-status"> {verdict.statusPart}</span>}
+                              </small>
                             </span>
                           </button>
                         )

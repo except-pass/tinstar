@@ -880,6 +880,66 @@ export function resolveListenerForOutcome(
   )
 }
 
+export type SelectionTargetSummary =
+  | { kind: 'listener'; listener: EventerListener }
+  | { kind: 'card'; card: EventerCardWait; partialOnly?: boolean }
+  | { kind: 'target'; target: EventerRecipientTarget }
+
+const LISTENER_STATUS_LABELS: Record<EventerListener['status'], string> = {
+  armed: 'Armed',
+  paused: 'Paused',
+  matched: 'Matched',
+  timed_out: 'Timed out',
+  expired: 'Expired',
+  cancelled: 'Cancelled',
+  failed_to_arm: 'Failed to arm',
+}
+
+const WAITING_ON_LABELS: Record<EventerCardWait['waiting_on']['kind'], string> = {
+  person: 'Waiting for a person',
+  team: 'Waiting for a team',
+  vendor: 'Waiting for a vendor',
+  system: 'Waiting for event',
+  card: 'Waiting for a card',
+  event: 'Waiting for event',
+  resource: 'Waiting for a resource',
+}
+
+const WIRING_STATUS_LABELS: Record<EventerCardWait['wiring_status'], string> = {
+  wired: '',
+  manual: 'manual',
+  unwired: 'not wired',
+  exception: 'exception',
+  unknown: 'wiring unknown',
+}
+
+const TARGET_KIND_LABELS: Record<EventerRecipientTarget['kind'], string> = {
+  mate: 'First Mate',
+  worker: 'Linked worker',
+  bot: 'Bot',
+  endpoint: 'External destination',
+}
+
+export function formatSelectionOutcomeLabel(subject: SelectionTargetSummary): string {
+  switch (subject.kind) {
+    case 'listener': {
+      const base = LISTENER_STATUS_LABELS[subject.listener.status]
+      if (subject.listener.partial_state && subject.listener.status === 'armed') {
+        return `${base} · partial gate`
+      }
+      return base
+    }
+    case 'card': {
+      const base = WAITING_ON_LABELS[subject.card.waiting_on.kind]
+      if (subject.partialOnly) return `${base} · partial gate`
+      const wiring = WIRING_STATUS_LABELS[subject.card.wiring_status]
+      return wiring ? `${base} · ${wiring}` : base
+    }
+    case 'target':
+      return TARGET_KIND_LABELS[subject.target.kind]
+  }
+}
+
 export function findLinkedCardKeyForWorker(state: EventerMonitorState, targetId: string): string | null {
   for (const { listener } of state.listeners) {
     if (listener.action.target_id === targetId && listener.card_binding) {
@@ -1153,7 +1213,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
       missGroupId: null,
       missUncertain: false,
       headline: item.label,
-      outcomeLabel: item.status === 'failed_to_arm' ? 'Failed to arm' : item.partial_state ? 'Partial gate' : item.status,
+      outcomeLabel: formatSelectionOutcomeLabel({ kind: 'listener', listener: item }),
       outcomeTone: item.status === 'failed_to_arm' ? 'err' : item.partial_state ? 'mid' : 'blue',
     }
   }
@@ -1231,11 +1291,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
       missGroupId: null,
       missUncertain: false,
       headline: `${card.card_key} · ${card.title}`,
-      outcomeLabel: partialOnly
-        ? `${card.wait_type} · partial gate`
-        : card.wiring_status === 'wired'
-          ? card.wait_type
-          : `${card.wait_type} · ${card.wiring_status}`,
+      outcomeLabel: formatSelectionOutcomeLabel({ kind: 'card', card, partialOnly }),
       outcomeTone: partialOnly || card.wiring_status === 'unwired' || card.wiring_status === 'exception' ? 'mid' : 'blue',
     }
   }
@@ -1340,7 +1396,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
       missGroupId: null,
       missUncertain: false,
       headline: target.display_name,
-      outcomeLabel: target.kind,
+      outcomeLabel: formatSelectionOutcomeLabel({ kind: 'target', target }),
       outcomeTone: 'blue',
     }
   }
@@ -1516,18 +1572,17 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
 export function formatEntryVerdict(
   entry: EventerHistoryEntry,
   deliveries: Record<string, EventerDelivery>,
-): { text: string; tone: 'hot' | 'mid' | 'blue' | 'none' | 'err' } {
+): { text: string; routePart: string; statusPart: string | null; tone: 'hot' | 'mid' | 'blue' | 'none' | 'err' } {
   if (entry.kind === 'coverage_gap') {
-    return { text: entry.gap?.reason.replaceAll('_', ' ') ?? 'Coverage gap', tone: 'err' }
+    const text = entry.gap?.reason.replaceAll('_', ' ') ?? 'Coverage gap'
+    return { text, routePart: text, statusPart: null, tone: 'err' }
   }
   if (entry.evaluation_status !== 'complete' || entry.outcome_summary === 'not_evaluated' || entry.outcome_summary === 'unknown') {
-    return {
-      text: entry.evaluation_status === 'not_evaluated' ? 'Not evaluated' : entry.evaluation_status.replaceAll('_', ' '),
-      tone: 'blue',
-    }
+    const text = entry.evaluation_status === 'not_evaluated' ? 'Not evaluated' : entry.evaluation_status.replaceAll('_', ' ')
+    return { text, routePart: text, statusPart: null, tone: 'blue' }
   }
   if (entry.outcome_summary === 'no_match') {
-    return { text: 'No match', tone: 'none' }
+    return { text: 'No match', routePart: 'No match', statusPart: null, tone: 'none' }
   }
 
   const matched = entry.outcomes.filter(o => o.result === 'matched')
@@ -1539,31 +1594,34 @@ export function formatEntryVerdict(
   if (partial.length > 0 && matched.length > 0) {
     const hitCards = matched.map(o => o.card_key ?? 'direct').join(', ')
     const heldCards = partial.map(o => o.card_key ?? 'gate').join(', ')
-    return { text: `${hitCards} matched · ${heldCards} held`, tone: 'mid' }
+    const routePart = `${hitCards} matched · ${heldCards}`
+    return { text: `${routePart} held`, routePart, statusPart: 'held', tone: 'mid' }
   }
   if (partial.length > 0) {
-    return { text: `${partial.map(o => o.card_key ?? 'gate').join(', ')} partial`, tone: 'mid' }
+    const routePart = partial.map(o => o.card_key ?? 'gate').join(', ')
+    return { text: `${routePart} partial`, routePart, statusPart: 'partial', tone: 'mid' }
   }
 
   const targets = [...new Set(entryDeliveries.map(d => d.recipient.display_name))]
   const cards = [...new Set(matched.map(o => o.card_key).filter((k): k is string => !!k))]
   const prefix = cards.length > 0 ? cards.join(', ') : 'Direct'
   const dest = targets.length > 0 ? targets.join(', ') : 'matched'
+  const routePart = `${prefix} → ${dest}`
 
   if (entryDeliveries.some(d => d.status === 'parked')) {
-    return { text: `${prefix} → ${dest} · parked`, tone: 'err' }
+    return { text: `${routePart} · parked`, routePart, statusPart: '· parked', tone: 'err' }
   }
   if (entryDeliveries.some(d => d.status === 'retrying')) {
-    return { text: `${prefix} → ${dest} · retrying`, tone: 'mid' }
+    return { text: `${routePart} · retrying`, routePart, statusPart: '· retrying', tone: 'mid' }
   }
   if (entryDeliveries.some(d => d.status === 'pending')) {
-    return { text: `${prefix} → ${dest} · pending`, tone: 'blue' }
+    return { text: `${routePart} · pending`, routePart, statusPart: '· pending', tone: 'blue' }
   }
   if (entryDeliveries.length > 0 && entryDeliveries.every(d => d.execution.status === 'carried_out')) {
-    return { text: `${prefix} → ${dest} · carried out`, tone: 'hot' }
+    return { text: `${routePart} · carried out`, routePart, statusPart: '· carried out', tone: 'hot' }
   }
   if (entryDeliveries.some(d => d.acceptance.accepted)) {
-    return { text: `${prefix} → ${dest} · accepted`, tone: 'hot' }
+    return { text: `${routePart} · accepted`, routePart, statusPart: '· accepted', tone: 'hot' }
   }
-  return { text: `${prefix} → ${dest}`, tone: 'hot' }
+  return { text: routePart, routePart, statusPart: null, tone: 'hot' }
 }

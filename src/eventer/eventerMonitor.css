@@ -421,14 +421,27 @@
 }
 
 .eventer-monitor .ev-ev .ev-item small {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
   font-size: 12px;
   font-weight: 450;
   color: var(--dim);
-  display: block;
   margin-top: 3px;
+  min-width: 0;
+}
+
+.eventer-monitor .ev-ev .ev-ev-route {
+  flex: 0 1 auto;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.eventer-monitor .ev-ev .ev-ev-status {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .eventer-monitor .ev-item[data-state="focus"] {
