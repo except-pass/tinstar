@@ -732,12 +732,20 @@ export async function reviewSinglePacket(
       packet.card_title,
       context.contractText,
       ...attachedImages.map(img => img.filename),
-      ...attachedTextFiles.map(tf => tf.filename),
+      ...attachedTextFiles.flatMap(tf => [tf.filename, tf.content]),
       ...packet.plan.map(p => `${p.outcome.expect} ${p.proof_required} ${p.setup.data} ${p.setup.steps.join(' ')}`),
       ...packet.findings.map(f => f.note),
       ...packet.evidence_requests.map(r => r.text),
       ...(context.recentComments ?? []).map(c => c.body),
-      ...packet.evidence.flatMap(e => e.media.filter(m => m.kind !== 'pr_diff').map(m => m.caption)),
+      ...packet.evidence.flatMap(({ media }) => {
+        const captions: string[] = []
+        for (const [index, item] of media.entries()) {
+          if (item.kind === 'pr_diff') continue
+          if (media[index - 1]?.kind === item.kind) captions[captions.length - 1] += item.caption
+          else captions.push(item.caption)
+        }
+        return captions
+      }),
     ]
     const staticPromptInjectionDetected = detectPromptInjection(injectionTexts)
 
@@ -829,6 +837,7 @@ export async function reviewSinglePacket(
     const modelFinding = draftFindingByCriterion.get(criterion.criterion_id)
     const draftCheck = draft.falsifying_tests.find(t => t.criterion_id === criterion.criterion_id)
     const candidateEvidenceIds = modelFinding?.evidence_ids ?? []
+    const browserUnavailable = modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday
     const rawState = modelFinding?.state ?? 'unknown'
     const followUpCard = normalizeCardKey((modelFinding as { follow_up_card?: string | null } | undefined)?.follow_up_card)
     const followUpStatus = (modelFinding as { follow_up_status?: 'unfixed' | 'reported_fixed' | 'unclear' | null } | undefined)?.follow_up_status ?? null
@@ -895,12 +904,6 @@ export async function reviewSinglePacket(
       if (!matched && basis === 'reported' && !/^worker[- ]disclosed/i.test(note)) {
         note = note ? `Worker-disclosed / reported: ${note}` : 'Worker-disclosed substitute (not approved by recorded owner decision)'
       }
-      if (modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday) {
-        browserUnavailableHit = true
-        if (!/not checked:\s*no browser allowed on this machine today/i.test(note)) {
-          note = `${note} (not checked: no browser allowed on this machine today)`
-        }
-      }
     } else if (rawState === 'fail') {
       state = 'fail'
       // A worker-disclosed gap stays 'reported' even when a PR diff was opened alongside it.
@@ -908,19 +911,9 @@ export async function reviewSinglePacket(
       if (basis === 'reported' && !/^worker[- ]disclosed/i.test(note)) {
         note = note ? `Worker-disclosed / reported: ${note}` : 'Worker-disclosed gap (not independently verified)'
       }
-      if (modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday) {
-        browserUnavailableHit = true
-        if (!/not checked:\s*no browser allowed on this machine today/i.test(note)) {
-          note = `${note} (not checked: no browser allowed on this machine today)`
-        }
-      }
-    } else if (modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday) {
+    } else if (browserUnavailable) {
       state = 'inaccessible'
       basis = 'reported'
-      browserUnavailableHit = true
-      if (!/not checked:\s*no browser allowed on this machine today/i.test(note)) {
-        note = note ? `${note} (not checked: no browser allowed on this machine today)` : 'not checked: no browser allowed on this machine today'
-      }
     } else if (rawState === 'stale' || rawState === 'blocked') {
       state = rawState
       basis = openedBacked && !modelFinding?.worker_disclosed_gap ? 'independent' : 'reported'
@@ -979,6 +972,13 @@ export async function reviewSinglePacket(
     } else {
       state = 'unknown'
       basis = 'reported'
+    }
+
+    if (browserUnavailable && (rawState === 'waived' || state === 'substitute' || state === 'fail' || state === 'inaccessible')) {
+      browserUnavailableHit = true
+      if (!/not checked:\s*no browser allowed on this machine today/i.test(note)) {
+        note = note ? `${note} (not checked: no browser allowed on this machine today)` : 'not checked: no browser allowed on this machine today'
+      }
     }
 
     // Code-enforced guard: never return work on a fault moved to a follow-up card
@@ -1048,7 +1048,7 @@ export async function reviewSinglePacket(
             ? 'falsified'
             : criterion.owner_reserved !== null
               ? 'owner_reserved'
-              : modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday
+              : browserUnavailable
                 ? 'browser_unavailable'
                 : state === 'inaccessible'
                   ? 'inaccessible'
@@ -1098,19 +1098,20 @@ export async function reviewSinglePacket(
   const settledByRecordedDecisionIds = new Set<string>()
   for (const finding of finalFindings) {
     const modelFinding = draftFindingByCriterion.get(finding.criterion_id)
-    const settledSubstitute = finding.state === 'substitute' && !finding.remaining_gap
-      && !modelFinding?.worker_disclosed_gap && !(modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday)
+    const canSettle = (finding.state === 'waived' || finding.state === 'substitute')
+      && !finding.remaining_gap && !modelFinding?.worker_disclosed_gap
+      && !(modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday)
     const decision = matchRecordedDecision(modelFinding?.owner_decision_ref)
-    if (!decision || !(finding.state === 'pass' || finding.state === 'waived' || settledSubstitute)) {
+    if (!decision || (finding.state !== 'pass' && !canSettle)) {
       continue
     }
     finding.owner_decision_ref = decision.number
-    if (settledSubstitute && !finding.note.includes(decision.number)) {
+    if (finding.state === 'substitute' && !finding.note.includes(decision.number)) {
       const tag = `relies on the recorded owner decision ${decision.number} of ${decision.date}`
       finding.note = finding.note ? `${finding.note} (${tag})` : tag
     }
     reliedOwnerDecisions.push({ criterion_id: finding.criterion_id, number: decision.number, date: decision.date })
-    if (finding.state !== 'pass') settledByRecordedDecisionIds.add(finding.criterion_id)
+    if (canSettle) settledByRecordedDecisionIds.add(finding.criterion_id)
   }
 
   if (browserUnavailableHit) {
