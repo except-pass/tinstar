@@ -25,8 +25,14 @@ import { createInitialProgress, type StoredWatch, type StreamCategory, type Stre
 const req = createRequire(import.meta.url)
 const { DatabaseSync } = req('node:sqlite') as typeof import('node:sqlite')
 const { factTopic } = req('../../../../event-publisher/jetstream.js') as { factTopic(e: unknown): string }
-const { deploymentDiff, parseFloorAudit } = req('../../../../event-publisher/deployment.js') as {
+const { deploymentDiff, deploymentSource, observeDeploymentEndpoint, parseFloorAudit } = req('../../../../event-publisher/deployment.js') as {
   deploymentDiff(b: unknown, a: unknown): { changes: Array<Record<string, unknown>> }
+  deploymentSource: Record<string, unknown> & { source_id: string }
+  observeDeploymentEndpoint(
+    journal: unknown,
+    signal: AbortSignal | undefined,
+    opts: { fetchEndpoint: () => Promise<Response>; now: () => Date },
+  ): Promise<boolean>
   parseFloorAudit(jsonl: string, opts: { target: string }): Array<{ id: string; event_type: string; occurredAt: string; fields: Record<string, unknown>; evidence: Record<string, unknown> }>
 }
 const { releaseStateSource, tagSource } = req('../../../../event-publisher/releaseTags.js') as {
@@ -42,6 +48,7 @@ const { Journal } = req('../../../../event-publisher/journal.js') as {
   Journal: new (path: string, opts?: { readOnly?: boolean }) => {
     db: { exec(sql: string): void; prepare(sql: string): { run(...args: unknown[]): void; get(...args: unknown[]): unknown } }
     registerSources(sources: Array<{ provider: string; source_id: string; home_path: string | null }>): void
+    events(): Array<Record<string, unknown>>
     close(): void
   }
 }
@@ -1039,6 +1046,50 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     }, store, now + 12_000)
     const floorGap = store.getSnapshot(now + 12_000).coverage.gaps.find(g => g.gap_id === 'gap:stream:evicted-before')
     expect(floorGap?.reason).toBe('history_evicted')
+
+    // Point 27: real deployment.revision.changed emitted by observeDeploymentEndpoint (no floor field) is accepted as prod,
+    // while other deployment events without environment remain refused.
+    const depJournal = new Journal(join(dir, 'deploy-journal.sqlite'))
+    depJournal.registerSources([{ provider: 'deployment', source_id: deploymentSource.source_id, home_path: null }])
+    const sha1 = '1'.repeat(40)
+    const sha2 = '2'.repeat(40)
+    let depNow = now
+    await observeDeploymentEndpoint(depJournal, undefined, {
+      fetchEndpoint: async () => Response.json({ ok: true, data: { sha: sha1 } }),
+      now: () => { depNow += 100; return new Date(depNow) },
+    })
+    await observeDeploymentEndpoint(depJournal, undefined, {
+      fetchEndpoint: async () => Response.json({ ok: true, data: { sha: sha2 } }),
+      now: () => { depNow += 1000; return new Date(depNow) },
+    })
+    const depRevEvent = depJournal.events().find(e => e.event_type === 'deployment.revision.changed')!
+    depJournal.close()
+    expect(depRevEvent).toBeDefined()
+    const normalizedDeploy = normalizeIncomingEvent(factTopic(depRevEvent), depRevEvent, iso(depNow))
+    expect(normalizedDeploy).not.toBeNull()
+    expect(normalizedDeploy?.kind).toBe('fact')
+    expect(normalizedDeploy?.environment).toBe('prod')
+
+    // Non-/api/deployment deployment event or deployment.gate_failed without env still refused
+    expect(normalizeIncomingEvent('tinstar.fact.deployment.other', {
+      schema: 'event-publisher.event.v1',
+      event_id: 'e27-other-deploy-endpoint',
+      event_type: 'deployment.revision.changed',
+      source: { provider: 'deployment', source_id: 'deployment:other', mode: 'live' },
+      subject: { type: 'deployment', id: 'other' },
+      observed_at: iso(depNow),
+      change: { field: 'revision', before: sha1, after: sha2 },
+      evidence: { source_reference: { endpoint: 'http://127.0.0.1:9999/other' } },
+    }, iso(depNow))).toBeNull()
+    expect(normalizeIncomingEvent('tinstar.fact.deployment.gate', {
+      schema: 'event-publisher.event.v1',
+      event_id: 'e27-other-deploy-type',
+      event_type: 'deployment.gate_failed',
+      source: { provider: 'deployment', source_id: 'deployment:other', mode: 'live' },
+      subject: { type: 'deployment', id: 'other' },
+      observed_at: iso(depNow),
+      evidence: { source_reference: { endpoint: 'http://127.0.0.1:5281/api/deployment' } },
+    }, iso(depNow))).toBeNull()
 
     store.close()
   })

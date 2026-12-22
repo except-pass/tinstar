@@ -41,7 +41,8 @@ function inferFamily(provider: unknown, eventType: unknown, topic: unknown): Eve
  * 3. Canonical topic segment (`.lab.`, `.staging.`, `.dev.`, `.prod.`).
  * 4. Single-instance real providers (`jira`, `github`, `firstmate`) with mode
  *    `'live'` or absent -> `'prod'`.
- * 5. `deployment` events whose fields report `environment: 'floor'` -> `'prod'`.
+ * 5. `deployment` events whose fields report `environment: 'floor'`, OR
+ *    `deployment.revision.changed` / state from the `/api/deployment` endpoint -> `'prod'`.
  * 6. Anything else (e.g. `guardian`, other deployments, unknown providers) -> `null`.
  */
 function inferEnvironment(input: {
@@ -98,6 +99,13 @@ function inferEnvironment(input: {
       ? raw.fields as Record<string, unknown>
       : undefined
     if (fields?.environment === 'floor' || after?.environment === 'floor' || change?.environment === 'floor' || evidenceRef?.environment === 'floor') {
+      return 'prod'
+    }
+    const endpoint = typeof evidenceRef?.endpoint === 'string' ? evidenceRef.endpoint : ''
+    if (
+      (eventType === 'deployment.revision.changed' || stateObj !== null) &&
+      endpoint.endsWith('/api/deployment')
+    ) {
       return 'prod'
     }
   }
