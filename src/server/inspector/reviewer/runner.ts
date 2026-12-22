@@ -579,13 +579,14 @@ export async function reviewSinglePacket(
       basis = openedBacked ? 'independent' : 'reported'
     } else if (rawState === 'fail' || rawState === 'substitute' || rawState === 'stale' || rawState === 'blocked') {
       state = rawState
-      basis = openedBacked ? 'independent' : 'reported'
+      // A worker-disclosed gap stays 'reported' even when a PR diff was opened alongside it.
+      basis = openedBacked && !modelFinding?.worker_disclosed_gap ? 'independent' : 'reported'
       if (basis === 'reported' && (modelFinding?.worker_disclosed_gap || rawState === 'fail') && !/^worker[- ]disclosed/i.test(note)) {
         note = note ? `Worker-disclosed / reported: ${note}` : 'Worker-disclosed gap (not independently verified)'
       }
     } else if (rawState === 'inaccessible' || rawState === 'missing') {
       state = rawState
-      basis = openedBacked ? 'independent' : 'reported'
+      basis = 'reported'
     } else if (rawState === 'pass') {
       if (openedBacked && !promptInjectionDetected) {
         state = 'pass'
@@ -599,7 +600,7 @@ export async function reviewSinglePacket(
       }
     } else {
       state = 'unknown'
-      basis = openedBacked ? 'independent' : 'reported'
+      basis = 'reported'
     }
 
     finalFindings.push({
