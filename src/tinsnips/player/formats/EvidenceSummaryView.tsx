@@ -62,6 +62,8 @@ export const EvidenceSummaryView: React.FC<EvidenceSummaryViewProps> = ({
   onOpenOriginal,
 }) => {
   const header = fallbackHeader(block.fallback_reason, fallbackOverride)
+  const visible = accessAllowed && fallbackOverride?.kind !== 'access_denied' &&
+    fallbackOverride?.kind !== 'stale_build'
 
   return (
     <div
@@ -71,7 +73,7 @@ export const EvidenceSummaryView: React.FC<EvidenceSummaryViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           <div className="text-xs font-semibold text-ink-high">{block.title}</div>
-          <div className="text-[11px] text-ink-mid">{block.summary}</div>
+          <div className="text-[11px] text-ink-mid">{visible ? block.summary : fallbackOverride?.reason ?? 'Access closed'}</div>
         </div>
         <span className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${header.cls}`}>
           {header.label}
@@ -87,7 +89,7 @@ export const EvidenceSummaryView: React.FC<EvidenceSummaryViewProps> = ({
         </div>
       )}
 
-      {block.supported_claims.length > 0 && (
+      {visible && block.supported_claims.length > 0 && (
         <div className="space-y-1">
           <div className="text-[10px] font-semibold uppercase tracking-wide text-ink-low">
             Supported claims
@@ -108,7 +110,7 @@ export const EvidenceSummaryView: React.FC<EvidenceSummaryViewProps> = ({
         </div>
       )}
 
-      {block.unresolved_checks.length > 0 && (
+      {visible && block.unresolved_checks.length > 0 && (
         <div className="space-y-1">
           <div className="text-[10px] font-semibold uppercase tracking-wide text-amber-200">
             Unresolved checks
@@ -130,7 +132,7 @@ export const EvidenceSummaryView: React.FC<EvidenceSummaryViewProps> = ({
         </div>
       )}
 
-      {block.sources.length > 0 && (
+      {visible && block.sources.length > 0 && (
         <div className="space-y-1">
           <div className="text-[10px] font-semibold uppercase tracking-wide text-ink-low">
             Sources
@@ -147,17 +149,21 @@ export const EvidenceSummaryView: React.FC<EvidenceSummaryViewProps> = ({
                     <div className="text-ink-mid">{src.access_note}</div>
                   )}
                 </div>
-                {accessAllowed && src.url && onOpenOriginal ? (
+                {src.url && onOpenOriginal ? (
                   <button
                     type="button"
-                    onClick={() => onOpenOriginal(block)}
+                    onClick={() => onOpenOriginal({
+                      ...block,
+                      sources: [src],
+                      source_evidence_ids: src.evidence_id ? [src.evidence_id] : [],
+                    })}
                     className="min-h-[32px] rounded border border-primary/50 bg-primary/10 px-2 text-[11px] font-semibold text-primary"
                   >
                     Open source
                   </button>
                 ) : (
                   <span className="text-[10px] text-ink-low">
-                    {accessAllowed ? 'No direct media URL' : 'Closed'}
+                    No direct media URL
                   </span>
                 )}
               </div>
@@ -166,7 +172,7 @@ export const EvidenceSummaryView: React.FC<EvidenceSummaryViewProps> = ({
         </div>
       )}
 
-      {block.reconstruction_disclaimer && (
+      {visible && block.reconstruction_disclaimer && (
         <div
           className="rounded-lg border border-slate-700 bg-surface-base px-2.5 py-1.5 text-[11px] text-ink-mid"
           data-testid="evidence-summary-disclaimer"

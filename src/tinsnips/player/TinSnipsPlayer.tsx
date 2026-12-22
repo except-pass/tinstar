@@ -18,7 +18,7 @@ import {
   buildSourceJumpEvent,
   checkChapterAccessSyncOrPending,
   extractAllSourceEvidenceIds,
-  isChapterBuildOutdated,
+  sourceRestriction,
 } from './access'
 import { BeforeAfterView } from './formats/BeforeAfterView'
 import { DemonstrationView, formatPlayerTime } from './formats/DemonstrationView'
@@ -41,7 +41,8 @@ function buildFallbackSummaryBlock(
   const existingSummary = chapter.chapter.blocks.find(
     (b): b is EvidenceSummaryBlock => b.format === 'evidence_summary',
   )
-  if (existingSummary) {
+  const closed = notice.kind === 'access_denied' || notice.kind === 'stale_build'
+  if (!closed && existingSummary) {
     return existingSummary
   }
   const fallbackReason: EvidenceSummaryBlock['fallback_reason'] =
@@ -70,11 +71,11 @@ function buildFallbackSummaryBlock(
       state: notice.kind === 'stale_build' ? 'stale' : notice.kind === 'access_denied' ? 'inaccessible' : 'missing',
       gap: notice.reason,
     })),
-    sources: [
+    sources: closed ? [] : [
       {
         evidence_id: extractAllSourceEvidenceIds(chapter)[0] ?? null,
         label: `Source (${chapter.build_revision ?? 'unknown build'})`,
-        url: notice.kind === 'access_denied' ? null : chapter.primary_source_url ?? null,
+        url: chapter.primary_source_url ?? null,
         access_note: notice.reason,
       },
     ],
@@ -108,9 +109,6 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
 
     const currentChapter = chapters[chapterIndex] ?? null
 
-    // Access check state: starts closed until checker confirms allowed=true.
-    const [accessState, setAccessState] = useState<Record<string, PlaybackAccessResult>>({})
-
     useEffect(() => {
       if (chapters.length === 0) return
       if (chapterIndex >= chapters.length) {
@@ -118,79 +116,53 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
       }
     }, [chapters.length, chapterIndex])
 
+    const sourceKey = JSON.stringify([
+      currentChapter?.chapter, currentChapter?.build_revision, currentChapter?.expected_build_revision,
+      currentChapter?.primary_source_url, currentChapter?.access_policy_note, currentChapter?.fallback,
+    ])
+    const [checked, setChecked] = useState<{
+      sourceKey: string
+      checker: typeof accessChecker
+      result: PlaybackAccessResult
+    } | null>(null)
+
     useEffect(() => {
       if (!currentChapter) return
       let cancelled = false
-      const { syncResult, promise } = checkChapterAccessSyncOrPending(currentChapter, accessChecker)
-      const cacheKey = `${currentChapter.chapter.chapter_id}:${currentChapter.build_revision ?? ''}`
-      if (syncResult) {
-        setAccessState((prev) => ({ ...prev, [cacheKey]: syncResult }))
-      } else if (promise) {
-        setAccessState((prev) => ({
-          ...prev,
-          [cacheKey]: { allowed: false, reason: 'Checking playback access…' },
-        }))
-        promise
-          .then((res) => {
-            if (!cancelled) {
-              setAccessState((prev) => ({ ...prev, [cacheKey]: res }))
-            }
-          })
-          .catch((err) => {
-            if (!cancelled) {
-              setAccessState((prev) => ({
-                ...prev,
-                [cacheKey]: {
-                  allowed: false,
-                  reason: err instanceof Error ? err.message : 'Access check failed (closed).',
-                },
-              }))
-            }
-          })
+      const finish = (result: PlaybackAccessResult) => {
+        if (!cancelled) setChecked({ sourceKey, checker: accessChecker, result })
       }
-      return () => {
-        cancelled = true
-      }
-    }, [currentChapter, accessChecker])
-
-    const currentAccess = useMemo<PlaybackAccessResult>(() => {
-      if (!currentChapter) {
-        return { allowed: false, reason: 'No active chapter.' }
-      }
-      const cacheKey = `${currentChapter.chapter.chapter_id}:${currentChapter.build_revision ?? ''}`
-      const stored = accessState[cacheKey]
-      if (stored) return stored
-      const { syncResult } = checkChapterAccessSyncOrPending(currentChapter, accessChecker)
-      return syncResult ?? { allowed: false, reason: 'Checking playback access…' }
-    }, [currentChapter, accessState, accessChecker])
-
-    const effectiveFallback = useMemo<ChapterFallbackNotice | null>(() => {
-      if (!currentChapter) return null
-      if (!currentAccess.allowed) {
-        return {
-          kind: 'access_denied',
-          reason: currentAccess.reason ?? 'Source access closed at playback.',
+      const fail = (err: unknown) => finish({
+        allowed: false,
+        reason: err instanceof Error ? err.message : 'Access check failed (closed).',
+      })
+      try {
+        const { syncResult, promise } = checkChapterAccessSyncOrPending(currentChapter, accessChecker)
+        if (syncResult) finish(syncResult)
+        else {
+          setChecked(null)
+          promise?.then(finish, fail)
         }
+      } catch (err) {
+        fail(err)
       }
-      if (isChapterBuildOutdated(currentChapter)) {
-        return (
-          currentChapter.fallback ?? {
-            kind: 'stale_build',
-            reason: `Build changed from ${currentChapter.build_revision ?? 'unknown'} to ${currentChapter.expected_build_revision ?? 'newer build'}; outdated clip withheld.`,
-            previous_build_revision: currentChapter.build_revision,
-            current_build_revision: currentChapter.expected_build_revision ?? null,
-          }
-        )
-      }
-      return currentChapter.fallback ?? null
-    }, [currentChapter, currentAccess])
+      return () => { cancelled = true }
+    }, [currentChapter, accessChecker, sourceKey])
+
+    const accessReady = checked?.sourceKey === sourceKey && checked.checker === accessChecker
+    const currentAccess = accessReady
+      ? checked.result
+      : { allowed: false, reason: 'Checking playback access…' }
+    const effectiveFallback: ChapterFallbackNotice | null = currentChapter && (
+      sourceRestriction(currentChapter) ?? (currentAccess.allowed
+        ? currentChapter.fallback ?? null
+        : { kind: 'access_denied', reason: currentAccess.reason ?? 'Source access closed at playback.' })
+    )
 
     const chapterDuration = Math.max(1, currentChapter?.duration_s ?? 15)
 
     const currentTimeRef = useRef(currentTime)
     currentTimeRef.current = currentTime
-    const pausedRef = useRef(paused)
-    pausedRef.current = paused
 
     const updatePaused = useCallback(
       (nextPaused: boolean) => {
@@ -199,6 +171,12 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
       },
       [onPausedChange],
     )
+
+    useEffect(() => {
+      if (!paused && (accessReady || !currentChapter) && (effectiveFallback || !currentChapter)) {
+        updatePaused(true)
+      }
+    }, [paused, accessReady, effectiveFallback, currentChapter, updatePaused])
 
     const updateCaptions = useCallback(
       (nextOn: boolean) => {
@@ -248,7 +226,7 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
       ref,
       () => ({
         play: () => {
-          if (effectiveFallback) return
+          if (!currentChapter || effectiveFallback) return
           updatePaused(false)
         },
         pause: () => updatePaused(true),
@@ -301,10 +279,9 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
 
     const activeNarrationText = useMemo(() => {
       if (!currentChapter) return null
+      if (currentChapter.chapter.blocks.some((block) =>
+        isTimeInSilentStretch(block.silent_stretches, currentTime))) return null
       for (const block of currentChapter.chapter.blocks) {
-        if (isTimeInSilentStretch(block.silent_stretches, currentTime)) {
-          return null
-        }
         const cue = getActiveNarrationCue(block, currentTime)
         if (cue) return cue.text
       }
@@ -413,7 +390,7 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
                       ? 'border-primary bg-primary/15 text-primary font-semibold'
                       : 'border-slate-800 bg-surface-panel text-ink-mid'
                   }`}
-                  data-testid={`player-chapter-tab-${ch.chapter.chapter_id}`}
+                  data-testid={`player-chapter-tab-${ch.chapter.card_key}-${ch.chapter.chapter_id}`}
                 >
                   <span className="font-mono">{ch.chapter.card_key}</span>
                   {' · '}
@@ -435,7 +412,11 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
             />
           </div>
         ) : (
-          <div className="space-y-2.5" data-testid="player-blocks">
+          <div
+            key={JSON.stringify([currentChapter.chapter.card_key, currentChapter.chapter.chapter_id, currentChapter.build_revision])}
+            className="space-y-2.5"
+            data-testid="player-blocks"
+          >
             {currentChapter.chapter.blocks.map((block) => {
               switch (block.format) {
                 case 'demonstration':
@@ -500,7 +481,7 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
         )}
 
         {/* Timed captions and narration cue strip */}
-        {captionsOn && (activeCaptionText || activeNarrationText) && (
+        {!effectiveFallback && captionsOn && (activeCaptionText || activeNarrationText) && (
           <div
             className="space-y-1 rounded-lg border border-slate-800 bg-surface-panel px-2.5 py-1.5 text-xs"
             data-testid="player-captions-strip"

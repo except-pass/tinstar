@@ -8,6 +8,8 @@ import {
   InMemoryClipRegistry,
   NARRATION_VOICE_OPEN_POINT,
   computeClipCacheKey,
+  buildChapterCaptionsAndNarration,
+  toPlayerChapters,
   produceClip,
   type FfmpegExecutor,
   type ProducerDirections,
@@ -267,5 +269,104 @@ describe('Inspector TinSnips producer (step b)', () => {
     expect(res.record.snip?.media_url).toBeNull()
     expect(res.record.chapters[0]?.fallback_kind).toBe('access_denied')
     expect(res.record.chapters[0]?.fallback_reason).toContain('Restricted to project reviewers')
+  })
+})
+
+function demoInput() {
+  const outputDir = makeTempDir()
+  const source: ProducerSourceMedia = {
+    evidence_id: 'ev-demo4-video',
+    media_kind: 'video',
+    local_path: join(outputDir, 'source.mov'),
+    public_or_private_url: './source.mov',
+    access: { status: 'available', reason: null },
+  }
+  const ffmpegExec = vi.fn<FfmpegExecutor>(async (args) => {
+    writeFileSync(args.at(-1)!, 'media')
+    return { exitCode: 0, stderr: '' }
+  })
+  return {
+    directions: makeDemoDirections(), outputDir, sources: [source], ffmpegExec,
+    registry: new InMemoryClipRegistry(),
+  }
+}
+
+describe('Chapter production boundaries', () => {
+  it.each(['memory', 'file'])('serializes concurrent %s producers and rechecks permissions', async (kind) => {
+    const input = demoInput()
+    const index = join(input.outputDir, 'registry.json')
+    const run = () => produceClip({
+      ...input, registry: kind === 'file' ? new FileClipRegistry(index) : input.registry,
+    })
+    const results = await Promise.all([run(), run()])
+    expect(results.filter((result) => result.cache_hit)).toHaveLength(1)
+    expect(input.ffmpegExec).toHaveBeenCalledTimes(2)
+    input.sources[0]!.access = { status: 'inaccessible', reason: 'Revoked' }
+    const denied = await run()
+    expect(denied.record.chapters[0]).toMatchObject({
+      fallback_kind: 'access_denied', media_url: null, source_url: null,
+    })
+    expect(denied.record.snip?.media_url).toBeNull()
+    expect(input.ffmpegExec).toHaveBeenCalledTimes(2)
+  })
+
+  it('retries render failures and replaces missing cut and poster files', async () => {
+    const input = demoInput()
+    input.ffmpegExec.mockResolvedValueOnce({ exitCode: 75, stderr: '', busy: true })
+    expect((await produceClip(input)).record.status).toBe('fallback')
+    const ready = await produceClip(input)
+    expect(ready.record.status).toBe('ready')
+    const artifact = ready.record.chapters[0]!
+    expect(artifact.chapter.blocks[0]).toMatchObject({
+      media_start_s: 0, original_time_range: { start_s: 12, end_s: 34 },
+    })
+    for (const path of artifact.generated_paths) {
+      rmSync(path)
+      expect((await produceClip(input)).cache_hit).toBe(false)
+      expect(existsSync(path)).toBe(true)
+    }
+    const denied = await produceClip({
+      ...input, checkAccess: () => ({ allowed: false, reason: 'Expired', inherited_from_evidence_ids: [] }),
+    })
+    expect(denied.record.access_rule.allowed).toBe(false)
+  })
+
+  it('cuts local-only media without a range and respects null and undefined overrides', async () => {
+    const input = demoInput()
+    input.sources[0]!.public_or_private_url = null
+    Object.assign(input.directions.chapters[0]!, {
+      original_time_range: null, build_revision: undefined, review_cycle_id: undefined,
+      evidence_version: undefined, intent_line: undefined, open_question: undefined,
+      proposed_action: null, site_or_device: null, cut_required: true,
+    })
+    const { record } = await produceClip(input)
+    expect(record.chapters[0]).toMatchObject({
+      playback_mode: 'cut_clip', build_revision: input.directions.build_revision,
+      open_question: input.directions.open_question, proposed_action: null, site_or_device: null,
+    })
+    expect(input.ffmpegExec.mock.calls[0]?.[0]).toContain('18.00')
+    expect(record.chapters[0]?.chapter.blocks[0]).toMatchObject({
+      media_url: expect.stringMatching(/^\.\/clips\/.*\.mp4$/),
+    })
+    for (const revision of [{ card_key: 'OTHER' }, { review_cycle_id: 'old' }, { evidence_version: 'old' }]) {
+      expect(toPlayerChapters(record, revision)[0]).toMatchObject({
+        fallback: { kind: 'stale_build' }, primary_source_url: null,
+      })
+    }
+    input.sources[0]!.media_kind = 'image'
+    expect((await produceClip(input)).record.chapters[0]?.fallback_kind).toBe('missing_media')
+  })
+
+  it.each([3, 18, 30])('aligns cues and captions around silence at %i seconds', (duration) => {
+    const directions = makeDemoDirections({ intent_line: 'Status:' })
+    const chapter = directions.chapters[0]!
+    if (duration !== 18) chapter.silent_stretches = []
+    const script = buildChapterCaptionsAndNarration(directions, chapter, duration)
+    expect(script.silent_stretches).toHaveLength(1)
+    expect(findNarrationSilentOverlaps(script)).toEqual([])
+    expect(script.timed_captions.every((cap) => cap.text.length > 0)).toBe(true)
+    for (const { start_s, end_s, text } of script.narration_cues) {
+      expect(script.timed_captions).toContainEqual({ start_s, end_s, text })
+    }
   })
 })

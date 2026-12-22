@@ -60,6 +60,9 @@ function chapterCurrency(
       reason: `Clip ${record.clip_key} was superseded by ${ch.superseded_by_key ?? record.superseded_by_key ?? 'a newer clip'}.`,
     }
   }
+  if (expected.card_key !== undefined && expected.card_key !== ch.chapter.card_key) {
+    return { current: false, reason: `Expected ${expected.card_key}, received ${ch.chapter.card_key}.` }
+  }
   if (expected.review_cycle_id !== undefined && ch.review_cycle_id !== expected.review_cycle_id) {
     return {
       current: false,
@@ -89,11 +92,13 @@ export function toPlayerChapters(
   record: ProducedClipRecord,
   revision?: Partial<ExpectedCardRevision> | ((cardKey: string) => Partial<ExpectedCardRevision> | undefined),
 ): PlayerChapterItem[] {
+  const target = typeof revision === 'function' ? undefined : revision?.card_key
+  const targetInClip = record.chapters.some((ch) => ch.chapter.card_key === target)
   return record.chapters.map((ch) => {
     const cardKey = ch.chapter.card_key
     const expected = typeof revision === 'function'
       ? revision(cardKey)
-      : (revision?.card_key ?? record.card_key) === cardKey ? revision : undefined
+      : (targetInClip ? target : record.card_key) === cardKey ? revision : undefined
     const currency = chapterCurrency(record, ch, expected ?? {})
     let fallback: ChapterFallbackNotice | null = null
     if (!ch.access_rule.allowed) {

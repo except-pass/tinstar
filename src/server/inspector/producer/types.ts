@@ -115,6 +115,7 @@ export interface ProducedChapterArtifact extends CardContext {
   access_rule: ProducerAccessRule
   source_url: string | null
   artifact_key: string
+  generated_paths: string[]
   superseded_by_key?: string
   chapter: ChapterPresentation
   title: string
@@ -197,6 +198,7 @@ export interface ProduceClipOptions {
 }
 
 export interface ClipRegistry {
+  withProductionLock?<T>(work: () => Promise<T>): Promise<T>
   get(clipKey: string): ProducedClipRecord | undefined
   set(record: ProducedClipRecord): void
   getLatestForCard(cardKey: string): ProducedClipRecord | undefined

@@ -1,5 +1,4 @@
 import {
-  findNarrationSilentOverlaps,
   type NarrationCue,
   type SilentStretch,
 } from '../../../tinsnips/presentation'
@@ -31,7 +30,7 @@ export function formatWebVtt(captions: readonly TinSnipCaption[]): string {
   const lines: string[] = ['WEBVTT', '']
   captions.forEach((cap, idx) => {
     const start = Math.max(0, cap.start_s)
-    const end = Math.max(start + 0.1, cap.end_s)
+    const end = cap.end_s
     lines.push(String(idx + 1))
     lines.push(`${formatVttTimestamp(start)} --> ${formatVttTimestamp(end)}`)
     lines.push(cap.text.trim())
@@ -62,7 +61,7 @@ export function stripCuesInSilentStretches(
       if (stretch.start_s - cue.start_s >= 0.4) {
         next.push({
           ...cue,
-          end_s: Number(stretch.start_s.toFixed(2)),
+          end_s: stretch.start_s,
         })
       }
       // Keep the part after the silent stretch if >= 0.4s remains.
@@ -70,7 +69,7 @@ export function stripCuesInSilentStretches(
         next.push({
           ...cue,
           cue_id: `${cue.cue_id}-after`,
-          start_s: Number(stretch.end_s.toFixed(2)),
+          start_s: stretch.end_s,
         })
       }
     }
@@ -129,104 +128,62 @@ export function buildChapterCaptionsAndNarration(
 } {
   const silentStretches: SilentStretch[] = [...(chapterDir.silent_stretches ?? [])]
 
-  // If the chapter keeps original audio and no explicit silent stretch was given,
-  // mark the middle decisive window as silent so original sound stays unobstructed.
-  if (chapterDir.keep_original_audio && silentStretches.length === 0 && durationS >= 6) {
-    const silentStart = Number((durationS * 0.25).toFixed(2))
-    const silentEnd = Number((durationS * 0.72).toFixed(2))
+  let openEnd = Number(Math.min(durationS * 0.25, 6).toFixed(2))
+  let closeStart = Number((durationS * 0.72).toFixed(2))
+  if (chapterDir.keep_original_audio && !silentStretches.length) {
     silentStretches.push({
-      start_s: silentStart,
-      end_s: silentEnd,
+      start_s: openEnd,
+      end_s: closeStart,
       reason: 'Original recording audio is being judged.',
     })
   }
-
-  if (chapterDir.captions && chapterDir.captions.length > 0 && chapterDir.narration_cues) {
-    const safeCues = stripCuesInSilentStretches(chapterDir.narration_cues, silentStretches)
-    const overlaps = findNarrationSilentOverlaps({
-      narration_cues: safeCues,
-      silent_stretches: silentStretches,
-    })
-    if (overlaps.length === 0) {
-      return {
-        timed_captions: chapterDir.captions.map((c) => ({
-          ...c,
-          text: toPlainCaptionSentence(c.text),
-        })),
-        narration_cues: safeCues.map((q) => ({
-          ...q,
-          text: toPlainCaptionSentence(q.text),
-        })),
-        silent_stretches: silentStretches,
-      }
-    }
+  const [window] = silentStretches
+  if (silentStretches.length === 1 && window && window.start_s > 0 && window.end_s < durationS) {
+    openEnd = window.start_s
+    closeStart = window.end_s
   }
 
-  const openEnd = Number(Math.min(durationS * 0.25, 6).toFixed(2))
-  const closeStart = Number(Math.max(openEnd + 0.5, durationS * 0.72).toFixed(2))
-
-  const askedSentence = toPlainCaptionSentence(directions.intent_line)
-
-  const middleSentence = chapterDir.keep_original_audio
-    ? toPlainCaptionSentence(
-        chapterDir.listen_for ??
-          `Listen to the original sound during ${chapterDir.title}.`,
-      )
-    : toPlainCaptionSentence(chapterDir.listen_for ?? chapterDir.summary ?? chapterDir.title)
-
-  const checkSentence = toPlainCaptionSentence(
-    chapterDir.what_to_check ??
-      directions.open_question ??
-      directions.proposed_action ??
-      'Check whether this matches what was asked.',
-  )
-
-  const timed_captions: TinSnipCaption[] = [
-    {
-      start_s: 0,
-      end_s: openEnd,
-      text: askedSentence,
-    },
+  const generated: TinSnipCaption[] = [
+    { start_s: 0, end_s: openEnd, text: directions.intent_line },
     {
       start_s: openEnd,
       end_s: closeStart,
-      text: middleSentence,
+      text: chapterDir.listen_for ?? (chapterDir.keep_original_audio
+        ? `Listen to the original sound during ${chapterDir.title}.`
+        : chapterDir.summary ?? chapterDir.title),
     },
     {
       start_s: closeStart,
       end_s: durationS,
-      text: checkSentence,
+      text: chapterDir.what_to_check ?? directions.open_question ?? directions.proposed_action ??
+        'Check whether this matches what was asked.',
     },
   ]
-
-  const rawCues: NarrationCue[] = [
-    {
-      cue_id: `${chapterDir.chapter_id}-cue-open`,
-      start_s: 0,
-      end_s: openEnd,
-      text: askedSentence,
-      role: 'context',
-    },
-    {
-      cue_id: `${chapterDir.chapter_id}-cue-mid`,
-      start_s: openEnd,
-      end_s: closeStart,
-      text: middleSentence,
-      role: 'takeaway',
-    },
-    {
-      cue_id: `${chapterDir.chapter_id}-cue-close`,
-      start_s: closeStart,
-      end_s: durationS,
-      text: checkSentence,
-      role: 'question',
-    },
-  ]
-
+  const captions = chapterDir.captions?.length ? chapterDir.captions : generated
+  const roles = ['context', 'takeaway', 'question'] as const
+  const rawCues = chapterDir.narration_cues ?? captions.map((cap, index) => ({
+    ...cap,
+    cue_id: `${chapterDir.chapter_id}-cue-${index}`,
+    role: roles[index],
+  }))
   const narration_cues = stripCuesInSilentStretches(rawCues, silentStretches)
-  return {
-    timed_captions,
-    narration_cues,
-    silent_stretches: silentStretches,
+    .map((cue) => ({ ...cue, text: toPlainCaptionSentence(cue.text) }))
+    .filter((cue) => cue.text && cue.end_s > cue.start_s)
+    .sort((a, b) => a.start_s - b.start_s)
+
+  const timed_captions: TinSnipCaption[] = narration_cues.map(({ start_s, end_s, text }) =>
+    ({ start_s, end_s, text }))
+  for (const cap of captions) {
+    const text = toPlainCaptionSentence(cap.text)
+    if (!text) continue
+    let start = cap.start_s
+    for (const cue of narration_cues) {
+      if (cue.end_s <= start || cue.start_s >= cap.end_s) continue
+      if (cue.start_s > start) timed_captions.push({ start_s: start, end_s: cue.start_s, text })
+      start = cue.end_s
+    }
+    if (start < cap.end_s) timed_captions.push({ start_s: start, end_s: cap.end_s, text })
   }
+  timed_captions.sort((a, b) => a.start_s - b.start_s)
+  return { timed_captions, narration_cues, silent_stretches: silentStretches }
 }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useRef, useState } from 'react'
 import { TinSnipsPlayer } from './TinSnipsPlayer'
 import { formatPlayerTime } from './formats/DemonstrationView'
 import type {
@@ -33,7 +33,18 @@ export interface DailyReelPlayerProps {
  * Supports pause, resume from saved bookmark, and jumps to originals.
  * Sends no messages and executes no card transitions.
  */
-export const DailyReelPlayer: React.FC<DailyReelPlayerProps> = ({
+export const DailyReelPlayer: React.FC<DailyReelPlayerProps> = (props) => {
+  const bookmark = props.initialBookmark?.reel_id === props.reelId ? props.initialBookmark : null
+  return (
+    <ReelSession
+      key={JSON.stringify([props.reelId, Boolean(props.chapters.length), bookmark?.chapter_index, bookmark?.time_s, bookmark?.paused])}
+      {...props}
+      initialBookmark={bookmark}
+    />
+  )
+}
+
+const ReelSession: React.FC<DailyReelPlayerProps> = ({
   reelId,
   title,
   chapters,
@@ -48,7 +59,9 @@ export const DailyReelPlayer: React.FC<DailyReelPlayerProps> = ({
   const [chapterIndex, setChapterIndex] = useState(
     Math.max(0, Math.min(chapters.length - 1, initialBookmark?.chapter_index ?? 0)),
   )
-  const [timeS, setTimeS] = useState(initialBookmark?.time_s ?? 0)
+  const [timeS, setTimeS] = useState(
+    Math.max(0, Math.min(chapters[chapterIndex]?.duration_s ?? 0, initialBookmark?.time_s ?? 0)),
+  )
   const [paused, setPaused] = useState(initialBookmark?.paused ?? true)
 
   const persistBookmark = useCallback(
@@ -63,26 +76,6 @@ export const DailyReelPlayer: React.FC<DailyReelPlayerProps> = ({
     },
     [reelId, onSaveBookmark],
   )
-
-  useEffect(() => {
-    if (!initialBookmark) return
-    setChapterIndex(Math.max(0, Math.min(chapters.length - 1, initialBookmark.chapter_index)))
-    setTimeS(initialBookmark.time_s)
-    setPaused(initialBookmark.paused)
-  }, [initialBookmark?.reel_id, initialBookmark?.chapter_index, initialBookmark?.time_s, initialBookmark?.paused, chapters.length])
-
-  const handlePauseReel = () => {
-    playerRef.current?.pause()
-    setPaused(true)
-    persistBookmark(chapterIndex, playerRef.current?.getCurrentTime() ?? timeS, true)
-  }
-
-  const handleResumeReel = () => {
-    playerRef.current?.seek(timeS)
-    playerRef.current?.play()
-    setPaused(false)
-    persistBookmark(chapterIndex, timeS, false)
-  }
 
   return (
     <section
@@ -101,7 +94,7 @@ export const DailyReelPlayer: React.FC<DailyReelPlayerProps> = ({
           {paused ? (
             <button
               type="button"
-              onClick={handleResumeReel}
+              onClick={() => playerRef.current?.play()}
               className="min-h-[36px] rounded-lg border border-primary/60 bg-primary/15 px-3 text-xs font-semibold text-primary"
               data-testid="daily-reel-resume-btn"
             >
@@ -110,7 +103,7 @@ export const DailyReelPlayer: React.FC<DailyReelPlayerProps> = ({
           ) : (
             <button
               type="button"
-              onClick={handlePauseReel}
+              onClick={() => playerRef.current?.pause()}
               className="min-h-[36px] rounded-lg border border-amber-400/50 bg-amber-400/15 px-3 text-xs font-semibold text-amber-200"
               data-testid="daily-reel-pause-btn"
             >
@@ -134,10 +127,10 @@ export const DailyReelPlayer: React.FC<DailyReelPlayerProps> = ({
         initialTimeS={timeS}
         initialPaused={paused}
         accessChecker={accessChecker}
-        onChapterChange={(_ch, idx) => {
+        onChapterChange={(chapter, idx) => {
           setChapterIndex(idx)
           setTimeS(0)
-          persistBookmark(idx, 0, paused)
+          persistBookmark(idx, 0, paused || Boolean(chapter.fallback))
         }}
         onTimeChange={(nextTime) => {
           setTimeS(nextTime)
@@ -145,7 +138,7 @@ export const DailyReelPlayer: React.FC<DailyReelPlayerProps> = ({
         }}
         onPausedChange={(nextPaused) => {
           setPaused(nextPaused)
-          persistBookmark(chapterIndex, timeS, nextPaused)
+          persistBookmark(chapterIndex, playerRef.current?.getCurrentTime() ?? timeS, nextPaused)
         }}
         onSourceJump={onSourceJump}
       />

@@ -1,5 +1,6 @@
 import type { PresentationBlock } from '../presentation'
 import type {
+  ChapterFallbackNotice,
   PlaybackAccessChecker,
   PlaybackAccessInput,
   PlaybackAccessResult,
@@ -28,6 +29,7 @@ export function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
 }
 
 export function extractPrimaryMediaUrl(chapter: PlayerChapterItem): string | null {
+  if (sourceRestriction(chapter)) return null
   if (chapter.primary_source_url) return chapter.primary_source_url
   for (const block of chapter.chapter.blocks) {
     if (block.format === 'demonstration') return block.media_url
@@ -68,12 +70,26 @@ export function isChapterBuildOutdated(chapter: PlayerChapterItem): boolean {
   return chapter.expected_build_revision.trim() !== chapter.build_revision.trim()
 }
 
+export function sourceRestriction(chapter: PlayerChapterItem): ChapterFallbackNotice | null {
+  if (chapter.fallback?.kind === 'access_denied' || chapter.fallback?.kind === 'stale_build') {
+    return chapter.fallback
+  }
+  if (!isChapterBuildOutdated(chapter)) return null
+  return {
+    kind: 'stale_build',
+    reason: `Build changed from ${chapter.build_revision} to ${chapter.expected_build_revision}; outdated clip withheld.`,
+    previous_build_revision: chapter.build_revision,
+    current_build_revision: chapter.expected_build_revision,
+  }
+}
+
 export function checkChapterAccessSyncOrPending(
   chapter: PlayerChapterItem,
   checker: PlaybackAccessChecker,
 ): { syncResult: PlaybackAccessResult | null; promise: Promise<PlaybackAccessResult> | null } {
-  const input = buildAccessInputForChapter(chapter)
-  const result = checker(input)
+  const restriction = sourceRestriction(chapter)
+  if (restriction) return { syncResult: { allowed: false, reason: restriction.reason }, promise: null }
+  const result = checker(buildAccessInputForChapter(chapter))
   if (isPromiseLike(result)) {
     return { syncResult: null, promise: result }
   }
@@ -119,6 +135,7 @@ export function resolveBlockSourceUrl(
   chapter: PlayerChapterItem,
   block?: PresentationBlock,
 ): string | null {
+  if (sourceRestriction(chapter)) return null
   const targetBlock = block ?? chapter.chapter.blocks[0]
   if (targetBlock) {
     if (targetBlock.format === 'demonstration') {
@@ -146,6 +163,8 @@ export function buildSourceJumpEvent(
   access: PlaybackAccessResult,
   block?: PresentationBlock,
 ): SourceJumpEvent {
+  const restriction = sourceRestriction(chapter)
+  const allowed = access.allowed && !restriction
   const targetBlock = block ?? chapter.chapter.blocks[0] ?? null
   return {
     card_key: chapter.chapter.card_key,
@@ -153,11 +172,11 @@ export function buildSourceJumpEvent(
     block_id: targetBlock?.block_id ?? null,
     criterion_ids: targetBlock?.criterion_ids ?? chapter.chapter.criterion_ids,
     source_evidence_ids: targetBlock?.source_evidence_ids ?? extractAllSourceEvidenceIds(chapter),
-    source_url: access.allowed ? resolveBlockSourceUrl(chapter, targetBlock ?? undefined) : null,
+    source_url: allowed ? resolveBlockSourceUrl(chapter, targetBlock ?? undefined) : null,
     source_time_s: resolveSourceTimeS(chapter, localTimeS, targetBlock ?? undefined),
     build_revision: chapter.build_revision,
     site_or_device: chapter.site_or_device,
-    access_allowed: access.allowed,
-    blocked_reason: access.allowed ? null : access.reason,
+    access_allowed: allowed,
+    blocked_reason: allowed ? null : restriction?.reason ?? access.reason,
   }
 }

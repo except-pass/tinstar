@@ -35,6 +35,10 @@ export const DemonstrationView: React.FC<DemonstrationViewProps> = ({
     ? Math.min(rangeEnd, rangeStart + Math.max(0, currentTime))
     : Math.max(0, currentTime)
 
+  const mediaStart = block.media_start_s ?? rangeStart
+  const mediaEnd = mediaStart + rangeEnd - rangeStart
+  const mediaTime = hasRange ? mediaStart + (targetSourceTime - rangeStart) : targetSourceTime
+
   const silentStretch = isTimeInSilentStretch(block.silent_stretches, currentTime)
 
   useEffect(() => {
@@ -44,15 +48,11 @@ export const DemonstrationView: React.FC<DemonstrationViewProps> = ({
 
   useEffect(() => {
     const vid = videoRef.current
-    if (!vid || mediaFailed) return
-    if (Math.abs(vid.currentTime - targetSourceTime) > 0.45) {
-      try {
-        vid.currentTime = targetSourceTime
-      } catch {
-        // Ignore seek errors before metadata is loaded
-      }
+    if (!vid || mediaFailed || !vid.readyState) return
+    if (Math.abs(vid.currentTime - mediaTime) > (paused ? 0.001 : 0.45)) {
+      vid.currentTime = mediaTime
     }
-  }, [targetSourceTime, mediaFailed])
+  }, [mediaTime, mediaFailed, paused])
 
   useEffect(() => {
     const vid = videoRef.current
@@ -67,21 +67,21 @@ export const DemonstrationView: React.FC<DemonstrationViewProps> = ({
         })
       }
     }
-  }, [paused, mediaFailed, block.block_id])
+  }, [paused, mediaFailed, block.media_url])
 
   const handleVideoTimeUpdate = () => {
     const vid = videoRef.current
     if (!vid) return
-    if (hasRange && vid.currentTime >= rangeEnd) {
+    if (hasRange && vid.currentTime >= mediaEnd) {
       try {
-        vid.currentTime = rangeStart
+        vid.currentTime = mediaStart
       } catch {
         // Ignore
       }
       onTimeUpdate(0)
       return
     }
-    const local = hasRange ? Math.max(0, vid.currentTime - rangeStart) : vid.currentTime
+    const local = hasRange ? Math.max(0, vid.currentTime - mediaStart) : vid.currentTime
     onTimeUpdate(local)
   }
 
@@ -141,12 +141,13 @@ export const DemonstrationView: React.FC<DemonstrationViewProps> = ({
         {!mediaFailed ? (
           <video
             ref={videoRef}
-            key={block.block_id}
+            key={block.media_url}
             src={block.media_url}
             poster={block.poster_url ?? undefined}
             muted={audioMuted}
             playsInline
             preload="metadata"
+            onLoadedMetadata={(event) => { event.currentTarget.currentTime = mediaTime }}
             onTimeUpdate={handleVideoTimeUpdate}
             onError={() => setMediaFailed(true)}
             style={

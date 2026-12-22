@@ -98,7 +98,7 @@ describe('TinSnips shared player', () => {
     expect(screen.getByTestId('before-after-side-by-side')).toBeInTheDocument()
 
     // Switch to DEMO-4: demonstration + measurement
-    fireEvent.click(screen.getByTestId('player-chapter-tab-ch-demo4-1'))
+    fireEvent.click(screen.getByTestId('player-chapter-tab-DEMO-4-ch-demo4-1'))
     expect(ref.current?.getCurrentChapter()?.chapter.card_key).toBe('DEMO-4')
     expect(screen.getByTestId('format-demonstration-blk-demo4-demo')).toBeInTheDocument()
     expect(screen.getByTestId('format-measurement-blk-demo4-meas')).toBeInTheDocument()
@@ -142,14 +142,14 @@ describe('TinSnips shared player', () => {
     expect(screen.queryByTestId('player-captions-strip')).not.toBeInTheDocument()
 
     // Switch to DEMO-7 (sequence, separate build v2.4.19 and Demo Lab B)
-    fireEvent.click(screen.getByTestId('player-chapter-tab-ch-demo7-1'))
+    fireEvent.click(screen.getByTestId('player-chapter-tab-DEMO-7-ch-demo7-1'))
     expect(screen.getByTestId('format-sequence-blk-demo7-seq')).toBeInTheDocument()
     expect(screen.getByTestId('player-build-label')).toHaveTextContent('Build v2.4.19')
     expect(screen.getByTestId('player-site-label')).toHaveTextContent('Demo Lab B')
     expect(screen.getByTestId('sequence-decisive-badge')).toBeInTheDocument()
 
     // Switch to DEMO-11 (evidence_summary)
-    fireEvent.click(screen.getByTestId('player-chapter-tab-ch-demo11-1'))
+    fireEvent.click(screen.getByTestId('player-chapter-tab-DEMO-11-ch-demo11-1'))
     expect(screen.getByTestId('format-evidence-summary-blk-demo11-sum')).toBeInTheDocument()
   })
 
@@ -182,7 +182,7 @@ describe('TinSnips shared player', () => {
     expect(screen.queryByTestId('format-before-after-blk-demo1-ba')).not.toBeInTheDocument()
     expect(screen.getByTestId('player-play-pause-btn')).toBeDisabled()
 
-    fireEvent.click(screen.getByTestId('player-chapter-tab-ch-demo4-1'))
+    fireEvent.click(screen.getByTestId('player-chapter-tab-DEMO-4-ch-demo4-1'))
     expect(screen.getByTestId('player-fallback-card')).toHaveTextContent(/Clip generation failed/i)
     expect(screen.getByTestId('evidence-summary-reason')).toHaveTextContent(/container unreadable/i)
   })
@@ -242,5 +242,100 @@ describe('TinSnips shared player', () => {
       card_key: 'DEMO-4',
       access_allowed: true,
     })
+  })
+})
+
+describe('Playback boundaries', () => {
+  it('opens the selected evidence and withholds claims and URLs after access or build changes', () => {
+    const item = structuredClone(buildSampleChapters()[3]!)
+    const summary = item.chapter.blocks[0]!
+    if (summary.format !== 'evidence_summary') throw new Error('Expected evidence summary')
+    summary.sources = ['first', 'second'].map((id) => ({
+      evidence_id: id, label: id, url: './' + id, access_note: null,
+    }))
+    const jump = vi.fn()
+    const props = { chapters: [item], onSourceJump: jump, accessChecker: allowAllAccess }
+    const { rerender } = render(<TinSnipsPlayer {...props} />)
+    fireEvent.click(screen.getAllByText('Open source')[1]!)
+    expect(jump).toHaveBeenLastCalledWith(expect.objectContaining({
+      source_url: './second', source_evidence_ids: ['second'],
+    }))
+    rerender(<TinSnipsPlayer {...props} accessChecker={() => ({ allowed: false, reason: 'Revoked' })} />)
+    expect(screen.queryByText(/Warm resume succeeds/)).toBeNull()
+    expect(screen.queryByText('Open source')).toBeNull()
+    for (const kind of ['access_denied', 'stale_build'] as const) {
+      rerender(<TinSnipsPlayer {...props} chapters={[{ ...item, fallback: { kind, reason: 'Closed' } }]} />)
+      expect(screen.queryByText('Source verified')).toBeNull()
+      expect(screen.queryByText('Open source')).toBeNull()
+      fireEvent.click(screen.getByTestId('player-open-original-btn'))
+      expect(jump).toHaveBeenLastCalledWith(expect.objectContaining({
+        source_url: null, access_allowed: false, blocked_reason: 'Closed',
+      }))
+    }
+  })
+
+  it.each([0, 75])('seeks loaded media at offset %i while retaining original time', (offset) => {
+    const item = structuredClone(buildSampleChapters()[1]!)
+    const demo = item.chapter.blocks[0]!
+    if (demo.format !== 'demonstration') throw new Error('Expected demonstration')
+    demo.original_time_range = { start_s: 75, end_s: 82 }
+    demo.media_start_s = offset
+    const jump = vi.fn()
+    render(<TinSnipsPlayer chapters={[item]} initialTimeS={2} accessChecker={allowAllAccess} onSourceJump={jump} />)
+    const video = screen.getByTestId('demo-video') as HTMLVideoElement
+    fireEvent.loadedMetadata(video)
+    expect(video.currentTime).toBe(offset + 2)
+    video.currentTime = offset + 4
+    fireEvent.timeUpdate(video)
+    fireEvent.click(screen.getByTestId('player-open-original-btn'))
+    expect(jump).toHaveBeenCalledWith(expect.objectContaining({ source_time_s: 79 }))
+  })
+
+  it('resets comparison controls across cards sharing chapter and block IDs', () => {
+    const item = structuredClone(buildSampleChapters()[0]!)
+    const comparison = item.chapter.blocks[0]!
+    if (comparison.format !== 'before_after') throw new Error('Expected comparison')
+    comparison.sync_playback = false
+    comparison.original_time_range = { start_s: 22, end_s: 30 }
+    comparison.default_mode = 'slider'
+    const other = { ...item, chapter: { ...item.chapter, card_key: 'SECOND' } }
+    render(<TinSnipsPlayer chapters={[item, other]} accessChecker={allowAllAccess} />)
+    for (const side of ['before', 'after']) {
+      const video = screen.getByTestId(`before-after-${side}-video`) as HTMLVideoElement
+      fireEvent.loadedMetadata(video)
+      expect(video.currentTime).toBe(22)
+      expect(video.controls).toBe(true)
+    }
+    fireEvent.change(screen.getByTestId('before-after-slider-input'), { target: { value: 80 } })
+    fireEvent.click(screen.getByRole('tab', { name: /SECOND/ }))
+    expect(screen.getByTestId('before-after-slider-input')).toHaveValue('50')
+  })
+
+  it('silences a leading measurement cue during a later block’s original audio', () => {
+    const item = structuredClone(buildSampleChapters()[1]!)
+    item.chapter.blocks.reverse()
+    item.chapter.blocks[0]!.narration_cues = [{ cue_id: 'cue', start_s: 0, end_s: 6, text: 'Measure.' }]
+    render(<TinSnipsPlayer chapters={[item]} initialTimeS={3} accessChecker={allowAllAccess} />)
+    expect(screen.queryByTestId('player-narration-text')).toBeNull()
+  })
+
+  it('restores late bookmarks and refuses to save a playing state for a closed chapter', () => {
+    const chapters = buildSampleChapters()
+    chapters[1]!.fallback = { kind: 'access_denied', reason: 'Unavailable' }
+    const save = vi.fn()
+    const props = {
+      chapters, reelId: 'today', title: 'Today', totalDurationS: 31,
+      coverageLabel: 'Four', accessChecker: allowAllAccess, onSaveBookmark: save,
+    }
+    const { rerender } = render(<DailyReelPlayer {...props} />)
+    const bookmark = { reel_id: 'today', chapter_index: 1, time_s: 3, paused: true, updated_at: 'now' }
+    rerender(<DailyReelPlayer {...props} initialBookmark={bookmark} />)
+    expect(screen.getByTestId('player-card-key')).toHaveTextContent('DEMO-4')
+    expect(screen.getByTestId('player-time-display')).toHaveTextContent('0:03')
+    fireEvent.click(screen.getByTestId('daily-reel-resume-btn'))
+    expect(screen.queryByTestId('daily-reel-pause-btn')).toBeNull()
+    expect(save).not.toHaveBeenCalledWith(expect.objectContaining({ paused: false }))
+    rerender(<DailyReelPlayer {...props} reelId="tomorrow" initialBookmark={bookmark} />)
+    expect(screen.getByTestId('player-card-key')).toHaveTextContent('DEMO-1')
   })
 })

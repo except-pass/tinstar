@@ -134,6 +134,7 @@ export type DemonstrationFocusArea = z.infer<typeof demonstrationFocusAreaSchema
 export const demonstrationBlockSchema = presentationBlockBaseSchema
   .extend({
     format: z.literal('demonstration'),
+    media_start_s: nonNegSeconds.optional(),
     media_url: shortLabel,
     poster_url: nullableText,
     has_original_audio: z.boolean(),

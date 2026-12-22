@@ -34,27 +34,27 @@ export const BeforeAfterView: React.FC<BeforeAfterViewProps> = ({
     return () => window.clearInterval(id)
   }, [mode, paused])
 
+  const start = block.original_time_range?.start_s ?? 0
+  const end = block.original_time_range && block.original_time_range.end_s > start
+    ? block.original_time_range.end_s : Infinity
+  const target = Math.min(end, start + currentTime)
+
   useEffect(() => {
     if (!block.sync_playback) return
-    const syncTime = (vid: HTMLVideoElement | null) => {
-      if (!vid) return
-      if (Math.abs(vid.currentTime - currentTime) > 0.45) {
-        try {
-          vid.currentTime = currentTime
-        } catch {
-          // Ignore seek errors before metadata is loaded
-        }
-      }
-      if (paused) {
-        if (typeof vid.pause === 'function') vid.pause()
-      } else if (typeof vid.play === 'function') {
-        const p = vid.play() as Promise<void> | undefined
-        if (p && typeof p.catch === 'function') p.catch(() => {})
+    for (const vid of [beforeVidRef.current, afterVidRef.current]) {
+      if (vid?.readyState && Math.abs(vid.currentTime - target) > (paused ? 0.001 : 0.45)) {
+        vid.currentTime = target
       }
     }
-    syncTime(beforeVidRef.current)
-    syncTime(afterVidRef.current)
-  }, [block.sync_playback, currentTime, paused])
+  }, [block.sync_playback, target, paused, mode])
+
+  useEffect(() => {
+    for (const vid of [beforeVidRef.current, afterVidRef.current]) {
+      if (!vid) continue
+      if (paused) vid.pause()
+      else if (block.sync_playback) vid.play()?.catch(() => {})
+    }
+  }, [block.sync_playback, paused, mode, block.before.media_url, block.after.media_url])
 
   const activeWipePct = mode === 'auto_wipe' ? autoWipePct : sliderPct
 
@@ -66,6 +66,15 @@ export const BeforeAfterView: React.FC<BeforeAfterViewProps> = ({
     side.media_kind === 'video' ? (
       <video
         ref={refObj}
+        controls={!block.sync_playback}
+        onLoadedMetadata={(event) => { event.currentTarget.currentTime = target }}
+        onTimeUpdate={({ currentTarget: video }) => {
+          if (video.currentTime < start) video.currentTime = start
+          if (video.currentTime >= end) {
+            video.pause()
+            video.currentTime = start
+          }
+        }}
         src={side.media_url}
         poster={side.poster_url ?? undefined}
         muted

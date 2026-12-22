@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { dirname } from 'node:path'
 import { writeFileAtomic } from './ffmpegRunner'
 import type { ClipRegistry, ProducedClipRecord, ProducerDirections } from './types'
 
@@ -27,6 +29,7 @@ export interface ClipCacheKeyInput {
   build_revision: string
   evidence_version: string
   directions: ProducerDirections
+  media?: unknown
 }
 
 /**
@@ -41,6 +44,7 @@ export function computeClipCacheKey(input: ClipCacheKeyInput): string {
       build_revision: input.build_revision.trim(),
       evidence_version: input.evidence_version.trim(),
       directions: input.directions,
+      media: input.media,
     }),
   )
   const hex = createHash('sha256').update(payload).digest('hex').slice(0, 16)
@@ -89,51 +93,64 @@ export class InMemoryClipRegistry implements ClipRegistry {
 }
 
 export class FileClipRegistry implements ClipRegistry {
-  private readonly memory = new InMemoryClipRegistry()
+  constructor(private readonly indexPath: string) {}
 
-  constructor(private readonly indexPath: string) {
-    if (existsSync(indexPath)) {
-      try {
-        const raw = JSON.parse(readFileSync(indexPath, 'utf8')) as {
-          records?: ProducedClipRecord[]
-        }
-        if (Array.isArray(raw.records)) {
-          for (const rec of raw.records) {
-            this.memory.set(rec)
-          }
-        }
-      } catch {
-        // Start fresh if the index file is unreadable.
+  private read(): InMemoryClipRegistry {
+    const memory = new InMemoryClipRegistry()
+    if (existsSync(this.indexPath)) {
+      const { records } = JSON.parse(readFileSync(this.indexPath, 'utf8')) as {
+        records: ProducedClipRecord[]
       }
+      for (const record of records) memory.set(record)
+    }
+    return memory
+  }
+
+  async withProductionLock<T>(work: () => Promise<T>): Promise<T> {
+    mkdirSync(dirname(this.indexPath), { recursive: true })
+    const fd = openSync(this.indexPath + '.production.lock', 'a')
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn('flock', ['3'], { stdio: ['ignore', 'ignore', 'inherit', fd] })
+        child.once('error', reject)
+        child.once('exit', (code) => code === 0 ? resolve() : reject(new Error('Cannot lock clip production')))
+      })
+      return await work()
+    } finally {
+      closeSync(fd)
+    }
+  }
+
+  private update(change: (memory: InMemoryClipRegistry) => void): void {
+    mkdirSync(dirname(this.indexPath), { recursive: true })
+    const fd = openSync(this.indexPath + '.lock', 'a')
+    try {
+      execFileSync('flock', ['3'], { stdio: ['ignore', 'ignore', 'inherit', fd] })
+      const memory = this.read()
+      change(memory)
+      writeFileAtomic(this.indexPath, JSON.stringify({ records: memory.listAll() }, null, 2))
+    } finally {
+      closeSync(fd)
     }
   }
 
   get(clipKey: string): ProducedClipRecord | undefined {
-    return this.memory.get(clipKey)
+    return this.read().get(clipKey)
   }
 
   set(record: ProducedClipRecord): void {
-    this.memory.set(record)
-    this.flush()
+    this.update((memory) => memory.set(record))
   }
 
   getLatestForCard(cardKey: string): ProducedClipRecord | undefined {
-    return this.memory.getLatestForCard(cardKey)
+    return this.read().getLatestForCard(cardKey)
   }
 
   markSuperseded(oldKey: string, newKey: string, cardKey?: string): void {
-    this.memory.markSuperseded(oldKey, newKey, cardKey)
-    this.flush()
+    this.update((memory) => memory.markSuperseded(oldKey, newKey, cardKey))
   }
 
   listAll(): ProducedClipRecord[] {
-    return this.memory.listAll()
-  }
-
-  private flush(): void {
-    writeFileAtomic(
-      this.indexPath,
-      JSON.stringify({ records: this.memory.listAll() }, null, 2),
-    )
+    return this.read().listAll()
   }
 }

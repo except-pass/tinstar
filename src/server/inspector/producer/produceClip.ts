@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from 'node:fs'
+import { mkdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   chapterPresentationSchema,
@@ -19,6 +19,9 @@ import {
   formatWebVtt,
 } from './captionsAndNarration'
 import {
+  ClipJobBusyError,
+  ClipResourceLimitError,
+  ClipTimeoutError,
   cutClipWithOriginalTiming,
   extractPosterFrame,
   isDirectlyRangePlayable,
@@ -26,6 +29,7 @@ import {
   writeSummaryPosterSvg,
 } from './ffmpegRunner'
 import type {
+  ClipRegistry,
   PlaybackMode,
   ProduceClipOptions,
   ProduceClipResult,
@@ -70,12 +74,12 @@ function buildFallbackBlock(params: {
       state: params.accessAllowed ? 'missing' : 'inaccessible',
       gap: params.reason,
     })),
-    sources: params.sources.map((s) => ({
+    sources: !params.accessAllowed ? [] : params.sources.map((s) => ({
       evidence_id: s.evidence_id,
       label: s.evidence_id,
-      url: params.accessAllowed && s.access.status === 'available' ? s.public_or_private_url : null,
+      url: s.access.status === 'available' ? s.public_or_private_url : null,
       access_note:
-        !params.accessAllowed || s.access.status !== 'available'
+        s.access.status !== 'available'
           ? (s.access.reason ?? params.reason)
           : 'Original source available',
     })),
@@ -128,16 +132,30 @@ async function resolveAccessRule(
 }
 
 function hasUsableArtifacts(ch: ProducedChapterArtifact): boolean {
-  return !ch.superseded_by_key &&
-    (!ch.caption_vtt_path || existsSync(ch.caption_vtt_path)) &&
-    (!ch.narration_cues_path || existsSync(ch.narration_cues_path))
+  if (ch.superseded_by_key || ch.fallback_kind === 'render_failed' || !ch.generated_paths) return false
+  return [ch.caption_vtt_path, ch.narration_cues_path, ...ch.generated_paths].every((path) => {
+    if (!path) return false
+    const file = statSync(path, { throwIfNoEntry: false })
+    return file?.isFile() && file.size > 0
+  })
 }
+
+const pending = new WeakMap<ClipRegistry, Promise<void>>()
 
 /**
  * Turns Inspector's directions and authorized source media into a deduplicated
  * clip record, preferring original-file time-range playback over re-encoding.
  */
 export async function produceClip(options: ProduceClipOptions): Promise<ProduceClipResult> {
+  const { registry } = options
+  const work = () => produceLocked(options)
+  if (registry.withProductionLock) return registry.withProductionLock(work)
+  const result = (pending.get(registry) ?? Promise.resolve()).then(work)
+  pending.set(registry, result.then(() => {}, () => {}))
+  return result
+}
+
+async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipResult> {
   const { directions, registry, outputDir } = options
   const publicBaseUrl = options.publicBaseUrl ?? './clips'
   const preferOriginalRange = options.preferOriginalRange ?? true
@@ -151,12 +169,8 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
     directions,
   })
 
-  const cached = registry.get(clipKey)
-  if (cached && cached.status !== 'superseded' &&
-      cached.chapters.every((ch) => ch.artifact_key && hasUsableArtifacts(ch))) {
-    return { record: cached, cache_hit: true, regenerated_cards: [] }
-  }
-
+  const stored = registry.get(clipKey)
+  const cached = stored?.status === 'superseded' ? undefined : stored
   mkdirSync(outputDir, { recursive: true })
   const regenerated = new Set<string>()
   const producedChapters: ProducedChapterArtifact[] = []
@@ -167,8 +181,16 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
   let primaryPosterUrl: string | null = null
 
   for (const input of directions.chapters) {
-    const { card_key, review_cycle_id, build_revision, evidence_version, site_or_device,
-      intent_line, open_question, proposed_action } = { ...directions, ...input }
+    const {
+      card_key,
+      review_cycle_id = directions.review_cycle_id,
+      build_revision = directions.build_revision,
+      evidence_version = directions.evidence_version,
+      site_or_device = directions.site_or_device,
+      intent_line = directions.intent_line,
+      open_question = directions.open_question,
+      proposed_action = directions.proposed_action,
+    } = input
     const context = { card_key, review_cycle_id, build_revision, evidence_version, site_or_device,
       intent_line, open_question, proposed_action }
     const ids = new Set(input.source_evidence_ids)
@@ -180,7 +202,7 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
     for (const step of input.sequence_steps ?? []) {
       if (step.source_evidence_id) ids.add(step.source_evidence_id)
     }
-    const chapterDir = { ...input, source_evidence_ids: [...ids] }
+
     const sourceById = new Map<string, ProducerSourceMedia>()
     for (const source of options.sources) {
       if (source.card_key === card_key ||
@@ -188,24 +210,38 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
         sourceById.set(source.evidence_id, source)
       }
     }
-    const chapterSources = chapterDir.source_evidence_ids
+    const chapterSources = [...ids]
       .map((id) => sourceById.get(id))
       .filter((s): s is ProducerSourceMedia => Boolean(s))
     const accessRule = await resolveAccessRule(options, card_key, chapterSources)
+    const videoSrc = chapterSources.find((s) => s.media_kind === 'video')
+    const chapterDir = {
+      ...input,
+      source_evidence_ids: [...ids],
+      keep_original_audio: input.keep_original_audio ??
+        (input.formats.includes('demonstration') && videoSrc?.has_original_audio === true),
+    }
     const chapterDirections = { ...context, target_duration_s: directions.target_duration_s, chapters: [chapterDir] }
-    const artifactKey = computeClipCacheKey({ ...context, directions: chapterDirections })
-    const previous = registry.getLatestForCard(card_key)?.chapters.find(
-      (ch) => ch.artifact_key === artifactKey && hasUsableArtifacts(ch),
-    )
-    if (previous && previous.access_rule.allowed === accessRule.allowed) {
-      producedChapters.push({ ...previous, access_rule: accessRule })
+    const artifactKey = computeClipCacheKey({
+      ...context,
+      directions: chapterDirections,
+      media: { chapterSources, accessRule, publicBaseUrl, preferOriginalRange, outputDir },
+    })
+    const matches = (ch: ProducedChapterArtifact) =>
+      ch.artifact_key === artifactKey && hasUsableArtifacts(ch)
+    const previous = cached?.chapters.find(matches) ??
+      registry.getLatestForCard(card_key)?.chapters.find(matches)
+    if (previous) {
+      producedChapters.push(previous)
       continue
     }
+    const generatedPaths: string[] = []
     regenerated.add(card_key)
     const packet = options.packet?.card_key === card_key ? options.packet : undefined
     const durationS = computeChapterDurationS(chapterDir, directions.target_duration_s)
-    const { timed_captions, narration_cues, silent_stretches } =
-      buildChapterCaptionsAndNarration(chapterDirections, chapterDir, durationS)
+    const { timed_captions, narration_cues, silent_stretches } = accessRule.allowed
+      ? buildChapterCaptionsAndNarration(chapterDirections, chapterDir, durationS)
+      : { timed_captions: [], narration_cues: [], silent_stretches: [] }
 
     const vttFilename = `${artifactKey}-${chapterDir.chapter_id}.vtt`
     const vttPath = join(outputDir, vttFilename)
@@ -239,15 +275,6 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
     if (!accessRule.allowed) {
       fallbackKind = 'access_denied'
       fallbackReason = accessRule.reason ?? 'Source access closed.'
-      const posterName = `${artifactKey}-${chapterDir.chapter_id}-poster.svg`
-      writeSummaryPosterSvg({
-        outputPath: join(outputDir, posterName),
-        cardKey: chapterDir.card_key,
-        title: chapterDir.title,
-        buildRevision: context.build_revision,
-        note: fallbackReason,
-      })
-      chapterPosterUrl = joinPublicUrl(publicBaseUrl, posterName)
       blocks = [
         buildFallbackBlock({
           chapterDir,
@@ -263,9 +290,9 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
     } else {
       for (const fmt of chapterDir.formats) {
         if (fmt === 'demonstration') {
-          const videoSrc =
-            chapterSources.find((s) => s.media_kind === 'video') ?? chapterSources[0]
-          if (!videoSrc || (!videoSrc.local_path && !videoSrc.public_or_private_url)) {
+          const canUseRange = videoSrc?.public_or_private_url && preferOriginalRange &&
+            !chapterDir.cut_required && isDirectlyRangePlayable(videoSrc.public_or_private_url)
+          if (!videoSrc || (!canUseRange && !videoSrc.local_path)) {
             fallbackKind = 'missing_media'
             fallbackReason = `No source video found for ${chapterDir.card_key} (${chapterDir.chapter_id}).`
             blocks.push(
@@ -283,24 +310,20 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
             continue
           }
 
+          let failure = 'Clip cut failed.'
           try {
-            const canUseRange =
-              preferOriginalRange &&
-              !chapterDir.cut_required &&
-              isDirectlyRangePlayable(videoSrc.public_or_private_url ?? videoSrc.local_path)
-
             if (canUseRange) {
               playbackMode = 'original_range'
-              chapterMediaUrl = videoSrc.public_or_private_url ?? videoSrc.local_path
-            } else if (videoSrc.local_path && chapterDir.original_time_range) {
+              chapterMediaUrl = videoSrc.public_or_private_url
+            } else if (videoSrc.local_path) {
               playbackMode = 'cut_clip'
               const cutFilename = `${artifactKey}-${chapterDir.chapter_id}.mp4`
               await cutClipWithOriginalTiming({
                 sourcePath: videoSrc.local_path,
-                startS: chapterDir.original_time_range.start_s,
-                endS: chapterDir.original_time_range.end_s,
+                startS: chapterDir.original_time_range?.start_s ?? 0,
+                endS: chapterDir.original_time_range?.end_s ?? durationS,
                 outputPath: join(outputDir, cutFilename),
-                keepAudio: chapterDir.keep_original_audio ?? videoSrc.has_original_audio ?? true,
+                keepAudio: chapterDir.keep_original_audio,
                 ffmpegExec: options.ffmpegExec,
                 detectMemoryLimiter: options.detectMemoryLimiter,
                 detectFlock: options.detectFlock,
@@ -309,15 +332,14 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
                 lockWaitTimeoutMs: options.lockWaitTimeoutMs,
                 jobTimeoutMs: options.jobTimeoutMs,
               })
+              generatedPaths.push(join(outputDir, cutFilename))
               chapterMediaUrl = joinPublicUrl(publicBaseUrl, cutFilename)
-            } else {
-              playbackMode = 'original_range'
-              chapterMediaUrl = videoSrc.public_or_private_url ?? videoSrc.local_path
             }
 
             if (videoSrc.poster_url) {
               chapterPosterUrl = videoSrc.poster_url
             } else if (videoSrc.local_path) {
+              failure = 'Poster extraction failed.'
               const posterFilename = `${artifactKey}-${chapterDir.chapter_id}-poster.png`
               const posterTime =
                 chapterDir.decisive_moment_s ??
@@ -335,6 +357,7 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
                 lockWaitTimeoutMs: options.lockWaitTimeoutMs,
                 jobTimeoutMs: options.jobTimeoutMs,
               })
+              generatedPaths.push(join(outputDir, posterFilename))
               chapterPosterUrl = joinPublicUrl(publicBaseUrl, posterFilename)
             }
 
@@ -350,10 +373,10 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
               narration_cues,
               silent_stretches,
               evidence_categories: chapterDir.evidence_categories ?? ['visual'],
-              media_url: chapterMediaUrl ?? '',
+              media_url: chapterMediaUrl!,
+              media_start_s: playbackMode === 'cut_clip' ? 0 : chapterDir.original_time_range?.start_s ?? 0,
               poster_url: chapterPosterUrl,
-              has_original_audio:
-                chapterDir.keep_original_audio ?? videoSrc.has_original_audio ?? false,
+              has_original_audio: chapterDir.keep_original_audio,
               focus_area: chapterDir.focus_area ?? null,
               jump_to_original_url: videoSrc.public_or_private_url ?? chapterMediaUrl,
               jump_to_original_s:
@@ -365,7 +388,8 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
           } catch (error) {
             fallbackKind = 'render_failed'
             fallbackReason =
-              error instanceof Error ? error.message : 'Video clip production failed.'
+              error instanceof ClipJobBusyError || error instanceof ClipTimeoutError ||
+              error instanceof ClipResourceLimitError ? error.message : failure
             playbackMode = 'summary_only'
             chapterMediaUrl = null
             blocks.push(
@@ -385,9 +409,10 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
           const spec = chapterDir.before_after
           const beforeSrc = spec ? sourceById.get(spec.before_evidence_id) : undefined
           const afterSrc = spec ? sourceById.get(spec.after_evidence_id) : undefined
-          const beforeUrl = beforeSrc?.public_or_private_url ?? beforeSrc?.local_path
-          const afterUrl = afterSrc?.public_or_private_url ?? afterSrc?.local_path
-          if (!spec || !beforeSrc || !afterSrc || !beforeUrl || !afterUrl) {
+          const beforeUrl = beforeSrc?.public_or_private_url
+          const afterUrl = afterSrc?.public_or_private_url
+          if (!spec || !beforeSrc || !afterSrc || !beforeUrl || !afterUrl ||
+              beforeSrc.media_kind === 'log' || afterSrc.media_kind === 'log') {
             fallbackKind = 'missing_media'
             fallbackReason = `Missing before/after media for ${chapterDir.card_key}.`
             blocks.push(
@@ -442,8 +467,8 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
         } else if (fmt === 'reference_actual') {
           const spec = chapterDir.reference_actual
           const actualSrc = spec ? sourceById.get(spec.actual_evidence_id) : undefined
-          const actualUrl = actualSrc?.public_or_private_url ?? actualSrc?.local_path
-          if (!spec || !actualSrc || !actualUrl) {
+          const actualUrl = actualSrc?.public_or_private_url
+          if (!spec || !actualSrc || !actualUrl || actualSrc.media_kind === 'log') {
             fallbackKind = 'missing_media'
             fallbackReason = `Missing reference/actual capture for ${chapterDir.card_key}.`
             blocks.push(
@@ -621,6 +646,7 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
         buildRevision: context.build_revision,
         note: fallbackReason ?? context.open_question ?? context.intent_line,
       })
+      generatedPaths.push(join(outputDir, posterName))
       chapterPosterUrl = joinPublicUrl(publicBaseUrl, posterName)
     }
 
@@ -634,6 +660,7 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
     producedChapters.push({
       ...context,
       artifact_key: artifactKey,
+      generated_paths: generatedPaths,
       access_rule: accessRule,
       source_url: accessRule.allowed
         ? (blocks.find((block) => block.format === 'demonstration')?.jump_to_original_url ??
@@ -652,6 +679,12 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
       fallback_kind: fallbackKind,
       fallback_reason: fallbackReason,
     })
+  }
+
+  if (cached &&
+      cached.chapters.length === producedChapters.length &&
+      producedChapters.every((ch, i) => cached.chapters[i] === ch)) {
+    return { record: cached, cache_hit: true, regenerated_cards: [] }
   }
 
   for (const ch of producedChapters) {
