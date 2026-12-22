@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createRequire } from 'node:module'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
-import { eventerSnapshotSchema } from '../../../shared/eventer'
+import { eventerDeltaSchema, eventerSnapshotSchema } from '../../../shared/eventer'
 import { log } from '../../logger'
 import { JiraWork } from '../../reconciliation/jiraWork'
 import { NotionApi } from '../../reconciliation/notionApi'
@@ -135,13 +137,13 @@ function makeBoardObservation(
   }
 }
 
-function makeService(dir: string) {
+function makeService(dir: string, now = () => T0) {
   return new EventerService({
     dbPath: join(dir, 'eventer.sqlite'),
     retention: { maxEvents: 100, maxDeltas: 500, maxAgeMs: 86_400_000, processedRetentionMs: 86_400_000, closedWatchRetentionMs: 86_400_000 },
     targets: [],
     delivery: { maxAttempts: 3, initialBackoffMs: 100, maxBackoffMs: 1000, timeoutMs: 1000 },
-  }, { configRoot: dir, now: () => T0 })
+  }, { configRoot: dir, now })
 }
 
 const afterPublish = () => new Promise<void>(resolve => setImmediate(resolve))
@@ -433,6 +435,63 @@ describe('EventerStore waiting cards sync & freshness', () => {
     const snapAfter = store.getSnapshot(now)
     expect(snapAfter.cards.map(c => c.card_key)).toEqual(['DEMO-201', 'DEMO-203'])
     store.close()
+  })
+
+  it.each([true, false])('streams source and card changes across expiry before a tick (recovered=%s)', async recovered => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-expiry-stream-'))
+    dirs.push(dir)
+    let now = T0
+    const service = makeService(dir, () => now)
+    const server = createServer((req, res) => {
+      void service.handleHttp(req, res, { authorizePulls: async () => true })
+    })
+    const abort = new AbortController()
+    try {
+      server.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      const address = server.address()
+      if (!address || typeof address === 'string') throw new Error('Missing test server address')
+      const base = `http://127.0.0.1:${address.port}/api/reconciliation/eventer`
+      const cards = [makeJiraWorkCard()]
+      const initial = makeBoardObservation(cards, { withSources: true })
+      service.syncBoardObservation(initial)
+      now = T0 + (recovered ? 120_200 : 119_800)
+      const response = await fetch(`${base}/snapshot`)
+      const snapshot = eventerSnapshotSchema.parse((await response.json()).data)
+      expect(snapshot.coverage.sources[0]?.health).toBe(recovered ? 'stale' : 'ok')
+      expect(snapshot.cards[0]?.freshness).toBe(recovered ? 'stale' : 'fresh')
+      const { cursor, sequence } = snapshot.snapshot_watermark
+      const stream = await fetch(`${base}/stream?after=${cursor}`, { signal: abort.signal })
+      expect(stream.status).toBe(200)
+      now = T0 + 120_400
+      const next = recovered
+        ? makeBoardObservation(cards, { withSources: true, observedAt: iso(now), expiresAt: iso(now + 120_000) })
+        : initial
+      service.syncBoardObservation(next)
+      expect(service.store.getSnapshot().snapshot_watermark.sequence).toBe(sequence + 1)
+      service.syncBoardObservation(next)
+      service.store.processTicks(now)
+      expect(service.store.getSnapshot().snapshot_watermark.sequence).toBe(sequence + 1)
+      const reader = stream.body!.getReader()
+      const decoder = new TextDecoder()
+      let frame = ''
+      while (!frame.includes('\n\n')) {
+        const { value, done } = await reader.read()
+        if (done) throw new Error('Stream ended before the board delta')
+        frame += decoder.decode(value, { stream: true })
+      }
+      const delta = eventerDeltaSchema.parse(JSON.parse(frame.split('data: ')[1]!))
+      expect(delta.previous_cursor).toBe(cursor)
+      expect(delta.changes).toMatchObject([
+        { kind: 'source_health_changed', source: { source_id: 'board:jira', health: recovered ? 'ok' : 'stale' } },
+        { kind: 'card_wait_changed', card: { card_id: cards[0]!.id, freshness: recovered ? 'fresh' : 'stale' } },
+      ])
+    } finally {
+      abort.abort()
+      server.close()
+      server.closeAllConnections()
+      service.stop()
+    }
   })
 
   it('retains last known cards marked stale when board data is old, incomplete, or unavailable', () => {

@@ -216,6 +216,12 @@ function effectiveBoardSourceHealth(source: EventerSourceHealth, nowMs: number):
   return source
 }
 
+function effectiveBoardCard(card: EventerCardWait, source: EventerSourceHealth | undefined): EventerCardWait {
+  return source && source.health !== 'ok' && card.freshness === 'fresh'
+    ? { ...card, freshness: 'stale' }
+    : card
+}
+
 function canonicalGapSignature(gap: EventerCoverageGap): string {
   return JSON.stringify({
     gap_id: gap.gap_id,
@@ -2173,6 +2179,7 @@ export class EventerStore {
 
       for (const src of sources) {
         const prevSource = existingSources.get(src.source_id)
+        const effectiveSource = prevSource && effectiveBoardSourceHealth(prevSource, nowMs)
         const sourceHealth: EventerSourceHealth = {
           source_id: src.source_id,
           provider: src.provider,
@@ -2186,6 +2193,7 @@ export class EventerStore {
         }
         const sourceChanged = !prevSource ||
           prevSource.health !== sourceHealth.health ||
+          effectiveSource?.health !== sourceHealth.health ||
           prevSource.reason !== sourceHealth.reason ||
           JSON.stringify(prevSource.journal_accounting) !== JSON.stringify(sourceHealth.journal_accounting)
         if (
@@ -2217,7 +2225,9 @@ export class EventerStore {
             listener_ids: matchedListeners,
           })
           const prev = existingCards.get(nextCard.card_id)
-          if (!prev || prev.source_id !== src.source_id || canonicalCardSignature(prev.card) !== canonicalCardSignature(nextCard)) {
+          if (!prev || prev.source_id !== src.source_id ||
+            effectiveBoardCard(prev.card, effectiveSource).freshness !== nextCard.freshness ||
+            canonicalCardSignature(prev.card) !== canonicalCardSignature(nextCard)) {
             this.db.prepare(`
               INSERT INTO eventer_cards (card_id, card_key, source_id, card_json, updated_at)
               VALUES (?, ?, ?, ?, ?)
@@ -2308,14 +2318,7 @@ export class EventerStore {
     const listeners = (this.db.prepare('SELECT * FROM eventer_listeners ORDER BY armed_at_ms ASC, listener_id ASC').all() as Array<Record<string, unknown>>)
       .map(r => this.rowToStoredWatch(r).listener)
     const cards = (this.db.prepare('SELECT source_id, card_json FROM eventer_cards ORDER BY card_key ASC, card_id ASC').all() as Array<{ source_id: string; card_json: string }>)
-      .map(r => {
-        const card = JSON.parse(r.card_json) as EventerCardWait
-        const src = effectiveSources.get(r.source_id)
-        if (src && src.health !== 'ok' && card.freshness === 'fresh') {
-          return { ...card, freshness: 'stale' as const }
-        }
-        return card
-      })
+      .map(r => effectiveBoardCard(JSON.parse(r.card_json) as EventerCardWait, effectiveSources.get(r.source_id)))
     const targets = (this.db.prepare('SELECT recipient_json FROM eventer_targets ORDER BY target_id ASC').all() as Array<{ recipient_json: string }>)
       .map(r => JSON.parse(r.recipient_json) as EventerRecipientTarget)
     const currentStates = (this.db.prepare('SELECT state_json FROM eventer_states ORDER BY topic ASC').all() as Array<{ state_json: string }>)
