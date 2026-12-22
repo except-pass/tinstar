@@ -477,7 +477,7 @@ export async function reviewSinglePacket(
       prompt,
       schema,
       env,
-      timeoutMs: options.timeoutMs ?? 60_000,
+      timeoutMs: options.timeoutMs ?? 120_000,
     })
   }
 
@@ -714,6 +714,7 @@ export async function reviewSinglePacket(
 
 export interface SequentialQueueResult {
   verdicts: InspectorVerdict[]
+  failedCards: Array<{ card_key: string; error: string }>
   stoppedOnQuota: boolean
   quotaReason: string | null
   notReviewed: string[]
@@ -721,13 +722,15 @@ export interface SequentialQueueResult {
 
 /**
  * Review a queue strictly one card at a time. Stops immediately on a quota
- * refusal and reports every card not yet reviewed.
+ * refusal and reports every card not yet reviewed. Individual card tool/model
+ * errors are recorded in `failedCards` so every card stays visible.
  */
 export async function reviewQueueSequentially(
   contexts: ReviewerPacketContext[],
   options: ReviewerRunnerOptions = {},
 ): Promise<SequentialQueueResult> {
   const verdicts: InspectorVerdict[] = []
+  const failedCards: Array<{ card_key: string; error: string }> = []
   for (let i = 0; i < contexts.length; i++) {
     const context = contexts[i]!
     try {
@@ -737,16 +740,24 @@ export async function reviewQueueSequentially(
       if (error instanceof QuotaRefusalError) {
         return {
           verdicts,
+          failedCards,
           stoppedOnQuota: true,
           quotaReason: error.message,
           notReviewed: contexts.slice(i).map(c => c.packet.card_key),
         }
       }
-      throw error
+      if (error instanceof ReviewerSecurityError) {
+        throw error
+      }
+      failedCards.push({
+        card_key: context.packet.card_key,
+        error: error instanceof Error ? error.message : String(error),
+      })
     }
   }
   return {
     verdicts,
+    failedCards,
     stoppedOnQuota: false,
     quotaReason: null,
     notReviewed: [],

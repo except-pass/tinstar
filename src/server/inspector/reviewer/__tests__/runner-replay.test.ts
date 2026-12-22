@@ -424,6 +424,31 @@ describe('isolated samples, independent checks, conflicts, and quota handling', 
     expect(md).toContain('DEMO-22')
     expect(md).toContain('DEMO-23')
   })
+
+  it('keeps a card visible in failedCards when a model/tool call throws a non-quota error', async () => {
+    const p1 = makeBasePacket({ card_key: 'DEMO-31' })
+    const p2 = makeBasePacket({ card_key: 'DEMO-32' })
+    const res = await reviewQueueSequentially([{ packet: p1 }, { packet: p2 }], {
+      invokeModel: async ({ prompt }) => {
+        if (prompt.includes('DEMO-31')) throw new Error('codex exec timed out after 120000ms')
+        return {
+          falsifying_tests: [],
+          findings: [],
+          omitted_criteria_caught: [],
+          proposed_action: 'accept',
+          needs_release: false,
+          short_reason: 'Proven',
+          exact_consequence: 'Move to Done',
+          key_question: null,
+          proposed_next_action: null,
+          playbook_refs_used: [],
+        }
+      },
+    })
+    expect(res.stoppedOnQuota).toBe(false)
+    expect(res.failedCards).toEqual([{ card_key: 'DEMO-31', error: 'codex exec timed out after 120000ms' }])
+    expect(res.verdicts.map(v => v.card_key)).toEqual(['DEMO-32'])
+  })
 })
 
 describe('blind replay, pre-owner logging, and subscription defaults', () => {

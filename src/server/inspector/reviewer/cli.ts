@@ -212,6 +212,15 @@ export async function runInspectorCli(
     }
 
     const seq = await reviewQueueSequentially(contexts, runnerOptions)
+    for (const failed of seq.failedCards) {
+      failedCards.push({
+        card_key: failed.card_key,
+        card_title: cardMetaByKey.get(failed.card_key)?.card_title ?? failed.card_key,
+        source_url: cardMetaByKey.get(failed.card_key)?.source_url ?? '',
+        read_status: 'failed',
+        error: failed.error,
+      })
+    }
     const adjustedVerdicts = seq.verdicts.map(verdict => {
       const comments = commentsByKey.get(verdict.card_key) ?? []
       const flagged = flaggedByKey.get(verdict.card_key) ?? false
