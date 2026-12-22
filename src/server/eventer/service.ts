@@ -163,7 +163,10 @@ export class EventerService {
       dbPath: config.dbPath,
       configRoot: this.configRoot,
       maxEvents: config.retention.maxEvents,
+      maxDeltas: config.retention.maxDeltas,
       maxAgeMs: config.retention.maxAgeMs,
+      processedRetentionMs: config.retention.processedRetentionMs,
+      closedWatchRetentionMs: config.retention.closedWatchRetentionMs,
       now: this.now,
     })
     for (const t of config.targets) {

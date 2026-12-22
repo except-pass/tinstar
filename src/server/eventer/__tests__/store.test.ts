@@ -1,20 +1,25 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createRequire } from 'node:module'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import {
   eventerDeltaSchema,
   eventerHistoryResumeSchema,
   eventerSnapshotSchema,
+  type EventerDelta,
 } from '../../../shared/eventer'
-import { processStreamMessage, syncFromLocalJournal } from '../broker'
+import { processStreamMessage, startEventerRuntime, syncFromLocalJournal } from '../broker'
 import { normalizeIncomingEvent } from '../normalize'
 import {
   EventerAuthorizationError,
   EventerOperationConflictError,
   EventerStore,
+  EventerValidationError,
 } from '../store'
+
+const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 
 const { Journal } = createRequire(import.meta.url)('../../../../event-publisher/journal.js') as {
   Journal: new (path: string, opts?: { readOnly?: boolean }) => {
@@ -468,5 +473,205 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     expect(noticesAfter).toHaveLength(1)
 
     b9Store.close()
+  })
+
+  it('C15-C18: suppresses no-op accounting deltas, separates history/delta limits, throttles journal reads, keeps tick/delivery reasons, prunes processed events & closed watches, and rejects repeating one-shot conditions', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-c-fixes-'))
+    dirs.push(dir)
+    let now = T0
+    const dbPath = join(dir, 'eventer-c.sqlite')
+    const deltas: EventerDelta[] = []
+    const store = new EventerStore({
+      dbPath,
+      maxEvents: 2,
+      maxDeltas: 10,
+      maxAgeMs: null,
+      processedRetentionMs: 10_000,
+      closedWatchRetentionMs: 10_000,
+      now: () => now,
+    })
+    store.subscribeDeltas(d => deltas.push(d))
+
+    // C18: refuse repeating lifetimes on date_time and missing_expected_event
+    expect(() => store.registerWatch({
+      operation_id: 'op-repeat-dt',
+      label: 'Bad repeating timer',
+      condition: { type: 'date_time', at: iso(now + 5000), timezone: 'UTC', mode: 'at' },
+      lifetime: { kind: 'until_cancelled' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Ping' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)).toThrow(EventerValidationError)
+    expect(() => store.registerWatch({
+      operation_id: 'op-repeat-missing',
+      label: 'Bad repeating absence',
+      condition: { type: 'missing_expected_event', family: 'ci', event_type: 'hb', filters: [], window_ms: 5000, deadline_at: iso(now + 5000), require_complete_coverage: true },
+      lifetime: { kind: 'until_date', expires_at: iso(now + 10_000) },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Missing' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)).toThrow(EventerValidationError)
+
+    // C15: syncJournalAccounting writes a delta once when sources appear, NOT on repeated identical calls with newer timestamps
+    const makeAccSources = (tsMs: number, health: 'ok' | 'stale' = 'ok') => ([{
+      source_id: 'ci:runner',
+      provider: 'ci',
+      family: 'ci' as const,
+      health,
+      reason: health === 'stale' ? 'Poller stalled' : null,
+      last_observed_at: iso(tsMs),
+      last_success_at: iso(tsMs),
+      fresh_until: null,
+      journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
+    }])
+    store.syncJournalAccounting(makeAccSources(now), 1, now)
+    expect(deltas).toHaveLength(1)
+    now += 1000
+    store.syncJournalAccounting(makeAccSources(now), 1, now)
+    now += 1000
+    store.syncJournalAccounting(makeAccSources(now), 1, now)
+    expect(deltas).toHaveLength(1)
+
+    // When health actually changes, a new delta is emitted
+    now += 1000
+    store.syncJournalAccounting(makeAccSources(now, 'stale'), 1, now)
+    expect(deltas).toHaveLength(2)
+
+    // C15: Separate limits — 4 history entries prune old history (maxEvents: 2) while deltas (maxDeltas: 10) keep cursor ev:seq:1 readable
+    for (let i = 1; i <= 4; i++) {
+      now += 1000
+      store.ingestFact({
+        kind: 'fact',
+        event_id: `evt-sep-${i}`,
+        source_id: 'ci:runner',
+        environment: 'staging',
+        family: 'ci',
+        event_type: 'job.ok',
+        subject: { type: 'job', id: `j-${i}` },
+        observed_at: iso(now),
+        occurred_at: iso(now),
+        timing_honesty: 'source_occurred',
+        summary: `Job ${i}`,
+        evidence_pointer: null,
+      }, now)
+    }
+    expect(store.getDeltasAfter('ev:seq:1', now).ok).toBe(true)
+    expect(store.getHistory({ after: 'ev:seq:1' }, now).status).toBe('expired_cursor')
+
+    // C16: Tick outcomes (date_time fired, once_with_deadline timeout, missing_expected_event unknown) carry reasons on listener_changed AND delivery message
+    const timerWatch = store.registerWatch({
+      operation_id: 'op-c16-timer',
+      label: 'Timer fire reason',
+      condition: { type: 'date_time', at: iso(now + 2000), timezone: 'UTC', mode: 'at' },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Alarm' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    const timeoutWatch = store.registerWatch({
+      operation_id: 'op-c16-timeout',
+      label: 'Timeout reason',
+      condition: { type: 'next_occurrence', family: 'ci', event_type: 'never.happens', filters: [] },
+      lifetime: { kind: 'once_with_deadline', deadline_at: iso(now + 2000), notify_on_timeout: true },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Watch timed' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    const missingWatch = store.registerWatch({
+      operation_id: 'op-c16-missing',
+      label: 'Missing unknown reason',
+      condition: { type: 'missing_expected_event', family: 'ci', event_type: 'hb', filters: [], window_ms: 2000, deadline_at: iso(now + 2000), require_complete_coverage: true },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Absent' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+
+    const deltaCountBeforeTick = deltas.length
+    now += 2000
+    const c16Tick = store.processTicks(now)
+    expect(c16Tick.deliveries).toHaveLength(2)
+    const tickDeltas = deltas.slice(deltaCountBeforeTick)
+    const listenerChanges = tickDeltas.flatMap(d => d.changes)
+      .filter((c): c is Extract<EventerDelta['changes'][number], { kind: 'listener_changed' }> => c.kind === 'listener_changed')
+    const byId = new Map(listenerChanges.map(c => [c.listener.listener_id, c.listener]))
+    expect(byId.get(timerWatch.listener.listener_id)?.status_reason).toMatch(/Timer fired/i)
+    expect(byId.get(timeoutWatch.listener.listener_id)?.status_reason).toMatch(/Timed out/i)
+    expect(byId.get(missingWatch.listener.listener_id)?.status_reason).toMatch(/Unknown because/i)
+
+    const timerDelivery = store.listDeliveriesForListener(timerWatch.listener.listener_id)[0]!
+    const timeoutDelivery = store.listDeliveriesForListener(timeoutWatch.listener.listener_id)[0]!
+    expect(store.getDelivery(timerDelivery.delivery_id)?.message).toMatch(/Timer fired/i)
+    expect(store.getDelivery(timeoutDelivery.delivery_id)?.message).toMatch(/Timed out/i)
+
+    // C17: Prune old processed events and finished closed watches; keep unfinished closed watches
+    store.recordDeliveryAttempt(timerDelivery.delivery_id, {
+      outcome: 'accepted',
+      nextStatus: 'accepted',
+      http_status: null,
+      receipt_id: 'rcpt-c17',
+      via: 'inbox',
+      error: null,
+      parked_reason: null,
+      next_attempt_at_ms: null,
+    }, now)
+    now += 15_000
+    store.ingestFact({
+      kind: 'fact',
+      event_id: 'evt-prune-trigger',
+      source_id: 'ci:runner',
+      environment: 'staging',
+      family: 'ci',
+      event_type: 'job.ok',
+      subject: { type: 'job', id: 'j-prune' },
+      observed_at: iso(now),
+      occurred_at: iso(now),
+      timing_honesty: 'source_occurred',
+      summary: 'Prune trigger',
+      evidence_pointer: null,
+    }, now)
+
+    expect(store.getListener(timerWatch.listener.listener_id)).toBeNull()
+    expect(store.getListener(timeoutWatch.listener.listener_id)).not.toBeNull()
+    store.close()
+    const rawDb = new DatabaseSync(dbPath) as SqliteDatabase
+    const oldProcessed = rawDb.prepare("SELECT 1 FROM eventer_processed_events WHERE event_id = 'evt-sep-1'").get()
+    const recentProcessed = rawDb.prepare("SELECT 1 FROM eventer_processed_events WHERE event_id = 'evt-prune-trigger'").get()
+    rawDb.close()
+    expect(oldProcessed).toBeUndefined()
+    expect(recentProcessed).toBeDefined()
+
+    // C15: Runtime tick loop throttles journal reads to at most once every 30s
+    const jPath = join(dir, 'throttle-journal.sqlite')
+    const j = new Journal(jPath)
+    j.registerSources([{ provider: 'ci', source_id: 'ci:throttle', home_path: null }])
+    j.db.exec(`
+      INSERT INTO jetstream_relays (name, stream, sequence, health, accounting_from_seq, accounting_started_at)
+      VALUES ('r-throttle', 'TINSTAR_FACTS', 0, 'ok', 0, '${iso(now)}');
+    `)
+    j.close()
+
+    const throttleStore = new EventerStore({ dbPath: join(dir, 'eventer-throttle.sqlite'), now: () => now })
+    const syncSpy = vi.spyOn(throttleStore, 'syncJournalAccounting')
+    let simNow = now
+    const stop = startEventerRuntime({
+      journalPath: jPath,
+      relayName: 'r-throttle',
+      retention: { maxEvents: 100, maxDeltas: 500, maxAgeMs: null, processedRetentionMs: null, closedWatchRetentionMs: null },
+      targets: [],
+      delivery: { maxAttempts: 3, initialBackoffMs: 100, maxBackoffMs: 1000, timeoutMs: 2000 },
+    }, throttleStore, {
+      drainDue: async () => {},
+    } as never, { now: () => simNow, tickIntervalMs: 15 })
+    await new Promise(r => setTimeout(r, 35))
+    expect(syncSpy).toHaveBeenCalledTimes(1)
+    simNow += 10_000
+    await new Promise(r => setTimeout(r, 40))
+    expect(syncSpy).toHaveBeenCalledTimes(1)
+    simNow += 25_000
+    await new Promise(r => setTimeout(r, 40))
+    expect(syncSpy).toHaveBeenCalledTimes(2)
+    stop()
+    throttleStore.close()
   })
 })

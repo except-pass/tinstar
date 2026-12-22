@@ -335,13 +335,15 @@ export function startEventerRuntime(
     })
   }
 
+  let lastJournalSyncMs = -Infinity
   let tickInFlight = false
   const runTick = async () => {
     if (tickInFlight || signal.aborted) return
     tickInFlight = true
     try {
       const nowMs = now()
-      if (config.journalPath) {
+      if (config.journalPath && nowMs - lastJournalSyncMs >= 30_000) {
+        lastJournalSyncMs = nowMs
         syncFromLocalJournal(store, config.journalPath, config.relayName, nowMs)
       }
       if (refreshCatchup) {

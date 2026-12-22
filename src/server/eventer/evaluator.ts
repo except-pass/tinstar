@@ -643,7 +643,7 @@ export function evaluateWatch(
       const dueMs = Date.parse(condition.at)
       if (nowMs >= dueMs && withinLifetimeForMatch(lifetime, nowMs)) {
         progress.timer_fired = true
-        return finalizeMatch(`timer:${listener.listener_id}:${listener.revision}:${condition.at}`, `Scheduled time ${condition.at} (${condition.timezone}) reached`, ['date_time'])
+        return finalizeMatch(`timer:${listener.listener_id}:${listener.revision}:${condition.at}`, `Timer fired: Scheduled time ${condition.at} (${condition.timezone}) reached`, ['date_time'])
       }
     }
 
@@ -661,16 +661,18 @@ export function evaluateWatch(
         }
         if (catchupCheck.status === 'incomplete') {
           const nextStatus: EventerListener['status'] = isRecurring(lifetime) ? 'armed' : 'expired'
-          return noAction('partial_coverage', makeOutcome(listener, 'unknown', catchupCheck.detail), nextStatus, catchupCheck.detail)
+          const reason = `Unknown because ${catchupCheck.detail}`
+          return noAction('partial_coverage', makeOutcome(listener, 'unknown', reason), nextStatus, reason)
         }
         const healthCheck = isSourceHealthyFor(input.sourceHealth, undefined, condition.family, nowMs, deadlineMs)
         const windowStartMs = deadlineMs - condition.window_ms
         const armedAfterWindowStart = watch.armed_at_ms > windowStartMs
         if (progress.missing_had_gap || armedAfterWindowStart || !healthCheck.ok) {
-          const reason = progress.missing_gap_reason ??
+          const detail = progress.missing_gap_reason ??
             (armedAfterWindowStart ? 'Watch was armed after the expected-event window started; coverage is incomplete' : null) ??
             healthCheck.reason ??
             'Coverage gap prevented proving event absence'
+          const reason = `Unknown because ${detail}`
           const nextStatus: EventerListener['status'] = isRecurring(lifetime) ? 'armed' : 'expired'
           const evalStatus: EventerEvaluationStatus = !healthCheck.ok
             ? healthCheck.status
@@ -711,8 +713,8 @@ export function evaluateWatch(
           ? `Coverage was incomplete (${catchupCheck.detail})`
           : null
         const reason = incompleteNote
-          ? `Deadline ${lifetime.deadline_at} reached without a match; ${incompleteNote}`
-          : `Deadline ${lifetime.deadline_at} reached without a match`
+          ? `Timed out: Deadline ${lifetime.deadline_at} reached without a match; ${incompleteNote}`
+          : `Timed out: Deadline ${lifetime.deadline_at} reached without a match`
         const partialState = buildPartialState(condition, progress, nowMs, input.currentStates)
         return {
           progress,

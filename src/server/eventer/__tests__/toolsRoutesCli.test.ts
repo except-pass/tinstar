@@ -37,8 +37,8 @@ afterEach(async () => {
 
 const parse = (res: unknown) => JSON.parse((res as { content: Array<{ text: string }> }).content[0]!.text)
 
-async function setupStack(options: { withEventer?: boolean; withKey?: boolean; maxEvents?: number } = {}) {
-  const { withEventer = true, withKey = true, maxEvents = 100 } = options
+async function setupStack(options: { withEventer?: boolean; withKey?: boolean; maxEvents?: number; maxDeltas?: number } = {}) {
+  const { withEventer = true, withKey = true, maxEvents = 100, maxDeltas } = options
   const root = mkdtempSync(join(tmpdir(), 'eventer-e2e-'))
   dirs.push(root)
   const mcpToken = installToken(root)
@@ -73,7 +73,13 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-1","saved":tru
       eventer: {
         journalPath,
         relayName: 'demo-relay',
-        retention: { maxEvents, maxAgeMs: null },
+        retention: {
+          maxEvents,
+          maxDeltas: maxDeltas ?? maxEvents * 5,
+          maxAgeMs: null,
+          processedRetentionMs: null,
+          closedWatchRetentionMs: null,
+        },
         targets: [
           { target_id: 'target:mate:mate-alpha', kind: 'mate', mate: 'mate-alpha', home: mateAlphaHome },
           { target_id: 'target:mate:mate-beta', kind: 'mate', mate: 'mate-beta', home: mateBetaHome },
@@ -320,7 +326,7 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
   })
 
   it('serves snapshot, SSE delta stream with Last-Event-ID & resume, bounded history, and journal accounting without restricted leaks', async () => {
-    const stack = await setupStack({ withEventer: true, withKey: true, maxEvents: 3 })
+    const stack = await setupStack({ withEventer: true, withKey: true, maxEvents: 3, maxDeltas: 3 })
 
     // Populate a local Journal with forwarded, not_selected, and restricted events
     const journal = new Journal(stack.journalPath)

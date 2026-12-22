@@ -596,7 +596,13 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-remote-1","sav
       })
 
       const stop = startEventerRuntime({
-        retention: { maxEvents: 100, maxAgeMs: null },
+        retention: {
+          maxEvents: 100,
+          maxDeltas: 500,
+          maxAgeMs: null,
+          processedRetentionMs: null,
+          closedWatchRetentionMs: null,
+        },
         targets: [],
         delivery: { maxAttempts: 3, initialBackoffMs: 100, maxBackoffMs: 1000, timeoutMs: 2000 },
         broker: {

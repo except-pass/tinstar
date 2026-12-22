@@ -134,7 +134,10 @@ const eventerSchema = z.object({
   relayName: z.string().trim().min(1).max(256).optional(),
   retention: z.object({
     maxEvents: z.number().int().min(1).max(100_000).default(1000),
+    maxDeltas: z.number().int().min(1).max(500_000).default(5000),
     maxAgeMs: z.number().int().min(1000).nullable().default(7 * 24 * 3600_000),
+    processedRetentionMs: z.number().int().min(1000).nullable().default(35 * 24 * 3600_000),
+    closedWatchRetentionMs: z.number().int().min(1000).nullable().default(35 * 24 * 3600_000),
   }).default({}),
   broker: z.object({
     server: natsServerUrl,

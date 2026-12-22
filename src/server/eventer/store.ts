@@ -51,7 +51,10 @@ export interface EventerStoreOptions {
   dbPath?: string
   configRoot?: string
   maxEvents?: number
+  maxDeltas?: number
   maxAgeMs?: number | null
+  processedRetentionMs?: number | null
+  closedWatchRetentionMs?: number | null
   now?: () => number
 }
 
@@ -141,10 +144,39 @@ function canonicalConditionSignature(input: WatchRegistrationInput): string {
   })
 }
 
+function canonicalSourceSignature(source: EventerSourceHealth): string {
+  return JSON.stringify({
+    source_id: source.source_id,
+    provider: source.provider,
+    family: source.family,
+    health: source.health,
+    reason: source.reason,
+    fresh_until: source.fresh_until,
+    journal_accounting: source.journal_accounting,
+  })
+}
+
+function canonicalGapSignature(gap: EventerCoverageGap): string {
+  return JSON.stringify({
+    gap_id: gap.gap_id,
+    source_id: gap.source_id,
+    reason: gap.reason,
+    expected_count: gap.expected_count,
+    accounted_count: gap.accounted_count,
+    missing_count: gap.missing_count,
+    from_cursor: gap.from_cursor,
+    to_cursor: gap.to_cursor,
+    detail: gap.detail,
+  })
+}
+
 export class EventerStore {
   readonly dbPath: string
   private readonly maxEvents: number
+  private readonly maxDeltas: number
   private readonly maxAgeMs: number | null
+  private readonly processedRetentionMs: number | null
+  private readonly closedWatchRetentionMs: number | null
   private readonly now: () => number
   private db: SqliteDatabase
   private listeners = new Set<(delta: EventerDelta) => void>()
@@ -152,7 +184,10 @@ export class EventerStore {
   constructor(options: EventerStoreOptions = {}) {
     this.dbPath = options.dbPath ?? join(options.configRoot ?? process.cwd(), 'eventer.sqlite')
     this.maxEvents = options.maxEvents ?? 1000
+    this.maxDeltas = options.maxDeltas ?? Math.max(this.maxEvents * 5, 5000)
     this.maxAgeMs = options.maxAgeMs === undefined ? 7 * 24 * 3600_000 : options.maxAgeMs
+    this.processedRetentionMs = options.processedRetentionMs === undefined ? 35 * 24 * 3600_000 : options.processedRetentionMs
+    this.closedWatchRetentionMs = options.closedWatchRetentionMs === undefined ? 35 * 24 * 3600_000 : options.closedWatchRetentionMs
     this.now = options.now ?? Date.now
     mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(this.dbPath)
@@ -177,11 +212,12 @@ export class EventerStore {
         id INTEGER PRIMARY KEY CHECK (id = 1),
         last_seq INTEGER NOT NULL DEFAULT 0,
         evicted_through_seq INTEGER NOT NULL DEFAULT 0,
+        deltas_evicted_through_seq INTEGER NOT NULL DEFAULT 0,
         expected_journal_total INTEGER,
         pre_accounting_reported_seq INTEGER NOT NULL DEFAULT 0
       );
-      INSERT INTO eventer_feed_meta (id, last_seq, evicted_through_seq, expected_journal_total, pre_accounting_reported_seq)
-      VALUES (1, 0, 0, NULL, 0)
+      INSERT INTO eventer_feed_meta (id, last_seq, evicted_through_seq, deltas_evicted_through_seq, expected_journal_total, pre_accounting_reported_seq)
+      VALUES (1, 0, 0, 0, NULL, 0)
       ON CONFLICT(id) DO NOTHING;
 
       CREATE TABLE IF NOT EXISTS eventer_listeners (
@@ -308,6 +344,10 @@ export class EventerStore {
     if (!metaCols.has('pre_accounting_reported_seq')) {
       this.db.exec('ALTER TABLE eventer_feed_meta ADD COLUMN pre_accounting_reported_seq INTEGER NOT NULL DEFAULT 0')
     }
+    if (!metaCols.has('deltas_evicted_through_seq')) {
+      this.db.exec('ALTER TABLE eventer_feed_meta ADD COLUMN deltas_evicted_through_seq INTEGER NOT NULL DEFAULT 0')
+      this.db.exec('UPDATE eventer_feed_meta SET deltas_evicted_through_seq = evicted_through_seq WHERE id = 1')
+    }
     const stateCols = new Set(this.db.prepare('PRAGMA table_info(eventer_states)').all().map(c => String(c.name)))
     if (!stateCols.has('pending_future_eval')) {
       this.db.exec('ALTER TABLE eventer_states ADD COLUMN pending_future_eval INTEGER NOT NULL DEFAULT 0')
@@ -404,21 +444,63 @@ export class EventerStore {
 
   private pruneRetention(nowMs: number): void {
     const cutoffMs = this.maxAgeMs === null ? null : nowMs - this.maxAgeMs
-    const totalRow = this.db.prepare('SELECT COUNT(*) AS n FROM eventer_deltas').get() as { n: number }
-    let maxEvicted = 0
-    if (totalRow.n > this.maxEvents) {
-      const excess = totalRow.n - this.maxEvents
+
+    // Prune eventer_history independently by maxEvents and maxAgeMs.
+    const historyCount = (this.db.prepare('SELECT COUNT(*) AS n FROM eventer_history').get() as { n: number }).n
+    let historyEvictSeq = 0
+    if (historyCount > this.maxEvents) {
+      const excess = historyCount - this.maxEvents
+      const row = this.db.prepare('SELECT sequence FROM eventer_history ORDER BY sequence ASC LIMIT 1 OFFSET ?').get(excess - 1) as { sequence: number } | undefined
+      if (row) historyEvictSeq = Math.max(historyEvictSeq, row.sequence)
+    }
+    if (cutoffMs !== null) {
+      const row = this.db.prepare('SELECT MAX(sequence) AS seq FROM eventer_history WHERE recorded_at_ms < ?').get(cutoffMs) as { seq: number | null } | undefined
+      if (row?.seq) historyEvictSeq = Math.max(historyEvictSeq, row.seq)
+    }
+    if (historyEvictSeq > 0) {
+      this.db.prepare('DELETE FROM eventer_history WHERE sequence <= ?').run(historyEvictSeq)
+      this.db.prepare('UPDATE eventer_feed_meta SET evicted_through_seq = MAX(evicted_through_seq, ?) WHERE id = 1').run(historyEvictSeq)
+    }
+
+    // Prune eventer_deltas independently by maxDeltas and maxAgeMs so delta bursts never crowd out history.
+    const deltaCount = (this.db.prepare('SELECT COUNT(*) AS n FROM eventer_deltas').get() as { n: number }).n
+    let deltaEvictSeq = 0
+    if (deltaCount > this.maxDeltas) {
+      const excess = deltaCount - this.maxDeltas
       const row = this.db.prepare('SELECT sequence FROM eventer_deltas ORDER BY sequence ASC LIMIT 1 OFFSET ?').get(excess - 1) as { sequence: number } | undefined
-      if (row) maxEvicted = Math.max(maxEvicted, row.sequence)
+      if (row) deltaEvictSeq = Math.max(deltaEvictSeq, row.sequence)
     }
     if (cutoffMs !== null) {
       const row = this.db.prepare('SELECT MAX(sequence) AS seq FROM eventer_deltas WHERE recorded_at_ms < ?').get(cutoffMs) as { seq: number | null } | undefined
-      if (row?.seq) maxEvicted = Math.max(maxEvicted, row.seq)
+      if (row?.seq) deltaEvictSeq = Math.max(deltaEvictSeq, row.seq)
     }
-    if (maxEvicted > 0) {
-      this.db.prepare('DELETE FROM eventer_deltas WHERE sequence <= ?').run(maxEvicted)
-      this.db.prepare('DELETE FROM eventer_history WHERE sequence <= ?').run(maxEvicted)
-      this.db.prepare('UPDATE eventer_feed_meta SET evicted_through_seq = MAX(evicted_through_seq, ?) WHERE id = 1').run(maxEvicted)
+    if (deltaEvictSeq > 0) {
+      this.db.prepare('DELETE FROM eventer_deltas WHERE sequence <= ?').run(deltaEvictSeq)
+      this.db.prepare('UPDATE eventer_feed_meta SET deltas_evicted_through_seq = MAX(deltas_evicted_through_seq, ?) WHERE id = 1').run(deltaEvictSeq)
+    }
+
+    // Prune processed-event dedupe keys and closed watches beyond a window safely longer than stream retention.
+    if (this.processedRetentionMs !== null) {
+      const processedCutoffIso = new Date(nowMs - this.processedRetentionMs).toISOString()
+      this.db.prepare('DELETE FROM eventer_processed_events WHERE processed_at < ?').run(processedCutoffIso)
+    }
+    if (this.closedWatchRetentionMs !== null) {
+      const closedCutoffIso = new Date(nowMs - this.closedWatchRetentionMs).toISOString()
+      const prunable = this.db.prepare(`
+        SELECT l.listener_id FROM eventer_listeners l
+        WHERE l.status IN ('matched', 'timed_out', 'expired', 'cancelled', 'failed_to_arm')
+          AND l.updated_at < ?
+          AND NOT EXISTS (
+            SELECT 1 FROM eventer_deliveries d
+            WHERE d.listener_id = l.listener_id
+              AND d.status IN ('pending', 'retrying', 'parked')
+          )
+      `).all(closedCutoffIso) as Array<{ listener_id: string }>
+      for (const row of prunable) {
+        this.db.prepare('DELETE FROM eventer_deliveries WHERE listener_id = ?').run(row.listener_id)
+        this.db.prepare('DELETE FROM eventer_reservations WHERE listener_id = ?').run(row.listener_id)
+        this.db.prepare('DELETE FROM eventer_listeners WHERE listener_id = ?').run(row.listener_id)
+      }
     }
   }
 
@@ -537,7 +619,14 @@ export class EventerStore {
       acceptance: { accepted: false, accepted_at: null, receipt_id: null, via: null },
       execution: { status: 'not_started', observed_at: null, evidence_pointer: null, summary: null },
     }
-    const message = listener.action.message ?? `${listener.label}: ${reservation.reason}`
+    const includeReasonInMessage =
+      reservation.cause === 'timeout' ||
+      listener.condition.type === 'date_time' ||
+      listener.condition.type === 'missing_expected_event'
+    const baseMessage = listener.action.message
+      ? (includeReasonInMessage ? `${listener.action.message} (${reservation.reason})` : listener.action.message)
+      : `${listener.label}: ${reservation.reason}`
+    const message = baseMessage.slice(0, 4000)
     this.db.prepare(`
       INSERT INTO eventer_deliveries (
         delivery_id, action_id, idempotency_key, listener_id, listener_revision, cause,
@@ -681,22 +770,57 @@ export class EventerStore {
     const reconciliation = reconcileJournalAccounting(sources, expectedJournalTotal, nowIso)
     const deltas: EventerDelta[] = []
     this.inTx(() => {
-      this.db.prepare('UPDATE eventer_feed_meta SET expected_journal_total = ? WHERE id = 1').run(expectedJournalTotal)
+      const existingSources = this.readSourcesMap()
+      const existingGaps = new Map(this.readGaps().map(g => [g.gap_id, g]))
+      const meta = this.db.prepare('SELECT expected_journal_total FROM eventer_feed_meta WHERE id = 1')
+        .get() as { expected_journal_total: number | null }
+      if (meta.expected_journal_total !== expectedJournalTotal) {
+        this.db.prepare('UPDATE eventer_feed_meta SET expected_journal_total = ? WHERE id = 1').run(expectedJournalTotal)
+      }
+
       const changes: EventerChange[] = []
       for (const source of sources) {
-        this.db.prepare(`
-          INSERT INTO eventer_sources (source_id, health_json, updated_at)
-          VALUES (?, ?, ?)
-          ON CONFLICT(source_id) DO UPDATE SET health_json = excluded.health_json, updated_at = excluded.updated_at
-        `).run(source.source_id, JSON.stringify(source), nowIso)
-        changes.push({ kind: 'source_health_changed', source })
+        const prev = existingSources.get(source.source_id)
+        const changed = !prev || canonicalSourceSignature(prev) !== canonicalSourceSignature(source)
+        if (changed) {
+          changes.push({ kind: 'source_health_changed', source })
+        }
+        // Keep stored source timestamps fresh even when no semantic health change occurred.
+        if (
+          changed ||
+          prev?.last_observed_at !== source.last_observed_at ||
+          prev?.last_success_at !== source.last_success_at
+        ) {
+          this.db.prepare(`
+            INSERT INTO eventer_sources (source_id, health_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(source_id) DO UPDATE SET health_json = excluded.health_json, updated_at = excluded.updated_at
+          `).run(source.source_id, JSON.stringify(source), nowIso)
+        }
       }
-      this.db.prepare('DELETE FROM eventer_gaps').run()
+
+      const nextGapIds = new Set(reconciliation.gaps.map(g => g.gap_id))
+      let gapsModified = existingGaps.size !== reconciliation.gaps.length ||
+        [...existingGaps.keys()].some(id => !nextGapIds.has(id))
       for (const gap of reconciliation.gaps) {
-        this.db.prepare('INSERT INTO eventer_gaps (gap_id, detected_at_ms, gap_json) VALUES (?, ?, ?)')
-          .run(gap.gap_id, nowMs, JSON.stringify(gap))
-        changes.push({ kind: 'coverage_gap_recorded', gap })
+        const prevGap = existingGaps.get(gap.gap_id)
+        if (!prevGap || canonicalGapSignature(prevGap) !== canonicalGapSignature(gap)) {
+          changes.push({ kind: 'coverage_gap_recorded', gap })
+          gapsModified = true
+        }
       }
+      if (gapsModified) {
+        this.db.prepare('DELETE FROM eventer_gaps').run()
+        for (const gap of reconciliation.gaps) {
+          const existingSame = existingGaps.get(gap.gap_id)
+          const persisted = existingSame && canonicalGapSignature(existingSame) === canonicalGapSignature(gap)
+            ? existingSame
+            : gap
+          this.db.prepare('INSERT INTO eventer_gaps (gap_id, detected_at_ms, gap_json) VALUES (?, ?, ?)')
+            .run(persisted.gap_id, Date.parse(persisted.detected_at), JSON.stringify(persisted))
+        }
+      }
+
       if (changes.length) {
         deltas.push(this.appendDelta(changes, nowIso, nowMs))
         this.pruneRetention(nowMs)
@@ -715,6 +839,14 @@ export class EventerStore {
     delivery: EventerDelivery | null
     target: EventerRecipientTarget
   } {
+    if (
+      (input.condition.type === 'missing_expected_event' || input.condition.type === 'date_time') &&
+      (input.lifetime.kind === 'until_date' || input.lifetime.kind === 'until_cancelled')
+    ) {
+      throw new EventerValidationError(
+        `Condition "${input.condition.type}" happens once and cannot use repeating lifetime "${input.lifetime.kind}"; use "once" or "once_with_deadline".`,
+      )
+    }
     if (input.condition.type === 'date_time') {
       if (!isValidIanaTimezone(input.condition.timezone)) {
         throw new EventerValidationError(`Invalid IANA timezone: ${input.condition.timezone}`)
@@ -927,7 +1059,7 @@ export class EventerStore {
         const updatedListener: EventerListener = {
           ...watch.listener,
           status: decision.nextStatus,
-          status_reason: decision.nextStatusReason,
+          status_reason: decision.nextStatusReason ?? decision.outcome?.reason ?? watch.listener.status_reason,
           partial_state: decision.nextPartialState,
         }
 
@@ -1087,7 +1219,7 @@ export class EventerStore {
         const updatedListener: EventerListener = {
           ...watch.listener,
           status: decision.nextStatus,
-          status_reason: decision.nextStatusReason,
+          status_reason: decision.nextStatusReason ?? decision.outcome?.reason ?? watch.listener.status_reason,
           partial_state: decision.nextPartialState,
         }
 
@@ -1289,7 +1421,7 @@ export class EventerStore {
         const updatedListener: EventerListener = {
           ...watch.listener,
           status: decision.nextStatus,
-          status_reason: decision.nextStatusReason,
+          status_reason: decision.nextStatusReason ?? decision.outcome?.reason ?? watch.listener.status_reason,
           partial_state: decision.nextPartialState,
         }
 
@@ -1319,7 +1451,9 @@ export class EventerStore {
 
         if (
           updatedListener.status !== watch.listener.status ||
-          JSON.stringify(updatedListener.partial_state) !== JSON.stringify(watch.listener.partial_state)
+          updatedListener.status_reason !== watch.listener.status_reason ||
+          JSON.stringify(updatedListener.partial_state) !== JSON.stringify(watch.listener.partial_state) ||
+          decision.outcome !== null
         ) {
           updatedListeners.push(updatedListener)
           changes.push({ kind: 'listener_changed', listener: updatedListener })
@@ -1766,9 +1900,9 @@ export class EventerStore {
     | { ok: false; resume: EventerHistoryResume } {
     const nowIso = new Date(nowMs).toISOString()
     const seq = parseCursorSeq(afterCursor)
-    const meta = this.db.prepare('SELECT last_seq, evicted_through_seq FROM eventer_feed_meta WHERE id = 1').get() as {
+    const meta = this.db.prepare('SELECT last_seq, deltas_evicted_through_seq FROM eventer_feed_meta WHERE id = 1').get() as {
       last_seq: number
-      evicted_through_seq: number
+      deltas_evicted_through_seq: number
     }
     const retention = this.getRetention()
     if (seq === null || seq > meta.last_seq) {
@@ -1782,7 +1916,7 @@ export class EventerStore {
         },
       }
     }
-    if (seq < meta.evicted_through_seq) {
+    if (seq < meta.deltas_evicted_through_seq) {
       return {
         ok: false,
         resume: {
@@ -1792,7 +1926,7 @@ export class EventerStore {
           requested_cursor: afterCursor,
           retention,
           rebuild_required: true,
-          reason: `Cursor ${afterCursor} precedes evicted feed floor ev:seq:${meta.evicted_through_seq}; rebuild from a fresh snapshot`,
+          reason: `Cursor ${afterCursor} precedes evicted feed floor ev:seq:${meta.deltas_evicted_through_seq}; rebuild from a fresh snapshot`,
         },
       }
     }
