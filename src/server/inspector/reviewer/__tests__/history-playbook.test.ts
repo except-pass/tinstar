@@ -80,7 +80,7 @@ describe('history reconstruction and exclusions', () => {
       {
         id: '201',
         created_at: '2026-12-17T09:00:00Z',
-        body: 'Submit for Review via Tin Star (Firstmate demo)\nReason: 1 step timed out after 30 s and was not verified\nEvidence: https://demo.example.com/pr/20',
+        body: 'Submit for Review via Tin Star (Firstmate demo)\nReason: Export latency check timed out and was not verified\nEvidence: https://demo.example.com/pr/20',
       },
       {
         id: '202',
@@ -93,12 +93,12 @@ describe('history reconstruction and exclusions', () => {
       {
         id: '301',
         created_at: '2026-12-17T09:00:00Z',
-        body: 'Submit for Review via Tin Star (Firstmate demo)\nReason: Core flow passed; reliability follow-on tracked separately in DEMO-30\nEvidence: https://demo.example.com/pr/30',
+        body: 'Submit for Review via Tin Star (Firstmate demo)\nReason: CSV export passed; scheduled digest follow-on tracked separately in DEMO-8\nEvidence: https://demo.example.com/pr/21',
       },
       {
         id: '302',
         created_at: '2026-12-17T11:00:00Z',
-        body: 'Accept Review via Tin Star (owner-chatgpt)\nReason: Accept core flow and track reliability separately in DEMO-30.',
+        body: 'Accept Review via Tin Star (owner-chatgpt)\nReason: Accept CSV export and track scheduled digest separately in DEMO-8.',
       },
     ])
 
@@ -135,7 +135,7 @@ describe('history reconstruction and exclusions', () => {
     const splitEp = reconstructReviewEpisodes(splitCard)[0]!
     expect(splitEp.groundTruth?.interpretation).toBe('split_scope')
     expect(splitEp.markers.splitScope).toBe(true)
-    expect(splitEp.relatedKeys).toContain('DEMO-30')
+    expect(splitEp.relatedKeys).toContain('DEMO-8')
 
     const waiverEp = reconstructReviewEpisodes(waiverCard)[0]!
     expect(waiverEp.groundTruth?.interpretation).toBe('waiver')
@@ -171,23 +171,23 @@ describe('history reconstruction and exclusions', () => {
     expect(truncatedEp.unreconstructableReason).toMatch(/truncated/i)
   })
 
-  it('detects later conflicting comments after old DEV proof', () => {
+  it('detects later conflicting comments after old staging proof', () => {
     const comments: RawWorkCardRecord['comments'] = [
       {
-        id: '801',
+        id: '401',
         created_at: '2026-12-17T15:00:00Z',
-        body: 'Submit for Review via Tin Star (Firstmate demo)\nReason: Hosted DEV rehearsal passed\nEvidence: https://demo.example.com/dev/1',
+        body: 'Submit for Review via Tin Star (Firstmate demo)\nReason: Staging build check passed\nEvidence: https://demo.example.com/staging/1',
       },
       {
-        id: '802',
+        id: '402',
         created_at: '2026-12-21T21:00:00Z',
-        body: 'Blocker for the first production connection: DEMO-99. Partner sync fails site lookup and would remove devices; production hold active.',
+        body: 'Blocker for release DEMO-9: nightly export fails validation and drops rows; production hold active.',
       },
     ]
 
     const conflicts = detectConflictingComments(comments, '2026-12-17T15:00:00Z')
     expect(conflicts).toHaveLength(1)
-    expect(conflicts[0]!.comment_id).toBe('802')
+    expect(conflicts[0]!.comment_id).toBe('402')
     expect(conflicts[0]!.cancels_recommendation).toBe(true)
 
     // Non-receipt comments carrying "(owner-chatgpt)" without Owner words are not trusted as owner-authored
@@ -204,7 +204,7 @@ describe('versioned playbook governance', () => {
       id: 'waiver-demo-4',
       productScope: 'demo-area',
       effectiveFrom: '2026-12-17T11:00:00Z',
-      summary: 'One-time Safari download waiver on DEMO-4',
+      summary: 'One-time legacy browser waiver on DEMO-4',
       guidance: 'Does not apply to future builds.',
       sourceLinks: ['https://demo.example.com/browse/DEMO-4#402'],
     })
@@ -212,7 +212,7 @@ describe('versioned playbook governance', () => {
     // Waivers never appear as standing rules in retrieval
     const lessons = retrievePlaybookLessons(store, {
       productScope: 'demo-area',
-      text: 'Safari download waiver',
+      text: 'legacy browser waiver',
       asOf: '2026-12-22T00:00:00Z',
     })
     expect(lessons.some(l => l.id === 'waiver-demo-4')).toBe(false)
@@ -231,8 +231,8 @@ describe('versioned playbook governance', () => {
       id: 'exc-demo-staging',
       productScope: 'demo-area',
       effectiveFrom: '2026-12-18T00:00:00Z',
-      summary: 'Allow staging substitute for partner webhook in non-prod builds',
-      guidance: 'Use staging receiver only when prod partner sandbox is offline.',
+      summary: 'Allow local mock for billing webhook in non-prod builds',
+      guidance: 'Use local mock receiver only when sandbox webhook is offline.',
       sourceLinks: ['https://demo.example.com/browse/DEMO-10'],
       keywords: ['staging', 'webhook'],
     })

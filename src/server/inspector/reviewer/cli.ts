@@ -39,9 +39,32 @@ import type {
 } from './types'
 
 const execFileAsync = promisify(execFile)
-const MCP_TOOL_PATH = '/home/farm/fm-home/data/tools/mcptool.sh'
 
-function createReadOnlyJiraReader(cardsDir: string, preloadedByKey: Map<string, RawWorkCardRecord>): JiraCardReader {
+export function resolveMcpToolPath(cliFlag: string | undefined, env: NodeJS.ProcessEnv = process.env): {
+  path: string | null
+  notice: string | null
+} {
+  const configured = (cliFlag?.trim() || env.TINSTAR_INSPECTOR_MCP_TOOL?.trim()) ?? ''
+  if (!configured) {
+    return {
+      path: null,
+      notice: 'Card-reading tool not configured; set --mcp-tool <path> or TINSTAR_INSPECTOR_MCP_TOOL to enable linked Jira card reads.',
+    }
+  }
+  if (!existsSync(configured)) {
+    return {
+      path: null,
+      notice: `Configured card-reading tool not found at "${configured}"; set --mcp-tool <path> or TINSTAR_INSPECTOR_MCP_TOOL to a readable tool executable.`,
+    }
+  }
+  return { path: configured, notice: null }
+}
+
+function createReadOnlyJiraReader(
+  cardsDir: string,
+  preloadedByKey: Map<string, RawWorkCardRecord>,
+  mcpToolPath: string | null,
+): JiraCardReader {
   const siblingCardsDir = join(dirname(cardsDir), 'cards')
   return async cardKey => {
     const preloaded = preloadedByKey.get(cardKey)
@@ -52,9 +75,9 @@ function createReadOnlyJiraReader(cardsDir: string, preloadedByKey: Map<string, 
       return JSON.parse(readFileSync(cachedPath, 'utf8')) as RawWorkCardRecord
     }
 
-    if (!existsSync(MCP_TOOL_PATH)) return null
+    if (!mcpToolPath) return null
     const searchRes = await execFileAsync(
-      MCP_TOOL_PATH,
+      mcpToolPath,
       ['search_work', JSON.stringify({ history: true, query: cardKey, limit: 5 })],
       { timeout: 20_000 },
     )
@@ -67,7 +90,7 @@ function createReadOnlyJiraReader(cardsDir: string, preloadedByKey: Map<string, 
     if (!cardId) return null
 
     const getRes = await execFileAsync(
-      MCP_TOOL_PATH,
+      mcpToolPath,
       ['get_work', JSON.stringify({ card_id: cardId, details: true, implementation_contract: { offset: 0, limit: 5 } })],
       { timeout: 20_000 },
     )
@@ -125,6 +148,7 @@ export async function runInspectorCli(
       log: { type: 'string' },
       model: { type: 'string', default: DEFAULT_REVIEWER_MODEL },
       'timeout-ms': { type: 'string', default: String(DEFAULT_REVIEWER_TIMEOUT_MS) },
+      'mcp-tool': { type: 'string', default: '' },
       only: { type: 'string', default: '' },
       resume: { type: 'boolean', default: false },
       'teaching-keys': { type: 'string', default: '' },
@@ -137,7 +161,7 @@ export async function runInspectorCli(
   if (values.help) {
     stdout(
       [
-        'Usage: tsx src/server/inspector/reviewer/cli.ts --mode <replay|queue|subscription-status> --cards <dir> [--packets <dir>] [--only KEY1,KEY2] [--resume] [--out <file>] [--log <jsonl>] [--model gpt-6.3-astra] [--timeout-ms 300000]',
+        'Usage: tsx src/server/inspector/reviewer/cli.ts --mode <replay|queue|subscription-status> --cards <dir> [--packets <dir>] [--mcp-tool <path>] [--only KEY1,KEY2] [--resume] [--out <file>] [--log <jsonl>] [--model gpt-6.3-astra] [--timeout-ms 300000]',
         'Read-only dry-run Inspector runner. Always invokes a fresh headless model per card; never writes to Jira.',
       ].join('\n') + '\n',
     )
@@ -168,7 +192,11 @@ export async function runInspectorCli(
   )
   const timeoutMs = Number(values['timeout-ms'])
   const playbook = seedDefaultPlaybook()
-  const jiraReader = createReadOnlyJiraReader(values.cards, preloadedByKey)
+  const mcpTool = resolveMcpToolPath(values['mcp-tool'])
+  if (mcpTool.notice && values.mode === 'queue') {
+    process.stderr.write(`${mcpTool.notice}\n`)
+  }
+  const jiraReader = createReadOnlyJiraReader(values.cards, preloadedByKey, mcpTool.path)
   const runnerOptions: ReviewerRunnerOptions = {
     model: values.model,
     timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_REVIEWER_TIMEOUT_MS,

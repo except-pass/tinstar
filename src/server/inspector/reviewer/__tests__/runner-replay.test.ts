@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { ReviewPacket } from '../../../../shared/reviewPacket'
+import { resolveMcpToolPath } from '../cli'
 import { reconstructReviewEpisodes } from '../history'
 import { seedDefaultPlaybook } from '../playbook'
 import {
@@ -360,17 +361,17 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
     expect(answeredVerdict.recommendation.action).toBe('gathering')
   })
 
-  it('downgrades un-opened evidence from independent pass and keeps DEMO-496-style model doubts out of batch', async () => {
+  it('downgrades un-opened evidence from independent pass and keeps model doubts out of batch', async () => {
     // 1. Worker-reported evidence cannot masquerade as independent pass even if model tries to pass it
     const unopenedPacket = makeBasePacket({
-      card_key: 'DEMO-495',
+      card_key: 'DEMO-24',
       evidence: [
         {
           evidence_id: 'ev-worker-1',
           criterion_ids: ['AC-01'],
           source: { kind: 'worker_report', id: 'comment-1', url: 'https://demo.example.com/comment/1' },
           captured_at: '2026-12-22T13:55:00Z',
-          environment: 'prod-bastion',
+          environment: 'staging',
           role: 'worker',
           build_revision: 'rev-10-a',
           reported_by: 'worker:agent-1',
@@ -386,7 +387,7 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
           verifier: 'worker:agent-1',
           checked_at: null,
           evidence_ids: ['ev-worker-1'],
-          note: 'Worker claims cleanup passed.',
+          note: 'Worker claims rotation job passed.',
         },
       ],
     })
@@ -418,38 +419,38 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
     expect((downgraded.findings[0] as { reported_by?: string }).reported_by).toBe('worker:agent-1')
     expect(downgraded.recommendation.eligible).toBe(false)
 
-    // 2. DEMO-496 pattern: even if packet has opened evidence, any model doubt or doubt phrasing keeps batch_eligible=false
-    const demo496Verdict = await reviewSinglePacket(
-      { packet: makeBasePacket({ card_key: 'DEMO-496' }) },
+    // 2. Even if packet has opened evidence, any model doubt or doubt phrasing keeps batch_eligible=false
+    const doubtVerdict = await reviewSinglePacket(
+      { packet: makeBasePacket({ card_key: 'DEMO-25' }) },
       {
         invokeModel: async () =>
           makeDraft({
             proposed_action: 'accept',
             doubt: true,
-            open_question: 'Did parent card confirm the bastion key removal?',
-            short_reason: 'The duplicated cleanup receipt and parent reconciliation do not independently establish the full cleanup and teardown.',
+            open_question: 'Did parent task confirm the stale token cleanup?',
+            short_reason: 'The summary note and parent reference do not independently confirm the stale token cleanup.',
           }),
       },
     )
-    expect(demo496Verdict.recommendation.eligible).toBe(false)
-    expect(demo496Verdict.proposed_verb).toBe('Hold / Needs Owner')
-    expect(demo496Verdict.doubt).toBe(true)
+    expect(doubtVerdict.recommendation.eligible).toBe(false)
+    expect(doubtVerdict.proposed_verb).toBe('Hold / Needs Owner')
+    expect(doubtVerdict.doubt).toBe(true)
   })
 
   it('extracts every real acceptance criterion in the card words without collapsing multi-item specs', () => {
     const record: RawWorkCardRecord = {
       outcome: 'available',
       card: {
-        id: 'jira:demo:1:400',
-        key: 'DEMO-400',
-        name: 'Route events and widen relayed types',
+        id: 'jira:demo:1:26',
+        key: 'DEMO-26',
+        name: 'Validate batch export and webhook notifications',
         description: [
           'Do:',
-          'Routing: deliver each event to the owner mate home once.',
-          'Event types: forward comments, owner changes, and deploy events.',
+          'Export: generate CSV output with a header checksum.',
+          'Alerts: notify subscribed webhooks on job failure.',
           'Done when:',
-          '1. Owned card move reaches only the target home.',
-          '2. Deploy event notifies waiting owners.',
+          '1. CSV export finishes with a valid header checksum.',
+          '2. Failure alert webhook fires once per failed run.',
         ].join('\n'),
       },
       comments: [],
@@ -457,25 +458,25 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
     const ep = reconstructReviewEpisodes(record, { includeOpenEpisode: true })[0]!
     const criteria = extractCardCriteria(ep)
     expect(criteria.length).toBeGreaterThanOrEqual(2)
-    expect(criteria.map(c => c.outcome.expect).join('\n')).toContain('Owned card move reaches only the target home.')
-    expect(criteria.map(c => c.outcome.expect).join('\n')).toContain('Deploy event notifies waiting owners.')
+    expect(criteria.map(c => c.outcome.expect).join('\n')).toContain('CSV export finishes with a valid header checksum.')
+    expect(criteria.map(c => c.outcome.expect).join('\n')).toContain('Failure alert webhook fires once per failed run.')
   })
 
   it('never accepts a behavioral criterion when only PR merge and check readback was opened', async () => {
     const prMetaPacket = makeBasePacket({
-      card_key: 'DEMO-497',
+      card_key: 'DEMO-27',
       evidence: [
         {
-          evidence_id: 'opened-pr-99',
+          evidence_id: 'opened-pr-19',
           criterion_ids: ['AC-01'],
-          source: { kind: 'pr_readback', id: 'demo/repo#99', url: 'https://github.com/demo/repo/pull/99' },
+          source: { kind: 'pr_readback', id: 'demo/repo#19', url: 'https://github.com/demo/repo/pull/19' },
           captured_at: '2026-12-22T14:00:00Z',
           environment: 'github-read-only',
           role: 'inspector-gh-axi',
           build_revision: 'rev-10-a',
           reported_by: 'inspector:gh-axi',
           access: { status: 'available', reason: null },
-          media: [{ kind: 'pr_view', url: 'https://github.com/demo/repo/pull/99', caption: 'state: merged; checks: 6 passed' }],
+          media: [{ kind: 'pr_view', url: 'https://github.com/demo/repo/pull/19', caption: 'state: merged; checks: 6 passed' }],
           opened_scope: 'pr_metadata_only',
           proves_behavior: false,
         },
@@ -493,8 +494,8 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 criterion_id: 'AC-01',
                 state: 'pass',
                 basis: 'independent',
-                evidence_ids: ['opened-pr-99'],
-                opened_proof: 'PR 99 merged with 6 passed checks',
+                evidence_ids: ['opened-pr-19'],
+                opened_proof: 'PR 19 merged with 6 passed checks',
                 needs_browser: false,
                 worker_disclosed_gap: false,
                 waiver_source: null,
@@ -515,7 +516,7 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
   it('keeps basis reported for worker-disclosed gaps and undecided notes as unknown, and opens linked PR/Jira items boundedly', async () => {
     // Worker-disclosed gap gets basis='reported' and Reject Review without claiming an independent check
     const disclosedVerdict = await reviewSinglePacket(
-      { packet: makeBasePacket({ card_key: 'DEMO-434', evidence: [], findings: [] }) },
+      { packet: makeBasePacket({ card_key: 'DEMO-28', evidence: [], findings: [] }) },
       {
         invokeModel: async () =>
           makeDraft({
@@ -529,12 +530,12 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 needs_browser: false,
                 worker_disclosed_gap: true,
                 waiver_source: null,
-                note: 'Worker noted per-tag polling misses two release workflows.',
+                note: 'Worker noted scheduler filter skips two batch regions.',
               },
             ],
             proposed_action: 'return',
             doubt: true,
-            open_question: 'Fix missing workflows before resubmit?',
+            open_question: 'Cover skipped batch regions before resubmit?',
             short_reason: 'Worker disclosed coverage gap.',
           }),
       },
@@ -546,7 +547,7 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
 
     // Note saying "cannot be judged yet / reconcile first" downgrades fail -> unknown
     const undecidedVerdict = await reviewSinglePacket(
-      { packet: makeBasePacket({ card_key: 'DEMO-314', evidence: [], findings: [] }) },
+      { packet: makeBasePacket({ card_key: 'DEMO-29', evidence: [], findings: [] }) },
       {
         invokeModel: async () =>
           makeDraft({
@@ -575,28 +576,28 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
     // Bounded read-only opener reads PR diff/checks and linked Jira card cited comments
     const opener = createReadOnlyEvidenceOpener({
       recentComments: [
-        { id: '9001', created_at: '2026-12-22T14:00:00Z', body: 'See DEMO-162 comment 64114 and https://github.com/demo/repo/pull/55' },
+        { id: '9001', created_at: '2026-12-22T14:00:00Z', body: 'See DEMO-17 comment 802 and https://github.com/demo/repo/pull/25' },
       ],
       pullReader: async () => ({
-        viewText: 'PR #55 merged',
+        viewText: 'PR #25 merged',
         checksText: 'checks: test pass',
         diffText: 'diff --git a/src/a.ts b/src/a.ts\n+export const ok = true',
         changedFiles: ['src/a.ts'],
       }),
       jiraReader: async key => ({
         outcome: 'available',
-        card: { id: 'jira:demo:1:162', key, name: 'Parent card', status: 'Done', owner: 'owner:demo' },
-        comments: [{ id: '64114', created_at: '2026-12-22T13:00:00Z', body: 'Confirmed cleanup receipt' }],
+        card: { id: 'jira:demo:1:17', key, name: 'Parent card', status: 'Done', owner: 'owner:demo' },
+        comments: [{ id: '802', created_at: '2026-12-22T13:00:00Z', body: 'Confirmed verification receipt' }],
       }),
     })
     const opened = await opener({
-      packet: makeBasePacket({ card_key: 'DEMO-496', evidence: [], findings: [] }),
+      packet: makeBasePacket({ card_key: 'DEMO-25', evidence: [], findings: [] }),
       missingCriterionIds: ['AC-01'],
       openEvidenceRequest: null,
       sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
     })
-    expect(opened?.newEvidence.some(e => e.evidence_id === 'opened-pr-55')).toBe(true)
-    expect(opened?.newEvidence.some(e => e.evidence_id === 'opened-card-DEMO-162')).toBe(true)
+    expect(opened?.newEvidence.some(e => e.evidence_id === 'opened-pr-25')).toBe(true)
+    expect(opened?.newEvidence.some(e => e.evidence_id === 'opened-card-DEMO-17')).toBe(true)
   })
 
   it('uses model needs_browser instead of word-search override and preserves model note', async () => {
@@ -661,7 +662,7 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 needs_browser: true,
                 worker_disclosed_gap: false,
                 waiver_source: null,
-                note: 'Requires checking chart crosshair in live UI.',
+                note: 'Requires checking tooltip alignment in live UI.',
               },
             ],
             proposed_action: 'gathering',
@@ -672,12 +673,12 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
     )
     expect(browserRequired.findings[0]!.state).toBe('inaccessible')
     expect(browserRequired.findings[0]!.basis).toBe('reported')
-    expect(browserRequired.findings[0]!.note).toContain('Requires checking chart crosshair in live UI.')
+    expect(browserRequired.findings[0]!.note).toContain('Requires checking tooltip alignment in live UI.')
     expect(browserRequired.findings[0]!.note).toContain('not checked: no browser allowed on this machine today')
   })
 
   it('turns a proposed return into Gather Evidence when no criterion failed or used a substitute (Fix A)', async () => {
-    const noFailurePacket = makeBasePacket({ card_key: 'DEMO-291', evidence: [], findings: [] })
+    const noFailurePacket = makeBasePacket({ card_key: 'DEMO-18', evidence: [], findings: [] })
     const verdict = await reviewSinglePacket(
       { packet: noFailurePacket },
       {
@@ -709,7 +710,7 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
   })
 
   it('keeps a worker-disclosed fail as fail while preserving browser note and unavailable source (Fix B)', async () => {
-    const disclosedBrowserPacket = makeBasePacket({ card_key: 'DEMO-457', evidence: [], findings: [] })
+    const disclosedBrowserPacket = makeBasePacket({ card_key: 'DEMO-19', evidence: [], findings: [] })
     const verdict = await reviewSinglePacket(
       { packet: disclosedBrowserPacket },
       {
@@ -725,13 +726,13 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 needs_browser: true,
                 worker_disclosed_gap: true,
                 waiver_source: null,
-                note: 'Worker disclosed that UI toggle did not persist.',
+                note: 'Worker disclosed that sort preference did not persist.',
               },
             ],
             proposed_action: 'return',
             doubt: true,
-            open_question: 'Fix toggle persistence before resubmit.',
-            short_reason: 'Worker disclosed toggle failure.',
+            open_question: 'Fix preference persistence before resubmit.',
+            short_reason: 'Worker disclosed preference persistence failure.',
           }),
       },
     )
@@ -756,7 +757,7 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
         {
           id: '905',
           created_at: '2026-12-22T15:00:00Z',
-          body: 'Production hold: later partner test hit a blocker in sync.',
+          body: 'Blocker: later integration check hit a regression in sync.',
         },
       ],
       '2026-12-22T13:55:00Z',
@@ -799,19 +800,19 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
 
     // Non-quota model failure marks card as "Not Reviewed" with reason, never a fabricated verdict
     const timeoutRes = await reviewQueueSequentially(
-      [{ packet: makeBasePacket({ card_key: 'DEMO-31' }) }, { packet: makeBasePacket({ card_key: 'DEMO-32' }) }],
+      [{ packet: makeBasePacket({ card_key: 'DEMO-4' }) }, { packet: makeBasePacket({ card_key: 'DEMO-5' }) }],
       {
         invokeModel: async ({ prompt }) => {
-          if (prompt.includes('DEMO-31')) throw new Error('codex exec timed out after 300000ms')
+          if (prompt.includes('DEMO-4')) throw new Error('codex exec timed out after 300000ms')
           return makeDraft()
         },
       },
     )
     expect(timeoutRes.stoppedOnQuota).toBe(false)
     expect(timeoutRes.failedCards).toEqual([
-      { card_key: 'DEMO-31', error: 'not reviewed: codex exec timed out after 300000ms' },
+      { card_key: 'DEMO-4', error: 'not reviewed: codex exec timed out after 300000ms' },
     ])
-    expect(timeoutRes.verdicts.map(v => v.card_key)).toEqual(['DEMO-32'])
+    expect(timeoutRes.verdicts.map(v => v.card_key)).toEqual(['DEMO-5'])
 
     const report = buildQueueAuditReport({
       snapshotId: 'snap-demo',
@@ -820,13 +821,13 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
       failedCards: timeoutRes.failedCards.map(f => ({
         card_key: f.card_key,
         card_title: f.card_key,
-        source_url: 'https://demo.example.com/31',
+        source_url: 'https://demo.example.com/4',
         read_status: 'incomplete',
         error: f.error,
       })),
       cardMetaByKey: new Map([
-        ['DEMO-31', { card_title: 'Card 31', source_url: 'https://demo.example.com/31' }],
-        ['DEMO-32', { card_title: 'Card 32', source_url: 'https://demo.example.com/32' }],
+        ['DEMO-4', { card_title: 'Card 4', source_url: 'https://demo.example.com/4' }],
+        ['DEMO-5', { card_title: 'Card 5', source_url: 'https://demo.example.com/5' }],
       ]),
       quotaNotReviewed: result.notReviewed.map(k => ({
         card_key: k,
@@ -837,7 +838,7 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
     })
     expect(report.counts.not_reviewed).toBe(3)
     const md = formatPrivateReportMarkdown(report)
-    expect(md).toContain('DEMO-31 | Not Reviewed')
+    expect(md).toContain('DEMO-4 | Not Reviewed')
     expect(md).toContain('DEMO-22 | Not Reviewed')
   })
 })
@@ -934,5 +935,28 @@ describe('blind replay, pre-owner logging, and subscription defaults', () => {
     expect(DEFAULT_INSPECTOR_SUBSCRIPTION.durable).toBe('inspector-review')
     expect(() => inspectorSubscriptionSchema.parse({ durable: 'tsw-tend' })).toThrow()
     expect(startInspectorSubscription().started).toBe(false)
+  })
+
+  it('requires explicit MCP tool configuration and prints clear guidance when omitted', () => {
+    const missing = resolveMcpToolPath(undefined, {})
+    expect(missing.path).toBeNull()
+    expect(missing.notice).toContain('--mcp-tool')
+    expect(missing.notice).toContain('TINSTAR_INSPECTOR_MCP_TOOL')
+
+    const explicitMissing = resolveMcpToolPath('/nonexistent/mcp-tool.sh', {})
+    expect(explicitMissing.path).toBeNull()
+    expect(explicitMissing.notice).toContain('TINSTAR_INSPECTOR_MCP_TOOL')
+
+    const realDir = mkdtempSync(join(tmpdir(), 'tinstar-mcp-'))
+    try {
+      const dummyTool = join(realDir, 'tool.sh')
+      writeFileSync(dummyTool, '#!/bin/sh\n', 'utf8')
+      expect(resolveMcpToolPath(undefined, { TINSTAR_INSPECTOR_MCP_TOOL: dummyTool })).toEqual({
+        path: dummyTool,
+        notice: null,
+      })
+    } finally {
+      rmSync(realDir, { recursive: true, force: true })
+    }
   })
 })

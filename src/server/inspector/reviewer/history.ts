@@ -156,7 +156,7 @@ export function detectScopeMarkers(comments: RawWorkComment[], description: stri
     waived: /\bwaiv(?:e|ed|er)\b/.test(corpus),
     superseded: /\bsuperseded\b|\breplaced by\b/.test(corpus),
     hasException: /\bexception\b|\bno live\b|\bowner accepts existing evidence\b/.test(corpus),
-    hasTimeoutOrFailedStep: /\btimed[- ]out\b|\b30 s timeout\b|\bfailed step\b/.test(corpus),
+    hasTimeoutOrFailedStep: /\btimed[- ]out\b|\btimeout\b|\bfailed step\b/.test(corpus),
     hasProductionHold: flagged || /\bprod(?:uction)?\s+hold\b|\bblocker for\b|\bdo not release\b/.test(corpus),
   }
 }
