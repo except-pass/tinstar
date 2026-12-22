@@ -2,6 +2,7 @@ import { waitEntries, waitState } from '../../shared/waitingForPolicy'
 import type { WorkCard } from './workReader'
 import { parseWorkerLinks, FIRST_MATE_TASKS } from './workerLinks'
 import { decisionRequests, isDecisionRetraction, workflowReceipt } from '../../shared/workflowRequests'
+import { nonMateActors } from './jiraWorkRules'
 
 const value = (card: WorkCard, name: string) => card.properties[name]?.value
 export const deferredDecisionStatus = (status: unknown) => ['todo', 'backlog', 'archived', 'done'].includes(String(status).trim().toLowerCase())
@@ -53,6 +54,6 @@ export function responsibleMate(card: WorkCard, notes: Array<{ text: string }> =
     const receipt = isDecisionRetraction(note.text) ? null : workflowReceipt(note)
     return receipt ? [JSON.parse(receipt.slice('Tin Star operation: '.length))[0] as unknown] : []
   })]
-  for (const actor of actors) if (typeof actor === 'string' && actor.trim() && !['Will', 'Owner', 'owner-chatgpt', 'Tin Star MCP', 'Tin Star UI'].includes(actor)) return { owner: actor, id: actor, tasks: [] }
+  for (const actor of actors) if (typeof actor === 'string' && actor.trim() && !nonMateActors.includes(actor)) return { owner: actor, id: actor, tasks: [] }
   return null
 }

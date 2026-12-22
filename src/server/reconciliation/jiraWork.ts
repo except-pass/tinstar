@@ -18,8 +18,8 @@ import { FIRST_MATE_TASKS, readWorkerLinks, type WorkerLinks } from './workerLin
 import { record } from './values'
 import {
   checkJiraTransition, decisionHeadingPattern, normalizedDecisionLines, decisionTrailingBlankLines, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
-  hasLeadingDecisionFormatChars, leadingDecisionFormatChars, jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
-  jiraWorkIdentity, JiraWorkInputError, readJiraDecisions,
+  hasLeadingDecisionFormatChars, isOwnerReviewActor, leadingDecisionFormatChars, jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
+  jiraWorkIdentity, JiraWorkInputError, ownerOnlyAcceptRefusal, readJiraDecisions,
   type AnswerDecisionToolInput, type JiraAttach, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
   type ReturnToMateInput,
 } from './jiraWorkRules'
@@ -2248,6 +2248,11 @@ export class JiraWork extends JiraClient {
   }
 
   transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }) {
+    // Guard against agent callers accidentally accepting a review; caller labels
+    // are self-declared so this prevents mistakes rather than proving identity.
+    if ((input.verb === 'Accept Review' || input.verb === 'Accept Final') && !isOwnerReviewActor(actor)) {
+      return Promise.resolve(ownerOnlyAcceptRefusal(input.operation_id, input.card_id))
+    }
     return this.mutate('transition', input, actor, async attempt => {
       const id = this.id(input.card_id)
       const note = this.transitionAudit(input, actor)

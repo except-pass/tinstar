@@ -333,3 +333,103 @@ it.each(['reopened', 'added', 'partial', 'waiting', 'remaining', 'complete'])('r
   expect(text).toContain(`"next_status":"${status}"`)
   expect(text).toContain(JSON.stringify(accept.remaining_scope))
 })
+
+it('refuses MCP update_work accept_review for non-owner callers while keeping owner-chatgpt, Tin Star UI, and request_review_changes working', async () => {
+  const f = await fixture(), workflow = f.restart()
+  await workflow.update(submit(), 'Firstmate')
+  const readers = { updateWork: workflow.update.bind(workflow) } as PresentationReaders
+  const mcp = new ReconciliationMcp(readers, f.root)
+  const server = createServer((req, res) => { void mcp.handle(req, res) })
+  try {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port, base = `http://127.0.0.1:${port}`
+    seedOriginAllowlist(port)
+    const token = (await readFile(join(f.root, 'mcp-token'), 'utf8')).trim()
+    const callMcp = async (args: Record<string, unknown>, caller?: string) => {
+      const res = await fetch(`${base}/api/reconciliation/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${token}`,
+          ...(caller ? { 'X-Tinstar-Caller': caller } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'update_work', arguments: args } }),
+      })
+      const payload = await res.json() as { result: { content: Array<{ text: string }> } }
+      return JSON.parse(payload.result.content[0]!.text)
+    }
+
+    const patchesBefore = f.patches.length
+    const commentsBefore = f.comments.length
+    for (const caller of ['Firstmate', 'Agent Alpha', undefined]) {
+      expect(await callMcp({
+        kind: 'accept_review',
+        operation_id: `refuse-${caller ?? 'unlabelled'}`,
+        card_id: id,
+        submission_key: review.submission_key,
+        feedback: 'Should be refused',
+        remaining_scope: [],
+        scope_complete: true,
+      }, caller)).toMatchObject({
+        outcome: 'not-saved',
+        code: 'owner-only',
+        message: expect.stringContaining('Only the owner'),
+      })
+    }
+    expect(f.patches).toHaveLength(patchesBefore)
+    expect(f.comments).toHaveLength(commentsBefore)
+
+    // request_review_changes remains open to agents over MCP.
+    expect(await callMcp({
+      kind: 'request_review_changes',
+      operation_id: 'agent-request-changes',
+      card_id: id,
+      submission_key: review.submission_key,
+      feedback: 'Agent requested changes',
+      remaining_scope: ['One item'],
+      scope_complete: false,
+    }, 'Firstmate')).toMatchObject({ outcome: 'saved' })
+
+    // Re-submit for review and verify owner-chatgpt succeeds over MCP.
+    f.raw.properties.Status.status.name = 'In Progress'
+    await workflow.update({ ...submit('resubmit-for-owner-mcp'), review: { ...review, submission_key: 'sub-owner-mcp', deployed_sha: head, proof: { ...review.proof, tested_sha: head } } }, 'Firstmate')
+    expect(await callMcp({
+      kind: 'accept_review',
+      operation_id: 'owner-mcp-accept',
+      card_id: id,
+      submission_key: 'sub-owner-mcp',
+      feedback: 'Owner MCP accepted',
+      remaining_scope: [],
+      scope_complete: true,
+    }, 'owner-chatgpt')).toMatchObject({ outcome: 'saved' })
+    expect(f.raw.properties.Status.status.name).toBe('Done')
+
+    // Re-submit for review and verify owner UI route still accepts.
+    const uiSha = 'e'.repeat(40)
+    f.raw.properties.Status.status.name = 'In Progress'
+    expect(await workflow.update({ ...submit('resubmit-for-ui'), review: { ...review, submission_key: 'sub-owner-ui', deployed_sha: uiSha, proof: { ...review.proof, tested_sha: uiSha } } }, 'Firstmate')).toMatchObject({ outcome: 'saved' })
+    const uiRes = await fetch(`${base}/api/reconciliation/workflow`, {
+      method: 'POST',
+      headers: { 'X-Tinstar-UI': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operation: 'update',
+        input: {
+          kind: 'accept_review',
+          operation_id: 'ui-accept',
+          card_id: id,
+          submission_key: 'sub-owner-ui',
+          feedback: 'Owner UI accepted',
+          remaining_scope: [],
+          scope_complete: true,
+        },
+      }),
+    })
+    expect((await uiRes.json()).data).toMatchObject({ outcome: 'saved' })
+    expect(f.raw.properties.Status.status.name).toBe('Done')
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    resetOriginAllowlistForTests()
+  }
+})
