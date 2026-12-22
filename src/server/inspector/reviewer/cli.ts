@@ -90,10 +90,6 @@ async function callMcpGetWork(
   return JSON.parse(getOuter.result?.content?.[0]?.text ?? 'null') as RawWorkCardRecord | null
 }
 
-type RawImplementationContract = NonNullable<RawWorkCardRecord['implementation_contract']> & {
-  next_offset?: number | null
-}
-
 export async function readFullCardWithContract(
   mcpToolPath: string,
   cardId: string,
@@ -106,8 +102,12 @@ export async function readFullCardWithContract(
   })
   if (!first) return null
 
-  const firstContract = first.implementation_contract as RawImplementationContract | undefined
-  if (!firstContract || firstContract.outcome !== 'available' || typeof firstContract.next_offset !== 'number') {
+  return completeContract(mcpToolPath, cardId, first)
+}
+
+async function completeContract(mcpToolPath: string, cardId: string, first: RawWorkCardRecord) {
+  const firstContract = first.implementation_contract
+  if (typeof firstContract?.next_offset !== 'number') {
     return first
   }
 
@@ -128,8 +128,8 @@ export async function readFullCardWithContract(
         limit: CONTRACT_PAGE_LIMIT,
         ...(revision ? { revision } : {}),
       },
-    })
-    const nextContract = nextRecord?.implementation_contract as RawImplementationContract | undefined
+    }).catch(() => null)
+    const nextContract = nextRecord?.implementation_contract
     if (!nextContract || nextContract.outcome !== 'available') break
     const pageChunks = nextContract.chunks ?? []
     if (pageChunks.length === 0) break
@@ -151,7 +151,23 @@ export async function readFullCardWithContract(
     implementation_contract: {
       ...firstContract,
       chunks: mergedChunks,
+      next_offset: nextOffset ?? null,
     },
+  }
+}
+
+async function loadExportedContract(record: RawWorkCardRecord, mcpToolPath: string | null) {
+  if (!mcpToolPath || !record.card.id) return
+  if (record.implementation_contract) {
+    if (typeof record.implementation_contract.next_offset === 'number') {
+      const full = await completeContract(mcpToolPath, record.card.id, record)
+      record.implementation_contract = full.implementation_contract
+    }
+    return
+  }
+  const full = await readFullCardWithContract(mcpToolPath, record.card.id, false)
+  if (full?.implementation_contract?.outcome === 'available') {
+    record.implementation_contract = full.implementation_contract
   }
 }
 
@@ -162,24 +178,13 @@ function createReadOnlyJiraReader(
 ): JiraCardReader {
   const siblingCardsDir = join(dirname(cardsDir), 'cards')
   return async cardKey => {
-    const preloaded = preloadedByKey.get(cardKey)
-    if (preloaded) {
-      if (!preloaded.implementation_contract && mcpToolPath && preloaded.card?.id) {
-        try {
-          const full = await readFullCardWithContract(mcpToolPath, preloaded.card.id, false)
-          if (full?.implementation_contract?.outcome === 'available') {
-            preloaded.implementation_contract = full.implementation_contract
-          }
-        } catch {
-          // Keep preloaded card even if optional contract read fails.
-        }
-      }
-      return preloaded
-    }
-
     const cachedPath = join(siblingCardsDir, `${cardKey}.json`)
-    if (existsSync(cachedPath)) {
-      return JSON.parse(readFileSync(cachedPath, 'utf8')) as RawWorkCardRecord
+    const cached = preloadedByKey.get(cardKey) ?? (existsSync(cachedPath)
+      ? JSON.parse(readFileSync(cachedPath, 'utf8')) as RawWorkCardRecord
+      : null)
+    if (cached) {
+      await loadExportedContract(cached, mcpToolPath).catch(() => undefined)
+      return cached
     }
 
     if (!mcpToolPath) return null
@@ -396,19 +401,14 @@ export async function runInspectorCli(
         continue
       }
 
-      if (!record.implementation_contract && mcpTool.path && record.card.id) {
-        try {
-          const full = await readFullCardWithContract(mcpTool.path, record.card.id, false)
-          if (full?.implementation_contract?.outcome === 'available') {
-            record.implementation_contract = full.implementation_contract
-          }
-        } catch (error) {
-          queueAdditionalUnavailable.push({
-            source: `contract:${key}`,
-            reason: error instanceof Error ? error.message : String(error),
-            blocked_action: 'read-only implementation contract inspection',
-          })
-        }
+      try {
+        await loadExportedContract(record, mcpTool.path)
+      } catch (error) {
+        queueAdditionalUnavailable.push({
+          source: `contract:${key}`,
+          reason: error instanceof Error ? error.message : String(error),
+          blocked_action: 'read-only implementation contract inspection',
+        })
       }
 
       const episodes = reconstructReviewEpisodes(record, { teachingKeys, allowedProjects, includeOpenEpisode: true })
@@ -455,6 +455,8 @@ export async function runInspectorCli(
         cardId: record.card.id,
         cardLinks: record.card.links,
         cardDescription: openEp.asOfInput.description,
+        cardUrl: openEp.sourceUrl,
+        contractIncomplete: openEp.asOfInput.contractIncomplete,
         contractText: openEp.asOfInput.contractText,
         submittedAt,
         flagged: record.card.flagged,

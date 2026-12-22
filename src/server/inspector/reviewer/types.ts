@@ -75,6 +75,7 @@ export interface RawWorkCardRecord {
   more_comments?: boolean
   changelog?: RawStatusChange[]
   implementation_contract?: {
+    next_offset?: number | null
     outcome?: string
     chunks?: Array<{ index?: number; text: string }>
     verification_plan?: unknown
@@ -131,6 +132,7 @@ export interface EpisodeAsOfInput {
   productScope: string
   labels: string[]
   description: string
+  contractIncomplete?: boolean
   contractText: string | null
   verificationPlan: PlanCriterion[]
   priorComments: RawWorkComment[]
@@ -391,7 +393,7 @@ export interface RecordedOwnerDecision {
   chosen_option: string | null
   owner_words: string
   comment_id: string
-  comment_link: string | null
+  comment_link?: string
 }
 
 export interface ReviewerPacketContext {
@@ -400,6 +402,7 @@ export interface ReviewerPacketContext {
   cardUrl?: string | null
   cardLinks?: RawCardLink[]
   cardDescription?: string | null
+  contractIncomplete?: boolean
   contractText?: string | null
   attachedImages?: OpenedImageAttachment[]
   attachedTextFiles?: OpenedTextAttachment[]

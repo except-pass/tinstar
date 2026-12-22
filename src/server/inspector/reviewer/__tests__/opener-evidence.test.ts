@@ -286,14 +286,16 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
           ],
           proposed_action: 'return',
           doubt: true,
-          open_question: null,
+          open_question: 'Fix the fault moved to DEMO-111',
           short_reason: 'Return because of fault.',
         }),
       },
     )
     expect(gathered.recommendation.action).toBe('gathering')
     expect(gathered.proposed_verb).toBe('Gather Evidence')
-    expect(gathered.open_question).toContain('DEMO-111')
+    expect(gathered.open_question).toContain('Open and verify follow-up card DEMO-111')
+    expect(gathered.recommendation.remaining_question).toBe(gathered.open_question)
+    expect(gathered.exception_record.key_question).toBe(gathered.open_question)
     expect(gathered.short_reason).toContain('DEMO-111')
     expect(gathered.findings[0]?.state).toBe('inaccessible')
 
@@ -1248,6 +1250,14 @@ describe('Criterion 5 & Point 7: free-text background context, refusal guards, a
     )
     expect(afterNarrowing.recommendation.action).toBe('accept')
 
+    for (const comments of [
+      [narrowingComment],
+      [{ ...submitComment, author_id: undefined }, narrowingComment],
+      [{ ...narrowingComment, body: 'Answer Decision (D2) via Tin Star (owner-chatgpt)\nOwner words: Accept proxy proof for this issue. Only tested staging.' }],
+    ]) {
+      expect(applyConflictingComments(acceptVerdict, comments, '2026-12-20T10:00:00Z').recommendation.action).toBe('accept')
+    }
+
     const afterOwnerCancel = applyConflictingComments(
       acceptVerdict,
       [
@@ -2014,6 +2024,20 @@ if (tool === 'get_work') {
       expect(queuePrompts[0]).toContain('Part 0')
       expect(queuePrompts[0]).toContain('Part 5')
       expect(queuePrompts[0]).toContain('Verify final chunk 6')
+      const exported = {
+        card: { id: 'jira:demo:1:141', key: 'DEMO-141', name: 'Paged contract card', status: 'Ready for Review' },
+        implementation_contract: { outcome: 'available', chunks: [{ text: 'Exported first page' }], next_offset: 1 },
+      }
+      writeFileSync(join(cardsDir, 'DEMO-141.json'), JSON.stringify(exported))
+      await runInspectorCli(['--mode', 'queue', '--cards', cardsDir, '--mcp-tool', toolPath], () => {})
+      expect(queuePrompts[1]).toContain('Exported first page')
+      expect(queuePrompts[1]).toContain('Verify final chunk 6')
+      expect(queuePrompts[1]).not.toContain('Implementation contract notice:')
+      exported.implementation_contract.next_offset = 99
+      writeFileSync(join(cardsDir, 'DEMO-141.json'), JSON.stringify(exported))
+      await runInspectorCli(['--mode', 'queue', '--cards', cardsDir, '--mcp-tool', toolPath], () => {})
+      expect(queuePrompts[2]).toContain('Exported first page')
+      expect(queuePrompts[2]).toContain('contract text was shortened')
     } finally {
       spy.mockRestore()
       rmSync(dir, { recursive: true, force: true })
@@ -3555,5 +3579,126 @@ describe('Point 22: 24-picture / 40 MB budget, named priority, summary line, and
       reason: 'Opened 8 of 10 pictures (max 40 MB total)',
       blocked_action: 'read-only picture attachment inspection',
     }])
+  })
+})
+
+describe('Recorded decision safeguards', () => {
+  it.each(['', ' (D2)'])('replays an owner answer%s using the actor', number => {
+    const comments = [{
+      id: '101', created_at: '2026-12-20T12:00:00Z',
+      body: `Answer Decision${number} via Tin Star (owner-chatgpt)\nOwner words: Accept the fix.`,
+    }]
+    const episodes = reconstructReviewEpisodes({
+      card: { id: 'jira:demo:1:141', key: 'DEMO-141', name: 'Review item' }, comments,
+    }, { includeExplicitOwnerDecisions: true })
+    expect(episodes[0]?.groundTruth?.action).toBe('Accept Review')
+    expect(extractRecordedOwnerDecisions(comments)[0]).not.toHaveProperty('comment_link')
+  })
+
+  it.each([
+    { remaining_gap: 'Mobile path is unverified' },
+    { worker_disclosed_gap: true },
+    { needs_browser: true },
+    { follow_up_card: 'DEMO-200' },
+  ])('does not settle a substitute with %o', async gap => {
+    const recentComments = [{
+      id: '101', created_at: '2026-12-20T12:00:00Z',
+      body: 'Answer Decision (D2) via Tin Star (owner-chatgpt)\nOwner words: Accept proxy as substitute.',
+    }]
+    const verdict = await reviewSinglePacket({
+      packet: makePacket(), recentComments,
+      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+    }, {
+      invokeModel: async () => makeDraft({
+        findings: [{ ...makeDraft().findings[0]!, state: 'substitute', owner_decision_ref: 'D2', ...gap }],
+        proposed_action: 'accept', doubt: false, open_question: null, short_reason: 'Accepted under D2',
+      }),
+    })
+    expect(verdict.recommendation.eligible).toBe(false)
+    expect(verdict.recommendation.action).not.toBe('accept')
+    expect(verdict.relied_owner_decisions ?? []).toEqual([])
+  })
+})
+
+describe('Evidence selection safeguards', () => {
+  const sourceAvailability = { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false }
+  const meta = { jobId: '2', jobName: 'Tests', runId: '1', attempt: 1, commit: null, cardTokens: new Set<string>() }
+
+  it.each(['-----END RSA PRIVATE KEY-----', ''])('masks timestamped key lines with ending %s', end => {
+    const log = ['FAIL assertion', '-----BEGIN RSA PRIVATE KEY-----', 'keyMaterial', end, 'Tests 3 passed']
+      .map(line => `test\tstep\t2026-12-20T10:00:00Z ${line}`).join('\n')
+    const excerpt = selectJobLogExcerpt(log, meta)
+    expect(excerpt).toContain('[private key omitted]')
+    expect(excerpt).not.toContain('keyMaterial')
+    expect(excerpt.includes('Tests 3 passed')).toBe(Boolean(end))
+  })
+
+  it('keeps totals after a long assertion', () => {
+    const excerpt = selectJobLogExcerpt(`FAIL ${'x'.repeat(20_000)}\nTests 3 passed`, meta)
+    expect(excerpt).toContain('[truncated]')
+    expect(excerpt).toContain('Tests 3 passed')
+    expect(excerpt.length).toBeLessThanOrEqual(8000)
+  })
+
+  it('accounts for four post-merge runs and four of six cited runs after discovery', async () => {
+    const run = (runId: string) => ({
+      runId, workflowName: 'CI', displayTitle: 'CI', attempt: 1, status: 'completed', conclusion: 'success',
+      headSha: runId.padStart(40, 'a'), headBranch: 'main', event: 'push', url: null,
+      startedAt: Number(runId) > 20 ? '2026-12-20T15:00:00Z' : '2026-12-20T10:00:00Z',
+      createdAt: null, updatedAt: null, jobs: [],
+    })
+    const runReader = vi.fn(async (_repo: string, runId: string) => {
+      if (runId === '24') throw new Error('Run unavailable')
+      return run(runId)
+    })
+    const opener = createReadOnlyEvidenceOpener({
+      pullReader: async () => ({
+        viewText: 'Merged', checksText: null, diffText: null, changedFiles: [],
+        mergeCommit: 'a'.repeat(40), mergedAt: '2026-12-20T12:00:00Z',
+      }),
+      commitRunsReader: async (_, commitSha) => ({ commitSha, runs: ['21', '22', '23', '24'].map(run) }),
+      runReader,
+    })
+    const result = await opener({
+      packet: makePacket(), missingCriterionIds: ['AC-01'], openEvidenceRequest: null, sourceAvailability,
+      cardDescription: 'https://github.com/acme/demo/pull/50 ' +
+        [11, 12, 13, 14, 15, 16].map(id => `https://github.com/acme/demo/actions/runs/${id}`).join(' '),
+    })
+    const ids = result?.newEvidence.filter(item => item.opened_scope === 'ci_run_readback').map(item => item.source.id)
+    expect(ids).toHaveLength(7)
+    expect(ids).toEqual(expect.arrayContaining(['acme/demo#run-21', 'acme/demo#run-22', 'acme/demo#run-23']))
+    expect(result?.unavailableSources).toContainEqual(expect.objectContaining({ source: 'github-run:acme/demo#24', reason: 'Run unavailable' }))
+    expect(runReader).toHaveBeenCalledTimes(8)
+  })
+
+  it.each([
+    ['pictures and https://github.com/acme/demo/pull/42', 'blocked'],
+    ['pictures and https://github.com/acme/demo/actions/runs/42', 'blocked'],
+    ['pictures and linked card DEMO-200', 'blocked'],
+    ['pictures and linked evidence', 'answered'],
+    ['text files and linked evidence', 'answered'],
+  ])('resolves only requested evidence for %s', async (text, expected) => {
+    const pictures = text.startsWith('pictures')
+    const opener = createReadOnlyEvidenceOpener({
+      pullReader: async () => { throw new Error('missing PR') },
+      runReader: async () => { throw new Error('missing run') },
+      jiraReader: async () => null,
+      attachmentReader: {
+        list: async () => [{ id: '1', filename: 'image.png' }, { id: '2', filename: 'proof.txt' }],
+        download: async (_, id) => {
+          if ((id === '1') !== pictures) throw new Error('unreadable')
+          return pictures ? VALID_PNG : Buffer.from('Proof\n-----BEGIN PRIVATE KEY-----\nkeyMaterial')
+        },
+      },
+    })
+    const result = await opener({
+      packet: makePacket(), cardId: '100', missingCriterionIds: [], sourceAvailability,
+      openEvidenceRequest: {
+        request_id: 'req', card_key: 'DEMO-100', review_cycle_id: 'rc-100-1', text,
+        requested_at: '2026-12-20T12:00:00Z', state: 'open', result: null,
+      },
+    })
+    expect(result?.resolvedEvidenceRequest?.state).toBe(expected)
+    if (!pictures) expect(result?.openedTextFiles?.[0]?.content).toBe('Proof\n[private key omitted]')
   })
 })

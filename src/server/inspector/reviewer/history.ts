@@ -182,8 +182,6 @@ export function detectScopeMarkers(comments: RawWorkComment[], description: stri
 function isOwnerAuthoredComment(body: string): boolean {
   const receipt = body.match(OWNER_RECEIPT_RE)
   if (receipt && classifyOwnerSource(receipt[2]!, body) === 'owner-chatgpt') return true
-  const decision = body.match(ANSWER_DECISION_RE)
-  if (decision && classifyOwnerSource(decision.groups?.actor ?? '', body) === 'owner-chatgpt') return true
   return /^Owner(?:\s+words)?:/im.test(body)
 }
 
@@ -211,14 +209,14 @@ export function extractRecordedOwnerDecisions(
     const ownerWordsMatch = rest.match(/^Owner words:\s*(.+)$/im)
     const commentLink = cardUrl?.trim()
       ? `${cardUrl.trim().replace(/[?#].*$/, '')}?focusedCommentId=${encodeURIComponent(comment.id)}`
-      : (comment.id ? `comment:${comment.id}` : null)
+      : null
     const entry: RecordedOwnerDecision = {
       number,
       date: comment.created_at,
       chosen_option: optionMatch?.[1]?.trim() ?? null,
       owner_words: ownerWordsMatch?.[1]?.trim() ?? rest.trim(),
       comment_id: comment.id,
-      comment_link: commentLink,
+      ...(commentLink ? { comment_link: commentLink } : {}),
     }
     const key = number.toUpperCase()
     const prev = byNumber.get(key)
@@ -266,18 +264,18 @@ export function detectConflictingComments(
 
     const alwaysMatch = ALWAYS_CANCEL_CONFLICT_PATTERNS.find(pattern => pattern.re.test(body))
     const narrowingMatch = NARROWING_OR_CORRECTION_PATTERNS.find(pattern => pattern.re.test(body))
-    const ownerAuthored = isOwnerAuthoredComment(body)
+    const decision = body.match(ANSWER_DECISION_RE)
+    const recordedDecision = decision && classifyOwnerSource(decision.groups?.actor ?? '', body) === 'owner-chatgpt'
+    const ownerAuthored = recordedDecision || isOwnerAuthoredComment(body)
 
     if (!alwaysMatch && !narrowingMatch && !(ownerAuthored && /\b(?:hold|reject|wait|question|concern|issue|stop)\b/i.test(body))) {
       continue
     }
 
-    const sameWorker = !ownerAuthored && (
-      effectiveSubmitterAuthorId
-        ? Boolean(comment.author_id && comment.author_id === effectiveSubmitterAuthorId)
-        : !comment.author_id
-    )
-    const cancelsRecommendation = Boolean(alwaysMatch) || ownerAuthored || !sameWorker
+    const explicitHold = /\b(?:hold|reject|wait|stop)\b/i.test(body)
+    const differentWorker = Boolean(effectiveSubmitterAuthorId && comment.author_id && comment.author_id !== effectiveSubmitterAuthorId)
+    const cancelsRecommendation = Boolean(alwaysMatch)
+      || (recordedDecision ? explicitHold : ownerAuthored || differentWorker)
     const label = alwaysMatch?.label
       ?? (ownerAuthored ? 'owner comment' : narrowingMatch?.label ?? 'later note')
     const firstLine = body.split('\n')[0]?.trim() ?? label
@@ -389,6 +387,7 @@ export function reconstructReviewEpisodes(
   const isTeachingCase = options.teachingKeys?.has(cardKey) ?? false
   const syntheticCheck = isSyntheticOrFixture(record)
   const comments = normalizeCommentsChronological(record.comments)
+  const contractIncomplete = record.implementation_contract?.next_offset != null
   const contractText = record.implementation_contract?.chunks?.map(c => c.text).join('') ?? null
   const verificationPlan = parsePlanCriteriaFromContract(record)
   const labels = Array.isArray(record.card.labels) ? record.card.labels : []
@@ -415,6 +414,7 @@ export function reconstructReviewEpisodes(
         labels,
         description: record.card.description ?? '',
         contractText,
+        contractIncomplete,
         verificationPlan,
         priorComments: [],
         linkedUrls: [],
@@ -466,7 +466,7 @@ export function reconstructReviewEpisodes(
       const body = comment.body ?? ''
       const match = body.match(ANSWER_DECISION_RE)
       if (!match) continue
-      const actor = match[1]!.trim()
+      const actor = (match.groups?.actor ?? '').trim()
       if (classifyOwnerSource(actor, body) !== 'owner-chatgpt') continue
       const ownerWords = body.match(/^Owner words:\s*(.+)$/m)?.[1]?.trim() ?? ''
       if (!ownerWords) continue
@@ -560,6 +560,7 @@ export function reconstructReviewEpisodes(
         labels,
         description: record.card.description ?? '',
         contractText: episodeContractText,
+        contractIncomplete: contractAllowed && contractIncomplete,
         verificationPlan: episodeVerificationPlan,
         priorComments,
         linkedUrls: extractUrls(asOfTexts),
@@ -626,6 +627,7 @@ export function reconstructReviewEpisodes(
           labels,
           description: record.card.description ?? '',
           contractText,
+          contractIncomplete,
           verificationPlan,
           priorComments: windowComments,
           linkedUrls: extractUrls(asOfTexts),

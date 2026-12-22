@@ -34,6 +34,7 @@ const WANTS_TEXT_FILE_RE = /\b(?:attachments?|files?|logs?|txt|csv|json|markdown
 
 const MAX_PRS_PER_CARD = 3
 const MAX_RUNS_PER_CARD = 8
+const MAX_WORKFLOW_DISCOVERY_READS = 4
 const MAX_JOB_LOGS_PER_CARD = 4
 const MAX_JOB_LOG_CHARS = 8_000
 const JOB_LOG_TIMEOUT_MS = 30_000
@@ -52,7 +53,6 @@ const ATTACHMENT_READ_TIMEOUT_MS = 20_000
 const MAX_COMMENTS_PER_LINKED_CARD = 6
 const MAX_BODY_CHARS = 3_000
 export const MAX_PR_VIEW_CHARS = 12_000
-export const MAX_PR_DIFF_CHARS = 40_000
 export const MAX_TOTAL_DIFF_CHARS = 80_000
 const MAX_CHECKS_CHARS = 4_000
 const MAX_CAPTION_CHARS = 4_000
@@ -595,10 +595,9 @@ export const defaultJobLogReader: JobLogReader = async (repo, _runId, jobId) => 
 }
 
 export function maskLogSecrets(text: string): string {
-  return redactSourceText(text)
+  return redactSourceText(text.replace(/-----BEGIN ([A-Z0-9 -]*PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g, '[private key omitted]'))
     .replace(/\b(?:github_pat|npm|xox[baprs])_[A-Za-z0-9_-]{12,}\b/g, '[credential omitted]')
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[credential omitted]')
-    .replace(/-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----/g, '[private key omitted]')
 }
 
 const ANSI_ESCAPE_RE = /[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><~]/g
@@ -620,19 +619,19 @@ export function selectJobLogExcerpt(
     cardTokens: Set<string>
   },
 ): string {
-  const cleanedLines = rawLog
+  const normalized = rawLog
     .replace(ANSI_ESCAPE_RE, '')
     .replace(/\r\n?/g, '\n')
     .split('\n')
     .map(line => {
-      let clean = line
+      return line
         .replace(/^[^\t\n]+\t[^\t\n]+\t(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*)?/, '')
         .replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*/, '')
         .replace(/^##\[(?:group|endgroup|command|section)\]/, '')
         .trimEnd()
-      clean = maskLogSecrets(clean)
-      return clean
     })
+    .join('\n')
+  const cleanedLines = maskLogSecrets(normalized).split('\n')
     .filter(line => line.trim().length > 0)
 
   const totalLines = cleanedLines.length
@@ -711,10 +710,17 @@ export function selectJobLogExcerpt(
   let usedChars = 0
   for (const idx of prioritizedIndices) {
     const line = cleanedLines[idx]!
-    const cost = (chosenIndices.length > 0 ? 1 : 0) + line.length
-    if (usedChars + cost > bodyBudget) break
+    const separator = chosenIndices.length > 0 ? 1 : 0
+    const remaining = bodyBudget - usedChars - separator
+    if (remaining <= 0) break
+    if (line.length > remaining) {
+      const mark = '… [truncated]'
+      const limit = Math.floor(remaining / 2)
+      if (limit <= mark.length) continue
+      cleanedLines[idx] = line.slice(0, limit - mark.length) + mark
+    }
     chosenIndices.push(idx)
-    usedChars += cost
+    usedChars += separator + cleanedLines[idx]!.length
   }
 
   // Always print chosen lines in their original file order.
@@ -1740,8 +1746,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       const unknownCited = runs
         .map(r => runCandidates.get(`${r.repo}#${r.runId}`)!)
         .filter(c => !c.workflowName)
-      const discoveryCap = Math.min(unknownCited.length, Math.max(0, MAX_RUNS_PER_CARD - 2))
-      for (const candidate of unknownCited.slice(0, discoveryCap)) {
+      for (const candidate of unknownCited.slice(0, MAX_WORKFLOW_DISCOVERY_READS)) {
         await readRunCached(candidate)
       }
     }
@@ -1883,10 +1888,6 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     let jobCandidateOrder = 0
 
     for (const run of selectedRuns) {
-      const key = `${run.repo}#${run.runId}`
-      if (!openedRunCache.has(key) && openedRunCache.size >= MAX_RUNS_PER_CARD) {
-        continue
-      }
       const outcome = await readRunCached(run)
       if (!outcome.ok) {
         const error = outcome.error
@@ -2367,12 +2368,16 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
 
     if (openEvidenceRequest) {
       const pictureRequirementMet = !wantsPicture
-        || (openedImages.length > 0 && !unavailableSources.some(s => s.source.startsWith('attachment:') && !s.source.endsWith(':pictures') && !s.source.endsWith(':recordings')))
+        || (openedImages.length > 0 && !unavailableSources.some(s =>
+          s.blocked_action === 'read-only picture attachment inspection' && s.source !== `attachments:${packet.card_key}:recordings`))
       const textFileRequirementMet = !wantsTextFile
-        || (openedTextFiles.length > 0 && !unavailableSources.some(s => s.source.startsWith('attachment:') && !s.source.endsWith(':pictures') && !s.source.endsWith(':recordings')))
+        || (openedTextFiles.length > 0 && !unavailableSources.some(s => s.blocked_action === 'read-only text attachment inspection'))
+      const openedIds = new Set(newEvidence.filter(item => item.opened_scope !== 'pr_metadata_only').map(item => item.evidence_id))
       const answered = !noTarget && !missingTarget && pictureRequirementMet && textFileRequirementMet
-        && newEvidence.length > 0 && newEvidence.length >= prs.length + runs.length + keys.length
-        && newEvidence.every(item => item.opened_scope !== 'pr_metadata_only')
+        && openedIds.size > 0
+        && prs.every(pr => openedIds.has(`opened-pr-${pr.repo}-${pr.number}`))
+        && runs.every(run => openedIds.has(`opened-run-${run.repo}-${run.runId}`))
+        && keys.every(key => openedCardKeys.has(key))
         && [...citedCommentIds].every(id => newEvidence.some(item =>
           Array.isArray(item.opened_comment_ids) && item.opened_comment_ids.includes(id)))
       return {

@@ -78,18 +78,20 @@ Each fresh review uses a separate read-only `codex exec` session. The CLI uses
 a matching packet from `--packets` when available and otherwise infers one from
 card history. For missing proof or the first open evidence request, it makes one
 bounded check. PR reads use `gh-axi` (up to 3 PRs) and GitHub Actions run reads
-use `gh` (up to 4 runs, recording result, commit, branch, trigger and jobs).
+use `gh` (up to 8 selected runs plus up to 4 workflow discovery reads,
+recording result, commit, branch, trigger and jobs).
 Linked Jira card reads prioritize follow-up and moved-to cards (newest statement
 first) and native Jira links before criterion-named and other cards (up to 6
 cards). A return resting on an unopened follow-up card becomes a request to
-gather that proof. For linked Jira cards or paginated implementation contracts
-absent from the export and sibling `cards/` cache, configure a trusted MCP
-executable with `--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL`. When a contract is
+gather that proof. Configure a trusted MCP executable with `--mcp-tool` or
+`TINSTAR_INSPECTOR_MCP_TOOL` to fetch missing linked cards and complete partial
+or missing contracts in the export or sibling `cards/` cache. When a contract is
 present, the reviewer receives its full text up to 40,000 characters (with a
-notice when shortened). To inspect attached PNG, JPEG, or WebP pictures (up to 8
-per card and 5 MB each, newest first) through the Tin Star attachment route, pass
-`--server <url>` or set `TINSTAR_INSPECTOR_SERVER`; picture inspection stays off
-and is reported as off when omitted.
+notice when shortened). To inspect attached PNG, JPEG, or WebP pictures (up to 24
+per card, 5 MB each and 40 MB total), the reviewer prioritizes pictures named
+in the latest submission or a criterion, then newest first. To enable inspection,
+pass `--server <url>` or set `TINSTAR_INSPECTOR_SERVER`. Otherwise the reviewer
+reports that picture inspection is off.
 
 To ask for more proof, include an open request in the card's packet and rerun
 queue mode. Check the logged verdict's `evidence_request_resolution` for new
@@ -102,9 +104,10 @@ neighbors as a separate `related_to_teaching` group (without lessons or
 examples from tied cards, and with separate counts never summed into the
 strict unseen metrics or accuracy statement), and scores strict held-out
 decisions on or after the cutoff using reconstructed as-of evidence without
-live PR or Jira reads. Background-only sentences are excluded from extracted
-criteria, and same-worker comments that only narrow what was tested are shown
-to the reviewer without cancelling by themselves.
+live PR or Jira reads. The reviewer can mark free-text sentences (up to 40) as
+background context so they do not count as criteria. Same-worker comments
+that only narrow what was tested are shown to the reviewer without cancelling
+a positive proposal by themselves.
 
 ```sh
 npx tsx src/server/inspector/reviewer/cli.ts --mode replay --cards "$REVIEW_DIR/history" \

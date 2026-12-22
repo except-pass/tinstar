@@ -250,7 +250,7 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
   const unopenedLinkedCards = context.unopenedLinkedCards ?? []
   const recordedOwnerDecisions = extractRecordedOwnerDecisions(
     context.recentComments ?? [],
-    context.cardUrl ?? context.packet.build.url ?? null,
+    context.cardUrl,
   )
   const freeTextOverflow = (context.packet.plan[0] as (ReviewPacket['plan'][number] & {
     free_text_overflow?: { total: number; cap: number }
@@ -333,6 +333,9 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
             nonce,
           ),
         ]
+      : []),
+    ...(context.contractIncomplete
+      ? ['Implementation contract notice: The contract text was shortened because additional pages were unavailable.']
       : []),
     ...(contractPayload !== null
       ? [
@@ -805,13 +808,12 @@ export async function reviewSinglePacket(
   const stoppedByRemainingGap: Array<{ criterion_id: string; gap: string }> = []
   const recordedOwnerDecisions = extractRecordedOwnerDecisions(
     context.recentComments ?? [],
-    context.cardUrl ?? packet.build.url ?? null,
+    context.cardUrl,
   )
   const recordedDecisionByNumber = new Map<string, RecordedOwnerDecision>(
     recordedOwnerDecisions.map(d => [d.number.toUpperCase(), d]),
   )
   const reliedOwnerDecisions: Array<{ criterion_id: string; number: string; date: string }> = []
-  const settledByRecordedDecisionIds = new Set<string>()
   let browserUnavailableHit = false
 
   const matchRecordedDecision = (
@@ -831,7 +833,6 @@ export async function reviewSinglePacket(
     const followUpCard = normalizeCardKey((modelFinding as { follow_up_card?: string | null } | undefined)?.follow_up_card)
     const followUpStatus = (modelFinding as { follow_up_status?: 'unfixed' | 'reported_fixed' | 'unclear' | null } | undefined)?.follow_up_status ?? null
     const remainingGap = modelFinding?.remaining_gap ?? null
-    const explicitDecisionRef = (modelFinding as { owner_decision_ref?: string | null } | undefined)?.owner_decision_ref ?? null
     const openedIds = openedInspectorEvidenceIds(
       packet,
       criterion.criterion_id,
@@ -847,7 +848,7 @@ export async function reviewSinglePacket(
     let basis: InspectorFinding['basis']
     let note = rawNote || existingFinding?.note || ''
     let waiverRecord = existingFinding?.waiver
-    let reliedDecision: RecordedOwnerDecision | null = null
+    const matched = matchRecordedDecision(modelFinding?.owner_decision_ref)
 
     if (criterion.owner_reserved !== null) {
       state = 'unknown'
@@ -868,7 +869,6 @@ export async function reviewSinglePacket(
           : `read as background, not judged: ${reasonText}`
       }
     } else if (rawState === 'waived') {
-      const matched = matchRecordedDecision(explicitDecisionRef)
       const waiverSource = waiverRecord?.source
         ?? modelFinding?.waiver_source?.trim()
         ?? (matched ? `${matched.number} (${matched.date}): ${matched.owner_words}` : null)
@@ -881,11 +881,6 @@ export async function reviewSinglePacket(
             ? `Recorded owner decision ${matched.number} of ${matched.date}`
             : 'Named owner waiver recorded for this review cycle only',
         }
-        if (matched) {
-          reliedDecision = matched
-          reliedOwnerDecisions.push({ criterion_id: criterion.criterion_id, number: matched.number, date: matched.date })
-          settledByRecordedDecisionIds.add(criterion.criterion_id)
-        }
       } else {
         state = 'unknown'
         basis = 'reported'
@@ -895,18 +890,9 @@ export async function reviewSinglePacket(
       state = 'unknown'
       basis = 'reported'
     } else if (rawState === 'substitute') {
-      const matched = matchRecordedDecision(explicitDecisionRef)
       state = 'substitute'
       basis = openedBacked && !modelFinding?.worker_disclosed_gap ? 'independent' : 'reported'
-      if (matched) {
-        reliedDecision = matched
-        reliedOwnerDecisions.push({ criterion_id: criterion.criterion_id, number: matched.number, date: matched.date })
-        settledByRecordedDecisionIds.add(criterion.criterion_id)
-        const decisionTag = `relies on the recorded owner decision ${matched.number} of ${matched.date}`
-        if (!note.includes(matched.number)) {
-          note = note ? `${note} (${decisionTag})` : decisionTag
-        }
-      } else if (basis === 'reported' && !/^worker[- ]disclosed/i.test(note)) {
+      if (!matched && basis === 'reported' && !/^worker[- ]disclosed/i.test(note)) {
         note = note ? `Worker-disclosed / reported: ${note}` : 'Worker-disclosed substitute (not approved by recorded owner decision)'
       }
       if (modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday) {
@@ -980,11 +966,6 @@ export async function reviewSinglePacket(
       } else {
         state = 'pass'
         basis = 'independent'
-        const matched = matchRecordedDecision(explicitDecisionRef)
-        if (matched) {
-          reliedDecision = matched
-          reliedOwnerDecisions.push({ criterion_id: criterion.criterion_id, number: matched.number, date: matched.date })
-        }
         const cautionSentences = [modelFinding?.note, modelFinding?.opened_proof]
           .filter(Boolean)
           .flatMap(text => text!.split(/(?<=[.!?])\s+|\r?\n+/))
@@ -1052,7 +1033,6 @@ export async function reviewSinglePacket(
       ...(followUpCard ? { follow_up_card: followUpCard } : {}),
       ...(followUpStatus ? { follow_up_status: followUpStatus } : {}),
       ...(remainingGap ? { remaining_gap: remainingGap } : {}),
-      ...(reliedDecision ? { owner_decision_ref: reliedDecision.number } : {}),
       ...(state === 'waived' && waiverRecord ? { waiver: waiverRecord } : {}),
     })
 
@@ -1113,6 +1093,24 @@ export async function reviewSinglePacket(
         }
       }
     }
+  }
+
+  const settledByRecordedDecisionIds = new Set<string>()
+  for (const finding of finalFindings) {
+    const modelFinding = draftFindingByCriterion.get(finding.criterion_id)
+    const settledSubstitute = finding.state === 'substitute' && !finding.remaining_gap
+      && !modelFinding?.worker_disclosed_gap && !(modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday)
+    const decision = matchRecordedDecision(modelFinding?.owner_decision_ref)
+    if (!decision || !(finding.state === 'pass' || finding.state === 'waived' || settledSubstitute)) {
+      continue
+    }
+    finding.owner_decision_ref = decision.number
+    if (settledSubstitute && !finding.note.includes(decision.number)) {
+      const tag = `relies on the recorded owner decision ${decision.number} of ${decision.date}`
+      finding.note = finding.note ? `${finding.note} (${tag})` : tag
+    }
+    reliedOwnerDecisions.push({ criterion_id: finding.criterion_id, number: decision.number, date: decision.date })
+    if (finding.state !== 'pass') settledByRecordedDecisionIds.add(finding.criterion_id)
   }
 
   if (browserUnavailableHit) {
@@ -1246,7 +1244,7 @@ export async function reviewSinglePacket(
   const openQuestion = canAccept
     ? null
     : followUpGuardConvertedReturn
-      ? (draft.open_question && unopenedFollowUpCards.every(k => draft.open_question!.includes(k))
+      ? (draft.proposed_action !== 'return' && draft.open_question && unopenedFollowUpCards.every(k => draft.open_question!.includes(k))
           ? draft.open_question
           : `Open and verify follow-up card ${followUpCardsText} before judging the reported fault.`).slice(0, 1000)
       : openedFollowUpFixGuard
