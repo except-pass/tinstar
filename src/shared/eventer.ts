@@ -1,0 +1,696 @@
+import { z } from 'zod'
+import type { ExecutionLiveness } from '../domain/execution-liveness'
+import { waitingForTypes } from './waitingForPolicy'
+
+export const EVENTER_CONTRACT_SCHEMA = 'tinstar.eventer.v1' as const
+
+const shortLabel = z.string().trim().min(1).max(256)
+const identifier = z.string().trim().min(1).max(256)
+const bodyText = z.string().trim().min(1).max(4000)
+const isoDateTime = z.string().datetime({ offset: true })
+const nonNegInt = z.number().int().min(0)
+const posInt = z.number().int().min(1)
+const scalarSchema = z.union([z.boolean(), z.number().finite(), z.string()])
+
+const credentialFreeUrl = z.string().trim().min(1).max(2048).refine(value => {
+  if (value.charCodeAt(0) < 32 || value.startsWith('//') || value.includes('\\') || /[\t\r\n]/.test(value)) return false
+  try {
+    const url = new URL(value)
+    return (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password
+  } catch {
+    return false
+  }
+}, 'Expected a credential-free HTTP(S) URL')
+
+// --- Shared vocabularies ---
+
+export const eventerEnvironments = ['prod', 'staging', 'dev', 'lab', 'test', 'fixture'] as const
+export const eventerEnvironmentSchema = z.enum(eventerEnvironments)
+export type EventerEnvironment = z.infer<typeof eventerEnvironmentSchema>
+
+export const eventerFamilies = [
+  'jira',
+  'firstmate',
+  'github',
+  'ci',
+  'release',
+  'deployment',
+  'guardian',
+  'resource',
+  'timer',
+  'team',
+  'partner',
+  'routing',
+] as const
+export const eventerFamilySchema = z.enum(eventerFamilies)
+export type EventerFamily = z.infer<typeof eventerFamilySchema>
+
+export const eventerSourceHealthValues = ['ok', 'partial', 'stale', 'unavailable', 'unconnected', 'unknown'] as const
+export const eventerSourceHealthValueSchema = z.enum(eventerSourceHealthValues)
+export type EventerSourceHealthValue = z.infer<typeof eventerSourceHealthValueSchema>
+
+export const eventerFreshnessValues = ['fresh', 'stale', 'expired', 'missing', 'unknown'] as const
+export const eventerFreshnessSchema = z.enum(eventerFreshnessValues)
+export type EventerFreshness = z.infer<typeof eventerFreshnessSchema>
+
+export const eventerEvaluationStatusValues = [
+  'complete',
+  'not_evaluated',
+  'source_stale',
+  'source_missing',
+  'partial_coverage',
+  'unknown',
+] as const
+export const eventerEvaluationStatusSchema = z.enum(eventerEvaluationStatusValues)
+export type EventerEvaluationStatus = z.infer<typeof eventerEvaluationStatusSchema>
+
+export const eventerSubjectSchema = z.object({
+  type: shortLabel,
+  id: identifier,
+}).strict()
+export type EventerSubject = z.infer<typeof eventerSubjectSchema>
+
+// --- Incoming facts & current state (explicitly separate) ---
+
+export const eventerFactSchema = z.object({
+  kind: z.literal('fact'),
+  event_id: identifier,
+  source_id: identifier,
+  environment: eventerEnvironmentSchema,
+  family: eventerFamilySchema,
+  event_type: shortLabel,
+  subject: eventerSubjectSchema,
+  observed_at: isoDateTime,
+  occurred_at: isoDateTime.nullable(),
+  timing_honesty: z.enum(['source_occurred', 'observed_only', 'clock_unsynchronized']),
+  summary: bodyText,
+  evidence_pointer: shortLabel.nullable(),
+  fields: z.record(shortLabel, scalarSchema).optional(),
+}).strict()
+export type EventerFact = z.infer<typeof eventerFactSchema>
+
+export const eventerStateObservationSchema = z.object({
+  kind: z.literal('state'),
+  event_id: identifier,
+  source_id: identifier,
+  environment: eventerEnvironmentSchema,
+  family: eventerFamilySchema,
+  topic: shortLabel,
+  subject: eventerSubjectSchema,
+  observed_at: isoDateTime,
+  fresh_until: isoDateTime,
+  revision: nonNegInt.nullable(),
+  freshness: eventerFreshnessSchema,
+  // Unknown or ambiguous current truth stays null; never substitute false or zero.
+  state: z.record(shortLabel, scalarSchema).nullable(),
+  summary: bodyText,
+  evidence_pointer: shortLabel.nullable(),
+}).strict()
+export type EventerStateObservation = z.infer<typeof eventerStateObservationSchema>
+
+// --- Caller identity (separates caller identity from verification proof) ---
+
+export const eventerCallerSchema = z.object({
+  id: shortLabel,
+  kind: z.enum(['mate', 'worker', 'operator', 'owner_session', 'bot', 'cli', 'system']),
+  verification: z.enum(['proven', 'declared']),
+}).strict()
+export type EventerCaller = z.infer<typeof eventerCallerSchema>
+
+// --- Conditions (7 types) & lifetimes (4 kinds) ---
+
+export const eventerFilterOpSchema = z.enum([
+  'eq',
+  'neq',
+  'in',
+  'gt',
+  'gte',
+  'lt',
+  'lte',
+  'exists',
+  'contains',
+])
+export const eventerPredicateFilterSchema = z.object({
+  field: shortLabel,
+  op: eventerFilterOpSchema,
+  value: z.union([scalarSchema, z.array(scalarSchema).min(1)]).optional(),
+}).strict().superRefine((filter, ctx) => {
+  if (filter.op === 'exists' && filter.value !== undefined) {
+    ctx.addIssue({ code: 'custom', path: ['value'], message: 'exists filter does not take a value' })
+  }
+  if (filter.op !== 'exists' && filter.value === undefined) {
+    ctx.addIssue({ code: 'custom', path: ['value'], message: 'filter requires a comparison value' })
+  }
+  if (filter.op === 'in' && !Array.isArray(filter.value)) {
+    ctx.addIssue({ code: 'custom', path: ['value'], message: 'in filter requires an array of scalar values' })
+  }
+})
+export type EventerPredicateFilter = z.infer<typeof eventerPredicateFilterSchema>
+
+const nextOccurrenceConditionSchema = z.object({
+  type: z.literal('next_occurrence'),
+  family: eventerFamilySchema.optional(),
+  event_type: shortLabel.optional(),
+  filters: z.array(eventerPredicateFilterSchema),
+}).strict()
+
+const currentStateConditionSchema = z.object({
+  type: z.literal('current_state'),
+  topic: shortLabel,
+  filters: z.array(eventerPredicateFilterSchema).min(1),
+}).strict()
+
+export const eventerCompositePartSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('event_in_window'),
+    part_id: shortLabel,
+    label: shortLabel.optional(),
+    window_ms: posInt,
+    family: eventerFamilySchema.optional(),
+    event_type: shortLabel.optional(),
+    filters: z.array(eventerPredicateFilterSchema),
+  }).strict(),
+  z.object({
+    kind: z.literal('current_truth'),
+    part_id: shortLabel,
+    label: shortLabel.optional(),
+    topic: shortLabel,
+    filters: z.array(eventerPredicateFilterSchema).min(1),
+  }).strict(),
+])
+export type EventerCompositePart = z.infer<typeof eventerCompositePartSchema>
+
+const allOfConditionSchema = z.object({
+  type: z.literal('all_of'),
+  parts: z.array(eventerCompositePartSchema).min(2),
+}).strict()
+
+const anyOfConditionSchema = z.object({
+  type: z.literal('any_of'),
+  parts: z.array(eventerCompositePartSchema).min(2),
+}).strict()
+
+const dateTimeConditionSchema = z.object({
+  type: z.literal('date_time'),
+  at: isoDateTime,
+  timezone: shortLabel,
+  mode: z.enum(['at', 'not_before']),
+}).strict()
+
+const missingExpectedEventConditionSchema = z.object({
+  type: z.literal('missing_expected_event'),
+  family: eventerFamilySchema.optional(),
+  event_type: shortLabel.optional(),
+  filters: z.array(eventerPredicateFilterSchema),
+  window_ms: posInt,
+  deadline_at: isoDateTime,
+  require_complete_coverage: z.literal(true),
+}).strict()
+
+const countConditionSchema = z.object({
+  type: z.literal('count'),
+  mode: z.enum(['distinct', 'consecutive']),
+  target_count: posInt,
+  distinct_by: shortLabel.optional(),
+  window_ms: posInt.optional(),
+  timezone: shortLabel.optional(),
+  calendar_period: z.enum(['hour', 'day']).optional(),
+  family: eventerFamilySchema.optional(),
+  event_type: shortLabel.optional(),
+  filters: z.array(eventerPredicateFilterSchema),
+  reset_on: z.array(eventerPredicateFilterSchema).optional(),
+}).strict()
+
+export const eventerConditionSchema = z.discriminatedUnion('type', [
+  nextOccurrenceConditionSchema,
+  currentStateConditionSchema,
+  allOfConditionSchema,
+  anyOfConditionSchema,
+  dateTimeConditionSchema,
+  missingExpectedEventConditionSchema,
+  countConditionSchema,
+])
+export type EventerCondition = z.infer<typeof eventerConditionSchema>
+
+export const eventerLifetimeSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('once') }).strict(),
+  z.object({
+    kind: z.literal('once_with_deadline'),
+    deadline_at: isoDateTime,
+    notify_on_timeout: z.boolean(),
+  }).strict(),
+  z.object({
+    kind: z.literal('until_date'),
+    expires_at: isoDateTime,
+  }).strict(),
+  z.object({ kind: z.literal('until_cancelled') }).strict(),
+])
+export type EventerLifetime = z.infer<typeof eventerLifetimeSchema>
+
+// --- Listeners, cards/waits, recipient targets, and delivery receipts ---
+
+export const eventerListenerActionSchema = z.object({
+  kind: z.enum(['wake_me', 'notify', 'webhook', 'resolve_wait']),
+  target_id: identifier,
+}).strict()
+export type EventerListenerAction = z.infer<typeof eventerListenerActionSchema>
+
+export const eventerListenerSchema = z.object({
+  listener_id: identifier,
+  revision: posInt,
+  operation_id: identifier,
+  caller: eventerCallerSchema,
+  family: eventerFamilySchema,
+  label: shortLabel,
+  condition: eventerConditionSchema,
+  lifetime: eventerLifetimeSchema,
+  armed_at: isoDateTime,
+  status: z.enum(['armed', 'paused', 'matched', 'timed_out', 'expired', 'cancelled', 'failed_to_arm']),
+  action: eventerListenerActionSchema,
+  card_binding: z.object({
+    card_id: identifier,
+    card_key: shortLabel,
+    wait_generation: shortLabel,
+  }).strict().nullable(),
+  partial_state: z.object({
+    satisfied_parts: z.array(shortLabel),
+    pending_parts: z.array(shortLabel),
+    count: nonNegInt.optional(),
+    target_count: posInt.optional(),
+    window_expires_at: isoDateTime.nullable().optional(),
+  }).strict().nullable(),
+}).strict()
+export type EventerListener = z.infer<typeof eventerListenerSchema>
+
+export const eventerWaitingOnSchema = z.object({
+  kind: z.enum(['person', 'team', 'vendor', 'system', 'card', 'event', 'resource']),
+  label: shortLabel,
+  id: identifier.nullable(),
+}).strict()
+export type EventerWaitingOn = z.infer<typeof eventerWaitingOnSchema>
+
+export const eventerCardWaitSchema = z.object({
+  card_id: identifier,
+  card_key: shortLabel,
+  title: shortLabel,
+  url: credentialFreeUrl,
+  project: shortLabel,
+  status: shortLabel,
+  wait_type: z.enum(waitingForTypes),
+  wait_generation: shortLabel.nullable(),
+  wait_text: bodyText,
+  owner: shortLabel.nullable(),
+  waiting_on: eventerWaitingOnSchema,
+  wiring_status: z.enum(['wired', 'manual', 'unwired', 'exception', 'unknown']),
+  listener_ids: z.array(identifier),
+  next_check_in: isoDateTime.nullable(),
+}).strict()
+export type EventerCardWait = z.infer<typeof eventerCardWaitSchema>
+
+const workerLivenessValues: readonly [ExecutionLiveness, ...ExecutionLiveness[]] = [
+  'running',
+  'waiting',
+  'finished',
+  'absent',
+  'liveness-not-observed',
+]
+
+export const eventerRecipientTargetSchema = z.discriminatedUnion('kind', [
+  z.object({
+    target_id: identifier,
+    kind: z.literal('mate'),
+    mate: shortLabel,
+    home: shortLabel,
+    display_name: shortLabel,
+  }).strict(),
+  z.object({
+    target_id: identifier,
+    kind: z.literal('worker'),
+    home: shortLabel,
+    task_id: shortLabel,
+    spawn_gen: shortLabel,
+    liveness: z.enum(workerLivenessValues),
+    link_status: z.enum(['linked', 'stale', 'finished', 'unknown']),
+    display_name: shortLabel,
+  }).strict(),
+  z.object({
+    target_id: identifier,
+    kind: z.literal('bot'),
+    bot_id: shortLabel,
+    route: shortLabel,
+    display_name: shortLabel,
+  }).strict(),
+  z.object({
+    target_id: identifier,
+    kind: z.literal('endpoint'),
+    endpoint_id: shortLabel,
+    url: credentialFreeUrl,
+    display_name: shortLabel,
+  }).strict(),
+])
+export type EventerRecipientTarget = z.infer<typeof eventerRecipientTargetSchema>
+
+export const eventerDeliveryAttemptSchema = z.object({
+  attempt: posInt,
+  action_id: identifier,
+  idempotency_key: identifier,
+  attempted_at: isoDateTime,
+  outcome: z.enum(['accepted', 'failed_transient', 'failed_terminal', 'rejected', 'timeout', 'lost_ack']),
+  http_status: z.number().int().min(100).max(599).nullable(),
+  receipt_id: identifier.nullable(),
+  error: bodyText.nullable(),
+}).strict()
+export type EventerDeliveryAttempt = z.infer<typeof eventerDeliveryAttemptSchema>
+
+export const eventerDeliverySchema = z.object({
+  delivery_id: identifier,
+  action_id: identifier,
+  listener_id: identifier,
+  listener_revision: posInt,
+  match_event_id: identifier,
+  card_id: identifier.nullable(),
+  card_key: shortLabel.nullable(),
+  owner: shortLabel.nullable(),
+  waiting_on: eventerWaitingOnSchema.nullable(),
+  recipient: eventerRecipientTargetSchema,
+  status: z.enum(['pending', 'retrying', 'accepted', 'parked', 'obsolete']),
+  parked_reason: bodyText.nullable(),
+  attempts: z.array(eventerDeliveryAttemptSchema).min(1),
+  // Receiver acceptance and carried-out execution are distinct facts.
+  acceptance: z.object({
+    accepted: z.boolean(),
+    accepted_at: isoDateTime.nullable(),
+    receipt_id: identifier.nullable(),
+    via: shortLabel.nullable(),
+  }).strict(),
+  execution: z.object({
+    status: z.enum(['unknown', 'not_started', 'in_progress', 'carried_out', 'failed']),
+    observed_at: isoDateTime.nullable(),
+    evidence_pointer: shortLabel.nullable(),
+    summary: bodyText.nullable(),
+  }).strict(),
+}).strict().superRefine((delivery, ctx) => {
+  const actionIds = new Set(delivery.attempts.map(a => a.action_id))
+  if (actionIds.size !== 1 || !actionIds.has(delivery.action_id)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['attempts'],
+      message: 'All delivery attempts must share the single logical action_id',
+    })
+  }
+  if (!delivery.acceptance.accepted && delivery.execution.status === 'carried_out') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['execution', 'status'],
+      message: 'Carried-out execution requires an accepted receipt or separate verification',
+    })
+  }
+})
+export type EventerDelivery = z.infer<typeof eventerDeliverySchema>
+
+// --- Coverage, journal accounting, history, snapshot, delta, and resume ---
+
+export const eventerSourceAccountingSchema = z.object({
+  from_position: nonNegInt,
+  journal_position: nonNegInt,
+  forwarded: nonNegInt,
+  not_selected: nonNegInt,
+  restricted: nonNegInt,
+}).strict().superRefine((acc, ctx) => {
+  if (acc.journal_position < acc.from_position) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['journal_position'],
+      message: 'journal_position must be >= from_position',
+    })
+  }
+})
+export type EventerSourceAccounting = z.infer<typeof eventerSourceAccountingSchema>
+
+export const eventerSourceHealthSchema = z.object({
+  source_id: identifier,
+  provider: shortLabel,
+  family: eventerFamilySchema,
+  health: eventerSourceHealthValueSchema,
+  reason: bodyText.nullable(),
+  last_observed_at: isoDateTime.nullable(),
+  last_success_at: isoDateTime.nullable(),
+  fresh_until: isoDateTime.nullable(),
+  journal_accounting: eventerSourceAccountingSchema.nullable(),
+}).strict()
+export type EventerSourceHealth = z.infer<typeof eventerSourceHealthSchema>
+
+export const eventerCoverageGapSchema = z.object({
+  gap_id: identifier,
+  source_id: identifier.nullable(),
+  reason: z.enum(['dropped_events', 'history_evicted', 'source_unavailable', 'source_stale', 'unobserved_window']),
+  expected_count: nonNegInt.nullable(),
+  accounted_count: nonNegInt.nullable(),
+  missing_count: nonNegInt.nullable(),
+  from_cursor: shortLabel.nullable(),
+  to_cursor: shortLabel.nullable(),
+  detected_at: isoDateTime,
+  detail: bodyText,
+}).strict()
+export type EventerCoverageGap = z.infer<typeof eventerCoverageGapSchema>
+
+export const eventerListenerOutcomeSchema = z.object({
+  listener_id: identifier,
+  listener_revision: posInt,
+  result: z.enum(['matched', 'partial', 'no_match', 'reset', 'not_evaluated', 'unknown']),
+  reason: bodyText.nullable(),
+  satisfied_parts: z.array(shortLabel),
+  pending_parts: z.array(shortLabel),
+  card_key: shortLabel.nullable(),
+  delivery_id: identifier.nullable(),
+}).strict()
+export type EventerListenerOutcome = z.infer<typeof eventerListenerOutcomeSchema>
+
+export const eventerHistoryEntrySchema = z.object({
+  cursor: shortLabel,
+  sequence: nonNegInt,
+  recorded_at: isoDateTime,
+  kind: z.enum(['fact', 'state', 'coverage_gap']),
+  event: z.union([eventerFactSchema, eventerStateObservationSchema]).nullable(),
+  evaluation_status: eventerEvaluationStatusSchema,
+  outcome_summary: z.enum(['matched', 'partial', 'no_match', 'not_evaluated', 'unknown', 'coverage_gap']),
+  outcomes: z.array(eventerListenerOutcomeSchema),
+  affected_card_keys: z.array(shortLabel),
+  delivery_ids: z.array(identifier),
+  gap: eventerCoverageGapSchema.nullable(),
+}).strict().superRefine((entry, ctx) => {
+  if (entry.kind === 'coverage_gap' && !entry.gap) {
+    ctx.addIssue({ code: 'custom', path: ['gap'], message: 'coverage_gap entry requires gap details' })
+  }
+  if (entry.kind !== 'coverage_gap' && !entry.event) {
+    ctx.addIssue({ code: 'custom', path: ['event'], message: 'fact/state entry requires event payload' })
+  }
+  if (entry.outcome_summary === 'no_match') {
+    if (entry.evaluation_status !== 'complete') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['evaluation_status'],
+        message: 'no_match cannot be reported unless evaluation_status is complete',
+      })
+    }
+    if (entry.outcomes.some(o => o.result === 'matched' || o.result === 'partial')) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['outcomes'],
+        message: 'no_match cannot contain matched or partial listener outcomes',
+      })
+    }
+  }
+  if (entry.evaluation_status === 'not_evaluated' &&
+      (entry.outcome_summary === 'no_match' || entry.outcome_summary === 'matched')) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['outcome_summary'],
+      message: 'not_evaluated event must not claim matched or no_match',
+    })
+  }
+})
+export type EventerHistoryEntry = z.infer<typeof eventerHistoryEntrySchema>
+
+export const eventerRetentionSchema = z.object({
+  oldest_cursor: shortLabel.nullable(),
+  oldest_sequence: nonNegInt.nullable(),
+  newest_cursor: shortLabel.nullable(),
+  newest_sequence: nonNegInt.nullable(),
+  max_events: posInt,
+  max_age_ms: posInt.nullable(),
+}).strict()
+export type EventerRetention = z.infer<typeof eventerRetentionSchema>
+
+export const eventerCoverageSummarySchema = z.object({
+  status: z.enum(['complete', 'partial', 'unknown', 'coverage_gap']),
+  lag_ms: nonNegInt.nullable(),
+  gaps: z.array(eventerCoverageGapSchema),
+  sources: z.array(eventerSourceHealthSchema),
+}).strict()
+export type EventerCoverageSummary = z.infer<typeof eventerCoverageSummarySchema>
+
+export const eventerSnapshotSchema = z.object({
+  schema: z.literal(EVENTER_CONTRACT_SCHEMA),
+  server_time: isoDateTime,
+  snapshot_watermark: z.object({
+    cursor: shortLabel,
+    sequence: nonNegInt,
+    captured_at: isoDateTime,
+  }).strict(),
+  retention: eventerRetentionSchema,
+  coverage: eventerCoverageSummarySchema,
+  listeners: z.array(eventerListenerSchema),
+  cards: z.array(eventerCardWaitSchema),
+  targets: z.array(eventerRecipientTargetSchema),
+  current_states: z.array(eventerStateObservationSchema),
+  recent_history: z.array(eventerHistoryEntrySchema),
+  deliveries: z.array(eventerDeliverySchema),
+}).strict()
+export type EventerSnapshot = z.infer<typeof eventerSnapshotSchema>
+
+export const eventerChangeSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('event_evaluated'), entry: eventerHistoryEntrySchema }).strict(),
+  z.object({ kind: z.literal('state_updated'), state: eventerStateObservationSchema }).strict(),
+  z.object({ kind: z.literal('listener_changed'), listener: eventerListenerSchema }).strict(),
+  z.object({ kind: z.literal('card_wait_changed'), card: eventerCardWaitSchema }).strict(),
+  z.object({ kind: z.literal('delivery_updated'), delivery: eventerDeliverySchema }).strict(),
+  z.object({ kind: z.literal('source_health_changed'), source: eventerSourceHealthSchema }).strict(),
+  z.object({ kind: z.literal('coverage_gap_recorded'), gap: eventerCoverageGapSchema }).strict(),
+])
+export type EventerChange = z.infer<typeof eventerChangeSchema>
+
+export const eventerDeltaSchema = z.object({
+  schema: z.literal(EVENTER_CONTRACT_SCHEMA),
+  server_time: isoDateTime,
+  previous_cursor: shortLabel,
+  cursor: shortLabel,
+  sequence: nonNegInt,
+  replay_side_effects: z.literal(false),
+  changes: z.array(eventerChangeSchema),
+}).strict()
+export type EventerDelta = z.infer<typeof eventerDeltaSchema>
+
+export const eventerHistoryResumeSchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('ok'),
+    schema: z.literal(EVENTER_CONTRACT_SCHEMA),
+    server_time: isoDateTime,
+    cursor: shortLabel,
+    next_cursor: shortLabel.nullable(),
+    has_more: z.boolean(),
+    retention: eventerRetentionSchema,
+    coverage: eventerCoverageSummarySchema,
+    entries: z.array(eventerHistoryEntrySchema),
+  }).strict(),
+  z.object({
+    status: z.literal('expired_cursor'),
+    schema: z.literal(EVENTER_CONTRACT_SCHEMA),
+    server_time: isoDateTime,
+    requested_cursor: shortLabel,
+    retention: eventerRetentionSchema,
+    rebuild_required: z.literal(true),
+    reason: bodyText,
+  }).strict(),
+  z.object({
+    status: z.literal('history_gap'),
+    schema: z.literal(EVENTER_CONTRACT_SCHEMA),
+    server_time: isoDateTime,
+    requested_cursor: shortLabel,
+    gap: eventerCoverageGapSchema,
+    retention: eventerRetentionSchema,
+    rebuild_required: z.boolean(),
+    entries: z.array(eventerHistoryEntrySchema),
+  }).strict(),
+  z.object({
+    status: z.literal('unknown'),
+    schema: z.literal(EVENTER_CONTRACT_SCHEMA),
+    server_time: isoDateTime,
+    reason: bodyText,
+  }).strict(),
+])
+export type EventerHistoryResume = z.infer<typeof eventerHistoryResumeSchema>
+
+export const eventerReplayFixtureBundleSchema = z.object({
+  schema: z.literal(EVENTER_CONTRACT_SCHEMA),
+  description: bodyText,
+  snapshot: eventerSnapshotSchema,
+  deltas: z.array(eventerDeltaSchema),
+  resume_examples: z.array(eventerHistoryResumeSchema),
+}).strict()
+export type EventerReplayFixtureBundle = z.infer<typeof eventerReplayFixtureBundleSchema>
+
+/**
+ * Reconciles per-source journal accounting totals (`forwarded + not_selected + restricted`)
+ * against the expected journal event total without reading restricted payloads.
+ * Reports an explicit coverage gap when any source lacks accounting or events are missing.
+ */
+export function reconcileJournalAccounting(
+  sources: readonly EventerSourceHealth[],
+  expectedJournalTotal: number,
+  nowIso: string,
+): {
+  status: 'complete' | 'coverage_gap'
+  accountedTotal: number
+  forwardedTotal: number
+  notSelectedTotal: number
+  restrictedTotal: number
+  gaps: EventerCoverageGap[]
+} {
+  let forwardedTotal = 0
+  let notSelectedTotal = 0
+  let restrictedTotal = 0
+  const gaps: EventerCoverageGap[] = []
+
+  for (const source of sources) {
+    const acc = source.journal_accounting
+    if (!acc) {
+      if (source.health !== 'unconnected') {
+        gaps.push({
+          gap_id: `gap:missing-accounting:${source.source_id}`,
+          source_id: source.source_id,
+          reason: source.health === 'stale' ? 'source_stale' : 'source_unavailable',
+          expected_count: null,
+          accounted_count: null,
+          missing_count: null,
+          from_cursor: null,
+          to_cursor: null,
+          detected_at: nowIso,
+          detail: `Source ${source.source_id} has no journal accounting checkpoint`,
+        })
+      }
+      continue
+    }
+    forwardedTotal += acc.forwarded
+    notSelectedTotal += acc.not_selected
+    restrictedTotal += acc.restricted
+  }
+
+  const accountedTotal = forwardedTotal + notSelectedTotal + restrictedTotal
+  if (accountedTotal !== expectedJournalTotal) {
+    const delta = expectedJournalTotal - accountedTotal
+    gaps.push({
+      gap_id: `gap:journal-mismatch:${accountedTotal}:${expectedJournalTotal}`,
+      source_id: null,
+      reason: 'dropped_events',
+      expected_count: expectedJournalTotal,
+      accounted_count: accountedTotal,
+      missing_count: Math.max(0, delta),
+      from_cursor: null,
+      to_cursor: null,
+      detected_at: nowIso,
+      detail: delta > 0
+        ? `Accounted ${accountedTotal} of ${expectedJournalTotal} journal events (${delta} missing)`
+        : `Accounted ${accountedTotal} events against ${expectedJournalTotal} journal rows`,
+    })
+  }
+
+  return {
+    status: gaps.length === 0 ? 'complete' : 'coverage_gap',
+    accountedTotal,
+    forwardedTotal,
+    notSelectedTotal,
+    restrictedTotal,
+    gaps,
+  }
+}
