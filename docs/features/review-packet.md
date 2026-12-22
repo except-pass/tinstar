@@ -12,6 +12,39 @@ The `build` identifies any deliverable. Its `kind` says what it is, for example 
 Build, evidence, clip and poster URLs allow up to 2,048 characters and must be
 credential-free HTTP(S) URLs or same-origin relative paths.
 
+## Inspect the Jira review queue
+
+With [Jira work configured](jira-work.md#private-server-configuration), run
+this once from the repository root to inspect cards in **Ready for Review**.
+
+```sh
+npm run --silent inspector:report -- --out-dir ./review-snapshot
+```
+
+The command prints a JSON summary. With `--out-dir` it also writes `report.md`,
+`report.json` and `packets/<card-key>.json` for each successfully read card.
+Use `--config-home DIR` to select another configuration and `--concurrency 1`
+to read one card at a time (default and maximum 4).
+
+Check `coverage.complete` and `coverage.reason` before relying on the totals.
+Interrupted paging and failed reads can leave a partial snapshot. Failed reads
+appear in the report without packets. The four evidence counts overlap.
+For example, a card with readable proof for one criterion and stale proof for
+another counts toward both `found` and `stale`. Finding evidence does not
+establish that a check passed.
+
+Inspector matches Jira comments and attachments to the
+[handoff plan](workflow.md#one-call-approved-implementation-handoffs).
+Include the exact criterion ID and build in proof. For example, an independent
+reviewer can write `[independent check] AC-01 PASS build: rev-2 env: staging role: editor`
+with the observed result. The label identifies the check in the comment.
+Worker reports remain separate. The report reads text attachments up to
+64 KiB and uses metadata for larger or binary files. See
+[attachment downloads](jira-work.md#read-jira-attachments) to inspect those files.
+
+Packets without a handoff plan are marked `inferred`. Cards sharing a GitHub
+pull request link to one another and retain separate findings.
+
 ## Field guide
 
 | Piece | Schema / Export | Key fields |

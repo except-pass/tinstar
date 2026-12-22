@@ -813,6 +813,21 @@ downloaded or independently verified: the response states this limitation. Do
 not label temporary/unsaved media durable; replace it with a durable reference
 before submission.
 
+To agree on proof before work starts, include an optional `verification_plan`
+alongside `acceptance_criteria`. Approve it with the scope in the same handoff.
+This requires no separate owner approval and leaves final review open.
+Use the [worked handoff](../../src/server/reconciliation/__tests__/verificationPlan.test.ts)
+and [input schema](../../src/shared/workflow.ts) to specify what the worker
+must demonstrate, where to post proof, who checks it independently, what only
+the owner can judge and which release checks remain. A card can combine methods.
+
+Keep each criterion's unique ID across revisions. Changing a criterion makes
+its earlier evidence stale. Changing shared setup affects every criterion.
+Contract readback includes the plan when present and, for revisions with a
+plan, the changed IDs and change times. Older handoffs need no migration.
+See [review packets](review-packet.md#inspect-the-jira-review-queue) for how
+Inspector matches proof to criteria.
+
 A new handoff ticket starts in Backlog. The handoff verifies the contract
 before requesting its default transition to Queued. Existing cards retain Owner,
 Status, worker links, asks, waits and checkpoints by default. Handoff edits check

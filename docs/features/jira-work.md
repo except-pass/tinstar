@@ -127,6 +127,15 @@ Check Jira and retry with the same caller, operation ID and inputs. Tin Star
 checks for the dispatched upload without sending the file again and can
 finish posting the comment. A new operation ID can create a second copy.
 
+### Read Jira attachments
+
+Use `GET /api/reconciliation/attachments` with the canonical Jira `card_id`
+query parameter and either the server bearer token or an authorized owner
+session. The response lists attachment metadata. Add the numeric
+`attachment_id` to download a file belonging to that card. An optional positive
+integer `max_bytes` can lower the server limit. Oversized downloads return
+HTTP 413 without a partial file.
+
 ### Start work in Jira
 
 Use `start_work` on a card of a configured work issue type. Supply the
