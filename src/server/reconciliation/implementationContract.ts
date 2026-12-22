@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { CardLeaseError, withSourceOperation } from './cardLeases'
 import { cardSourceUrl } from '../../shared/workIdentity'
-import type { SubmitHandoffInput } from '../../shared/workflow'
+import { verificationPlanSchema, type SubmitHandoffInput, type VerificationPlan, type VerificationPlanCriterion } from '../../shared/workflow'
 import { heading, paragraph, WorkflowContent, NotionWriteError, type WorkflowCreateBlock, createBlockText } from './workflowContent'
 import { JiraAttachmentPreflightError, JiraWriteError } from './jira'
 import type { HandoffReceiptState } from './workflowReceipts'
@@ -10,6 +10,7 @@ export const digest = (value: string) => createHash('sha256').update(value, 'utf
 export const canonical = (value: unknown): string => JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
   ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item)
 const manifestPrefix = 'Tin Star implementation contract: '
+const verificationPlanPrefix = 'Tin Star verification plan: '
 const chunkPrefix = (version: string) => `Tin Star contract chunk: ${version} `
 const completeText = (manifest: ContractManifest) => `Tin Star contract complete: ${canonical(Object.fromEntries(
   ['schema', 'version', 'submission_id', 'revision_id', 'actor', 'external_ref', 'input_hash', 'hash', 'length', 'bytes', 'chunks', 'spec_offset', 'spec_length', 'previous_hash']
@@ -22,12 +23,95 @@ export interface ContractManifest {
 export class ContractError extends Error {
   constructor(readonly code: string, message: string) { super(message) }
 }
+
+/** Render a versioned prepro verification plan inside the contract text while
+ * keeping an exact canonical marker line for lossless machine readback. */
+export function renderVerificationPlan(plan: VerificationPlan): string {
+  const lines = [
+    '# Verification plan',
+    `Schema: ${plan.schema}`,
+    ...(plan.shared_setup ? [`Shared setup: ${plan.shared_setup}`] : []),
+  ]
+  for (const c of plan.criteria) {
+    lines.push(
+      '',
+      `## ${c.criterion_id}`,
+      `- Outcome: Given ${c.outcome.given}, when ${c.outcome.when}, expect ${c.outcome.expect}. Fails if: ${c.outcome.fails_if}`,
+      `- Method: ${c.method}`,
+      `- Setup: environment=${c.setup.environment}; role=${c.setup.role}; data=${c.setup.data}; build=${c.setup.build ?? 'unfixed'}; equipment=${c.setup.equipment}`,
+      `- Steps:\n${c.setup.steps.map((step, i) => `  ${i + 1}. ${step}`).join('\n')}`,
+      `- Proof: ${c.proof_required}${c.proof_location ? ` (where: ${c.proof_location})` : ''}`,
+      `- Reviewer: ${c.reviewer}`,
+      `- Owner reserved: ${c.owner_reserved ?? 'None'}`,
+      `- Release checks: ${c.release_checks.length ? c.release_checks.join('; ') : 'None'}`,
+    )
+  }
+  if (plan.release_boundary) {
+    lines.push('', `Release boundary: ${plan.release_boundary}`)
+  }
+  lines.push('', `${verificationPlanPrefix}${canonical(plan)}`)
+  return `${lines.join('\n')}\n`
+}
+
+/** Extract the structured verification plan from an assembled contract text, or null for legacy contracts without a plan. */
+export function extractVerificationPlan(contractText: string): VerificationPlan | null {
+  const lines = contractText.split('\n')
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index]!
+    if (!line.startsWith(verificationPlanPrefix)) continue
+    try {
+      const parsed = verificationPlanSchema.safeParse(JSON.parse(line.slice(verificationPlanPrefix.length)))
+      if (parsed.success) return parsed.data
+    } catch { /* ignore malformed trailing marker and continue searching earlier lines */ }
+  }
+  return null
+}
+
+function normalizeCriterionForDiff(criterion: VerificationPlanCriterion) {
+  return {
+    criterion_id: criterion.criterion_id,
+    outcome: criterion.outcome,
+    method: criterion.method,
+    setup: criterion.setup,
+    proof_required: criterion.proof_required,
+    proof_location: criterion.proof_location ?? null,
+    reviewer: criterion.reviewer,
+    owner_reserved: criterion.owner_reserved ?? null,
+    release_checks: criterion.release_checks,
+  }
+}
+
+/**
+ * Identify criteria whose evidence must be marked stale after a contract revision.
+ * Criteria with identical definitions keep their existing evidence when the build matches.
+ */
+export function changedCriteriaBetweenPlans(
+  previous: VerificationPlan | null | undefined,
+  current: VerificationPlan | null | undefined,
+): Set<string> {
+  if (!current) return new Set()
+  if (!previous) return new Set(current.criteria.map(criterion => criterion.criterion_id))
+  const priorById = new Map(previous.criteria.map(criterion => [criterion.criterion_id, criterion]))
+  const sharedSetupChanged = (previous.shared_setup ?? null) !== (current.shared_setup ?? null)
+  const changed = new Set<string>()
+  for (const criterion of current.criteria) {
+    const prior = priorById.get(criterion.criterion_id)
+    if (!prior || sharedSetupChanged || canonical(normalizeCriterionForDiff(prior)) !== canonical(normalizeCriterionForDiff(criterion))) {
+      changed.add(criterion.criterion_id)
+    }
+  }
+  return changed
+}
+
 export function implementationContract(input: SubmitHandoffInput, actor: string, jira = false) {
   const revision = input.revision_id ?? 'initial'
   const prefix = `# Objective\n${input.objective}\n\n# Approved specification\n`
   const list = (items: string[]) => items.map((item, index) => `${index + 1}. ${item}`).join('\n')
   const classification = jira ? `\n# Handoff classification\n${JSON.stringify({ area: input.area, initiative: input.initiative, epic: input.epic, priority: input.priority }, null, 2)}\n` : ''
-  const text = prefix + input.spec_markdown + `\n\n# Acceptance criteria\n${list(input.acceptance_criteria)}\n\n# Approved decisions\n${list(input.decisions)}\n\n# Forbidden approaches\n${list(input.forbidden_approaches)}\n\n# Durable references\n${input.references.map(ref => `${ref.description}: ${ref.url}`).join('\n')}\n` +
+  const plan = input.verification_plan ? verificationPlanSchema.parse(input.verification_plan) : undefined
+  const planSection = plan ? `\n${renderVerificationPlan(plan)}` : ''
+  const text = prefix + input.spec_markdown + `\n\n# Acceptance criteria\n${list(input.acceptance_criteria)}\n` + planSection +
+    `\n# Approved decisions\n${list(input.decisions)}\n\n# Forbidden approaches\n${list(input.forbidden_approaches)}\n\n# Durable references\n${input.references.map(ref => `${ref.description}: ${ref.url}`).join('\n')}\n` +
     classification + (input.source_conversation ? `\nSource conversation: ${input.source_conversation}\n` : '') +
     (input.parent_card_id ? `\nParent card: ${cardSourceUrl(input.parent_card_id)}\n` : '') +
     (input.ui_prototype ? `\nApproved prototype: ${input.ui_prototype}\nBinding UI acceptance: the approved prototype is the implementation contract. A real screenshot of the first implemented pass must be compared with this prototype before claiming done.\n` : '')
@@ -42,7 +126,7 @@ export function implementationContract(input: SubmitHandoffInput, actor: string,
   const manifest: ContractManifest = { schema: 'tinstar.implementation-contract.v1', version: digest(canonical([actor, input.submission_id, revision])),
     submission_id: input.submission_id, revision_id: revision, actor, external_ref: 'external_ref' in input.target ? input.target.external_ref : null, input_hash: digest(canonical(input)), hash: digest(text), length: text.length,
     bytes: Buffer.byteLength(text, 'utf8'), chunks: chunks.length, spec_offset: prefix.length, spec_length: input.spec_markdown.length, previous_hash: input.expected_contract_hash ?? null }
-  return { manifest, text, chunks, brief: input.objective }
+  return { manifest, text, chunks, brief: input.objective, plan }
 }
 type Section = Awaited<ReturnType<WorkflowContent['sections']>>[number]
 export class ImplementationContracts {
@@ -83,10 +167,25 @@ export class ImplementationContracts {
       return { outcome: 'partially-saved', code: 'contract-incomplete', complete_response: false, verified: false, manifest,
         reason: 'Contract completion metadata is missing, changed or duplicated; inspect this exact version' }
     const { chunks } = this.verify(inventory.sections, manifest)
+    const fullText = chunks.map(chunk => chunk.text).join('')
+    const verificationPlan = extractVerificationPlan(fullText)
+    const previousManifest = manifest.previous_hash
+      ? inventory.versions.find(row => row.hash === manifest.previous_hash)
+      : undefined
+    let previousPlan: VerificationPlan | null = null
+    if (previousManifest && inventory.sections.filter(block => block.text === completeText(previousManifest)).length === 1) {
+      try {
+        previousPlan = extractVerificationPlan(this.verify(inventory.sections, previousManifest).text)
+      } catch { /* retain verificationPlan without diff if prior chunks are unavailable */ }
+    }
+    const changedCriterionIds = verificationPlan && previousManifest
+      ? [...changedCriteriaBetweenPlans(previousPlan, verificationPlan)]
+      : []
     const page = chunks.slice(options.offset, options.offset + options.limit)
     return { outcome: 'available', manifest, verified: true, encoding: 'UTF-8', normalization: 'none',
       chunks: page, next_offset: options.offset + page.length < chunks.length ? options.offset + page.length : null,
       complete_response: options.offset === 0 && page.length === chunks.length,
+      ...(verificationPlan ? { verification_plan: verificationPlan, ...(previousManifest ? { changed_criterion_ids: changedCriterionIds } : {}) } : {}),
       versions: inventory.versions.map(row => ({ version: row.version, revision_id: row.revision_id, hash: row.hash, block_id: row.block_id })) }
   }
   async write(id: string, contract: ReturnType<typeof implementationContract>, state: HandoffReceiptState, save: () => Promise<void>) {

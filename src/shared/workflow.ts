@@ -98,6 +98,58 @@ export type CreateWorkInput = z.infer<typeof createWorkSchema>
 const jiraCreationTargetMessage = 'Jira is the only creation target. Use provider "jira".'
 export const jiraCreationProvider = z.literal('jira', { errorMap: () => ({ message: jiraCreationTargetMessage }) })
 const reference = z.string().url().max(2048).refine(value => /^https?:/.test(value), 'Use a durable HTTP reference')
+export const verificationMethods = [
+  'automated_check',
+  'independent_test',
+  'visual_comparison',
+  'human_experience',
+  'explicit_authorization',
+] as const
+export const verificationCriterionOutcomeSchema = z.object({
+  given: prose.describe('Starting state before the check runs.'),
+  when: prose.describe('Action or trigger exercised by the check.'),
+  expect: prose.describe('Observable result or threshold that proves success.'),
+  fails_if: prose.describe('Explicit counterexample or failure condition.'),
+}).strict()
+export const verificationCriterionSetupSchema = z.object({
+  environment: prose.describe('Target environment where the check runs (e.g. isolated-ci, staging-web, lab-rig).'),
+  role: label.describe('Actor or permission role used during the check.'),
+  data: prose.describe('Fixture, account or sample dataset used.'),
+  build: z.string().trim().min(1).max(256).nullable().optional().default(null).describe('Build ID, commit SHA or deliverable under test, if fixed up front.'),
+  equipment: prose.describe('Browser, device, runner or hardware rig required.'),
+  steps: z.array(prose).min(1).max(100).describe('Ordered steps to reproduce the check.'),
+}).strict()
+export const verificationPlanCriterionSchema = z.object({
+  criterion_id: z.string().trim().min(1).max(256).describe('Stable criterion ID (e.g. AC-01) preserved across revisions.'),
+  outcome: verificationCriterionOutcomeSchema,
+  method: z.string().trim().min(1).max(256).describe('Verification method: automated_check, independent_test, visual_comparison, human_experience, explicit_authorization (combined as needed).'),
+  setup: verificationCriterionSetupSchema,
+  proof_required: prose.describe('What the worker must provide and what it must show, plus any approved reference for comparisons.'),
+  proof_location: prose.optional().describe('Where the worker must attach or link the proof (e.g. Jira comment, Jira attachment, CI artifact URL).'),
+  reviewer: label.describe('Who independently checks this criterion and how.'),
+  owner_reserved: prose.nullable().default(null).describe('Judgment, authority or exception reserved solely for the owner, or null.'),
+  release_checks: z.array(prose).max(100).default([]).describe('Post-acceptance release checks (where, by whom, with what proof), or empty array for none.'),
+}).strict()
+export const verificationPlanSchema = z.object({
+  schema: z.literal('tinstar.verification-plan.v1').default('tinstar.verification-plan.v1'),
+  shared_setup: prose.optional().describe('Shared setup, build identity and boundaries applying across criteria.'),
+  criteria: z.array(verificationPlanCriterionSchema).min(1).max(200),
+  release_boundary: prose.optional().describe('Separate deployment/production release boundary; plan approval never pre-authorizes final acceptance.'),
+}).strict().superRefine((plan, ctx) => {
+  const seen = new Set<string>()
+  for (const [index, criterion] of plan.criteria.entries()) {
+    if (seen.has(criterion.criterion_id)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['criteria', index, 'criterion_id'],
+        message: `Duplicate criterion_id in verification_plan: ${criterion.criterion_id}`,
+      })
+    }
+    seen.add(criterion.criterion_id)
+  }
+})
+export type VerificationPlanCriterion = z.infer<typeof verificationPlanCriterionSchema>
+export type VerificationPlan = z.infer<typeof verificationPlanSchema>
 export const submitHandoffSchema = z.object({
   lease_token: leaseTokenSchema,
   submission_id: identity.refine(value => value.length <= 128, 'Maximum 128 characters'),
@@ -110,6 +162,7 @@ export const submitHandoffSchema = z.object({
   priority: label.optional(), parent_card_id: cardIdSchema.optional(),
   objective: z.string().min(1).max(12000), spec_markdown: z.string().min(1).max(1000000),
   acceptance_criteria: z.array(z.string().min(1).max(100000)).min(1).max(200),
+  verification_plan: verificationPlanSchema.optional(),
   decisions: z.array(z.string().min(1).max(100000)).max(200),
   forbidden_approaches: z.array(z.string().min(1).max(100000)).max(200),
   references: z.array(z.object({ url: reference, description: label, durable: z.literal(true) }).strict()).max(100),
@@ -136,7 +189,7 @@ export const workflowRules = {
   ],
   operations: {
     read: ['search_work: current assigned cards, independent of UI filters; history is explicit', 'get_work: exact card, properties/worker evidence and optional bounded body/comments', 'get_work_views: shared Needs Will/PR evidence and advisory execution warnings; no window required'],
-    write: ['submit_handoff: stable submission_id, exact existing card_id or external_ref to create a Jira TSW ticket, declared title/area/owner, objective, entire spec_markdown, explicit acceptance_criteria/decisions/forbidden_approaches/references. Revisions require revision_id and expected_contract_hash. Exact full contract is paginated by get_work implementation_contract; read every chunk and verify hash. Same-ID retries reconcile durable receipts; uncertain appends are never replayed. Separate record/assignment/delivery/execution outcomes; inbox delivery is not worker acceptance.', 'create_work: Jira TSW ticket with operation_id and name; optional owner, description and issue_type', 'start_work: card_id, operation_id, worker (firstmate exact home/task/spawn generation, or external system/run_id/reference/card_id/observed_at/state/evidence)', 'update_work: card_id, operation_id, kind (not_for_me,submit_for_review,accept_review,request_review_changes,close_worker,release_wait,edit,assign,checkpoint,wait,request_decision,withdraw_decision,supersede_decision,answer_decision,complete,park); use tool schema for coupled fields'],
+    write: ['submit_handoff: stable submission_id, exact existing card_id or external_ref to create a Jira TSW ticket, declared title/area/owner, objective, entire spec_markdown, explicit acceptance_criteria/decisions/forbidden_approaches/references, and optional verification_plan (tinstar.verification-plan.v1 with stable criterion_id, outcome {given,when,expect,fails_if}, method, setup {environment,role,data,build?,equipment,steps}, proof_required/proof_location, reviewer, owner_reserved, release_checks). Plan approval rides with scope approval and never pre-authorizes final review; revisions require revision_id and expected_contract_hash and invalidate evidence for changed criteria. Exact full contract is paginated by get_work implementation_contract; read every chunk and verify hash. Same-ID retries reconcile durable receipts; uncertain appends are never replayed. Separate record/assignment/delivery/execution outcomes; inbox delivery is not worker acceptance.', 'create_work: Jira TSW ticket with operation_id and name; optional owner, description and issue_type', 'start_work: card_id, operation_id, worker (firstmate exact home/task/spawn generation, or external system/run_id/reference/card_id/observed_at/state/evidence)', 'update_work: card_id, operation_id, kind (not_for_me,submit_for_review,accept_review,request_review_changes,close_worker,release_wait,edit,assign,checkpoint,wait,request_decision,withdraw_decision,supersede_decision,answer_decision,complete,park); use tool schema for coupled fields'],
     reviews: 'submit_for_review binds canonical card/deliverable/SHA, explicit PR heads, guarded deployment and smoke receipt, live URL, acceptance scope and UI screenshots (or non-UI proof). accept_review/request_review_changes record explicit owner feedback. Full-scope acceptance checks current waits/children before Done; unfinished work returns to Firstmate Queued. Durable same-identity recovery preserves existing feedback. Never infer owner acceptance from CI or deployment.',
     returns: 'not_for_me requires a held lease and a one-line reason. It records the owner return, clears Will action, replaces the owner wait with the declared mate blocker, queues an existing Firstmate bridge notice, then releases the lease. Unknown mate or unconfirmed note/notice retains the lease. Read get_work after a lost final response.',
     decisions: 'request_decision records request_id, question, requested_from and action; optional options [{id,label}] publishes up to five choices. Optional proposal captures tinstar.decision-proposal.v1 advisory data (proposal_id, exact queue request_key, optional card_id, question, rationale, recommended_action_id, actions [{id,label,instruction,merge?}], HTTPS references, source {kind:firstmate-request,id,revision}, published_at, supersedes) at publication time; bind First Mate work/hold proposals with source_request. A selection uses the existing Ask receipt path and never closes a card. answer_decision option_id must name an existing published choice; answer preserves verbatim owner wording and can qualify that choice. answer_decision requires that request_id, answer and next {owner,status}; In Progress also requires worker, Waiting For requires the full wait (type, id, dependency, unblock, follow-up, future Next check-in), Done/Archived requires disposition/evidence. legacy_action and resolve_wait clear only explicitly identified legacy asks/waits. A resolved wait leaves Waiting For in place while another wait remains.',
