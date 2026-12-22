@@ -102,7 +102,7 @@ export interface ProducerChapterDirection extends Partial<CardContext> {
 
 export interface ProducerDirections extends CardContext {
   card_key: string
-  /** Target duration in seconds (aims at 15-45s, shorter allowed, capped at <= 60s). */
+  /** Aim for 15–45s or shorter. A positive source range overrides this target. Each chapter is capped at 60s. */
   target_duration_s?: number
   chapters: ProducerChapterDirection[]
 }

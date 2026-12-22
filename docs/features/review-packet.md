@@ -152,6 +152,25 @@ Markdown and companion JSON written by `--out`. Use `--resume` with a separate
 | **Approval record** | `approvalRecordSchema` (`approval_records[]`) | `operation_id`, `selection_id`, `approved_by`, `recommended_by` (distinct from `approved_by`), `approved_at`, `items[]` (`{ card_key, review_cycle_id, verb, destination, result, reason, receipt, read_back_at }`) with `result` in `accepted` \| `skipped` \| `failed` \| `uncertain` |
 | **Queue report** | `queueReportSchema` (`queue_reports[]`) | `snapshot_id`, `taken_at`, `coverage` (`{ complete, expected, read, reason }`), `counts` (`{ found, inaccessible, incomplete, stale, failed }`), `cards[]` (one summary line per card including failures) |
 
+### Playing TinSnips chapters
+
+The packet’s clip timeline spans all chapters, but its media and poster URLs
+belong to the primary card. For playback, pass the [producer’s](../../src/server/inspector/producer/index.ts)
+record to `toPlayerChapters` with a function that looks up each card’s current
+review cycle, build and evidence version. This lets the player explain which
+chapters are outdated while keeping other cards playable.
+
+Each chapter can combine [presentation formats](../../src/tinsnips/presentation.ts).
+The [player](../../src/tinsnips/player/index.ts) displays timed narration cues
+as text. It does not synthesize speech. Supply an `accessChecker` for playback
+and handle `onSourceJump` to open an authorized original at the supplied time.
+Access defaults to closed.
+
+For a private daily reel, pass the same records and per-card `expectedRevisions`
+to `assembleDailyReel`. Save the bookmark from `DailyReelPlayer`’s `onSaveBookmark`
+and pass it back as `initialBookmark` to resume the same reel. Assembling the
+reel sends no notifications and changes no cards.
+
 ## Pure helpers
 
 A packet stays readable when a finding references missing evidence or a caption
