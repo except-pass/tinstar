@@ -88,7 +88,8 @@ Share the token only with clients trusted to use the standard catalog.
 A configured mate label selects the mate policy so clients can attribute work
 and avoid accidental edits outside that policy. `X-Tinstar-Caller` carries a
 self-reported label that any holder of the shared token can choose. Tin Star
-uses the label for attribution and Owner matching.
+uses the label for attribution, Owner matching and
+[owner-only review acceptance](jira-work.md#owner-only-review-acceptance).
 
 The mate policy exposes four Tin Star work tools:
 

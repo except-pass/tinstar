@@ -140,7 +140,7 @@ const samplePlan: VerificationPlan = {
 function createSyntheticJiraFixture() {
   const [, pilotSite, pilotProjectId] = jiraCardPrefix.split(':')
   const config: JiraConfig = {
-    url: `https://${pilotSite}`,
+    url: `https://${pilotSite}` as JiraConfig['url'],
     projectId: pilotProjectId as JiraConfig['projectId'],
     email: 'fixture@example.com',
     token: 'fixture-token',
