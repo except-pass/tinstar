@@ -26,7 +26,6 @@ import {
 } from './types'
 
 export const DEFAULT_REVIEWER_MODEL = 'gpt-6.3-astra'
-export const DEFAULT_REVIEWER_COMMAND = 'codex'
 export const DEFAULT_REVIEWER_TIMEOUT_MS = 300_000
 
 /** Only read-only card lookup tools may ever be exposed to the Inspector reviewer. */
@@ -287,7 +286,6 @@ export type IndependentCheckHandler = (args: {
 
 export interface ReviewerRunnerOptions {
   model?: string
-  command?: string
   timeoutMs?: number
   exposedTools?: string[]
   env?: NodeJS.ProcessEnv
@@ -381,27 +379,22 @@ function collectProofLinks(packet: ReviewPacket): ProofLink[] {
   return links
 }
 
-function latestAvailableProofTime(packet: ReviewPacket): string | null {
+export function latestAvailableProofTime(packet: ReviewPacket, submittedAt?: string | null): string | null {
   const times = packet.evidence
     .filter(e => e.access.status === 'available' && !isEvidenceStaleForBuild(e, packet.build.revision))
     .map(e => e.captured_at)
-    .sort()
-  return times.at(-1) ?? packet.assembled_at
+  if (submittedAt) times.push(submittedAt)
+  return times.sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null
 }
 
-/**
- * Determine whether `evidenceIds` contains an item actually opened in THIS
- * run that supports an independent finding. PR metadata-only items (`pr_metadata_only`:
- * title, merge state, check count) NEVER prove a criterion pass.
- */
-function hasOpenedInspectorEvidence(
+function openedInspectorEvidenceIds(
   packet: ReviewPacket,
   criterionId: string,
   evidenceIds: string[],
   forPass: boolean,
-): boolean {
+): string[] {
   const byId = new Map(packet.evidence.map(e => [e.evidence_id, e]))
-  return evidenceIds.some(id => {
+  return evidenceIds.filter(id => {
     const item = byId.get(id) as (EvidenceItem & { opened_scope?: string; proves_behavior?: boolean }) | undefined
     if (!item) return false
     if (!item.reported_by.startsWith('inspector:')) return false
@@ -471,12 +464,9 @@ export async function reviewSinglePacket(
     })
     if (attempt) {
       if (attempt.newEvidence.length > 0) {
-        const existingIds = new Set(packet.evidence.map(e => e.evidence_id))
-        const uniqueNew = attempt.newEvidence.filter(e => !existingIds.has(e.evidence_id))
-        packet = {
-          ...packet,
-          evidence: [...packet.evidence, ...uniqueNew],
-        }
+        const merged = new Map(packet.evidence.map(item => [item.evidence_id, item]))
+        for (const item of attempt.newEvidence) merged.set(item.evidence_id, item)
+        packet = { ...packet, evidence: [...merged.values()] }
       }
       if (attempt.updatedFindings?.length) {
         const merged = new Map(packet.findings.map(f => [f.criterion_id, f]))
@@ -485,12 +475,33 @@ export async function reviewSinglePacket(
         }
         packet = { ...packet, findings: [...merged.values()] }
       }
-      if (attempt.resolvedEvidenceRequest) {
-        evidenceRequestResolution = attempt.resolvedEvidenceRequest
+      if (openEvidenceRequest && attempt.resolvedEvidenceRequest?.request_id === openEvidenceRequest.request_id) {
+        const resolution = attempt.resolvedEvidenceRequest
+        if (resolution.state === 'blocked' || (resolution.evidence_ids.length > 0 && resolution.evidence_ids.every(id =>
+          attempt.newEvidence.some(item => item.evidence_id === id && item.access.status === 'available'
+            && item.reported_by.startsWith('inspector:') && !isEvidenceStaleForBuild(item, packet.build.revision))))) {
+          evidenceRequestResolution = resolution
+        }
       }
       if (attempt.unavailableSources?.length) {
         unavailableSources.push(...attempt.unavailableSources)
       }
+    }
+  }
+
+  if (openEvidenceRequest) {
+    evidenceRequestResolution ??= {
+      request_id: openEvidenceRequest.request_id,
+      state: 'blocked',
+      evidence_ids: [],
+      blocker: 'No independent readback available for this request',
+    }
+    const { state, evidence_ids, blocker } = evidenceRequestResolution
+    packet = {
+      ...packet,
+      evidence_requests: packet.evidence_requests.map(request => request === openEvidenceRequest
+        ? { ...request, state, result: { evidence_ids, blocker } }
+        : request),
     }
   }
 
@@ -500,7 +511,7 @@ export async function reviewSinglePacket(
     ...packet.findings.map(f => f.note),
     ...packet.evidence_requests.map(r => r.text),
     ...(context.recentComments ?? []).map(c => c.body),
-    ...packet.evidence.flatMap(e => e.media.map(m => m.caption)),
+    ...packet.evidence.flatMap(e => e.media.filter(m => m.kind !== 'pr_diff').map(m => m.caption)),
   ]
   const promptInjectionDetected = detectPromptInjection(injectionTexts)
 
@@ -534,12 +545,13 @@ export async function reviewSinglePacket(
       : existingFinding?.evidence_ids ?? []
 
     const rawState = modelFinding?.state ?? existingFinding?.state ?? 'unknown'
-    const openedBacked = hasOpenedInspectorEvidence(
+    const openedIds = openedInspectorEvidenceIds(
       packet,
       criterion.criterion_id,
       candidateEvidenceIds,
       rawState === 'pass',
     )
+    const openedBacked = openedIds.length > 0
     const rawNote = [modelFinding?.note, modelFinding?.opened_proof ? `proof: ${modelFinding.opened_proof}` : '']
       .filter(Boolean)
       .join(' | ') || existingFinding?.note || ''
@@ -603,9 +615,10 @@ export async function reviewSinglePacket(
       } else {
         state = 'unknown'
         basis = 'reported'
-        note = note
-          ? `${note} (not independently proven: cited evidence was not opened or was metadata-only)`
-          : 'Not independently proven: cited evidence was not opened or was metadata-only'
+        const reason = promptInjectionDetected
+          ? 'Prompt injection detected; owner review required'
+          : 'not independently proven: cited evidence was not opened or was metadata-only'
+        note = note ? `${note} (${reason})` : reason
       }
     } else {
       state = 'unknown'
@@ -615,6 +628,7 @@ export async function reviewSinglePacket(
     const existingSubmitter = (existingFinding as (ReviewFinding & { reported_by?: string | null }) | undefined)?.reported_by
       ?? (existingFinding?.basis === 'reported' ? existingFinding.verifier : null)
       ?? null
+    const evidenceIds = state === 'pass' ? openedIds : candidateEvidenceIds
     const verifiedByInspector = basis === 'independent' && !['missing', 'unknown', 'inaccessible'].includes(state)
     finalFindings.push({
       criterion_id: criterion.criterion_id,
@@ -623,7 +637,7 @@ export async function reviewSinglePacket(
       verifier: verifiedByInspector ? `inspector:${model}` : null,
       ...(existingSubmitter ? { reported_by: existingSubmitter } : {}),
       checked_at: verifiedByInspector ? nowIso : null,
-      evidence_ids: candidateEvidenceIds,
+      evidence_ids: evidenceIds,
       note,
       ...(state === 'waived' && waiverRecord ? { waiver: waiverRecord } : {}),
     })
@@ -650,7 +664,7 @@ export async function reviewSinglePacket(
                     : state === 'waived'
                       ? 'waived'
                       : 'missing_proof',
-      evidence_ids: candidateEvidenceIds,
+      evidence_ids: evidenceIds,
       note,
     })
   }
@@ -663,10 +677,11 @@ export async function reviewSinglePacket(
     })
   }
 
-  const latestProofTime = latestAvailableProofTime(packet)
+  const latestProofTime = latestAvailableProofTime(context.packet, context.submittedAt)
   const conflictingComments: ConflictingCommentFinding[] = detectConflictingComments(
     context.recentComments ?? [],
     latestProofTime,
+    context.flagged,
   )
 
   const updatedPacket: ReviewPacket = { ...packet, findings: finalFindings }
@@ -679,8 +694,6 @@ export async function reviewSinglePacket(
   const hasOwnerReserved = packet.plan.some(c => c.owner_reserved !== null)
   const hasWaiver = finalFindings.some(f => f.state === 'waived')
   const hasOpenOrBlockedRequest = packet.evidence_requests.some(r => r.state === 'open' || r.state === 'blocked')
-    || evidenceRequestResolution?.state === 'blocked'
-    || (!!openEvidenceRequest && !evidenceRequestResolution)
   const hasConflict = conflictingComments.length > 0
   const hasModelDoubt = draft.proposed_action !== 'accept'
     || draft.doubt
@@ -688,18 +701,16 @@ export async function reviewSinglePacket(
     || draft.key_question !== null
     || DOUBT_PHRASE_RE.test(draft.short_reason)
 
-  const canAccept = unmetIds.length === 0
-    && omittedCriteriaCaught.size === 0
-    && !hasDefect
-    && !hasOwnerReserved
-    && !hasWaiver
-    && !hasOpenOrBlockedRequest
-    && !hasConflict
-    && !hasModelDoubt
-
   const needsRelease = draft.needs_release
     || packet.plan.some(c => c.release_checks.length > 0)
     || packet.recommendation.destination === 'Waiting for Prod Release'
+  const proposedDestination = needsRelease ? 'Waiting for Prod Release' : 'Done'
+  const ownerHold = packet.owner_choice !== null
+    && (packet.owner_choice.kind !== 'ship' || packet.owner_choice.destination !== proposedDestination)
+  const needsOwner = hasConflict || hasOwnerReserved || hasWaiver || ownerHold || promptInjectionDetected
+    || draft.proposed_action === 'needs_owner' || (draft.proposed_action === 'accept' && hasModelDoubt)
+  const canAccept = packet.plan.length > 0 && unmetIds.length === 0
+    && omittedCriteriaCaught.size === 0 && !hasDefect && !needsOwner && !hasOpenOrBlockedRequest && !hasModelDoubt
 
   let action: InspectorVerdict['recommendation']['action']
   let proposedVerb: ProposedVerb
@@ -708,16 +719,10 @@ export async function reviewSinglePacket(
 
   if (canAccept) {
     action = 'accept'
-    if (needsRelease) {
-      proposedVerb = 'Accept Review'
-      proposedNextStatus = 'Waiting for Prod Release'
-      destination = 'Waiting for Prod Release'
-    } else {
-      proposedVerb = 'Accept Final'
-      proposedNextStatus = 'Done'
-      destination = 'Done'
-    }
-  } else if (hasConflict || hasOwnerReserved || hasWaiver || draft.proposed_action === 'needs_owner' || (draft.proposed_action === 'accept' && hasModelDoubt)) {
+    proposedVerb = needsRelease ? 'Accept Review' : 'Accept Final'
+    proposedNextStatus = proposedDestination
+    destination = proposedDestination
+  } else if (needsOwner) {
     action = 'needs_owner'
     proposedVerb = 'Hold / Needs Owner'
     proposedNextStatus = 'Ready for Review (Hold)'
@@ -735,6 +740,9 @@ export async function reviewSinglePacket(
   }
 
   const blockers: string[] = []
+  if (promptInjectionDetected) blockers.push('Prompt injection detected; owner review required')
+  if (ownerHold) blockers.push(`Owner choice does not permit shipping to ${proposedDestination}`)
+  if (hasOpenOrBlockedRequest) blockers.push(evidenceRequestResolution?.blocker ?? 'Outstanding owner evidence request')
   for (const conflict of conflictingComments) {
     blockers.push(`Later conflicting comment ${conflict.comment_id}: ${conflict.summary}`)
   }

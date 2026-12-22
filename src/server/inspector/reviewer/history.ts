@@ -230,12 +230,18 @@ function normalizeCommentsChronological(comments: RawWorkComment[] | undefined):
 
 function previousReviewExitTime(changelog: RawStatusChange[] | undefined, beforeMs: number): number {
   if (!Array.isArray(changelog)) return -Infinity
+  let entryMs = -Infinity
+  for (const change of changelog) {
+    if (change.field !== 'status' || change.to !== 'Ready for Review' || change.from === change.to) continue
+    const ts = Date.parse(change.created_at)
+    if (ts < beforeMs) entryMs = Math.max(entryMs, ts)
+  }
   let exitMs = -Infinity
   for (const change of changelog) {
     if (change.field !== 'status') continue
     if (change.from === 'Ready for Review' && change.to !== 'Ready for Review') {
       const ts = Date.parse(change.created_at)
-      if (Number.isFinite(ts) && ts < beforeMs) exitMs = Math.max(exitMs, ts)
+      if (Number.isFinite(ts) && ts < entryMs) exitMs = Math.max(exitMs, ts)
     }
   }
   return exitMs
@@ -263,7 +269,7 @@ export function reconstructReviewEpisodes(
 ): ReviewEpisode[] {
   const cardKey = inferCardKey(record)
   const cardTitle = record.card.name?.trim() || cardKey
-  const sourceUrl = record.card.url ?? `card://${cardKey}`
+  const sourceUrl = record.card.url || null
   const productScope = inferProductScope(record)
   const isTeachingCase = options.teachingKeys?.has(cardKey) ?? false
   const syntheticCheck = isSyntheticOrFixture(record)
@@ -392,13 +398,13 @@ export function reconstructReviewEpisodes(
       .find(item => item.match)
     const subFields = submission ? fieldLines(submission.match?.[2]) : { reason: null, evidence: null }
 
-    const excluded = event.action === 'Routing Move' || event.ownerSource === 'unknown'
     const exclusionReason = event.action === 'Routing Move'
       ? `Routing move excluded from review decisions (${event.comment.id})`
       : event.ownerSource !== 'owner-chatgpt' && event.ownerSource !== 'owner-decision' && event.ownerSource !== 'owner-comment'
         ? `Non-owner action (${event.actor}) excluded from owner-receipt ground truth`
         : null
 
+    const excluded = exclusionReason !== null
     let reconstructable = !excluded
     let unreconstructableReason: string | null = exclusionReason
     if (reconstructable && record.more_comments && priorComments.length === 0) {
@@ -463,7 +469,8 @@ export function reconstructReviewEpisodes(
   // Inventory current open review cycle whenever requested (even if prior closed cycles exist).
   if (options.includeOpenEpisode) {
     const lastDecisionMs = decisionEvents.at(-1) ? Date.parse(decisionEvents.at(-1)!.comment.created_at) : -Infinity
-    const windowComments = comments.filter(c => Date.parse(c.created_at) > lastDecisionMs)
+    const windowStart = Math.max(lastDecisionMs, previousReviewExitTime(record.changelog, Infinity))
+    const windowComments = comments.filter(c => Date.parse(c.created_at) > windowStart)
     if (episodes.length === 0 || windowComments.length > 0 || record.card.status === 'Ready for Review') {
       const submission = [...windowComments]
         .reverse()

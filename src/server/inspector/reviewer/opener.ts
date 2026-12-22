@@ -1,7 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import type { EvidenceItem, ReviewPacket } from '../../../shared/reviewPacket'
-import { inferCardKey } from './history'
+import { evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
 import type { IndependentCheckHandler } from './runner'
 import type { RawWorkCardRecord, RawWorkComment, UnavailableSourceNotice } from './types'
 
@@ -9,20 +8,20 @@ const execFileAsync = promisify(execFile)
 
 const PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9]\d*)(?:[/?#][^\s)]*)?/g
 const CARD_KEY_RE = /\b([A-Z][A-Z0-9_]*-[1-9]\d*)\b/g
-const COMMENT_ID_RE = /\b([1-9]\d{4,7})\b/g
+const COMMENT_ID_RE = /\b(?:focusedCommentId|comment(?:Id)?)[\s:#=-]+([1-9]\d*)\b/gi
 
 const MAX_PRS_PER_CARD = 3
 const MAX_LINKED_CARDS = 3
 const MAX_COMMENTS_PER_LINKED_CARD = 6
 const MAX_BODY_CHARS = 3_000
 const MAX_CHECKS_CHARS = 2_500
-const MAX_DIFF_CHARS = 8_000
+const MAX_CAPTION_CHARS = 4_000
 const MAX_COMMENT_CHARS = 1_500
 
 function clip(text: string, maxChars: number): string {
   const clean = text.trim()
   if (clean.length <= maxChars) return clean
-  return `${clean.slice(0, maxChars)}\n...[truncated ${clean.length - maxChars} chars]`
+  return clean.slice(0, maxChars - 1) + '…'
 }
 
 function extractChangedFilesFromDiff(diffText: string): string[] {
@@ -57,7 +56,7 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
     throw viewRes.reason instanceof Error ? viewRes.reason : new Error(String(viewRes.reason))
   }
 
-  const diffText = diffRes.status === 'fulfilled' ? clip(diffRes.value.stdout, MAX_DIFF_CHARS) : null
+  const diffText = diffRes.status === 'fulfilled' ? clip(diffRes.value.stdout, MAX_CAPTION_CHARS) : null
   const changedFiles = diffRes.status === 'fulfilled' ? extractChangedFilesFromDiff(diffRes.value.stdout) : []
   const checksText = checksRes.status === 'fulfilled' ? clip(checksRes.value.stdout, MAX_CHECKS_CHARS) : null
 
@@ -69,7 +68,7 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
   }
 }
 
-function collectOrderedPullUrls(packet: ReviewPacket, recentComments: RawWorkComment[]): Array<{ repo: string; number: string; url: string; criterionIds: string[] }> {
+function collectOrderedPullUrls(packet: ReviewPacket, recentComments: RawWorkComment[], request?: string): Array<{ repo: string; number: string; url: string; criterionIds: string[] }> {
   const found: Array<{ repo: string; number: string; url: string; criterionIds: string[] }> = []
   const seen = new Set<string>()
   const addFromText = (text: string, criterionIds: string[]) => {
@@ -85,12 +84,16 @@ function collectOrderedPullUrls(packet: ReviewPacket, recentComments: RawWorkCom
         url: `https://github.com/${repo}/pull/${number}`,
         criterionIds,
       })
-      if (found.length >= MAX_PRS_PER_CARD) return
+      if (!request && found.length >= MAX_PRS_PER_CARD) return
     }
   }
 
   // Prefer evidence URLs first, then recent comments
   const allCriteria = packet.plan.map(c => c.criterion_id)
+  if (request) {
+    addFromText(request, allCriteria)
+    return found
+  }
   for (const item of packet.evidence) {
     if (item.source.url) addFromText(item.source.url, item.criterion_ids.length ? item.criterion_ids : allCriteria)
     if (found.length >= MAX_PRS_PER_CARD) return found
@@ -105,6 +108,7 @@ function collectOrderedPullUrls(packet: ReviewPacket, recentComments: RawWorkCom
 function collectLinkedCardKeys(
   packet: ReviewPacket,
   recentComments: RawWorkComment[],
+  request?: string,
 ): { keys: string[]; citedCommentIds: Set<string> } {
   const keys: string[] = []
   const seen = new Set<string>([packet.card_key])
@@ -115,14 +119,18 @@ function collectLinkedCardKeys(
       const key = match[1]!
       if (!seen.has(key)) {
         seen.add(key)
-        if (keys.length < MAX_LINKED_CARDS) keys.push(key)
+        if (request || keys.length < MAX_LINKED_CARDS) keys.push(key)
       }
     }
-    for (const match of text.matchAll(COMMENT_ID_RE)) {
+    for (const match of text.matchAll(request ? COMMENT_ID_RE : /\b([1-9]\d{4,7})\b/g)) {
       citedCommentIds.add(match[1]!)
     }
   }
 
+  if (request) {
+    scan(request.replace(PR_URL_RE, ''))
+    return { keys, citedCommentIds }
+  }
   for (const item of packet.evidence) {
     if (item.source.url) scan(item.source.url)
     for (const media of item.media) {
@@ -160,14 +168,14 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
   const jiraReader = deps.jiraReader
   const recentComments = deps.recentComments ?? []
 
-  return async ({ packet }) => {
+  return async ({ packet, openEvidenceRequest }) => {
     const newEvidence: EvidenceItem[] = []
     const unavailableSources: UnavailableSourceNotice[] = []
     const allCriteria = packet.plan.map(c => c.criterion_id)
 
     // 1. Open up to MAX_PRS_PER_CARD pull requests
-    const prs = collectOrderedPullUrls(packet, recentComments)
-    for (const pr of prs) {
+    const prs = collectOrderedPullUrls(packet, recentComments, openEvidenceRequest?.text)
+    for (const pr of prs.slice(0, MAX_PRS_PER_CARD)) {
       try {
         const readback = await pullReader(pr.repo, pr.number)
         const hasDiffAndChecks = Boolean(readback.diffText && readback.checksText)
@@ -189,8 +197,8 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           media.push({ kind: 'pr_diff', url: pr.url, caption: readback.diffText })
         }
 
-        newEvidence.push({
-          evidence_id: `opened-pr-${pr.number}`,
+        newEvidence.push(evidenceItemSchema.parse({
+          evidence_id: `opened-pr-${pr.repo}-${pr.number}`,
           criterion_ids: pr.criterionIds,
           source: {
             kind: 'pr_readback',
@@ -203,23 +211,23 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           build_revision: packet.build.revision,
           reported_by: 'inspector:gh-axi',
           access: { status: 'available', reason: null },
-          media,
+          media: media.map(item => ({ ...item, caption: clip(item.caption, MAX_CAPTION_CHARS) })),
           opened_scope: openedScope,
           changed_files: readback.changedFiles,
-        })
+        }))
       } catch (error) {
         unavailableSources.push({
           source: `github:${pr.repo}#${pr.number}`,
-          reason: error instanceof Error ? error.message : String(error),
+          reason: clip(error instanceof Error ? error.message : String(error), 1000),
           blocked_action: 'read-only PR inspection',
         })
       }
     }
 
     // 2. Open up to MAX_LINKED_CARDS Jira cards and cited comments
+    const { keys, citedCommentIds } = collectLinkedCardKeys(packet, recentComments, openEvidenceRequest?.text)
     if (jiraReader) {
-      const { keys, citedCommentIds } = collectLinkedCardKeys(packet, recentComments)
-      for (const linkedKey of keys) {
+      for (const linkedKey of keys.slice(0, MAX_LINKED_CARDS)) {
         try {
           const record = await jiraReader(linkedKey)
           if (!record || record.outcome === 'unavailable') {
@@ -232,11 +240,11 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           }
           const cardComments = record.comments ?? []
           const cited = cardComments.filter(c => citedCommentIds.has(c.id))
-          const recent = cardComments.slice(0, MAX_COMMENTS_PER_LINKED_CARD)
+          const recent = openEvidenceRequest && citedCommentIds.size ? [] : cardComments.slice(0, MAX_COMMENTS_PER_LINKED_CARD)
           const selected = [...new Map([...cited, ...recent].map(c => [c.id, c])).values()]
             .slice(0, MAX_COMMENTS_PER_LINKED_CARD)
 
-          const cardUrl = record.card.url ?? `card://${inferCardKey(record)}`
+          const cardUrl = record.card.url || null
           const media: EvidenceItem['media'] = [
             {
               kind: 'jira_card_summary',
@@ -253,7 +261,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             })),
           ]
 
-          newEvidence.push({
+          newEvidence.push(evidenceItemSchema.parse({
             evidence_id: `opened-card-${linkedKey}`,
             criterion_ids: allCriteria,
             source: {
@@ -267,20 +275,36 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             build_revision: packet.build.revision,
             reported_by: 'inspector:get_work',
             access: { status: 'available', reason: null },
-            media,
+            media: media.map(item => ({ ...item, caption: clip(item.caption, MAX_CAPTION_CHARS) })),
             opened_scope: 'jira_card_readback',
             opened_comment_ids: selected.map(c => c.id),
-          })
+          }))
         } catch (error) {
           unavailableSources.push({
             source: `card:${linkedKey}`,
-            reason: error instanceof Error ? error.message : String(error),
+            reason: clip(error instanceof Error ? error.message : String(error), 1000),
             blocked_action: 'read-only linked card inspection',
           })
         }
       }
     }
 
+    if (openEvidenceRequest) {
+      const answered = newEvidence.length > 0 && newEvidence.length === prs.length + keys.length
+        && newEvidence.every(item => item.opened_scope !== 'pr_metadata_only')
+        && [...citedCommentIds].every(id => newEvidence.some(item =>
+          Array.isArray(item.opened_comment_ids) && item.opened_comment_ids.includes(id)))
+      return {
+        newEvidence,
+        unavailableSources,
+        resolvedEvidenceRequest: {
+          request_id: openEvidenceRequest.request_id,
+          state: answered ? 'answered' : 'blocked',
+          evidence_ids: newEvidence.map(item => item.evidence_id),
+          blocker: answered ? null : unavailableSources[0]?.reason ?? 'Could not open all requested PR proof or linked card comments',
+        },
+      }
+    }
     if (newEvidence.length === 0 && unavailableSources.length === 0) return null
     return { newEvidence, unavailableSources }
   }

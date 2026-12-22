@@ -16,7 +16,6 @@ import {
 
 export const INSPECTOR_VERDICT_SCHEMA = 'tinstar.inspector-verdict.v1' as const
 export const INSPECTOR_PLAYBOOK_SCHEMA = 'tinstar.inspector-playbook.v1' as const
-export const INSPECTOR_SUBSCRIPTION_SCHEMA = 'tinstar.inspector-subscription.v1' as const
 
 export interface RawWorkComment {
   id: string
@@ -142,7 +141,7 @@ export interface ReviewEpisode {
   cardId: string
   cardKey: string
   cardTitle: string
-  sourceUrl: string
+  sourceUrl: string | null
   productScope: string
   relatedKeys: string[]
   episodeDate: string
@@ -296,6 +295,8 @@ export type InspectorVerdict = z.infer<typeof inspectorVerdictSchema>
 
 export interface ReviewerPacketContext {
   packet: ReviewPacket
+  flagged?: boolean
+  submittedAt?: string | null
   recentComments?: RawWorkComment[]
   playbookLessons?: PlaybookEntry[]
   relatedExamples?: Array<{
@@ -381,6 +382,7 @@ export interface QueueAuditCardLine {
   effort_saved_estimate: string
   awaiting_short: boolean
   exception_question: string | null
+  proposed_next_action: string | null
   conflicting_comments: ConflictingCommentFinding[]
   unavailable_sources: UnavailableSourceNotice[]
 }

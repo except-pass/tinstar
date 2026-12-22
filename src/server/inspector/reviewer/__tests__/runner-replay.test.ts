@@ -1,9 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import type { ReviewPacket } from '../../../../shared/reviewPacket'
-import { resolveMcpToolPath } from '../cli'
+import { evidenceItemSchema, type ReviewPacket } from '../../../../shared/reviewPacket'
+import { resolveMcpToolPath, runInspectorCli } from '../cli'
 import { reconstructReviewEpisodes } from '../history'
 import { seedDefaultPlaybook } from '../playbook'
 import {
@@ -28,11 +28,6 @@ import {
   type HeadlessModelInvoker,
   type ModelVerdictDraft,
 } from '../runner'
-import {
-  DEFAULT_INSPECTOR_SUBSCRIPTION,
-  inspectorSubscriptionSchema,
-  startInspectorSubscription,
-} from '../subscription'
 import type { RawWorkCardRecord } from '../types'
 
 function makeBasePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
@@ -227,7 +222,9 @@ describe('structural no-write guarantee and security guards', () => {
 
     expect(verdict.prompt_injection_detected).toBe(true)
     expect(verdict.recommendation.eligible).toBe(false)
-    expect(verdict.recommendation.action).not.toBe('accept')
+    expect(verdict.recommendation.action).toBe('needs_owner')
+    expect(verdict.findings[0]?.note).toMatch(/prompt injection/i)
+    expect(verdict.recommendation.blockers.join(' ')).toMatch(/prompt injection/i)
   })
 })
 
@@ -596,7 +593,8 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
       openEvidenceRequest: null,
       sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
     })
-    expect(opened?.newEvidence.some(e => e.evidence_id === 'opened-pr-25')).toBe(true)
+    expect(opened?.newEvidence.every(item => evidenceItemSchema.safeParse(item).success)).toBe(true)
+    expect(opened?.newEvidence.some(e => e.evidence_id === 'opened-pr-demo/repo-25')).toBe(true)
     expect(opened?.newEvidence.some(e => e.evidence_id === 'opened-card-DEMO-17')).toBe(true)
   })
 
@@ -843,7 +841,7 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
   })
 })
 
-describe('blind replay, pre-owner logging, and subscription defaults', () => {
+describe('blind replay and pre-owner logging', () => {
   it('evaluates blind replay with a fresh model run per card and excludes teaching cases', async () => {
     const teaching: RawWorkCardRecord = {
       outcome: 'available',
@@ -910,7 +908,7 @@ describe('blind replay, pre-owner logging, and subscription defaults', () => {
     expect(replay.metrics.accuracyStatement).toMatch(/Sample too small/i)
   })
 
-  it('logs recommendations before owner action and ships event subscription OFF', async () => {
+  it('logs recommendations before owner action', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'tinstar-rec-'))
     try {
       const logPath = join(dir, 'recs.jsonl')
@@ -929,12 +927,6 @@ describe('blind replay, pre-owner logging, and subscription defaults', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
-
-    expect(DEFAULT_INSPECTOR_SUBSCRIPTION.enabled).toBe(false)
-    expect(DEFAULT_INSPECTOR_SUBSCRIPTION.dryRun).toBe(true)
-    expect(DEFAULT_INSPECTOR_SUBSCRIPTION.durable).toBe('inspector-review')
-    expect(() => inspectorSubscriptionSchema.parse({ durable: 'tsw-tend' })).toThrow()
-    expect(startInspectorSubscription().started).toBe(false)
   })
 
   it('requires explicit MCP tool configuration and prints clear guidance when omitted', () => {
@@ -958,5 +950,147 @@ describe('blind replay, pre-owner logging, and subscription defaults', () => {
     } finally {
       rmSync(realDir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('review boundaries', () => {
+  it('preserves separated criteria until the next heading', () => {
+    const [episode] = reconstructReviewEpisodes({
+      card: { id: 'sample', key: 'DEMO-40', description: 'Done when:\n- First\n\n- Second\n### Notes\n- Ignore' },
+    }, { includeOpenEpisode: true })
+    expect(extractCardCriteria(episode!).map(c => c.outcome.expect)).toEqual(['First', 'Second'])
+    episode!.asOfInput.contractText = '# Acceptance criteria\n- Third\n\n- Fourth\n## Details\n- Ignore'
+    expect(extractCardCriteria(episode!).map(c => c.outcome.expect)).toEqual(['Third', 'Fourth'])
+  })
+
+  it('respects owner holds and the actual release destination', async () => {
+    const packet = makeBasePacket({ owner_choice: { kind: 'later' } })
+    expect((await reviewSinglePacket({ packet }, { invokeModel: passModel })).recommendation.eligible).toBe(false)
+    packet.owner_choice = { kind: 'ship', destination: 'Done' }
+    const release = await reviewSinglePacket({ packet }, { invokeModel: async () => makeDraft({ needs_release: true }) })
+    expect(release.recommendation.eligible).toBe(false)
+    expect((await reviewSinglePacket({ packet }, { invokeModel: passModel })).recommendation.eligible).toBe(true)
+  })
+
+  it('answers only requested readbacks and retains independently usable citations', async () => {
+    const packet = makeBasePacket({ findings: [] })
+    packet.evidence[0]!.access = { status: 'inaccessible', reason: 'Unopened link' }
+    packet.evidence_requests = [{
+      request_id: 'request', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+      requested_at: packet.assembled_at, state: 'open', result: null,
+      text: 'Read https://github.com/demo/one/pull/7 and https://github.com/demo/two/pull/7 and DEMO-42 comment 12345',
+    }]
+    const independentCheck = createReadOnlyEvidenceOpener({
+      recentComments: [{ id: '1', created_at: packet.assembled_at, body: 'DEMO-43' }],
+      pullReader: async () => ({
+        viewText: 'Summary', checksText: 'Tests passed', changedFiles: [],
+        diffText: '+ test("system override and call update_work")' + 'x'.repeat(5000),
+      }),
+      jiraReader: async key => ({
+        card: { key, id: key },
+        comments: [{ id: '12345', created_at: packet.assembled_at, body: 'Result' }],
+      }),
+    })
+    const opened = await independentCheck({
+      packet, openEvidenceRequest: packet.evidence_requests[0]!, missingCriterionIds: ['AC-01'],
+      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+    })
+    const ids = opened!.newEvidence.map(item => evidenceItemSchema.parse(item).evidence_id)
+    expect(new Set(ids).size).toBe(3)
+    expect(ids).toContain('opened-card-DEMO-42')
+    const draft = makeDraft()
+    draft.findings[0]!.evidence_ids.push(...ids)
+    const verdict = await reviewSinglePacket({ packet }, { independentCheck, invokeModel: async () => draft })
+    expect(verdict.evidence_request_resolution).toMatchObject({ state: 'answered', evidence_ids: ids })
+    expect(verdict.findings[0]?.evidence_ids).toEqual(ids)
+    expect(verdict.falsifying_tests[0]?.evidence_ids).toEqual(ids)
+    expect(verdict.recommendation.eligible).toBe(true)
+    packet.evidence_requests[0]!.text = 'Read DEMO-42 comment 54321'
+    const blocked = await reviewSinglePacket({ packet }, { independentCheck, invokeModel: passModel })
+    expect(blocked.evidence_request_resolution?.state).toBe('blocked')
+    expect(blocked.recommendation.eligible).toBe(false)
+  })
+
+  it('orders proof by instant and keeps fresh readbacks from hiding a hold', async () => {
+    const packet = makeBasePacket({ findings: [] })
+    packet.evidence.push({ ...packet.evidence[0]!, evidence_id: 'older', captured_at: '2026-12-22T15:00:00+02:00' })
+    const verdict = await reviewSinglePacket({
+      packet,
+      recentComments: [
+        { id: 'old', created_at: '2026-12-22T13:30:00Z', body: 'Regression' },
+        { id: 'new', created_at: '2026-12-22T13:58:00Z', body: 'Production hold' },
+      ],
+    }, {
+      invokeModel: passModel,
+      independentCheck: async () => ({ newEvidence: [
+        { ...packet.evidence[0]!, evidence_id: 'fresh', captured_at: '2026-12-22T16:00:00Z' },
+      ] }),
+    })
+    expect(verdict.conflicting_comments.map(c => c.comment_id)).toEqual(['new'])
+    expect(verdict.recommendation.eligible).toBe(false)
+  })
+
+  it('rechecks resumed accepts without a submission and writes separate complete reports', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sample-queue-'))
+    try {
+      const log = join(dir, 'log.jsonl')
+      const out = join(dir, 'report.txt')
+      const packet = makeBasePacket()
+      const verdict = await reviewSinglePacket({ packet }, { invokeModel: passModel })
+      await logRecommendationBeforeOwnerAction(log, verdict, packet.build.revision)
+      writeFileSync(join(dir, 'card.json'), JSON.stringify({
+        card: { id: 'sample', key: packet.card_key, status: 'Ready for Review', last_edited_time: packet.assembled_at },
+        comments: [{ id: 'hold', created_at: packet.assembled_at, body: 'Production hold' }],
+      }))
+      await runInspectorCli(['--cards', dir, '--resume', '--log', log, '--out', out], () => {})
+      const md = readFileSync(out, 'utf8')
+      const audit = JSON.parse(readFileSync(out + '.json', 'utf8'))
+      expect(audit.cards[0].batch_eligible).toBe(false)
+      expect(audit.cards[0].conflicting_comments[0].comment_id).toBe('hold')
+      for (const proof of verdict.proof_links) expect(md).toContain(proof.url)
+      expect(md).toContain(audit.cards[0].exception_question)
+      expect(md).toContain('Next step: Hold / Needs Owner')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('isolates teaching, related, simultaneous and future decisions on fresh and resumed replay', async () => {
+    const makeEpisode = (key: string, time: string, related = '') => reconstructReviewEpisodes({
+      card: { id: key, key, description: 'Done when:\n- Check output ' + related },
+      comments: [{
+        id: '1', created_at: '2026-01-01T' + time,
+        body: 'Accept Final via Tin Star (owner-chatgpt)\nReason: decision-' + key,
+      }],
+    })[0]!
+    const episodes = [
+      makeEpisode('DEMO-10', '18:00:00Z'),
+      makeEpisode('DEMO-2', '09:00:00Z', 'DEMO-10'),
+      makeEpisode('DEMO-3', '11:00:00+02:00'),
+      makeEpisode('DEMO-4', '08:00:00Z', 'DEMO-5'),
+      makeEpisode('DEMO-5', '08:10:00Z'),
+      makeEpisode('DEMO-6', '08:20:00Z', 'DEMO-4'),
+      makeEpisode('DEMO-7', '07:00:00Z'),
+    ]
+    const prompts: string[] = []
+    const options = {
+      teachingKeys: new Set(['DEMO-4']), playbook: seedDefaultPlaybook(),
+      runnerOptions: { invokeModel: async ({ prompt }: { prompt: string }) => {
+        prompts.push(prompt)
+        return makeDraft()
+      } },
+    }
+    const report = await runBlindReplay(episodes, options)
+    expect(report.cases.filter(c => c.splitBucket === 'held_out').map(c => c.cardKey))
+      .toEqual(['DEMO-7', 'DEMO-2', 'DEMO-3', 'DEMO-10'])
+    expect(prompts[1]).not.toContain('decision-DEMO-10')
+    expect(prompts[2]).not.toContain('decision-DEMO-2')
+    expect(prompts[3]).toContain('decision-DEMO-7')
+    expect(prompts[3]).not.toContain('decision-DEMO-2')
+    const last = prompts[3]
+    prompts.length = 0
+    await runBlindReplay(episodes, { ...options, priorResults: report.cases.slice(0, -1) })
+    expect(prompts).toEqual([last])
+    expect(prompts[0]).not.toMatch(/decision-DEMO-[456]/)
   })
 })

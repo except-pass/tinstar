@@ -1,4 +1,5 @@
 import type { PlanCriterion, ReviewPacket } from '../../../shared/reviewPacket'
+import { extractRelatedKeys } from './history'
 import { retrievePlaybookLessons } from './playbook'
 import {
   QuotaRefusalError,
@@ -24,13 +25,8 @@ function extractSectionLines(text: string, headingRe: RegExp): string[] {
       if (headingRe.test(line)) inSection = true
       continue
     }
-    if (!line) {
-      if (collected.length > 0) break
-      continue
-    }
-    if (/^#\s+/.test(line) || /^(?:Background|Constraints|Scope\s*\/\s*Instructions|Goal|Parent card|Source conversation)\b/i.test(line)) {
-      break
-    }
+    if (!line) continue
+    if (/^#+\s+/.test(line) || /^(?:Background|Constraints|Scope\s*\/\s*Instructions|Goal|Parent card|Source conversation|Objective|Do|Done when|Acceptance criteria|Review evidence)\s*(?::|$)/i.test(line)) break
     collected.push(line)
   }
   return collected
@@ -77,11 +73,11 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
   // 2. Description sections: `Done when:`, `Acceptance criteria:`, `Review evidence:`, `Do:`, numbered/bulleted lists
   const desc = asOfInput.description.trim()
   if (criteriaTexts.length === 0 && desc && !/^Read the verified implementation contract/i.test(desc)) {
-    const doneWhen = extractSectionLines(desc, /^(?:Done when|Acceptance criteria|Review evidence)\s*:?$/i)
+    const doneWhen = extractSectionLines(desc, /^(?:#+\s+)?(?:Done when|Acceptance criteria|Review evidence)\s*:?$/i)
     if (doneWhen.length > 0) {
       criteriaTexts.push(...splitListOrClauses(doneWhen))
     }
-    const doItems = extractSectionLines(desc, /^(?:Do|Scope\s*\/\s*Instructions)\s*:?$/i)
+    const doItems = extractSectionLines(desc, /^(?:#+\s+)?(?:Do|Scope\s*\/\s*Instructions)\s*:?$/i)
     if (doItems.length > 0) {
       criteriaTexts.push(...splitListOrClauses(doItems))
     }
@@ -212,9 +208,6 @@ export function buildPacketFromEpisode(episode: ReviewEpisode): ReviewPacket {
   }
 }
 
-/** Backward-compatible alias for blind replay callers. */
-export const buildBlindPacketFromEpisode = buildPacketFromEpisode
-
 export interface BlindReplayOptions {
   playbook: PlaybookStore
   teachingKeys: ReadonlySet<string>
@@ -234,49 +227,33 @@ export async function runBlindReplay(
   episodes: ReviewEpisode[],
   options: BlindReplayOptions,
 ): Promise<BlindReplayReport> {
-  const sorted = [...episodes].sort((a, b) => a.episodeDate.localeCompare(b.episodeDate) || a.cardKey.localeCompare(b.cardKey))
+  const decisionTime = (episode: ReviewEpisode) => Date.parse(episode.asOfInput.asOfTime)
+  const sorted = [...episodes].sort((a, b) => decisionTime(a) - decisionTime(b) || a.cardKey.localeCompare(b.cardKey))
   const cases: BlindReplayCaseResult[] = []
   const unreconstructableCases: Array<{ cardKey: string; episodeId: string; reason: string }> = []
   const missedCriticalByCategory: Record<string, number> = {}
 
   const teachingSet = new Set<string>(options.teachingKeys)
-  const priorAcceptedExamples: Array<{
-    card_key: string
-    product_scope: string
-    action: NonNullable<ReviewEpisode['groundTruth']>['action']
-    interpretation: NonNullable<ReviewEpisode['groundTruth']>['interpretation']
-    summary: string
-  }> = []
-
+  for (const episode of sorted) {
+    if (episode.isTeachingCase) teachingSet.add(episode.cardKey)
+  }
+  const excludedKeys = new Set(teachingSet)
+  for (const prior of options.priorResults ?? []) {
+    if (prior.outcomeCategory === 'excluded_teaching') excludedKeys.add(prior.cardKey)
+  }
+  for (const episode of sorted) {
+    if (teachingSet.has(episode.cardKey)) {
+      for (const key of episode.relatedKeys) excludedKeys.add(key)
+    }
+    if (episode.relatedKeys.some(key => teachingSet.has(key))) excludedKeys.add(episode.cardKey)
+  }
+  const examples = sorted.filter(ep => !excludedKeys.has(ep.cardKey) && ep.reconstructable && !ep.excluded && ep.groundTruth)
   const priorByEpisodeId = new Map((options.priorResults ?? []).map(r => [r.episodeId, r]))
   let quotaStoppedReason: string | null = null
 
   for (const episode of sorted) {
     const prior = priorByEpisodeId.get(episode.episodeId)
-    if (prior && prior.outcomeCategory !== 'not_reviewed') {
-      cases.push(prior)
-      if (prior.splitBucket === 'held_out' && !prior.reconstructable && prior.unreconstructableReason) {
-        unreconstructableCases.push({
-          cardKey: prior.cardKey,
-          episodeId: prior.episodeId,
-          reason: prior.unreconstructableReason,
-        })
-      }
-      if (prior.outcomeCategory === 'wrong_accept' && prior.defectCategory) {
-        missedCriticalByCategory[prior.defectCategory] = (missedCriticalByCategory[prior.defectCategory] ?? 0) + 1
-      }
-      if (episode.reconstructable && episode.groundTruth && !episode.excluded) {
-        priorAcceptedExamples.push({
-          card_key: episode.cardKey,
-          product_scope: episode.productScope,
-          action: episode.groundTruth.action,
-          interpretation: episode.groundTruth.interpretation,
-          summary: episode.groundTruth.reason ?? episode.cardTitle,
-        })
-      }
-      continue
-    }
-    if (episode.isTeachingCase || teachingSet.has(episode.cardKey)) {
+    if (excludedKeys.has(episode.cardKey)) {
       const row: BlindReplayCaseResult = {
         episodeId: episode.episodeId,
         cardKey: episode.cardKey,
@@ -291,27 +268,16 @@ export async function runBlindReplay(
         predictedVerb: null,
         outcomeCategory: 'excluded_teaching',
         defectCategory: null,
-        notes: 'Named teaching case excluded from held-out blind evaluation.',
+        notes: 'Teaching case or related work excluded from held-out blind evaluation.',
       }
       cases.push(row)
-      await options.onEpisodeComplete?.(row)
+      if (prior?.outcomeCategory !== row.outcomeCategory) await options.onEpisodeComplete?.(row)
       continue
     }
 
-    if (options.dateCutoff && episode.episodeDate < options.dateCutoff) {
-      if (episode.reconstructable && episode.groundTruth && !episode.excluded) {
-        priorAcceptedExamples.push({
-          card_key: episode.cardKey,
-          product_scope: episode.productScope,
-          action: episode.groundTruth.action,
-          interpretation: episode.groundTruth.interpretation,
-          summary: episode.groundTruth.reason ?? episode.cardTitle,
-        })
-      }
-      continue
-    }
+    if (options.dateCutoff && decisionTime(episode) < Date.parse(options.dateCutoff)) continue
 
-    if (!episode.reconstructable || episode.excluded || !episode.groundTruth) {
+    if (!episode.reconstructable || episode.excluded || !episode.groundTruth || !Number.isFinite(decisionTime(episode))) {
       const reason = episode.unreconstructableReason ?? episode.exclusionReason ?? 'Missing reconstructable pre-decision context'
       unreconstructableCases.push({ cardKey: episode.cardKey, episodeId: episode.episodeId, reason })
       const row: BlindReplayCaseResult = {
@@ -331,7 +297,15 @@ export async function runBlindReplay(
         notes: reason,
       }
       cases.push(row)
-      await options.onEpisodeComplete?.(row)
+      if (prior?.outcomeCategory !== row.outcomeCategory) await options.onEpisodeComplete?.(row)
+      continue
+    }
+
+    if (prior && prior.splitBucket === 'held_out' && prior.reconstructable && prior.outcomeCategory !== 'not_reviewed') {
+      cases.push(prior)
+      if (prior.outcomeCategory === 'wrong_accept' && prior.defectCategory) {
+        missedCriticalByCategory[prior.defectCategory] = (missedCriticalByCategory[prior.defectCategory] ?? 0) + 1
+      }
       continue
     }
 
@@ -358,21 +332,33 @@ export async function runBlindReplay(
     }
 
     const packet = buildPacketFromEpisode(episode)
+    const relatedSet = new Set([episode.cardKey, ...episode.relatedKeys])
+    for (const ex of sorted) {
+      if (ex.relatedKeys.includes(episode.cardKey)) relatedSet.add(ex.cardKey)
+    }
     const lessons = retrievePlaybookLessons(options.playbook, {
       productScope: episode.productScope,
       text: `${episode.cardTitle} ${episode.asOfInput.description}`,
       asOf: episode.asOfInput.asOfTime,
-    })
-    const relatedSet = new Set([episode.cardKey, ...episode.relatedKeys])
-    const blindExamples = priorAcceptedExamples
-      .filter(ex => !relatedSet.has(ex.card_key) && ex.product_scope === episode.productScope)
+    }).filter(lesson => !extractRelatedKeys('', lesson.sourceLinks).some(key => excludedKeys.has(key) || relatedSet.has(key)))
+    const blindExamples = examples
+      .filter(ex => decisionTime(ex) < decisionTime(episode) && ex.productScope === episode.productScope
+        && !relatedSet.has(ex.cardKey) && !ex.relatedKeys.some(key => relatedSet.has(key)))
       .slice(-3)
+      .map(ex => ({
+        card_key: ex.cardKey,
+        product_scope: ex.productScope,
+        action: ex.groundTruth!.action,
+        interpretation: ex.groundTruth!.interpretation,
+        summary: ex.groundTruth!.reason ?? ex.cardTitle,
+      }))
 
     let verdict
     try {
       verdict = await reviewSinglePacket(
         {
           packet,
+          submittedAt: episode.asOfInput.submittedAt,
           recentComments: episode.asOfInput.priorComments,
           playbookLessons: lessons,
           relatedExamples: blindExamples,
@@ -455,14 +441,6 @@ export async function runBlindReplay(
     }
     cases.push(row)
     await options.onEpisodeComplete?.(row)
-
-    priorAcceptedExamples.push({
-      card_key: episode.cardKey,
-      product_scope: episode.productScope,
-      action: gt.action,
-      interpretation: gt.interpretation,
-      summary: gt.reason ?? episode.cardTitle,
-    })
   }
 
   const heldOut = cases.filter(c => c.splitBucket === 'held_out' && c.reconstructable && c.outcomeCategory !== 'not_reviewed')

@@ -161,6 +161,7 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       effort_saved_estimate: verdict.effort_saved_estimate,
       awaiting_short: verdict.exception_record.needed,
       exception_question: verdict.exception_record.key_question,
+      proposed_next_action: verdict.exception_record.proposed_next_action,
       conflicting_comments: verdict.conflicting_comments,
       unavailable_sources: verdict.unavailable_sources,
     })
@@ -181,6 +182,7 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       effort_saved_estimate: '~2 min skipped noise',
       awaiting_short: false,
       exception_question: null,
+      proposed_next_action: null,
       conflicting_comments: [],
       unavailable_sources: [],
     })
@@ -208,6 +210,7 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       effort_saved_estimate: '0 min (not reviewed)',
       awaiting_short: false,
       exception_question: null,
+      proposed_next_action: null,
       conflicting_comments: [],
       unavailable_sources: [notice],
     })
@@ -234,6 +237,7 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       effort_saved_estimate: '0 min (quota stopped)',
       awaiting_short: false,
       exception_question: null,
+      proposed_next_action: null,
       conflicting_comments: [],
       unavailable_sources: [notice],
     })
@@ -293,7 +297,7 @@ export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
   ]
 
   for (const card of report.cards) {
-    const link = card.proof_links[0]?.url ?? card.source_url ?? 'no-link'
+    const link = [...new Set([card.source_url, ...card.proof_links.map(proof => proof.url)].filter(Boolean))].join(' | ') || 'no-link'
     const conflictTag = card.conflicting_comments.length
       ? ` [CONFLICT CANCELLED: ${card.conflicting_comments[0]!.comment_id}]`
       : ''
@@ -301,6 +305,13 @@ export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
     lines.push(
       `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate} | ${card.short_reason}${conflictTag}${shortTag} | ${link}`,
     )
+  }
+
+  lines.push('', '## Exceptions')
+  for (const card of report.cards) {
+    if (card.exception_question || card.proposed_next_action) {
+      lines.push(`- ${card.card_key} | ${card.exception_question ?? card.short_reason} | Next step: ${card.proposed_next_action ?? card.proposed_verb}`)
+    }
   }
 
   lines.push('', '## Cards Needing Browser Check (not checked today)')

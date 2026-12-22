@@ -5,7 +5,6 @@ import { dirname, join } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import { reviewPacketSchema, type ReviewPacket } from '../../../shared/reviewPacket'
 import {
-  detectConflictingComments,
   inferCardKey,
   reconstructReviewEpisodes,
 } from './history'
@@ -27,10 +26,10 @@ import {
 import {
   DEFAULT_REVIEWER_MODEL,
   DEFAULT_REVIEWER_TIMEOUT_MS,
+  latestAvailableProofTime,
   reviewQueueSequentially,
   type ReviewerRunnerOptions,
 } from './runner'
-import { startInspectorSubscription } from './subscription'
 import type {
   InspectorVerdict,
   RawWorkCardRecord,
@@ -161,16 +160,10 @@ export async function runInspectorCli(
   if (values.help) {
     stdout(
       [
-        'Usage: tsx src/server/inspector/reviewer/cli.ts --mode <replay|queue|subscription-status> --cards <dir> [--packets <dir>] [--mcp-tool <path>] [--only KEY1,KEY2] [--resume] [--out <file>] [--log <jsonl>] [--model gpt-6.3-astra] [--timeout-ms 300000]',
+        'Usage: tsx src/server/inspector/reviewer/cli.ts --mode <replay|queue> --cards <dir> [--packets <dir>] [--mcp-tool <path>] [--only KEY1,KEY2] [--resume] [--out <file>] [--log <jsonl>] [--model gpt-6.3-astra] [--timeout-ms 300000]',
         'Read-only dry-run Inspector runner. Always invokes a fresh headless model per card; never writes to Jira.',
       ].join('\n') + '\n',
     )
-    return
-  }
-
-  if (values.mode === 'subscription-status') {
-    const sub = startInspectorSubscription({})
-    stdout(JSON.stringify(sub, null, 2) + '\n')
     return
   }
 
@@ -178,6 +171,7 @@ export async function runInspectorCli(
     throw new Error('--cards <directory-of-get_work-json> is required')
   }
 
+  const jsonPath = values.out?.endsWith('.md') ? values.out.slice(0, -3) + '.json' : `${values.out}.json`
   const onlyKeys = values.only
     ? new Set(values.only.split(',').map(s => s.trim()).filter(Boolean))
     : undefined
@@ -254,7 +248,7 @@ export async function runInspectorCli(
     if (values.out) {
       await mkdir(dirname(values.out), { recursive: true })
       await writeFile(values.out, markdown, 'utf8')
-      await writeFile(values.out.replace(/\.md$/, '.json'), JSON.stringify(report, null, 2) + '\n', 'utf8')
+      await writeFile(jsonPath, JSON.stringify(report, null, 2) + '\n', 'utf8')
     }
     stdout(markdown)
     return
@@ -271,17 +265,11 @@ export async function runInspectorCli(
     const failedCards: FailedQueueCardInput[] = []
     const routingExcluded: Array<{ card_key: string; card_title: string; source_url: string; reason: string }> = []
     const cardMetaByKey = new Map<string, { card_title: string; source_url: string }>()
-    const commentsByKey = new Map<string, RawWorkCardRecord['comments']>()
-    const flaggedByKey = new Map<string, boolean>()
-    const latestProofByKey = new Map<string, string | null>()
-
     for (const record of records) {
       const key = inferCardKey(record)
       const title = record.card.name?.trim() || key
       const url = record.card.url ?? ''
       cardMetaByKey.set(key, { card_title: title, source_url: url })
-      commentsByKey.set(key, record.comments ?? [])
-      flaggedByKey.set(key, Boolean(record.card.flagged))
 
       if (record.outcome === 'unavailable') {
         failedCards.push({
@@ -318,11 +306,12 @@ export async function runInspectorCli(
       }
 
       const packet = packetMap.get(key) ?? buildPacketFromEpisode(openEp)
-      latestProofByKey.set(key, openEp.asOfInput.submittedAt ?? packet.assembled_at)
-
+      const submittedAt = openEp.asOfInput.submittedAt
       const existing = priorVerdictByKey.get(key)
-      if (existing) {
-        resumedVerdicts.push(existing)
+      if (existing && !packet.owner_choice && !packet.evidence_requests.some(request => request.state !== 'answered')) {
+        resumedVerdicts.push(applyConflictingComments(
+          existing, record.comments ?? [], latestAvailableProofTime(packet, submittedAt), record.card.flagged,
+        ))
         continue
       }
 
@@ -334,6 +323,8 @@ export async function runInspectorCli(
 
       contexts.push({
         packet,
+        submittedAt,
+        flagged: record.card.flagged,
         recentComments: record.comments ?? [],
         playbookLessons: lessons,
         sourceAvailability: {
@@ -365,26 +356,17 @@ export async function runInspectorCli(
       const md = formatPrivateReportMarkdown(audit)
       await mkdir(dirname(values.out), { recursive: true })
       await writeFile(values.out, md, 'utf8')
-      await writeFile(values.out.replace(/\.md$/, '.json'), JSON.stringify(audit, null, 2) + '\n', 'utf8')
+      await writeFile(jsonPath, JSON.stringify(audit, null, 2) + '\n', 'utf8')
       return md
-    }
-
-    const adjustVerdict = (verdict: InspectorVerdict): InspectorVerdict => {
-      const comments = commentsByKey.get(verdict.card_key) ?? []
-      const flagged = flaggedByKey.get(verdict.card_key) ?? false
-      const latestProof = latestProofByKey.get(verdict.card_key) ?? null
-      const conflicts = detectConflictingComments(comments, latestProof, flagged)
-      return conflicts.length === 0 ? verdict : applyConflictingComments(verdict, comments, latestProof, flagged)
     }
 
     const seq = await reviewQueueSequentially(contexts, {
       ...runnerOptions,
       onCardComplete: async verdict => {
-        const adjusted = adjustVerdict(verdict)
-        incrementalVerdicts.push(adjusted)
+        incrementalVerdicts.push(verdict)
         if (values.log) {
-          const rev = contexts.find(c => c.packet.card_key === adjusted.card_key)?.packet.build.revision ?? 'unknown'
-          await logRecommendationBeforeOwnerAction(values.log, adjusted, rev)
+          const rev = contexts.find(c => c.packet.card_key === verdict.card_key)?.packet.build.revision ?? 'unknown'
+          await logRecommendationBeforeOwnerAction(values.log, verdict, rev)
         }
         await flushReport()
       },
@@ -421,7 +403,7 @@ export async function runInspectorCli(
     if (values.out) {
       await mkdir(dirname(values.out), { recursive: true })
       await writeFile(values.out, markdown, 'utf8')
-      await writeFile(values.out.replace(/\.md$/, '.json'), JSON.stringify(audit, null, 2) + '\n', 'utf8')
+      await writeFile(jsonPath, JSON.stringify(audit, null, 2) + '\n', 'utf8')
     }
     stdout(markdown)
     return

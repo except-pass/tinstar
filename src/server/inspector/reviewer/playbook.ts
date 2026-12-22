@@ -347,14 +347,14 @@ export function retrievePlaybookLessons(store: PlaybookStore, query: LessonQuery
   const limit = query.limit ?? 6
 
   const eligible = store.entries.filter(entry => {
-    if (entry.status !== 'active') return false
+    if (entry.status === 'candidate' || (entry.status === 'retired' && !entry.retiredAt)) return false
     if (entry.ruleType !== 'rule' || !entry.ownerConfirmed || !entry.grantFutureAuthority) return false
     if (entry.productScope !== 'global' && entry.productScope !== query.productScope) return false
     const effectiveMs = Date.parse(entry.effectiveFrom)
-    if (Number.isFinite(asOfMs) && Number.isFinite(effectiveMs) && effectiveMs > asOfMs) return false
+    if (!(effectiveMs <= asOfMs)) return false
     if (entry.retiredAt) {
       const retiredMs = Date.parse(entry.retiredAt)
-      if (Number.isFinite(asOfMs) && Number.isFinite(retiredMs) && retiredMs <= asOfMs) return false
+      if (!(retiredMs > asOfMs)) return false
     }
     return true
   })

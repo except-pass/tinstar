@@ -45,6 +45,25 @@ function makeDemoCard(
 }
 
 describe('history reconstruction and exclusions', () => {
+  it('keeps submissions before the current exit and excludes non-owner receipts', () => {
+    const record = makeDemoCard('DEMO-41', { description: null }, [
+      { id: '1', created_at: '2026-01-01T07:00:00Z', body: 'Old evidence' },
+      { id: '2', created_at: '2026-01-01T10:00:00Z', body: 'Submit for Review via Tin Star (worker)\nEvidence: https://example.invalid/result' },
+      { id: '3', created_at: '2026-01-01T11:00:01Z', body: 'Accept Final via Tin Star (owner-chatgpt)' },
+      { id: '4', created_at: '2026-01-01T12:00:00Z', body: 'Accept Final via Tin Star (Firstmate)' },
+    ], {
+      changelog: [
+        { field: 'status', from: 'Ready for Review', to: 'Done', created_at: '2026-01-01T11:00:00Z' },
+        { field: 'status', from: 'Queued', to: 'Ready for Review', created_at: '2026-01-01T09:00:00Z' },
+        { field: 'status', from: 'Ready for Review', to: 'Queued', created_at: '2026-01-01T08:00:00Z' },
+      ],
+    })
+    const [owner, relay] = reconstructReviewEpisodes(record)
+    expect(owner?.asOfInput.priorComments.map(c => c.id)).toEqual(['2'])
+    expect(owner?.reconstructable).toBe(true)
+    expect(relay).toMatchObject({ excluded: true, reconstructable: false })
+  })
+
   it('reconstructs as-of episodes without post-decision hindsight and distinguishes owner sources', () => {
     const record = makeDemoCard('DEMO-1', {}, [
       {
@@ -278,6 +297,9 @@ describe('versioned playbook governance', () => {
 
     // Retirement removes rule from active retrieval
     store = retirePlaybookEntry(store, 'exc-demo-staging', 'Partner sandbox restored', '2026-12-21T00:00:00Z')
+    expect(retrievePlaybookLessons(store, {
+      productScope: 'demo-area', text: 'staging webhook', asOf: '2026-12-20T23:59:59Z',
+    }).some(l => l.id === 'exc-demo-staging')).toBe(true)
     expect(
       retrievePlaybookLessons(store, {
         productScope: 'demo-area',
