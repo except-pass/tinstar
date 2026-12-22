@@ -111,6 +111,7 @@ export const jiraEditSchema = z.object({
   assignee: singleLine.optional(),
   add_questions: z.array(question.omit({ answer: true })).min(1).optional(),
   answers: z.array(z.object({ id: decisionId, answer: multiline }).strict()).min(1).optional(),
+  repair_open_marker: decisionId.optional(),
   blocker: externalBlocker.nullable().optional(), next_check_in: jiraWaitSchema.shape.next_check_in.optional(), note: multiline.optional(),
 }).strict()
 export const jiraEditDateOnlySchema = jiraEditSchema.extend({ next_check_in: jiraCheckInDateSchema.optional() }).strict()
@@ -188,9 +189,12 @@ export class JiraWorkInputError extends Error {
 
 const answeredState = 'Answered(?:(?:\\s|:|-|,|\\()[^\\]\\n]*)?'
 const header = new RegExp(`^(D[1-9]\\d*) \\[(Open|${answeredState})\\]: (.*)$`)
+const bracketedHeader = /^(D[1-9]\d*) \[([^\]]*)\]: (.*)$/
+const unmarkedHeader = /^(D[1-9]\d*): (.*)$/
 const decisionBlockSplit = new RegExp(`\\n(?=D[1-9]\\d* \\[(?:Open|${answeredState})\\]:)`)
 const decisionFormatChar = /[\u200B\u200C\u200D\u2060\uFEFF]/.source
 const decisionFormatChars = new RegExp(decisionFormatChar, 'g')
+const leadingFormatCharsPrefix = new RegExp(`^${decisionFormatChar}*`)
 export const leadingDecisionFormatChars = new RegExp(`^${decisionFormatChar}+`, 'gm')
 export const decisionHeadingPattern = new RegExp(`^${decisionFormatChar}*(D[1-9]\\d*) \\[(?:Open|${answeredState})\\]: `, 'gm')
 const decisionBlankLine = `(?!${decisionFormatChar}* {4})(?:(?!\\n)[\\s${decisionFormatChar.slice(1, -1)}])*`
@@ -198,6 +202,58 @@ export const decisionTrailingBlankLines = new RegExp(`(?:\\n${decisionBlankLine}
 export const hasLeadingDecisionFormatChars = (text: string) => text.search(leadingDecisionFormatChars) !== -1
 
 const decisionField = /^(?:  )?(Option|Recommendation|Answer): ([^\n]*)$/
+
+type DecisionHeaderEntry = {
+  id: string
+  marked: boolean
+  state?: string
+  lineIndex: number
+  lineStart: number
+  insertOffset: number
+}
+
+function scanDecisionHeaders(text: string): DecisionHeaderEntry[] {
+  const entries: DecisionHeaderEntry[] = []
+  const lines = text.split('\n')
+  let offset = 0
+  for (const [lineIndex, rawLine] of lines.entries()) {
+    const lineNoCr = rawLine.replace(/\r$/, '')
+    const prefixLen = leadingFormatCharsPrefix.exec(lineNoCr)?.[0].length ?? 0
+    const stripped = lineNoCr.slice(prefixLen)
+    const marked = header.exec(stripped) ?? bracketedHeader.exec(stripped)
+    if (marked) {
+      entries.push({
+        id: marked[1]!,
+        marked: true,
+        state: marked[2]!,
+        lineIndex,
+        lineStart: offset,
+        insertOffset: offset + prefixLen + marked[1]!.length,
+      })
+    } else {
+      const unmarked = unmarkedHeader.exec(stripped)
+      if (unmarked) {
+        entries.push({
+          id: unmarked[1]!,
+          marked: false,
+          lineIndex,
+          lineStart: offset,
+          insertOffset: offset + prefixLen + unmarked[1]!.length,
+        })
+      }
+    }
+    offset += rawLine.length + 1
+  }
+  return entries
+}
+
+function decisionEntryHasAnswerLine(lines: readonly string[], startLine: number, endLine: number) {
+  for (let index = startLine + 1; index < endLine; index++) {
+    const stripped = lines[index]!.replace(/\r$/, '').replace(leadingFormatCharsPrefix, '')
+    if (decisionField.exec(stripped)?.[1] === 'Answer') return true
+  }
+  return false
+}
 
 export function normalizedDecisionLines(text: string) {
   const lines = text.split('\n')
@@ -293,6 +349,80 @@ export function readJiraDecisions(text: string): JiraDecision[] {
   return decisions
 }
 
+function splitRawDecisionBlocks(text: string) {
+  const headers = scanDecisionHeaders(text)
+  if (!headers.length) return { prefix: text, blocks: [] as Array<{ id: string; raw: string }> }
+  return {
+    prefix: text.slice(0, headers[0]!.lineStart),
+    blocks: headers.map((entry, index) => ({
+      id: entry.id,
+      raw: text.slice(entry.lineStart, index + 1 < headers.length ? headers[index + 1]!.lineStart : text.length),
+    })),
+  }
+}
+
+export function planDecisionOpenMarkerRepair(text: string, targetId: string) {
+  if (!decisionId.safeParse(targetId).success) {
+    throw new JiraWorkInputError(`Invalid Decision question ID: ${targetId}`)
+  }
+  const headers = scanDecisionHeaders(text)
+  const matches = headers.filter(entry => entry.id === targetId)
+  if (!matches.length) {
+    throw new JiraWorkInputError(`Question ${targetId} was not found in Decision Questions`)
+  }
+  if (matches.length > 1) {
+    throw new JiraWorkInputError(`Question ${targetId} appears multiple times in Decision Questions`)
+  }
+  const target = matches[0]!
+  if (target.marked) {
+    throw new JiraWorkInputError(`Question ${targetId} already has a [${target.state}] marker`)
+  }
+  const lines = text.split('\n')
+  const targetIndex = headers.indexOf(target)
+  const nextLine = targetIndex + 1 < headers.length ? headers[targetIndex + 1]!.lineIndex : lines.length
+  if (decisionEntryHasAnswerLine(lines, target.lineIndex, nextLine)) {
+    throw new JiraWorkInputError(`Question ${targetId} has an Answer line and cannot be repaired as [Open]`)
+  }
+  const repairedText = text.slice(0, target.insertOffset) + ' [Open]' + text.slice(target.insertOffset)
+  return { insertOffset: target.insertOffset, repairedText }
+}
+
+export function verifyDecisionOpenMarkerRepair(oldText: string, newText: string, targetId: string, insertOffset: number) {
+  const marker = ' [Open]'
+  if (newText.slice(insertOffset, insertOffset + marker.length) !== marker ||
+    newText.slice(0, insertOffset) + newText.slice(insertOffset + marker.length) !== oldText) {
+    throw new JiraWorkInputError('Repaired Decision Questions text differs from the original outside the inserted [Open] marker')
+  }
+  const parsedNew = readJiraDecisions(newText)
+  const rawOld = splitRawDecisionBlocks(oldText)
+  const rawNew = splitRawDecisionBlocks(newText)
+  if (rawOld.prefix !== rawNew.prefix || rawOld.blocks.length !== rawNew.blocks.length ||
+    parsedNew.length !== rawOld.blocks.length) {
+    throw new JiraWorkInputError('Repaired Decision Questions entry structure changed outside the repaired marker')
+  }
+  let targetFound = false
+  for (let index = 0; index < parsedNew.length; index++) {
+    const actualItem = parsedNew[index]!
+    const oldBlock = rawOld.blocks[index]!
+    const newBlock = rawNew.blocks[index]!
+    if (oldBlock.id !== actualItem.id || newBlock.id !== actualItem.id) {
+      throw new JiraWorkInputError('Repaired Decision Questions entries changed order or IDs')
+    }
+    if (actualItem.id === targetId) {
+      targetFound = true
+      if (actualItem.answer !== undefined) {
+        throw new JiraWorkInputError(`Repaired question ${targetId} is not open`)
+      }
+    } else if (newBlock.raw !== oldBlock.raw) {
+      throw new JiraWorkInputError(`Repairing ${targetId} would alter another Decision entry (${actualItem.id})`)
+    }
+  }
+  if (!targetFound) {
+    throw new JiraWorkInputError(`Repaired question ${targetId} was not found in parsed Decision Questions`)
+  }
+  return parsedNew
+}
+
 export function formatJiraDecisions(items: JiraDecision[]) {
   const multiline = (value: string) => value.replace(/\r\n/g, '\n').replace(/\n/g, '\n    ')
   return items.map(item => [
@@ -303,7 +433,10 @@ export function formatJiraDecisions(items: JiraDecision[]) {
   ].join('\n')).join('\n\n')
 }
 
-export function editJiraDecisions(text: string, { add_questions = [], answers = [] }: Pick<JiraEdit, 'add_questions' | 'answers'>) {
+export function editJiraDecisions(text: string, { add_questions = [], answers = [], repair_open_marker }: Pick<JiraEdit, 'add_questions' | 'answers' | 'repair_open_marker'>) {
+  if (repair_open_marker !== undefined) {
+    throw new JiraWorkInputError('repair_open_marker cannot be combined with add_questions or answers')
+  }
   const prior = readJiraDecisions(text)
   const items = new Map(prior.map(item => [item.id, item]))
   for (const item of add_questions) {
