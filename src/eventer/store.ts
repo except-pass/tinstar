@@ -1040,7 +1040,6 @@ export function formatCoverageGapsSummary(
   let earliestMs = Infinity
   let earliestIso = gaps[0]!.detected_at
   let knownMissing = 0
-  let hasKnownCount = false
   let hasUnknownCount = false
 
   for (const gap of gaps) {
@@ -1049,26 +1048,22 @@ export function formatCoverageGapsSummary(
       earliestMs = ms
       earliestIso = gap.detected_at
     }
-    if (gap.missing_count !== null) {
-      knownMissing += gap.missing_count
-      hasKnownCount = true
-    } else if (
-      gap.expected_count !== null &&
-      gap.accounted_count !== null &&
-      gap.expected_count >= gap.accounted_count
-    ) {
-      knownMissing += gap.expected_count - gap.accounted_count
-      hasKnownCount = true
+    const missing = gap.missing_count ?? (
+      gap.expected_count !== null && gap.accounted_count !== null
+        ? gap.expected_count - gap.accounted_count : 0
+    )
+    if (missing > 0) {
+      knownMissing += missing
     } else {
       hasUnknownCount = true
     }
   }
 
   const since = formatMonitorTime(earliestIso, referenceNowMs)
-  if (hasKnownCount && !hasUnknownCount) {
+  if (knownMissing > 0 && !hasUnknownCount) {
     return `${knownMissing} ${knownMissing === 1 ? 'event' : 'events'} missing since ${since}`
   }
-  if (hasKnownCount && hasUnknownCount) {
+  if (knownMissing > 0 && hasUnknownCount) {
     return `At least ${knownMissing} ${knownMissing === 1 ? 'event' : 'events'} missing since ${since}`
   }
   return `Some events may be missing since ${since}`

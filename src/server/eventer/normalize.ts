@@ -39,10 +39,10 @@ function inferFamily(provider: unknown, eventType: unknown, topic: unknown): Eve
  *    `evidence.source_reference.environment`, state wrapper or state payload).
  * 2. `source.mode` when `'fixture'` or `'test'` (never treated as real).
  * 3. Canonical topic segment (`.lab.`, `.staging.`, `.dev.`, `.prod.`).
- * 4. For state observations, a colon-separated environment part of `source_id`
- *    (e.g. `guardian:lab:<serial>` -> `'lab'`).
- * 5. Single-instance real providers (`jira`, `github`, `firstmate`) with mode
+ * 4. Single-instance real providers (`jira`, `github`, `firstmate`) with mode
  *    `'live'` or absent -> `'prod'`.
+ * 5. For state observations, a colon-separated environment part of `source_id`
+ *    (e.g. `guardian:lab:<serial>` -> `'lab'`).
  * 6. `deployment` events whose fields report `environment: 'floor'`, OR
  *    `deployment.revision.changed` / state from the `/api/deployment` endpoint -> `'prod'`.
  * 7. Anything else (e.g. `guardian` without known environment, unknown providers) -> `null`.
@@ -88,20 +88,19 @@ function inferEnvironment(input: {
   if (topic.includes('.dev.')) return 'dev'
   if (topic.includes('.prod.')) return 'prod'
 
-  if (stateObj !== null && sourceId) {
-    for (const part of sourceId.split(':').slice(1)) {
-      if (validEnvironments.has(part as EventerEnvironment)) {
-        return part as EventerEnvironment
-      }
-    }
-  }
-
   if (
     typeof provider === 'string' &&
     singleInstanceProviders.has(provider) &&
     (mode === 'live' || mode === undefined || mode === null)
   ) {
     return 'prod'
+  }
+
+  if (stateObj !== null && sourceId) {
+    const parts = sourceId.split(':')
+    for (const part of parts.slice(1, parts.length >= 3 ? -1 : undefined)) {
+      if (part === 'prod' || part === 'staging' || part === 'dev' || part === 'lab') return part
+    }
   }
 
   const isDeployment = provider === 'deployment' ||
@@ -248,7 +247,7 @@ function summarizeState(input: {
   ) {
     const workflow = nonEmptyString(evidenceRef?.workflow) ?? nonEmptyString(evidenceRef?.workflow_name)
     if (unavailable) return workflow ? `Workflow ${workflow} status unavailable` : 'Workflow status unavailable'
-    const conclusion = nonEmptyString(rawState.conclusion)
+    const conclusion = nonEmptyString(rawState.conclusion)?.replaceAll('_', ' ')
     if (conclusion) return workflow ? `Workflow ${workflow} ${conclusion}` : `Workflow run ${conclusion}`
     if (nonEmptyString(rawState.revision)) return workflow ? `Workflow ${workflow} updated` : 'Workflow deployment updated'
     return 'Workflow status updated'
@@ -284,6 +283,7 @@ function summarizeFact(input: {
   raw: Record<string, unknown>
   family: EventerFamily
   eventType: string
+  environment: EventerEnvironment
   ref: Record<string, unknown> | undefined
   isRestricted: boolean
 }): string {
@@ -333,6 +333,7 @@ function summarizeFact(input: {
     const tag = nonEmptyString(after?.tag) ?? nonEmptyString(ref?.tag)
     const evidence = asRecord(raw.evidence)
     const outcome = nonEmptyString(after?.outcome) ?? nonEmptyString(evidence?.action)
+    if (outcome === 'partial_failure') return tag ? `Release ${tag} deployment partially failed` : 'Release deployment partially failed'
     if (outcome === 'failed') return tag ? `Release ${tag} deploy failed` : 'Release deploy failed'
     return tag ? `Release ${tag} deployed` : 'Release deployed'
   }
@@ -362,7 +363,8 @@ function summarizeFact(input: {
   if (eventType.startsWith('deployment.')) {
     const fields = asRecord(raw.fields)
     const env = nonEmptyString(fields?.environment) ?? nonEmptyString(after?.environment)
-    const envLabel = env === 'floor' ? 'Floor' : env ? env : 'Production'
+      ?? input.environment
+    const envLabel = env === 'prod' ? 'Production' : env.charAt(0).toUpperCase() + env.slice(1)
     if (eventType === 'deployment.revision.changed') return `${envLabel} deployment updated`
     if (eventType === 'deployment.started') return `${envLabel} deployment started`
     if (eventType === 'deployment.smoke_passed') return `${envLabel} smoke check passed`
@@ -371,13 +373,13 @@ function summarizeFact(input: {
     return `${envLabel} deployment updated`
   }
 
-  if (eventType.startsWith('worker.')) {
-    const afterVal = nonEmptyString(change?.after)
-    return afterVal ? `Worker is ${afterVal}` : 'Worker status updated'
-  }
-  if (eventType.startsWith('task.')) {
-    const afterVal = nonEmptyString(change?.after)
-    return afterVal ? `Task is ${afterVal}` : 'Task status updated'
+  if (eventType.startsWith('worker.') || eventType.startsWith('task.')) {
+    const label = eventType.startsWith('worker.') ? 'Worker' : 'Task'
+    const status = nonEmptyString(after?.state) ??
+      (change?.field === 'state' || change?.field === 'status' ? nonEmptyString(change.after) : null)
+    return status && !looksInternalOrHash(status)
+      ? `${label} is ${status.replaceAll('_', ' ')}`
+      : `${label} status updated`
   }
 
   const category = familyCategoryName(family)
@@ -554,6 +556,7 @@ export function normalizeIncomingEvent(
         raw,
         family,
         eventType: raw.event_type,
+        environment: env,
         ref,
         isRestricted,
       }),

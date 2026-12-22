@@ -193,6 +193,8 @@
 }
 
 .eventer-monitor .ev-banner-details {
+  max-height: 25vh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 4px;

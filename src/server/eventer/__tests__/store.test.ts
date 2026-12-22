@@ -1251,6 +1251,99 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.close()
   })
 
+  it.each(['register', 'resume', 'tick'])('records a suppressed observation once when matched on %s', path => {
+    const store = new EventerStore({ dbPath: ':memory:', now: () => T0 })
+    const topic = 'tinstar.state.lab.bench'
+    const watch: WatchRegistrationInput = {
+      operation_id: 'bench-watch',
+      label: 'Bench calibrated',
+      condition: { type: 'current_state', topic, filters: [{ field: 'calibrated', op: 'eq', value: true }] },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Calibrated' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate(),
+    }
+    const first = {
+      kind: 'state', event_id: 'first', topic, source_id: 'lab:bench', environment: 'lab',
+      family: 'resource', subject: { type: 'bench', id: 'bench' }, observed_at: iso(T0 - 2000),
+      fresh_until: iso(T0 - 1000), freshness: 'stale', revision: 1, state: { calibrated: true },
+      summary: 'Bench calibrated', evidence_pointer: null,
+    } as const
+    store.ingestState(first, T0)
+    const listener = path === 'register' ? null : store.registerWatch(watch, T0).listener
+    if (listener && path === 'resume') store.pauseListener(listener.listener_id, watch.caller, undefined, T0)
+    const repeat = {
+      ...first, event_id: 'repeat', observed_at: iso(T0 + 1000), fresh_until: iso(T0 + 60000),
+      freshness: 'fresh' as const, revision: 2,
+    }
+    const now = T0 + 1000
+    expect(store.ingestState(repeat, path === 'tick' ? T0 : now).entry).toBeNull()
+    const deltas: EventerDelta[] = []
+    store.subscribeDeltas(delta => deltas.push(eventerDeltaSchema.parse(delta)))
+    const delivery = path === 'tick' ? store.processTicks(now).deliveries[0]
+      : listener ? store.resumeListener(listener.listener_id, watch.caller, now).delivery
+        : store.registerWatch(watch, now).delivery
+    expect(delivery?.match_event_id).toBe(repeat.event_id)
+    const entry = store.inspectHistoryEntry(repeat.event_id)
+    expect(entry).toMatchObject({
+      event: repeat, outcome_summary: 'matched', delivery_ids: [delivery!.delivery_id],
+      outcomes: [{ result: 'matched', delivery_id: delivery!.delivery_id }],
+    })
+    expect(store.registerWatch({ ...watch, operation_id: 'second-watch' }, now).delivery?.match_event_id).toBe(repeat.event_id)
+    expect(deltas.flatMap(d => d.changes).filter(c => c.kind === 'event_evaluated'))
+      .toEqual([{ kind: 'event_evaluated', entry }])
+    store.close()
+  })
+
+  it.each([
+    ['firstmate:home:lab:worker-lifecycle', 'prod'],
+    ['jira:cloud:staging:project:dev:state', 'prod'],
+    ['guardian:qa:lab', null],
+    ['guardian:unknown:test', null],
+    ['guardian:fixture:G-100', null],
+    ['guardian:test:G-100', null],
+    ['guardian:dev', 'dev'],
+    ['guardian:site:staging:G-100', 'staging'],
+  ] as const)('infers only genuine environment segments in %s', (source_id, expected) => {
+    const topic = 'tinstar.state.sensor.reading'
+    const event = normalizeIncomingEvent(topic, {
+      schema: 'tinstar.state.v1', topic, event_id: 'reading', source_id,
+      observed_at: iso(T0), fresh_until: iso(T0 + 1000), state: { online: true },
+    }, iso(T0))
+    expect(event?.environment ?? null).toBe(expected)
+  })
+
+  it.each([
+    ['cmsandbox.release.deployed', { after: { tag: 'v1', outcome: 'partial_failure' } }, 'Release v1 deployment partially failed'],
+    ['deployment.revision.changed', { after: 'a'.repeat(40) }, 'Staging deployment updated'],
+    ['deployment.gate_failed', {}, 'Staging deployment check failed'],
+    ['worker.started', { after: { state: 'running' } }, 'Worker is running'],
+    ['task.status.changed', { field: 'status', after: 'in_progress' }, 'Task is in progress'],
+    ['task.jira_issue_id.changed', { field: 'jira_issue_id', after: 'jira:ticket:123' }, 'Task status updated'],
+    ['worker.name.changed', { field: 'name', after: 'someone' }, 'Worker status updated'],
+    ['worker.state.changed', { field: 'state', after: 'a'.repeat(40) }, 'Worker status updated'],
+    ['task.updated', { after: { state: 'jira:ticket:123' } }, 'Task status updated'],
+  ] as const)('summarizes %s using displayable values', (event_type, change, summary) => {
+    const event = normalizeIncomingEvent('tinstar.fact.example', {
+      schema: 'event-publisher.event.v1', event_id: 'example', event_type, change,
+      source: { environment: 'staging', source_id: 'example:source' },
+      subject: { type: 'resource', id: 'example' }, observed_at: iso(T0),
+    }, iso(T0))
+    expect(event?.summary).toBe(summary)
+  })
+
+  it('humanizes workflow conclusions with and without a workflow name', () => {
+    const topic = 'tinstar.state.github.workflow.run'
+    const state = {
+      schema: 'tinstar.state.v1', topic, event_id: 'run', source_id: 'github:workflow-completion',
+      observed_at: iso(T0), fresh_until: iso(T0 + 1000), state: { conclusion: 'timed_out' },
+    }
+    expect(normalizeIncomingEvent(topic, state, iso(T0))?.summary).toBe('Workflow run timed out')
+    expect(normalizeIncomingEvent(topic, {
+      ...state, evidence: { source_reference: { workflow: 'Build' } },
+    }, iso(T0))?.summary).toBe('Workflow Build timed out')
+  })
+
   it('produces plain human summaries without internal names, accepts source-part environments, and suppresses unchanged state repeats', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'eventer-readable-'))
     dirs.push(dir)

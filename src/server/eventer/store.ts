@@ -449,6 +449,31 @@ export class EventerStore {
     return delta
   }
 
+  private appendMatchDelta(
+    eventId: string | null,
+    outcomes: EventerListenerOutcome[],
+    changes: EventerChange[],
+    nowIso: string,
+    nowMs: number,
+  ): EventerDelta {
+    const row = eventId && this.db.prepare(`
+      SELECT state_json FROM eventer_states WHERE event_id = ?
+      AND NOT EXISTS (SELECT 1 FROM eventer_history WHERE event_id = ?)
+    `).get(eventId, eventId) as { state_json: string } | undefined
+    if (!row) return this.appendDelta(changes, nowIso, nowMs)
+    return this.appendHistoryAndDelta({
+      recorded_at: nowIso,
+      kind: 'state',
+      event: JSON.parse(row.state_json) as EventerStateObservation,
+      evaluation_status: 'complete',
+      outcome_summary: 'matched',
+      outcomes,
+      affected_card_keys: [...new Set(outcomes.flatMap(o => o.card_key ? [o.card_key] : []))],
+      delivery_ids: outcomes.flatMap(o => o.delivery_id ? [o.delivery_id] : []),
+      gap: null,
+    }, changes, nowIso, nowMs).delta
+  }
+
   private appendHistoryAndDelta(
     entryInput: Omit<EventerHistoryEntry, 'cursor' | 'sequence'>,
     extraChanges: EventerChange[],
@@ -1094,7 +1119,11 @@ export class EventerStore {
         delivery = this.insertDeliveryForReservation(listener, decision.reservation, input.target, nowIso, nowMs)
         if (delivery) changes.push({ kind: 'delivery_updated', delivery })
       }
-      emitDelta = this.appendDelta(changes, nowIso, nowMs)
+      emitDelta = this.appendMatchDelta(
+        delivery?.match_event_id ?? null,
+        delivery && decision.outcome ? [{ ...decision.outcome, delivery_id: delivery.delivery_id }] : [],
+        changes, nowIso, nowMs,
+      )
       this.pruneRetention(nowMs)
 
       return { duplicate: false, listener, delivery, target: input.target.recipient }
@@ -1441,7 +1470,7 @@ export class EventerStore {
     catchup?: TickCatchupContext,
   ): { updatedListeners: EventerListener[]; deliveries: EventerDelivery[] } {
     const nowIso = new Date(nowMs).toISOString()
-    let emitDelta: EventerDelta | null = null
+    const deltas: EventerDelta[] = []
 
     const result = this.inTx(() => {
       const dueFutureStateRows = this.db.prepare(
@@ -1480,6 +1509,7 @@ export class EventerStore {
             ON CONFLICT(source_id) DO UPDATE SET health_json = excluded.health_json, updated_at = excluded.updated_at
           `).run(sourceHealth.source_id, JSON.stringify(sourceHealth), nowIso)
 
+          const outcomes: EventerListenerOutcome[] = []
           const armedRows = this.db.prepare(
             "SELECT * FROM eventer_listeners WHERE status = 'armed' ORDER BY armed_at_ms ASC, listener_id ASC",
           ).all() as Array<Record<string, unknown>>
@@ -1503,6 +1533,7 @@ export class EventerStore {
               const createdDelivery = this.insertDeliveryForReservation(updatedListener, decision.reservation, target, nowIso, nowMs)
               if (createdDelivery) {
                 deliveries.push(createdDelivery)
+                if (decision.outcome) outcomes.push({ ...decision.outcome, delivery_id: createdDelivery.delivery_id })
                 changes.push({ kind: 'delivery_updated', delivery: createdDelivery })
               }
             }
@@ -1536,6 +1567,9 @@ export class EventerStore {
               }
             }
           }
+          if (outcomes.length) {
+            deltas.push(this.appendMatchDelta(state.event_id, outcomes, changes.splice(0), nowIso, nowMs))
+          }
           this.db.prepare('UPDATE eventer_states SET pending_future_eval = 0 WHERE topic = ?').run(stateRow.topic)
         }
       }
@@ -1543,7 +1577,7 @@ export class EventerStore {
       const dueRows = this.db.prepare(
         "SELECT * FROM eventer_listeners WHERE status = 'armed' AND (due_at_ms IS NOT NULL AND due_at_ms <= ?) ORDER BY due_at_ms ASC, listener_id ASC",
       ).all(nowMs) as Array<Record<string, unknown>>
-      if (!dueRows.length && !changes.length) {
+      if (!dueRows.length && !changes.length && !deltas.length) {
         return { updatedListeners: [] as EventerListener[], deliveries: [] as EventerDelivery[] }
       }
 
@@ -1603,14 +1637,12 @@ export class EventerStore {
         }
       }
 
-      if (changes.length) {
-        emitDelta = this.appendDelta(changes, nowIso, nowMs)
-        this.pruneRetention(nowMs)
-      }
+      if (changes.length) deltas.push(this.appendDelta(changes, nowIso, nowMs))
+      if (deltas.length) this.pruneRetention(nowMs)
       return { updatedListeners, deliveries }
     })
 
-    if (emitDelta) this.emitDeltas([emitDelta])
+    this.emitDeltas(deltas)
     return result
   }
 
@@ -1717,7 +1749,11 @@ export class EventerStore {
         delivery = this.insertDeliveryForReservation(next, decision.reservation, target, nowIso, nowMs)
         if (delivery) changes.push({ kind: 'delivery_updated', delivery })
       }
-      emitDelta = this.appendDelta(changes, nowIso, nowMs)
+      emitDelta = this.appendMatchDelta(
+        delivery?.match_event_id ?? null,
+        delivery && decision.outcome ? [{ ...decision.outcome, delivery_id: delivery.delivery_id }] : [],
+        changes, nowIso, nowMs,
+      )
       return { listener: next, delivery }
     })
     if (emitDelta) this.emitDeltas([emitDelta])

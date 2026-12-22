@@ -678,6 +678,11 @@ describe('EventerMonitor pure store', () => {
       detail: 'not observed before yesterday',
     }
 
+    const zero = { ...gap1, missing_count: 0 }
+    const balanced = { ...gap2, missing_count: null, accounted_count: 1 }
+    expect(formatCoverageGapEntrySummary(zero, refNow)).toBe('Some events may be missing since 11:20:00')
+    expect(formatCoverageGapsSummary([balanced, gapUnknown], refNow)).toBe('Some events may be missing since Oct 14 09:30:00')
+    expect(formatCoverageGapsSummary([gap1, balanced], refNow)).toBe('At least 1 event missing since Oct 14 09:30:00')
     expect(formatCoverageGapEntrySummary(gap1, refNow)).toBe('1 event missing since 11:20:00')
     expect(formatCoverageGapsSummary([gap1, gap2], refNow)).toBe('5 events missing since Oct 14 09:30:00')
     expect(formatCoverageGapsSummary([gapUnknown], refNow)).toBe('Some events may be missing since Oct 14 09:30:00')

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fixtureBundle from '../../shared/eventer.fixture.json'
@@ -609,6 +610,24 @@ describe('EventerMonitor UI and feed lifecycle', () => {
       if (scrollHeightDesc) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', scrollHeightDesc)
       else delete (HTMLElement.prototype as { scrollHeight?: number }).scrollHeight
     }
+  })
+
+  it('keeps a long list of technical details in a scrollable panel', () => {
+    const resume = bundle.resume_examples[1]!
+    if (resume.status !== 'history_gap') throw new Error('Expected gap fixture')
+    const gaps = Array.from({ length: 100 }, (_, i) => ({ ...resume.gap, gap_id: `gap-${i}`, detail: `Gap number ${i}` }))
+    const snapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      coverage: { ...bundle.snapshot.coverage, status: 'coverage_gap', gaps },
+    }
+    const monitorStyles = readFileSync('src/eventer/eventerMonitor.css', 'utf8')
+    const { container } = render(<><style>{monitorStyles}</style><StaticEventerMonitor snapshot={snapshot} /></>)
+    fireEvent.click(screen.getByRole('button', { name: 'Technical details' }))
+    const panel = container.querySelector('.ev-banner-details')!
+    expect(panel).toHaveTextContent('Gap number 99')
+    const style = getComputedStyle(panel)
+    expect(style.maxHeight).toBe('25vh')
+    expect(style.overflowY).toBe('auto')
   })
 
   it('shows event happened time in arrival order, clamps long texts with on-demand full text, and shows plain missing-event notices with on-demand technical detail', () => {
