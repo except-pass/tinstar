@@ -365,6 +365,7 @@ function createJiraFixture() {
 }
 
 async function setupStack(options: {
+  closedWatchRetentionMs?: number
   alphaCallerId?: string
   onCardWaitStep?: (step: CardWaitFaultStep, operationId: string) => void | Promise<void>
   holdPhrases?: string[]
@@ -430,7 +431,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-%s","saved":tr
         ? {
             eventer: {
               ...(reqWait === 'omitted' ? {} : { requireWaitRegistration: reqWait }),
-              retention: { maxEvents: 200, maxDeltas: 1000, maxAgeMs: null, processedRetentionMs: null, closedWatchRetentionMs: null },
+              retention: { maxEvents: 200, maxDeltas: 1000, maxAgeMs: null, processedRetentionMs: null, closedWatchRetentionMs: options.closedWatchRetentionMs ?? null },
               targets: [
                 { target_id: 'target:mate:mate-alpha', kind: 'mate', mate: 'mate-alpha', home: mateAlphaHome, local: true },
                 { target_id: 'target:mate:mate-beta', kind: 'mate', mate: 'mate-beta', home: mateBetaHome, local: true },
@@ -838,6 +839,7 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
       s.eventer.store.processTicks()
       const delivery = s.eventer.store.listDeliveriesForListener(res.listener_id)[0]!
       expect(s.eventer.store.getListener(res.listener_id)?.status).toBe(mode)
+      if (mode === 'expired') expect(s.eventer.isCardWaitClaimed(args.card_id, res.wait.wait_generation)).toBe(true)
       if (mode === 'timed_out') {
         const edit = { kind: 'jira_edit', card_id: args.card_id, operation_id: 'op-clear-timeout', blocker: null }
         s.jiraFixture.controls.loseEditResponse = true
@@ -1564,6 +1566,26 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
     expect(iRaceReentry.fields.status.name).toBe('Waiting For')
   })
 
+  it('ends a recurring resolve_wait paused after a match was reserved', async () => {
+    const s = await setupStack()
+    const alpha = await s.connect(s.alphaAuth)
+    const issue = s.jiraFixture.addIssue()
+    const registration = parse(await alpha.callTool({
+      name: 'transition_work',
+      arguments: {
+        ...block(s.cardId(issue.id), 'op-paused-resolve'),
+        listener: { condition, action: 'resolve_wait', lifetime: { kind: 'until_cancelled' } },
+      },
+    }))
+    publish(s, 'evt-paused-resolve')
+    const { listener_id, listener } = registration
+    s.eventer.store.pauseListener(listener_id, listener.caller)
+    await s.eventer.dispatcher.drainDue(s.getNow())
+    expect(issue.fields.status.name).toBe('Queued')
+    expect(s.eventer.store.listDeliveriesForListener(listener_id)).toMatchObject([{ status: 'accepted' }])
+    expect(s.eventer.store.getListener(listener_id)?.status).toBe('cancelled')
+  })
+
   it('ends recurring resolve_wait listeners after accepting queued and kept-waiting matches', async () => {
     let interrupt = true
     const s = await setupStack({
@@ -1733,7 +1755,7 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
   })
 
   it('Criterion 7 & multi-card signal: WorkWaits and TswTendHandler step aside for Eventer-claimed waits while handling legacy waits on the same event', async () => {
-    const s = await setupStack()
+    const s = await setupStack({ closedWatchRetentionMs: 5000 })
     const alpha = await s.connect(s.alphaAuth)
 
     // --- Part A: WorkWaits + Eventer on same tinstar.state.* signal (one signal satisfies A, leaves B partly open) ---
@@ -1861,6 +1883,12 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
     // --- Part B: TswTendHandler + Eventer on same ticket.status.changed event ---
     const blockerIssue = s.jiraFixture.addIssue({ id: '90610', key: 'DEMO-610', status: 'Done', owner: 'mate-alpha' })
     const claimedDep = s.jiraFixture.addIssue({ id: '90611', key: 'DEMO-611', owner: 'mate-alpha' })
+    const doneCondition = {
+      type: 'next_occurrence',
+      family: 'jira',
+      event_type: 'ticket.status.changed',
+      filters: [{ field: 'issue_key', op: 'eq', value: 'DEMO-610' }, { field: 'status', op: 'eq', value: 'Done' }],
+    }
     const rClaimedDep = parse(await alpha.callTool({
       name: 'transition_work',
       arguments: {
@@ -1871,13 +1899,20 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
         next_check_in: '2099-03-01',
         listener: {
           action: 'resolve_wait',
-          condition: {
-            type: 'next_occurrence',
-            family: 'jira',
-            event_type: 'ticket.status.changed',
-            filters: [{ field: 'issue_key', op: 'eq', value: 'DEMO-610' }, { field: 'status', op: 'eq', value: 'Done' }],
-          },
+          condition: doneCondition,
         },
+      },
+    }))
+    const kept = s.jiraFixture.addIssue({ id: '90613', key: 'DEMO-613', owner: 'mate-alpha' })
+    const recurring = parse(await alpha.callTool({
+      name: 'transition_work',
+      arguments: {
+        ...block(s.cardId(kept.id), 'op-c7-kept'),
+        blocker: {
+          type: 'Event', target: 'DEMO-610',
+          unblocks_when: 'Dependency: DEMO-610 | Unblocks when: DEMO-610 is Done | Type: Event | ID: DEMO-610\nDependency: partner | Unblocks when: Partner approves | Type: Actor | ID: partner',
+        },
+        listener: { action: 'resolve_wait', lifetime: { kind: 'until_cancelled' }, condition: doneCondition },
       },
     }))
     const legacyDep = s.jiraFixture.addIssue({
@@ -1934,7 +1969,7 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
     })
 
     s.advanceMs(1000)
-    const tendResult = await tendHandler.evaluateAndHandle({
+    const tendEvent = {
       subjectId: `jira:ticket:${cloudId}:${blockerIssue.id}`,
       issueId: blockerIssue.id,
       issueKey: blockerIssue.key,
@@ -1943,7 +1978,8 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
       lastEventId: 'evt-demo-610-done',
       occurredAt: new Date(s.getNow()).toISOString(),
       eventCount: 1,
-    })
+    }
+    const tendResult = await tendHandler.evaluateAndHandle(tendEvent)
 
     // Tend resolved ONLY legacy DEMO-612; stepped aside for Eventer-claimed DEMO-611
     expect(tendResult.actions.filter(a => a.action === 'resolve_wait').map(a => a.key)).toEqual(['DEMO-612'])
@@ -1970,6 +2006,18 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
 
     expect(claimedDep.fields.status.name).toBe('Queued')
     expect(s.eventer!.store.listDeliveriesForListener(rClaimedDep.listener_id)[0]?.status).toBe('accepted')
+    expect(s.eventer.store.getListener(recurring.listener_id)?.status).toBe('cancelled')
+    s.advanceMs(6000)
+    publish(s, 'evt-retention')
+    expect(s.eventer.store.listDeliveriesForListener(recurring.listener_id)).toMatchObject([
+      { status: 'accepted', execution: { summary: expect.stringContaining('second wait entry') } },
+    ])
+    const generation = recurring.wait.wait_generation
+    expect(s.eventer.isCardWaitClaimed(s.cardId(kept.id), generation)).toBe(true)
+    expect(s.eventer.isCardWaitClaimed(s.cardId(kept.id), 'other')).toBe(false)
+    const replay = await tendHandler.evaluateAndHandle(tendEvent)
+    expect(replay.actions.filter(a => a.key === kept.key)).toEqual([])
+    expect(kept.fields.status.name).toBe('Waiting For')
   })
 
   it('Rollout safety (requireWaitRegistration): no eventer block, default false, and true across full and mate tool entries', { timeout: 20_000 }, async () => {

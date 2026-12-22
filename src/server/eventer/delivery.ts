@@ -421,7 +421,7 @@ export class EventerDeliveryDispatcher {
             },
           }, doneNow)
           const current = this.store.getListener(listener.listener_id)
-          if (accepted.status === 'accepted' && current?.status === 'armed') {
+          if (accepted.status === 'accepted' && (current?.status === 'armed' || current?.status === 'paused')) {
             this.store.cancelListener(current.listener_id, current.caller, resolved.summary, doneNow)
           }
           return accepted

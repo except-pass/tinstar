@@ -184,6 +184,9 @@ function canonicalGapSignature(gap: EventerCoverageGap): string {
 function hasWakeClaim(alias: 'l' | 'newer'): string {
   return `(${alias}.status = 'matched' OR (${alias}.status = 'timed_out' AND EXISTS (
     SELECT 1 FROM eventer_reservations r WHERE r.listener_id = ${alias}.listener_id
+  )) OR (${alias}.status IN ('cancelled', 'expired') AND EXISTS (
+    SELECT 1 FROM eventer_deliveries d WHERE d.listener_id = ${alias}.listener_id
+      AND d.status IN ('pending', 'retrying', 'accepted')
   )))`
 }
 
@@ -573,7 +576,12 @@ export class EventerStore {
       const closedCutoffIso = new Date(nowMs - this.closedWatchRetentionMs).toISOString()
       this.db.prepare(`
         DELETE FROM eventer_deliveries WHERE status IN ('accepted', 'obsolete') AND updated_at < ?
-          AND listener_id IN (SELECT listener_id FROM eventer_listeners l WHERE card_binding_json IS NOT NULL AND ${hasWakeClaim('l')})
+          AND EXISTS (
+            SELECT 1 FROM eventer_listeners l
+            WHERE l.listener_id = eventer_deliveries.listener_id
+              AND l.card_binding_json IS NOT NULL AND ${hasWakeClaim('l')}
+              AND (eventer_deliveries.status = 'obsolete' OR l.status NOT IN ('cancelled', 'expired'))
+          )
       `).run(closedCutoffIso)
       const prunable = this.db.prepare(`
         SELECT l.listener_id FROM eventer_listeners l
