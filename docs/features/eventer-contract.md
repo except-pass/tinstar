@@ -11,26 +11,27 @@ This first slice publishes only the shared contract, replay examples, and accoun
 | **Snapshot & watermark** | `eventerSnapshotSchema` | Point-in-time read of `listeners`, `cards`, `targets`, `current_states`, bounded `recent_history`, `deliveries`, `coverage`, `retention`, and the exact `snapshot_watermark` cursor/sequence where incremental deltas begin. |
 | **Ordered deltas** | `eventerDeltaSchema` | Ordered changes (`event_evaluated`, `state_updated`, `listener_changed`, `card_wait_changed`, `delivery_updated`, `source_health_changed`, `coverage_gap_recorded`) anchored to `previous_cursor -> cursor` with `replay_side_effects: false`. |
 | **Bounded history & resume** | `eventerHistoryResumeSchema` | Cursor-based catch-up returning `ok`, `expired_cursor`, `history_gap`, or `unknown`. |
-| **Facts vs state** | `eventerFactSchema`, `eventerStateObservationSchema` | Separates incoming facts (`kind: 'fact'`, `occurred_at` nullable with `timing_honesty`) from fresh current state (`kind: 'state'`, `topic`, `fresh_until`, `freshness`, nullable `state`). |
-| **Listeners, conditions & lifetimes** | `eventerListenerSchema`, `eventerConditionSchema`, `eventerLifetimeSchema` | Seven condition types (`next_occurrence`, `current_state`, `all_of`, `any_of`, `date_time`, `missing_expected_event`, `count`), four lifetimes (`once`, `once_with_deadline`, `until_date`, `until_cancelled`), separate `caller.verification` (`proven` vs `declared`, with `wake_me` and `resolve_wait` requiring `proven`), `status_reason`, action `message`, and optional `card_binding`. |
-| **Evaluation history** | `eventerHistoryEntrySchema` | One record per logical event, including zero-match events (`outcome_summary: 'no_match'` only when `evaluation_status === 'complete'`) and partial multi-condition progress (`satisfied_parts`, `pending_parts`). |
+| **Facts vs state** | `eventerFactSchema`, `eventerStateObservationSchema` | Separates incoming facts (`kind: 'fact'`, `occurred_at` nullable with `timing_honesty`) from state observations (`kind: 'state'`, `topic`, `fresh_until`, `freshness`, nullable `state`). |
+| **Listeners, conditions & lifetimes** | `eventerListenerSchema`, `eventerConditionSchema`, `eventerLifetimeSchema` | Seven condition types (`next_occurrence`, `current_state`, `all_of`, `any_of`, `date_time`, `missing_expected_event`, `count`), four lifetimes (`once`, `once_with_deadline`, `until_date`, `until_cancelled`), separate `caller.verification` (`proven` vs `declared`, with `wake_me` and `resolve_wait` requiring `proven`), `status_reason`, action `message`, and nullable `card_binding`. |
+| **Evaluation history** | `eventerHistoryEntrySchema` | One record per logical event, with all listener outcomes, including zero matches and partial multi-condition progress (`satisfied_parts`, `pending_parts`). |
 | **Cards, targets & deliveries** | `eventerCardWaitSchema`, `eventerRecipientTargetSchema`, `eventerDeliverySchema` | Keeps card `owner`, `waiting_on`, and actual `recipient` (`mate`, `worker` with `home`/`task_id`/`spawn_gen`/`liveness`, `bot`, `endpoint`) distinct, tracks `cause` (`match` vs `timeout`), allows `pending` deliveries before their first attempt, and separates receiver `acceptance` from `execution` (`carried_out`). |
-| **Coverage & journal accounting** | `eventerSourceHealthSchema`, `eventerCoverageGapSchema`, `reconcileJournalAccounting` | Tracks per-source `journal_accounting` (`from_position`, `journal_position`, `forwarded`, `not_selected`, `restricted`) without exposing restricted payloads, and detects dropped events as explicit `coverage_gap` entries. |
+| **Coverage & journal accounting** | `eventerSourceHealthSchema`, `eventerCoverageGapSchema`, `reconcileJournalAccounting` | Tracks per-source `journal_accounting` (`from_position`, `journal_position`, `forwarded`, `not_selected`, `restricted`) without exposing restricted payloads, and reports source and count discrepancies as coverage gaps. |
 
 Predicate filters may address `environment`, `subject.type`, `subject.id`, `source_id`, and the keys inside `fields` or `state`.
 
 ## Distinguishing unknown from zero
 
-- `no_match` is valid only when `evaluation_status === 'complete'` and no listener matched or partially matched.
+- The event summary `no_match` is valid only when `evaluation_status === 'complete'` and every recorded listener result is `no_match` or `reset`.
 - `not_evaluated`, `source_stale`, `source_missing`, `partial_coverage`, and `unknown` each carry distinct status values.
-- State observations keep `state: null` and `freshness` values (`stale`, `expired`, `missing`, `unknown`) distinct from `false` or `0`.
-- Per-source health (`ok`, `partial`, `stale`, `unavailable`, `unconnected`, `unknown`) and `journal_accounting` make unselected and restricted events countable without leaking restricted bodies.
+- A `stale` observation may retain its last known value. For `expired`, `missing`, or `unknown` observations, `state` must be `null`.
+- A matching journal total alone cannot establish complete coverage. See [`reconcileJournalAccounting`](../../src/shared/eventer.ts) for how source health and checkpoints affect the result.
 
 ## Catching up after a disconnect
 
 1. **Initial load**: A reader fetches one `EventerSnapshot` (`eventerSnapshotSchema`), records `snapshot_watermark.cursor` (and `snapshot_watermark.sequence`), and renders the current state, listeners, cards, targets, deliveries, and bounded `recent_history`.
-2. **Incremental catch-up**: On reconnect, the reader requests changes or history after its last processed `cursor`.
-   - `status: 'ok'`: Apply ordered entries/deltas up to `next_cursor` without re-triggering any side effects (`replay_side_effects: false`).
+2. On reconnect, resume after the last processed cursor. Apply a delta only when `previous_cursor` matches that cursor. Advance to the delta’s `cursor` after applying its changes (`replay_side_effects: false`).
+3. Replay history without triggering deliveries. Handle each response by status.
+   - For `status: 'ok'`, apply `entries` in sequence order and save the last applied entry’s cursor. An empty page leaves the cursor unchanged. While `has_more` is true, request the next page using `next_cursor`.
    - For `status: 'history_gap'`, display the response’s `gap` and fetch a fresh snapshot when `rebuild_required` is true. The monitor reflects the gap through the snapshot’s `coverage.status === 'coverage_gap'`.
    - `status: 'expired_cursor'`: The cursor precedes `retention.oldest_cursor`. Discard incremental resume, show the retention boundary notice, and fetch a fresh `EventerSnapshot` from the server.
    - `status: 'unknown'`: Surface an explicit stale/offline banner with the last reliable server timestamp until a healthy response arrives.

@@ -717,7 +717,9 @@ export type EventerReplayFixtureBundle = z.infer<typeof eventerReplayFixtureBund
 /**
  * Reconciles per-source journal accounting totals (`forwarded + not_selected + restricted`)
  * against the expected journal event total without reading restricted payloads.
- * Reports an explicit coverage gap when any source lacks accounting or events are missing.
+ * A retained checkpoint still contributes counts even when source health prevents
+ * complete coverage. Missing checkpoints and totals above or below the expected
+ * count also produce gaps.
  */
 export function reconcileJournalAccounting(
   sources: readonly EventerSourceHealth[],
