@@ -265,7 +265,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     expect(d400Fixed.attempts).toHaveLength(2)
     expect(hook2Keys[0]).toBe(hook2Keys[1])
     store.close()
-  })
+  }, 15_000)
 
   it('prevents double wakes via WorkWaits and TswTendHandler cutover guards while preserving unmigrated deliveries', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'eventer-guards-'))

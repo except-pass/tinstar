@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { connect, nkeyAuthenticator, type NatsConnection } from '@nats-io/transport-node'
-import { jetstream, jetstreamManager, type Consumer } from '@nats-io/jetstream'
+import { jetstream, jetstreamManager, JetStreamApiCodes, type Consumer } from '@nats-io/jetstream'
 import { Journal } from '../../../event-publisher/journal.js'
 import { workflowSubjectPrefix } from '../../../event-publisher/ownerRouting.js'
 import type { EventerRecipientTarget, EventerSourceHealth } from '../../shared/eventer'
@@ -58,6 +58,58 @@ function connectEventerBroker(server: string, seed?: string) {
     timeout: 5_000,
     tls,
   })
+}
+
+export interface StreamFeedCandidate {
+  category: StreamCategory
+  stream: string
+  durable: string
+  filter: string
+}
+
+function isStreamNotFoundError(error: unknown): boolean {
+  const err = error as { name?: string; err_code?: number; api_error?: { err_code?: number }; message?: string }
+  return err?.name === 'StreamNotFoundError' ||
+    err?.err_code === JetStreamApiCodes.StreamNotFound ||
+    err?.api_error?.err_code === JetStreamApiCodes.StreamNotFound ||
+    /\bstream not found\b/i.test(String(err?.message ?? ''))
+}
+
+/**
+ * Probes configured upstream JetStream streams. Only explicit `stream not found`
+ * removes an optional stream from catch-up requirements; timeouts or permission
+ * errors keep the stream as disconnected with the reason and throw to retry.
+ */
+export async function probeBrokerStreams(
+  streamsApi: { info(stream: string): Promise<unknown> },
+  candidates: readonly StreamFeedCandidate[],
+  streamCatchup: Map<StreamCategory, StreamConsumerCatchup>,
+  nowMs: number,
+): Promise<StreamFeedCandidate[]> {
+  const active: StreamFeedCandidate[] = []
+  for (const candidate of candidates) {
+    try {
+      await streamsApi.info(candidate.stream)
+      active.push(candidate)
+    } catch (error) {
+      if (isStreamNotFoundError(error)) {
+        streamCatchup.delete(candidate.category)
+        continue
+      }
+      const errMsg = error instanceof Error ? error.message : String(error)
+      const prev = streamCatchup.get(candidate.category)
+      streamCatchup.set(candidate.category, {
+        stream: candidate.stream,
+        connected: false,
+        caughtUp: false,
+        caughtUpAtMs: prev?.caughtUpAtMs ?? null,
+        disconnectedSinceMs: prev?.disconnectedSinceMs ?? nowMs,
+        reason: errMsg,
+      })
+      throw error
+    }
+  }
+  return active
 }
 
 export async function ensurePullConsumer(
@@ -379,21 +431,12 @@ export function startEventerRuntime(
             options.onInboxBroker?.(createInboxBrokerHandle(nc, broker.inboxStream))
           }
           const manager = await jetstreamManager(nc, { timeout: 5_000, checkAPI: false })
-          const streamFeeds: Array<{ category: StreamCategory; stream: string; durable: string; filter: string }> = []
-          const candidates: Array<{ category: StreamCategory; stream: string; durable: string; filter: string }> = [
+          const candidates: StreamFeedCandidate[] = [
             { category: 'facts', stream: broker.factsStream, durable: broker.factsDurable, filter: 'tinstar.fact.>' },
             { category: 'states', stream: broker.statesStream, durable: broker.statesDurable, filter: 'tinstar.state.>' },
             { category: 'workflows', stream: broker.workflowsStream, durable: broker.workflowsDurable, filter: `${workflowSubjectPrefix}.>` },
           ]
-          for (const candidate of candidates) {
-            try {
-              await manager.streams.info(candidate.stream)
-              streamFeeds.push(candidate)
-            } catch {
-              // Remove optional unprovisioned stream from catch-up requirements once confirmed absent.
-              streamCatchup.delete(candidate.category)
-            }
-          }
+          const streamFeeds = await probeBrokerStreams(manager.streams, candidates, streamCatchup, now())
           if (!streamFeeds.length) {
             throw new Error('No configured Eventer upstream JetStream streams exist on broker')
           }

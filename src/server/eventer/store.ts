@@ -55,6 +55,7 @@ export interface EventerStoreOptions {
   maxAgeMs?: number | null
   processedRetentionMs?: number | null
   closedWatchRetentionMs?: number | null
+  maxStreamGaps?: number
   now?: () => number
 }
 
@@ -177,6 +178,7 @@ export class EventerStore {
   private readonly maxAgeMs: number | null
   private readonly processedRetentionMs: number | null
   private readonly closedWatchRetentionMs: number | null
+  private readonly maxStreamGaps: number
   private readonly now: () => number
   private db: SqliteDatabase
   private listeners = new Set<(delta: EventerDelta) => void>()
@@ -188,6 +190,7 @@ export class EventerStore {
     this.maxAgeMs = options.maxAgeMs === undefined ? 7 * 24 * 3600_000 : options.maxAgeMs
     this.processedRetentionMs = options.processedRetentionMs === undefined ? 35 * 24 * 3600_000 : options.processedRetentionMs
     this.closedWatchRetentionMs = options.closedWatchRetentionMs === undefined ? 35 * 24 * 3600_000 : options.closedWatchRetentionMs
+    this.maxStreamGaps = options.maxStreamGaps ?? 1000
     this.now = options.now ?? Date.now
     mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(this.dbPath)
@@ -304,6 +307,7 @@ export class EventerStore {
 
       CREATE TABLE IF NOT EXISTS eventer_gaps (
         gap_id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL DEFAULT 'stream',
         detected_at_ms INTEGER NOT NULL,
         gap_json TEXT NOT NULL
       );
@@ -351,6 +355,12 @@ export class EventerStore {
     const stateCols = new Set(this.db.prepare('PRAGMA table_info(eventer_states)').all().map(c => String(c.name)))
     if (!stateCols.has('pending_future_eval')) {
       this.db.exec('ALTER TABLE eventer_states ADD COLUMN pending_future_eval INTEGER NOT NULL DEFAULT 0')
+    }
+    const gapCols = new Set(this.db.prepare('PRAGMA table_info(eventer_gaps)').all().map(c => String(c.name)))
+    if (!gapCols.has('owner')) {
+      this.db.exec("ALTER TABLE eventer_gaps ADD COLUMN owner TEXT NOT NULL DEFAULT 'stream'")
+      this.db.exec("UPDATE eventer_gaps SET owner = 'accounting' WHERE gap_id LIKE 'gap:source:%' OR gap_id LIKE 'gap:journal-mismatch:%'")
+      this.db.exec("UPDATE eventer_gaps SET owner = 'system' WHERE gap_id = 'gap:stream:evicted-before'")
     }
   }
 
@@ -502,6 +512,59 @@ export class EventerStore {
         this.db.prepare('DELETE FROM eventer_listeners WHERE listener_id = ?').run(row.listener_id)
       }
     }
+
+    // Stream gaps remain until both outside maxAgeMs AND older than any live watch's window.
+    if (this.maxAgeMs !== null) {
+      const liveRows = this.db.prepare(
+        "SELECT armed_at_ms, condition_json FROM eventer_listeners WHERE status IN ('armed', 'paused')",
+      ).all() as Array<{ armed_at_ms: number; condition_json: string }>
+      let earliestLiveNeedMs = Infinity
+      for (const row of liveRows) {
+        earliestLiveNeedMs = Math.min(earliestLiveNeedMs, Number(row.armed_at_ms))
+        const cond = JSON.parse(row.condition_json) as EventerCondition
+        if (cond.type === 'missing_expected_event') {
+          earliestLiveNeedMs = Math.min(earliestLiveNeedMs, Date.parse(cond.deadline_at) - cond.window_ms)
+        }
+      }
+      const streamAgeCutoffMs = Math.min(nowMs - this.maxAgeMs, earliestLiveNeedMs)
+      this.db.prepare("DELETE FROM eventer_gaps WHERE owner = 'stream' AND detected_at_ms < ?").run(streamAgeCutoffMs)
+    }
+
+    // Enforce bounded stream-gap storage; if truncated, record an unknown-before coverage floor.
+    const streamGapCount = (this.db.prepare("SELECT COUNT(*) AS n FROM eventer_gaps WHERE owner = 'stream'").get() as { n: number }).n
+    if (streamGapCount > this.maxStreamGaps) {
+      const excess = streamGapCount - this.maxStreamGaps
+      const oldest = this.db.prepare(
+        "SELECT gap_id, detected_at_ms FROM eventer_gaps WHERE owner = 'stream' ORDER BY detected_at_ms ASC, gap_id ASC LIMIT ?",
+      ).all(excess) as Array<{ gap_id: string; detected_at_ms: number }>
+      if (oldest.length > 0) {
+        const evictedThroughMs = Math.max(...oldest.map(r => Number(r.detected_at_ms)))
+        const delStmt = this.db.prepare('DELETE FROM eventer_gaps WHERE gap_id = ?')
+        for (const r of oldest) delStmt.run(r.gap_id)
+
+        const prevFloor = this.db.prepare("SELECT detected_at_ms FROM eventer_gaps WHERE gap_id = 'gap:stream:evicted-before'")
+          .get() as { detected_at_ms: number } | undefined
+        const nextFloorMs = Math.max(evictedThroughMs, prevFloor?.detected_at_ms ?? -Infinity)
+        const floorIso = new Date(nextFloorMs).toISOString()
+        const floorGap: EventerCoverageGap = {
+          gap_id: 'gap:stream:evicted-before',
+          source_id: null,
+          reason: 'history_evicted',
+          expected_count: null,
+          accounted_count: null,
+          missing_count: null,
+          from_cursor: null,
+          to_cursor: floorIso,
+          detected_at: floorIso,
+          detail: `Stream coverage before ${floorIso} is unknown (stream gap limit reached)`,
+        }
+        this.db.prepare(`
+          INSERT INTO eventer_gaps (gap_id, owner, detected_at_ms, gap_json)
+          VALUES ('gap:stream:evicted-before', 'system', ?, ?)
+          ON CONFLICT(gap_id) DO UPDATE SET owner = 'system', detected_at_ms = excluded.detected_at_ms, gap_json = excluded.gap_json
+        `).run(nextFloorMs, JSON.stringify(floorGap))
+      }
+    }
   }
 
   private rowToStoredWatch(row: Record<string, unknown>): StoredWatch {
@@ -570,8 +633,10 @@ export class EventerStore {
     return new Map(rows.map(r => [r.source_id, JSON.parse(r.health_json) as EventerSourceHealth]))
   }
 
-  private readGaps(): EventerCoverageGap[] {
-    const rows = this.db.prepare('SELECT gap_json FROM eventer_gaps ORDER BY detected_at_ms ASC').all() as Array<{ gap_json: string }>
+  private readGaps(owner?: 'stream' | 'accounting' | 'system'): EventerCoverageGap[] {
+    const rows = (owner
+      ? this.db.prepare('SELECT gap_json FROM eventer_gaps WHERE owner = ? ORDER BY detected_at_ms ASC').all(owner)
+      : this.db.prepare('SELECT gap_json FROM eventer_gaps ORDER BY detected_at_ms ASC').all()) as Array<{ gap_json: string }>
     return rows.map(r => JSON.parse(r.gap_json) as EventerCoverageGap)
   }
 
@@ -676,9 +741,9 @@ export class EventerStore {
     const nowIso = new Date(nowMs).toISOString()
     const res = this.inTx(() => {
       this.db.prepare(`
-        INSERT INTO eventer_gaps (gap_id, detected_at_ms, gap_json)
-        VALUES (?, ?, ?)
-        ON CONFLICT(gap_id) DO UPDATE SET detected_at_ms = excluded.detected_at_ms, gap_json = excluded.gap_json
+        INSERT INTO eventer_gaps (gap_id, owner, detected_at_ms, gap_json)
+        VALUES (?, 'stream', ?, ?)
+        ON CONFLICT(gap_id) DO UPDATE SET owner = 'stream', detected_at_ms = excluded.detected_at_ms, gap_json = excluded.gap_json
       `).run(gap.gap_id, Date.parse(gap.detected_at), JSON.stringify(gap))
       const built = this.appendHistoryAndDelta({
         recorded_at: nowIso,
@@ -756,7 +821,7 @@ export class EventerStore {
     const deltas: EventerDelta[] = []
     this.inTx(() => {
       const existingSources = this.readSourcesMap()
-      const existingGaps = new Map(this.readGaps().map(g => [g.gap_id, g]))
+      const existingGaps = new Map(this.readGaps('accounting').map(g => [g.gap_id, g]))
       const meta = this.db.prepare('SELECT expected_journal_total FROM eventer_feed_meta WHERE id = 1')
         .get() as { expected_journal_total: number | null }
       if (meta.expected_journal_total !== expectedJournalTotal) {
@@ -795,13 +860,13 @@ export class EventerStore {
         }
       }
       if (gapsModified) {
-        this.db.prepare('DELETE FROM eventer_gaps').run()
+        this.db.prepare("DELETE FROM eventer_gaps WHERE owner = 'accounting'").run()
         for (const gap of reconciliation.gaps) {
           const existingSame = existingGaps.get(gap.gap_id)
           const persisted = existingSame && canonicalGapSignature(existingSame) === canonicalGapSignature(gap)
             ? existingSame
             : gap
-          this.db.prepare('INSERT INTO eventer_gaps (gap_id, detected_at_ms, gap_json) VALUES (?, ?, ?)')
+          this.db.prepare("INSERT INTO eventer_gaps (gap_id, owner, detected_at_ms, gap_json) VALUES (?, 'accounting', ?, ?)")
             .run(persisted.gap_id, Date.parse(persisted.detected_at), JSON.stringify(persisted))
         }
       }

@@ -9,6 +9,7 @@ import {
 } from '../../shared/eventer'
 
 const validEnvironments = new Set<EventerEnvironment>(['prod', 'staging', 'dev', 'lab', 'test', 'fixture'])
+const singleInstanceProviders = new Set(['jira', 'github', 'firstmate'])
 
 function inferFamily(provider: unknown, eventType: unknown, topic: unknown): EventerFamily {
   if (typeof provider === 'string') {
@@ -32,17 +33,75 @@ function inferFamily(provider: unknown, eventType: unknown, topic: unknown): Eve
   return 'resource'
 }
 
-function inferEnvironment(rawEnv: unknown, rawMode: unknown, topic?: string): EventerEnvironment | null {
-  if (typeof rawEnv === 'string' && validEnvironments.has(rawEnv as EventerEnvironment)) {
-    return rawEnv as EventerEnvironment
+/**
+ * Infers canonical event environment strictly in deterministic priority order:
+ * 1. Explicit valid environment (`raw.environment`, `source.environment`,
+ *    `evidence.source_reference.environment`, state wrapper or state payload).
+ * 2. `source.mode` when `'fixture'` or `'test'` (never treated as real).
+ * 3. Canonical topic segment (`.lab.`, `.staging.`, `.dev.`, `.prod.`).
+ * 4. Single-instance real providers (`jira`, `github`, `firstmate`) with mode
+ *    `'live'` or absent -> `'prod'`.
+ * 5. `deployment` events whose fields report `environment: 'floor'` -> `'prod'`.
+ * 6. Anything else (e.g. `guardian`, other deployments, unknown providers) -> `null`.
+ */
+function inferEnvironment(input: {
+  raw: Record<string, unknown>
+  source: Record<string, unknown> | undefined
+  evidenceRef: Record<string, unknown> | undefined
+  stateObj: Record<string, unknown> | null
+  topic: string
+  provider: unknown
+  eventType: unknown
+}): EventerEnvironment | null {
+  const { raw, source, evidenceRef, stateObj, topic, provider, eventType } = input
+  const statePayload = stateObj?.state && typeof stateObj.state === 'object' && !Array.isArray(stateObj.state)
+    ? stateObj.state as Record<string, unknown>
+    : undefined
+  for (const candidate of [
+    raw.environment,
+    source?.environment,
+    evidenceRef?.environment,
+    stateObj?.environment,
+    statePayload?.environment,
+  ]) {
+    if (typeof candidate === 'string' && validEnvironments.has(candidate as EventerEnvironment)) {
+      return candidate as EventerEnvironment
+    }
   }
-  if (typeof rawMode === 'string' && validEnvironments.has(rawMode as EventerEnvironment)) {
-    return rawMode as EventerEnvironment
+
+  const mode = source?.mode
+  if (mode === 'fixture' || mode === 'test') {
+    return mode
   }
-  if (topic?.includes('.lab.')) return 'lab'
-  if (topic?.includes('.staging.')) return 'staging'
-  if (topic?.includes('.dev.')) return 'dev'
-  if (topic?.includes('.prod.')) return 'prod'
+
+  if (topic.includes('.lab.')) return 'lab'
+  if (topic.includes('.staging.')) return 'staging'
+  if (topic.includes('.dev.')) return 'dev'
+  if (topic.includes('.prod.')) return 'prod'
+
+  if (
+    typeof provider === 'string' &&
+    singleInstanceProviders.has(provider) &&
+    (mode === 'live' || mode === undefined || mode === null)
+  ) {
+    return 'prod'
+  }
+
+  const isDeployment = provider === 'deployment' ||
+    (typeof eventType === 'string' && eventType.startsWith('deployment.'))
+  if (isDeployment) {
+    const change = raw.change as Record<string, unknown> | undefined
+    const after = change?.after && typeof change.after === 'object' && !Array.isArray(change.after)
+      ? change.after as Record<string, unknown>
+      : undefined
+    const fields = raw.fields && typeof raw.fields === 'object' && !Array.isArray(raw.fields)
+      ? raw.fields as Record<string, unknown>
+      : undefined
+    if (fields?.environment === 'floor' || after?.environment === 'floor' || change?.environment === 'floor' || evidenceRef?.environment === 'floor') {
+      return 'prod'
+    }
+  }
+
   return null
 }
 
@@ -110,7 +169,25 @@ export function normalizeIncomingEvent(
       return null
     }
     const freshUntil = stateObj.fresh_until
-    const env = inferEnvironment(raw.environment ?? stateObj.environment, (raw.source as { mode?: unknown } | undefined)?.mode, topic)
+    const source = raw.source && typeof raw.source === 'object' && !Array.isArray(raw.source)
+      ? raw.source as Record<string, unknown>
+      : undefined
+    const evidenceRef = ((raw.evidence as Record<string, unknown> | undefined)?.source_reference
+      ?? (stateObj.evidence as Record<string, unknown> | undefined)?.source_reference) as Record<string, unknown> | undefined
+    const rawSubject = stateObj.subject as { type?: unknown; id?: unknown } | undefined
+    const sourceId = typeof stateObj.source_id === 'string' && stateObj.source_id
+      ? stateObj.source_id
+      : (typeof source?.source_id === 'string' && source.source_id ? source.source_id : topic)
+    const provider = source?.provider ?? (sourceId.includes(':') ? sourceId.split(':')[0] : undefined)
+    const env = inferEnvironment({
+      raw,
+      source,
+      evidenceRef,
+      stateObj,
+      topic,
+      provider,
+      eventType: raw.event_type,
+    })
     if (!env) return null
     const rawState = stateObj.state && typeof stateObj.state === 'object' && !Array.isArray(stateObj.state)
       ? Object.fromEntries(
@@ -122,18 +199,12 @@ export function normalizeIncomingEvent(
     const freshness: EventerStateObservation['freshness'] = rawState === null
       ? (Number.isFinite(freshUntilMs) && nowMs >= freshUntilMs ? 'expired' : 'missing')
       : (Number.isFinite(freshUntilMs) && nowMs >= freshUntilMs ? 'stale' : 'fresh')
-    const rawSubject = stateObj.subject as { type?: unknown; id?: unknown } | undefined
-    const sourceId = typeof stateObj.source_id === 'string' && stateObj.source_id
-      ? stateObj.source_id
-      : (typeof (raw.source as { source_id?: unknown } | undefined)?.source_id === 'string'
-          ? String((raw.source as { source_id: string }).source_id)
-          : topic)
     const normalized: EventerStateObservation = {
       kind: 'state',
       event_id: typeof stateObj.event_id === 'string' ? stateObj.event_id : String(raw.event_id ?? ''),
       source_id: sourceId,
       environment: env,
-      family: inferFamily((raw.source as { provider?: unknown } | undefined)?.provider, raw.event_type, topic),
+      family: inferFamily(provider, raw.event_type, topic),
       topic,
       subject: {
         type: typeof rawSubject?.type === 'string' && rawSubject.type ? rawSubject.type : 'state',
@@ -160,7 +231,15 @@ export function normalizeIncomingEvent(
     if (!subj || typeof subj.type !== 'string' || typeof subj.id !== 'string') return null
 
     const ref = (raw.evidence as Record<string, unknown> | undefined)?.source_reference as Record<string, unknown> | undefined
-    const env = inferEnvironment(raw.environment ?? source?.environment, source?.mode, subject)
+    const env = inferEnvironment({
+      raw,
+      source,
+      evidenceRef: ref,
+      stateObj: null,
+      topic: subject,
+      provider: source?.provider,
+      eventType: raw.event_type,
+    })
     if (!env) return null
     const isRestricted = raw.event_type === 'ticket.comment.created' && ref?.comment_visibility_restricted === true
     const observedAt = typeof raw.observed_at === 'string' ? raw.observed_at : nowIso

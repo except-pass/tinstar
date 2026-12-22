@@ -583,9 +583,13 @@ export function evaluateWatch(
       }
       const deadlineMs = Date.parse(condition.deadline_at)
       const windowStartMs = deadlineMs - condition.window_ms
+      const earliestWindowMs = Math.min(watch.armed_at_ms, windowStartMs)
       const relevantGap = input.coverageGaps.find(g => {
         const gapMs = Date.parse(g.detected_at)
-        if (gapMs < Math.min(watch.armed_at_ms, windowStartMs) || gapMs > deadlineMs) return false
+        if (g.reason === 'history_evicted') {
+          return earliestWindowMs <= gapMs
+        }
+        if (gapMs < earliestWindowMs || gapMs > deadlineMs) return false
         if (condition.family === undefined || g.source_id === null) return true
         const gapSourceFamily = input.sourceHealth.get(g.source_id)?.family
         return gapSourceFamily === condition.family || g.source_id.startsWith(`${condition.family}:`)

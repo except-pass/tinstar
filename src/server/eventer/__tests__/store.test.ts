@@ -4,13 +4,15 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
+import { JetStreamApiCodes, JetStreamApiError } from '@nats-io/jetstream'
 import {
   eventerDeltaSchema,
   eventerHistoryResumeSchema,
   eventerSnapshotSchema,
   type EventerDelta,
 } from '../../../shared/eventer'
-import { processStreamMessage, startEventerRuntime, syncFromLocalJournal } from '../broker'
+import { probeBrokerStreams, processStreamMessage, startEventerRuntime, syncFromLocalJournal } from '../broker'
+import { evaluateWatch } from '../evaluator'
 import { normalizeIncomingEvent } from '../normalize'
 import {
   EventerAuthorizationError,
@@ -18,10 +20,25 @@ import {
   EventerStore,
   EventerValidationError,
 } from '../store'
+import { createInitialProgress, type StoredWatch, type StreamCategory, type StreamConsumerCatchup } from '../types'
 
-const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
+const req = createRequire(import.meta.url)
+const { DatabaseSync } = req('node:sqlite') as typeof import('node:sqlite')
+const { factTopic } = req('../../../../event-publisher/jetstream.js') as { factTopic(e: unknown): string }
+const { deploymentDiff, parseFloorAudit } = req('../../../../event-publisher/deployment.js') as {
+  deploymentDiff(b: unknown, a: unknown): { changes: Array<Record<string, unknown>> }
+  parseFloorAudit(jsonl: string, opts: { target: string }): Array<{ id: string; event_type: string; occurredAt: string; fields: Record<string, unknown>; evidence: Record<string, unknown> }>
+}
+const { releaseStateSource, tagSource } = req('../../../../event-publisher/releaseTags.js') as {
+  releaseStateSource: Record<string, unknown>
+  tagSource: Record<string, unknown>
+}
+const { githubSource } = req('../../../../event-publisher/github.js') as { githubSource: Record<string, unknown> }
+const { guardianSource } = req('../../../../event-publisher/guardian.js') as { guardianSource(opts: { serial: string }): Record<string, unknown> }
+const { sourcesFor } = req('../../../../event-publisher/firstmate.js') as { sourcesFor(h: { id: string; path: string; mode: string }): Array<Record<string, unknown>> }
+const { subjectToken } = req('../../../../event-publisher/state.js') as { subjectToken(s: string): string }
 
-const { Journal } = createRequire(import.meta.url)('../../../../event-publisher/journal.js') as {
+const { Journal } = req('../../../../event-publisher/journal.js') as {
   Journal: new (path: string, opts?: { readOnly?: boolean }) => {
     db: { exec(sql: string): void; prepare(sql: string): { run(...args: unknown[]): void; get(...args: unknown[]): unknown } }
     registerSources(sources: Array<{ provider: string; source_id: string; home_path: string | null }>): void
@@ -673,5 +690,356 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     expect(syncSpy).toHaveBeenCalledTimes(2)
     stop()
     throttleStore.close()
+  })
+
+  it('E24-E26: infers environment across all real publisher shapes without gaps, distinguishes StreamNotFound from timeouts/permission errors, and preserves stream gaps across accounting runs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-e-fixes-'))
+    dirs.push(dir)
+    const now = T0
+    const nowIso = iso(now)
+    const freshIso = iso(now + 120_000)
+    const store = new EventerStore({ dbPath: join(dir, 'eventer-e.sqlite'), maxStreamGaps: 2, now: () => now })
+
+    // E24: Build real-shaped events across all publishers (using publisher exports where available)
+    const fmSources = sourcesFor({ id: 'mate-alpha', path: '/srv/example-mates/mate-alpha', mode: 'live' })
+    const fmTaskSrc = fmSources.find(s => s.type === 'task')!
+    const fmWorkerSrc = fmSources.find(s => s.type === 'worker')!
+    const floorSha = 'a'.repeat(40)
+    const floorObs = parseFloorAudit(JSON.stringify({ action: 'floor-deployment', time: nowIso, newSha: floorSha, id: `floor:${floorSha}` }), { target: 'demo-host' })[0]!
+    const floorDiff = deploymentDiff({ revision: 'b'.repeat(40) }, { revision: floorSha }).changes[0]!
+    const gSrc = guardianSource({ serial: 'G-DEMO-1' })
+
+    const publisherPayloads: Array<{ subject: string; payload: Record<string, unknown>; expectedEnv: string }> = [
+      // 1 & 2. Jira facts without mode -> prod
+      {
+        subject: 'tinstar.fact.jira.ticket.tsw-1',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-jira-comment',
+          event_type: 'ticket.comment.created',
+          source: { provider: 'jira', source_id: 'jira:cloud:demo:project:10001' },
+          subject: { type: 'ticket', id: 'jira:ticket:demo:1' },
+          observed_at: nowIso,
+          occurred_at: nowIso,
+          evidence: { source_reference: { issue_id: '1', issue_key: 'DEMO-1', comment_id: 'c1', comment_visibility_restricted: false } },
+        },
+      },
+      {
+        subject: 'tinstar.fact.jira.ticket.tsw-2',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-jira-status',
+          event_type: 'ticket.status.changed',
+          source: { provider: 'jira', source_id: 'jira:cloud:demo:project:10001' },
+          subject: { type: 'ticket', id: 'jira:ticket:demo:2' },
+          observed_at: nowIso,
+          occurred_at: nowIso,
+          change: { field: 'status', before: 'In Progress', after: 'Done' },
+          evidence: { source_reference: { issue_id: '2', issue_key: 'DEMO-2' } },
+        },
+      },
+      // 3. Jira ticket state observation without mode -> prod
+      {
+        subject: `tinstar.state.jira.ticket.${subjectToken('jira:ticket:demo:3')}`,
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'e24-jira-state',
+          topic: `tinstar.state.jira.ticket.${subjectToken('jira:ticket:demo:3')}`,
+          source_id: 'jira:ticket:demo:project:10001',
+          observed_at: nowIso,
+          fresh_until: freshIso,
+          revision: 1,
+          state: { status: 'In Progress' },
+        },
+      },
+      // 4. GitHub workflow state observation (bare frame) -> prod
+      {
+        subject: 'tinstar.state.github.workflow.demo_repo.ci_yml.main',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'e24-workflow-state',
+          topic: 'tinstar.state.github.workflow.demo_repo.ci_yml.main',
+          source_id: 'github:workflow-completion',
+          observed_at: nowIso,
+          fresh_until: freshIso,
+          state: { conclusion: 'success' },
+        },
+      },
+      // 5. Release state observation (publisher source & .prod. topic) -> prod
+      {
+        subject: 'tinstar.state.release.cmsandbox.prod',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'e24-release-state',
+          topic: 'tinstar.state.release.cmsandbox.prod',
+          source_id: String(releaseStateSource.source_id),
+          observed_at: nowIso,
+          fresh_until: freshIso,
+          state: { version: 'v1.0.0' },
+        },
+      },
+      // 6. GitHub tag.pushed (mode: live) -> prod
+      {
+        subject: factTopic({ source: tagSource, subject: { type: 'tag', id: 'tag-1' } }),
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-tag-pushed',
+          event_type: 'tag.pushed',
+          source: { provider: tagSource.provider, source_id: tagSource.source_id, mode: tagSource.mode },
+          subject: { type: 'tag', id: 'github:tag:acme/app:v1.0.0' },
+          observed_at: nowIso,
+          occurred_at: nowIso,
+          change: { field: 'sha', before: null, after: floorSha },
+          evidence: { source_reference: { repo: 'acme/app', tag: 'v1.0.0' } },
+        },
+      },
+      // 7. GitHub pr.checks.observed (mode: live) -> prod
+      {
+        subject: 'tinstar.fact.github.pr.pr-1',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-pr-checks',
+          event_type: 'pr.checks.observed',
+          source: { provider: githubSource.provider, source_id: githubSource.source_id, mode: githubSource.mode },
+          subject: { type: 'pr', id: 'https://github.com/acme/app/pull/1' },
+          observed_at: nowIso,
+          change: { after: { state: 'passed' } },
+          evidence: { source_reference: { repository: 'acme/app', number: 1 } },
+        },
+      },
+      // 8 & 9. Firstmate worker.current_state.changed & task.state.changed (mode: live) -> prod
+      {
+        subject: 'tinstar.fact.firstmate.worker.w1',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-worker-state',
+          event_type: 'worker.current_state.changed',
+          source: { provider: 'firstmate', source_id: fmWorkerSrc.source_id, mode: fmWorkerSrc.mode },
+          subject: { type: 'worker', id: 'worker:mate-alpha:1' },
+          observed_at: nowIso,
+          change: { field: 'current_state', before: 'idle', after: 'working' },
+          evidence: { source_reference: { spawn_gen: 'g1' } },
+        },
+      },
+      {
+        subject: 'tinstar.fact.firstmate.task.t1',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-task-state',
+          event_type: 'task.state.changed',
+          source: { provider: 'firstmate', source_id: fmTaskSrc.source_id, mode: fmTaskSrc.mode },
+          subject: { type: 'task', id: 'task:mate-alpha:t1' },
+          observed_at: nowIso,
+          change: { field: 'state', before: 'open', after: 'done' },
+          evidence: { source_reference: { task_id: 't1' } },
+        },
+      },
+      // 10. Floor deployment.revision.changed -> prod
+      {
+        subject: 'tinstar.fact.deployment.deployment.floor',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-deploy-floor',
+          event_type: String(floorDiff.event_type),
+          source: { provider: 'deployment', source_id: 'deployment:demo-host', mode: 'live' },
+          subject: { type: 'deployment', id: floorObs.id },
+          observed_at: nowIso,
+          occurred_at: floorObs.occurredAt,
+          fields: floorObs.fields,
+          change: floorDiff.change,
+          evidence: floorObs.evidence,
+        },
+      },
+      // 11. Guardian state with explicit lab environment -> lab
+      {
+        subject: 'tinstar.state.guardian.G-DEMO-1',
+        expectedEnv: 'lab',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'e24-guardian-lab',
+          topic: 'tinstar.state.guardian.G-DEMO-1',
+          source_id: String(gSrc.source_id),
+          observed_at: nowIso,
+          fresh_until: freshIso,
+          revision: 1,
+          state: { online: true },
+          evidence: { source_reference: { environment: 'lab', serial: 'G-DEMO-1' } },
+        },
+      },
+    ]
+
+    for (let i = 0; i < publisherPayloads.length; i++) {
+      const item = publisherPayloads[i]!
+      const normalized = normalizeIncomingEvent(item.subject, item.payload, nowIso)
+      expect(normalized).not.toBeNull()
+      expect(normalized?.environment).toBe(item.expectedEnv)
+      const outcome = await processStreamMessage('TINSTAR_FACTS', {
+        subject: item.subject,
+        seq: i + 1,
+        info: { deliveryCount: 1 },
+        json: () => item.payload,
+        async ackAck() { return true },
+        nak() {},
+      }, store, now)
+      expect(outcome).toBe('ingested')
+    }
+    // Whole batch leaves ZERO gaps
+    expect(store.getSnapshot(now).coverage.gaps).toEqual([])
+
+    // Bare guardian / unknown deployment / unknown provider without env or topic or floor -> refused under Point 11
+    expect(normalizeIncomingEvent('tinstar.state.guardian.G-DEMO-1', {
+      schema: 'tinstar.state.v1',
+      kind: 'state',
+      event_id: 'e24-guardian-no-env',
+      topic: 'tinstar.state.guardian.G-DEMO-1',
+      source_id: String(gSrc.source_id),
+      observed_at: nowIso,
+      fresh_until: freshIso,
+      state: { online: true },
+    }, nowIso)).toBeNull()
+    expect(normalizeIncomingEvent('tinstar.fact.deployment.unknown', {
+      schema: 'event-publisher.event.v1',
+      event_id: 'e24-deploy-no-env',
+      event_type: 'deployment.revision.changed',
+      source: { provider: 'deployment', source_id: 'deployment:other', mode: 'live' },
+      subject: { type: 'deployment', id: 'other' },
+      observed_at: nowIso,
+    }, nowIso)).toBeNull()
+
+    // E25: probeBrokerStreams removes StreamNotFoundError, keeps timeout/permission errors as disconnected & retries -> waiting then unknown
+    const catchupNotFound = new Map<StreamCategory, StreamConsumerCatchup>([
+      ['facts', { stream: 'TINSTAR_FACTS', connected: false, caughtUp: false, caughtUpAtMs: null, disconnectedSinceMs: now, reason: null }],
+      ['workflows', { stream: 'TINSTAR_WORKFLOW_STATES', connected: false, caughtUp: false, caughtUpAtMs: null, disconnectedSinceMs: now, reason: null }],
+    ])
+    const activeFeeds = await probeBrokerStreams({
+      async info(stream) {
+        if (stream === 'TINSTAR_WORKFLOW_STATES') {
+          throw new JetStreamApiError({ code: 404, err_code: JetStreamApiCodes.StreamNotFound, description: 'stream not found' })
+        }
+        return {}
+      },
+    }, [
+      { category: 'facts', stream: 'TINSTAR_FACTS', durable: 'eventer-facts', filter: 'tinstar.fact.>' },
+      { category: 'workflows', stream: 'TINSTAR_WORKFLOW_STATES', durable: 'eventer-workflows', filter: 'workflow.state.>' },
+    ], catchupNotFound, now)
+    expect(activeFeeds.map(f => f.stream)).toEqual(['TINSTAR_FACTS'])
+    expect(catchupNotFound.has('workflows')).toBe(false)
+
+    const catchupError = new Map<StreamCategory, StreamConsumerCatchup>([
+      ['facts', { stream: 'TINSTAR_FACTS', connected: true, caughtUp: true, caughtUpAtMs: now, disconnectedSinceMs: null, reason: null }],
+    ])
+    await expect(probeBrokerStreams({
+      async info() { throw new Error('Permissions Violation for $JS.API.STREAM.INFO.TINSTAR_FACTS') },
+    }, [
+      { category: 'facts', stream: 'TINSTAR_FACTS', durable: 'eventer-facts', filter: 'tinstar.fact.>' },
+    ], catchupError, now)).rejects.toThrow(/Permissions Violation/)
+    expect(catchupError.get('facts')?.connected).toBe(false)
+    expect(catchupError.get('facts')?.reason).toMatch(/Permissions Violation/)
+
+    const e25Reg = store.registerWatch({
+      operation_id: 'op-e25-missing',
+      label: 'E25 stream unreachable wait',
+      condition: { type: 'missing_expected_event', family: 'ci', event_type: 'hb', filters: [], window_ms: 10_000, deadline_at: iso(now + 10_000), require_complete_coverage: true },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Missing hb' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    const e25Watch: StoredWatch = {
+      listener: e25Reg.listener,
+      armed_at_ms: now,
+      armed_after_seq: 0,
+      progress: createInitialProgress(),
+      due_at_ms: now + 10_000,
+    }
+    const waitDecision = evaluateWatch(e25Watch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: new Map([['ci:hb', {
+        source_id: 'ci:hb', provider: 'ci', family: 'ci', health: 'ok', reason: null,
+        last_observed_at: iso(now + 10_000), last_success_at: iso(now + 10_000), fresh_until: null, journal_accounting: null,
+      }]]),
+      coverageGaps: [],
+      catchup: { graceMs: 30_000, streams: catchupError },
+    }, now + 10_000)
+    expect(waitDecision.nextStatus).toBe('armed')
+    const unknownDecision = evaluateWatch(e25Watch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: new Map([['ci:hb', {
+        source_id: 'ci:hb', provider: 'ci', family: 'ci', health: 'ok', reason: null,
+        last_observed_at: iso(now + 50_000), last_success_at: iso(now + 50_000), fresh_until: null, journal_accounting: null,
+      }]]),
+      coverageGaps: [],
+      catchup: { graceMs: 30_000, streams: catchupError },
+    }, now + 40_001)
+    expect(unknownDecision.nextStatus).toBe('expired')
+    expect(unknownDecision.outcome?.result).toBe('unknown')
+
+    // E26: Stream gaps survive clean accounting runs and keep missing_expected_event honest (unknown)
+    await processStreamMessage('TINSTAR_FACTS', {
+      subject: 'tinstar.fact.ci.corrupt',
+      seq: 501,
+      info: { deliveryCount: 1 },
+      json() { throw new SyntaxError('bad json') },
+      async ackAck() { return true },
+      nak() {},
+    }, store, now + 5_000)
+
+    // Clean accounting sync with 0 accounting gaps must NOT wipe out gap:stream:TINSTAR_FACTS:501
+    store.syncJournalAccounting([{
+      source_id: 'ci:runner',
+      provider: 'ci',
+      family: 'ci',
+      health: 'ok',
+      reason: null,
+      last_observed_at: iso(now + 10_000),
+      last_success_at: iso(now + 10_000),
+      fresh_until: null,
+      journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
+    }], 1, now + 6_000)
+    expect(store.getSnapshot(now + 6_000).coverage.gaps.some(g => g.gap_id === 'gap:stream:TINSTAR_FACTS:501')).toBe(true)
+
+    const e26Tick = store.processTicks(now + 10_000)
+    const e26Listener = store.getListener(e25Reg.listener.listener_id)
+    expect(e26Listener?.status).toBe('expired')
+    expect(e26Listener?.status_reason).toMatch(/Unknown because/i)
+    expect(e26Tick.deliveries).toHaveLength(0)
+
+    // E26 limit: exceeding maxStreamGaps (2) records gap:stream:evicted-before floor so overlapping window still reports unknown
+    await processStreamMessage('TINSTAR_FACTS', {
+      subject: 'tinstar.fact.ci.corrupt2',
+      seq: 502,
+      info: { deliveryCount: 1 },
+      json() { throw new SyntaxError('bad json 2') },
+      async ackAck() { return true },
+      nak() {},
+    }, store, now + 11_000)
+    await processStreamMessage('TINSTAR_FACTS', {
+      subject: 'tinstar.fact.ci.corrupt3',
+      seq: 503,
+      info: { deliveryCount: 1 },
+      json() { throw new SyntaxError('bad json 3') },
+      async ackAck() { return true },
+      nak() {},
+    }, store, now + 12_000)
+    const floorGap = store.getSnapshot(now + 12_000).coverage.gaps.find(g => g.gap_id === 'gap:stream:evicted-before')
+    expect(floorGap?.reason).toBe('history_evicted')
+
+    store.close()
   })
 })
