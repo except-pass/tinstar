@@ -1,4 +1,4 @@
-import { isActiveJournalSource, isBoardSource } from '../../shared/eventer'
+import { isBoardSource } from '../../shared/eventer'
 import type {
   EventerCompositePart,
   EventerCondition,
@@ -403,7 +403,7 @@ function isSourceHealthyFor(
     }
     return null
   }
-  const relevant = [...sourceHealth.values()].filter(s => isActiveJournalSource(s) &&
+  const relevant = [...sourceHealth.values()].filter(s => !isBoardSource(s) &&
     (family === undefined || s.family === family || s.source_id === 'eventer:broker'))
   if (!relevant.length) {
     return { ok: false, status: 'source_missing', reason: family ? `No configured source for family ${family}` : 'No configured sources' }
@@ -586,7 +586,7 @@ export function evaluateWatch(
 
   // Check if missing_expected_event saw a source health degradation or gap while armed.
   if (condition.type === 'missing_expected_event') {
-    if ((input.kind === 'fact' || input.kind === 'state') && input.sourceHealth && isActiveJournalSource(input.sourceHealth) &&
+    if ((input.kind === 'fact' || input.kind === 'state') && input.sourceHealth && !isBoardSource(input.sourceHealth) &&
       (condition.family === undefined || input.sourceHealth.family === condition.family)) {
       const check = isSourceHealthyFor(new Map([[input.sourceHealth.source_id, input.sourceHealth]]), condition.family, nowMs)
       if (!check.ok) {

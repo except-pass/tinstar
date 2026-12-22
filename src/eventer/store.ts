@@ -194,7 +194,6 @@ export function formatAlarmSourceSummary(
     stale: 'is stale',
     partial: 'is partial',
     unconnected: 'is not connected',
-    deconfigured: 'is no longer configured',
     unknown: 'has unknown coverage',
   }[source.health]
   const sinceIso = source.last_success_at ?? source.last_observed_at

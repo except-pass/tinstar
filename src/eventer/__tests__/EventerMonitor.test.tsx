@@ -1285,7 +1285,6 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     ['partial', 'Release status is partial'],
     ['unavailable', 'Release status is not available'],
     ['unconnected', 'Release status is not connected'],
-    ['deconfigured', 'Release status is no longer configured'],
     ['unknown', 'Release status has unknown coverage'],
     ['unknown', 'Tin Star board has unknown coverage'],
   ] as const)('names alarm sources and warns for %s (%s)', (health, message) => {
