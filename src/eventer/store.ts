@@ -90,6 +90,109 @@ export const TOPIC_GROUPS: readonly TopicGroupDef[] = [
   },
 ] as const
 
+const FAMILY_DISPLAY_NAMES: Record<EventerFamily, string> = {
+  jira: 'Jira',
+  firstmate: 'First Mate',
+  github: 'GitHub',
+  ci: 'CI',
+  release: 'Release',
+  deployment: 'Deployment',
+  guardian: 'Gateway',
+  resource: 'Resource',
+  timer: 'Timer',
+  team: 'Team',
+  partner: 'Partner',
+  routing: 'Routing',
+}
+
+const GUARDIAN_ENV_SEGMENTS = new Set(['prod', 'staging', 'dev', 'lab'])
+
+const SOURCE_NAME_RULES: ReadonlyArray<{
+  match: (sourceId: string) => boolean
+  label: (sourceId: string) => string
+}> = [
+  { match: id => id.startsWith('board:'), label: () => 'Tin Star board' },
+  {
+    match: id =>
+      id.startsWith('jira:ticket:') ||
+      (id.startsWith('jira:') && id.endsWith(':state')) ||
+      id.startsWith('tinstar.state.jira.ticket.'),
+    label: () => 'Jira status',
+  },
+  { match: id => id.startsWith('jira:'), label: () => 'Jira' },
+  {
+    match: id =>
+      id === 'github:workflow-completion' ||
+      id.startsWith('github:workflow:') ||
+      id.startsWith('tinstar.state.github.workflow.') ||
+      id.startsWith('tinstar.coordinator.workflow.'),
+    label: () => 'CI runs',
+  },
+  {
+    match: id =>
+      id === 'github:workflow-deployment' ||
+      id.startsWith('deployment:') ||
+      id.startsWith('tinstar.state.deployment.'),
+    label: () => 'Deployments',
+  },
+  {
+    match: id =>
+      (id.startsWith('github:') && id.endsWith('-release-state')) ||
+      id.startsWith('release:') ||
+      id.startsWith('tinstar.state.release.'),
+    label: () => 'Release status',
+  },
+  {
+    match: id => id.startsWith('github:') && id.endsWith('-tags'),
+    label: () => 'Version tags',
+  },
+  {
+    match: id => id.startsWith('guardian:') || id.startsWith('tinstar.state.guardian.'),
+    label: id => {
+      const serial = id.startsWith('tinstar.state.guardian.')
+        ? id.slice('tinstar.state.guardian.'.length).trim()
+        : id.split(':').pop()?.trim()
+      return serial &&
+        !serial.includes(':') &&
+        !GUARDIAN_ENV_SEGMENTS.has(serial) &&
+        !/^[a-f0-9]{20,}$/i.test(serial)
+        ? `Gateway ${serial}`
+        : 'Gateway'
+    },
+  },
+]
+
+/** Maps a source id to a plain wall-friendly name, falling back to the family display name. */
+export function formatSourceName(source: Pick<EventerSourceHealth, 'source_id' | 'family'>): string {
+  const rule = SOURCE_NAME_RULES.find(entry => entry.match(source.source_id))
+  return rule ? rule.label(source.source_id) : FAMILY_DISPLAY_NAMES[source.family]
+}
+
+/** True for sources that never report health (unknown with no last success). */
+export function isSilentHealthSource(source: Pick<EventerSourceHealth, 'health' | 'last_success_at'>): boolean {
+  return source.health === 'unknown' && source.last_success_at === null
+}
+
+/** True for sources whose degraded/unavailable health should raise the coverage banner. */
+export function isAlarmHealthSource(source: Pick<EventerSourceHealth, 'health'>): boolean {
+  return source.health === 'stale' || source.health === 'partial' || source.health === 'unavailable'
+}
+
+/** Formats a single degraded or unavailable source into plain words without raw ids or reasons. */
+export function formatAlarmSourceSummary(
+  source: Pick<EventerSourceHealth, 'source_id' | 'family' | 'health' | 'last_success_at' | 'last_observed_at'>,
+  referenceNowMs: number,
+): string {
+  const name = formatSourceName(source)
+  const stateText =
+    source.health === 'unavailable' ? 'is not available'
+      : source.health === 'stale' ? 'is stale'
+        : 'is partial'
+  const sinceIso = source.last_success_at ?? source.last_observed_at
+  if (!sinceIso) return `${name} ${stateText}`
+  return `${name} ${stateText} since ${formatMonitorTime(sinceIso, referenceNowMs)} ${formatTimeZoneLabel(sinceIso, referenceNowMs)}`
+}
+
 const FAMILY_TO_GROUP = new Map<EventerFamily, TopicGroupDef>(
   TOPIC_GROUPS.flatMap(group => group.families.map(family => [family, group] as const)),
 )

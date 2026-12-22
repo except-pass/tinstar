@@ -21,15 +21,19 @@ import {
   entryDisplayTime,
   eventNodeKey,
   findLinkedCardKeyForWorker,
+  formatAlarmSourceSummary,
   formatCoverageGapEntrySummary,
   formatCoverageGapsSummary,
   formatEntryVerdict,
   formatMonitorTime,
   formatSelectionOutcomeLabel,
+  formatSourceName,
   formatTimeZoneLabel,
+  isAlarmHealthSource,
   isCardOld,
   isListenerEnded,
   isListenerFinished,
+  isSilentHealthSource,
   listenerNodeKey,
   MAX_ACTIVE_ANIMATIONS,
   MAX_ENDED_ITEMS,
@@ -766,5 +770,33 @@ describe('EventerMonitor pure store', () => {
     })
     expect(expanded.visibleActive.map(i => i.id)).toEqual(['a1', 'a2'])
     expect(expanded.visibleFinished.map(i => i.id)).toEqual(['f1', 'f2'])
+  })
+
+  it('formats plain source names and distinguishes silent non-reporting sources from alarm sources', () => {
+    expect(formatSourceName({ source_id: 'jira:cloud:demo:project:10001', family: 'jira' })).toBe('Jira')
+    expect(formatSourceName({ source_id: 'jira:cloud:demo:project:10001:state', family: 'jira' })).toBe('Jira status')
+    expect(formatSourceName({ source_id: 'github:workflow-completion', family: 'ci' })).toBe('CI runs')
+    expect(formatSourceName({ source_id: 'github:workflow-deployment', family: 'deployment' })).toBe('Deployments')
+    expect(formatSourceName({ source_id: 'github:demo-release-state', family: 'release' })).toBe('Release status')
+    expect(formatSourceName({ source_id: 'github:demo-release-tags', family: 'github' })).toBe('Version tags')
+    expect(formatSourceName({ source_id: 'guardian:lab:GW-DEMO-1', family: 'guardian' })).toBe('Gateway GW-DEMO-1')
+    expect(formatSourceName({ source_id: 'board:jira', family: 'jira' })).toBe('Tin Star board')
+    expect(formatSourceName({ source_id: 'partner:custom-feed', family: 'partner' })).toBe('Partner')
+
+    expect(isSilentHealthSource({ health: 'unknown', last_success_at: null })).toBe(true)
+    expect(isSilentHealthSource({ health: 'unknown', last_success_at: '2026-10-15T14:00:00Z' })).toBe(false)
+    expect(isAlarmHealthSource({ health: 'stale' })).toBe(true)
+    expect(isAlarmHealthSource({ health: 'partial' })).toBe(true)
+    expect(isAlarmHealthSource({ health: 'unavailable' })).toBe(true)
+    expect(isAlarmHealthSource({ health: 'unknown' })).toBe(false)
+
+    const summary = formatAlarmSourceSummary({
+      source_id: 'github:demo-release-state',
+      family: 'release',
+      health: 'unavailable',
+      last_success_at: '2026-10-15T14:01:00Z',
+      last_observed_at: '2026-10-15T14:04:00Z',
+    }, T0)
+    expect(summary).toBe('Release status is not available since 14:01:00 UTC')
   })
 })

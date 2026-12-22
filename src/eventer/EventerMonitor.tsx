@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type {
-  EventerCardWait,
-  EventerDelivery,
-  EventerHistoryEntry,
-  EventerListener,
-  EventerRecipientTarget,
+import {
+  hasIncompleteCoverage,
+  type EventerCardWait,
+  type EventerDelivery,
+  type EventerHistoryEntry,
+  type EventerListener,
+  type EventerRecipientTarget,
 } from '../shared/eventer'
 import { useEventerFeed, type EventerFeedHook } from './client'
 import './eventerMonitor.css'
@@ -19,13 +20,17 @@ import {
   entryDisplayTime,
   eventNodeKey,
   findLinkedCardKeyForWorker,
+  formatAlarmSourceSummary,
   formatCoverageGapEntrySummary,
   formatCoverageGapsSummary,
   formatEntryVerdict,
   formatMonitorTime,
+  formatSourceName,
   formatTimeZoneLabel,
+  isAlarmHealthSource,
   isCardOld,
   isListenerFinished,
+  isSilentHealthSource,
   listenerNodeKey,
   LOG_PAGE_SIZE,
   entryDeliveriesFor,
@@ -178,7 +183,12 @@ function statusBadgeInfo(state: EventerMonitorState): { text: string; cls: strin
     return { text: 'Live · partial coverage', cls: 'is-warn' }
   }
   if (state.coverage?.status === 'unknown') {
-    return { text: 'Live · coverage unknown', cls: 'is-warn' }
+    const onlySilentUnknown =
+      state.sources.some(isSilentHealthSource) &&
+      state.sources.every(s => !hasIncompleteCoverage(s) || isSilentHealthSource(s))
+    if (!onlySilentUnknown) {
+      return { text: 'Live · coverage unknown', cls: 'is-warn' }
+    }
   }
   return { text: 'Live', cls: 'is-live' }
 }
@@ -747,7 +757,12 @@ export function EventerMonitor({
   const eventWaitCount = state.cards.filter(c => c.card.wait_type === 'Event').length
   const actorWaitCount = state.cards.filter(c => c.card.wait_type === 'Actor').length
   const workWaitCount = state.cards.filter(c => c.card.wait_type === 'Work').length
-  const unhealthySources = state.sources.filter(s => s.health !== 'ok')
+  const alarmSources = state.sources.filter(isAlarmHealthSource)
+  const nonReportingSources = state.sources.filter(isSilentHealthSource)
+  const nonReportingNames = nonReportingSources.map(formatSourceName).join(', ')
+  const nonReportingLabel = `${nonReportingSources.length} ${
+    nonReportingSources.length === 1 ? 'source does' : 'sources do'
+  } not report health`
 
   const showDetailPanel = state.selection.kind !== 'none'
   const selectedCursor = state.selection.kind === 'event' ? state.selection.cursor : null
@@ -801,6 +816,15 @@ export function EventerMonitor({
           </div>
           <div className="ev-controls">
             <span className={`ev-status-pill ${badge.cls}`}>{badge.text}</span>
+            {state.hasSnapshot && nonReportingSources.length > 0 && (
+              <span
+                className="ev-stamp"
+                title={nonReportingNames}
+                aria-label={`${nonReportingLabel}: ${nonReportingNames}`}
+              >
+                {nonReportingLabel}
+              </span>
+            )}
             <span className="ev-stamp">
               {state.lastReliableAt
                 ? `Last reliable ${formatMonitorTime(state.lastReliableAt, referenceNowMs)} ${timeZoneLabel}`
@@ -877,11 +901,16 @@ export function EventerMonitor({
           </div>
         )}
 
-        {state.hasSnapshot && unhealthySources.length > 0 && (
+        {state.hasSnapshot && alarmSources.length > 0 && (
           <div className="ev-banner is-warn" role="status">
             <span>
-              <strong>Board or source coverage {unhealthySources.some(s => s.health === 'unavailable') ? 'unavailable' : 'degraded'}:</strong>{' '}
-              {unhealthySources.map(s => `${s.source_id} (${s.health}${s.reason ? `: ${s.reason}` : ''})`).join(' · ')}
+              <strong>Board or source coverage {alarmSources.some(s => s.health === 'unavailable') ? 'unavailable' : 'degraded'}:</strong>{' '}
+              {alarmSources.map((s, index) => (
+                <span key={s.source_id} title={s.reason ?? undefined}>
+                  {index > 0 ? ' · ' : ''}
+                  {formatAlarmSourceSummary(s, referenceNowMs)}
+                </span>
+              ))}
             </span>
           </div>
         )}

@@ -1253,4 +1253,101 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     expect(detail).toHaveTextContent(longListenerLabel)
     expect(detail).toHaveTextContent(longCardTitle)
   })
+
+  it('shows plain source coverage banners with raw reasons only in title and keeps silent unknown sources quiet in the header', () => {
+    const alarmSource = {
+      source_id: 'github:demo-release-state',
+      provider: 'github',
+      family: 'release' as const,
+      health: 'unavailable' as const,
+      reason: 'ECONNREFUSED release host',
+      last_observed_at: '2026-10-15T14:04:00Z',
+      last_success_at: '2026-10-15T14:01:00Z',
+      fresh_until: null,
+      journal_accounting: null,
+    }
+    const silentSources = [
+      {
+        source_id: 'github:workflow-deployment',
+        provider: 'github',
+        family: 'deployment' as const,
+        health: 'unknown' as const,
+        reason: null,
+        last_observed_at: null,
+        last_success_at: null,
+        fresh_until: null,
+        journal_accounting: null,
+      },
+      {
+        source_id: 'github:demo-tags',
+        provider: 'github',
+        family: 'github' as const,
+        health: 'unknown' as const,
+        reason: null,
+        last_observed_at: null,
+        last_success_at: null,
+        fresh_until: null,
+        journal_accounting: null,
+      },
+    ]
+
+    // 1. Only silent non-reporting sources: green Live badge, quiet header count with plain names on hover/SR, no banner
+    const first = render(
+      <StaticEventerMonitor
+        snapshot={{
+          ...bundle.snapshot,
+          coverage: {
+            ...bundle.snapshot.coverage,
+            status: 'unknown',
+            sources: [...bundle.snapshot.coverage.sources, ...silentSources],
+          },
+        }}
+      />,
+    )
+    expect(screen.getByText('Live')).toHaveClass('is-live')
+    expect(screen.queryByText(/coverage unknown/i)).not.toBeInTheDocument()
+    const quietNote = screen.getByText('2 sources do not report health')
+    expect(quietNote).toHaveAttribute('title', 'Deployments, Version tags')
+    expect(quietNote).toHaveAttribute('aria-label', '2 sources do not report health: Deployments, Version tags')
+    expect(first.container.querySelector('.ev-banner')).not.toBeInTheDocument()
+
+    // 2. Coverage unknown for another reason (no silent sources) still shows "Live · coverage unknown"
+    cleanup()
+    render(
+      <StaticEventerMonitor
+        snapshot={{
+          ...bundle.snapshot,
+          coverage: {
+            ...bundle.snapshot.coverage,
+            status: 'unknown',
+            sources: [],
+          },
+        }}
+      />,
+    )
+    expect(screen.getByText('Live · coverage unknown')).toHaveClass('is-warn')
+
+    // 3. Stale/partial/unavailable source shows plain banner text with raw source id omitted and raw reason only in title
+    cleanup()
+    const third = render(
+      <StaticEventerMonitor
+        snapshot={{
+          ...bundle.snapshot,
+          coverage: {
+            ...bundle.snapshot.coverage,
+            status: 'partial',
+            sources: [...bundle.snapshot.coverage.sources, alarmSource],
+          },
+        }}
+      />,
+    )
+    const banner = third.container.querySelector('.ev-banner') as HTMLElement
+    expect(banner).toHaveTextContent('Release status is not available since 14:01:00 UTC')
+    expect(banner.textContent).not.toContain('github:demo-release-state')
+    expect(banner.textContent).not.toContain('ECONNREFUSED release host')
+    expect(within(banner).getByText(/Release status is not available since 14:01:00 UTC/)).toHaveAttribute(
+      'title',
+      'ECONNREFUSED release host',
+    )
+  })
 })
