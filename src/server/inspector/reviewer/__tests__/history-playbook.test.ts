@@ -3,6 +3,7 @@ import {
   classifyOwnerSource,
   detectConflictingComments,
   evaluateRelayedOwnerAnswer,
+  extractRecordedOwnerDecisions,
   extractRelayedOwnerAnswers,
   inventoryOwnerSources,
   reconstructReviewEpisodes,
@@ -264,6 +265,79 @@ describe('history reconstruction and exclusions', () => {
       { id: '17', created_at: '2026-01-05T09:00:00Z', author_id: 'worker-alex', body: 'Answer Decision (D1) via Tin Star (worker-alex)\nReason: settled by worker-alex' },
     ]
     expect(extractRelayedOwnerAnswers(statusOnly)).toEqual([])
+
+    // Owner's own channel with Answer Decision header and no "Owner words:" line still counts as owner-chatgpt
+    const ownerNoWordsHeader = {
+      id: '18',
+      created_at: '2026-01-05T11:00:00Z',
+      author_id: 'shared-service',
+      body: 'Answer Decision (D3) via Tin Star (owner-chatgpt)\nD3: the owner reports the key is installed',
+    }
+    expect(classifyOwnerSource('owner-chatgpt', ownerNoWordsHeader.body)).toBe('owner-chatgpt')
+    expect(extractRecordedOwnerDecisions([ownerNoWordsHeader])).toEqual([{
+      number: 'D3',
+      date: '2026-01-05T11:00:00Z',
+      chosen_option: null,
+      owner_words: 'D3: the owner reports the key is installed',
+      comment_id: '18',
+    }])
+    expect(extractRelayedOwnerAnswers([ownerNoWordsHeader])).toEqual([])
+  })
+
+  it('recognizes quoted chat/receipt forms, custom owner names, sentence dates/decisions, and rejects non-owner or negated quotes', () => {
+    const multiReceipt = {
+      id: '20',
+      created_at: '2026-01-08T15:00:00Z',
+      author_id: 'shared-service',
+      body: [
+        'Submit for Review via Tin Star (worker-coordinator)',
+        'Reason: Owner answer to D9 (2026-01-05, in chat): "dev only is ok". = A: the worker creates the dev bundle.',
+        'Owner answer to DEMO-1 D1 (2026-01-05, in chat): "A, the second one". Moved from backlog.',
+        'Owner update (2026-01-05, via the coordinator), verbatim: "the key is ready. copy it as needed."',
+        'The owner (via the coordinator, 2026-01-05): "use the sandbox endpoint."',
+        'The owner gave the direct OK in the operator\'s chat on Jan 5, 2026 at 9:20 PM EST ("Yes remove the 4").',
+        'The owner\'s direct approval in chat at 3:46 PM ET: "Yes, go ahead and remove fallback"',
+        'The owner\'s Jan 5 12:35 PM ET instruction ("merge these all")',
+        'OWNER DIRECTIVE - supersedes D9 for staging: \'finish all the other sites.\'',
+      ].join('\n'),
+    }
+    const records = extractRelayedOwnerAnswers([multiReceipt])
+    expect(records.map(r => ({ quote: r.raw_quote, decision: r.decision_id, date: r.date.slice(0, 10) }))).toEqual([
+      { quote: 'dev only is ok', decision: 'D9', date: '2026-01-05' },
+      { quote: 'A, the second one', decision: 'D1', date: '2026-01-05' },
+      { quote: 'the key is ready. copy it as needed.', decision: null, date: '2026-01-05' },
+      { quote: 'use the sandbox endpoint.', decision: null, date: '2026-01-05' },
+      { quote: 'Yes remove the 4', decision: null, date: '2026-01-05' },
+      { quote: 'Yes, go ahead and remove fallback', decision: null, date: '2026-01-08' },
+      { quote: 'merge these all', decision: null, date: '2026-01-05' },
+      { quote: 'finish all the other sites.', decision: 'D9', date: '2026-01-08' },
+    ])
+
+    // Custom owner name from card input and curly quotes
+    const custom = extractRelayedOwnerAnswers([{
+      id: '21',
+      created_at: '2026-01-08T15:00:00Z',
+      author_id: 'worker-sam',
+      body: 'Jordan Taylor (2026-01-05, in chat): “Accept staging proxy log.”',
+    }], { ownerName: 'owner:Jordan Taylor' })
+    expect(custom).toHaveLength(1)
+    expect(custom[0]).toMatchObject({ raw_quote: 'Accept staging proxy log.', date: '2026-01-05' })
+
+    // Negative cases that must NEVER match
+    const negatives = extractRelayedOwnerAnswers([{
+      id: '22',
+      created_at: '2026-01-08T15:00:00Z',
+      author_id: 'worker-sam',
+      body: [
+        'We checked the owner\'s "everything" list.',
+        'There have been four "no reply" events this week.',
+        'The owner asked what "ready" means.',
+        'The owner did not say "dev only is ok".',
+        'We asked the owner "is dev only ok?"',
+        'The owner should say "dev only is ok".',
+      ].join('\n'),
+    }])
+    expect(negatives).toEqual([])
   })
 })
 

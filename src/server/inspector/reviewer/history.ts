@@ -114,8 +114,8 @@ export function classifyOwnerSource(actor: string, body: string): OwnerProvenanc
   const clean = actor.trim().toLowerCase()
   if (clean === 'owner-chatgpt') {
     // Automated workers/relays can also post under `(owner-chatgpt)`; treat as
-    // explicit owner provenance only when the receipt or `Owner words:` confirms owner authorship.
-    if (/^(Accept Review|Accept Final|Reject Review)\s+via Tin Star\s*\(owner-chatgpt\)/i.test(body)) {
+    // explicit owner provenance only when a Tin Star receipt or `Owner words:` confirms owner authorship.
+    if (/^(Accept Review|Accept Final|Reject Review|Answer Decision(?:\s*\([^)]+\))?)\s+via Tin Star\s*\(owner-chatgpt\)/i.test(body)) {
       return 'owner-chatgpt'
     }
     if (/^Owner words:\s*\S+/m.test(body)) {
@@ -240,11 +240,39 @@ const RELAYED_BY_LINE_RE =
   /^(?:Recorded|Relayed|Noted)\s+by\s+(?<recorder>[^:\n]+?)\s*:\s*Owner\s+(?:said|answered|words|replied|confirmed)\s*[:\-]\s*(?<quote>.+)$/im
 const RELAYED_UNQUOTED_CLAIM_RE =
   /^(?:(?:Owner\s+(?:said|answered|replied|confirmed|wrote|approved|decided|told\s+us)|(?:Relayed|Quoted)\s+owner\s+(?:answer|words|reply|decision))(?:\s*\([^)]*\))?\s*[:\-]\s*(?:""|''|“”)?\s*$|Owner\s+words\s*:\s*(?:""|''|“”)?\s*$|Owner\s+answered\s+(?:decision\s+)?[a-z]+\d+\b)/im
+const POINTING_NOTE_RE =
+  /^\s*(?<decisionId>D[1-9]\d*)\s*(?:(?:answered|settled|resolved)(?:\s+by\s+[^:=]+)?(?:\s+as\s+|\s*[:=]\s*)|=\s*)(?<opt>.+)\s*$/i
+const POINTING_WITHDRAWN_RE =
+  /^\s*(?<decisionId>D[1-9]\d*)\s+withdrawn\b/i
 const STATUS_ONLY_RELAYED_RE =
   /^(?:(?:decision\s+)?[a-z]+\d+\s+(?:was\s+|is\s+|marked\s+(?:as\s+)?|recorded\s+(?:as\s+)?)?|(?:owner|it|this)\s+(?:was\s+|is\s+)?|(?:marked|recorded)\s+(?:as\s+)?)?(?:answered|withdrawn|settled)(?:\s+by\s+[^\n.!?]+)?[.!]?$/i
 const CONTRADICT_WITHDRAW_OR_LIMIT_RE =
-  /\b(?:withdraw(?:n|s|ing)?|retract(?:ed|s|ing)?|cancel(?:led|s|ing)?|revok(?:e|ed|es|ing)|rescind(?:ed|s|ing)?|supersed(?:e|ed|es|ing)|overrid(?:e|es|den|ing)|changed?\s+(?:my\s+|their\s+|the\s+)?mind|no\s+longer|do\s+not\s+(?:accept|waive|skip|use|approve)|don't\s+(?:accept|waive|skip|use|approve)|not\s+(?:waived|approved|accepted)|must\s+still|still\s+(?:need|require[sd]?|must)|only\s+(?:for|on|in|if|when|until)|limited\s+to|limit(?:ed|s)?\s+(?:to|it)|narrow(?:ed|s)?|except\b|unless\b|instead\b|rather\s+than|hold\b|stop\b|reject(?:ed|s)?|disagree|wrong|invalid)\b/i
+  /\b(?:withdraw(?:n|s|ing)?|retract(?:ed|s|ing)?|cancel(?:led|s|ing)?|revok(?:e|ed|es|ing)|rescind(?:ed|s|ing)?|supersed(?:e|ed|es|ing)|overrid(?:e|es|den|ing)|replac(?:e|ed|es|ing)|changed?\s+(?:my\s+|their\s+|the\s+)?mind|no\s+longer|do\s+not\s+(?:accept|waive|skip|use|approve)|don't\s+(?:accept|waive|skip|use|approve)|not\s+(?:waived|approved|accepted|for\s+prod)|must\s+still|still\s+(?:need|require[sd]?|must)|only\s+(?:for|on|in|if|when|until)|limit(?:ed|s|ing)?\b[\s\S]{0,40}\bto\b|narrow(?:ed|s)?|except\b|unless\b|instead\b|rather\s+than|hold\b|stop\b|reject(?:ed|s)?|disagree|wrong|invalid)\b/i
 const PURE_AGREEMENT_RE = /^(?:confirmed|agreed|yes|ok|okay|looks good|same|ack)[.!]?$/i
+
+const MONTH_INDEX: Record<string, number> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+}
+
+const DOMAIN_STOP_WORDS = new Set([
+  'this', 'that', 'with', 'from', 'they', 'them', 'have', 'been', 'will', 'would',
+  'could', 'should', 'what', 'when', 'where', 'which', 'there', 'their', 'about',
+  'into', 'only', 'also', 'just', 'more', 'some', 'owner', 'card', 'check', 'test',
+  'work', 'review', 'answer', 'decision', 'comment', 'chat', 'quote', 'note',
+  'direct', 'approval', 'update', 'directive', 'instruction', 'coordinator',
+  'worker', 'please', 'ahead', 'these', 'those', 'other', 'sites', 'proceed',
+])
 
 export function formatPlainDay(date: string | null | undefined): string | null {
   const trimmed = date?.trim()
@@ -269,6 +297,56 @@ export function formatPlainDay(date: string | null | undefined): string | null {
   return dayMatch ? `${dayMatch[1]}-${dayMatch[2]}-${dayMatch[3]}` : new Date(ms).toISOString().slice(0, 10)
 }
 
+function formatValidYmd(year: number, month: number, day: number): string | null {
+  const check = new Date(Date.UTC(year, month - 1, day))
+  if (
+    check.getUTCFullYear() !== year
+    || check.getUTCMonth() + 1 !== month
+    || check.getUTCDate() !== day
+  ) {
+    return null
+  }
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+function extractDateFromSentence(text: string, fallbackCommentDate: string): string {
+  const isoMatch = /\b(\d{4}-\d{2}-\d{2})\b/.exec(text)
+  if (isoMatch) {
+    const valid = formatPlainDay(isoMatch[1])
+    if (valid) return valid
+  }
+
+  const fallbackDay = formatPlainDay(fallbackCommentDate)
+  const fallbackYear = fallbackDay ? Number(fallbackDay.slice(0, 4)) : null
+  const fallbackMonth = fallbackDay ? Number(fallbackDay.slice(5, 7)) : null
+
+  const monthFirst = /\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?\b/i.exec(text)
+  const dayFirst = monthFirst
+    ? null
+    : /\b(\d{1,2})(?:st|nd|rd|th)?\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?(?:,?\s*(\d{4}))?\b/i.exec(text)
+
+  const match = monthFirst ?? dayFirst
+  if (match) {
+    const monthStr = (monthFirst ? match[1] : match[2])!.toLowerCase().replace(/\.$/, '')
+    const dayNum = Number(monthFirst ? match[2] : match[1])
+    const yearExplicit = match[3] ? Number(match[3]) : null
+    const monthNum = MONTH_INDEX[monthStr]
+    if (monthNum) {
+      const yearNum = yearExplicit ?? (
+        fallbackYear !== null
+          ? (fallbackMonth !== null && monthNum > fallbackMonth + 6 ? fallbackYear - 1 : fallbackYear)
+          : null
+      )
+      if (yearNum !== null) {
+        const ymd = formatValidYmd(yearNum, monthNum, dayNum)
+        if (ymd) return ymd
+      }
+    }
+  }
+
+  return fallbackCommentDate
+}
+
 function stripOuterQuotes(text: string): string {
   const trimmed = text.trim()
   if (trimmed.length >= 2) {
@@ -288,6 +366,205 @@ export function isStatusOnlyRelayedStatement(text: string): boolean {
 
 function normalizeComparableText(text: string | null | undefined): string {
   return stripOuterQuotes(text ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function buildOwnerNameAlternation(ownerName?: string | null): string {
+  const names = ['owner']
+  if (ownerName?.trim()) {
+    const cleaned = ownerName.trim().replace(/^owner:\s*/i, '').replace(/^@/, '').trim()
+    if (cleaned && cleaned.toLowerCase() !== 'owner') {
+      names.push(cleaned)
+    }
+  }
+  return names.map(n => escapeRegExp(n).replace(/\s+/g, '\\s+')).join('|')
+}
+
+function splitQuoteAware(body: string, splitSentences: boolean): string[] {
+  const parts: string[] = []
+  let start = 0
+  let inDouble = false
+  let inCurlyDouble = false
+  let inSingle = false
+  let parenDepth = 0
+
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!
+    if (inDouble) {
+      if (ch === '"') inDouble = false
+      continue
+    }
+    if (inCurlyDouble) {
+      if (ch === '”') inCurlyDouble = false
+      continue
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false
+      continue
+    }
+    if (ch === '"') {
+      inDouble = true
+      continue
+    }
+    if (ch === '“') {
+      inCurlyDouble = true
+      continue
+    }
+    if (ch === "'") {
+      const prev = i === 0 ? '' : body[i - 1]!
+      if (i === 0 || /[\s:(\-,[]/.test(prev)) {
+        inSingle = true
+      }
+      continue
+    }
+    if (ch === '(') {
+      parenDepth++
+      continue
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth--
+      continue
+    }
+    if (ch === '\n' || ch === '\r') {
+      const chunk = body.slice(start, i).trim()
+      if (chunk) parts.push(chunk)
+      if (ch === '\r' && body[i + 1] === '\n') i++
+      start = i + 1
+      parenDepth = 0
+      continue
+    }
+    if (splitSentences && parenDepth === 0 && (ch === '.' || ch === '!' || ch === '?')) {
+      const next = body[i + 1] ?? ''
+      if (!next || /\s/.test(next)) {
+        const chunk = body.slice(start, i + 1).trim()
+        if (chunk) parts.push(chunk)
+        start = i + 1
+      }
+    }
+  }
+  const tail = body.slice(start).trim()
+  if (tail) parts.push(tail)
+  return parts
+}
+
+const splitQuoteAwareLines = (body: string) => splitQuoteAware(body, false)
+const splitQuoteAwareSentences = (body: string) => splitQuoteAware(body, true)
+
+interface QuotedSpan {
+  quote: string
+  start: number
+  end: number
+}
+
+function findQuotedSpans(sentence: string): QuotedSpan[] {
+  const spans: QuotedSpan[] = []
+  let i = 0
+  while (i < sentence.length) {
+    const ch = sentence[i]!
+    if (ch === '"' || ch === '“') {
+      const close = ch === '"' ? '"' : '”'
+      const end = sentence.indexOf(close, i + 1)
+      if (end > i) {
+        spans.push({ quote: sentence.slice(i + 1, end).trim(), start: i, end: end + 1 })
+        i = end + 1
+        continue
+      }
+    } else if (ch === "'") {
+      const prev = i === 0 ? '' : sentence[i - 1]!
+      if (i === 0 || /[\s:(\-,[]/.test(prev)) {
+        let end = -1
+        for (let j = i + 1; j < sentence.length; j++) {
+          if (sentence[j] === "'" && (j + 1 === sentence.length || /[\s).,;:!?]/.test(sentence[j + 1]!))) {
+            end = j
+            break
+          }
+        }
+        if (end > i) {
+          spans.push({ quote: sentence.slice(i + 1, end).trim(), start: i, end: end + 1 })
+          i = end + 1
+          continue
+        }
+      }
+    }
+    i++
+  }
+  return spans
+}
+
+function stripQuotedSpans(sentence: string, spans: QuotedSpan[]): string {
+  if (spans.length === 0) return sentence
+  let out = ''
+  let pos = 0
+  for (const span of spans) {
+    out += sentence.slice(pos, span.start)
+    pos = span.end
+  }
+  out += sentence.slice(pos)
+  return out
+}
+
+function hasNegativeOwnerSentenceGuard(outsideQuotes: string, ownerAlt: string): boolean {
+  const trimmed = outsideQuotes.trim()
+  if (/\?\s*$/.test(trimmed)) return true
+  if (/\b(?:did\s+not|didn't|never|has\s+not|hasn't|have\s+not|haven't|not\s+yet)\s+(?:say|said|answer|answered|reply|replied|confirm|confirmed|approve|approved|write|wrote|give|gave|agree|agreed|decide|decided|tell|told)\b/i.test(trimmed)) {
+    return true
+  }
+  if (new RegExp(`\\b(?:not\\s+approved|not\\s+confirmed|without\\s+(?:the\\s+)?(?:${ownerAlt})(?:'s|’s)?\\s*(?:approval|confirmation|reply|answer)|no\\s+(?:${ownerAlt})\\s+(?:reply|answer|approval|confirmation))\\b`, 'i').test(trimmed)) {
+    return true
+  }
+  if (new RegExp(`\\b(?:asked|asking|ask|waiting\\s+(?:for|on)|needs?|pending|awaiting)\\s+(?:the\\s+)?(?:${ownerAlt})\\b`, 'i').test(trimmed)) {
+    return true
+  }
+  if (new RegExp(`\\b(?:${ownerAlt})\\s+(?:(?:was|is|were|are|being)\\s+)?asked\\b`, 'i').test(trimmed)) {
+    return true
+  }
+  if (new RegExp(`\\b(?:${ownerAlt})\\s+(?:should|must|needs?\\s+to|has\\s+to|have\\s+to|ought\\s+to|would\\s+(?:have\\s+to|need\\s+to)|will\\s+(?:need\\s+to\\s+)?(?:say|confirm|approve|answer|decide))\\b`, 'i').test(trimmed)) {
+    return true
+  }
+  return false
+}
+
+function isAttributedOwnerQuoteSpan(
+  sentence: string,
+  span: QuotedSpan,
+  ownerAlt: string,
+): boolean {
+  if (!span.quote || isStatusOnlyRelayedStatement(span.quote)) return false
+  const rawBefore = sentence.slice(0, span.start)
+  const rawAfter = sentence.slice(span.end)
+  const before = rawBefore
+    .replace(/^(?:Reason|Note|Update|Context|Summary|Details|Evidence)\s*:\s*/i, '')
+    .replace(/^(?:Recorded|Relayed|Noted)\s+by\s+[^:\n]+?\s*:\s*/i, '')
+
+  const ownerRe = new RegExp(`\\b(?:${ownerAlt})\\b`, 'i')
+  if (!ownerRe.test(before)) return false
+
+  // Reject label-like inline quotes modifying a following word (e.g., `the owner's "everything" list`).
+  if (/^\s+[a-z]{2,}\b/i.test(rawAfter) && !/^\s*[).,;:!?]/.test(rawAfter)) {
+    return false
+  }
+
+  // Case A: Colon or dash attribution right before the quote (e.g. `Owner answer ...:`, `The owner (...):`, `OWNER DIRECTIVE - ...:`)
+  if (/[:\-—]\s*$/.test(before)) {
+    return new RegExp(`^(?:the\\s+)?(?:${ownerAlt})\\b|^(?:relayed|quoted)\\s+(?:${ownerAlt})\\b`, 'i').test(before.trimStart())
+  }
+
+  // Case B: Parenthetical quote immediately after an owner approval/instruction/OK/answer phrase
+  if (rawBefore.trimEnd().endsWith('(') && rawAfter.trimStart().startsWith(')')) {
+    return new RegExp(
+      `\\b(?:${ownerAlt})(?:'s|’s)?\\b[\\s\\S]{0,140}?\\b(?:ok|okay|approval|approved|instruction|instructed|answer(?:ed)?|directive|update|reply|replied|decision|decided|confirmed|said|wrote|told\\s+us)\\b`,
+      'i',
+    ).test(before)
+  }
+
+  // Case C: Direct speech verb right before the quote (`The owner said "..."`)
+  return new RegExp(
+    `\\b(?:${ownerAlt})\\s+(?:said|answered|replied|confirmed|wrote|approved|decided|told\\s+us)\\s*$`,
+    'i',
+  ).test(before)
 }
 
 function extractInlineQuoteFromText(text: string): string | null {
@@ -328,15 +605,26 @@ function resolveTrustedRecorder(
   return null
 }
 
+export interface ExtractRelayedOptions {
+  ownerName?: string | null
+}
+
 /**
  * Extract owner answers quoted or recorded through someone else on the card
  * (only from a comment with a Tin Star receipt line naming its writer, or a
  * comment whose author the card data names). Records that only say "answered",
  * "withdrawn", or "settled" by somebody else are excluded.
  */
-export function extractRelayedOwnerAnswers(comments: RawWorkComment[]): RelayedOwnerAnswer[] {
-  const relayed: RelayedOwnerAnswer[] = []
-  for (const comment of normalizeCommentsChronological(comments)) {
+export function extractRelayedOwnerAnswers(
+  comments: RawWorkComment[],
+  options: ExtractRelayedOptions = {},
+): RelayedOwnerAnswer[] {
+  const ownerAlt = buildOwnerNameAlternation(options.ownerName)
+  const rawRecords: RelayedOwnerAnswer[] = []
+  const orderedComments = normalizeCommentsChronological(comments)
+  const ownerDecisionRecords = extractRecordedOwnerDecisions(orderedComments)
+
+  for (const comment of orderedComments) {
     const body = comment.body?.trim()
     if (!body) continue
 
@@ -352,20 +640,38 @@ export function extractRelayedOwnerAnswers(comments: RawWorkComment[]): RelayedO
       const recorder = resolveTrustedRecorder(actor, comment.author_id)
       if (!recorder) continue
       const rest = decision.groups?.rest ?? ''
+      const decisionId = decision.groups?.decisionId?.trim().toUpperCase() || null
       const inlineQuote = extractInlineQuoteFromText(rest)
       if (inlineQuote && isStatusOnlyRelayedStatement(inlineQuote)) continue
-      if (!inlineQuote && isDecisionRestStatusOnly(rest)) continue
+      if (!inlineQuote && isDecisionRestStatusOnly(rest)) {
+        if (decisionId && /\bwithdrawn?\b/i.test(rest)) {
+          rawRecords.push({
+            comment_id: comment.id,
+            date: comment.created_at,
+            comment_date: comment.created_at,
+            recorder,
+            raw_quote: '',
+            decision_id: decisionId,
+            source_kind: 'answer_decision',
+            withdrawn: true,
+            raw_note: firstMeaningfulLine(rest),
+          })
+        }
+        continue
+      }
       const optionMatch = rest.match(/^(?:Chosen option|Option|Choice|Decision):\s*(.+)$/im)?.[1]?.trim() ?? null
       const hasBodyContent = Boolean(inlineQuote || optionMatch || rest.split(/\r?\n/).some(l => l.trim() && !/^(?:At|Operation):\s*/i.test(l.trim())))
       if (!hasBodyContent) continue
-      relayed.push({
+      rawRecords.push({
         comment_id: comment.id,
-        date: comment.created_at,
+        date: inlineQuote ? extractDateFromSentence(rest, comment.created_at) : comment.created_at,
+        comment_date: comment.created_at,
         recorder,
         raw_quote: inlineQuote ?? '',
-        decision_id: decision.groups?.decisionId?.trim() || null,
+        decision_id: decisionId,
         chosen_option: optionMatch,
         source_kind: 'answer_decision',
+        raw_note: firstMeaningfulLine(rest),
       })
       continue
     }
@@ -379,32 +685,167 @@ export function extractRelayedOwnerAnswers(comments: RawWorkComment[]): RelayedO
     const recorder = resolveTrustedRecorder(viaActor, comment.author_id)
     if (!recorder) continue
 
-    const inlineQuote = extractInlineQuoteFromText(body)
-    if (inlineQuote !== null) {
-      if (isStatusOnlyRelayedStatement(inlineQuote)) continue
-      relayed.push({
-        comment_id: comment.id,
-        date: comment.created_at,
-        recorder,
-        raw_quote: inlineQuote,
-        source_kind: 'comment',
+    const bodyWithoutHeader = viaHeader?.groups?.rest?.trim() || body
+    const lines = splitQuoteAwareLines(bodyWithoutHeader)
+    let foundAnyInComment = false
+
+    for (const line of lines) {
+      const lineSpans = findQuotedSpans(line)
+      if (lineSpans.length === 0) {
+        const prefixBeforeColon = line.split(/[:\-]/, 1)[0] ?? ''
+        const inlineQuote = extractInlineQuoteFromText(line)
+        if (inlineQuote !== null && !hasNegativeOwnerSentenceGuard(prefixBeforeColon, ownerAlt)) {
+          if (!isStatusOnlyRelayedStatement(inlineQuote)) {
+            const decMatch = /\b(D[1-9]\d*)\b/i.exec(prefixBeforeColon)
+            rawRecords.push({
+              comment_id: comment.id,
+              date: extractDateFromSentence(prefixBeforeColon, comment.created_at),
+              comment_date: comment.created_at,
+              recorder,
+              raw_quote: inlineQuote,
+              decision_id: decMatch ? decMatch[1]!.toUpperCase() : null,
+              source_kind: 'comment',
+            })
+            foundAnyInComment = true
+          }
+          continue
+        }
+      }
+
+      const sentences = splitQuoteAwareSentences(line)
+      for (const sentence of sentences) {
+        const spans = findQuotedSpans(sentence)
+        const outside = stripQuotedSpans(sentence, spans)
+
+        // 1. Check quoted spans in quotation marks in the same sentence as the owner
+        if (spans.length > 0 && !hasNegativeOwnerSentenceGuard(outside, ownerAlt)) {
+          let matchedSpan = false
+          for (const span of spans) {
+            if (!isAttributedOwnerQuoteSpan(sentence, span, ownerAlt)) continue
+            const decMatch = /\b(D[1-9]\d*)\b/i.exec(outside)
+            rawRecords.push({
+              comment_id: comment.id,
+              date: extractDateFromSentence(outside, comment.created_at),
+              comment_date: comment.created_at,
+              recorder,
+              raw_quote: span.quote,
+              decision_id: decMatch ? decMatch[1]!.toUpperCase() : null,
+              source_kind: 'comment',
+            })
+            matchedSpan = true
+            foundAnyInComment = true
+          }
+          if (matchedSpan) continue
+        }
+
+        // 2. Pointing notes (`D7 answered: laptop panel`, `D3 = A`, `D1 settled by coordinator as B`, `D6 withdrawn: ...`)
+        if (isStatusOnlyRelayedStatement(sentence)) continue
+        const withdrawnMatch = POINTING_WITHDRAWN_RE.exec(sentence)
+        if (withdrawnMatch) {
+          rawRecords.push({
+            comment_id: comment.id,
+            date: comment.created_at,
+            comment_date: comment.created_at,
+            recorder,
+            raw_quote: '',
+            decision_id: withdrawnMatch.groups!.decisionId!.toUpperCase(),
+            source_kind: 'comment',
+            withdrawn: true,
+            raw_note: sentence,
+          })
+          foundAnyInComment = true
+          continue
+        }
+        const pointingMatch = POINTING_NOTE_RE.exec(sentence)
+        if (pointingMatch) {
+          rawRecords.push({
+            comment_id: comment.id,
+            date: comment.created_at,
+            comment_date: comment.created_at,
+            recorder,
+            raw_quote: '',
+            decision_id: pointingMatch.groups!.decisionId!.toUpperCase(),
+            chosen_option: pointingMatch.groups!.opt!.trim(),
+            source_kind: 'comment',
+            raw_note: sentence,
+          })
+          foundAnyInComment = true
+          continue
+        }
+
+        if (RELAYED_UNQUOTED_CLAIM_RE.test(sentence)) {
+          rawRecords.push({
+            comment_id: comment.id,
+            date: comment.created_at,
+            comment_date: comment.created_at,
+            recorder,
+            raw_quote: '',
+            source_kind: 'comment',
+            raw_note: sentence,
+          })
+          foundAnyInComment = true
+        }
+      }
+    }
+
+    if (!foundAnyInComment && !isStatusOnlyRelayedStatement(bodyWithoutHeader)) {
+      const multilineInline = extractInlineQuoteFromText(bodyWithoutHeader)
+      if (multilineInline && !isStatusOnlyRelayedStatement(multilineInline) && !hasNegativeOwnerSentenceGuard(bodyWithoutHeader, ownerAlt)) {
+        rawRecords.push({
+          comment_id: comment.id,
+          date: comment.created_at,
+          comment_date: comment.created_at,
+          recorder,
+          raw_quote: multilineInline,
+          source_kind: 'comment',
+        })
+      }
+    }
+  }
+
+  // Point 3 resolution:
+  // - If a pointing/unquoted note shares a decision_id with a quoted record on the card, use that quote (drop the unquoted pointing note).
+  // - If a decision_id is withdrawn or overtaken by a later record for the same decision_id, mark it so it never becomes a question.
+  const quotedDecisionIds = new Set<string>([
+    ...ownerDecisionRecords.map(d => d.number.toUpperCase()),
+    ...rawRecords.filter(r => r.raw_quote.trim().length > 0 && r.decision_id).map(r => r.decision_id!.toUpperCase()),
+  ])
+  const withdrawnDecisionIds = new Set<string>(
+    rawRecords.filter(r => r.withdrawn && r.decision_id).map(r => r.decision_id!.toUpperCase()),
+  )
+  const latestIndexByDecision = new Map<string, number>()
+  rawRecords.forEach((rec, idx) => {
+    if (rec.decision_id) {
+      latestIndexByDecision.set(rec.decision_id.toUpperCase(), idx)
+    }
+  })
+
+  const resolved: RelayedOwnerAnswer[] = []
+  for (let i = 0; i < rawRecords.length; i++) {
+    const rec = rawRecords[i]!
+    const decId = rec.decision_id?.toUpperCase() ?? null
+    if (!rec.raw_quote.trim()) {
+      if (decId && quotedDecisionIds.has(decId)) {
+        continue
+      }
+      const isWithdrawn = Boolean(rec.withdrawn || (decId && withdrawnDecisionIds.has(decId)))
+      const isOvertaken = Boolean(
+        decId && (
+          (latestIndexByDecision.get(decId) ?? i) > i
+          || ownerDecisionRecords.some(d => d.number.toUpperCase() === decId)
+        ),
+      )
+      resolved.push({
+        ...rec,
+        ...(isWithdrawn ? { withdrawn: true } : {}),
+        ...(isOvertaken ? { overtaken: true } : {}),
       })
       continue
     }
-
-    const bodyWithoutHeader = viaHeader?.groups?.rest?.trim() || body
-    if (isStatusOnlyRelayedStatement(bodyWithoutHeader)) continue
-    if (RELAYED_UNQUOTED_CLAIM_RE.test(bodyWithoutHeader)) {
-      relayed.push({
-        comment_id: comment.id,
-        date: comment.created_at,
-        recorder,
-        raw_quote: '',
-        source_kind: 'comment',
-      })
-    }
+    resolved.push(rec)
   }
-  return relayed
+
+  return resolved
 }
 
 function firstMeaningfulLine(text: string): string {
@@ -415,6 +856,53 @@ function firstMeaningfulLine(text: string): string {
   return lines[0] ?? text.trim()
 }
 
+function extractContentWords(text: string | null | undefined): Set<string> {
+  const words = new Set<string>()
+  if (!text) return words
+  for (const raw of text.toLowerCase().match(/[a-z0-9]{4,}/g) ?? []) {
+    if (!DOMAIN_STOP_WORDS.has(raw)) words.add(raw)
+  }
+  return words
+}
+
+function countSharedWords(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  let count = 0
+  for (const w of a) {
+    if (b.has(w)) count++
+  }
+  return count
+}
+
+function sharesActionOrCriterion(
+  recordQuote: string,
+  laterText: string,
+  criterionText?: string | null,
+): boolean {
+  const laterWords = extractContentWords(laterText)
+  if (laterWords.size === 0) return false
+  const recordWords = extractContentWords(recordQuote)
+  const criterionWords = extractContentWords(criterionText)
+  if (criterionWords.size > 0) {
+    const minSharedRecord = recordWords.size <= 3 ? 1 : 2
+    const minSharedCriterion = criterionWords.size <= 3 ? 1 : 2
+    if (
+      countSharedWords(laterWords, criterionWords) >= minSharedCriterion
+      && (recordWords.size === 0 || countSharedWords(laterWords, recordWords) >= 1)
+    ) {
+      return true
+    }
+    return countSharedWords(laterWords, recordWords) >= minSharedRecord
+  }
+  const minShared = recordWords.size <= 3 ? 1 : 2
+  return countSharedWords(laterWords, recordWords) >= minShared
+}
+
+export interface EvaluateRelayedOptions {
+  cardKey?: string | null
+  criterionText?: string | null
+  ownerName?: string | null
+}
+
 /**
  * Single decision point for relayed owner records: evaluates a relayed record
  * against later comments on the card and returns `counts`, `contradicted` (with
@@ -423,16 +911,18 @@ function firstMeaningfulLine(text: string): string {
 export function evaluateRelayedOwnerAnswer(
   record: RelayedOwnerAnswer,
   laterComments: RawWorkComment[],
+  options: EvaluateRelayedOptions = {},
 ): RelayedAnswerEvaluation {
   const quote = record.raw_quote?.trim() ?? ''
-  if (!quote || isStatusOnlyRelayedStatement(quote)) {
+  if (record.withdrawn || !quote || isStatusOnlyRelayedStatement(quote)) {
     return { status: 'no_quote' }
   }
   if (!formatPlainDay(record.date)) {
     return { status: 'no_date' }
   }
 
-  const recordMs = Date.parse(record.date)
+  const recordOrderDate = record.comment_date ?? record.date
+  const recordMs = Date.parse(recordOrderDate)
   const recordNumId = Number(record.comment_id)
   const orderedLater = normalizeCommentsChronological(laterComments).filter(comment => {
     if (comment.id === record.comment_id) return false
@@ -449,6 +939,71 @@ export function evaluateRelayedOwnerAnswer(
   const recordDecisionId = record.decision_id?.trim().toUpperCase() || null
   const normalizedQuote = normalizeComparableText(quote)
   const normalizedOption = normalizeComparableText(record.chosen_option)
+  const cardKey = options.cardKey?.trim() || null
+  const cardKeyRe = cardKey ? new RegExp(`\\b${escapeRegExp(cardKey)}\\b`, 'i') : null
+  const recordDecRe = recordDecisionId ? new RegExp(`\\b${escapeRegExp(recordDecisionId)}\\b`, 'i') : null
+  const laterNotes: Array<{ date: string | null; recorder: string; text: string }> = []
+
+  const checkStatementAgainstRecord = (params: {
+    laterDecisionId: string | null
+    laterOption: string | null
+    laterText: string
+    laterFullText: string
+    laterDate: string
+    laterRecorder: string
+    isRejectReceipt?: boolean
+  }): RelayedAnswerEvaluation | null => {
+    const { laterDecisionId, laterOption, laterText, laterFullText, laterDate, laterRecorder, isRejectReceipt } = params
+    if (isRejectReceipt) {
+      return {
+        status: 'contradicted',
+        otherText: laterText,
+        otherDate: laterDate,
+        otherRecorder: laterRecorder,
+      }
+    }
+    if (normalizeComparableText(laterText) === normalizedQuote && (!laterOption || !record.chosen_option || normalizeComparableText(laterOption) === normalizedOption)) {
+      return null
+    }
+    if (PURE_AGREEMENT_RE.test(laterText)) {
+      return null
+    }
+
+    const withdrawOrLimit = CONTRADICT_WITHDRAW_OR_LIMIT_RE.test(laterFullText)
+    const laterDecUpper = laterDecisionId?.trim().toUpperCase() || null
+
+    // 1. Same decision number with another choice or withdrawal/limit/replacement
+    if (recordDecisionId && laterDecUpper && recordDecisionId === laterDecUpper) {
+      return {
+        status: 'contradicted',
+        otherText: laterText,
+        otherDate: laterDate,
+        otherRecorder: laterRecorder,
+      }
+    }
+
+    // 2. Later owner statement naming that decision, card, or action AND withdrawing/limiting/replacing it
+    const namesDecision = Boolean(recordDecRe && recordDecRe.test(laterFullText))
+    const namesCard = Boolean(cardKeyRe && cardKeyRe.test(laterFullText))
+    const namesAction = sharesActionOrCriterion(quote, laterText, options.criterionText)
+
+    if (withdrawOrLimit && (namesDecision || (namesCard && (namesAction || !recordDecisionId)) || namesAction)) {
+      return {
+        status: 'contradicted',
+        otherText: laterText,
+        otherDate: laterDate,
+        otherRecorder: laterRecorder,
+      }
+    }
+
+    // Otherwise not a contradiction; keep in laterNotes so the notes show it next to the record.
+    laterNotes.push({
+      date: formatPlainDay(laterDate) ?? laterDate,
+      recorder: laterRecorder,
+      text: laterText,
+    })
+    return null
+  }
 
   for (const comment of orderedLater) {
     const body = comment.body?.trim()
@@ -463,45 +1018,15 @@ export function evaluateRelayedOwnerAnswer(
       const laterOwnerWords = rest.match(/^Owner words:\s*(.+)$/im)?.[1]?.trim() ?? null
       const laterQuote = laterOwnerWords ? stripOuterQuotes(laterOwnerWords) : extractInlineQuoteFromText(rest)
       const otherText = laterQuote ?? laterOption ?? firstMeaningfulLine(rest)
-      const sameDecision = Boolean(recordDecisionId && laterDecisionId && recordDecisionId === laterDecisionId)
-      const distinctDecision = Boolean(recordDecisionId && laterDecisionId && recordDecisionId !== laterDecisionId)
-
-      if (sameDecision) {
-        const sameWords = normalizeComparableText(laterQuote ?? otherText) === normalizedQuote
-        const sameOption = !record.chosen_option || !laterOption || normalizeComparableText(laterOption) === normalizedOption
-        if (!sameWords || !sameOption || CONTRADICT_WITHDRAW_OR_LIMIT_RE.test(rest)) {
-          return {
-            status: 'contradicted',
-            otherText,
-            otherDate: comment.created_at,
-            otherRecorder: laterActor,
-          }
-        }
-        continue
-      }
-
-      if (!distinctDecision) {
-        const sameWords = normalizeComparableText(laterQuote ?? otherText) === normalizedQuote
-        if (!sameWords || CONTRADICT_WITHDRAW_OR_LIMIT_RE.test(rest)) {
-          return {
-            status: 'contradicted',
-            otherText,
-            otherDate: comment.created_at,
-            otherRecorder: laterActor,
-          }
-        }
-        continue
-      }
-
-      const mentionsRecordDecision = new RegExp(`\\b${recordDecisionId!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(rest)
-      if (mentionsRecordDecision && CONTRADICT_WITHDRAW_OR_LIMIT_RE.test(rest)) {
-        return {
-          status: 'contradicted',
-          otherText,
-          otherDate: comment.created_at,
-          otherRecorder: laterActor,
-        }
-      }
+      const hit = checkStatementAgainstRecord({
+        laterDecisionId,
+        laterOption,
+        laterText: otherText,
+        laterFullText: rest,
+        laterDate: comment.created_at,
+        laterRecorder: laterActor,
+      })
+      if (hit) return hit
       continue
     }
 
@@ -510,12 +1035,16 @@ export function evaluateRelayedOwnerAnswer(
       const action = receipt[1]!
       const reason = fieldLines(receipt[3]).reason ?? body.split('\n')[0]?.trim() ?? action
       if (/^Reject Review$/i.test(action) || CONTRADICT_WITHDRAW_OR_LIMIT_RE.test(reason)) {
-        return {
-          status: 'contradicted',
-          otherText: reason,
-          otherDate: comment.created_at,
-          otherRecorder: receipt[2]!.trim(),
-        }
+        const hit = checkStatementAgainstRecord({
+          laterDecisionId: null,
+          laterOption: null,
+          laterText: reason,
+          laterFullText: reason,
+          laterDate: comment.created_at,
+          laterRecorder: receipt[2]!.trim(),
+          isRejectReceipt: /^Reject Review$/i.test(action),
+        })
+        if (hit) return hit
       }
       continue
     }
@@ -524,39 +1053,56 @@ export function evaluateRelayedOwnerAnswer(
     const viaActor = viaHeader?.groups?.actor?.trim() ?? ''
     const isOwnerChannel = classifyOwnerSource(viaActor || comment.author_id || '', body) === 'owner-chatgpt'
       || isOwnerAuthoredComment(body)
-    const relayedQuote = extractInlineQuoteFromText(body)
 
-    if (isOwnerChannel || relayedQuote !== null) {
-      const otherText = relayedQuote ?? body.replace(/^Owner(?:\s+words)?:\s*/i, '').split('\n')[0]?.trim() ?? body
-      const normalizedOther = normalizeComparableText(otherText)
-      if (normalizedOther === normalizedQuote || PURE_AGREEMENT_RE.test(otherText)) {
-        continue
+    const extractedFromLater = extractRelayedOwnerAnswers([comment], { ownerName: options.ownerName })
+      .filter(item => item.raw_quote.trim().length > 0)
+
+    if (extractedFromLater.length > 0) {
+      for (const laterRec of extractedFromLater) {
+        const hit = checkStatementAgainstRecord({
+          laterDecisionId: laterRec.decision_id ?? null,
+          laterOption: laterRec.chosen_option ?? null,
+          laterText: laterRec.raw_quote,
+          laterFullText: `${laterRec.decision_id ?? ''} ${laterRec.raw_quote} ${body}`,
+          laterDate: laterRec.date || comment.created_at,
+          laterRecorder: laterRec.recorder,
+        })
+        if (hit) return hit
       }
-      return {
-        status: 'contradicted',
-        otherText,
-        otherDate: comment.created_at,
-        otherRecorder: viaActor || comment.author_id?.trim() || 'later comment',
-      }
+      continue
     }
 
-    const isDecisionWithdrawal = /\b(?:withdraw(?:n|s|ing)?|retract(?:ed|s|ing)?|cancelled|revoked)\b/i.test(body)
-      && (
-        (recordDecisionId && new RegExp(`\\b${recordDecisionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(body))
-        || /\b(?:owner|decision|waiver|claim|answer)\b/i.test(body)
-        || isStatusOnlyRelayedStatement(body)
-      )
-    if (isDecisionWithdrawal) {
+    if (isOwnerChannel) {
+      const otherText = body.replace(/^Owner(?:\s+words)?:\s*/i, '').split('\n')[0]?.trim() ?? body
+      const hit = checkStatementAgainstRecord({
+        laterDecisionId: null,
+        laterOption: null,
+        laterText: otherText,
+        laterFullText: body,
+        laterDate: comment.created_at,
+        laterRecorder: viaActor || comment.author_id?.trim() || 'later comment',
+      })
+      if (hit) return hit
+      continue
+    }
+
+    // Explicit non-owner withdrawal naming this decision in the same sentence/line
+    const withdrawnLine = recordDecisionId
+      ? splitQuoteAwareSentences(body).find(
+          s => recordDecRe?.test(s) && /\b(?:withdraw(?:n|s|ing)?|retract(?:ed|s|ing)?|cancelled|revoked|supersed(?:e|ed|es|ing))\b/i.test(s),
+        )
+      : undefined
+    if (withdrawnLine) {
       return {
         status: 'contradicted',
-        otherText: firstMeaningfulLine(body),
+        otherText: withdrawnLine,
         otherDate: comment.created_at,
         otherRecorder: viaActor || comment.author_id?.trim() || 'later comment',
       }
     }
   }
 
-  return { status: 'counts' }
+  return laterNotes.length > 0 ? { status: 'counts', laterNotes } : { status: 'counts' }
 }
 
 /**

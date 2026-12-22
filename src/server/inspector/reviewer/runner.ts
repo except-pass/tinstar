@@ -269,7 +269,9 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     context.recentComments ?? [],
     context.cardUrl,
   )
-  const relayedOwnerAnswers = extractRelayedOwnerAnswers(context.recentComments ?? [])
+  const relayedOwnerAnswers = extractRelayedOwnerAnswers(context.recentComments ?? [], {
+    ownerName: context.cardOwner,
+  })
   const freeTextOverflow = (context.packet.plan[0] as (ReviewPacket['plan'][number] & {
     free_text_overflow?: { total: number; cap: number }
   }) | undefined)?.free_text_overflow
@@ -913,7 +915,9 @@ export async function reviewSinglePacket(
       ...unavailableSources.filter(src => src.source.startsWith('card:')).map(src => src.source.slice(5)),
     ])].filter(key => key && key !== packet.card_key && !openedCardKeys.has(key))
 
-    const relayedOwnerAnswers = extractRelayedOwnerAnswers(context.recentComments ?? [])
+    const relayedOwnerAnswers = extractRelayedOwnerAnswers(context.recentComments ?? [], {
+      ownerName: context.cardOwner,
+    })
     const injectionTexts = [
       packet.card_title,
       context.contractText,
@@ -1014,11 +1018,16 @@ export async function reviewSinglePacket(
     evaluation: RelayedAnswerEvaluation
     injected: boolean
   }
-  const evaluatedRelayed: EvaluatedRelayed[] = relayedOwnerAnswers.map(record => ({
+  const evaluateRecord = (record: RelayedOwnerAnswer, criterionText?: string | null): EvaluatedRelayed => ({
     record,
-    evaluation: evaluateRelayedOwnerAnswer(record, context.recentComments ?? []),
+    evaluation: evaluateRelayedOwnerAnswer(record, context.recentComments ?? [], {
+      cardKey: packet.card_key,
+      criterionText,
+      ownerName: context.cardOwner,
+    }),
     injected: detectPromptInjection([record.raw_quote]),
-  }))
+  })
+  const evaluatedRelayed: EvaluatedRelayed[] = relayedOwnerAnswers.map(record => evaluateRecord(record))
   const reliedOwnerDecisions: Array<{
     criterion_id: string
     number: string
@@ -1028,6 +1037,7 @@ export async function reviewSinglePacket(
   }> = []
   const problematicRelayedIssues: Array<EvaluatedRelayed & { criterionId: string }> = []
   const exceededRelayedIssues: Array<{ record: RelayedOwnerAnswer; whatWasDone: string; criterionId: string }> = []
+  const matchedRelayedByCriterion = new Map<string, EvaluatedRelayed>()
   let browserUnavailableHit = false
 
   const matchRecordedDecision = (
@@ -1040,16 +1050,26 @@ export async function reviewSinglePacket(
 
   const matchRelayedRecord = (
     explicitRef: string | null | undefined,
+    criterionText?: string | null,
   ): EvaluatedRelayed | null => {
     const trimmed = explicitRef?.trim()
     if (!trimmed) return null
     const cleanId = trimmed.replace(/^(?:comment\s*:?\s*|relayed\s*:?\s*|#)/i, '').trim().toLowerCase()
-    const byComment = evaluatedRelayed.find(item => item.record.comment_id.toLowerCase() === cleanId)
-    if (byComment) return byComment
+    const byComment = evaluatedRelayed.filter(item => item.record.comment_id.toLowerCase() === cleanId)
+    if (byComment.length > 0) {
+      const picked = byComment.find(item => item.record.raw_quote.trim().length > 0) ?? byComment[0]!
+      return criterionText !== undefined ? evaluateRecord(picked.record, criterionText) : picked
+    }
     const upper = trimmed.toUpperCase()
     const byDecision = evaluatedRelayed.filter(item => item.record.decision_id?.trim().toUpperCase() === upper)
     if (byDecision.length === 0) return null
-    return byDecision.find(item => item.evaluation.status === 'contradicted') ?? byDecision.at(-1) ?? null
+    const reEvaluated = criterionText !== undefined
+      ? byDecision.map(item => evaluateRecord(item.record, criterionText))
+      : byDecision
+    return reEvaluated.find(item => item.evaluation.status === 'contradicted')
+      ?? reEvaluated.find(item => item.record.raw_quote.trim().length > 0)
+      ?? reEvaluated.at(-1)
+      ?? null
   }
 
   for (const criterion of packet.plan) {
@@ -1078,11 +1098,23 @@ export async function reviewSinglePacket(
     let state: InspectorFinding['state']
     let basis: InspectorFinding['basis']
     let waiverRecord = existingFinding?.waiver
+    const criterionText = [
+      criterion.outcome.given,
+      criterion.outcome.when,
+      criterion.outcome.expect,
+      criterion.proof_required,
+    ].join(' ')
     const matched = matchRecordedDecision(modelFinding?.owner_decision_ref)
-    const matchedRelayed = matched ? null : matchRelayedRecord(modelFinding?.owner_decision_ref)
+    const matchedRelayed = matched ? null : matchRelayedRecord(modelFinding?.owner_decision_ref, criterionText)
+    if (matchedRelayed) {
+      matchedRelayedByCriterion.set(criterion.criterion_id, matchedRelayed)
+    }
     const countingRelayed = matchedRelayed && !matchedRelayed.injected && matchedRelayed.evaluation.status === 'counts'
       ? matchedRelayed.record
       : null
+    const countingLaterNotes = matchedRelayed?.evaluation.status === 'counts'
+      ? (matchedRelayed.evaluation.laterNotes ?? [])
+      : []
 
     if (criterion.owner_reserved !== null) {
       state = 'unknown'
@@ -1133,10 +1165,15 @@ export async function reviewSinglePacket(
       if (matchedRelayed && !countingRelayed) {
         state = 'unknown'
         basis = 'reported'
-        problematicRelayedIssues.push({ ...matchedRelayed, criterionId: criterion.criterion_id })
+        const isClosedPointer = Boolean(matchedRelayed.record.withdrawn || matchedRelayed.record.overtaken)
+        if (!isClosedPointer) {
+          problematicRelayedIssues.push({ ...matchedRelayed, criterionId: criterion.criterion_id })
+        }
         const why = matchedRelayed.injected
           ? 'relayed quote held for injected instructions'
-          : `relayed record ${matchedRelayed.evaluation.status}`
+          : matchedRelayed.evaluation.status === 'no_quote'
+            ? "recorded without the owner's words"
+            : `relayed record ${matchedRelayed.evaluation.status}`
         note = note ? `${note} (${why})` : `Relayed owner waiver cannot count (${why})`
       } else {
         const relayedDay = countingRelayed ? (formatPlainDay(countingRelayed.date) ?? countingRelayed.date) : null
@@ -1173,10 +1210,15 @@ export async function reviewSinglePacket(
       if (matchedRelayed && !countingRelayed) {
         state = 'unknown'
         basis = 'reported'
-        problematicRelayedIssues.push({ ...matchedRelayed, criterionId: criterion.criterion_id })
+        const isClosedPointer = Boolean(matchedRelayed.record.withdrawn || matchedRelayed.record.overtaken)
+        if (!isClosedPointer) {
+          problematicRelayedIssues.push({ ...matchedRelayed, criterionId: criterion.criterion_id })
+        }
         const why = matchedRelayed.injected
           ? 'relayed quote held for injected instructions'
-          : `relayed record ${matchedRelayed.evaluation.status}`
+          : matchedRelayed.evaluation.status === 'no_quote'
+            ? "recorded without the owner's words"
+            : `relayed record ${matchedRelayed.evaluation.status}`
         note = note ? `${note} (${why})` : `Relayed owner answer requires confirmation (${why})`
       } else if (countingRelayed) {
         if (remainingGap && !browserUnavailable) {
@@ -1195,7 +1237,7 @@ export async function reviewSinglePacket(
           state = 'substitute'
           basis = openedBacked ? 'independent' : 'reported'
         }
-      } else if (!matched && relayedOwnerAnswers.length > 0) {
+      } else if (!matched && relayedOwnerAnswers.some(r => r.raw_quote.trim().length > 0)) {
         state = 'unknown'
         basis = 'reported'
         note = note
@@ -1287,10 +1329,27 @@ export async function reviewSinglePacket(
     if (
       matchedRelayed
       && !countingRelayed
+      && !matchedRelayed.record.withdrawn
+      && !matchedRelayed.record.overtaken
       && disclosed === 'none'
       && !problematicRelayedIssues.some(p => p.criterionId === criterion.criterion_id)
     ) {
+      if (matchedRelayed.evaluation.status === 'no_quote') {
+        const marker = "recorded without the owner's words"
+        if (!note.includes(marker)) {
+          note = note ? `${note} | ${marker}` : marker
+        }
+      }
       problematicRelayedIssues.push({ ...matchedRelayed, criterionId: criterion.criterion_id })
+    }
+
+    if (countingLaterNotes.length > 0) {
+      const laterText = countingLaterNotes
+        .map(n => `Later owner note (${n.date ?? 'unknown date'}, ${n.recorder}): "${maskLogSecrets(n.text).replace(/\s+/g, ' ').trim()}"`)
+        .join(' | ')
+      if (laterText && !note.includes(laterText)) {
+        note = note ? `${note} | ${laterText}` : laterText
+      }
     }
 
     if (browserUnavailable && (disclosed === 'untested' || rawState === 'waived' || state === 'substitute' || state === 'fail' || state === 'inaccessible')) {
@@ -1444,7 +1503,8 @@ export async function reviewSinglePacket(
       continue
     }
 
-    const relayedMatch = matchRelayedRecord(modelFinding?.owner_decision_ref)
+    const relayedMatch = matchedRelayedByCriterion.get(finding.criterion_id)
+      ?? matchRelayedRecord(modelFinding?.owner_decision_ref)
     if (!relayedMatch || relayedMatch.injected || relayedMatch.evaluation.status !== 'counts') {
       continue
     }
@@ -1535,15 +1595,32 @@ export async function reviewSinglePacket(
     || (draft.proposed_action === 'accept' && hasModelDoubt)
   const modelHoldRoutedToWorker = modelRequestsOwner && effectiveQuestionFor === 'worker'
   const contradictedRelayed = problematicRelayedIssues.find(i => i.evaluation.status === 'contradicted')
-    ?? evaluatedRelayed.find(i => i.evaluation.status === 'contradicted')
+    ?? evaluatedRelayed.find(i => i.evaluation.status === 'contradicted' && Boolean(i.record.decision_id))
     ?? null
-  const missingDetailRelayed = problematicRelayedIssues.find(i => i.evaluation.status === 'no_quote' || i.evaluation.status === 'no_date')
-    ?? (
-      (unmetIds.length > 0 || hasModelDoubt)
-      && (modelRequestsOwner || effectiveQuestionFor === 'owner' || draft.proposed_action === 'accept')
-        ? evaluatedRelayed.find(i => i.evaluation.status === 'no_quote' || i.evaluation.status === 'no_date') ?? null
-        : null
-    )
+  const missingDetailRelayed = problematicRelayedIssues.find(i =>
+    !i.record.withdrawn
+    && !i.record.overtaken
+    && (
+      i.evaluation.status === 'no_date'
+      || (i.evaluation.status === 'no_quote' && unmetIds.includes(i.criterionId))
+    ),
+  ) ?? (
+    (unmetIds.length > 0 || hasModelDoubt)
+    && (modelRequestsOwner || effectiveQuestionFor === 'owner' || draft.proposed_action === 'accept')
+      ? evaluatedRelayed.find(i =>
+        !i.record.withdrawn
+        && !i.record.overtaken
+        && i.evaluation.status === 'no_date',
+      ) ?? null
+      : null
+  )
+  for (const item of evaluatedRelayed) {
+    if (item.evaluation.status === 'no_quote' && !item.record.withdrawn && !item.record.overtaken) {
+      const label = item.record.decision_id ?? `comment ${item.record.comment_id}`
+      const summary = item.record.raw_note ?? item.record.chosen_option ?? 'answer'
+      appendNoteDetail(finalFindings, unmetIds, `${label} (${summary}): recorded without the owner's words`)
+    }
+  }
   const injectedRelayed = problematicRelayedIssues.find(i => i.injected)
     ?? evaluatedRelayed.find(i => i.injected)
     ?? null

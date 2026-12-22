@@ -453,6 +453,7 @@ export async function runInspectorCli(
       contexts.push({
         packet,
         cardId: record.card.id,
+        cardOwner: record.card.owner ?? null,
         cardLinks: record.card.links,
         cardDescription: openEp.asOfInput.description,
         cardUrl: openEp.sourceUrl,

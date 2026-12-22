@@ -406,10 +406,14 @@ export interface RelayedOwnerAnswer {
   decision_id?: string | null
   chosen_option?: string | null
   source_kind?: 'answer_decision' | 'comment'
+  withdrawn?: boolean
+  overtaken?: boolean
+  comment_date?: string
+  raw_note?: string
 }
 
 export type RelayedAnswerEvaluation =
-  | { status: 'counts' }
+  | { status: 'counts'; laterNotes?: Array<{ date: string | null; recorder: string; text: string }> }
   | { status: 'contradicted'; otherText: string; otherDate?: string | null; otherRecorder?: string | null }
   | { status: 'no_quote' }
   | { status: 'no_date' }
@@ -417,6 +421,7 @@ export type RelayedAnswerEvaluation =
 export interface ReviewerPacketContext {
   packet: ReviewPacket
   cardId?: string | null
+  cardOwner?: string | null
   cardUrl?: string | null
   cardLinks?: RawCardLink[]
   cardDescription?: string | null

@@ -5251,4 +5251,320 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
       },
     )
   })
+
+  it('keeps first relayed record counting across ten owner comments on different subjects and resolves real chat/pointing/owner-header forms', async () => {
+    // 1. Ten owner comments on different subjects: the first record still counts and notes show later statements
+    const tenOwnerComments = [
+      {
+        id: '701',
+        created_at: '2026-01-05T09:00:00Z',
+        author_id: 'worker-alex',
+        body: 'Owner answer to D1 (2026-01-05, in chat): "Accept the staging proxy check for webhook delivery."',
+      },
+      ...[
+        'D2 (2026-01-05): "Keep CSV header checksum enabled."',
+        'D3 (2026-01-06): "Limit alert batching to 50 rows."',
+        'D4 (2026-01-06): "Use UTC dates in export filenames."',
+        'D5 (2026-01-07): "Allow retry backoff of 30 seconds."',
+        'D6 (2026-01-07): "Do not enable dark mode on legacy reports."',
+        'D7 (2026-01-08): "Keep audit trail retention at 90 days."',
+        'D8 (2026-01-08): "Only show summary badge to admins."',
+        'D10 (2026-01-09): "Skip regional cache warmup in CI."',
+        'D11 (2026-01-09): "Use read-only replica for nightly metrics."',
+      ].map((line, idx) => ({
+        id: String(702 + idx),
+        created_at: `2026-01-0${5 + Math.floor((idx + 1) / 2)}T12:0${idx}:00Z`,
+        author_id: 'worker-alex',
+        body: `Owner answer to ${line}`,
+      })),
+    ]
+    const tenCommentsVerdict = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-820' }), recentComments: tenOwnerComments },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: 'D1',
+            note: 'Relies on D1.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          question_for: null,
+          open_question: null,
+          short_reason: 'Accepted under D1.',
+        }),
+      },
+    )
+    expect(tenCommentsVerdict.recommendation.eligible).toBe(true)
+    expect(tenCommentsVerdict.proposed_verb).toBe('Accept Final')
+    expect(tenCommentsVerdict.open_question).toBeNull()
+    expect(tenCommentsVerdict.findings[0]?.note).toContain('Later owner note')
+
+    // 2. Two un-numbered owner statements on DIFFERENT criteria: first still counts; on SAME criterion with limit/withdraw: contradicts
+    const diffSubjectComments = [
+      {
+        id: '720',
+        created_at: '2026-01-05T09:00:00Z',
+        author_id: 'worker-alex',
+        body: 'The owner (via the coordinator, 2026-01-05): "Accept the webhook proxy test log."',
+      },
+      {
+        id: '721',
+        created_at: '2026-01-06T09:00:00Z',
+        author_id: 'worker-sam',
+        body: 'Owner update (2026-01-06, via the coordinator), verbatim: "Limit mobile dark mode to desktop preview only."',
+      },
+    ]
+    const diffSubjectVerdict = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-821' }), recentComments: diffSubjectComments },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: '720',
+            note: 'Relies on 720.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          question_for: null,
+          open_question: null,
+          short_reason: 'Accepted webhook proxy log.',
+        }),
+      },
+    )
+    expect(diffSubjectVerdict.recommendation.eligible).toBe(true)
+
+    const sameSubjectWithdraw = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-822' }),
+        recentComments: [
+          diffSubjectComments[0]!,
+          {
+            id: '722',
+            created_at: '2026-01-06T10:00:00Z',
+            author_id: 'worker-sam',
+            body: 'Owner update (2026-01-06, via the coordinator), verbatim: "Limit the webhook proxy test log to staging only."',
+          },
+        ],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: '720',
+            note: 'Relies on 720.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          question_for: null,
+          open_question: null,
+          short_reason: 'Try accept.',
+        }),
+      },
+    )
+    expect(sameSubjectWithdraw.recommendation.eligible).toBe(false)
+    expect(sameSubjectWithdraw.proposed_verb).toBe('Hold / Needs Owner')
+    expect(sameSubjectWithdraw.open_question).toContain('Contradiction')
+
+    // 3. Pointing notes: resolved by other comment quote for same decision; unused/withdrawn never asks; used without quote adds note & asks
+    const resolvedPointing = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-823' }),
+        submittedAt: '2026-01-05T11:00:00Z',
+        recentComments: [
+          {
+            id: '730',
+            created_at: '2026-01-05T09:00:00Z',
+            author_id: 'worker-alex',
+            body: 'Owner answer to D7 (2026-01-05, in chat): "laptop panel check is enough".',
+          },
+          {
+            id: '731',
+            created_at: '2026-01-05T10:00:00Z',
+            author_id: 'worker-alex',
+            body: 'D7 answered: laptop panel\nD6 withdrawn: old panel rule\nanswered by the owner\'s merge',
+          },
+        ],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: 'D7',
+            note: 'Uses D7.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          question_for: null,
+          open_question: null,
+          short_reason: 'Accepted D7.',
+        }),
+      },
+    )
+    expect(resolvedPointing.recommendation.eligible).toBe(true)
+    expect(resolvedPointing.open_question).toBeNull()
+
+    // Unused pointing notes (D3 = A, D1 settled by coordinator as B) do NOT trigger a question when AC-01 is independently proven, and go into notes
+    const provenWithPointing = await reviewSinglePacket(
+      {
+        packet: makePacket({
+          card_key: 'DEMO-824',
+          evidence: [{
+            evidence_id: 'ev-824',
+            criterion_ids: ['AC-01'],
+            source: { kind: 'ci_run_readback', id: 'demo/repo#824', url: 'https://github.com/demo/repo/actions/runs/824' },
+            captured_at: '2026-01-05T10:00:00Z',
+            environment: 'isolated-ci',
+            role: 'inspector-gh',
+            build_revision: 'rev-100-a',
+            reported_by: 'inspector:gh',
+            access: { status: 'available', reason: null },
+            media: [],
+          }],
+        }),
+        recentComments: [{
+          id: '732',
+          created_at: '2026-01-05T09:00:00Z',
+          author_id: 'worker-alex',
+          body: 'D3 = A\nD1 settled by the coordinator as B\nD6 withdrawn: skipped',
+        }],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: [{ criterion_id: 'AC-01', hypothesis: 'Fails', check_attempted: 'Opened run', result: 'confirmed_true', evidence_ids: ['ev-824'], note: 'Pass' }],
+          findings: [{ criterion_id: 'AC-01', state: 'pass', basis: 'independent', evidence_ids: ['ev-824'], opened_proof: 'Run passed', needs_browser: false, disclosed: 'none', waiver_source: null, follow_up_card: null, follow_up_status: null, remaining_gap: null, owner_decision_ref: null, note: 'Passed' }],
+          proposed_action: 'accept',
+          doubt: false,
+          question_for: null,
+          open_question: null,
+          short_reason: 'Independently verified.',
+        }),
+      },
+    )
+    expect(provenWithPointing.recommendation.eligible).toBe(true)
+    expect(provenWithPointing.open_question).toBeNull()
+    expect(provenWithPointing.findings[0]?.note).toContain("recorded without the owner's words")
+
+    // Withdrawn pointing note never becomes a question even if pointed to
+    const withdrawnPointer = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-825' }),
+        recentComments: [{
+          id: '733',
+          created_at: '2026-01-05T09:00:00Z',
+          author_id: 'worker-alex',
+          body: 'D6 withdrawn: superseded by merge',
+        }],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'waived',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: 'D6',
+            note: 'D6.',
+          }],
+          proposed_action: 'gathering',
+          doubt: true,
+          question_for: 'worker',
+          open_question: 'Provide test proof.',
+          short_reason: 'Need proof.',
+        }),
+      },
+    )
+    expect(withdrawnPointer.open_question).toBe('Provide test proof.')
+
+    // 4. Owner's own channel header without "Owner words:" counts as today
+    const ownerHeaderNoWords = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-826' }),
+        recentComments: [{
+          id: '734',
+          created_at: '2026-01-05T11:00:00Z',
+          author_id: 'shared-tinstar-service-account',
+          body: 'Answer Decision (D3) via Tin Star (owner-chatgpt)\nD3: the owner reports the key is installed',
+        }],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: 'D3',
+            note: 'Relies on D3.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          question_for: null,
+          open_question: null,
+          short_reason: 'Accepted via owner decision D3.',
+        }),
+      },
+    )
+    expect(ownerHeaderNoWords.recommendation.eligible).toBe(true)
+    expect(ownerHeaderNoWords.proposed_verb).toBe('Accept Final')
+    expect(ownerHeaderNoWords.relied_owner_decisions).toEqual([{
+      criterion_id: 'AC-01',
+      number: 'D3',
+      date: '2026-01-05T11:00:00Z',
+    }])
+  })
 })
