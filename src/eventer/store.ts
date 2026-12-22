@@ -834,6 +834,7 @@ export interface WiringEdge {
 export interface ActivePathModel {
   entry: EventerHistoryEntry | null
   isReplay: boolean
+  isStaticInspection: boolean
   focusedKeys: string[]
   hitKeys: string[]
   halfKeys: string[]
@@ -877,6 +878,125 @@ export function resolveListenerForOutcome(
     state.listeners.find(l => l.listener.listener_id === listenerId)?.listener ??
     null
   )
+}
+
+export function findLinkedCardKeyForWorker(state: EventerMonitorState, targetId: string): string | null {
+  for (const { listener } of state.listeners) {
+    if (listener.action.target_id === targetId && listener.card_binding) {
+      return listener.card_binding.card_key
+    }
+  }
+  for (const delivery of Object.values(state.deliveries)) {
+    if (delivery.recipient.target_id === targetId) {
+      if (delivery.card_key) return delivery.card_key
+      if (delivery.card_id) {
+        const card = resolveCardByKeyOrId(state.cards, delivery.card_id)
+        if (card) return card.card_key
+      }
+    }
+  }
+  return null
+}
+
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
+
+export function formatTimeZoneLabel(referenceIso: string | null, fallbackNowMs = Date.now()): string {
+  const date = referenceIso ? new Date(referenceIso) : new Date(fallbackNowMs)
+  const target = Number.isNaN(date.getTime()) ? new Date(fallbackNowMs) : date
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(target)
+    const tz = parts.find(p => p.type === 'timeZoneName')?.value
+    if (tz) return tz
+  } catch {
+    // Fall back when Intl timezone name formatting is unavailable.
+  }
+  return 'local'
+}
+
+/** Formats timestamps in 24-hour HH:MM:SS, prefixing `Mon D` only when the local date differs from today. */
+export function formatMonitorTime(iso: string | null, referenceNowMs: number): string {
+  if (!iso) return '—'
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  const ref = new Date(referenceNowMs)
+  const hh = String(date.getHours()).padStart(2, '0')
+  const mm = String(date.getMinutes()).padStart(2, '0')
+  const ss = String(date.getSeconds()).padStart(2, '0')
+  const timePart = `${hh}:${mm}:${ss}`
+  const sameDay =
+    date.getFullYear() === ref.getFullYear() &&
+    date.getMonth() === ref.getMonth() &&
+    date.getDate() === ref.getDate()
+  if (sameDay) return timePart
+  return `${SHORT_MONTHS[date.getMonth()]!} ${date.getDate()} ${timePart}`
+}
+
+export interface ProgressivePathView {
+  focusedKeys: string[]
+  hitKeys: string[]
+  halfKeys: string[]
+  errKeys: string[]
+  stageStatusText: string
+}
+
+export function deriveActivePathAtProgress(activePath: ActivePathModel, progressSeconds: number): ProgressivePathView {
+  if (activePath.isStaticInspection || progressSeconds >= 4) {
+    return {
+      focusedKeys: activePath.focusedKeys,
+      hitKeys: activePath.hitKeys,
+      halfKeys: activePath.halfKeys,
+      errKeys: activePath.errKeys,
+      stageStatusText: activePath.outcomeLabel,
+    }
+  }
+
+  if (activePath.missGroupId !== null || activePath.activeEdges.length === 0) {
+    const done = progressSeconds >= 1.1
+    return {
+      focusedKeys: activePath.focusedKeys,
+      hitKeys: [],
+      halfKeys: [],
+      errKeys: [],
+      stageStatusText: done ? activePath.outcomeLabel : 'Incoming',
+    }
+  }
+
+  const hitKeys = new Set<string>()
+  const halfKeys = new Set<string>()
+  const errKeys = new Set<string>()
+  let hasStage2 = false
+  let hasStage3 = false
+
+  for (const edge of activePath.activeEdges) {
+    const finish = edge.stageSpan === 'ev-li' ? 1 : edge.stageSpan === 'li-ca' || edge.stageSpan === 'li-wo' ? 2 : 3.05
+    if (edge.stageSpan === 'li-ca' || edge.stageSpan === 'li-wo') hasStage2 = true
+    if (edge.stageSpan === 'ca-wo') hasStage3 = true
+    if (progressSeconds >= finish) {
+      if (edge.tone === 'mid') halfKeys.add(edge.toKey)
+      else if (edge.tone === 'err') errKeys.add(edge.toKey)
+      else hitKeys.add(edge.toKey)
+    }
+  }
+
+  const doneThreshold = hasStage3 ? 3.05 : hasStage2 ? 2 : 1.1
+  let stageStatusText: string
+  if (progressSeconds >= doneThreshold) {
+    stageStatusText = activePath.outcomeLabel
+  } else if (progressSeconds < 1) {
+    stageStatusText = 'Incoming'
+  } else if (progressSeconds < 2) {
+    stageStatusText = 'Listener matched'
+  } else {
+    stageStatusText = 'Card reached'
+  }
+
+  return {
+    focusedKeys: activePath.focusedKeys,
+    hitKeys: [...hitKeys],
+    halfKeys: [...halfKeys],
+    errKeys: [...errKeys],
+    stageStatusText,
+  }
 }
 
 export function deriveBackgroundEdges(state: EventerMonitorState): WiringEdge[] {
@@ -963,6 +1083,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
   const empty: ActivePathModel = {
     entry: null,
     isReplay: false,
+    isStaticInspection: false,
     focusedKeys: [],
     hitKeys: [],
     halfKeys: [],
@@ -1023,6 +1144,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
     return {
       entry: null,
       isReplay: false,
+      isStaticInspection: true,
       focusedKeys,
       hitKeys,
       halfKeys,
@@ -1043,36 +1165,64 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
     const hitKeys: string[] = []
     const halfKeys: string[] = []
     const activeEdges: WiringEdge[] = []
+    let hasFullWire = false
+    let hasPartialWire = false
     for (const lid of card.listener_ids) {
       const listener = state.listeners.find(l => l.listener.listener_id === lid)?.listener
       if (!listener) continue
-      const tone = listener.partial_state ? 'mid' : 'hot'
-      if (listener.partial_state) halfKeys.push(listenerNodeKey(lid))
-      else hitKeys.push(listenerNodeKey(lid))
+      const isPartial = !!listener.partial_state
+      if (isPartial) {
+        hasPartialWire = true
+        halfKeys.push(listenerNodeKey(lid))
+      } else {
+        hasFullWire = true
+        hitKeys.push(listenerNodeKey(lid))
+      }
       activeEdges.push({
         id: `sel:li-ca:${lid}:${card.card_id}`,
         fromKey: listenerNodeKey(lid),
         toKey: cardNodeKey(card.card_id),
-        tone,
+        tone: isPartial ? 'mid' : 'hot',
         stageSpan: 'li-ca',
         active: true,
       })
     }
-    const ownerTarget = card.owner ? state.targets.find(t => t.kind === 'mate' && t.mate === card.owner) : undefined
-    if (ownerTarget) {
-      hitKeys.push(targetNodeKey(ownerTarget.target_id))
-      activeEdges.push({
-        id: `sel:ca-wo:${card.card_id}:${ownerTarget.target_id}`,
-        fromKey: cardNodeKey(card.card_id),
-        toKey: targetNodeKey(ownerTarget.target_id),
-        tone: 'hot',
-        stageSpan: 'ca-wo',
-        active: true,
-      })
+    // Partial gates stay amber at the card; only non-partial cards highlight downstream worker/mate links.
+    const partialOnly = hasPartialWire && !hasFullWire
+    if (!partialOnly) {
+      const seenTargets = new Set<string>()
+      for (const lid of card.listener_ids) {
+        const listener = state.listeners.find(l => l.listener.listener_id === lid)?.listener
+        if (listener && !listener.partial_state && state.targets.some(t => t.target_id === listener.action.target_id)) {
+          seenTargets.add(listener.action.target_id)
+          hitKeys.push(targetNodeKey(listener.action.target_id))
+          activeEdges.push({
+            id: `sel:ca-wo:${card.card_id}:${listener.action.target_id}`,
+            fromKey: cardNodeKey(card.card_id),
+            toKey: targetNodeKey(listener.action.target_id),
+            tone: 'hot',
+            stageSpan: 'ca-wo',
+            active: true,
+          })
+        }
+      }
+      const ownerTarget = card.owner ? state.targets.find(t => t.kind === 'mate' && t.mate === card.owner) : undefined
+      if (ownerTarget && !seenTargets.has(ownerTarget.target_id)) {
+        hitKeys.push(targetNodeKey(ownerTarget.target_id))
+        activeEdges.push({
+          id: `sel:ca-wo:${card.card_id}:${ownerTarget.target_id}`,
+          fromKey: cardNodeKey(card.card_id),
+          toKey: targetNodeKey(ownerTarget.target_id),
+          tone: 'hot',
+          stageSpan: 'ca-wo',
+          active: true,
+        })
+      }
     }
     return {
       entry: null,
       isReplay: false,
+      isStaticInspection: true,
       focusedKeys,
       hitKeys,
       halfKeys,
@@ -1081,8 +1231,12 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
       missGroupId: null,
       missUncertain: false,
       headline: `${card.card_key} · ${card.title}`,
-      outcomeLabel: card.wiring_status === 'wired' ? card.wait_type : `${card.wait_type} · ${card.wiring_status}`,
-      outcomeTone: card.wiring_status === 'unwired' || card.wiring_status === 'exception' ? 'mid' : 'blue',
+      outcomeLabel: partialOnly
+        ? `${card.wait_type} · partial gate`
+        : card.wiring_status === 'wired'
+          ? card.wait_type
+          : `${card.wait_type} · ${card.wiring_status}`,
+      outcomeTone: partialOnly || card.wiring_status === 'unwired' || card.wiring_status === 'exception' ? 'mid' : 'blue',
     }
   }
 
@@ -1091,16 +1245,68 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
     const target = state.targets.find(t => t.target_id === selectedTargetId)
     if (!target) return empty
     const focusedKeys = [targetNodeKey(target.target_id)]
-    const hitKeys: string[] = []
-    const activeEdges: WiringEdge[] = []
+    const hitKeys = new Set<string>()
+    const halfKeys = new Set<string>()
+    const activeEdges = new Map<string, WiringEdge>()
+
+    if (target.kind === 'mate') {
+      for (const { card } of state.cards) {
+        if (card.owner !== target.mate) continue
+        hitKeys.add(cardNodeKey(card.card_id))
+        const edgeId = `sel:ca-wo:${card.card_id}:${target.target_id}`
+        activeEdges.set(edgeId, {
+          id: edgeId,
+          fromKey: cardNodeKey(card.card_id),
+          toKey: targetNodeKey(target.target_id),
+          tone: 'hot',
+          stageSpan: 'ca-wo',
+          active: true,
+        })
+      }
+    }
+
+    for (const { listener } of state.listeners) {
+      if (listener.action.target_id !== target.target_id) continue
+      if (listener.card_binding) {
+        const card = resolveCardByKeyOrId(state.cards, listener.card_binding.card_id) ?? resolveCardByKeyOrId(state.cards, listener.card_binding.card_key)
+        if (card) {
+          if (listener.partial_state) halfKeys.add(cardNodeKey(card.card_id))
+          else hitKeys.add(cardNodeKey(card.card_id))
+          const edgeId = `sel:ca-wo:${card.card_id}:${target.target_id}`
+          if (!activeEdges.has(edgeId)) {
+            activeEdges.set(edgeId, {
+              id: edgeId,
+              fromKey: cardNodeKey(card.card_id),
+              toKey: targetNodeKey(target.target_id),
+              tone: listener.partial_state ? 'mid' : 'hot',
+              stageSpan: 'ca-wo',
+              active: true,
+            })
+          }
+        }
+      } else {
+        hitKeys.add(listenerNodeKey(listener.listener_id))
+        const edgeId = `sel:li-wo:${listener.listener_id}:${target.target_id}`
+        activeEdges.set(edgeId, {
+          id: edgeId,
+          fromKey: listenerNodeKey(listener.listener_id),
+          toKey: targetNodeKey(target.target_id),
+          tone: 'hot',
+          stageSpan: 'li-wo',
+          active: true,
+        })
+      }
+    }
+
     for (const delivery of Object.values(state.deliveries)) {
       if (delivery.recipient.target_id !== target.target_id) continue
       if (delivery.card_id) {
         const card = resolveCardByKeyOrId(state.cards, delivery.card_id)
         if (card) {
-          hitKeys.push(cardNodeKey(card.card_id))
-          activeEdges.push({
-            id: `sel:ca-wo:${card.card_id}:${target.target_id}`,
+          hitKeys.add(cardNodeKey(card.card_id))
+          const edgeId = `sel:ca-wo:${card.card_id}:${target.target_id}`
+          activeEdges.set(edgeId, {
+            id: edgeId,
             fromKey: cardNodeKey(card.card_id),
             toKey: targetNodeKey(target.target_id),
             tone: 'hot',
@@ -1109,9 +1315,10 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
           })
         }
       } else {
-        hitKeys.push(listenerNodeKey(delivery.listener_id))
-        activeEdges.push({
-          id: `sel:li-wo:${delivery.listener_id}:${target.target_id}`,
+        hitKeys.add(listenerNodeKey(delivery.listener_id))
+        const edgeId = `sel:li-wo:${delivery.listener_id}:${target.target_id}`
+        activeEdges.set(edgeId, {
+          id: edgeId,
           fromKey: listenerNodeKey(delivery.listener_id),
           toKey: targetNodeKey(target.target_id),
           tone: 'hot',
@@ -1120,14 +1327,16 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
         })
       }
     }
+
     return {
       entry: null,
       isReplay: false,
+      isStaticInspection: true,
       focusedKeys,
-      hitKeys,
-      halfKeys: [],
+      hitKeys: [...hitKeys],
+      halfKeys: [...halfKeys],
       errKeys: [],
-      activeEdges,
+      activeEdges: [...activeEdges.values()],
       missGroupId: null,
       missUncertain: false,
       headline: target.display_name,
@@ -1148,6 +1357,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
     return {
       entry: selectedEvent,
       isReplay,
+      isStaticInspection: false,
       focusedKeys: [eventNodeKey(selectedEvent.cursor)],
       hitKeys: [],
       halfKeys: [],
@@ -1182,6 +1392,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
     return {
       entry: selectedEvent,
       isReplay,
+      isStaticInspection: false,
       focusedKeys,
       hitKeys,
       halfKeys,
@@ -1288,6 +1499,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
   return {
     entry: selectedEvent,
     isReplay,
+    isStaticInspection: false,
     focusedKeys,
     hitKeys,
     halfKeys,

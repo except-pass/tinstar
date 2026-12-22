@@ -14,9 +14,14 @@ import {
   checkStaleness,
   createInitialMonitorState,
   deriveActivePath,
+  deriveActivePathAtProgress,
   deriveBackgroundEdges,
   deriveSummaryCounts,
+  eventNodeKey,
+  findLinkedCardKeyForWorker,
   formatEntryVerdict,
+  formatMonitorTime,
+  formatTimeZoneLabel,
   listenerNodeKey,
   MAX_ACTIVE_ANIMATIONS,
   MAX_RETAINED_EVENTS,
@@ -314,5 +319,71 @@ describe('EventerMonitor pure store', () => {
     expect(Object.keys(state.historicalListeners).length).toBeLessThanOrEqual(20)
     expect(Object.keys(state.deliveries).length).toBeLessThanOrEqual(10)
     expect(state.visibleLogLimit).toBeLessThanOrEqual(MAX_RETAINED_EVENTS)
+  })
+
+  it('lights stages sequentially by path progress and highlights listener/card/mate selections as a still picture', () => {
+    const { state } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
+    const matchPath = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:2', replay: true }))
+    expect(matchPath.isStaticInspection).toBe(false)
+
+    // Before t=1: only event is focused; downstream listener, card, and worker are not lit yet
+    const t05 = deriveActivePathAtProgress(matchPath, 0.5)
+    expect(t05.focusedKeys).toEqual([eventNodeKey('ev:seq:2')])
+    expect(t05.hitKeys).toEqual([])
+    expect(t05.stageStatusText).toBe('Incoming')
+
+    // At t=1.2: listener lit, card & worker not yet lit
+    const t12 = deriveActivePathAtProgress(matchPath, 1.2)
+    expect(t12.hitKeys).toEqual([listenerNodeKey('sub-demo-101')])
+    expect(t12.stageStatusText).toBe('Listener matched')
+
+    // At t=2.2: listener & card lit, worker not yet lit
+    const t22 = deriveActivePathAtProgress(matchPath, 2.2)
+    expect(t22.hitKeys).toEqual([
+      listenerNodeKey('sub-demo-101'),
+      cardNodeKey('jira:demo.atlassian.invalid:10001:90101'),
+    ])
+    expect(t22.stageStatusText).toBe('Card reached')
+
+    // At t=3.2 and t=4 (or reduced motion): entire path lit & finished
+    const t32 = deriveActivePathAtProgress(matchPath, 3.2)
+    expect(t32.hitKeys).toContain(targetNodeKey('target:worker:mate-alpha:demo-task-401'))
+    expect(t32.stageStatusText).toBe(matchPath.outcomeLabel)
+
+    // Static inspections (listener, card, target) highlight all existing wiring at once even at progress=0
+    for (const sel of [
+      { kind: 'listener' as const, listenerId: 'sub-demo-101' },
+      { kind: 'card' as const, cardId: 'jira:demo.atlassian.invalid:10001:90101' },
+      { kind: 'target' as const, targetId: 'target:mate:mate-alpha' },
+    ]) {
+      const staticPath = deriveActivePath(selectMonitorItem(state, sel))
+      expect(staticPath.isStaticInspection).toBe(true)
+      expect(staticPath.activeEdges.length).toBeGreaterThan(0)
+      const immediate = deriveActivePathAtProgress(staticPath, 0)
+      expect(immediate.hitKeys).toEqual(staticPath.hitKeys)
+    }
+
+    // Partial card selection stays amber and stops at the card without lighting a mate
+    const partialCardPath = deriveActivePath(
+      selectMonitorItem(state, { kind: 'card', cardId: 'jira:demo.atlassian.invalid:10001:90104' }),
+    )
+    expect(partialCardPath.outcomeTone).toBe('mid')
+    expect(partialCardPath.halfKeys).toContain(listenerNodeKey('sub-demo-104'))
+    expect(partialCardPath.activeEdges.some(e => e.stageSpan === 'ca-wo')).toBe(false)
+    expect(formatEntryVerdict(bundle.snapshot.recent_history[3]!, state.deliveries).tone).toBe('mid')
+  })
+
+  it('resolves linked worker card keys and formats 24-hour times with date only when not today', () => {
+    const { state } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
+    expect(findLinkedCardKeyForWorker(state, 'target:worker:mate-alpha:demo-task-401')).toBe('DEMO-101')
+
+    const refNow = new Date(2026, 9, 15, 14, 5, 0).getTime()
+    const sameDay = new Date(2026, 9, 15, 19, 41, 39).toISOString()
+    const otherDay = new Date(2026, 9, 16, 3, 17, 5).toISOString()
+
+    expect(formatMonitorTime(sameDay, refNow)).toBe('19:41:39')
+    expect(formatMonitorTime(otherDay, refNow)).toBe('Oct 16 03:17:05')
+    expect(formatMonitorTime(sameDay, refNow)).not.toMatch(/AM|PM/i)
+    expect(formatTimeZoneLabel(sameDay, refNow).length).toBeGreaterThan(0)
   })
 })

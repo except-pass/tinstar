@@ -103,6 +103,11 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     // Unwired/manual card appears marked Manual with no listener invented
     expect(screen.getByText('Manual')).toBeInTheDocument()
 
+    // Event card bold line shows short summary (not technical event_type) and linked worker shows card number + single state
+    const eventTitleEl = container.querySelector('.ev-ev .ev-ev-title')
+    expect(eventTitleEl?.textContent).toBe('PR #412 head updated on acme-iot/field-controller')
+    expect(screen.getByText('101 · Waiting')).toBeInTheDocument()
+
     // Event log counts: 6 events, 2 unmatched
     expect(screen.getByText('6 events · 2 unmatched')).toBeInTheDocument()
     const logRegion = container.querySelector('.ev-log') as HTMLElement

@@ -11,10 +11,14 @@ import './eventerMonitor.css'
 import {
   cardNodeKey,
   deriveActivePath,
+  deriveActivePathAtProgress,
   deriveBackgroundEdges,
   deriveSummaryCounts,
   eventNodeKey,
+  findLinkedCardKeyForWorker,
   formatEntryVerdict,
+  formatMonitorTime,
+  formatTimeZoneLabel,
   listenerNodeKey,
   LOG_PAGE_SIZE,
   MAX_ACTIVE_ANIMATIONS,
@@ -69,26 +73,6 @@ function safeHttpUrl(value: string | null | undefined): string | null {
   return null
 }
 
-function formatClockTime(iso: string | null): string {
-  if (!iso) return '—'
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  return date.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
-}
-
-function formatStamp(iso: string | null): string {
-  if (!iso) return 'No reliable sync yet'
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  return date.toLocaleString([], {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  })
-}
-
 function shortCardNumber(cardKey: string): string {
   const match = /^[A-Z][A-Z0-9]*-(\d+)$/.exec(cardKey)
   return match ? match[1]! : cardKey
@@ -96,6 +80,15 @@ function shortCardNumber(cardKey: string): string {
 
 function shortLabelText(text: string, maxLen = 18): string {
   return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text
+}
+
+function formatWorkerState(target: Extract<EventerRecipientTarget, { kind: 'worker' }>): string {
+  if (target.link_status === 'finished' || target.liveness === 'finished') return 'Finished'
+  if (target.link_status === 'stale') return 'Stale'
+  if (target.liveness === 'waiting') return 'Waiting'
+  if (target.liveness === 'running') return 'Running'
+  if (target.liveness === 'absent') return 'Absent'
+  return 'Unknown'
 }
 
 function describeCondition(listener: EventerListener): string {
@@ -118,15 +111,15 @@ function describeCondition(listener: EventerListener): string {
   }
 }
 
-function describeLifetime(listener: EventerListener): string {
+function describeLifetime(listener: EventerListener, referenceNowMs: number): string {
   const lt = listener.lifetime
   switch (lt.kind) {
     case 'once':
       return 'once'
     case 'once_with_deadline':
-      return `once with deadline (${formatStamp(lt.deadline_at)})`
+      return `once with deadline (${formatMonitorTime(lt.deadline_at, referenceNowMs)})`
     case 'until_date':
-      return `until ${formatStamp(lt.expires_at)}`
+      return `until ${formatMonitorTime(lt.expires_at, referenceNowMs)}`
     case 'until_cancelled':
       return 'until cancelled'
   }
@@ -162,7 +155,7 @@ function statusBadgeInfo(state: EventerMonitorState): { text: string; cls: strin
   return { text: 'Live', cls: 'is-live' }
 }
 
-function DeliveryFacts({ delivery }: { delivery: EventerDelivery }) {
+function DeliveryFacts({ delivery, referenceNowMs }: { delivery: EventerDelivery; referenceNowMs: number }) {
   const recipientDetail = (() => {
     const r = delivery.recipient
     switch (r.kind) {
@@ -178,14 +171,14 @@ function DeliveryFacts({ delivery }: { delivery: EventerDelivery }) {
   })()
 
   const acceptanceText = delivery.acceptance.accepted
-    ? `Accepted at ${formatStamp(delivery.acceptance.accepted_at)}${delivery.acceptance.receipt_id ? ` · receipt ${delivery.acceptance.receipt_id}` : ''}${delivery.acceptance.via ? ` via ${delivery.acceptance.via}` : ''}`
+    ? `Accepted at ${formatMonitorTime(delivery.acceptance.accepted_at, referenceNowMs)}${delivery.acceptance.receipt_id ? ` · receipt ${delivery.acceptance.receipt_id}` : ''}${delivery.acceptance.via ? ` via ${delivery.acceptance.via}` : ''}`
     : `Not accepted (${delivery.status}${delivery.parked_reason ? `: ${delivery.parked_reason}` : ''})`
 
   const executionText = (() => {
     const ex = delivery.execution
     const label = ex.status.replaceAll('_', ' ')
     const bits = [label]
-    if (ex.observed_at) bits.push(`observed ${formatStamp(ex.observed_at)}`)
+    if (ex.observed_at) bits.push(`observed ${formatMonitorTime(ex.observed_at, referenceNowMs)}`)
     if (ex.evidence_pointer) bits.push(ex.evidence_pointer)
     if (ex.summary) bits.push(ex.summary)
     return bits.join(' · ')
@@ -238,11 +231,13 @@ function CardDetailBlock({
   card,
   listeners,
   deliveries,
+  referenceNowMs,
   onOpenCard,
 }: {
   card: EventerCardWait
   listeners: readonly EventerListener[]
   deliveries: readonly EventerDelivery[]
+  referenceNowMs: number
   onOpenCard?: (cardId: string) => void
 }) {
   const sourceUrl = safeHttpUrl(card.url)
@@ -279,21 +274,21 @@ function CardDetailBlock({
         <div>
           <dt>Wait generation &amp; check-in</dt>
           <dd>
-            {card.wait_generation ?? 'none'} · next check-in {formatStamp(card.next_check_in)}
+            {card.wait_generation ?? 'none'} · next check-in {formatMonitorTime(card.next_check_in, referenceNowMs)}
           </dd>
         </div>
       </dl>
       {listeners.map(listener => (
         <div key={listener.listener_id} className="ev-explain">
           Listener <code>{listener.listener_id}</code> (rev {listener.revision}, {listener.status}):{' '}
-          {describeCondition(listener)} · lifetime {describeLifetime(listener)} · caller {listener.caller.id} (
+          {describeCondition(listener)} · lifetime {describeLifetime(listener, referenceNowMs)} · caller {listener.caller.id} (
           {listener.caller.verification})
           {listener.partial_state &&
             ` · partial: satisfied [${listener.partial_state.satisfied_parts.join(', ') || 'none'}], pending [${listener.partial_state.pending_parts.join(', ') || 'none'}]`}
         </div>
       ))}
       {deliveries.map(delivery => (
-        <DeliveryFacts key={delivery.delivery_id} delivery={delivery} />
+        <DeliveryFacts key={delivery.delivery_id} delivery={delivery} referenceNowMs={referenceNowMs} />
       ))}
       <div className="ev-detail-actions">
         {onOpenCard && (
@@ -331,15 +326,73 @@ export function EventerMonitor({
   const counts = useMemo(() => deriveSummaryCounts(state), [state])
   const badge = useMemo(() => statusBadgeInfo(state), [state])
 
-  // Node visual state lookup
+  // SVG layout measurement & animation clock
+  const [measured, setMeasured] = useState<{
+    width: number
+    height: number
+    bg: MeasuredEdge[]
+    active: MeasuredEdge[]
+    miss: MeasuredMiss | null
+  }>({ width: 0, height: 0, bg: [], active: [], miss: null })
+
+  const canAnimate = !prefersReducedMotion && state.status === 'live' && !activePath.isStaticInspection
+  const [animClock, setAnimClock] = useState(4)
+  const animTriggerKey = `${activePath.entry?.cursor ?? 'none'}:${state.selection.kind}:${
+    state.selection.kind === 'event'
+      ? state.selection.cursor
+      : state.selection.kind === 'listener'
+        ? state.selection.listenerId
+        : state.selection.kind === 'card'
+          ? state.selection.cardId
+          : state.selection.kind === 'target'
+            ? state.selection.targetId
+            : 'latest'
+  }`
+
+  useEffect(() => {
+    if (!canAnimate) {
+      setAnimClock(4)
+      return
+    }
+    if (activePath.activeEdges.length === 0 && !activePath.missGroupId) {
+      setAnimClock(4)
+      return
+    }
+    let rafId = 0
+    let startMs = 0
+    setAnimClock(0)
+    const tick = (now: number) => {
+      if (!startMs) startMs = now
+      const elapsed = (now - startMs) / 1000
+      setAnimClock(elapsed)
+      if (elapsed < 3.4) {
+        rafId = requestAnimationFrame(tick)
+      }
+    }
+    rafId = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(rafId)
+  }, [animTriggerKey, canAnimate, activePath.activeEdges.length, activePath.missGroupId])
+
+  const effectiveClock = canAnimate ? animClock : 4
+  const progressivePath = useMemo(
+    () => deriveActivePathAtProgress(activePath, effectiveClock),
+    [activePath, effectiveClock],
+  )
+  const referenceNowMs = state.lastReceivedAtMs ?? Date.now()
+  const timeZoneLabel = useMemo(
+    () => formatTimeZoneLabel(state.lastReliableAt ?? state.serverTime, referenceNowMs),
+    [state.lastReliableAt, state.serverTime, referenceNowMs],
+  )
+
+  // Node visual state lookup — lights each downstream stage only when the line reaches it
   const nodeStates = useMemo(() => {
     const map = new Map<string, 'focus' | 'hit' | 'half' | 'err'>()
-    for (const k of activePath.focusedKeys) map.set(k, 'focus')
-    for (const k of activePath.hitKeys) map.set(k, 'hit')
-    for (const k of activePath.halfKeys) map.set(k, 'half')
-    for (const k of activePath.errKeys) map.set(k, 'err')
+    for (const k of progressivePath.focusedKeys) map.set(k, 'focus')
+    for (const k of progressivePath.hitKeys) map.set(k, 'hit')
+    for (const k of progressivePath.halfKeys) map.set(k, 'half')
+    for (const k of progressivePath.errKeys) map.set(k, 'err')
     return map
-  }, [activePath])
+  }, [progressivePath])
 
   // Group events, listeners, cards, and targets while keeping positions stable
   const eventsByGroup = useMemo(() => {
@@ -398,53 +451,6 @@ export function EventerMonitor({
     }
     return countsByMate
   }, [state.cards])
-
-  // SVG layout measurement & animation clock
-  const [measured, setMeasured] = useState<{
-    width: number
-    height: number
-    bg: MeasuredEdge[]
-    active: MeasuredEdge[]
-    miss: MeasuredMiss | null
-  }>({ width: 0, height: 0, bg: [], active: [], miss: null })
-
-  const canAnimate = !prefersReducedMotion && state.status === 'live'
-  const [animClock, setAnimClock] = useState(4)
-  const animTriggerKey = `${activePath.entry?.cursor ?? 'none'}:${state.selection.kind}:${
-    state.selection.kind === 'event'
-      ? state.selection.cursor
-      : state.selection.kind === 'listener'
-        ? state.selection.listenerId
-        : state.selection.kind === 'card'
-          ? state.selection.cardId
-          : state.selection.kind === 'target'
-            ? state.selection.targetId
-            : 'latest'
-  }`
-
-  useEffect(() => {
-    if (!canAnimate) {
-      setAnimClock(4)
-      return
-    }
-    if (activePath.activeEdges.length === 0 && !activePath.missGroupId) {
-      setAnimClock(4)
-      return
-    }
-    let rafId = 0
-    let startMs = 0
-    setAnimClock(0)
-    const tick = (now: number) => {
-      if (!startMs) startMs = now
-      const elapsed = (now - startMs) / 1000
-      setAnimClock(elapsed)
-      if (elapsed < 3.4) {
-        rafId = requestAnimationFrame(tick)
-      }
-    }
-    rafId = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(rafId)
-  }, [animTriggerKey, canAnimate, activePath.activeEdges.length, activePath.missGroupId])
 
   const [layoutVersion, setLayoutVersion] = useState(0)
   useEffect(() => {
@@ -558,7 +564,6 @@ export function EventerMonitor({
   }
 
   const latestBurstPulse = state.pulses[state.pulses.length - 1]
-  const effectiveClock = canAnimate ? animClock : 4
 
   // Counts for headers
   const armedCount = state.listeners.filter(l => l.listener.status === 'armed').length
@@ -571,11 +576,11 @@ export function EventerMonitor({
 
   const statusLiveSummary = useMemo(() => {
     if (state.status === 'unavailable') return 'Event feed not available'
-    if (state.status === 'offline') return `Feed offline. Last reliable ${formatStamp(state.lastReliableAt)}`
-    if (state.status === 'stale') return `Feed stale. Last reliable ${formatStamp(state.lastReliableAt)}`
+    if (state.status === 'offline') return `Feed offline. Last reliable ${formatMonitorTime(state.lastReliableAt, referenceNowMs)}`
+    if (state.status === 'stale') return `Feed stale. Last reliable ${formatMonitorTime(state.lastReliableAt, referenceNowMs)}`
     if (state.selection.kind === 'event' && state.selection.replay) return 'Replaying historical event locally'
     return `${badge.text}. ${counts.totalRetained} events retained, ${counts.unmatchedRetained} unmatched.`
-  }, [state.status, state.lastReliableAt, state.selection, badge.text, counts.totalRetained, counts.unmatchedRetained])
+  }, [state.status, state.lastReliableAt, state.selection, badge.text, counts.totalRetained, counts.unmatchedRetained, referenceNowMs])
 
   const hasMoreServerHistory =
     state.retention?.oldest_sequence !== null &&
@@ -603,7 +608,9 @@ export function EventerMonitor({
           <div className="ev-controls">
             <span className={`ev-status-pill ${badge.cls}`}>{badge.text}</span>
             <span className="ev-stamp">
-              {state.lastReliableAt ? `Last reliable ${formatStamp(state.lastReliableAt)}` : 'No reliable feed sync'}
+              {state.lastReliableAt
+                ? `Last reliable ${formatMonitorTime(state.lastReliableAt, referenceNowMs)} ${timeZoneLabel}`
+                : 'No reliable feed sync'}
             </span>
             {state.selection.kind !== 'none' && (
               <button
@@ -627,7 +634,7 @@ export function EventerMonitor({
             <span>
               <strong>{state.status === 'offline' ? 'Feed offline' : 'Feed stale'}</strong> ·{' '}
               {state.statusDetail ?? 'Connection interrupted; reconnecting automatically.'} Last reliable time:{' '}
-              {formatStamp(state.lastReliableAt)}. Animations paused.
+              {formatMonitorTime(state.lastReliableAt, referenceNowMs)}. Animations paused.
             </span>
           </div>
         )}
@@ -661,7 +668,7 @@ export function EventerMonitor({
           <div className="ev-live">
             {activePath.isReplay && activePath.entry && (
               <span className="ev-replay-badge">
-                Replay · {formatClockTime(activePath.entry.recorded_at)}
+                Replay · {formatMonitorTime(activePath.entry.recorded_at, referenceNowMs)}
               </span>
             )}
             <span>
@@ -673,8 +680,12 @@ export function EventerMonitor({
               <span className="ev-stamp">({latestBurstPulse.coalescedCount} events in burst)</span>
             )}
           </div>
-          <div className={`ev-out tone-${activePath.outcomeTone}`}>
-            {state.status === 'unavailable' && !state.hasSnapshot ? 'Unavailable' : activePath.outcomeLabel}
+          <div
+            className={`ev-out tone-${
+              progressivePath.stageStatusText === activePath.outcomeLabel ? activePath.outcomeTone : 'blue'
+            }`}
+          >
+            {state.status === 'unavailable' && !state.hasSnapshot ? 'Unavailable' : progressivePath.stageStatusText}
           </div>
         </div>
 
@@ -846,12 +857,13 @@ export function EventerMonitor({
                             className="ev-item"
                             data-node-key={key}
                             data-state={nodeState}
+                            title={`${evt.summary} · ${verdict.text}`}
                             aria-label={`Replay event ${evt.summary}`}
                             onClick={() => select({ kind: 'event', cursor: entry.cursor, replay: true })}
                           >
                             <span>
-                              {shortLabelText(evt.kind === 'fact' ? evt.event_type : evt.topic, 22)}
-                              <small>{shortLabelText(evt.summary, 30)} · {verdict.text}</small>
+                              <span className="ev-ev-title">{evt.summary}</span>
+                              <small>{verdict.text}</small>
                             </span>
                           </button>
                         )
@@ -891,7 +903,7 @@ export function EventerMonitor({
                       </div>
                       {visibleItems.map(({ listener, ended }) => {
                         const key = listenerNodeKey(listener.listener_id)
-                        const nodeState = nodeStates.get(key)
+                        const nodeState = nodeStates.get(key) ?? (listener.partial_state !== null && listener.status === 'armed' ? 'half' : undefined)
                         const partialText = listener.partial_state
                           ? listener.partial_state.target_count !== undefined
                             ? `${listener.partial_state.count ?? 0}/${listener.partial_state.target_count}`
@@ -1033,6 +1045,8 @@ export function EventerMonitor({
                   {targetGroups.workers.map(target => {
                     if (target.kind !== 'worker') return null
                     const key = targetNodeKey(target.target_id)
+                    const linkedCardKey = findLinkedCardKeyForWorker(state, target.target_id)
+                    const workerPrefix = linkedCardKey ? shortCardNumber(linkedCardKey) : target.task_id
                     return (
                       <button
                         key={target.target_id}
@@ -1044,7 +1058,7 @@ export function EventerMonitor({
                         onClick={() => select({ kind: 'target', targetId: target.target_id })}
                       >
                         <span>{target.display_name}</span>
-                        <small>{target.link_status} · {target.liveness}</small>
+                        <small>{workerPrefix} · {formatWorkerState(target)}</small>
                       </button>
                     )
                   })}
@@ -1177,7 +1191,7 @@ export function EventerMonitor({
                   aria-pressed={selectedCursor === entry.cursor}
                   onClick={() => select({ kind: 'event', cursor: entry.cursor, replay: true })}
                 >
-                  <span className="ev-when">{formatClockTime(entry.recorded_at)}</span>
+                  <span className="ev-when">{formatMonitorTime(entry.recorded_at, referenceNowMs)}</span>
                   <span className="ev-family">{familyText}</span>
                   <span className="ev-what">{whatText}</span>
                   <span className={`ev-verdict ${verdict.tone}`}>{verdict.text}</span>
@@ -1208,7 +1222,7 @@ export function EventerMonitor({
                 <>
                   <div className="ev-detail-head">
                     <div>
-                      <span className="ev-replay-badge">Replay · {formatStamp(entry.recorded_at)}</span>{' '}
+                      <span className="ev-replay-badge">Replay · {formatMonitorTime(entry.recorded_at, referenceNowMs)}</span>{' '}
                       <strong>{entry.event?.summary ?? entry.gap?.detail ?? 'Coverage gap'}</strong>
                     </div>
                     <button type="button" className="ev-detail-btn" onClick={() => select({ kind: 'none' })}>
@@ -1238,9 +1252,9 @@ export function EventerMonitor({
                       <div>
                         <dt>Timing</dt>
                         <dd>
-                          observed {formatStamp(entry.event.observed_at)}
+                          observed {formatMonitorTime(entry.event.observed_at, referenceNowMs)}
                           {entry.kind === 'fact' && entry.event.kind === 'fact' && entry.event.occurred_at
-                            ? ` · occurred ${formatStamp(entry.event.occurred_at)} (${entry.event.timing_honesty})`
+                            ? ` · occurred ${formatMonitorTime(entry.event.occurred_at, referenceNowMs)} (${entry.event.timing_honesty})`
                             : ''}
                         </dd>
                       </div>
@@ -1267,6 +1281,7 @@ export function EventerMonitor({
                         card={card}
                         listeners={cardListeners}
                         deliveries={cardDeliveries}
+                        referenceNowMs={referenceNowMs}
                         onOpenCard={onOpenCard}
                       />
                     )
@@ -1279,7 +1294,7 @@ export function EventerMonitor({
                           <b>Direct delivery · {direct.recipient.display_name}</b>
                           <span>Listener {direct.listener_id} (rev {direct.listener_revision}) · no intermediate card</span>
                         </div>
-                        <DeliveryFacts delivery={direct} />
+                        <DeliveryFacts delivery={direct} referenceNowMs={referenceNowMs} />
                       </div>
                     ))}
                 </>
@@ -1307,6 +1322,7 @@ export function EventerMonitor({
                     card={card}
                     listeners={cardListeners}
                     deliveries={cardDeliveries}
+                    referenceNowMs={referenceNowMs}
                     onOpenCard={onOpenCard}
                   />
                 </>
@@ -1347,7 +1363,7 @@ export function EventerMonitor({
                     </div>
                     <div>
                       <dt>Lifetime</dt>
-                      <dd>{describeLifetime(listener)}</dd>
+                      <dd>{describeLifetime(listener, referenceNowMs)}</dd>
                     </div>
                     <div>
                       <dt>Caller &amp; verification</dt>
@@ -1363,7 +1379,7 @@ export function EventerMonitor({
                       Partial gate progress: satisfied [{listener.partial_state.satisfied_parts.join(', ') || 'none'}],
                       pending [{listener.partial_state.pending_parts.join(', ') || 'none'}]
                       {listener.partial_state.window_expires_at
-                        ? ` · window expires ${formatStamp(listener.partial_state.window_expires_at)}`
+                        ? ` · window expires ${formatMonitorTime(listener.partial_state.window_expires_at, referenceNowMs)}`
                         : ''}
                     </p>
                   )}
@@ -1372,10 +1388,11 @@ export function EventerMonitor({
                       card={boundCard}
                       listeners={[listener]}
                       deliveries={listenerDeliveries}
+                      referenceNowMs={referenceNowMs}
                       onOpenCard={onOpenCard}
                     />
                   )}
-                  {!boundCard && listenerDeliveries.map(d => <DeliveryFacts key={d.delivery_id} delivery={d} />)}
+                  {!boundCard && listenerDeliveries.map(d => <DeliveryFacts key={d.delivery_id} delivery={d} referenceNowMs={referenceNowMs} />)}
                 </>
               )
             })()}
@@ -1438,7 +1455,7 @@ export function EventerMonitor({
                   {targetDeliveries.length === 0 ? (
                     <p className="ev-explain">No deliveries recorded for this recipient in the current window.</p>
                   ) : (
-                    targetDeliveries.map(d => <DeliveryFacts key={d.delivery_id} delivery={d} />)
+                    targetDeliveries.map(d => <DeliveryFacts key={d.delivery_id} delivery={d} referenceNowMs={referenceNowMs} />)
                   )}
                 </>
               )

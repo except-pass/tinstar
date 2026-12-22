@@ -61,6 +61,15 @@
   padding: 11px 1.8cqw;
 }
 
+.eventer-monitor .ev-top {
+  padding-block: 9px;
+  min-height: 54px;
+}
+
+.eventer-monitor .ev-controls {
+  min-height: 34px;
+}
+
 .eventer-monitor .ev-brand {
   font-weight: 720;
   font-size: 19px;
@@ -87,7 +96,7 @@
   letter-spacing: 0.01em;
 }
 
-.eventer-monitor .ev-wm button {
+:where(.eventer-monitor .ev-wm button) {
   font: inherit;
   text-align: left;
   padding: 0;
@@ -107,7 +116,8 @@
 .eventer-monitor .ev-banner button,
 .eventer-monitor .ev-detail-btn {
   font-size: 13px;
-  padding: 6px 11px;
+  line-height: 1.25;
+  padding: 5px 11px;
   border: 1px solid var(--grid);
   border-radius: 7px;
   font-weight: 620;
@@ -325,7 +335,7 @@
 .eventer-monitor .ev-tag {
   margin-left: auto;
   flex: none;
-  font: 600 10px/1.2 ui-monospace, Menlo, monospace;
+  font: 600 11px/1.2 ui-monospace, Menlo, monospace;
   padding: 1px 5px;
   border-radius: 4px;
   border: 1px solid var(--grid);
@@ -396,8 +406,18 @@
   color: var(--dim);
 }
 
-.eventer-monitor .ev-ev .ev-item span {
+.eventer-monitor .ev-ev .ev-item > span {
   display: block;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+}
+
+.eventer-monitor .ev-ev .ev-item .ev-ev-title {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .eventer-monitor .ev-ev .ev-item small {
@@ -406,6 +426,9 @@
   color: var(--dim);
   display: block;
   margin-top: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .eventer-monitor .ev-item[data-state="focus"] {
@@ -425,12 +448,14 @@
   border-color: var(--mid);
   color: var(--mid);
   background: var(--warn-bg);
+  box-shadow: inset 2px 0 var(--mid);
 }
 
 .eventer-monitor .ev-item[data-state="err"] {
   border-color: var(--err);
   color: var(--err);
   background: var(--err-bg);
+  box-shadow: inset 2px 0 var(--err);
 }
 
 .eventer-monitor .ev-item[data-state] .ev-id {
@@ -533,11 +558,12 @@
 .eventer-monitor .ev-entry {
   padding: 7px 1.5cqw;
   display: grid;
-  grid-template-columns: 68px 14% minmax(0, 1fr) 25%;
+  grid-template-columns: minmax(68px, auto) 14% minmax(0, 1fr) 25%;
   gap: 9px;
   width: 100%;
   align-items: center;
   border-bottom: 1px solid var(--grid);
+  background: var(--face);
   font-size: clamp(12px, 1.38cqw, 15px);
   line-height: 1.34;
   min-height: 34px;
@@ -548,6 +574,7 @@
 .eventer-monitor .ev-entry .ev-family {
   color: var(--dim);
   font: 500 12px/1.3 ui-monospace, Menlo, monospace;
+  white-space: nowrap;
 }
 
 .eventer-monitor .ev-entry .ev-verdict {
@@ -563,7 +590,8 @@
   font-weight: 500;
 }
 
-.eventer-monitor .ev-entry .ev-verdict.half {
+.eventer-monitor .ev-entry .ev-verdict.half,
+.eventer-monitor .ev-entry .ev-verdict.mid {
   color: var(--mid);
 }
 
