@@ -66,29 +66,44 @@ export async function readLoggedRecommendations(logPath: string): Promise<Logged
 }
 
 /**
- * Re-evaluate a previously computed verdict against fresh comments. Any later
- * comment that conflicts with old proof cancels an accept recommendation.
+ * Re-evaluate a previously computed verdict against fresh comments. Later
+ * owner comments, new faults, or withdrawn claims cancel an accept recommendation
+ * and name both the comment and what in it matters. Same-worker comments that
+ * only narrow a claim are recorded without cancelling by themselves.
  */
 export function applyConflictingComments(
   verdict: InspectorVerdict,
   comments: RawWorkComment[],
   proofTimestampIso: string | null,
   flagged = false,
+  submitterAuthorId?: string | null,
 ): InspectorVerdict {
-  const freshConflicts = detectConflictingComments(comments, proofTimestampIso, flagged)
-  if (freshConflicts.length === 0) return verdict
+  const allFresh = detectConflictingComments(comments, proofTimestampIso, flagged, submitterAuthorId)
+  if (allFresh.length === 0) return verdict
 
   const existingIds = new Set(verdict.conflicting_comments.map(c => c.comment_id))
   const combined = [
     ...verdict.conflicting_comments,
-    ...freshConflicts.filter(c => !existingIds.has(c.comment_id)),
+    ...allFresh.filter(c => !existingIds.has(c.comment_id)),
   ]
-  const first = combined[0]!
+  const cancelling = combined.filter(c => c.cancels_recommendation)
+  if (cancelling.length === 0) {
+    return {
+      ...verdict,
+      conflicting_comments: combined,
+    }
+  }
+
+  const first = cancelling[0]!
   const blockers = [
     `Later conflicting comment ${first.comment_id}: ${first.summary}`,
     ...verdict.recommendation.blockers.filter(b => !b.includes(first.comment_id)),
   ]
-  const question = `Conflicting comment (${first.comment_id}) conflicts with earlier proof: ${first.summary}. Hold or return?`
+  const wasPositive = verdict.recommendation.action === 'accept'
+  const reasonText = wasPositive
+    ? `Cancelled positive proposal due to comment ${first.comment_id}: ${first.summary}`
+    : `Hold due to later comment ${first.comment_id}: ${first.summary}`
+  const question = `Later comment ${first.comment_id} (${first.summary}) conflicts with earlier proof. Hold or return?`
 
   return {
     ...verdict,
@@ -98,13 +113,15 @@ export function applyConflictingComments(
       eligible: false,
       blockers,
       remaining_question: question,
-      intent: `Cancelled prior recommendation due to later conflict (${first.comment_id}).`,
+      intent: reasonText.slice(0, 1000),
       unmet_criterion_ids: verdict.recommendation.unmet_criterion_ids,
     },
     proposed_verb: 'Hold / Needs Owner',
     proposed_next_status: 'Ready for Review (Hold)',
-    short_reason: `Cancelled prior recommendation: ${first.summary}`,
-    exact_consequence: `Dry-run hold: ${verdict.card_key} removed from batch acceptance because later comment ${first.comment_id} conflicts with earlier proof.`,
+    short_reason: reasonText.slice(0, 1000),
+    exact_consequence: wasPositive
+      ? `Dry-run hold: ${verdict.card_key} removed from batch acceptance because later comment ${first.comment_id} (${first.summary}) conflicts with earlier proof.`
+      : `Dry-run hold: ${verdict.card_key} requires owner review due to later comment ${first.comment_id} (${first.summary}).`,
     conflicting_comments: combined,
     exception_record: {
       needed: true,
@@ -270,7 +287,9 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       routing_excluded: cards.filter(c => c.proposed_verb === 'Exclude (Routing)').length,
       read_failed_or_unavailable: cards.filter(c => c.proposed_verb === 'Unavailable').length,
       not_reviewed: cards.filter(c => c.proposed_verb === 'Not Reviewed').length,
-      cancelled_by_conflicting_comment: cards.filter(c => c.conflicting_comments.length > 0).length,
+      cancelled_by_conflicting_comment: cards.filter(c =>
+        c.conflicting_comments.some(cc => cc.cancels_recommendation) && /^cancelled\b/i.test(c.short_reason),
+      ).length,
       quota_not_reviewed: (input.quotaNotReviewed ?? []).length,
     },
     unavailable_sources: [...sourceIndex.values()],
@@ -308,8 +327,11 @@ export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
 
   for (const card of report.cards) {
     const link = [...new Set([card.source_url, ...card.proof_links.map(proof => proof.url)].filter(Boolean))].join(' | ') || 'no-link'
-    const conflictTag = card.conflicting_comments.length
-      ? ` [CONFLICT CANCELLED: ${card.conflicting_comments[0]!.comment_id}]`
+    const cancellingConflict = card.conflicting_comments.find(c => c.cancels_recommendation)
+    const conflictTag = cancellingConflict
+      ? (/^cancelled\b/i.test(card.short_reason)
+          ? ` [CONFLICT CANCELLED: ${cancellingConflict.comment_id}]`
+          : ` [CONFLICT HOLD: ${cancellingConflict.comment_id}]`)
       : ''
     const shortTag = card.awaiting_short ? ' [awaiting short]' : ''
     lines.push(

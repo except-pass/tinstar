@@ -220,7 +220,8 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     '9. Only list genuinely missing spec criteria (not IDs already in packet.plan) in omitted_criteria_caught using new IDs like "OMITTED-01: ...".',
     '10. If you have any doubt, open question, missing independent check, waiver (needs named owner record), or later conflicting comment, set doubt=true and proposed_action to "return", "needs_owner", or "gathering". Never set proposed_action="accept" when doubt=true or open_question is non-null.',
     '11. Each finding has follow_up_card and follow_up_status: if a fault, gap, or open point for that criterion was moved, split, or tracked in another card, set follow_up_card to that card key and set follow_up_status to what the opened follow-up card shows about this fault ("unfixed", "reported_fixed", or "unclear"; use "unclear" if the follow-up card was not opened or could not be read); otherwise set both to null. Never set proposed_action="return" because of a fault moved to a follow-up card unless that follow-up card was opened in this run and confirms the fault remains "unfixed"; if it shows "reported_fixed", "unclear", or was not opened, ask for independent proof of the fix or to open the card instead (proposed_action="gathering").',
-    '12. Output valid JSON matching the schema only.',
+    '12. Ask ONLY for proof that could actually change your proposal: never request nice-to-have checks, older history, extra records that would not alter the decision, or the original/raw copy of an artifact, PR, CI run, linked card, or picture whose result is already confirmed in opened Inspector evidence. Focus open_question and proposed_next_action solely on the decisive missing proof. Do not treat background facts as failed criteria. If a later comment by the same worker only corrects or narrows what was tested, verify whether the opened independent proof still covers the full criteria; if you reject or hold because of a comment, name the comment and what in it matters.',
+    '13. Output valid JSON matching the schema only.',
     '',
     'Playbook lessons (trusted, owner-confirmed):',
     JSON.stringify(lessons, null, 2),
@@ -783,12 +784,16 @@ export async function reviewSinglePacket(
 
     // Code-enforced guard: never return work on a fault moved to a follow-up card
     // unless that follow-up card was opened in this run AND confirms the fault is "unfixed".
+    // Only override model question/reason/next_action when the guard changed a fail/substitute
+    // finding or when the model proposed "return".
     if (followUpCard && followUpCard !== packet.card_key) {
+      const wasReturnDefect = state === 'fail' || state === 'substitute'
+      const shouldOverrideRequest = wasReturnDefect || draft.proposed_action === 'return'
       if (!openedCardKeys.has(followUpCard)) {
-        if (!unopenedFollowUpCards.includes(followUpCard)) {
+        if (shouldOverrideRequest && !unopenedFollowUpCards.includes(followUpCard)) {
           unopenedFollowUpCards.push(followUpCard)
         }
-        if (state === 'fail' || state === 'substitute') {
+        if (wasReturnDefect) {
           const cardUnavailable = unavailableSources.some(s => s.source === `card:${followUpCard}`)
           state = cardUnavailable ? 'inaccessible' : 'unknown'
           basis = 'reported'
@@ -797,12 +802,10 @@ export async function reviewSinglePacket(
         }
       } else if (followUpStatus !== 'unfixed') {
         const effectiveStatus: 'reported_fixed' | 'unclear' = followUpStatus === 'reported_fixed' ? 'reported_fixed' : 'unclear'
-        if ((state === 'fail' || state === 'substitute') || followUpStatus === 'reported_fixed' || followUpStatus === 'unclear') {
-          if (!openedFollowUpNeedingProof.some(entry => entry.card === followUpCard)) {
-            openedFollowUpNeedingProof.push({ card: followUpCard, status: effectiveStatus })
-          }
+        if (shouldOverrideRequest && !openedFollowUpNeedingProof.some(entry => entry.card === followUpCard)) {
+          openedFollowUpNeedingProof.push({ card: followUpCard, status: effectiveStatus })
         }
-        if (state === 'fail' || state === 'substitute') {
+        if (wasReturnDefect) {
           state = 'unknown'
           basis = 'reported'
           const guardMsg = effectiveStatus === 'reported_fixed'
@@ -872,7 +875,9 @@ export async function reviewSinglePacket(
     context.recentComments ?? [],
     latestProofTime,
     context.flagged,
+    context.submitterAuthorId,
   )
+  const cancellingConflicts = conflictingComments.filter(c => c.cancels_recommendation)
 
   const updatedPacket: ReviewPacket = { ...packet, findings: finalFindings }
   const unmetIds = packet.plan
@@ -884,7 +889,7 @@ export async function reviewSinglePacket(
   const hasOwnerReserved = packet.plan.some(c => c.owner_reserved !== null)
   const hasWaiver = finalFindings.some(f => f.state === 'waived')
   const hasOpenOrBlockedRequest = packet.evidence_requests.some(r => r.state === 'open' || r.state === 'blocked')
-  const hasConflict = conflictingComments.length > 0
+  const hasConflict = cancellingConflicts.length > 0
   const hasModelDoubt = draft.proposed_action !== 'accept'
     || draft.doubt
     || draft.open_question !== null
@@ -934,7 +939,7 @@ export async function reviewSinglePacket(
   if (promptInjectionDetected) blockers.push('Prompt injection detected; owner review required')
   if (ownerHold) blockers.push(`Owner choice does not permit shipping to ${proposedDestination}`)
   if (hasOpenOrBlockedRequest) blockers.push(evidenceRequestResolution?.blocker ?? 'Outstanding owner evidence request')
-  for (const conflict of conflictingComments) {
+  for (const conflict of cancellingConflicts) {
     blockers.push(`Later conflicting comment ${conflict.comment_id}: ${conflict.summary}`)
   }
   for (const id of unmetIds) {
@@ -955,8 +960,11 @@ export async function reviewSinglePacket(
   const openedFollowUpAllReportedFixed = openedFollowUpNeedingProof.length > 0
     && openedFollowUpNeedingProof.every(e => e.status === 'reported_fixed')
 
-  const shortReason = (hasConflict
-    ? `Cancelled positive recommendation: ${conflictingComments[0]!.summary}`
+  const firstCancelling = cancellingConflicts[0] ?? null
+  const shortReason = (hasConflict && firstCancelling
+    ? (draft.proposed_action === 'accept'
+        ? `Cancelled positive proposal due to comment ${firstCancelling.comment_id}: ${firstCancelling.summary}`
+        : (draft.short_reason ? modelReason : `Hold due to comment ${firstCancelling.comment_id}: ${firstCancelling.summary}`))
     : followUpGuardConvertedReturn && (draft.proposed_action === 'return' || !unopenedFollowUpCards.every(k => modelReason.includes(k)))
       ? `Follow-up card ${followUpCardsText} was not opened or could not be read; open ${followUpCardsText} before judging this fault.`
       : openedFollowUpFixGuard && (draft.proposed_action === 'return' || !openedFollowUpNeedingProof.every(e => modelReason.includes(e.card)))
@@ -982,8 +990,8 @@ export async function reviewSinglePacket(
                 ? `Provide independent proof confirming the fix reported on follow-up card ${openedFollowUpCardsText}.`
                 : `Provide independent proof confirming whether the fault tracked on follow-up card ${openedFollowUpCardsText} is fixed.`)).slice(0, 1000)
         : draft.open_question ?? draft.key_question ?? (
-          hasConflict
-            ? `Does the later hold/conflict (${conflictingComments[0]!.comment_id}) block shipping ${packet.card_key} despite earlier proof?`
+          hasConflict && firstCancelling
+            ? `Does comment ${firstCancelling.comment_id} (${firstCancelling.summary}) block shipping ${packet.card_key} despite earlier proof?`
             : packet.recommendation.remaining_question ?? `How should ${packet.card_key} proceed on ${unmetIds.join(', ') || 'open items'}?`
         ).slice(0, 1000)
 

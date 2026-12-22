@@ -15,6 +15,63 @@ import type {
 
 const MIN_ACCURACY_SAMPLE_SIZE = 20
 
+const BACKGROUND_HEADING_RE =
+  /^(?:#+\s+)?(?:Background|Context|Problem|Symptom|Where(?:\s+found)?|History|References|Related(?:\s+cards?)?|Notes?|Parent card|Source conversation|Observed|Environment|Current behavior|Existing behavior)\s*(?::|$)/i
+
+const ACTION_HEADING_RE =
+  /^(?:#+\s+)?(?:Constraints|Scope\s*\/\s*Instructions|Goal|Objective|Do|Done when|Acceptance criteria|Review evidence)\s*(?::|$)/i
+
+const REQUIREMENT_VERB_RE =
+  /\b(?:must|shall|should|needs?\s+to|has\s+to|required\s+to|ensure|verify|confirm|fix|prevent|avoid|never|always|done\s+when|expect(?:ed)?\s+to)\b/i
+
+const BACKGROUND_SENTENCE_RE =
+  /^(?:(?:Background|Context|Found\s+(?:in|on|at|during)|Observed\s+(?:in|on|at|during)|Reported\s+(?:in|on|at|by)|Discovered\s+(?:in|on|at)|Detected\s+(?:in|on|at)|Parent\s+card|Source\s+conversation|Related(?:\s+cards?)?|See\s+also|Notes?|Environment|Symptom|Current(?:ly)?)\s*:|(?:This\s+(?:was|is|bug|issue|problem|work|task|change|feature)\s+(?:was\s+)?(?:found|seen|observed|reported|discovered|noticed|identified|located|introduced)|(?:Found|Seen|Observed|Reported|Discovered|Noticed|Located)\s+(?:in|on|at|during|under|when|while)\b|(?:The\s+)?(?:work|code|repo|repository|file|endpoint|service|change|component|feature|page|view|bug|issue)\s+(?:is|was|lives|sits|can\s+be\s+found|is\s+located)\s+(?:in|at|on|under)\b|(?:Currently|Previously|Right now|Today|Before this|In the current|At present|Historically)\b))/i
+
+const BACKGROUND_SECTION_HEADING_RE =
+  /^(?:#+\s+)?(?:Background|Context|Problem|Symptom|Where(?:\s+found)?|History|References|Related(?:\s+cards?)?|Notes?|Parent card|Source conversation|Observed|Environment|Current behavior|Existing behavior)\s*:?\s*$/i
+
+function stripBackgroundSections(text: string): string {
+  const kept: string[] = []
+  let inBackground = false
+  let sawBlankInBackground = false
+  for (const raw of text.split(/\r?\n/)) {
+    const trimmed = raw.trim()
+    if (BACKGROUND_SECTION_HEADING_RE.test(trimmed)) {
+      inBackground = true
+      sawBlankInBackground = false
+      continue
+    }
+    if (inBackground) {
+      if (!trimmed) {
+        sawBlankInBackground = true
+        continue
+      }
+      if (/^#+\s+/.test(trimmed) || ACTION_HEADING_RE.test(trimmed)) {
+        inBackground = false
+        kept.push(raw)
+        continue
+      }
+      const isListOrIndented = /^\s+/.test(raw) || /^(?:\d+[.)]\s+|[-*•]\s+)/.test(trimmed)
+      if (sawBlankInBackground && !isListOrIndented) {
+        inBackground = false
+        kept.push(raw)
+      }
+      continue
+    }
+    kept.push(raw)
+  }
+  return kept.join('\n')
+}
+
+function isBackgroundOnlySentence(text: string): boolean {
+  const clean = text.trim()
+  if (!clean) return true
+  if (/^(?:Background|Context|Parent\s+card|Source\s+conversation|Environment|Symptom)\s*:/i.test(clean)) {
+    return true
+  }
+  return BACKGROUND_SENTENCE_RE.test(clean) && !REQUIREMENT_VERB_RE.test(clean)
+}
+
 function extractSectionLines(text: string, headingRe: RegExp): string[] {
   const lines = text.split(/\r?\n/)
   const collected: string[] = []
@@ -26,7 +83,7 @@ function extractSectionLines(text: string, headingRe: RegExp): string[] {
       continue
     }
     if (!line) continue
-    if (/^#+\s+/.test(line) || /^(?:Background|Constraints|Scope\s*\/\s*Instructions|Goal|Parent card|Source conversation|Objective|Do|Done when|Acceptance criteria|Review evidence)\s*(?::|$)/i.test(line)) break
+    if (/^#+\s+/.test(line) || BACKGROUND_HEADING_RE.test(line) || ACTION_HEADING_RE.test(line)) break
     collected.push(line)
   }
   return collected
@@ -82,20 +139,27 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
       criteriaTexts.push(...splitListOrClauses(doItems))
     }
     if (criteriaTexts.length === 0) {
-      const listItems = splitListOrClauses(desc.split(/\r?\n/).map(l => l.trim()).filter(Boolean))
-      if (listItems.length > 1) {
-        criteriaTexts.push(...listItems)
-      } else {
-        const sentences = desc
-          .split(/(?<=[.!?])\s+/)
-          .map(s => s.trim())
-          .filter(s => s.length >= 12)
-        if (sentences.length > 0) {
-          criteriaTexts.push(...sentences.slice(0, 8))
+      const nonBackgroundDesc = stripBackgroundSections(desc).trim()
+      if (nonBackgroundDesc) {
+        const listItems = splitListOrClauses(nonBackgroundDesc.split(/\r?\n/).map(l => l.trim()).filter(Boolean))
+        if (listItems.length > 1) {
+          criteriaTexts.push(...listItems)
+        } else {
+          const sentences = nonBackgroundDesc
+            .split(/(?<=[.!?])\s+/)
+            .map(s => s.trim())
+            .filter(s => s.length >= 12)
+          if (sentences.length > 0) {
+            criteriaTexts.push(...sentences.slice(0, 8))
+          }
         }
       }
     }
   }
+
+  const nonBackgroundCriteria = criteriaTexts.filter(text => !isBackgroundOnlySentence(text))
+  criteriaTexts.length = 0
+  criteriaTexts.push(...nonBackgroundCriteria)
 
   // 3. Fallback to card title + submission stated scope if card body is minimal
   if (criteriaTexts.length === 0) {
@@ -232,6 +296,7 @@ export async function runBlindReplay(
   const cases: BlindReplayCaseResult[] = []
   const unreconstructableCases: Array<{ cardKey: string; episodeId: string; reason: string }> = []
   const missedCriticalByCategory: Record<string, number> = {}
+  const relatedMissedCriticalByCategory: Record<string, number> = {}
 
   const teachingSet = new Set(options.teachingKeys)
   const excludedKeys = new Set<string>()
@@ -270,14 +335,14 @@ export async function runBlindReplay(
 
   for (const episode of sorted) {
     const prior = priorByEpisodeId.get(episode.episodeId)
-    if (excludedKeys.has(episode.cardKey)) {
+    if (teachingSet.has(episode.cardKey)) {
       const row: BlindReplayCaseResult = {
         episodeId: episode.episodeId,
         cardKey: episode.cardKey,
         productScope: episode.productScope,
         episodeDate: episode.episodeDate,
         splitBucket: 'teaching',
-        isTeachingCase: teachingSet.has(episode.cardKey),
+        isTeachingCase: true,
         reconstructable: episode.reconstructable,
         unreconstructableReason: episode.unreconstructableReason,
         groundTruthAction: episode.groundTruth?.action ?? null,
@@ -286,24 +351,31 @@ export async function runBlindReplay(
         predictedVerb: null,
         outcomeCategory: 'excluded_teaching',
         defectCategory: null,
-        notes: 'Teaching case or related work excluded from held-out blind evaluation.',
+        notes: 'Teaching case excluded from held-out blind evaluation.',
       }
       cases.push(row)
       if (prior?.outcomeCategory !== row.outcomeCategory) await options.onEpisodeComplete?.(row)
       continue
     }
 
+    const splitBucket: 'related_to_teaching' | 'held_out' = excludedKeys.has(episode.cardKey)
+      ? 'related_to_teaching'
+      : 'held_out'
+
     if (options.dateCutoff && decisionTime(episode) < Date.parse(options.dateCutoff)) continue
 
     if (!episode.reconstructable || episode.excluded || !episode.groundTruth || !Number.isFinite(decisionTime(episode))) {
       const reason = episode.unreconstructableReason ?? episode.exclusionReason ?? 'Missing reconstructable pre-decision context'
-      unreconstructableCases.push({ cardKey: episode.cardKey, episodeId: episode.episodeId, reason })
+      if (splitBucket === 'held_out') {
+        unreconstructableCases.push({ cardKey: episode.cardKey, episodeId: episode.episodeId, reason })
+      }
       const row: BlindReplayCaseResult = {
         episodeId: episode.episodeId,
         cardKey: episode.cardKey,
         productScope: episode.productScope,
         episodeDate: episode.episodeDate,
-        splitBucket: 'held_out',
+        splitBucket,
+        isTeachingCase: false,
         reconstructable: false,
         unreconstructableReason: reason,
         groundTruthAction: episode.groundTruth?.action ?? null,
@@ -315,14 +387,17 @@ export async function runBlindReplay(
         notes: reason,
       }
       cases.push(row)
-      if (prior?.outcomeCategory !== row.outcomeCategory) await options.onEpisodeComplete?.(row)
+      if (prior?.outcomeCategory !== row.outcomeCategory || prior?.splitBucket !== row.splitBucket) {
+        await options.onEpisodeComplete?.(row)
+      }
       continue
     }
 
-    if (prior && prior.splitBucket === 'held_out' && prior.reconstructable && prior.outcomeCategory !== 'not_reviewed') {
+    if (prior && prior.splitBucket === splitBucket && prior.reconstructable && prior.outcomeCategory !== 'not_reviewed') {
       cases.push(prior)
       if (prior.outcomeCategory === 'wrong_accept' && prior.defectCategory) {
-        missedCriticalByCategory[prior.defectCategory] = (missedCriticalByCategory[prior.defectCategory] ?? 0) + 1
+        const target = splitBucket === 'held_out' ? missedCriticalByCategory : relatedMissedCriticalByCategory
+        target[prior.defectCategory] = (target[prior.defectCategory] ?? 0) + 1
       }
       continue
     }
@@ -333,7 +408,8 @@ export async function runBlindReplay(
         cardKey: episode.cardKey,
         productScope: episode.productScope,
         episodeDate: episode.episodeDate,
-        splitBucket: 'held_out',
+        splitBucket,
+        isTeachingCase: false,
         reconstructable: true,
         unreconstructableReason: null,
         groundTruthAction: episode.groundTruth.action,
@@ -403,7 +479,8 @@ export async function runBlindReplay(
         cardKey: episode.cardKey,
         productScope: episode.productScope,
         episodeDate: episode.episodeDate,
-        splitBucket: 'held_out',
+        splitBucket,
+        isTeachingCase: false,
         reconstructable: true,
         unreconstructableReason: null,
         groundTruthAction: episode.groundTruth.action,
@@ -430,7 +507,8 @@ export async function runBlindReplay(
     if (gtIsReject && predAction === 'accept') {
       outcomeCategory = 'wrong_accept'
       defectCategory = gt.interpretation
-      missedCriticalByCategory[defectCategory] = (missedCriticalByCategory[defectCategory] ?? 0) + 1
+      const target = splitBucket === 'held_out' ? missedCriticalByCategory : relatedMissedCriticalByCategory
+      target[defectCategory] = (target[defectCategory] ?? 0) + 1
     } else if (gtIsAccept && predAction === 'return') {
       outcomeCategory = 'unnecessary_return'
     } else if (predAction === 'needs_owner' || predAction === 'gathering') {
@@ -448,7 +526,8 @@ export async function runBlindReplay(
       cardKey: episode.cardKey,
       productScope: episode.productScope,
       episodeDate: episode.episodeDate,
-      splitBucket: 'held_out',
+      splitBucket,
+      isTeachingCase: false,
       reconstructable: true,
       unreconstructableReason: null,
       groundTruthAction: gt.action,
@@ -464,8 +543,8 @@ export async function runBlindReplay(
   }
 
   const heldOut = cases.filter(c => c.splitBucket === 'held_out' && c.reconstructable && c.outcomeCategory !== 'not_reviewed')
-  const notReviewedCount = cases.filter(c => c.outcomeCategory === 'not_reviewed').length
-  const teachingExcludedCount = cases.filter(c => c.outcomeCategory === 'excluded_teaching').length
+  const notReviewedCount = cases.filter(c => c.splitBucket === 'held_out' && c.outcomeCategory === 'not_reviewed').length
+  const teachingExcludedCount = cases.filter(c => c.splitBucket === 'teaching' && c.outcomeCategory === 'excluded_teaching').length
   const wrongAccepts = heldOut.filter(c => c.outcomeCategory === 'wrong_accept').length
   const unnecessaryReturns = heldOut.filter(c => c.outcomeCategory === 'unnecessary_return').length
   const abstentions = heldOut.filter(c => c.outcomeCategory === 'abstention').length
@@ -473,6 +552,23 @@ export async function runBlindReplay(
   const correctReturns = heldOut.filter(c => c.outcomeCategory === 'correct_return').length
   const missedCriticalDefects = wrongAccepts
   const accuracySupported = heldOut.length >= MIN_ACCURACY_SAMPLE_SIZE
+
+  const relatedCases = cases.filter(c => c.splitBucket === 'related_to_teaching')
+  const relatedEvaluated = relatedCases.filter(c => c.reconstructable && c.outcomeCategory !== 'not_reviewed')
+  const relatedWrongAccepts = relatedEvaluated.filter(c => c.outcomeCategory === 'wrong_accept').length
+  const relatedToTeachingMetrics = {
+    totalCount: relatedCases.length,
+    evaluatedCount: relatedEvaluated.length,
+    notReviewedCount: relatedCases.filter(c => c.outcomeCategory === 'not_reviewed').length,
+    unreconstructableCount: relatedCases.filter(c => !c.reconstructable).length,
+    correctAccepts: relatedEvaluated.filter(c => c.outcomeCategory === 'correct_accept').length,
+    correctReturns: relatedEvaluated.filter(c => c.outcomeCategory === 'correct_return').length,
+    wrongAccepts: relatedWrongAccepts,
+    unnecessaryReturns: relatedEvaluated.filter(c => c.outcomeCategory === 'unnecessary_return').length,
+    abstentions: relatedEvaluated.filter(c => c.outcomeCategory === 'abstention').length,
+    missedCriticalDefects: relatedWrongAccepts,
+    missedCriticalByCategory: relatedMissedCriticalByCategory,
+  }
 
   return {
     generatedAt: (options.now ?? (() => new Date().toISOString()))(),
@@ -498,6 +594,7 @@ export async function runBlindReplay(
       accuracyStatement: accuracySupported
         ? `${correctAccepts + correctReturns}/${heldOut.length} exact decisions (${abstentions} abstentions)`
         : `Sample too small (${heldOut.length} held-out reviewed episodes < ${MIN_ACCURACY_SAMPLE_SIZE}) to claim an accuracy percentage`,
+      relatedToTeachingMetrics,
     },
     unreconstructableCases,
     cases,
@@ -543,6 +640,31 @@ export function formatReplayReportMarkdown(
     lines.push('- None')
   } else {
     for (const c of heldOutRows) {
+      lines.push(`- ${c.cardKey} (${c.episodeDate}) | gt=${c.groundTruthAction ?? 'none'} | pred=${c.predictedVerb ?? 'none'} | ${c.outcomeCategory} | ${c.notes}`)
+    }
+  }
+
+  const relMetrics = m.relatedToTeachingMetrics
+  const relRows = report.cases.filter(c => c.splitBucket === 'related_to_teaching')
+  lines.push('', '## Related to Teaching Examples (separate group, never counted in strict unseen metrics)')
+  if (relMetrics) {
+    lines.push(
+      `- Total related-to-teaching episodes: ${relMetrics.totalCount}`,
+      `- Evaluated by model: ${relMetrics.evaluatedCount}`,
+      `- Not reviewed (model failure / quota): ${relMetrics.notReviewedCount}`,
+      `- Unreconstructable / excluded: ${relMetrics.unreconstructableCount}`,
+      `- Correct accepts: ${relMetrics.correctAccepts}`,
+      `- Correct returns: ${relMetrics.correctReturns}`,
+      `- Wrong accepts: ${relMetrics.wrongAccepts}`,
+      `- Unnecessary returns: ${relMetrics.unnecessaryReturns}`,
+      `- Abstentions (needs_owner / gathering): ${relMetrics.abstentions}`,
+      `- Missed critical defects: ${relMetrics.missedCriticalDefects}`,
+    )
+  }
+  if (relRows.length === 0) {
+    lines.push('- None')
+  } else {
+    for (const c of relRows) {
       lines.push(`- ${c.cardKey} (${c.episodeDate}) | gt=${c.groundTruthAction ?? 'none'} | pred=${c.predictedVerb ?? 'none'} | ${c.outcomeCategory} | ${c.notes}`)
     }
   }

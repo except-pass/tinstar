@@ -334,6 +334,7 @@ export interface ReviewerPacketContext {
   contractText?: string | null
   attachedImages?: OpenedImageAttachment[]
   unopenedLinkedCards?: string[]
+  submitterAuthorId?: string | null
   flagged?: boolean
   submittedAt?: string | null
   recentComments?: RawWorkComment[]
@@ -358,7 +359,7 @@ export interface BlindReplayCaseResult {
   cardKey: string
   productScope: string
   episodeDate: string
-  splitBucket: 'teaching' | 'held_out'
+  splitBucket: 'teaching' | 'related_to_teaching' | 'held_out'
   isTeachingCase?: boolean
   reconstructable: boolean
   unreconstructableReason: string | null
@@ -380,6 +381,20 @@ export interface BlindReplayCaseResult {
   notes: string
 }
 
+export interface RelatedToTeachingMetrics {
+  totalCount: number
+  evaluatedCount: number
+  notReviewedCount: number
+  unreconstructableCount: number
+  correctAccepts: number
+  correctReturns: number
+  wrongAccepts: number
+  unnecessaryReturns: number
+  abstentions: number
+  missedCriticalDefects: number
+  missedCriticalByCategory: Record<string, number>
+}
+
 export interface BlindReplayMetrics {
   totalEpisodes: number
   teachingExcludedCount: number
@@ -395,6 +410,7 @@ export interface BlindReplayMetrics {
   missedCriticalByCategory: Record<string, number>
   accuracySupported: boolean
   accuracyStatement: string
+  relatedToTeachingMetrics?: RelatedToTeachingMetrics
 }
 
 export interface BlindReplayReport {

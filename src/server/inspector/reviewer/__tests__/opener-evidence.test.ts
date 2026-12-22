@@ -9,7 +9,8 @@ import { resolveServerUrl, runInspectorCli } from '../cli'
 import { reconstructReviewEpisodes } from '../history'
 import { createReadOnlyEvidenceOpener, detectImageFormat, MAX_PICTURE_BYTES } from '../opener'
 import { seedDefaultPlaybook } from '../playbook'
-import { runBlindReplay } from '../replay'
+import { applyConflictingComments } from '../recommendations'
+import { extractCardCriteria, formatReplayReportMarkdown, runBlindReplay } from '../replay'
 import {
   buildCodexExecArgs,
   MAX_CONTRACT_CHARS,
@@ -568,6 +569,326 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
     expect(modelProposedGathering.recommendation.eligible).toBe(false)
     expect(modelProposedGathering.findings[0]).toMatchObject({ state: 'unknown', basis: 'reported' })
     expect(modelProposedGathering.open_question).toContain('DEMO-116')
+
+    // 6. When no finding was fail/substitute and model proposed gathering, keep the model's specific question, reason, and next action
+    const preservedSpecificQuestion = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-115' }) },
+      {
+        independentCheck: openedFollowUpOpener,
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'unknown',
+            basis: 'reported',
+            evidence_ids: ['opened-card-DEMO-116'],
+            opened_proof: 'DEMO-116 contains a lab report, not a fix',
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: 'DEMO-116',
+            follow_up_status: 'unclear',
+            note: 'Opened DEMO-116 holds a report; live run still missing.',
+          }],
+          proposed_action: 'gathering',
+          doubt: true,
+          open_question: 'Did the live server pass the two-read check with the configured token?',
+          short_reason: 'Live server read check still lacks independent output.',
+          proposed_next_action: 'Supply the live two-read server output.',
+        }),
+      },
+    )
+    expect(preservedSpecificQuestion.recommendation.action).toBe('gathering')
+    expect(preservedSpecificQuestion.open_question).toBe('Did the live server pass the two-read check with the configured token?')
+    expect(preservedSpecificQuestion.short_reason).toBe('Live server read check still lacks independent output.')
+    expect(preservedSpecificQuestion.exception_record.proposed_next_action).toBe('Supply the live two-read server output.')
+  })
+})
+
+describe('Criterion 5: background filtering, prompt scoping, and narrowing-vs-cancelling comments', () => {
+  it('excludes background-only sentences from extracted criteria', () => {
+    const [episode] = reconstructReviewEpisodes({
+      outcome: 'available',
+      card: {
+        id: 'jira:demo:1:150',
+        key: 'DEMO-150',
+        name: 'Fix header overlap',
+        description: [
+          'Background: The overlap was seen on the admin explorer page.',
+          'This issue was found in the partner connections view.',
+          'Currently the header sits at z-index 20.',
+          'Fix the sticky header offset so the first action row stays visible.',
+        ].join('\n'),
+      },
+      comments: [],
+    }, { includeOpenEpisode: true })
+
+    const criteria = extractCardCriteria(episode!)
+    expect(criteria.map(c => c.outcome.expect)).toEqual([
+      'Fix the sticky header offset so the first action row stays visible.',
+    ])
+  })
+
+  it('does not cancel on same-worker narrowing comments, never says cancelled positive when gathering, and still cancels on owner, new fault, or withdrawn claim', async () => {
+    const submitComment = {
+      id: '1511',
+      created_at: '2026-12-20T10:00:00Z',
+      author_id: 'worker-1',
+      body: 'Submit for Review via Tin Star (worker-1)\nReason: Tested flow',
+    }
+    const narrowingComment = {
+      id: '1512',
+      created_at: '2026-12-20T11:00:00Z',
+      author_id: 'worker-1',
+      body: 'Correction to comment 1511 on what was tested: only tested Linux, macOS not verified.',
+    }
+
+    // 1. Model proposes gathering with narrowing comment -> no "Cancelled positive recommendation", comment still shown
+    let seenPrompt = ''
+    const gathered = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-151' }),
+        submittedAt: '2026-12-20T10:00:00Z',
+        recentComments: [submitComment, narrowingComment],
+      },
+      {
+        invokeModel: async ({ prompt }) => {
+          seenPrompt = prompt
+          return makeDraft({
+            proposed_action: 'gathering',
+            doubt: true,
+            open_question: 'Verify macOS run?',
+            short_reason: 'macOS run still missing.',
+          })
+        },
+      },
+    )
+    expect(seenPrompt).toContain('only tested Linux, macOS not verified')
+    expect(seenPrompt).toContain('Ask ONLY for proof that could actually change your proposal')
+    expect(gathered.recommendation.action).toBe('gathering')
+    expect(gathered.short_reason).toBe('macOS run still missing.')
+    expect(gathered.short_reason).not.toMatch(/cancelled positive/i)
+    expect(gathered.conflicting_comments[0]).toMatchObject({
+      comment_id: '1512',
+      cancels_recommendation: false,
+    })
+
+    // 2. Narrowing comment cannot create a wrong accept when criterion is unproven
+    const unprovenNarrowed = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-151' }),
+        submittedAt: '2026-12-20T10:00:00Z',
+        recentComments: [submitComment, narrowingComment],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'pass',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            note: 'Passed',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+          short_reason: 'All good',
+        }),
+      },
+    )
+    expect(unprovenNarrowed.recommendation.action).not.toBe('accept')
+    expect(unprovenNarrowed.recommendation.eligible).toBe(false)
+
+    // 3. applyConflictingComments does not cancel an independently proven accept on same-worker narrowing alone,
+    //    but DOES cancel on owner comment, new fault, or withdrawn claim and names the comment + what matters
+    const provenPacket = makePacket({
+      card_key: 'DEMO-152',
+      evidence: [{
+        evidence_id: 'opened-run-1',
+        criterion_ids: ['AC-01'],
+        source: { kind: 'ci_run_readback', id: 'demo/app#run-1', url: 'https://github.com/demo/app/actions/runs/1' },
+        captured_at: '2026-12-20T10:00:00Z',
+        environment: 'github-read-only',
+        role: 'inspector-gh',
+        build_revision: 'rev-100-a',
+        reported_by: 'inspector:gh',
+        access: { status: 'available', reason: null },
+        media: [{ kind: 'run_summary', url: null, caption: 'Passed' }],
+      }],
+    })
+    const acceptVerdict = await reviewSinglePacket(
+      { packet: provenPacket, submittedAt: '2026-12-20T10:00:00Z' },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: [{
+            criterion_id: 'AC-01',
+            hypothesis: 'Fails',
+            check_attempted: 'Opened run 1',
+            result: 'confirmed_true',
+            evidence_ids: ['opened-run-1'],
+            note: 'Passed',
+          }],
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'pass',
+            basis: 'independent',
+            evidence_ids: ['opened-run-1'],
+            opened_proof: 'Run 1 passed',
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            note: 'Verified',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+          short_reason: 'Verified via run 1',
+        }),
+      },
+    )
+    expect(acceptVerdict.recommendation.action).toBe('accept')
+
+    const afterNarrowing = applyConflictingComments(
+      acceptVerdict,
+      [submitComment, narrowingComment],
+      '2026-12-20T10:00:00Z',
+    )
+    expect(afterNarrowing.recommendation.action).toBe('accept')
+
+    const afterOwnerCancel = applyConflictingComments(
+      acceptVerdict,
+      [
+        submitComment,
+        { id: '1513', created_at: '2026-12-20T11:30:00Z', author_id: 'owner-1', body: 'Owner words: Hold until mobile check lands.' },
+      ],
+      '2026-12-20T10:00:00Z',
+    )
+    expect(afterOwnerCancel.proposed_verb).toBe('Hold / Needs Owner')
+    expect(afterOwnerCancel.short_reason).toContain('1513')
+    expect(afterOwnerCancel.short_reason).toContain('Hold until mobile check lands')
+
+    const afterWithdrawn = applyConflictingComments(
+      acceptVerdict,
+      [
+        submitComment,
+        { id: '1514', created_at: '2026-12-20T11:45:00Z', author_id: 'worker-1', body: 'Correction: claim is withdrawn because PR is not merged.' },
+      ],
+      '2026-12-20T10:00:00Z',
+    )
+    expect(afterWithdrawn.proposed_verb).toBe('Hold / Needs Owner')
+    expect(afterWithdrawn.short_reason).toContain('1514')
+    expect(afterWithdrawn.short_reason).toContain('withdrawn')
+
+    const afterNewFault = applyConflictingComments(
+      acceptVerdict,
+      [
+        submitComment,
+        { id: '1515', created_at: '2026-12-20T11:50:00Z', author_id: 'worker-1', body: 'Correction: new fault found, export did not pass.' },
+      ],
+      '2026-12-20T10:00:00Z',
+    )
+    expect(afterNewFault.proposed_verb).toBe('Hold / Needs Owner')
+    expect(afterNewFault.short_reason).toContain('1515')
+    expect(afterNewFault.short_reason).toContain('new fault')
+  })
+})
+
+describe('Criterion 6: related_to_teaching group in blind replay', () => {
+  it('evaluates excluded neighbors as related_to_teaching without tied lessons/examples and never sums them into strict unseen metrics', async () => {
+    const makeCard = (key: string, day: string, desc: string, action: 'Accept Final' | 'Reject Review', reason: string): RawWorkCardRecord => ({
+      outcome: 'available',
+      card: { id: `jira:demo:1:${key.slice(5)}`, key, name: `Card ${key}`, description: desc },
+      comments: [
+        { id: '1', created_at: `2026-12-${day}T10:00:00Z`, body: 'Submit for Review via Tin Star (worker)\nReason: Done' },
+        { id: '2', created_at: `2026-12-${day}T12:00:00Z`, body: `${action} via Tin Star (owner-chatgpt)\nReason: ${reason}` },
+      ],
+    })
+
+    const teaching = makeCard('DEMO-200', '10', 'Done when:\n- Teaching rule check\nSee DEMO-202', 'Accept Final', 'Teaching lesson DEMO-200')
+    const mentionsTeaching = makeCard('DEMO-201', '11', 'Done when:\n- Neighbor mentioning DEMO-200', 'Reject Review', 'Failed check on neighbor 201')
+    const mentionedByTeaching = makeCard('DEMO-202', '12', 'Done when:\n- Neighbor mentioned by teaching card', 'Accept Final', 'Neighbor 202 accepted')
+    const strictEarlier = makeCard('DEMO-203', '13', 'Done when:\n- Unrelated strict card 1', 'Accept Final', 'Strict example 203')
+    const strictLater = makeCard('DEMO-204', '14', 'Done when:\n- Unrelated strict card 2', 'Reject Review', 'Strict failure 204')
+
+    const teachingKeys = new Set(['DEMO-200'])
+    const episodes = [teaching, mentionsTeaching, mentionedByTeaching, strictEarlier, strictLater]
+      .flatMap(r => reconstructReviewEpisodes(r, { teachingKeys }))
+
+    const playbook = seedDefaultPlaybook()
+    playbook.entries[0]!.ownerConfirmationRef = 'DEMO-200'
+
+    const promptsByCard = new Map<string, string>()
+    const report = await runBlindReplay(episodes, {
+      playbook,
+      teachingKeys,
+      now: () => '2026-12-22T15:00:00Z',
+      runnerOptions: {
+        invokeModel: async ({ prompt }) => {
+          const match = /label="review_packet"[\s\S]*?"card_key":\s*"(DEMO-\d+)"/.exec(prompt)
+          const key = match?.[1] ?? 'unknown'
+          promptsByCard.set(key, prompt)
+          if (key === 'DEMO-201' || key === 'DEMO-204') {
+            return makeDraft({
+              findings: [{
+                criterion_id: 'AC-01',
+                state: 'fail',
+                basis: 'reported',
+                evidence_ids: [],
+                opened_proof: null,
+                needs_browser: false,
+                worker_disclosed_gap: true,
+                waiver_source: null,
+                follow_up_card: null,
+                note: 'Failed check',
+              }],
+              proposed_action: 'return',
+              doubt: true,
+              open_question: 'Fix failure',
+              short_reason: 'Check failed',
+            })
+          }
+          return makeDraft({
+            proposed_action: 'gathering',
+            doubt: true,
+            open_question: 'Need proof',
+            short_reason: 'Need proof',
+          })
+        },
+      },
+    })
+
+    expect(promptsByCard.has('DEMO-200')).toBe(false)
+    expect(promptsByCard.get('DEMO-201')).not.toContain(playbook.entries[0]!.id)
+    expect(promptsByCard.get('DEMO-201')).not.toContain('Teaching lesson DEMO-200')
+    expect(promptsByCard.get('DEMO-202')).not.toContain('Failed check on neighbor 201')
+    expect(promptsByCard.get('DEMO-204')).not.toContain('Neighbor 202 accepted')
+    expect(promptsByCard.get('DEMO-204')).toContain('Strict example 203')
+
+    // Strict unseen metrics contain ONLY DEMO-203 and DEMO-204
+    expect(report.metrics.teachingExcludedCount).toBe(1)
+    expect(report.metrics.heldOutEvaluatedCount).toBe(2)
+    expect(report.metrics.correctReturns).toBe(1)
+    expect(report.metrics.abstentions).toBe(1)
+    expect(report.metrics.accuracyStatement).toContain('2 held-out reviewed episodes')
+
+    // Separate related_to_teaching metrics contain DEMO-201 and DEMO-202
+    expect(report.metrics.relatedToTeachingMetrics).toMatchObject({
+      totalCount: 2,
+      evaluatedCount: 2,
+      correctReturns: 1,
+      abstentions: 1,
+      wrongAccepts: 0,
+    })
+
+    const md = formatReplayReportMarkdown(report, [{ cardKey: 'DEMO-200', category: 'pass', lesson: 'Teaching lesson' }])
+    expect(md).toContain('## Related to Teaching Examples')
+    expect(md).toContain('DEMO-201')
+    expect(md).toContain('DEMO-202')
   })
 })
 

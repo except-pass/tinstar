@@ -97,9 +97,14 @@ evidence IDs or a blocker. The review stays open. Refresh the export to include
 later comments that can cancel a recommendation.
 
 For blind replay, supply historical records and identify the teaching cases.
-The example excludes those cards and their direct neighbors from scoring and
-scores decisions on or after the cutoff using reconstructed evidence without
-live PR or Jira reads.
+The example excludes teaching cards from scoring, evaluates their direct
+neighbors as a separate `related_to_teaching` group (without lessons or
+examples from tied cards, and with separate counts never summed into the
+strict unseen metrics or accuracy statement), and scores strict held-out
+decisions on or after the cutoff using reconstructed as-of evidence without
+live PR or Jira reads. Background-only sentences are excluded from extracted
+criteria, and same-worker comments that only narrow what was tested are shown
+to the reviewer without cancelling by themselves.
 
 ```sh
 npx tsx src/server/inspector/reviewer/cli.ts --mode replay --cards "$REVIEW_DIR/history" \

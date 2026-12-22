@@ -1087,11 +1087,12 @@ describe('review boundaries', () => {
     const report = await runBlindReplay(episodes, options)
     expect(report.cases.filter(c => c.splitBucket === 'held_out').map(c => c.cardKey))
       .toEqual(['DEMO-7', 'DEMO-2', 'DEMO-3', 'DEMO-10'])
-    expect(prompts[1]).not.toContain('decision-DEMO-10')
-    expect(prompts[2]).not.toContain('decision-DEMO-2')
-    expect(prompts[3]).toContain('decision-DEMO-7')
-    expect(prompts[3]).not.toContain('decision-DEMO-2')
-    const last = prompts[3]
+    const heldOutPrompts = prompts.filter(p => !/card_key":\s*"DEMO-[56]",\s*\n\s*"card_title"/.test(p))
+    expect(heldOutPrompts[1]).not.toContain('decision-DEMO-10')
+    expect(heldOutPrompts[2]).not.toContain('decision-DEMO-2')
+    expect(heldOutPrompts[3]).toContain('decision-DEMO-7')
+    expect(heldOutPrompts[3]).not.toContain('decision-DEMO-2')
+    const last = heldOutPrompts[3]!
     prompts.length = 0
     await runBlindReplay(episodes, { ...options, priorResults: report.cases.slice(0, -1) })
     expect(prompts).toEqual([last])
@@ -1126,13 +1127,18 @@ describe('review context isolation', () => {
       runnerOptions: { invokeModel: async ({ prompt }) => { prompts.push(prompt); return makeDraft() } },
     })
     expect(report.cases.filter(c => c.splitBucket === 'teaching').map(c => c.cardKey))
-      .toEqual(['DEMO-50', 'DEMO-51', 'DEMO-55'])
-    expect(prompts).toHaveLength(3)
-    expect(prompts[0]).not.toContain('DEMO-53')
-    expect(prompts[1]).not.toContain('Split off')
-    expect(prompts[1]).not.toContain('DEMO-54')
-    expect(prompts[1]).not.toContain(lesson.id)
-    expect(prompts[2]).not.toContain('See DEMO-54')
+      .toEqual(['DEMO-50'])
+    expect(report.cases.filter(c => c.splitBucket === 'related_to_teaching').map(c => c.cardKey))
+      .toEqual(['DEMO-51', 'DEMO-55'])
+    expect(report.cases.filter(c => c.splitBucket === 'held_out').map(c => c.cardKey))
+      .toEqual(['DEMO-52', 'DEMO-53', 'DEMO-54'])
+    expect(prompts).toHaveLength(5)
+    expect(prompts[0]).not.toContain('Follow up in DEMO-51')
+    expect(prompts[1]).not.toContain('DEMO-53')
+    expect(prompts[2]).not.toContain('Split off')
+    expect(prompts[2]).not.toContain('DEMO-54')
+    expect(prompts[2]).not.toContain(lesson.id)
+    expect(prompts[3]).not.toContain('See DEMO-54')
   })
 
   it('keeps closed-cycle comments out of fresh and resumed queue reviews and linked reads', async () => {
@@ -1303,14 +1309,15 @@ describe('review evidence and replay boundaries', () => {
     }
     const fresh = await runBlindReplay(episodes, options)
     expect(fresh.metrics.heldOutEvaluatedCount).toBe(2)
-    expect(prompts[1]).toContain('Earlier result')
-    expect(prompts[1]).toContain('Retain UTF-8 formatting')
-    expect(prompts[1]).toContain('"related_cards": []')
+    expect(fresh.metrics.relatedToTeachingMetrics?.evaluatedCount).toBe(1)
+    expect(prompts[2]).toContain('Earlier result')
+    expect(prompts[2]).toContain('Retain UTF-8 formatting')
+    expect(prompts[2]).toContain('"related_cards": []')
     const resumed = await runBlindReplay(episodes, { ...options, teachingKeys: new Set(), priorResults: fresh.cases })
     expect(resumed.splitPolicy).toEqual(fresh.splitPolicy)
     expect(resumed.cases).toEqual(fresh.cases)
     expect(resumed.metrics).toEqual(fresh.metrics)
-    expect(prompts).toHaveLength(2)
+    expect(prompts).toHaveLength(3)
   })
 
   it('keeps complete proof URLs and bounded exception text and reader errors', async () => {

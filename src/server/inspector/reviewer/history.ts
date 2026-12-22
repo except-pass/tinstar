@@ -16,12 +16,16 @@ const SUBMIT_REVIEW_RE = /^Submit for Review\s+via Tin Star\s*\(([^)]+)\)(?:\r?\
 const ANSWER_DECISION_RE = /^Answer Decision\s*(?:\([^)]+\))?\s*via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
 const URL_RE = /https?:\/\/[^\s)>"']+/g
 
-const CONFLICT_PATTERNS: Array<{ re: RegExp; label: string }> = [
+const ALWAYS_CANCEL_CONFLICT_PATTERNS: Array<{ re: RegExp; label: string }> = [
   { re: /\bblocker\b/i, label: 'blocker' },
   { re: /\bprod(?:uction)?\s+hold\b|\bdo\s+not\s+(?:release|deploy|merge|ship)\b/i, label: 'production hold' },
-  { re: /\bfailed\s+in\s+prod|\bregression\b|\breverted?\b/i, label: 'regression or failure' },
-  { re: /\bcorrection\s+to\b|\bnot\s+merged\b|\bcancelled\b/i, label: 'later correction' },
-  { re: /\bnot\s+verified\b|\bfailed\s+site\s+lookup\b|\bwould\s+remove\s+every\b/i, label: 'critical defect or missing check' },
+  { re: /\bfailed\s+in\s+prod|\bregression\b|\breverted?\b|\bfailed\s+site\s+lookup\b|\bwould\s+remove\s+every\b|\bnew\s+(?:fault|bug|failure|defect)\b|\bbroken\b|\bdid\s+not\s+pass\b|\bfails\s+(?:in|on|to|check|test)\b/i, label: 'new fault or regression' },
+  { re: /\bnot\s+merged\b|\bcancelled\b|\bwithdrawn?\b|\bretract(?:ed|ing)?\b|\bdo\s+not\s+accept\b|\bclaim\s+(?:is\s+)?(?:invalid|false|wrong)\b|\bno\s+longer\s+(?:valid|passing|working)\b/i, label: 'withdrawn claim' },
+]
+
+const NARROWING_OR_CORRECTION_PATTERNS: Array<{ re: RegExp; label: string }> = [
+  { re: /\bcorrection(?:\s+to)?\b|\bclarif(?:y|ication)\b|\bonly\s+tested\b|\bwhat\s+was\s+tested\b|\bdid\s+not\s+test\b|\blimited\s+to\b|\bnarrows?\b/i, label: 'scope correction' },
+  { re: /\bnot\s+verified\b/i, label: 'unverified aspect' },
 ]
 
 function fieldLines(body: string | undefined): { reason: string | null; evidence: string | null } {
@@ -174,19 +178,36 @@ export function detectScopeMarkers(comments: RawWorkComment[], description: stri
   }
 }
 
+function isOwnerAuthoredComment(body: string): boolean {
+  const receipt = body.match(OWNER_RECEIPT_RE)
+  if (receipt && classifyOwnerSource(receipt[2]!, body) === 'owner-chatgpt') return true
+  const decision = body.match(ANSWER_DECISION_RE)
+  if (decision && classifyOwnerSource(decision[1]!, body) === 'owner-chatgpt') return true
+  return /^Owner(?:\s+words)?:/im.test(body)
+}
+
 /**
- * Scan comments strictly newer than `proofTimestampMs` for later blockers, holds,
- * regressions, or corrections that conflict with earlier DEV/CI proof.
+ * Scan comments strictly newer than `proofTimestampIso` for later blockers, holds,
+ * regressions, withdrawn claims, owner comments, or same-worker narrowing notes.
+ * Same-worker comments that only correct/narrow what was tested are surfaced with
+ * `cancels_recommendation: false` so they are shown to the model without
+ * cancelling by themselves.
  */
 export function detectConflictingComments(
   comments: RawWorkComment[],
   proofTimestampIso: string | null,
   flagged = false,
+  submitterAuthorId?: string | null,
 ): ConflictingCommentFinding[] {
   const proofMs = proofTimestampIso ? Date.parse(proofTimestampIso) : -Infinity
   const findings: ConflictingCommentFinding[] = []
 
   const sorted = [...comments].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+  const latestSubmission = [...sorted]
+    .reverse()
+    .find(c => SUBMIT_REVIEW_RE.test((c.body ?? '').trim()))
+  const effectiveSubmitterAuthorId = submitterAuthorId ?? latestSubmission?.author_id ?? null
+
   for (const comment of sorted) {
     const body = (comment.body ?? '').trim()
     if (!body) continue
@@ -198,19 +219,33 @@ export function detectConflictingComments(
     if (/^(Accept Review|Accept Final)\s+via Tin Star/i.test(body)) continue
     if (/^Submit for Review\s+via Tin Star/i.test(body)) continue
 
-    const matched = CONFLICT_PATTERNS.find(pattern => pattern.re.test(body))
-    if (!matched) continue
+    const alwaysMatch = ALWAYS_CANCEL_CONFLICT_PATTERNS.find(pattern => pattern.re.test(body))
+    const narrowingMatch = NARROWING_OR_CORRECTION_PATTERNS.find(pattern => pattern.re.test(body))
+    const ownerAuthored = isOwnerAuthoredComment(body)
 
-    const firstLine = body.split('\n')[0]?.trim() ?? matched.label
+    if (!alwaysMatch && !narrowingMatch && !(ownerAuthored && /\b(?:hold|reject|wait|question|concern|issue|stop)\b/i.test(body))) {
+      continue
+    }
+
+    const sameWorker = !ownerAuthored && (
+      effectiveSubmitterAuthorId
+        ? Boolean(comment.author_id && comment.author_id === effectiveSubmitterAuthorId)
+        : !comment.author_id
+    )
+    const cancelsRecommendation = Boolean(alwaysMatch) || ownerAuthored || !sameWorker
+    const label = alwaysMatch?.label
+      ?? (ownerAuthored ? 'owner comment' : narrowingMatch?.label ?? 'later note')
+    const firstLine = body.split('\n')[0]?.trim() ?? label
+
     findings.push({
       comment_id: comment.id,
       created_at: comment.created_at,
-      summary: `${matched.label}: ${firstLine.slice(0, 220)}`,
-      cancels_recommendation: true,
+      summary: `${label}: ${firstLine.slice(0, 220)}`,
+      cancels_recommendation: cancelsRecommendation,
     })
   }
 
-  if (flagged && findings.length === 0) {
+  if (flagged && !findings.some(f => f.cancels_recommendation)) {
     findings.push({
       comment_id: 'card-flag',
       created_at: new Date().toISOString(),
