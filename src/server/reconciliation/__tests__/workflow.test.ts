@@ -794,7 +794,14 @@ it('uses one policy through authenticated UI, MCP and the existing tunnel, witho
   const get = parse(await client.callTool({ name: 'get_work', arguments: { card_id: id, details: false } }))
   expect(get.card.source.properties.Status.value).toBe('In Progress')
   expect(get.external_workers[0]).toMatchObject({ run_id: 'run-123', reported_by: 'Tin Star UI', verification: 'consumer-reported' })
-  const facade = createTunnelFacade({ upstreamPort: port, installToken: token, caller: { id: 'owner-chatgpt', token: 'test-facade-token-'.repeat(3), allowView: false } }); servers.push(facade.server)
+  const facadeToken = 'test-facade-token-'.repeat(3)
+  const callerTokenFile = join(root, 'caller-header')
+  await writeFile(callerTokenFile, `Bearer ${facadeToken}\n`, { mode: 0o600 })
+  await writeFile(join(root, 'config.json'), JSON.stringify({
+    ask: { ownerLogins: ['owner@example.test'], bridgeToken: 'bridge-token-'.repeat(3) },
+    mcp: { prReadGrants: [{ callerId: 'owner-chatgpt', callerTokenFile, ownerLogin: 'owner@example.test' }] },
+  }))
+  const facade = createTunnelFacade({ upstreamPort: port, installToken: token, caller: { id: 'owner-chatgpt', token: facadeToken, allowView: false } }); servers.push(facade.server)
   await facade.listen(0)
   const remote = new Client({ name: 'facade-workflow-test', version: '1' }); clients.push(remote)
   await remote.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(facade.server.address() as { port: number }).port}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${'test-facade-token-'.repeat(3)}` } } }))
@@ -2613,7 +2620,14 @@ it('shares durable leases across real MCP chats, workflow writers and owner UI r
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
   seedOriginAllowlist((server.address() as { port: number }).port)
   const install = (await readFile(join(root, 'mcp-token'), 'utf8')).trim()
-  const headers = { Authorization: `Bearer ${install}`, 'X-Tinstar-Caller': 'owner-chatgpt' }
+  const ownerToken = 'owner-lease-token-'.repeat(2)
+  const ownerTokenFile = join(root, 'owner-caller-header')
+  await writeFile(ownerTokenFile, `Bearer ${ownerToken}\n`, { mode: 0o600 })
+  await writeFile(join(root, 'config.json'), JSON.stringify({
+    ask: { ownerLogins: ['owner@example.test'], bridgeToken: 'bridge-token-'.repeat(3) },
+    mcp: { prReadGrants: [{ callerId: 'owner-chatgpt', callerTokenFile: ownerTokenFile, ownerLogin: 'owner@example.test' }] },
+  }))
+  const headers = { Authorization: `Bearer ${install}`, 'X-Tinstar-Caller': 'owner-chatgpt', 'X-Tinstar-Caller-Authorization': `Bearer ${ownerToken}` }
   const connect = async () => {
     const client = new Client({ name: 'lease-chat', version: '1' }); clients.push(client)
     await client.connect(new StreamableHTTPClientTransport(new URL(`${url}/api/reconciliation/mcp`), { requestInit: { headers } }))

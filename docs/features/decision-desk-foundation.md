@@ -56,7 +56,7 @@ identity to introduce the selected option.
 
 | Desk caller | Wording |
 | --- | --- |
-| Browser owner review or MCP caller `owner-chatgpt` | `Will chose` |
+| Browser owner review or [verified MCP caller `owner-chatgpt`](reconciliation-mcp.md#pr-and-release-reads-slice-b) | `Will chose` |
 | MCP caller `Firstmate` | `Firstmate chose on Will's behalf` |
 | Other MCP callers | `Chosen on Will's behalf (not by Will)` |
 

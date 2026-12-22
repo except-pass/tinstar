@@ -28,6 +28,12 @@ afterEach(async () => {
 })
 async function setup(allowView = true) {
   const root = await mkdtemp(join(tmpdir(), 'tinstar-tunnel-')); roots.push(root)
+  const callerTokenFile = join(root, 'caller-header')
+  await writeFile(callerTokenFile, `Bearer ${callerToken}\n`, { mode: 0o600 })
+  await writeFile(join(root, 'config.json'), JSON.stringify({
+    ask: { ownerLogins: ['owner@example.test'], bridgeToken: 'bridge-token-'.repeat(3) },
+    mcp: { prReadGrants: [{ callerId: 'owner-chatgpt', callerTokenFile, ownerLogin: 'owner@example.test' }] },
+  }))
   const scene = fixtureScene()
   scene.coverage.intentions.status = 'stale'
   const updateWork = vi.fn(async () => ({ outcome: 'saved' }))

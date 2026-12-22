@@ -257,6 +257,16 @@ function extractPullUrls(texts: readonly string[]): string[] {
   }
   return [...urls]
 }
+export class JiraAttachmentNotFoundError extends Error {}
+export class JiraAttachmentTooLargeError extends Error {}
+export interface JiraAttachmentSummary {
+  id: string
+  filename: string
+  mime_type: string
+  size: number
+  created_at: string | null
+  author: string | null
+}
 export type JiraWorkCard = ReturnType<JiraWork['view']>
 export type JiraHistoryCursor = { total: number; last: string | null }
 export type JiraTrackedChange = { field: 'status' | 'assignee' | 'owner'; from: string | null; to: string | null; byService: boolean; occurredAt: number | null; entryId: string; followOnOperationId?: string }
@@ -750,6 +760,10 @@ export class JiraWork extends JiraClient {
   }
 
   private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false, request = this.observationRequest, decisionTool?: 'answer' | 'return'): Promise<Issue> {
+    return this.projectWorkIssue(await this.readWorkIssue(id, signal, request), allowOtherTypes, boardOnly, decisionTool)
+  }
+
+  private async readWorkIssue(id: string, signal?: AbortSignal, request = this.observationRequest) {
     await this.checkProject(id, signal, request)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
     const raw = await this.readExactIssue(id, fields.join(','), signal, { request, properties: [followOnProperty, ...workCardProperties].join(',') })
@@ -757,7 +771,7 @@ export class JiraWork extends JiraClient {
     if (this.evictIfProjectMoved(id, raw) || raw.id !== id || f?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Jira readback did not confirm the configured issue identity and project')
     }
-    return this.projectWorkIssue(raw, allowOtherTypes, boardOnly, decisionTool)
+    return raw
   }
 
   private projectWorkIssue(raw: Record<string, any>, allowOtherTypes = false, boardOnly = false, decisionTool?: 'answer' | 'return'): Issue {
@@ -1037,9 +1051,10 @@ export class JiraWork extends JiraClient {
     return { observedAt: new Date().toISOString(), coverage: last && reviewer ? 'complete' as const : 'partial' as const, data: [...issues.values()] }
   }
 
-  async get(cardId: string, details: boolean) {
+  async get(cardId: string, details: boolean, headingPrefix = '') {
     try {
-      const issue = await this.read(this.id(cardId))
+      const raw = await this.readWorkIssue(this.id(cardId))
+      const issue = this.projectWorkIssue(raw)
       const prerequisite = await this.prerequisite(issue, undefined, issue.status === 'To Do' && !!issue.followOn)
       const receipt = issue.followOn
       let followOn: ReturnType<JiraWork['publicFollowOn']> | undefined
@@ -1056,6 +1071,9 @@ export class JiraWork extends JiraClient {
         }
       }
       const card = this.view(issue, prerequisite, followOn, hold)
+      if (headingPrefix && typeof raw.fields.description !== 'string') {
+        card.description = adfText(raw.fields.description, true, false, false, headingPrefix)
+      }
       if (!details) return { outcome: 'available', card }
       try {
         const page = await this.notes(card.issue_id)
@@ -2248,8 +2266,9 @@ export class JiraWork extends JiraClient {
   }
 
   transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }) {
-    // Guard against agent callers accidentally accepting a review; caller labels
-    // are self-declared so this prevents mistakes rather than proving identity.
+    // MCP review acceptance requires the owner-chatgpt caller name and the owner connection’s
+    // credential proof. Without valid proof, MCP treats owner-chatgpt calls as unlabelled.
+    // Other caller labels remain self-declared.
     if ((input.verb === 'Accept Review' || input.verb === 'Accept Final') && !isOwnerReviewActor(actor)) {
       return Promise.resolve(ownerOnlyAcceptRefusal(input.operation_id, input.card_id))
     }
@@ -2775,17 +2794,115 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async readAttachmentInventory(id: string) {
-    const raw = await this.readExactIssue(id, 'project,attachment')
+  private async readAttachmentInventory(id: string, signal?: AbortSignal): Promise<JiraAttachmentSummary[]> {
+    const raw = await this.readExactIssue(id, 'project,attachment', signal)
     if (this.evictIfProjectMoved(id, raw) || raw.id !== id || raw.fields?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Ticket is outside the configured Jira project')
     }
     if (!Array.isArray(raw.fields?.attachment)) throw new Error('Jira attachment inventory unavailable')
-    return raw.fields.attachment.map((item: Record<string, unknown>) => ({
-      id: String(item.id ?? ''),
-      filename: typeof item.filename === 'string' ? item.filename : undefined,
-      size: typeof item.size === 'number' ? item.size : undefined,
-    })).filter((item: { id: string }) => nativeId(item.id)) as Array<{ id: string; filename?: string; size?: number }>
+    return raw.fields.attachment
+      .filter((item: Record<string, unknown>) => nativeId(item.id))
+      .map((item: Record<string, unknown>) => {
+        const attachmentId = String(item.id)
+        const filename = typeof item.filename === 'string' && item.filename.trim()
+          ? item.filename
+          : `attachment-${attachmentId}`
+        const mimeType = typeof item.mimeType === 'string' && item.mimeType.trim()
+          ? item.mimeType
+          : attachmentMimeType(filename)
+        const size = typeof item.size === 'number' && Number.isFinite(item.size) && item.size >= 0
+          ? item.size
+          : 0
+        const createdAt = typeof item.created === 'string' && item.created.trim() ? item.created : null
+        const authorObj = record(item.author)
+        const author = typeof authorObj.displayName === 'string' && authorObj.displayName.trim()
+          ? authorObj.displayName
+          : typeof authorObj.accountId === 'string' && authorObj.accountId.trim()
+            ? authorObj.accountId
+            : null
+        return { id: attachmentId, filename, mime_type: mimeType, size, created_at: createdAt, author }
+      })
+  }
+
+  async listAttachments(cardId: string, signal?: AbortSignal): Promise<JiraAttachmentSummary[]> {
+    const id = this.id(cardId)
+    return this.readAttachmentInventory(id, signal)
+  }
+
+  async readAttachmentContent(
+    cardId: string,
+    attachmentId: string,
+    maxBytes = jiraAttachmentMaxBytes,
+    signal?: AbortSignal,
+  ): Promise<{ attachment: JiraAttachmentSummary; content: Buffer }> {
+    const id = this.id(cardId)
+    if (!nativeId(attachmentId)) throw new JiraWorkInputError('Invalid Jira attachment ID')
+    const limit = Math.min(Math.max(1, Math.floor(maxBytes)), jiraAttachmentMaxBytes)
+    const attachments = await this.readAttachmentInventory(id, signal)
+    const attachment = attachments.find(item => item.id === attachmentId)
+    if (!attachment) throw new JiraAttachmentNotFoundError('Attachment does not belong to this Jira card')
+    if (attachment.size > limit) {
+      throw new JiraAttachmentTooLargeError(`Attachment exceeds the ${limit} byte read limit (${attachment.size} bytes)`)
+    }
+    const response = await this.response(`attachment/content/${attachmentId}?redirect=false`, { method: 'GET', signal })
+    const reader = response.body?.getReader()
+    if (!reader) throw new Error('Jira attachment response missing')
+    const chunks: Uint8Array[] = []
+    let bytes = 0
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        bytes += value.length
+        if (bytes > limit) {
+          throw new JiraAttachmentTooLargeError(`Attachment exceeds the ${limit} byte read limit`)
+        }
+        chunks.push(value)
+      }
+    } finally {
+      await reader.cancel().catch(() => {})
+    }
+    return { attachment, content: Buffer.concat(chunks) }
+  }
+
+  async allNotes(cardId: string, maxPages = 50, signal?: AbortSignal): Promise<{
+    comments: Array<{ id: string; body?: string; created_at: string; updated_at?: string; author_id?: string }>
+    total: number
+    complete: boolean
+    reason?: string
+  }> {
+    const id = this.id(cardId)
+    const comments: Array<{ id: string; body?: string; created_at: string; updated_at?: string; author_id?: string }> = []
+    const seen = new Set<string>()
+    let startAt = 0
+    let expectedTotal = 0
+    for (let page = 0; page < maxPages; page++) {
+      try {
+        const batch = await this.notes(id, startAt, signal)
+        expectedTotal = batch.total
+        for (const comment of batch.comments) {
+          if (seen.has(comment.id)) continue
+          seen.add(comment.id)
+          comments.push(comment)
+        }
+        startAt += batch.comments.length
+        if (startAt >= batch.total) {
+          return { comments, total: batch.total, complete: true }
+        }
+        if (!batch.comments.length) {
+          return { comments, total: batch.total, complete: false, reason: 'Empty Jira comment page before reaching total' }
+        }
+      } catch (error) {
+        if (accessDenied(error)) throw error
+        return {
+          comments,
+          total: expectedTotal,
+          complete: false,
+          reason: error instanceof Error ? error.message : 'Comment pagination interrupted',
+        }
+      }
+    }
+    return { comments, total: expectedTotal, complete: false, reason: `Comment pagination reached ${maxPages}-page cap` }
   }
 
   private async findUploadedAttachment(id: string, filename: string, size: number, baselineIds: readonly string[]) {

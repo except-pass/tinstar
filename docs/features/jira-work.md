@@ -113,15 +113,12 @@ warnings leave complete, fresh Jira census coverage intact.
 
 ### Owner-only review acceptance
 
-In the standard MCP catalog, only the `owner-chatgpt` caller label can use
-`transition_work` with `Accept Review` or `Accept Final`, or `update_work` with
-`kind: "accept_review"`. Other callers, including `Tin Star UI` and unlabelled
-requests (`Tin Star MCP`), receive `not-saved` with `code: "owner-only"` before
-any write or receipt. Agents can still submit for review and reject a review.
-
-The `X-Tinstar-Caller` label is self-declared, so this check prevents accidental
-acceptance without verifying identity. The browser review button saves through
-the separate `/api/reconciliation/workflow` route.
+In the standard MCP catalog, only a [verified `owner-chatgpt` caller](reconciliation-mcp.md#pr-and-release-reads-slice-b)
+can use `transition_work` with `Accept Review` or `Accept Final`, or `update_work`
+with `kind: "accept_review"`. All other callers, including unlabelled requests,
+receive `not-saved` with `code: "owner-only"` before any write or receipt.
+Agents can still submit for review and reject a review. The browser review
+button saves through the separate `/api/reconciliation/workflow` route.
 
 ### Attach a file to Jira
 
@@ -138,6 +135,15 @@ If the result is `partially-saved`, the file may already be on the ticket.
 Check Jira and retry with the same caller, operation ID and inputs. Tin Star
 checks for the dispatched upload without sending the file again and can
 finish posting the comment. A new operation ID can create a second copy.
+
+### Read Jira attachments
+
+Use `GET /api/reconciliation/attachments` with the canonical Jira `card_id`
+query parameter and either the server bearer token or an authorized owner
+session. The response lists attachment metadata. Add the numeric
+`attachment_id` to download a file belonging to that card. An optional positive
+integer `max_bytes` can lower the server limit. Oversized downloads return
+HTTP 413 without a partial file.
 
 ### Start work in Jira
 
@@ -360,6 +366,8 @@ moving it to Verify in Prod. The owner records the passing production check
 before moving the card to Done.
 
 ## Deterministic Jira tend filter and handler
+
+The optional `reconciliation.tswTend.assembleReviewPacket` setting defaults to false. When enabled, a Ready for Review event assembles a read-only packet, logs only a summary, and stores nothing.
 
 With [Jira work mode](#private-server-configuration) enabled, add `reconciliation.tswTend` alongside `reconciliation.jira` on the standalone server. Replace the example project key, field and transition IDs, names and exclusions with the board's values. Populate `neverQueue` with issue keys or numeric issue IDs, `holdOwners` with owner names whose cards should not auto-queue, and `holdPhrases` with case-insensitive word-boundary hold phrases before enabling live writes. All three default to empty lists.
 
