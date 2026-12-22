@@ -803,7 +803,7 @@ export function evaluateWatch(
         progress.part_last_state_observed_at_ms[part.part_id] = check.nextPrev.observedAtMs
         progress.part_last_state_matched[part.part_id] = check.kind === 'stale' || check.kind === 'missing'
           ? false : check.nextPrev.lastMatched
-        if (check.evaluationStatus === 'source_stale') worstStatus = 'source_stale'
+        if (worstStatus === 'complete') worstStatus = check.evaluationStatus
         if (check.matched) satisfied.push(part.part_id)
         else pending.push(part.part_id)
       }
@@ -873,6 +873,9 @@ export function evaluateWatch(
           observedAtMs: progress.part_last_state_observed_at_ms[part.part_id] ?? null,
           lastMatched: wasMatched,
         })
+        if (check.kind === 'future') {
+          return noAction(check.evaluationStatus, makeOutcome(listener, 'not_evaluated', check.reason))
+        }
         if (check.kind === 'duplicate' || check.kind === 'out_of_order') {
           lastReason = check.reason
           continue
@@ -914,7 +917,10 @@ export function evaluateWatch(
             pending.push(part.part_id)
             if (otherCheck.kind === 'stale' || otherCheck.kind === 'missing') {
               progress.part_last_state_matched[part.part_id] = false
-              anyStaleOrMissing ??= otherCheck.evaluationStatus
+              if (!anyStaleOrMissing) {
+                anyStaleOrMissing = otherCheck.evaluationStatus
+                lastReason = otherCheck.reason
+              }
             }
           }
         }
@@ -930,15 +936,13 @@ export function evaluateWatch(
           return finalizeMatch(state.event_id, 'All composite parts satisfied', satisfied, pending)
         }
         if (satisfied.length > 0 && pending.length > 0) {
-          return noAction('complete', makeOutcome(listener, 'partial', 'Some composite parts satisfied', satisfied, pending))
+          return noAction(anyStaleOrMissing ?? 'complete', makeOutcome(listener, 'partial', 'Some composite parts satisfied', satisfied, pending))
         }
-        return noAction('complete', makeOutcome(listener, 'no_match', lastReason ?? 'Composite state did not satisfy condition'))
-      } else {
-        if (newlyMatched && withinLifetimeForMatch(lifetime, nowMs, Date.parse(state.observed_at))) {
-          return finalizeMatch(state.event_id, 'Composite any_of state part matched', satisfied, pending)
-        }
-        return noAction('complete', makeOutcome(listener, 'no_match', lastReason ?? 'Composite any_of did not newly match'))
+      } else if (newlyMatched && withinLifetimeForMatch(lifetime, nowMs, Date.parse(state.observed_at))) {
+        return finalizeMatch(state.event_id, 'Composite any_of state part matched', satisfied, pending)
       }
+      return noAction(anyStaleOrMissing ?? 'complete', makeOutcome(listener,
+        anyStaleOrMissing ? 'unknown' : 'no_match', lastReason ?? 'Composite state did not satisfy condition'))
     }
 
     return noAction('complete', makeOutcome(listener, 'no_match', 'Watch evaluates facts or timers, not state'))

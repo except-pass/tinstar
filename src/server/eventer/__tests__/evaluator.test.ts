@@ -344,6 +344,34 @@ describe('Eventer pure evaluator truth table', () => {
     expect(expiredTick.nextPartialState?.pending_parts).toEqual(['part-a', 'part-b'])
   })
 
+  it.each(['all_of', 'any_of'] as const)('reports incomplete %s state evaluations', type => {
+    const state = makeState()
+    const sibling = makeState({ topic: 'tinstar.state.lab.bench-south', freshness: 'stale' })
+    const watch = makeWatch({
+      type, parts: [state, sibling].map(({ topic }, index) => ({
+        kind: 'current_truth' as const, part_id: `part-${index}`, topic,
+        filters: [{ field: 'calibrated', op: 'eq' as const, value: true }],
+      })),
+    })
+    const currentStates = new Map([[sibling.topic, sibling]])
+    const input = { kind: 'state' as const, state, sequence: 11, currentStates }
+    const future = { ...input, state: makeState({ observed_at: iso(T0 + 1000) }) }
+    expect(evaluateWatch(watch, future, T0)).toMatchObject({
+      evaluationStatus: 'not_evaluated', outcome: { result: 'not_evaluated' }, reservation: null,
+    })
+    expect(evaluateWatch(watch, input, T0)).toMatchObject(type === 'all_of'
+      ? { evaluationStatus: 'source_stale', outcome: { result: 'partial' } }
+      : { evaluationStatus: 'complete', outcome: { result: 'matched' } })
+    const negative = { ...input, state: makeState({ state: { calibrated: false } }) }
+    expect(evaluateWatch(watch, negative, T0)).toMatchObject({
+      evaluationStatus: 'source_stale', outcome: { result: 'unknown' },
+    })
+    currentStates.clear()
+    expect(evaluateWatch(watch, negative, T0)).toMatchObject({
+      evaluationStatus: 'source_missing', outcome: { result: 'unknown' },
+    })
+  })
+
   it('completes recurring all_of when expired truth recovers during the event window', () => {
     const original = makeState({ fresh_until: iso(T0 + 1000) })
     const states = new Map([[original.topic, original]])

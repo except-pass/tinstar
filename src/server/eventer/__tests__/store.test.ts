@@ -7,6 +7,7 @@ import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import { JetStreamApiCodes, JetStreamApiError } from '@nats-io/jetstream'
 import {
   eventerDeltaSchema,
+  eventerHistoryEntrySchema,
   eventerHistoryResumeSchema,
   eventerSnapshotSchema,
   type EventerDelta,
@@ -153,7 +154,7 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
 
     // Second part arrives at exact deadline -> match wins and creates delivery atomically
     now = T0 + 120_000
-    const second = store.ingestState({
+    const calibration = {
       kind: 'state',
       event_id: 'state-bench-1',
       source_id: 'lab:bench',
@@ -168,7 +169,12 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       state: { calibrated: true },
       summary: 'Bench calibrated',
       evidence_pointer: 'lab:bench#1',
-    }, now)
+    } as const
+    const early = store.ingestState({ ...calibration, event_id: 'early-bench', revision: 0 }, now - 1000)
+    expect(eventerHistoryEntrySchema.parse(early.entry)).toMatchObject({
+      evaluation_status: 'not_evaluated', outcomes: [{ result: 'not_evaluated' }],
+    })
+    const second = store.ingestState(calibration, now)
     expect(second.deliveries).toHaveLength(1)
     expect(store.getListener(reg.listener.listener_id)?.status).toBe('matched')
 

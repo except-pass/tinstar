@@ -605,7 +605,7 @@ export class EventerService {
         }, nowMs)
 
         let delivery = reg.delivery
-        if (delivery && (delivery.status === 'pending' || delivery.status === 'retrying')) {
+        if (!reg.duplicate && delivery && (delivery.status === 'pending' || delivery.status === 'retrying')) {
           await this.dispatcher.deliverOne(delivery.delivery_id)
           delivery = this.store.getDelivery(delivery.delivery_id)?.delivery ?? delivery
         }

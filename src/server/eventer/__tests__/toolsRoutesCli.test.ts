@@ -380,13 +380,18 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
     const stack = await setupStack()
     const service = stack.eventer!
     const caller = { id: 'gamma', kind: 'mate' as const, verification: 'proven' as const, mate: 'gamma', home: join(stack.root, 'gamma') }
-    const result = await service.subscriptionsTool({
+    const request = {
       action: 'create', operation_id: 'grant-only', label: 'Grant only',
       condition: { type: 'date_time', at: '2026-10-15T14:00:00Z', timezone: 'UTC', mode: 'not_before' },
       lifetime: { kind: 'once' }, watch_action: { kind: 'wake_me', message: 'Wake gamma' },
-    }, caller)
+    }
+    const result = await service.subscriptionsTool(request, caller)
     expect(result).toMatchObject({ ok: true, delivery: { status: 'retrying' } })
     const id = service.store.getSnapshot().deliveries[0]!.delivery_id
+    const before = service.store.getDelivery(id)
+    const duplicate = await service.subscriptionsTool(request, caller)
+    expect(duplicate).toMatchObject({ duplicate_operation: true, delivery: before!.delivery })
+    expect(service.store.getDelivery(id)).toEqual(before)
     service.stop()
     const publish = vi.fn(async () => ({ sequence: 1, streamCreated: 's1', consumerCreated: 'c1' }))
     const restarted = new EventerService(service.config, {
