@@ -3,9 +3,11 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
 import { chmodSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
+import { createRequire } from 'node:module'
 import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import { connect } from '@nats-io/transport-node'
 import { jetstream, jetstreamManager } from '@nats-io/jetstream'
 import { Journal } from '../../../../event-publisher/journal.js'
@@ -20,6 +22,8 @@ import { startEventerRuntime } from '../broker'
 import { EventerDeliveryDispatcher, type InboxBrokerHandle } from '../delivery'
 import { EventerAuthorizationError, EventerStore } from '../store'
 import type { ResolvedTargetBinding } from '../types'
+
+const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 
 const dirs: string[] = []
 const servers: Server[] = []
@@ -268,7 +272,8 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     dirs.push(dir)
     const now = Date.now()
     const leases = new CardLeases(dir)
-    const store = new EventerStore({ dbPath: join(dir, 'eventer.sqlite'), now: () => now })
+    const dbPath = join(dir, 'eventer.sqlite')
+    const store = new EventerStore({ dbPath, now: () => now })
 
     const topic = 'tinstar.state.lab.bench-north'
     const cardA: JiraEventWait = {
@@ -300,7 +305,15 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
       caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
       target: { recipient: { target_id: 'target:mate:alpha', kind: 'mate', mate: 'alpha', home: '/tmp/alpha', display_name: 'alpha' } },
     }, now)
-    store.setCardWaitClaimForGuardTest(claimedWatch.listener.listener_id, cardA.cardId, cardA.key, cardA.generation)
+    store.close()
+    const rawDb = new DatabaseSync(dbPath) as SqliteDatabase
+    rawDb.prepare('UPDATE eventer_listeners SET card_binding_json = ? WHERE listener_id = ?').run(
+      JSON.stringify({ card_id: cardA.cardId, card_key: cardA.key, wait_generation: cardA.generation }),
+      claimedWatch.listener.listener_id,
+    )
+    rawDb.close()
+    const reopenedStore = new EventerStore({ dbPath, now: () => now })
+    const useStore = reopenedStore
 
     const publishedLegacy: string[] = []
     const waits = createWorkWaits({
@@ -311,7 +324,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
       } as never,
       workWaitSettings: { server: 'nats://127.0.0.1:4222', routes: [{ mate: 'alpha', home: '/tmp/alpha' }, { mate: 'beta', home: '/tmp/beta' }] },
       workWakeRoute: async (wait: JiraEventWait) => (wait.cardId === cardA.cardId ? routeA : routeB),
-      isCardWaitClaimedByEventer: (cardId, gen) => store.isCardWaitClaimed(cardId, gen),
+      isCardWaitClaimedByEventer: (cardId, gen) => useStore.isCardWaitClaimed(cardId, gen),
     }, {
       publish: async (mate, event) => {
         publishedLegacy.push(`${mate}:${event.event_id}`)
@@ -339,7 +352,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     expect(publishedLegacy[0]).toMatch(/^beta:/)
 
     // Now fire Eventer on the same state observation -> Eventer fires ONLY for alpha!
-    const eventerIngest = store.ingestState({
+    const eventerIngest = useStore.ingestState({
       kind: 'state',
       event_id: statePayload.event_id,
       source_id: statePayload.source_id,
@@ -358,12 +371,13 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     expect(eventerIngest.deliveries).toHaveLength(1)
     expect(eventerIngest.deliveries[0]?.recipient.target_id).toBe('target:mate:alpha')
 
-    // TswTendHandler classifyDependentMatch also skips Eventer-claimed cardA
+    // TswTendHandler classifyDependentMatch skips Eventer-claimed cardA ONLY for its claimed waitGeneration while delivery is unfinished
     const tendCandidate = {
       unsupportedReason: null,
       cardId: cardA.cardId,
       issueId: cardA.issueId,
       key: cardA.key,
+      waitGeneration: cardA.generation,
       url: 'https://demo.atlassian.invalid/browse/DEMO-101',
       projectId: '10001',
       projectKey: 'DEMO',
@@ -389,17 +403,43 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     } as TendIssue
     const triggerIssue = { ...tendCandidate, cardId: 'jira:demo.atlassian.invalid:10001:99', issueId: '99', key: 'DEMO-99', status: 'Done' }
     const tendMatch = classifyDependentMatch(tendCandidate, triggerIssue, 'Done', 'https://demo.atlassian.invalid', '10000', {
-      isClaimedByEventer: (cardId, gen) => store.isCardWaitClaimed(cardId, gen),
+      isClaimedByEventer: (cardId, gen) => useStore.isCardWaitClaimed(cardId, gen),
     })
     expect(tendMatch).toEqual({ kind: 'unsatisfied', reason: 'Managed by Eventer' })
-    store.close()
+
+    // D20: Different wait generation on the same card is NOT claimed by Eventer
+    const laterGenCandidate = { ...tendCandidate, waitGeneration: 'gen-101-later' }
+    expect(useStore.isCardWaitClaimed(cardA.cardId, 'gen-101-later')).toBe(false)
+    const laterGenMatch = classifyDependentMatch(laterGenCandidate, triggerIssue, 'Done', 'https://demo.atlassian.invalid', '10000', {
+      isClaimedByEventer: (cardId, gen) => useStore.isCardWaitClaimed(cardId, gen),
+    })
+    expect(laterGenMatch).not.toEqual({ kind: 'unsatisfied', reason: 'Managed by Eventer' })
+
+    // D20: Once the matched watch's delivery finishes (accepted), the claim is released
+    useStore.recordDeliveryAttempt(eventerIngest.deliveries[0]!.delivery_id, {
+      outcome: 'accepted',
+      nextStatus: 'accepted',
+      http_status: null,
+      receipt_id: 'rcpt-done',
+      via: 'inbox',
+      error: null,
+      parked_reason: null,
+      next_attempt_at_ms: null,
+    }, now)
+    expect(useStore.isCardWaitClaimed(cardA.cardId, cardA.generation)).toBe(false)
+    expect(useStore.isCardWaitClaimed(cardA.cardId)).toBe(false)
+    expect(classifyDependentMatch(tendCandidate, triggerIssue, 'Done', 'https://demo.atlassian.invalid', '10000', {
+      isClaimedByEventer: (cardId, gen) => useStore.isCardWaitClaimed(cardId, gen),
+    })).not.toEqual({ kind: 'unsatisfied', reason: 'Managed by Eventer' })
+    useStore.close()
   })
 
   it('A1-A4: routes remote mates via inbox broker with waiting-for-receiver state, leaves missing webhook receipt null, parks unconfigured/unsafe-token targets, and honors bot routes', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'eventer-a1-a4-'))
     dirs.push(dir)
     const now = T0
-    const store = new EventerStore({ dbPath: join(dir, 'eventer.sqlite'), now: () => now })
+    const dbPath = join(dir, 'eventer.sqlite')
+    const store = new EventerStore({ dbPath, now: () => now })
     const caller = { id: 'mate-alpha', kind: 'mate' as const, verification: 'proven' as const }
 
     // A2: webhook returning 200 with NO x-receipt-id header -> receipt_id must stay null
@@ -541,6 +581,45 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     expect(dUnsafe.parked_reason).not.toContain(unsafeTokenFile)
 
     store.close()
+  })
+
+  it('D23: surfaces broker connection or permission failures as an unhealthy source rather than silence', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-d23-'))
+    dirs.push(dir)
+    const store = new EventerStore({ dbPath: join(dir, 'eventer.sqlite') })
+    const dispatcher = new EventerDeliveryDispatcher(store)
+    const closedPort = await freePort()
+    const stop = startEventerRuntime({
+      retention: { maxEvents: 100, maxDeltas: 500, maxAgeMs: null, processedRetentionMs: null, closedWatchRetentionMs: null },
+      targets: [],
+      delivery: { maxAttempts: 3, initialBackoffMs: 100, maxBackoffMs: 1000, timeoutMs: 2000 },
+      broker: {
+        server: `nats://127.0.0.1:${closedPort}`,
+        factsStream: 'TINSTAR_FACTS',
+        factsDurable: 'eventer-facts',
+        statesStream: 'TINSTAR_STATES',
+        statesDurable: 'eventer-states',
+        workflowsStream: 'TINSTAR_WORKFLOW_STATES',
+        workflowsDurable: 'eventer-workflows',
+        inboxStream: 'TINSTAR_INBOX',
+        catchupGraceMs: 60_000,
+      },
+    }, store, dispatcher, { tickIntervalMs: 5000 })
+
+    try {
+      const deadline = Date.now() + 3000
+      while (Date.now() < deadline) {
+        const brokerSrc = store.getCoverageSummary().sources.find(s => s.source_id === 'eventer:broker')
+        if (brokerSrc) break
+        await new Promise(r => setTimeout(r, 25))
+      }
+      const brokerSrc = store.getCoverageSummary().sources.find(s => s.source_id === 'eventer:broker')
+      expect(brokerSrc?.health).toBe('unavailable')
+      expect(brokerSrc?.reason).toMatch(/NATS broker/i)
+    } finally {
+      stop()
+      store.close()
+    }
   })
 
   it('uses one shared durable JetStream consumer per stream and delivers remote mate wake through real TINSTAR_INBOX subscriber on isolated nats-server', async () => {

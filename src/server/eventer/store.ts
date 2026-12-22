@@ -672,21 +672,6 @@ export class EventerStore {
     `).run(recipient.target_id, JSON.stringify(recipient))
   }
 
-  upsertSourceHealth(source: EventerSourceHealth, nowMs = this.now()): void {
-    const nowIso = new Date(nowMs).toISOString()
-    const delta = this.inTx(() => {
-      this.db.prepare(`
-        INSERT INTO eventer_sources (source_id, health_json, updated_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(source_id) DO UPDATE SET health_json = excluded.health_json, updated_at = excluded.updated_at
-      `).run(source.source_id, JSON.stringify(source), nowIso)
-      const d = this.appendDelta([{ kind: 'source_health_changed', source }], nowIso, nowMs)
-      this.pruneRetention(nowMs)
-      return d
-    })
-    this.emitDeltas([delta])
-  }
-
   recordCoverageGap(gap: EventerCoverageGap, nowMs = this.now()): { entry: EventerHistoryEntry; delta: EventerDelta } {
     const nowIso = new Date(nowMs).toISOString()
     const res = this.inTx(() => {
@@ -1779,15 +1764,49 @@ export class EventerStore {
     return updated
   }
 
+  upsertSourceHealth(source: EventerSourceHealth, nowMs = this.now()): void {
+    const nowIso = new Date(nowMs).toISOString()
+    let emitDelta: EventerDelta | null = null
+    this.inTx(() => {
+      const prev = this.readSourcesMap().get(source.source_id)
+      const changed = !prev || canonicalSourceSignature(prev) !== canonicalSourceSignature(source)
+      this.db.prepare(`
+        INSERT INTO eventer_sources (source_id, health_json, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(source_id) DO UPDATE SET health_json = excluded.health_json, updated_at = excluded.updated_at
+      `).run(source.source_id, JSON.stringify(source), nowIso)
+      if (changed) {
+        emitDelta = this.appendDelta([{ kind: 'source_health_changed', source }], nowIso, nowMs)
+        this.pruneRetention(nowMs)
+      }
+    })
+    if (emitDelta) this.emitDeltas([emitDelta])
+  }
+
+  clearSourceHealth(sourceId: string): void {
+    this.db.prepare('DELETE FROM eventer_sources WHERE source_id = ?').run(sourceId)
+  }
+
   /**
-   * Cutover guard query: returns true when an active or matched Eventer
-   * subscription owns `(cardId, generation)` so legacy WorkWaits / TswTend
-   * never emit a second wake.
+   * Cutover guard query: returns true when an armed, paused, or
+   * matched-with-unfinished-delivery Eventer subscription owns `(cardId, generation)`
+   * so legacy WorkWaits / TswTend never emit a second wake.
    */
   isCardWaitClaimed(cardId: string, generation?: string): boolean {
     const rows = this.db.prepare(`
-      SELECT card_binding_json FROM eventer_listeners
-      WHERE card_binding_json IS NOT NULL AND status IN ('armed', 'paused', 'matched')
+      SELECT l.card_binding_json FROM eventer_listeners l
+      WHERE l.card_binding_json IS NOT NULL
+        AND (
+          l.status IN ('armed', 'paused')
+          OR (
+            l.status = 'matched'
+            AND EXISTS (
+              SELECT 1 FROM eventer_deliveries d
+              WHERE d.listener_id = l.listener_id
+                AND d.status IN ('pending', 'retrying', 'parked')
+            )
+          )
+        )
     `).all() as Array<{ card_binding_json: string }>
     for (const row of rows) {
       const binding = JSON.parse(row.card_binding_json) as NonNullable<EventerListener['card_binding']>
@@ -1796,15 +1815,6 @@ export class EventerStore {
       }
     }
     return false
-  }
-
-  /**
-   * Registers a card-wait claim row solely for testing cutover guards against
-   * legacy paths until wait-binding integration lands in a later task.
-   */
-  setCardWaitClaimForGuardTest(listenerId: string, cardId: string, cardKey: string, waitGeneration: string): void {
-    this.db.prepare('UPDATE eventer_listeners SET card_binding_json = ? WHERE listener_id = ?')
-      .run(JSON.stringify({ card_id: cardId, card_key: cardKey, wait_generation: waitGeneration }), listenerId)
   }
 
   getRetention(): EventerRetention {

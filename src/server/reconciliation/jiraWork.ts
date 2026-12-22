@@ -246,6 +246,7 @@ export interface TendIssue {
   links: TendLink[]
   decisionSummary: { open: string[]; answered: string[]; error: string | null }
   prUrls: string[]
+  waitGeneration?: string
 }
 function extractPullUrls(texts: readonly string[]): string[] {
   const urls = new Set<string>()
@@ -1322,6 +1323,14 @@ export class JiraWork extends JiraClient {
     const confirmed = await readIssue()
     if (!confirmed || confirmed.updated_at !== issue.updated_at) throw new Error('Jira wait changed during its history read')
     return { cardId, issueId: id, key: issue.key, generation, owner: issue.owner, condition }
+  }
+
+  async readWaitGeneration(issueId: string, signal = AbortSignal.timeout(20_000)): Promise<string | undefined> {
+    try {
+      return await this.eventWaitGeneration(issueId, signal)
+    } catch {
+      return undefined
+    }
   }
 
   private async eventWaitGeneration(id: string, signal: AbortSignal) {

@@ -389,7 +389,7 @@ export class EventerService {
         ok: true as const,
         ...resume,
         entries: filtered,
-        next_cursor: filtered.length > 0 ? filtered[filtered.length - 1]!.cursor : resume.next_cursor,
+        next_cursor: resume.next_cursor,
       }
     }
 
@@ -605,7 +605,7 @@ export class EventerService {
 
         let delivery = reg.delivery
         if (delivery && (delivery.status === 'pending' || delivery.status === 'retrying')) {
-          await this.dispatcher.drainDue(nowMs)
+          await this.dispatcher.deliverOne(delivery.delivery_id)
           delivery = this.store.getDelivery(delivery.delivery_id)?.delivery ?? delivery
         }
 
@@ -649,7 +649,7 @@ export class EventerService {
       }
       try {
         this.store.requeueDeliveryForRedeliver(input.delivery_id, callerRecord, nowMs)
-        await this.dispatcher.drainDue(nowMs)
+        await this.dispatcher.deliverOne(input.delivery_id)
         const updated = this.store.getDelivery(input.delivery_id)
         return {
           ok: true as const,
@@ -674,7 +674,7 @@ export class EventerService {
         const res = this.store.resumeListener(input.listener_id, callerRecord, nowMs, id => this.targetsById.get(id))
         let delivery = res.delivery
         if (delivery && (delivery.status === 'pending' || delivery.status === 'retrying')) {
-          await this.dispatcher.drainDue(nowMs)
+          await this.dispatcher.deliverOne(delivery.delivery_id)
           delivery = this.store.getDelivery(delivery.delivery_id)?.delivery ?? delivery
         }
         return { ok: true as const, outcome: 'resumed' as const, listener: res.listener, delivery }

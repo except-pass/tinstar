@@ -428,6 +428,7 @@ export function startEventerRuntime(
           }
           refreshCatchup = pollConsumers
           await pollConsumers(now())
+          store.clearSourceHealth('eventer:broker')
           backoff = 1_000
           const iterators = await Promise.all(consumers.map(c => c.consume({ max_messages: 32 })))
           const stop = () => iterators.forEach(it => it.stop())
@@ -439,7 +440,11 @@ export function startEventerRuntime(
               const nowMs = now()
               const result = await processStreamMessage(feed.stream, msg, store, nowMs, options.targetResolver)
               if (result === 'retry') continue
-              await dispatcher.drainDue(nowMs)
+              void dispatcher.drainDue(nowMs).catch(err => {
+                if (!signal.aborted) {
+                  log.warn('eventer', `Background delivery drain error: ${err instanceof Error ? err.message : String(err)}`)
+                }
+              })
             }
           })
           try {
@@ -464,7 +469,25 @@ export function startEventerRuntime(
           }
         } catch (error) {
           if (!signal.aborted) {
-            log.warn('eventer', `Eventer broker unavailable (${error instanceof Error ? error.message : String(error)}); retry in ${backoff / 1_000}s`)
+            const errMsg = error instanceof Error ? error.message : String(error)
+            const nowMs = now()
+            const nowIso = new Date(nowMs).toISOString()
+            const permissionDenied = /permission|authorization|violation|denied|unauthorized/i.test(errMsg)
+            const detail = permissionDenied
+              ? `NATS broker permission error: ${errMsg}`
+              : `NATS broker unavailable: ${errMsg}`
+            store.upsertSourceHealth({
+              source_id: 'eventer:broker',
+              provider: 'nats',
+              family: 'resource',
+              health: 'unavailable',
+              reason: detail.slice(0, 500),
+              last_observed_at: nowIso,
+              last_success_at: null,
+              fresh_until: null,
+              journal_accounting: null,
+            }, nowMs)
+            log.warn('eventer', `Eventer broker unavailable (${errMsg}); retry in ${backoff / 1_000}s`)
           }
         } finally {
           options.onInboxBroker?.(undefined)

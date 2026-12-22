@@ -168,6 +168,7 @@ export interface TendJiraAdapter {
     actor: string,
   ): Promise<TendWriteResult>
   waitingForTendCards(options?: { flaggedField?: string; waitingStatus?: string }): Promise<TendIssue[]>
+  readWaitGeneration?(issueId: string): Promise<string | undefined>
   offersResolveWait(cardId: string, preferred: { id?: string; name?: string }): Promise<boolean>
   clearWaitForTend(
     cardId: string,
@@ -361,7 +362,7 @@ export function classifyDependentMatch(
   if (/^tinstar-wait-v1\b/.test(unblocksWhen.trimStart())) {
     return { kind: 'unsatisfied', reason: 'Managed by WorkWaits' }
   }
-  if (options?.isClaimedByEventer?.(candidate.cardId)) {
+  if (options?.isClaimedByEventer?.(candidate.cardId, candidate.waitGeneration)) {
     return { kind: 'unsatisfied', reason: 'Managed by Eventer' }
   }
   const targetMatches = matchesTextMention(blockerTarget, trigger, site)
@@ -708,8 +709,14 @@ export class TswTendHandler {
     })
     for (const candidate of waitingCards) {
       if (candidate.issueId === issue.issueId || candidate.key === issue.key) continue
+      const hydratedCandidate =
+        candidate.waitGeneration === undefined &&
+        this.deps.isCardWaitClaimedByEventer?.(candidate.cardId) &&
+        jira.readWaitGeneration
+          ? { ...candidate, waitGeneration: await jira.readWaitGeneration(candidate.issueId) }
+          : candidate
       const match = classifyDependentMatch(
-        candidate,
+        hydratedCandidate,
         issue,
         effectiveTo,
         jira.jiraSite,

@@ -82,6 +82,7 @@ Example configuration using invented stand-in targets:
 Both the MCP tools (`events`, `subscriptions`) and the CLI (`tinstar events ...`, `tinstar subscriptions ...`) share the same service layer:
 
 - `events`: `discover`, `sources`, `history`, `inspect`
+  - When `history` is called with filters (`family`, `event_type`, `kind`), a page can contain fewer entries than `limit`; `next_cursor` always advances past all scanned entries in the page.
 - `subscriptions`: `create`, `list`, `inspect`, `pause`, `resume`, `cancel`, `redeliver`
 
 Repeating `create` with the same `operation_id` and parameters returns the existing watch without registering a duplicate; reusing an `operation_id` with different parameters is refused as a conflict.
@@ -101,4 +102,21 @@ Reading or replaying the feed never sends, retries, or acknowledges deliveries.
 - **Single shared JetStream consumer per stream**: uses one pull consumer per upstream stream (`eventer-facts`, `eventer-states`, `eventer-workflows`), never per-subscription consumers.
 - **Atomic SQLite reservation**: one-time match reservations and delivery rows commit in a single `BEGIN IMMEDIATE` transaction (`PRAGMA synchronous = FULL`), so deadlines cannot cancel an already-reserved delivery.
 - **Independent delivery state**: failures are retried per delivery with the same `action_id` and `idempotency_key`; non-retryable HTTP `4xx` responses (e.g. `400`) park cleanly for inspection and authorized `redeliver`; receiver `acceptance` and `execution.status` stay separate.
-- **No double wakes**: `WorkWaits` and `TswTendHandler` skip any `(card_id, wait_generation)` claimed by an active Eventer subscription.
+- **No double wakes**: `WorkWaits` and `TswTendHandler` skip any `(card_id, wait_generation)` claimed by an active Eventer subscription (or a `matched` subscription whose delivery is still unfinished).
+
+## NATS Subjects Required by the Eventer Broker Login
+
+If the service connects with `TINSTAR_EVENTER_NKEY_SEED` or falls back to `TINSTAR_WAIT_NKEY_SEED`, that NATS login needs permissions on the following subjects:
+
+- Reply inbox for JetStream control requests, pull fetches, and acks: `_INBOX.tinstar_eventer.*` (plus `_INBOX.*` and `$JS.ACK.>`)
+- Upstream JetStream streams (`TINSTAR_FACTS` with durable `eventer-facts` on `tinstar.fact.>`, `TINSTAR_STATES` with durable `eventer-states` on `tinstar.state.>`, and `TINSTAR_WORKFLOW_STATES` with durable `eventer-workflows` on `workflow.state.>` / configured workflow prefix):
+  - `$JS.API.STREAM.INFO.<stream>`
+  - `$JS.API.CONSUMER.INFO.<stream>.<durable>`
+  - `$JS.API.CONSUMER.CREATE.<stream>.<durable>` and `$JS.API.CONSUMER.CREATE.<stream>.<durable>.>`
+  - `$JS.API.CONSUMER.MSG.NEXT.<stream>.<durable>`
+  - Subscribe to `tinstar.fact.>`, `tinstar.state.>`, and workflow state subjects
+- Downstream inbox stream (`TINSTAR_INBOX`):
+  - `$JS.API.STREAM.INFO.TINSTAR_INBOX`, `$JS.API.CONSUMER.INFO.TINSTAR_INBOX.*`
+  - Publish to `inbox.mate.>`
+
+Permission or connection errors on these subjects surface in `events(action="sources")` as an unhealthy `eventer:broker` source (`health: "unavailable"`).

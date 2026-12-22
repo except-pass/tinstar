@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Ajv2020 } from 'ajv/dist/2020'
 import addFormats from 'ajv-formats'
 import { randomBytes } from 'node:crypto'
@@ -496,5 +496,108 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
     })
 
     stack.eventer?.stop()
+  })
+
+  it('D19 & D22: create/redeliver send only their own delivery, and filtered history advances next_cursor past filtered-out entries', async () => {
+    const stack = await setupStack({ withEventer: true, withKey: true })
+    const service = stack.eventer!
+    const alphaCaller = { id: 'mate-alpha', kind: 'mate' as const, verification: 'proven' as const, mate: 'mate-alpha', home: join(stack.root, 'mate-alpha') }
+    const alphaTarget = {
+      recipient: { target_id: 'target:mate:mate-alpha', kind: 'mate' as const, mate: 'mate-alpha', home: join(stack.root, 'mate-alpha'), display_name: 'mate-alpha' },
+    }
+
+    // D19: Seed a parked/due background delivery B, then create an immediately matching not_before watch A -> only A's delivery is attempted
+    const watchB = service.store.registerWatch({
+      operation_id: 'op-d19-other',
+      label: 'Other watch',
+      condition: { type: 'date_time', at: '2026-10-15T14:00:00Z', timezone: 'UTC', mode: 'not_before' },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Other wake' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: alphaTarget,
+    })
+    expect(watchB.delivery?.status).toBe('pending')
+
+    const deliverSpy = vi.spyOn(service.dispatcher, 'deliverOne')
+    const drainSpy = vi.spyOn(service.dispatcher, 'drainDue')
+
+    const createRes = await service.subscriptionsTool({
+      action: 'create',
+      operation_id: 'op-d19-own',
+      label: 'Immediate timer',
+      condition: { type: 'date_time', at: '2026-10-15T14:00:00Z', timezone: 'UTC', mode: 'not_before' },
+      lifetime: { kind: 'once' },
+      watch_action: { kind: 'wake_me', message: 'My immediate wake' },
+    }, alphaCaller)
+    expect(createRes.ok).toBe(true)
+    if (createRes.ok && 'delivery' in createRes && createRes.delivery) {
+      expect(deliverSpy).toHaveBeenCalledTimes(1)
+      expect(deliverSpy).toHaveBeenCalledWith(createRes.delivery.delivery_id)
+      expect(drainSpy).not.toHaveBeenCalled()
+    }
+
+    // D19: redeliver sends ONLY its own delivery_id
+    deliverSpy.mockClear()
+    drainSpy.mockClear()
+    service.store.recordDeliveryAttempt(watchB.delivery!.delivery_id, {
+      outcome: 'rejected',
+      nextStatus: 'parked',
+      http_status: 400,
+      receipt_id: null,
+      error: 'Bad request',
+      via: 'webhook',
+      parked_reason: 'HTTP 400',
+      next_attempt_at_ms: null,
+    })
+    const redelRes = await service.subscriptionsTool({
+      action: 'redeliver',
+      delivery_id: watchB.delivery!.delivery_id,
+    }, alphaCaller)
+    expect(redelRes.ok).toBe(true)
+    expect(deliverSpy).toHaveBeenCalledTimes(1)
+    expect(deliverSpy).toHaveBeenCalledWith(watchB.delivery!.delivery_id)
+    expect(drainSpy).not.toHaveBeenCalled()
+
+    // D22: Ingest ci-1, github-1, github-2, ci-2 and page history filtered by family='ci' with limit=2
+    const baseMs = Date.parse('2026-10-15T14:00:00Z')
+    const eventsToIngest = [
+      { id: 'evt-d22-ci1', fam: 'ci' as const, type: 'job.ok' },
+      { id: 'evt-d22-gh1', fam: 'github' as const, type: 'pr.updated' },
+      { id: 'evt-d22-gh2', fam: 'github' as const, type: 'pr.updated' },
+      { id: 'evt-d22-ci2', fam: 'ci' as const, type: 'job.ok' },
+    ]
+    for (let i = 0; i < eventsToIngest.length; i++) {
+      const ev = eventsToIngest[i]!
+      service.store.ingestFact({
+        kind: 'fact',
+        event_id: ev.id,
+        source_id: `${ev.fam}:src`,
+        environment: 'staging',
+        family: ev.fam,
+        event_type: ev.type,
+        subject: { type: 'item', id: ev.id },
+        observed_at: new Date(baseMs + i * 1000).toISOString(),
+        occurred_at: new Date(baseMs + i * 1000).toISOString(),
+        timing_honesty: 'source_occurred',
+        summary: ev.id,
+        evidence_pointer: null,
+      })
+    }
+
+    const page1 = service.eventsTool({ action: 'history', family: 'ci', limit: 2 })
+    expect(page1.ok).toBe(true)
+    if (page1.ok && 'entries' in page1 && page1.status === 'ok') {
+      expect(page1.entries.map(e => e.event?.event_id)).toEqual(['evt-d22-ci1'])
+      expect(page1.has_more).toBe(true)
+      // next_cursor must point at the 2nd raw scanned entry (github), NOT stall on ci-1
+      const page2 = service.eventsTool({ action: 'history', family: 'ci', after: page1.next_cursor!, limit: 2 })
+      expect(page2.ok).toBe(true)
+      if (page2.ok && 'entries' in page2 && page2.status === 'ok') {
+        expect(page2.entries.map(e => e.event?.event_id)).toEqual(['evt-d22-ci2'])
+        expect(page2.has_more).toBe(false)
+      }
+    }
+
+    service.stop()
   })
 })
