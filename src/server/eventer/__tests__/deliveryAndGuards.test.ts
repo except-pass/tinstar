@@ -608,6 +608,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-remote-1","sav
           workflowsStream: 'TINSTAR_WORKFLOW_STATES',
           workflowsDurable: 'eventer-workflows',
           inboxStream: 'TINSTAR_INBOX',
+          catchupGraceMs: 60_000,
         },
       }, store, dispatcher, { tickIntervalMs: 100, onInboxBroker: h => { inboxHandle = h } })
 
@@ -625,7 +626,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-remote-1","sav
           schema: 'event-publisher.event.v1',
           event_id: 'evt-js-1',
           event_type: 'build.ok',
-          source: { provider: 'ci', source_id: 'ci:runner', mode: 'live' },
+          source: { provider: 'ci', source_id: 'ci:runner', mode: 'live', environment: 'staging' },
           subject: { type: 'build', id: 'b1' },
           observed_at: new Date().toISOString(),
           occurred_at: new Date().toISOString(),

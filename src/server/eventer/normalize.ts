@@ -32,17 +32,18 @@ function inferFamily(provider: unknown, eventType: unknown, topic: unknown): Eve
   return 'resource'
 }
 
-function inferEnvironment(rawMode: unknown, topic?: string): EventerEnvironment {
+function inferEnvironment(rawEnv: unknown, rawMode: unknown, topic?: string): EventerEnvironment | null {
+  if (typeof rawEnv === 'string' && validEnvironments.has(rawEnv as EventerEnvironment)) {
+    return rawEnv as EventerEnvironment
+  }
   if (typeof rawMode === 'string' && validEnvironments.has(rawMode as EventerEnvironment)) {
     return rawMode as EventerEnvironment
   }
-  if (rawMode === 'live') {
-    if (topic?.includes('.lab.')) return 'lab'
-    return 'prod'
-  }
   if (topic?.includes('.lab.')) return 'lab'
   if (topic?.includes('.staging.')) return 'staging'
-  return 'prod'
+  if (topic?.includes('.dev.')) return 'dev'
+  if (topic?.includes('.prod.')) return 'prod'
+  return null
 }
 
 function scalarFieldsFrom(raw: Record<string, unknown>): Record<string, boolean | number | string> {
@@ -105,7 +106,12 @@ export function normalizeIncomingEvent(
   if (stateObj && stateObj.schema === 'tinstar.state.v1') {
     const topic = typeof stateObj.topic === 'string' ? stateObj.topic : subject
     const observedAt = typeof stateObj.observed_at === 'string' ? stateObj.observed_at : nowIso
-    const freshUntil = typeof stateObj.fresh_until === 'string' ? stateObj.fresh_until : observedAt
+    if (typeof stateObj.fresh_until !== 'string' || !Number.isFinite(Date.parse(stateObj.fresh_until))) {
+      return null
+    }
+    const freshUntil = stateObj.fresh_until
+    const env = inferEnvironment(raw.environment ?? stateObj.environment, (raw.source as { mode?: unknown } | undefined)?.mode, topic)
+    if (!env) return null
     const rawState = stateObj.state && typeof stateObj.state === 'object' && !Array.isArray(stateObj.state)
       ? Object.fromEntries(
           Object.entries(stateObj.state as Record<string, unknown>).filter(([, v]) =>
@@ -126,7 +132,7 @@ export function normalizeIncomingEvent(
       kind: 'state',
       event_id: typeof stateObj.event_id === 'string' ? stateObj.event_id : String(raw.event_id ?? ''),
       source_id: sourceId,
-      environment: inferEnvironment((raw.source as { mode?: unknown } | undefined)?.mode, topic),
+      environment: env,
       family: inferFamily((raw.source as { provider?: unknown } | undefined)?.provider, raw.event_type, topic),
       topic,
       subject: {
@@ -147,13 +153,15 @@ export function normalizeIncomingEvent(
     return checked.success ? checked.data : null
   }
 
-  // Legacy event-publisher.event.v1 fact
-  if (raw.schema === 'event-publisher.event.v1' && typeof raw.event_id === 'string' && typeof raw.event_type === 'string') {
+  // Legacy event-publisher.event.v1 fact (never fall through if payload explicitly claims kind: 'state')
+  if (raw.kind !== 'state' && raw.schema === 'event-publisher.event.v1' && typeof raw.event_id === 'string' && typeof raw.event_type === 'string') {
     const source = raw.source as Record<string, unknown> | undefined
     const subj = raw.subject as Record<string, unknown> | undefined
     if (!subj || typeof subj.type !== 'string' || typeof subj.id !== 'string') return null
 
     const ref = (raw.evidence as Record<string, unknown> | undefined)?.source_reference as Record<string, unknown> | undefined
+    const env = inferEnvironment(raw.environment ?? source?.environment, source?.mode, subject)
+    if (!env) return null
     const isRestricted = raw.event_type === 'ticket.comment.created' && ref?.comment_visibility_restricted === true
     const observedAt = typeof raw.observed_at === 'string' ? raw.observed_at : nowIso
     const occurredAt = typeof raw.occurred_at === 'string' ? raw.occurred_at : null
@@ -162,7 +170,7 @@ export function normalizeIncomingEvent(
       kind: 'fact',
       event_id: raw.event_id,
       source_id: typeof source?.source_id === 'string' && source.source_id ? source.source_id : `${String(source?.provider ?? 'event')}:${subj.type}`,
-      environment: inferEnvironment(source?.mode, subject),
+      environment: env,
       family: inferFamily(source?.provider, raw.event_type, subject),
       event_type: raw.event_type,
       subject: { type: subj.type, id: subj.id },

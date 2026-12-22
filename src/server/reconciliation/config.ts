@@ -145,6 +145,7 @@ const eventerSchema = z.object({
     workflowsStream: z.string().regex(natsName).default('TINSTAR_WORKFLOW_STATES'),
     workflowsDurable: z.string().regex(natsName).default('eventer-workflows'),
     inboxStream: z.string().regex(natsName).default('TINSTAR_INBOX'),
+    catchupGraceMs: z.number().int().min(1000).max(3600_000).default(60_000),
   }).optional(),
   targets: z.array(eventerTargetSchema).default([]),
   delivery: z.object({

@@ -83,6 +83,22 @@ export interface StoredWatch {
   due_at_ms: number | null
 }
 
+export type StreamCategory = 'facts' | 'states' | 'workflows'
+
+export interface StreamConsumerCatchup {
+  stream: string
+  connected: boolean
+  caughtUp: boolean
+  caughtUpAtMs: number | null
+  disconnectedSinceMs: number | null
+  reason?: string | null
+}
+
+export interface TickCatchupContext {
+  streams: ReadonlyMap<StreamCategory, StreamConsumerCatchup>
+  graceMs: number
+}
+
 export type EvaluationInput =
   | {
       kind: 'registration_check'
@@ -108,6 +124,7 @@ export type EvaluationInput =
       currentStates: ReadonlyMap<string, EventerStateObservation>
       sourceHealth: ReadonlyMap<string, EventerSourceHealth>
       coverageGaps: readonly EventerCoverageGap[]
+      catchup?: TickCatchupContext
     }
 
 export interface EvaluationDecision {

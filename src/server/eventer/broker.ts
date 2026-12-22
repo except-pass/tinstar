@@ -10,6 +10,7 @@ import type { EventerConfig } from '../reconciliation/config'
 import type { EventerDeliveryDispatcher, InboxBrokerHandle } from './delivery'
 import { normalizeIncomingEvent } from './normalize'
 import type { BrokerInboxReceipt, EventerStore } from './store'
+import type { StreamCategory, StreamConsumerCatchup, TickCatchupContext } from './types'
 
 export interface EventerBrokerOptions {
   seed?: string
@@ -117,9 +118,15 @@ export function syncFromLocalJournal(
     }> : []
     const accBySource = new Map(accountingRows.map(r => [r.source_id, r]))
     const relayRow = relayName
-      ? (journal.relayStatus() as Array<{ name: string; sequence: number }>).find(r => r.name === relayName)
+      ? (journal.relayStatus() as Array<{
+          name: string
+          sequence: number
+          accounting_from_seq?: number
+          accounting_started_at?: string | null
+        }>).find(r => r.name === relayName)
       : undefined
-    const expectedTotal = Number(relayRow ? journal.totalEventCount(relayRow.sequence) : journal.totalEventCount())
+    const fromSeq = Number(relayRow?.accounting_from_seq ?? 0)
+    const expectedTotal = Number(relayRow ? journal.totalEventCount(relayRow.sequence, fromSeq) : journal.totalEventCount())
 
     const mapped: EventerSourceHealth[] = sources
       .filter(s => s.health !== 'deconfigured')
@@ -139,7 +146,7 @@ export function syncFromLocalJournal(
             schema: 'event-publisher.event.v1',
             event_id: 'probe',
             event_type: `${s.type}.observed`,
-            source: { provider: s.provider },
+            source: { provider: s.provider, environment: 'staging' },
             subject: { type: s.type, id: 'probe' },
             observed_at: new Date(nowMs).toISOString(),
           })?.family ?? 'resource',
@@ -156,9 +163,25 @@ export function syncFromLocalJournal(
                 not_selected: acc.not_selected,
                 restricted: acc.restricted,
               }
-            : null,
+            : relayRow && health === 'ok'
+              ? {
+                  from_position: fromSeq,
+                  journal_position: relayRow.sequence,
+                  forwarded: 0,
+                  not_selected: 0,
+                  restricted: 0,
+                }
+              : null,
         }
       })
+
+    if (relayName && relayRow && fromSeq > 0) {
+      store.recordPreAccountingNoticeOnce(
+        fromSeq,
+        relayRow.accounting_started_at ?? new Date(nowMs).toISOString(),
+        nowMs,
+      )
+    }
 
     if (mapped.length > 0 && relayName) {
       store.syncJournalAccounting(mapped, expectedTotal, nowMs)
@@ -168,6 +191,104 @@ export function syncFromLocalJournal(
   } finally {
     journal?.close()
   }
+}
+
+export interface StreamMessageHandle {
+  subject: string
+  seq: number
+  info: { deliveryCount: number }
+  json(): unknown
+  ackAck(opts?: { timeout?: number }): Promise<boolean>
+  nak(millis?: number): void
+}
+
+/**
+ * Normalizes and ingests a single JetStream message into the Eventer store.
+ * Unusable payloads record a coverage gap and ack; transient store errors nak
+ * up to 3 delivery attempts before recording a gap and acking so the stream never wedges.
+ */
+export async function processStreamMessage(
+  stream: string,
+  msg: StreamMessageHandle,
+  store: EventerStore,
+  nowMs: number,
+  targetResolver?: EventerBrokerOptions['targetResolver'],
+): Promise<'ingested' | 'gap' | 'retry'> {
+  const nowIso = new Date(nowMs).toISOString()
+  let raw: unknown
+  try {
+    raw = msg.json()
+  } catch {
+    const detail = `Unusable JSON on stream ${stream} sequence ${msg.seq}`
+    store.recordCoverageGap({
+      gap_id: `gap:stream:${stream}:${msg.seq}`,
+      source_id: null,
+      reason: 'dropped_events',
+      expected_count: 1,
+      accounted_count: 0,
+      missing_count: 1,
+      from_cursor: String(msg.seq),
+      to_cursor: String(msg.seq),
+      detected_at: nowIso,
+      detail,
+    }, nowMs)
+    log.warn('eventer', `${detail}; acknowledging`)
+    await msg.ackAck({ timeout: 5_000 }).catch(() => {})
+    return 'gap'
+  }
+  const normalized = normalizeIncomingEvent(msg.subject, raw, nowIso)
+  if (!normalized) {
+    const detail = `Rejected unnormalizable event on stream ${stream} sequence ${msg.seq}`
+    store.recordCoverageGap({
+      gap_id: `gap:stream:${stream}:${msg.seq}`,
+      source_id: null,
+      reason: 'dropped_events',
+      expected_count: 1,
+      accounted_count: 0,
+      missing_count: 1,
+      from_cursor: String(msg.seq),
+      to_cursor: String(msg.seq),
+      detected_at: nowIso,
+      detail,
+    }, nowMs)
+    log.warn('eventer', `${detail}; acknowledging`)
+    await msg.ackAck({ timeout: 5_000 }).catch(() => {})
+    return 'gap'
+  }
+  let ingested = true
+  try {
+    if (normalized.kind === 'fact') {
+      store.ingestFact(normalized, nowMs, targetResolver)
+    } else {
+      store.ingestState(normalized, nowMs, targetResolver)
+    }
+  } catch (err) {
+    ingested = false
+    const attempts = msg.info.deliveryCount
+    const errSummary = (err instanceof Error ? err.message : String(err)).slice(0, 200)
+    if (attempts < 3) {
+      log.warn('eventer', `Store ingest failed on ${stream} seq ${msg.seq} attempt ${attempts}: ${errSummary}; scheduling redelivery`)
+      msg.nak(500)
+      return 'retry'
+    }
+    const detail = `Store ingest failed after ${attempts} attempts on stream ${stream} sequence ${msg.seq}: ${errSummary}`
+    store.recordCoverageGap({
+      gap_id: `gap:stream:${stream}:${msg.seq}`,
+      source_id: normalized.source_id,
+      reason: 'dropped_events',
+      expected_count: 1,
+      accounted_count: 0,
+      missing_count: 1,
+      from_cursor: String(msg.seq),
+      to_cursor: String(msg.seq),
+      detected_at: nowIso,
+      detail,
+    }, nowMs)
+  }
+  if (!(await msg.ackAck({ timeout: 5_000 }))) {
+    throw new Error('Upstream JetStream acknowledgment not confirmed')
+  }
+  return ingested ? 'ingested' : 'gap'
 }
 
 /**
@@ -185,6 +306,35 @@ export function startEventerRuntime(
   const now = options.now ?? Date.now
   const tickMs = options.tickIntervalMs ?? 1_000
 
+  const streamCatchup = new Map<StreamCategory, StreamConsumerCatchup>()
+  let refreshCatchup: ((checkMs: number) => Promise<void>) | undefined
+  if (config.broker) {
+    streamCatchup.set('facts', {
+      stream: config.broker.factsStream,
+      connected: false,
+      caughtUp: false,
+      caughtUpAtMs: null,
+      disconnectedSinceMs: now(),
+      reason: 'Connecting to broker',
+    })
+    streamCatchup.set('states', {
+      stream: config.broker.statesStream,
+      connected: false,
+      caughtUp: false,
+      caughtUpAtMs: null,
+      disconnectedSinceMs: now(),
+      reason: 'Connecting to broker',
+    })
+    streamCatchup.set('workflows', {
+      stream: config.broker.workflowsStream,
+      connected: false,
+      caughtUp: false,
+      caughtUpAtMs: null,
+      disconnectedSinceMs: now(),
+      reason: 'Connecting to broker',
+    })
+  }
+
   let tickInFlight = false
   const runTick = async () => {
     if (tickInFlight || signal.aborted) return
@@ -194,7 +344,13 @@ export function startEventerRuntime(
       if (config.journalPath) {
         syncFromLocalJournal(store, config.journalPath, config.relayName, nowMs)
       }
-      store.processTicks(nowMs, options.targetResolver)
+      if (refreshCatchup) {
+        await refreshCatchup(nowMs).catch(() => {})
+      }
+      const catchupContext: TickCatchupContext | undefined = config.broker
+        ? { streams: new Map(streamCatchup), graceMs: config.broker.catchupGraceMs }
+        : undefined
+      store.processTicks(nowMs, options.targetResolver, catchupContext)
       await dispatcher.drainDue(nowMs)
     } catch (error) {
       if (!signal.aborted) {
@@ -221,18 +377,19 @@ export function startEventerRuntime(
             options.onInboxBroker?.(createInboxBrokerHandle(nc, broker.inboxStream))
           }
           const manager = await jetstreamManager(nc, { timeout: 5_000, checkAPI: false })
-          const streamFeeds: Array<{ stream: string; durable: string; filter: string }> = []
-          const candidates = [
-            { stream: broker.factsStream, durable: broker.factsDurable, filter: 'tinstar.fact.>' },
-            { stream: broker.statesStream, durable: broker.statesDurable, filter: 'tinstar.state.>' },
-            { stream: broker.workflowsStream, durable: broker.workflowsDurable, filter: `${workflowSubjectPrefix}.>` },
+          const streamFeeds: Array<{ category: StreamCategory; stream: string; durable: string; filter: string }> = []
+          const candidates: Array<{ category: StreamCategory; stream: string; durable: string; filter: string }> = [
+            { category: 'facts', stream: broker.factsStream, durable: broker.factsDurable, filter: 'tinstar.fact.>' },
+            { category: 'states', stream: broker.statesStream, durable: broker.statesDurable, filter: 'tinstar.state.>' },
+            { category: 'workflows', stream: broker.workflowsStream, durable: broker.workflowsDurable, filter: `${workflowSubjectPrefix}.>` },
           ]
           for (const candidate of candidates) {
             try {
               await manager.streams.info(candidate.stream)
               streamFeeds.push(candidate)
             } catch {
-              // Skip optional streams not provisioned on this broker.
+              // Remove optional unprovisioned stream from catch-up requirements once confirmed absent.
+              streamCatchup.delete(candidate.category)
             }
           }
           if (!streamFeeds.length) {
@@ -241,34 +398,45 @@ export function startEventerRuntime(
           const consumers = await Promise.all(
             streamFeeds.map(f => ensurePullConsumer(nc!, f.stream, f.durable, f.filter)),
           )
+          const pollConsumers = async (checkMs: number) => {
+            await Promise.all(streamFeeds.map(async (feed, index) => {
+              const prev = streamCatchup.get(feed.category)
+              try {
+                const info = await consumers[index]!.info()
+                const caughtUp = info.num_pending === 0 && info.num_ack_pending === 0
+                streamCatchup.set(feed.category, {
+                  stream: feed.stream,
+                  connected: true,
+                  caughtUp,
+                  caughtUpAtMs: caughtUp ? checkMs : (prev?.caughtUpAtMs ?? null),
+                  disconnectedSinceMs: null,
+                  reason: caughtUp ? null : `${info.num_pending} pending, ${info.num_ack_pending} unacked`,
+                })
+              } catch (err) {
+                streamCatchup.set(feed.category, {
+                  stream: feed.stream,
+                  connected: false,
+                  caughtUp: false,
+                  caughtUpAtMs: prev?.caughtUpAtMs ?? null,
+                  disconnectedSinceMs: prev?.disconnectedSinceMs ?? checkMs,
+                  reason: err instanceof Error ? err.message : String(err),
+                })
+              }
+            }))
+          }
+          refreshCatchup = pollConsumers
+          await pollConsumers(now())
           backoff = 1_000
           const iterators = await Promise.all(consumers.map(c => c.consume({ max_messages: 32 })))
           const stop = () => iterators.forEach(it => it.stop())
           signal.addEventListener('abort', stop, { once: true })
-          const receive = iterators.map(async messages => {
+          const receive = iterators.map(async (messages, index) => {
+            const feed = streamFeeds[index]!
             for await (const msg of messages) {
               if (signal.aborted) break
               const nowMs = now()
-              const nowIso = new Date(nowMs).toISOString()
-              let raw: unknown
-              try {
-                raw = msg.json()
-              } catch {
-                log.warn('eventer', `Unusable JSON on ${msg.subject}; acknowledging`)
-                await msg.ackAck({ timeout: 5_000 }).catch(() => {})
-                continue
-              }
-              const normalized = normalizeIncomingEvent(msg.subject, raw, nowIso)
-              if (normalized) {
-                if (normalized.kind === 'fact') {
-                  store.ingestFact(normalized, nowMs, options.targetResolver)
-                } else {
-                  store.ingestState(normalized, nowMs, options.targetResolver)
-                }
-              }
-              if (!(await msg.ackAck({ timeout: 5_000 }))) {
-                throw new Error('Upstream JetStream acknowledgment not confirmed')
-              }
+              const result = await processStreamMessage(feed.stream, msg, store, nowMs, options.targetResolver)
+              if (result === 'retry') continue
               await dispatcher.drainDue(nowMs)
             }
           })
@@ -276,6 +444,18 @@ export function startEventerRuntime(
             if (signal.aborted) stop()
             await Promise.race(receive)
           } finally {
+            refreshCatchup = undefined
+            for (const feed of streamFeeds) {
+              const prev = streamCatchup.get(feed.category)
+              streamCatchup.set(feed.category, {
+                stream: feed.stream,
+                connected: false,
+                caughtUp: false,
+                caughtUpAtMs: prev?.caughtUpAtMs ?? null,
+                disconnectedSinceMs: prev?.disconnectedSinceMs ?? now(),
+                reason: 'Disconnected from broker',
+              })
+            }
             signal.removeEventListener('abort', stop)
             stop()
             await Promise.allSettled(receive)

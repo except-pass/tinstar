@@ -17,6 +17,8 @@ import type {
   EvaluationInput,
   PartProgress,
   StoredWatch,
+  StreamCategory,
+  TickCatchupContext,
   WatchProgress,
 } from './types'
 
@@ -257,14 +259,66 @@ function withinLifetimeForMatch(
 ): boolean {
   if (lifetime.kind === 'once_with_deadline') {
     const deadlineMs = Date.parse(lifetime.deadline_at)
-    // Simultaneous match at deadline_at wins over timeout.
-    return nowMs <= deadlineMs && (eventMs === undefined || eventMs <= deadlineMs)
+    // Events occurring at or before deadline_at remain eligible even if read slightly late.
+    return eventMs !== undefined ? eventMs <= deadlineMs : nowMs <= deadlineMs
   }
   if (lifetime.kind === 'until_date') {
     const expiresMs = Date.parse(lifetime.expires_at)
-    return nowMs < expiresMs && (eventMs === undefined || eventMs < expiresMs)
+    return eventMs !== undefined ? eventMs < expiresMs : nowMs < expiresMs
   }
   return true
+}
+
+function requiredStreamsForCondition(condition: EventerCondition): StreamCategory[] {
+  switch (condition.type) {
+    case 'next_occurrence':
+    case 'missing_expected_event':
+    case 'count':
+      return ['facts']
+    case 'current_state':
+      return ['states', 'workflows']
+    case 'all_of':
+    case 'any_of': {
+      const needed = new Set<StreamCategory>()
+      for (const part of condition.parts) {
+        if (part.kind === 'event_in_window') needed.add('facts')
+        else {
+          needed.add('states')
+          needed.add('workflows')
+        }
+      }
+      return [...needed]
+    }
+    case 'date_time':
+      return []
+  }
+}
+
+function checkCatchupForDeadline(
+  condition: EventerCondition,
+  deadlineMs: number,
+  nowMs: number,
+  catchup: TickCatchupContext | undefined,
+): { status: 'ready' | 'wait' | 'incomplete'; detail: string | null } {
+  if (!catchup || catchup.streams.size === 0) return { status: 'ready', detail: null }
+  const required = requiredStreamsForCondition(condition)
+  const behind: string[] = []
+  for (const cat of required) {
+    const st = catchup.streams.get(cat)
+    if (!st) continue
+    const readyPastDeadline = st.connected && st.caughtUp && st.caughtUpAtMs !== null && st.caughtUpAtMs >= deadlineMs
+    if (!readyPastDeadline) {
+      behind.push(`${st.stream}${st.reason ? ` (${st.reason})` : st.connected ? ' (backlog pending)' : ' (disconnected)'}`)
+    }
+  }
+  if (behind.length === 0) return { status: 'ready', detail: null }
+  if (nowMs < deadlineMs + catchup.graceMs) {
+    return { status: 'wait', detail: `Waiting for stream catch-up past deadline: ${behind.join(', ')}` }
+  }
+  return {
+    status: 'incomplete',
+    detail: `Upstream stream consumer remained behind or disconnected past deadline (${behind.join(', ')})`,
+  }
 }
 
 function makeOutcome(
@@ -342,24 +396,9 @@ function isSourceHealthyFor(
   source: EventerSourceHealth | undefined,
   family: EventerFamily | undefined,
   nowMs: number,
+  requireFreshThroughMs?: number,
 ): { ok: boolean; status: EventerEvaluationStatus; reason: string | null } {
-  if (source) {
-    if (source.health === 'stale' || (source.fresh_until !== null && Date.parse(source.fresh_until) < nowMs)) {
-      return { ok: false, status: 'source_stale', reason: source.reason ?? `Source ${source.source_id} is stale` }
-    }
-    if (source.health !== 'ok') {
-      const status: EventerEvaluationStatus = source.health === 'partial' ? 'partial_coverage'
-        : source.health === 'unavailable' || source.health === 'unconnected' ? 'source_missing'
-          : 'unknown'
-      return { ok: false, status, reason: source.reason ?? `Source ${source.source_id} is ${source.health}` }
-    }
-    return { ok: true, status: 'complete', reason: null }
-  }
-  const relevant = [...sourceHealth.values()].filter(s => family === undefined || s.family === family)
-  if (!relevant.length) {
-    return { ok: false, status: 'source_missing', reason: family ? `No configured source for family ${family}` : 'No configured sources' }
-  }
-  for (const s of relevant) {
+  const checkOne = (s: EventerSourceHealth): { ok: boolean; status: EventerEvaluationStatus; reason: string | null } | null => {
     if (s.health === 'stale' || (s.fresh_until !== null && Date.parse(s.fresh_until) < nowMs)) {
       return { ok: false, status: 'source_stale', reason: s.reason ?? `Source ${s.source_id} is stale` }
     }
@@ -369,6 +408,27 @@ function isSourceHealthyFor(
           : 'unknown'
       return { ok: false, status, reason: s.reason ?? `Source ${s.source_id} is ${s.health}` }
     }
+    if (requireFreshThroughMs !== undefined) {
+      const freshUntilOk = s.fresh_until !== null && Date.parse(s.fresh_until) >= requireFreshThroughMs
+      const lastSuccessOk = s.last_success_at !== null && Date.parse(s.last_success_at) >= requireFreshThroughMs
+      if (!freshUntilOk && !lastSuccessOk) {
+        return {
+          ok: false,
+          status: 'source_stale',
+          reason: `Source ${s.source_id} has no fresh health check covering ${new Date(requireFreshThroughMs).toISOString()}`,
+        }
+      }
+    }
+    return null
+  }
+  if (source) return checkOne(source) ?? { ok: true, status: 'complete', reason: null }
+  const relevant = [...sourceHealth.values()].filter(s => family === undefined || s.family === family)
+  if (!relevant.length) {
+    return { ok: false, status: 'source_missing', reason: family ? `No configured source for family ${family}` : 'No configured sources' }
+  }
+  for (const s of relevant) {
+    const fail = checkOne(s)
+    if (fail) return fail
   }
   return { ok: true, status: 'complete', reason: null }
 }
@@ -525,7 +585,10 @@ export function evaluateWatch(
       const windowStartMs = deadlineMs - condition.window_ms
       const relevantGap = input.coverageGaps.find(g => {
         const gapMs = Date.parse(g.detected_at)
-        return gapMs >= Math.min(watch.armed_at_ms, windowStartMs) && gapMs <= deadlineMs
+        if (gapMs < Math.min(watch.armed_at_ms, windowStartMs) || gapMs > deadlineMs) return false
+        if (condition.family === undefined || g.source_id === null) return true
+        const gapSourceFamily = input.sourceHealth.get(g.source_id)?.family
+        return gapSourceFamily === condition.family || g.source_id.startsWith(`${condition.family}:`)
       })
       if (relevantGap) {
         progress.missing_had_gap = true
@@ -591,7 +654,16 @@ export function evaluateWatch(
           const nextStatus: EventerListener['status'] = isRecurring(lifetime) ? 'armed' : 'expired'
           return noAction('complete', makeOutcome(listener, 'no_match', 'Expected event arrived before deadline'), nextStatus, nextStatus === 'expired' ? 'Expected event observed within window' : null)
         }
-        const healthCheck = isSourceHealthyFor(input.sourceHealth, undefined, condition.family, nowMs)
+        const catchupCheck = checkCatchupForDeadline(condition, deadlineMs, nowMs, input.catchup)
+        if (catchupCheck.status === 'wait') {
+          const res = noAction('not_evaluated', null, 'armed', catchupCheck.detail)
+          return { ...res, nextDueAtMs: Math.min(nowMs + 1000, deadlineMs + (input.catchup?.graceMs ?? 60_000)) }
+        }
+        if (catchupCheck.status === 'incomplete') {
+          const nextStatus: EventerListener['status'] = isRecurring(lifetime) ? 'armed' : 'expired'
+          return noAction('partial_coverage', makeOutcome(listener, 'unknown', catchupCheck.detail), nextStatus, catchupCheck.detail)
+        }
+        const healthCheck = isSourceHealthyFor(input.sourceHealth, undefined, condition.family, nowMs, deadlineMs)
         const windowStartMs = deadlineMs - condition.window_ms
         const armedAfterWindowStart = watch.armed_at_ms > windowStartMs
         if (progress.missing_had_gap || armedAfterWindowStart || !healthCheck.ok) {
@@ -610,7 +682,7 @@ export function evaluateWatch(
             reason,
           )
         }
-        if (withinLifetimeForMatch(lifetime, nowMs)) {
+        if (withinLifetimeForMatch(lifetime, nowMs, deadlineMs)) {
           return finalizeMatch(`missing:${listener.listener_id}:${listener.revision}:${condition.deadline_at}`, `Expected event was absent through ${condition.deadline_at} with complete coverage`, ['missing_expected_event'])
         }
       }
@@ -630,21 +702,32 @@ export function evaluateWatch(
     if (lifetime.kind === 'once_with_deadline') {
       const deadlineMs = Date.parse(lifetime.deadline_at)
       if (nowMs >= deadlineMs) {
+        const catchupCheck = checkCatchupForDeadline(condition, deadlineMs, nowMs, input.catchup)
+        if (catchupCheck.status === 'wait') {
+          const res = noAction('not_evaluated', null, 'armed', catchupCheck.detail)
+          return { ...res, nextDueAtMs: Math.min(nowMs + 1000, deadlineMs + (input.catchup?.graceMs ?? 60_000)) }
+        }
+        const incompleteNote = catchupCheck.status === 'incomplete'
+          ? `Coverage was incomplete (${catchupCheck.detail})`
+          : null
+        const reason = incompleteNote
+          ? `Deadline ${lifetime.deadline_at} reached without a match; ${incompleteNote}`
+          : `Deadline ${lifetime.deadline_at} reached without a match`
         const partialState = buildPartialState(condition, progress, nowMs, input.currentStates)
         return {
           progress,
           nextStatus: 'timed_out',
-          nextStatusReason: `Deadline ${lifetime.deadline_at} reached without a match`,
+          nextStatusReason: reason,
           nextPartialState: partialState,
           nextDueAtMs: null,
-          evaluationStatus: 'complete',
-          outcome: null,
+          evaluationStatus: catchupCheck.status === 'incomplete' ? 'partial_coverage' : 'complete',
+          outcome: makeOutcome(listener, catchupCheck.status === 'incomplete' ? 'unknown' : 'no_match', reason),
           reservation: lifetime.notify_on_timeout
             ? {
                 cause: 'timeout',
                 reservationKey: 'once',
                 matchEventId: null,
-                reason: `Deadline ${lifetime.deadline_at} reached without a match`,
+                reason,
               }
             : null,
         }
@@ -753,7 +836,7 @@ export function evaluateWatch(
         if (isRecurring(lifetime) && wasMatched) {
           return noAction('complete', makeOutcome(listener, 'no_match', 'Unchanged matching state truth does not refire'))
         }
-        if (!withinLifetimeForMatch(lifetime, nowMs)) {
+        if (!withinLifetimeForMatch(lifetime, nowMs, Date.parse(state.observed_at))) {
           return noAction('complete', makeOutcome(listener, 'no_match', 'Match arrived past subscription lifetime'))
         }
         return finalizeMatch(state.event_id, check.reason, ['current_state'])
@@ -821,7 +904,7 @@ export function evaluateWatch(
       }
       if (condition.type === 'all_of') {
         const eventsOverlap = checkCompositeEventOverlap(condition.parts, progress.parts, nowMs)
-        if (pending.length === 0 && eventsOverlap && newlyMatched && withinLifetimeForMatch(lifetime, nowMs)) {
+        if (pending.length === 0 && eventsOverlap && newlyMatched && withinLifetimeForMatch(lifetime, nowMs, Date.parse(state.observed_at))) {
           if (isRecurring(lifetime)) {
             for (const part of condition.parts) {
               if (part.kind === 'event_in_window') delete progress.parts[part.part_id]
@@ -834,7 +917,7 @@ export function evaluateWatch(
         }
         return noAction('complete', makeOutcome(listener, 'no_match', lastReason ?? 'Composite state did not satisfy condition'))
       } else {
-        if (newlyMatched && withinLifetimeForMatch(lifetime, nowMs)) {
+        if (newlyMatched && withinLifetimeForMatch(lifetime, nowMs, Date.parse(state.observed_at))) {
           return finalizeMatch(state.event_id, 'Composite any_of state part matched', satisfied, pending)
         }
         return noAction('complete', makeOutcome(listener, 'no_match', lastReason ?? 'Composite any_of did not newly match'))

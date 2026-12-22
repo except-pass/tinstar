@@ -124,7 +124,9 @@ CREATE TABLE IF NOT EXISTS jetstream_relays (
   health TEXT NOT NULL DEFAULT 'pending',
   reason TEXT,
   last_ack_at TEXT,
-  updated_at TEXT
+  updated_at TEXT,
+  accounting_from_seq INTEGER NOT NULL DEFAULT 0,
+  accounting_started_at TEXT
 );
 CREATE TABLE IF NOT EXISTS jetstream_relay_source_accounting (
   relay_name TEXT NOT NULL REFERENCES jetstream_relays(name),
@@ -230,7 +232,27 @@ function openJournal(path, readOnly) {
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL')
       db.exec('BEGIN IMMEDIATE')
       const hadConflicts = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'release_tag_conflicts'").get()
+      const hadAccounting = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'jetstream_relay_source_accounting'").get()
+      const relayCols = new Set(db.prepare('PRAGMA table_info(jetstream_relays)').all().map(c => String(c.name)))
       db.exec(schema)
+      if (relayCols.size > 0 && !relayCols.has('accounting_from_seq')) {
+        db.exec('ALTER TABLE jetstream_relays ADD COLUMN accounting_from_seq INTEGER NOT NULL DEFAULT 0')
+      }
+      if (relayCols.size > 0 && !relayCols.has('accounting_started_at')) {
+        db.exec('ALTER TABLE jetstream_relays ADD COLUMN accounting_started_at TEXT')
+      }
+      if (!hadAccounting) {
+        db.prepare(`
+          UPDATE jetstream_relays
+          SET accounting_from_seq = sequence,
+              accounting_started_at = COALESCE(
+                (SELECT json_extract(envelope, '$.observed_at') FROM events WHERE sequence = jetstream_relays.sequence),
+                updated_at,
+                ?
+              )
+          WHERE sequence > 0
+        `).run(new Date().toISOString())
+      }
       if (!hadConflicts) {
         db.prepare(`
           INSERT INTO release_tag_conflicts (candidate)
@@ -1187,8 +1209,9 @@ export class Journal {
     `).all(relayName)
   }
 
-  totalEventCount(throughSequence = Number.MAX_SAFE_INTEGER) {
-    return this.db.prepare('SELECT COUNT(*) AS n FROM events WHERE sequence <= ?').get(throughSequence).n
+  totalEventCount(throughSequence = Number.MAX_SAFE_INTEGER, fromSequence = 0) {
+    return this.db.prepare('SELECT COUNT(*) AS n FROM events WHERE sequence > ? AND sequence <= ?')
+      .get(fromSequence, throughSequence).n
   }
 
   relayStatus() {

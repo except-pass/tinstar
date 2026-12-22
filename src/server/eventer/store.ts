@@ -31,7 +31,13 @@ import {
   type EventerStateObservation,
 } from '../../shared/eventer'
 import { computeNextDueAtMs, evaluateWatch, isValidIanaTimezone } from './evaluator'
-import { createInitialProgress, type StoredWatch, type WatchProgress, type WatchRegistrationInput } from './types'
+import {
+  createInitialProgress,
+  type StoredWatch,
+  type TickCatchupContext,
+  type WatchProgress,
+  type WatchRegistrationInput,
+} from './types'
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 
@@ -171,10 +177,11 @@ export class EventerStore {
         id INTEGER PRIMARY KEY CHECK (id = 1),
         last_seq INTEGER NOT NULL DEFAULT 0,
         evicted_through_seq INTEGER NOT NULL DEFAULT 0,
-        expected_journal_total INTEGER
+        expected_journal_total INTEGER,
+        pre_accounting_reported_seq INTEGER NOT NULL DEFAULT 0
       );
-      INSERT INTO eventer_feed_meta (id, last_seq, evicted_through_seq, expected_journal_total)
-      VALUES (1, 0, 0, NULL)
+      INSERT INTO eventer_feed_meta (id, last_seq, evicted_through_seq, expected_journal_total, pre_accounting_reported_seq)
+      VALUES (1, 0, 0, NULL, 0)
       ON CONFLICT(id) DO NOTHING;
 
       CREATE TABLE IF NOT EXISTS eventer_listeners (
@@ -249,6 +256,7 @@ export class EventerStore {
         observed_at_ms INTEGER NOT NULL,
         fresh_until_ms INTEGER NOT NULL,
         revision INTEGER,
+        pending_future_eval INTEGER NOT NULL DEFAULT 0,
         state_json TEXT NOT NULL
       );
 
@@ -295,6 +303,14 @@ export class EventerStore {
     const targetCols = new Set(this.db.prepare('PRAGMA table_info(eventer_targets)').all().map(c => String(c.name)))
     if (!targetCols.has('route_meta_json')) {
       this.db.exec('ALTER TABLE eventer_targets ADD COLUMN route_meta_json TEXT')
+    }
+    const metaCols = new Set(this.db.prepare('PRAGMA table_info(eventer_feed_meta)').all().map(c => String(c.name)))
+    if (!metaCols.has('pre_accounting_reported_seq')) {
+      this.db.exec('ALTER TABLE eventer_feed_meta ADD COLUMN pre_accounting_reported_seq INTEGER NOT NULL DEFAULT 0')
+    }
+    const stateCols = new Set(this.db.prepare('PRAGMA table_info(eventer_states)').all().map(c => String(c.name)))
+    if (!stateCols.has('pending_future_eval')) {
+      this.db.exec('ALTER TABLE eventer_states ADD COLUMN pending_future_eval INTEGER NOT NULL DEFAULT 0')
     }
   }
 
@@ -612,6 +628,50 @@ export class EventerStore {
     this.db.prepare('UPDATE eventer_feed_meta SET expected_journal_total = ? WHERE id = 1').run(total)
   }
 
+  recordPreAccountingNoticeOnce(
+    accountingFromSeq: number,
+    startedAt: string,
+    nowMs = this.now(),
+  ): { recorded: boolean } {
+    if (accountingFromSeq <= 0) return { recorded: false }
+    const nowIso = new Date(nowMs).toISOString()
+    let emitDelta: EventerDelta | null = null
+    const recorded = this.inTx(() => {
+      const meta = this.db.prepare('SELECT pre_accounting_reported_seq FROM eventer_feed_meta WHERE id = 1')
+        .get() as { pre_accounting_reported_seq: number }
+      if (meta.pre_accounting_reported_seq >= accountingFromSeq) return false
+      this.db.prepare('UPDATE eventer_feed_meta SET pre_accounting_reported_seq = ? WHERE id = 1').run(accountingFromSeq)
+      const gap: EventerCoverageGap = {
+        gap_id: `gap:pre-accounting:${accountingFromSeq}`,
+        source_id: null,
+        reason: 'unobserved_window',
+        expected_count: null,
+        accounted_count: null,
+        missing_count: null,
+        from_cursor: '0',
+        to_cursor: String(accountingFromSeq),
+        detected_at: nowIso,
+        detail: `not observed before ${startedAt}`,
+      }
+      const built = this.appendHistoryAndDelta({
+        recorded_at: nowIso,
+        kind: 'coverage_gap',
+        event: null,
+        evaluation_status: 'partial_coverage',
+        outcome_summary: 'coverage_gap',
+        outcomes: [],
+        affected_card_keys: [],
+        delivery_ids: [],
+        gap,
+      }, [{ kind: 'coverage_gap_recorded', gap }], nowIso, nowMs)
+      this.pruneRetention(nowMs)
+      emitDelta = built.delta
+      return true
+    })
+    if (emitDelta) this.emitDeltas([emitDelta])
+    return { recorded }
+  }
+
   syncJournalAccounting(
     sources: readonly EventerSourceHealth[],
     expectedJournalTotal: number,
@@ -819,19 +879,19 @@ export class EventerStore {
       if (seen) return { duplicate: true, entry: null, deliveries: [] as EventerDelivery[] }
       this.db.prepare('INSERT INTO eventer_processed_events (event_id, processed_at) VALUES (?, ?)').run(event.event_id, nowIso)
 
-      // Update source health if previously absent or update last_observed_at/last_success_at.
+      // An incoming fact updates last_observed_at only; it does not prove source health or fresh polling.
       const sourcesMap = this.readSourcesMap()
       const existingSource = sourcesMap.get(event.source_id)
       const updatedSource: EventerSourceHealth = existingSource
-        ? { ...existingSource, last_observed_at: event.observed_at, last_success_at: event.observed_at }
+        ? { ...existingSource, last_observed_at: event.observed_at }
         : {
             source_id: event.source_id,
             provider: event.source_id.split(':')[0] ?? event.family,
             family: event.family,
-            health: 'ok',
-            reason: null,
+            health: 'unknown',
+            reason: 'No source health report yet',
             last_observed_at: event.observed_at,
-            last_success_at: event.observed_at,
+            last_success_at: null,
             fresh_until: null,
             journal_accounting: null,
           }
@@ -960,34 +1020,41 @@ export class EventerStore {
         (state.revision === null || existingStateRow.revision === null || state.revision >= Number(existingStateRow.revision)) &&
         observedMs >= Number(existingStateRow.observed_at_ms)
       )
+      const isFutureObservation = observedMs > nowMs
       if (isNewerState) {
         this.db.prepare(`
-          INSERT INTO eventer_states (topic, event_id, observed_at_ms, fresh_until_ms, revision, state_json)
-          VALUES (?, ?, ?, ?, ?, ?)
+          INSERT INTO eventer_states (topic, event_id, observed_at_ms, fresh_until_ms, revision, pending_future_eval, state_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(topic) DO UPDATE SET
             event_id = excluded.event_id,
             observed_at_ms = excluded.observed_at_ms,
             fresh_until_ms = excluded.fresh_until_ms,
             revision = excluded.revision,
+            pending_future_eval = excluded.pending_future_eval,
             state_json = excluded.state_json
-        `).run(state.topic, state.event_id, observedMs, freshUntilMs, state.revision, JSON.stringify(state))
+        `).run(state.topic, state.event_id, observedMs, freshUntilMs, state.revision, isFutureObservation ? 1 : 0, JSON.stringify(state))
       }
 
+      const existingSource = this.readSourcesMap().get(state.source_id)
       const sourceHealthValue: EventerSourceHealth['health'] =
-        state.freshness === 'fresh' && nowMs < freshUntilMs ? 'ok'
-          : state.freshness === 'stale' || (state.freshness === 'fresh' && nowMs >= freshUntilMs) ? 'stale'
-            : state.freshness === 'missing' ? 'unavailable'
-              : 'unknown'
+        isFutureObservation
+          ? (existingSource?.health ?? 'unknown')
+          : state.freshness === 'fresh' && nowMs < freshUntilMs ? 'ok'
+            : state.freshness === 'stale' || (state.freshness === 'fresh' && nowMs >= freshUntilMs) ? 'stale'
+              : state.freshness === 'missing' ? 'unavailable'
+                : 'unknown'
       const sourceHealth: EventerSourceHealth = {
         source_id: state.source_id,
         provider: state.source_id.split(':')[0] ?? state.family,
         family: state.family,
         health: sourceHealthValue,
-        reason: sourceHealthValue === 'ok' ? null : `State ${state.topic} is ${state.freshness}`,
+        reason: isFutureObservation
+          ? (existingSource?.reason ?? 'State observation timestamp is ahead of clock')
+          : sourceHealthValue === 'ok' ? null : `State ${state.topic} is ${state.freshness}`,
         last_observed_at: state.observed_at,
-        last_success_at: sourceHealthValue === 'ok' ? state.observed_at : null,
-        fresh_until: state.fresh_until,
-        journal_accounting: null,
+        last_success_at: !isFutureObservation && sourceHealthValue === 'ok' ? state.observed_at : (existingSource?.last_success_at ?? null),
+        fresh_until: isFutureObservation ? (existingSource?.fresh_until ?? null) : state.fresh_until,
+        journal_accounting: existingSource?.journal_accounting ?? null,
       }
       this.db.prepare(`
         INSERT INTO eventer_sources (source_id, health_json, updated_at) VALUES (?, ?, ?)
@@ -1096,22 +1163,118 @@ export class EventerStore {
   processTicks(
     nowMs = this.now(),
     targetResolver?: (targetId: string) => { recipient: EventerRecipientTarget; webhookTokenFile?: string } | undefined,
+    catchup?: TickCatchupContext,
   ): { updatedListeners: EventerListener[]; deliveries: EventerDelivery[] } {
     const nowIso = new Date(nowMs).toISOString()
     let emitDelta: EventerDelta | null = null
 
     const result = this.inTx(() => {
+      const dueFutureStateRows = this.db.prepare(
+        'SELECT topic, state_json, fresh_until_ms FROM eventer_states WHERE pending_future_eval = 1 AND observed_at_ms <= ? ORDER BY observed_at_ms ASC, topic ASC',
+      ).all(nowMs) as Array<{ topic: string; state_json: string; fresh_until_ms: number }>
+
+      const changes: EventerChange[] = []
+      const updatedListeners: EventerListener[] = []
+      const deliveries: EventerDelivery[] = []
+
+      if (dueFutureStateRows.length > 0) {
+        const currentStates = this.readStatesMap()
+        const feedMeta = this.db.prepare('SELECT last_seq FROM eventer_feed_meta WHERE id = 1').get() as { last_seq: number }
+        const evalSeq = feedMeta.last_seq + 1
+        for (const stateRow of dueFutureStateRows) {
+          const state = JSON.parse(stateRow.state_json) as EventerStateObservation
+          const existingSource = this.readSourcesMap().get(state.source_id)
+          const sourceHealthValue: EventerSourceHealth['health'] =
+            state.freshness === 'fresh' && nowMs < stateRow.fresh_until_ms ? 'ok'
+              : state.freshness === 'stale' || (state.freshness === 'fresh' && nowMs >= stateRow.fresh_until_ms) ? 'stale'
+                : state.freshness === 'missing' ? 'unavailable'
+                  : 'unknown'
+          const sourceHealth: EventerSourceHealth = {
+            source_id: state.source_id,
+            provider: state.source_id.split(':')[0] ?? state.family,
+            family: state.family,
+            health: sourceHealthValue,
+            reason: sourceHealthValue === 'ok' ? null : `State ${state.topic} is ${state.freshness}`,
+            last_observed_at: state.observed_at,
+            last_success_at: sourceHealthValue === 'ok' ? state.observed_at : (existingSource?.last_success_at ?? null),
+            fresh_until: state.fresh_until,
+            journal_accounting: existingSource?.journal_accounting ?? null,
+          }
+          this.db.prepare(`
+            INSERT INTO eventer_sources (source_id, health_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(source_id) DO UPDATE SET health_json = excluded.health_json, updated_at = excluded.updated_at
+          `).run(sourceHealth.source_id, JSON.stringify(sourceHealth), nowIso)
+
+          const armedRows = this.db.prepare(
+            "SELECT * FROM eventer_listeners WHERE status = 'armed' ORDER BY armed_at_ms ASC, listener_id ASC",
+          ).all() as Array<Record<string, unknown>>
+          for (const row of armedRows) {
+            const watch = this.rowToStoredWatch(row)
+            const decision = evaluateWatch(watch, {
+              kind: 'state',
+              state,
+              sequence: evalSeq,
+              currentStates,
+              sourceHealth,
+            }, nowMs)
+            const updatedListener: EventerListener = {
+              ...watch.listener,
+              status: decision.nextStatus,
+              status_reason: decision.nextStatusReason,
+              partial_state: decision.nextPartialState,
+            }
+            if (decision.reservation) {
+              const target = targetResolver?.(updatedListener.action.target_id) ?? this.resolveTargetForListener(updatedListener)
+              const createdDelivery = this.insertDeliveryForReservation(updatedListener, decision.reservation, target, nowIso, nowMs)
+              if (createdDelivery) {
+                deliveries.push(createdDelivery)
+                changes.push({ kind: 'delivery_updated', delivery: createdDelivery })
+              }
+            }
+            const changed =
+              updatedListener.status !== watch.listener.status ||
+              updatedListener.status_reason !== watch.listener.status_reason ||
+              JSON.stringify(updatedListener.partial_state) !== JSON.stringify(watch.listener.partial_state) ||
+              JSON.stringify(decision.progress) !== JSON.stringify(watch.progress) ||
+              decision.nextDueAtMs !== watch.due_at_ms
+            if (changed) {
+              this.db.prepare(`
+                UPDATE eventer_listeners
+                SET status = ?, status_reason = ?, partial_state_json = ?, progress_json = ?, due_at_ms = ?, updated_at = ?
+                WHERE listener_id = ?
+              `).run(
+                updatedListener.status,
+                updatedListener.status_reason,
+                updatedListener.partial_state === null ? null : JSON.stringify(updatedListener.partial_state),
+                JSON.stringify(decision.progress),
+                decision.nextDueAtMs,
+                nowIso,
+                updatedListener.listener_id,
+              )
+              if (
+                updatedListener.status !== watch.listener.status ||
+                updatedListener.status_reason !== watch.listener.status_reason ||
+                JSON.stringify(updatedListener.partial_state) !== JSON.stringify(watch.listener.partial_state)
+              ) {
+                updatedListeners.push(updatedListener)
+                changes.push({ kind: 'listener_changed', listener: updatedListener })
+              }
+            }
+          }
+          this.db.prepare('UPDATE eventer_states SET pending_future_eval = 0 WHERE topic = ?').run(stateRow.topic)
+        }
+      }
+
       const dueRows = this.db.prepare(
         "SELECT * FROM eventer_listeners WHERE status = 'armed' AND (due_at_ms IS NOT NULL AND due_at_ms <= ?) ORDER BY due_at_ms ASC, listener_id ASC",
       ).all(nowMs) as Array<Record<string, unknown>>
-      if (!dueRows.length) return { updatedListeners: [] as EventerListener[], deliveries: [] as EventerDelivery[] }
+      if (!dueRows.length && !changes.length) {
+        return { updatedListeners: [] as EventerListener[], deliveries: [] as EventerDelivery[] }
+      }
 
       const currentStates = this.readStatesMap()
       const sourceHealth = this.readSourcesMap()
       const coverageGaps = this.readGaps()
-      const changes: EventerChange[] = []
-      const updatedListeners: EventerListener[] = []
-      const deliveries: EventerDelivery[] = []
 
       for (const row of dueRows) {
         const watch = this.rowToStoredWatch(row)
@@ -1120,6 +1283,7 @@ export class EventerStore {
           currentStates,
           sourceHealth,
           coverageGaps,
+          catchup,
         }, nowMs)
 
         const updatedListener: EventerListener = {

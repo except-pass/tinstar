@@ -588,4 +588,138 @@ describe('Eventer pure evaluator truth table', () => {
     expect(pRes.evaluationStatus).toBe('not_evaluated')
     expect(pRes.reservation).toBeNull()
   })
+
+  it('B7-B10: enforces stream catchup before deadline, requires fresh/recent source health at deadline, allows late pre-deadline reads, and isolates unrelated gaps', () => {
+    const cond: EventerCondition = {
+      type: 'missing_expected_event',
+      family: 'ci',
+      event_type: 'heartbeat',
+      filters: [],
+      window_ms: 60_000,
+      deadline_at: iso(T0 + 60_000),
+      require_complete_coverage: true,
+    }
+    const watch = makeWatch(cond, { kind: 'once' })
+    const healthyRecent = new Map([['ci:runner', okSource('ci:runner', 'ci', iso(T0 + 60_000))]])
+
+    // B7: Consumer still behind at deadline -> waits (stays armed, not timed out or matched)
+    const waiting = evaluateWatch(watch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: healthyRecent,
+      coverageGaps: [],
+      catchup: {
+        graceMs: 30_000,
+        streams: new Map([['facts', { stream: 'TINSTAR_FACTS', connected: true, caughtUp: false, caughtUpAtMs: T0 + 50_000, disconnectedSinceMs: null, reason: '5 pending' }]]),
+      },
+    }, T0 + 60_000)
+    expect(waiting.nextStatus).toBe('armed')
+    expect(waiting.reservation).toBeNull()
+    expect(waiting.evaluationStatus).toBe('not_evaluated')
+
+    // B7: Consumer stays unreachable past graceMs -> absence becomes unknown (expired)
+    const incompleteAbsence = evaluateWatch(watch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: healthyRecent,
+      coverageGaps: [],
+      catchup: {
+        graceMs: 30_000,
+        streams: new Map([['facts', { stream: 'TINSTAR_FACTS', connected: false, caughtUp: false, caughtUpAtMs: null, disconnectedSinceMs: T0 + 60_000, reason: 'Disconnected' }]]),
+      },
+    }, T0 + 90_001)
+    expect(incompleteAbsence.nextStatus).toBe('expired')
+    expect(incompleteAbsence.outcome?.result).toBe('unknown')
+    expect(incompleteAbsence.reservation).toBeNull()
+
+    // B7: once_with_deadline waits while behind, times out with incomplete note after grace, AND still matches a pre-deadline event read late
+    const timeoutWatch = makeWatch(
+      { type: 'next_occurrence', family: 'ci', event_type: 'job.ok', filters: [] },
+      { kind: 'once_with_deadline', deadline_at: iso(T0 + 60_000), notify_on_timeout: true },
+    )
+    const timeoutWait = evaluateWatch(timeoutWatch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: healthyRecent,
+      coverageGaps: [],
+      catchup: {
+        graceMs: 30_000,
+        streams: new Map([['facts', { stream: 'TINSTAR_FACTS', connected: true, caughtUp: false, caughtUpAtMs: null, disconnectedSinceMs: null, reason: 'backlog' }]]),
+      },
+    }, T0 + 60_000)
+    expect(timeoutWait.nextStatus).toBe('armed')
+    expect(timeoutWait.reservation).toBeNull()
+
+    // Pre-deadline event arrives late while watch waited (at T0 + 70s, occurred at T0 + 55s) -> still matches!
+    const lateMatch = evaluateWatch({ ...timeoutWatch, progress: timeoutWait.progress }, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'j-late', event_type: 'job.ok', occurred_at: iso(T0 + 55_000), observed_at: iso(T0 + 70_000) }),
+      sequence: 11,
+      currentStates: new Map(),
+    }, T0 + 70_000)
+    expect(lateMatch.nextStatus).toBe('matched')
+    expect(lateMatch.reservation?.cause).toBe('match')
+
+    // Timeout sent after grace expires explains coverage was incomplete
+    const incompleteTimeout = evaluateWatch(timeoutWatch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: healthyRecent,
+      coverageGaps: [],
+      catchup: {
+        graceMs: 30_000,
+        streams: new Map([['facts', { stream: 'TINSTAR_FACTS', connected: false, caughtUp: false, caughtUpAtMs: null, disconnectedSinceMs: T0 + 60_000, reason: 'Disconnected' }]]),
+      },
+    }, T0 + 90_001)
+    expect(incompleteTimeout.nextStatus).toBe('timed_out')
+    expect(incompleteTimeout.reservation?.cause).toBe('timeout')
+    expect(incompleteTimeout.nextStatusReason).toMatch(/incomplete/i)
+
+    // B8: Source with old last_success_at (week old) and fresh_until: null -> unknown at deadline
+    const oldSourceMap = new Map([['ci:runner', {
+      source_id: 'ci:runner',
+      provider: 'ci',
+      family: 'ci' as const,
+      health: 'ok' as const,
+      reason: null,
+      last_observed_at: iso(T0 - 7 * 86_400_000),
+      last_success_at: iso(T0 - 7 * 86_400_000),
+      fresh_until: null,
+      journal_accounting: null,
+    }]])
+    const staleAtDeadline = evaluateWatch(watch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: oldSourceMap,
+      coverageGaps: [],
+    }, T0 + 60_000)
+    expect(staleAtDeadline.nextStatus).toBe('expired')
+    expect(staleAtDeadline.outcome?.result).toBe('unknown')
+    expect(staleAtDeadline.reservation).toBeNull()
+
+    // B10: Coverage gap in github must NOT make a ci missing_expected_event watch unknown
+    const withGithubSourceAndGap = new Map([
+      ['ci:runner', okSource('ci:runner', 'ci', iso(T0 + 65_000))],
+      ['github:org', okSource('github:org', 'github', iso(T0 + 65_000))],
+    ])
+    const unrelatedGap = evaluateWatch(watch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: withGithubSourceAndGap,
+      coverageGaps: [{
+        gap_id: 'gap-gh-1',
+        source_id: 'github:org',
+        reason: 'dropped_events',
+        expected_count: 2,
+        accounted_count: 1,
+        missing_count: 1,
+        from_cursor: '1',
+        to_cursor: '2',
+        detected_at: iso(T0 + 30_000),
+        detail: 'GitHub gap only',
+      }],
+    }, T0 + 60_000)
+    expect(unrelatedGap.nextStatus).toBe('matched')
+    expect(unrelatedGap.reservation?.cause).toBe('match')
+  })
 })
