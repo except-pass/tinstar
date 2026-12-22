@@ -195,7 +195,8 @@ export function extractRecordedOwnerDecisions(
   comments: RawWorkComment[],
   cardUrl?: string | null,
 ): RecordedOwnerDecision[] {
-  const decisions: RecordedOwnerDecision[] = []
+  const byNumber = new Map<string, RecordedOwnerDecision>()
+  let fallbackIndex = 0
   for (const comment of comments) {
     const body = comment.body?.trim()
     if (!body) continue
@@ -203,23 +204,31 @@ export function extractRecordedOwnerDecisions(
     if (!match) continue
     const actor = match.groups?.actor ?? ''
     if (classifyOwnerSource(actor, body) !== 'owner-chatgpt') continue
-    const number = match.groups?.decisionId?.trim() || `D${decisions.length + 1}`
+    fallbackIndex++
+    const number = match.groups?.decisionId?.trim() || `D${fallbackIndex}`
     const rest = match.groups?.rest ?? ''
     const optionMatch = rest.match(/^(?:Chosen option|Option|Choice|Decision):\s*(.+)$/im)
     const ownerWordsMatch = rest.match(/^Owner words:\s*(.+)$/im)
     const commentLink = cardUrl?.trim()
       ? `${cardUrl.trim().replace(/[?#].*$/, '')}?focusedCommentId=${encodeURIComponent(comment.id)}`
       : (comment.id ? `comment:${comment.id}` : null)
-    decisions.push({
+    const entry: RecordedOwnerDecision = {
       number,
       date: comment.created_at,
       chosen_option: optionMatch?.[1]?.trim() ?? null,
       owner_words: ownerWordsMatch?.[1]?.trim() ?? rest.trim(),
       comment_id: comment.id,
       comment_link: commentLink,
-    })
+    }
+    const key = number.toUpperCase()
+    const prev = byNumber.get(key)
+    const prevMs = prev ? Date.parse(prev.date) : NaN
+    const curMs = Date.parse(entry.date)
+    if (!prev || !(Number.isFinite(prevMs) && Number.isFinite(curMs) && prevMs > curMs)) {
+      byNumber.set(key, entry)
+    }
   }
-  return decisions
+  return [...byNumber.values()]
 }
 
 /**

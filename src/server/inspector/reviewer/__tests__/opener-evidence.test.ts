@@ -3281,4 +3281,166 @@ describe('Point 17, 18 & 19: text attachments, cited single-job logs + PR last c
     expect(unclearVerdict.proposed_verb).toBe('Hold / Needs Owner')
     expect(unclearVerdict.relied_owner_decisions ?? []).toEqual([])
   })
+
+  it('requires exact owner_decision_ref (using newest answer on duplicates), ignores note mentions, and treats "only the report" as missing proof (gathering)', async () => {
+    const comments = [
+      {
+        id: '201',
+        created_at: '2026-12-18T10:00:00Z',
+        body: [
+          'Answer Decision (D2) via Tin Star (owner-chatgpt)',
+          'Chosen option: A - Older option',
+          'Owner words: Older D2 guidance.',
+        ].join('\n'),
+      },
+      {
+        id: '202',
+        created_at: '2026-12-20T10:00:00Z',
+        body: [
+          'Answer Decision (D2) via Tin Star (owner-chatgpt)',
+          'Chosen option: B - Newer option',
+          'Owner words: Accept proxy check as substitute for AC-01.',
+        ].join('\n'),
+      },
+    ]
+
+    // Mentioning D2 only in note ("D2 does not cover this") with owner_decision_ref=null does NOT settle substitute
+    const noteOnlyMention = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-540' }), recentComments: comments },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: null,
+            note: 'D2 does not cover this test case.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+          short_reason: 'Try accept',
+        }),
+      },
+    )
+    expect(noteOnlyMention.recommendation.eligible).toBe(false)
+    expect(noteOnlyMention.proposed_verb).not.toBe('Accept Final')
+    expect(noteOnlyMention.relied_owner_decisions ?? []).toEqual([])
+
+    // Unknown decision number in owner_decision_ref does NOT settle substitute either
+    const unknownRef = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-541' }), recentComments: comments },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: 'D99',
+            note: 'Claims unknown decision D99.',
+          }],
+          proposed_action: 'return',
+          doubt: true,
+          open_question: 'Need real proof',
+          short_reason: 'Unknown decision ref',
+        }),
+      },
+    )
+    expect(unknownRef.recommendation.eligible).toBe(false)
+    expect(unknownRef.relied_owner_decisions ?? []).toEqual([])
+
+    // Exact owner_decision_ref (case/whitespace normalized) uses the NEWEST answer for D2
+    const exactRef = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-542' }), recentComments: comments },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: '  d2 ',
+            note: 'Exact ref settles under newest D2.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+          short_reason: 'Accepted via newest D2',
+        }),
+      },
+    )
+    expect(exactRef.recommendation.eligible).toBe(true)
+    expect(exactRef.relied_owner_decisions).toEqual([{
+      criterion_id: 'AC-01',
+      number: 'D2',
+      date: '2026-12-20T10:00:00Z',
+    }])
+
+    // Point 21: Prompt distinguishes "only the report" (missing proof -> unknown/gathering) vs "not tested" (fail only if criterion asks for that test)
+    let promptText = ''
+    const honestReportVerdict = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-543' }) },
+      {
+        invokeModel: async ({ prompt }) => {
+          promptText = prompt
+          return makeDraft({
+            falsifying_tests: [{
+              criterion_id: 'AC-01',
+              hypothesis: 'Missing raw output',
+              check_attempted: 'Opened text file',
+              result: 'missing_proof',
+              evidence_ids: [],
+              note: 'File contains only the report',
+            }],
+            findings: [{
+              criterion_id: 'AC-01',
+              state: 'unknown',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              remaining_gap: 'Raw telemetry log showing the timing measurement',
+              owner_decision_ref: null,
+              note: 'Attached file gives only the report, missing raw reading.',
+            }],
+            proposed_action: 'gathering',
+            doubt: true,
+            open_question: 'Attach the raw telemetry log for AC-01.',
+            short_reason: 'Missing raw telemetry proof; only worker report present.',
+          })
+        },
+      },
+    )
+    expect(promptText).toContain('only the report" for a point means the proof is missing (set state="unknown", basis="reported", worker_disclosed_gap=false')
+    expect(promptText).toContain('"not tested" keeps state="fail" only when this criterion itself asks for that test')
+    expect(honestReportVerdict.proposed_verb).toBe('Gather Evidence')
+    expect(honestReportVerdict.recommendation.action).toBe('gathering')
+  })
 })
