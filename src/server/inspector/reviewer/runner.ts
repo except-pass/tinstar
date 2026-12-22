@@ -592,12 +592,14 @@ export async function reviewSinglePacket(
     .map(c => c.criterion_id)
 
   const hasDefect = finalFindings.some(f => f.state === 'fail' || f.state === 'substitute')
+    || draft?.proposed_action === 'return'
   const hasOwnerReserved = packet.plan.some(c => c.owner_reserved !== null)
   const hasWaiver = finalFindings.some(f => f.state === 'waived')
   const hasOpenOrBlockedRequest = packet.evidence_requests.some(r => r.state === 'open' || r.state === 'blocked')
     || evidenceRequestResolution?.state === 'blocked'
     || !!openEvidenceRequest && !evidenceRequestResolution
   const hasConflict = conflictingComments.length > 0
+  const modelDoubt = !!draft && draft.proposed_action !== 'accept'
 
   const canAccept = unmetIds.length === 0
     && omittedCriteriaCaught.size === 0
@@ -606,6 +608,7 @@ export async function reviewSinglePacket(
     && !hasWaiver
     && !hasOpenOrBlockedRequest
     && !hasConflict
+    && !modelDoubt
 
   const needsRelease = draft?.needs_release
     ?? (packet.plan.some(c => c.release_checks.length > 0) || packet.recommendation.destination === 'Waiting for Prod Release')
@@ -626,7 +629,7 @@ export async function reviewSinglePacket(
       proposedNextStatus = 'Done'
       destination = 'Done'
     }
-  } else if (hasConflict || hasOwnerReserved || hasWaiver) {
+  } else if (hasConflict || hasOwnerReserved || hasWaiver || draft?.proposed_action === 'needs_owner') {
     action = 'needs_owner'
     proposedVerb = 'Hold / Needs Owner'
     proposedNextStatus = 'Ready for Review (Hold)'
@@ -653,6 +656,9 @@ export async function reviewSinglePacket(
   }
   for (const omitted of omittedCriteriaCaught) {
     if (!unmetIds.includes(omitted)) blockers.push(`Omitted criterion detected: ${omitted}`)
+  }
+  if (modelDoubt && draft) {
+    blockers.push(`Reviewer doubt (${draft.proposed_action}): ${draft.short_reason}`)
   }
 
   const shortReason = hasConflict

@@ -449,6 +449,29 @@ describe('isolated samples, independent checks, conflicts, and quota handling', 
     expect(res.failedCards).toEqual([{ card_key: 'DEMO-31', error: 'codex exec timed out after 120000ms' }])
     expect(res.verdicts.map(v => v.card_key)).toEqual(['DEMO-32'])
   })
+
+  it('keeps a card out of the batch whenever the headless model raises a doubt or non-accept action', async () => {
+    const verdict = await reviewSinglePacket(
+      { packet: makeBasePacket({ card_key: 'DEMO-33' }) },
+      {
+        invokeModel: async () => ({
+          falsifying_tests: [],
+          findings: [],
+          omitted_criteria_caught: [],
+          proposed_action: 'needs_owner',
+          needs_release: false,
+          short_reason: 'Independent check could not confirm full host teardown.',
+          exact_consequence: 'Hold for owner review.',
+          key_question: 'Did teardown include all temporary keys?',
+          proposed_next_action: 'Hold / Needs Owner',
+          playbook_refs_used: [],
+        }),
+      },
+    )
+    expect(verdict.recommendation.eligible).toBe(false)
+    expect(verdict.recommendation.action).toBe('needs_owner')
+    expect(verdict.proposed_verb).toBe('Hold / Needs Owner')
+  })
 })
 
 describe('blind replay, pre-owner logging, and subscription defaults', () => {
