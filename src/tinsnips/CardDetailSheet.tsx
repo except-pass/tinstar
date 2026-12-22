@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { getCardDestination, isCardApprovalEligible } from './adapter'
 import { resolvePacketOverlay } from './contextBuilder'
 import {
@@ -215,26 +215,72 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  useEffect(() => {
-    if (initialSection === 'checks') {
-      const targetEl =
-        (focusedCriterionId && checkRefs.current[focusedCriterionId]) || checksSectionRef.current
-      if (targetEl && typeof targetEl.scrollIntoView === 'function') {
-        requestAnimationFrame(() => {
-          targetEl.scrollIntoView({ behavior: 'auto', block: 'start' })
-        })
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current
+    if (!container) return
+
+    const positionView = () => {
+      if (initialSection === 'checks') {
+        const targetEl =
+          (focusedCriterionId && checkRefs.current[focusedCriterionId]) || checksSectionRef.current
+        if (!targetEl) return
+        const containerRect = container.getBoundingClientRect()
+        const targetRect = targetEl.getBoundingClientRect()
+        const rectDelta = targetRect.top - containerRect.top
+        const targetTop =
+          rectDelta !== 0
+            ? Math.max(0, container.scrollTop + rectDelta - 12)
+            : Math.max(0, targetEl.offsetTop - container.offsetTop - 12)
+        container.scrollTop = targetTop
+        if (typeof container.scrollTo === 'function') {
+          container.scrollTo({ top: targetTop, behavior: 'auto' })
+        }
+        if (typeof targetEl.focus === 'function') {
+          targetEl.focus({ preventScroll: true })
+        }
+      } else {
+        container.scrollTop = 0
+        if (typeof container.scrollTo === 'function') {
+          container.scrollTo({ top: 0, behavior: 'auto' })
+        }
       }
-    } else if (contextTopRef.current && typeof contextTopRef.current.scrollIntoView === 'function') {
-      contextTopRef.current.scrollIntoView({ behavior: 'auto', block: 'start' })
     }
+
+    positionView()
+    const rafId = requestAnimationFrame(positionView)
+    return () => cancelAnimationFrame(rafId)
   }, [initialSection, focusedCriterionId, packet.card_key])
 
   const jumpToContext = () => {
-    contextTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    const container = scrollContainerRef.current
+    if (container) {
+      container.scrollTop = 0
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({ top: 0, behavior: 'auto' })
+      }
+    } else {
+      contextTopRef.current?.scrollIntoView({ behavior: 'auto', block: 'start' })
+    }
   }
 
   const jumpToChecks = () => {
-    checksSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    const container = scrollContainerRef.current
+    const targetEl = checksSectionRef.current
+    if (container && targetEl) {
+      const containerRect = container.getBoundingClientRect()
+      const targetRect = targetEl.getBoundingClientRect()
+      const rectDelta = targetRect.top - containerRect.top
+      const targetTop =
+        rectDelta !== 0
+          ? Math.max(0, container.scrollTop + rectDelta - 12)
+          : Math.max(0, targetEl.offsetTop - container.offsetTop - 12)
+      container.scrollTop = targetTop
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({ top: targetTop, behavior: 'auto' })
+      }
+    } else {
+      checksSectionRef.current?.scrollIntoView({ behavior: 'auto', block: 'start' })
+    }
   }
 
   const parentSummary = formatHierarchyBreadcrumb(ctx.initiative, ctx.epic)
@@ -248,71 +294,50 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
       aria-label={`${initialSection === 'checks' ? 'Evidence' : 'Details'} for ${packet.card_key}`}
       data-testid="card-detail-sheet"
     >
-      {/* Persistent Sticky Header keeping card identity and jump controls visible */}
-      <header className="shrink-0 border-b border-[#293844] bg-[#090f15]/95 backdrop-blur px-3.5 py-2.5">
-        <div className="mx-auto flex max-w-[960px] flex-wrap items-center justify-between gap-2">
+      {/* Single-row Sticky Header keeping logo, card key, and one Return/Close button */}
+      <header className="shrink-0 border-b border-[#293844] bg-[#090f15]/95 backdrop-blur px-3.5 py-2">
+        <div className="mx-auto flex max-w-[960px] flex-nowrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
-            <strong className="flex items-center text-[16px] tracking-tight text-[#f3f7fb]">
+            <strong className="flex shrink-0 items-center text-[15px] tracking-tight text-[#f3f7fb]">
               <i className="ts-rev-brand-mark" aria-hidden="true" />
               TinSnips
-              <small className="ml-1.5 text-[13px] font-normal text-[#a8b7c6]">
+              <small className="hidden sm:inline ml-1.5 text-[13px] font-normal text-[#a8b7c6]">
                 / {initialSection === 'checks' ? 'Evidence' : 'Details'}
               </small>
             </strong>
             <span
-              className="tinsnips-mono rounded border border-[#293844] bg-[#111b24] px-2 py-0.5 text-xs font-bold text-[#61e3db]"
+              className="tinsnips-mono shrink-0 rounded border border-[#293844] bg-[#111b24] px-2 py-0.5 text-xs font-bold text-[#61e3db]"
               data-testid="detail-card-key"
             >
               {packet.card_key}
             </span>
-            {isRealCard ? (
+            {isRealCard && (
               <span
-                className="rounded border border-amber-400/40 bg-amber-400/15 px-2 py-0.5 text-[11px] font-semibold text-[#ffcd85]"
+                className="hidden sm:inline-block truncate rounded border border-amber-400/40 bg-amber-400/15 px-2 py-0.5 text-[11px] font-semibold text-[#ffcd85]"
                 data-testid="detail-real-footage-badge"
               >
                 Real footage, simulated review
               </span>
-            ) : isSample ? (
-              <span className="hidden sm:inline-block rounded border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[11px] text-[#ffcd85]">
-                Sample · simulated review
-              </span>
-            ) : null}
+            )}
           </div>
 
-          <div className="flex items-center gap-1.5">
-            {initialSection === 'checks' ? (
-              <button
-                type="button"
-                onClick={jumpToContext}
-                className="min-h-[44px] rounded-lg border border-[#293844] bg-[#111b24] px-3 text-xs font-semibold text-[#61e3db]"
-                data-testid="detail-jump-context-btn"
-              >
-                Jump to context ↑
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={jumpToChecks}
-                className="min-h-[44px] rounded-lg border border-[#293844] bg-[#111b24] px-3 text-xs font-semibold text-[#a8b7c6]"
-                data-testid="detail-jump-checks-btn"
-              >
-                Checks ↓
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={onClose}
-              className="min-h-[44px] rounded-lg border border-[#33716f] bg-[#143437] px-3 text-xs font-semibold text-[#61e3db]"
-              data-testid="detail-close-btn"
-            >
-              {openedFromFeed ? '← Return to clip' : 'Close'}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[44px] shrink-0 whitespace-nowrap rounded-lg border border-[#33716f] bg-[#143437] px-3 text-xs font-semibold text-[#61e3db]"
+            data-testid="detail-close-btn"
+          >
+            {openedFromFeed ? '← Return to clip' : 'Close'}
+          </button>
         </div>
       </header>
 
       {/* Scrollable Body matching TinSnips-Review.html layout & reading order */}
-      <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto">
+      <div
+        ref={scrollContainerRef}
+        className="flex-1 min-h-0 overflow-y-auto"
+        data-testid="detail-scroll-container"
+      >
         <div className="ts-rev-container">
           <div ref={contextTopRef} />
 
@@ -378,11 +403,18 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
               <span>·</span>
               <span>Build {packet.build.revision}</span>
             </div>
-            {packet.build.replaced_revision && (
-              <span className="rounded border border-[#5b482c] bg-[#352c20] px-2 py-0.5 text-[11px] font-semibold text-[#ffcd85]">
-                Build replaced ({packet.build.replaced_revision} → {packet.build.revision})
-              </span>
-            )}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {isRealCard && (
+                <span className="rounded border border-amber-400/40 bg-amber-400/15 px-2 py-0.5 text-[11px] font-semibold text-[#ffcd85]">
+                  Real footage, simulated review
+                </span>
+              )}
+              {packet.build.replaced_revision && (
+                <span className="rounded border border-[#5b482c] bg-[#352c20] px-2 py-0.5 text-[11px] font-semibold text-[#ffcd85]">
+                  Build replaced ({packet.build.replaced_revision} → {packet.build.revision})
+                </span>
+              )}
+            </div>
           </div>
 
           {/* 3. Title & broader objective (mission) */}
@@ -393,81 +425,13 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
             {ctx.broader_objective}
           </p>
 
-          {/* 4. Initiative & epic + background + related work */}
-          <details
-            className="mt-3 mb-4"
-            open={ctx.initiative.state === 'assigned' || ctx.epic.state === 'assigned'}
-            data-testid="detail-parent-context"
+          {/* 4. Compact parent line (matches TinSnips-Review.html) */}
+          <p
+            className="mt-2.5 mb-3.5 text-[13px] text-[#a8b7c6]"
+            data-testid="detail-parent-summary-line"
           >
-            <summary className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 text-[13px] text-[#a8b7c6] list-none">
-              <span>Initiative &amp; epic · {parentSummary}</span>
-            </summary>
-            <div className="mt-2 space-y-3 rounded-xl border border-[#293844] bg-[#101922] p-3.5 text-sm">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="ts-rev-caps">Initiative</span>
-                  <span className="rounded bg-[#111b24] px-1.5 py-0.5 text-[10px] uppercase text-[#a8b7c6] border border-[#293844]">
-                    {ctx.initiative.state}
-                  </span>
-                </div>
-                <p className="mt-1 text-[#d1dce6]">
-                  {ctx.initiative.state === 'assigned'
-                    ? `${ctx.initiative.key} — ${ctx.initiative.title}`
-                    : ctx.initiative.note}
-                </p>
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="ts-rev-caps">Epic</span>
-                  <span className="rounded bg-[#111b24] px-1.5 py-0.5 text-[10px] uppercase text-[#a8b7c6] border border-[#293844]">
-                    {ctx.epic.state}
-                  </span>
-                </div>
-                <p className="mt-1 text-[#d1dce6]">
-                  {ctx.epic.state === 'assigned'
-                    ? `${ctx.epic.key} — ${ctx.epic.title}`
-                    : ctx.epic.note}
-                </p>
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="ts-rev-caps">Background</span>
-                  {ctx.background_inferred && (
-                    <span className="rounded border border-[#5b482c] bg-[#352c20] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[#ffcd85]">
-                      Inferred{ctx.background_source ? ` · ${ctx.background_source}` : ''}
-                    </span>
-                  )}
-                </div>
-                <p className="mt-1 text-[#d1dce6]">{ctx.background}</p>
-              </div>
-              {ctx.related_work.length > 0 && (
-                <div>
-                  <div className="ts-rev-caps">Related work (separate from parents)</div>
-                  <div className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1.5">
-                    {ctx.related_work.map((rel) => (
-                      <span key={`${rel.key}-${rel.label}`} className="text-xs text-[#d1dce6]">
-                        {isSafeDisplayUrl(rel.url) ? (
-                          <a
-                            href={rel.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="font-medium text-[#61e3db] hover:underline"
-                          >
-                            {rel.key}: {rel.label} ↗︎
-                          </a>
-                        ) : (
-                          <span>
-                            <strong className="tinsnips-mono text-[#61e3db]">{rel.key}</strong> ·{' '}
-                            {rel.label} <span className="text-[#a8b7c6]">({rel.relationship})</span>
-                          </span>
-                        )}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          </details>
+            Initiative &amp; epic · {parentSummary}
+          </p>
 
           {/* 5. Story + Outcome + Gap Card */}
           <article className="ts-rev-article">
@@ -541,8 +505,86 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
             </div>
           </article>
 
-          {/* Staged choice / Evidence request / Sample simulation helpers */}
-          {(choice || (evReq && evReq.state === 'open') || (isSample && onSimulateRevisionChange)) && (
+          {/* Closed Background & Related Work row directly below What still needs checking */}
+          <details
+            className="ts-rev-details mt-4"
+            data-testid="detail-background-related"
+          >
+            <summary>
+              <strong className="flex-1 text-[15px] font-semibold text-[#f3f7fb]">
+                Background and related work
+              </strong>
+              <small className="text-[12px] text-[#a8b7c6]">{parentSummary}</small>
+            </summary>
+            <div className="px-4 pb-4 pt-2 text-[14px] space-y-3 border-t border-[#293844]/60">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="ts-rev-caps text-[10px]">Initiative</span>
+                  <span className="rounded bg-[#111b24] px-1.5 py-0.5 text-[10px] uppercase text-[#a8b7c6] border border-[#293844]">
+                    {ctx.initiative.state}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-[#d1dce6]">
+                  {ctx.initiative.state === 'assigned'
+                    ? `${ctx.initiative.key} — ${ctx.initiative.title}`
+                    : ctx.initiative.note}
+                </p>
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="ts-rev-caps text-[10px]">Epic</span>
+                  <span className="rounded bg-[#111b24] px-1.5 py-0.5 text-[10px] uppercase text-[#a8b7c6] border border-[#293844]">
+                    {ctx.epic.state}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-[#d1dce6]">
+                  {ctx.epic.state === 'assigned'
+                    ? `${ctx.epic.key} — ${ctx.epic.title}`
+                    : ctx.epic.note}
+                </p>
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="ts-rev-caps text-[10px]">Background</span>
+                  {ctx.background_inferred && (
+                    <span className="rounded border border-[#5b482c] bg-[#352c20] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[#ffcd85]">
+                      Inferred{ctx.background_source ? ` · ${ctx.background_source}` : ''}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-xs text-[#d1dce6]">{ctx.background}</p>
+              </div>
+              {ctx.related_work.length > 0 && (
+                <div>
+                  <div className="ts-rev-caps text-[10px]">Related work (separate from parents)</div>
+                  <div className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1.5">
+                    {ctx.related_work.map((rel) => (
+                      <span key={`${rel.key}-${rel.label}`} className="text-xs text-[#d1dce6]">
+                        {isSafeDisplayUrl(rel.url) ? (
+                          <a
+                            href={rel.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-medium text-[#61e3db] hover:underline"
+                          >
+                            {rel.key}: {rel.label} ↗︎
+                          </a>
+                        ) : (
+                          <span>
+                            <strong className="tinsnips-mono text-[#61e3db]">{rel.key}</strong> ·{' '}
+                            {rel.label} <span className="text-[#a8b7c6]">({rel.relationship})</span>
+                          </span>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </details>
+
+          {/* Staged choice / Evidence request */}
+          {(choice || (evReq && evReq.state === 'open')) && (
             <div className="mt-4 space-y-2.5">
               {choice && (
                 <div className="rounded-xl border border-[#33716f] bg-[#10272c] p-3 space-y-2">
@@ -641,22 +683,6 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
                   )}
                 </div>
               )}
-
-              {isSample && onSimulateRevisionChange && (
-                <div className="flex items-center justify-between gap-2 rounded-xl border border-[#293844] bg-[#101922] px-3 py-2">
-                  <span className="text-xs text-[#a8b7c6]">
-                    Test revision-change guard while inspecting:
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onSimulateRevisionChange(packet.card_key)}
-                    className="min-h-[44px] shrink-0 rounded-lg border border-[#5b482c] bg-[#352c20] px-2.5 text-xs font-semibold text-[#ffcd85]"
-                    data-testid="simulate-revision-change-btn"
-                  >
-                    Sample: Bump revision
-                  </button>
-                </div>
-              )}
             </div>
           )}
 
@@ -692,8 +718,9 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
                   ref={(el) => {
                     checkRefs.current[crit.criterion_id] = el
                   }}
+                  tabIndex={-1}
                   open={isFocused || (initialSection === 'checks' && packet.plan.length === 1)}
-                  className={`ts-rev-details ${
+                  className={`ts-rev-details focus:outline-none ${
                     isFocused ? 'ring-1 ring-[#61e3db]' : ''
                   }`}
                   data-testid={`detail-check-${crit.criterion_id}`}
@@ -820,10 +847,22 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
             </div>
           </details>
 
-          <footer className="mt-4 text-xs text-[#a8b7c6]">
-            {isRealCard
-              ? 'Real footage, simulated review · Read-only prototype · Nothing here changes a real card.'
-              : 'Read-only sample · Invented fixtures · Nothing here changes a real card.'}
+          <footer className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[#a8b7c6]">
+            <span>
+              {isRealCard
+                ? 'Real footage, simulated review · Read-only prototype · Nothing here changes a real card.'
+                : 'Read-only sample · Invented fixtures · Nothing here changes a real card.'}
+            </span>
+            {isSample && onSimulateRevisionChange && (
+              <button
+                type="button"
+                onClick={() => onSimulateRevisionChange(packet.card_key)}
+                className="min-h-[44px] shrink-0 rounded-lg border border-[#5b482c] bg-[#352c20] px-2.5 text-xs font-semibold text-[#ffcd85]"
+                data-testid="simulate-revision-change-btn"
+              >
+                Sample: Bump revision
+              </button>
+            )}
           </footer>
         </div>
       </div>
@@ -831,17 +870,40 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
       {/* Footer Action Bar */}
       <div className="tinsnips-safe-bottom shrink-0 border-t border-[#293844] bg-[#101a23] px-4 pt-2.5">
         <div className="mx-auto flex max-w-[960px] items-center gap-2">
-          {onOpenInTinSnips && packet.snip && (
-            <button
-              type="button"
-              onClick={() => {
-                onClose()
-                onOpenInTinSnips(packet.card_key)
-              }}
-              className="min-h-[44px] flex-1 rounded-xl border border-[#293844] bg-[#111b24] px-3 text-xs font-semibold text-[#f3f7fb]"
-            >
-              Open in TinSnips
-            </button>
+          {openedFromFeed ? (
+            initialSection === 'checks' ? (
+              <button
+                type="button"
+                onClick={jumpToContext}
+                className="min-h-[44px] flex-1 rounded-xl border border-[#293844] bg-[#111b24] px-3 text-xs font-semibold text-[#61e3db]"
+                data-testid="detail-jump-context-btn"
+              >
+                Jump to context ↑
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={jumpToChecks}
+                className="min-h-[44px] flex-1 rounded-xl border border-[#293844] bg-[#111b24] px-3 text-xs font-semibold text-[#61e3db]"
+                data-testid="detail-jump-checks-btn"
+              >
+                Checks ↓
+              </button>
+            )
+          ) : (
+            onOpenInTinSnips &&
+            packet.snip && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose()
+                  onOpenInTinSnips(packet.card_key)
+                }}
+                className="min-h-[44px] flex-1 rounded-xl border border-[#293844] bg-[#111b24] px-3 text-xs font-semibold text-[#f3f7fb]"
+              >
+                Open in TinSnips
+              </button>
+            )
           )}
           {eligible && !revPending && (
             <button

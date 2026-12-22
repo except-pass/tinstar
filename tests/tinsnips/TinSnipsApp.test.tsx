@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { TinSnipsApp } from '../../src/tinsnips/TinSnipsApp'
 
 describe('TinSnips prototype flow', () => {
@@ -151,12 +151,34 @@ describe('TinSnips prototype flow', () => {
     fireEvent.click(screen.getByTestId('clip-play-pause-btn'))
     expect(screen.getByTestId('clip-play-pause-btn')).toHaveTextContent('Play')
 
-    // Evidence opens at Checks focused on AC-01 with Jump to context available
-    fireEvent.click(screen.getByTestId('clip-evidence-btn'))
-    expect(screen.getByTestId('card-detail-sheet')).toBeInTheDocument()
-    expect(screen.getByTestId('detail-card-key')).toHaveTextContent('DEMO-1')
-    expect(screen.getByTestId('detail-jump-context-btn')).toBeInTheDocument()
-    expect(screen.getByTestId('detail-check-AC-01')).toHaveAttribute('open')
+    // Evidence opens at Checks focused on AC-01, scrolls scrollContainer directly to target position, and focuses with preventScroll
+    const scrollToSpy = vi.fn()
+    const origScrollTo = HTMLElement.prototype.scrollTo
+    HTMLElement.prototype.scrollTo = scrollToSpy
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this.getAttribute('data-testid') === 'detail-check-AC-01') {
+        return { top: 1464, bottom: 1520, left: 0, right: 360, width: 360, height: 56, x: 0, y: 1464, toJSON: () => ({}) }
+      }
+      if (this.getAttribute('data-testid') === 'detail-scroll-container') {
+        return { top: 60, bottom: 780, left: 0, right: 390, width: 390, height: 720, x: 0, y: 60, toJSON: () => ({}) }
+      }
+      return origGetRect.call(this)
+    }
+
+    try {
+      fireEvent.click(screen.getByTestId('clip-evidence-btn'))
+      expect(screen.getByTestId('card-detail-sheet')).toBeInTheDocument()
+      expect(screen.getByTestId('detail-card-key')).toHaveTextContent('DEMO-1')
+      expect(screen.getByTestId('detail-jump-context-btn')).toBeInTheDocument()
+      expect(screen.getByTestId('detail-check-AC-01')).toHaveAttribute('open')
+      expect(screen.getByTestId('detail-background-related')).not.toHaveAttribute('open')
+      expect(scrollToSpy).toHaveBeenCalledWith({ top: 1392, behavior: 'auto' })
+      expect(document.activeElement).toBe(screen.getByTestId('detail-check-AC-01'))
+    } finally {
+      HTMLElement.prototype.scrollTo = origScrollTo
+      HTMLElement.prototype.getBoundingClientRect = origGetRect
+    }
 
     // Return to clip: stays paused, captions remain Off, same card active
     fireEvent.click(screen.getByTestId('detail-close-btn'))
