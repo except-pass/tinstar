@@ -75,7 +75,7 @@ Example configuration using invented stand-in targets:
 - The backend rereads caller grants and key files on each MCP subscription call. Restart the backend after changing Eventer settings or mate labels.
 - Without a configured key, `events` and read-only `subscriptions` (`list`, `inspect`) still work, but all subscription mutations require proof. Unverified registrations fail with `status: "failed_to_arm"` explaining what is missing.
 - `wake_me` always derives its recipient from the proven caller identity; attempting to target a different home is refused.
-- `resolve_wait` and `card_binding` are refused in this PR; binding to Jira card waits is a separate downstream task.
+- Standalone `subscriptions` refuses `resolve_wait` and caller-supplied `card_binding`. Use [Eventer card waits](jira-work.md#eventer-card-waits) to bind a listener through Jira Block.
 
 ## Tools and CLI Parity
 
@@ -106,7 +106,7 @@ Set `journalPath` to the local publisher journal and `relayName` to the matching
 - **Single shared JetStream consumer per stream**: uses one pull consumer per upstream stream (`eventer-facts`, `eventer-states`, `eventer-workflows`), never per-subscription consumers.
 - **Atomic SQLite reservation**: one-time match reservations and delivery rows commit in a single `BEGIN IMMEDIATE` transaction (`PRAGMA synchronous = FULL`), so deadlines cannot cancel an already-reserved delivery.
 - **Independent delivery state**: failures are retried per delivery with the same `action_id` and `idempotency_key`; non-retryable HTTP `4xx` responses (e.g. `400`) park cleanly for inspection and authorized `redeliver`; receiver `acceptance` and `execution.status` stay separate.
-- **No double wakes**: `WorkWaits` and `TswTendHandler` skip any `(card_id, wait_generation)` claimed by an active Eventer subscription or a watch that matched or reserved a timeout wake. The newest such binding survives delivery cleanup until a newer watch claims the same wait or binds a different generation of that card.
+- **No double wakes**: `WorkWaits` and `TswTendHandler` skip any `(card_id, wait_generation)` claimed by an active Eventer subscription or a watch that matched or reserved a timeout wake. A cancelled or expired listener retains its claim while a delivery is pending, retrying or accepted. The newest such binding survives delivery cleanup until a newer watch claims the same wait or binds a different generation of that card.
 
 ## NATS Subjects Required by the Eventer Broker Login
 

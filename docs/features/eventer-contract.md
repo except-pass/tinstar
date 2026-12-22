@@ -48,5 +48,4 @@ Predicate filters may address `environment`, `subject.type`, `subject.id`, `sour
 
 ## What is not covered yet
 
-- **Waiting For integration**: Binding Jira waits directly during Waiting For transitions remains separate from the [read-only monitor](eventer-monitor.md).
 - **Unconnected external sources**: Unlinked PR feeds, deployment audit lifecycle events, and external partner/utility/device signals remain unconnected until dedicated observers or `publish` workflows are added.

@@ -363,7 +363,7 @@ export async function processStreamMessage(
  * configured, the single-durable-per-stream JetStream consumer loop.
  */
 export function startEventerRuntime(
-  config: EventerConfig,
+  config: Omit<EventerConfig, 'requireWaitRegistration'> & { requireWaitRegistration?: boolean },
   store: EventerStore,
   dispatcher: EventerDeliveryDispatcher,
   options: EventerBrokerOptions = {},
