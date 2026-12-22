@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  classifyOwnerSource,
   detectConflictingComments,
   inventoryOwnerSources,
   reconstructReviewEpisodes,
@@ -188,6 +189,11 @@ describe('history reconstruction and exclusions', () => {
     expect(conflicts).toHaveLength(1)
     expect(conflicts[0]!.comment_id).toBe('802')
     expect(conflicts[0]!.cancels_recommendation).toBe(true)
+
+    // Non-receipt comments carrying "(owner-chatgpt)" without Owner words are not trusted as owner-authored
+    expect(classifyOwnerSource('owner-chatgpt', 'Worker relay posted via Tin Star (owner-chatgpt)')).toBe('unknown')
+    expect(classifyOwnerSource('owner-chatgpt', 'Accept Review via Tin Star (owner-chatgpt)\nReason: Verified')).toBe('owner-chatgpt')
+    expect(classifyOwnerSource('owner-chatgpt', 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nOwner words: Proceed')).toBe('owner-chatgpt')
   })
 })
 

@@ -92,7 +92,18 @@ export function isSyntheticOrFixture(record: RawWorkCardRecord): { excluded: boo
 
 export function classifyOwnerSource(actor: string, body: string): OwnerProvenanceSource {
   const clean = actor.trim().toLowerCase()
-  if (clean === 'owner-chatgpt' || clean === 'owner' || clean.startsWith('owner:')) {
+  if (clean === 'owner-chatgpt') {
+    // Automated workers/relays can also post under `(owner-chatgpt)`; treat as
+    // explicit owner provenance only when the receipt or `Owner words:` confirms owner authorship.
+    if (/^(Accept Review|Accept Final|Reject Review)\s+via Tin Star\s*\(owner-chatgpt\)/i.test(body)) {
+      return 'owner-chatgpt'
+    }
+    if (/^Owner words:\s*\S+/m.test(body)) {
+      return 'owner-chatgpt'
+    }
+    return 'unknown'
+  }
+  if (clean === 'owner' || clean.startsWith('owner:')) {
     return 'owner-chatgpt'
   }
   if (/^Owner\b/i.test(body)) return 'owner-comment'

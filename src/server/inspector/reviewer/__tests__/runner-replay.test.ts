@@ -12,6 +12,7 @@ import {
   logRecommendationBeforeOwnerAction,
   readLoggedRecommendations,
 } from '../recommendations'
+import { createReadOnlyEvidenceOpener } from '../opener'
 import { extractCardCriteria, runBlindReplay } from '../replay'
 import {
   FORBIDDEN_WRITE_TOOLS,
@@ -137,6 +138,9 @@ function makeDraft(overrides: Partial<ModelVerdictDraft> = {}): ModelVerdictDraf
         basis: 'independent',
         evidence_ids: ['ev-10-1'],
         opened_proof: 'https://demo.example.com/ci/run-10',
+        needs_browser: false,
+        worker_disclosed_gap: false,
+        waiver_source: null,
         note: 'Opened CI run confirmed 1 job',
       },
     ],
@@ -254,7 +258,7 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
     expect(acceptReview.proposed_next_status).toBe('Waiting for Prod Release')
     expect(acceptReview.recommendation.eligible).toBe(true)
 
-    // 2. Omitted criterion caught when plan has AC-01 and AC-02 but model/worker omits AC-02
+    // 2. Omitted criterion caught ONLY for criteria missing from plan (not existing plan AC-01/AC-02)
     const omittedPacket = makeBasePacket({
       card_key: 'DEMO-13',
       plan: [
@@ -273,9 +277,14 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
     })
     const omittedVerdict = await reviewSinglePacket(
       { packet: omittedPacket },
-      { invokeModel: passModel },
+      {
+        invokeModel: async () =>
+          makeDraft({
+            omitted_criteria_caught: ['AC-01', 'OMITTED-01: Check rollback on timeout'],
+          }),
+      },
     )
-    expect(omittedVerdict.omitted_criteria_caught).toContain('AC-02')
+    expect(omittedVerdict.omitted_criteria_caught).toEqual(['OMITTED-01: Check rollback on timeout'])
     expect(omittedVerdict.recommendation.eligible).toBe(false)
     expect(omittedVerdict.recommendation.unmet_criterion_ids).toEqual(['AC-02'])
 
@@ -319,6 +328,9 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 basis: 'independent',
                 evidence_ids: [],
                 opened_proof: null,
+                needs_browser: false,
+                worker_disclosed_gap: false,
+                waiver_source: null,
                 note: 'CI log expired',
               },
             ],
@@ -390,6 +402,9 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 basis: 'independent',
                 evidence_ids: ['ev-worker-1'],
                 opened_proof: null,
+                needs_browser: false,
+                worker_disclosed_gap: false,
+                waiver_source: null,
                 note: 'Claimed pass',
               },
             ],
@@ -444,41 +459,219 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
     expect(criteria.map(c => c.outcome.expect).join('\n')).toContain('Deploy event notifies waiting owners.')
   })
 
-  it('records browser-dependent checks as not checked when browser is disallowed today', async () => {
-    const browserPacket = makeBasePacket({
+  it('never accepts a behavioral criterion when only PR merge and check readback was opened', async () => {
+    const prMetaPacket = makeBasePacket({
+      card_key: 'DEMO-497',
+      evidence: [
+        {
+          evidence_id: 'opened-pr-99',
+          criterion_ids: ['AC-01'],
+          source: { kind: 'pr_readback', id: 'demo/repo#99', url: 'https://github.com/demo/repo/pull/99' },
+          captured_at: '2026-12-22T14:00:00Z',
+          environment: 'github-read-only',
+          role: 'inspector-gh-axi',
+          build_revision: 'rev-10-a',
+          reported_by: 'inspector:gh-axi',
+          access: { status: 'available', reason: null },
+          media: [{ kind: 'pr_view', url: 'https://github.com/demo/repo/pull/99', caption: 'state: merged; checks: 6 passed' }],
+          opened_scope: 'pr_metadata_only',
+          proves_behavior: false,
+        },
+      ],
+      findings: [],
+    })
+
+    const verdict = await reviewSinglePacket(
+      { packet: prMetaPacket },
+      {
+        invokeModel: async () =>
+          makeDraft({
+            findings: [
+              {
+                criterion_id: 'AC-01',
+                state: 'pass',
+                basis: 'independent',
+                evidence_ids: ['opened-pr-99'],
+                opened_proof: 'PR 99 merged with 6 passed checks',
+                needs_browser: false,
+                worker_disclosed_gap: false,
+                waiver_source: null,
+                note: 'PR merged and checks passed',
+              },
+            ],
+            proposed_action: 'accept',
+          }),
+      },
+    )
+
+    expect(verdict.findings[0]!.state).not.toBe('pass')
+    expect(verdict.findings[0]!.basis).toBe('reported')
+    expect(verdict.recommendation.eligible).toBe(false)
+    expect(verdict.recommendation.action).not.toBe('accept')
+  })
+
+  it('keeps basis reported for worker-disclosed gaps and undecided notes as unknown, and opens linked PR/Jira items boundedly', async () => {
+    // Worker-disclosed gap gets basis='reported' and Reject Review without claiming an independent check
+    const disclosedVerdict = await reviewSinglePacket(
+      { packet: makeBasePacket({ card_key: 'DEMO-434', evidence: [], findings: [] }) },
+      {
+        invokeModel: async () =>
+          makeDraft({
+            findings: [
+              {
+                criterion_id: 'AC-01',
+                state: 'fail',
+                basis: 'independent',
+                evidence_ids: [],
+                opened_proof: null,
+                needs_browser: false,
+                worker_disclosed_gap: true,
+                waiver_source: null,
+                note: 'Worker noted per-tag polling misses two release workflows.',
+              },
+            ],
+            proposed_action: 'return',
+            doubt: true,
+            open_question: 'Fix missing workflows before resubmit?',
+            short_reason: 'Worker disclosed coverage gap.',
+          }),
+      },
+    )
+    expect(disclosedVerdict.findings[0]!.state).toBe('fail')
+    expect(disclosedVerdict.findings[0]!.basis).toBe('reported')
+    expect(disclosedVerdict.findings[0]!.note).toMatch(/^Worker-disclosed/)
+    expect(disclosedVerdict.proposed_verb).toBe('Reject Review')
+
+    // Note saying "cannot be judged yet / reconcile first" downgrades fail -> unknown
+    const undecidedVerdict = await reviewSinglePacket(
+      { packet: makeBasePacket({ card_key: 'DEMO-314', evidence: [], findings: [] }) },
+      {
+        invokeModel: async () =>
+          makeDraft({
+            findings: [
+              {
+                criterion_id: 'AC-01',
+                state: 'fail',
+                basis: 'reported',
+                evidence_ids: [],
+                opened_proof: null,
+                needs_browser: false,
+                worker_disclosed_gap: false,
+                waiver_source: null,
+                note: 'Reconcile the later owner decision first before judging this criterion.',
+              },
+            ],
+            proposed_action: 'needs_owner',
+            doubt: true,
+            open_question: 'Reconcile later decision?',
+            short_reason: 'Needs owner reconciliation first.',
+          }),
+      },
+    )
+    expect(undecidedVerdict.findings[0]!.state).toBe('unknown')
+
+    // Bounded read-only opener reads PR diff/checks and linked Jira card cited comments
+    const opener = createReadOnlyEvidenceOpener({
+      recentComments: [
+        { id: '9001', created_at: '2026-12-22T14:00:00Z', body: 'See DEMO-162 comment 64114 and https://github.com/demo/repo/pull/55' },
+      ],
+      pullReader: async () => ({
+        viewText: 'PR #55 merged',
+        checksText: 'checks: test pass',
+        diffText: 'diff --git a/src/a.ts b/src/a.ts\n+export const ok = true',
+        changedFiles: ['src/a.ts'],
+      }),
+      jiraReader: async key => ({
+        outcome: 'available',
+        card: { id: 'jira:demo:1:162', key, name: 'Parent card', status: 'Done', owner: 'owner:demo' },
+        comments: [{ id: '64114', created_at: '2026-12-22T13:00:00Z', body: 'Confirmed cleanup receipt' }],
+      }),
+    })
+    const opened = await opener({
+      packet: makeBasePacket({ card_key: 'DEMO-496', evidence: [], findings: [] }),
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+    })
+    expect(opened?.newEvidence.some(e => e.evidence_id === 'opened-pr-55')).toBe(true)
+    expect(opened?.newEvidence.some(e => e.evidence_id === 'opened-card-DEMO-162')).toBe(true)
+  })
+
+  it('uses model needs_browser instead of word-search override and preserves model note', async () => {
+    const commentPacket = makeBasePacket({
       card_key: 'DEMO-15',
       evidence: [],
       findings: [],
       plan: [
         {
           ...makeBasePacket().plan[0]!,
-          method: 'browser_capture',
-          setup: {
-            environment: 'staging-web',
-            role: 'shopper',
-            data: 'Cart fixture',
-            equipment: 'Playwright Chrome browser',
-            steps: ['Open checkout'],
+          outcome: {
+            given: 'A parent card receipt is posted as a Jira comment',
+            when: 'Inspector checks the browser-free Jira comment',
+            expect: 'Receipt matches expected fingerprint',
+            fails_if: 'Comment is missing',
           },
-          proof_required: 'Browser screenshot',
+          proof_required: 'Jira comment readback (not a browser test)',
         },
       ],
     })
-    const verdict = await reviewSinglePacket(
+    // Even though the text mentions "browser", needs_browser=false keeps it non-browser!
+    const nonBrowser = await reviewSinglePacket(
+      { packet: commentPacket },
       {
-        packet: browserPacket,
-        sourceAvailability: {
-          browserAllowedToday: false,
-          externalCheckerAvailable: false,
-          labQueueAvailable: false,
-        },
+        invokeModel: async () =>
+          makeDraft({
+            findings: [
+              {
+                criterion_id: 'AC-01',
+                state: 'unknown',
+                basis: 'reported',
+                evidence_ids: [],
+                opened_proof: null,
+                needs_browser: false,
+                worker_disclosed_gap: false,
+                waiver_source: null,
+                note: 'Jira comment not yet opened.',
+              },
+            ],
+            proposed_action: 'gathering',
+            doubt: true,
+            open_question: 'Open Jira comment?',
+          }),
       },
-      { invokeModel: async () => makeDraft({ proposed_action: 'gathering', doubt: true, open_question: 'Browser required' }) },
     )
-    expect(verdict.findings[0]!.state).toBe('inaccessible')
-    expect(verdict.findings[0]!.note).toBe('not checked: no browser allowed on this machine today')
-    expect(verdict.unavailable_sources.some(s => s.reason === 'not checked: no browser allowed on this machine today')).toBe(true)
-    expect(verdict.recommendation.eligible).toBe(false)
+    expect(nonBrowser.findings[0]!.note).toBe('Jira comment not yet opened.')
+    expect(nonBrowser.unavailable_sources.some(s => s.source === 'browser')).toBe(false)
+
+    // When model sets needs_browser=true and browserAllowedToday=false, preserve model's note!
+    const browserRequired = await reviewSinglePacket(
+      { packet: commentPacket },
+      {
+        invokeModel: async () =>
+          makeDraft({
+            findings: [
+              {
+                criterion_id: 'AC-01',
+                state: 'inaccessible',
+                basis: 'reported',
+                evidence_ids: [],
+                opened_proof: null,
+                needs_browser: true,
+                worker_disclosed_gap: false,
+                waiver_source: null,
+                note: 'Requires checking chart crosshair in live UI.',
+              },
+            ],
+            proposed_action: 'gathering',
+            doubt: true,
+            open_question: 'Run browser check elsewhere?',
+          }),
+      },
+    )
+    expect(browserRequired.findings[0]!.state).toBe('inaccessible')
+    expect(browserRequired.findings[0]!.basis).toBe('reported')
+    expect(browserRequired.findings[0]!.note).toContain('Requires checking chart crosshair in live UI.')
+    expect(browserRequired.findings[0]!.note).toContain('not checked: no browser allowed on this machine today')
   })
 
   it('cancels a positive recommendation when a later comment conflicts with old proof', async () => {
@@ -619,7 +812,7 @@ describe('blind replay, pre-owner logging, and subscription defaults', () => {
           modelCalls++
           if (prompt.includes('DEMO-3')) {
             return makeDraft({
-              findings: [{ criterion_id: 'AC-01', state: 'fail', basis: 'independent', evidence_ids: [], opened_proof: null, note: 'Check timed out' }],
+              findings: [{ criterion_id: 'AC-01', state: 'fail', basis: 'independent', evidence_ids: [], opened_proof: null, needs_browser: false, worker_disclosed_gap: true, waiver_source: null, note: 'Check timed out' }],
               proposed_action: 'return',
               doubt: true,
               open_question: 'Rerun timed-out check',
@@ -627,7 +820,7 @@ describe('blind replay, pre-owner logging, and subscription defaults', () => {
             })
           }
           return makeDraft({
-            findings: [{ criterion_id: 'AC-01', state: 'unknown', basis: 'reported', evidence_ids: [], opened_proof: null, note: 'Unopened link' }],
+            findings: [{ criterion_id: 'AC-01', state: 'unknown', basis: 'reported', evidence_ids: [], opened_proof: null, needs_browser: false, worker_disclosed_gap: false, waiver_source: null, note: 'Unopened link' }],
             proposed_action: 'gathering',
             doubt: true,
             open_question: 'Open PR check',

@@ -1,13 +1,15 @@
-import { readdirSync, readFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { parseArgs } from 'node:util'
+import { parseArgs, promisify } from 'node:util'
 import { reviewPacketSchema, type ReviewPacket } from '../../../shared/reviewPacket'
 import {
   detectConflictingComments,
   inferCardKey,
   reconstructReviewEpisodes,
 } from './history'
+import { createReadOnlyEvidenceOpener, type JiraCardReader } from './opener'
 import { retrievePlaybookLessons, seedDefaultPlaybook } from './playbook'
 import {
   applyConflictingComments,
@@ -25,7 +27,6 @@ import {
 import {
   DEFAULT_REVIEWER_MODEL,
   DEFAULT_REVIEWER_TIMEOUT_MS,
-  openGithubPullRequestsReadOnly,
   reviewQueueSequentially,
   type ReviewerRunnerOptions,
 } from './runner'
@@ -36,6 +37,44 @@ import type {
   ReviewerPacketContext,
   ReviewEpisode,
 } from './types'
+
+const execFileAsync = promisify(execFile)
+const MCP_TOOL_PATH = '/home/farm/fm-home/data/tools/mcptool.sh'
+
+function createReadOnlyJiraReader(cardsDir: string, preloadedByKey: Map<string, RawWorkCardRecord>): JiraCardReader {
+  const siblingCardsDir = join(dirname(cardsDir), 'cards')
+  return async cardKey => {
+    const preloaded = preloadedByKey.get(cardKey)
+    if (preloaded) return preloaded
+
+    const cachedPath = join(siblingCardsDir, `${cardKey}.json`)
+    if (existsSync(cachedPath)) {
+      return JSON.parse(readFileSync(cachedPath, 'utf8')) as RawWorkCardRecord
+    }
+
+    if (!existsSync(MCP_TOOL_PATH)) return null
+    const searchRes = await execFileAsync(
+      MCP_TOOL_PATH,
+      ['search_work', JSON.stringify({ history: true, query: cardKey, limit: 5 })],
+      { timeout: 20_000 },
+    )
+    const searchOuter = JSON.parse(searchRes.stdout) as { result?: { content?: Array<{ text?: string }> } }
+    const searchInner = JSON.parse(searchOuter.result?.content?.[0]?.text ?? '{}') as {
+      records?: Array<{ card?: { id?: string; source?: { source?: { displayKey?: string } } } }>
+    }
+    const matched = searchInner.records?.find(r => r.card?.source?.source?.displayKey === cardKey)
+    const cardId = matched?.card?.id
+    if (!cardId) return null
+
+    const getRes = await execFileAsync(
+      MCP_TOOL_PATH,
+      ['get_work', JSON.stringify({ card_id: cardId, details: true, implementation_contract: { offset: 0, limit: 5 } })],
+      { timeout: 20_000 },
+    )
+    const getOuter = JSON.parse(getRes.stdout) as { result?: { content?: Array<{ text?: string }> } }
+    return JSON.parse(getOuter.result?.content?.[0]?.text ?? 'null') as RawWorkCardRecord | null
+  }
+}
 
 function loadCardFiles(dirPath: string, onlyKeys?: ReadonlySet<string>): RawWorkCardRecord[] {
   const files = readdirSync(dirPath).filter(name => name.endsWith('.json')).sort()
@@ -118,6 +157,8 @@ export async function runInspectorCli(
   const onlyKeys = values.only
     ? new Set(values.only.split(',').map(s => s.trim()).filter(Boolean))
     : undefined
+  const allRecords = loadCardFiles(values.cards)
+  const preloadedByKey = new Map(allRecords.map(r => [inferCardKey(r), r]))
   const records = loadCardFiles(values.cards, onlyKeys)
   const teachingKeys = new Set(
     (values['teaching-keys'] ?? '')
@@ -127,10 +168,17 @@ export async function runInspectorCli(
   )
   const timeoutMs = Number(values['timeout-ms'])
   const playbook = seedDefaultPlaybook()
+  const jiraReader = createReadOnlyJiraReader(values.cards, preloadedByKey)
   const runnerOptions: ReviewerRunnerOptions = {
     model: values.model,
     timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_REVIEWER_TIMEOUT_MS,
-    independentCheck: openGithubPullRequestsReadOnly,
+    independentCheck: async args => {
+      const record = preloadedByKey.get(args.packet.card_key)
+      return createReadOnlyEvidenceOpener({
+        recentComments: record?.comments ?? [],
+        jiraReader,
+      })(args)
+    },
   }
 
   if (values.mode === 'replay') {
