@@ -14,6 +14,7 @@ import type {
 } from './types'
 
 const MIN_ACCURACY_SAMPLE_SIZE = 20
+export const FREE_TEXT_SENTENCE_CAP = 40
 
 const BACKGROUND_HEADING_RE =
   /^(?:#+\s+)?(?:Background|Context|Problem|Symptom|Where(?:\s+found)?|History|References|Related(?:\s+cards?)?|Notes?|Parent card|Source conversation|Observed|Environment|Current behavior|Existing behavior)\s*(?::|$)/i
@@ -21,56 +22,7 @@ const BACKGROUND_HEADING_RE =
 const ACTION_HEADING_RE =
   /^(?:#+\s+)?(?:Constraints|Scope\s*\/\s*Instructions|Goal|Objective|Do|Done when|Acceptance criteria|Review evidence)\s*(?::|$)/i
 
-const REQUIREMENT_VERB_RE =
-  /\b(?:must|shall|should|needs?\s+to|has\s+to|required\s+to|ensure|verify|confirm|fix|prevent|avoid|never|always|done\s+when|expect(?:ed)?\s+to)\b/i
-
-const BACKGROUND_SENTENCE_RE =
-  /^(?:(?:Background|Context|Found\s+(?:in|on|at|during)|Observed\s+(?:in|on|at|during)|Reported\s+(?:in|on|at|by)|Discovered\s+(?:in|on|at)|Detected\s+(?:in|on|at)|Parent\s+card|Source\s+conversation|Related(?:\s+cards?)?|See\s+also|Notes?|Environment|Symptom|Current(?:ly)?)\s*:|(?:This\s+(?:was|is|bug|issue|problem|work|task|change|feature)\s+(?:was\s+)?(?:found|seen|observed|reported|discovered|noticed|identified|located|introduced)|(?:Found|Seen|Observed|Reported|Discovered|Noticed|Located)\s+(?:in|on|at|during|under|when|while)\b|(?:The\s+)?(?:work|code|repo|repository|file|endpoint|service|change|component|feature|page|view|bug|issue)\s+(?:is|was|lives|sits|can\s+be\s+found|is\s+located)\s+(?:in|at|on|under)\b|(?:Currently|Previously|Right now|Today|Before this|In the current|At present|Historically)\b))/i
-
-const BACKGROUND_SECTION_HEADING_RE =
-  /^(?:#+\s+)?(?:Background|Context|Problem|Symptom|Where(?:\s+found)?|History|References|Related(?:\s+cards?)?|Notes?|Parent card|Source conversation|Observed|Environment|Current behavior|Existing behavior)\s*:?\s*$/i
-
-function stripBackgroundSections(text: string): string {
-  const kept: string[] = []
-  let inBackground = false
-  let sawBlankInBackground = false
-  for (const raw of text.split(/\r?\n/)) {
-    const trimmed = raw.trim()
-    if (BACKGROUND_SECTION_HEADING_RE.test(trimmed)) {
-      inBackground = true
-      sawBlankInBackground = false
-      continue
-    }
-    if (inBackground) {
-      if (!trimmed) {
-        sawBlankInBackground = true
-        continue
-      }
-      if (/^#+\s+/.test(trimmed) || ACTION_HEADING_RE.test(trimmed)) {
-        inBackground = false
-        kept.push(raw)
-        continue
-      }
-      const isListOrIndented = /^\s+/.test(raw) || /^(?:\d+[.)]\s+|[-*•]\s+)/.test(trimmed)
-      if (sawBlankInBackground && !isListOrIndented) {
-        inBackground = false
-        kept.push(raw)
-      }
-      continue
-    }
-    kept.push(raw)
-  }
-  return kept.join('\n')
-}
-
-function isBackgroundOnlySentence(text: string): boolean {
-  const clean = text.trim()
-  if (!clean) return true
-  if (/^(?:Background|Context|Parent\s+card|Source\s+conversation|Environment|Symptom)\s*:/i.test(clean)) {
-    return true
-  }
-  return BACKGROUND_SENTENCE_RE.test(clean) && !REQUIREMENT_VERB_RE.test(clean)
-}
+const EXPLICIT_LIST_START_RE = /^(?:\d+[.)]\s+|[-*•]\s+|D\d+\s*[:.-]\s+)/
 
 function extractSectionLines(text: string, headingRe: RegExp): string[] {
   const lines = text.split(/\r?\n/)
@@ -105,77 +57,116 @@ function splitListOrClauses(lines: string[]): string[] {
   return items.filter(Boolean)
 }
 
+function splitFreeTextSentences(text: string): string[] {
+  const sentences: string[] = []
+  for (const rawLine of text.split(/\r?\n+/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    for (const part of line.split(/(?<=[.!?])\s+/)) {
+      const clean = part.trim()
+      if (clean) sentences.push(clean)
+    }
+  }
+  return sentences
+}
+
+export type CriterionSourceKind = 'contract' | 'listed' | 'title' | 'free_text'
+
 /**
  * Extract every real acceptance criterion from the card's contract or description
- * in the card's own words. Never invents a verdict or searches for pass/fail keywords.
+ * in the card's own words. Contract and listed criteria stay unchanged; free-text
+ * descriptions list the card title first followed by every sentence (up to 40,
+ * flagging overflow when longer so acceptance is blocked rather than silently cut).
  */
 export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
   const { asOfInput } = episode
   if (asOfInput.verificationPlan.length > 0) {
-    return asOfInput.verificationPlan
+    return asOfInput.verificationPlan.map(criterion => ({
+      ...criterion,
+      source_kind: (criterion as PlanCriterion & { source_kind?: CriterionSourceKind }).source_kind ?? 'contract',
+    }))
   }
 
-  const criteriaTexts: string[] = []
+  const tagged: Array<{
+    text: string
+    sourceKind: CriterionSourceKind
+    freeTextOverflow?: { total: number; cap: number }
+  }> = []
 
-  // 1. Structured markdown contract `# Acceptance criteria`
+  // 1. Structured markdown contract `# Acceptance criteria` (unchanged)
   if (asOfInput.contractText) {
     const contractAc = extractSectionLines(asOfInput.contractText, /^#+\s*Acceptance criteria\b/i)
-    criteriaTexts.push(...splitListOrClauses(contractAc))
-    if (criteriaTexts.length === 0) {
+    for (const text of splitListOrClauses(contractAc)) {
+      tagged.push({ text, sourceKind: 'contract' })
+    }
+    if (tagged.length === 0) {
       const objective = extractSectionLines(asOfInput.contractText, /^#+\s*Objective\b/i)
-      criteriaTexts.push(...splitListOrClauses(objective))
+      for (const text of splitListOrClauses(objective)) {
+        tagged.push({ text, sourceKind: 'contract' })
+      }
     }
   }
 
-  // 2. Description sections: `Done when:`, `Acceptance criteria:`, `Review evidence:`, `Do:`, numbered/bulleted lists
+  // 2. Description sections (`Done when:`, `Acceptance criteria:`, `Review evidence:`, `Do:`, explicit lists)
   const desc = asOfInput.description.trim()
-  if (criteriaTexts.length === 0 && desc && !/^Read the verified implementation contract/i.test(desc)) {
+  if (tagged.length === 0 && desc && !/^Read the verified implementation contract/i.test(desc)) {
     const doneWhen = extractSectionLines(desc, /^(?:#+\s+)?(?:Done when|Acceptance criteria|Review evidence)\s*:?$/i)
-    if (doneWhen.length > 0) {
-      criteriaTexts.push(...splitListOrClauses(doneWhen))
+    for (const text of splitListOrClauses(doneWhen)) {
+      tagged.push({ text, sourceKind: 'listed' })
     }
     const doItems = extractSectionLines(desc, /^(?:#+\s+)?(?:Do|Scope\s*\/\s*Instructions)\s*:?$/i)
-    if (doItems.length > 0) {
-      criteriaTexts.push(...splitListOrClauses(doItems))
+    for (const text of splitListOrClauses(doItems)) {
+      tagged.push({ text, sourceKind: 'listed' })
     }
-    if (criteriaTexts.length === 0) {
-      const nonBackgroundDesc = stripBackgroundSections(desc).trim()
-      if (nonBackgroundDesc) {
-        const listItems = splitListOrClauses(nonBackgroundDesc.split(/\r?\n/).map(l => l.trim()).filter(Boolean))
-        if (listItems.length > 1) {
-          criteriaTexts.push(...listItems)
-        } else {
-          const sentences = nonBackgroundDesc
-            .split(/(?<=[.!?])\s+/)
-            .map(s => s.trim())
-            .filter(s => s.length >= 12)
-          if (sentences.length > 0) {
-            criteriaTexts.push(...sentences.slice(0, 8))
-          }
+    if (tagged.length === 0) {
+      const rawLines = desc.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+      const hasExplicitList = rawLines.some(line => EXPLICIT_LIST_START_RE.test(line))
+      if (hasExplicitList) {
+        for (const text of splitListOrClauses(rawLines)) {
+          tagged.push({ text, sourceKind: 'listed' })
+        }
+      } else {
+        // Free text only: always add the card title first, then every sentence up to FREE_TEXT_SENTENCE_CAP.
+        const sentences = splitFreeTextSentences(desc)
+        const overflow = sentences.length > FREE_TEXT_SENTENCE_CAP
+          ? { total: sentences.length, cap: FREE_TEXT_SENTENCE_CAP }
+          : undefined
+        tagged.push({
+          text: asOfInput.cardTitle,
+          sourceKind: 'title',
+          ...(overflow ? { freeTextOverflow: overflow } : {}),
+        })
+        for (const sentence of sentences.slice(0, FREE_TEXT_SENTENCE_CAP)) {
+          if (sentence.toLowerCase() === asOfInput.cardTitle.trim().toLowerCase()) continue
+          tagged.push({ text: sentence, sourceKind: 'free_text' })
         }
       }
     }
   }
 
-  const nonBackgroundCriteria = criteriaTexts.filter(text => !isBackgroundOnlySentence(text))
-  criteriaTexts.length = 0
-  criteriaTexts.push(...nonBackgroundCriteria)
-
-  // 3. Fallback to card title + submission stated scope if card body is minimal
-  if (criteriaTexts.length === 0) {
-    criteriaTexts.push(asOfInput.cardTitle)
+  // 3. Fallback to card title when card body is minimal or absent
+  if (tagged.length === 0) {
+    tagged.push({ text: asOfInput.cardTitle, sourceKind: 'title' })
   }
 
-  const deduped = [...new Set(criteriaTexts.map(s => s.slice(0, 1000)))]
-  return deduped.map((text, index) => {
+  const seen = new Set<string>()
+  const deduped: typeof tagged = []
+  for (const item of tagged) {
+    const clean = item.text.slice(0, 1000)
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    deduped.push({ ...item, text: clean })
+  }
+
+  return deduped.map((item, index) => {
     const id = `AC-${String(index + 1).padStart(2, '0')}`
     return {
       criterion_id: id,
       outcome: {
         given: `Card ${episode.cardKey} (${asOfInput.cardTitle})`,
         when: 'Independent review verifies this criterion against card evidence',
-        expect: text,
-        fails_if: `Criterion not proven or contradicted by evidence: ${text}`,
+        expect: item.text,
+        fails_if: `Criterion not proven or contradicted by evidence: ${item.text}`,
       },
       method: 'independent_check',
       setup: {
@@ -183,12 +174,14 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
         role: 'inspector',
         data: asOfInput.cardTitle,
         equipment: 'read-only card history and authorized checks',
-        steps: [`Verify criterion in card's words: ${text}`],
+        steps: [`Verify criterion in card's words: ${item.text}`],
       },
-      proof_required: text,
+      proof_required: item.text,
       reviewer: 'inspector:gpt-6.3-astra',
       owner_reserved: null,
       release_checks: [],
+      source_kind: item.sourceKind,
+      ...(item.freeTextOverflow ? { free_text_overflow: item.freeTextOverflow } : {}),
     }
   })
 }

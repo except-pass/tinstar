@@ -173,6 +173,12 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
     const hasInaccessible = verdict.unavailable_sources.length > 0
       || verdict.findings.some(f => f.state === 'inaccessible')
     const hasStale = verdict.findings.some(f => f.state === 'stale')
+    const backgroundContext = verdict.findings
+      .filter(f => f.state === 'context')
+      .map(f => ({
+        criterion_id: f.criterion_id,
+        reason: f.note || 'read as background, not judged',
+      }))
 
     cards.push({
       card_key: verdict.card_key,
@@ -191,6 +197,7 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       proposed_next_action: verdict.exception_record.proposed_next_action,
       conflicting_comments: verdict.conflicting_comments,
       unavailable_sources: verdict.unavailable_sources,
+      ...(backgroundContext.length > 0 ? { background_context: backgroundContext } : {}),
     })
   }
 
@@ -334,9 +341,22 @@ export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
           : ` [CONFLICT HOLD: ${cancellingConflict.comment_id}]`)
       : ''
     const shortTag = card.awaiting_short ? ' [awaiting short]' : ''
+    const bgTag = card.background_context?.length
+      ? ` [read as background, not judged: ${card.background_context.map(b => b.criterion_id).join(', ')}]`
+      : ''
     lines.push(
-      `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate} | ${card.short_reason}${conflictTag}${shortTag} | ${link}`,
+      `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate} | ${card.short_reason}${conflictTag}${shortTag}${bgTag} | ${link}`,
     )
+  }
+
+  const cardsWithBackground = report.cards.filter(card => card.background_context?.length)
+  if (cardsWithBackground.length > 0) {
+    lines.push('', '## Background Context (read as background, not judged)')
+    for (const card of cardsWithBackground) {
+      for (const item of card.background_context!) {
+        lines.push(`- ${card.card_key} (${item.criterion_id}): read as background, not judged — ${item.reason}`)
+      }
+    }
   }
 
   lines.push('', '## Exceptions')

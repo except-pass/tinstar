@@ -9,8 +9,8 @@ import { resolveServerUrl, runInspectorCli } from '../cli'
 import { reconstructReviewEpisodes } from '../history'
 import { createReadOnlyEvidenceOpener, detectImageFormat, MAX_PICTURE_BYTES } from '../opener'
 import { seedDefaultPlaybook } from '../playbook'
-import { applyConflictingComments } from '../recommendations'
-import { extractCardCriteria, formatReplayReportMarkdown, runBlindReplay } from '../replay'
+import { applyConflictingComments, buildQueueAuditReport, formatPrivateReportMarkdown } from '../recommendations'
+import { buildPacketFromEpisode, extractCardCriteria, formatReplayReportMarkdown, FREE_TEXT_SENTENCE_CAP, runBlindReplay } from '../replay'
 import {
   buildCodexExecArgs,
   MAX_CONTRACT_CHARS,
@@ -604,28 +604,506 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
   })
 })
 
-describe('Criterion 5: background filtering, prompt scoping, and narrowing-vs-cancelling comments', () => {
-  it('excludes background-only sentences from extracted criteria', () => {
+describe('Criterion 5 & Point 7: free-text background context, refusal guards, and narrowing-vs-cancelling comments', () => {
+  it('lists title first plus every free-text sentence (up to 40, blocking overflow), and refuses context for title, listed, contract, requirement word, imperative, or Fix:/Change:/Result:/Goal:/Proof:', async () => {
     const [episode] = reconstructReviewEpisodes({
       outcome: 'available',
       card: {
         id: 'jira:demo:1:150',
         key: 'DEMO-150',
-        name: 'Fix header overlap',
+        name: 'Prevent header overlap on scroll',
         description: [
-          'Background: The overlap was seen on the admin explorer page.',
-          'This issue was found in the partner connections view.',
-          'Currently the header sits at z-index 20.',
-          'Fix the sticky header offset so the first action row stays visible.',
+          'The overlap was reported on the admin view on 2 December.',
+          'The header currently uses z-index 20.',
+          'Latency must stay below 100 ms.',
+          'Ensure the first row stays clickable.',
+          'Fix: adjust the sticky header offset.',
         ].join('\n'),
       },
       comments: [],
     }, { includeOpenEpisode: true })
 
-    const criteria = extractCardCriteria(episode!)
-    expect(criteria.map(c => c.outcome.expect)).toEqual([
-      'Fix the sticky header offset so the first action row stays visible.',
+    const packet = buildPacketFromEpisode(episode!)
+    expect(packet.plan.map(c => c.outcome.expect)).toEqual([
+      'Prevent header overlap on scroll',
+      'The overlap was reported on the admin view on 2 December.',
+      'The header currently uses z-index 20.',
+      'Latency must stay below 100 ms.',
+      'Ensure the first row stays clickable.',
+      'Fix: adjust the sticky header offset.',
     ])
+
+    // Try marking ALL criteria as context: only pure background facts (AC-02, AC-03) are allowed;
+    // title (AC-01), requirement word (AC-04), imperative (AC-05), and Fix: (AC-06) are refused to unknown!
+    const verdict = await reviewSinglePacket(
+      { packet },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: packet.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            hypothesis: 'Test',
+            check_attempted: 'Read',
+            result: 'missing_proof',
+            evidence_ids: [],
+            note: 'Checked',
+          })),
+          findings: packet.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            state: 'context',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            note: 'Background statement',
+          })),
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+          short_reason: 'All context',
+        }),
+      },
+    )
+    expect(verdict.findings.map(f => f.state)).toEqual(['unknown', 'context', 'context', 'unknown', 'unknown', 'unknown'])
+    expect(verdict.recommendation.eligible).toBe(false)
+    expect(verdict.recommendation.action).not.toBe('accept')
+
+    // Listed criteria and contract criteria also refuse context
+    const [listedEp] = reconstructReviewEpisodes({
+      outcome: 'available',
+      card: {
+        id: 'jira:demo:1:150b',
+        key: 'DEMO-150B',
+        name: 'Listed test',
+        description: 'Done when:\n- The file was created yesterday.',
+      },
+    }, { includeOpenEpisode: true })
+    const listedVerdict = await reviewSinglePacket(
+      { packet: buildPacketFromEpisode(listedEp!) },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'context',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            note: 'Fact',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+        }),
+      },
+    )
+    expect(listedVerdict.findings[0]?.state).toBe('unknown')
+    expect(listedVerdict.recommendation.eligible).toBe(false)
+
+    const [contractEp] = reconstructReviewEpisodes({
+      outcome: 'available',
+      card: { id: 'jira:demo:1:150c', key: 'DEMO-150C', name: 'Contract test', description: '' },
+      implementation_contract: {
+        outcome: 'available',
+        chunks: [{ index: 0, text: '# Acceptance criteria\n- The last run happened on Tuesday.' }],
+      },
+    }, { includeOpenEpisode: true })
+    const contractVerdict = await reviewSinglePacket(
+      { packet: buildPacketFromEpisode(contractEp!) },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'context',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            note: 'Fact',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+        }),
+      },
+    )
+    expect(contractVerdict.findings[0]?.state).toBe('unknown')
+    expect(contractVerdict.recommendation.eligible).toBe(false)
+
+    // Directive prefixes Change:/Result:/Goal:/Proof: refuse context
+    for (const prefix of ['Change:', 'Result:', 'Goal:', 'Proof:']) {
+      const [dirEp] = reconstructReviewEpisodes({
+        outcome: 'available',
+        card: { id: 'jira:demo:1:150d', key: 'DEMO-150D', name: 'Title', description: `${prefix} export runs once.` },
+      }, { includeOpenEpisode: true })
+      const dirPacket = buildPacketFromEpisode(dirEp!)
+      const dirVerdict = await reviewSinglePacket(
+        { packet: dirPacket },
+        {
+          invokeModel: async () => makeDraft({
+            falsifying_tests: dirPacket.plan.map(c => ({
+              criterion_id: c.criterion_id,
+              hypothesis: 'Check',
+              check_attempted: 'Opened',
+              result: 'missing_proof',
+              evidence_ids: [],
+              note: 'Check',
+            })),
+            findings: dirPacket.plan.map(c => ({
+              criterion_id: c.criterion_id,
+              state: 'context',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              note: 'Looks factual',
+            })),
+          }),
+        },
+      )
+      expect(dirVerdict.findings[1]?.state).toBe('unknown')
+    }
+
+    // Free-text card longer than 40 sentences blocks acceptance even if first 40 pass
+    const manySentences = Array.from({ length: FREE_TEXT_SENTENCE_CAP + 5 }, (_, i) => `Historical reading ${i + 1} occurred.`).join(' ')
+    const [overflowEp] = reconstructReviewEpisodes({
+      outcome: 'available',
+      card: { id: 'jira:demo:1:150e', key: 'DEMO-150E', name: 'Overflow card', description: manySentences },
+    }, { includeOpenEpisode: true })
+    const overflowPacket = buildPacketFromEpisode(overflowEp!)
+    overflowPacket.evidence = [{
+      evidence_id: 'opened-run-150e',
+      criterion_ids: ['AC-01'],
+      source: { kind: 'ci_run_readback', id: 'demo/app#run-1', url: 'https://github.com/demo/app/actions/runs/1' },
+      captured_at: overflowPacket.assembled_at,
+      environment: 'github-read-only',
+      role: 'inspector-gh',
+      build_revision: overflowPacket.build.revision,
+      reported_by: 'inspector:gh',
+      access: { status: 'available', reason: null },
+      media: [{ kind: 'run_summary', url: null, caption: 'Passed' }],
+    }]
+    const overflowVerdict = await reviewSinglePacket(
+      { packet: overflowPacket },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: overflowPacket.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            hypothesis: 'Check',
+            check_attempted: 'Opened',
+            result: 'confirmed_true',
+            evidence_ids: ['opened-run-150e'],
+            note: 'Checked',
+          })),
+          findings: overflowPacket.plan.map((c, idx) => ({
+            criterion_id: c.criterion_id,
+            state: idx === 0 ? 'pass' : 'context',
+            basis: idx === 0 ? 'independent' : 'reported',
+            evidence_ids: idx === 0 ? ['opened-run-150e'] : [],
+            opened_proof: idx === 0 ? 'Opened run 150e' : null,
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            note: idx === 0 ? 'Verified title outcome' : 'Historical background fact',
+          })),
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+          short_reason: 'Accepted',
+        }),
+      },
+    )
+    expect(overflowVerdict.recommendation.eligible).toBe(false)
+    expect(overflowVerdict.recommendation.blockers.join(' ')).toMatch(/45 sentences/i)
+  })
+
+  it('reaches accept on a clean free-text card with direct proof and context, refuses accept when one requirement is unproven or title has only a PR', async () => {
+    const [ep] = reconstructReviewEpisodes({
+      outcome: 'available',
+      card: {
+        id: 'jira:demo:1:156',
+        key: 'DEMO-156',
+        name: 'Export monthly report cleanly',
+        description: [
+          'The previous script ran on Mondays in November.',
+          'The file lives in the reporting package.',
+          'Generate valid UTF-8 output for empty tables.',
+        ].join(' '),
+      },
+    }, { includeOpenEpisode: true })
+    const packet = buildPacketFromEpisode(ep!)
+    packet.evidence = [
+      {
+        evidence_id: 'opened-pr-156',
+        criterion_ids: packet.plan.map(c => c.criterion_id),
+        source: { kind: 'pr_readback', id: 'demo/app#156', url: 'https://github.com/demo/app/pull/156' },
+        captured_at: packet.assembled_at,
+        environment: 'github-read-only',
+        role: 'inspector-gh-axi',
+        build_revision: packet.build.revision,
+        reported_by: 'inspector:gh-axi',
+        access: { status: 'available', reason: null },
+        media: [{ kind: 'pr_diff', url: null, caption: '+ utf8 fix' }],
+        opened_scope: 'pr_full_readback',
+      },
+      {
+        evidence_id: 'opened-run-156',
+        criterion_ids: packet.plan.map(c => c.criterion_id),
+        source: { kind: 'ci_run_readback', id: 'demo/app#run-156', url: 'https://github.com/demo/app/actions/runs/156' },
+        captured_at: packet.assembled_at,
+        environment: 'github-read-only',
+        role: 'inspector-gh',
+        build_revision: packet.build.revision,
+        reported_by: 'inspector:gh',
+        access: { status: 'available', reason: null },
+        media: [{ kind: 'run_summary', url: null, caption: 'Export test passed' }],
+        opened_scope: 'ci_run_readback',
+      },
+    ]
+
+    // 1. Clean free-text card with context + full independent proof on title & real requirement -> Accept Final
+    const accepted = await reviewSinglePacket(
+      { packet },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: packet.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            hypothesis: 'Fails',
+            check_attempted: 'Opened CI run 156',
+            result: 'confirmed_true',
+            evidence_ids: ['opened-run-156'],
+            note: 'Verified',
+          })),
+          findings: [
+            {
+              criterion_id: 'AC-01',
+              state: 'pass',
+              basis: 'independent',
+              evidence_ids: ['opened-run-156'],
+              opened_proof: 'CI run 156 confirmed monthly export',
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              note: 'Title outcome verified by run 156',
+            },
+            {
+              criterion_id: 'AC-02',
+              state: 'context',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              note: 'Historical schedule fact',
+            },
+            {
+              criterion_id: 'AC-03',
+              state: 'context',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              note: 'Source file location fact',
+            },
+            {
+              criterion_id: 'AC-04',
+              state: 'pass',
+              basis: 'independent',
+              evidence_ids: ['opened-run-156'],
+              opened_proof: 'CI run 156 confirmed UTF-8 empty table test',
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              note: 'UTF-8 empty table verified',
+            },
+          ],
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+          short_reason: 'All non-context criteria verified independently.',
+        }),
+      },
+    )
+    expect(accepted.recommendation.action).toBe('accept')
+    expect(accepted.proposed_verb).toBe('Accept Final')
+    expect(accepted.recommendation.eligible).toBe(true)
+
+    const report = buildQueueAuditReport({
+      snapshotId: 'snap-bg',
+      takenAt: '2026-12-22T15:00:00Z',
+      verdicts: [accepted],
+      cardMetaByKey: new Map([['DEMO-156', { card_title: 'Export monthly report cleanly', source_url: '' }]]),
+    })
+    const md = formatPrivateReportMarkdown(report)
+    expect(md).toContain('read as background, not judged')
+
+    // 2. Same card with one unproven requirement (AC-04 unknown) -> does NOT accept
+    const oneUnproven = await reviewSinglePacket(
+      { packet },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: packet.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            hypothesis: 'Fails',
+            check_attempted: 'Checked',
+            result: c.criterion_id === 'AC-04' ? 'missing_proof' : 'confirmed_true',
+            evidence_ids: c.criterion_id === 'AC-04' ? [] : ['opened-run-156'],
+            note: 'Checked',
+          })),
+          findings: [
+            {
+              criterion_id: 'AC-01',
+              state: 'pass',
+              basis: 'independent',
+              evidence_ids: ['opened-run-156'],
+              opened_proof: 'Run 156',
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              note: 'Title verified',
+            },
+            {
+              criterion_id: 'AC-02',
+              state: 'context',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              note: 'History',
+            },
+            {
+              criterion_id: 'AC-03',
+              state: 'context',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              note: 'Location',
+            },
+            {
+              criterion_id: 'AC-04',
+              state: 'unknown',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              note: 'Empty table case unproven',
+            },
+          ],
+          proposed_action: 'gathering',
+          doubt: true,
+          open_question: 'Prove empty table UTF-8 output?',
+          short_reason: 'Empty table output lacks independent proof.',
+        }),
+      },
+    )
+    expect(oneUnproven.recommendation.action).toBe('gathering')
+    expect(oneUnproven.recommendation.eligible).toBe(false)
+
+    // 3. When everything except the title is context, PR readback alone cannot pass the title
+    const [prOnlyEp] = reconstructReviewEpisodes({
+      outcome: 'available',
+      card: {
+        id: 'jira:demo:1:157',
+        key: 'DEMO-157',
+        name: 'Show live chart tooltip',
+        description: 'The chart was added in an earlier milestone.',
+      },
+    }, { includeOpenEpisode: true })
+    const prOnlyPacket = buildPacketFromEpisode(prOnlyEp!)
+    prOnlyPacket.evidence = [packet.evidence[0]!]
+    const prOnlyVerdict = await reviewSinglePacket(
+      { packet: prOnlyPacket },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: prOnlyPacket.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            hypothesis: 'Fails',
+            check_attempted: 'Opened PR',
+            result: 'confirmed_true',
+            evidence_ids: ['opened-pr-156'],
+            note: 'PR diff looked fine',
+          })),
+          findings: [
+            {
+              criterion_id: 'AC-01',
+              state: 'pass',
+              basis: 'independent',
+              evidence_ids: ['opened-pr-156'],
+              opened_proof: 'PR 156 merged',
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              note: 'Merged PR looks good',
+            },
+            {
+              criterion_id: 'AC-02',
+              state: 'context',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              note: 'Historical context',
+            },
+          ],
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+          short_reason: 'PR merged',
+        }),
+      },
+    )
+    expect(prOnlyVerdict.findings[0]?.state).toBe('unknown')
+    expect(prOnlyVerdict.recommendation.eligible).toBe(false)
+    expect(prOnlyVerdict.recommendation.action).not.toBe('accept')
   })
 
   it('does not cancel on same-worker narrowing comments, never says cancelled positive when gathering, and still cancels on owner, new fault, or withdrawn claim', async () => {

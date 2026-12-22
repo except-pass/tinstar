@@ -2,6 +2,9 @@ import { z } from 'zod'
 import {
   evidenceItemSchema,
   evidenceRequestSchema,
+  findingBasisSchema,
+  findingStates,
+  findingWaiverSchema,
   planCriterionSchema,
   reviewFindingSchema,
   reviewPacketSchema,
@@ -227,8 +230,39 @@ export const falsifyingCheckResultSchema = z.enum([
   'stale',
   'waived',
   'owner_reserved',
+  'background_context',
 ])
 export type FalsifyingCheckResult = z.infer<typeof falsifyingCheckResultSchema>
+
+export const inspectorFindingStateSchema = z.enum([...findingStates, 'context'])
+export type InspectorFindingState = z.infer<typeof inspectorFindingStateSchema>
+
+export const inspectorFindingSchema = z.object({
+  criterion_id: z.string().trim().min(1).max(256),
+  state: inspectorFindingStateSchema,
+  basis: findingBasisSchema,
+  verifier: z.string().trim().min(1).max(256).nullable(),
+  checked_at: z.string().datetime({ offset: true }).nullable(),
+  evidence_ids: z.array(z.string().trim().min(1).max(256)),
+  note: z.string().max(12000),
+  waiver: findingWaiverSchema.nullable().optional(),
+}).passthrough().superRefine((value, ctx) => {
+  if (value.state === 'waived' && !value.waiver) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['waiver'],
+      message: 'Waived findings must include waiver source and scope',
+    })
+  }
+  if (value.state !== 'waived' && value.waiver) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['waiver'],
+      message: 'Waiver details are allowed only when finding state is waived',
+    })
+  }
+})
+export type InspectorFinding = z.infer<typeof inspectorFindingSchema>
 
 export const falsifyingCheckSchema = z.object({
   criterion_id: z.string().trim().min(1).max(128),
@@ -292,7 +326,7 @@ export const inspectorVerdictSchema = z.object({
   exact_consequence: z.string().trim().min(1).max(1000),
   proof_links: z.array(proofLinkSchema),
   falsifying_tests: z.array(falsifyingCheckSchema),
-  findings: z.array(reviewFindingSchema),
+  findings: z.array(inspectorFindingSchema),
   omitted_criteria_caught: z.array(z.string().trim().min(1).max(500)).default([]),
   conflicting_comments: z.array(conflictingCommentSchema).default([]),
   unavailable_sources: z.array(unavailableSourceSchema).default([]),
@@ -442,6 +476,7 @@ export interface QueueAuditCardLine {
   proposed_next_action: string | null
   conflicting_comments: ConflictingCommentFinding[]
   unavailable_sources: UnavailableSourceNotice[]
+  background_context?: Array<{ criterion_id: string; reason: string }>
 }
 
 export interface QueueAuditReport {

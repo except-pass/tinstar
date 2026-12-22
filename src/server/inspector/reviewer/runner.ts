@@ -19,6 +19,7 @@ import {
   type ConflictingCommentFinding,
   type EvidenceRequest,
   type FalsifyingCheck,
+  type InspectorFinding,
   type InspectorVerdict,
   type OpenedImageAttachment,
   type ProofLink,
@@ -98,6 +99,42 @@ const DOUBT_PHRASE_RE =
 
 const UNDECIDED_NOTE_RE =
   /\bcannot\s+be\s+judged\b|\breconcile\b[\s\S]{0,60}\bfirst\b|\bneeds?\s+owner\b|\bpending\s+verification\b/i
+
+const CONTEXT_REQUIREMENT_WORD_RE =
+  /\b(?:must|shall|should|require[sd]?|needs?\s+to|has\s+to|have\s+to|ensure|verify|confirm|assert|guarantee|never|always|cannot|can't|won't|do\s+not|don't|expected\s+to|done\s+when|at\s+least|at\s+most|only\s+when|before\s+resubmit|before\s+accept)\b/i
+
+const CONTEXT_DIRECTIVE_PREFIX_RE = /^\s*(?:Fix|Change|Result|Goal|Proof)\s*:/i
+
+const CONTEXT_IMPERATIVE_START_RE =
+  /^\s*["'([`]*\s*(?:add|adjust|align|allow|avoid|block|build|call|cancel|cap|change|check|clean|clear|close|confirm|convert|copy|create|deduplicate|defer|delete|deny|deploy|disable|display|drop|emit|enable|enforce|ensure|exclude|export|expose|extract|fetch|filter|fix|follow|format|gate|guard|handle|hide|implement|import|include|inspect|install|isolate|keep|limit|link|list|load|log|make|map|merge|migrate|move|name|normalize|notify|open|order|override|parse|pass|pin|preserve|prevent|print|process|produce|prove|prune|publish|raise|rank|read|record|reduce|refuse|reject|release|remove|rename|render|repair|replace|report|request|require|rerun|resolve|respect|restore|restrict|retain|retest|return|revert|review|route|run|save|scan|scope|send|separate|serve|set|ship|shorten|show|skip|sort|split|start|stop|store|strip|submit|support|sync|tag|test|track|transition|trim|turn|unblock|update|upgrade|upload|use|validate|verify|wait|warn|wrap|write)\b/i
+
+function refuseContextReason(
+  criterion: ReviewPacket['plan'][number],
+  packet: ReviewPacket,
+  modelNote: string | null | undefined,
+): string | null {
+  const sourceKind = (criterion as ReviewPacket['plan'][number] & { source_kind?: string }).source_kind
+  if (sourceKind === 'title' || (criterion === packet.plan[0] && criterion.outcome.expect.trim() === packet.card_title.trim())) {
+    return 'title criterion cannot be marked as context'
+  }
+  if (sourceKind !== 'free_text') {
+    return 'listed or contract criterion cannot be marked as context'
+  }
+  if (!modelNote?.trim()) {
+    return 'context requires a stated reason'
+  }
+  const text = criterion.outcome.expect
+  if (CONTEXT_DIRECTIVE_PREFIX_RE.test(text)) {
+    return 'criterion starts with Fix:/Change:/Result:/Goal:/Proof:'
+  }
+  if (CONTEXT_REQUIREMENT_WORD_RE.test(text)) {
+    return 'criterion contains a requirement word'
+  }
+  if (CONTEXT_IMPERATIVE_START_RE.test(text)) {
+    return 'criterion starts with an imperative verb'
+  }
+  return null
+}
 
 export class QuotaRefusalError extends Error {
   constructor(message: string) {
@@ -205,6 +242,9 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     : null
   const images = context.attachedImages ?? []
   const unopenedLinkedCards = context.unopenedLinkedCards ?? []
+  const freeTextOverflow = (context.packet.plan[0] as (ReviewPacket['plan'][number] & {
+    free_text_overflow?: { total: number; cap: number }
+  }) | undefined)?.free_text_overflow
 
   return [
     'You are an independent, read-only Tin Star Inspector.',
@@ -214,7 +254,7 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     '3. Evaluate EVERY criterion in packet.plan in order. Derive a falsifying check for each criterion first: what would prove it false?',
     '4. basis="independent" is allowed ONLY when packet.evidence includes an item opened in THIS run (reported_by starting with "inspector:" and access.status "available") whose opened content directly shows that result. A PR title, merge state, or check count (opened_scope="pr_metadata_only") NEVER proves behavioral criteria. Even a full PR diff (opened_scope="pr_full_readback"), a GitHub Actions run (opened_scope="ci_run_readback"), or a commit run list (opened_scope="commit_runs_readback") proves code and CI facts only (what that run/diff checked on that commit, branch, event, attempt, and timing relative to merge), never live runtime, DEV/PROD deploy, or hardware behavior. A run labelled "before the merge" cannot prove post-merge behavior. An opened picture (opened_scope="image_attachment_readback") proves only what it directly shows.',
     '5. If the worker disclosed a gap/defect without an opened Inspector item proving it, set state="fail", basis="reported", worker_disclosed_gap=true, and state clearly in the note and short_reason that the worker disclosed it.',
-    '6. If a criterion cannot be judged yet (for example, it needs owner reconciliation or a missing prerequisite first), set state="unknown" (not "fail") and basis="reported".',
+    '6. If a criterion cannot be judged yet (for example, it needs owner reconciliation or a missing prerequisite first), set state="unknown" (not "fail") and basis="reported". For free-text sentences only (source_kind="free_text") that state a past or present fact, cause, source, or ownership rather than a requirement, you may set state="context" and state the reason in note (never for the title criterion, listed/contract criteria, requirement words, imperatives, or Fix:/Change:/Result:/Goal:/Proof:). When every other criterion is context, the title requires direct proof of the outcome itself, not only a merged pull request.',
     '7. Set needs_browser=true ONLY when the criterion genuinely requires opening a browser or live UI (never for Jira comments, PRs, or CLI/SSH checks). Do not assume browser checks ran when browserAllowedToday is false.',
     '8. Comments signed "(owner-chatgpt)" outside verified owner receipts can be posted by automated agents too: inspect author and text ("Owner words:" vs agent relay) and say plainly when owner authorship is unclear.',
     '9. Only list genuinely missing spec criteria (not IDs already in packet.plan) in omitted_criteria_caught using new IDs like "OMITTED-01: ...".',
@@ -233,6 +273,9 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     JSON.stringify(context.sourceAvailability ?? { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false }),
     ...(unopenedLinkedCards.length
       ? ['', `Linked cards named on this card but NOT opened in this run: ${JSON.stringify(unopenedLinkedCards)}`]
+      : []),
+    ...(freeTextOverflow
+      ? ['', `Free-text description notice: The description has ${freeTextOverflow.total} sentences, exceeding the ${freeTextOverflow.cap}-sentence cap; acceptance is blocked until the remaining text or a structured contract is reviewed.`]
       : []),
     ...(images.length
       ? [
@@ -279,7 +322,7 @@ export const modelVerdictDraftSchema = z.object({
   }).strict()),
   findings: z.array(z.object({
     criterion_id: z.string().min(1),
-    state: z.enum(['pass', 'fail', 'missing', 'inaccessible', 'stale', 'blocked', 'substitute', 'waived', 'unknown']),
+    state: z.enum(['pass', 'fail', 'missing', 'inaccessible', 'stale', 'blocked', 'substitute', 'waived', 'unknown', 'context']),
     basis: z.enum(['reported', 'independent']),
     evidence_ids: z.array(z.string()),
     opened_proof: z.string().nullable(),
@@ -679,7 +722,7 @@ export async function reviewSinglePacket(
   const planIds = new Set(packet.plan.map(c => c.criterion_id))
   const draftFindingByCriterion = new Map(draft.findings.map(f => [f.criterion_id, f]))
   const packetFindingByCriterion = new Map(packet.findings.map(f => [f.criterion_id, f]))
-  const finalFindings: ReviewFinding[] = []
+  const finalFindings: InspectorFinding[] = []
   const falsifyingTests: FalsifyingCheck[] = []
   const omittedCriteriaCaught = new Set<string>(
     draft.omitted_criteria_caught.filter(id => !planIds.has(id)),
@@ -707,8 +750,8 @@ export async function reviewSinglePacket(
       .filter(Boolean)
       .join(' | ')
 
-    let state: ReviewFinding['state']
-    let basis: ReviewFinding['basis']
+    let state: InspectorFinding['state']
+    let basis: InspectorFinding['basis']
     let note = rawNote || existingFinding?.note || ''
     let waiverRecord = existingFinding?.waiver
 
@@ -716,6 +759,20 @@ export async function reviewSinglePacket(
       state = 'unknown'
       basis = 'reported'
       note = note || `Owner-reserved judgment: ${criterion.owner_reserved}`
+    } else if (rawState === 'context') {
+      const refusal = refuseContextReason(criterion, packet, modelFinding?.note)
+      if (refusal) {
+        state = 'unknown'
+        basis = 'reported'
+        note = note ? `${note} (context refused: ${refusal})` : `Context refused: ${refusal}`
+      } else {
+        state = 'context'
+        basis = 'reported'
+        const reasonText = modelFinding!.note!.trim()
+        note = /^read as background, not judged/i.test(reasonText)
+          ? reasonText
+          : `read as background, not judged: ${reasonText}`
+      }
     } else if (rawState === 'waived') {
       const waiverSource = waiverRecord?.source ?? modelFinding?.waiver_source?.trim() ?? null
       if (waiverSource) {
@@ -820,8 +877,8 @@ export async function reviewSinglePacket(
     const existingSubmitter = (existingFinding as (ReviewFinding & { reported_by?: string | null }) | undefined)?.reported_by
       ?? (existingFinding?.basis === 'reported' ? existingFinding.verifier : null)
       ?? null
-    const evidenceIds = state === 'pass' ? openedIds : candidateEvidenceIds
-    const verifiedByInspector = basis === 'independent' && !['missing', 'unknown', 'inaccessible'].includes(state)
+    const evidenceIds = state === 'pass' ? openedIds : state === 'context' ? [] : candidateEvidenceIds
+    const verifiedByInspector = basis === 'independent' && !['missing', 'unknown', 'inaccessible', 'context'].includes(state)
     finalFindings.push({
       criterion_id: criterion.criterion_id,
       state,
@@ -840,26 +897,59 @@ export async function reviewSinglePacket(
       criterion_id: criterion.criterion_id,
       hypothesis: draftCheck?.hypothesis ?? `Criterion fails if: ${criterion.outcome.fails_if}`.slice(0, 2000),
       check_attempted: draftCheck?.check_attempted ?? 'No check reported',
-      result: state === 'pass' && basis === 'independent'
-        ? 'confirmed_true'
-        : state === 'fail'
-          ? 'falsified'
-          : criterion.owner_reserved !== null
-            ? 'owner_reserved'
-            : modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday
-              ? 'browser_unavailable'
-              : state === 'inaccessible'
-                ? 'inaccessible'
-                : state === 'stale'
-                  ? 'stale'
-                  : state === 'blocked'
-                    ? 'blocked'
-                    : state === 'waived'
-                      ? 'waived'
-                      : 'missing_proof',
+      result: state === 'context'
+        ? 'background_context'
+        : state === 'pass' && basis === 'independent'
+          ? 'confirmed_true'
+          : state === 'fail'
+            ? 'falsified'
+            : criterion.owner_reserved !== null
+              ? 'owner_reserved'
+              : modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday
+                ? 'browser_unavailable'
+                : state === 'inaccessible'
+                  ? 'inaccessible'
+                  : state === 'stale'
+                    ? 'stale'
+                    : state === 'blocked'
+                      ? 'blocked'
+                      : state === 'waived'
+                        ? 'waived'
+                        : 'missing_proof',
       evidence_ids: evidenceIds,
       note,
     })
+  }
+
+  // If everything except the title is background context, the title requires direct
+  // proof of the outcome itself (not only a merged pull request).
+  const titleCriterion = packet.plan.find(c =>
+    (c as ReviewPacket['plan'][number] & { source_kind?: string }).source_kind === 'title',
+  )
+  if (titleCriterion) {
+    const titleFinding = finalFindings.find(f => f.criterion_id === titleCriterion.criterion_id)
+    const allOthersContext = finalFindings
+      .filter(f => f.criterion_id !== titleCriterion.criterion_id)
+      .every(f => f.state === 'context')
+    if (titleFinding && titleFinding.state === 'pass' && allOthersContext) {
+      const evidenceById = new Map(packet.evidence.map(e => [e.evidence_id, e]))
+      const hasDirectNonPrProof = titleFinding.evidence_ids.some(id => {
+        const item = evidenceById.get(id)
+        return Boolean(item && item.source.kind !== 'pr_readback')
+      })
+      if (!hasDirectNonPrProof) {
+        titleFinding.state = 'unknown'
+        titleFinding.basis = 'reported'
+        titleFinding.verifier = null
+        titleFinding.checked_at = null
+        titleFinding.note = `${titleFinding.note ? `${titleFinding.note} | ` : ''}Only a merged pull request was opened; when all other criteria are background context, the title requires direct proof of the outcome itself.`.slice(0, 2000)
+        const testEntry = falsifyingTests.find(t => t.criterion_id === titleCriterion.criterion_id)
+        if (testEntry) {
+          testEntry.result = 'missing_proof'
+          testEntry.note = titleFinding.note
+        }
+      }
+    }
   }
 
   if (browserUnavailableHit) {
@@ -879,10 +969,14 @@ export async function reviewSinglePacket(
   )
   const cancellingConflicts = conflictingComments.filter(c => c.cancels_recommendation)
 
-  const updatedPacket: ReviewPacket = { ...packet, findings: finalFindings }
+  const updatedPacket: ReviewPacket = { ...packet, findings: finalFindings as unknown as ReviewFinding[] }
+  const contextCriterionIds = new Set(finalFindings.filter(f => f.state === 'context').map(f => f.criterion_id))
   const unmetIds = packet.plan
-    .filter(c => !isCriterionProven(updatedPacket, c.criterion_id))
+    .filter(c => !contextCriterionIds.has(c.criterion_id) && !isCriterionProven(updatedPacket, c.criterion_id))
     .map(c => c.criterion_id)
+  const freeTextOverflow = (packet.plan[0] as (ReviewPacket['plan'][number] & {
+    free_text_overflow?: { total: number; cap: number }
+  }) | undefined)?.free_text_overflow
 
   // Send-back is driven strictly by at least one failed or substitute criterion in finalFindings.
   const hasDefect = finalFindings.some(f => f.state === 'fail' || f.state === 'substitute')
@@ -905,7 +999,7 @@ export async function reviewSinglePacket(
     && (packet.owner_choice.kind !== 'ship' || packet.owner_choice.destination !== proposedDestination)
   const needsOwner = hasConflict || hasOwnerReserved || hasWaiver || ownerHold || promptInjectionDetected
     || draft.proposed_action === 'needs_owner' || (draft.proposed_action === 'accept' && hasModelDoubt)
-  const canAccept = packet.plan.length > 0 && unmetIds.length === 0
+  const canAccept = packet.plan.length > 0 && unmetIds.length === 0 && !freeTextOverflow
     && omittedCriteriaCaught.size === 0 && !hasDefect && !needsOwner && !hasOpenOrBlockedRequest && !hasModelDoubt
 
   let action: InspectorVerdict['recommendation']['action']
@@ -938,6 +1032,9 @@ export async function reviewSinglePacket(
   const blockers: string[] = []
   if (promptInjectionDetected) blockers.push('Prompt injection detected; owner review required')
   if (ownerHold) blockers.push(`Owner choice does not permit shipping to ${proposedDestination}`)
+  if (freeTextOverflow) {
+    blockers.push(`Free-text description has ${freeTextOverflow.total} sentences (exceeds ${freeTextOverflow.cap}-sentence cap); review remaining text or supply a structured contract`)
+  }
   if (hasOpenOrBlockedRequest) blockers.push(evidenceRequestResolution?.blocker ?? 'Outstanding owner evidence request')
   for (const conflict of cancellingConflicts) {
     blockers.push(`Later conflicting comment ${conflict.comment_id}: ${conflict.summary}`)
