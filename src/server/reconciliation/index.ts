@@ -191,6 +191,8 @@ export class ReconciliationSources {
   get workWaitSettings() { return this.config.workWaits }
   get tswTendSettings() { return this.config.tswTend }
   get eventerSettings() { return this.config.eventer }
+  get onBoardObservation() { return this.workReader.onBoardObservation }
+  set onBoardObservation(cb: ((observation: Observation<WorkData>) => void) | undefined) { this.workReader.onBoardObservation = cb }
 
   private ownerWakeRoute(wait: JiraEventWait): WorkWakeRoute | null | false {
     const { ownerRouting, routes } = this.config.workWaits!

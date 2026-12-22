@@ -42,6 +42,7 @@ export const scopeMatches = (card: WorkCard, scope: WorkScope) => {
 export class WorkReader {
   leases?: CardLeases
   onConfirmed?: (card: WorkCard) => void
+  onBoardObservation?: (observation: Observation<WorkData>) => void
   private queries = new Map<string, { scope: WorkScope; includePilot: boolean; observation: CachedObservation<WorkData> }>()
   private cards = new Map<string, { until: number; value: Promise<WorkCard>; background: boolean }>()
   private known = new Map<string, { card: WorkCard; observedAt: string }>()
@@ -50,6 +51,10 @@ export class WorkReader {
   readonly jira?: JiraAdapter
   constructor(readonly config: ReconciliationConfig['notion'], readonly api: NotionApi, jira?: ReconciliationConfig['jira'], private readonly native?: JiraWork) {
     if (jira) this.jira = new JiraAdapter(jira, api.fetch, api.backgroundFetch, api.parallelFetch)
+    if (this.native) this.native.onObservationChanged = () => this.notifyBoardObservation()
+  }
+  private notifyBoardObservation() {
+    this.onBoardObservation?.(ageObservation(this.declarations(true)))
   }
   private board(scope: WorkScope, force: boolean, background: boolean, includePilot = true) {
     const key = !includePilot && this.jira ? `notion:${scopeKey(scope)}` : scopeKey(scope)
@@ -71,13 +76,20 @@ export class WorkReader {
     return entry.observation.get(force, background)
   }
   async query(scope: WorkScope = {}, force = false, background = false, includeNative = false): Promise<Observation<WorkData>> {
-    if (!includeNative || !this.native) return this.board(scope, force, background)
+    const isFullBoard = scopeKey(scope) === scopeKey({})
+    if (!includeNative || !this.native) {
+      const result = await this.board(scope, force, background)
+      if (isFullBoard) this.notifyBoardObservation()
+      return result
+    }
     const revision = this.native.accessRevision
     const [board, jira] = await Promise.all([
       this.config || this.jira ? this.board(scope, force, background) : null,
       this.native.observationFor(scope).get(force, background),
     ])
-    return this.combine(scope, board, revision === this.native.accessRevision ? jira : { ...jira, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null })
+    const combined = this.combine(scope, board, revision === this.native.accessRevision ? jira : { ...jira, data: null, status: 'unknown', coverage: 'unknown', observedAt: null, expiresAt: null })
+    if (isFullBoard) this.notifyBoardObservation()
+    return combined
   }
   async workerLinkQuery(declaredKeys: Promise<readonly string[]>, force = false, scope: WorkScope = {}, includePilot = false, broaderDeclarations = false) {
     const native = this.native
@@ -113,7 +125,10 @@ export class WorkReader {
     const scopedIds = new Set([...(boardReadback.data?.cards ?? []), ...(jiraDispatch?.data?.cards ?? [])].map(card => card.id))
     const legacy = this.config || includePilot && this.jira ? board : null
     const intentions = this.combine(scope, legacy, withLatest(boardReadback, [...latest.values()].filter(card => scopedIds.has(card.id))))
-    if (!broaderDeclarations) return { intentions, jiraDispatch, declarationIntentions: undefined }
+    if (!broaderDeclarations) {
+      if (scopeKey(scope) === scopeKey({})) this.notifyBoardObservation()
+      return { intentions, jiraDispatch, declarationIntentions: undefined }
+    }
     const census = this.combine({}, fullBoard ?? legacy, withLatest(fullReadback ?? boardReadback, [...latest.values()]))
     const data = census.data ?? intentions.data
     const cards = new Map((census.data?.cards ?? []).map(card => [card.id, card]))
@@ -133,7 +148,9 @@ export class WorkReader {
         cards.set(card.id, card)
       }
     }
-    return { intentions, jiraDispatch, declarationIntentions: { ...census, data: data && { ...data, cards: [...cards.values()] } } }
+    const result = { intentions, jiraDispatch, declarationIntentions: { ...census, data: data && { ...data, cards: [...cards.values()] } } }
+    this.notifyBoardObservation()
+    return result
   }
 
   private combine(scope: WorkScope, board: Observation<WorkData> | null, jira: Observation<WorkData>): Observation<WorkData> {
@@ -215,5 +232,6 @@ export class WorkReader {
         return { ...data, cards: [...data.cards.filter(item => item.id !== card.id), ...(retain ? [card] : [])] }
       })
     }
+    this.notifyBoardObservation()
   }
 }
