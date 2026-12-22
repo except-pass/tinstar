@@ -721,7 +721,7 @@ export const eventerReplayFixtureBundleSchema = z.object({
 export type EventerReplayFixtureBundle = z.infer<typeof eventerReplayFixtureBundleSchema>
 
 /**
- * Reconciles per-source journal accounting totals (`forwarded + not_selected + restricted`)
+ * Reconciles event stream totals (`forwarded + not_selected + restricted`)
  * against the expected journal event total without reading restricted payloads.
  * A retained checkpoint still contributes counts even when source health prevents
  * complete coverage. Missing checkpoints and totals above or below the expected

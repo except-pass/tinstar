@@ -29,7 +29,7 @@ The snapshot includes last known `Waiting For` cards even when no listener is bo
 
 When Jira denies project access or Tin Star evicts a Jira issue, Eventer replaces affected wait payloads in retained deltas with `card_removed` and sends the removal live. Discard the card by ID even if its wait already ended.
 
-`board:*` entries in `coverage.sources` describe board reads. They have no journal accounting and play no part in evaluating `missing_expected_event`.
+`board:*` entries in `coverage.sources` describe board reads. Before the first read, health is `unknown` and `last_observed_at` is null. When a fresh read expires, the source and its waits become `stale`. A fresh, complete read restores freshness even if the wait text is unchanged. Board sources have no journal accounting and play no part in evaluating `missing_expected_event`.
 
 ## Distinguishing unknown from zero
 
