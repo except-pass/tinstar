@@ -530,6 +530,69 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
     }, s.getNow())
   }
 
+  it('serializes recovery and retries and preserves an armed intent against stale failures', async () => {
+    const s = await setupStack({
+      onCardWaitStep(step) { if (step === 'after_pending') throw new Error('Interrupted') },
+    })
+    const issue = s.jiraFixture.addIssue()
+    const args = { ...block(s.cardId(issue.id), 'op-recovery-race'), actor: 'mate-alpha' }
+    const caller = { id: 'mate-alpha', kind: 'mate' as const, mate: 'mate-alpha', verification: 'proven' as const }
+    const run = () => s.eventer.blockCardWait(args, caller)
+    expect(await run()).toMatchObject({ pending_phase: 'listener_pending', status: 'paused' })
+
+    const adapter = s.eventer.getCardWaitAdapter()!
+    const readBack = adapter.readBackCardWait.bind(adapter)
+    let release!: () => void
+    let entered!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    const started = new Promise<void>(resolve => { entered = resolve })
+    vi.spyOn(adapter, 'readBackCardWait').mockImplementationOnce(async (...params) => {
+      const result = await readBack(...params)
+      entered()
+      await held
+      return result
+    })
+    const preRead = vi.spyOn(adapter, 'readPreWaitCard')
+    const recovery = s.eventer.recoverPendingCardWaits()
+    await started
+    const retry = run()
+    const duplicate = run()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const overlappingReads = preRead.mock.calls.length
+    release()
+    const [, saved, repeated] = await Promise.all([recovery, retry, duplicate])
+    expect(overlappingReads).toBe(0)
+    expect(saved).toMatchObject({ outcome: 'saved', status: 'armed' })
+    expect(repeated).toMatchObject({ code: 'already-saved', status: 'armed' })
+    expect(s.eventer.store.failCardWaitIntent(args.operation_id, 'Stale failure')).toMatchObject({
+      intent: { phase: 'armed' }, listener: { status: 'armed' },
+    })
+    expect(await run()).toMatchObject({ code: 'already-saved', status: 'armed' })
+    expect(s.eventer.store.listListeners()).toHaveLength(1)
+    expect(s.jiraFixture.requests.filter(r => r.method === 'POST' && r.path === `issue/${issue.id}/transitions`)).toHaveLength(1)
+  })
+
+  it('reserves a Block operation ID before the pending listener exists', async () => {
+    const s = await setupStack({
+      onCardWaitStep(step) { if (step === 'after_intent') throw new Error('Interrupted') },
+    })
+    const alpha = await s.connect(s.alphaAuth)
+    const args = block(s.cardId(s.jiraFixture.addIssue().id), 'op-reserved-intent')
+    const run = async () => parse(await alpha.callTool({ name: 'transition_work', arguments: args }))
+    expect(await run()).toMatchObject({ pending_phase: 'intent_written' })
+    const standalone = parse(await alpha.callTool({
+      name: 'subscriptions',
+      arguments: {
+        action: 'create', operation_id: args.operation_id, label: 'Standalone PR watch',
+        condition, lifetime: { kind: 'once' }, watch_action: { kind: 'wake_me', message: 'Wake' },
+      },
+    }))
+    expect(standalone).toMatchObject({ ok: false, code: 'operation_conflict' })
+    expect(s.eventer.store.listListeners()).toHaveLength(0)
+    expect(await run()).toMatchObject({ outcome: 'saved', status: 'armed', wait: { card_id: args.card_id } })
+    expect(s.eventer.store.listListeners()).toHaveLength(1)
+  })
+
   it('retries transient staging and transition failures without repeating successful writes', async () => {
     const s = await setupStack()
     const alpha = await s.connect(s.alphaAuth)

@@ -1086,6 +1086,9 @@ export class EventerStore {
       if (this.db.prepare('SELECT 1 FROM eventer_manual_wait_exceptions WHERE operation_id = ?').get(input.operation_id)) {
         throw new EventerOperationConflictError('Operation ID was already used for a manual exception')
       }
+      if (this.db.prepare('SELECT 1 FROM eventer_card_wait_intents WHERE operation_id = ?').get(input.operation_id)) {
+        throw new EventerOperationConflictError('Operation ID was already used for a card wait')
+      }
       const existing = this.db.prepare('SELECT * FROM eventer_listeners WHERE operation_id = ?').get(input.operation_id) as Record<string, unknown> | undefined
       if (existing) {
         if (String(existing.request_signature) !== signature) {
@@ -1347,7 +1350,7 @@ export class EventerStore {
 
       if (existingIntentRow) {
         const intent = this.rowToCardWaitIntent(existingIntentRow)
-        if (intent.request_signature !== signature) {
+        if (intent.request_signature !== signature || (intent.phase === 'intent_written' && existingListener)) {
           throw new EventerOperationConflictError(`operation_id "${input.operation_id}" was already used for a different card wait`)
         }
         const listener = existingListener ? this.rowToStoredWatch(existingListener).listener : null
@@ -1581,7 +1584,8 @@ export class EventerStore {
       if (!listenerRow) throw new EventerNotFoundError(`Listener "${intent.listener_id}" not found`)
       const stored = this.rowToStoredWatch(listenerRow)
 
-      if (intent.phase === 'armed') {
+      if (intent.phase === 'armed' || intent.phase === 'failed' || intent.phase === 'cancelled' ||
+          stored.listener.status !== 'paused') {
         return { intent, listener: stored.listener, deliveries: [] }
       }
       if (intent.phase !== 'card_written' || !intent.wait_generation) {
@@ -1746,20 +1750,18 @@ export class EventerStore {
       const intentRow = this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown> | undefined
       if (!intentRow) return { intent: null, listener: null }
       const intent = this.rowToCardWaitIntent(intentRow)
+      let listener = this.getListener(intent.listener_id)
+      if (intent.phase === 'armed' || intent.phase === 'failed' || intent.phase === 'cancelled' ||
+          (listener && listener.status !== 'paused')) {
+        return { intent, listener }
+      }
       this.db.prepare("UPDATE eventer_card_wait_intents SET phase = 'failed', status_reason = ?, updated_at = ? WHERE operation_id = ?")
         .run(reason, nowIso, operationId)
-      const listenerRow = this.db.prepare('SELECT * FROM eventer_listeners WHERE listener_id = ?').get(intent.listener_id) as Record<string, unknown> | undefined
-      let listener: EventerListener | null = null
-      if (listenerRow) {
-        const current = this.rowToStoredWatch(listenerRow).listener
-        if (current.status === 'paused') {
-          listener = { ...current, status: 'failed_to_arm', status_reason: reason }
-          this.db.prepare('UPDATE eventer_listeners SET status = ?, status_reason = ?, due_at_ms = NULL, updated_at = ? WHERE listener_id = ?')
-            .run('failed_to_arm', reason, nowIso, current.listener_id)
-          emitDelta = this.appendDelta([{ kind: 'listener_changed', listener }], nowIso, nowMs)
-        } else {
-          listener = current
-        }
+      if (listener) {
+        listener = { ...listener, status: 'failed_to_arm', status_reason: reason }
+        this.db.prepare('UPDATE eventer_listeners SET status = ?, status_reason = ?, due_at_ms = NULL, updated_at = ? WHERE listener_id = ?')
+          .run('failed_to_arm', reason, nowIso, listener.listener_id)
+        emitDelta = this.appendDelta([{ kind: 'listener_changed', listener }], nowIso, nowMs)
       }
       const updatedIntent = this.rowToCardWaitIntent(
         this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown>,
