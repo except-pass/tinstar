@@ -113,31 +113,12 @@ warnings leave complete, fresh Jira census coverage intact.
 
 ### Owner-only review acceptance
 
-In the standard MCP catalog, only a verified `owner-chatgpt` caller can use
-`transition_work` with `Accept Review` or `Accept Final`, or `update_work` with
-`kind: "accept_review"`. Tin Star honors `X-Tinstar-Caller: owner-chatgpt` only
-when the request also passes the existing
-[`mcp.prReadGrants`](reconciliation-mcp.md#pr-and-release-reads-slice-b) check
-(a matching grant entry in `config.json`, `ask.ownerLogins`, and the separate
-`X-Tinstar-Caller-Authorization` credential proof). Without that valid proof and
-grant, Tin Star treats a request claiming `owner-chatgpt` as unlabelled
-(`Tin Star MCP`), refuses review acceptance with `not-saved` and
-`code: "owner-only"` before any write or receipt, and does not record
-`owner-chatgpt` on answers, comments, audits, or receipts. Agents can still
-submit for review and reject a review, and other `X-Tinstar-Caller` labels keep
-their existing behavior.
-
-Limits:
-
-- Everyone who uses the owner's own connection carrying that granted credential
-  still counts as the owner.
-- An installation without a matching `mcp.prReadGrants` setting (and
-  `ask.ownerLogins`) cannot accept reviews through this MCP connection until the
-  grant is added.
-- Other `X-Tinstar-Caller` labels remain self-declared among holders of the
-  shared installation token.
-- The browser review button saves through the separate
-  `/api/reconciliation/workflow` route, which is unchanged.
+In the standard MCP catalog, only a [verified `owner-chatgpt` caller](reconciliation-mcp.md#pr-and-release-reads-slice-b)
+can use `transition_work` with `Accept Review` or `Accept Final`, or `update_work`
+with `kind: "accept_review"`. All other callers, including unlabelled requests,
+receive `not-saved` with `code: "owner-only"` before any write or receipt.
+Agents can still submit for review and reject a review. The browser review
+button saves through the separate `/api/reconciliation/workflow` route.
 
 ### Attach a file to Jira
 
