@@ -1,4 +1,4 @@
-.eventer-monitor {
+.ev-viewport {
   color-scheme: light dark;
   --paper: light-dark(#f3f6f9, #0d161f);
   --ink: light-dark(#182e40, #edf4fb);
@@ -16,20 +16,31 @@
   --err-bg: color-mix(in srgb, var(--err) 11%, var(--face));
   width: 100%;
   min-width: 0;
-  padding: 10px;
+  height: 100%;
+  min-height: 0;
+  container-type: inline-size;
+}
+
+.eventer-monitor {
+  height: 100%;
+  padding: clamp(6px, calc(1.3vh - 4px), 10px);
   box-sizing: border-box;
   background: var(--paper);
-  min-height: 100%;
+  display: flex;
+  flex-direction: column;
 }
 
 .eventer-monitor .ev-wm {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--grid);
   background: var(--paper);
   color: var(--ink);
   border-radius: 14px;
   font: 500 14px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   overflow: hidden;
-  container-type: inline-size;
   font-variant-numeric: tabular-nums;
 }
 
@@ -62,8 +73,9 @@
 }
 
 .eventer-monitor .ev-top {
-  padding-block: 9px;
-  min-height: 54px;
+  flex: none;
+  padding-block: clamp(5px, calc(1.3vh - 5px), 9px);
+  min-height: clamp(44px, calc(3.2vh + 19px), 54px);
 }
 
 .eventer-monitor .ev-controls {
@@ -162,12 +174,13 @@
 }
 
 .eventer-monitor .ev-banner {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
   flex-wrap: wrap;
-  padding: 8px 1.8cqw;
+  padding: clamp(5px, calc(1vh - 3px), 8px) 1.8cqw;
   border-top: 1px solid var(--grid);
   font-size: 13px;
 }
@@ -188,7 +201,8 @@
 }
 
 .eventer-monitor .ev-ticker {
-  padding-block: 9px;
+  flex: none;
+  padding-block: clamp(5px, calc(1.3vh - 5px), 9px);
   background: var(--sky);
   border-block: 1px solid var(--grid);
   gap: 4px 10px;
@@ -225,14 +239,51 @@
 .eventer-monitor .ev-out.tone-err { color: var(--err); }
 .eventer-monitor .ev-out.tone-dim { color: var(--dim); }
 
+.eventer-monitor .ev-stage {
+  flex: 1 1 0;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
 .eventer-monitor .ev-field {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--cold) transparent;
+  background: radial-gradient(var(--grid) 0.7px, transparent 1px) 0 0 / 15px 15px;
+}
+
+.eventer-monitor .ev-detail:focus-visible,
+.eventer-monitor .ev-field:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+}
+
+.eventer-monitor .ev-field-inner {
   display: grid;
   position: relative;
   grid-template-columns: 18fr 22fr 23fr 17fr;
   gap: 6.1cqw;
-  padding: 0 1.3cqw 14px;
-  min-height: 280px;
-  background: radial-gradient(var(--grid) 0.7px, transparent 1px) 0 0 / 15px 15px;
+  padding: 0 1.3cqw calc(4px + 10px * var(--ev-fit, 1));
+  min-height: 100%;
+}
+
+.eventer-monitor .ev-stage-hidden {
+  position: absolute;
+  right: 12px;
+  bottom: 8px;
+  z-index: 2;
+  padding: 4px 10px;
+  border: 1px solid var(--blue);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--face) 94%, transparent);
+  color: var(--blue);
+  font: 600 11.5px/1.25 ui-monospace, Menlo, monospace;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--ink) 14%, transparent);
 }
 
 .eventer-monitor .ev-empty-frame {
@@ -270,9 +321,10 @@
 
 .eventer-monitor .ev-head {
   font-weight: 670;
-  font-size: clamp(15px, 1.85cqw, 21px);
+  font-size: calc(15px + (clamp(15px, 1.85cqw, 21px) - 15px) * var(--ev-fit, 1));
+  line-height: calc(1.15 + 0.15 * var(--ev-fit, 1));
   letter-spacing: -0.035em;
-  padding: 11px 0 9px;
+  padding: calc(4px + 7px * var(--ev-fit, 1)) 0 calc(3px + 6px * var(--ev-fit, 1));
   border-bottom: 1.5px solid var(--cold);
 }
 
@@ -280,7 +332,7 @@
   display: block;
   letter-spacing: -0.02em;
   font-size: clamp(11px, 1.24cqw, 14px);
-  margin-top: 2px;
+  margin-top: calc(1px + 1px * var(--ev-fit, 1));
 }
 
 .eventer-monitor .ev-li .ev-head small,
@@ -289,17 +341,18 @@
 }
 
 .eventer-monitor .ev-groupname {
-  font-size: clamp(11px, 1.18cqw, 13px);
+  font-size: calc(11px + (clamp(11px, 1.18cqw, 13px) - 11px) * var(--ev-fit, 1));
+  line-height: calc(1.1 + 0.15 * var(--ev-fit, 1));
   font-weight: 650;
   letter-spacing: 0.045em;
   text-transform: uppercase;
-  margin: 11px 0 5px;
+  margin: calc(2px + 9px * var(--ev-fit, 1)) 0 calc(1px + 4px * var(--ev-fit, 1));
 }
 
 .eventer-monitor .ev-group {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: calc(1px + 1px * var(--ev-fit, 1));
   min-width: 0;
 }
 
@@ -309,11 +362,11 @@
   gap: 6px;
   background: var(--face);
   border: 1px solid transparent;
-  font-size: clamp(12px, 1.34cqw, 15px);
-  line-height: 1.18;
+  font-size: calc(11.5px + (clamp(12px, 1.34cqw, 15px) - 11.5px) * var(--ev-fit, 1));
+  line-height: calc(1.13 + 0.05 * var(--ev-fit, 1));
   letter-spacing: -0.012em;
-  min-height: clamp(20px, 2.15cqw, 25px);
-  padding: 2px 6px;
+  min-height: calc(15px + (clamp(20px, 2.15cqw, 25px) - 15px) * var(--ev-fit, 1));
+  padding: calc(0px + 2px * var(--ev-fit, 1)) 6px;
   border-radius: 4px;
   min-width: 0;
   width: 100%;
@@ -326,7 +379,7 @@
 
 .eventer-monitor .ev-item .ev-id {
   color: var(--dim);
-  font: 600 clamp(11px, 1.22cqw, 14px) ui-monospace, Menlo, monospace;
+  font: 600 calc(11px + (clamp(11px, 1.22cqw, 14px) - 11px) * var(--ev-fit, 1)) ui-monospace, Menlo, monospace;
   letter-spacing: -0.035em;
   min-width: 3ch;
   flex: none;
@@ -335,8 +388,8 @@
 .eventer-monitor .ev-tag {
   margin-left: auto;
   flex: none;
-  font: 600 11px/1.2 ui-monospace, Menlo, monospace;
-  padding: 1px 5px;
+  font: 600 11px/calc(1.08 + 0.12 * var(--ev-fit, 1)) ui-monospace, Menlo, monospace;
+  padding: calc(0px + 1px * var(--ev-fit, 1)) 5px;
   border-radius: 4px;
   border: 1px solid var(--grid);
   color: var(--dim);
@@ -367,16 +420,16 @@
 
 .eventer-monitor .ev-ev .ev-item,
 .eventer-monitor .ev-wo .ev-item {
-  min-height: 43px;
+  min-height: calc(32px + 11px * var(--ev-fit, 1));
   border: 1px solid var(--grid);
-  padding: 7px 8px;
+  padding: calc(2px + 5px * var(--ev-fit, 1)) 8px;
   font-weight: 610;
-  font-size: clamp(12px, 1.42cqw, 16px);
+  font-size: calc(11.5px + (clamp(12px, 1.42cqw, 16px) - 11.5px) * var(--ev-fit, 1));
 }
 
 .eventer-monitor .ev-ev .ev-group,
 .eventer-monitor .ev-wo .ev-group {
-  gap: 6px;
+  gap: calc(2px + 4px * var(--ev-fit, 1));
 }
 
 .eventer-monitor .ev-ev .ev-item {
@@ -389,7 +442,7 @@
 }
 
 .eventer-monitor .ev-wo .ev-item small {
-  font-size: 12px;
+  font-size: calc(11px + 1px * var(--ev-fit, 1));
   font-weight: 500;
   color: var(--dim);
   display: block;
@@ -397,12 +450,12 @@
 
 .eventer-monitor .ev-wo .ev-job {
   display: grid;
-  gap: 4px;
+  gap: calc(1px + 3px * var(--ev-fit, 1));
   justify-content: start;
 }
 
 .eventer-monitor .ev-wo .ev-item .ev-num {
-  font: 600 13px ui-monospace, Menlo, monospace;
+  font: 600 calc(11.5px + 1.5px * var(--ev-fit, 1)) ui-monospace, Menlo, monospace;
   color: var(--dim);
 }
 
@@ -424,10 +477,10 @@
   display: flex;
   align-items: baseline;
   gap: 4px;
-  font-size: 12px;
+  font-size: calc(11px + 1px * var(--ev-fit, 1));
   font-weight: 450;
   color: var(--dim);
-  margin-top: 3px;
+  margin-top: calc(1px + 2px * var(--ev-fit, 1));
   min-width: 0;
 }
 
@@ -494,6 +547,7 @@
 }
 
 .eventer-monitor .ev-stream {
+  flex: none;
   border-top: 1px solid var(--grid);
   background: var(--face);
 }
@@ -508,7 +562,7 @@
 
 .eventer-monitor .ev-logbar {
   justify-content: space-between;
-  padding: 8px 1.5cqw;
+  padding: clamp(4px, calc(1.3vh - 6px), 8px) 1.5cqw;
   border-bottom: 1px solid var(--grid);
 }
 
@@ -539,7 +593,7 @@
 }
 
 .eventer-monitor .ev-log {
-  height: 174px;
+  height: clamp(74px, calc(32vh - 172px), 174px);
   overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--cold) transparent;
@@ -569,7 +623,7 @@
 }
 
 .eventer-monitor .ev-entry {
-  padding: 7px 1.5cqw;
+  padding: clamp(5px, calc(1.3vh - 5px), 7px) 1.5cqw;
   display: grid;
   grid-template-columns: minmax(68px, auto) 14% minmax(0, 1fr) 25%;
   gap: 9px;
@@ -579,7 +633,7 @@
   background: var(--face);
   font-size: clamp(12px, 1.38cqw, 15px);
   line-height: 1.34;
-  min-height: 34px;
+  min-height: clamp(30px, calc(1.3vh + 20px), 34px);
   overflow-wrap: anywhere;
 }
 
@@ -626,6 +680,11 @@
 }
 
 .eventer-monitor .ev-detail {
+  flex: 0 1 auto;
+  max-height: 35%;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--cold) transparent;
   border-top: 1px solid var(--grid);
   font-size: 14px;
 }
@@ -724,7 +783,7 @@
 }
 
 @container (max-width: 830px) {
-  .eventer-monitor .ev-field {
+  .eventer-monitor .ev-field-inner {
     gap: 4.9cqw;
     grid-template-columns: 18fr 23fr 23fr 17fr;
   }
@@ -746,6 +805,17 @@
 }
 
 @container (max-width: 650px) {
+  .eventer-monitor,
+  .eventer-monitor .ev-wm {
+    height: auto;
+    min-height: 100%;
+  }
+  .eventer-monitor .ev-wm,
+  .eventer-monitor .ev-stage,
+  .eventer-monitor .ev-field {
+    flex: none;
+    overflow: visible;
+  }
   .eventer-monitor .ev-entry {
     grid-template-columns: 63px 1fr;
     gap: 3px 7px;
@@ -761,7 +831,7 @@
     text-align: left;
   }
   .eventer-monitor .ev-log {
-    height: 210px;
+    height: clamp(110px, 24dvh, 210px);
   }
   .eventer-monitor .ev-logbar {
     padding: 8px;
@@ -776,6 +846,7 @@
   .eventer-monitor .ev-ca .ev-item,
   .eventer-monitor .ev-li .ev-item {
     font-size: 11.5px;
+    line-height: 1.18;
     padding: 4px 2px;
     gap: 3px;
     min-height: 31px;
@@ -797,14 +868,16 @@
   }
   .eventer-monitor .ev-head {
     font-size: clamp(11px, 3.2cqw, 15px);
+    padding: 11px 0 9px;
   }
   .eventer-monitor .ev-head small {
-    font-size: 10.5px;
+    font-size: 11px;
     min-height: 27px;
     overflow-wrap: anywhere;
   }
   .eventer-monitor .ev-groupname {
-    font-size: 10.5px;
+    font-size: 11px;
+    margin: 11px 0 5px;
     text-transform: none;
     overflow-wrap: anywhere;
   }
@@ -822,7 +895,7 @@
     min-height: 48px;
     border-radius: 5px;
   }
-  .eventer-monitor .ev-field {
+  .eventer-monitor .ev-field-inner {
     gap: 4cqw;
     grid-template-columns: 20fr 23fr 20fr 17fr;
   }
@@ -832,11 +905,29 @@
 }
 
 @media (pointer: coarse) {
-  .eventer-monitor button.ev-item,
   .eventer-monitor .ev-controls button,
   .eventer-monitor .ev-entry,
   .eventer-monitor .ev-logbar .ev-follow {
     min-height: 44px;
+  }
+  .eventer-monitor .ev-log {
+    height: clamp(88px, calc(32vh - 166px), 180px);
+  }
+  .eventer-monitor .ev-top {
+    padding-block: clamp(3px, calc(1.3vh - 7px), 9px);
+  }
+  .eventer-monitor .ev-logbar {
+    padding-block: clamp(3px, calc(1.3vh - 7px), 8px);
+  }
+  @container (max-width: 650px) {
+    .eventer-monitor button.ev-item,
+    .eventer-monitor .ev-ca button.ev-item,
+    .eventer-monitor .ev-li button.ev-item {
+      min-height: 44px;
+    }
+    .eventer-monitor .ev-log {
+      height: clamp(110px, 24dvh, 210px);
+    }
   }
 }
 

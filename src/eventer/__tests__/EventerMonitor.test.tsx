@@ -477,4 +477,137 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     ])
     expect(parsed.rest).toBe('partial')
   })
+
+  it('keeps wires and lanes inside the scrollable stage inner container and keeps the log present with detail or unavailable states', async () => {
+    const { container } = render(<StaticEventerMonitor snapshot={bundle.snapshot} />)
+    const wm = container.querySelector('.ev-wm')!
+    const stage = wm.querySelector(':scope > .ev-stage')!
+    const field = stage.querySelector(':scope > .ev-field')!
+    const inner = field.querySelector(':scope > .ev-field-inner')!
+
+    expect(inner.querySelector(':scope > svg.ev-wiring')).toBeInTheDocument()
+    expect(inner.querySelectorAll(':scope > .ev-lane')).toHaveLength(4)
+    expect(wm.querySelector(':scope > .ev-stream .ev-log')).toBeInTheDocument()
+
+    // Detail panel + coverage gap banner keep stage and log rendered
+    cleanup()
+    const gapResume = bundle.resume_examples[1]!
+    if (gapResume.status !== 'history_gap') throw new Error('Expected gap fixture')
+    const withGap: EventerSnapshot = {
+      ...bundle.snapshot,
+      coverage: { ...bundle.snapshot.coverage, status: 'coverage_gap', gaps: [gapResume.gap] },
+    }
+    const gapped = render(<StaticEventerMonitor snapshot={withGap} />)
+    const gappedWm = gapped.container.querySelector('.ev-wm')!
+    fireEvent.click(gapped.container.querySelector('.ev-entry')!)
+    expect(gappedWm.querySelector('.ev-banner')).toBeInTheDocument()
+    const details = screen.getByRole('region', { name: 'Selected item details' })
+    expect(details).toHaveAttribute('tabindex', '0')
+    details.focus()
+    expect(details).toHaveFocus()
+    expect(gappedWm.querySelector('.ev-stage')).toBeInTheDocument()
+    expect(gappedWm.querySelector('.ev-stream .ev-log')).toBeInTheDocument()
+
+    // Unavailable empty frame keeps logbar + log present
+    cleanup()
+    vi.mocked(apiFetch).mockResolvedValue(new Response(JSON.stringify({ ok: false }), { status: 404 }))
+    const unavailable = render(<EventerMonitor />)
+    await flushMicrotasks()
+    expect(unavailable.container.querySelector('.ev-field-inner .ev-empty-frame')).toBeInTheDocument()
+    expect(unavailable.container.querySelector('.ev-stream .ev-logbar')).toBeInTheDocument()
+    expect(unavailable.container.querySelector('.ev-stream .ev-log')).toBeInTheDocument()
+  })
+
+  it('computes --ev-fit from stage height and tracks hidden overflow rows on scroll', () => {
+    const clientHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    const scrollHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight')
+    const wallStyle = document.createElement('style')
+    wallStyle.textContent = '.ev-field { overflow-y: auto }'
+    document.head.append(wallStyle)
+    let availH = 736
+    const maxH = 965
+    let minH = 524
+    let scrollOffset = 0
+
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList.contains('ev-field') ? availH : 0
+      },
+    })
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.classList.contains('ev-field-inner')) {
+          const fit = Number(this.style.getPropertyValue('--ev-fit') || 1)
+          const natural = Math.round(minH + (maxH - minH - 60) * fit) + (fit >= 0.43 ? 60 : 0)
+          // Mimic min-height: 100% clamping scrollHeight to availH unless min-height is cleared during measurement.
+          const clearedMin = this.style.minHeight === '0px' || this.style.minHeight === '0'
+          return clearedMin ? natural : Math.max(natural, availH)
+        }
+        if (this.classList.contains('ev-field')) {
+          return this.querySelector('.ev-field-inner')!.scrollHeight
+        }
+        return 0
+      },
+    })
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('ev-field')) return new DOMRect(0, 100, 800, availH)
+      if (this.classList.contains('ev-field-inner')) return new DOMRect(0, 100 - scrollOffset, 800, Math.max(availH, minH))
+      if (this.classList.contains('ev-item')) {
+        const items = [...(this.closest('.ev-field')?.querySelectorAll('.ev-item') ?? [])]
+        const idx = items.indexOf(this)
+        const top = 110 + idx * 40 - scrollOffset
+        return new DOMRect(0, top, 180, 20)
+      }
+      return new DOMRect(0, 0, 100, 20)
+    })
+
+    try {
+      const { container } = render(<StaticEventerMonitor snapshot={bundle.snapshot} />)
+      const field = container.querySelector('.ev-field') as HTMLDivElement
+      const inner = container.querySelector('.ev-field-inner') as HTMLDivElement
+
+      const fit = Number(inner.style.getPropertyValue('--ev-fit'))
+      expect(fit).toBeGreaterThan(0.4)
+      expect(fit).toBeLessThan(0.43)
+      expect(inner.scrollHeight).toBeLessThanOrEqual(availH)
+      expect(field).not.toHaveAttribute('role')
+      expect(container.querySelector('.ev-stage-hidden')).not.toBeInTheDocument()
+
+      // When even minH overflows availH, --ev-fit clamps to 0 and hidden below count appears
+      availH = 200
+      minH = 700
+      const scrollToSpy = vi.fn((opts?: ScrollToOptions | number) => {
+        if (typeof opts === 'object' && opts?.top !== undefined) scrollOffset = opts.top
+      })
+      field.scrollTo = scrollToSpy as typeof field.scrollTo
+
+      // Trigger re-layout by expanding a group or resizing via selection toggle
+      fireEvent.click(container.querySelector('.ev-entry')!)
+      expect(inner.style.getPropertyValue('--ev-fit')).toBe('0')
+
+      const totalItems = field.querySelectorAll('.ev-item').length
+      // Items at indices 0,1,2,3,4 have tops 110,150,190,230,270 -> bottoms 130,170,210,250,290; field bottom is 300.
+      // Indices 5..totalItems-1 are below 300.
+      const hiddenBtn = screen.getByRole('button', { name: new RegExp(`${totalItems - 5} hidden below`, 'i') })
+      expect(hiddenBtn).toBeInTheDocument()
+      expect(screen.getByRole('region', { name: 'Pipeline stages' })).toBe(field)
+      expect(field).toHaveAttribute('tabindex', '0')
+
+      // Clicking hidden count scrolls stages down and updates above/below counts on scroll
+      fireEvent.click(hiddenBtn)
+      expect(scrollToSpy).toHaveBeenCalledTimes(1)
+      fireEvent.scroll(field)
+      expect(screen.getByRole('button', { name: /hidden \(↑\d+ · ↓\d+\)/i })).toBeInTheDocument()
+    } finally {
+      rectSpy.mockRestore()
+      wallStyle.remove()
+      if (clientHeightDesc) Object.defineProperty(HTMLElement.prototype, 'clientHeight', clientHeightDesc)
+      else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight
+      if (scrollHeightDesc) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', scrollHeightDesc)
+      else delete (HTMLElement.prototype as { scrollHeight?: number }).scrollHeight
+    }
+  })
 })

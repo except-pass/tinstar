@@ -4,12 +4,16 @@ Read-only continuous wall monitor for the `tinstar.eventer.v1` event subscriptio
 
 ## Layout & Stages
 
-From left to right, the monitor renders four fixed stages above a chronological event log:
+The monitor shows four stages in a fixed order from left to right above a chronological event log.
 
 1. **Events** — Incoming facts and state observations grouped into five topic lanes (`Jira & reviews`, `Code & CI`, `Lab & operations`, `Partner & team`, `Time & evidence`).
 2. **Listeners** — Registered subscriptions grouped by topic family show their status, lifetime and partial progress. A missing count appears as `?` when a target count is known. Direct routes have no card binding. A card’s written wait condition never creates a listener.
 3. **Cards** — Waiting cards (`EventerCardWait`) grouped by project/workstream, keeping unwired/manual/exception waits visible and clearly marked (`Not wired`, `Manual`, `Exception`, `Wiring ?`) without inventing listener wires.
 4. **Workers & Recipients** — Target destinations (`EventerRecipientTarget`) grouped into `First Mates`, `Linked workers` (with `link_status` and `liveness`), `Bots`, and `External destinations` (shown when webhook endpoints are present, allowing direct deliveries without an invented card).
+
+In containers wider than 650 px, the heading, headline and log stay visible. Stage rows, headings and gaps shrink only when space is tight. If the rows still don’t fit, all four stages and their wires scroll together. The hidden-row button shows how many rows are above or below the visible area. Activate it to scroll down or, when only rows above are hidden, return to the top.
+
+At 650 px wide or less, the stages keep their natural height and the page scrolls vertically.
 
 Unmatched events (`outcome_summary: 'no_match'` with `evaluation_status: 'complete'`) terminate and fade at the **Listeners** stage with no downstream path. Events with incomplete evaluation (`not_evaluated`, `source_stale`, `source_missing`, `partial_coverage`, `unknown`) remain distinct from zero-match misses.
 
