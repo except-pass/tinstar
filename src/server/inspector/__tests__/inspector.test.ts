@@ -607,6 +607,32 @@ describe('Inspector assembler', () => {
     expect(packet.recommendation.action).toBe('gathering')
   })
 
+  it.each([
+    { owner: null, check: old, denied: recent, state: 'inaccessible' },
+    { owner: null, check: recent, denied: old, state: 'pass' },
+    { owner: null, check: recent, denied: recent, state: 'inaccessible' },
+    { owner: 'Owner judges layout', check: recent, denied: old, state: 'inaccessible' },
+  ])('resolves inaccessible attachments against independent checks ($owner, $check, $denied)', ({ owner, check, denied, state }) => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: { ...basePlan, criteria: [{ ...basePlan.criteria[0]!, owner_reserved: owner }] } },
+      comments: { complete: true, items: [{ id: '1', created_at: check, body: 'Independent check AC-01 PASS Build revision: rev-2' }] },
+      attachments: { status: 'available', items: [{ ...attachment, created_at: denied, access: 'inaccessible', access_reason: 'HTTP 403' }] },
+    })
+    expect(packet.findings[0]).toMatchObject({ state, evidence_ids: [state === 'pass' ? 'comment-1' : 'att-11'] })
+    expect(packet.recommendation).toMatchObject({ action: state === 'pass' ? 'accept' : 'gathering', eligible: state === 'pass' })
+  })
+
+  it('reserves stated IDs before numbering unlabelled and repeated legacy criteria', () => {
+    const packet = assembleReviewPacket({
+      card: { ...card, description: '## Acceptance criteria\nThe reviewer must verify:\n- AC-02: Logout works\n- Login works\n- AC-01: Search works\n- ac-01: Results are sorted' },
+      comments: { complete: true, items: [{ id: '1', created_at: recent, body: 'Independent check AC-01 PASS build: rev-1' }] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.plan.map(c => c.criterion_id)).toEqual(['AC-03', 'AC-02', 'AC-04', 'AC-01', 'AC-05'])
+    expect(packet.plan[3]?.outcome.expect).toBe('Search works')
+    expect(packet.findings.map(f => f.state)).toEqual(['missing', 'missing', 'missing', 'pass', 'missing'])
+  })
+
   it('distinguishes authentication checks from evidence fetch errors', () => {
     const packet = assembleReviewPacket({
       card, contract: { verification_plan: basePlan },
@@ -621,6 +647,13 @@ describe('Inspector assembler', () => {
   })
 
   it.each([
+    ['Build revision: rev-2', 'rev-2'],
+    ['Merge commit: a1b2c3d', 'a1b2c3d'],
+    ['Build SHA: a1b2c3d', 'a1b2c3d'],
+    ['Merged commit a1b2c3d', 'a1b2c3d'],
+    ['Merged 2026-12-22T14:00:00Z on commit a1b2c3d', 'a1b2c3d'],
+    ['Merged: 2026-12-22T14:00:00Z\nCommit: a1b2c3d', 'a1b2c3d'],
+    ['Merged: 2026-12-22T14:00:00Z', 'unidentified'],
     ['Merged 2026-12-22 via https://github.com/org/repo/pull/405\nCommit: a1b2c3d', 'a1b2c3d'],
     ['Commit 1 of 2: https://github.com/org/repo/commit/a1b2c3d', 'a1b2c3d'],
     ['Build 2 tests passed on commit a1b2c3d', 'a1b2c3d'],

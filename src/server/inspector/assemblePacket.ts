@@ -123,7 +123,7 @@ const URL_PATTERN = /https?:\/\/[^\s<>)"']+/gi
 const CONTRACT_ATTACHMENT_PATTERN = /^tinstar-contract-[a-f0-9-]+\.json$/i
 const ATTACHED_COMMENT_PATTERN = /^Attached\s+(.+?)\s+\((\d+)\s+bytes\)\s+via\s+Tin\s+Star\s+\(([^)]+)\)\s+\[Jira attachment (\d+)\]/m
 const WAIVER_PATTERN = /^[ \t]*(?:waiver granted|waived|waive|waiver)[ \t]*:[ \t]*(?!no\b|not\b|denied\b|none\b|requested\b)(\S.*)$/im
-const SHA_PATTERN = /\b(?:build|revision|sha|commit|merged?)([ \t]*[:=][ \t]*|[ \t]+)([A-Za-z0-9._-]{1,64})\b/gi
+const SHA_PATTERN = /\b(?:build|revision|sha|commit|merged?)(?=([ \t]*[:=][ \t]*|[ \t]+)([A-Za-z0-9._-]{1,64})\b)/gi
 const ROLE_PATTERN = /\brole\s*[:=]\s*([\w.-]+)/i
 const ENV_PATTERN = /\benv(?:ironment)?\s*[:=]\s*([A-Za-z0-9._-]{2,64})\b/i
 const PR_URL_PATTERN = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/i
@@ -198,7 +198,7 @@ function inferBuildFromText(text: string): { revision: string | null; url: strin
   let prose: string | undefined
   for (const match of text.matchAll(SHA_PATTERN)) {
     const token = match[2]!
-    if (/^\d{4}-\d{2}-\d{2}\b|^[A-Z]+-\d+$/.test(token)) continue
+    if (/^\d{4}-\d{2}-\d{2}|^[A-Z]+-\d+$/.test(token)) continue
     if (!/\d/.test(token) && !/^[a-f]{7,40}$/i.test(token)) continue
     if (match[1]!.trim()) return { revision: token, url: pr }
     if (!/^\d{1,6}$/.test(token)) prose ??= token
@@ -248,10 +248,23 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
   const lines = statedCriteria(card.description ?? '')
   const rawCriteria = lines.length ? lines : ['The card states no criteria.']
   const reviewer = clampLabel(card.assignee ? `owner:${card.assignee}` : 'owner:review')
-  return rawCriteria.map((text, index) => {
+  const reserved = new Set<string>()
+  const parsed = rawCriteria.map(text => {
     const idMatch = /^(AC-\d+)\b[:\s-]*(.*)$/i.exec(text)
-    const criterionId = !lines.length ? 'no-criteria' : idMatch ? idMatch[1]!.toUpperCase() : `AC-${String(index + 1).padStart(2, '0')}`
+    const id = lines.length ? idMatch?.[1]?.toUpperCase() : 'no-criteria'
     const body = (idMatch?.[2]?.trim() || text).slice(0, 12000)
+    if (!id || reserved.has(id)) return { id: null, body }
+    reserved.add(id)
+    return { id, body }
+  })
+  let nextId = 1
+  return parsed.map(({ id, body }) => {
+    let criterionId = id
+    if (!criterionId) {
+      do {
+        criterionId = `AC-${String(nextId++).padStart(2, '0')}`
+      } while (reserved.has(criterionId))
+    }
     return {
       criterion_id: criterionId,
       outcome: {
@@ -607,7 +620,6 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         note: unknown ? 'Contract revision time unavailable.' : `Evidence predates the criterion revision or targets a different build than ${build.revision}.`,
       }
     }
-    const currentInaccessible = currentSignals.filter(s => s.accessStatus === 'inaccessible')
     const available = currentSignals.filter(s => s.accessStatus === 'available')
     const latestCheck = [...available].reverse().find(s => s.basis === 'independent'
       && (s.outcome === 'fail' || (s.outcome === 'pass' && s.buildRevision !== 'unreported' && build.revision !== 'unidentified')))
@@ -664,7 +676,9 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       }
     }
 
-    if (currentInaccessible.length > 0 && !latestCheck) {
+    const currentInaccessible = currentSignals.filter(s => s.accessStatus === 'inaccessible'
+      && (criterion.owner_reserved !== null || !latestCheck || s.capturedAt >= latestCheck.capturedAt))
+    if (currentInaccessible.length > 0) {
       const latest = currentInaccessible.at(-1)!
       return {
         criterion_id: cid,
