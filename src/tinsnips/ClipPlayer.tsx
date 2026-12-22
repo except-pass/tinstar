@@ -9,7 +9,7 @@ interface ClipPlayerProps {
   paused: boolean
   onPausedChange: (paused: boolean) => void
   onPositionChange: (posS: number) => void
-  onOpenEvidence: () => void
+  onOpenEvidence: (criterionId: string | null, chapterId: string | null) => void
   onSelectChapterCard?: (cardKey: string) => void
 }
 
@@ -305,7 +305,7 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
           type="button"
           onClick={() => {
             onPausedChange(true)
-            onOpenEvidence()
+            onOpenEvidence(cardChapter?.criterion_ids[0] ?? null, cardChapter?.chapter_id ?? null)
           }}
           className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-2 text-xs font-semibold text-primary active:bg-surface-hover"
           data-testid="clip-evidence-btn"

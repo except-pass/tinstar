@@ -12,7 +12,10 @@ interface TinSnipsFeedViewProps {
   onSelectActiveKey: (cardKey: string) => void
   onBackToSummary: () => void
   onOpenBatchConfirm: () => void
-  onOpenCardDetail: (cardKey: string) => void
+  onOpenCardDetail: (
+    cardKey: string,
+    options?: { section?: 'context' | 'checks'; criterionId?: string | null },
+  ) => void
   onUpdatePlaybackPosition: (cardKey: string, positionS: number) => void
   onShipCard: (cardKey: string) => void
   onSkipLater: (cardKey: string, positionS: number) => void
@@ -333,7 +336,7 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
             type="button"
             onClick={() => {
               setPaused(true)
-              onOpenCardDetail(currentPacket.card_key)
+              onOpenCardDetail(currentPacket.card_key, { section: 'context', criterionId: null })
             }}
             className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-3 text-xs font-semibold text-primary"
             data-testid="feed-proof-btn"
@@ -588,7 +591,13 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
           paused={paused}
           onPausedChange={setPaused}
           onPositionChange={handlePositionUpdate}
-          onOpenEvidence={() => onOpenCardDetail(currentPacket.card_key)}
+          onOpenEvidence={(criterionId) => {
+            setPaused(true)
+            onOpenCardDetail(currentPacket.card_key, {
+              section: 'checks',
+              criterionId,
+            })
+          }}
           onSelectChapterCard={(targetKey) => {
             if (feedCards.some((p) => p.card_key === targetKey)) {
               onSelectActiveKey(targetKey)

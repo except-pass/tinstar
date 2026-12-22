@@ -30,7 +30,12 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
   const adapter = useMemo(() => propAdapter ?? new SampleTinSnipsAdapter(), [propAdapter])
   const [state, setState] = useState<TinSnipsWorkspaceState>(() => adapter.loadInitialState())
   const [view, setView] = useState<'summary' | 'feed'>('summary')
-  const [detailCardKey, setDetailCardKey] = useState<string | null>(null)
+  const [detailTarget, setDetailTarget] = useState<{
+    cardKey: string
+    section: 'context' | 'checks'
+    criterionId: string | null
+    fromFeed: boolean
+  } | null>(null)
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false)
   const [simulateMixedOutcomes, setSimulateMixedOutcomes] = useState(true)
   const [returnConfirmOpen, setReturnConfirmOpen] = useState(false)
@@ -59,7 +64,7 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
     const fresh = adapter.resetSample()
     setState(fresh)
     setView('summary')
-    setDetailCardKey(null)
+    setDetailTarget(null)
     setBatchConfirmOpen(false)
     setReturnConfirmOpen(false)
     setReceipt(null)
@@ -384,8 +389,8 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
     setReceipt({ approval: null, returnRecord: record })
   }
 
-  const detailPacket = detailCardKey
-    ? state.packets.find((p) => p.card_key === detailCardKey) ?? null
+  const detailPacket = detailTarget
+    ? state.packets.find((p) => p.card_key === detailTarget.cardKey) ?? null
     : null
 
   return (
@@ -416,7 +421,9 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
             onSelectAllInFilter={handleSelectAllInFilter}
             onClearSelection={handleClearSelection}
             onToggleGroup={handleToggleGroup}
-            onOpenCardDetail={(key) => setDetailCardKey(key)}
+            onOpenCardDetail={(key) =>
+              setDetailTarget({ cardKey: key, section: 'context', criterionId: null, fromFeed: false })
+            }
             onOpenTinSnips={(key) => {
               if (key) {
                 updateState((prev) => ({ ...prev, active_exception_key: key }))
@@ -457,7 +464,14 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
               setSimulateMixedOutcomes(selectedPackets.length >= 3)
               setBatchConfirmOpen(true)
             }}
-            onOpenCardDetail={(key) => setDetailCardKey(key)}
+            onOpenCardDetail={(key, opts) =>
+              setDetailTarget({
+                cardKey: key,
+                section: opts?.section ?? 'context',
+                criterionId: opts?.criterionId ?? null,
+                fromFeed: true,
+              })
+            }
             onUpdatePlaybackPosition={handleUpdatePlaybackPosition}
             onShipCard={handleShipCard}
             onSkipLater={handleSkipLater}
@@ -470,12 +484,17 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
         )}
       </main>
 
-      {detailPacket && (
+      {detailPacket && detailTarget && (
         <CardDetailSheet
           packet={detailPacket}
+          overlay={state.presentation_overlays?.[detailPacket.card_key]}
           cardState={state.card_states[detailPacket.card_key]}
           isSelected={state.selected_keys.includes(detailPacket.card_key)}
-          onClose={() => setDetailCardKey(null)}
+          initialSection={detailTarget.section}
+          focusedCriterionId={detailTarget.criterionId}
+          openedFromFeed={detailTarget.fromFeed}
+          isSample={adapter.isSample}
+          onClose={() => setDetailTarget(null)}
           onToggleSelect={handleToggleCard}
           onUndoChoice={handleUndoChoice}
           onEditFeedback={handleEditFeedback}
