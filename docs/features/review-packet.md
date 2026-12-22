@@ -77,19 +77,55 @@ npx tsx src/server/inspector/reviewer/cli.ts --mode queue --cards "$REVIEW_DIR/q
 Each fresh review uses a separate read-only `codex exec` session. The CLI uses
 a matching packet from `--packets` when available and otherwise infers one from
 card history. For missing proof or the first open evidence request, it makes one
-bounded check. PR reads use `gh-axi`. For linked Jira cards absent from the
-export and sibling `cards/` cache, configure a trusted MCP executable with
-`--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL`.
+bounded check. It uses `gh-axi` for up to 3 PRs sharing an 80,000-character
+diff budget. Check `pr_diff_coverage` for omitted files. It uses `gh` to find
+runs for cited commits and PR merge commits, with up to 4 workflow discovery
+reads and 8 selected runs. It records the result, commit, branch, trigger and
+jobs, compares reruns with the first attempt when available, and reads up to
+4 job log excerpts. A green run supports only what it checked on that commit.
+
+Linked Jira card reads prioritize follow-up and moved-to cards (newest statement
+first) and native Jira links before criterion-named and other cards (up to 6
+cards). A return resting on an unopened follow-up card becomes a request to
+gather that proof. Configure a trusted MCP executable with `--mcp-tool` or
+`TINSTAR_INSPECTOR_MCP_TOOL` to fetch missing linked cards and complete partial
+or missing contracts in the export or sibling `cards/` cache. When a contract is
+present, the reviewer receives its full text up to 40,000 characters (with a
+notice when shortened).
+
+To read pictures and text attachments, pass `--server <url>` or set
+`TINSTAR_INSPECTOR_SERVER`. Use a trusted Tin Star server. The CLI sends
+`TINSTAR_INSPECTOR_SERVER_TOKEN` as a bearer token if set, falling back to
+`TINSTAR_MCP_TOKEN`. Without a server, attachment inspection is off.
+
+- The reviewer opens up to 24 PNG, JPEG or WebP pictures (5 MiB each, 40 MiB
+  total), prioritizing those named in the latest submission or a criterion,
+  then newest first. Pictures support only what they show. The reviewer
+  reports unreadable pictures and counts videos without watching them.
+- It reads up to 6 UTF-8 text files (`.txt`, `.log`, `.md`, `.csv`, `.json`)
+  newest first, up to 200 KiB each. It shows up to 12,000 characters per file
+  and 40,000 total. A written claim alone remains a worker report.
 
 To ask for more proof, include an open request in the card's packet and rerun
 queue mode. Check the logged verdict's `evidence_request_resolution` for new
 evidence IDs or a blocker. The review stays open. Refresh the export to include
-later comments that can cancel a recommendation.
+later comments. A correction from the same worker that only narrows what was
+tested does not by itself cancel a positive proposal.
+
+For free-text descriptions, the reviewer considers the title and up to 40
+sentences. Overflow blocks acceptance. The report explains which sentences
+count as background and distinguishes cautions from gaps in required proof.
+A waiver or substitute can settle a criterion through an exact recorded owner
+decision reference only if no required proof, worker-reported gap or required
+browser check remains outstanding.
 
 For blind replay, supply historical records and identify the teaching cases.
-The example excludes those cards and their direct neighbors from scoring and
-scores decisions on or after the cutoff using reconstructed evidence without
-live PR or Jira reads.
+The example excludes teaching cards and scores decisions on or after the
+cutoff using evidence available at the time, without live reads. A card that
+mentions a teaching card or is mentioned by one appears in
+`related_to_teaching`. Its results stay separate from all strict unseen
+counts and the accuracy statement. Neither teaching cards nor their direct
+neighbors supply replay examples.
 
 ```sh
 npx tsx src/server/inspector/reviewer/cli.ts --mode replay --cards "$REVIEW_DIR/history" \

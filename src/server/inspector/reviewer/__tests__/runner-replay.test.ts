@@ -27,7 +27,7 @@ import {
   reviewQueueSequentially,
   reviewSinglePacket,
   type HeadlessModelInvoker,
-  type ModelVerdictDraft,
+  type ModelVerdictDraftInput,
 } from '../runner'
 import type { RawWorkCardRecord } from '../types'
 
@@ -116,7 +116,7 @@ function makeBasePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
   }
 }
 
-function makeDraft(overrides: Partial<ModelVerdictDraft> = {}): ModelVerdictDraft {
+function makeDraft(overrides: Partial<ModelVerdictDraftInput> = {}): ModelVerdictDraftInput {
   return {
     falsifying_tests: [
       {
@@ -138,6 +138,9 @@ function makeDraft(overrides: Partial<ModelVerdictDraft> = {}): ModelVerdictDraf
         needs_browser: false,
         worker_disclosed_gap: false,
         waiver_source: null,
+        follow_up_card: null,
+        follow_up_status: null,
+        remaining_gap: null,
         note: 'Opened CI run confirmed 1 job',
       },
     ],
@@ -151,6 +154,7 @@ function makeDraft(overrides: Partial<ModelVerdictDraft> = {}): ModelVerdictDraf
     key_question: null,
     proposed_next_action: null,
     playbook_refs_used: [],
+    prompt_injection_detected: false,
     ...overrides,
   }
 }
@@ -330,6 +334,8 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 needs_browser: false,
                 worker_disclosed_gap: false,
                 waiver_source: null,
+                follow_up_card: null,
+                follow_up_status: null,
                 note: 'CI log expired',
               },
             ],
@@ -404,6 +410,8 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 needs_browser: false,
                 worker_disclosed_gap: false,
                 waiver_source: null,
+                follow_up_card: null,
+                follow_up_status: null,
                 note: 'Claimed pass',
               },
             ],
@@ -497,6 +505,8 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 needs_browser: false,
                 worker_disclosed_gap: false,
                 waiver_source: null,
+                follow_up_card: null,
+                follow_up_status: null,
                 note: 'PR merged and checks passed',
               },
             ],
@@ -528,6 +538,8 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 needs_browser: false,
                 worker_disclosed_gap: true,
                 waiver_source: null,
+                follow_up_card: null,
+                follow_up_status: null,
                 note: 'Worker noted scheduler filter skips two batch regions.',
               },
             ],
@@ -559,6 +571,8 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 needs_browser: false,
                 worker_disclosed_gap: false,
                 waiver_source: null,
+                follow_up_card: null,
+                follow_up_status: null,
                 note: 'Reconcile the later owner decision first before judging this criterion.',
               },
             ],
@@ -633,6 +647,8 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 needs_browser: false,
                 worker_disclosed_gap: false,
                 waiver_source: null,
+                follow_up_card: null,
+                follow_up_status: null,
                 note: 'Jira comment not yet opened.',
               },
             ],
@@ -661,6 +677,8 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 needs_browser: true,
                 worker_disclosed_gap: false,
                 waiver_source: null,
+                follow_up_card: null,
+                follow_up_status: null,
                 note: 'Requires checking tooltip alignment in live UI.',
               },
             ],
@@ -693,6 +711,8 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 needs_browser: false,
                 worker_disclosed_gap: false,
                 waiver_source: null,
+                follow_up_card: null,
+                follow_up_status: null,
                 note: 'Evidence not opened yet.',
               },
             ],
@@ -725,6 +745,8 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
                 needs_browser: true,
                 worker_disclosed_gap: true,
                 waiver_source: null,
+                follow_up_card: null,
+                follow_up_status: null,
                 note: 'Worker disclosed that sort preference did not persist.',
               },
             ],
@@ -881,7 +903,7 @@ describe('blind replay and pre-owner logging', () => {
           modelCalls++
           if (prompt.includes('DEMO-3')) {
             return makeDraft({
-              findings: [{ criterion_id: 'AC-01', state: 'fail', basis: 'independent', evidence_ids: [], opened_proof: null, needs_browser: false, worker_disclosed_gap: true, waiver_source: null, note: 'Check timed out' }],
+              findings: [{ criterion_id: 'AC-01', state: 'fail', basis: 'independent', evidence_ids: [], opened_proof: null, needs_browser: false, worker_disclosed_gap: true, waiver_source: null, follow_up_card: null, follow_up_status: null, note: 'Check timed out' }],
               proposed_action: 'return',
               doubt: true,
               open_question: 'Rerun timed-out check',
@@ -889,7 +911,7 @@ describe('blind replay and pre-owner logging', () => {
             })
           }
           return makeDraft({
-            findings: [{ criterion_id: 'AC-01', state: 'unknown', basis: 'reported', evidence_ids: [], opened_proof: null, needs_browser: false, worker_disclosed_gap: false, waiver_source: null, note: 'Unopened link' }],
+            findings: [{ criterion_id: 'AC-01', state: 'unknown', basis: 'reported', evidence_ids: [], opened_proof: null, needs_browser: false, worker_disclosed_gap: false, waiver_source: null, follow_up_card: null, follow_up_status: null, note: 'Unopened link' }],
             proposed_action: 'gathering',
             doubt: true,
             open_question: 'Open PR check',
@@ -1084,11 +1106,12 @@ describe('review boundaries', () => {
     const report = await runBlindReplay(episodes, options)
     expect(report.cases.filter(c => c.splitBucket === 'held_out').map(c => c.cardKey))
       .toEqual(['DEMO-7', 'DEMO-2', 'DEMO-3', 'DEMO-10'])
-    expect(prompts[1]).not.toContain('decision-DEMO-10')
-    expect(prompts[2]).not.toContain('decision-DEMO-2')
-    expect(prompts[3]).toContain('decision-DEMO-7')
-    expect(prompts[3]).not.toContain('decision-DEMO-2')
-    const last = prompts[3]
+    const heldOutPrompts = prompts.filter(p => !/card_key":\s*"DEMO-[56]",\s*\n\s*"card_title"/.test(p))
+    expect(heldOutPrompts[1]).not.toContain('decision-DEMO-10')
+    expect(heldOutPrompts[2]).not.toContain('decision-DEMO-2')
+    expect(heldOutPrompts[3]).toContain('decision-DEMO-7')
+    expect(heldOutPrompts[3]).not.toContain('decision-DEMO-2')
+    const last = heldOutPrompts[3]!
     prompts.length = 0
     await runBlindReplay(episodes, { ...options, priorResults: report.cases.slice(0, -1) })
     expect(prompts).toEqual([last])
@@ -1123,13 +1146,18 @@ describe('review context isolation', () => {
       runnerOptions: { invokeModel: async ({ prompt }) => { prompts.push(prompt); return makeDraft() } },
     })
     expect(report.cases.filter(c => c.splitBucket === 'teaching').map(c => c.cardKey))
-      .toEqual(['DEMO-50', 'DEMO-51', 'DEMO-55'])
-    expect(prompts).toHaveLength(3)
-    expect(prompts[0]).not.toContain('DEMO-53')
-    expect(prompts[1]).not.toContain('Split off')
-    expect(prompts[1]).not.toContain('DEMO-54')
-    expect(prompts[1]).not.toContain(lesson.id)
-    expect(prompts[2]).not.toContain('See DEMO-54')
+      .toEqual(['DEMO-50'])
+    expect(report.cases.filter(c => c.splitBucket === 'related_to_teaching').map(c => c.cardKey))
+      .toEqual(['DEMO-51', 'DEMO-55'])
+    expect(report.cases.filter(c => c.splitBucket === 'held_out').map(c => c.cardKey))
+      .toEqual(['DEMO-52', 'DEMO-53', 'DEMO-54'])
+    expect(prompts).toHaveLength(5)
+    expect(prompts[0]).not.toContain('Follow up in DEMO-51')
+    expect(prompts[1]).not.toContain('DEMO-53')
+    expect(prompts[2]).not.toContain('Split off')
+    expect(prompts[2]).not.toContain('DEMO-54')
+    expect(prompts[2]).not.toContain(lesson.id)
+    expect(prompts[3]).not.toContain('See DEMO-54')
   })
 
   it('keeps closed-cycle comments out of fresh and resumed queue reviews and linked reads', async () => {
@@ -1300,14 +1328,15 @@ describe('review evidence and replay boundaries', () => {
     }
     const fresh = await runBlindReplay(episodes, options)
     expect(fresh.metrics.heldOutEvaluatedCount).toBe(2)
-    expect(prompts[1]).toContain('Earlier result')
-    expect(prompts[1]).toContain('Retain UTF-8 formatting')
-    expect(prompts[1]).toContain('"related_cards": []')
+    expect(fresh.metrics.relatedToTeachingMetrics?.evaluatedCount).toBe(1)
+    expect(prompts[2]).toContain('Earlier result')
+    expect(prompts[2]).toContain('Retain UTF-8 formatting')
+    expect(prompts[2]).toContain('"related_cards": []')
     const resumed = await runBlindReplay(episodes, { ...options, teachingKeys: new Set(), priorResults: fresh.cases })
     expect(resumed.splitPolicy).toEqual(fresh.splitPolicy)
     expect(resumed.cases).toEqual(fresh.cases)
     expect(resumed.metrics).toEqual(fresh.metrics)
-    expect(prompts).toHaveLength(2)
+    expect(prompts).toHaveLength(3)
   })
 
   it('keeps complete proof URLs and bounded exception text and reader errors', async () => {
