@@ -1349,5 +1349,58 @@ describe('EventerMonitor UI and feed lifecycle', () => {
       'title',
       'ECONNREFUSED release host',
     )
+
+    // 4. All ok sources without accounting plus two silent ones -> green Live, quiet note extends title/aria-label with uncounted names
+    cleanup()
+    const okWithoutAccounting = bundle.snapshot.coverage.sources.slice(0, 2).map(s => ({
+      ...s,
+      health: 'ok' as const,
+      journal_accounting: null,
+    }))
+    render(
+      <StaticEventerMonitor
+        snapshot={{
+          ...bundle.snapshot,
+          coverage: {
+            ...bundle.snapshot.coverage,
+            status: 'unknown',
+            sources: [...okWithoutAccounting, ...silentSources],
+          },
+        }}
+      />,
+    )
+    expect(screen.getByText('Live')).toHaveClass('is-live')
+    expect(screen.queryByText(/coverage unknown/i)).not.toBeInTheDocument()
+    const uncountedNote = screen.getByText('2 sources do not report health')
+    expect(uncountedNote).toHaveAttribute(
+      'title',
+      'Deployments, Version tags. Missing events cannot be counted yet for: GitHub, Gateway gw-demo-0412',
+    )
+    expect(uncountedNote).toHaveAttribute(
+      'aria-label',
+      '2 sources do not report health: Deployments, Version tags. Missing events cannot be counted yet for: GitHub, Gateway gw-demo-0412',
+    )
+
+    // 5. One source unknown with an earlier success still shows yellow "Live · coverage unknown"
+    cleanup()
+    render(
+      <StaticEventerMonitor
+        snapshot={{
+          ...bundle.snapshot,
+          coverage: {
+            ...bundle.snapshot.coverage,
+            status: 'unknown',
+            sources: [
+              ...okWithoutAccounting,
+              {
+                ...silentSources[0]!,
+                last_success_at: '2026-10-15T13:55:00Z',
+              },
+            ],
+          },
+        }}
+      />,
+    )
+    expect(screen.getByText('Live · coverage unknown')).toHaveClass('is-warn')
   })
 })

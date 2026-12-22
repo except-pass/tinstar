@@ -183,10 +183,10 @@ function statusBadgeInfo(state: EventerMonitorState): { text: string; cls: strin
     return { text: 'Live · partial coverage', cls: 'is-warn' }
   }
   if (state.coverage?.status === 'unknown') {
-    const onlySilentUnknown =
-      state.sources.some(isSilentHealthSource) &&
-      state.sources.every(s => !hasIncompleteCoverage(s) || isSilentHealthSource(s))
-    if (!onlySilentUnknown) {
+    const allSourcesOkOrSilent =
+      state.sources.length > 0 &&
+      state.sources.every(s => s.health === 'ok' || isSilentHealthSource(s))
+    if (!allSourcesOkOrSilent) {
       return { text: 'Live · coverage unknown', cls: 'is-warn' }
     }
   }
@@ -759,10 +759,20 @@ export function EventerMonitor({
   const workWaitCount = state.cards.filter(c => c.card.wait_type === 'Work').length
   const alarmSources = state.sources.filter(isAlarmHealthSource)
   const nonReportingSources = state.sources.filter(isSilentHealthSource)
+  const okWithoutAccountingSources = state.sources.filter(s => s.health === 'ok' && hasIncompleteCoverage(s))
   const nonReportingNames = nonReportingSources.map(formatSourceName).join(', ')
   const nonReportingLabel = `${nonReportingSources.length} ${
     nonReportingSources.length === 1 ? 'source does' : 'sources do'
   } not report health`
+  const uncountedText = okWithoutAccountingSources.length > 0
+    ? `Missing events cannot be counted yet for: ${okWithoutAccountingSources.map(formatSourceName).join(', ')}`
+    : ''
+  const quietHealthLabel = nonReportingSources.length > 0 ? nonReportingLabel : 'Missing events cannot be counted yet'
+  const quietHealthTitle = [nonReportingNames, uncountedText].filter(Boolean).join('. ')
+  const quietHealthAriaLabel = [
+    nonReportingSources.length > 0 ? `${nonReportingLabel}: ${nonReportingNames}` : '',
+    uncountedText,
+  ].filter(Boolean).join('. ')
 
   const showDetailPanel = state.selection.kind !== 'none'
   const selectedCursor = state.selection.kind === 'event' ? state.selection.cursor : null
@@ -816,13 +826,13 @@ export function EventerMonitor({
           </div>
           <div className="ev-controls">
             <span className={`ev-status-pill ${badge.cls}`}>{badge.text}</span>
-            {state.hasSnapshot && nonReportingSources.length > 0 && (
+            {state.hasSnapshot && (nonReportingSources.length > 0 || okWithoutAccountingSources.length > 0) && (
               <span
                 className="ev-stamp"
-                title={nonReportingNames}
-                aria-label={`${nonReportingLabel}: ${nonReportingNames}`}
+                title={quietHealthTitle}
+                aria-label={quietHealthAriaLabel}
               >
-                {nonReportingLabel}
+                {quietHealthLabel}
               </span>
             )}
             <span className="ev-stamp">
