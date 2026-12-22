@@ -138,6 +138,7 @@ function makeDraft(overrides: Partial<ModelVerdictDraft> = {}): ModelVerdictDraf
         needs_browser: false,
         worker_disclosed_gap: false,
         waiver_source: null,
+        follow_up_card: null,
         note: 'Opened CI run confirmed 1 job',
       },
     ],
@@ -151,6 +152,7 @@ function makeDraft(overrides: Partial<ModelVerdictDraft> = {}): ModelVerdictDraf
     key_question: null,
     proposed_next_action: null,
     playbook_refs_used: [],
+    prompt_injection_detected: false,
     ...overrides,
   }
 }

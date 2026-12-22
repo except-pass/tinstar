@@ -131,6 +131,7 @@ export interface BuildQueueAuditInput {
   failedCards?: FailedQueueCardInput[]
   routingExcluded?: Array<{ card_key: string; card_title: string; source_url: string; reason: string }>
   quotaNotReviewed?: Array<{ card_key: string; card_title: string; source_url: string; reason: string }>
+  additionalUnavailableSources?: UnavailableSourceNotice[]
 }
 
 /**
@@ -145,6 +146,8 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
     const key = `${notice.source}::${notice.reason}`
     if (!sourceIndex.has(key)) sourceIndex.set(key, notice)
   }
+
+  for (const src of input.additionalUnavailableSources ?? []) registerSource(src)
 
   for (const verdict of input.verdicts) {
     const meta = input.cardMetaByKey.get(verdict.card_key)

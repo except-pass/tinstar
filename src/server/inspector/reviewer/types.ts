@@ -34,6 +34,15 @@ export interface RawStatusChange {
   to: string | null
 }
 
+export interface RawCardLink {
+  id?: string
+  type_id?: string
+  type?: string
+  label?: string
+  direction?: string
+  target_key?: string
+}
+
 export interface RawWorkCardRecord {
   outcome?: string
   card: {
@@ -50,6 +59,7 @@ export interface RawWorkCardRecord {
     last_edited_time?: string
     flagged?: boolean
     waiting_for?: string | null
+    links?: RawCardLink[]
     source?: {
       provider?: string
       displayKey?: string
@@ -65,7 +75,19 @@ export interface RawWorkCardRecord {
     outcome?: string
     chunks?: Array<{ index?: number; text: string }>
     verification_plan?: unknown
-    manifest?: { version?: string; hash?: string; revision_id?: string }
+    created_at?: string
+    approved_at?: string
+    updated_at?: string
+    criterion_changed_at?: Record<string, string | null>
+    manifest?: {
+      version?: string
+      hash?: string
+      revision_id?: string
+      previous_hash?: string | null
+      created_at?: string
+      approved_at?: string
+      updated_at?: string
+    }
   }
   pull_requests?: Array<{ url: string; status?: string; head?: string }>
   warnings?: string[]
@@ -293,8 +315,25 @@ export const inspectorVerdictSchema = z.object({
 })
 export type InspectorVerdict = z.infer<typeof inspectorVerdictSchema>
 
+export interface OpenedImageAttachment {
+  attachmentId: string
+  number: number
+  filename: string
+  createdAt: string | null
+  mimeType: string
+  bytes: number
+  path: string
+  evidenceId: string
+}
+
 export interface ReviewerPacketContext {
   packet: ReviewPacket
+  cardId?: string | null
+  cardLinks?: RawCardLink[]
+  cardDescription?: string | null
+  contractText?: string | null
+  attachedImages?: OpenedImageAttachment[]
+  unopenedLinkedCards?: string[]
   flagged?: boolean
   submittedAt?: string | null
   recentComments?: RawWorkComment[]
@@ -310,6 +349,7 @@ export interface ReviewerPacketContext {
     browserAllowedToday: boolean
     externalCheckerAvailable: boolean
     labQueueAvailable: boolean
+    attachmentsServerAvailable?: boolean
   }
 }
 

@@ -77,9 +77,19 @@ npx tsx src/server/inspector/reviewer/cli.ts --mode queue --cards "$REVIEW_DIR/q
 Each fresh review uses a separate read-only `codex exec` session. The CLI uses
 a matching packet from `--packets` when available and otherwise infers one from
 card history. For missing proof or the first open evidence request, it makes one
-bounded check. PR reads use `gh-axi`. For linked Jira cards absent from the
-export and sibling `cards/` cache, configure a trusted MCP executable with
-`--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL`.
+bounded check. PR reads use `gh-axi` (up to 3 PRs) and GitHub Actions run reads
+use `gh` (up to 4 runs, recording result, commit, branch, trigger and jobs).
+Linked Jira card reads prioritize follow-up and moved-to cards (newest statement
+first) and native Jira links before criterion-named and other cards (up to 6
+cards). A return resting on an unopened follow-up card becomes a request to
+gather that proof. For linked Jira cards or paginated implementation contracts
+absent from the export and sibling `cards/` cache, configure a trusted MCP
+executable with `--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL`. When a contract is
+present, the reviewer receives its full text up to 40,000 characters (with a
+notice when shortened). To inspect attached PNG, JPEG, or WebP pictures (up to 8
+per card and 5 MB each, newest first) through the Tin Star attachment route, pass
+`--server <url>` or set `TINSTAR_INSPECTOR_SERVER`; picture inspection stays off
+and is reported as off when omitted.
 
 To ask for more proof, include an open request in the card's packet and rerun
 queue mode. Check the logged verdict's `evidence_request_resolution` for new

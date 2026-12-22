@@ -231,6 +231,26 @@ function parsePlanCriteriaFromContract(record: RawWorkCardRecord): PlanCriterion
     .filter((item): item is PlanCriterion => !!item && typeof item === 'object' && typeof (item as PlanCriterion).criterion_id === 'string')
 }
 
+function isContractNewerThanDecision(record: RawWorkCardRecord, decisionMs: number): boolean {
+  const contract = record.implementation_contract
+  if (!contract || !Number.isFinite(decisionMs)) return false
+  const candidateTimestamps: Array<string | null | undefined> = [
+    contract.created_at,
+    contract.approved_at,
+    contract.updated_at,
+    contract.manifest?.created_at,
+    contract.manifest?.approved_at,
+    contract.manifest?.updated_at,
+    ...Object.values(contract.criterion_changed_at ?? {}),
+  ]
+  for (const ts of candidateTimestamps) {
+    if (!ts) continue
+    const parsed = Date.parse(ts)
+    if (Number.isFinite(parsed) && parsed > decisionMs) return true
+  }
+  return false
+}
+
 export function normalizeCommentsChronological(comments: RawWorkComment[] | undefined): RawWorkComment[] {
   if (!Array.isArray(comments)) return []
   return [...comments].sort((a, b) => {
@@ -430,7 +450,10 @@ export function reconstructReviewEpisodes(
       unreconstructableReason = 'No pre-decision submission, contract, or description available as of decision time'
     }
 
-    const asOfTexts = [record.card.description, contractText, ...priorComments.map(c => c.body)]
+    const contractAllowed = !isContractNewerThanDecision(record, decisionMs)
+    const episodeContractText = contractAllowed ? contractText : null
+    const episodeVerificationPlan = contractAllowed ? verificationPlan : []
+    const asOfTexts = [record.card.description, episodeContractText, ...priorComments.map(c => c.body)]
     const markers = detectScopeMarkers(priorComments, record.card.description, false)
 
     episodes.push({
@@ -440,7 +463,10 @@ export function reconstructReviewEpisodes(
       cardTitle,
       sourceUrl,
       productScope,
-      relatedKeys: extractRelatedKeys(cardKey, asOfTexts, allowedProjects),
+      relatedKeys: extractRelatedKeys(cardKey, [
+        ...asOfTexts,
+        ...(record.card.links ?? []).map(l => l.target_key),
+      ], allowedProjects),
       episodeDate: event.comment.created_at.slice(0, 10),
       reconstructable,
       unreconstructableReason,
@@ -453,11 +479,11 @@ export function reconstructReviewEpisodes(
         productScope,
         labels,
         description: record.card.description ?? '',
-        contractText,
-        verificationPlan,
+        contractText: episodeContractText,
+        verificationPlan: episodeVerificationPlan,
         priorComments,
         linkedUrls: extractUrls(asOfTexts),
-        buildRevision: record.implementation_contract?.manifest?.revision_id ?? null,
+        buildRevision: contractAllowed ? (record.implementation_contract?.manifest?.revision_id ?? null) : null,
         submittedAt: submission?.comment.created_at ?? null,
         submittedBy: submission?.match?.[1]?.trim() ?? null,
         submissionReason: subFields.reason,
@@ -501,7 +527,10 @@ export function reconstructReviewEpisodes(
         cardTitle,
         sourceUrl,
         productScope,
-        relatedKeys: extractRelatedKeys(cardKey, asOfTexts, allowedProjects),
+        relatedKeys: extractRelatedKeys(cardKey, [
+          ...asOfTexts,
+          ...(record.card.links ?? []).map(l => l.target_key),
+        ], allowedProjects),
         episodeDate: (submission?.comment.created_at ?? record.card.last_edited_time ?? new Date().toISOString()).slice(0, 10),
         reconstructable: !(record.more_comments && windowComments.length === 0),
         unreconstructableReason: record.more_comments && windowComments.length === 0

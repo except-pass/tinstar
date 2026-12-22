@@ -375,6 +375,9 @@ export async function runBlindReplay(
       verdict = await reviewSinglePacket(
         {
           packet,
+          cardId: episode.cardId,
+          cardDescription: episode.asOfInput.description,
+          contractText: episode.asOfInput.contractText,
           submittedAt: episode.asOfInput.submittedAt,
           recentComments: episode.asOfInput.priorComments,
           playbookLessons: lessons,

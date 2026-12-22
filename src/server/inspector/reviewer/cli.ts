@@ -36,9 +36,12 @@ import type {
   RawWorkCardRecord,
   ReviewerPacketContext,
   ReviewEpisode,
+  UnavailableSourceNotice,
 } from './types'
 
 const execFileAsync = promisify(execFile)
+const MAX_CONTRACT_PAGES = 200
+const CONTRACT_PAGE_LIMIT = 10
 
 export function resolveMcpToolPath(cliFlag: string | undefined, env: NodeJS.ProcessEnv = process.env): {
   path: string | null
@@ -60,6 +63,98 @@ export function resolveMcpToolPath(cliFlag: string | undefined, env: NodeJS.Proc
   return { path: configured, notice: null }
 }
 
+export function resolveServerUrl(cliFlag: string | undefined, env: NodeJS.ProcessEnv = process.env): {
+  url: string | null
+  notice: string | null
+} {
+  const configured = (cliFlag?.trim() || env.TINSTAR_INSPECTOR_SERVER?.trim()) ?? ''
+  if (!configured) {
+    return {
+      url: null,
+      notice: 'Picture attachment reading is off: attachment server not configured; set --server <url> or TINSTAR_INSPECTOR_SERVER to enable attached picture inspection.',
+    }
+  }
+  return { url: configured.replace(/\/+$/, ''), notice: null }
+}
+
+async function callMcpGetWork(
+  mcpToolPath: string,
+  payload: Record<string, unknown>,
+): Promise<RawWorkCardRecord | null> {
+  const getRes = await execFileAsync(
+    mcpToolPath,
+    ['get_work', JSON.stringify(payload)],
+    { timeout: 20_000 },
+  )
+  const getOuter = JSON.parse(getRes.stdout) as { result?: { content?: Array<{ text?: string }> } }
+  return JSON.parse(getOuter.result?.content?.[0]?.text ?? 'null') as RawWorkCardRecord | null
+}
+
+type RawImplementationContract = NonNullable<RawWorkCardRecord['implementation_contract']> & {
+  next_offset?: number | null
+}
+
+export async function readFullCardWithContract(
+  mcpToolPath: string,
+  cardId: string,
+  details = true,
+): Promise<RawWorkCardRecord | null> {
+  const first = await callMcpGetWork(mcpToolPath, {
+    card_id: cardId,
+    details,
+    implementation_contract: { offset: 0, limit: CONTRACT_PAGE_LIMIT },
+  })
+  if (!first) return null
+
+  const firstContract = first.implementation_contract as RawImplementationContract | undefined
+  if (!firstContract || firstContract.outcome !== 'available' || typeof firstContract.next_offset !== 'number') {
+    return first
+  }
+
+  const chunksByIndex = new Map<number, { index?: number; text: string }>()
+  for (const [i, chunk] of (firstContract.chunks ?? []).entries()) {
+    const idx = typeof chunk.index === 'number' ? chunk.index : i
+    chunksByIndex.set(idx, { ...chunk, index: idx })
+  }
+
+  let nextOffset: number | null | undefined = firstContract.next_offset
+  const revision = firstContract.manifest?.version
+  for (let page = 1; page < MAX_CONTRACT_PAGES && typeof nextOffset === 'number'; page++) {
+    const nextRecord = await callMcpGetWork(mcpToolPath, {
+      card_id: cardId,
+      details: false,
+      implementation_contract: {
+        offset: nextOffset,
+        limit: CONTRACT_PAGE_LIMIT,
+        ...(revision ? { revision } : {}),
+      },
+    })
+    const nextContract = nextRecord?.implementation_contract as RawImplementationContract | undefined
+    if (!nextContract || nextContract.outcome !== 'available') break
+    const pageChunks = nextContract.chunks ?? []
+    if (pageChunks.length === 0) break
+    for (const [i, chunk] of pageChunks.entries()) {
+      const idx = typeof chunk.index === 'number' ? chunk.index : nextOffset + i
+      chunksByIndex.set(idx, { ...chunk, index: idx })
+    }
+    const followingOffset: number | null | undefined = nextContract.next_offset
+    if (followingOffset === nextOffset) break
+    nextOffset = followingOffset
+  }
+
+  const mergedChunks = [...chunksByIndex.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, chunk]) => chunk)
+
+  return {
+    ...first,
+    implementation_contract: {
+      ...firstContract,
+      chunks: mergedChunks,
+    },
+  }
+}
+
 function createReadOnlyJiraReader(
   cardsDir: string,
   preloadedByKey: Map<string, RawWorkCardRecord>,
@@ -68,7 +163,19 @@ function createReadOnlyJiraReader(
   const siblingCardsDir = join(dirname(cardsDir), 'cards')
   return async cardKey => {
     const preloaded = preloadedByKey.get(cardKey)
-    if (preloaded) return preloaded
+    if (preloaded) {
+      if (!preloaded.implementation_contract && mcpToolPath && preloaded.card?.id) {
+        try {
+          const full = await readFullCardWithContract(mcpToolPath, preloaded.card.id, false)
+          if (full?.implementation_contract?.outcome === 'available') {
+            preloaded.implementation_contract = full.implementation_contract
+          }
+        } catch {
+          // Keep preloaded card even if optional contract read fails.
+        }
+      }
+      return preloaded
+    }
 
     const cachedPath = join(siblingCardsDir, `${cardKey}.json`)
     if (existsSync(cachedPath)) {
@@ -89,13 +196,7 @@ function createReadOnlyJiraReader(
     const cardId = matched?.card?.id
     if (!cardId) return null
 
-    const getRes = await execFileAsync(
-      mcpToolPath,
-      ['get_work', JSON.stringify({ card_id: cardId, details: true, implementation_contract: { offset: 0, limit: 5 } })],
-      { timeout: 20_000 },
-    )
-    const getOuter = JSON.parse(getRes.stdout) as { result?: { content?: Array<{ text?: string }> } }
-    return JSON.parse(getOuter.result?.content?.[0]?.text ?? 'null') as RawWorkCardRecord | null
+    return readFullCardWithContract(mcpToolPath, cardId, true)
   }
 }
 
@@ -149,6 +250,7 @@ export async function runInspectorCli(
       model: { type: 'string', default: DEFAULT_REVIEWER_MODEL },
       'timeout-ms': { type: 'string', default: String(DEFAULT_REVIEWER_TIMEOUT_MS) },
       'mcp-tool': { type: 'string', default: '' },
+      server: { type: 'string', default: '' },
       only: { type: 'string', default: '' },
       resume: { type: 'boolean', default: false },
       'teaching-keys': { type: 'string', default: '' },
@@ -161,7 +263,7 @@ export async function runInspectorCli(
   if (values.help) {
     stdout(
       [
-        'Usage: tsx src/server/inspector/reviewer/cli.ts --mode <replay|queue> --cards <dir> [--packets <dir>] [--mcp-tool <path>] [--only KEY1,KEY2] [--resume] [--out <file>] [--log <jsonl>] [--model gpt-6.3-astra] [--timeout-ms 300000]',
+        'Usage: tsx src/server/inspector/reviewer/cli.ts --mode <replay|queue> --cards <dir> [--packets <dir>] [--mcp-tool <path>] [--server <url>] [--only KEY1,KEY2] [--resume] [--out <file>] [--log <jsonl>] [--model gpt-6.3-astra] [--timeout-ms 300000]',
         'Read-only dry-run Inspector runner. Always invokes a fresh headless model per card; never writes to Jira.',
       ].join('\n') + '\n',
     )
@@ -189,14 +291,23 @@ export async function runInspectorCli(
   const timeoutMs = Number(values['timeout-ms'])
   const playbook = seedDefaultPlaybook()
   const mcpTool = resolveMcpToolPath(values['mcp-tool'])
+  const serverUrl = resolveServerUrl(values.server)
   if (mcpTool.notice && values.mode === 'queue') {
     process.stderr.write(`${mcpTool.notice}\n`)
+  }
+  if (serverUrl.notice && values.mode === 'queue') {
+    process.stderr.write(`${serverUrl.notice}\n`)
   }
   const jiraReader = createReadOnlyJiraReader(values.cards, preloadedByKey, mcpTool.path)
   const runnerOptions: ReviewerRunnerOptions = {
     model: values.model,
     timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_REVIEWER_TIMEOUT_MS,
-    independentCheck: createReadOnlyEvidenceOpener({ jiraReader, allowedProjects }),
+    independentCheck: createReadOnlyEvidenceOpener({
+      jiraReader,
+      allowedProjects,
+      serverUrl: serverUrl.url,
+      serverToken: process.env.TINSTAR_INSPECTOR_SERVER_TOKEN ?? process.env.TINSTAR_MCP_TOKEN ?? null,
+    }),
   }
 
   if (values.mode === 'replay') {
@@ -261,6 +372,13 @@ export async function runInspectorCli(
     const failedCards: FailedQueueCardInput[] = []
     const routingExcluded: Array<{ card_key: string; card_title: string; source_url: string; reason: string }> = []
     const cardMetaByKey = new Map<string, { card_title: string; source_url: string }>()
+    const queueAdditionalUnavailable: UnavailableSourceNotice[] = serverUrl.notice
+      ? [{
+          source: 'attachments',
+          reason: serverUrl.notice,
+          blocked_action: 'read-only picture attachment inspection',
+        }]
+      : []
     for (const record of records) {
       const key = inferCardKey(record)
       const title = record.card.name?.trim() || key
@@ -276,6 +394,21 @@ export async function runInspectorCli(
           error: record.message ?? 'Card read unavailable',
         })
         continue
+      }
+
+      if (!record.implementation_contract && mcpTool.path && record.card.id) {
+        try {
+          const full = await readFullCardWithContract(mcpTool.path, record.card.id, false)
+          if (full?.implementation_contract?.outcome === 'available') {
+            record.implementation_contract = full.implementation_contract
+          }
+        } catch (error) {
+          queueAdditionalUnavailable.push({
+            source: `contract:${key}`,
+            reason: error instanceof Error ? error.message : String(error),
+            blocked_action: 'read-only implementation contract inspection',
+          })
+        }
       }
 
       const episodes = reconstructReviewEpisodes(record, { teachingKeys, allowedProjects, includeOpenEpisode: true })
@@ -319,6 +452,10 @@ export async function runInspectorCli(
 
       contexts.push({
         packet,
+        cardId: record.card.id,
+        cardLinks: record.card.links,
+        cardDescription: openEp.asOfInput.description,
+        contractText: openEp.asOfInput.contractText,
         submittedAt,
         flagged: record.card.flagged,
         recentComments: priorComments,
@@ -327,6 +464,7 @@ export async function runInspectorCli(
           browserAllowedToday: false,
           externalCheckerAvailable: false,
           labQueueAvailable: false,
+          attachmentsServerAvailable: Boolean(serverUrl.url),
         },
       })
     }
@@ -348,6 +486,7 @@ export async function runInspectorCli(
         failedCards: incrementalFailed,
         routingExcluded,
         quotaNotReviewed,
+        additionalUnavailableSources: queueAdditionalUnavailable,
       })
       const md = formatPrivateReportMarkdown(audit)
       await mkdir(dirname(values.out), { recursive: true })
@@ -393,6 +532,7 @@ export async function runInspectorCli(
       failedCards: incrementalFailed,
       routingExcluded,
       quotaNotReviewed,
+      additionalUnavailableSources: queueAdditionalUnavailable,
     })
 
     const markdown = formatPrivateReportMarkdown(audit)
