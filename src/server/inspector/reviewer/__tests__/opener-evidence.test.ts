@@ -102,6 +102,7 @@ function makeDraft(overrides: Partial<ModelVerdictDraft> = {}): ModelVerdictDraf
         worker_disclosed_gap: false,
         waiver_source: null,
         follow_up_card: null,
+        follow_up_status: null,
         note: 'Pending',
       },
     ],
@@ -152,6 +153,7 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
               worker_disclosed_gap: false,
               waiver_source: null,
               follow_up_card: 'DEMO-104',
+              follow_up_status: 'reported_fixed',
               note: 'Confirmed fixed under follow-up card DEMO-104',
             }],
             proposed_action: 'accept',
@@ -254,6 +256,7 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
               worker_disclosed_gap: true,
               waiver_source: null,
               follow_up_card: 'DEMO-111',
+              follow_up_status: 'unclear',
               note: 'Worker noted fault moved to DEMO-111.',
             },
             {
@@ -266,6 +269,7 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
               worker_disclosed_gap: false,
               waiver_source: null,
               follow_up_card: null,
+              follow_up_status: null,
               note: 'Pending',
             },
           ],
@@ -303,6 +307,7 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
               worker_disclosed_gap: true,
               waiver_source: null,
               follow_up_card: 'DEMO-111',
+              follow_up_status: 'unclear',
               note: 'Moved to DEMO-111.',
             },
             {
@@ -315,6 +320,7 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
               worker_disclosed_gap: true,
               waiver_source: null,
               follow_up_card: null,
+              follow_up_status: null,
               note: 'Second real failure in main scope.',
             },
           ],
@@ -359,6 +365,209 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
     })
     expect(res?.resolvedEvidenceRequest?.state).toBe('answered')
     expect(res?.resolvedEvidenceRequest?.evidence_ids).toEqual(['opened-pr-demo/app-42'])
+  })
+
+  it('handles opened follow-up cards by follow_up_status: reported_fixed, unclear, unfixed, second failure, and gathering draft with fail finding', async () => {
+    const twoCriterionPacket = makePacket({
+      card_key: 'DEMO-115',
+      plan: [
+        makePacket().plan[0]!,
+        {
+          ...makePacket().plan[0]!,
+          criterion_id: 'AC-02',
+          outcome: {
+            given: 'Second criterion',
+            when: 'Tested',
+            expect: 'Second check passes',
+            fails_if: 'Second check fails',
+          },
+        },
+      ],
+    })
+    const openedFollowUpOpener = createReadOnlyEvidenceOpener({
+      recentComments: [{ id: '1', created_at: '2026-12-20T10:00:00Z', body: 'Defect moved to DEMO-116' }],
+      jiraReader: async key => ({
+        outcome: 'available',
+        card: { id: `jira:demo:1:116`, key, name: 'Follow-up fix', status: 'Done' },
+        comments: [{ id: '1161', created_at: '2026-12-20T11:00:00Z', body: 'Retested and reported fixed.' }],
+      }),
+    })
+
+    // 1. Opened and reported_fixed -> gathering asking for proof of fix (not to open card again), unknown/reported, never accept
+    const reportedFixed = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-115' }) },
+      {
+        independentCheck: openedFollowUpOpener,
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'fail',
+            basis: 'reported',
+            evidence_ids: ['opened-card-DEMO-116'],
+            opened_proof: 'DEMO-116 opened',
+            needs_browser: false,
+            worker_disclosed_gap: true,
+            waiver_source: null,
+            follow_up_card: 'DEMO-116',
+            follow_up_status: 'reported_fixed',
+            note: 'Moved to DEMO-116 which reports it fixed.',
+          }],
+          proposed_action: 'return',
+          doubt: true,
+          open_question: null,
+          short_reason: 'Return due to prior defect.',
+        }),
+      },
+    )
+    expect(reportedFixed.recommendation.action).toBe('gathering')
+    expect(reportedFixed.proposed_verb).toBe('Gather Evidence')
+    expect(reportedFixed.recommendation.eligible).toBe(false)
+    expect(reportedFixed.findings[0]).toMatchObject({ state: 'unknown', basis: 'reported', follow_up_card: 'DEMO-116' })
+    expect(reportedFixed.open_question).toContain('DEMO-116')
+    expect(reportedFixed.open_question).toMatch(/proof/i)
+    expect(reportedFixed.open_question).not.toMatch(/open follow-up card/i)
+
+    // 2. Opened and unclear -> gathering asking for proof, unknown/reported
+    const unclear = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-115' }) },
+      {
+        independentCheck: openedFollowUpOpener,
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'fail',
+            basis: 'reported',
+            evidence_ids: ['opened-card-DEMO-116'],
+            opened_proof: 'DEMO-116 opened',
+            needs_browser: false,
+            worker_disclosed_gap: true,
+            waiver_source: null,
+            follow_up_card: 'DEMO-116',
+            follow_up_status: 'unclear',
+            note: 'DEMO-116 is ambiguous.',
+          }],
+          proposed_action: 'return',
+          doubt: true,
+          open_question: null,
+          short_reason: 'Return due to unclear follow-up.',
+        }),
+      },
+    )
+    expect(unclear.recommendation.action).toBe('gathering')
+    expect(unclear.findings[0]).toMatchObject({ state: 'unknown', basis: 'reported' })
+    expect(unclear.open_question).toContain('DEMO-116')
+
+    // 3. Opened and unfixed -> still returned
+    const unfixed = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-115' }) },
+      {
+        independentCheck: openedFollowUpOpener,
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'fail',
+            basis: 'independent',
+            evidence_ids: ['opened-card-DEMO-116'],
+            opened_proof: 'DEMO-116 still failing',
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: 'DEMO-116',
+            follow_up_status: 'unfixed',
+            note: 'DEMO-116 confirms the defect remains unfixed.',
+          }],
+          proposed_action: 'return',
+          doubt: true,
+          open_question: 'Fix unfixed fault in DEMO-116',
+          short_reason: 'Opened follow-up DEMO-116 confirms fault is unfixed.',
+        }),
+      },
+    )
+    expect(unfixed.recommendation.action).toBe('return')
+    expect(unfixed.proposed_verb).toBe('Reject Review')
+    expect(unfixed.findings[0]?.state).toBe('fail')
+
+    // 4. Opened and reported_fixed + second real failure -> still returned
+    const withSecondFailure = await reviewSinglePacket(
+      { packet: twoCriterionPacket },
+      {
+        independentCheck: openedFollowUpOpener,
+        invokeModel: async () => makeDraft({
+          falsifying_tests: [
+            { criterion_id: 'AC-01', hypothesis: 'Fixed', check_attempted: 'Opened DEMO-116', result: 'missing_proof', evidence_ids: ['opened-card-DEMO-116'], note: 'Reported fixed' },
+            { criterion_id: 'AC-02', hypothesis: 'Fails', check_attempted: 'Checked', result: 'falsified', evidence_ids: [], note: 'Real failure' },
+          ],
+          findings: [
+            {
+              criterion_id: 'AC-01',
+              state: 'fail',
+              basis: 'reported',
+              evidence_ids: ['opened-card-DEMO-116'],
+              opened_proof: 'DEMO-116 reports fixed',
+              needs_browser: false,
+              worker_disclosed_gap: true,
+              waiver_source: null,
+              follow_up_card: 'DEMO-116',
+              follow_up_status: 'reported_fixed',
+              note: 'Reported fixed on DEMO-116.',
+            },
+            {
+              criterion_id: 'AC-02',
+              state: 'fail',
+              basis: 'reported',
+              evidence_ids: [],
+              opened_proof: null,
+              needs_browser: false,
+              worker_disclosed_gap: true,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              note: 'Second real failure on AC-02.',
+            },
+          ],
+          proposed_action: 'return',
+          doubt: true,
+          open_question: 'Fix AC-02 failure',
+          short_reason: 'AC-02 still fails.',
+        }),
+      },
+    )
+    expect(withSecondFailure.recommendation.action).toBe('return')
+    expect(withSecondFailure.proposed_verb).toBe('Reject Review')
+    expect(withSecondFailure.findings[0]?.state).toBe('unknown')
+    expect(withSecondFailure.findings[1]?.state).toBe('fail')
+
+    // 5. Model proposes gathering while one finding is "fail" with reported_fixed follow-up -> stays gathering
+    const modelProposedGathering = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-115' }) },
+      {
+        independentCheck: openedFollowUpOpener,
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'fail',
+            basis: 'reported',
+            evidence_ids: ['opened-card-DEMO-116'],
+            opened_proof: 'DEMO-116 opened and reported fixed',
+            needs_browser: false,
+            worker_disclosed_gap: true,
+            waiver_source: null,
+            follow_up_card: 'DEMO-116',
+            follow_up_status: 'reported_fixed',
+            note: 'Initial fault moved to DEMO-116 where it was reported fixed.',
+          }],
+          proposed_action: 'gathering',
+          doubt: true,
+          open_question: 'Provide independent proof confirming the fix in DEMO-116.',
+          short_reason: 'DEMO-116 reports no outstanding defect; independent proof of fix still needed.',
+        }),
+      },
+    )
+    expect(modelProposedGathering.recommendation.action).toBe('gathering')
+    expect(modelProposedGathering.proposed_verb).toBe('Gather Evidence')
+    expect(modelProposedGathering.recommendation.eligible).toBe(false)
+    expect(modelProposedGathering.findings[0]).toMatchObject({ state: 'unknown', basis: 'reported' })
+    expect(modelProposedGathering.open_question).toContain('DEMO-116')
   })
 })
 
@@ -448,6 +657,7 @@ describe('Criterion 2: GitHub Actions runs readback', () => {
               worker_disclosed_gap: false,
               waiver_source: null,
               follow_up_card: null,
+              follow_up_status: null,
               note: 'Run 1002 failed in unit-tests',
             }],
             proposed_action: 'return',

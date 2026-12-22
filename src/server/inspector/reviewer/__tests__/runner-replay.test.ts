@@ -139,6 +139,7 @@ function makeDraft(overrides: Partial<ModelVerdictDraft> = {}): ModelVerdictDraf
         worker_disclosed_gap: false,
         waiver_source: null,
         follow_up_card: null,
+        follow_up_status: null,
         note: 'Opened CI run confirmed 1 job',
       },
     ],
