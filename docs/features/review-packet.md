@@ -60,6 +60,46 @@ requires access to the attachment in a Tin Star upload comment.
 Packets without a handoff plan are marked `inferred`. Cards sharing a GitHub
 pull request link to one another and retain separate findings.
 
+## Inspector reviewer CLI
+
+Set `REVIEW_DIR` to a private directory outside the checkout. Run the examples
+from the repository root. Each `--cards` directory should contain one
+`get_work` JSON record per card, including comment history. Export the full queue
+before running a review. Coverage reflects the supplied records, and `--only`
+limits it to the selected keys. The CLI writes local reports without changing
+cards or reviews, sending messages or releasing work.
+
+```sh
+npx tsx src/server/inspector/reviewer/cli.ts --mode queue --cards "$REVIEW_DIR/queue" \
+  --packets "$REVIEW_DIR/packets" --out "$REVIEW_DIR/review.md" --log "$REVIEW_DIR/queue.jsonl"
+```
+
+Each fresh review uses a separate read-only `codex exec` session. The CLI uses
+a matching packet from `--packets` when available and otherwise infers one from
+card history. For missing proof or the first open evidence request, it makes one
+bounded check. PR reads use `gh-axi`. For linked Jira cards absent from the
+export and sibling `cards/` cache, configure a trusted MCP executable with
+`--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL`.
+
+To ask for more proof, include an open request in the card's packet and rerun
+queue mode. Check the logged verdict's `evidence_request_resolution` for new
+evidence IDs or a blocker. The review stays open. Refresh the export to include
+later comments that can cancel a recommendation.
+
+For blind replay, supply historical records and identify the teaching cases.
+The example excludes those cards and their direct neighbors from scoring and
+scores decisions on or after the cutoff using reconstructed evidence without
+live PR or Jira reads.
+
+```sh
+npx tsx src/server/inspector/reviewer/cli.ts --mode replay --cards "$REVIEW_DIR/history" \
+  --teaching-keys DEMO-1,DEMO-2 --date-cutoff 2026-01-01 --out "$REVIEW_DIR/replay.md"
+```
+
+Both modes print Markdown to stdout. Keep that output private along with the
+Markdown and companion JSON written by `--out`. Use `--resume` with a separate
+`--log` for each mode and snapshot to reuse completed work.
+
 ## Field guide
 
 | Piece | Schema / Export | Key fields |

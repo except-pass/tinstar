@@ -1,0 +1,426 @@
+import { z } from 'zod'
+import {
+  evidenceItemSchema,
+  evidenceRequestSchema,
+  planCriterionSchema,
+  reviewFindingSchema,
+  reviewPacketSchema,
+  reviewRecommendationSchema,
+  type EvidenceItem,
+  type EvidenceRequest,
+  type PlanCriterion,
+  type ReviewFinding,
+  type ReviewPacket,
+  type ReviewRecommendation,
+} from '../../../shared/reviewPacket'
+
+export const INSPECTOR_VERDICT_SCHEMA = 'tinstar.inspector-verdict.v1' as const
+export const INSPECTOR_PLAYBOOK_SCHEMA = 'tinstar.inspector-playbook.v1' as const
+
+export interface RawWorkComment {
+  id: string
+  body?: string
+  created_at: string
+  updated_at?: string
+  author_id?: string
+}
+
+export interface RawStatusChange {
+  id?: string
+  created_at: string
+  author_id?: string
+  field: string
+  from: string | null
+  to: string | null
+}
+
+export interface RawWorkCardRecord {
+  outcome?: string
+  card: {
+    id: string
+    issue_id?: string
+    key?: string
+    name?: string
+    status?: string
+    owner?: string | null
+    area?: string | null
+    labels?: string[]
+    url?: string
+    description?: string | null
+    last_edited_time?: string
+    flagged?: boolean
+    waiting_for?: string | null
+    source?: {
+      provider?: string
+      displayKey?: string
+      synthetic?: boolean
+    }
+    properties?: Record<string, { value?: unknown } | undefined>
+    [key: string]: unknown
+  }
+  comments?: RawWorkComment[]
+  more_comments?: boolean
+  changelog?: RawStatusChange[]
+  implementation_contract?: {
+    outcome?: string
+    chunks?: Array<{ index?: number; text: string }>
+    verification_plan?: unknown
+    manifest?: { version?: string; hash?: string; revision_id?: string }
+  }
+  pull_requests?: Array<{ url: string; status?: string; head?: string }>
+  warnings?: string[]
+  message?: string
+}
+
+export type EpisodeOwnerAction =
+  | 'Accept Review'
+  | 'Accept Final'
+  | 'Reject Review'
+  | 'Routing Move'
+  | 'Unknown'
+
+export type OwnerProvenanceSource =
+  | 'owner-chatgpt'
+  | 'owner-decision'
+  | 'owner-comment'
+  | 'firstmate-relay'
+  | 'unknown'
+
+export type EpisodeInterpretation =
+  | 'pass'
+  | 'bounded_pass'
+  | 'split_scope'
+  | 'waiver'
+  | 'exception'
+  | 'substitute'
+  | 'administrative'
+  | 'scope_failure'
+  | 'missing_proof'
+  | 'failed_step'
+  | 'routing_exclusion'
+  | 'unknown'
+
+export interface EpisodeAsOfInput {
+  cardKey: string
+  cardTitle: string
+  productScope: string
+  labels: string[]
+  description: string
+  contractText: string | null
+  verificationPlan: PlanCriterion[]
+  priorComments: RawWorkComment[]
+  linkedUrls: string[]
+  buildRevision: string | null
+  submittedAt: string | null
+  submittedBy: string | null
+  submissionReason: string | null
+  submissionEvidence: string | null
+  asOfTime: string
+}
+
+export interface EpisodeGroundTruth {
+  action: EpisodeOwnerAction
+  ownerSource: OwnerProvenanceSource
+  commentId: string | null
+  decidedAt: string | null
+  reason: string | null
+  interpretation: EpisodeInterpretation
+}
+
+export interface EpisodeScopeMarkers {
+  splitScope: boolean
+  waived: boolean
+  superseded: boolean
+  hasException: boolean
+  hasTimeoutOrFailedStep: boolean
+  hasProductionHold: boolean
+}
+
+export interface ReviewEpisode {
+  episodeId: string
+  cardId: string
+  cardKey: string
+  cardTitle: string
+  sourceUrl: string | null
+  productScope: string
+  relatedKeys: string[]
+  episodeDate: string
+  reconstructable: boolean
+  unreconstructableReason: string | null
+  excluded: boolean
+  exclusionReason: string | null
+  isTeachingCase: boolean
+  asOfInput: EpisodeAsOfInput
+  groundTruth: EpisodeGroundTruth | null
+  postDecisionComments: RawWorkComment[]
+  markers: EpisodeScopeMarkers
+}
+
+export const playbookRuleTypeSchema = z.enum([
+  'rule',
+  'exception_candidate',
+  'waiver_notice',
+])
+export type PlaybookRuleType = z.infer<typeof playbookRuleTypeSchema>
+
+export const playbookStatusSchema = z.enum(['active', 'candidate', 'retired'])
+export type PlaybookStatus = z.infer<typeof playbookStatusSchema>
+
+export const playbookEntrySchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  version: z.number().int().min(1),
+  ruleType: playbookRuleTypeSchema,
+  status: playbookStatusSchema,
+  productScope: z.string().trim().min(1).max(128),
+  effectiveFrom: z.string().datetime({ offset: true }),
+  retiredAt: z.string().datetime({ offset: true }).nullable(),
+  retirementReason: z.string().trim().min(1).max(500).nullable(),
+  summary: z.string().trim().min(1).max(500),
+  guidance: z.string().trim().min(1).max(4000),
+  sourceLinks: z.array(z.string().trim().min(1).max(2048)).min(1),
+  precedence: z.number().int().min(0).max(1000),
+  conflictsWith: z.array(z.string().trim().min(1).max(128)).default([]),
+  ownerConfirmed: z.boolean(),
+  ownerConfirmationRef: z.string().trim().min(1).max(500).nullable(),
+  grantFutureAuthority: z.boolean(),
+  keywords: z.array(z.string().trim().min(1).max(64)).default([]),
+})
+export type PlaybookEntry = z.infer<typeof playbookEntrySchema>
+
+export const playbookStoreSchema = z.object({
+  schema: z.literal(INSPECTOR_PLAYBOOK_SCHEMA),
+  version: z.number().int().min(1),
+  updatedAt: z.string().datetime({ offset: true }),
+  entries: z.array(playbookEntrySchema),
+})
+export type PlaybookStore = z.infer<typeof playbookStoreSchema>
+
+export const falsifyingCheckResultSchema = z.enum([
+  'confirmed_true',
+  'falsified',
+  'missing_proof',
+  'inaccessible',
+  'browser_unavailable',
+  'blocked',
+  'stale',
+  'waived',
+  'owner_reserved',
+])
+export type FalsifyingCheckResult = z.infer<typeof falsifyingCheckResultSchema>
+
+export const falsifyingCheckSchema = z.object({
+  criterion_id: z.string().trim().min(1).max(128),
+  hypothesis: z.string().trim().min(1).max(2000),
+  check_attempted: z.string().trim().min(1).max(2000),
+  result: falsifyingCheckResultSchema,
+  evidence_ids: z.array(z.string().trim().min(1).max(128)).default([]),
+  note: z.string().max(2000).default(''),
+})
+export type FalsifyingCheck = z.infer<typeof falsifyingCheckSchema>
+
+export const conflictingCommentSchema = z.object({
+  comment_id: z.string().trim().min(1).max(128),
+  created_at: z.string().trim().min(1).max(64),
+  summary: z.string().trim().min(1).max(1000),
+  cancels_recommendation: z.boolean(),
+})
+export type ConflictingCommentFinding = z.infer<typeof conflictingCommentSchema>
+
+export const unavailableSourceSchema = z.object({
+  source: z.string().trim().min(1).max(256),
+  reason: z.string().trim().min(1).max(1000),
+  blocked_action: z.string().trim().min(1).max(500),
+})
+export type UnavailableSourceNotice = z.infer<typeof unavailableSourceSchema>
+
+export const proofLinkSchema = z.object({
+  label: z.string().trim().min(1).max(256),
+  url: z.string().trim().min(1).max(2048),
+  kind: z.string().trim().min(1).max(64),
+})
+export type ProofLink = z.infer<typeof proofLinkSchema>
+
+export const proposedVerbSchema = z.enum([
+  'Accept Review',
+  'Accept Final',
+  'Reject Review',
+  'Hold / Needs Owner',
+  'Gather Evidence',
+  'Exclude (Routing)',
+  'Not Reviewed',
+])
+export type ProposedVerb = z.infer<typeof proposedVerbSchema>
+
+export const exceptionRecordSchema = z.object({
+  needed: z.boolean(),
+  key_question: z.string().trim().min(1).max(1000).nullable(),
+  relevant_evidence: z.array(z.string().trim().min(1).max(500)).default([]),
+  proposed_next_action: z.string().trim().min(1).max(1000).nullable(),
+})
+export type ExceptionRecord = z.infer<typeof exceptionRecordSchema>
+
+export const inspectorVerdictSchema = z.object({
+  schema: z.literal(INSPECTOR_VERDICT_SCHEMA),
+  card_key: z.string().trim().min(1).max(128),
+  review_cycle_id: z.string().trim().min(1).max(128),
+  recommendation: reviewRecommendationSchema,
+  proposed_verb: proposedVerbSchema,
+  proposed_next_status: z.string().trim().min(1).max(128),
+  short_reason: z.string().trim().min(1).max(1000),
+  exact_consequence: z.string().trim().min(1).max(1000),
+  proof_links: z.array(proofLinkSchema),
+  falsifying_tests: z.array(falsifyingCheckSchema),
+  findings: z.array(reviewFindingSchema),
+  omitted_criteria_caught: z.array(z.string().trim().min(1).max(500)).default([]),
+  conflicting_comments: z.array(conflictingCommentSchema).default([]),
+  unavailable_sources: z.array(unavailableSourceSchema).default([]),
+  effort_saved_estimate: z.string().trim().min(1).max(256),
+  doubt: z.boolean().default(false),
+  open_question: z.string().trim().min(1).max(1000).nullable().default(null),
+  exception_record: exceptionRecordSchema,
+  evidence_request_resolution: z.object({
+    request_id: z.string().trim().min(1).max(128),
+    state: z.enum(['answered', 'blocked']),
+    evidence_ids: z.array(z.string().trim().min(1).max(128)),
+    blocker: z.string().trim().min(1).max(1000).nullable(),
+  }).nullable().default(null),
+  model_draft: z.record(z.unknown()).optional(),
+  playbook_refs_used: z.array(z.string().trim().min(1).max(128)).default([]),
+  prompt_injection_detected: z.boolean().default(false),
+  logged_at: z.string().datetime({ offset: true }),
+  model: z.string().trim().min(1).max(128),
+  sandbox: z.literal('read-only'),
+})
+export type InspectorVerdict = z.infer<typeof inspectorVerdictSchema>
+
+export interface ReviewerPacketContext {
+  packet: ReviewPacket
+  flagged?: boolean
+  submittedAt?: string | null
+  recentComments?: RawWorkComment[]
+  playbookLessons?: PlaybookEntry[]
+  relatedExamples?: Array<{
+    card_key: string
+    product_scope: string
+    action: EpisodeOwnerAction
+    interpretation: EpisodeInterpretation
+    summary: string
+  }>
+  sourceAvailability?: {
+    browserAllowedToday: boolean
+    externalCheckerAvailable: boolean
+    labQueueAvailable: boolean
+  }
+}
+
+export interface BlindReplayCaseResult {
+  episodeId: string
+  cardKey: string
+  productScope: string
+  episodeDate: string
+  splitBucket: 'teaching' | 'held_out'
+  isTeachingCase?: boolean
+  reconstructable: boolean
+  unreconstructableReason: string | null
+  groundTruthAction: EpisodeOwnerAction | null
+  groundTruthInterpretation: EpisodeInterpretation | null
+  predictedAction: ReviewRecommendation['action'] | null
+  predictedVerb: ProposedVerb | null
+  outcomeCategory:
+    | 'correct_accept'
+    | 'correct_return'
+    | 'wrong_accept'
+    | 'unnecessary_return'
+    | 'abstention'
+    | 'not_reviewed'
+    | 'missed_critical_defect'
+    | 'unreconstructable'
+    | 'excluded_teaching'
+  defectCategory: string | null
+  notes: string
+}
+
+export interface BlindReplayMetrics {
+  totalEpisodes: number
+  teachingExcludedCount: number
+  heldOutEvaluatedCount: number
+  unreconstructableCount: number
+  correctAccepts: number
+  correctReturns: number
+  wrongAccepts: number
+  unnecessaryReturns: number
+  abstentions: number
+  notReviewedCount: number
+  missedCriticalDefects: number
+  missedCriticalByCategory: Record<string, number>
+  accuracySupported: boolean
+  accuracyStatement: string
+}
+
+export interface BlindReplayReport {
+  generatedAt: string
+  splitPolicy: {
+    byRelatedWork: true
+    byDateCutoff: string | null
+    teachingKeysExcludedFromHeldOut: string[]
+  }
+  metrics: BlindReplayMetrics
+  unreconstructableCases: Array<{ cardKey: string; episodeId: string; reason: string }>
+  cases: BlindReplayCaseResult[]
+}
+
+export interface QueueAuditCardLine {
+  card_key: string
+  card_title: string
+  source_url: string
+  read_status: 'found' | 'inaccessible' | 'incomplete' | 'stale' | 'failed'
+  proposed_verb: ProposedVerb | 'Unavailable'
+  proposed_next_status: string | null
+  batch_eligible: boolean
+  short_reason: string
+  exact_consequence: string
+  proof_links: ProofLink[]
+  effort_saved_estimate: string
+  awaiting_short: boolean
+  exception_question: string | null
+  proposed_next_action: string | null
+  conflicting_comments: ConflictingCommentFinding[]
+  unavailable_sources: UnavailableSourceNotice[]
+}
+
+export interface QueueAuditReport {
+  snapshot_id: string
+  taken_at: string
+  total_cards_accounted: number
+  counts: {
+    accept_final: number
+    accept_review: number
+    batch_eligible: number
+    exceptions_awaiting_short: number
+    return_to_worker: number
+    gathering: number
+    needs_owner: number
+    routing_excluded: number
+    read_failed_or_unavailable: number
+    not_reviewed: number
+    cancelled_by_conflicting_comment: number
+    quota_not_reviewed: number
+  }
+  unavailable_sources: UnavailableSourceNotice[]
+  cards: QueueAuditCardLine[]
+}
+
+export {
+  evidenceItemSchema,
+  evidenceRequestSchema,
+  planCriterionSchema,
+  reviewFindingSchema,
+  reviewPacketSchema,
+  reviewRecommendationSchema,
+  type EvidenceItem,
+  type EvidenceRequest,
+  type PlanCriterion,
+  type ReviewFinding,
+  type ReviewPacket,
+  type ReviewRecommendation,
+}

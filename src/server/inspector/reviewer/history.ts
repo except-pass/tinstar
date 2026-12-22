@@ -1,0 +1,597 @@
+import type {
+  ConflictingCommentFinding,
+  EpisodeInterpretation,
+  EpisodeOwnerAction,
+  EpisodeScopeMarkers,
+  OwnerProvenanceSource,
+  PlanCriterion,
+  RawStatusChange,
+  RawWorkCardRecord,
+  RawWorkComment,
+  ReviewEpisode,
+} from './types'
+
+const OWNER_RECEIPT_RE = /^(Accept Review|Accept Final|Reject Review)\s+via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
+const SUBMIT_REVIEW_RE = /^Submit for Review\s+via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
+const ANSWER_DECISION_RE = /^Answer Decision\s*(?:\([^)]+\))?\s*via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
+const URL_RE = /https?:\/\/[^\s)>"']+/g
+
+const CONFLICT_PATTERNS: Array<{ re: RegExp; label: string }> = [
+  { re: /\bblocker\b/i, label: 'blocker' },
+  { re: /\bprod(?:uction)?\s+hold\b|\bdo\s+not\s+(?:release|deploy|merge|ship)\b/i, label: 'production hold' },
+  { re: /\bfailed\s+in\s+prod|\bregression\b|\breverted?\b/i, label: 'regression or failure' },
+  { re: /\bcorrection\s+to\b|\bnot\s+merged\b|\bcancelled\b/i, label: 'later correction' },
+  { re: /\bnot\s+verified\b|\bfailed\s+site\s+lookup\b|\bwould\s+remove\s+every\b/i, label: 'critical defect or missing check' },
+]
+
+function fieldLines(body: string | undefined): { reason: string | null; evidence: string | null } {
+  if (!body) return { reason: null, evidence: null }
+  const reasonMatch = body.match(/^Reason:\s*(.+)$/m)
+  const evidenceMatch = body.match(/^Evidence:\s*(.+)$/m)
+  return {
+    reason: reasonMatch?.[1]?.trim() ?? null,
+    evidence: evidenceMatch?.[1]?.trim() ?? null,
+  }
+}
+
+export function extractUrls(texts: Array<string | null | undefined>): string[] {
+  const seen = new Set<string>()
+  for (const text of texts) {
+    if (!text) continue
+    for (const match of text.match(URL_RE) ?? []) {
+      const cleaned = match.replace(/[.,;:!?]+$/, '')
+      if (cleaned) seen.add(cleaned)
+    }
+  }
+  return [...seen]
+}
+
+export function cardProjects(keys: Iterable<string>): Set<string> {
+  const projects = new Set<string>()
+  for (const key of keys) {
+    const prefix = /^([A-Z][A-Z0-9_]*)-[1-9]\d*$/.exec(key)?.[1]
+    if (prefix) projects.add(prefix)
+  }
+  return projects
+}
+
+export function extractRelatedKeys(
+  cardKey: string,
+  texts: Array<string | null | undefined>,
+  allowedProjects?: ReadonlySet<string>,
+): string[] {
+  const projects = cardProjects([cardKey])
+  const keys = new Set<string>()
+  for (const text of texts) {
+    if (!text) continue
+    for (const [key, prefix] of text.matchAll(/\b([A-Z][A-Z0-9_]*)-[1-9]\d*\b/g)) {
+      if (key !== cardKey && (projects.has(prefix!) || allowedProjects?.has(prefix!))) keys.add(key)
+    }
+  }
+  return [...keys].sort()
+}
+
+export function inferCardKey(record: RawWorkCardRecord): string {
+  const { card } = record
+  if (typeof card.key === 'string' && card.key.trim()) return card.key.trim()
+  if (typeof card.source?.displayKey === 'string' && card.source.displayKey.trim()) {
+    return card.source.displayKey.trim()
+  }
+  if (typeof card.url === 'string') {
+    const match = card.url.match(/\/browse\/([A-Z][A-Z0-9_]*-[1-9]\d*)/)
+    if (match?.[1]) return match[1]
+  }
+  return card.id
+}
+
+export function inferProductScope(record: RawWorkCardRecord): string {
+  const labels = Array.isArray(record.card.labels) ? record.card.labels : []
+  if (labels[0]) return labels[0]
+  const area = typeof record.card.area === 'string' ? record.card.area.trim().toLowerCase() : ''
+  if (area) return area
+  return 'general'
+}
+
+export function isSyntheticOrFixture(record: RawWorkCardRecord): { excluded: boolean; reason: string | null } {
+  if (record.card.source?.synthetic === true) {
+    return { excluded: true, reason: 'Synthetic board item excluded from historical review training' }
+  }
+  const labels = (record.card.labels ?? []).map(l => l.toLowerCase())
+  if (labels.some(l => l === 'fixture' || l === 'test-fixture' || l === 'synthetic')) {
+    return { excluded: true, reason: 'Fixture label excluded from historical review training' }
+  }
+  return { excluded: false, reason: null }
+}
+
+export function classifyOwnerSource(actor: string, body: string): OwnerProvenanceSource {
+  const clean = actor.trim().toLowerCase()
+  if (clean === 'owner-chatgpt') {
+    // Automated workers/relays can also post under `(owner-chatgpt)`; treat as
+    // explicit owner provenance only when the receipt or `Owner words:` confirms owner authorship.
+    if (/^(Accept Review|Accept Final|Reject Review)\s+via Tin Star\s*\(owner-chatgpt\)/i.test(body)) {
+      return 'owner-chatgpt'
+    }
+    if (/^Owner words:\s*\S+/m.test(body)) {
+      return 'owner-chatgpt'
+    }
+    return 'unknown'
+  }
+  if (clean === 'owner' || clean.startsWith('owner:')) {
+    return 'owner-chatgpt'
+  }
+  if (/^Owner\b/i.test(body)) return 'owner-comment'
+  if (clean.startsWith('firstmate')) return 'firstmate-relay'
+  return 'unknown'
+}
+
+export function isRoutingOnlyMove(action: string, actor: string, reason: string | null): boolean {
+  if (!reason) return false
+  if (/^Routing only:/i.test(reason)) return true
+  if (action === 'Reject Review' && actor.toLowerCase().startsWith('firstmate') && /\bmoving through queued\b/i.test(reason)) {
+    return true
+  }
+  return false
+}
+
+export function classifyInterpretation(
+  action: EpisodeOwnerAction,
+  reason: string | null,
+  contextText: string,
+): EpisodeInterpretation {
+  const reasonText = (reason ?? '').toLowerCase()
+  const combined = `${reason ?? ''}\n${contextText}`.toLowerCase()
+  if (action === 'Routing Move') return 'routing_exclusion'
+  if (action === 'Reject Review') {
+    if (/\bevery\b|\bfull scope\b|\bscope\b|\bbinding instruction\b|\bomitted\b/i.test(reasonText)) return 'scope_failure'
+    if (/\btimed?[ -]?out\b|\bretry\b|\bfailed step\b|\bnot verified\b/i.test(reasonText)) return 'failed_step'
+    if (/\bmissing\b|\bno proof\b|\bincomplete\b|\bunverified\b|\bsend-back\b|\boutstanding verification\b/i.test(reasonText)) return 'missing_proof'
+    if (/\btimed?[ -]?out\b|\bfailed step\b/i.test(combined)) return 'failed_step'
+    return 'missing_proof'
+  }
+  if (action === 'Accept Review' || action === 'Accept Final') {
+    if (/\bwaiv(?:e|ed|er)\b/i.test(reasonText) || /\bwaiv(?:e|ed|er)\b/i.test(combined)) return 'waiver'
+    if (/\bsplit\b|\btracked separately\b|\bseparate(?:ly)?\b|\bfollow-?up\b|\bfollow-on\b|\bremains with\b/i.test(reasonText)) return 'split_scope'
+    if (/\bbounded\b/i.test(reasonText)) return 'bounded_pass'
+    if (/\bsubstitute\b|\bemulat(?:ed|ion)\b|\bequivalent\b/i.test(reasonText)) return 'substitute'
+    if (/\badministrative\b|\bcloseout\b/i.test(reasonText)) return 'administrative'
+    if (/\bno live\b|\bexception\b|\bwithout\b/i.test(reasonText)) return 'exception'
+    if (/\bexplicitly accepted\b/i.test(reasonText)) return 'pass'
+    if (/\bsplit\b|\btracked separately\b|\bfollow-on\b/i.test(combined)) return 'split_scope'
+    return 'pass'
+  }
+  return 'unknown'
+}
+
+export function detectScopeMarkers(comments: RawWorkComment[], description: string | null | undefined, flagged = false): EpisodeScopeMarkers {
+  const corpus = [description ?? '', ...comments.map(c => c.body ?? '')].join('\n').toLowerCase()
+  return {
+    splitScope: /\bsplit\b|\btracked separately\b|\bseparate(?:ly)? in\b|\bfollow-on\b/.test(corpus),
+    waived: /\bwaiv(?:e|ed|er)\b/.test(corpus),
+    superseded: /\bsuperseded\b|\breplaced by\b/.test(corpus),
+    hasException: /\bexception\b|\bno live\b|\bowner accepts existing evidence\b/.test(corpus),
+    hasTimeoutOrFailedStep: /\btimed[- ]out\b|\btimeout\b|\bfailed step\b/.test(corpus),
+    hasProductionHold: flagged || /\bprod(?:uction)?\s+hold\b|\bblocker for\b|\bdo not release\b/.test(corpus),
+  }
+}
+
+/**
+ * Scan comments strictly newer than `proofTimestampMs` for later blockers, holds,
+ * regressions, or corrections that conflict with earlier DEV/CI proof.
+ */
+export function detectConflictingComments(
+  comments: RawWorkComment[],
+  proofTimestampIso: string | null,
+  flagged = false,
+): ConflictingCommentFinding[] {
+  const proofMs = proofTimestampIso ? Date.parse(proofTimestampIso) : -Infinity
+  const findings: ConflictingCommentFinding[] = []
+
+  const sorted = [...comments].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+  for (const comment of sorted) {
+    const body = (comment.body ?? '').trim()
+    if (!body) continue
+    const createdMs = Date.parse(comment.created_at)
+    if (Number.isFinite(proofMs) && Number.isFinite(createdMs) && createdMs <= proofMs) {
+      continue
+    }
+    // Ignore ordinary owner acceptance receipts or plain status relays without conflict words.
+    if (/^(Accept Review|Accept Final)\s+via Tin Star/i.test(body)) continue
+    if (/^Submit for Review\s+via Tin Star/i.test(body)) continue
+
+    const matched = CONFLICT_PATTERNS.find(pattern => pattern.re.test(body))
+    if (!matched) continue
+
+    const firstLine = body.split('\n')[0]?.trim() ?? matched.label
+    findings.push({
+      comment_id: comment.id,
+      created_at: comment.created_at,
+      summary: `${matched.label}: ${firstLine.slice(0, 220)}`,
+      cancels_recommendation: true,
+    })
+  }
+
+  if (flagged && findings.length === 0) {
+    findings.push({
+      comment_id: 'card-flag',
+      created_at: new Date().toISOString(),
+      summary: 'Card carries an active Jira Flag / hold',
+      cancels_recommendation: true,
+    })
+  }
+
+  return findings
+}
+
+function parsePlanCriteriaFromContract(record: RawWorkCardRecord): PlanCriterion[] {
+  const plan = record.implementation_contract?.verification_plan
+  if (!plan || typeof plan !== 'object') return []
+  const criteria = (plan as { criteria?: unknown }).criteria
+  if (!Array.isArray(criteria)) return []
+  return criteria
+    .filter((item): item is PlanCriterion => !!item && typeof item === 'object' && typeof (item as PlanCriterion).criterion_id === 'string')
+}
+
+export function normalizeCommentsChronological(comments: RawWorkComment[] | undefined): RawWorkComment[] {
+  if (!Array.isArray(comments)) return []
+  return [...comments].sort((a, b) => {
+    const ta = Date.parse(a.created_at)
+    const tb = Date.parse(b.created_at)
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb
+    return Number(a.id) - Number(b.id)
+  })
+}
+
+function previousReviewExitTime(changelog: RawStatusChange[] | undefined, beforeMs: number): number {
+  if (!Array.isArray(changelog)) return -Infinity
+  let entryMs = -Infinity
+  for (const change of changelog) {
+    if (change.field !== 'status' || change.to !== 'Ready for Review' || change.from === change.to) continue
+    const ts = Date.parse(change.created_at)
+    if (ts < beforeMs) entryMs = Math.max(entryMs, ts)
+  }
+  let exitMs = -Infinity
+  for (const change of changelog) {
+    if (change.field !== 'status') continue
+    if (change.from === 'Ready for Review' && change.to !== 'Ready for Review') {
+      const ts = Date.parse(change.created_at)
+      if (Number.isFinite(ts) && ts < entryMs) exitMs = Math.max(exitMs, ts)
+    }
+  }
+  return exitMs
+}
+
+export interface ReconstructOptions {
+  teachingKeys?: ReadonlySet<string>
+  allowedProjects?: ReadonlySet<string>
+  includeOpenEpisode?: boolean
+  /**
+   * Also reconstruct review-equivalent episodes from explicit owner decision
+   * answers (`Answer Decision ... via Tin Star (owner-chatgpt)`) when their
+   * owner words clearly accept, waive, hold, or reject a deliverable. Preserves
+   * `ownerSource: 'owner-decision'` separately from review receipts.
+   */
+  includeExplicitOwnerDecisions?: boolean
+}
+
+/**
+ * Reconstruct review episodes from read-only Jira card history using strictly
+ * as-of inputs prior to each owner decision (zero hindsight leakage).
+ */
+export function reconstructReviewEpisodes(
+  record: RawWorkCardRecord,
+  options: ReconstructOptions = {},
+): ReviewEpisode[] {
+  const cardKey = inferCardKey(record)
+  const cardTitle = record.card.name?.trim() || cardKey
+  const sourceUrl = record.card.url || null
+  const productScope = inferProductScope(record)
+  const allowedProjects = options.allowedProjects ?? cardProjects(options.teachingKeys ?? [])
+  const isTeachingCase = options.teachingKeys?.has(cardKey) ?? false
+  const syntheticCheck = isSyntheticOrFixture(record)
+  const comments = normalizeCommentsChronological(record.comments)
+  const contractText = record.implementation_contract?.chunks?.map(c => c.text).join('') ?? null
+  const verificationPlan = parsePlanCriteriaFromContract(record)
+  const labels = Array.isArray(record.card.labels) ? record.card.labels : []
+
+  if (syntheticCheck.excluded) {
+    return [{
+      episodeId: `${cardKey}:excluded-fixture`,
+      cardId: record.card.id,
+      cardKey,
+      cardTitle,
+      sourceUrl,
+      productScope,
+      relatedKeys: [],
+      episodeDate: (record.card.last_edited_time ?? new Date(0).toISOString()).slice(0, 10),
+      reconstructable: false,
+      unreconstructableReason: syntheticCheck.reason,
+      excluded: true,
+      exclusionReason: syntheticCheck.reason,
+      isTeachingCase,
+      asOfInput: {
+        cardKey,
+        cardTitle,
+        productScope,
+        labels,
+        description: record.card.description ?? '',
+        contractText,
+        verificationPlan,
+        priorComments: [],
+        linkedUrls: [],
+        buildRevision: null,
+        submittedAt: null,
+        submittedBy: null,
+        submissionReason: null,
+        submissionEvidence: null,
+        asOfTime: record.card.last_edited_time ?? new Date(0).toISOString(),
+      },
+      groundTruth: null,
+      postDecisionComments: [],
+      markers: detectScopeMarkers(comments, record.card.description, record.card.flagged),
+    }]
+  }
+
+  const episodes: ReviewEpisode[] = []
+  const decisionEvents: Array<{
+    comment: RawWorkComment
+    action: EpisodeOwnerAction
+    actor: string
+    ownerSource: OwnerProvenanceSource
+    reason: string | null
+    evidence: string | null
+  }> = []
+
+  for (const comment of comments) {
+    const body = comment.body ?? ''
+    const match = body.match(OWNER_RECEIPT_RE)
+    if (!match) continue
+    const rawAction = match[1] as 'Accept Review' | 'Accept Final' | 'Reject Review'
+    const actor = match[2]!.trim()
+    const fields = fieldLines(match[3])
+    const ownerSource = classifyOwnerSource(actor, body)
+    const routingMove = isRoutingOnlyMove(rawAction, actor, fields.reason)
+    const action: EpisodeOwnerAction = routingMove ? 'Routing Move' : rawAction
+    decisionEvents.push({
+      comment,
+      action,
+      actor,
+      ownerSource,
+      reason: fields.reason,
+      evidence: fields.evidence,
+    })
+  }
+
+  if (options.includeExplicitOwnerDecisions && decisionEvents.length === 0) {
+    for (const comment of comments) {
+      const body = comment.body ?? ''
+      const match = body.match(ANSWER_DECISION_RE)
+      if (!match) continue
+      const actor = match[1]!.trim()
+      if (classifyOwnerSource(actor, body) !== 'owner-chatgpt') continue
+      const ownerWords = body.match(/^Owner words:\s*(.+)$/m)?.[1]?.trim() ?? ''
+      if (!ownerWords) continue
+      if (/\b(?:accept(?:s)?\s+(?:the\s+)?(?:fix|existing|dev|monthly|current)|close\s+(?:the\s+card|[a-z]+-\d+)|owner approves\s+[a-z]\.\s+accept)/i.test(ownerWords)) {
+        decisionEvents.push({
+          comment,
+          action: /\bclose\b/i.test(ownerWords) ? 'Accept Final' : 'Accept Review',
+          actor,
+          ownerSource: 'owner-decision',
+          reason: ownerWords,
+          evidence: null,
+        })
+      } else if (/\b(?:does not authorize|hold\b|reject|rerun before|return\b)/i.test(ownerWords)) {
+        decisionEvents.push({
+          comment,
+          action: 'Reject Review',
+          actor,
+          ownerSource: 'owner-decision',
+          reason: ownerWords,
+          evidence: null,
+        })
+      }
+    }
+  }
+
+  for (const [index, event] of decisionEvents.entries()) {
+    const decisionMs = Date.parse(event.comment.created_at)
+    const prevDecisionMs = index > 0 ? Date.parse(decisionEvents[index - 1]!.comment.created_at) : -Infinity
+    const changelogExitMs = previousReviewExitTime(record.changelog, decisionMs)
+    const windowStartMs = Math.max(prevDecisionMs, changelogExitMs)
+
+    const priorComments = comments.filter(c => {
+      const ts = Date.parse(c.created_at)
+      return Number.isFinite(ts) && ts < decisionMs && ts > windowStartMs
+    })
+    const postDecisionComments = comments.filter(c => {
+      const ts = Date.parse(c.created_at)
+      return !Number.isFinite(ts) || ts >= decisionMs
+    })
+
+    const submission = [...priorComments]
+      .reverse()
+      .map(c => ({ comment: c, match: (c.body ?? '').match(SUBMIT_REVIEW_RE) }))
+      .find(item => item.match)
+    const subFields = submission ? fieldLines(submission.match?.[2]) : { reason: null, evidence: null }
+
+    const exclusionReason = event.action === 'Routing Move'
+      ? `Routing move excluded from review decisions (${event.comment.id})`
+      : event.ownerSource !== 'owner-chatgpt' && event.ownerSource !== 'owner-decision' && event.ownerSource !== 'owner-comment'
+        ? `Non-owner action (${event.actor}) excluded from owner-receipt ground truth`
+        : null
+
+    const excluded = exclusionReason !== null
+    let reconstructable = !excluded
+    let unreconstructableReason: string | null = exclusionReason
+    if (reconstructable && record.more_comments && priorComments.length === 0) {
+      reconstructable = false
+      unreconstructableReason = 'Paginated comment window truncated prior submission/evidence context'
+    } else if (reconstructable && priorComments.length === 0 && !record.card.description && !contractText) {
+      reconstructable = false
+      unreconstructableReason = 'No pre-decision submission, contract, or description available as of decision time'
+    }
+
+    const asOfTexts = [record.card.description, contractText, ...priorComments.map(c => c.body)]
+    const markers = detectScopeMarkers(priorComments, record.card.description, false)
+
+    episodes.push({
+      episodeId: `${cardKey}:${event.comment.id}`,
+      cardId: record.card.id,
+      cardKey,
+      cardTitle,
+      sourceUrl,
+      productScope,
+      relatedKeys: extractRelatedKeys(cardKey, asOfTexts, allowedProjects),
+      episodeDate: event.comment.created_at.slice(0, 10),
+      reconstructable,
+      unreconstructableReason,
+      excluded,
+      exclusionReason,
+      isTeachingCase,
+      asOfInput: {
+        cardKey,
+        cardTitle,
+        productScope,
+        labels,
+        description: record.card.description ?? '',
+        contractText,
+        verificationPlan,
+        priorComments,
+        linkedUrls: extractUrls(asOfTexts),
+        buildRevision: record.implementation_contract?.manifest?.revision_id ?? null,
+        submittedAt: submission?.comment.created_at ?? null,
+        submittedBy: submission?.match?.[1]?.trim() ?? null,
+        submissionReason: subFields.reason,
+        submissionEvidence: subFields.evidence,
+        asOfTime: event.comment.created_at,
+      },
+      groundTruth: {
+        action: event.action,
+        ownerSource: event.ownerSource,
+        commentId: event.comment.id,
+        decidedAt: event.comment.created_at,
+        reason: event.reason,
+        interpretation: classifyInterpretation(
+          event.action,
+          event.reason,
+          priorComments.map(c => c.body ?? '').join('\n'),
+        ),
+      },
+      postDecisionComments,
+      markers,
+    })
+  }
+
+  // Inventory current open review cycle whenever requested (even if prior closed cycles exist).
+  if (options.includeOpenEpisode) {
+    const lastDecisionMs = decisionEvents.at(-1) ? Date.parse(decisionEvents.at(-1)!.comment.created_at) : -Infinity
+    const windowStart = Math.max(lastDecisionMs, previousReviewExitTime(record.changelog, Infinity))
+    const windowComments = comments.filter(c => Date.parse(c.created_at) > windowStart)
+    if (episodes.length === 0 || windowComments.length > 0 || record.card.status === 'Ready for Review') {
+      const submission = [...windowComments]
+        .reverse()
+        .map(c => ({ comment: c, match: (c.body ?? '').match(SUBMIT_REVIEW_RE) }))
+        .find(item => item.match)
+      const subFields = submission ? fieldLines(submission.match?.[2]) : { reason: null, evidence: null }
+      const asOfTexts = [record.card.description, contractText, ...windowComments.map(c => c.body)]
+
+      episodes.push({
+        episodeId: `${cardKey}:open`,
+        cardId: record.card.id,
+        cardKey,
+        cardTitle,
+        sourceUrl,
+        productScope,
+        relatedKeys: extractRelatedKeys(cardKey, asOfTexts, allowedProjects),
+        episodeDate: (submission?.comment.created_at ?? record.card.last_edited_time ?? new Date().toISOString()).slice(0, 10),
+        reconstructable: !(record.more_comments && windowComments.length === 0),
+        unreconstructableReason: record.more_comments && windowComments.length === 0
+          ? 'Comment window truncated before current review cycle'
+          : null,
+        excluded: false,
+        exclusionReason: null,
+        isTeachingCase,
+        asOfInput: {
+          cardKey,
+          cardTitle,
+          productScope,
+          labels,
+          description: record.card.description ?? '',
+          contractText,
+          verificationPlan,
+          priorComments: windowComments,
+          linkedUrls: extractUrls(asOfTexts),
+          buildRevision: record.implementation_contract?.manifest?.revision_id ?? null,
+          submittedAt: submission?.comment.created_at ?? null,
+          submittedBy: submission?.match?.[1]?.trim() ?? null,
+          submissionReason: subFields.reason,
+          submissionEvidence: subFields.evidence,
+          asOfTime: record.card.last_edited_time ?? new Date().toISOString(),
+        },
+        groundTruth: null,
+        postDecisionComments: [],
+        markers: detectScopeMarkers(windowComments, record.card.description, record.card.flagged),
+      })
+    }
+  }
+
+  return episodes
+}
+
+export interface OwnerSourceInventoryItem {
+  cardKey: string
+  commentId: string
+  createdAt: string
+  kind: 'owner-chatgpt-receipt' | 'owner-decision-answer' | 'firstmate-routing-move'
+  action: string
+  summary: string
+}
+
+/** Inventory explicit owner receipts separately from routing moves and non-owner relays. */
+export function inventoryOwnerSources(records: RawWorkCardRecord[]): OwnerSourceInventoryItem[] {
+  const items: OwnerSourceInventoryItem[] = []
+  for (const record of records) {
+    const cardKey = inferCardKey(record)
+    for (const comment of normalizeCommentsChronological(record.comments)) {
+      const body = comment.body ?? ''
+      const receipt = body.match(OWNER_RECEIPT_RE)
+      if (receipt) {
+        const action = receipt[1]!
+        const actor = receipt[2]!.trim()
+        const fields = fieldLines(receipt[3])
+        if (isRoutingOnlyMove(action, actor, fields.reason)) {
+          items.push({
+            cardKey,
+            commentId: comment.id,
+            createdAt: comment.created_at,
+            kind: 'firstmate-routing-move',
+            action,
+            summary: fields.reason ?? 'Routing move',
+          })
+        } else if (classifyOwnerSource(actor, body) === 'owner-chatgpt') {
+          items.push({
+            cardKey,
+            commentId: comment.id,
+            createdAt: comment.created_at,
+            kind: 'owner-chatgpt-receipt',
+            action,
+            summary: fields.reason ?? action,
+          })
+        }
+        continue
+      }
+      const decision = body.match(ANSWER_DECISION_RE)
+      if (decision && classifyOwnerSource(decision[1]!, body) === 'owner-chatgpt') {
+        const fields = fieldLines(decision[2])
+        items.push({
+          cardKey,
+          commentId: comment.id,
+          createdAt: comment.created_at,
+          kind: 'owner-decision-answer',
+          action: 'Answer Decision',
+          summary: fields.reason ?? body.split('\n')[0] ?? 'Answer Decision',
+        })
+      }
+    }
+  }
+  return items
+}
