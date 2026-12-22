@@ -501,24 +501,44 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
 
     let outcome: ParsedSignal['outcome'] = 'info'
     let waiver: FindingWaiver | undefined
-    const scope = WAIVER_PATTERN.exec(comment.body)?.[1]?.trim()
+    const waiverMatch = WAIVER_PATTERN.exec(comment.body)
+    const scope = waiverMatch?.[1]?.trim()
+    const activeWaiverScope = scope && !/\b(?:denied|rejected|revoked|not granted|not approved)\b/i.test(scope)
+      ? scope
+      : null
+    const outsideWaiverBody = activeWaiverScope && waiverMatch
+      ? `${comment.body.slice(0, waiverMatch.index)}${comment.body.slice(waiverMatch.index + waiverMatch[0].length)}`
+      : comment.body
+    const bodyVerdict = outsideWaiverBody === comment.body ? verdict : textVerdict(outsideWaiverBody)
     if (accessInaccessible) {
       outcome = 'inaccessible'
-    } else if (comment.outcome === 'fail' || verdict === 'fail') {
+    } else if (comment.outcome === 'fail') {
       outcome = 'fail'
+    } else if (comment.outcome === 'blocked') {
+      outcome = 'blocked'
+    } else if (comment.outcome === 'substitute') {
+      outcome = 'substitute'
+    } else if (comment.outcome === 'pass') {
+      if (attachedMatch && input.attachments.status === 'available' && !attachment) {
+        outcome = 'missing'
+      } else if (!attachedMatch || attachment?.access === 'available') {
+        outcome = 'pass'
+      }
     } else if (comment.kind === 'waiver' && comment.waiver) {
       outcome = 'waived'
       waiver = comment.waiver
-    } else if (scope && !/\b(?:denied|rejected|revoked|not granted|not approved)\b/i.test(scope)) {
+    } else if (bodyVerdict === 'fail') {
+      outcome = 'fail'
+    } else if (activeWaiverScope) {
       outcome = 'waived'
-      waiver = { source: clampLabel(`${reportedBy} (comment ${comment.id})`), scope: scope.slice(0, 1000) }
-    } else if (comment.outcome === 'blocked' || comment.kind === 'blocker') {
+      waiver = { source: clampLabel(`${reportedBy} (comment ${comment.id})`), scope: activeWaiverScope.slice(0, 1000) }
+    } else if (comment.kind === 'blocker') {
       outcome = 'blocked'
-    } else if (comment.outcome === 'substitute' || comment.kind === 'substitute' || verdict === 'substitute') {
+    } else if (comment.kind === 'substitute' || bodyVerdict === 'substitute') {
       outcome = 'substitute'
     } else if (attachedMatch && input.attachments.status === 'available' && !attachment) {
       outcome = 'missing'
-    } else if ((!attachedMatch || attachment?.access === 'available') && (comment.outcome === 'pass' || verdict === 'pass')) {
+    } else if ((!attachedMatch || attachment?.access === 'available') && bodyVerdict === 'pass') {
       outcome = 'pass'
     }
 
@@ -614,11 +634,19 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       if (current) currentSignals.push(signal)
       else staleSignals.push(signal)
     }
+    const buildStale = staleSignals.filter(s => build.revision !== 'unidentified'
+      && s.buildRevision !== 'unreported'
+      && isEvidenceStaleForBuild({ build_revision: s.buildRevision }, build.revision))
+    const latestBuildStale = buildStale.at(-1)
+    const activeSignals = latestBuildStale
+      ? currentSignals.filter(s => s.buildRevision !== 'unreported' || s.capturedAt >= latestBuildStale.capturedAt)
+      : currentSignals
     const latestStale = staleSignals.at(-1)
-    const hasCurrentVerdict = currentSignals.some(s => s.outcome !== 'info'
+    const hasCurrentVerdict = activeSignals.some(s => s.outcome !== 'info'
       && (s.outcome !== 'pass' || s.buildRevision !== 'unreported'))
-    const hasNewProof = latestStale && currentSignals.some(s => s.capturedAt > latestStale.capturedAt
-      && s.buildRevision === build.revision && s.hasProof)
+    const hasNewProof = latestBuildStale
+      ? activeSignals.some(s => s.hasProof && s.buildRevision === build.revision)
+      : Boolean(latestStale) && activeSignals.some(s => s.hasProof)
     if (latestStale && !hasCurrentVerdict && !hasNewProof) {
       const unknown = changedAt !== undefined && !Number.isFinite(changedAt)
       return {
@@ -631,7 +659,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         note: unknown ? 'Contract revision time unavailable.' : `Evidence predates the criterion revision or targets a different build than ${build.revision}.`,
       }
     }
-    const available = currentSignals.filter(s => s.outcome !== 'inaccessible' && s.outcome !== 'missing')
+    const available = activeSignals.filter(s => s.outcome !== 'inaccessible' && s.outcome !== 'missing')
     const latestCheck = [...available].reverse().find(s => s.basis === 'independent'
       && (s.outcome === 'fail' || (s.outcome === 'pass' && s.buildRevision !== 'unreported' && build.revision !== 'unidentified')))
     const currentAvailable = latestCheck ? available.slice(available.indexOf(latestCheck)) : available
@@ -687,7 +715,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       }
     }
 
-    const gaps = currentSignals.filter(s => (s.outcome === 'inaccessible' || s.outcome === 'missing')
+    const gaps = activeSignals.filter(s => (s.outcome === 'inaccessible' || s.outcome === 'missing')
       && (criterion.owner_reserved !== null || !latestCheck || s.capturedAt >= latestCheck.capturedAt))
     if (gaps.length) {
       const latest = gaps.at(-1)!
@@ -981,7 +1009,7 @@ function classifyPacketReadStatus(packet: ReviewPacket) {
   const inaccessible = packet.evidence.some(e => e.access.status === 'inaccessible')
     || packet.findings.some(f => f.state === 'inaccessible')
   const stale = packet.findings.some(f => f.state === 'stale')
-  const incomplete = (!found && !inaccessible && !stale) || coverage?.comments_complete === false || packet.findings.some(f =>
+  const incomplete = (!found && !inaccessible && !stale) || gaps.length > 0 || packet.findings.some(f =>
     ['missing', 'blocked', 'substitute', 'waived'].includes(f.state)
     || (f.state === 'pass' && f.basis === 'reported')
     || (f.state === 'unknown' && packet.plan.find(c => c.criterion_id === f.criterion_id)?.owner_reserved === null))
