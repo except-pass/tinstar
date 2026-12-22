@@ -4885,7 +4885,8 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     expect(noDate.open_question).toContain("When did you answer 'Accept the proxy test log' (recorded by worker-alex without a date)?")
     expect(countQuestionWords(noDate.open_question!)).toBeLessThanOrEqual(25)
 
-    // 4b. Without a quote
+    // 4b. Without a quote: remark goes in notes ("Recorded without the words of the owner: ...");
+    // never asks "What did you answer ... without a quote?", asks only for the choice in plain words with its subject
     const noQuote = await reviewSinglePacket(
       {
         packet: makePacket({ card_key: 'DEMO-804B' }),
@@ -4923,9 +4924,10 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     )
     expect(noQuote.recommendation.eligible).toBe(false)
     expect(noQuote.proposed_verb).toBe('Hold / Needs Owner')
-    expect(noQuote.open_question).toContain('2026-01-05')
-    expect(noQuote.open_question).not.toContain('2026-01-05T14:30:00Z')
-    expect(noQuote.open_question).toContain('without a quote')
+    expect(noQuote.findings[0]?.note).toContain('Recorded without the words of the owner: Chosen option: B - Accept proxy test log')
+    expect(noQuote.open_question).not.toContain('What did you answer')
+    expect(noQuote.open_question).not.toContain('without a quote')
+    expect(noQuote.open_question).toContain('Primary flow works')
     expect(countQuestionWords(noQuote.open_question!)).toBeLessThanOrEqual(25)
 
     // 4c. With a later contradiction (shows the two short quotes side by side on their own lines, plain days)
@@ -5483,7 +5485,7 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     )
     expect(provenWithPointing.recommendation.eligible).toBe(true)
     expect(provenWithPointing.open_question).toBeNull()
-    expect(provenWithPointing.findings[0]?.note).toContain("recorded without the owner's words")
+    expect(provenWithPointing.findings[0]?.note).toContain('Recorded without the words of the owner: D3 = A')
 
     // Withdrawn pointing note never becomes a question even if pointed to
     const withdrawnPointer = await reviewSinglePacket(

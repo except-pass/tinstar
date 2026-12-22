@@ -717,25 +717,13 @@ function formatBeyondWordsQuestion(
   }
 }
 
-function formatMissingQuoteQuestion(
-  relayed: RelayedOwnerAnswer,
+function formatChoiceForSubjectQuestion(
+  subjectText: string,
   criterionIds: readonly string[],
 ): string | null {
-  const day = formatPlainDay(relayed.date)
-  const recorder = questionFragment(relayed.recorder, 5, 60) || 'someone else'
-  if (relayed.chosen_option) {
-    const maskedOpt = maskLogSecrets(relayed.chosen_option).replace(/\s+/g, ' ').trim()
-    const suffix = day
-      ? `' on ${day} (recorded by ${recorder} without a quote)?`
-      : `' (recorded by ${recorder} without a quote)?`
-    const budget = Math.max(2, MAX_QUESTION_WORDS - countQuestionWords(`Did you choose '${suffix}`))
-    const shortOpt = questionFragment(stripTechnicalIdsFromQuestion(maskedOpt, criterionIds), budget, 120) || 'this'
-    return formatPlainQuestion(`Did you choose '${shortOpt}${suffix}`, { criterionIds })
-  }
-  const raw = day
-    ? `What did you answer on ${day} (recorded by ${recorder} without a quote)?`
-    : `What did you answer (recorded by ${recorder} without a quote)?`
-  return formatPlainQuestion(raw, { criterionIds })
+  const cleaned = stripTechnicalIdsFromQuestion(subjectText, criterionIds)
+  const subject = questionFragment(cleaned, 18, 120) || 'this item'
+  return formatPlainQuestion(`Which choice applies for ${subject}?`, { criterionIds })
 }
 
 function formatMissingDateQuestion(
@@ -1172,9 +1160,9 @@ export async function reviewSinglePacket(
         const why = matchedRelayed.injected
           ? 'relayed quote held for injected instructions'
           : matchedRelayed.evaluation.status === 'no_quote'
-            ? "recorded without the owner's words"
+            ? `Recorded without the words of the owner: ${maskLogSecrets(matchedRelayed.record.raw_note ?? matchedRelayed.record.chosen_option ?? 'answer recorded')}`
             : `relayed record ${matchedRelayed.evaluation.status}`
-        note = note ? `${note} (${why})` : `Relayed owner waiver cannot count (${why})`
+        note = note ? `${note} (${why})` : why
       } else {
         const relayedDay = countingRelayed ? (formatPlainDay(countingRelayed.date) ?? countingRelayed.date) : null
         const relayedQuote = countingRelayed ? maskLogSecrets(countingRelayed.raw_quote).replace(/\s+/g, ' ').trim() : null
@@ -1217,9 +1205,9 @@ export async function reviewSinglePacket(
         const why = matchedRelayed.injected
           ? 'relayed quote held for injected instructions'
           : matchedRelayed.evaluation.status === 'no_quote'
-            ? "recorded without the owner's words"
+            ? `Recorded without the words of the owner: ${maskLogSecrets(matchedRelayed.record.raw_note ?? matchedRelayed.record.chosen_option ?? 'answer recorded')}`
             : `relayed record ${matchedRelayed.evaluation.status}`
-        note = note ? `${note} (${why})` : `Relayed owner answer requires confirmation (${why})`
+        note = note ? `${note} (${why})` : why
       } else if (countingRelayed) {
         if (remainingGap && !browserUnavailable) {
           state = 'unknown'
@@ -1335,7 +1323,10 @@ export async function reviewSinglePacket(
       && !problematicRelayedIssues.some(p => p.criterionId === criterion.criterion_id)
     ) {
       if (matchedRelayed.evaluation.status === 'no_quote') {
-        const marker = "recorded without the owner's words"
+        const plainReason = maskLogSecrets(
+          matchedRelayed.record.raw_note ?? matchedRelayed.record.chosen_option ?? 'answer recorded',
+        ).replace(/\s+/g, ' ').trim()
+        const marker = `Recorded without the words of the owner: ${plainReason}`
         if (!note.includes(marker)) {
           note = note ? `${note} | ${marker}` : marker
         }
@@ -1616,9 +1607,10 @@ export async function reviewSinglePacket(
   )
   for (const item of evaluatedRelayed) {
     if (item.evaluation.status === 'no_quote' && !item.record.withdrawn && !item.record.overtaken) {
-      const label = item.record.decision_id ?? `comment ${item.record.comment_id}`
-      const summary = item.record.raw_note ?? item.record.chosen_option ?? 'answer'
-      appendNoteDetail(finalFindings, unmetIds, `${label} (${summary}): recorded without the owner's words`)
+      const summary = maskLogSecrets(item.record.raw_note ?? item.record.chosen_option ?? 'answer recorded')
+        .replace(/\s+/g, ' ')
+        .trim()
+      appendNoteDetail(finalFindings, unmetIds, `Recorded without the words of the owner: ${summary}`)
     }
   }
   const injectedRelayed = problematicRelayedIssues.find(i => i.injected)
@@ -1800,7 +1792,15 @@ export async function reviewSinglePacket(
           )
         }
       } else {
-        openQuestion = formatMissingQuoteQuestion(missingDetailRelayed.record, planIdList)
+        const targetCriterion = packet.plan.find(c => c.criterion_id === missingDetailRelayed.criterionId)
+        const subject = targetCriterion?.outcome.expect ?? 'this requirement'
+        const modelCandidate = draft.open_question ?? draft.key_question
+        const asksOldAnswer = Boolean(
+          modelCandidate && /\b(?:what did you answer|without a quote|repeat|is it right that you answered)\b/i.test(modelCandidate),
+        )
+        openQuestion = (modelCandidate && !asksOldAnswer)
+          ? formatPlainQuestion(modelCandidate, { criterionIds: planIdList })
+          : formatChoiceForSubjectQuestion(subject, planIdList)
       }
     } else if (
       action === 'needs_owner'
