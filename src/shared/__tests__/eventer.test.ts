@@ -1,3 +1,4 @@
+import { strictEqual } from 'node:assert'
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -457,6 +458,8 @@ describe('eventer coverage accounting against SQLite Journal', () => {
       const RESTRICTED_SECRET = 'RESTRICTED_SECRET_PAYLOAD_999'
       journal.recordJiraDelivery(jiraSource.source_id, 'deliv-1', {
         native: 'changelog:90101:1001',
+        reason: null,
+        unrouted: 0,
         observedAt: '2026-10-15T14:00:00Z',
         events: [
           {
@@ -496,6 +499,7 @@ describe('eventer coverage accounting against SQLite Journal', () => {
       journal.recordProviderPoll(prSource, {
         startedAt: '2026-10-15T14:00:05Z',
         observedAt: '2026-10-15T14:00:10Z',
+        generatedAt: null,
         health: 'ok',
         reason: null,
         counts: { observed: 1 },
@@ -537,6 +541,8 @@ describe('eventer coverage accounting against SQLite Journal', () => {
         freshUntil,
       })
 
+      const tail = journal.tail()
+      strictEqual(tail, 5)
       const rawEvents = journal.events({ after: 0, limit: 100 })
       expect(rawEvents).toHaveLength(5)
 
@@ -665,7 +671,7 @@ describe('eventer coverage accounting against SQLite Journal', () => {
         },
       }))
 
-      const reconciled = reconcileJournalAccounting(sources, journal.tail(), '2026-10-15T14:00:25Z')
+      const reconciled = reconcileJournalAccounting(sources, tail, '2026-10-15T14:00:25Z')
       expect(reconciled).toEqual({
         status: 'complete',
         accountedTotal: 5,
@@ -679,15 +685,15 @@ describe('eventer coverage accounting against SQLite Journal', () => {
         schema: EVENTER_CONTRACT_SCHEMA,
         server_time: '2026-10-15T14:00:25Z',
         snapshot_watermark: {
-          cursor: `ev:seq:${journal.tail()}`,
-          sequence: journal.tail(),
+          cursor: `ev:seq:${tail}`,
+          sequence: tail,
           captured_at: '2026-10-15T14:00:25Z',
         },
         retention: {
           oldest_cursor: 'ev:seq:1',
           oldest_sequence: 1,
-          newest_cursor: `ev:seq:${journal.tail()}`,
-          newest_sequence: journal.tail(),
+          newest_cursor: `ev:seq:${tail}`,
+          newest_sequence: tail,
           max_events: 1000,
           max_age_ms: 604_800_000,
         },
@@ -722,7 +728,7 @@ describe('eventer coverage accounting against SQLite Journal', () => {
       // Dropping one event must fail accounting and report a coverage gap
       const droppedSources = structuredClone(sources)
       droppedSources[0]!.journal_accounting!.not_selected -= 1
-      const withDrop = reconcileJournalAccounting(droppedSources, journal.tail(), '2026-10-15T14:00:26Z')
+      const withDrop = reconcileJournalAccounting(droppedSources, tail, '2026-10-15T14:00:26Z')
       expect(withDrop.status).toBe('coverage_gap')
       expect(withDrop.accountedTotal).toBe(4)
       expect(withDrop.gaps).toHaveLength(1)
