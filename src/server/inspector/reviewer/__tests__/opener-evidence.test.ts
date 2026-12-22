@@ -356,35 +356,74 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
     expect(returned.findings[1]?.state).toBe('fail')
   })
 
-  it('does not treat "an issue in the diff" as a missing linked card request', async () => {
-    const packet = makePacket({
-      card_key: 'DEMO-112',
-      evidence_requests: [{
-        request_id: 'req-112',
+  it('does not treat plain "issues", "issue", or "card" as a linked card request, while matching qualified card/ticket requests and card keys', async () => {
+    const pullUrl = 'https://github.com/demo/app/pull/42'
+    const runOpener = (text: string, withLinkedComment = false) => {
+      const packet = makePacket({
         card_key: 'DEMO-112',
-        review_cycle_id: 'rc-100-1',
-        text: 'Check for an issue in the diff on https://github.com/demo/app/pull/42',
-        requested_at: '2026-12-20T12:00:00Z',
-        state: 'open',
-        result: null,
-      }],
-    })
-    const opener = createReadOnlyEvidenceOpener({
-      pullReader: async () => ({
-        viewText: 'PR #42',
-        checksText: 'pass',
-        diffText: 'diff --git a/a.ts b/a.ts\n+const ok = true',
-        changedFiles: ['a.ts'],
-      }),
-    })
-    const res = await opener({
-      packet,
-      openEvidenceRequest: packet.evidence_requests[0]!,
-      missingCriterionIds: [],
-      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
-    })
-    expect(res?.resolvedEvidenceRequest?.state).toBe('answered')
-    expect(res?.resolvedEvidenceRequest?.evidence_ids).toEqual(['opened-pr-demo/app-42'])
+        evidence_requests: [{
+          request_id: 'req-112',
+          card_key: 'DEMO-112',
+          review_cycle_id: 'rc-100-1',
+          text,
+          requested_at: '2026-12-20T12:00:00Z',
+          state: 'open',
+          result: null,
+        }],
+      })
+      const jiraReader = vi.fn(async (key: string) => ({
+        outcome: 'available' as const,
+        card: { id: key, key, name: `Linked ${key}`, status: 'Done' },
+        comments: [],
+      }))
+      const opener = createReadOnlyEvidenceOpener({
+        recentComments: withLinkedComment
+          ? [{ id: '901', created_at: '2026-12-20T11:00:00Z', body: 'See DEMO-42' }]
+          : [],
+        pullReader: async () => ({
+          viewText: 'PR #42',
+          checksText: 'pass',
+          diffText: 'diff --git a/a.ts b/a.ts\n+const ok = true',
+          changedFiles: ['a.ts'],
+        }),
+        jiraReader,
+      })
+      return opener({
+        packet,
+        openEvidenceRequest: packet.evidence_requests[0]!,
+        missingCriterionIds: [],
+        sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+      }).then(res => ({ res, jiraReader }))
+    }
+
+    for (const plainText of [
+      `Check for an issue in the diff on ${pullUrl}`,
+      `Check the change for timeout issues on ${pullUrl}`,
+      `Open the card PR diff at ${pullUrl}`,
+      `Check the card changes on ${pullUrl}`,
+    ]) {
+      const { res, jiraReader } = await runOpener(plainText)
+      expect(res?.resolvedEvidenceRequest?.state).toBe('answered')
+      expect(res?.resolvedEvidenceRequest?.evidence_ids).toEqual(['opened-pr-demo/app-42'])
+      expect(jiraReader).not.toHaveBeenCalled()
+    }
+
+    const qualifiers = ['linked', 'related', 'follow-up', 'parent', 'child', 'blocking', 'separate'] as const
+    const nouns = ['card', 'ticket'] as const
+    for (const qualifier of qualifiers) {
+      for (const noun of nouns) {
+        const missing = await runOpener(`Check ${qualifier} ${noun} on ${pullUrl}`, false)
+        expect(missing.res?.resolvedEvidenceRequest?.state).toBe('blocked')
+
+        const present = await runOpener(`Check ${qualifier} ${noun} on ${pullUrl}`, true)
+        expect(present.res?.resolvedEvidenceRequest?.state).toBe('answered')
+        expect(present.jiraReader).toHaveBeenCalledWith('DEMO-42')
+      }
+    }
+
+    const byKey = await runOpener(`Check DEMO-42 and ${pullUrl}`, false)
+    expect(byKey.res?.resolvedEvidenceRequest?.state).toBe('answered')
+    expect(byKey.jiraReader).toHaveBeenCalledWith('DEMO-42')
   })
 
   it('handles opened follow-up cards by follow_up_status: reported_fixed, unclear, unfixed, second failure, and gathering draft with fail finding', async () => {
