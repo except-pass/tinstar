@@ -41,8 +41,9 @@ function inferFamily(provider: unknown, eventType: unknown, topic: unknown): Eve
  * 3. Canonical topic segment (`.lab.`, `.staging.`, `.dev.`, `.prod.`).
  * 4. Single-instance real providers (`jira`, `github`, `firstmate`) with mode
  *    `'live'` or absent -> `'prod'`.
- * 5. For state observations, a colon-separated environment part of `source_id`
- *    (e.g. `guardian:lab:<serial>` -> `'lab'`).
+ * 5. For states, a deployment environment from step 3 after the provider in
+ *    a colon-separated `source_id` (e.g. `guardian:lab:<serial>`). With three
+ *    or more parts, skip the last part because it can be an entity ID.
  * 6. `deployment` events whose fields report `environment: 'floor'`, OR
  *    `deployment.revision.changed` / state from the `/api/deployment` endpoint -> `'prod'`.
  * 7. Anything else (e.g. `guardian` without known environment, unknown providers) -> `null`.
