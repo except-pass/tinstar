@@ -5,6 +5,7 @@ import { recordStatePoll } from './state.js'
 export const tagRepository = 'fortresspower/cmsandbox'
 export const tagInterval = 90
 export const releaseStateInterval = 75
+export const releaseDeploymentMaxAgeMs = 7 * 24 * 3600_000
 export const releaseDeployedEventType = 'cmsandbox.release.deployed'
 export function releaseDeployedEventId(repo, tag) {
   return 'event:release-deployed-' + createHash('sha256').update(JSON.stringify([repo, tag])).digest('hex')
@@ -101,6 +102,7 @@ function matchesReleaseProductionRun(run, tag, sha, earliestDeployCreatedMs) {
   if (run.event === 'push') return run.headBranch === tag && run.sha === sha
   if (run.event !== 'workflow_run' && run.event !== 'workflow_dispatch') return false
   if (Date.parse(run.createdAt) < earliestDeployCreatedMs - 60_000) return false
+  if (run.headBranch && tagPattern.test(run.headBranch) && run.headBranch !== tag) return false
   return run.headBranch === tag || matchesTagToken(run.displayTitle, tag) || matchesTagToken(run.name, tag)
 }
 
@@ -311,30 +313,32 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
   let pages = []
   let publishRunTag = null
   let publishRunCache = null
-  let deployRunTag = null
-  let deployRunCaches = new Map()
-  let releaseProdRunTag = null
-  let releaseProdRunCaches = []
+  const deploymentCaches = new Map()
 
-  async function observeReleaseDeployment(latest, journal, signal) {
-    if (!latest || signal?.aborted) return
-    if (journal.hasEvent(releaseDeployedEventId(tagRepository, latest.tag))) return
+  async function observeReleaseDeployment(target, journal, signal) {
+    if (!target || signal?.aborted) return
+    if (journal.hasEvent(releaseDeployedEventId(tagRepository, target.tag))) {
+      deploymentCaches.delete(target.tag)
+      return
+    }
+    let cache = deploymentCaches.get(target.tag)
+    if (!cache || cache.sha !== target.sha) {
+      cache = { sha: target.sha, deployRunCaches: new Map(), releaseProdRunCaches: [] }
+      deploymentCaches.set(target.tag, cache)
+    }
+    const { deployRunCaches, releaseProdRunCaches } = cache
     try {
-      if (deployRunTag !== latest.tag) {
-        deployRunTag = latest.tag
-        deployRunCaches = new Map()
-      }
       const deployRuns = []
       const matchingDeployRuns = []
       for (const workflow of releaseDeployWorkflows) {
         if (signal?.aborted) return
         const filename = workflow.path.split('/').at(-1)
-        const endpoint = `repos/${tagRepository}/actions/workflows/${filename}/runs?event=push&branch=${encodeURIComponent(latest.tag)}&per_page=100`
+        const endpoint = `repos/${tagRepository}/actions/workflows/${filename}/runs?event=push&branch=${encodeURIComponent(target.tag)}&per_page=100`
         const sampled = await reader.sample(endpoint, deployRunCaches.get(workflow.path),
-          body => parseWorkflowRuns(body, workflow.path, { exactTotal: true, expectedEvent: 'push', expectedBranch: latest.tag }).runs,
+          body => parseWorkflowRuns(body, workflow.path, { exactTotal: true, expectedEvent: 'push', expectedBranch: target.tag }).runs,
           signal)
         deployRunCaches.set(workflow.path, sampled)
-        const matching = sampled.value.filter(run => run.sha === latest.sha).sort(compareAttempts)
+        const matching = sampled.value.filter(run => run.sha === target.sha).sort(compareAttempts)
         if (!matching.length || matching.some(run => !isTerminalRun(run))) return
         matchingDeployRuns.push(...matching)
         deployRuns.push({ name: workflow.name, run: matching.at(-1) })
@@ -343,10 +347,6 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       const earliestDeployCreatedMs = Math.min(...matchingDeployRuns.map(run => Date.parse(run.createdAt)))
       const lastDeployCompletedMs = Math.max(...matchingDeployRuns.map(run => Date.parse(run.updatedAt)))
 
-      if (releaseProdRunTag !== latest.tag) {
-        releaseProdRunTag = latest.tag
-        releaseProdRunCaches = []
-      }
       const matchedProdRuns = []
       for (let page = 1; page <= releaseProductionMaxPages; page++) {
         if (signal?.aborted) return
@@ -356,7 +356,7 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
         releaseProdRunCaches[page - 1] = sampled
         const { totalCount, runs } = sampled.value
         for (const run of runs) {
-          if (matchesReleaseProductionRun(run, latest.tag, latest.sha, earliestDeployCreatedMs)) {
+          if (matchesReleaseProductionRun(run, target.tag, target.sha, earliestDeployCreatedMs)) {
             matchedProdRuns.push(run)
           }
         }
@@ -381,12 +381,13 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
         ? 'succeeded'
         : deployRuns.some(({ run }) => run.conclusion === 'success') ? 'partial_failure' : 'failed'
       journal.recordReleaseDeployed({
-        tag: latest.tag,
-        sha: latest.sha,
+        tag: target.tag,
+        sha: target.sha,
         outcome,
         workflows,
         observedAt: now().toISOString(),
       })
+      deploymentCaches.delete(target.tag)
     } catch (error) {
       if (signal?.aborted || error instanceof GitHubReadError || error instanceof SyntaxError || error?.name === 'AbortError') return
       throw error
@@ -523,7 +524,25 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       const publication = verifyPublishedRevision(latest, data, observedAt, journal.hasReleaseTagMoved(latest.tag), publishRuns, publishRunError)
       healthy = recordReleaseState(journal, { startedAt: stateStartedAt, observedAt, latest, publication })
     }
-    if (latest && !disputed) await observeReleaseDeployment(latest, journal, signal)
+    if (accepted) {
+      const pending = journal.pendingReleaseDeployments(inventoryAt)
+      const dropped = new Set(journal.droppedReleaseDeployments(inventoryAt).map(entry => entry.tag))
+      const deploymentTargets = [...pending]
+      if (latest && !disputed && !dropped.has(latest.tag) &&
+          !journal.hasReleaseTagMoved(latest.tag) &&
+          !journal.hasEvent(releaseDeployedEventId(tagRepository, latest.tag)) &&
+          !deploymentTargets.some(entry => entry.tag === latest.tag)) {
+        deploymentTargets.push(latest)
+      }
+      const activeTags = new Set(deploymentTargets.map(entry => entry.tag))
+      for (const tag of deploymentCaches.keys()) {
+        if (!activeTags.has(tag)) deploymentCaches.delete(tag)
+      }
+      for (const candidate of deploymentTargets) {
+        if (signal?.aborted) break
+        await observeReleaseDeployment(candidate, journal, signal)
+      }
+    }
     if (signal?.aborted) return
     if (!target) return healthy
     return finishEvidence(target, enrichment, signal, journal, healthy)

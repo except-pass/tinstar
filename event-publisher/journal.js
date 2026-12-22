@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path'
 import { entityId, fleetCommand, prLinkSource, withPullRequests } from './firstmate.js'
 
 const { DatabaseSync } = /** @type {typeof import('node:sqlite')} */ (createRequire(import.meta.url)('node:sqlite'))
-import { compareReleaseVersions, pendingTagEvidence, releaseDeployedEventId, releaseDeployedEventType, releaseStateSource, tagRepository, tagSource } from './releaseTags.js'
+import { compareReleaseVersions, pendingTagEvidence, releaseDeployedEventId, releaseDeployedEventType, releaseDeploymentMaxAgeMs, releaseStateSource, tagRepository, tagSource } from './releaseTags.js'
 import { ManualStateConflictError, manualStateEventId, manualStateReceiptSchema, manualStateSource, manualStateSourceId } from './manualState.js'
 import { migrationSource, migrationSourceId } from './routing.js'
 
@@ -479,7 +479,8 @@ export class Journal {
         this.db.exec('COMMIT')
         return false
       }
-      const counts = { observed: tags?.size ?? 0, unconfirmed_missing: 0, deleted: 0 }
+      const counts = { observed: tags?.size ?? 0, unconfirmed_missing: 0, deleted: 0, dropped_deployments: 0 }
+      let dropped = 0
       if (tags) {
         const baseline = new Map(this.db.prepare('SELECT entity_id, fields FROM entities WHERE source_id = ?').all(sourceId)
           .map(row => [row.entity_id, JSON.parse(row.fields)]))
@@ -540,9 +541,15 @@ export class Journal {
         }
         this.db.prepare('UPDATE sources SET last_success_at = ?, last_snapshot_id = ? WHERE source_id = ?')
           .run(observedAt, snapshot, sourceId)
+        dropped = this.droppedReleaseDeployments(observedAt).length
+        counts.dropped_deployments = dropped
       }
+      const sourceHealth = tags ? (dropped ? 'partial' : 'ok') : 'unavailable'
+      const sourceReason = tags
+        ? (dropped ? `${dropped} unsettled release ${dropped === 1 ? 'deployment' : 'deployments'} dropped after 7 days` : null)
+        : reason
       this.db.prepare('UPDATE sources SET last_attempt_at = ?, health = ?, reason = ?, counts = ? WHERE source_id = ?')
-        .run(observedAt, tags ? 'ok' : 'unavailable', reason, JSON.stringify(counts), sourceId)
+        .run(observedAt, sourceHealth, sourceReason, JSON.stringify(counts), sourceId)
       beforeCommit?.(tags ? this.latestReleaseTag() : null)
       this.db.exec('COMMIT')
       return !!tags
@@ -614,6 +621,54 @@ export class Journal {
 
   hasEvent(eventId) {
     return this.db.prepare('SELECT 1 FROM events WHERE event_id = ?').get(eventId) !== undefined
+  }
+
+  /**
+   * Queries newly pushed, unmoved, undeployed release tags partitioned at the 7-day settlement window.
+   */
+  #releaseDeploymentCandidates(now, { dropped = false } = {}) {
+    const nowMs = now instanceof Date ? now.getTime() : typeof now === 'number' ? now : Date.parse(now)
+    const cutoffMs = nowMs - releaseDeploymentMaxAgeMs
+    return this.db.prepare(`
+      SELECT
+        json_extract(e.fields, '$.tag') AS tag,
+        json_extract(e.fields, '$.sha') AS sha,
+        json_extract(ev.envelope, '$.observed_at') AS created_at
+      FROM entities e
+      JOIN events ev ON ev.event_id = json_extract(e.fields, '$.push_event_id')
+      WHERE e.source_id = ?
+        AND json_extract(e.fields, '$.missing') = 0
+        AND json_extract(ev.envelope, '$.event_type') = 'tag.pushed'
+        AND json_extract(ev.envelope, '$.evidence.action') = 'created'
+        AND NOT EXISTS (
+          SELECT 1 FROM events dep
+          WHERE dep.source_id = e.source_id
+            AND dep.subject_id = e.entity_id
+            AND json_extract(dep.envelope, '$.event_type') = ?
+        )
+    `).all(tagSource.source_id, releaseDeployedEventType)
+      .filter(row => {
+        const ageMatches = dropped ? Date.parse(row.created_at) <= cutoffMs : Date.parse(row.created_at) > cutoffMs
+        return ageMatches && !this.hasReleaseTagMoved(row.tag) && !this.hasEvent(releaseDeployedEventId(tagRepository, row.tag))
+      })
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || compareReleaseVersions(a.tag, b.tag))
+      .map(({ tag, sha, created_at }) => ({ tag, sha, createdAt: created_at }))
+  }
+
+  /**
+   * Returns up to `limit` oldest pending release tags still within the 7-day window.
+   */
+  pendingReleaseDeployments(now, limit = 5) {
+    return this.#releaseDeploymentCandidates(now)
+      .filter(entry => !this.hasReleaseTagConflict(`${entry.tag}/${entry.sha}`))
+      .slice(0, limit)
+  }
+
+  /**
+   * Returns unsettled newly pushed release tags whose 7-day observation window has expired.
+   */
+  droppedReleaseDeployments(now) {
+    return this.#releaseDeploymentCandidates(now, { dropped: true })
   }
 
   recordReleaseDeployed({ tag, sha, outcome, workflows, observedAt }) {
