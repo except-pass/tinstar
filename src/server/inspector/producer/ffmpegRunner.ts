@@ -1,12 +1,8 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
-  closeSync,
-  constants,
   existsSync,
   mkdirSync,
-  openSync,
-  readFileSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -20,6 +16,7 @@ import type { FfmpegExecutor, LockMode, MemoryLimitWrapper } from './types'
 export const MAX_OUTPUT_CLIP_DURATION_S = 60
 export const MAX_CLIP_MEMORY_BYTES = 2 * 1024 * 1024 * 1024 // 2 GB
 export const MAX_CLIP_THREADS = 2
+export const FLOCK_BUSY_EXIT_CODE = 75
 export const DEFAULT_CLIP_JOB_TIMEOUT_MS = 55_000
 export const DEFAULT_LOCK_WAIT_TIMEOUT_MS = 30_000
 export const DEFAULT_MACHINE_LOCK_PATH = join(tmpdir(), 'tinstar-tinsnips-clip-job.lock')
@@ -34,7 +31,7 @@ export class ClipJobBusyError extends Error {
 
 export class ClipResourceLimitError extends Error {
   readonly code = 'CLIP_LIMIT_UNAVAILABLE'
-  constructor(message = 'Cannot enforce 2 GB memory limit on clip job; refusing to cut.') {
+  constructor(message = 'Cannot enforce 2 GB memory limit or OS lock on clip job; refusing to cut.') {
     super(message)
     this.name = 'ClipResourceLimitError'
   }
@@ -64,6 +61,10 @@ function commandExists(cmd: string): boolean {
   }
 }
 
+export function defaultDetectFlock(): boolean {
+  return commandExists('flock')
+}
+
 function systemdUserScopeAvailable(): boolean {
   if (!commandExists('systemd-run')) return false
   try {
@@ -80,8 +81,7 @@ function systemdUserScopeAvailable(): boolean {
 
 /**
  * Detects an OS-level 2 GB memory limiter for the ffmpeg child process.
- * Prefers `prlimit --as=2147483648` (works in containers and without user dbus)
- * and falls back to `systemd-run --user --scope` when available.
+ * Prefers `prlimit --as=2147483648` and falls back to `systemd-run --user --scope`.
  * Returns null if no real memory limit can be enforced.
  */
 export function defaultDetectMemoryLimiter(): MemoryLimitWrapper | null {
@@ -114,160 +114,58 @@ export function defaultDetectMemoryLimiter(): MemoryLimitWrapper | null {
   return null
 }
 
-// In-process queue so concurrent async calls within the same Node process
-// never bypass the PID-based lock file.
-const inProcessMutexChain = new Map<string, Promise<void>>()
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
-function tryAcquireLockFileOnce(lockPath: string, token: string): boolean {
-  try {
-    const fd = openSync(
-      lockPath,
-      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
-      0o600,
-    )
-    try {
-      writeFileSync(
-        fd,
-        JSON.stringify({
-          pid: process.pid,
-          token,
-          acquired_at: new Date().toISOString(),
-        }),
-        'utf8',
-      )
-    } finally {
-      closeSync(fd)
-    }
-    return true
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code
-    if (code === 'EEXIST') return false
-    throw err
-  }
-}
-
-function tryAcquireLockFile(lockPath: string, token: string): boolean {
-  mkdirSync(dirname(lockPath), { recursive: true })
-  if (tryAcquireLockFileOnce(lockPath, token)) return true
-
-  // Check if the lock holder PID is dead (stale lock recovery)
-  try {
-    const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number }
-    if (typeof raw.pid === 'number' && !isPidAlive(raw.pid)) {
-      try {
-        unlinkSync(lockPath)
-      } catch {
-        // Another waiter may have removed it first
-      }
-      return tryAcquireLockFileOnce(lockPath, token)
-    }
-  } catch {
-    // Unreadable or disappearing lock file: let caller retry
-  }
-  return false
-}
-
-function releaseLockFile(lockPath: string, token: string): void {
-  try {
-    const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: string }
-    if (raw.token === token) {
-      unlinkSync(lockPath)
-    }
-  } catch {
-    // Already removed or unreadable
-  }
+export interface MemoryLimitedExecutorConfig {
+  detectLimiter?: () => MemoryLimitWrapper | null
+  detectFlock?: () => boolean
+  lockFilePath?: string
+  lockMode?: LockMode
+  lockWaitTimeoutMs?: number
 }
 
 /**
- * Runs `fn` under a machine-wide clip-job lock (plus an in-process queue) so
- * only one clip job runs at a time across all processes on the machine.
+ * Builds an ffmpeg executor guarded by an OS kernel lock (`flock -E 75`) and
+ * a real 2 GB memory limit (`prlimit` or `systemd-run`). The lock lives as long
+ * as the job process itself, is freed by the kernel on exit, and the lock file
+ * is never deleted.
  */
-export async function withMachineClipLock<T>(
-  options: {
-    lockFilePath?: string
-    lockMode?: LockMode
-    lockWaitTimeoutMs?: number
-  },
-  fn: () => Promise<T>,
-): Promise<T> {
-  const lockPath = options.lockFilePath ?? DEFAULT_MACHINE_LOCK_PATH
-  const mode = options.lockMode ?? 'wait'
-  const waitTimeoutMs = options.lockWaitTimeoutMs ?? DEFAULT_LOCK_WAIT_TIMEOUT_MS
-  const token = randomUUID()
-
-  const runWithFileLock = async (): Promise<T> => {
-    const deadline = Date.now() + waitTimeoutMs
-    while (!tryAcquireLockFile(lockPath, token)) {
-      if (mode === 'fail_fast') {
-        throw new ClipJobBusyError(
-          'busy: another clip job is currently running on this machine.',
-        )
-      }
-      if (Date.now() >= deadline) {
-        throw new ClipJobBusyError(
-          `busy: timed out after ${waitTimeoutMs}ms waiting for active clip job.`,
-        )
-      }
-      await new Promise((r) => setTimeout(r, 40))
-    }
-
-    try {
-      return await fn()
-    } finally {
-      releaseLockFile(lockPath, token)
-    }
-  }
-
-  if (mode === 'fail_fast' && inProcessMutexChain.has(lockPath)) {
-    throw new ClipJobBusyError(
-      'busy: another clip job is currently running in this process.',
-    )
-  }
-
-  const prev = inProcessMutexChain.get(lockPath) ?? Promise.resolve()
-  let releaseInProcess!: () => void
-  const mine = new Promise<void>((resolve) => {
-    releaseInProcess = resolve
-  })
-  const tail = prev.then(() => mine)
-  inProcessMutexChain.set(lockPath, tail)
-
-  try {
-    await prev
-    return await runWithFileLock()
-  } finally {
-    releaseInProcess()
-    if (inProcessMutexChain.get(lockPath) === tail) {
-      inProcessMutexChain.delete(lockPath)
-    }
-  }
-}
-
 export function createMemoryLimitedFfmpegExecutor(
-  detectLimiter: () => MemoryLimitWrapper | null = defaultDetectMemoryLimiter,
+  config: MemoryLimitedExecutorConfig = {},
 ): FfmpegExecutor {
+  const detectLimiter = config.detectLimiter ?? defaultDetectMemoryLimiter
+  const detectFlock = config.detectFlock ?? defaultDetectFlock
+  const lockPath = config.lockFilePath ?? DEFAULT_MACHINE_LOCK_PATH
+  const lockMode = config.lockMode ?? 'wait'
+  const waitMs = config.lockWaitTimeoutMs ?? DEFAULT_LOCK_WAIT_TIMEOUT_MS
+
   return (args, execOptions) => {
+    if (!detectFlock()) {
+      return Promise.reject(
+        new ClipResourceLimitError('No OS flock utility available; refusing to cut.'),
+      )
+    }
     const wrapper = detectLimiter()
     if (!wrapper) {
-      return Promise.reject(new ClipResourceLimitError())
+      return Promise.reject(
+        new ClipResourceLimitError('Cannot enforce 2 GB memory limit on clip job; refusing to cut.'),
+      )
     }
 
+    mkdirSync(dirname(lockPath), { recursive: true })
     const ffmpegBin = resolveFfmpegBinary()
     const wrapped = wrapper(ffmpegBin, args)
+    const waitSeconds = Math.max(0.1, Number((waitMs / 1000).toFixed(2)))
+    const flockArgs = [
+      '-E',
+      String(FLOCK_BUSY_EXIT_CODE),
+      ...(lockMode === 'fail_fast' ? ['-n'] : ['-w', String(waitSeconds)]),
+      lockPath,
+      wrapped.command,
+      ...wrapped.args,
+    ]
     const timeoutMs = execOptions?.timeoutMs ?? DEFAULT_CLIP_JOB_TIMEOUT_MS
 
     return new Promise((resolve) => {
-      const child = spawn(wrapped.command, wrapped.args, {
+      const child = spawn('flock', flockArgs, {
         detached: true,
         stdio: ['ignore', 'ignore', 'pipe'],
       })
@@ -316,10 +214,12 @@ export function createMemoryLimitedFfmpegExecutor(
         if (settled) return
         settled = true
         clearTimeout(timer)
+        const busy = !timedOut && code === FLOCK_BUSY_EXIT_CODE
         resolve({
           exitCode: timedOut ? 124 : (code ?? 1),
           stderr,
           timedOut,
+          busy,
         })
       })
     })
@@ -378,6 +278,7 @@ function cleanupFileQuietly(path: string): void {
 export interface ClipJobRunOptions {
   ffmpegExec?: FfmpegExecutor
   detectMemoryLimiter?: () => MemoryLimitWrapper | null
+  detectFlock?: () => boolean
   lockFilePath?: string
   lockMode?: LockMode
   lockWaitTimeoutMs?: number
@@ -395,46 +296,38 @@ async function runAtomicFfmpegOutputJob(params: {
 
   const exec =
     params.options.ffmpegExec ??
-    createMemoryLimitedFfmpegExecutor(params.options.detectMemoryLimiter)
-
-  await withMachineClipLock(
-    {
+    createMemoryLimitedFfmpegExecutor({
+      detectLimiter: params.options.detectMemoryLimiter,
+      detectFlock: params.options.detectFlock,
       lockFilePath: params.options.lockFilePath,
       lockMode: params.options.lockMode,
       lockWaitTimeoutMs: params.options.lockWaitTimeoutMs,
-    },
-    async () => {
-      try {
-        if (!params.options.ffmpegExec && params.options.detectMemoryLimiter) {
-          const limiter = params.options.detectMemoryLimiter()
-          if (!limiter) {
-            throw new ClipResourceLimitError()
-          }
-        }
-        const res = await exec(params.buildArgs(tempPath), {
-          timeoutMs: params.options.jobTimeoutMs ?? DEFAULT_CLIP_JOB_TIMEOUT_MS,
-        })
-        if (res.timedOut) {
-          throw new ClipTimeoutError(
-            `${params.failureLabel} timed out and was killed.`,
-          )
-        }
-        if (res.exitCode !== 0) {
-          throw new Error(
-            `${params.failureLabel} failed (exit ${res.exitCode}): ${res.stderr.slice(0, 400)}`,
-          )
-        }
-        if (!existsSync(tempPath) || statSync(tempPath).size === 0) {
-          throw new Error(
-            `${params.failureLabel} produced no output file.`,
-          )
-        }
-        renameSync(tempPath, params.outputPath)
-      } finally {
-        cleanupFileQuietly(tempPath)
-      }
-    },
-  )
+    })
+
+  try {
+    const res = await exec(params.buildArgs(tempPath), {
+      timeoutMs: params.options.jobTimeoutMs ?? DEFAULT_CLIP_JOB_TIMEOUT_MS,
+    })
+    if (res.busy || res.exitCode === FLOCK_BUSY_EXIT_CODE) {
+      throw new ClipJobBusyError(
+        'busy: another clip job is currently running on this machine.',
+      )
+    }
+    if (res.timedOut) {
+      throw new ClipTimeoutError(`${params.failureLabel} timed out and was killed.`)
+    }
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `${params.failureLabel} failed (exit ${res.exitCode}): ${res.stderr.slice(0, 400)}`,
+      )
+    }
+    if (!existsSync(tempPath) || statSync(tempPath).size === 0) {
+      throw new Error(`${params.failureLabel} produced no output file.`)
+    }
+    renameSync(tempPath, params.outputPath)
+  } finally {
+    cleanupFileQuietly(tempPath)
+  }
 }
 
 export async function extractPosterFrame(
@@ -470,8 +363,8 @@ export async function extractPosterFrame(
 
 /**
  * Cuts a bounded clip (<= 60s) preserving original speech and delay timing.
- * Enforces 2-core threads, a real 2 GB memory limit, machine-wide single-job
- * locking, timeout kill + partial cleanup, and atomic temp-name rename.
+ * Enforces 2-core threads, a real 2 GB memory limit, OS flock serialization,
+ * timeout kill + partial cleanup, and atomic temp-name rename.
  */
 export async function cutClipWithOriginalTiming(
   params: {

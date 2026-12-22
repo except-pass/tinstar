@@ -19,20 +19,22 @@ export {
   DEFAULT_CLIP_JOB_TIMEOUT_MS,
   DEFAULT_LOCK_WAIT_TIMEOUT_MS,
   DEFAULT_MACHINE_LOCK_PATH,
+  FLOCK_BUSY_EXIT_CODE,
   MAX_CLIP_MEMORY_BYTES,
   MAX_CLIP_THREADS,
   MAX_OUTPUT_CLIP_DURATION_S,
   createMemoryLimitedFfmpegExecutor,
   cutClipWithOriginalTiming,
+  defaultDetectFlock,
   defaultDetectMemoryLimiter,
   defaultFfmpegExecutor,
   extractPosterFrame,
   isDirectlyRangePlayable,
   resolveFfmpegBinary,
-  withMachineClipLock,
   writeFileAtomic,
   writeSummaryPosterSvg,
   type ClipJobRunOptions,
+  type MemoryLimitedExecutorConfig,
 } from './ffmpegRunner'
 export { produceClip } from './produceClip'
 export {

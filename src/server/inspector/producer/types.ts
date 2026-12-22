@@ -150,6 +150,7 @@ export interface FfmpegExecResult {
   exitCode: number
   stderr: string
   timedOut?: boolean
+  busy?: boolean
 }
 
 export type FfmpegExecutor = (
@@ -176,15 +177,17 @@ export interface ProduceClipOptions {
   preferOriginalRange?: boolean
   /** Access check run before reading/cutting any source media. */
   checkAccess?: ProducerAccessChecker
-  /** Optional custom ffmpeg executor (defaults to memory-limited node_modules/ffmpeg-static/ffmpeg). */
+  /** Optional custom ffmpeg executor (defaults to flock + memory-limited node_modules/ffmpeg-static/ffmpeg). */
   ffmpegExec?: FfmpegExecutor
   /** Optional memory-limit wrapper detector (returns null when no 2GB limiter is available). */
   detectMemoryLimiter?: () => MemoryLimitWrapper | null
-  /** Lock path shared across processes on the machine. */
+  /** Optional flock detector (returns false when flock is unavailable). */
+  detectFlock?: () => boolean
+  /** Lock path shared across processes on the machine (never deleted). */
   lockFilePath?: string
-  /** Whether a second parallel clip job waits or returns busy immediately. Defaults to 'wait'. */
+  /** Whether a second parallel clip job waits (`-w`) or fails fast (`-n`). Defaults to 'wait'. */
   lockMode?: LockMode
-  /** Max time to wait for an active machine lock in 'wait' mode. */
+  /** Max time to wait for an active flock in 'wait' mode. */
   lockWaitTimeoutMs?: number
   /** Timeout for an individual ffmpeg job before killing the process group. */
   jobTimeoutMs?: number

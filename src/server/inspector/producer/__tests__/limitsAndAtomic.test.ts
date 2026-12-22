@@ -17,15 +17,15 @@ import {
   MAX_CLIP_MEMORY_BYTES,
   createMemoryLimitedFfmpegExecutor,
   cutClipWithOriginalTiming,
+  defaultDetectFlock,
   defaultDetectMemoryLimiter,
-  withMachineClipLock,
   type FfmpegExecutor,
 } from '../index'
 
 const tempDirs: string[] = []
 
 function makeTempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'tinsnips-limits-'))
+  const dir = mkdtempSync(join(tmpdir(), 'tinsnips-flock-'))
   tempDirs.push(dir)
   return dir
 }
@@ -36,101 +36,219 @@ afterEach(() => {
   }
 })
 
-describe('Clip job limits, machine lock, timeout cleanup, and atomic rename (points 1-2)', () => {
-  it('enforces one clip job at a time across parallel requests (wait mode and fail_fast busy mode)', async () => {
+async function waitForFile(path: string, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for marker file: ${path}`)
+    }
+    await new Promise((r) => setTimeout(r, 25))
+  }
+}
+
+describe('OS flock lock, 2GB/2-core limits, kill resilience, timeout cleanup, and atomic writes', () => {
+  it('runs two parallel real jobs one after the other under OS flock and keeps the lock file', async () => {
     const dir = makeTempDir()
-    const lockFilePath = join(dir, 'machine.lock')
+    const lockFilePath = join(dir, 'clip.lock')
+    const logPath = join(dir, 'timeline.log')
     const sourcePath = join(dir, 'in.mp4')
     writeFileSync(sourcePath, 'input-bytes')
 
-    let activeCount = 0
-    let maxConcurrent = 0
-    let releaseFirst!: () => void
-    const firstEntered = new Promise<void>((resolve) => {
-      releaseFirst = resolve
-    })
-    let allowFirstFinish!: () => void
-    const firstMayFinish = new Promise<void>((resolve) => {
-      allowFirstFinish = resolve
-    })
+    const makeRealFlockExec = (jobTag: string) =>
+      createMemoryLimitedFfmpegExecutor({
+        lockFilePath,
+        lockMode: 'wait',
+        lockWaitTimeoutMs: 10_000,
+        detectLimiter: () => (_bin, args) => {
+          const targetTempPath = args[args.length - 1]!
+          return {
+            command: 'prlimit',
+            args: [
+              `--as=${MAX_CLIP_MEMORY_BYTES}`,
+              '--',
+              'bash',
+              '-c',
+              'echo "START $1 $(date +%s%3N)" >> "$2"; sleep 0.3; printf "done-$1" > "$3"; echo "END $1 $(date +%s%3N)" >> "$2"',
+              '_',
+              jobTag,
+              logPath,
+              targetTempPath,
+            ],
+            kind: 'prlimit',
+          }
+        },
+      })
 
-    let callNum = 0
-    const slowExec: FfmpegExecutor = async (args) => {
-      callNum += 1
-      activeCount += 1
-      maxConcurrent = Math.max(maxConcurrent, activeCount)
-      const outPath = args[args.length - 1]!
-      if (callNum === 1) {
-        releaseFirst()
-        await firstMayFinish
-      }
-      writeFileSync(outPath, `done-${callNum}`)
-      activeCount -= 1
-      return { exitCode: 0, stderr: '' }
+    await Promise.all([
+      cutClipWithOriginalTiming({
+        sourcePath,
+        startS: 0,
+        endS: 5,
+        outputPath: join(dir, 'job-a.mp4'),
+        ffmpegExec: makeRealFlockExec('A'),
+      }),
+      cutClipWithOriginalTiming({
+        sourcePath,
+        startS: 0,
+        endS: 5,
+        outputPath: join(dir, 'job-b.mp4'),
+        ffmpegExec: makeRealFlockExec('B'),
+      }),
+    ])
+
+    const lines = readFileSync(logPath, 'utf8').trim().split('\n')
+    expect(lines).toHaveLength(4)
+    // First job must emit START then END before the second job emits START
+    const firstTag = lines[0]!.split(' ')[1]
+    const secondTag = lines[2]!.split(' ')[1]
+    expect(firstTag).not.toBe(secondTag)
+    expect(lines[1]).toMatch(new RegExp(`^END ${firstTag} `))
+    expect(lines[3]).toMatch(new RegExp(`^END ${secondTag} `))
+    expect(existsSync(join(dir, 'job-a.mp4'))).toBe(true)
+    expect(existsSync(join(dir, 'job-b.mp4'))).toBe(true)
+    // Lock file stays in place and is never deleted
+    expect(existsSync(lockFilePath)).toBe(true)
+  })
+
+  it('returns busy immediately (flock -E 75 -n) when another real job holds the lock', async () => {
+    const dir = makeTempDir()
+    const lockFilePath = join(dir, 'busy.lock')
+    const startedMarker = join(dir, 'holder.started')
+    const sourcePath = join(dir, 'in.mp4')
+    writeFileSync(sourcePath, 'input-bytes')
+
+    const holder = spawn(
+      'flock',
+      [
+        '-E',
+        '75',
+        '-n',
+        lockFilePath,
+        'bash',
+        '-c',
+        'touch "$1"; sleep 2',
+        '_',
+        startedMarker,
+      ],
+      { stdio: 'ignore' },
+    )
+
+    try {
+      await waitForFile(startedMarker)
+
+      await expect(
+        cutClipWithOriginalTiming({
+          sourcePath,
+          startS: 0,
+          endS: 5,
+          outputPath: join(dir, 'should-fail-busy.mp4'),
+          lockFilePath,
+          lockMode: 'fail_fast',
+          detectMemoryLimiter: () => (_bin, args) => ({
+            command: 'bash',
+            args: ['-c', 'printf "never" > "$1"', '_', args[args.length - 1]!],
+            kind: 'prlimit',
+          }),
+        }),
+      ).rejects.toThrow(ClipJobBusyError)
+
+      expect(existsSync(join(dir, 'should-fail-busy.mp4'))).toBe(false)
+    } finally {
+      holder.kill('SIGKILL')
     }
+  })
 
-    const job1 = cutClipWithOriginalTiming({
+  it('keeps the lock held if the parent process is killed while the job runs so a second job still waits', async () => {
+    const dir = makeTempDir()
+    const lockFilePath = join(dir, 'kill-parent.lock')
+    const startedMarker = join(dir, 'job1.started')
+    const finishedMarker = join(dir, 'job1.finished')
+    const job2Marker = join(dir, 'job2.started')
+    const sourcePath = join(dir, 'in.mp4')
+    writeFileSync(sourcePath, 'input-bytes')
+
+    // Spawn a real parent Node process that starts a detached flock job via our runner,
+    // and then kill that parent process with SIGKILL while the job is mid-flight.
+    const parentScript = `
+      const { spawn } = require('node:child_process');
+      const child = spawn('flock', [
+        '-E', '75', '-w', '10', ${JSON.stringify(lockFilePath)},
+        'prlimit', '--as=${MAX_CLIP_MEMORY_BYTES}', '--',
+        'bash', '-c', 'touch "$1"; sleep 0.8; touch "$2"', '_',
+        ${JSON.stringify(startedMarker)}, ${JSON.stringify(finishedMarker)}
+      ], { detached: true, stdio: 'ignore' });
+      child.unref();
+      setInterval(() => {}, 1000);
+    `
+    const parentProc = spawn(process.execPath, ['-e', parentScript], {
+      stdio: 'ignore',
+    })
+
+    await waitForFile(startedMarker)
+    // Kill the parent process while the flock+prlimit+bash job is still running
+    parentProc.kill('SIGKILL')
+    await new Promise<void>((resolve) => {
+      parentProc.once('exit', () => resolve())
+    })
+
+    // Start job 2 with flock -w 10; it MUST wait until job1 touches finishedMarker
+    await cutClipWithOriginalTiming({
       sourcePath,
       startS: 0,
-      endS: 10,
-      outputPath: join(dir, 'clip-1.mp4'),
+      endS: 5,
+      outputPath: join(dir, 'job-2-after-kill.mp4'),
       lockFilePath,
       lockMode: 'wait',
-      ffmpegExec: slowExec,
+      lockWaitTimeoutMs: 10_000,
+      detectMemoryLimiter: () => (_bin, args) => ({
+        command: 'bash',
+        args: [
+          '-c',
+          'test -f "$1" && touch "$2" && printf "after-job1" > "$3"',
+          '_',
+          finishedMarker,
+          job2Marker,
+          args[args.length - 1]!,
+        ],
+        kind: 'prlimit',
+      }),
     })
 
-    await firstEntered
+    expect(existsSync(finishedMarker)).toBe(true)
+    expect(existsSync(job2Marker)).toBe(true)
+    expect(readFileSync(join(dir, 'job-2-after-kill.mp4'), 'utf8')).toBe('after-job1')
+    expect(existsSync(lockFilePath)).toBe(true)
+  })
 
-    // fail_fast parallel request returns "busy" immediately instead of running beside job1
+  it('refuses to cut when no flock or no 2 GB memory limiter is available', async () => {
+    const dir = makeTempDir()
+    const sourcePath = join(dir, 'in.mp4')
+    writeFileSync(sourcePath, 'input-bytes')
+
     await expect(
       cutClipWithOriginalTiming({
         sourcePath,
         startS: 0,
         endS: 10,
-        outputPath: join(dir, 'clip-busy.mp4'),
-        lockFilePath,
-        lockMode: 'fail_fast',
-        ffmpegExec: slowExec,
+        outputPath: join(dir, 'no-flock.mp4'),
+        lockFilePath: join(dir, 'no-flock.lock'),
+        detectFlock: () => false,
       }),
-    ).rejects.toThrow(ClipJobBusyError)
+    ).rejects.toThrow(ClipResourceLimitError)
 
-    // wait-mode parallel request waits until job1 finishes, never running concurrently
-    const job2 = cutClipWithOriginalTiming({
-      sourcePath,
-      startS: 0,
-      endS: 10,
-      outputPath: join(dir, 'clip-2.mp4'),
-      lockFilePath,
-      lockMode: 'wait',
-      ffmpegExec: slowExec,
-    })
+    await expect(
+      cutClipWithOriginalTiming({
+        sourcePath,
+        startS: 0,
+        endS: 10,
+        outputPath: join(dir, 'no-limit.mp4'),
+        lockFilePath: join(dir, 'no-limit.lock'),
+        detectMemoryLimiter: () => null,
+      }),
+    ).rejects.toThrow(ClipResourceLimitError)
 
-    allowFirstFinish()
-    await Promise.all([job1, job2])
-
-    expect(maxConcurrent).toBe(1)
-    expect(existsSync(join(dir, 'clip-1.mp4'))).toBe(true)
-    expect(existsSync(join(dir, 'clip-2.mp4'))).toBe(true)
-    expect(existsSync(lockFilePath)).toBe(false)
-  })
-
-  it('respects a lock held by another OS process on the machine', async () => {
-    const dir = makeTempDir()
-    const lockFilePath = join(dir, 'cross-proc.lock')
-    // Spawn a real separate process to act as another process holding the lock
-    const holder = spawn('sleep', ['5'], { stdio: 'ignore' })
-    try {
-      writeFileSync(
-        lockFilePath,
-        JSON.stringify({ pid: holder.pid, token: 'other-proc', acquired_at: new Date().toISOString() }),
-      )
-
-      await expect(
-        withMachineClipLock({ lockFilePath, lockMode: 'fail_fast' }, async () => 'ok'),
-      ).rejects.toThrow(/busy/i)
-    } finally {
-      holder.kill('SIGKILL')
-    }
+    expect(existsSync(join(dir, 'no-flock.mp4'))).toBe(false)
+    expect(existsSync(join(dir, 'no-limit.mp4'))).toBe(false)
   })
 
   it('kills the whole job on timeout and removes partial temporary output', async () => {
@@ -140,22 +258,6 @@ describe('Clip job limits, machine lock, timeout cleanup, and atomic rename (poi
     const sourcePath = join(dir, 'in.mp4')
     writeFileSync(sourcePath, 'input-bytes')
 
-    // Use a real child process via memory-limited executor wrapper pointing to bash
-    // that writes partial output to the target arg and then sleeps past the timeout.
-    const exec = createMemoryLimitedFfmpegExecutor(() => (_bin, args) => {
-      const targetTempPath = args[args.length - 1]!
-      return {
-        command: 'bash',
-        args: [
-          '-c',
-          'printf "partial-bytes" > "$1"; sleep 10',
-          '_',
-          targetTempPath,
-        ],
-        kind: 'prlimit',
-      }
-    })
-
     await expect(
       cutClipWithOriginalTiming({
         sourcePath,
@@ -164,48 +266,34 @@ describe('Clip job limits, machine lock, timeout cleanup, and atomic rename (poi
         outputPath: outPath,
         lockFilePath,
         jobTimeoutMs: 150,
-        ffmpegExec: exec,
+        detectMemoryLimiter: () => (_bin, args) => ({
+          command: 'bash',
+          args: [
+            '-c',
+            'printf "partial-bytes" > "$1"; sleep 10',
+            '_',
+            args[args.length - 1]!,
+          ],
+          kind: 'prlimit',
+        }),
       }),
     ).rejects.toThrow(ClipTimeoutError)
 
     expect(existsSync(outPath)).toBe(false)
     expect(readdirSync(dir).filter((f) => f.startsWith('.tmp-'))).toEqual([])
-    expect(existsSync(lockFilePath)).toBe(false)
   })
 
-  it('refuses to cut when no 2 GB memory limiter is available', async () => {
-    const dir = makeTempDir()
-    const outPath = join(dir, 'no-limit.mp4')
-    const sourcePath = join(dir, 'in.mp4')
-    writeFileSync(sourcePath, 'input-bytes')
-
-    await expect(
-      cutClipWithOriginalTiming({
-        sourcePath,
-        startS: 0,
-        endS: 10,
-        outputPath: outPath,
-        lockFilePath: join(dir, 'no-limit.lock'),
-        detectMemoryLimiter: () => null,
-      }),
-    ).rejects.toThrow(ClipResourceLimitError)
-
-    expect(existsSync(outPath)).toBe(false)
-  })
-
-  it('writes to a temporary filename first, renames only on success, passes -threads 2, and wraps with 2 GB prlimit', async () => {
+  it('writes to a temporary filename first, renames only on success, passes -threads 2, and detects OS flock + 2 GB limiter', async () => {
     const dir = makeTempDir()
     const outPath = join(dir, 'atomic-clip.mp4')
     const sourcePath = join(dir, 'in.mp4')
     writeFileSync(sourcePath, 'input-bytes')
-    // Pre-populate final output to prove an interrupted cut never overwrites or corrupts it
     writeFileSync(outPath, 'previous-valid-clip')
 
     const seenTempArgs: string[] = []
     const failingExec = vi.fn<FfmpegExecutor>(async (args) => {
       const target = args[args.length - 1]!
       seenTempArgs.push(target)
-      // Simulate ffmpeg writing partial bytes then crashing
       writeFileSync(target, 'corrupt-partial')
       return { exitCode: 1, stderr: 'simulated crash' }
     })
@@ -216,7 +304,6 @@ describe('Clip job limits, machine lock, timeout cleanup, and atomic rename (poi
         startS: 0,
         endS: 8,
         outputPath: outPath,
-        lockFilePath: join(dir, 'atomic.lock'),
         ffmpegExec: failingExec,
       }),
     ).rejects.toThrow(/Clip cut failed/)
@@ -226,7 +313,6 @@ describe('Clip job limits, machine lock, timeout cleanup, and atomic rename (poi
     expect(existsSync(seenTempArgs[0]!)).toBe(false)
     expect(readFileSync(outPath, 'utf8')).toBe('previous-valid-clip')
 
-    // Now test successful atomic cut and verify -threads 2 on both input and output
     const successExec = vi.fn<FfmpegExecutor>(async (args) => {
       const target = args[args.length - 1]!
       expect(args.filter((a) => a === '-threads')).toHaveLength(2)
@@ -240,14 +326,13 @@ describe('Clip job limits, machine lock, timeout cleanup, and atomic rename (poi
       startS: 0,
       endS: 8,
       outputPath: outPath,
-      lockFilePath: join(dir, 'atomic.lock'),
       ffmpegExec: successExec,
     })
 
     expect(readFileSync(outPath, 'utf8')).toBe('clean-new-clip')
     expect(readdirSync(dir).filter((f) => f.startsWith('.tmp-'))).toEqual([])
 
-    // Verify default memory limiter on Linux enforces 2 GB
+    expect(defaultDetectFlock()).toBe(true)
     const limiter = defaultDetectMemoryLimiter()
     expect(limiter).not.toBeNull()
     const wrapped = limiter!('/usr/bin/ffmpeg', ['-version'])

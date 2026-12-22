@@ -154,6 +154,7 @@ export interface ReconcileClipsOptions {
   checkAccess?: ProducerAccessChecker
   ffmpegExec?: FfmpegExecutor
   detectMemoryLimiter?: () => MemoryLimitWrapper | null
+  detectFlock?: () => boolean
   lockFilePath?: string
   lockMode?: LockMode
   lockWaitTimeoutMs?: number
@@ -192,6 +193,7 @@ export async function reconcileClipsForCards(
       checkAccess: options.checkAccess,
       ffmpegExec: options.ffmpegExec,
       detectMemoryLimiter: options.detectMemoryLimiter,
+      detectFlock: options.detectFlock,
       lockFilePath: options.lockFilePath,
       lockMode: options.lockMode,
       lockWaitTimeoutMs: options.lockWaitTimeoutMs,
