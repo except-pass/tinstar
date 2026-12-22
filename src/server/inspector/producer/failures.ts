@@ -93,12 +93,12 @@ export function toPlayerChapters(
   revision?: Partial<ExpectedCardRevision> | ((cardKey: string) => Partial<ExpectedCardRevision> | undefined),
 ): PlayerChapterItem[] {
   const target = typeof revision === 'function' ? undefined : revision?.card_key
-  const targetInClip = record.chapters.some((ch) => ch.chapter.card_key === target)
+  const unknownTarget = target !== undefined && !record.chapters.some((ch) => ch.chapter.card_key === target)
   return record.chapters.map((ch) => {
     const cardKey = ch.chapter.card_key
     const expected = typeof revision === 'function'
       ? revision(cardKey)
-      : (targetInClip ? target : record.card_key) === cardKey ? revision : undefined
+      : unknownTarget || (target ?? record.card_key) === cardKey ? revision : undefined
     const currency = chapterCurrency(record, ch, expected ?? {})
     let fallback: ChapterFallbackNotice | null = null
     if (!ch.access_rule.allowed) {

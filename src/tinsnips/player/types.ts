@@ -84,6 +84,7 @@ export interface TinSnipsPlayerHandle {
   play: () => void
   pause: () => void
   seek: (timeS: number) => void
+  restorePosition: (index: number, timeS: number, paused: boolean) => void
   getCurrentChapter: () => PlayerChapterItem | null
   getCurrentTime: () => number
   setCaptionsOn: (on: boolean) => void

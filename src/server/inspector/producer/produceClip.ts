@@ -92,16 +92,19 @@ function buildFallbackBlock(params: {
 async function resolveAccessRule(
   options: ProduceClipOptions,
   cardKey: string,
+  evidenceIds: string[],
   referencedSources: ProducerSourceMedia[],
 ): Promise<ProducerAccessRule> {
-  const deniedSource = referencedSources.find((s) => s.access.status === 'inaccessible')
+  const deniedSource = referencedSources.find((s) => s.access.status === 'inaccessible') ??
+    (options.packet?.card_key === cardKey && options.packet.evidence.find((item) =>
+      evidenceIds.includes(item.evidence_id) && item.access.status === 'inaccessible'))
   if (deniedSource) {
     return {
       allowed: false,
       reason:
         deniedSource.access.reason ??
         `Source ${deniedSource.evidence_id} is inaccessible.`,
-      inherited_from_evidence_ids: referencedSources.map((s) => s.evidence_id),
+      inherited_from_evidence_ids: evidenceIds,
       policy_note: deniedSource.access.reason ?? 'Source access closed.',
     }
   }
@@ -109,24 +112,21 @@ async function resolveAccessRule(
   if (options.checkAccess) {
     const checked = await options.checkAccess({
       card_key: cardKey,
-      evidence_ids: referencedSources.map((s) => s.evidence_id),
+      evidence_ids: [...evidenceIds],
       source_paths: referencedSources
         .map((s) => s.local_path)
         .filter((p): p is string => Boolean(p)),
     })
     return {
       ...checked,
-      inherited_from_evidence_ids:
-        checked.inherited_from_evidence_ids.length > 0
-          ? checked.inherited_from_evidence_ids
-          : referencedSources.map((s) => s.evidence_id),
+      inherited_from_evidence_ids: [...new Set([...evidenceIds, ...checked.inherited_from_evidence_ids])],
     }
   }
 
   return {
     allowed: true,
     reason: null,
-    inherited_from_evidence_ids: referencedSources.map((s) => s.evidence_id),
+    inherited_from_evidence_ids: evidenceIds,
     policy_note: 'Available at production time; re-check required at playback.',
   }
 }
@@ -203,6 +203,13 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
       if (step.source_evidence_id) ids.add(step.source_evidence_id)
     }
 
+    const findings = input.formats.includes('evidence_summary') && options.packet?.card_key === card_key
+      ? options.packet.findings.filter((finding) => input.criterion_ids.includes(finding.criterion_id))
+      : []
+    for (const finding of findings) {
+      for (const id of finding.evidence_ids) ids.add(id)
+    }
+    const evidenceIds = [...ids]
     const sourceById = new Map<string, ProducerSourceMedia>()
     for (const source of options.sources) {
       if (source.card_key === card_key ||
@@ -210,14 +217,14 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
         sourceById.set(source.evidence_id, source)
       }
     }
-    const chapterSources = [...ids]
+    const chapterSources = evidenceIds
       .map((id) => sourceById.get(id))
       .filter((s): s is ProducerSourceMedia => Boolean(s))
-    const accessRule = await resolveAccessRule(options, card_key, chapterSources)
+    const accessRule = await resolveAccessRule(options, card_key, evidenceIds, chapterSources)
     const videoSrc = chapterSources.find((s) => s.media_kind === 'video')
     const chapterDir = {
       ...input,
-      source_evidence_ids: [...ids],
+      source_evidence_ids: evidenceIds,
       keep_original_audio: input.keep_original_audio ??
         (input.formats.includes('demonstration') && videoSrc?.has_original_audio === true),
     }
@@ -225,7 +232,7 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
     const artifactKey = computeClipCacheKey({
       ...context,
       directions: chapterDirections,
-      media: { chapterSources, accessRule, publicBaseUrl, preferOriginalRange, outputDir },
+      media: { chapterSources, findings, accessRule, publicBaseUrl, preferOriginalRange, outputDir },
     })
     const matches = (ch: ProducedChapterArtifact) =>
       ch.artifact_key === artifactKey && hasUsableArtifacts(ch)
@@ -237,7 +244,6 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
     }
     const generatedPaths: string[] = []
     regenerated.add(card_key)
-    const packet = options.packet?.card_key === card_key ? options.packet : undefined
     const durationS = computeChapterDurationS(chapterDir, directions.target_duration_s)
     const { timed_captions, narration_cues, silent_stretches } = accessRule.allowed
       ? buildChapterCaptionsAndNarration(chapterDirections, chapterDir, durationS)
@@ -560,30 +566,21 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
           }
           blocks.push(seqBlock)
         } else if (fmt === 'evidence_summary') {
-          const unmetFromPacket =
-            packet?.findings
-              .filter(
-                (f) =>
-                  chapterDir.criterion_ids.includes(f.criterion_id) && f.state !== 'pass',
-              )
-              .map((f) => ({
-                criterion_id: f.criterion_id,
-                state: f.state,
-                gap: f.note || `Criterion ${f.criterion_id} is ${f.state}.`,
-              })) ?? []
-
-          const claimsFromPacket =
-            packet?.findings
-              .filter(
-                (f) =>
-                  chapterDir.criterion_ids.includes(f.criterion_id) && f.state === 'pass',
-              )
-              .map((f) => ({
-                claim_id: `claim-${f.criterion_id.toLowerCase()}`,
-                text: f.note || `${f.criterion_id} passed.`,
-                basis: f.basis,
-                evidence_ids: f.evidence_ids,
-              })) ?? []
+          const unmetFromPacket = findings
+            .filter((f) => f.state !== 'pass')
+            .map((f) => ({
+              criterion_id: f.criterion_id,
+              state: f.state,
+              gap: f.note || `Criterion ${f.criterion_id} is ${f.state}.`,
+            }))
+          const claimsFromPacket = findings
+            .filter((f) => f.state === 'pass')
+            .map((f) => ({
+              claim_id: `claim-${f.criterion_id.toLowerCase()}`,
+              text: f.note || `${f.criterion_id} passed.`,
+              basis: f.basis,
+              evidence_ids: f.evidence_ids,
+            }))
 
           const hasMedia = chapterSources.some(
             (s) => s.media_kind !== 'log' && (s.local_path || s.public_or_private_url),

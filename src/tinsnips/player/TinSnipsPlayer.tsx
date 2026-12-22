@@ -109,13 +109,6 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
 
     const currentChapter = chapters[chapterIndex] ?? null
 
-    useEffect(() => {
-      if (chapters.length === 0) return
-      if (chapterIndex >= chapters.length) {
-        setChapterIndex(0)
-      }
-    }, [chapters.length, chapterIndex])
-
     const sourceKey = JSON.stringify([
       currentChapter?.chapter, currentChapter?.build_revision, currentChapter?.expected_build_revision,
       currentChapter?.primary_source_url, currentChapter?.access_policy_note, currentChapter?.fallback,
@@ -162,7 +155,10 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
     const chapterDuration = Math.max(1, currentChapter?.duration_s ?? 15)
 
     const currentTimeRef = useRef(currentTime)
-    currentTimeRef.current = currentTime
+    const setTime = useCallback((time: number) => {
+      currentTimeRef.current = time
+      setCurrentTime(time)
+    }, [])
 
     const updatePaused = useCallback(
       (nextPaused: boolean) => {
@@ -189,12 +185,12 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
     const updateTime = useCallback(
       (nextTimeS: number) => {
         const clamped = Math.max(0, Math.min(chapterDuration, nextTimeS))
-        setCurrentTime(clamped)
+        setTime(clamped)
         if (currentChapter) {
           onTimeChange?.(clamped, currentChapter)
         }
       },
-      [chapterDuration, currentChapter, onTimeChange],
+      [chapterDuration, currentChapter, onTimeChange, setTime],
     )
 
     const handleOpenOriginal = useCallback(
@@ -216,11 +212,15 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
         if (nextIndex < 0 || nextIndex >= chapters.length) return
         const target = chapters[nextIndex]!
         setChapterIndex(nextIndex)
-        setCurrentTime(0)
+        setTime(0)
         onChapterChange?.(target, nextIndex)
       },
-      [chapters, onChapterChange],
+      [chapters, onChapterChange, setTime],
     )
+
+    useEffect(() => {
+      if (chapters.length && chapterIndex >= chapters.length) selectChapter(0)
+    }, [chapters.length, chapterIndex, selectChapter])
 
     useImperativeHandle(
       ref,
@@ -230,7 +230,12 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
           updatePaused(false)
         },
         pause: () => updatePaused(true),
-        seek: (timeS: number) => updateTime(timeS),
+        seek: updateTime,
+        restorePosition: (index: number, time: number, nextPaused: boolean) => {
+          setChapterIndex(index)
+          setTime(time)
+          setPaused(nextPaused)
+        },
         getCurrentChapter: () => currentChapter,
         getCurrentTime: () => currentTimeRef.current,
         setCaptionsOn: (on: boolean) => updateCaptions(on),
@@ -240,6 +245,7 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
         effectiveFallback,
         updatePaused,
         updateTime,
+        setTime,
         currentChapter,
         updateCaptions,
         handleOpenOriginal,

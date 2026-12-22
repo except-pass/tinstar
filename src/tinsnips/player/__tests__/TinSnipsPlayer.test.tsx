@@ -1,4 +1,4 @@
-import { createRef } from 'react'
+import { createRef, useState } from 'react'
 import '@testing-library/jest-dom/vitest'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
@@ -6,6 +6,7 @@ import { PRESENTATION_FIXTURE_V1 } from '../../presentation'
 import {
   DailyReelPlayer,
   TinSnipsPlayer,
+  type DailyReelBookmark,
   type PlaybackAccessChecker,
   type PlayerChapterItem,
   type SourceJumpEvent,
@@ -338,4 +339,68 @@ describe('Playback boundaries', () => {
     rerender(<DailyReelPlayer {...props} reelId="tomorrow" initialBookmark={bookmark} />)
     expect(screen.getByTestId('player-card-key')).toHaveTextContent('DEMO-1')
   })
+})
+
+it('keeps the video and viewing controls mounted when the parent echoes saved bookmarks', () => {
+  const chapters = [buildSampleChapters()[1]!]
+  const checker = vi.fn(allowAllAccess)
+  function Parent() {
+    const [bookmark, save] = useState<DailyReelBookmark | null>(null)
+    return <DailyReelPlayer
+      reelId="today" title="Today" totalDurationS={7} coverageLabel="One" chapters={chapters}
+      initialBookmark={bookmark} onSaveBookmark={save} accessChecker={checker}
+    />
+  }
+  render(<Parent />)
+  const video = screen.getByTestId('demo-video') as HTMLVideoElement
+  fireEvent.click(screen.getByTestId('demo-zoom-toggle'))
+  fireEvent.click(screen.getByTestId('player-cc-btn'))
+  fireEvent.click(screen.getByTestId('daily-reel-resume-btn'))
+  video.currentTime = 2
+  fireEvent.timeUpdate(video)
+  fireEvent.click(screen.getByTestId('daily-reel-pause-btn'))
+  expect(screen.getByTestId('demo-video')).toBe(video)
+  expect(screen.getByTestId('player-time-display')).toHaveTextContent('0:02')
+  expect(screen.getByTestId('demo-zoom-toggle')).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.getByTestId('player-cc-btn')).toHaveTextContent('CC Off')
+  expect(checker).toHaveBeenCalledTimes(1)
+})
+
+it('saves zero when a non-video chapter resets and pauses in the same tick', () => {
+  vi.useFakeTimers()
+  try {
+    const save = vi.fn()
+    render(<DailyReelPlayer
+      reelId="today" title="Today" totalDurationS={8} coverageLabel="One"
+      chapters={[buildSampleChapters()[2]!]} accessChecker={allowAllAccess} onSaveBookmark={save}
+      initialBookmark={{ reel_id: 'today', chapter_index: 0, time_s: 7.5, paused: false, updated_at: 'now' }}
+    />)
+    act(() => { vi.advanceTimersByTime(500) })
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ time_s: 0, paused: true }))
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('opens the primary demonstration at the latest seek while preserving explicit block jumps', () => {
+  const item = structuredClone(buildSampleChapters()[1]!)
+  const [demo, measurement] = item.chapter.blocks
+  if (demo?.format !== 'demonstration' || measurement?.format !== 'measurement') throw new Error('Expected mixed chapter')
+  demo.original_time_range = { start_s: 75, end_s: 82 }
+  measurement.rows[0]!.source_url = './metrics'
+  item.chapter.blocks = [measurement, demo]
+  const ref = createRef<TinSnipsPlayerHandle>()
+  const jump = vi.fn()
+  render(<TinSnipsPlayer ref={ref} chapters={[item]} accessChecker={allowAllAccess} onSourceJump={jump} />)
+  act(() => {
+    ref.current!.seek(3)
+    ref.current!.openOriginal()
+  })
+  expect(jump).toHaveBeenLastCalledWith(expect.objectContaining({
+    block_id: demo.block_id, source_url: demo.jump_to_original_url, source_time_s: 78,
+  }))
+  act(() => ref.current!.openOriginal(measurement))
+  expect(jump).toHaveBeenLastCalledWith(expect.objectContaining({
+    block_id: measurement.block_id, source_url: './metrics', source_time_s: 3,
+  }))
 })

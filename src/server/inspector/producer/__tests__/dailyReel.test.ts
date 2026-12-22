@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   InMemoryClipRegistry,
   assembleDailyReel,
+  toPlayerChapters,
   produceClip,
   type FfmpegExecutor,
   type ProducerDirections,
@@ -193,6 +194,20 @@ function twoCardClip() {
 }
 
 describe('Two cards in one clip', () => {
+  it('withholds all chapters for an absent card but scopes known revisions to their card', async () => {
+    const { record } = await produceClip(twoCardClip())
+    const missing = toPlayerChapters(record, { card_key: 'OTHER' })
+    expect(missing).toHaveLength(2)
+    for (const item of missing) {
+      expect(item.fallback?.kind).toBe('stale_build')
+      expect(item.primary_source_url).toBeNull()
+    }
+    const targeted = toPlayerChapters(record, { card_key: 'DEMO-2', build_revision: 'new' })
+    expect(targeted[0]?.fallback).toBeNull()
+    expect(targeted[1]?.fallback?.kind).toBe('stale_build')
+  })
+
+
   it('withholds only the outdated chapter and preserves both cards’ review details', async () => {
     const input = twoCardClip()
     const { record } = await produceClip(input)

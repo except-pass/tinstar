@@ -28,19 +28,27 @@ export function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
   )
 }
 
+function primaryBlock(chapter: PlayerChapterItem): PresentationBlock | undefined {
+  const { blocks } = chapter.chapter
+  return blocks.find((block) => block.format === 'demonstration') ??
+    blocks.find((block) => block.original_time_range != null) ?? blocks[0]
+}
+
+function mediaUrl(block: PresentationBlock): string | null {
+  if (block.format === 'demonstration') return block.media_url
+  if (block.format === 'before_after') return block.after.media_url
+  if (block.format === 'reference_actual') return block.actual.media_url
+  if (block.format === 'evidence_summary') return block.sources.find((s) => s.url)?.url ?? null
+  if (block.format === 'measurement') return block.rows.find((row) => row.source_url)?.source_url ?? null
+  return null
+}
+
 export function extractPrimaryMediaUrl(chapter: PlayerChapterItem): string | null {
   if (sourceRestriction(chapter)) return null
   if (chapter.primary_source_url) return chapter.primary_source_url
-  for (const block of chapter.chapter.blocks) {
-    if (block.format === 'demonstration') return block.media_url
-    if (block.format === 'before_after') return block.after.media_url
-    if (block.format === 'reference_actual') return block.actual.media_url
-    if (block.format === 'evidence_summary') {
-      const firstUrl = block.sources.find((s) => s.url)?.url
-      if (firstUrl) return firstUrl
-    }
-  }
-  return null
+  const primary = primaryBlock(chapter)
+  if (!primary) return null
+  return mediaUrl(primary) ?? chapter.chapter.blocks.map(mediaUrl).find(Boolean) ?? null
 }
 
 export function extractAllSourceEvidenceIds(chapter: PlayerChapterItem): string[] {
@@ -104,7 +112,7 @@ export function resolveSourceTimeS(
   localTimeS: number,
   block?: PresentationBlock,
 ): number {
-  const targetBlock = block ?? chapter.chapter.blocks[0]
+  const targetBlock = block ?? primaryBlock(chapter)
   const clampedLocal = Math.max(0, localTimeS)
   if (!targetBlock) return clampedLocal
 
@@ -136,25 +144,11 @@ export function resolveBlockSourceUrl(
   block?: PresentationBlock,
 ): string | null {
   if (sourceRestriction(chapter)) return null
-  const targetBlock = block ?? chapter.chapter.blocks[0]
-  if (targetBlock) {
-    if (targetBlock.format === 'demonstration') {
-      return targetBlock.jump_to_original_url ?? targetBlock.media_url
-    }
-    if (targetBlock.format === 'before_after') {
-      return targetBlock.after.media_url
-    }
-    if (targetBlock.format === 'reference_actual') {
-      return targetBlock.actual.media_url
-    }
-    if (targetBlock.format === 'measurement') {
-      return targetBlock.rows.find((r) => r.source_url)?.source_url ?? chapter.primary_source_url ?? null
-    }
-    if (targetBlock.format === 'evidence_summary') {
-      return targetBlock.sources.find((s) => s.url)?.url ?? chapter.primary_source_url ?? null
-    }
+  const targetBlock = block ?? primaryBlock(chapter)
+  if (targetBlock?.format === 'demonstration') {
+    return targetBlock.jump_to_original_url ?? targetBlock.media_url
   }
-  return extractPrimaryMediaUrl(chapter)
+  return (targetBlock && mediaUrl(targetBlock)) ?? extractPrimaryMediaUrl(chapter)
 }
 
 export function buildSourceJumpEvent(
@@ -165,15 +159,15 @@ export function buildSourceJumpEvent(
 ): SourceJumpEvent {
   const restriction = sourceRestriction(chapter)
   const allowed = access.allowed && !restriction
-  const targetBlock = block ?? chapter.chapter.blocks[0] ?? null
+  const targetBlock = block ?? primaryBlock(chapter)
   return {
     card_key: chapter.chapter.card_key,
     chapter_id: chapter.chapter.chapter_id,
     block_id: targetBlock?.block_id ?? null,
     criterion_ids: targetBlock?.criterion_ids ?? chapter.chapter.criterion_ids,
     source_evidence_ids: targetBlock?.source_evidence_ids ?? extractAllSourceEvidenceIds(chapter),
-    source_url: allowed ? resolveBlockSourceUrl(chapter, targetBlock ?? undefined) : null,
-    source_time_s: resolveSourceTimeS(chapter, localTimeS, targetBlock ?? undefined),
+    source_url: allowed ? resolveBlockSourceUrl(chapter, targetBlock) : null,
+    source_time_s: resolveSourceTimeS(chapter, localTimeS, targetBlock),
     build_revision: chapter.build_revision,
     site_or_device: chapter.site_or_device,
     access_allowed: allowed,

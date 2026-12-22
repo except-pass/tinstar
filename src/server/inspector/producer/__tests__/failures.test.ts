@@ -1,6 +1,8 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import fixtures from '../../../../shared/fixtures/reviewPackets.v1.json'
+import { reviewPacketSchema } from '../../../../shared/reviewPacket'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   InMemoryClipRegistry,
@@ -212,4 +214,34 @@ describe('Inspector TinSnips failure, staleness, and selective regeneration (ste
       }).current,
     ).toBe(false)
   })
+})
+
+it('authorizes direct and packet evidence without media before exposing summary claims', async () => {
+  const packet = reviewPacketSchema.parse(fixtures.packets[0])
+  packet.findings[1]!.evidence_ids = ['unrelated']
+  const { directions } = makeCardInput(packet.card_key, '')
+  directions.chapters[0]!.formats = ['evidence_summary']
+  directions.chapters[0]!.source_evidence_ids = ['direct']
+  const input = { directions, sources: [], packet, registry: new InMemoryClipRegistry(), outputDir: makeTempDir() }
+  const checkAccess = vi.fn(({ evidence_ids }: { evidence_ids: string[] }) => ({
+    allowed: !evidence_ids.includes('ev-101-1'),
+    reason: 'Restricted finding',
+    inherited_from_evidence_ids: ['direct'],
+  }))
+  const denied = await produceClip({ ...input, checkAccess })
+  expect(checkAccess).toHaveBeenCalledWith({
+    card_key: packet.card_key, evidence_ids: ['direct', 'ev-101-1'], source_paths: [],
+  })
+  expect(denied.record.chapters[0]).toMatchObject({
+    fallback_kind: 'access_denied',
+    access_rule: { inherited_from_evidence_ids: ['direct', 'ev-101-1'] },
+    chapter: { blocks: [{ supported_claims: [], timed_captions: [], sources: [] }] },
+  })
+  const allowed = await produceClip(input)
+  expect(allowed.record.chapters[0]?.chapter.blocks[0]).toMatchObject({
+    source_evidence_ids: ['direct', 'ev-101-1'],
+    supported_claims: [{ text: packet.findings[0]!.note }],
+  })
+  packet.evidence[0]!.access = { status: 'inaccessible', reason: 'Closed' }
+  expect((await produceClip(input)).record.chapters[0]?.fallback_kind).toBe('access_denied')
 })
