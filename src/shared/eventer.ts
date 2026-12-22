@@ -356,6 +356,7 @@ export const eventerCardWaitSchema = z.object({
   wiring_status: z.enum(['wired', 'manual', 'unwired', 'exception', 'unknown']),
   listener_ids: z.array(identifier),
   next_check_in: isoDateTime.nullable(),
+  freshness: eventerFreshnessSchema.optional(),
 }).strict()
 export type EventerCardWait = z.infer<typeof eventerCardWaitSchema>
 

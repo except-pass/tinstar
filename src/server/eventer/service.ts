@@ -17,6 +17,9 @@ import { privateCredential } from '../reconciliation/credentials'
 import { privatePeer } from '../reconciliation/mcp'
 import { secretEquals } from '../reconciliation/sessions'
 import { startEventerRuntime, syncFromLocalJournal } from './broker'
+import { boardObservationToSync } from './boardCards'
+import type { Observation } from '../reconciliation/observation'
+import type { WorkData } from '../reconciliation/workReader'
 import { EventerDeliveryDispatcher, type DeliveryDispatcherOptions, type InboxBrokerHandle } from './delivery'
 import { eventsToolSchema, subscriptionsToolSchema, type EventsToolInput, type SubscriptionsToolInput } from './schemas'
 import {
@@ -216,6 +219,11 @@ export class EventerService {
 
   isCardWaitClaimed(cardId: string, generation: string): boolean {
     return this.store.isCardWaitClaimed(cardId, generation)
+  }
+
+  syncBoardObservation(observation: Observation<WorkData>): void {
+    const nowMs = this.now()
+    this.store.syncBoardCards(boardObservationToSync(observation, nowMs), nowMs)
   }
 
   private refreshJournalIfConfigured(): void {
