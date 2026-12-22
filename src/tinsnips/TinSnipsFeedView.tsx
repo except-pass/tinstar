@@ -292,87 +292,98 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
 
   return (
     <div
-      className="mx-auto flex w-full max-w-[460px] flex-col gap-2.5 px-4 pb-6 pt-2"
+      className="mx-auto flex h-full min-h-0 w-full max-w-[460px] flex-col px-4 pt-2"
       data-testid="tinsnips-feed-view"
     >
-      {/* Top Navigation & Progress Strip */}
-      <div className="flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => {
-            onUpdatePlaybackPosition(currentPacket.card_key, latestPosRef.current)
-            onBackToSummary()
-          }}
-          className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-3 text-xs font-semibold text-ink-high active:bg-surface-hover"
-          data-testid="feed-back-btn"
-        >
-          ← Queue
-        </button>
-        <div className="text-center">
-          <div className="text-xs font-semibold text-ink-high">
-            TinSnips · {pendingCount} pending
+      {/* Top Navigation & Progress Strip (pinned) */}
+      <div className="shrink-0 space-y-2 pb-2">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              onUpdatePlaybackPosition(currentPacket.card_key, latestPosRef.current)
+              onBackToSummary()
+            }}
+            className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-3 text-xs font-semibold text-ink-high active:bg-surface-hover"
+            data-testid="feed-back-btn"
+          >
+            ← Queue
+          </button>
+          <div className="text-center">
+            {selectedCount > 0 ? (
+              <button
+                type="button"
+                onClick={onOpenBatchConfirm}
+                className="inline-flex min-h-[44px] flex-col items-center justify-center rounded-lg px-2"
+              >
+                <span className="text-xs font-semibold text-ink-high">
+                  TinSnips · {pendingCount} pending
+                </span>
+                <span className="text-[11px] font-semibold text-emerald-300 underline">
+                  {selectedCount} selected for batch
+                </span>
+              </button>
+            ) : (
+              <div className="text-xs font-semibold text-ink-high">
+                TinSnips · {pendingCount} pending
+              </div>
+            )}
           </div>
-          {selectedCount > 0 && (
-            <button
-              type="button"
-              onClick={onOpenBatchConfirm}
-              className="text-[11px] font-semibold text-emerald-300 underline"
-            >
-              {selectedCount} selected for batch
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              setPaused(true)
+              onOpenCardDetail(currentPacket.card_key)
+            }}
+            className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-3 text-xs font-semibold text-primary"
+            data-testid="feed-proof-btn"
+          >
+            Details
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            setPaused(true)
-            onOpenCardDetail(currentPacket.card_key)
-          }}
-          className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-3 text-xs font-semibold text-primary"
-          data-testid="feed-proof-btn"
+
+        {/* Progress Strip — jump to any earlier or later card */}
+        <div
+          className="tinsnips-no-scrollbar flex items-center gap-1.5 overflow-x-auto"
+          role="tablist"
+          aria-label="Exception cards progress strip"
+          data-testid="progress-strip"
         >
-          Details
-        </button>
+          {feedCards.map((pkt) => {
+            const isActive = pkt.card_key === currentPacket.card_key
+            const pill = choicePill(pkt, cardStates[pkt.card_key])
+            return (
+              <button
+                key={pkt.card_key}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => {
+                  onUpdatePlaybackPosition(currentPacket.card_key, latestPosRef.current)
+                  setUndoBanner(null)
+                  onSelectActiveKey(pkt.card_key)
+                }}
+                className={`min-h-[44px] shrink-0 rounded-xl border px-2.5 py-1 text-left transition-colors ${
+                  isActive
+                    ? 'border-primary bg-primary/15 ring-1 ring-primary/60'
+                    : 'border-slate-800 bg-surface-panel'
+                }`}
+                data-testid={`strip-card-${pkt.card_key}`}
+              >
+                <div className="tinsnips-mono text-[11px] font-bold text-ink-high">
+                  {pkt.card_key}
+                </div>
+                <div className={`mt-0.5 rounded border px-1.5 py-0 text-[10px] font-medium ${pill.cls}`}>
+                  {pill.label}
+                </div>
+              </button>
+            )
+          })}
+        </div>
       </div>
 
-      {/* Progress Strip — jump to any earlier or later card */}
-      <div
-        className="tinsnips-no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-1"
-        role="tablist"
-        aria-label="Exception cards progress strip"
-        data-testid="progress-strip"
-      >
-        {feedCards.map((pkt) => {
-          const isActive = pkt.card_key === currentPacket.card_key
-          const pill = choicePill(pkt, cardStates[pkt.card_key])
-          return (
-            <button
-              key={pkt.card_key}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              onClick={() => {
-                onUpdatePlaybackPosition(currentPacket.card_key, latestPosRef.current)
-                setUndoBanner(null)
-                onSelectActiveKey(pkt.card_key)
-              }}
-              className={`min-h-[44px] shrink-0 rounded-xl border px-2.5 py-1 text-left transition-colors ${
-                isActive
-                  ? 'border-primary bg-primary/15 ring-1 ring-primary/60'
-                  : 'border-slate-800 bg-surface-panel'
-              }`}
-              data-testid={`strip-card-${pkt.card_key}`}
-            >
-              <div className="tinsnips-mono text-[11px] font-bold text-ink-high">
-                {pkt.card_key}
-              </div>
-              <div className={`mt-0.5 rounded border px-1.5 py-0 text-[10px] font-medium ${pill.cls}`}>
-                {pill.label}
-              </div>
-            </button>
-          )
-        })}
-      </div>
+      {/* Scrollable Middle Area (clip + intent + question scroll inside viewport without pushing buttons off-screen) */}
+      <div className="tinsnips-no-scrollbar flex-1 min-h-0 overflow-y-auto space-y-2 pb-2">
 
       {/* Undo Toast */}
       {undoBanner && (
@@ -598,26 +609,6 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
         </div>
       </div>
 
-      {/* Two Matching Labelled Thumb Gesture Buttons */}
-      <div className="grid grid-cols-2 gap-2.5 pt-1">
-        <button
-          type="button"
-          onClick={() => openSkipSheet('menu')}
-          className="min-h-[52px] rounded-xl border border-amber-400/50 bg-amber-400/15 px-3 text-sm font-bold text-amber-200 active:bg-amber-400/25"
-          data-testid="feed-skip-btn"
-        >
-          ← Skip
-        </button>
-        <button
-          type="button"
-          onClick={triggerShip}
-          className="min-h-[52px] rounded-xl bg-emerald-400 px-3 text-sm font-bold text-black active:bg-emerald-300"
-          data-testid="feed-ship-btn"
-        >
-          Ship →
-        </button>
-      </div>
-
       {pendingCount === 0 && (
         <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-center space-y-2">
           <p className="text-xs font-semibold text-emerald-200">
@@ -643,6 +634,29 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
           </div>
         </div>
       )}
+      </div>
+
+      {/* Two Matching Labelled Thumb Gesture Buttons — always pinned inside visible safe area */}
+      <div className="tinsnips-safe-bottom shrink-0 border-t border-slate-800/80 bg-surface-base pt-2">
+        <div className="grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={() => openSkipSheet('menu')}
+            className="min-h-[50px] rounded-xl border border-amber-400/50 bg-amber-400/15 px-3 text-sm font-bold text-amber-200 active:bg-amber-400/25"
+            data-testid="feed-skip-btn"
+          >
+            ← Skip
+          </button>
+          <button
+            type="button"
+            onClick={triggerShip}
+            className="min-h-[50px] rounded-xl bg-emerald-400 px-3 text-sm font-bold text-black active:bg-emerald-300"
+            data-testid="feed-ship-btn"
+          >
+            Ship →
+          </button>
+        </div>
+      </div>
 
       {/* On-Card Skip Sheet */}
       {skipOpen && (

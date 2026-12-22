@@ -65,7 +65,7 @@ export const SkipSheet: React.FC<SkipSheetProps> = ({
       }}
       data-testid="skip-sheet"
     >
-      <div className="w-full max-w-[460px] rounded-t-2xl border-t border-slate-700 bg-surface-panel p-4 pb-6 shadow-xl space-y-3">
+      <div className="tinsnips-safe-bottom flex max-h-[92dvh] w-full max-w-[460px] flex-col overflow-y-auto rounded-t-2xl border-t border-slate-700 bg-surface-panel p-4 shadow-xl space-y-3">
         {/* Header */}
         <div className="flex items-start justify-between gap-2">
           <div>

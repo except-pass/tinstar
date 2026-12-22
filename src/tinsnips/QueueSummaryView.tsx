@@ -527,7 +527,7 @@ export const QueueSummaryView: React.FC<QueueSummaryViewProps> = ({
       )}
 
       {/* Sticky Bottom Batch Action Bar */}
-      <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-800 bg-surface-panel/95 backdrop-blur px-4 py-2.5">
+      <div className="tinsnips-safe-bottom fixed inset-x-0 bottom-0 z-30 border-t border-slate-800 bg-surface-panel/95 backdrop-blur px-4 pt-2.5">
         <div className="mx-auto flex max-w-[460px] flex-col gap-1.5">
           {selectedKeys.length > 0 && (
             <div className="flex items-center justify-between text-[11px] text-ink-mid">

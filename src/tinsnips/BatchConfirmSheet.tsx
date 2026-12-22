@@ -133,7 +133,7 @@ export const BatchConfirmSheet: React.FC<BatchConfirmSheetProps> = ({
           })}
         </div>
 
-        <div className="border-t border-slate-800 px-4 py-3 flex gap-2">
+        <div className="tinsnips-safe-bottom border-t border-slate-800 px-4 pt-3 flex gap-2">
           <button
             type="button"
             onClick={onCancel}
@@ -213,7 +213,7 @@ export const ReturnConfirmSheet: React.FC<ReturnConfirmSheetProps> = ({
             </div>
           ))}
         </div>
-        <div className="border-t border-slate-800 px-4 py-3 flex gap-2">
+        <div className="tinsnips-safe-bottom border-t border-slate-800 px-4 pt-3 flex gap-2">
           <button
             type="button"
             onClick={onCancel}
@@ -260,7 +260,7 @@ export const ReceiptSheet: React.FC<ReceiptSheetProps> = ({
       aria-label="Simulated outcome receipt"
       data-testid="receipt-sheet"
     >
-      <div className="flex max-h-[85dvh] w-full max-w-[460px] flex-col rounded-t-2xl border-t border-emerald-500/40 bg-surface-panel shadow-xl">
+      <div className="tinsnips-safe-bottom flex max-h-[85dvh] w-full max-w-[460px] flex-col rounded-t-2xl border-t border-emerald-500/40 bg-surface-panel shadow-xl">
         <div className="border-b border-slate-800 px-4 py-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <div>

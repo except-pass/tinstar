@@ -9,7 +9,7 @@ export const SampleBanner: React.FC<SampleBannerProps> = ({ onResetSample, isSam
   if (!isSample) return null
   return (
     <header
-      className="sticky top-0 z-30 border-b border-amber-400/30 bg-surface-panel/95 backdrop-blur px-3 py-1.5"
+      className="sticky top-0 z-30 shrink-0 border-b border-amber-400/30 bg-surface-panel/95 backdrop-blur px-3 py-1.5"
       data-testid="sample-banner"
     >
       <div className="mx-auto flex max-w-[460px] items-center justify-between gap-2">

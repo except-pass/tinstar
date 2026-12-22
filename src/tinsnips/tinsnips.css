@@ -12,6 +12,20 @@
   -webkit-tap-highlight-color: transparent;
 }
 
+.tinsnips-feed-shell {
+  height: 100dvh;
+  min-height: 100dvh;
+  max-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: 0px;
+}
+
+.tinsnips-safe-bottom {
+  padding-bottom: max(0.625rem, env(safe-area-inset-bottom, 0px));
+}
+
 .tinsnips-mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
