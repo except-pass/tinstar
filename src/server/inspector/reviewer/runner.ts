@@ -103,7 +103,8 @@ const UNDECIDED_NOTE_RE =
 const CONTEXT_REQUIREMENT_WORD_RE =
   /\b(?:must|shall|should|require[sd]?|needs?\s+to|has\s+to|have\s+to|ensure|verify|confirm|assert|guarantee|never|always|cannot|can't|won't|do\s+not|don't|expected\s+to|done\s+when|at\s+least|at\s+most|only\s+when|before\s+resubmit|before\s+accept)\b/i
 
-const CONTEXT_DIRECTIVE_PREFIX_RE = /^\s*(?:Fix|Change|Result|Goal|Proof)\s*:/i
+const CONTEXT_DIRECTIVE_PREFIX_RE =
+  /^\s*(?:Fix|Change|Result|Goal|Proof|Acceptance(?:\s+criteria)?|Criteria|Done\s+when|Requirements?|Expected(?:\s+(?:behavior|result|output|outcome))?|To\s*do|Scope(?:\s*\/\s*Instructions)?|Do|Review\s+evidence)\s*:/i
 
 const CONTEXT_IMPERATIVE_START_RE =
   /^\s*["'([`]*\s*(?:add|adjust|align|allow|avoid|block|build|call|cancel|cap|change|check|clean|clear|close|confirm|convert|copy|create|deduplicate|defer|delete|deny|deploy|disable|display|drop|emit|enable|enforce|ensure|exclude|export|expose|extract|fetch|filter|fix|follow|format|gate|guard|handle|hide|implement|import|include|inspect|install|isolate|keep|limit|link|list|load|log|make|map|merge|migrate|move|name|normalize|notify|open|order|override|parse|pass|pin|preserve|prevent|print|process|produce|prove|prune|publish|raise|rank|read|record|reduce|refuse|reject|release|remove|rename|render|repair|replace|report|request|require|rerun|resolve|respect|restore|restrict|retain|retest|return|revert|review|route|run|save|scan|scope|send|separate|serve|set|ship|shorten|show|skip|sort|split|start|stop|store|strip|submit|support|sync|tag|test|track|transition|trim|turn|unblock|update|upgrade|upload|use|validate|verify|wait|warn|wrap|write)\b/i

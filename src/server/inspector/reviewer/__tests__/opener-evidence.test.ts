@@ -2550,4 +2550,137 @@ describe('Point 12 & 13: whole PR diff budget sharing and unheaded bullet criter
     expect(excerpt.indexOf('PASS src/delta.test.ts')).toBeLessThan(excerpt.indexOf('collector checks passed'))
     expect(excerpt.indexOf('collector checks passed')).toBeLessThan(excerpt.indexOf('Tests 162 passed'))
   })
+
+  it('extracts one-line inline criteria headings as listed criteria while treating non-heading labels like "Acceptance record:" as free text', async () => {
+    const [inlineEp] = reconstructReviewEpisodes({
+      outcome: 'available',
+      card: {
+        id: 'jira:demo:1:405',
+        key: 'DEMO-405',
+        name: 'Deliver webhook notification update',
+        description: [
+          'Background note: an earlier job dropped retries.',
+          'Done when: a real update reaches each listener once.',
+          'Review evidence: verify it in the test browser and save a short capture.',
+        ].join('\n'),
+      },
+    }, { includeOpenEpisode: true })
+
+    const inlineCriteria = extractCardCriteria(inlineEp!) as Array<{ outcome: { expect: string }; source_kind?: string }>
+    expect(inlineCriteria).toHaveLength(2)
+    expect(inlineCriteria.every(c => c.source_kind === 'listed')).toBe(true)
+    expect(inlineCriteria.map(c => c.outcome.expect)).toEqual([
+      'a real update reaches each listener once.',
+      'verify it in the test browser and save a short capture.',
+    ])
+
+    // Listed criteria extracted from inline headings cannot be marked as context
+    const inlinePacket = buildPacketFromEpisode(inlineEp!)
+    const inlineVerdict = await reviewSinglePacket(
+      { packet: inlinePacket },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: inlinePacket.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            hypothesis: 'Fails',
+            check_attempted: 'Check',
+            result: 'missing_proof',
+            evidence_ids: [],
+            note: 'Checked',
+          })),
+          findings: inlinePacket.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            state: 'context',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            note: 'Attempted background downgrade',
+          })),
+        }),
+      },
+    )
+    expect(inlineVerdict.findings.every(f => f.state === 'unknown')).toBe(true)
+
+    // Second safeguard: CONTEXT_DIRECTIVE_PREFIX_RE also refuses free_text prefixed with heading words ("Done when:", "Review evidence:")
+    const guardPacket = makePacket({
+      card_key: 'DEMO-406',
+      card_title: 'Guard inline directive labels',
+      plan: [
+        { ...makePacket().plan[0]!, criterion_id: 'AC-01', outcome: { given: 'g', when: 'w', expect: 'Guard inline directive labels', fails_if: 'f' }, source_kind: 'title' } as never,
+        { ...makePacket().plan[0]!, criterion_id: 'AC-02', outcome: { given: 'g', when: 'w', expect: 'Done when: listener sees one event', fails_if: 'f' }, source_kind: 'free_text' } as never,
+        { ...makePacket().plan[0]!, criterion_id: 'AC-03', outcome: { given: 'g', when: 'w', expect: 'Review evidence: attach capture', fails_if: 'f' }, source_kind: 'free_text' } as never,
+      ],
+    })
+    const guardVerdict = await reviewSinglePacket(
+      { packet: guardPacket },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: guardPacket.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            hypothesis: 'Fails',
+            check_attempted: 'Check',
+            result: 'missing_proof',
+            evidence_ids: [],
+            note: 'Checked',
+          })),
+          findings: guardPacket.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            state: 'context',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            note: 'Attempted background',
+          })),
+        }),
+      },
+    )
+    expect(guardVerdict.findings[1]?.state).toBe('unknown')
+    expect(guardVerdict.findings[2]?.state).toBe('unknown')
+
+    // Non-heading label like "Acceptance record: see the other card" stays free_text and can be background context
+    const [nonHeadingEp] = reconstructReviewEpisodes({
+      outcome: 'available',
+      card: {
+        id: 'jira:demo:1:407',
+        key: 'DEMO-407',
+        name: 'Verify record cleanup',
+        description: 'Acceptance record: see the other card',
+      },
+    }, { includeOpenEpisode: true })
+    const nonHeadingCriteria = extractCardCriteria(nonHeadingEp!) as Array<{ outcome: { expect: string }; source_kind?: string }>
+    expect(nonHeadingCriteria.map(c => c.source_kind)).toEqual(['title', 'free_text'])
+    expect(nonHeadingCriteria[1]?.outcome.expect).toBe('Acceptance record: see the other card')
+
+    const nonHeadingPacket = buildPacketFromEpisode(nonHeadingEp!)
+    const nonHeadingVerdict = await reviewSinglePacket(
+      { packet: nonHeadingPacket },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: nonHeadingPacket.plan.map(c => ({
+            criterion_id: c.criterion_id,
+            hypothesis: 'Fails',
+            check_attempted: 'Check',
+            result: 'missing_proof',
+            evidence_ids: [],
+            note: 'Checked',
+          })),
+          findings: [
+            { criterion_id: 'AC-01', state: 'unknown', basis: 'reported', evidence_ids: [], opened_proof: null, needs_browser: false, worker_disclosed_gap: false, waiver_source: null, follow_up_card: null, follow_up_status: null, note: 'Needs proof' },
+            { criterion_id: 'AC-02', state: 'context', basis: 'reported', evidence_ids: [], opened_proof: null, needs_browser: false, worker_disclosed_gap: false, waiver_source: null, follow_up_card: null, follow_up_status: null, note: 'Cross-reference background note' },
+          ],
+        }),
+      },
+    )
+    expect(nonHeadingVerdict.findings[1]?.state).toBe('context')
+  })
 })

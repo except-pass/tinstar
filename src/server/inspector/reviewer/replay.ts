@@ -16,14 +16,35 @@ import type {
 const MIN_ACCURACY_SAMPLE_SIZE = 20
 export const FREE_TEXT_SENTENCE_CAP = 40
 
-const BACKGROUND_HEADING_RE =
-  /^(?:#+\s+|\*{1,2})?(?:Background|Context|Problem|Symptom|Where(?:\s+found)?|History|References|Related(?:\s+cards?)?|Notes?|Parent card|Source conversation|Observed|Environment|Current behavior|Existing behavior)\s*:?\*{0,2}$/i
+const CRITERIA_INLINE_HEADING_TERMS = String.raw`Acceptance(?:\s+criteria)?|Criteria|Done\s+when|Requirements?|Expected(?:\s+(?:behavior|result|output|outcome))?|To\s*do|Scope(?:\s*\/\s*Instructions)?|Review\s+evidence`
+const CRITERIA_STANDALONE_HEADING_TERMS = String.raw`${CRITERIA_INLINE_HEADING_TERMS}|Fix|Do`
 
-const CRITERIA_LIST_HEADING_RE =
-  /^(?:#+\s+|\*{1,2})?(?:Acceptance(?:\s+criteria)?|Criteria|Done\s+when|Requirements?|Expected(?:\s+(?:behavior|result|output|outcome))?|To\s*do|Fix|Scope(?:\s*\/\s*Instructions)?|Do|Review\s+evidence)\s*:?\*{0,2}$/i
+const BACKGROUND_HEADING_RE =
+  /^(?:#+\s+|\*{1,2})?(?:Background|Context|Problem|Symptom|Where(?:\s+found)?|History|References|Related(?:\s+cards?)?|Notes?|Parent card|Source conversation|Observed|Environment|Current behavior|Existing behavior)\*{0,2}\s*(?::.*|\*{0,2})$/i
+
+const CRITERIA_LIST_HEADING_RE = new RegExp(
+  String.raw`^(?:#+\s+|\*{1,2})?(?:${CRITERIA_STANDALONE_HEADING_TERMS})\*{0,2}\s*:?\*{0,2}$`,
+  'i',
+)
+
+const CRITERIA_INLINE_HEADING_RE = new RegExp(
+  String.raw`^(?:#+\s+|\*{1,2})?(?:${CRITERIA_INLINE_HEADING_TERMS})\*{0,2}\s*:\*{0,2}\s*(.+)$`,
+  'i',
+)
 
 const ACTION_HEADING_RE =
-  /^(?:#+\s+|\*{1,2})?(?:Constraints|Goal|Objective)\s*:?\*{0,2}$/i
+  /^(?:#+\s+|\*{1,2})?(?:Constraints|Goal|Objective)\*{0,2}\s*(?::.*|\*{0,2})$/i
+
+function matchCriteriaHeadingLine(line: string): { matched: true; inlineRest: string | null } | { matched: false } {
+  if (CRITERIA_LIST_HEADING_RE.test(line)) {
+    return { matched: true, inlineRest: null }
+  }
+  const inline = CRITERIA_INLINE_HEADING_RE.exec(line)
+  if (inline?.[1]?.trim()) {
+    return { matched: true, inlineRest: inline[1].trim() }
+  }
+  return { matched: false }
+}
 
 function extractSectionLines(text: string, headingRe: RegExp): string[] {
   const lines = text.split(/\r?\n/)
@@ -36,13 +57,13 @@ function extractSectionLines(text: string, headingRe: RegExp): string[] {
       continue
     }
     if (!line) continue
-    if (/^#+\s+/.test(line) || BACKGROUND_HEADING_RE.test(line) || ACTION_HEADING_RE.test(line) || CRITERIA_LIST_HEADING_RE.test(line)) break
+    if (/^#+\s+/.test(line) || BACKGROUND_HEADING_RE.test(line) || ACTION_HEADING_RE.test(line) || matchCriteriaHeadingLine(line).matched) break
     collected.push(line)
   }
   return collected
 }
 
-function extractCriteriaSectionItems(text: string, headingRe: RegExp): string[] {
+function extractCriteriaSectionItems(text: string): string[] {
   const lines = text.split(/\r?\n/)
   const items: string[] = []
   let buffer: string[] = []
@@ -55,9 +76,13 @@ function extractCriteriaSectionItems(text: string, headingRe: RegExp): string[] 
   }
   for (const raw of lines) {
     const line = raw.trim()
-    if (headingRe.test(line)) {
+    const headingMatch = matchCriteriaHeadingLine(line)
+    if (headingMatch.matched) {
       flush()
       inSection = true
+      if (headingMatch.inlineRest) {
+        buffer.push(headingMatch.inlineRest)
+      }
       continue
     }
     if (!inSection) continue
@@ -142,7 +167,7 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
   // 2. Description sections with a criteria/action heading count as listed; unheaded bullets become free-text sentences
   const desc = asOfInput.description.trim()
   if (tagged.length === 0 && desc && !/^Read the verified implementation contract/i.test(desc)) {
-    for (const text of extractCriteriaSectionItems(desc, CRITERIA_LIST_HEADING_RE)) {
+    for (const text of extractCriteriaSectionItems(desc)) {
       tagged.push({ text, sourceKind: 'listed' })
     }
     if (tagged.length === 0) {
