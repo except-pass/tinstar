@@ -702,6 +702,27 @@ const EXCEPTION_PACKETS: ReviewPacket[] = [
         'App lands on home screen instead of deep link',
       ),
       {
+        criterion_id: 'AC-02',
+        outcome: {
+          given: 'Partner vault trace exists in restricted environment',
+          when: 'Inspector attempts to inspect lock-screen token log',
+          expect: 'Restricted trace access is approved or alternative proof supplied',
+          fails_if: 'Access stays restricted without alternative verification',
+        },
+        method: 'Restricted sandbox trace read',
+        setup: {
+          environment: 'Restricted Demo Vault',
+          role: 'Sandbox Auditor',
+          data: 'Notification token fixture',
+          equipment: 'Lab Phone',
+          steps: ['Request trace artifact', 'Confirm access status'],
+        },
+        proof_required: 'Readable token trace or replacement capture',
+        reviewer: 'Inspector',
+        owner_reserved: null,
+        release_checks: [],
+      },
+      {
         criterion_id: 'AC-03',
         outcome: {
           given: 'App process killed on iOS lock screen',
@@ -736,6 +757,19 @@ const EXCEPTION_PACKETS: ReviewPacket[] = [
         access: 'available',
         media: [{ kind: 'video', url: './clips/snip-04.mp4', caption: 'Missing AC-03 cold-start proof summary' }],
       },
+      {
+        evidence_id: 'ev-demo-11-2',
+        criterion_ids: ['AC-02'],
+        source: { kind: 'vault-log', id: 'log-push-restricted', url: null },
+        captured_at: '2026-12-22T11:56:00Z',
+        environment: 'Restricted Demo Vault',
+        role: 'Sandbox Auditor',
+        build_revision: 'v2.4.18',
+        reported_by: 'Riley',
+        access: 'inaccessible',
+        access_reason: 'Restricted vault log; playback and read blocked in review mode',
+        media: [],
+      },
     ],
     findings: [
       {
@@ -746,6 +780,15 @@ const EXCEPTION_PACKETS: ReviewPacket[] = [
         checked_at: '2026-12-22T12:15:00Z',
         evidence_ids: ['ev-demo-11-1'],
         note: 'Warm deep-link launch passed.',
+      },
+      {
+        criterion_id: 'AC-02',
+        state: 'inaccessible',
+        basis: 'independent',
+        verifier: 'Inspector',
+        checked_at: '2026-12-22T12:15:00Z',
+        evidence_ids: ['ev-demo-11-2'],
+        note: 'Restricted vault trace is inaccessible; cannot count as pass or play restricted media.',
       },
       {
         criterion_id: 'AC-03',
@@ -829,13 +872,36 @@ const EXCEPTION_PACKETS: ReviewPacket[] = [
     assembled_at: '2026-12-22T12:18:00Z',
     import_kind: 'live',
     related_cards: [],
-    plan: makePlan(
-      'DEMO-14',
-      'User idle for 14m15s on active form',
-      '45-second warning modal appears',
-      'Tapping Stay signed in refreshes session on current build v2.4.18',
-      'Evidence only exists for replaced build v2.4.15',
-    ),
+    plan: [
+      ...makePlan(
+        'DEMO-14',
+        'User idle for 14m15s on active form',
+        '45-second warning modal appears',
+        'Tapping Stay signed in refreshes session on current build v2.4.18',
+        'Evidence only exists for replaced build v2.4.15',
+      ),
+      {
+        criterion_id: 'AC-02',
+        outcome: {
+          given: 'Legacy browser viewport check',
+          when: 'Timeout modal opens on legacy Safari 15',
+          expect: 'Modal renders cleanly or carries explicit scoped waiver',
+          fails_if: 'Waiver missing source or scope',
+        },
+        method: 'Scoped waiver review',
+        setup: {
+          environment: 'Legacy Safari 15',
+          role: 'Demo user',
+          data: 'Idle form',
+          equipment: 'Simulator',
+          steps: ['Check waiver scope'],
+        },
+        proof_required: 'Scoped waiver record',
+        reviewer: 'Owner',
+        owner_reserved: null,
+        release_checks: [],
+      },
+    ],
     evidence: [
       {
         evidence_id: 'ev-demo-14-1',
@@ -859,6 +925,19 @@ const EXCEPTION_PACKETS: ReviewPacket[] = [
         checked_at: '2026-12-22T12:18:00Z',
         evidence_ids: ['ev-demo-14-1'],
         note: 'Build v2.4.18 replaced v2.4.15 after capture; evidence is stale against current build.',
+      },
+      {
+        criterion_id: 'AC-02',
+        state: 'waived',
+        basis: 'independent',
+        verifier: 'Inspector',
+        checked_at: '2026-12-22T12:18:00Z',
+        evidence_ids: [],
+        note: 'Waived for legacy Safari 15 only; never counts as standing pass.',
+        waiver: {
+          source: 'Owner waiver #DEMO-W1 (Dec 20)',
+          scope: 'Legacy Safari 15 viewport only for v2.4.18',
+        },
       },
     ],
     recommendation: {

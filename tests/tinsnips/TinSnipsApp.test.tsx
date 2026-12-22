@@ -241,4 +241,34 @@ describe('TinSnips prototype flow', () => {
       'Media missing — shown as summary only (not proven)',
     )
   })
+
+  it('keeps inaccessible, stale, waived, and render_failed checks distinct from passes and prevents unauthorized playback', () => {
+    render(<TinSnipsApp />)
+
+    // Filter to Exceptions so DEMO-11 and DEMO-14 are on page 1
+    fireEvent.click(screen.getByTestId('filter-exceptions'))
+
+    // DEMO-11 has AC-02 inaccessible and AC-03 missing; cannot be batch-selected
+    expect(screen.getByTestId('toggle-select-DEMO-11')).toBeDisabled()
+    fireEvent.click(screen.getByTestId('open-card-DEMO-11'))
+    expect(screen.getByTestId('detail-check-AC-02')).toHaveTextContent('INACCESSIBLE')
+    expect(screen.getByTestId('detail-check-AC-02')).not.toHaveTextContent('Verified pass')
+    expect(screen.getByTestId('detail-check-AC-03')).toHaveTextContent('Untested')
+    expect(screen.queryByText('Original media')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('detail-close-btn'))
+
+    // DEMO-14 has render_failed fallback + stale AC-01 + waived AC-02 with explicit source & scope
+    expect(screen.getByTestId('toggle-select-DEMO-14')).toBeDisabled()
+    fireEvent.click(screen.getByTestId('open-card-DEMO-14'))
+    expect(screen.getByTestId('detail-check-AC-01')).toHaveTextContent('STALE')
+    expect(screen.getByTestId('detail-check-AC-02')).toHaveTextContent('WAIVED')
+    expect(screen.getByTestId('detail-check-AC-02')).toHaveTextContent('Owner waiver #DEMO-W1')
+    fireEvent.click(screen.getByTestId('detail-close-btn'))
+
+    fireEvent.click(screen.getByTestId('open-tinsnips-btn'))
+    fireEvent.click(screen.getByTestId('strip-card-DEMO-14'))
+    expect(screen.getByTestId('format-evidence-summary')).toHaveTextContent(
+      'Clip render unavailable — honest packet summary',
+    )
+  })
 })

@@ -477,11 +477,11 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
             </div>
 
             <div className="ts-rev-outcome">
-              <div className="mb-1.5 flex items-center justify-between gap-2">
-                <h2 className="text-[17px] font-bold tracking-tight text-[#61e3db]">
+              <div className="mb-1.5 flex items-baseline justify-between gap-3">
+                <h2 className="shrink-0 whitespace-nowrap text-[17px] font-bold tracking-tight text-[#61e3db]">
                   What we saw
                 </h2>
-                <span className="ts-rev-caps text-right">{ctx.basis_summary}</span>
+                <span className="ts-rev-caps text-right leading-tight">{ctx.basis_summary}</span>
               </div>
               <p className="text-[14px] leading-relaxed text-[#edf9f9]">
                 {ctx.takeaway_observed}
@@ -787,13 +787,18 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
                           }}
                         />
                       </div>
-                      {detail?.cited_media_url && (
-                        <CitedMediaPreview
-                          url={detail.cited_media_url}
-                          citedTimeS={detail.cited_time_s ?? null}
-                          title={`${packet.card_key} ${crit.criterion_id} cited evidence`}
-                        />
-                      )}
+                      {detail?.cited_media_url &&
+                        !packet.evidence.some(
+                          (ev) =>
+                            ev.criterion_ids.includes(crit.criterion_id) &&
+                            ev.access === 'inaccessible',
+                        ) && (
+                          <CitedMediaPreview
+                            url={detail.cited_media_url}
+                            citedTimeS={detail.cited_time_s ?? null}
+                            title={`${packet.card_key} ${crit.criterion_id} cited evidence`}
+                          />
+                        )}
                     </div>
                   </div>
                 </details>

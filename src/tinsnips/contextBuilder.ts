@@ -43,7 +43,8 @@ function buildFallbackContext(packet: ReviewPacket): CardContext {
               ? ev.access_reason ?? 'Evidence access is restricted.'
               : 'Sample record stored inline without an external link.'
             : 'No evidence artifact attached yet.',
-      cited_media_url: mediaItem?.url ?? packet.snip?.media_url ?? null,
+      cited_media_url:
+        ev?.access === 'inaccessible' ? null : (mediaItem?.url ?? packet.snip?.media_url ?? null),
       cited_time_s: packet.snip?.chapters.find((c) => c.card_key === packet.card_key)?.start_s ?? 0,
     }
   }
