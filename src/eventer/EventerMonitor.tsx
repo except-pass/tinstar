@@ -25,9 +25,11 @@ import {
   formatMonitorTime,
   formatTimeZoneLabel,
   isCardOld,
+  isListenerFinished,
   listenerNodeKey,
   LOG_PAGE_SIZE,
   entryDeliveriesFor,
+  partitionGroupItems,
   resolveOutcome,
   MAX_EVENT_GROUP_ITEMS,
   MAX_GROUP_VISIBLE_ITEMS,
@@ -353,6 +355,7 @@ export function EventerMonitor({
   const fieldInnerRef = useRef<HTMLDivElement>(null)
   const logRef = useRef<HTMLDivElement>(null)
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
+  const [expandedFinishedGroups, setExpandedFinishedGroups] = useState<Record<string, boolean>>({})
   const [gapDetailsOpen, setGapDetailsOpen] = useState(false)
   const [stageHidden, setStageHidden] = useState<{ above: number; below: number }>({ above: 0, below: 0 })
 
@@ -430,6 +433,15 @@ export function EventerMonitor({
     for (const k of progressivePath.errKeys) map.set(k, 'err')
     return map
   }, [progressivePath])
+
+  const activePathKeys = useMemo(() => {
+    const keys = new Set<string>()
+    for (const k of activePath.focusedKeys) keys.add(k)
+    for (const k of activePath.hitKeys) keys.add(k)
+    for (const k of activePath.halfKeys) keys.add(k)
+    for (const k of activePath.errKeys) keys.add(k)
+    return keys
+  }, [activePath])
 
   // Group events, listeners, cards, and targets while keeping positions stable
   const eventsByGroup = useMemo(() => {
@@ -605,7 +617,7 @@ export function EventerMonitor({
       active: measureEdges(activePath.activeEdges),
       miss,
     })
-  }, [backgroundEdges, activePath, layoutVersion, state.hasSnapshot, state.listeners, state.cards, state.targets, state.history, expandedGroups])
+  }, [backgroundEdges, activePath, layoutVersion, state.hasSnapshot, state.listeners, state.cards, state.targets, state.history, expandedGroups, expandedFinishedGroups])
 
   // Auto-follow scroll management
   const visibleLogEntries = useMemo(
@@ -672,6 +684,62 @@ export function EventerMonitor({
     setExpandedGroups(prev => ({ ...prev, [key]: !prev[key] }))
   }
 
+  const toggleFinishedGroupExpand = (key: string) => {
+    setExpandedFinishedGroups(prev => ({ ...prev, [key]: !prev[key] }))
+  }
+
+  function renderGroupWithFinished<T>(
+    items: readonly T[],
+    options: {
+      expandKey: string
+      finishedKey: string
+      isFinished: (item: T) => boolean
+      isPinned: (item: T) => boolean
+      renderRow: (item: T) => React.ReactNode
+    },
+  ) {
+    const isExpanded = !!expandedGroups[options.expandKey]
+    const isFinishedExpanded = !!expandedFinishedGroups[options.finishedKey]
+    const {
+      visibleActive,
+      hiddenActiveCount,
+      visibleFinished,
+      collapsibleFinishedCount,
+      totalFinishedCount,
+    } = partitionGroupItems(items, {
+      isFinished: options.isFinished,
+      isPinned: options.isPinned,
+      activeExpanded: isExpanded,
+      finishedExpanded: isFinishedExpanded,
+    })
+    const showFinishedButton = totalFinishedCount > 0 && (isFinishedExpanded || collapsibleFinishedCount > 0)
+    return (
+      <>
+        {visibleActive.map(options.renderRow)}
+        {hiddenActiveCount > 0 && (
+          <button
+            type="button"
+            className="ev-more"
+            onClick={() => toggleGroupExpand(options.expandKey)}
+          >
+            {isExpanded ? 'Show fewer' : `+${hiddenActiveCount} more`}
+          </button>
+        )}
+        {visibleFinished.map(options.renderRow)}
+        {showFinishedButton && (
+          <button
+            type="button"
+            className="ev-finished-toggle"
+            aria-expanded={isFinishedExpanded}
+            onClick={() => toggleFinishedGroupExpand(options.finishedKey)}
+          >
+            {isFinishedExpanded ? 'Hide finished' : `${collapsibleFinishedCount} finished`}
+          </button>
+        )}
+      </>
+    )
+  }
+
   const latestBurstPulse = state.pulses[state.pulses.length - 1]
 
   // Counts for headers
@@ -683,6 +751,9 @@ export function EventerMonitor({
 
   const showDetailPanel = state.selection.kind !== 'none'
   const selectedCursor = state.selection.kind === 'event' ? state.selection.cursor : null
+  const selectedCardId = state.selection.kind === 'card'
+    ? resolveCardByKeyOrId(state.cards, state.selection.cardId)?.card_id ?? null
+    : null
 
   const statusLiveSummary = useMemo(() => {
     if (state.status === 'unavailable') return 'Event feed not available'
@@ -1077,53 +1148,54 @@ export function EventerMonitor({
                 </div>
                 {TOPIC_GROUPS.map(group => {
                   const items = listenersByGroup.get(group.id) ?? []
-                  const expandKey = `li:${group.id}`
-                  const isExpanded = !!expandedGroups[expandKey]
-                  const hiddenCount = Math.max(0, items.length - MAX_GROUP_VISIBLE_ITEMS)
-                  const visibleItems = isExpanded ? items : items.slice(0, MAX_GROUP_VISIBLE_ITEMS)
                   return (
                     <div key={group.id} className="ev-group" data-group-key={`li:${group.id}`}>
                       <div className="ev-groupname">
                         <span className="ev-long">{group.label}</span>
                         <span className="ev-short">{group.shortLabel}</span>
                       </div>
-                      {visibleItems.map(({ listener, ended }) => {
-                        const key = listenerNodeKey(listener.listener_id)
-                        const nodeState = nodeStates.get(key) ?? (listener.partial_state !== null && listener.status === 'armed' ? 'half' : undefined)
-                        const progress = listener.partial_state
-                        const parts = progress && progress.satisfied_parts.length + progress.pending_parts.length
-                        const partialText = !progress ? null
-                          : progress.target_count !== undefined || progress.count !== undefined || !parts
-                            ? `${progress.count ?? '?'}/${progress.target_count ?? '?'}`
-                            : `${progress.satisfied_parts.length}/${parts}`
-                        return (
-                          <button
-                            key={listener.listener_id}
-                            type="button"
-                            className={`ev-item${ended ? ' is-ended' : ''}`}
-                            data-node-key={key}
-                            data-state={nodeState}
-                            title={`${listener.label} · ${listener.status} · ${describeCondition(listener)}`}
-                            aria-label={`Inspect listener ${listener.label} (${listener.status})`}
-                            onClick={() => select({ kind: 'listener', listenerId: listener.listener_id })}
-                          >
-                            <span className="ev-long">{listener.label}</span>
-                            <span className="ev-short">{shortLabelText(listener.label, 14)}</span>
-                            {listener.status === 'failed_to_arm' && <span className="ev-tag ev-tag-err">failed</span>}
-                            {partialText && <span className="ev-tag ev-tag-warn">{partialText}</span>}
-                            {!listener.card_binding && <span className="ev-tag ev-tag-blue">direct</span>}
-                          </button>
-                        )
+                      {renderGroupWithFinished(items, {
+                        expandKey: `li:${group.id}`,
+                        finishedKey: `li:finished:${group.id}`,
+                        isFinished: item => isListenerFinished(item.listener.status),
+                        isPinned: item => {
+                          const key = listenerNodeKey(item.listener.listener_id)
+                          return (
+                            nodeStates.has(key) ||
+                            activePathKeys.has(key) ||
+                            (state.selection.kind === 'listener' && state.selection.listenerId === item.listener.listener_id)
+                          )
+                        },
+                        renderRow: ({ listener }) => {
+                          const key = listenerNodeKey(listener.listener_id)
+                          const finished = isListenerFinished(listener.status)
+                          const nodeState = nodeStates.get(key) ?? (listener.partial_state !== null && listener.status === 'armed' ? 'half' : undefined)
+                          const progress = listener.partial_state
+                          const parts = progress && progress.satisfied_parts.length + progress.pending_parts.length
+                          const partialText = !progress ? null
+                            : progress.target_count !== undefined || progress.count !== undefined || !parts
+                              ? `${progress.count ?? '?'}/${progress.target_count ?? '?'}`
+                              : `${progress.satisfied_parts.length}/${parts}`
+                          return (
+                            <button
+                              key={listener.listener_id}
+                              type="button"
+                              className={`ev-item${finished ? ' is-ended' : ''}`}
+                              data-node-key={key}
+                              data-state={nodeState}
+                              title={`${listener.label} · ${listener.status} · ${describeCondition(listener)}`}
+                              aria-label={`Inspect listener ${listener.label} (${listener.status})`}
+                              onClick={() => select({ kind: 'listener', listenerId: listener.listener_id })}
+                            >
+                              <span className="ev-long">{listener.label}</span>
+                              <span className="ev-short">{shortLabelText(listener.label, 14)}</span>
+                              {listener.status === 'failed_to_arm' && <span className="ev-tag ev-tag-err">failed</span>}
+                              {partialText && <span className="ev-tag ev-tag-warn">{partialText}</span>}
+                              {!listener.card_binding && <span className="ev-tag ev-tag-blue">direct</span>}
+                            </button>
+                          )
+                        },
                       })}
-                      {hiddenCount > 0 && (
-                        <button
-                          type="button"
-                          className="ev-more"
-                          onClick={() => toggleGroupExpand(expandKey)}
-                        >
-                          {isExpanded ? 'Show fewer' : `+${hiddenCount} more`}
-                        </button>
-                      )}
                     </div>
                   )
                 })}
@@ -1137,18 +1209,21 @@ export function EventerMonitor({
                     {workWaitCount > 0 ? ` · ${workWaitCount} work` : ''}
                   </small>
                 </div>
-                {cardGroups.map(group => {
-                  const expandKey = `ca:${group.project}`
-                  const isExpanded = !!expandedGroups[expandKey]
-                  const hiddenCount = Math.max(0, group.items.length - MAX_GROUP_VISIBLE_ITEMS)
-                  const visibleItems = isExpanded ? group.items : group.items.slice(0, MAX_GROUP_VISIBLE_ITEMS)
-                  return (
-                    <div key={group.project} className="ev-group" data-group-key={`ca:${group.project}`}>
-                      <div className="ev-groupname">
-                        <span className="ev-long">{group.project}</span>
-                        <span className="ev-short">{shortLabelText(group.project, 12)}</span>
-                      </div>
-                      {visibleItems.map(({ card, ended }) => {
+                {cardGroups.map(group => (
+                  <div key={group.project} className="ev-group" data-group-key={`ca:${group.project}`}>
+                    <div className="ev-groupname">
+                      <span className="ev-long">{group.project}</span>
+                      <span className="ev-short">{shortLabelText(group.project, 12)}</span>
+                    </div>
+                    {renderGroupWithFinished(group.items, {
+                      expandKey: `ca:${group.project}`,
+                      finishedKey: `ca:finished:${group.project}`,
+                      isFinished: item => item.ended,
+                      isPinned: item => {
+                        const key = cardNodeKey(item.card.card_id)
+                        return nodeStates.has(key) || activePathKeys.has(key) || selectedCardId === item.card.card_id
+                      },
+                      renderRow: ({ card, ended }) => {
                         const key = cardNodeKey(card.card_id)
                         const nodeState = nodeStates.get(key)
                         const old = isCardOld(card)
@@ -1173,19 +1248,10 @@ export function EventerMonitor({
                             {card.wiring_status === 'unknown' && <span className="ev-tag">Wiring ?</span>}
                           </button>
                         )
-                      })}
-                      {hiddenCount > 0 && (
-                        <button
-                          type="button"
-                          className="ev-more"
-                          onClick={() => toggleGroupExpand(expandKey)}
-                        >
-                          {isExpanded ? 'Show fewer' : `+${hiddenCount} more`}
-                        </button>
-                      )}
-                    </div>
-                  )
-                })}
+                      },
+                    })}
+                  </div>
+                ))}
               </div>
 
               <div className="ev-lane ev-wo">
@@ -1358,9 +1424,7 @@ export function EventerMonitor({
               <div className="ev-log-boundary">
                 <span>
                   {counts.isRetentionBounded
-                    ? `Retention limit: oldest retained sequence ${state.history[0]?.sequence ?? '—'}${
-                        state.retentionEvictedCount > 0 ? ` (${state.retentionEvictedCount} older trimmed from memory)` : ''
-                      }`
+                    ? 'Older entries were removed'
                     : `Showing latest ${visibleLogEntries.length} of ${state.history.length} retained rows`}
                 </span>
                 <div>

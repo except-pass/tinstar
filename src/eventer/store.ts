@@ -189,8 +189,58 @@ export function isListenerEnded(status: EventerListener['status']): boolean {
   return status !== 'armed' && status !== 'paused'
 }
 
+/** Display helper: failed_to_arm stays visible as an actionable error rather than a finished listener. */
+export function isListenerFinished(status: EventerListener['status']): boolean {
+  return isListenerEnded(status) && status !== 'failed_to_arm'
+}
+
 export function isCardEnded(status: string): boolean {
   return status !== 'Waiting For'
+}
+
+export interface PartitionedGroupItems<T> {
+  visibleActive: T[]
+  hiddenActiveCount: number
+  visibleFinished: T[]
+  collapsibleFinishedCount: number
+  totalFinishedCount: number
+}
+
+/**
+ * Splits a group's items into active-first rows (capped at maxActiveVisible unless expanded)
+ * and finished rows (collapsed unless expanded or pinned by light/selection).
+ */
+export function partitionGroupItems<T>(
+  items: readonly T[],
+  options: {
+    isFinished: (item: T) => boolean
+    isPinned: (item: T) => boolean
+    activeExpanded: boolean
+    finishedExpanded: boolean
+    maxActiveVisible?: number
+  },
+): PartitionedGroupItems<T> {
+  const maxActive = options.maxActiveVisible ?? MAX_GROUP_VISIBLE_ITEMS
+  const active: T[] = []
+  const finished: T[] = []
+  for (const item of items) {
+    if (options.isFinished(item)) finished.push(item)
+    else active.push(item)
+  }
+  const hiddenActiveCount = Math.max(0, active.length - maxActive)
+  const visibleActive = options.activeExpanded ? active : active.slice(0, maxActive)
+  const collapsibleFinishedCount = finished.reduce(
+    (count, item) => (options.isPinned(item) ? count : count + 1),
+    0,
+  )
+  const visibleFinished = options.finishedExpanded ? finished : finished.filter(options.isPinned)
+  return {
+    visibleActive,
+    hiddenActiveCount,
+    visibleFinished,
+    collapsibleFinishedCount,
+    totalFinishedCount: finished.length,
+  }
 }
 
 export function cardFreshness(card: Pick<EventerCardWait, 'freshness'>): EventerFreshness {

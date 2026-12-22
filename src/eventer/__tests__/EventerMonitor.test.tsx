@@ -151,6 +151,7 @@ describe('EventerMonitor UI and feed lifecycle', () => {
   it('distinguishes missing progress from an observed zero', () => {
     const listeners = [ { target_count: 4 }, {}, { target_count: 4, count: 0 } ].map((counts, i) => ({
       ...bundle.snapshot.listeners[i]!,
+      status: 'armed' as const,
       partial_state: { satisfied_parts: [], pending_parts: [], ...counts },
     }))
     render(<StaticEventerMonitor snapshot={{ ...bundle.snapshot, listeners }} />)
@@ -819,8 +820,390 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     const { container } = render(<EventerMonitor />)
     await flushMicrotasks()
 
+    expect(container.querySelector('[data-node-key="card:jira:demo.atlassian.invalid:10001:90601"]')).toBeNull()
+    const finishedBtn = screen.getByRole('button', { name: '1 finished' })
+    fireEvent.click(finishedBtn)
     const btn = container.querySelector('[data-node-key="card:jira:demo.atlassian.invalid:10001:90601"]') as HTMLElement
     expect(btn).toHaveClass('is-ended')
     expect(within(btn).getByText('Not wired')).toBeInTheDocument()
+  })
+
+  it('shows active, paused, and failed_to_arm listeners first, collapses 25 finished behind a toggle button, and keeps active +12 overflow separate', () => {
+    const baseArmed = bundle.snapshot.listeners.find(l => l.listener_id === 'sub-demo-104')!
+    const finishedStatuses = ['matched', 'expired', 'cancelled', 'timed_out'] as const
+    const finishedListeners = Array.from({ length: 25 }, (_, i) => ({
+      ...baseArmed,
+      listener_id: `sub-fin-${i + 1}`,
+      label: `Finished listener ${i + 1}`,
+      status: finishedStatuses[i % finishedStatuses.length]!,
+      partial_state: null,
+    }))
+    const activeListeners = [
+      { ...baseArmed, listener_id: 'sub-act-1', label: 'Armed A', status: 'armed' as const, partial_state: null },
+      { ...baseArmed, listener_id: 'sub-act-2', label: 'Paused B', status: 'paused' as const, partial_state: null },
+      {
+        ...baseArmed,
+        listener_id: 'sub-act-3',
+        label: 'Broken C',
+        status: 'failed_to_arm' as const,
+        status_reason: 'Missing caller proof',
+        partial_state: null,
+      },
+      { ...baseArmed, listener_id: 'sub-act-4', label: 'Armed D', status: 'armed' as const, partial_state: null },
+      { ...baseArmed, listener_id: 'sub-act-5', label: 'Armed E', status: 'armed' as const, partial_state: null },
+      { ...baseArmed, listener_id: 'sub-act-6', label: 'Armed F', status: 'armed' as const, partial_state: null },
+    ]
+    const mixedListeners = [
+      ...finishedListeners.slice(0, 12),
+      activeListeners[0]!,
+      activeListeners[1]!,
+      ...finishedListeners.slice(12, 20),
+      activeListeners[2]!,
+      activeListeners[3]!,
+      ...finishedListeners.slice(20),
+      activeListeners[4]!,
+      activeListeners[5]!,
+    ]
+
+    const { container } = render(
+      <StaticEventerMonitor
+        snapshot={{
+          ...bundle.snapshot,
+          listeners: mixedListeners,
+          recent_history: [bundle.snapshot.recent_history[0]!],
+        }}
+      />,
+    )
+
+    const codeGroup = container.querySelector('[data-group-key="li:code_ci"]') as HTMLElement
+    const emptyReviewsGroup = container.querySelector('[data-group-key="li:reviews"]') as HTMLElement
+    expect(within(emptyReviewsGroup).queryByRole('button', { name: /finished/i })).not.toBeInTheDocument()
+
+    const visibleLabels = [...codeGroup.querySelectorAll('.ev-item .ev-long')].map(el => el.textContent)
+    expect(visibleLabels).toEqual(['Armed A', 'Paused B', 'Broken C', 'Armed D', 'Armed E', 'Armed F'])
+    expect(within(codeGroup).getByText('failed')).toBeInTheDocument()
+    expect(screen.getByText('4 armed · 31 total')).toBeInTheDocument()
+
+    const toggle = within(codeGroup).getByRole('button', { name: '25 finished' })
+    expect(toggle.tagName).toBe('BUTTON')
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+
+    // Opening reveals all 25 finished after the 6 active rows, and closing hides them again
+    toggle.focus()
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(toggle).toHaveTextContent('Hide finished')
+    const expandedLabels = [...codeGroup.querySelectorAll('.ev-item .ev-long')].map(el => el.textContent)
+    expect(expandedLabels.slice(0, 6)).toEqual(['Armed A', 'Paused B', 'Broken C', 'Armed D', 'Armed E', 'Armed F'])
+    expect(expandedLabels).toHaveLength(31)
+
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(toggle).toHaveTextContent('25 finished')
+    expect(codeGroup.querySelectorAll('.ev-item')).toHaveLength(6)
+
+    // 15 active + 25 finished keeps the 12-row "+3 more" cap separate from "25 finished"
+    cleanup()
+    const manyActive = Array.from({ length: 15 }, (_, i) => ({
+      ...baseArmed,
+      listener_id: `sub-many-${i + 1}`,
+      label: `Many armed ${i + 1}`,
+      status: 'armed' as const,
+      partial_state: null,
+    }))
+    const overRendered = render(
+      <StaticEventerMonitor
+        snapshot={{
+          ...bundle.snapshot,
+          listeners: [...finishedListeners, ...manyActive],
+          recent_history: [bundle.snapshot.recent_history[0]!],
+        }}
+      />,
+    )
+    const overGroup = overRendered.container.querySelector('[data-group-key="li:code_ci"]') as HTMLElement
+    expect(overGroup.querySelectorAll('.ev-item')).toHaveLength(12)
+    expect(within(overGroup).getByRole('button', { name: '+3 more' })).toBeInTheDocument()
+    expect(within(overGroup).getByRole('button', { name: '25 finished' })).toBeInTheDocument()
+  })
+
+  it('keeps a fired listener and ended card visible while lit or selected, preserves expanded state across deltas, and hides wires from hidden rows', async () => {
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 100, 40))
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(
+      cb => window.setTimeout(() => cb(Date.now()), 16),
+    )
+    const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(
+      id => window.clearTimeout(id),
+    )
+    const armedListener = {
+      ...bundle.snapshot.listeners[0]!,
+      listener_id: 'sub-live-1',
+      label: 'Live PR watcher',
+      status: 'armed' as const,
+    }
+    const hiddenFinishedListener = {
+      ...bundle.snapshot.listeners[2]!,
+      listener_id: 'sub-old-1',
+      label: 'Old nightly watcher',
+      status: 'matched' as const,
+    }
+    const activeCard = {
+      ...bundle.snapshot.cards[0]!,
+      card_id: 'jira:demo.atlassian.invalid:10001:91001',
+      card_key: 'DEMO-901',
+      title: 'Waiting controller card',
+      project: 'Demo Wall',
+      status: 'Waiting For',
+      listener_ids: ['sub-live-1'],
+    }
+    const hiddenEndedCard = {
+      ...bundle.snapshot.cards[2]!,
+      card_id: 'jira:demo.atlassian.invalid:10001:91002',
+      card_key: 'DEMO-902',
+      title: 'Already done card',
+      project: 'Demo Wall',
+      status: 'Done',
+      listener_ids: ['sub-old-1'],
+    }
+    const initialSnapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      listeners: [
+        { ...armedListener, card_binding: { card_id: activeCard.card_id, card_key: activeCard.card_key, wait_generation: 'gen-901' } },
+        { ...hiddenFinishedListener, card_binding: { card_id: hiddenEndedCard.card_id, card_key: hiddenEndedCard.card_key, wait_generation: 'gen-902' } },
+      ],
+      cards: [activeCard, hiddenEndedCard],
+      recent_history: [bundle.snapshot.recent_history[0]!],
+    }
+
+    const hitEntry = {
+      ...bundle.snapshot.recent_history[1]!,
+      cursor: 'ev:seq:7',
+      sequence: 7,
+      affected_card_keys: ['DEMO-901'],
+      delivery_ids: ['del-live-1'],
+      outcomes: [
+        {
+          ...bundle.snapshot.recent_history[1]!.outcomes[0]!,
+          listener_id: 'sub-live-1',
+          card_key: 'DEMO-901',
+          delivery_id: 'del-live-1',
+        },
+      ],
+    }
+    const fireDelta: EventerDelta = {
+      ...bundle.deltas[0]!,
+      previous_cursor: bundle.snapshot.snapshot_watermark.cursor,
+      cursor: 'ev:seq:7',
+      sequence: 7,
+      changes: [
+        { kind: 'event_evaluated', entry: hitEntry },
+        {
+          kind: 'delivery_updated',
+          delivery: {
+            ...bundle.snapshot.deliveries[0]!,
+            delivery_id: 'del-live-1',
+            listener_id: 'sub-live-1',
+            match_event_id: hitEntry.event!.event_id,
+            card_id: activeCard.card_id,
+            card_key: activeCard.card_key,
+          },
+        },
+        {
+          kind: 'listener_changed',
+          listener: {
+            ...armedListener,
+            card_binding: { card_id: activeCard.card_id, card_key: activeCard.card_key, wait_generation: 'gen-901' },
+            status: 'matched',
+          },
+        },
+        { kind: 'card_wait_changed', card: { ...activeCard, status: 'Done' } },
+      ],
+    }
+    const missDelta: EventerDelta = {
+      ...bundle.deltas[0]!,
+      previous_cursor: 'ev:seq:7',
+      cursor: 'ev:seq:8',
+      sequence: 8,
+      changes: [
+        {
+          kind: 'event_evaluated',
+          entry: {
+            ...bundle.snapshot.recent_history[0]!,
+            cursor: 'ev:seq:8',
+            sequence: 8,
+            event: { ...bundle.snapshot.recent_history[0]!.event!, event_id: 'evt-seq-8', summary: 'Unrelated PR push' },
+          },
+        },
+      ],
+    }
+
+    let pushDelta!: (chunk: string) => void
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        pushDelta = text => ctrl.enqueue(encoder.encode(text))
+      },
+    })
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(jsonResponse(initialSnapshot))
+      .mockResolvedValueOnce(new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
+
+    const { container } = render(<EventerMonitor />)
+    await flushMicrotasks()
+
+    // Hidden finished listener/card have no DOM nodes and therefore only the visible active wires (li-ca, ca-wo, ca-owner) are drawn
+    expect(container.querySelector('[data-node-key="listener:sub-old-1"]')).toBeNull()
+    expect(container.querySelector(`[data-node-key="card:${hiddenEndedCard.card_id}"]`)).toBeNull()
+    expect(container.querySelectorAll('svg.ev-wiring > path')).toHaveLength(3)
+
+    // Firing listener + ending card keep them visible while their path is lit (both during and after animation)
+    pushDelta(`event: delta\ndata: ${JSON.stringify(fireDelta)}\n\n`)
+    await flushMicrotasks()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000)
+    })
+
+    const litListener = container.querySelector('[data-node-key="listener:sub-live-1"]') as HTMLElement
+    const litCard = container.querySelector(`[data-node-key="card:${activeCard.card_id}"]`) as HTMLElement
+    expect(screen.getByText('0 armed · 2 total')).toBeInTheDocument()
+    expect(litListener).toHaveAttribute('data-state', 'hit')
+    expect(litCard).toHaveAttribute('data-state', 'hit')
+
+    // When the next unrelated event arrives, both move behind "2 finished" and leave 0 background wires
+    pushDelta(`event: delta\ndata: ${JSON.stringify(missDelta)}\n\n`)
+    await flushMicrotasks()
+    expect(container.querySelector('[data-node-key="listener:sub-live-1"]')).toBeNull()
+    expect(container.querySelector(`[data-node-key="card:${activeCard.card_id}"]`)).toBeNull()
+    expect(container.querySelectorAll('svg.ev-wiring > path')).toHaveLength(0)
+
+    const liGroup = container.querySelector('[data-group-key="li:code_ci"]') as HTMLElement
+    const caGroup = container.querySelector('[data-group-key="ca:Demo Wall"]') as HTMLElement
+    expect(within(liGroup).getByRole('button', { name: '2 finished' })).toBeInTheDocument()
+    expect(within(caGroup).getByRole('button', { name: '2 finished' })).toBeInTheDocument()
+
+    // Selecting the replay event in the log reveals the finished listener and ended card while selected
+    const log = container.querySelector('.ev-log') as HTMLElement
+    fireEvent.click(within(log).getByRole('button', { name: /PR #412 merged into main/i }))
+    expect(container.querySelector('[data-node-key="listener:sub-live-1"]')).toBeInTheDocument()
+    expect(container.querySelector(`[data-node-key="card:${activeCard.card_id}"]`)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Exit replay' }))
+    expect(container.querySelector('[data-node-key="listener:sub-live-1"]')).toBeNull()
+    expect(container.querySelector(`[data-node-key="card:${activeCard.card_id}"]`)).toBeNull()
+
+    // Opening finished groups draws their wires and keeps open state as another event arrives
+    fireEvent.click(within(liGroup).getByRole('button', { name: '2 finished' }))
+    fireEvent.click(within(caGroup).getByRole('button', { name: '2 finished' }))
+    expect(container.querySelectorAll('svg.ev-wiring > path')).toHaveLength(5)
+
+    pushDelta(`event: delta\ndata: ${JSON.stringify({
+      ...missDelta,
+      previous_cursor: 'ev:seq:8',
+      cursor: 'ev:seq:9',
+      sequence: 9,
+      changes: [
+        {
+          kind: 'event_evaluated',
+          entry: {
+            ...bundle.snapshot.recent_history[0]!,
+            cursor: 'ev:seq:9',
+            sequence: 9,
+            event: { ...bundle.snapshot.recent_history[0]!.event!, event_id: 'evt-seq-9', summary: 'Another push' },
+          },
+        },
+      ],
+    })}\n\n`)
+    await flushMicrotasks()
+    expect(within(liGroup).getByRole('button', { name: 'Hide finished' })).toHaveAttribute('aria-expanded', 'true')
+    expect(within(caGroup).getByRole('button', { name: 'Hide finished' })).toHaveAttribute('aria-expanded', 'true')
+    expect(container.querySelector('[data-node-key="listener:sub-live-1"]')).toBeInTheDocument()
+
+    // Closing finished groups hides them and removes their wires
+    fireEvent.click(within(liGroup).getByRole('button', { name: 'Hide finished' }))
+    fireEvent.click(within(caGroup).getByRole('button', { name: 'Hide finished' }))
+    expect(container.querySelectorAll('svg.ev-wiring > path')).toHaveLength(0)
+
+    // Selecting a finished item directly keeps it visible while selected
+    fireEvent.click(within(liGroup).getByRole('button', { name: '2 finished' }))
+    fireEvent.click(within(liGroup).getByRole('button', { name: /Inspect listener Old nightly watcher/i }))
+    fireEvent.click(within(liGroup).getByRole('button', { name: 'Hide finished' }))
+    expect(container.querySelector('[data-node-key="listener:sub-old-1"]')).toBeInTheDocument()
+    expect(container.querySelector('[data-node-key="listener:sub-live-1"]')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }))
+    expect(container.querySelector('[data-node-key="listener:sub-old-1"]')).toBeNull()
+
+    fireEvent.click(within(caGroup).getByRole('button', { name: '2 finished' }))
+    fireEvent.click(within(caGroup).getByRole('button', { name: /DEMO-902 Already done card/i }))
+    fireEvent.click(within(caGroup).getByRole('button', { name: 'Hide finished' }))
+    expect(container.querySelector(`[data-node-key="card:${hiddenEndedCard.card_id}"]`)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }))
+    expect(container.querySelector(`[data-node-key="card:${hiddenEndedCard.card_id}"]`)).toBeNull()
+
+    rectSpy.mockRestore()
+    rafSpy.mockRestore()
+    cancelRafSpy.mockRestore()
+  })
+
+  it('orders waiting cards first and keeps the 12-row +N more cap separate from the finished button', () => {
+    const baseCard = bundle.snapshot.cards[0]!
+    const endedCards = Array.from({ length: 4 }, (_, i) => ({
+      ...baseCard,
+      card_id: `jira:demo.atlassian.invalid:10001:9200${i}`,
+      card_key: `DEMO-70${i}`,
+      title: `Done card ${i + 1}`,
+      project: 'Mixed Cards',
+      status: 'Done',
+      listener_ids: [],
+    }))
+    const waitingCards = Array.from({ length: 14 }, (_, i) => ({
+      ...baseCard,
+      card_id: `jira:demo.atlassian.invalid:10001:9210${i}`,
+      card_key: `DEMO-80${i}`,
+      title: `Waiting card ${i + 1}`,
+      project: 'Mixed Cards',
+      status: 'Waiting For',
+      listener_ids: [],
+    }))
+
+    const { container } = render(
+      <StaticEventerMonitor
+        snapshot={{
+          ...bundle.snapshot,
+          cards: [...endedCards, ...waitingCards],
+          listeners: [],
+          recent_history: [bundle.snapshot.recent_history[0]!],
+        }}
+      />,
+    )
+
+    const cardGroup = container.querySelector('[data-group-key="ca:Mixed Cards"]') as HTMLElement
+    const titles = [...cardGroup.querySelectorAll('.ev-item .ev-long')].map(el => el.textContent)
+    expect(titles).toHaveLength(12)
+    expect(titles[0]).toBe('Waiting card 1')
+    expect(titles[11]).toBe('Waiting card 12')
+    expect(within(cardGroup).getByRole('button', { name: '+2 more' })).toBeInTheDocument()
+    expect(within(cardGroup).getByRole('button', { name: '4 finished' })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByText('18 event · 0 actor')).toBeInTheDocument()
+  })
+
+  it('shows a plain-language log boundary without sequence numbers when older entries were removed', () => {
+    const boundedSnapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      retention: {
+        ...bundle.snapshot.retention,
+        oldest_cursor: 'ev:seq:50',
+        oldest_sequence: 50,
+        newest_cursor: 'ev:seq:55',
+        newest_sequence: 55,
+      },
+      recent_history: bundle.snapshot.recent_history.map((entry, index) => ({
+        ...entry,
+        cursor: `ev:seq:${50 + index}`,
+        sequence: 50 + index,
+      })),
+    }
+    const { container } = render(<StaticEventerMonitor snapshot={boundedSnapshot} />)
+    const boundary = container.querySelector('.ev-log-boundary') as HTMLElement
+    expect(boundary).toHaveTextContent('Older entries were removed')
+    expect(boundary.textContent).not.toMatch(/sequence|50|Retention limit/i)
   })
 })

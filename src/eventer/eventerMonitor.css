@@ -574,7 +574,8 @@
   color: inherit;
 }
 
-.eventer-monitor .ev-more {
+.eventer-monitor .ev-more,
+.eventer-monitor .ev-finished-toggle {
   margin-top: 3px;
   padding: 3px 6px;
   font: 600 11px/1.3 ui-monospace, Menlo, monospace;
@@ -582,6 +583,10 @@
   border: 1px dashed var(--grid);
   border-radius: 4px;
   background: color-mix(in srgb, var(--face) 70%, transparent);
+}
+
+.eventer-monitor .ev-finished-toggle {
+  color: var(--dim);
 }
 
 .eventer-monitor .ev-explain {

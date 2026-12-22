@@ -28,11 +28,14 @@ import {
   formatSelectionOutcomeLabel,
   formatTimeZoneLabel,
   isCardOld,
+  isListenerEnded,
+  isListenerFinished,
   listenerNodeKey,
   MAX_ACTIVE_ANIMATIONS,
   MAX_ENDED_ITEMS,
   type EventerMonitorState,
   MAX_RETAINED_EVENTS,
+  partitionGroupItems,
   resolveListenerForOutcome,
   selectMonitorItem,
   setFollowingLatest,
@@ -720,5 +723,48 @@ describe('EventerMonitor pure store', () => {
     state = advance(state, [{ kind: 'card_removed', card_id: unwiredCard.card_id }], T0 + 30_000)
     expect(state.cards).toEqual([])
     expect(state.selection).toEqual({ kind: 'none' })
+  })
+
+  it('keeps failed_to_arm active for display without changing isListenerEnded trimming semantics', () => {
+    expect(isListenerEnded('armed')).toBe(false)
+    expect(isListenerEnded('paused')).toBe(false)
+    expect(isListenerEnded('failed_to_arm')).toBe(true)
+    expect(isListenerEnded('matched')).toBe(true)
+
+    expect(isListenerFinished('armed')).toBe(false)
+    expect(isListenerFinished('paused')).toBe(false)
+    expect(isListenerFinished('failed_to_arm')).toBe(false)
+    for (const status of ['matched', 'timed_out', 'expired', 'cancelled'] as const) {
+      expect(isListenerFinished(status)).toBe(true)
+    }
+
+    const items = [
+      { id: 'f1', finished: true, pinned: false },
+      { id: 'a1', finished: false, pinned: false },
+      { id: 'f2', finished: true, pinned: true },
+      { id: 'a2', finished: false, pinned: false },
+    ]
+    const collapsed = partitionGroupItems(items, {
+      isFinished: item => item.finished,
+      isPinned: item => item.pinned,
+      activeExpanded: false,
+      finishedExpanded: false,
+      maxActiveVisible: 1,
+    })
+    expect(collapsed.visibleActive.map(i => i.id)).toEqual(['a1'])
+    expect(collapsed.hiddenActiveCount).toBe(1)
+    expect(collapsed.visibleFinished.map(i => i.id)).toEqual(['f2'])
+    expect(collapsed.collapsibleFinishedCount).toBe(1)
+    expect(collapsed.totalFinishedCount).toBe(2)
+
+    const expanded = partitionGroupItems(items, {
+      isFinished: item => item.finished,
+      isPinned: item => item.pinned,
+      activeExpanded: true,
+      finishedExpanded: true,
+      maxActiveVisible: 1,
+    })
+    expect(expanded.visibleActive.map(i => i.id)).toEqual(['a1', 'a2'])
+    expect(expanded.visibleFinished.map(i => i.id)).toEqual(['f1', 'f2'])
   })
 })
