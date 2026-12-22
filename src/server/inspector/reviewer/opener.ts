@@ -387,74 +387,139 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
   }
 }
 
-export const defaultRunReader: RunReader = async (repo, runId) => {
-  const { stdout } = await execFileAsync(
-    'gh',
-    [
-      'run', 'view', runId,
-      '--repo', repo,
-      '--json', 'attempt,conclusion,createdAt,databaseId,displayTitle,event,headBranch,headSha,jobs,name,number,startedAt,status,updatedAt,url,workflowName',
-    ],
-    { timeout: GITHUB_READ_TIMEOUT_MS },
-  )
-  const parsed = JSON.parse(stdout) as {
-    databaseId?: number | string
-    displayTitle?: string | null
-    workflowName?: string | null
-    attempt?: number | null
-    status?: string | null
-    conclusion?: string | null
-    headSha?: string | null
-    headBranch?: string | null
-    event?: string | null
-    startedAt?: string | null
-    createdAt?: string | null
-    updatedAt?: string | null
-    url?: string | null
-    jobs?: Array<{
+export type ExecCommandFn = (file: string, args: string[], options: { timeout: number }) => Promise<{ stdout: string }>
+
+export function createDefaultRunReader(execCmd: ExecCommandFn = execFileAsync): RunReader {
+  return async (repo, runId) => {
+    const [viewRes, jobsRes] = await Promise.allSettled([
+      execCmd(
+        'gh',
+        [
+          'run', 'view', runId,
+          '--repo', repo,
+          '--json', 'attempt,conclusion,createdAt,databaseId,displayTitle,event,headBranch,headSha,jobs,name,number,startedAt,status,updatedAt,url,workflowName',
+        ],
+        { timeout: GITHUB_READ_TIMEOUT_MS },
+      ),
+      execCmd(
+        'gh',
+        ['api', `/repos/${repo}/actions/runs/${runId}/jobs?per_page=100`],
+        { timeout: GITHUB_READ_TIMEOUT_MS },
+      ),
+    ])
+
+    if (viewRes.status !== 'fulfilled') {
+      throw viewRes.reason instanceof Error ? viewRes.reason : new Error(String(viewRes.reason))
+    }
+
+    const parsed = JSON.parse(viewRes.value.stdout) as {
       databaseId?: number | string
-      name?: string | null
+      displayTitle?: string | null
+      workflowName?: string | null
+      attempt?: number | null
       status?: string | null
       conclusion?: string | null
-      runnerName?: string | null
-      runner_name?: string | null
-      labels?: string[]
-      steps?: Array<{ name?: string | null; status?: string | null; conclusion?: string | null }>
-    }>
-  }
-  return {
-    runId: String(parsed.databaseId ?? runId),
-    workflowName: parsed.workflowName ?? null,
-    displayTitle: parsed.displayTitle ?? null,
-    attempt: typeof parsed.attempt === 'number' ? parsed.attempt : null,
-    status: parsed.status ?? 'unknown',
-    conclusion: parsed.conclusion ?? null,
-    headSha: parsed.headSha ?? null,
-    headBranch: parsed.headBranch ?? null,
-    event: parsed.event ?? null,
-    url: parsed.url ?? null,
-    startedAt: parsed.startedAt ?? parsed.createdAt ?? null,
-    createdAt: parsed.createdAt ?? null,
-    updatedAt: parsed.updatedAt ?? null,
-    jobs: Array.isArray(parsed.jobs)
-      ? parsed.jobs.map(job => ({
-        id: String(job.databaseId ?? ''),
-        name: job.name ?? 'unnamed-job',
-        status: job.status ?? 'unknown',
-        conclusion: job.conclusion ?? null,
-        runnerName: job.runnerName ?? job.runner_name ?? null,
-        labels: Array.isArray(job.labels) ? job.labels : undefined,
-        steps: Array.isArray(job.steps)
-          ? job.steps.map(step => ({
-            name: step.name ?? 'unnamed-step',
-            status: step.status ?? 'unknown',
-            conclusion: step.conclusion ?? null,
+      headSha?: string | null
+      headBranch?: string | null
+      event?: string | null
+      startedAt?: string | null
+      createdAt?: string | null
+      updatedAt?: string | null
+      url?: string | null
+      jobs?: Array<{
+        databaseId?: number | string
+        name?: string | null
+        status?: string | null
+        conclusion?: string | null
+        runnerName?: string | null
+        runner_name?: string | null
+        labels?: string[]
+        steps?: Array<{ name?: string | null; status?: string | null; conclusion?: string | null }>
+      }>
+    }
+
+    let attempt = typeof parsed.attempt === 'number' ? parsed.attempt : null
+    let jobs: RunJobInfo[] | null = null
+
+    if (jobsRes.status === 'fulfilled') {
+      try {
+        const apiParsed = JSON.parse(jobsRes.value.stdout) as {
+          jobs?: Array<{
+            id?: number | string
+            name?: string | null
+            status?: string | null
+            conclusion?: string | null
+            runner_name?: string | null
+            labels?: string[]
+            run_attempt?: number | null
+            steps?: Array<{ name?: string | null; status?: string | null; conclusion?: string | null }>
+          }>
+        }
+        if (Array.isArray(apiParsed.jobs)) {
+          if (attempt === null && typeof apiParsed.jobs[0]?.run_attempt === 'number') {
+            attempt = apiParsed.jobs[0].run_attempt
+          }
+          jobs = apiParsed.jobs.map(job => ({
+            id: String(job.id ?? ''),
+            name: job.name ?? 'unnamed-job',
+            status: job.status ?? 'unknown',
+            conclusion: job.conclusion ?? null,
+            runnerName: job.runner_name ?? null,
+            labels: Array.isArray(job.labels) ? job.labels : undefined,
+            steps: Array.isArray(job.steps)
+              ? job.steps.map(step => ({
+                name: step.name ?? 'unnamed-step',
+                status: step.status ?? 'unknown',
+                conclusion: step.conclusion ?? null,
+              }))
+              : undefined,
           }))
-          : undefined,
-      }))
-      : [],
+        }
+      } catch {
+        // Fall back to jobs from `gh run view` when the jobs API payload is unreadable.
+      }
+    }
+
+    if (!jobs) {
+      jobs = Array.isArray(parsed.jobs)
+        ? parsed.jobs.map(job => ({
+          id: String(job.databaseId ?? ''),
+          name: job.name ?? 'unnamed-job',
+          status: job.status ?? 'unknown',
+          conclusion: job.conclusion ?? null,
+          runnerName: job.runnerName ?? job.runner_name ?? null,
+          labels: Array.isArray(job.labels) ? job.labels : undefined,
+          steps: Array.isArray(job.steps)
+            ? job.steps.map(step => ({
+              name: step.name ?? 'unnamed-step',
+              status: step.status ?? 'unknown',
+              conclusion: step.conclusion ?? null,
+            }))
+            : undefined,
+        }))
+        : []
+    }
+
+    return {
+      runId: String(parsed.databaseId ?? runId),
+      workflowName: parsed.workflowName ?? null,
+      displayTitle: parsed.displayTitle ?? null,
+      attempt,
+      status: parsed.status ?? 'unknown',
+      conclusion: parsed.conclusion ?? null,
+      headSha: parsed.headSha ?? null,
+      headBranch: parsed.headBranch ?? null,
+      event: parsed.event ?? null,
+      url: parsed.url ?? null,
+      startedAt: parsed.startedAt ?? parsed.createdAt ?? null,
+      createdAt: parsed.createdAt ?? null,
+      updatedAt: parsed.updatedAt ?? null,
+      jobs,
+    }
   }
 }
+
+export const defaultRunReader: RunReader = createDefaultRunReader()
 
 export const defaultCommitRunsReader: CommitRunsReader = async (repo, commitRef) => {
   let fullSha = commitRef.trim()

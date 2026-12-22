@@ -7,7 +7,7 @@ import * as runner from '../runner'
 import type { ReviewPacket } from '../../../../shared/reviewPacket'
 import { resolveServerUrl, runInspectorCli } from '../cli'
 import { reconstructReviewEpisodes } from '../history'
-import { createReadOnlyEvidenceOpener, detectImageFormat, MAX_PICTURE_BYTES } from '../opener'
+import { createDefaultRunReader, createReadOnlyEvidenceOpener, detectImageFormat, MAX_PICTURE_BYTES } from '../opener'
 import { seedDefaultPlaybook } from '../playbook'
 import { applyConflictingComments, buildQueueAuditReport, formatPrivateReportMarkdown } from '../recommendations'
 import { buildPacketFromEpisode, extractCardCriteria, formatReplayReportMarkdown, FREE_TEXT_SENTENCE_CAP, runBlindReplay } from '../replay'
@@ -1611,6 +1611,76 @@ describe('Point 8 & 9: PR diff prioritization/budget, commit following, and run 
     expect(run7002?.media.find(m => m.kind === 'run_summary')?.caption).toContain('before the merge')
     const shortCommitEv = res?.newEvidence.find(e => e.evidence_id.startsWith(`opened-commit-demo/app-${resolvedCommentSha.slice(0, 12)}`))
     expect(shortCommitEv?.media[0]?.caption).toContain('[before the merge]')
+  })
+
+  it('reads job runner_name, labels, and run_attempt from /actions/runs/<id>/jobs and falls back to run view on failure', async () => {
+    const readerWithJobsApi = createDefaultRunReader(async (_file, args) => {
+      if (args[0] === 'api') {
+        expect(args[1]).toBe('/repos/demo/app/actions/runs/555/jobs?per_page=100')
+        return {
+          stdout: JSON.stringify({
+            jobs: [{
+              id: 88,
+              name: 'build-mac',
+              status: 'completed',
+              conclusion: 'success',
+              runner_name: 'hosted-mac-2',
+              labels: ['macos-15', 'self-hosted'],
+              run_attempt: 2,
+              steps: [{ name: 'test', status: 'completed', conclusion: 'success' }],
+            }],
+          }),
+        }
+      }
+      return {
+        stdout: JSON.stringify({
+          databaseId: 555,
+          displayTitle: 'Build Mac',
+          workflowName: 'CI',
+          status: 'completed',
+          conclusion: 'success',
+          headSha: 'abc1234',
+          headBranch: 'main',
+          event: 'push',
+          startedAt: '2026-12-20T12:00:00Z',
+          createdAt: '2026-12-20T12:00:00Z',
+          updatedAt: '2026-12-20T12:05:00Z',
+          url: 'https://github.com/demo/app/actions/runs/555',
+          jobs: [{ databaseId: 88, name: 'build-mac', status: 'completed', conclusion: 'success' }],
+        }),
+      }
+    })
+    const full = await readerWithJobsApi('demo/app', '555')
+    expect(full.attempt).toBe(2)
+    expect(full.jobs[0]).toMatchObject({
+      id: '88',
+      name: 'build-mac',
+      runnerName: 'hosted-mac-2',
+      labels: ['macos-15', 'self-hosted'],
+    })
+
+    const readerFallback = createDefaultRunReader(async (_file, args) => {
+      if (args[0] === 'api') {
+        throw new Error('api unavailable')
+      }
+      return {
+        stdout: JSON.stringify({
+          databaseId: 556,
+          workflowName: 'CI',
+          attempt: 1,
+          status: 'completed',
+          conclusion: 'success',
+          headSha: 'def5678',
+          headBranch: 'main',
+          event: 'push',
+          startedAt: '2026-12-20T12:00:00Z',
+          createdAt: '2026-12-20T12:00:00Z',
+          jobs: [{ databaseId: 89, name: 'lint', status: 'completed', conclusion: 'success' }],
+        }),
+      }
+    })
+    const fallback = await readerFallback('demo/app', '556')
+    expect(fallback.jobs[0]).toMatchObject({ id: '89', name: 'lint', runnerName: null })
   })
 })
 
