@@ -173,9 +173,15 @@ function canonicalGapSignature(gap: EventerCoverageGap): string {
   })
 }
 
-const hasWakeClaim = `(l.status = 'matched' OR (l.status = 'timed_out' AND EXISTS (
-  SELECT 1 FROM eventer_reservations r WHERE r.listener_id = l.listener_id
-)))`
+function hasWakeClaim(alias: 'l' | 'newer'): string {
+  return `(${alias}.status = 'matched' OR (${alias}.status = 'timed_out' AND EXISTS (
+    SELECT 1 FROM eventer_reservations r WHERE r.listener_id = ${alias}.listener_id
+  )))`
+}
+
+function hasCardClaim(alias: 'l' | 'newer'): string {
+  return `(${alias}.status IN ('armed', 'paused') OR ${hasWakeClaim(alias)})`
+}
 
 export class EventerStore {
   readonly dbPath: string
@@ -507,16 +513,18 @@ export class EventerStore {
       const closedCutoffIso = new Date(nowMs - this.closedWatchRetentionMs).toISOString()
       this.db.prepare(`
         DELETE FROM eventer_deliveries WHERE status IN ('accepted', 'obsolete') AND updated_at < ?
-          AND listener_id IN (SELECT listener_id FROM eventer_listeners l WHERE card_binding_json IS NOT NULL AND ${hasWakeClaim})
+          AND listener_id IN (SELECT listener_id FROM eventer_listeners l WHERE card_binding_json IS NOT NULL AND ${hasWakeClaim('l')})
       `).run(closedCutoffIso)
       const prunable = this.db.prepare(`
         SELECT l.listener_id FROM eventer_listeners l
         WHERE l.status IN ('matched', 'timed_out', 'expired', 'cancelled', 'failed_to_arm')
           AND l.updated_at < ?
-          AND NOT (l.card_binding_json IS NOT NULL AND ${hasWakeClaim} AND NOT EXISTS (
+          AND NOT (l.card_binding_json IS NOT NULL AND ${hasWakeClaim('l')} AND NOT EXISTS (
             SELECT 1 FROM eventer_listeners newer
             WHERE json_extract(newer.card_binding_json, '$.card_id') = json_extract(l.card_binding_json, '$.card_id')
               AND (newer.armed_at_ms, newer.rowid) > (l.armed_at_ms, l.rowid)
+              AND (json_extract(newer.card_binding_json, '$.wait_generation') <> json_extract(l.card_binding_json, '$.wait_generation')
+                OR ${hasCardClaim('newer')})
           ))
           AND NOT EXISTS (
             SELECT 1 FROM eventer_deliveries d
@@ -943,32 +951,6 @@ export class EventerStore {
     delivery: EventerDelivery | null
     target: EventerRecipientTarget
   } {
-    if (
-      (input.condition.type === 'missing_expected_event' || input.condition.type === 'date_time') &&
-      (input.lifetime.kind === 'until_date' || input.lifetime.kind === 'until_cancelled')
-    ) {
-      throw new EventerValidationError(
-        `Condition "${input.condition.type}" happens once and cannot use repeating lifetime "${input.lifetime.kind}"; use "once" or "once_with_deadline".`,
-      )
-    }
-    if (input.condition.type === 'date_time') {
-      if (!isValidIanaTimezone(input.condition.timezone)) {
-        throw new EventerValidationError(`Invalid IANA timezone: ${input.condition.timezone}`)
-      }
-      if (input.condition.mode === 'at' && Date.parse(input.condition.at) < nowMs) {
-        throw new EventerValidationError(`Target date_time ${input.condition.at} is in the past for mode "at"`)
-      }
-    }
-    if (input.condition.type === 'count' && input.condition.timezone && !isValidIanaTimezone(input.condition.timezone)) {
-      throw new EventerValidationError(`Invalid IANA timezone: ${input.condition.timezone}`)
-    }
-    if (input.lifetime.kind === 'once_with_deadline' && Date.parse(input.lifetime.deadline_at) <= nowMs) {
-      throw new EventerValidationError(`Deadline ${input.lifetime.deadline_at} must be in the future`)
-    }
-    if (input.lifetime.kind === 'until_date' && Date.parse(input.lifetime.expires_at) <= nowMs) {
-      throw new EventerValidationError(`Expiry ${input.lifetime.expires_at} must be in the future`)
-    }
-
     const signature = canonicalConditionSignature(input)
     const nowIso = new Date(nowMs).toISOString()
     const family = input.family ?? inferFamily(input.condition)
@@ -989,6 +971,32 @@ export class EventerStore {
           delivery: delRow ? this.rowToDelivery(delRow).delivery : null,
           target: input.target.recipient,
         }
+      }
+
+      if (
+        (input.condition.type === 'missing_expected_event' || input.condition.type === 'date_time') &&
+        (input.lifetime.kind === 'until_date' || input.lifetime.kind === 'until_cancelled')
+      ) {
+        throw new EventerValidationError(
+          `Condition "${input.condition.type}" happens once and cannot use repeating lifetime "${input.lifetime.kind}"; use "once" or "once_with_deadline".`,
+        )
+      }
+      if (input.condition.type === 'date_time') {
+        if (!isValidIanaTimezone(input.condition.timezone)) {
+          throw new EventerValidationError(`Invalid IANA timezone: ${input.condition.timezone}`)
+        }
+        if (input.condition.mode === 'at' && Date.parse(input.condition.at) < nowMs) {
+          throw new EventerValidationError(`Target date_time ${input.condition.at} is in the past for mode "at"`)
+        }
+      }
+      if (input.condition.type === 'count' && input.condition.timezone && !isValidIanaTimezone(input.condition.timezone)) {
+        throw new EventerValidationError(`Invalid IANA timezone: ${input.condition.timezone}`)
+      }
+      if (input.lifetime.kind === 'once_with_deadline' && Date.parse(input.lifetime.deadline_at) <= nowMs) {
+        throw new EventerValidationError(`Deadline ${input.lifetime.deadline_at} must be in the future`)
+      }
+      if (input.lifetime.kind === 'until_date' && Date.parse(input.lifetime.expires_at) <= nowMs) {
+        throw new EventerValidationError(`Expiry ${input.lifetime.expires_at} must be in the future`)
       }
 
       const feedMeta = this.db.prepare('SELECT last_seq FROM eventer_feed_meta WHERE id = 1').get() as { last_seq: number }
@@ -1930,7 +1938,7 @@ export class EventerStore {
   isCardWaitClaimed(cardId: string, generation: string): boolean {
     return Boolean(this.db.prepare(`
       SELECT 1 FROM eventer_listeners l
-      WHERE (l.status IN ('armed', 'paused') OR ${hasWakeClaim})
+      WHERE ${hasCardClaim('l')}
         AND json_extract(card_binding_json, '$.card_id') = ?
         AND json_extract(card_binding_json, '$.wait_generation') = ?
       LIMIT 1

@@ -20,7 +20,7 @@ import {
   EventerStore,
   EventerValidationError,
 } from '../store'
-import { createInitialProgress, type StoredWatch, type StreamCategory, type StreamConsumerCatchup } from '../types'
+import { createInitialProgress, type StoredWatch, type StreamCategory, type StreamConsumerCatchup, type WatchRegistrationInput } from '../types'
 
 const req = createRequire(import.meta.url)
 const { DatabaseSync } = req('node:sqlite') as typeof import('node:sqlite')
@@ -191,15 +191,42 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.close()
   })
 
+  it.each(['timer', 'deadline', 'expiry'])('resolves operation retries after the %s passes', mode => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const cutoff = iso(T0 + 1000)
+    const input: WatchRegistrationInput = {
+      operation_id: 'retry', label: 'Time boundary',
+      condition: mode === 'timer'
+        ? { type: 'date_time', mode: 'at', timezone: 'UTC', at: cutoff }
+        : { type: 'next_occurrence', family: 'ci', event_type: 'job.done', filters: [] },
+      lifetime: mode === 'timer' ? { kind: 'once' }
+        : mode === 'deadline' ? { kind: 'once_with_deadline', deadline_at: cutoff, notify_on_timeout: true }
+          : { kind: 'until_date', expires_at: cutoff },
+      caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
+      action: { kind: 'wake_me', target_id: 'target:mate:alpha', message: 'Wake' }, target: targetMate('alpha'),
+    }
+    const original = store.registerWatch(input, T0)
+    store.processTicks(T0 + 1000)
+    const before = store.getSnapshot(T0 + 2000)
+    const retry = store.registerWatch(input, T0 + 2000)
+    expect(retry.duplicate).toBe(true)
+    expect(retry.listener.listener_id).toBe(original.listener.listener_id)
+    expect(retry.listener).toEqual(before.listeners[0])
+    expect(store.getSnapshot(T0 + 2000)).toEqual(before)
+    expect(() => store.registerWatch({ ...input, label: 'Changed' }, T0 + 2000)).toThrow(EventerOperationConflictError)
+    expect(() => store.registerWatch({ ...input, operation_id: 'new' }, T0 + 2000)).toThrow(EventerValidationError)
+    store.close()
+  })
+
   it.each(['matched', 'timeout', 'silent'])('retains only the latest waking card binding after cleanup (%s)', mode => {
     const dir = mkdtempSync(join(tmpdir(), 'eventer-claims-'))
     dirs.push(dir)
     const dbPath = join(dir, 'claims.sqlite')
     const store = new EventerStore({ dbPath, closedWatchRetentionMs: 1000 })
     const db = new DatabaseSync(dbPath)
-    const bind = (generation: string, at: number) => {
+    const bind = (generation: string, at: number, operationId = generation) => {
       const { listener } = store.registerWatch({
-        operation_id: generation, label: generation,
+        operation_id: operationId, label: generation,
         condition: mode === 'matched'
           ? { type: 'date_time', mode: 'at', at: iso(at + 1000), timezone: 'UTC' }
           : { type: 'next_occurrence', family: 'ci', event_type: 'job.done', filters: [] },
@@ -226,7 +253,10 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       }, T0 + 2100)
     }
     expect(store.isCardWaitClaimed('card', 'first')).toBe(mode !== 'silent')
+    const cancelled = bind('first', T0 + 2200, 'cancelled')
+    store.cancelListener(cancelled, { id: 'alpha', kind: 'mate', verification: 'proven' }, undefined, T0 + 2300)
     cleanup(T0 + 4000)
+    expect(store.getListener(cancelled)).toBeNull()
     expect(store.listDeliveriesForListener(first)).toEqual([])
     expect(store.isCardWaitClaimed('card', 'first')).toBe(mode !== 'silent')
     bind('second', T0 + 5000)

@@ -320,6 +320,19 @@ describe('Eventer pure evaluator truth table', () => {
     expect(step2.nextStatus).toBe('matched')
     expect(step2.reservation?.cause).toBe('match')
 
+    const older = evaluateWatch({ ...watch, progress: step1.progress }, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'older-b', event_type: 'b.done', occurred_at: iso(T0 + 1000), observed_at: iso(T0 + 6000) }),
+      sequence: 12, currentStates: states,
+    }, T0 + 6000)
+    expect(older.nextPartialState?.window_expires_at).toBe(iso(T0 + 15_000))
+    const completion = evaluateWatch({ ...watch, progress: older.progress }, {
+      kind: 'fact',
+      event: makeFact({ event_id: 'later-a', event_type: 'a.done', occurred_at: iso(T0 + 12_000), observed_at: iso(T0 + 12_000) }),
+      sequence: 13, currentStates: states,
+    }, T0 + 12_000)
+    expect(completion.reservation?.cause).toBe('match')
+
     // Expired window on tick clears part-b
     const expiredTick = evaluateWatch({ ...watch, progress: step1.progress }, {
       kind: 'tick',
@@ -611,6 +624,34 @@ describe('Eventer pure evaluator truth table', () => {
     expect(late.nextPartialState?.count).toBe(1)
     expect(send(3500, 'late-reset', true).nextPartialState?.count).toBe(1)
     expect(send(5500, 'd').reservation?.cause).toBe('match')
+  })
+
+  it.each(['distinct', 'consecutive'] as const)('preserves independent %s intervals without explicit resets', mode => {
+    const day = 86_400_000
+    for (const calendar of [false, true]) {
+      for (const earlierFirst of [true, false]) {
+        const watch = makeWatch({
+          type: 'count', mode, target_count: 2, filters: [],
+          ...(mode === 'distinct' ? { distinct_by: 'device' } : {}),
+          ...(calendar ? { calendar_period: 'day' as const, timezone: 'UTC' } : { window_ms: 1000 }),
+        }, calendar ? { kind: 'until_date', expires_at: iso(T0 + 10 * day) } : { kind: 'until_cancelled' })
+        const gap = calendar ? 5 * day : 5000
+        const step = calendar && mode === 'consecutive' ? day : 500
+        let sequence = 10
+        const send = (offset: number, device: string) => {
+          const event = makeFact({ event_id: device, occurred_at: iso(T0 + offset), fields: { device } })
+          const result = evaluateWatch(watch, { kind: 'fact', event, sequence: ++sequence, currentStates: new Map() }, T0 + gap + step)
+          watch.progress = result.progress
+          return result
+        }
+        expect(send(0, 'a').reservation).toBeNull()
+        expect(send(gap, 'c').reservation).toBeNull()
+        const first = send(earlierFirst ? step : gap + step, 'b')
+        expect(first.reservation?.cause).toBe('match')
+        if (earlierFirst) expect(first.nextPartialState?.count).toBe(1)
+        expect(send(earlierFirst ? gap + step : step, 'd').reservation?.cause).toBe('match')
+      }
+    }
   })
 
   it('8. enforces until_date expiry and paused watches', () => {

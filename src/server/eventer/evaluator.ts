@@ -437,32 +437,35 @@ function recomputeCountStreak(
   records: readonly CountEventRecord[],
   condition: Extract<EventerCondition, { type: 'count' }>,
   nowMs: number,
-): { streak: number; peak: number; lastPeriodKey: string | null } {
+) {
   let peak = 0
+  let peakStart = 0
+  let peakEnd = 0
+  let start = 0
   let streak = 0
   let lastAtMs: number | null = null
   let lastPeriodKey: string | null = null
-  for (const rec of records) {
+  for (const [index, rec] of records.entries()) {
     if (rec.is_reset) {
       streak = 0
       lastAtMs = null
       lastPeriodKey = null
       continue
     }
-    if (condition.window_ms !== undefined && lastAtMs !== null && rec.at_ms - lastAtMs > condition.window_ms) {
-      streak = 0
+    const steps = condition.calendar_period && lastPeriodKey && rec.period_key
+      ? periodStepDelta(lastPeriodKey, rec.period_key, condition.calendar_period) : null
+    if (lastAtMs === null || (condition.window_ms !== undefined && rec.at_ms - lastAtMs > condition.window_ms) ||
+        (steps !== null && steps > 1)) {
+      start = index
+      streak = 1
+    } else if (steps !== 0) {
+      streak++
     }
-    if (condition.calendar_period !== undefined && lastPeriodKey !== null && rec.period_key !== null) {
-      const delta = periodStepDelta(lastPeriodKey, rec.period_key, condition.calendar_period)
-      if (delta > 1) {
-        streak = 0
-      } else if (delta === 0) {
-        lastAtMs = rec.at_ms
-        continue
-      }
+    if (streak >= peak) {
+      peak = streak
+      peakStart = start
+      peakEnd = index + 1
     }
-    streak += 1
-    peak = Math.max(peak, streak)
     lastAtMs = rec.at_ms
     lastPeriodKey = rec.period_key
   }
@@ -477,15 +480,7 @@ function recomputeCountStreak(
       }
     }
   }
-  return { streak, peak, lastPeriodKey }
-}
-
-function consumeCountSegment(records: CountEventRecord[], index: number): void {
-  let start = index
-  let end = index + 1
-  while (start > 0 && !records[start - 1]!.is_reset) start--
-  while (end < records.length && !records[end]!.is_reset) end++
-  records.splice(start, end - start)
+  return { streak, peak, peakStart, peakEnd, lastPeriodKey }
 }
 
 function recomputeDistinctKeys(
@@ -493,20 +488,28 @@ function recomputeDistinctKeys(
   condition: Extract<EventerCondition, { type: 'count' }>,
   anchorMs: number,
   eventIndex?: number,
-): Array<{ key: string; at_ms: number; period_key: string | null }> {
+) {
   const currentPeriod = condition.calendar_period
     ? calendarPeriodKey(anchorMs, condition.timezone ?? 'UTC', condition.calendar_period)
     : null
   const byKey = new Map<string, { key: string; at_ms: number; period_key: string | null }>()
   let first = eventIndex ?? records.length
   while (first > 0 && !records[first - 1]!.is_reset) first--
+  let end = first
   for (let i = first; i < records.length; i++) {
     const rec = records[i]!
     if (rec.is_reset) break
     if (rec.distinct_key === null) continue
-    if (currentPeriod !== null && rec.period_key !== currentPeriod) continue
+    if (currentPeriod !== null && rec.period_key !== currentPeriod) {
+      if (rec.at_ms > anchorMs) break
+      first = i + 1
+      continue
+    }
     if (condition.window_ms !== undefined) {
-      if (anchorMs - rec.at_ms > condition.window_ms) continue
+      if (anchorMs - rec.at_ms > condition.window_ms) {
+        first = i + 1
+        continue
+      }
       if (rec.at_ms > anchorMs && (eventIndex === undefined || rec.at_ms - anchorMs > condition.window_ms)) break
       while (records[first]!.at_ms < rec.at_ms - condition.window_ms) {
         const old = records[first++]!
@@ -514,9 +517,10 @@ function recomputeDistinctKeys(
       }
     }
     byKey.set(rec.distinct_key, { key: rec.distinct_key, at_ms: rec.at_ms, period_key: rec.period_key })
-    if (eventIndex !== undefined && byKey.size >= condition.target_count) break
+    end = i + 1
+    if (eventIndex !== undefined && condition.window_ms !== undefined && byKey.size >= condition.target_count) break
   }
-  return [...byKey.values()]
+  return { keys: [...byKey.values()], start: first, end }
 }
 
 function checkCompositeEventOverlap(
@@ -698,7 +702,7 @@ export function evaluateWatch(
 
     if (condition.type === 'count') {
       if (condition.mode === 'distinct') {
-        progress.count_distinct_keys = recomputeDistinctKeys(progress.count_records, condition, nowMs)
+        progress.count_distinct_keys = recomputeDistinctKeys(progress.count_records, condition, nowMs).keys
       } else {
         const res = recomputeCountStreak(progress.count_records, condition, nowMs)
         progress.count_streak = res.streak
@@ -967,19 +971,21 @@ export function evaluateWatch(
     if (!isFactAtOrAfterRegistration(watch, event, sequence)) {
       return noAction('complete', makeOutcome(listener, 'no_match', 'Event predates registration boundary'))
     }
-    let matchedPartIds: string[] = []
+    const matchedPartIds: string[] = []
     for (const part of condition.parts) {
       if (part.kind !== 'event_in_window') continue
       if (matchesFactSpec(part, event)) {
         const expiresAtMs = eventMs + part.window_ms
-        if (nowMs <= expiresAtMs) {
+        if (nowMs > expiresAtMs) continue
+        matchedPartIds.push(part.part_id)
+        const previousExpiry = progress.parts[part.part_id]?.expires_at_ms
+        if (previousExpiry == null || expiresAtMs >= previousExpiry) {
           progress.parts[part.part_id] = {
             satisfied: true,
             matched_at_ms: eventMs,
             expires_at_ms: expiresAtMs,
             event_id: event.event_id,
           }
-          matchedPartIds.push(part.part_id)
         }
       }
     }
@@ -1107,15 +1113,15 @@ export function evaluateWatch(
     const latestMs = records[records.length - 1]!.at_ms
 
     if (distinct) {
-      progress.count_distinct_keys = recomputeDistinctKeys(records, condition, latestMs)
+      const active = recomputeDistinctKeys(records, condition, latestMs)
+      progress.count_distinct_keys = active.keys
       if (isReset) return noAction('complete', makeOutcome(listener, 'reset', 'Distinct counter reset by reset_on event'))
-      const count = index === records.length - 1
-        ? progress.count_distinct_keys.length
-        : recomputeDistinctKeys(records, condition, eventMs, index).length
+      const interval = index === records.length - 1 ? active : recomputeDistinctKeys(records, condition, eventMs, index)
+      const count = interval.keys.length
       if (count >= condition.target_count) {
         if (isRecurring(lifetime)) {
-          consumeCountSegment(records, index)
-          progress.count_distinct_keys = recomputeDistinctKeys(records, condition, latestMs)
+          records.splice(interval.start, interval.end - interval.start)
+          progress.count_distinct_keys = recomputeDistinctKeys(records, condition, latestMs).keys
         }
         return finalizeMatch(event.event_id, `Distinct count reached ${count}/${condition.target_count}`, ['count'])
       }
@@ -1132,7 +1138,7 @@ export function evaluateWatch(
     if (recomputed.peak >= condition.target_count) {
       const achieved = recomputed.peak
       if (isRecurring(lifetime)) {
-        consumeCountSegment(records, index)
+        records.splice(recomputed.peakStart, recomputed.peakEnd - recomputed.peakStart)
         const active = recomputeCountStreak(records, condition, latestMs)
         progress.count_streak = active.streak
         progress.count_last_period_key = active.lastPeriodKey

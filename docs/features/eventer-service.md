@@ -102,7 +102,7 @@ Reading or replaying the feed never sends, retries, or acknowledges deliveries.
 - **Single shared JetStream consumer per stream**: uses one pull consumer per upstream stream (`eventer-facts`, `eventer-states`, `eventer-workflows`), never per-subscription consumers.
 - **Atomic SQLite reservation**: one-time match reservations and delivery rows commit in a single `BEGIN IMMEDIATE` transaction (`PRAGMA synchronous = FULL`), so deadlines cannot cancel an already-reserved delivery.
 - **Independent delivery state**: failures are retried per delivery with the same `action_id` and `idempotency_key`; non-retryable HTTP `4xx` responses (e.g. `400`) park cleanly for inspection and authorized `redeliver`; receiver `acceptance` and `execution.status` stay separate.
-- **No double wakes**: `WorkWaits` and `TswTendHandler` skip any `(card_id, wait_generation)` claimed by an active Eventer subscription or a watch that matched or reserved a timeout wake. The newest such binding survives delivery cleanup until a newer watch binds the same card.
+- **No double wakes**: `WorkWaits` and `TswTendHandler` skip any `(card_id, wait_generation)` claimed by an active Eventer subscription or a watch that matched or reserved a timeout wake. The newest such binding survives delivery cleanup until a newer watch claims the same wait or binds a different generation of that card.
 
 ## NATS Subjects Required by the Eventer Broker Login
 
