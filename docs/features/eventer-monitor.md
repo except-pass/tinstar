@@ -4,7 +4,7 @@ Read-only continuous wall monitor for the `tinstar.eventer.v1` event subscriptio
 
 ## Layout & Stages
 
-From left to right, the monitor renders four fixed stages above a chronological event log:
+From left to right, the monitor renders four fixed stages above a chronological event log. The page fits its container height so the heading, headline, four stages, and log stay visible together, with stage rows, group headings, and gaps scaling smoothly when vertical space is tight and scrolling internally together with their wires (plus a hidden-row count) when even the lowest rows do not fit:
 
 1. **Events** — Incoming facts and state observations grouped into five topic lanes (`Jira & reviews`, `Code & CI`, `Lab & operations`, `Partner & team`, `Time & evidence`).
 2. **Listeners** — Registered subscriptions grouped by topic family show their status, lifetime and partial progress. A missing count appears as `?` when a target count is known. Direct routes have no card binding. A card’s written wait condition never creates a listener.

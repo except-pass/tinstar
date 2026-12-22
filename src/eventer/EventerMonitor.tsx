@@ -61,6 +61,23 @@ interface MeasuredMiss {
   d: string
 }
 
+function computeStageHiddenCounts(fieldEl: HTMLElement): { above: number; below: number } {
+  if (fieldEl.clientHeight <= 0 || fieldEl.scrollHeight <= fieldEl.clientHeight + 2) {
+    return { above: 0, below: 0 }
+  }
+  const fieldRect = fieldEl.getBoundingClientRect()
+  if (fieldRect.height <= 0) return { above: 0, below: 0 }
+  let above = 0
+  let below = 0
+  for (const item of fieldEl.querySelectorAll<HTMLElement>('.ev-item')) {
+    const box = item.getBoundingClientRect()
+    if (box.height <= 0) continue
+    if (box.top < fieldRect.top - 3) above++
+    else if (box.bottom > fieldRect.bottom + 3) below++
+  }
+  return { above, below }
+}
+
 function safeHttpUrl(value: string | null | undefined): string | null {
   if (!value) return null
   try {
@@ -319,8 +336,10 @@ export function EventerMonitor({
   const prefersReducedMotion = usePrefersReducedMotion()
 
   const fieldRef = useRef<HTMLDivElement>(null)
+  const fieldInnerRef = useRef<HTMLDivElement>(null)
   const logRef = useRef<HTMLDivElement>(null)
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
+  const [stageHidden, setStageHidden] = useState<{ above: number; below: number }>({ above: 0, below: 0 })
 
   const activePath = useMemo(() => deriveActivePath(state), [state])
   const backgroundEdges = useMemo(() => deriveBackgroundEdges(state), [state])
@@ -464,14 +483,47 @@ export function EventerMonitor({
     return () => observer.disconnect()
   }, [])
 
+  useEffect(() => {
+    let active = true
+    void document.fonts?.ready.then(() => {
+      if (active) setLayoutVersion(v => v + 1)
+    })
+    return () => {
+      active = false
+    }
+  }, [])
+
   useLayoutEffect(() => {
     const fieldEl = fieldRef.current
-    if (!fieldEl) return
-    const rect = fieldEl.getBoundingClientRect()
+    const fieldInnerEl = fieldInnerRef.current
+    if (!fieldEl || !fieldInnerEl) return
+
+    // Compute one shared --ev-fit value [0..1] when stages have a definite viewport height.
+    const availH = fieldEl.clientHeight
+    if (availH > 0) {
+      fieldInnerEl.style.setProperty('--ev-fit', '1')
+      const maxH = fieldInnerEl.scrollHeight
+      let fit = 1
+      if (maxH > availH + 1) {
+        fieldInnerEl.style.setProperty('--ev-fit', '0')
+        const minH = fieldInnerEl.scrollHeight
+        if (minH >= availH - 2) {
+          fit = 0
+        } else if (maxH > minH) {
+          fit = Math.max(0, Math.min(1, (availH - 2 - minH) / (maxH - minH)))
+        }
+      }
+      fieldInnerEl.style.setProperty('--ev-fit', fit === 0 ? '0' : fit === 1 ? '1' : fit.toFixed(4))
+    }
+
+    const nextHidden = computeStageHiddenCounts(fieldEl)
+    setStageHidden(prev => (prev.above === nextHidden.above && prev.below === nextHidden.below ? prev : nextHidden))
+
+    const rect = fieldInnerEl.getBoundingClientRect()
     if (!rect.width) return
 
     const endpoints = new Map<string, EndpointBox>()
-    for (const el of fieldEl.querySelectorAll<HTMLElement>('[data-node-key]')) {
+    for (const el of fieldInnerEl.querySelectorAll<HTMLElement>('[data-node-key]')) {
       const key = el.dataset.nodeKey
       if (!key) continue
       const box = el.getBoundingClientRect()
@@ -502,7 +554,7 @@ export function EventerMonitor({
     let miss: MeasuredMiss | null = null
     if (activePath.missGroupId && activePath.focusedKeys[0]) {
       const from = endpoints.get(activePath.focusedKeys[0])
-      const groupEl = fieldEl.querySelector<HTMLElement>(`[data-group-key="li:${activePath.missGroupId}"]`)
+      const groupEl = fieldInnerEl.querySelector<HTMLElement>(`[data-group-key="li:${activePath.missGroupId}"]`)
       if (from && groupEl) {
         const gBox = groupEl.getBoundingClientRect()
         const x = from.r
@@ -528,7 +580,7 @@ export function EventerMonitor({
       active: measureEdges(activePath.activeEdges),
       miss,
     })
-  }, [backgroundEdges, activePath, layoutVersion, state.listeners, state.cards, state.targets, state.history, expandedGroups])
+  }, [backgroundEdges, activePath, layoutVersion, state.hasSnapshot, state.listeners, state.cards, state.targets, state.history, expandedGroups])
 
   // Auto-follow scroll management
   const visibleLogEntries = useMemo(
@@ -561,6 +613,35 @@ export function EventerMonitor({
       setFollowing(false)
     }
   }
+
+  const handleFieldScroll = () => {
+    const fieldEl = fieldRef.current
+    if (!fieldEl) return
+    const next = computeStageHiddenCounts(fieldEl)
+    setStageHidden(prev => (prev.above === next.above && prev.below === next.below ? prev : next))
+  }
+
+  const handleStageHiddenClick = () => {
+    const fieldEl = fieldRef.current
+    if (!fieldEl) return
+    const nextTop =
+      stageHidden.below > 0
+        ? Math.min(Math.max(0, fieldEl.scrollHeight - fieldEl.clientHeight), fieldEl.scrollTop + fieldEl.clientHeight * 0.8)
+        : 0
+    if (typeof fieldEl.scrollTo === 'function') {
+      fieldEl.scrollTo({ top: nextTop, behavior: prefersReducedMotion ? 'auto' : 'smooth' })
+    } else {
+      fieldEl.scrollTop = nextTop
+    }
+  }
+
+  const stageHiddenTotal = stageHidden.above + stageHidden.below
+  const stageHiddenLabel =
+    stageHidden.above > 0 && stageHidden.below > 0
+      ? `${stageHiddenTotal} hidden (↑${stageHidden.above} · ↓${stageHidden.below})`
+      : stageHidden.below > 0
+        ? `${stageHidden.below} hidden below`
+        : `${stageHidden.above} hidden above`
 
   const toggleGroupExpand = (key: string) => {
     setExpandedGroups(prev => ({ ...prev, [key]: !prev[key] }))
@@ -704,12 +785,20 @@ export function EventerMonitor({
           </div>
         </div>
 
-        <div ref={fieldRef} className="ev-field">
-          <svg
-            className="ev-wiring"
-            aria-hidden="true"
-            viewBox={measured.width > 0 ? `0 0 ${measured.width} ${measured.height}` : undefined}
+        <div className="ev-stage">
+          <div
+            ref={fieldRef}
+            className="ev-field"
+            tabIndex={stageHiddenTotal > 0 ? 0 : undefined}
+            aria-label={stageHiddenTotal > 0 ? 'Pipeline stages' : undefined}
+            onScroll={handleFieldScroll}
           >
+            <div ref={fieldInnerRef} className="ev-field-inner">
+              <svg
+                className="ev-wiring"
+                aria-hidden="true"
+                viewBox={measured.width > 0 ? `0 0 ${measured.width} ${measured.height}` : undefined}
+              >
             {measured.bg.map(({ edge, d }) => (
               <path
                 key={edge.id}
@@ -1137,6 +1226,18 @@ export function EventerMonitor({
                 )}
               </div>
             </>
+          )}
+            </div>
+          </div>
+          {stageHiddenTotal > 0 && (
+            <button
+              type="button"
+              className="ev-stage-hidden"
+              aria-label={`${stageHiddenLabel}. Scroll stages to view hidden rows.`}
+              onClick={handleStageHiddenClick}
+            >
+              {stageHiddenLabel}
+            </button>
           )}
         </div>
 
