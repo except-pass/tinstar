@@ -26,7 +26,7 @@ import {
 import { CreationReceipts, type AttachmentReceiptState, type DecisionToolReceiptState } from './workflowReceipts'
 import { tswKey, tswProjectId } from './tswSnapshot'
 import { scopeMatches, type WorkCard, type WorkData } from './workReader'
-import { jiraWorkReadback, redactJiraText } from './workReadback'
+import { jiraWorkReadback } from './workReadback'
 import type { WorkScope } from './notion'
 import { parseWaitCondition, sameWaitComparison, type JiraEventWait } from './waitProtocol'
 import { followOnActor, followOnHistoryType, followOnProperty, followOnReceipt, type FollowOnQueueResult, type FollowOnReceipt, type JiraPrerequisite } from './jiraFollowOn'
@@ -2316,16 +2316,7 @@ export class JiraWork extends JiraClient {
       this.verifyAdfSingleMarkerInsertion(current.decisionDocument, repairedDocument)
     }
 
-    const redactedOldText = redactJiraText(oldText)
-    const wasRedacted = redactedOldText !== oldText
-    const safeNote = input.note ? redactJiraText(input.note) : undefined
-    const commentHeader = [
-      `Decision Questions backup before repairing [Open] marker on ${repairId} via Tin Star (${actor})`,
-      `Operation: ${input.operation_id}`,
-      ...(wasRedacted ? ['Notice: Saved field text was redacted before writing and is not an exact copy.'] : []),
-      ...(safeNote ? [`Note: ${safeNote}`] : []),
-    ].join('\n')
-    const backupComment = `${commentHeader}\n\n${redactedOldText}`
+    const backupComment = `Decision Questions backup before repairing [Open] marker on ${repairId} via Tin Star (${actor})\nOperation: ${input.operation_id}\n\n${oldText}`
     if (backupComment.length > jiraCommentMaxChars) {
       throw new JiraWorkInputError('Decision Questions text is too long to back up in one Jira comment; nothing was changed')
     }
@@ -2377,17 +2368,17 @@ export class JiraWork extends JiraClient {
 
   edit(input: JiraEdit, actor: string, beforeWrite?: BeforeWrite, mate = false) {
     if (input.repair_open_marker !== undefined && (mate ||
-      [input.name, input.owner, input.assignee, input.description, input.blocker, input.add_questions, input.answers, input.next_check_in].some(value => value !== undefined))) {
+      [input.name, input.owner, input.assignee, input.description, input.blocker, input.add_questions, input.answers, input.next_check_in, input.note].some(value => value !== undefined))) {
       return Promise.resolve({
         outcome: 'not-saved' as const,
         code: 'invalid-work' as const,
         operation_id: input.operation_id,
         card_id: input.card_id,
-        message: 'repair_open_marker cannot be combined with other edits except note',
+        message: 'repair_open_marker cannot be combined with other edits',
       })
     }
     const verb = input.repair_open_marker !== undefined
-      ? `repair-open-marker:${digest(JSON.stringify({ card_id: input.card_id, repair_open_marker: input.repair_open_marker, note: input.note ?? null }))}`
+      ? `repair-open-marker:${digest(JSON.stringify({ card_id: input.card_id, repair_open_marker: input.repair_open_marker }))}`
       : mate ? `mate-edit:${digest(JSON.stringify(input))}` : 'edit'
     return this.mutate(verb, input, actor, async attempt => {
       const id = this.id(input.card_id)

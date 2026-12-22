@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { checkInTime } from '../../shared/checkIn'
 import { jiraWorkIdSchema } from '../../shared/workIdentity'
@@ -256,25 +255,6 @@ function decisionEntryHasAnswerLine(lines: readonly string[], startLine: number,
   return false
 }
 
-function findSingleMissingOpenMarker(text: string): string | null {
-  const headers = scanDecisionHeaders(text)
-  const unmarked = headers.filter(entry => !entry.marked)
-  if (unmarked.length !== 1) return null
-  const candidate = unmarked[0]!
-  if (headers.some(entry => entry.marked && entry.id === candidate.id)) return null
-  const lines = text.split('\n')
-  const candidateIndex = headers.indexOf(candidate)
-  const nextLine = candidateIndex + 1 < headers.length ? headers[candidateIndex + 1]!.lineIndex : lines.length
-  if (decisionEntryHasAnswerLine(lines, candidate.lineIndex, nextLine)) return null
-  const repaired = text.slice(0, candidate.insertOffset) + ' [Open]' + text.slice(candidate.insertOffset)
-  try {
-    readJiraDecisions(repaired, false)
-    return candidate.id
-  } catch {
-    return null
-  }
-}
-
 export function normalizedDecisionLines(text: string) {
   const lines = text.split('\n')
   let pending = 0
@@ -295,74 +275,61 @@ export function normalizedDecisionLines(text: string) {
   return lines
 }
 
-function decisionBlocks(text: string, suggestRepair = true) {
+function decisionBlocks(text: string) {
   if (!text.replace(decisionFormatChars, '').trim()) return []
-  try {
-    const normalized = normalizedDecisionLines(text).join('\n').replace(leadingDecisionFormatChars, '')
-    return normalized.split(decisionBlockSplit).map(block => {
-      const [first = '', ...lines] = block.replace(decisionTrailingBlankLines, '').split('\n')
-      const match = header.exec(first.replace(/\r$/, ''))
-      if (!match) throw new JiraWorkInputError('Decision Questions must use D1 [Open]: … headers and labeled options or answers.')
-      const [, id, state = '', prompt] = match
-      const isAnswered = state.startsWith('Answered')
-      const headerAnswer = isAnswered ? state.slice('Answered'.length).replace(/^[\s:,-]+/, '').trim() : ''
-      const options: string[] = []
-      let recommendation: string | undefined
-      let answer: string | undefined
-      let current: { value: string; kind: 'question' | 'option' | 'recommendation' | 'answer' } = { value: prompt ?? '', kind: 'question' }
-      const flush = () => {
-        if (current.kind === 'option') options.push(current.value)
-        if (current.kind === 'recommendation') {
-          if (recommendation !== undefined) throw new JiraWorkInputError(`Question ${id} has multiple recommendations`)
-          recommendation = current.value
-        }
-        if (current.kind === 'answer') {
-          if (answer !== undefined) throw new JiraWorkInputError(`Question ${id} has multiple answers`)
-          answer = current.value
-        }
+  const normalized = normalizedDecisionLines(text).join('\n').replace(leadingDecisionFormatChars, '')
+  return normalized.split(decisionBlockSplit).map(block => {
+    const [first = '', ...lines] = block.replace(decisionTrailingBlankLines, '').split('\n')
+    const match = header.exec(first.replace(/\r$/, ''))
+    if (!match) throw new JiraWorkInputError('Decision Questions must use D1 [Open]: … headers and labeled options or answers.')
+    const [, id, state = '', prompt] = match
+    const isAnswered = state.startsWith('Answered')
+    const headerAnswer = isAnswered ? state.slice('Answered'.length).replace(/^[\s:,-]+/, '').trim() : ''
+    const options: string[] = []
+    let recommendation: string | undefined
+    let answer: string | undefined
+    let current: { value: string; kind: 'question' | 'option' | 'recommendation' | 'answer' } = { value: prompt ?? '', kind: 'question' }
+    const flush = () => {
+      if (current.kind === 'option') options.push(current.value)
+      if (current.kind === 'recommendation') {
+        if (recommendation !== undefined) throw new JiraWorkInputError(`Question ${id} has multiple recommendations`)
+        recommendation = current.value
       }
-      let questionText = current.value
-      for (const line of lines) {
-        const field = decisionField.exec(line)
-        if (field) {
-          if (current.kind === 'question') questionText = current.value
-          flush()
-          const kind = field[1] === 'Option' ? 'option' : field[1] === 'Recommendation' ? 'recommendation' : 'answer'
-          current = { kind, value: kind === 'answer' ? field[2] ?? '' : (field[2] ?? '').replace(/\r$/, '') }
-        } else if (line.startsWith('    ')) current.value += '\n' + (current.kind === 'answer' ? line.slice(4) : line.slice(4).replace(/\r$/, ''))
-        else if (line.replace(decisionFormatChars, '').trim()) {
-          const preview = line.replace(/\r$/, '')
-          const shown = preview.length > 120 ? `${preview.slice(0, 120)}...` : preview
-          throw new JiraWorkInputError(
-            `Invalid Decision Questions line in ${id}: ${JSON.stringify(shown)}. Expected "Option: ...", "Recommendation: ...", or "Answer: ..." at column 0 or indented 2 spaces, or a 4-space indented continuation line.`,
-          )
-        }
+      if (current.kind === 'answer') {
+        if (answer !== undefined) throw new JiraWorkInputError(`Question ${id} has multiple answers`)
+        answer = current.value
       }
-      if (current.kind === 'question') questionText = current.value
-      flush()
-      if (isAnswered && answer === undefined && headerAnswer) answer = headerAnswer
-      const parsed = question.safeParse({
-        id,
-        question: questionText,
-        ...(options.length ? { options } : {}),
-        ...(recommendation === undefined ? {} : { recommendation }),
-        ...(answer === undefined ? {} : { answer }),
-      })
-      if (!parsed.success || isAnswered !== (answer !== undefined)) throw new JiraWorkInputError(`Invalid question or answer state in ${id}`)
-      return parsed.data
-    })
-  } catch (error) {
-    if (suggestRepair && error instanceof JiraWorkInputError) {
-      const candidateId = findSingleMissingOpenMarker(text)
-      if (candidateId) {
+    }
+    let questionText = current.value
+    for (const line of lines) {
+      const field = decisionField.exec(line)
+      if (field) {
+        if (current.kind === 'question') questionText = current.value
+        flush()
+        const kind = field[1] === 'Option' ? 'option' : field[1] === 'Recommendation' ? 'recommendation' : 'answer'
+        current = { kind, value: kind === 'answer' ? field[2] ?? '' : (field[2] ?? '').replace(/\r$/, '') }
+      } else if (line.startsWith('    ')) current.value += '\n' + (current.kind === 'answer' ? line.slice(4) : line.slice(4).replace(/\r$/, ''))
+      else if (line.replace(decisionFormatChars, '').trim()) {
+        const preview = line.replace(/\r$/, '')
+        const shown = preview.length > 120 ? `${preview.slice(0, 120)}...` : preview
         throw new JiraWorkInputError(
-          `${error.message} To repair a missing [Open] marker on ${candidateId}, use update_work with kind: "jira_edit" and repair_open_marker: "${candidateId}".`,
-          { cause: error },
+          `Invalid Decision Questions line in ${id}: ${JSON.stringify(shown)}. Expected "Option: ...", "Recommendation: ...", or "Answer: ..." at column 0 or indented 2 spaces, or a 4-space indented continuation line.`,
         )
       }
     }
-    throw error
-  }
+    if (current.kind === 'question') questionText = current.value
+    flush()
+    if (isAnswered && answer === undefined && headerAnswer) answer = headerAnswer
+    const parsed = question.safeParse({
+      id,
+      question: questionText,
+      ...(options.length ? { options } : {}),
+      ...(recommendation === undefined ? {} : { recommendation }),
+      ...(answer === undefined ? {} : { answer }),
+    })
+    if (!parsed.success || isAnswered !== (answer !== undefined)) throw new JiraWorkInputError(`Invalid question or answer state in ${id}`)
+    return parsed.data
+  })
 }
 
 export function extractDecisionRecommendation(item: Pick<JiraDecision, 'question' | 'options' | 'recommendation'>): string | null {
@@ -375,9 +342,9 @@ export function extractDecisionRecommendation(item: Pick<JiraDecision, 'question
   return marked?.trim() ?? null
 }
 
-export function readJiraDecisions(text: string, suggestRepair = true): JiraDecision[] {
+export function readJiraDecisions(text: string): JiraDecision[] {
   // Blank separator lines are optional. Continuations within a value are indented.
-  const decisions = decisionBlocks(text, suggestRepair)
+  const decisions = decisionBlocks(text)
   if (new Set(decisions.map(item => item.id)).size !== decisions.length) throw new JiraWorkInputError('Duplicate Decision question IDs')
   return decisions
 }
@@ -422,42 +389,31 @@ export function planDecisionOpenMarkerRepair(text: string, targetId: string) {
 
 export function verifyDecisionOpenMarkerRepair(oldText: string, newText: string, targetId: string, insertOffset: number) {
   const marker = ' [Open]'
-  // (a) The new value minus the inserted marker equals the old value exactly.
   if (newText.slice(insertOffset, insertOffset + marker.length) !== marker ||
     newText.slice(0, insertOffset) + newText.slice(insertOffset + marker.length) !== oldText) {
     throw new JiraWorkInputError('Repaired Decision Questions text differs from the original outside the inserted [Open] marker')
   }
-  // (b) The new value parses cleanly with readJiraDecisions.
-  const parsedNew = readJiraDecisions(newText, false)
-  // (c) Parse the old value with only the marker added in memory, and compare
-  // every other entry both as parsed content and as raw text.
-  const inMemoryRepaired = oldText.slice(0, insertOffset) + marker + oldText.slice(insertOffset)
-  const parsedExpected = readJiraDecisions(inMemoryRepaired, false)
+  const parsedNew = readJiraDecisions(newText)
   const rawOld = splitRawDecisionBlocks(oldText)
   const rawNew = splitRawDecisionBlocks(newText)
   if (rawOld.prefix !== rawNew.prefix || rawOld.blocks.length !== rawNew.blocks.length ||
-    parsedNew.length !== parsedExpected.length || parsedNew.length !== rawOld.blocks.length) {
+    parsedNew.length !== rawOld.blocks.length) {
     throw new JiraWorkInputError('Repaired Decision Questions entry structure changed outside the repaired marker')
   }
   let targetFound = false
   for (let index = 0; index < parsedNew.length; index++) {
-    const expectedItem = parsedExpected[index]!
     const actualItem = parsedNew[index]!
     const oldBlock = rawOld.blocks[index]!
     const newBlock = rawNew.blocks[index]!
-    if (expectedItem.id !== actualItem.id || oldBlock.id !== expectedItem.id || newBlock.id !== actualItem.id) {
+    if (oldBlock.id !== actualItem.id || newBlock.id !== actualItem.id) {
       throw new JiraWorkInputError('Repaired Decision Questions entries changed order or IDs')
     }
     if (actualItem.id === targetId) {
       targetFound = true
-      // (d) The named entry is open and has the same question, options and recommendation.
-      if (actualItem.answer !== undefined ||
-        actualItem.question !== expectedItem.question ||
-        !isDeepStrictEqual(actualItem.options, expectedItem.options) ||
-        actualItem.recommendation !== expectedItem.recommendation) {
-        throw new JiraWorkInputError(`Repaired question ${targetId} did not preserve its open state, question, options, and recommendation`)
+      if (actualItem.answer !== undefined) {
+        throw new JiraWorkInputError(`Repaired question ${targetId} is not open`)
       }
-    } else if (newBlock.raw !== oldBlock.raw || !isDeepStrictEqual(actualItem, expectedItem)) {
+    } else if (newBlock.raw !== oldBlock.raw) {
       throw new JiraWorkInputError(`Repairing ${targetId} would alter another Decision entry (${actualItem.id})`)
     }
   }

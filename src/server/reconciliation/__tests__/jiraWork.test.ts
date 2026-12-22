@@ -5307,47 +5307,7 @@ it('preserves blank and zero-width-only paragraph break lines inside Decision Qu
   })
 })
 
-it('names repair_open_marker in readJiraDecisions only when one missing [Open] marker is the sole problem', () => {
-  const singleMissingTail = [
-    'D1 [Answered A, 03 Feb 04:15Z]: Avery merged https://example.test/org/demo/pull/101.',
-    'D2 [Answered]: Ship the health check route update in v2.1? Recommendation: A',
-    'Option: A: ship now',
-    'Option: B: hold',
-    'Answer: A: merged and shipped.',
-    'D4 [Answered]: Approve the rollout checklist? Recommendation A.',
-    '  Option: A (recommended): approve now',
-    '  Option: B: defer',
-    'Answer: A: approved.',
-    'D5: OK to clean up three leftover local demo branches? (1) https://example.test/browse/DEMO-10 branch; (2) DEMO-11 branch. Recommendation A.',
-    'Option: (A) Clean up all three branches (recommended)',
-    'Option: (B) Keep them',
-  ].join('\n')
-  expect(() => readJiraDecisions(singleMissingTail)).toThrow(/repair_open_marker: "D5"/)
-
-  const singleMissingFirst = 'D1: Proceed with the demo rollout?\n  Option: Yes\n  Option: No'
-  expect(() => readJiraDecisions(singleMissingFirst)).toThrow(/Decision Questions must use D1 \[Open\]: .*repair_open_marker: "D1"/)
-
-  const alsoMalformed = [
-    'D1 [Answered]: Valid?',
-    '  Unexpected: invalid line',
-    'D5: Missing marker?',
-  ].join('\n')
-  expect(() => readJiraDecisions(alsoMalformed)).toThrow(/Invalid Decision Questions line in D1/)
-  try { readJiraDecisions(alsoMalformed); expect.unreachable() }
-  catch (error) { expect((error as Error).message).not.toContain('repair_open_marker') }
-
-  const twoMissing = 'D1: First missing?\nD2: Second missing?'
-  try { readJiraDecisions(twoMissing); expect.unreachable() }
-  catch (error) { expect((error as Error).message).not.toContain('repair_open_marker') }
-
-  const missingWithAnswer = 'D5: Missing marker?\n  Option: A\n  Answer: A'
-  try { readJiraDecisions(missingWithAnswer); expect.unreachable() }
-  catch (error) { expect((error as Error).message).not.toContain('repair_open_marker') }
-
-  const duplicateWithMissing = 'D1 [Open]: First?\nD1: Duplicate?'
-  try { readJiraDecisions(duplicateWithMissing); expect.unreachable() }
-  catch (error) { expect((error as Error).message).not.toContain('repair_open_marker') }
-
+it('validates repair IDs and rejects repair through ordinary decision edits', () => {
   expect(() => editJiraDecisions('D5: Missing?', { repair_open_marker: 'D5' })).toThrow(/repair_open_marker/)
   expect(jiraEditSchema.safeParse({ kind: 'jira_edit', card_id: `${jiraCardPrefix}1`, operation_id: 'op-1', repair_open_marker: 'D5' }).success).toBe(true)
   expect(jiraEditSchema.safeParse({ kind: 'jira_edit', card_id: `${jiraCardPrefix}1`, operation_id: 'op-1', repair_open_marker: 'D0' }).success).toBe(false)
@@ -5389,17 +5349,16 @@ it('repairs one missing [Open] marker in place with backup comment, structure pr
   issue.fields[config.fields.decisions] = structuredClone(originalDoc)
   const expectedOldText = adfText(originalDoc, true, false, true)
 
-  // Broken field refuses add_questions, answers, and Request Decision before repair, naming repair_open_marker.
   expect(await call('update_work', {
     kind: 'jira_edit', card_id, operation_id: 'blocked-add', add_questions: [{ id: 'D6', question: 'Follow-up?' }],
-  })).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('repair_open_marker: "D5"') })
+  })).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('Invalid Decision Questions line in D4') })
   expect(await call('transition_work', {
     card_id, operation_id: 'blocked-decision', verb: 'Request Decision', evidence: 'Need D5.',
-  })).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('repair_open_marker: "D5"') })
+  })).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('Invalid Decision Questions line in D4') })
 
   const reqStart = f.requests.length
   const repaired = await call('update_work', {
-    kind: 'jira_edit', card_id, operation_id: 'repair-d5-op', repair_open_marker: 'D5', note: 'Restoring missing open marker.',
+    kind: 'jira_edit', card_id, operation_id: 'repair-d5-op', repair_open_marker: 'D5',
   })
   expect(repaired).toMatchObject({ outcome: 'saved', code: 'confirmed' })
 
@@ -5416,13 +5375,10 @@ it('repairs one missing [Open] marker in place with backup comment, structure pr
   expect(fieldPutIdx).toBeGreaterThan(preWriteReadIdx)
   expect(postWriteReadIdx).toBeGreaterThan(fieldPutIdx)
 
-  // Backup comment holds the prior text and caller note, without claiming redaction.
   expect(issue.comments).toHaveLength(1)
   const backupBody = adfText(issue.comments[0]!.body)
   expect(backupBody).toContain('Decision Questions backup before repairing [Open] marker on D5 via Tin Star (Worker A)')
-  expect(backupBody).toContain('Note: Restoring missing open marker.')
-  expect(backupBody).toContain(expectedOldText)
-  expect(backupBody).not.toContain('redacted')
+  expect(backupBody).toContain(`Operation: repair-d5-op\n\n${expectedOldText}`)
 
   // Only the one text piece in D5 changed; links, inlineCard, mixed indents, and [Answered A, 03 Feb 04:15Z] stayed identical.
   const expectedDoc = structuredClone(originalDoc)
@@ -5432,7 +5388,7 @@ it('repairs one missing [Open] marker in place with backup comment, structure pr
   // Retry with the same operation_id does not add a second comment or a second [Open] marker.
   const mutationsBeforeRetry = f.mutations().length
   expect(await call('update_work', {
-    kind: 'jira_edit', card_id, operation_id: 'repair-d5-op', repair_open_marker: 'D5', note: 'Restoring missing open marker.',
+    kind: 'jira_edit', card_id, operation_id: 'repair-d5-op', repair_open_marker: 'D5',
   })).toMatchObject({ outcome: 'saved', code: 'already-saved' })
   expect(f.mutations()).toHaveLength(mutationsBeforeRetry)
   expect(issue.comments).toHaveLength(1)
@@ -5454,7 +5410,7 @@ it('repairs one missing [Open] marker in place with backup comment, structure pr
   expect(finalDecisions.find((q: { id: string }) => q.id === 'D6')?.answer).toBe('Yes')
 })
 
-it('refuses invalid repair_open_marker requests, protects against failures/races, redacts secrets in backup, and handles interrupted retries', async () => {
+it('refuses invalid repair_open_marker requests, protects against failures/races, masks only tool readback, and handles interrupted retries', async () => {
   const f = await fixture()
   const { call } = await f.connect('Worker A')
   const { card: { id: card_id } } = await call('create_work', {
@@ -5465,9 +5421,9 @@ it('refuses invalid repair_open_marker requests, protects against failures/races
   const validBroken = 'D1 [Answered]: Prior?\n  Answer: Yes\nD5: Missing open marker?\n  Option: (A) Yes\n  Option: (B) No'
   issue.fields[config.fields.decisions] = validBroken
 
-  // Combined with any other field change (except note) is refused before any Jira request.
   const reqBeforeMix = f.requests.length
   for (const extra of [
+    { note: 'Repair note' },
     { name: 'Other name' },
     { description: 'Other desc' },
     { owner: 'Taylor' },
@@ -5537,18 +5493,20 @@ it('refuses invalid repair_open_marker requests, protects against failures/races
   expect(f.requests.filter(r => r.method === 'PUT')).toHaveLength(putsBeforeRace)
   expect(adfText(issue.fields[config.fields.decisions])).toBe(concurrentEdit)
 
-  // Backup comment is redacted when old text contains credential-like text and says it is not an exact copy.
   issue.comments.length = 0
   const withSecret = 'D1 [Open]: Keep?\nD5: Rotate token=fixtureSecretValue123?'
   issue.fields[config.fields.decisions] = jiraText(withSecret)
-  expect(await call('update_work', {
-    kind: 'jira_edit', card_id, operation_id: 'repair-redacted', repair_open_marker: 'D5',
-  })).toMatchObject({ outcome: 'saved', code: 'confirmed' })
+  const repaired = await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'repair-exact', repair_open_marker: 'D5',
+  })
+  expect(repaired).toMatchObject({
+    outcome: 'saved', code: 'confirmed', card: { decision_text: expect.stringContaining('token=[credential omitted]') },
+  })
+  expect(JSON.stringify(repaired)).not.toContain('fixtureSecretValue123')
   expect(issue.comments).toHaveLength(1)
-  const redactedComment = adfText(issue.comments[0]!.body)
-  expect(redactedComment).toContain('redacted')
-  expect(redactedComment).toContain('not an exact copy')
-  expect(redactedComment).not.toContain('fixtureSecretValue123')
+  expect(adfText(issue.comments[0]!.body)).toBe(
+    `Decision Questions backup before repairing [Open] marker on D5 via Tin Star (Worker A)\nOperation: repair-exact\n\n${withSecret}`,
+  )
   expect(adfText(issue.fields[config.fields.decisions])).toBe('D1 [Open]: Keep?\nD5 [Open]: Rotate token=fixtureSecretValue123?')
 
   // Interrupted PUT (loseEdit) + interrupted comment POST (commentResponse = 'unavailable' then retry) never duplicate comments or markers.
