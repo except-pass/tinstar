@@ -12,11 +12,12 @@ import {
   type EventerRecipientTarget,
   type EventerRetention,
   type EventerSourceHealth,
-  type EventerStateObservation,
+  type EventerListenerOutcome,
 } from '../shared/eventer'
 
 /** Maximum history entries kept in memory so long-running wall sessions stay bounded. */
 export const MAX_RETAINED_EVENTS = 1000
+export const MAX_ENDED_ITEMS = 100
 
 /** Maximum log rows rendered in the DOM at one time; older retained rows load on demand. */
 export const LOG_PAGE_SIZE = 100
@@ -98,11 +99,13 @@ export function topicGroupForFamily(family: EventerFamily): TopicGroupDef {
 export interface StoredListener {
   listener: EventerListener
   ended: boolean
+  endedAt?: number
 }
 
 export interface StoredCard {
   card: EventerCardWait
   ended: boolean
+  endedAt?: number
 }
 
 export interface EventPulse {
@@ -139,14 +142,13 @@ export interface EventerMonitorState {
   historicalListeners: Record<string, EventerListener>
   cards: StoredCard[]
   targets: EventerRecipientTarget[]
-  currentStates: Record<string, EventerStateObservation>
   deliveries: Record<string, EventerDelivery>
   history: EventerHistoryEntry[]
   parseWarnings: string[]
   pulses: EventPulse[]
   selection: MonitorSelection
   followingLatest: boolean
-  heldAtCount: number
+  newSincePause: number
   visibleLogLimit: number
 }
 
@@ -170,14 +172,13 @@ export function createInitialMonitorState(): EventerMonitorState {
     historicalListeners: {},
     cards: [],
     targets: [],
-    currentStates: {},
     deliveries: {},
     history: [],
     parseWarnings: [],
     pulses: [],
     selection: { kind: 'none' },
     followingLatest: true,
-    heldAtCount: 0,
+    newSincePause: 0,
     visibleLogLimit: LOG_PAGE_SIZE,
   }
 }
@@ -237,15 +238,16 @@ function pruneHistoricalListeners(
 function pruneDeliveries(
   history: readonly EventerHistoryEntry[],
   deliveries: Record<string, EventerDelivery>,
-  extraIds: readonly string[] = [],
 ): Record<string, EventerDelivery> {
-  const needed = new Set<string>(extraIds)
+  const needed = new Set<string>()
   for (const entry of history) {
     for (const id of entry.delivery_ids) needed.add(id)
     for (const outcome of entry.outcomes) {
       if (outcome.delivery_id) needed.add(outcome.delivery_id)
     }
   }
+  const timeouts = Object.values(deliveries).filter(d => d.cause === 'timeout')
+  for (const delivery of timeouts.slice(-MAX_ENDED_ITEMS)) needed.add(delivery.delivery_id)
   const next: Record<string, EventerDelivery> = {}
   for (const [id, delivery] of Object.entries(deliveries)) {
     if (needed.has(id)) next[id] = delivery
@@ -253,11 +255,52 @@ function pruneDeliveries(
   return next
 }
 
+function trimEnded<T extends { ended: boolean; endedAt?: number }>(items: T[]): T[] {
+  const ended = items.filter(item => item.ended)
+  if (ended.length <= MAX_ENDED_ITEMS) return items
+  ended.sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0))
+  const removed = new Set(ended.slice(0, -MAX_ENDED_ITEMS))
+  return items.filter(item => !removed.has(item))
+}
+
+function retainMonitorItems(state: EventerMonitorState): EventerMonitorState {
+  const listeners = trimEnded(state.listeners)
+  const cards = trimEnded(state.cards)
+  const history = [...state.history]
+  const byEvent = new Map<string, number>()
+  history.forEach((entry, index) => {
+    if (entry.event) byEvent.set(entry.event.event_id, index)
+  })
+  for (const delivery of Object.values(state.deliveries)) {
+    if (!delivery.match_event_id) continue
+    const index = byEvent.get(delivery.match_event_id)
+    if (index === undefined) continue
+    const entry = history[index]!
+    if (!entry.delivery_ids.includes(delivery.delivery_id)) {
+      history[index] = { ...entry, delivery_ids: [...entry.delivery_ids, delivery.delivery_id] }
+    }
+  }
+  const deliveries = pruneDeliveries(history, state.deliveries)
+  const referenced = new Set(listeners.map(item => item.listener.action.target_id))
+  for (const delivery of Object.values(deliveries)) referenced.add(delivery.recipient.target_id)
+  const unused = state.targets.filter(t => t.kind === 'worker' &&
+    (t.link_status === 'finished' || t.link_status === 'stale' || t.liveness === 'finished') &&
+    !referenced.has(t.target_id))
+  const removed = new Set(unused.slice(0, -MAX_ENDED_ITEMS))
+  const targets = state.targets.filter(target => !removed.has(target))
+  const selected = state.selection
+  const missing =
+    (selected.kind === 'event' && !state.history.some(entry => entry.cursor === selected.cursor)) ||
+    (selected.kind === 'listener' && !listeners.some(item => item.listener.listener_id === selected.listenerId)) ||
+    (selected.kind === 'card' && !resolveCardByKeyOrId(cards, selected.cardId)) ||
+    (selected.kind === 'target' && !targets.some(target => target.target_id === selected.targetId))
+  return { ...state, history, listeners, cards, deliveries, targets, selection: missing ? { kind: 'none' } : selected }
+}
+
 function upsertHistoryEntries(
   current: readonly EventerHistoryEntry[],
   incoming: readonly EventerHistoryEntry[],
-  previousEvicted: number,
-): { history: EventerHistoryEntry[]; evictedDelta: number; addedCount: number } {
+): { history: EventerHistoryEntry[]; evictedDelta: number; addedCount: number; addedRows: number } {
   const entries = [...current]
   const byCursor = new Map<string, number>()
   const byEventId = new Map<string, number>()
@@ -267,6 +310,7 @@ function upsertHistoryEntries(
   })
 
   let addedCount = 0
+  let addedRows = 0
   for (const item of incoming) {
     const existingIdx = byCursor.get(item.cursor) ?? (item.event ? byEventId.get(item.event.event_id) : undefined)
     if (existingIdx !== undefined) {
@@ -280,7 +324,8 @@ function upsertHistoryEntries(
       entries.push(item)
       byCursor.set(item.cursor, idx)
       if (item.event) byEventId.set(item.event.event_id, idx)
-      addedCount++
+      addedRows++
+      if (item.kind !== 'coverage_gap') addedCount++
     }
   }
 
@@ -295,16 +340,18 @@ function upsertHistoryEntries(
 
   return {
     history: bounded,
-    evictedDelta: previousEvicted + evictedDelta > previousEvicted ? evictedDelta : 0,
+    evictedDelta,
+    addedRows,
     addedCount,
   }
 }
 
 function recordPulses(
   existing: readonly EventPulse[],
-  newEntries: readonly EventerHistoryEntry[],
+  entries: readonly EventerHistoryEntry[],
   nowMs: number,
 ): EventPulse[] {
+  const newEntries = entries.filter(entry => entry.kind !== 'coverage_gap')
   const active = existing.filter(pulse => nowMs - pulse.startedAtMs < 5_000)
   if (newEntries.length === 0) return active
 
@@ -368,20 +415,17 @@ export function applySnapshot(
     }
   }
 
-  const currentStates: Record<string, EventerStateObservation> = {}
-  for (const obs of snap.current_states) currentStates[obs.topic] = obs
-
   const deliveries: Record<string, EventerDelivery> = {}
   for (const delivery of snap.deliveries) deliveries[delivery.delivery_id] = delivery
 
-  const { history, evictedDelta } = upsertHistoryEntries([], snap.recent_history, 0)
+  const { history, evictedDelta } = upsertHistoryEntries([], snap.recent_history)
   const historicalListeners = pruneHistoricalListeners(history, listeners, {})
   const gaps = mergeGaps([], snap.coverage.gaps)
-  const latestCursor = history[history.length - 1]?.cursor ?? null
+  const latest = history[history.length - 1]
 
   return {
     ok: true,
-    state: {
+    state: retainMonitorItems({
       ...state,
       status: 'live',
       statusDetail: null,
@@ -392,7 +436,6 @@ export function applySnapshot(
       cursor: snap.snapshot_watermark.cursor,
       sequence: snap.snapshot_watermark.sequence,
       retention: snap.retention,
-      retentionNotice: null,
       retentionEvictedCount: evictedDelta,
       coverage: snap.coverage,
       gaps,
@@ -401,12 +444,10 @@ export function applySnapshot(
       historicalListeners,
       cards,
       targets: [...targetById.values()],
-      currentStates,
       deliveries,
       history,
-      pulses: latestCursor ? [{ id: `pulse:${latestCursor}:${nowMs}`, cursor: latestCursor, startedAtMs: nowMs, coalescedCount: 1 }] : [],
-      heldAtCount: state.followingLatest ? history.length : Math.min(state.heldAtCount, history.length),
-    },
+      pulses: recordPulses([], latest ? [latest] : [], nowMs),
+    }),
   }
 }
 
@@ -453,15 +494,12 @@ export function applyDelta(
   const listeners = [...state.listeners]
   const cards = [...state.cards]
   const targets = [...state.targets]
-  const currentStates = { ...state.currentStates }
-  let deliveries = { ...state.deliveries }
+  const deliveries = { ...state.deliveries }
   const sources = [...state.sources]
   let gaps = [...state.gaps]
   let coverage = state.coverage
   const historicalListeners = { ...state.historicalListeners }
   const incomingEntries: EventerHistoryEntry[] = []
-  const newDeliveries: Array<{ delivery: EventerDelivery }> = []
-  const liveDeliveryIds: string[] = []
 
   for (const item of listeners) {
     historicalListeners[listenerRevisionKey(item.listener.listener_id, item.listener.revision)] = item.listener
@@ -473,15 +511,14 @@ export function applyDelta(
         incomingEntries.push(change.entry)
         break
       }
-      case 'state_updated': {
-        currentStates[change.state.topic] = change.state
-        break
-      }
       case 'listener_changed': {
         const nextListener = change.listener
         historicalListeners[listenerRevisionKey(nextListener.listener_id, nextListener.revision)] = nextListener
         const idx = listeners.findIndex(item => item.listener.listener_id === nextListener.listener_id)
-        const stored: StoredListener = { listener: nextListener, ended: isListenerEnded(nextListener.status) }
+        const ended = isListenerEnded(nextListener.status)
+        const previous = listeners[idx]
+        const endedAt = ended ? (previous?.ended ? previous.endedAt : delta.sequence) : undefined
+        const stored: StoredListener = { listener: nextListener, ended, endedAt }
         if (idx >= 0) listeners[idx] = stored
         else listeners.push(stored)
         break
@@ -489,19 +526,21 @@ export function applyDelta(
       case 'card_wait_changed': {
         const nextCard = change.card
         const idx = cards.findIndex(item => item.card.card_id === nextCard.card_id)
-        const stored: StoredCard = { card: nextCard, ended: isCardEnded(nextCard.status) }
+        const ended = isCardEnded(nextCard.status)
+        const previous = cards[idx]
+        const endedAt = ended ? (previous?.ended ? previous.endedAt : delta.sequence) : undefined
+        const stored: StoredCard = { card: nextCard, ended, endedAt }
         if (idx >= 0) cards[idx] = stored
         else cards.push(stored)
         break
       }
       case 'delivery_updated': {
         const nextDelivery = change.delivery
+        delete deliveries[nextDelivery.delivery_id]
         deliveries[nextDelivery.delivery_id] = nextDelivery
-        liveDeliveryIds.push(nextDelivery.delivery_id)
-        newDeliveries.push({ delivery: nextDelivery })
-        if (!targets.some(t => t.target_id === nextDelivery.recipient.target_id)) {
-          targets.push(nextDelivery.recipient)
-        }
+        const idx = targets.findIndex(t => t.target_id === nextDelivery.recipient.target_id)
+        if (idx >= 0) targets[idx] = nextDelivery.recipient
+        else targets.push(nextDelivery.recipient)
         break
       }
       case 'source_health_changed': {
@@ -517,38 +556,25 @@ export function applyDelta(
     }
   }
 
-  const { history, evictedDelta, addedCount } = upsertHistoryEntries(state.history, incomingEntries, state.retentionEvictedCount)
-
-  // Ensure delivery updates also attach their delivery_id to any matching retained history entry.
-  if (newDeliveries.length > 0) {
-    for (const { delivery } of newDeliveries) {
-      if (!delivery.match_event_id) continue
-      const idx = history.findIndex(entry => entry.event?.event_id === delivery.match_event_id)
-      if (idx >= 0) {
-        const existing = history[idx]!
-        if (!existing.delivery_ids.includes(delivery.delivery_id)) {
-          history[idx] = { ...existing, delivery_ids: [...existing.delivery_ids, delivery.delivery_id] }
-        }
-      }
-    }
-  }
+  const { history, evictedDelta, addedCount, addedRows } = upsertHistoryEntries(state.history, incomingEntries)
 
   if (coverage) {
     const nextStatus = gaps.length > 0
       ? 'coverage_gap'
       : sources.some(s => s.health !== 'ok' || !s.journal_accounting)
         ? 'partial'
-        : coverage.status
+        : sources.length && delta.changes.some(change => change.kind === 'source_health_changed')
+          ? 'complete'
+          : coverage.status
     coverage = { ...coverage, status: nextStatus, gaps, sources }
   }
 
   const prunedHistorical = pruneHistoricalListeners(history, listeners, historicalListeners)
-  deliveries = pruneDeliveries(history, deliveries, liveDeliveryIds)
   const pulses = recordPulses(state.pulses, incomingEntries, nowMs)
 
   return {
     action: 'applied',
-    state: {
+    state: retainMonitorItems({
       ...state,
       status: 'live',
       statusDetail: null,
@@ -564,16 +590,15 @@ export function applyDelta(
       historicalListeners: prunedHistorical,
       cards,
       targets,
-      currentStates,
       deliveries,
       history,
       retentionEvictedCount: state.retentionEvictedCount + evictedDelta,
       pulses,
-      heldAtCount: state.followingLatest ? history.length : state.heldAtCount,
-      visibleLogLimit: !state.followingLatest && addedCount > 0
-        ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedCount)
+      newSincePause: state.followingLatest ? 0 : state.newSincePause + addedCount,
+      visibleLogLimit: !state.followingLatest && addedRows > 0
+        ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedRows)
         : state.visibleLogLimit,
-    },
+    }),
   }
 }
 
@@ -582,9 +607,8 @@ export type HistoryResumeAction = 'connect_stream' | 'fetch_more' | 'rebuild_sna
 export function applyHistoryResume(
   state: EventerMonitorState,
   raw: unknown,
-  direction: 'after' | 'before',
   nowMs: number,
-): { state: EventerMonitorState; action: HistoryResumeAction; nextCursor?: string | null } {
+): { state: EventerMonitorState; action: HistoryResumeAction } {
   const parsed = eventerHistoryResumeSchema.safeParse(raw)
   if (!parsed.success) {
     const issue = parsed.error.issues[0]
@@ -628,14 +652,14 @@ export function applyHistoryResume(
 
   if (resume.status === 'history_gap') {
     const gaps = mergeGaps(state.gaps, [resume.gap])
-    const { history, evictedDelta, addedCount } = upsertHistoryEntries(state.history, resume.entries, state.retentionEvictedCount)
+    const { history, evictedDelta, addedCount, addedRows } = upsertHistoryEntries(state.history, resume.entries)
     const coverage = state.coverage
       ? { ...state.coverage, status: 'coverage_gap' as const, gaps }
       : { status: 'coverage_gap' as const, lag_ms: null, gaps, sources: state.sources }
     const lastEntry = resume.entries[resume.entries.length - 1]
     return {
       action: resume.rebuild_required ? 'rebuild_snapshot' : 'connect_stream',
-      state: {
+      state: retainMonitorItems({
         ...state,
         status: 'live',
         statusDetail: null,
@@ -650,32 +674,27 @@ export function applyHistoryResume(
         cursor: !resume.rebuild_required && lastEntry ? lastEntry.cursor : state.cursor,
         sequence: !resume.rebuild_required && lastEntry ? lastEntry.sequence : state.sequence,
         historicalListeners: pruneHistoricalListeners(history, state.listeners, state.historicalListeners),
-        deliveries: pruneDeliveries(history, state.deliveries),
-        heldAtCount: state.followingLatest ? history.length : state.heldAtCount,
-        visibleLogLimit: !state.followingLatest && addedCount > 0
-          ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedCount)
+        newSincePause: state.followingLatest ? 0 : state.newSincePause + addedCount,
+        visibleLogLimit: !state.followingLatest && addedRows > 0
+          ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedRows)
           : state.visibleLogLimit,
-      },
+      }),
     }
   }
 
   // status === 'ok'
-  const { history, evictedDelta, addedCount } = upsertHistoryEntries(state.history, resume.entries, state.retentionEvictedCount)
+  const { history, evictedDelta, addedCount, addedRows } = upsertHistoryEntries(state.history, resume.entries)
   const lastEntry = resume.entries[resume.entries.length - 1]
   const gaps = mergeGaps(state.gaps, resume.coverage.gaps)
-  const pulses = direction === 'after' ? recordPulses(state.pulses, resume.entries, nowMs) : state.pulses
-
-  const nextCursor = direction === 'after'
-    ? (resume.next_cursor ?? lastEntry?.cursor ?? state.cursor)
-    : state.cursor
-  const nextSequence = direction === 'after' && lastEntry
-    ? lastEntry.sequence
-    : state.sequence
+  const sources = resume.coverage.sources.length ? resume.coverage.sources : state.sources
+  const status = gaps.length ? 'coverage_gap'
+    : sources.some(source => source.health !== 'ok' || !source.journal_accounting) ? 'partial'
+    : resume.coverage.status
+  const pulses = recordPulses(state.pulses, resume.entries, nowMs)
 
   return {
     action: resume.has_more ? 'fetch_more' : 'connect_stream',
-    nextCursor: resume.next_cursor,
-    state: {
+    state: retainMonitorItems({
       ...state,
       status: 'live',
       statusDetail: null,
@@ -683,21 +702,20 @@ export function applyHistoryResume(
       lastReliableAt: resume.server_time,
       lastReceivedAtMs: nowMs,
       retention: resume.retention,
-      coverage: resume.coverage,
+      coverage: { ...resume.coverage, sources, gaps, status },
       gaps,
-      sources: resume.coverage.sources,
+      sources,
       history,
       retentionEvictedCount: state.retentionEvictedCount + evictedDelta,
-      cursor: nextCursor,
-      sequence: nextSequence,
+      cursor: resume.next_cursor ?? lastEntry?.cursor ?? state.cursor,
+      sequence: lastEntry?.sequence ?? state.sequence,
       historicalListeners: pruneHistoricalListeners(history, state.listeners, state.historicalListeners),
-      deliveries: pruneDeliveries(history, state.deliveries),
       pulses,
-      heldAtCount: state.followingLatest ? history.length : state.heldAtCount,
-      visibleLogLimit: !state.followingLatest && addedCount > 0
-        ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedCount)
+      newSincePause: state.followingLatest ? 0 : state.newSincePause + addedCount,
+      visibleLogLimit: !state.followingLatest && addedRows > 0
+        ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedRows)
         : state.visibleLogLimit,
-    },
+    }),
   }
 }
 
@@ -757,7 +775,7 @@ export function setFollowingLatest(state: EventerMonitorState, following: boolea
   return {
     ...state,
     followingLatest: following,
-    heldAtCount: following ? state.history.length : state.heldAtCount,
+    newSincePause: following ? 0 : state.newSincePause,
     visibleLogLimit: following ? LOG_PAGE_SIZE : state.visibleLogLimit,
   }
 }
@@ -771,14 +789,10 @@ export function showOlderLogEntries(state: EventerMonitorState, increment = LOG_
 
 export function selectMonitorItem(state: EventerMonitorState, selection: MonitorSelection): EventerMonitorState {
   const followingLatest = selection.kind === 'event' && selection.replay ? false : state.followingLatest
-  const heldAtCount = selection.kind === 'event' && selection.replay && state.followingLatest
-    ? state.history.length
-    : state.heldAtCount
   return {
     ...state,
     selection,
     followingLatest,
-    heldAtCount,
   }
 }
 
@@ -795,26 +809,26 @@ export interface MonitorSummaryCounts {
 }
 
 export function deriveSummaryCounts(state: EventerMonitorState): MonitorSummaryCounts {
-  const totalRetained = state.history.length
+  let totalRetained = 0
   let unmatchedRetained = 0
   let notEvaluatedRetained = 0
   for (const entry of state.history) {
     if (entry.kind === 'coverage_gap') continue
+    totalRetained++
     if (entry.outcome_summary === 'no_match') unmatchedRetained++
-    else if (entry.evaluation_status !== 'complete' || entry.outcome_summary === 'not_evaluated' || entry.outcome_summary === 'unknown') {
+    else if (entry.outcome_summary === 'not_evaluated' || entry.outcome_summary === 'unknown') {
       notEvaluatedRetained++
     }
   }
-  const visibleLogStart = Math.max(0, totalRetained - state.visibleLogLimit)
-  const newSincePause = state.followingLatest ? 0 : Math.max(0, totalRetained - state.heldAtCount)
-  const isRetentionBounded =
-    state.retentionEvictedCount > 0 ||
-    (state.retention?.oldest_sequence !== null && state.retention?.oldest_sequence !== undefined && state.retention.oldest_sequence > 1)
+  const visibleLogStart = Math.max(0, state.history.length - state.visibleLogLimit)
+  const oldest = state.retention?.oldest_sequence
+  const isRetentionBounded = state.retentionEvictedCount > 0 ||
+    (oldest != null && (oldest > 1 || (state.history[0]?.sequence ?? oldest) > oldest))
   return {
     totalRetained,
     unmatchedRetained,
     notEvaluatedRetained,
-    newSincePause,
+    newSincePause: state.newSincePause,
     visibleLogStart,
     hiddenOlderRetained: visibleLogStart,
     isRetentionBounded,
@@ -875,9 +889,29 @@ export function resolveListenerForOutcome(
 ): EventerListener | null {
   return (
     state.historicalListeners[listenerRevisionKey(listenerId, revision)] ??
-    state.listeners.find(l => l.listener.listener_id === listenerId)?.listener ??
+    state.listeners.find(l => l.listener.listener_id === listenerId && l.listener.revision === revision)?.listener ??
     null
   )
+}
+
+export function entryDeliveriesFor(state: EventerMonitorState, entry: EventerHistoryEntry): EventerDelivery[] {
+  const ids = new Set(entry.delivery_ids)
+  for (const outcome of entry.outcomes) if (outcome.delivery_id) ids.add(outcome.delivery_id)
+  return [...ids].map(id => state.deliveries[id]).filter((d): d is EventerDelivery => !!d)
+}
+
+export function resolveOutcome(state: EventerMonitorState, entry: EventerHistoryEntry, outcome: EventerListenerOutcome) {
+  const delivery = outcome.delivery_id ? state.deliveries[outcome.delivery_id] : entryDeliveriesFor(state, entry)
+    .find(d => d.listener_id === outcome.listener_id && d.listener_revision === outcome.listener_revision)
+  const listener = resolveListenerForOutcome(state, outcome.listener_id, outcome.listener_revision)
+  const binding = listener?.card_binding
+  const card = resolveCardByKeyOrId(state.cards, outcome.card_key ?? delivery?.card_id ?? delivery?.card_key ?? binding?.card_id ?? null)
+  const cardKey = outcome.card_key ?? delivery?.card_key ?? card?.card_key ?? binding?.card_key
+  return { delivery, listener, card, cardKey }
+}
+
+function evaluationLabel(entry: EventerHistoryEntry): string {
+  return entry.evaluation_status === 'not_evaluated' ? 'Not evaluated' : entry.evaluation_status.replaceAll('_', ' ')
 }
 
 export type SelectionTargetSummary =
@@ -1356,8 +1390,8 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
 
     for (const delivery of Object.values(state.deliveries)) {
       if (delivery.recipient.target_id !== target.target_id) continue
-      if (delivery.card_id) {
-        const card = resolveCardByKeyOrId(state.cards, delivery.card_id)
+      if (delivery.card_id || delivery.card_key) {
+        const card = resolveCardByKeyOrId(state.cards, delivery.card_id ?? delivery.card_key)
         if (card) {
           hitKeys.add(cardNodeKey(card.card_id))
           const edgeId = `sel:ca-wo:${card.card_id}:${target.target_id}`
@@ -1436,9 +1470,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
   const errKeys: string[] = []
   const activeEdges: WiringEdge[] = []
 
-  const uncertain = selectedEvent.evaluation_status !== 'complete' ||
-    selectedEvent.outcome_summary === 'not_evaluated' ||
-    selectedEvent.outcome_summary === 'unknown'
+  const uncertain = selectedEvent.evaluation_status !== 'complete'
 
   const matchedOrPartial = selectedEvent.outcomes.filter(
     o => o.result === 'matched' || o.result === 'partial',
@@ -1457,7 +1489,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
       missGroupId: group.id,
       missUncertain: uncertain,
       headline: evt?.summary ?? 'Event recorded',
-      outcomeLabel: uncertain ? 'Not evaluated' : 'No match',
+      outcomeLabel: uncertain ? evaluationLabel(selectedEvent) : 'No match',
       outcomeTone: uncertain ? 'blue' : 'mid',
     }
   }
@@ -1481,10 +1513,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
       active: true,
     })
 
-    const delivery = outcome.delivery_id ? state.deliveries[outcome.delivery_id] : undefined
-    const historicalListener = resolveListenerForOutcome(state, outcome.listener_id, outcome.listener_revision)
-    const cardKeyOrId = outcome.card_key ?? delivery?.card_id ?? delivery?.card_key ?? historicalListener?.card_binding?.card_id ?? null
-    const card = resolveCardByKeyOrId(state.cards, cardKeyOrId)
+    const { delivery, card } = resolveOutcome(state, selectedEvent, outcome)
 
     if (card) {
       const caKey = cardNodeKey(card.card_id)
@@ -1564,46 +1593,53 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
     missGroupId: null,
     missUncertain: false,
     headline: evt?.summary ?? 'Event recorded',
-    outcomeLabel,
-    outcomeTone,
+    outcomeLabel: uncertain ? `${outcomeLabel} · ${evaluationLabel(selectedEvent)}` : outcomeLabel,
+    outcomeTone: uncertain ? 'blue' : outcomeTone,
   }
 }
 
 export function formatEntryVerdict(
   entry: EventerHistoryEntry,
-  deliveries: Record<string, EventerDelivery>,
-): { text: string; routePart: string; statusPart: string | null; tone: 'hot' | 'mid' | 'blue' | 'none' | 'err' } {
+  state: EventerMonitorState,
+): EntryVerdict {
   if (entry.kind === 'coverage_gap') {
     const text = entry.gap?.reason.replaceAll('_', ' ') ?? 'Coverage gap'
     return { text, routePart: text, statusPart: null, tone: 'err' }
   }
-  if (entry.evaluation_status !== 'complete' || entry.outcome_summary === 'not_evaluated' || entry.outcome_summary === 'unknown') {
-    const text = entry.evaluation_status === 'not_evaluated' ? 'Not evaluated' : entry.evaluation_status.replaceAll('_', ' ')
-    return { text, routePart: text, statusPart: null, tone: 'blue' }
+  if (entry.evaluation_status === 'complete') return routeVerdict(entry, state)
+  const label = evaluationLabel(entry)
+  if (!entry.outcomes.some(o => o.result === 'matched' || o.result === 'partial')) {
+    return { text: label, routePart: label, statusPart: null, tone: 'blue' }
   }
+  const route = routeVerdict(entry, state)
+  return { ...route, text: `${route.text} · ${label}`, statusPart: `${route.statusPart ?? ''} · ${label}`.trim(), tone: 'blue' }
+}
+
+type EntryVerdict = { text: string; routePart: string; statusPart: string | null; tone: 'hot' | 'mid' | 'blue' | 'none' | 'err' }
+
+function routeVerdict(entry: EventerHistoryEntry, state: EventerMonitorState): EntryVerdict {
   if (entry.outcome_summary === 'no_match') {
     return { text: 'No match', routePart: 'No match', statusPart: null, tone: 'none' }
   }
 
   const matched = entry.outcomes.filter(o => o.result === 'matched')
   const partial = entry.outcomes.filter(o => o.result === 'partial')
-  const entryDeliveries = entry.delivery_ids
-    .map(id => deliveries[id])
-    .filter((d): d is EventerDelivery => !!d)
+  const entryDeliveries = entryDeliveriesFor(state, entry)
+  const cardKey = (outcome: EventerListenerOutcome) => resolveOutcome(state, entry, outcome).cardKey
 
   if (partial.length > 0 && matched.length > 0) {
-    const hitCards = matched.map(o => o.card_key ?? 'direct').join(', ')
-    const heldCards = partial.map(o => o.card_key ?? 'gate').join(', ')
+    const hitCards = matched.map(o => cardKey(o) ?? 'direct').join(', ')
+    const heldCards = partial.map(o => cardKey(o) ?? 'gate').join(', ')
     const routePart = `${hitCards} matched · ${heldCards}`
     return { text: `${routePart} held`, routePart, statusPart: 'held', tone: 'mid' }
   }
   if (partial.length > 0) {
-    const routePart = partial.map(o => o.card_key ?? 'gate').join(', ')
+    const routePart = partial.map(o => cardKey(o) ?? 'gate').join(', ')
     return { text: `${routePart} partial`, routePart, statusPart: 'partial', tone: 'mid' }
   }
 
   const targets = [...new Set(entryDeliveries.map(d => d.recipient.display_name))]
-  const cards = [...new Set(matched.map(o => o.card_key).filter((k): k is string => !!k))]
+  const cards = [...new Set(matched.map(cardKey).filter((k): k is string => !!k))]
   const prefix = cards.length > 0 ? cards.join(', ') : 'Direct'
   const dest = targets.length > 0 ? targets.join(', ') : 'matched'
   const routePart = `${prefix} → ${dest}`

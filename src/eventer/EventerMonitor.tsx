@@ -21,11 +21,11 @@ import {
   formatTimeZoneLabel,
   listenerNodeKey,
   LOG_PAGE_SIZE,
-  MAX_ACTIVE_ANIMATIONS,
+  entryDeliveriesFor,
+  resolveOutcome,
   MAX_EVENT_GROUP_ITEMS,
   MAX_GROUP_VISIBLE_ITEMS,
   resolveCardByKeyOrId,
-  resolveListenerForOutcome,
   targetNodeKey,
   TOPIC_GROUPS,
   topicGroupForFamily,
@@ -314,7 +314,7 @@ export function EventerMonitor({
   feed?: EventerFeedHook
 }) {
   const internalFeed = useEventerFeed(undefined, !injectedFeed)
-  const { state, retryNow, setFollowing, select, showMoreLocal, loadEarlierHistory } = injectedFeed ?? internalFeed
+  const { state, retryNow, setFollowing, select, showMoreLocal } = injectedFeed ?? internalFeed
   const prefersReducedMotion = usePrefersReducedMotion()
 
   const fieldRef = useRef<HTMLDivElement>(null)
@@ -522,7 +522,7 @@ export function EventerMonitor({
       width: rect.width,
       height: rect.height,
       bg: measureEdges(backgroundEdges),
-      active: measureEdges(activePath.activeEdges).slice(0, MAX_ACTIVE_ANIMATIONS),
+      active: measureEdges(activePath.activeEdges),
       miss,
     })
   }, [backgroundEdges, activePath, layoutVersion, state.listeners, state.cards, state.targets, state.history, expandedGroups])
@@ -579,14 +579,26 @@ export function EventerMonitor({
     if (state.status === 'offline') return `Feed offline. Last reliable ${formatMonitorTime(state.lastReliableAt, referenceNowMs)}`
     if (state.status === 'stale') return `Feed stale. Last reliable ${formatMonitorTime(state.lastReliableAt, referenceNowMs)}`
     if (state.selection.kind === 'event' && state.selection.replay) return 'Replaying historical event locally'
+    if (!state.hasSnapshot) return badge.text
     return `${badge.text}. ${counts.totalRetained} events retained, ${counts.unmatchedRetained} unmatched.`
-  }, [state.status, state.lastReliableAt, state.selection, badge.text, counts.totalRetained, counts.unmatchedRetained, referenceNowMs])
+  }, [state.status, state.hasSnapshot, state.lastReliableAt, state.selection, badge.text, counts.totalRetained, counts.unmatchedRetained, referenceNowMs])
 
-  const hasMoreServerHistory =
-    state.retention?.oldest_sequence !== null &&
-    state.retention?.oldest_sequence !== undefined &&
-    state.history[0] !== undefined &&
-    state.history[0].sequence > state.retention.oldest_sequence
+  function renderTargets(group: keyof typeof targetGroups, renderTarget: (target: EventerRecipientTarget) => React.ReactNode) {
+    const items = targetGroups[group]
+    const key = `wo:${group}`
+    const expanded = expandedGroups[key]
+    const hidden = items.length - MAX_GROUP_VISIBLE_ITEMS
+    return (
+      <>
+        {(expanded ? items : items.slice(0, MAX_GROUP_VISIBLE_ITEMS)).map(renderTarget)}
+        {hidden > 0 && (
+          <button type="button" className="ev-more" onClick={() => toggleGroupExpand(key)}>
+            {expanded ? 'Show fewer' : `+${hidden} more`}
+          </button>
+        )}
+      </>
+    )
+  }
 
   return (
     <section className="eventer-monitor" aria-label="Eventer monitor">
@@ -825,7 +837,7 @@ export function EventerMonitor({
                 <div className="ev-head">
                   Events
                   <small>
-                    {state.sources.length} source{state.sources.length === 1 ? '' : 's'} · {state.history.length} logged
+                    {state.sources.length || '—'} source{state.sources.length === 1 ? '' : 's'} · {counts.totalRetained} logged
                   </small>
                 </div>
                 {TOPIC_GROUPS.map(group => {
@@ -849,7 +861,7 @@ export function EventerMonitor({
                         const key = eventNodeKey(entry.cursor)
                         const nodeState = nodeStates.get(key)
                         const evt = entry.event!
-                        const verdict = formatEntryVerdict(entry, state.deliveries)
+                        const verdict = formatEntryVerdict(entry, state)
                         return (
                           <button
                             key={entry.cursor}
@@ -907,14 +919,12 @@ export function EventerMonitor({
                       {visibleItems.map(({ listener, ended }) => {
                         const key = listenerNodeKey(listener.listener_id)
                         const nodeState = nodeStates.get(key) ?? (listener.partial_state !== null && listener.status === 'armed' ? 'half' : undefined)
-                        const partialText = listener.partial_state
-                          ? listener.partial_state.target_count !== undefined
-                            ? `${listener.partial_state.count ?? 0}/${listener.partial_state.target_count}`
-                            : `${listener.partial_state.satisfied_parts.length}/${
-                                listener.partial_state.satisfied_parts.length +
-                                listener.partial_state.pending_parts.length
-                              }`
-                          : null
+                        const progress = listener.partial_state
+                        const parts = progress && progress.satisfied_parts.length + progress.pending_parts.length
+                        const partialText = !progress ? null
+                          : progress.target_count !== undefined || progress.count !== undefined || !parts
+                            ? `${progress.count ?? '?'}/${progress.target_count ?? '?'}`
+                            : `${progress.satisfied_parts.length}/${parts}`
                         return (
                           <button
                             key={listener.listener_id}
@@ -1019,7 +1029,7 @@ export function EventerMonitor({
                     <span className="ev-long">First Mates</span>
                     <span className="ev-short">Mates</span>
                   </div>
-                  {targetGroups.mates.map(target => {
+                  {renderTargets('mates', target => {
                     if (target.kind !== 'mate') return null
                     const key = targetNodeKey(target.target_id)
                     const ownedCount = mateOwnedCounts.get(target.mate) ?? 0
@@ -1045,7 +1055,7 @@ export function EventerMonitor({
                     <span className="ev-long">Linked workers</span>
                     <span className="ev-short">Workers</span>
                   </div>
-                  {targetGroups.workers.map(target => {
+                  {renderTargets('workers', target => {
                     if (target.kind !== 'worker') return null
                     const key = targetNodeKey(target.target_id)
                     const linkedCardKey = findLinkedCardKeyForWorker(state, target.target_id)
@@ -1075,7 +1085,7 @@ export function EventerMonitor({
                   {targetGroups.bots.length === 0 ? (
                     <div className="ev-explain">No bot recipient in this snapshot.</div>
                   ) : (
-                    targetGroups.bots.map(target => {
+                    renderTargets('bots', target => {
                       if (target.kind !== 'bot') return null
                       const key = targetNodeKey(target.target_id)
                       return (
@@ -1102,7 +1112,7 @@ export function EventerMonitor({
                       <span className="ev-long">External destinations</span>
                       <span className="ev-short">Endpoints</span>
                     </div>
-                    {targetGroups.endpoints.map(target => {
+                    {renderTargets('endpoints', target => {
                       if (target.kind !== 'endpoint') return null
                       const key = targetNodeKey(target.target_id)
                       return (
@@ -1159,14 +1169,14 @@ export function EventerMonitor({
             aria-label="Event log, oldest first"
             onScroll={handleLogScroll}
           >
-            {(counts.hiddenOlderRetained > 0 || hasMoreServerHistory || counts.isRetentionBounded) && (
+            {(counts.hiddenOlderRetained > 0 || counts.isRetentionBounded) && (
               <div className="ev-log-boundary">
                 <span>
                   {counts.isRetentionBounded
                     ? `Retention limit: oldest retained sequence ${state.history[0]?.sequence ?? '—'}${
                         state.retentionEvictedCount > 0 ? ` (${state.retentionEvictedCount} older trimmed from memory)` : ''
                       }`
-                    : `Showing latest ${visibleLogEntries.length} of ${counts.totalRetained} retained`}
+                    : `Showing latest ${visibleLogEntries.length} of ${state.history.length} retained rows`}
                 </span>
                 <div>
                   {counts.hiddenOlderRetained > 0 && (
@@ -1174,16 +1184,11 @@ export function EventerMonitor({
                       Show {Math.min(LOG_PAGE_SIZE, counts.hiddenOlderRetained)} older retained
                     </button>
                   )}
-                  {hasMoreServerHistory && counts.hiddenOlderRetained === 0 && (
-                    <button type="button" onClick={() => void loadEarlierHistory()}>
-                      Load earlier history
-                    </button>
-                  )}
                 </div>
               </div>
             )}
             {visibleLogEntries.map(entry => {
-              const verdict = formatEntryVerdict(entry, state.deliveries)
+              const verdict = formatEntryVerdict(entry, state)
               const familyText = entry.event ? topicGroupForFamily(entry.event.family).logLabel : 'Coverage gap'
               const whatText = entry.event?.summary ?? entry.gap?.detail ?? 'Coverage gap'
               return (
@@ -1208,19 +1213,10 @@ export function EventerMonitor({
           <section className="ev-detail" aria-label="Selected item details">
             {state.selection.kind === 'event' && activePath.entry && (() => {
               const entry = activePath.entry
-              const entryDeliveries = entry.delivery_ids
-                .map(id => state.deliveries[id])
-                .filter((d): d is EventerDelivery => !!d)
+              const entryDeliveries = entryDeliveriesFor(state, entry)
+              const routes = entry.outcomes.map(outcome => resolveOutcome(state, entry, outcome))
               const matchedCards = new Map<string, EventerCardWait>()
-              for (const outcome of entry.outcomes) {
-                const del = outcome.delivery_id ? state.deliveries[outcome.delivery_id] : undefined
-                const histListener = resolveListenerForOutcome(state, outcome.listener_id, outcome.listener_revision)
-                const card = resolveCardByKeyOrId(
-                  state.cards,
-                  outcome.card_key ?? del?.card_id ?? del?.card_key ?? histListener?.card_binding?.card_id ?? null,
-                )
-                if (card) matchedCards.set(card.card_id, card)
-              }
+              for (const { card } of routes) if (card) matchedCards.set(card.card_id, card)
               return (
                 <>
                   <div className="ev-detail-head">
@@ -1271,12 +1267,13 @@ export function EventerMonitor({
                     </p>
                   )}
                   {[...matchedCards.values()].map(card => {
-                    const cardOutcomes = entry.outcomes.filter(o => o.card_key === card.card_key)
-                    const cardListeners = cardOutcomes
-                      .map(o => resolveListenerForOutcome(state, o.listener_id, o.listener_revision))
+                    const cardListeners = routes
+                      .filter(route => route.card?.card_id === card.card_id)
+                      .map(route => route.listener)
                       .filter((l): l is EventerListener => !!l)
                     const cardDeliveries = entryDeliveries.filter(
-                      d => d.card_id === card.card_id || d.card_key === card.card_key,
+                      d => d.card_id === card.card_id || d.card_key === card.card_key ||
+                        routes.some(route => route.card === card && route.delivery === d),
                     )
                     return (
                       <CardDetailBlock
@@ -1290,7 +1287,7 @@ export function EventerMonitor({
                     )
                   })}
                   {entryDeliveries
-                    .filter(d => !d.card_id && !d.card_key)
+                    .filter(d => !d.card_id && !d.card_key && !routes.some(route => route.card && route.delivery === d))
                     .map(direct => (
                       <div key={direct.delivery_id} className="ev-case">
                         <div className="ev-casehead">

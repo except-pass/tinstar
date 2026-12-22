@@ -27,15 +27,17 @@ Selecting a card also exposes Tin Star's existing Overview detail route (`Open c
 
 ## Event Log, Scroll Follow & Local Replay
 
+- **Show older retained** pages through local rows without requesting older history. Coverage gaps occupy rows but do not count as events.
 - Displays one row per logical event (oldest first), updating in place as `delivery_updated` evidence arrives, alongside retained total, unmatched, and not-evaluated counts.
 - Auto-follows the newest event until the reader scrolls up; while paused, holds scroll position, counts incoming events (`Latest ↓ · N new`), and offers a one-click jump back to live.
 - Selecting any log row replays its original path locally with a `Replay` badge using the wiring and listener revision captured at the time of that event (`historicalListeners` + `EventerHistoryEntry.outcomes` + `EventerDelivery`), issuing zero writes or side effects.
 
 ## Feed Health, Reconnect & Bounded Memory
 
-- Consumes only the three read-only GET endpoints (`/api/reconciliation/eventer/snapshot`, `/api/reconciliation/eventer/stream?after=...`, `/api/reconciliation/eventer/history?after=...` / `before=...`).
+- Consumes only the three read-only GET endpoints (`/api/reconciliation/eventer/snapshot`, `/api/reconciliation/eventer/stream?after=...`, `/api/reconciliation/eventer/history?after=...`).
 - Shows `"Event feed not available"` and an empty frame when the service returns 404 (never ships example data or live simulations).
 - Marks the feed `Stale` after 45 seconds without bytes/heartbeats, stops live animations, keeps the last reliable timestamp visible, and reconnects automatically via cursor catch-up (`history?after=...`) or fresh snapshot rebuild on `expired_cursor` / `history_gap`.
 - Malformed snapshot/delta/history records are rejected at the schema boundary while keeping the last good state visible with a warning.
+- Ended listeners and cards stay dimmed in place until the next snapshot. The monitor keeps up to 100 ended listeners and 100 ended cards, without evicting active registrations or waits.
 - Enforces explicit memory and DOM bounds (`MAX_RETAINED_EVENTS = 1000`, `LOG_PAGE_SIZE = 100`, `MAX_ACTIVE_ANIMATIONS = 8`, `MAX_GROUP_VISIBLE_ITEMS = 12`) with visible retention boundary and `+N more` overflow controls so nothing is dropped silently.
 - Supports light/dark (`color-scheme: light dark` with `light-dark()` tokens), responsive container layouts down to narrow/mobile widths, keyboard navigation with visible focus rings, and `prefers-reduced-motion: reduce`.

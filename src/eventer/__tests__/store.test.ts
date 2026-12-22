@@ -25,6 +25,8 @@ import {
   formatTimeZoneLabel,
   listenerNodeKey,
   MAX_ACTIVE_ANIMATIONS,
+  MAX_ENDED_ITEMS,
+  type EventerMonitorState,
   MAX_RETAINED_EVENTS,
   selectMonitorItem,
   setFollowingLatest,
@@ -81,7 +83,142 @@ function makeEntry(seq: number, matched = false): EventerHistoryEntry {
   }
 }
 
+function advance(state: EventerMonitorState, changes: EventerDelta['changes'], now = T0) {
+  const sequence = state.sequence! + 1
+  const result = applyDelta(state, {
+    ...bundle.deltas[0]!, changes, sequence, cursor: `ev:seq:${sequence}`, previous_cursor: state.cursor,
+    server_time: new Date(now).toISOString(),
+  }, now)
+  expect(result.action).toBe('applied')
+  return result.state
+}
+
 describe('EventerMonitor pure store', () => {
+  const initial = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0).state
+
+  it('preserves known sources when catch-up omits source details', () => {
+    const { state } = applyHistoryResume(initial, bundle.resume_examples[0], T0)
+    expect(state.sources).toEqual(initial.sources)
+    expect(state.coverage?.sources).toEqual(initial.sources)
+    expect(state.history).toHaveLength(7)
+  })
+
+  it('pages gap rows without counting them as logged or newly arrived events', () => {
+    const resume = bundle.resume_examples[1]!
+    if (resume.status !== 'history_gap') throw new Error('Expected gap fixture')
+    const gap: EventerHistoryEntry = {
+      ...makeEntry(7), kind: 'coverage_gap', event: null, gap: resume.gap,
+      outcome_summary: 'coverage_gap', evaluation_status: 'partial_coverage',
+    }
+    const paused = setFollowingLatest({ ...initial, visibleLogLimit: 2 }, false)
+    const { state } = applyHistoryResume(paused, { ...resume, entries: [gap, makeEntry(8)] }, T0)
+    expect(state.history).toHaveLength(8)
+    expect(deriveSummaryCounts(state)).toMatchObject({ totalRetained: 7, newSincePause: 1, visibleLogStart: 4 })
+  })
+
+  it('keeps the expiry notice across the required snapshot rebuild', () => {
+    const expired = applyHistoryResume(initial, bundle.resume_examples[2], T0).state
+    expect(applySnapshot(expired, bundle.snapshot, T0).state.retentionNotice).toContain('retention floor')
+  })
+
+  it.each([
+    { kind: 'event', cursor: 'ev:seq:2', replay: true },
+    { kind: 'listener', listenerId: initial.listeners[0]!.listener.listener_id },
+    { kind: 'card', cardId: initial.cards[0]!.card.card_id },
+    { kind: 'target', targetId: initial.targets[0]!.target_id },
+  ] as const)('clears missing $kind selections only when removed', selection => {
+    const selected = selectMonitorItem(initial, selection)
+    expect(applySnapshot(selected, bundle.snapshot, T0).state.selection).toEqual(selection)
+    const empty = { ...bundle.snapshot, listeners: [], cards: [], targets: [], deliveries: [], recent_history: [] }
+    expect(applySnapshot(selected, empty, T0).state.selection.kind).toBe('none')
+  })
+
+  it('counts unique delta and catch-up events while paused at capacity', () => {
+    const history = Array.from({ length: MAX_RETAINED_EVENTS }, (_, i) => makeEntry(i + 1))
+    let state = setFollowingLatest({ ...initial, history }, false)
+    const next = makeEntry(MAX_RETAINED_EVENTS + 1)
+    state = advance(state, [{ kind: 'event_evaluated', entry: next }])
+    const last = makeEntry(next.sequence + 1)
+    state = applyHistoryResume(state, { ...bundle.resume_examples[0], entries: [next, last], next_cursor: last.cursor }, T0).state
+    expect(deriveSummaryCounts(state).newSincePause).toBe(2)
+    expect(deriveSummaryCounts(setFollowingLatest(state, true)).newSincePause).toBe(0)
+  })
+
+  it('bounds ended records and workers over days of steady hourly deltas', () => {
+    let state = initial
+    const worker = initial.targets[0]!
+    if (worker.kind !== 'worker') throw new Error('Expected worker')
+    for (let hour = 1; hour <= 24 * 14; hour++) {
+      state = advance(state, [
+        { kind: 'listener_changed', listener: { ...bundle.snapshot.listeners[0]!, listener_id: `old-${hour}`, status: 'expired' } },
+        { kind: 'card_wait_changed', card: { ...bundle.snapshot.cards[0]!, card_id: `old-${hour}`, status: 'Done' } },
+        { kind: 'delivery_updated', delivery: {
+          ...bundle.snapshot.deliveries[0]!, delivery_id: `timeout-${hour}`, cause: 'timeout', match_event_id: null,
+          recipient: { ...worker, target_id: `worker-${hour}`, link_status: 'finished' },
+        } },
+      ], T0 + hour * 3600000)
+    }
+    expect(state.listeners.filter(l => l.ended)).toHaveLength(MAX_ENDED_ITEMS)
+    expect(state.cards.filter(c => c.ended)).toHaveLength(MAX_ENDED_ITEMS)
+    expect(state.listeners.filter(l => !l.ended)).toEqual(initial.listeners.filter(l => !l.ended))
+    expect(state.cards.filter(c => !c.ended)).toEqual(initial.cards.filter(c => !c.ended))
+    expect(state.listeners.at(-1)?.listener.listener_id).toBe('old-336')
+    expect(state.cards.at(-1)?.card.card_id).toBe('old-336')
+    expect(state.targets.length).toBeLessThanOrEqual(initial.targets.length + 2 * MAX_ENDED_ITEMS)
+    expect(Object.values(state.deliveries).filter(d => d.cause === 'timeout')).toHaveLength(MAX_ENDED_ITEMS)
+  })
+
+  it('evicts by end order while keeping the remaining cards in position', () => {
+    const cards = Array.from({ length: MAX_ENDED_ITEMS + 1 }, (_, i) => ({ ...bundle.snapshot.cards[0]!, card_id: `card-${i}` }))
+    let state = applySnapshot(initial, { ...bundle.snapshot, cards }, T0).state
+    for (const card of [...cards].reverse()) {
+      state = advance(state, [{ kind: 'card_wait_changed', card: { ...card, status: 'Done' } }])
+    }
+    expect(state.cards.map(c => c.card.card_id)).toEqual(cards.slice(0, -1).map(c => c.card_id))
+  })
+
+  it('retains timeout evidence through unrelated deltas and catch-up', () => {
+    const delivery = { ...bundle.snapshot.deliveries[0]!, cause: 'timeout' as const, delivery_id: 'timeout', match_event_id: null }
+    const updated = advance(initial, [{ kind: 'delivery_updated', delivery }])
+    const { state } = applyHistoryResume(advance(updated, []), bundle.resume_examples[0], T0)
+    expect(state.deliveries.timeout).toEqual(delivery)
+  })
+
+  it('links late evidence to the original listener revision and updates worker state in place', () => {
+    const original = initial.history[1]!
+    const entry = { ...original, delivery_ids: [], outcomes: original.outcomes.map(o => ({ ...o, delivery_id: null, card_key: null })) }
+    const worker = initial.targets[0]!
+    if (worker.kind !== 'worker') throw new Error('Expected worker')
+    const delivery = { ...bundle.snapshot.deliveries[0]!, recipient: { ...worker, link_status: 'finished' as const } }
+    const start = applySnapshot(initial, { ...bundle.snapshot, recent_history: [entry], deliveries: [] }, T0).state
+    const state = advance(start, [{ kind: 'delivery_updated', delivery }])
+    expect(state.targets[0]).toEqual(delivery.recipient)
+    expect(deriveActivePath(state).activeEdges.map(e => e.stageSpan)).toEqual(['ev-li', 'li-ca', 'ca-wo'])
+    expect(formatEntryVerdict(state.history[0]!, state).text).toContain('DEMO-101 → demo-task-401')
+  })
+
+  it('recovers coverage after the last stale source reports healthy accounting', () => {
+    const source = initial.sources[0]!
+    const stale = advance(initial, [{ kind: 'source_health_changed', source: { ...source, health: 'stale' } }])
+    expect(stale.coverage?.status).toBe('partial')
+    expect(advance(stale, [{ kind: 'source_health_changed', source }]).coverage?.status).toBe('complete')
+  })
+
+  it.each(['source_missing', 'source_stale', 'partial_coverage'] as const)('shows %s on uncertain paths', status => {
+    const entry = { ...makeEntry(7), evaluation_status: status, outcome_summary: 'unknown' as const }
+    const label = status.replaceAll('_', ' ')
+    expect(deriveActivePath({ ...initial, history: [entry] }).outcomeLabel).toBe(label)
+    expect(formatEntryVerdict(entry, initial).text).toBe(label)
+  })
+
+  it('shows matched routes and incomplete coverage together', () => {
+    const entry = { ...initial.history[1]!, evaluation_status: 'partial_coverage' as const }
+    for (const text of [deriveActivePath({ ...initial, history: [entry] }).outcomeLabel, formatEntryVerdict(entry, initial).text]) {
+      expect(text).toContain('partial coverage')
+      expect(text).toContain('DEMO-101 → demo-task-401')
+    }
+  })
+
   it('loads the five shared fixture cases without inventing listeners or cards', () => {
     const { ok, state } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
     expect(ok).toBe(true)
@@ -118,7 +255,7 @@ describe('EventerMonitor pure store', () => {
     const hitPr = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:2', replay: true }))
     expect(hitPr.missGroupId).toBeNull()
     expect(hitPr.hitKeys).toContain(targetNodeKey('target:worker:mate-alpha:demo-task-401'))
-    expect(formatEntryVerdict(bundle.snapshot.recent_history[1]!, state.deliveries).text).toContain('carried out')
+    expect(formatEntryVerdict(bundle.snapshot.recent_history[1]!, state).text).toContain('carried out')
 
     // Case 2: Gateway online misses unrelated wait
     const missDevice = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:3', replay: true }))
@@ -132,7 +269,7 @@ describe('EventerMonitor pure store', () => {
     expect(batchPath.hitKeys).not.toContain(cardNodeKey('jira:demo.atlassian.invalid:10001:90104'))
     expect(batchPath.outcomeLabel).toContain('DEMO-103 matched')
     expect(batchPath.outcomeLabel).toContain('DEMO-104 still waiting')
-    expect(formatEntryVerdict(bundle.snapshot.recent_history[3]!, state.deliveries).text).toBe('DEMO-103 matched · DEMO-104 held')
+    expect(formatEntryVerdict(bundle.snapshot.recent_history[3]!, state).text).toBe('DEMO-103 matched · DEMO-104 held')
 
     // Case 4: Firmware release note satisfies both DEMO-105 and DEMO-106
     const fwPath = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:5', replay: true }))
@@ -144,7 +281,7 @@ describe('EventerMonitor pure store', () => {
     const directPath = deriveActivePath(selectMonitorItem(state, { kind: 'event', cursor: 'ev:seq:6', replay: true }))
     expect(directPath.activeEdges.some(e => e.stageSpan === 'li-wo' && e.toKey === targetNodeKey('target:endpoint:demo-hooks'))).toBe(true)
     expect(directPath.activeEdges.some(e => e.stageSpan === 'li-ca')).toBe(false)
-    expect(formatEntryVerdict(bundle.snapshot.recent_history[5]!, state.deliveries).text).toContain('accepted')
+    expect(formatEntryVerdict(bundle.snapshot.recent_history[5]!, state).text).toContain('accepted')
   })
 
   it('distinguishes not_evaluated from no_match on delta arrival and requests history on cursor mismatch', () => {
@@ -223,13 +360,13 @@ describe('EventerMonitor pure store', () => {
     expect(badDelta.state.parseWarnings).toHaveLength(2)
 
     // History gap resume records gap and requests snapshot rebuild when rebuild_required is true
-    const gapResume = applyHistoryResume(s1, bundle.resume_examples[1], 'after', T0 + 3000)
+    const gapResume = applyHistoryResume(s1, bundle.resume_examples[1], T0 + 3000)
     expect(gapResume.action).toBe('rebuild_snapshot')
     expect(gapResume.state.gaps).toHaveLength(1)
     expect(gapResume.state.coverage?.status).toBe('coverage_gap')
 
     // Expired cursor resume records retention notice and triggers rebuild_snapshot
-    const expiredResume = applyHistoryResume(s1, bundle.resume_examples[2], 'after', T0 + 4000)
+    const expiredResume = applyHistoryResume(s1, bundle.resume_examples[2], T0 + 4000)
     expect(expiredResume.action).toBe('rebuild_snapshot')
     expect(expiredResume.state.retentionNotice).toContain('retention floor')
     expect(expiredResume.state.cursor).toBeNull()
@@ -371,7 +508,7 @@ describe('EventerMonitor pure store', () => {
     expect(partialCardPath.outcomeTone).toBe('mid')
     expect(partialCardPath.halfKeys).toContain(listenerNodeKey('sub-demo-104'))
     expect(partialCardPath.activeEdges.some(e => e.stageSpan === 'ca-wo')).toBe(false)
-    expect(formatEntryVerdict(bundle.snapshot.recent_history[3]!, state.deliveries).tone).toBe('mid')
+    expect(formatEntryVerdict(bundle.snapshot.recent_history[3]!, state).tone).toBe('mid')
   })
 
   it('resolves linked worker card keys and formats 24-hour times with date only when not today', () => {
@@ -407,7 +544,7 @@ describe('EventerMonitor pure store', () => {
     const targetPath = deriveActivePath(selectMonitorItem(state, { kind: 'target', targetId: 'target:mate:mate-alpha' }))
     expect(targetPath.outcomeLabel).toBe('First Mate')
 
-    const verdict = formatEntryVerdict(bundle.snapshot.recent_history[1]!, state.deliveries)
+    const verdict = formatEntryVerdict(bundle.snapshot.recent_history[1]!, state)
     expect(verdict.routePart).toBe('DEMO-101 → demo-task-401 (mate-alpha)')
     expect(verdict.statusPart).toBe('· carried out')
   })
