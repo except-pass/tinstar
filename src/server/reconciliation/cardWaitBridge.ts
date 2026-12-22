@@ -60,16 +60,18 @@ export function createJiraCardWaitAdapter(options: JiraCardWaitBridgeOptions): C
         }
       }
 
+      let matchingHome = false
       for (const source of fleet) {
         const label = source.label?.trim()
         if (!label) continue
         if (normalizeOwnerKey(authority(label).owner) === ownerNorm) {
           if (caller.home && source.home !== caller.home) return true
           if (!caller.home && !callerKeys.has(ownerNorm)) return true
+          matchingHome = true
         }
       }
 
-      if (callerKeys.has(ownerNorm)) return false
+      if (matchingHome || callerKeys.has(ownerNorm)) return false
       if (knownMateTokens.has(ownerNorm)) return true
       if (caller.kind === 'mate') return true
       return false

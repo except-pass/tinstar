@@ -1,4 +1,4 @@
-import type { EventerDelivery, EventerDeliveryAttempt, EventerRecipientTarget } from '../../shared/eventer'
+import type { EventerListener, EventerDelivery, EventerDeliveryAttempt, EventerRecipientTarget } from '../../shared/eventer'
 import { privateCredential } from '../reconciliation/credentials'
 import { deliverMate, DeliveryError } from '../../../event-publisher/subscriber-destinations.js'
 import type { BrokerInboxReceipt, EventerStore, StoredDeliveryRecord } from './store'
@@ -323,7 +323,9 @@ export class EventerDeliveryDispatcher {
         : null)
 
       if (cardBinding) {
-        if (!listener || ['cancelled', 'paused', 'failed_to_arm', 'expired'].includes(listener.status)) {
+        const inactive = (bound: EventerListener) => bound.status === 'cancelled' || bound.status === 'failed_to_arm' ||
+          (bound.status === 'paused' && this.store.getCardWaitIntent(bound.operation_id)?.phase !== 'armed')
+        if (!listener || inactive(listener)) {
           return this.store.obsoleteCardWaitDeliveryAndCancelListener(
             deliveryId,
             listener ? `Bound card wait listener is ${listener.status}` : 'Bound card wait listener not found',
@@ -360,7 +362,7 @@ export class EventerDeliveryDispatcher {
         if (!latestDelivery || (latestDelivery.delivery.status !== 'pending' && latestDelivery.delivery.status !== 'retrying')) {
           return latestDelivery?.delivery ?? null
         }
-        if (!latestListener || ['cancelled', 'paused', 'failed_to_arm', 'expired'].includes(latestListener.status)) {
+        if (!latestListener || inactive(latestListener)) {
           return this.store.obsoleteCardWaitDeliveryAndCancelListener(
             deliveryId,
             latestListener ? `Bound card wait listener became ${latestListener.status}` : 'Bound card wait listener removed',

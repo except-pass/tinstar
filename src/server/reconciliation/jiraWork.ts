@@ -21,7 +21,7 @@ import {
   hasLeadingDecisionFormatChars, isOwnerReviewActor, leadingDecisionFormatChars, jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
   jiraWorkIdentity, JiraWorkInputError, ownerOnlyAcceptRefusal, planDecisionOpenMarkerRepair, readJiraDecisions, unmonitoredEventWaitNotice, validateEventBlockerEditInput, verifyDecisionOpenMarkerRepair,
   type AnswerDecisionToolInput, type JiraAttach, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
-  type JiraWaitListener, type JiraWaitManualException, type ReturnToMateInput,
+  type JiraWaitManualException, type ReturnToMateInput,
 } from './jiraWorkRules'
 import { CreationReceipts, type AttachmentReceiptState, type DecisionToolReceiptState } from './workflowReceipts'
 import { tswKey, tswProjectId } from './tswSnapshot'
@@ -216,7 +216,7 @@ type Attempt = {
   stage: (write: () => Promise<unknown>) => Promise<void>
   destination?: string
   history?: JiraHistoryCursor
-  dispatch: (destination?: string, history?: JiraHistoryCursor) => Promise<void>
+  dispatch: (destination?: string, history?: JiraHistoryCursor, waitChangeReason?: string) => Promise<void>
   write: (path: string, method: 'PUT' | 'POST', body: unknown) => Promise<void>
   confirm: (card: Issue, warning?: string | false) => Promise<ReturnType<JiraWork['saved']> & { message?: string }>
 }
@@ -1643,7 +1643,7 @@ export class JiraWork extends JiraClient {
   }
 
   private async mutate<T extends (ReturnType<JiraWork['saved']> & { message?: string }) | { outcome: 'card-canceled' }, R = never>(
-    verb: string, input: WriteInput, actor: string, run: (attempt: Attempt) => Promise<T>, writePolicy?: 'handoff' | 'tend', preflight?: () => Promise<unknown>,
+    verb: string, input: WriteInput, actor: string, run: (attempt: Attempt) => Promise<T>, writePolicy?: 'handoff' | 'tend' | 'block', preflight?: () => Promise<unknown>,
     replaySaved?: (cardId: string, warning?: string) => Promise<R>,
   ) {
     const key = this.receiptKey(actor, input.operation_id)
@@ -1681,12 +1681,15 @@ export class JiraWork extends JiraClient {
       }
       if (outcome) return outcome
       const dispatched = prior?.jiraWork?.dispatched === true
+      let waitChangeReason = prior?.jiraWork?.waitChangeReason
+      let destination = prior?.jiraWork?.destination
+      let history = prior?.jiraWork?.history
       pending = dispatched
       staged = prior?.jiraWork?.staged === true
       if (preflight && !dispatched && !preflightComplete) throw new JiraWorkInputError('Jira dispatch changed during preflight. Retry the same operation.')
       if (!prior) await this.receipts.putJiraWork(key, verb, false)
       return await run({
-        marker, dispatched, staged, destination: prior?.jiraWork?.destination, history: prior?.jiraWork?.history,
+        marker, dispatched, staged, destination, history,
         stage: async write => {
           const previouslyStaged = staged
           await this.receipts.putJiraWork(key, verb, false, undefined, true)
@@ -1694,15 +1697,18 @@ export class JiraWork extends JiraClient {
           try {
             await write()
           } catch (error) {
-            if (isWriteRejection(error)) {
+            if (isWriteRejection(error) || writePolicy === 'block') {
               await this.receipts.putJiraWork(key, verb, false, undefined, previouslyStaged)
               staged = previouslyStaged
               throw error
             }
           }
         },
-        dispatch: async (destination, history) => {
-          await this.receipts.putJiraWork(key, verb, true, undefined, staged, destination, history)
+        dispatch: async (to, cursor, reason) => {
+          destination = to
+          history = cursor
+          waitChangeReason = reason
+          await this.receipts.putJiraWork(key, verb, true, undefined, staged, destination, history, reason)
           pending = true
           sent = true
         },
@@ -1710,6 +1716,12 @@ export class JiraWork extends JiraClient {
           try {
             await this.request(path, method, body)
           } catch (error) {
+            if (writePolicy === 'block' && (!isWriteRejection(error) || error.status === 429)) {
+              await this.receipts.putJiraWork(key, verb, false, undefined, staged)
+              pending = false
+              sent = false
+              throw error
+            }
             if (writePolicy !== 'tend' || error instanceof JiraWorkUnconfirmed) throw error
             const retryable = isWriteRejection(error) ? error.status === 429
               : verb !== 'tend-clear-wait' || decisionWriteNotApplied(error)
@@ -1723,6 +1735,10 @@ export class JiraWork extends JiraClient {
           }
         },
         confirm: async (issue, warning) => {
+          if (waitChangeReason && cardId) {
+            this.onWaitChanged?.({ cardId, reason: waitChangeReason })
+            await this.receipts.putJiraWork(key, verb, true, undefined, staged, destination, history)
+          }
           const card = await this.projectCard(issue)
           if (revision !== this.accessRevision) throw new JiraWorkUnconfirmed('Jira access changed during the operation')
           if (warning !== false && 'verb' in input && input.verb === 'Answer Decision') {
@@ -2109,12 +2125,11 @@ export class JiraWork extends JiraClient {
   async editAsMate(
     input: Pick<JiraEdit, 'kind' | 'card_id' | 'operation_id' | 'add_questions' | 'note' | 'next_check_in'> & {
       blocker?: JiraExternalBlocker
-      listener?: JiraWaitListener
       manual_exception?: JiraWaitManualException
     },
     actor: string,
   ) {
-    const { blocker, card_id, operation_id, add_questions, note, next_check_in, listener, manual_exception } = input
+    const { blocker, card_id, operation_id, add_questions, note, next_check_in, manual_exception } = input
     const operation = `mate-${digest(operation_id)}`
     const requireOwner = (current: JiraWorkCard) => {
       if (!current.owner) {
@@ -2142,8 +2157,8 @@ export class JiraWork extends JiraClient {
     }
     const edit = await this.edit({
       kind: 'jira_edit', card_id, operation_id: `${operation}-edit`, note, add_questions, blocker, next_check_in,
-      listener, manual_exception,
-    }, actor, blocker !== undefined || add_questions || next_check_in !== undefined || listener !== undefined || manual_exception !== undefined ? authorize : undefined, true)
+      manual_exception,
+    }, actor, blocker !== undefined || add_questions || next_check_in !== undefined || manual_exception !== undefined ? authorize : undefined, true)
     if (edit.outcome !== 'saved') return { ...edit, operation_id }
     if (!add_questions) return edit
 
@@ -2386,7 +2401,7 @@ export class JiraWork extends JiraClient {
 
   edit(input: JiraEdit, actor: string, beforeWrite?: BeforeWrite, mate = false) {
     if (input.repair_open_marker !== undefined && (mate ||
-      [input.name, input.owner, input.assignee, input.description, input.blocker, input.add_questions, input.answers, input.next_check_in, input.note].some(value => value !== undefined))) {
+      [input.name, input.owner, input.assignee, input.description, input.blocker, input.add_questions, input.answers, input.next_check_in, input.note, input.manual_exception].some(value => value !== undefined))) {
       return Promise.resolve({
         outcome: 'not-saved' as const,
         code: 'invalid-work' as const,
@@ -2411,7 +2426,7 @@ export class JiraWork extends JiraClient {
       if (!note && [input.name, input.owner, input.assignee, input.description, input.blocker, input.add_questions, input.answers, input.next_check_in].every(value => value === undefined)) {
         throw new JiraWorkInputError('Supply a ticket edit or comment')
       }
-      const unmonitoredWarning = input.blocker?.type === 'Event' && !input.manual_exception && !input.listener && !this.requireWaitRegistration
+      const unmonitoredWarning = input.blocker?.type === 'Event' && !input.manual_exception && !this.requireWaitRegistration
         ? unmonitoredEventWaitNotice
         : undefined
       const baseline = !attempt.dispatched && note ? await this.commentBaseline(id) : undefined
@@ -2456,22 +2471,17 @@ export class JiraWork extends JiraClient {
         const latest = await this.read(id)
         await beforeWrite(this.view(latest), latest.decisions)
       }
-      await attempt.dispatch()
+      const change = current.status !== 'Waiting For' ? undefined
+        : input.owner !== undefined && input.owner !== current.owner ? 'Jira card owner reassigned; old wait listener ended'
+        : input.blocker !== undefined && !isDeepStrictEqual(input.blocker, this.externalPresent(current) ? current.externalBlocker : null)
+          ? 'Jira card wait blocker changed or cleared; old wait listener ended' : undefined
+      await attempt.dispatch(undefined, undefined, change)
       await this.request(`issue/${id}`, 'PUT', { fields, ...this.commentUpdate(note) })
       const saved = await this.read(id)
       await this.checkComment(id, note, baseline)
       this.checkEdit(saved, input, assigneeId)
       if (fields[mapping.decisions] && saved.decisions !== decisionText(fields[mapping.decisions])) {
         throw new JiraWorkUnconfirmed('Jira did not confirm the full Decision Questions field')
-      }
-      if ((current.status === 'Waiting For' || saved.status === 'Waiting For') &&
-          (current.owner !== saved.owner || !isDeepStrictEqual(current.externalBlocker, saved.externalBlocker))) {
-        this.onWaitChanged?.({
-          cardId: input.card_id,
-          reason: current.owner !== saved.owner
-            ? 'Jira card owner reassigned; old wait listener ended'
-            : 'Jira card wait blocker changed or cleared; old wait listener ended',
-        })
       }
       return attempt.confirm(saved, unmonitoredWarning)
     })
@@ -2616,32 +2626,20 @@ export class JiraWork extends JiraClient {
         }
       }
       const history = input.verb === 'Answer Decision' ? await this.statusHistoryCursor(current.id, AbortSignal.timeout(2_000)) : undefined
-      await attempt.dispatch(to === requested ? undefined : to, history)
+      const change = !options.suppressWaitChangeHook && (current.status === 'Waiting For' || to === 'Waiting For')
+        ? `Jira ${input.verb} transition (${current.status} -> ${to}); old wait listener ended` : undefined
+      await attempt.dispatch(to === requested ? undefined : to, history, change)
       await attempt.write(`issue/${id}/transitions`, 'POST', { transition: { id: transitionId } }).catch(error => {
         if (preferredTransition || !note || isWriteRejection(error)) throw error
       })
       const saved = await readDestination(to, history)
-      if (!note) {
-        if (!options.suppressWaitChangeHook && (current.status === 'Waiting For' || saved.status === 'Waiting For')) {
-          this.onWaitChanged?.({
-            cardId: input.card_id,
-            reason: `Jira ${input.verb} transition (${current.status} -> ${saved.status}); old wait listener ended`,
-          })
-        }
-        return attempt.confirm(saved, unmonitoredWarning)
-      }
+      if (!note) return attempt.confirm(saved, unmonitoredWarning)
       if (!await this.postTransitionAudit(id, note, deferAudit)) {
         throw new JiraWorkUnconfirmed('Jira ticket was canceled before the audit comment could be posted')
       }
       const verifiedSaved = await readDestination(to, history)
-      if (!options.suppressWaitChangeHook && (current.status === 'Waiting For' || verifiedSaved.status === 'Waiting For')) {
-        this.onWaitChanged?.({
-          cardId: input.card_id,
-          reason: `Jira ${input.verb} transition (${current.status} -> ${verifiedSaved.status}); old wait listener ended`,
-        })
-      }
       return attempt.confirm(verifiedSaved, unmonitoredWarning)
-    }, handoffPreflight ? 'handoff' : preferredTransition ? 'tend' : undefined, handoffPreflight, async (cardId, warning): Promise<(ReturnType<JiraWork['saved']> & { message?: string }) |
+    }, handoffPreflight ? 'handoff' : preferredTransition ? 'tend' : options.suppressWaitChangeHook && input.verb === 'Block' ? 'block' : undefined, handoffPreflight, async (cardId, warning): Promise<(ReturnType<JiraWork['saved']> & { message?: string }) |
       { outcome: 'saved'; code: 'already-saved'; message: string }> => {
       const revision = this.accessRevision
       const issue = await this.read(this.id(cardId)).catch(() => undefined)
@@ -3793,15 +3791,12 @@ export class JiraWork extends JiraClient {
       if (!Object.keys(fields).length) return attempt.confirm(current)
       let saved = current
       if (!attempt.dispatched) {
-        await attempt.dispatch()
+        await attempt.dispatch(undefined, undefined, actor === 'eventer-resolve-wait' ? undefined : 'Jira wait blocker cleared; old wait listener ended')
         await attempt.write(`issue/${id}`, 'PUT', { fields })
         saved = await this.read(id)
       }
       if (options.clearBlocker && this.externalPresent(saved)) {
         throw new JiraWorkUnconfirmed('Jira did not confirm clearing the external blocker')
-      }
-      if (!attempt.dispatched && options.clearBlocker && this.externalPresent(current) && actor !== 'eventer-resolve-wait') {
-        this.onWaitChanged?.({ cardId, reason: 'Jira wait blocker cleared; old wait listener ended' })
       }
       return attempt.confirm(saved)
     }, 'tend')

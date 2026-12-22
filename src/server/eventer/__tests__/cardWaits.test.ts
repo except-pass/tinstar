@@ -92,6 +92,7 @@ function createJiraFixture() {
     rejectNextTransitionStatus: 0,
     denyResolveWait: false,
     loseTransitionResponse: false,
+    loseEditResponse: false,
   }
 
   const appendHistory = (id: string, items: Array<{ field?: string; fieldId?: string; fromString: string | null; toString: string | null }>) => {
@@ -276,6 +277,10 @@ function createJiraFixture() {
           }
         }
         issue.fields.updated = new Date(Date.parse(issue.fields.updated) + 1000).toISOString()
+        if (controls.loseEditResponse) {
+          controls.loseEditResponse = false
+          throw new Error('Dropped Jira edit response')
+        }
         return response(undefined, 204)
       }
     }
@@ -494,6 +499,147 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-%s","saved":tr
 }
 
 describe('Eventer card wait integration (Criteria 1-7)', () => {
+  const blocker = { type: 'Event' as const, target: 'org/demo-app#71', unblocks_when: 'PR 71 merges' }
+  const condition = { type: 'next_occurrence' as const, family: 'github' as const, event_type: 'pr.merged', filters: [] }
+  const block = (card_id: string, operation_id: string) => ({
+    card_id, operation_id, verb: 'Block', blocker, next_check_in: '2099-02-01', listener: { condition },
+  })
+  const publish = (s: Awaited<ReturnType<typeof setupStack>>, id: string) => {
+    s.advanceMs(100)
+    const time = new Date(s.getNow()).toISOString()
+    return s.eventer.store.ingestFact({
+      kind: 'fact', event_id: id, source_id: 'github:org/demo-app', environment: 'prod',
+      family: 'github', event_type: 'pr.merged', subject: { type: 'pr', id: 'org/demo-app#71' },
+      observed_at: time, occurred_at: time, timing_honesty: 'source_occurred',
+      summary: 'PR 71 merged', evidence_pointer: id, fields: { pr_number: 71 },
+    }, s.getNow())
+  }
+
+  it('retries transient staging and transition failures without repeating successful writes', async () => {
+    const s = await setupStack()
+    const alpha = await s.connect(s.alphaAuth)
+    for (const stage of ['put', 'post']) {
+      const issue = s.jiraFixture.addIssue()
+      const args = block(s.cardId(issue.id), `op-retry-${stage}`)
+      if (stage === 'put') s.jiraFixture.controls.unavailableWrites = 1
+      else s.jiraFixture.controls.rejectNextTransitionStatus = 503
+      const run = async () => parse(await alpha.callTool({ name: 'transition_work', arguments: args }))
+      expect(await run()).toMatchObject({ code: 'unconfirmed', status: 'paused' })
+      expect(await run()).toMatchObject({ outcome: 'saved', status: 'armed', wait: { wait_generation: '3' } })
+      expect(s.eventer.store.listListeners().filter(l => l.operation_id === args.operation_id)).toHaveLength(1)
+      expect(s.jiraFixture.requests.filter(r => r.method === 'PUT' && r.path === `issue/${issue.id}`)).toHaveLength(stage === 'put' ? 2 : 1)
+    }
+  })
+
+  it('rejects reassignment and confirmed generation drift during recovery and retry', async () => {
+    let fault = 'after_card_write'
+    const s = await setupStack({ onCardWaitStep(step) { if (step === fault) throw new Error('Interrupted') } })
+    const alpha = await s.connect(s.alphaAuth)
+    for (const mode of ['startup', 'retry', 'generation']) {
+      const issue = s.jiraFixture.addIssue()
+      const args = block(s.cardId(issue.id), `op-drift-${mode}`)
+      const run = async () => parse(await alpha.callTool({ name: 'transition_work', arguments: args }))
+      expect(await run()).toMatchObject({ status: 'paused' })
+      if (mode !== 'generation') issue.fields[jiraConfig.fields.owner] = { value: 'mate-beta' }
+      s.jiraFixture.appendHistory(issue.id, [{ fieldId: jiraConfig.fields.owner, fromString: 'mate-alpha', toString: 'mate-beta' }])
+      if (mode === 'retry') expect(await run()).toMatchObject({ status: 'failed_to_arm' })
+      else await s.eventer.recoverPendingCardWaits()
+      expect(s.eventer.store.getCardWaitIntent(args.operation_id)).toMatchObject({ phase: 'failed', expected_owner: 'mate-alpha' })
+      fault = 'after_readback'
+    }
+  })
+
+  it('requires future manual edit check-ins and binds each operation to one verified wait', async () => {
+    const s = await setupStack()
+    const alpha = await s.connect(s.alphaAuth)
+    const issue = s.jiraFixture.addIssue({ status: 'Waiting For' })
+    const edit = { kind: 'jira_edit', card_id: s.cardId(issue.id), operation_id: 'op-manual-edit', blocker,
+      manual_exception: { condition: 'External approval', reason: 'Offline review', owner: 'mate-alpha' } }
+    const run = async (fields: Record<string, unknown>) => parse(await alpha.callTool({ name: 'update_work', arguments: { ...edit, ...fields } }))
+    expect(await run({})).toMatchObject({ code: 'invalid-work' })
+    expect(await run({ next_check_in: '2020-01-01' })).toMatchObject({ code: 'invalid-work' })
+    const next_check_in = '2099-02-01'
+    expect(await run({ next_check_in })).toMatchObject({ outcome: 'saved', manual_exception: { next_check_in, wait_generation: '2' } })
+    expect(await run({ next_check_in, manual_exception: { ...edit.manual_exception, owner: 'mate-beta' } })).toMatchObject({ code: 'operation_conflict' })
+    expect(await run({ next_check_in, card_id: s.cardId(s.jiraFixture.addIssue({ status: 'Waiting For' }).id) })).toMatchObject({ code: 'operation_conflict' })
+    expect(s.jiraFixture.requests.filter(r => r.method === 'PUT')).toHaveLength(1)
+  })
+
+  it('accepts fleet display names only for an unambiguous owning home', async () => {
+    const s = await setupStack()
+    const caller = { id: 'mate-alpha', kind: 'mate', home: s.mateAlphaHome }
+    const fleet = [{ label: 'Example Alpha', home: s.mateAlphaHome }]
+    const adapter = createJiraCardWaitAdapter({ jiraWork: s.jiraWork, fleet })
+    expect(adapter.isOwnerAnotherHome('Firstmate Example Alpha', caller)).toBe(false)
+    fleet.push({ label: 'Example Alpha', home: s.mateBetaHome })
+    expect(adapter.isOwnerAnotherHome('Firstmate Example Alpha', caller)).toBe(true)
+  })
+
+  it('honors reserved matches across pause and expiry and retires pending timeouts on edit retry', async () => {
+    const s = await setupStack()
+    const alpha = await s.connect(s.alphaAuth)
+    for (const mode of ['paused', 'expired', 'timed_out']) {
+      const issue = s.jiraFixture.addIssue()
+      const args = block(s.cardId(issue.id), `op-lifecycle-${mode}`)
+      const deadline = new Date(s.getNow() + 1000).toISOString()
+      const lifetime = mode === 'paused' ? { kind: 'until_cancelled' }
+        : mode === 'expired' ? { kind: 'until_date', expires_at: deadline }
+        : { kind: 'once_with_deadline', deadline_at: deadline, notify_on_timeout: true }
+      const res = parse(await alpha.callTool({ name: 'transition_work', arguments: { ...args, listener: { condition, lifetime } } }))
+      if (mode !== 'timed_out') publish(s, `evt-${mode}`)
+      if (mode === 'paused') s.eventer.store.pauseListener(res.listener_id, res.listener.caller)
+      s.advanceMs(1500)
+      s.eventer.store.processTicks()
+      const delivery = s.eventer.store.listDeliveriesForListener(res.listener_id)[0]!
+      expect(s.eventer.store.getListener(res.listener_id)?.status).toBe(mode)
+      if (mode === 'timed_out') {
+        const edit = { kind: 'jira_edit', card_id: args.card_id, operation_id: 'op-clear-timeout', blocker: null }
+        s.jiraFixture.controls.loseEditResponse = true
+        expect(parse(await alpha.callTool({ name: 'update_work', arguments: edit })).code).toBe('unconfirmed')
+        expect(parse(await alpha.callTool({ name: 'update_work', arguments: edit })).outcome).toBe('saved')
+        expect(s.eventer.store.getDelivery(delivery.delivery_id)?.delivery.status).toBe('obsolete')
+      } else {
+        await s.eventer.dispatcher.deliverOne(delivery.delivery_id)
+        expect(s.eventer.store.getDelivery(delivery.delivery_id)?.delivery.status).toBe('accepted')
+        expect(s.eventer.store.getListener(res.listener_id)?.status).toBe(mode)
+      }
+    }
+  })
+
+  it('dispatches every recurring replay match and refuses unroutable timeout notifications', async () => {
+    let pause = true
+    const s = await setupStack({ onCardWaitStep(step) { if (pause && step === 'after_pending') throw new Error('Interrupted') } })
+    const args = block(s.cardId(s.jiraFixture.addIssue().id), 'op-replay-recurring')
+    const unbound = await s.eventer.blockCardWait({ ...args, actor: 'operator', listener: {
+      condition, action: 'resolve_wait', lifetime: { kind: 'once_with_deadline', deadline_at: '2099-01-01T00:00:00Z', notify_on_timeout: true },
+    } }, { id: 'operator', kind: 'operator', verification: 'proven' })
+    expect(unbound).toMatchObject({ code: 'wake_target_unconfigured' })
+    const alpha = await s.connect(s.alphaAuth)
+    const run = async () => parse(await alpha.callTool({ name: 'transition_work', arguments: {
+      ...args, listener: { condition, lifetime: { kind: 'until_cancelled' } },
+    } }))
+    expect(await run()).toMatchObject({ status: 'paused' })
+    pause = false
+    publish(s, 'evt-first')
+    publish(s, 'evt-second')
+    const result = await run()
+    expect(s.eventer.store.listDeliveriesForListener(result.listener_id).map(d => d.status)).toEqual(['accepted', 'accepted'])
+  })
+
+  it('rejects live listener fields in full and mate edit contracts', async () => {
+    const s = await setupStack({ mateLabels: ['mate-alpha'] })
+    for (const headers of [s.alphaAuth, s.betaAuth]) {
+      const client = await s.connect(headers)
+      const tool = (await client.listTools()).tools.find(t => t.name === 'update_work')!
+      const ajv = new Ajv2020({ strict: false })
+      addFormats(ajv)
+      const valid = ajv.compile(tool.inputSchema)
+      const edit = { kind: 'jira_edit', card_id: s.cardId('90101'), operation_id: 'op-edit-contract', note: 'Progress' }
+      expect(valid(edit)).toBe(true)
+      expect(valid({ ...edit, listener: { condition } })).toBe(false)
+    }
+  })
+
   it('Criterion 1 & 2: sets card wait + listener in one call, enforces Event wait policy, keeps subscriptions boundary closed', { timeout: 15_000 }, async () => {
     const s = await setupStack()
     const issue = s.jiraFixture.addIssue({ id: '90101', key: 'DEMO-101', owner: 'mate-alpha' })
@@ -1653,13 +1799,14 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
         })
       }
 
-      const iMateExc = s.jiraFixture.addIssue({ id: '90804', key: 'DEMO-804', owner: 'mate-alpha', status: 'To Do' })
+      const iMateExc = s.jiraFixture.addIssue({ id: '90804', key: 'DEMO-804', owner: 'mate-alpha', status: 'Waiting For' })
       const rMateExc = parse(await mateClient.callTool({
         name: 'update_work',
         arguments: {
           kind: 'jira_edit',
           card_id: s.cardId(iMateExc.id),
           operation_id: `op-mate-exc-${mode}`,
+          next_check_in: '2099-03-01',
           blocker: sampleBlocker,
           manual_exception: {
             condition: 'Manual partner signoff',

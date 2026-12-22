@@ -180,7 +180,6 @@ export function validateEventBlockerEditInput(
   input: {
     blocker?: JiraExternalBlocker | null
     next_check_in?: string
-    listener?: JiraWaitListener
     manual_exception?: JiraWaitManualException
   },
   options: { nowMs?: number; requireWaitRegistration?: boolean; blockerChanged?: boolean } = {},
@@ -188,20 +187,14 @@ export function validateEventBlockerEditInput(
   const nowMs = options.nowMs ?? Date.now()
   const requireWaitRegistration = options.requireWaitRegistration ?? false
   const blockerChanged = options.blockerChanged ?? true
-  if (input.listener && input.manual_exception) {
-    throw new JiraWorkInputError('Supply either listener or manual_exception, not both.')
-  }
-  if (input.listener) {
-    throw new JiraWorkInputError('Registering a live listener on a card wait requires transition_work Block; on update_work use manual_exception for an unobservable Event wait.')
-  }
   if (input.manual_exception && input.blocker?.type !== 'Event') {
     throw new JiraWorkInputError('manual_exception is only valid when setting an Event blocker.')
   }
   if (input.blocker && (requireWaitRegistration || input.manual_exception)) {
     rejectHandWrittenWaitMarker(input.blocker)
   }
-  if (input.manual_exception && input.next_check_in !== undefined) {
-    const checkInMs = checkInTime(input.next_check_in)
+  if (input.manual_exception) {
+    const checkInMs = input.next_check_in ? checkInTime(input.next_check_in) : NaN
     if (!Number.isFinite(checkInMs) || checkInMs <= nowMs) {
       throw new JiraWorkInputError('manual_exception requires next_check_in to be in the future.')
     }
@@ -223,7 +216,6 @@ export const jiraEditSchema = z.object({
   answers: z.array(z.object({ id: decisionId, answer: multiline }).strict()).min(1).optional(),
   repair_open_marker: decisionId.optional(),
   blocker: externalBlocker.nullable().optional(), next_check_in: jiraWaitSchema.shape.next_check_in.optional(), note: multiline.optional(),
-  listener: jiraWaitListenerSchema.optional(),
   manual_exception: jiraWaitManualExceptionSchema.optional(),
 }).strict()
 export const jiraEditDateOnlySchema = jiraEditSchema.extend({ next_check_in: jiraCheckInDateSchema.optional() }).strict()

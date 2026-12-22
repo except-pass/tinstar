@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -1076,6 +1077,9 @@ export class EventerStore {
 
     let emitDelta: EventerDelta | null = null
     const outcome = this.inTx(() => {
+      if (this.db.prepare('SELECT 1 FROM eventer_manual_wait_exceptions WHERE operation_id = ?').get(input.operation_id)) {
+        throw new EventerOperationConflictError('Operation ID was already used for a manual exception')
+      }
       const existing = this.db.prepare('SELECT * FROM eventer_listeners WHERE operation_id = ?').get(input.operation_id) as Record<string, unknown> | undefined
       if (existing) {
         if (String(existing.request_signature) !== signature) {
@@ -1225,7 +1229,7 @@ export class EventerStore {
       SELECT * FROM eventer_listeners
       WHERE json_extract(card_binding_json, '$.card_id') = ?
         AND (? IS NULL OR listener_id != ?)
-        AND status IN ('armed', 'paused', 'matched')
+        AND status IN ('armed', 'paused', 'matched', 'timed_out', 'expired')
     `).all(cardId, options.exceptListenerId ?? null, options.exceptListenerId ?? null) as Array<Record<string, unknown>>
 
     for (const row of rows) {
@@ -1235,7 +1239,7 @@ export class EventerStore {
         WHERE listener_id = ? AND status IN ('pending', 'retrying')
       `).all(listener.listener_id) as Array<Record<string, unknown>>
 
-      if (listener.status === 'matched' && (!options.cancelMatchedPending || pendingDeliveries.length === 0)) {
+      if (['matched', 'timed_out', 'expired'].includes(listener.status) && (!options.cancelMatchedPending || pendingDeliveries.length === 0)) {
         continue
       }
 
@@ -1326,6 +1330,9 @@ export class EventerStore {
     const nowIso = new Date(nowMs).toISOString()
 
     return this.inTx(() => {
+      if (this.db.prepare('SELECT 1 FROM eventer_manual_wait_exceptions WHERE operation_id = ?').get(input.operation_id)) {
+        throw new EventerOperationConflictError('Operation ID was already used for a manual exception')
+      }
       const existingListener = this.db.prepare('SELECT * FROM eventer_listeners WHERE operation_id = ?')
         .get(input.operation_id) as Record<string, unknown> | undefined
       const existingIntentRow = this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?')
@@ -1506,7 +1513,6 @@ export class EventerStore {
     operationId: string,
     waitGeneration: string,
     cardKey: string,
-    owner: string | null,
     nowMs = this.now(),
   ): { intent: CardWaitIntent; listener: EventerListener } {
     const nowIso = new Date(nowMs).toISOString()
@@ -1519,7 +1525,7 @@ export class EventerStore {
       if (!listenerRow) throw new EventerNotFoundError(`Pending listener "${intent.listener_id}" not found`)
       const watch = this.rowToStoredWatch(listenerRow)
 
-      if (intent.phase === 'armed' || intent.phase === 'failed' || intent.phase === 'cancelled') {
+      if (intent.phase !== 'listener_pending') {
         return { intent, listener: watch.listener }
       }
 
@@ -1538,9 +1544,9 @@ export class EventerStore {
 
       this.db.prepare(`
         UPDATE eventer_card_wait_intents
-        SET phase = 'card_written', wait_generation = ?, card_key = ?, expected_owner = ?, status_reason = ?, updated_at = ?
+        SET phase = 'card_written', wait_generation = ?, card_key = ?, status_reason = ?, updated_at = ?
         WHERE operation_id = ?
-      `).run(waitGeneration, cardKey, owner, reason, nowIso, operationId)
+      `).run(waitGeneration, cardKey, reason, nowIso, operationId)
 
       emitDelta = this.appendDelta([{ kind: 'listener_changed', listener: nextListener }], nowIso, nowMs)
       const updatedIntent = this.rowToCardWaitIntent(
@@ -1556,7 +1562,7 @@ export class EventerStore {
     operationId: string,
     nowMs = this.now(),
     targetResolver?: (targetId: string) => ResolvedTargetBinding | undefined,
-  ): { intent: CardWaitIntent; listener: EventerListener; delivery: EventerDelivery | null } {
+  ): { intent: CardWaitIntent; listener: EventerListener; deliveries: EventerDelivery[] } {
     const nowIso = new Date(nowMs).toISOString()
     let emitDelta: EventerDelta | null = null
     const res = this.inTx(() => {
@@ -1568,15 +1574,9 @@ export class EventerStore {
       const stored = this.rowToStoredWatch(listenerRow)
 
       if (intent.phase === 'armed') {
-        const delRow = this.db.prepare('SELECT * FROM eventer_deliveries WHERE listener_id = ? AND listener_revision = ? LIMIT 1')
-          .get(stored.listener.listener_id, stored.listener.revision) as Record<string, unknown> | undefined
-        return {
-          intent,
-          listener: stored.listener,
-          delivery: delRow ? this.rowToDelivery(delRow).delivery : null,
-        }
+        return { intent, listener: stored.listener, deliveries: [] }
       }
-      if (!intent.wait_generation) {
+      if (intent.phase !== 'card_written' || !intent.wait_generation) {
         throw new EventerStateTransitionError(`Cannot arm listener "${intent.listener_id}" without verified wait_generation`)
       }
 
@@ -1609,29 +1609,28 @@ export class EventerStore {
       const sourceHealth = this.readSourcesMap()
 
       // Criterion 4 (part A): check current state / not_before timer already true at arming.
-      let decision = evaluateWatch(watch, {
-        kind: 'registration_check',
-        currentStates,
-        sourceHealth,
-      }, nowMs)
-      watch = {
-        ...watch,
-        listener: {
-          ...watch.listener,
-          status: decision.nextStatus,
-          status_reason: decision.nextStatusReason,
-          partial_state: decision.nextPartialState,
-        },
-        progress: decision.progress,
-        due_at_ms: decision.nextDueAtMs,
-      }
-
-      let delivery: EventerDelivery | null = null
+      const deliveries: EventerDelivery[] = []
       const target = targetResolver?.(watch.listener.action.target_id) ?? intent.target
-      if (decision.reservation) {
-        delivery = this.insertDeliveryForReservation(watch.listener, decision.reservation, target, nowIso, nowMs)
-        if (delivery) changes.push({ kind: 'delivery_updated', delivery })
+      const applyDecision = (decision: ReturnType<typeof evaluateWatch>) => {
+        watch = {
+          ...watch,
+          listener: {
+            ...watch.listener,
+            status: decision.nextStatus,
+            status_reason: decision.nextStatusReason,
+            partial_state: decision.nextPartialState,
+          },
+          progress: decision.progress,
+          due_at_ms: decision.nextDueAtMs,
+        }
+        if (!decision.reservation) return
+        const delivery = this.insertDeliveryForReservation(watch.listener, decision.reservation, target, nowIso, nowMs)
+        if (delivery) {
+          deliveries.push(delivery)
+          changes.push({ kind: 'delivery_updated', delivery })
+        }
       }
+      applyDecision(evaluateWatch(watch, { kind: 'registration_check', currentStates, sourceHealth }, nowMs))
 
       // Criterion 4 (part B): replay any facts that arrived between Step 2 (pending) and Step 5 (arm).
       if (watch.listener.status === 'armed') {
@@ -1644,54 +1643,24 @@ export class EventerStore {
           if (watch.listener.status !== 'armed') break
           const entry = JSON.parse(row.entry_json) as EventerHistoryEntry
           if (entry.kind !== 'fact' || !entry.event || entry.event.kind !== 'fact') continue
-          const factDecision = evaluateWatch(watch, {
+          applyDecision(evaluateWatch(watch, {
             kind: 'fact',
             event: entry.event,
             sequence: row.sequence,
             currentStates,
             sourceHealth: sourceHealth.get(entry.event.source_id),
-          }, nowMs)
-          watch = {
-            ...watch,
-            listener: {
-              ...watch.listener,
-              status: factDecision.nextStatus,
-              status_reason: factDecision.nextStatusReason,
-              partial_state: factDecision.nextPartialState,
-            },
-            progress: factDecision.progress,
-            due_at_ms: factDecision.nextDueAtMs,
-          }
-          if (factDecision.reservation && !delivery) {
-            delivery = this.insertDeliveryForReservation(watch.listener, factDecision.reservation, target, nowIso, nowMs)
-            if (delivery) changes.push({ kind: 'delivery_updated', delivery })
-          }
+          }, nowMs))
         }
       }
 
       // Check overdue timers/deadlines if still armed and due_at_ms <= nowMs.
       if (watch.listener.status === 'armed' && watch.due_at_ms !== null && watch.due_at_ms <= nowMs) {
-        const tickDecision = evaluateWatch(watch, {
+        applyDecision(evaluateWatch(watch, {
           kind: 'tick',
           currentStates,
           sourceHealth,
           coverageGaps: this.readGaps(),
-        }, nowMs)
-        watch = {
-          ...watch,
-          listener: {
-            ...watch.listener,
-            status: tickDecision.nextStatus,
-            status_reason: tickDecision.nextStatusReason,
-            partial_state: tickDecision.nextPartialState,
-          },
-          progress: tickDecision.progress,
-          due_at_ms: tickDecision.nextDueAtMs,
-        }
-        if (tickDecision.reservation && !delivery) {
-          delivery = this.insertDeliveryForReservation(watch.listener, tickDecision.reservation, target, nowIso, nowMs)
-          if (delivery) changes.push({ kind: 'delivery_updated', delivery })
-        }
+        }, nowMs))
       }
 
       this.db.prepare(`
@@ -1721,7 +1690,7 @@ export class EventerStore {
       const updatedIntent = this.rowToCardWaitIntent(
         this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown>,
       )
-      return { intent: updatedIntent, listener: watch.listener, delivery }
+      return { intent: updatedIntent, listener: watch.listener, deliveries }
     })
     if (emitDelta) this.emitDeltas([emitDelta])
     return res
@@ -1879,10 +1848,39 @@ export class EventerStore {
     return row ? this.rowToCardWaitIntent(row) : null
   }
 
-  recordManualWaitException(record: ManualWaitExceptionRecord, nowMs = this.now()): ManualWaitExceptionRecord {
+  manualWaitConflict(input: {
+    operation_id: string
+    card_id: string
+    blocker?: CardWaitBlocker | null
+    next_check_in?: string
+    manual_exception?: { condition: string; reason: string; owner: string }
+  }, actor: string, generation?: string) {
+    const row = this.db.prepare('SELECT * FROM eventer_manual_wait_exceptions WHERE operation_id = ?')
+      .get(input.operation_id) as Record<string, unknown> | undefined
+    const exception = input.manual_exception
+    if (row ? !exception || !row.active || row.card_id !== input.card_id || row.recorded_by !== actor ||
+      row.condition_text !== exception.condition || row.reason !== exception.reason || row.owner !== exception.owner ||
+      row.next_check_in !== input.next_check_in || !isDeepStrictEqual(JSON.parse(String(row.blocker_json)), input.blocker) ||
+      (generation !== undefined && row.wait_generation !== generation)
+      : exception && (this.getCardWaitIntent(input.operation_id) ||
+        this.db.prepare('SELECT 1 FROM eventer_listeners WHERE operation_id = ?').get(input.operation_id))) {
+      return {
+        outcome: 'not-saved' as const, code: 'operation_conflict' as const,
+        operation_id: input.operation_id, card_id: input.card_id,
+        message: 'Operation ID was already used for another wait. Use a new operation_id.',
+      }
+    }
+  }
+
+  recordManualWaitException(record: ManualWaitExceptionRecord, nowMs = this.now()) {
     const nowIso = new Date(nowMs).toISOString()
     let emitDelta: EventerDelta | null = null
-    this.inTx(() => {
+    const saved = this.inTx(() => {
+      const conflict = this.manualWaitConflict({ ...record, manual_exception: record }, record.recorded_by, record.wait_generation)
+      if (conflict) return conflict
+      const existing = this.db.prepare('SELECT recorded_at FROM eventer_manual_wait_exceptions WHERE operation_id = ?')
+        .get(record.operation_id) as { recorded_at: string } | undefined
+      if (existing) return { ...record, recorded_at: existing.recorded_at }
       const retired = this.cancelCardWaitListenersInTx(
         record.card_id,
         `Replaced by explicit manual wait exception (operation_id: ${record.operation_id})`,
@@ -1894,9 +1892,6 @@ export class EventerStore {
           operation_id, card_id, card_key, wait_generation, blocker_json,
           condition_text, reason, owner, next_check_in, recorded_by, recorded_at, active
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(operation_id) DO UPDATE SET
-          wait_generation = excluded.wait_generation,
-          active = excluded.active
       `).run(
         record.operation_id,
         record.card_id,
@@ -1914,9 +1909,10 @@ export class EventerStore {
       if (retired.changes.length) {
         emitDelta = this.appendDelta(retired.changes, nowIso, nowMs)
       }
+      return record
     })
     if (emitDelta) this.emitDeltas([emitDelta])
-    return record
+    return saved
   }
 
   ingestFact(
