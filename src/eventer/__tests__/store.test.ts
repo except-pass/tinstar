@@ -714,7 +714,11 @@ describe('EventerMonitor pure store', () => {
 
     state = advance(state, [{ kind: 'card_wait_changed', card: { ...unwiredCard, status: 'Done', freshness: 'fresh' } }], T0 + 20_000)
     expect(state.cards[0]?.ended).toBe(true)
+    state = selectMonitorItem(state, { kind: 'card', cardId: unwiredCard.card_id })
+    state = advance(state, [{ kind: 'card_removed', card_id: 'another-card' }], T0 + 25_000)
+    expect(state.selection).toEqual({ kind: 'card', cardId: unwiredCard.card_id })
     state = advance(state, [{ kind: 'card_removed', card_id: unwiredCard.card_id }], T0 + 30_000)
     expect(state.cards).toEqual([])
+    expect(state.selection).toEqual({ kind: 'none' })
   })
 })

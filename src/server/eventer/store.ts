@@ -34,6 +34,7 @@ import {
   type EventerSourceHealth,
   type EventerStateObservation,
 } from '../../shared/eventer'
+import type { JiraRemoval } from '../reconciliation/jiraWork'
 import type { BoardSourceSync } from './boardCards'
 import { absenceCoverageFailure, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone } from './evaluator'
 import {
@@ -2118,26 +2119,34 @@ export class EventerStore {
     }
   }
 
-  removeJiraCards(cardId: string | null, nowMs = this.now()) {
+  removeJiraCards(removed: JiraRemoval, nowMs = this.now()) {
+    const pattern = 'cardId' in removed ? removed.cardId : `${removed.projectPrefix}*`
     const delta = this.inTx(() => {
       const rows = this.db.prepare(`
-        DELETE FROM eventer_cards WHERE source_id = 'board:jira' AND (? IS NULL OR card_id = ?)
+        DELETE FROM eventer_cards WHERE source_id = 'board:jira' AND card_id GLOB ?
         RETURNING card_id
-      `).all(cardId, cardId) as Array<{ card_id: string }>
-      if (!rows.length) return null
-      const changes: EventerChange[] = rows.map(({ card_id }) => ({ kind: 'card_removed', card_id }))
+      `).all(pattern) as Array<{ card_id: string }>
       const retained = this.db.prepare(`
         SELECT d.sequence, c.key, json_extract(c.value, '$.card.card_id') AS card_id
         FROM eventer_deltas d, json_each(d.delta_json, '$.changes') c
         WHERE json_extract(c.value, '$.kind') = 'card_wait_changed'
-          AND json_extract(c.value, '$.card.card_id') IN (SELECT value FROM json_each(?))
-      `).all(JSON.stringify(rows.map(row => row.card_id))) as Array<{ sequence: number; key: number; card_id: string }>
+          AND json_extract(c.value, '$.card.card_id') GLOB ?
+      `).all(pattern) as Array<{ sequence: number; key: number; card_id: string }>
+      const ids = new Set(rows.map(row => row.card_id))
+      if ('cardId' in removed) ids.add(removed.cardId)
       const redact = this.db.prepare(`
         UPDATE eventer_deltas SET delta_json = json_set(delta_json, ?, json_object('kind', 'card_removed', 'card_id', ?))
         WHERE sequence = ?
       `)
-      for (const row of retained) redact.run(`$.changes[${row.key}]`, row.card_id, row.sequence)
-      return this.appendDelta(changes, new Date(nowMs).toISOString(), nowMs)
+      for (const row of retained) {
+        ids.add(row.card_id)
+        redact.run(`$.changes[${row.key}]`, row.card_id, row.sequence)
+      }
+      if (!ids.size) return null
+      const changes: EventerChange[] = Array.from(ids, card_id => ({ kind: 'card_removed', card_id }))
+      const built = this.appendDelta(changes, new Date(nowMs).toISOString(), nowMs)
+      this.pruneRetention(nowMs)
+      return built
     })
     if (delta) this.emitDeltas([delta])
   }

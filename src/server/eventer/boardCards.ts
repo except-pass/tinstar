@@ -174,7 +174,7 @@ export function boardObservationToSync(
       provider,
       health,
       reason,
-      last_observed_at: src.observedAt ?? src.attemptedAt,
+      last_observed_at: health === 'unknown' ? null : src.observedAt ?? src.attemptedAt,
       last_success_at: src.observedAt,
       fresh_until: src.expiresAt,
       complete: health === 'ok',

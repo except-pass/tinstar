@@ -376,7 +376,6 @@ function buildPartialState(
 
 function isSourceHealthyFor(
   sourceHealth: ReadonlyMap<string, EventerSourceHealth>,
-  source: EventerSourceHealth | undefined,
   family: EventerFamily | undefined,
   nowMs: number,
   requireFreshThroughMs?: number,
@@ -404,7 +403,6 @@ function isSourceHealthyFor(
     }
     return null
   }
-  if (source && !isBoardSource(source)) return checkOne(source) ?? { ok: true, status: 'complete', reason: null }
   const relevant = [...sourceHealth.values()].filter(s => !isBoardSource(s) &&
     (family === undefined || s.family === family || s.source_id === 'eventer:broker'))
   if (!relevant.length) {
@@ -428,11 +426,11 @@ export function absenceCoverageFailure(
   const start = Math.min(watch.armed_at_ms, Date.parse(condition.deadline_at) - condition.window_ms)
   const gap = gaps.find(g => {
     const detected = Date.parse(g.detected_at)
-    if (detected < start || detected > nowMs) return false
+    if (isBoardSource(g) || detected < start || detected > nowMs) return false
     return g.reason === 'history_evicted' || condition.family === undefined || g.source_id === null ||
       sources.get(g.source_id)?.family === condition.family || g.source_id.startsWith(`${condition.family}:`)
   })
-  return gap?.detail ?? isSourceHealthyFor(sources, undefined, condition.family, nowMs).reason
+  return gap?.detail ?? isSourceHealthyFor(sources, condition.family, nowMs).reason
 }
 
 function recomputeCountStreak(
@@ -588,14 +586,9 @@ export function evaluateWatch(
 
   // Check if missing_expected_event saw a source health degradation or gap while armed.
   if (condition.type === 'missing_expected_event') {
-    if (input.kind === 'fact' && input.sourceHealth && (condition.family === undefined || input.sourceHealth.family === condition.family)) {
-      const check = isSourceHealthyFor(new Map([[input.sourceHealth.source_id, input.sourceHealth]]), input.sourceHealth, condition.family, nowMs)
-      if (!check.ok) {
-        progress.missing_had_gap = true
-        progress.missing_gap_reason = check.reason
-      }
-    } else if (input.kind === 'state' && input.sourceHealth && (condition.family === undefined || input.sourceHealth.family === condition.family)) {
-      const check = isSourceHealthyFor(new Map([[input.sourceHealth.source_id, input.sourceHealth]]), input.sourceHealth, condition.family, nowMs)
+    if ((input.kind === 'fact' || input.kind === 'state') && input.sourceHealth && !isBoardSource(input.sourceHealth) &&
+      (condition.family === undefined || input.sourceHealth.family === condition.family)) {
+      const check = isSourceHealthyFor(new Map([[input.sourceHealth.source_id, input.sourceHealth]]), condition.family, nowMs)
       if (!check.ok) {
         progress.missing_had_gap = true
         progress.missing_gap_reason = check.reason
@@ -676,7 +669,7 @@ export function evaluateWatch(
           const reason = `Unknown because ${catchupCheck.detail}`
           return noAction('partial_coverage', makeOutcome(listener, 'unknown', reason), nextStatus, reason)
         }
-        const healthCheck = isSourceHealthyFor(input.sourceHealth, undefined, condition.family, nowMs, deadlineMs)
+        const healthCheck = isSourceHealthyFor(input.sourceHealth, condition.family, nowMs, deadlineMs)
         const windowStartMs = deadlineMs - condition.window_ms
         const armedAfterWindowStart = watch.armed_at_ms > windowStartMs
         if (progress.missing_had_gap || armedAfterWindowStart || !healthCheck.ok) {

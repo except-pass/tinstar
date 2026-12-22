@@ -298,6 +298,8 @@ function offeredTransition(offers: TransitionOffer[] | undefined, verb: JiraTran
   return candidates?.length === 1 && nativeId(candidates[0]?.id) ? candidates[0].id : null
 }
 
+export type JiraRemoval = { projectPrefix: string } | { cardId: string }
+
 /** Native Jira work records share Tin Star's MCP and Jira transport. This
  * adapter only calls issue APIs and has no dispatch or Jira admin capability. */
 export class JiraWork extends JiraClient {
@@ -309,7 +311,7 @@ export class JiraWork extends JiraClient {
   private readonly confirmed = new Map<string, { card: WorkCard; until: number }>()
   accessRevision = 0
   issueEvictionRevision = 0
-  onObservationChanged?: (removed?: string | null) => void
+  onObservationChanged?: (removed?: JiraRemoval) => void
   private readonly issueEvictions = new Map<string, { revision: number; readmitted: boolean }>()
   private readonly scoped = new Map<string, { scope: WorkScope; observation: CachedObservation<WorkData> }>()
   private reviewHistoryCursor?: string
@@ -554,7 +556,7 @@ export class JiraWork extends JiraClient {
     this.ownerRequests.discard()
     for (const { observation } of this.scoped.values()) observation.discard()
     this.onAccessDenied?.()
-    this.onObservationChanged?.(null)
+    this.onObservationChanged?.({ projectPrefix: this.qualified('') })
   }
 
   readonly observation = this.observeProject()
@@ -701,7 +703,7 @@ export class JiraWork extends JiraClient {
     for (const { observation } of this.scoped.values()) observation.updateData(remove)
     this.ownerRequests.updateData(issues => issues.filter(issue => issue.id !== cardId))
     this.onIssueEvicted?.()
-    this.onObservationChanged?.(cardId)
+    this.onObservationChanged?.({ cardId })
   }
 
   issueEvictedSince(cardId: string, revision: number) {

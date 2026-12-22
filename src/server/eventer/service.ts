@@ -19,6 +19,7 @@ import { secretEquals } from '../reconciliation/sessions'
 import { startEventerRuntime, syncFromLocalJournal } from './broker'
 import { boardObservationToSync } from './boardCards'
 import type { Observation } from '../reconciliation/observation'
+import type { JiraRemoval } from '../reconciliation/jiraWork'
 import type { WorkData } from '../reconciliation/workReader'
 import { EventerDeliveryDispatcher, type DeliveryDispatcherOptions, type InboxBrokerHandle } from './delivery'
 import { eventsToolSchema, subscriptionsToolSchema, type EventsToolInput, type SubscriptionsToolInput } from './schemas'
@@ -221,7 +222,7 @@ export class EventerService {
     return this.store.isCardWaitClaimed(cardId, generation)
   }
 
-  syncBoardObservation(observation: Observation<WorkData>, removed?: string | null): void {
+  syncBoardObservation(observation: Observation<WorkData>, removed?: JiraRemoval): void {
     const nowMs = this.now()
     if (removed !== undefined) this.store.removeJiraCards(removed, nowMs)
     this.store.syncBoardCards(boardObservationToSync(observation, nowMs), nowMs)

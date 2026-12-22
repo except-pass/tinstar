@@ -514,7 +514,7 @@ export const eventerSourceHealthSchema = z.object({
 }).strict()
 export type EventerSourceHealth = z.infer<typeof eventerSourceHealthSchema>
 
-export const isBoardSource = (source: EventerSourceHealth) => source.source_id.startsWith('board:')
+export const isBoardSource = (source: { source_id: string | null }) => source.source_id?.startsWith('board:') === true
 export const hasIncompleteCoverage = (source: EventerSourceHealth) =>
   source.health !== 'ok' || (!isBoardSource(source) && !source.journal_accounting)
 
