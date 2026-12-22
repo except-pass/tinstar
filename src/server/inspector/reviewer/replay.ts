@@ -233,19 +233,30 @@ export async function runBlindReplay(
   const unreconstructableCases: Array<{ cardKey: string; episodeId: string; reason: string }> = []
   const missedCriticalByCategory: Record<string, number> = {}
 
-  const teachingSet = new Set<string>(options.teachingKeys)
-  for (const episode of sorted) {
-    if (episode.isTeachingCase) teachingSet.add(episode.cardKey)
+  const teachingSet = new Set(options.teachingKeys)
+  for (const prior of options.priorResults ?? []) {
+    if (prior.outcomeCategory === 'excluded_teaching') teachingSet.add(prior.cardKey)
+  }
+  const related = new Map<string, Set<string>>()
+  for (const ep of sorted) {
+    if (ep.isTeachingCase) teachingSet.add(ep.cardKey)
+    const references = extractRelatedKeys(ep.cardKey, [
+      ep.cardTitle, ep.groundTruth?.reason, ep.asOfInput.description, ep.asOfInput.contractText, ...ep.asOfInput.labels,
+      ep.asOfInput.submissionReason, ep.asOfInput.submissionEvidence, ...ep.asOfInput.linkedUrls,
+      ...ep.asOfInput.priorComments.map(comment => comment.body),
+      ...ep.asOfInput.verificationPlan.map(criterion => JSON.stringify(criterion, (key, value) => key === 'criterion_id' ? undefined : value)),
+      ...ep.postDecisionComments.map(comment => comment.body),
+    ])
+    for (const key of [...ep.relatedKeys, ...references]) {
+      if (!related.has(ep.cardKey)) related.set(ep.cardKey, new Set())
+      if (!related.has(key)) related.set(key, new Set())
+      related.get(ep.cardKey)!.add(key)
+      related.get(key)!.add(ep.cardKey)
+    }
   }
   const excludedKeys = new Set(teachingSet)
-  for (const prior of options.priorResults ?? []) {
-    if (prior.outcomeCategory === 'excluded_teaching') excludedKeys.add(prior.cardKey)
-  }
-  for (const episode of sorted) {
-    if (teachingSet.has(episode.cardKey)) {
-      for (const key of episode.relatedKeys) excludedKeys.add(key)
-    }
-    if (episode.relatedKeys.some(key => teachingSet.has(key))) excludedKeys.add(episode.cardKey)
+  for (const key of teachingSet) {
+    for (const neighbor of related.get(key) ?? []) excludedKeys.add(neighbor)
   }
   const examples = sorted.filter(ep => !excludedKeys.has(ep.cardKey) && ep.reconstructable && !ep.excluded && ep.groundTruth)
   const priorByEpisodeId = new Map((options.priorResults ?? []).map(r => [r.episodeId, r]))
@@ -332,18 +343,17 @@ export async function runBlindReplay(
     }
 
     const packet = buildPacketFromEpisode(episode)
-    const relatedSet = new Set([episode.cardKey, ...episode.relatedKeys])
-    for (const ex of sorted) {
-      if (ex.relatedKeys.includes(episode.cardKey)) relatedSet.add(ex.cardKey)
-    }
+    const relatedSet = new Set([episode.cardKey, ...(related.get(episode.cardKey) ?? [])])
     const lessons = retrievePlaybookLessons(options.playbook, {
       productScope: episode.productScope,
       text: `${episode.cardTitle} ${episode.asOfInput.description}`,
       asOf: episode.asOfInput.asOfTime,
-    }).filter(lesson => !extractRelatedKeys('', lesson.sourceLinks).some(key => excludedKeys.has(key) || relatedSet.has(key)))
+    }).filter(lesson => !extractRelatedKeys('', [
+      ...lesson.sourceLinks, lesson.ownerConfirmationRef, lesson.summary, lesson.guidance,
+    ]).some(key => excludedKeys.has(key) || relatedSet.has(key)))
     const blindExamples = examples
       .filter(ex => decisionTime(ex) < decisionTime(episode) && ex.productScope === episode.productScope
-        && !relatedSet.has(ex.cardKey) && !ex.relatedKeys.some(key => relatedSet.has(key)))
+        && !relatedSet.has(ex.cardKey) && ![...(related.get(ex.cardKey) ?? [])].some(key => relatedSet.has(key)))
       .slice(-3)
       .map(ex => ({
         card_key: ex.cardKey,

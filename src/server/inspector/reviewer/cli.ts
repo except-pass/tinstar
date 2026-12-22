@@ -194,13 +194,7 @@ export async function runInspectorCli(
   const runnerOptions: ReviewerRunnerOptions = {
     model: values.model,
     timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_REVIEWER_TIMEOUT_MS,
-    independentCheck: async args => {
-      const record = preloadedByKey.get(args.packet.card_key)
-      return createReadOnlyEvidenceOpener({
-        recentComments: record?.comments ?? [],
-        jiraReader,
-      })(args)
-    },
+    independentCheck: createReadOnlyEvidenceOpener({ jiraReader }),
   }
 
   if (values.mode === 'replay') {
@@ -306,11 +300,11 @@ export async function runInspectorCli(
       }
 
       const packet = packetMap.get(key) ?? buildPacketFromEpisode(openEp)
-      const submittedAt = openEp.asOfInput.submittedAt
+      const { submittedAt, priorComments } = openEp.asOfInput
       const existing = priorVerdictByKey.get(key)
       if (existing && !packet.owner_choice && !packet.evidence_requests.some(request => request.state !== 'answered')) {
         resumedVerdicts.push(applyConflictingComments(
-          existing, record.comments ?? [], latestAvailableProofTime(packet, submittedAt), record.card.flagged,
+          existing, priorComments, latestAvailableProofTime(packet, submittedAt), record.card.flagged,
         ))
         continue
       }
@@ -325,7 +319,7 @@ export async function runInspectorCli(
         packet,
         submittedAt,
         flagged: record.card.flagged,
-        recentComments: record.comments ?? [],
+        recentComments: priorComments,
         playbookLessons: lessons,
         sourceAvailability: {
           browserAllowedToday: false,

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
+import { reconstructReviewEpisodes } from './history'
 import type { IndependentCheckHandler } from './runner'
 import type { RawWorkCardRecord, RawWorkComment, UnavailableSourceNotice } from './types'
 
@@ -111,7 +112,7 @@ function collectLinkedCardKeys(
   request?: string,
 ): { keys: string[]; citedCommentIds: Set<string> } {
   const keys: string[] = []
-  const seen = new Set<string>([packet.card_key])
+  const seen = new Set<string>(request ? [] : [packet.card_key])
   const citedCommentIds = new Set<string>()
 
   const scan = (text: string) => {
@@ -129,6 +130,7 @@ function collectLinkedCardKeys(
 
   if (request) {
     scan(request.replace(PR_URL_RE, ''))
+    if (!keys.length && citedCommentIds.size) keys.push(packet.card_key)
     return { keys, citedCommentIds }
   }
   for (const item of packet.evidence) {
@@ -166,15 +168,30 @@ export interface EvidenceOpenerDeps {
 export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): IndependentCheckHandler {
   const pullReader = deps.pullReader ?? defaultPullReader
   const jiraReader = deps.jiraReader
-  const recentComments = deps.recentComments ?? []
 
-  return async ({ packet, openEvidenceRequest }) => {
+  return async ({ packet, openEvidenceRequest, missingCriterionIds, recentComments = deps.recentComments }) => {
+    const comments = recentComments ?? []
+    const request = openEvidenceRequest?.text
+    const prs = collectOrderedPullUrls(packet, comments, request)
+    const { keys, citedCommentIds } = collectLinkedCardKeys(packet, comments, request)
+    if (request && !prs.length && !keys.length) {
+      if (/\b(?:PRs?|pull requests?|diffs?|linked evidence)\b/i.test(request)) {
+        prs.push(...collectOrderedPullUrls(packet, comments))
+      }
+      if (/\b(?:cards?|tickets?|issues?|linked evidence)\b/i.test(request)) {
+        keys.push(...collectLinkedCardKeys(packet, comments).keys)
+      }
+    }
+    const noTarget = openEvidenceRequest && !prs.length && !keys.length
+    if (noTarget && missingCriterionIds.length) {
+      prs.push(...collectOrderedPullUrls(packet, comments))
+      keys.push(...collectLinkedCardKeys(packet, comments).keys)
+    }
     const newEvidence: EvidenceItem[] = []
     const unavailableSources: UnavailableSourceNotice[] = []
     const allCriteria = packet.plan.map(c => c.criterion_id)
 
     // 1. Open up to MAX_PRS_PER_CARD pull requests
-    const prs = collectOrderedPullUrls(packet, recentComments, openEvidenceRequest?.text)
     for (const pr of prs.slice(0, MAX_PRS_PER_CARD)) {
       try {
         const readback = await pullReader(pr.repo, pr.number)
@@ -225,72 +242,73 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     }
 
     // 2. Open up to MAX_LINKED_CARDS Jira cards and cited comments
-    const { keys, citedCommentIds } = collectLinkedCardKeys(packet, recentComments, openEvidenceRequest?.text)
-    if (jiraReader) {
-      for (const linkedKey of keys.slice(0, MAX_LINKED_CARDS)) {
-        try {
-          const record = await jiraReader(linkedKey)
-          if (!record || record.outcome === 'unavailable') {
-            unavailableSources.push({
-              source: `card:${linkedKey}`,
-              reason: record?.message ?? 'Linked card unavailable via read-only get_work',
-              blocked_action: 'read-only linked card inspection',
-            })
-            continue
-          }
-          const cardComments = record.comments ?? []
-          const cited = cardComments.filter(c => citedCommentIds.has(c.id))
-          const recent = openEvidenceRequest && citedCommentIds.size ? [] : cardComments.slice(0, MAX_COMMENTS_PER_LINKED_CARD)
-          const selected = [...new Map([...cited, ...recent].map(c => [c.id, c])).values()]
-            .slice(0, MAX_COMMENTS_PER_LINKED_CARD)
-
-          const cardUrl = record.card.url || null
-          const media: EvidenceItem['media'] = [
-            {
-              kind: 'jira_card_summary',
-              url: cardUrl,
-              caption: clip(
-                `${linkedKey} (${record.card.status ?? 'unknown'}): ${record.card.name ?? ''} | owner=${record.card.owner ?? 'none'} | description=${record.card.description ?? ''}`,
-                MAX_BODY_CHARS,
-              ),
-            },
-            ...selected.map(c => ({
-              kind: citedCommentIds.has(c.id) ? 'jira_cited_comment' : 'jira_comment',
-              url: cardUrl,
-              caption: `[${c.id}] ${c.created_at}: ${clip(c.body ?? '', MAX_COMMENT_CHARS)}`,
-            })),
-          ]
-
-          newEvidence.push(evidenceItemSchema.parse({
-            evidence_id: `opened-card-${linkedKey}`,
-            criterion_ids: allCriteria,
-            source: {
-              kind: 'jira_card_readback',
-              id: linkedKey,
-              url: cardUrl,
-            },
-            captured_at: new Date().toISOString(),
-            environment: 'jira-read-only',
-            role: 'inspector-get-work',
-            build_revision: packet.build.revision,
-            reported_by: 'inspector:get_work',
-            access: { status: 'available', reason: null },
-            media: media.map(item => ({ ...item, caption: clip(item.caption, MAX_CAPTION_CHARS) })),
-            opened_scope: 'jira_card_readback',
-            opened_comment_ids: selected.map(c => c.id),
-          }))
-        } catch (error) {
+    for (const linkedKey of keys.slice(0, MAX_LINKED_CARDS)) {
+      try {
+        const local = linkedKey === packet.card_key && recentComments !== undefined
+        const record: RawWorkCardRecord | null = local && comments.length && (citedCommentIds.size || !jiraReader)
+          ? { card: { id: linkedKey, key: linkedKey, name: packet.card_title }, comments }
+          : await jiraReader?.(linkedKey) ?? null
+        if (!record || record.outcome === 'unavailable') {
           unavailableSources.push({
             source: `card:${linkedKey}`,
-            reason: clip(error instanceof Error ? error.message : String(error), 1000),
+            reason: record?.message ?? 'Linked card unavailable via read-only get_work',
             blocked_action: 'read-only linked card inspection',
           })
+          continue
         }
+        const cardComments = local ? comments : reconstructReviewEpisodes(record, { includeOpenEpisode: true })
+          .at(-1)?.asOfInput.priorComments ?? []
+        const cited = cardComments.filter(c => citedCommentIds.has(c.id))
+        const recent = openEvidenceRequest && cited.length ? [] : cardComments.slice(-MAX_COMMENTS_PER_LINKED_CARD)
+        const selected = [...new Map([...cited, ...recent].map(c => [c.id, c])).values()]
+          .slice(0, MAX_COMMENTS_PER_LINKED_CARD)
+
+        const cardUrl = record.card.url || null
+        const media: EvidenceItem['media'] = [
+          {
+            kind: 'jira_card_summary',
+            url: cardUrl,
+            caption: clip(
+              `${linkedKey} (${record.card.status ?? 'unknown'}): ${record.card.name ?? ''} | owner=${record.card.owner ?? 'none'} | description=${record.card.description ?? ''}`,
+              MAX_BODY_CHARS,
+            ),
+          },
+          ...selected.map(c => ({
+            kind: citedCommentIds.has(c.id) ? 'jira_cited_comment' : 'jira_comment',
+            url: cardUrl,
+            caption: `[${c.id}] ${c.created_at}: ${clip(c.body ?? '', MAX_COMMENT_CHARS)}`,
+          })),
+        ]
+
+        newEvidence.push(evidenceItemSchema.parse({
+          evidence_id: `opened-card-${linkedKey}`,
+          criterion_ids: allCriteria,
+          source: {
+            kind: 'jira_card_readback',
+            id: linkedKey,
+            url: cardUrl,
+          },
+          captured_at: new Date().toISOString(),
+          environment: 'jira-read-only',
+          role: 'inspector-get-work',
+          build_revision: packet.build.revision,
+          reported_by: 'inspector:get_work',
+          access: { status: 'available', reason: null },
+          media: media.map(item => ({ ...item, caption: clip(item.caption, MAX_CAPTION_CHARS) })),
+          opened_scope: 'jira_card_readback',
+          opened_comment_ids: selected.map(c => c.id),
+        }))
+      } catch (error) {
+        unavailableSources.push({
+          source: `card:${linkedKey}`,
+          reason: clip(error instanceof Error ? error.message : String(error), 1000),
+          blocked_action: 'read-only linked card inspection',
+        })
       }
     }
 
     if (openEvidenceRequest) {
-      const answered = newEvidence.length > 0 && newEvidence.length === prs.length + keys.length
+      const answered = !noTarget && newEvidence.length > 0 && newEvidence.length === prs.length + keys.length
         && newEvidence.every(item => item.opened_scope !== 'pr_metadata_only')
         && [...citedCommentIds].every(id => newEvidence.some(item =>
           Array.isArray(item.opened_comment_ids) && item.opened_comment_ids.includes(id)))
@@ -300,8 +318,10 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         resolvedEvidenceRequest: {
           request_id: openEvidenceRequest.request_id,
           state: answered ? 'answered' : 'blocked',
-          evidence_ids: newEvidence.map(item => item.evidence_id),
-          blocker: answered ? null : unavailableSources[0]?.reason ?? 'Could not open all requested PR proof or linked card comments',
+          evidence_ids: noTarget ? [] : newEvidence.map(item => item.evidence_id),
+          blocker: answered ? null : noTarget
+            ? 'No openable PR, card or comment identified for this request'
+            : unavailableSources[0]?.reason ?? 'Could not open all requested PR proof or linked card comments',
         },
       }
     }

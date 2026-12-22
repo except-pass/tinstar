@@ -224,8 +224,8 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
 export const modelVerdictDraftSchema = z.object({
   falsifying_tests: z.array(z.object({
     criterion_id: z.string().min(1),
-    hypothesis: z.string().min(1),
-    check_attempted: z.string().min(1),
+    hypothesis: z.string(),
+    check_attempted: z.string(),
     result: z.enum([
       'confirmed_true', 'falsified', 'missing_proof', 'inaccessible',
       'browser_unavailable', 'blocked', 'stale', 'waived', 'owner_reserved',
@@ -249,8 +249,8 @@ export const modelVerdictDraftSchema = z.object({
   doubt: z.boolean(),
   open_question: z.string().nullable(),
   needs_release: z.boolean(),
-  short_reason: z.string().min(1),
-  exact_consequence: z.string().min(1),
+  short_reason: z.string(),
+  exact_consequence: z.string(),
   key_question: z.string().nullable(),
   proposed_next_action: z.string().nullable(),
   playbook_refs_used: z.array(z.string()),
@@ -279,6 +279,7 @@ export type HeadlessModelInvoker = (args: {
 
 export type IndependentCheckHandler = (args: {
   packet: ReviewPacket
+  recentComments?: ReviewerPacketContext['recentComments']
   missingCriterionIds: string[]
   openEvidenceRequest: EvidenceRequest | null
   sourceAvailability: NonNullable<ReviewerPacketContext['sourceAvailability']>
@@ -458,6 +459,7 @@ export async function reviewSinglePacket(
   if ((initialUnproven.length > 0 || openEvidenceRequest) && options.independentCheck) {
     const attempt = await options.independentCheck({
       packet,
+      recentComments: context.recentComments,
       missingCriterionIds: initialUnproven,
       openEvidenceRequest,
       sourceAvailability,
@@ -519,7 +521,7 @@ export async function reviewSinglePacket(
   const invoker = options.invokeModel ?? spawnCodexHeadlessReviewer
   const prompt = buildReviewerPrompt({ ...context, packet, sourceAvailability })
   const schema = zodToJsonSchema(modelVerdictDraftSchema, { $refStrategy: 'none' }) as Record<string, unknown>
-  const draft = await invoker({
+  const raw = await invoker({
     model,
     prompt,
     schema,
@@ -527,6 +529,33 @@ export async function reviewSinglePacket(
     timeoutMs: options.timeoutMs ?? DEFAULT_REVIEWER_TIMEOUT_MS,
   })
 
+  const optionalText = (value: string | null, limit = 1000) => value?.trim().slice(0, limit) || null
+  const cleanList = (values: string[], limit: number) =>
+    values.map(value => value.trim().slice(0, limit)).filter(Boolean)
+  const draft = {
+    ...raw,
+    short_reason: optionalText(raw.short_reason),
+    exact_consequence: optionalText(raw.exact_consequence),
+    open_question: optionalText(raw.open_question),
+    key_question: optionalText(raw.key_question),
+    proposed_next_action: optionalText(raw.proposed_next_action),
+    omitted_criteria_caught: cleanList(raw.omitted_criteria_caught, 500),
+    playbook_refs_used: cleanList(raw.playbook_refs_used, 128),
+    findings: raw.findings.map(f => ({
+      ...f,
+      note: optionalText(f.note, 2000),
+      opened_proof: optionalText(f.opened_proof, 2000),
+      waiver_source: optionalText(f.waiver_source, 12000),
+      evidence_ids: f.evidence_ids.map(id => id.trim()).filter(id => id && id.length <= 128),
+    })),
+    falsifying_tests: raw.falsifying_tests.map(check => ({
+      ...check,
+      note: optionalText(check.note, 2000),
+      hypothesis: optionalText(check.hypothesis, 2000),
+      check_attempted: optionalText(check.check_attempted, 2000),
+    })),
+  }
+  const modelReason = draft.short_reason ?? 'Model supplied no review reason'
   const planIds = new Set(packet.plan.map(c => c.criterion_id))
   const draftFindingByCriterion = new Map(draft.findings.map(f => [f.criterion_id, f]))
   const packetFindingByCriterion = new Map(packet.findings.map(f => [f.criterion_id, f]))
@@ -540,11 +569,9 @@ export async function reviewSinglePacket(
   for (const criterion of packet.plan) {
     const existingFinding = packetFindingByCriterion.get(criterion.criterion_id)
     const modelFinding = draftFindingByCriterion.get(criterion.criterion_id)
-    const candidateEvidenceIds = modelFinding?.evidence_ids.length
-      ? modelFinding.evidence_ids
-      : existingFinding?.evidence_ids ?? []
-
-    const rawState = modelFinding?.state ?? existingFinding?.state ?? 'unknown'
+    const draftCheck = draft.falsifying_tests.find(t => t.criterion_id === criterion.criterion_id)
+    const candidateEvidenceIds = modelFinding?.evidence_ids ?? []
+    const rawState = modelFinding?.state ?? 'unknown'
     const openedIds = openedInspectorEvidenceIds(
       packet,
       criterion.criterion_id,
@@ -554,11 +581,11 @@ export async function reviewSinglePacket(
     const openedBacked = openedIds.length > 0
     const rawNote = [modelFinding?.note, modelFinding?.opened_proof ? `proof: ${modelFinding.opened_proof}` : '']
       .filter(Boolean)
-      .join(' | ') || existingFinding?.note || ''
+      .join(' | ')
 
     let state: ReviewFinding['state']
     let basis: ReviewFinding['basis']
-    let note = rawNote
+    let note = rawNote || existingFinding?.note || ''
     let waiverRecord = existingFinding?.waiver
 
     if (criterion.owner_reserved !== null) {
@@ -609,7 +636,13 @@ export async function reviewSinglePacket(
       state = rawState
       basis = 'reported'
     } else if (rawState === 'pass') {
-      if (openedBacked && !promptInjectionDetected) {
+      if (!draftCheck?.hypothesis || !draftCheck.check_attempted || draftCheck.result !== 'confirmed_true'
+        || modelFinding?.basis !== 'independent' || modelFinding.worker_disclosed_gap
+        || (!modelFinding.note && !modelFinding.opened_proof) || DOUBT_PHRASE_RE.test(rawNote) || UNDECIDED_NOTE_RE.test(rawNote)) {
+        state = 'unknown'
+        basis = 'reported'
+        note = 'Missing or inconclusive independent check'
+      } else if (openedBacked && !promptInjectionDetected) {
         state = 'pass'
         basis = 'independent'
       } else {
@@ -625,6 +658,7 @@ export async function reviewSinglePacket(
       basis = 'reported'
     }
 
+    note = note.trim().slice(0, 2000)
     const existingSubmitter = (existingFinding as (ReviewFinding & { reported_by?: string | null }) | undefined)?.reported_by
       ?? (existingFinding?.basis === 'reported' ? existingFinding.verifier : null)
       ?? null
@@ -642,11 +676,10 @@ export async function reviewSinglePacket(
       ...(state === 'waived' && waiverRecord ? { waiver: waiverRecord } : {}),
     })
 
-    const draftCheck = draft.falsifying_tests.find(t => t.criterion_id === criterion.criterion_id)
     falsifyingTests.push({
       criterion_id: criterion.criterion_id,
-      hypothesis: draftCheck?.hypothesis ?? `Criterion fails if: ${criterion.outcome.fails_if}`,
-      check_attempted: draftCheck?.check_attempted ?? `Checked ${criterion.method} evidence against build ${packet.build.revision}`,
+      hypothesis: draftCheck?.hypothesis ?? `Criterion fails if: ${criterion.outcome.fails_if}`.slice(0, 2000),
+      check_attempted: draftCheck?.check_attempted ?? 'No check reported',
       result: state === 'pass' && basis === 'independent'
         ? 'confirmed_true'
         : state === 'fail'
@@ -699,7 +732,8 @@ export async function reviewSinglePacket(
     || draft.doubt
     || draft.open_question !== null
     || draft.key_question !== null
-    || DOUBT_PHRASE_RE.test(draft.short_reason)
+    || !draft.short_reason
+    || DOUBT_PHRASE_RE.test(raw.short_reason) || UNDECIDED_NOTE_RE.test(raw.short_reason)
 
   const needsRelease = draft.needs_release
     || packet.plan.some(c => c.release_checks.length > 0)
@@ -753,17 +787,13 @@ export async function reviewSinglePacket(
   for (const omitted of omittedCriteriaCaught) {
     blockers.push(`Omitted criterion detected: ${omitted}`)
   }
-  if (hasModelDoubt && !blockers.some(b => b.includes(draft.short_reason))) {
-    blockers.push(`Model review hold/doubt: ${draft.short_reason}`)
+  if (hasModelDoubt && !blockers.some(b => b.includes(modelReason))) {
+    blockers.push(`Model review hold/doubt: ${modelReason}`)
   }
 
-  const shortReason = hasConflict
+  const shortReason = (hasConflict
     ? `Cancelled positive recommendation: ${conflictingComments[0]!.summary}`
-    : canAccept
-      ? draft.short_reason
-      : draft.proposed_action !== 'accept'
-        ? draft.short_reason
-        : blockers[0] ?? draft.short_reason
+    : draft.proposed_action === 'accept' ? blockers[0] ?? modelReason : modelReason).slice(0, 1000)
 
   const exactConsequence = canAccept
     ? `Dry-run recommendation only: owner may ${proposedVerb} to move ${packet.card_key} to ${proposedNextStatus}. Inspector made zero writes.`
@@ -775,7 +805,7 @@ export async function reviewSinglePacket(
       hasConflict
         ? `Does the later hold/conflict (${conflictingComments[0]!.comment_id}) block shipping ${packet.card_key} despite earlier proof?`
         : packet.recommendation.remaining_question ?? `How should ${packet.card_key} proceed on ${unmetIds.join(', ') || 'open items'}?`
-    )
+    ).slice(0, 1000)
 
   return inspectorVerdictSchema.parse({
     schema: INSPECTOR_VERDICT_SCHEMA,

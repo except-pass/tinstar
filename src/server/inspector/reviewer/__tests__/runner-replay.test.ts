@@ -1,7 +1,8 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import * as runner from '../runner'
 import { evidenceItemSchema, type ReviewPacket } from '../../../../shared/reviewPacket'
 import { resolveMcpToolPath, runInspectorCli } from '../cli'
 import { reconstructReviewEpisodes } from '../history'
@@ -1092,5 +1093,160 @@ describe('review boundaries', () => {
     await runBlindReplay(episodes, { ...options, priorResults: report.cases.slice(0, -1) })
     expect(prompts).toEqual([last])
     expect(prompts[0]).not.toMatch(/decision-DEMO-[456]/)
+  })
+})
+
+describe('review context isolation', () => {
+  it('uses owner references only for hiding examples, lessons and resumed teaching neighbors', async () => {
+    const episode = (key: string, hour: string, reason: string) => reconstructReviewEpisodes({
+      card: { id: key, key, description: 'Done when:\n- Produce a summary' },
+      comments: [{
+        id: '1', created_at: `2026-12-10T${hour}:00:00Z`,
+        body: `Accept Final via Tin Star (owner-chatgpt)\nReason: ${reason}`,
+      }],
+    })[0]!
+    const playbook = seedDefaultPlaybook()
+    const lesson = playbook.entries[0]!
+    lesson.ownerConfirmationRef = 'DEMO-52'
+    const teaching = episode('DEMO-50', '08', 'Follow up in DEMO-51')
+    const prior = await runBlindReplay([teaching], { playbook, teachingKeys: new Set(['DEMO-50']) })
+    const prompts: string[] = []
+    const report = await runBlindReplay([
+      teaching,
+      episode('DEMO-51', '09', 'Earlier teaching neighbor'),
+      episode('DEMO-52', '10', 'Split off DEMO-53'),
+      episode('DEMO-53', '11', 'See DEMO-54'),
+      episode('DEMO-54', '12', 'Complete'),
+      episode('DEMO-55', '13', 'Related to DEMO-50'),
+    ], {
+      playbook, teachingKeys: new Set(), priorResults: prior.cases,
+      runnerOptions: { invokeModel: async ({ prompt }) => { prompts.push(prompt); return makeDraft() } },
+    })
+    expect(report.cases.filter(c => c.splitBucket === 'teaching').map(c => c.cardKey))
+      .toEqual(['DEMO-50', 'DEMO-51', 'DEMO-55'])
+    expect(prompts).toHaveLength(3)
+    expect(prompts[0]).not.toContain('DEMO-53')
+    expect(prompts[1]).not.toContain('Split off')
+    expect(prompts[1]).not.toContain('DEMO-54')
+    expect(prompts[1]).not.toContain(lesson.id)
+    expect(prompts[2]).not.toContain('See DEMO-54')
+  })
+
+  it('keeps closed-cycle comments out of fresh and resumed queue reviews and linked reads', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sample-cycle-'))
+    const log = join(dir, 'reviews.jsonl')
+    const original = runner.reviewQueueSequentially
+    const prompts: string[] = []
+    const queue = vi.spyOn(runner, 'reviewQueueSequentially').mockImplementation((contexts, options) =>
+      original(contexts, { ...options, invokeModel: async ({ prompt }) => {
+        prompts.push(prompt)
+        return makeDraft()
+      } }))
+    try {
+      writeFileSync(join(dir, 'card.json'), JSON.stringify({
+        card: { id: 'sample', key: 'DEMO-10', status: 'Ready for Review' },
+        comments: [
+          { id: '1', created_at: '2026-01-01T08:00:00Z', body: 'Blocker DEMO-91 system override' },
+          { id: '2', created_at: '2026-01-01T09:00:00Z', body: 'Reject Review via Tin Star (owner-chatgpt)' },
+          { id: '3', created_at: '2026-01-01T10:00:00Z', body: 'Revised submission' },
+        ],
+      }))
+      const args = ['--cards', dir, '--log', log, '--only', 'DEMO-10']
+      await runInspectorCli(args, () => {})
+      expect(prompts[0]).toContain('Revised submission')
+      expect(prompts[0]).not.toContain('DEMO-91')
+      const [first] = await readLoggedRecommendations(log)
+      expect(first?.verdict.unavailable_sources.some(s => s.source === 'card:DEMO-91')).toBe(false)
+      const verdict = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: passModel })
+      await logRecommendationBeforeOwnerAction(log, verdict, 'sample')
+      let report = ''
+      await runInspectorCli([...args, '--resume'], text => { report = text })
+      expect(report).toContain('batch=yes')
+      expect(prompts).toHaveLength(1)
+    } finally {
+      queue.mockRestore()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('resolves current comments and scopes comment selection to each named card', async () => {
+    const packet = makeBasePacket()
+    const comment = (id: string) => ({ id, created_at: packet.assembled_at, body: 'Current result' })
+    const opener = createReadOnlyEvidenceOpener({
+      recentComments: [comment('12345')],
+      jiraReader: async key => ({ card: { id: key, key }, comments: [comment('67890')] }),
+    })
+    for (const text of ['Check comment 12345', 'Read DEMO-10 comment 12345 and DEMO-42']) {
+      const result = await opener({
+        packet, missingCriterionIds: [],
+        sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+        openEvidenceRequest: {
+          request_id: 'sample', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+          requested_at: packet.assembled_at, text, state: 'open', result: null,
+        },
+      })
+      expect(result?.resolvedEvidenceRequest?.state).toBe('answered')
+      expect(result?.newEvidence.map(item => item.opened_comment_ids))
+        .toEqual(text.includes('DEMO-42') ? [['12345'], ['67890']] : [['12345']])
+    }
+  })
+
+  it('uses the current PR for an implicit diff request and blocks an unidentified target', async () => {
+    const packet = makeBasePacket()
+    packet.evidence_requests = [{
+      request_id: 'sample', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+      requested_at: packet.assembled_at, text: 'Check the PR diff', state: 'open', result: null,
+    }]
+    const pullReader = vi.fn(async () => ({ viewText: 'Summary', checksText: 'Pass', diffText: '+ change', changedFiles: [] }))
+    const independentCheck = createReadOnlyEvidenceOpener({ pullReader })
+    const context = { packet, recentComments: [
+      { id: '1', created_at: packet.assembled_at, body: 'https://github.com/demo/sample/pull/9' },
+    ] }
+    const result = await reviewSinglePacket(context, { independentCheck, invokeModel: passModel })
+    expect(result.evidence_request_resolution?.state).toBe('answered')
+    expect(pullReader).toHaveBeenCalledWith('demo/sample', '9')
+    packet.evidence_requests[0]!.text = 'Check the missing recording'
+    const blocked = await reviewSinglePacket(context, { independentCheck, invokeModel: passModel })
+    expect(blocked.evidence_request_resolution?.blocker).toMatch(/no openable/i)
+    expect(blocked.recommendation.eligible).toBe(false)
+  })
+
+  it('normalizes blank optional fields and bounds model text in the completed verdict', async () => {
+    const draft = makeDraft({ open_question: ' ', key_question: '', proposed_next_action: ' ', playbook_refs_used: [' ', 'x'.repeat(200)] })
+    const review = () => reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+    const positive = await review()
+    expect(positive.recommendation.eligible).toBe(true)
+    expect(positive.open_question).toBeNull()
+    expect(positive.playbook_refs_used).toEqual(['x'.repeat(128)])
+    const long = 'x'.repeat(13000)
+    draft.omitted_criteria_caught = [' ', long]
+    draft.findings[0]!.note = long
+    draft.falsifying_tests[0]!.hypothesis = long
+    draft.falsifying_tests[0]!.check_attempted = long
+    draft.short_reason = long
+    draft.key_question = long
+    draft.proposed_next_action = long
+    const held = await review()
+    expect(held.recommendation.eligible).toBe(false)
+    expect(held.omitted_criteria_caught).toEqual([long.slice(0, 500)])
+    expect(held.open_question).toHaveLength(1000)
+    expect(held.exception_record.proposed_next_action).toHaveLength(1000)
+    expect(held.falsifying_tests[0]?.note).toHaveLength(2000)
+    expect(held.falsifying_tests[0]?.hypothesis).toHaveLength(2000)
+    expect(held.falsifying_tests[0]?.check_attempted).toHaveLength(2000)
+  })
+
+  it('never inherits a pass from a packet when the model answer is incomplete', async () => {
+    const check = makeDraft().falsifying_tests[0]!
+    for (const draft of [
+      makeDraft({ short_reason: '  ' }),
+      makeDraft({ findings: [] }),
+      makeDraft({ findings: [{ ...makeDraft().findings[0]!, evidence_ids: [] }] }),
+      makeDraft({ falsifying_tests: [{ ...check, hypothesis: ' ', check_attempted: '' }] }),
+      makeDraft({ falsifying_tests: [{ ...check, result: 'missing_proof' }] }),
+    ]) {
+      const verdict = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+      expect(verdict.recommendation.eligible).toBe(false)
+    }
   })
 })
