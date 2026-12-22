@@ -80,15 +80,15 @@ Refresh the client's tool catalog for `check_write_access`, which replaces
 The shared installation token grants access to the standard MCP catalog. A
 request with a missing or unlisted `X-Tinstar-Caller` label receives that catalog,
 which also exposes read-only `check_write_access` whenever Jira work is
-configured (echoing the supplied `X-Tinstar-Caller` label, or `Tin Star MCP`
-when omitted). The watchdog checks only shared access. Each mate must call
+configured (reporting the effective caller after [grant verification](#pr-and-release-reads-slice-b),
+or `Tin Star MCP` when unlabelled). The watchdog checks only shared access. Each mate must call
 `check_write_access` through its own MCP client to verify that client's access.
 Share the token only with clients trusted to use the standard catalog.
 
 A configured mate label selects the mate policy so clients can attribute work
-and avoid accidental edits outside that policy. `X-Tinstar-Caller` carries a
-self-reported label that any holder of the shared token can choose. Tin Star
-uses the label for attribution and Owner matching.
+and avoid accidental edits outside that policy. Tin Star uses the effective
+caller label for attribution and Owner matching. See [caller verification](#pr-and-release-reads-slice-b)
+for the `owner-chatgpt` exception.
 
 The mate policy exposes four Tin Star work tools:
 
@@ -236,7 +236,7 @@ Identity inventory from the implementation:
 | Incoming `Mcp-Session-Id` | Observable at facade ingress if sent; both facade and backend use `sessionIdGenerator: undefined`, creating fresh MCP server/transport instances per request. No server session ID is issued or promised, and the facade does not forward this header. |
 | Facade `Authorization` | Separate configured private-tunnel caller credential injected by tunnel-client. It identifies the configured caller boundary, not an individual ChatGPT conversation or OAuth subject. |
 | Backend `Authorization` | Per-install credential supplied by facade. Direct private clients share that install authority; it is not conversation identity. |
-| `X-Tinstar-Caller` / `X-Tinstar-Caller-Authorization` | Facade-configured caller label and credential proof. Incoming client copies are discarded. Backend workflow attribution uses the label; private PR reads separately verify a revocable owner grant. Multiple conversations can share this caller. |
+| `X-Tinstar-Caller` / `X-Tinstar-Caller-Authorization` | Facade-configured caller label and credential proof. Incoming client copies are discarded. See [grant verification](#pr-and-release-reads-slice-b) for private PR reads and owner attribution. Multiple conversations can share this caller. |
 | OAuth `authInfo` / subject | Neither endpoint implements OAuth middleware or sets SDK `authInfo`. There is no verified per-ChatGPT-user OAuth subject here. |
 | Tool request `params._meta` | Available at facade handler and, with this change, forwarded to backend handler `extra._meta`. Actual connector keys must be established by the live probe; code inspection cannot establish their presence. |
 | `openai/session`, `openai/subject`, `openai/organization` | Official OpenAI documentation describes anonymized conversation, user and organization identifiers respectively. These are client metadata, not this service's credential authority. No values are used by this probe. |
@@ -344,18 +344,27 @@ installation token, sending an owner header, or reaching loopback/the tunnel
 alone grants no PR access. No browser session is needed and no owner header is
 synthesized.
 
-Configuration, owner membership and credential files are reread for every PR
-call. Delete the entry to revoke on the next call, without restarting backend or
+Configuration, owner membership and credential files are reread for each private
+PR read and each MCP request claiming `owner-chatgpt`. Delete the entry to revoke on the next call, without restarting backend or
 facade; already running reads may finish. Missing, malformed, mismatched or
 unreadable configuration/credentials fail closed. Rotating the caller file
 revokes the old proof immediately; restart the facade and tunnel-client to load
 the new caller credential as described above. Backend installation-token
 rotation still requires a backend restart under its existing token lifecycle.
 
-This grant is consulted **only** by `list_prs` and `get_pr`. They retain the shared
-PR Operations repository/owner scope and bounded outputs. It grants no browser
-API access, merge, approval, review submission, dispatch, Notion write, workflow
-mutation or release authority. Existing tool permissions remain independent;
+Tin Star also checks this grant before honoring `X-Tinstar-Caller: owner-chatgpt`
+on `/api/reconciliation/mcp`. If the matching `mcp.prReadGrants` entry is absent
+or the `X-Tinstar-Caller-Authorization` proof is missing or invalid, Tin Star
+treats the call as unlabelled (`Tin Star MCP`). The caller can still read and
+post with the usual unlabelled permissions, but cannot [accept reviews](jira-work.md#owner-only-review-acceptance).
+Answers, comments, audits and receipts carry no owner attribution.
+
+Everyone sharing the owner's verified connection counts as the owner. Other
+caller labels remain self-declared among holders of the installation token.
+
+`list_prs` and `get_pr` retain the shared PR Operations repository/owner scope
+and bounded outputs. The grant gives no browser API access, merge, GitHub PR
+approval, review submission, dispatch, Notion write or release authority.
 `get_release_status` needs no PR grant. Firstmate adds the live entry after merge
 and guarded deployment; this documentation does not establish live availability.
 Then request one ChatGPT connector refresh and verify both reads through ChatGPT

@@ -56,7 +56,7 @@ item swipe from opening Ask or Inspector. Nested surfaces give the nearest
 item ownership of its swipe.
 
 Discuss has one application-level owner in `src/ask/DeskWorkspace.tsx`, above
-Overview, Decisions, PRs, Releases and worker navigation. Section changes, rail collapse and
+all workspace views. Section changes, rail collapse and
 mobile close keep the inbox, history, composer draft and answer selection mounted.
 The existing owner-scoped store, 5-second Ask refresh and First Mate bridge are
 unchanged. UI-command bridge availability follows the

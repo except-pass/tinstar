@@ -813,6 +813,21 @@ downloaded or independently verified: the response states this limitation. Do
 not label temporary/unsaved media durable; replace it with a durable reference
 before submission.
 
+To agree on proof before work starts, include an optional `verification_plan`
+alongside `acceptance_criteria`. Approve it with the scope in the same handoff.
+This requires no separate owner approval and leaves final review open.
+Use the [worked handoff](../../src/server/reconciliation/__tests__/verificationPlan.test.ts)
+and [input schema](../../src/shared/workflow.ts) to specify what the worker
+must demonstrate, where to post proof, who checks it independently, what only
+the owner can judge and which release checks remain. A card can combine methods.
+
+Keep each criterion's unique ID across revisions. Changing a criterion makes
+its earlier evidence stale. Changing shared setup affects every criterion.
+Contract readback includes the plan when present and, for revisions with a
+plan, the changed IDs and change times. Older handoffs need no migration.
+See [review packets](review-packet.md#inspect-the-jira-review-queue) for how
+Inspector matches proof to criteria.
+
 A new handoff ticket starts in Backlog. The handoff verifies the contract
 before requesting its default transition to Queued. Existing cards retain Owner,
 Status, worker links, asks, waits and checkpoints by default. Handoff edits check
@@ -953,7 +968,9 @@ The shared UI/MCP `update_work` path supports:
 - `accept_review` and `request_review_changes`: canonical `card_id`,
   `operation_id`, `submission_key`, `feedback`, `remaining_scope`, and
   `scope_complete` (false unless explicitly attested). Acceptance records Will's
-  explicit acceptance and its authenticated recorder. Only attested full scope
+  explicit acceptance and the recorder's caller label. See
+  [owner-only review acceptance](jira-work.md#owner-only-review-acceptance)
+  for the MCP restriction and browser route. Only attested full scope
   with no current wait or unfinished child and complete child relations becomes Done.
   Pending acceptance rechecks current waits, child relations and child statuses
   before applying the retained transition, including after restart. Otherwise the card

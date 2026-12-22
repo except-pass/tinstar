@@ -2,6 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { connect, nkeyAuthenticator } from '@nats-io/transport-node'
 import { jetstream } from '@nats-io/jetstream'
 import type { ReconciliationSources } from './index'
+import { InspectorReader } from '../inspector'
 import { isInConfiguredProject, parseTendEvent, TswTendDebouncer, TswTendHandler } from './tswTend'
 import { log } from '../logger'
 
@@ -18,7 +19,10 @@ function connectTendBroker(server: string, seed: string) {
   })
 }
 
-export function startTswTend(sources: Pick<ReconciliationSources, 'jiraWork' | 'tswTendSettings'>, seed?: string) {
+export function startTswTend(
+  sources: Pick<ReconciliationSources, 'jiraWork' | 'tswTendSettings'> & { workflow?: Pick<ReconciliationSources['workflow'], 'readImplementationContract'> },
+  seed?: string,
+) {
   const settings = sources.tswTendSettings
   if (!settings) return () => {}
   const jira = sources.jiraWork
@@ -34,6 +38,7 @@ export function startTswTend(sources: Pick<ReconciliationSources, 'jiraWork' | '
 
   const loop = async () => {
     let js: ReturnType<typeof jetstream>
+    const inspector = settings.assembleReviewPacket ? new InspectorReader(jira, sources.workflow) : undefined
     const handler = new TswTendHandler({
       jira,
       config: settings,
@@ -43,6 +48,16 @@ export function startTswTend(sources: Pick<ReconciliationSources, 'jiraWork' | '
           expect: { streamName: settings.stream },
         })
       },
+      ...(inspector ? {
+        onReadyForReview: async issue => {
+          const packet = await inspector.readCard(issue.cardId)
+          info(`Assembled read-only review packet for ${packet.card_key}`, {
+            review_cycle_id: packet.review_cycle_id,
+            action: packet.recommendation.action,
+            unmet: packet.recommendation.unmet_criterion_ids.length,
+          })
+        },
+      } : {}),
       log: info,
     })
     let backoff = 1_000

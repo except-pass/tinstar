@@ -72,8 +72,8 @@ from a fresh `search_work` result.
 | `get_work` | Returns the display key, native fields and links. The default detailed read includes up to 50 recent comments. Request `implementation_contract` to read verified chunks of an approved handoff. Set `details: false` to skip comments. In Jira work mode, the MCP schema omits `refresh`. |
 | `start_work` | See [Start work in Jira](#start-work-in-jira). |
 | `submit_handoff` | See [approved implementation handoffs](workflow.md#one-call-approved-implementation-handoffs). |
-| `update_work` | Use `kind: "jira_edit"` and the ticket ID. Edit `name`, `description`, `owner`, or `assignee`. Assignee must match the exact display name of one active, assignable Jira account. MCP readback exposes the display name and omits the account ID. Use `null` to clear description or Owner where allowed. Send `add_questions` with `id`, `question` and optional `options` and `recommendation`, or `answers` with `id` and `answer`. Set `blocker` with `type`, `target` and `unblocks_when`, clear it with `null`, or add a Jira comment with `note`. |
-| `transition_work` | Supply `verb` and give `to` for verbs with several destinations. Block requires `blocker: {type, target, unblocks_when}` with type Actor or Event and `next_check_in` (`YYYY-MM-DD`, or an ISO 8601 date-time with offset when `fields.nextCheckInAt` is configured). Supply `evidence` and `reason` where relevant. Use `disposition` only for Park, Cancel, and Stop and Requeue. Entry into Verify in Prod requires identical `required_revision` and `live_revision`. The [transition rules](../../src/server/reconciliation/jiraWorkRules.ts) define allowed routes and required evidence, reasons and dispositions. |
+| `update_work` | Use `kind: "jira_edit"` and the ticket ID. Edit `name`, `description`, `owner`, or `assignee`. Assignee must match the exact display name of one active, assignable Jira account. MCP readback exposes the display name and omits the account ID. Use `null` to clear description or Owner where allowed. Send `add_questions` with `id`, `question` and optional `options` and `recommendation`, or `answers` with `id` and `answer`. Set `blocker` with `type`, `target` and `unblocks_when`, clear it with `null`, or add a Jira comment with `note`. For `accept_review`, see [Owner-only review acceptance](#owner-only-review-acceptance). |
+| `transition_work` | Supply `verb` and give `to` for verbs with several destinations. Block requires `blocker: {type, target, unblocks_when}` with type Actor or Event and `next_check_in` (`YYYY-MM-DD`, or an ISO 8601 date-time with offset when `fields.nextCheckInAt` is configured). Supply `evidence` and `reason` where relevant. Use `disposition` only for Park, Cancel, and Stop and Requeue. Entry into Verify in Prod requires identical `required_revision` and `live_revision`. For `Accept Review` and `Accept Final`, see [Owner-only review acceptance](#owner-only-review-acceptance). The [transition rules](../../src/server/reconciliation/jiraWorkRules.ts) define allowed routes and required evidence, reasons and dispositions. |
 | `link_work` | Set `action: "add"` with `target_key`, native link type `type`, and `direction` as displayed on this ticket. Set `action: "remove"` with the native `link_id`. |
 | `attach_work` | [Attach a file to a Jira Task or Epic](#attach-a-file-to-jira) and record a provenance comment. |
 
@@ -111,6 +111,15 @@ includes the configured work sources. An unread Jira result page or incomplete
 issue record can prevent complete coverage. Card-level Decision verification
 warnings leave complete, fresh Jira census coverage intact.
 
+### Owner-only review acceptance
+
+In the standard MCP catalog, only a [verified `owner-chatgpt` caller](reconciliation-mcp.md#pr-and-release-reads-slice-b)
+can use `transition_work` with `Accept Review` or `Accept Final`, or `update_work`
+with `kind: "accept_review"`. All other callers, including unlabelled requests,
+receive `not-saved` with `code: "owner-only"` before any write or receipt.
+Agents can still submit for review and reject a review. The browser review
+button saves through the separate `/api/reconciliation/workflow` route.
+
 ### Attach a file to Jira
 
 Call `attach_work` with `card_id`, `operation_id`, a plain `filename` without a
@@ -126,6 +135,31 @@ If the result is `partially-saved`, the file may already be on the ticket.
 Check Jira and retry with the same caller, operation ID and inputs. Tin Star
 checks for the dispatched upload without sending the file again and can
 finish posting the comment. A new operation ID can create a second copy.
+
+### Read Jira attachments
+
+Use `GET /api/reconciliation/attachments` with the canonical Jira `card_id`
+query parameter and either the server bearer token or an authorized owner
+session. The response lists attachment metadata. Add the numeric
+`attachment_id` to download a file belonging to that card. An optional positive
+integer `max_bytes` can lower the server limit. Oversized downloads return
+HTTP 413 without a partial file.
+
+For each request that passes sign-in, Tin Star writes one
+`[INFO] [reconciliation.attachments] attachment_read` line to standard output
+and to `server.log` under the Tin Star config root. The line includes a UTC
+timestamp, the Jira `card` ID, the numeric `attachment` ID, the caller’s
+`address`, the `auth` method (`server-token` or `owner-session`), and the
+`result` (`served`, `not found`, `too large`, `refused`, or `failed`).
+Missing or empty IDs appear as `none` for the card and `list` for the
+attachment. Malformed IDs appear as `invalid`.
+
+Tin Star uses the socket address or `unknown` if unavailable. It accepts a
+single valid IP address from `X-Forwarded-For` only on loopback connections.
+A local process can supply that header just as the private network proxy can.
+
+The line excludes file content, filenames, tokens, authorization headers, and
+source error text. Log write failures never alter the HTTP response.
 
 ### Start work in Jira
 
@@ -348,6 +382,8 @@ moving it to Verify in Prod. The owner records the passing production check
 before moving the card to Done.
 
 ## Deterministic Jira tend filter and handler
+
+The optional `reconciliation.tswTend.assembleReviewPacket` setting defaults to false. When enabled, a Ready for Review event assembles a read-only packet, logs only a summary, and stores nothing.
 
 With [Jira work mode](#private-server-configuration) enabled, add `reconciliation.tswTend` alongside `reconciliation.jira` on the standalone server. Replace the example project key, field and transition IDs, names and exclusions with the board's values. Populate `neverQueue` with issue keys or numeric issue IDs, `holdOwners` with owner names whose cards should not auto-queue, and `holdPhrases` with case-insensitive word-boundary hold phrases before enabling live writes. All three default to empty lists.
 

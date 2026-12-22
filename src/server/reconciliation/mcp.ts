@@ -1,5 +1,5 @@
-import type { JiraWork } from './jiraWork'
-import { answerDecisionToolSchema, jiraAttachSchema, jiraCreateSchema, jiraEditDateOnlySchema, jiraEditSchema, jiraLinkSchema, jiraTransitionDateOnlySchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, nextDecisionSchema, returnToMateSchema, type JiraEdit } from './jiraWorkRules'
+import { JiraAttachmentNotFoundError, JiraAttachmentTooLargeError, type JiraWork } from './jiraWork'
+import { JiraWorkInputError, answerDecisionToolSchema, isOwnerReviewActor, jiraAttachSchema, jiraAttachmentMaxBytes, jiraCreateSchema, jiraEditDateOnlySchema, jiraEditSchema, jiraLinkSchema, jiraTransitionDateOnlySchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, mcpDefaultActor, nextDecisionSchema, ownerCallerActor, ownerOnlyAcceptRefusal, returnToMateSchema, uiCallerActor, type JiraEdit } from './jiraWorkRules'
 import { jiraWorkReadback } from './workReadback'
 import { preparedRecoveryInput, preparedSubmitInput, type PreparedSubmissions } from './preparedSubmissions'
 import { preparedClaimInput, preparedReleaseInput, reviewSessionInput, type PreparedReviews } from './preparedReviews'
@@ -9,6 +9,7 @@ import { CardLeases, CardLeaseError, leaseCaller, leaseFailure, withLeaseCaller 
 import { renderedObservationSchema, deliverySchema } from '../../shared/presentationObservation'
 import { organizedGroups } from '../../shared/floorOrganization'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { isIP } from 'node:net'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -28,11 +29,13 @@ import { SceneSessions, secretEquals } from './sessions'
 import { buildStartWorkSchema, cardIdSchema, waitSchema, searchWorkSchema, getWorkSchema, startWorkSchema, updateWorkSchema, submitHandoffSchema, leaseTokenSchema, workflowRules, type SubmitHandoffInput, type StartWorkInput, type UpdateWorkInput } from '../../shared/workflow'
 import type { WorkerLinkReport } from './workerLinkReport'
 import { registerDomainReadTools, type DomainReadTools } from './domainReads'
+import { authorizePrReadGrant } from './prReadGrant'
 import { createToolCatalog } from './toolCatalog'
 import { SessionProbe } from './sessionProbe'
 import type { CockpitFleet } from '../fleet/cockpit'
 import { loadReviewHomes } from '../fleet/reviewHomes.mjs'
 import { homeLabel } from '../../shared/reconciliationLabels'
+import { log } from '../logger'
 
 export function installToken(root = getConfigRoot()) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
@@ -51,6 +54,20 @@ export function privatePeer(address = '') {
   if (ip === '::1' || ip.startsWith('127.')) return true
   const match = /^100\.(\d+)\.\d+\.\d+$/.exec(ip)
   return !!match && Number(match[1]) >= 64 && Number(match[1]) <= 127 || /^fd7a:115c:a1e0:/i.test(ip)
+}
+function isLoopbackAddress(ip: string): boolean {
+  return ip === '::1' || (isIP(ip) === 4 && ip.startsWith('127.'))
+}
+export function attachmentClientAddress(req: Pick<IncomingMessage, 'headers' | 'socket'>): string {
+  const socketAddress = (req.socket?.remoteAddress ?? '').replace(/^::ffff:/, '')
+  if (isLoopbackAddress(socketAddress)) {
+    const forwarded = req.headers['x-forwarded-for']
+    if (typeof forwarded === 'string') {
+      const candidate = forwarded.trim().replace(/^::ffff:/, '')
+      if (isIP(candidate) !== 0) return candidate
+    }
+  }
+  return socketAddress || 'unknown'
 }
 async function body(req: IncomingMessage, limit = 2 * 1024 * 1024) {
   const chunks: Buffer[] = []; let size = 0
@@ -298,7 +315,7 @@ export class ReconciliationMcp {
     catalog.publish()
     return server
   }
-  createServer(actor = 'Tin Star MCP', request?: IncomingMessage) {
+  createServer(actor = mcpDefaultActor, request?: IncomingMessage) {
     const server = new McpServer({ name: 'tinstar-overview', version: '6.0.0' })
     const catalog = createToolCatalog(server)
     const jira = this.readers.jiraWork
@@ -377,7 +394,7 @@ export class ReconciliationMcp {
     })
     catalog.registerTool('submit_prepared_decision', { description: 'Record the exact answer and selected option on the held card, clear Will’s tag, complete any Waiting For handoff, then release and claim next. Retry with the same answer and operation_id.', inputSchema: preparedSubmitInput, annotations: { ...reviewAnnotations, openWorldHint: true } }, async input => {
       if (!this.readers.preparedSubmissions) return result({ outcome: 'unavailable' })
-      const answerer = actor === 'owner-chatgpt' ? 'Will' : actor === 'Firstmate' ? 'Firstmate' : 'other'
+      const answerer = actor === ownerCallerActor ? 'Will' : actor === 'Firstmate' ? 'Firstmate' : 'other'
       try { return result(await this.readers.preparedSubmissions.submit(caller, actor, input, answerer)) }
       catch (error) {
         if (error instanceof DecisionDeskConflict) return result({ outcome: 'operation-conflict', message: error.message })
@@ -431,7 +448,7 @@ export class ReconciliationMcp {
     })
     catalog.registerTool('get_work_views', { description: 'Read canonical review-status cards in reviews (independent of owner/asks), with truthful coverage, plus the same Needs Will requests, associated PR/check evidence, honest request age and per-source execution warnings as Decisions. ownerReady groups current source requests by repository. For scoped live PR heads or an explicit return recheck, call list_prs with view owner-ready using the existing PR-read grant. Operational reconciliation and uncached review history refresh in the background; warnings identify unconfirmed evidence. Passing checks alone never create a merge ask; unknown/stale sources never prove a stranded worker. No scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: {}, annotations: { ...readAnnotations, readOnlyHint: false, idempotentHint: true, openWorldHint: true } }, async () => result(await (this.readers.workViews?.() ?? this.readers.queue()).catch(() => ({ outcome: 'queue-source-unavailable', message: 'Workflow views unavailable; retained client data is last-known' }))))
     catalog.registerTool('get_workflow_rules', { description: 'Read code-enforced workflow rules, required fields, tracked native/external workers, coupled decisions, checkpoint limits and safe retry rules. No separate rules-page permission required.', inputSchema: {}, annotations: readAnnotations }, async () => result(workflowRules))
-    catalog.registerTool('submit_handoff', { description: 'Record a complete approved implementation contract in one call. Supply a stable submission_id, explicit card_id or stable external_ref to create a Jira TSW ticket, declared owner/area and complete caller-written specification. No fuzzy title matching. Exact multipart source readback/hash, durable same-ID reconciliation and explicit revisions; preserves existing status/worker/waits unless assignment intent is declared. New cards queue only after full verification. Returns separate record, assignment, Firstmate inbox delivery and tracked execution outcomes; inbox delivery never means worker acceptance. Retrieve all exact contract chunks through get_work implementation_contract; refresh connector catalog once after deployment. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: handoffSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async input => result(await cardCall(input, async clean => await this.readers.submitHandoff?.(clean, actor)) ?? { outcome: 'not-saved', code: 'unavailable' }))
+    catalog.registerTool('submit_handoff', { description: 'Record a complete approved implementation contract in one call. Supply a stable submission_id, explicit card_id or stable external_ref to create a Jira TSW ticket, declared owner/area, complete caller-written specification, and verification_plan (tinstar.verification-plan.v1) using the prepro verification template: shared_setup, criteria[] with stable criterion_id (e.g. AC-01), outcome {given, when, expect, fails_if}, method (mixing automated_check, independent_test, visual_comparison, human_experience, explicit_authorization as needed), setup {environment, role, data, build?, equipment, steps}, proof_required, proof_location, reviewer, owner_reserved (or null), release_checks ([] if none), and release_boundary. Plan approval rides with scope approval and never pre-authorizes the final review; revisions preserve criterion_id and invalidate evidence for changed criteria. No fuzzy title matching. Exact multipart source readback/hash, durable same-ID reconciliation and explicit revisions; preserves existing status/worker/waits unless assignment intent is declared. New cards queue only after full verification. Returns separate record, assignment, Firstmate inbox delivery and tracked execution outcomes; inbox delivery never means worker acceptance. Retrieve all exact contract chunks through get_work implementation_contract; refresh connector catalog once after deployment. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: handoffSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async input => result(await cardCall(input, async clean => await this.readers.submitHandoff?.(clean, actor)) ?? { outcome: 'not-saved', code: 'unavailable' }))
     catalog.registerTool('start_work', { description: 'Record a real execution: merge exact tracked worker provenance and set In Progress together, attributed to the authenticated caller. Requires Owner (and Area outside native Jira work); rejects stale/historical/owner-only evidence. Returns confirmed readback or precise not-saved/partially-saved result. Retry identical operation_id/input; no checkpoint/ask changes. External running evidence is explicitly consumer-reported. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: startSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async input => result(await cardCall(input, async clean => await this.readers.startWork?.(clean, actor, true)) ?? { outcome: 'not-saved', code: 'unavailable' }))
     catalog.registerTool('create_work', {
       description: 'Create a ticket in Jira TSW. Jira is the only creation target. Supply a name and operation_id. Task is the default. Epic, description and Owner are optional. Jira confirms Backlog on creation.',
@@ -442,8 +459,11 @@ export class ReconciliationMcp {
       audit: (cardId: string, type: string, detail: unknown) => this.leases.writeStorage(db => this.leases.auditInStorage(db, cardId, type, detail)),
       onChanged: (card: { id: string }) => this.readers.onWorkChange?.(card.id),
     }
-    catalog.registerTool('update_work', { description: (jira ? `For native Jira use kind:jira_edit with an exact ticket ID and operation_id. Edit description, Owner or Assignee (assignable Jira display name), add D1-style questions, answer them by ID, set or clear one typed external blocker, set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while in Waiting For, or append a note. Use transition_work for status and link_work for Jira links. ` : '') + 'Shared workflow operation: submit_for_review requires deployed SHA/receipt, canonical PR/card links, live proof and scope; accept_review/request_review_changes explicitly record owner feedback. Review retries reconcile durable receipts and preserve feedback. Other operations: close_worker explicitly removes one exact First Mate home/task/spawn declaration with done/failed/absent/cancelled disposition and evidence, preserving siblings and card status; release_wait adds awaited PR URLs to a Waiting for Prod Release card without converting it to generic Waiting For. edit ordinary properties/brief/acceptance or note; assign/handoff; evidence-backed checkpoint (provisional or owner-confirmed); wait requires type (Actor/Event/Work), id, dependency, unblocks_when, follow_up_by and future next_check_in and rejects worker pickup, queue position and a check-in date alone. Supply replace_wait with the exact current entry to replace; withdraw_decision retires an exact open card-native request_id with a reason. supersede_decision also records replacement {request_id,question,requested_from,options?} with a fresh ID in the same audit note; request/answer a specific decision with declared next owner/status (source_request binds an exact First Mate home/task/id/kind; its answer is delivered through the existing receipt bridge and remains pending until acknowledgment plus source closure); complete/park with supported disposition. In Progress requires worker evidence, other asks/history survive. Returns exact saved fields and partial results. Retry identical operation_id/input; no scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: updateSchema, ...(updateDiscoverySchema ? { discoverySchema: updateDiscoverySchema } : {}), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async (input: UpdateWorkInput | JiraEdit) => {
+    catalog.registerTool('update_work', { description: (jira ? `For native Jira use kind:jira_edit with an exact ticket ID and operation_id. Edit description, Owner or Assignee (assignable Jira display name), add D1-style questions, answer them by ID, set or clear one typed external blocker, set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while in Waiting For, or append a note. Use transition_work for status and link_work for Jira links. ` : '') + 'Shared workflow operation: submit_for_review requires deployed SHA/receipt, canonical PR/card links, live proof and scope; accept_review/request_review_changes explicitly record owner feedback. accept_review requires the owner-chatgpt caller name and the owner connection’s credential proof and returns not-saved (code: owner-only) for other callers. Without valid proof, Tin Star treats owner-chatgpt calls as unlabelled. Other caller labels remain self-declared. The browser review button uses the separate /api/reconciliation/workflow route. Review retries reconcile durable receipts and preserve feedback. Other operations: close_worker explicitly removes one exact First Mate home/task/spawn declaration with done/failed/absent/cancelled disposition and evidence, preserving siblings and card status; release_wait adds awaited PR URLs to a Waiting for Prod Release card without converting it to generic Waiting For. edit ordinary properties/brief/acceptance or note; assign/handoff; evidence-backed checkpoint (provisional or owner-confirmed); wait requires type (Actor/Event/Work), id, dependency, unblocks_when, follow_up_by and future next_check_in and rejects worker pickup, queue position and a check-in date alone. Supply replace_wait with the exact current entry to replace; withdraw_decision retires an exact open card-native request_id with a reason. supersede_decision also records replacement {request_id,question,requested_from,options?} with a fresh ID in the same audit note; request/answer a specific decision with declared next owner/status (source_request binds an exact First Mate home/task/id/kind; its answer is delivered through the existing receipt bridge and remains pending until acknowledgment plus source closure); complete/park with supported disposition. In Progress requires worker evidence, other asks/history survive. Returns exact saved fields and partial results. Retry identical operation_id/input; no scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: updateSchema, ...(updateDiscoverySchema ? { discoverySchema: updateDiscoverySchema } : {}), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async (input: UpdateWorkInput | JiraEdit) => {
       if (input.kind === 'jira_edit') return result(jiraWorkReadback(await jira?.edit(input, actor) ?? { outcome: 'not-saved', code: 'unavailable' }))
+      if (input.kind === 'accept_review' && !isOwnerReviewActor(actor)) {
+        return result({ ...ownerOnlyAcceptRefusal(input.operation_id, input.card_id), saved_fields: [] })
+      }
       return result(await cardCall(input, async clean => await this.readers.updateWork?.(clean, actor)) ?? { outcome: 'not-saved', code: 'unavailable' })
     }, jira ? { branch: 'jira_edit', fields: Object.keys(jiraEditSchema.shape) }
       : { branch: 'wait', fields: ['card_id', 'operation_id', ...Object.keys(waitSchema.shape), 'replace_wait'] })
@@ -451,7 +471,7 @@ export class ReconciliationMcp {
       this.registerCheckWriteAccess(catalog, actor, jira)
       const writeAnnotations = { readOnlyHint: false, idempotentHint: true, openWorldHint: true }
       catalog.registerTool('transition_work', {
-        description: `Apply a named native Jira transition to one ticket. Use the requested destination for recovery and interrupt exits. Block requires blocker {type: Actor or Event, target, unblocks_when} and next_check_in (${allowDateTime ? 'YYYY-MM-DD Jira due date or ISO 8601 date-time with offset' : 'YYYY-MM-DD Jira due date'}). Supply outcome evidence, reasons or live-work disposition where applicable. Entry into Verify in Prod requires matching required and observed live revisions. Retry the same operation ID and inputs.`,
+        description: `Apply a named native Jira transition to one ticket. Use the requested destination for recovery and interrupt exits. Block requires blocker {type: Actor or Event, target, unblocks_when} and next_check_in (${allowDateTime ? 'YYYY-MM-DD Jira due date or ISO 8601 date-time with offset' : 'YYYY-MM-DD Jira due date'}). Supply outcome evidence, reasons or live-work disposition where applicable. Entry into Verify in Prod requires matching required and observed live revisions. Accept Review and Accept Final require the owner-chatgpt caller name and the owner connection’s credential proof and return not-saved (code: owner-only) for other callers. Without valid proof, Tin Star treats owner-chatgpt calls as unlabelled. Other caller labels remain self-declared. The browser review button uses the separate /api/reconciliation/workflow route. Retry the same operation ID and inputs.`,
         inputSchema: jiraTransitionSchema,
         ...(allowDateTime ? {} : { discoverySchema: jiraTransitionDateOnlySchema }),
         annotations: { ...writeAnnotations, destructiveHint: false },
@@ -542,7 +562,8 @@ export class ReconciliationMcp {
   async handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     const path = (req.url ?? '').split('?')[0]
     const report = path === '/api/reconciliation/worker-links/report'
-    if (!report && path !== '/api/reconciliation/mcp' && path !== '/api/reconciliation/ui' && path !== '/api/reconciliation/workflow') return false
+    const attachments = path === '/api/reconciliation/attachments'
+    if (!report && !attachments && path !== '/api/reconciliation/mcp' && path !== '/api/reconciliation/ui' && path !== '/api/reconciliation/workflow') return false
     const allowlist = currentOriginAllowlist()
     const headers = { ...resolveCorsHeaders({ origin: req.headers.origin, allowlist }), 'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Tinstar-UI, X-Tinstar-Caller, MCP-Protocol-Version', 'Cache-Control': 'no-store' }
     if (!privatePeer(req.socket.remoteAddress) || req.headers.origin && !allowlist.includes(req.headers.origin)) return fail(res, 'FORBIDDEN', 'Unauthorized private interface', { headers })
@@ -552,6 +573,112 @@ export class ReconciliationMcp {
       if (!secretEquals(String(req.headers.authorization ?? ''), `Bearer ${this.token}`)) return fail(res, 'FORBIDDEN', 'unauthorized', { headers, status: 401 })
       if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Read-only endpoint; use GET', { headers, status: 405 })
       return ok(res, await this.readers.workerLinkReport(), { headers })
+    }
+    if (attachments) {
+      const authHeaders = { ...headers, Vary: 'Tailscale-User-Login, Origin' }
+      const bearerAuthorized = Boolean(this.token && secretEquals(String(req.headers.authorization ?? ''), `Bearer ${this.token}`))
+      const ownerAuthorized = bearerAuthorized ? true : Boolean(await this.readers.authorizePulls?.(req))
+      if (!ownerAuthorized) return fail(res, 'FORBIDDEN', 'Signed-in Tin Star authorization required', { headers: authHeaders, status: 401 })
+      const auth = bearerAuthorized ? 'server-token' : 'owner-session'
+      const address = attachmentClientAddress(req)
+      const jira = this.readers.jiraWork
+      const query = new URL(req.url ?? '/', 'http://local').searchParams
+      const rawCardId = query.get('card_id') ?? ''
+      const card = (jira?.cardIdSchema ?? jiraWorkIdSchema).safeParse(rawCardId).success
+        ? rawCardId
+        : (rawCardId ? 'invalid' : 'none')
+      const rawAttachmentId = query.get('attachment_id')
+      const attachment = rawAttachmentId === null || rawAttachmentId === ''
+        ? 'list'
+        : (/^[1-9]\d*$/.test(rawAttachmentId) ? rawAttachmentId : 'invalid')
+      let outcome: 'served' | 'not found' | 'too large' | 'refused' | 'failed' = 'failed'
+      try {
+        if (req.method !== 'GET') {
+          outcome = 'refused'
+          return fail(res, 'BAD_REQUEST', 'Read-only endpoint; use GET', { headers: authHeaders, status: 405 })
+        }
+        if (!jira) {
+          outcome = 'failed'
+          return fail(res, 'BACKEND_UNAVAILABLE', 'Jira work attachments unavailable', { headers: authHeaders, status: 503 })
+        }
+        if (!jira.cardIdSchema.safeParse(rawCardId).success) {
+          outcome = 'refused'
+          return fail(res, 'BAD_REQUEST', 'Valid Jira card_id is required', { headers: authHeaders })
+        }
+        try {
+          if (!rawAttachmentId) {
+            const list = jiraWorkReadback(await jira.listAttachments(rawCardId))
+            outcome = 'served'
+            return ok(res, { card_id: rawCardId, attachments: list }, { headers: authHeaders })
+          }
+          if (!/^[1-9]\d*$/.test(rawAttachmentId)) {
+            outcome = 'refused'
+            return fail(res, 'BAD_REQUEST', 'Valid attachment_id is required', { headers: authHeaders })
+          }
+          const maxParam = query.get('max_bytes')
+          let maxBytes = jiraAttachmentMaxBytes
+          if (maxParam !== null) {
+            const parsedMax = Number(maxParam)
+            if (!Number.isInteger(parsedMax) || parsedMax < 1) {
+              outcome = 'refused'
+              return fail(res, 'BAD_REQUEST', 'max_bytes must be a positive integer', { headers: authHeaders })
+            }
+            maxBytes = Math.min(parsedMax, jiraAttachmentMaxBytes)
+          }
+          const { attachment: meta, content } = await jira.readAttachmentContent(rawCardId, rawAttachmentId, maxBytes)
+          const activeContent = new Set(['text/html', 'application/xhtml+xml', 'image/svg+xml', 'application/javascript', 'text/javascript'])
+          const printable = (value: string) => value.replace(/[^ -~]/g, '_')
+          const contentType = activeContent.has(meta.mime_type.toLowerCase().split(';')[0]!.trim())
+            ? 'application/octet-stream'
+            : printable(meta.mime_type)
+          const safeName = printable(jiraWorkReadback(meta.filename)).replace(/["\\\r\n]/g, '_')
+          res.writeHead(200, {
+            ...authHeaders,
+            'Content-Type': contentType,
+            'Content-Length': String(content.byteLength),
+            'Content-Disposition': `attachment; filename="${safeName}"`,
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'; sandbox",
+            'X-Attachment-Id': printable(meta.id),
+            'X-Attachment-Name': safeName,
+            'X-Attachment-Size': String(meta.size),
+            ...(meta.created_at ? { 'X-Attachment-Created-At': printable(meta.created_at) } : {}),
+          })
+          res.end(content)
+          outcome = 'served'
+          return true
+        } catch (error) {
+          if (error instanceof JiraAttachmentNotFoundError) {
+            outcome = 'not found'
+            return fail(res, 'NOT_FOUND', error.message, { headers: authHeaders })
+          }
+          if (error instanceof JiraAttachmentTooLargeError) {
+            outcome = 'too large'
+            return fail(res, 'BAD_REQUEST', error.message, { headers: authHeaders, status: 413 })
+          }
+          if (error instanceof JiraWorkInputError) {
+            outcome = 'refused'
+            return fail(res, 'BAD_REQUEST', error.message, { headers: authHeaders })
+          }
+          const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 0
+          if (status === 401 || status === 403) {
+            outcome = 'refused'
+            return fail(res, 'FORBIDDEN', 'Jira attachment access denied', { headers: authHeaders, status: 403 })
+          }
+          if (status === 404) {
+            outcome = 'not found'
+            return fail(res, 'NOT_FOUND', 'Attachment not found', { headers: authHeaders })
+          }
+          outcome = 'failed'
+          return fail(res, 'BACKEND_UNAVAILABLE', 'Jira attachment read unavailable', { headers: authHeaders, status: 502 })
+        }
+      } finally {
+        try {
+          log.info('reconciliation.attachments', 'attachment_read', { card, attachment, address, auth, result: outcome })
+        } catch {
+          // Best-effort audit log must never alter the HTTP response.
+        }
+      }
     }
     if (req.method !== 'POST') return fail(res, 'BAD_REQUEST', 'Use POST', { headers, status: 405 })
     if (path.endsWith('/mcp')) {
@@ -563,8 +690,11 @@ export class ReconciliationMcp {
       // plus JSON-RPC framing fits, while keeping /api/reconciliation/workflow at 2 MiB.
       try { parsed = await body(req, 16 * 1024 * 1024) } catch { return fail(res, 'BAD_REQUEST', 'Invalid bounded JSON request', { headers }) }
       // Installation-token holders supply labels for attribution and catalog selection.
+      // Honor owner-chatgpt only when the request carries a valid owner grant proof.
       const forwarded = callerLabel.safeParse(req.headers['x-tinstar-caller'])
-      const actor = forwarded.success ? forwarded.data : 'Tin Star MCP'
+      const actor = forwarded.success && (forwarded.data !== ownerCallerActor || await authorizePrReadGrant(req, this.root))
+        ? forwarded.data
+        : mcpDefaultActor
       const mate = forwarded.success && this.mateLabels.includes(actor)
       const jira = this.readers.jiraWork
       if (mate && !jira && !this.manualState) return fail(res, 'CONFIG_UNAVAILABLE', 'Tin Star mate work tools require a configured work project', { headers })
@@ -593,8 +723,8 @@ export class ReconciliationMcp {
         if (request.operation === 'rules') return ok(res, workflowRules, { headers })
         if (request.operation === 'search') return ok(res, await this.readers.searchWork?.(searchWorkSchema.parse(request.input), false), { headers })
         if (request.operation === 'get') return ok(res, await this.readers.getWork?.(getWorkSchema.parse(request.input)), { headers })
-        if (request.operation === 'update') return ok(res, await this.readers.updateWork?.(updateWorkSchema.parse(request.input), 'Tin Star UI'), { headers })
-        return ok(res, await this.readers.startWork?.(startWorkSchema.parse(request.input), 'Tin Star UI'), { headers })
+        if (request.operation === 'update') return ok(res, await this.readers.updateWork?.(updateWorkSchema.parse(request.input), uiCallerActor), { headers })
+        return ok(res, await this.readers.startWork?.(startWorkSchema.parse(request.input), uiCallerActor), { headers })
       } catch { return fail(res, 'BAD_REQUEST', 'Invalid workflow request; use the shared workflow operation schema', { headers }) }
     }
     try {

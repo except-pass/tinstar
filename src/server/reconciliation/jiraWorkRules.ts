@@ -4,6 +4,26 @@ import { jiraWorkIdSchema } from '../../shared/workIdentity'
 import { jiraCreationProvider } from '../../shared/workflow'
 export { jiraWorkIdentity, jiraWorkIdSchema } from '../../shared/workIdentity'
 
+export const ownerCallerActor = 'owner-chatgpt'
+export const uiCallerActor = 'Tin Star UI'
+export const mcpDefaultActor = 'Tin Star MCP'
+export const nonMateActors: readonly string[] = ['Will', 'Owner', mcpDefaultActor, ownerCallerActor, uiCallerActor]
+export const ownerOnlyAcceptMessage = 'Only the owner can accept a review.'
+
+export function isOwnerReviewActor(actor: string) {
+  return actor === ownerCallerActor
+}
+
+export function ownerOnlyAcceptRefusal(operationId: string, cardId?: string) {
+  return {
+    outcome: 'not-saved' as const,
+    code: 'owner-only' as const,
+    operation_id: operationId,
+    ...(cardId ? { card_id: cardId } : {}),
+    message: ownerOnlyAcceptMessage,
+  }
+}
+
 export const jiraStatuses = ['Backlog', 'To Do', 'Queued', 'In Progress', 'Decision', 'Waiting For', 'Ready for Review', 'Waiting for Prod Release', 'Verify in Prod', 'Done', 'Canceled'] as const
 const status = z.enum(jiraStatuses)
 export type JiraStatus = z.infer<typeof status>

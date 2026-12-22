@@ -1,0 +1,480 @@
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import fixtureBundle from '../../shared/eventer.fixture.json'
+import {
+  eventerReplayFixtureBundleSchema,
+  type EventerCardWait,
+  type EventerDelta,
+  type EventerSnapshot,
+} from '../../shared/eventer'
+import { apiFetch } from '../../apiClient'
+import { EventerMonitor } from '../EventerMonitor'
+import { EventerFeedController, parseSseBuffer, useEventerFeed } from '../client'
+import {
+  applySnapshot,
+  createInitialMonitorState,
+  LOG_PAGE_SIZE,
+  MAX_GROUP_VISIBLE_ITEMS,
+  MAX_RETAINED_EVENTS,
+  STALE_FEED_TIMEOUT_MS,
+} from '../store'
+
+function StaticEventerMonitor({ snapshot }: { snapshot: EventerSnapshot }) {
+  const feed = useEventerFeed(applySnapshot(createInitialMonitorState(), snapshot, Date.now()).state, false)
+  return <EventerMonitor feed={feed} />
+}
+
+vi.mock('../../apiClient', () => ({
+  apiFetch: vi.fn(),
+  apiUrl: (path: string) => path,
+}))
+
+const bundle = eventerReplayFixtureBundleSchema.parse(fixtureBundle)
+
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify({ ok: status >= 200 && status < 300, data }), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+function sseResponse(chunks: string[], keepOpen = false): Response {
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(encoder.encode(chunk))
+      }
+      if (!keepOpen) controller.close()
+    },
+  })
+  return new Response(stream, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
+  })
+}
+
+async function flushMicrotasks(ticks = 6): Promise<void> {
+  for (let i = 0; i < ticks; i++) {
+    await act(async () => {
+      await Promise.resolve()
+    })
+  }
+}
+
+describe('EventerMonitor UI and feed lifecycle', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2026-10-15T14:05:00Z'))
+    vi.mocked(apiFetch).mockReset()
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('reconnects immediately while waiting after an unavailable snapshot', async () => {
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(jsonResponse(null, 404))
+      .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
+      .mockResolvedValueOnce(sseResponse([], true))
+    render(<EventerMonitor />)
+    await flushMicrotasks()
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
+    await flushMicrotasks()
+    expect(screen.getByText('6 events · 2 unmatched')).toBeInTheDocument()
+    expect(apiFetch).toHaveBeenCalledTimes(3)
+  })
+
+  it('ignores a stopped run rejecting after an immediate restart', async () => {
+    let rejectOld!: (error: Error) => void
+    vi.mocked(apiFetch)
+      .mockReturnValueOnce(new Promise<Response>((_, reject) => { rejectOld = reject }))
+      .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
+      .mockResolvedValueOnce(sseResponse([], true))
+    const feed = new EventerFeedController()
+    feed.start()
+    feed.stop()
+    feed.start()
+    await flushMicrotasks()
+    rejectOld(new Error('old request aborted'))
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(feed.getState().status).toBe('live')
+    expect(apiFetch).toHaveBeenCalledTimes(3)
+    feed.stop()
+  })
+
+  it('backs off progressively when streams close at once', async () => {
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
+      .mockResolvedValueOnce(sseResponse([]))
+      .mockResolvedValueOnce(jsonResponse(bundle.resume_examples[0]))
+      .mockResolvedValueOnce(sseResponse([]))
+    const feed = new EventerFeedController()
+    feed.start()
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(feed.getState().status).toBe('offline')
+    expect(apiFetch).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(apiFetch).toHaveBeenCalledTimes(4)
+    feed.stop()
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(apiFetch).toHaveBeenCalledTimes(4)
+  })
+
+  it('keeps reading deltas on the same stream after a complete resume', async () => {
+    const delta = { ...bundle.deltas[0]!, previous_cursor: 'ev:seq:7', sequence: 8, cursor: 'ev:seq:8', changes: [] }
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
+      .mockResolvedValueOnce(sseResponse([
+        `event: resume\ndata: ${JSON.stringify(bundle.resume_examples[0])}\n\n`,
+        `event: delta\ndata: ${JSON.stringify(delta)}\n\n`,
+      ], true))
+    const feed = new EventerFeedController()
+    feed.start()
+    await flushMicrotasks()
+    expect(feed.getState().cursor).toBe('ev:seq:8')
+    expect(apiFetch).toHaveBeenCalledTimes(2)
+    feed.stop()
+  })
+
+  it('consumes single-line keepalives and bounds an unterminated frame', () => {
+    const result = parseSseBuffer(': ping\n'.repeat(5000) + 'event: delta\n')
+    expect(result.rest).toBe('event: delta\n')
+    expect(result.frames[0]?.isCommentOnly).toBe(true)
+    expect(() => parseSseBuffer('data: ' + 'a'.repeat(5 * 1024 * 1024))).toThrow()
+  })
+
+  it('distinguishes missing progress from an observed zero', () => {
+    const listeners = [ { target_count: 4 }, {}, { target_count: 4, count: 0 } ].map((counts, i) => ({
+      ...bundle.snapshot.listeners[i]!,
+      partial_state: { satisfied_parts: [], pending_parts: [], ...counts },
+    }))
+    render(<StaticEventerMonitor snapshot={{ ...bundle.snapshot, listeners }} />)
+    for (const label of ['?/4', '?/?', '0/4']) expect(screen.getByText(label)).toBeInTheDocument()
+  })
+
+  it('expands each recipient group independently', () => {
+    const targets = bundle.snapshot.targets.filter((target, i, all) => all.findIndex(t => t.kind === target.kind) === i)
+      .flatMap(target => Array.from({ length: MAX_GROUP_VISIBLE_ITEMS + 1 }, (_, i) => ({
+        ...target, target_id: `${target.target_id}-${i}`,
+      })))
+    const { container } = render(<StaticEventerMonitor snapshot={{ ...bundle.snapshot, targets, deliveries: [] }} />)
+    for (const name of ['mates', 'workers', 'bots', 'endpoints']) {
+      const group = container.querySelector(`[data-group-key="wo:${name}"]`) as HTMLElement
+      expect(group.querySelectorAll('.ev-item')).toHaveLength(MAX_GROUP_VISIBLE_ITEMS)
+      fireEvent.click(within(group).getByText('+1 more'))
+      expect(group.querySelectorAll('.ev-item')).toHaveLength(MAX_GROUP_VISIBLE_ITEMS + 1)
+    }
+  })
+
+  it('draws every measured wire when inspecting a mate with ten cards', () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 100, 40))
+    const cards = Array.from({ length: 10 }, (_, i) => ({
+      ...bundle.snapshot.cards[0]!, card_id: `card-${i}`, card_key: `DEMO-${i}`, owner: 'mate-alpha', listener_ids: [],
+    }))
+    const { container } = render(<StaticEventerMonitor snapshot={{ ...bundle.snapshot, cards, listeners: [] }} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect Mate mate-alpha' }))
+    expect(container.querySelectorAll('.ev-wiring > g')).toHaveLength(10)
+  })
+
+  it('shows historical listeners on replay when only the delivery identifies the card', () => {
+    const hit = bundle.snapshot.recent_history[1]!
+    const entry = { ...hit, outcomes: hit.outcomes.map(o => ({ ...o, card_key: null, delivery_id: null })) }
+    const { container } = render(<StaticEventerMonitor snapshot={{ ...bundle.snapshot, recent_history: [entry] }} />)
+    fireEvent.click(container.querySelector('.ev-entry')!)
+    expect(within(container.querySelector<HTMLElement>('.ev-detail')!).getByText('sub-demo-101')).toBeInTheDocument()
+  })
+
+  it.each(['no_match', 'reset', 'not_evaluated', 'unknown'] as const)(
+    'shows the explicit %s result and reason without presenting a live card as matched',
+    result => {
+      const miss = bundle.snapshot.recent_history[0]!
+      const registration = bundle.snapshot.recent_history[1]!.outcomes[0]!
+      const incomplete = result === 'not_evaluated' || result === 'unknown'
+      const reason = `Recorded reason for ${result}`
+      const snapshot: EventerSnapshot = {
+        ...bundle.snapshot,
+        recent_history: [{
+          ...miss,
+          evaluation_status: incomplete ? 'not_evaluated' : 'complete',
+          outcome_summary: incomplete ? 'not_evaluated' : 'no_match',
+          outcomes: [{ ...registration, result, reason, delivery_id: null, satisfied_parts: [] }],
+        }],
+      }
+      const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+      fireEvent.click(container.querySelector('.ev-entry')!)
+      const detail = within(screen.getByRole('region', { name: 'Selected item details' }))
+      expect(detail.getByText(`DEMO-101 · ${result}`)).toBeInTheDocument()
+      expect(detail.getByText(reason)).toBeInTheDocument()
+      expect(detail.queryByText('Wiring status')).not.toBeInTheDocument()
+    },
+  )
+
+  it('keeps a reset separate from a match on the same card', () => {
+    const hit = bundle.snapshot.recent_history[1]!
+    const listener = { ...bundle.snapshot.listeners[0]!, listener_id: 'second-listener' }
+    const snapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      listeners: [...bundle.snapshot.listeners, listener],
+      recent_history: [{
+        ...hit,
+        outcomes: [...hit.outcomes, {
+          ...hit.outcomes[0]!, listener_id: listener.listener_id, result: 'reset',
+          delivery_id: null, reason: 'Count window expired', satisfied_parts: [],
+        }],
+      }],
+    }
+    const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+    fireEvent.click(container.querySelector('.ev-entry')!)
+    const detail = within(screen.getByRole('region', { name: 'Selected item details' }))
+    expect(detail.getByText('wired (1 listener)')).toBeInTheDocument()
+    expect(detail.getByText('DEMO-101 · reset')).toBeInTheDocument()
+    expect(detail.getByText('Count window expired')).toBeInTheDocument()
+  })
+
+  it('replays delivery facts after a resolved card and its listener leave the snapshot', () => {
+    const snapshot = { ...bundle.snapshot, cards: [], listeners: [] }
+    const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+    const log = within(container.querySelector<HTMLElement>('.ev-log')!)
+    fireEvent.click(log.getByRole('button', { name: /PR #412 merged into main/i }))
+    const detail = within(screen.getByRole('region', { name: 'Selected item details' }))
+    expect(detail.getByText('sub-demo-101')).toBeInTheDocument()
+    expect(detail.getByText('DEMO-101 · matched')).toBeInTheDocument()
+    expect(detail.queryByText(/Direct delivery/)).not.toBeInTheDocument()
+    const facts = within(detail.getByLabelText('Delivery del-demo-101 facts'))
+    for (const label of [/^mate-alpha$/, /GitHub PR merge/, /^demo-task-401 \(mate-alpha\)/, /Accepted at/, /carried out/]) {
+      expect(facts.getByText(label)).toBeInTheDocument()
+    }
+  })
+
+  it('shows matched and partial outcomes awaiting delivery without live cards', () => {
+    const hit = bundle.snapshot.recent_history[3]!
+    const snapshot = { ...bundle.snapshot, cards: [], deliveries: [], recent_history: [hit] }
+    const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+    fireEvent.click(container.querySelector('.ev-entry')!)
+    const detail = within(screen.getByRole('region', { name: 'Selected item details' }))
+    expect(detail.getByText('DEMO-103 · matched')).toBeInTheDocument()
+    expect(detail.getByText('DEMO-104 · partial')).toBeInTheDocument()
+    expect(detail.getByText('sub-demo-104')).toBeInTheDocument()
+    expect(detail.getByText(/Pending · staging-approved/)).toBeInTheDocument()
+  })
+
+  it('shows "Event feed not available" and an empty frame on 404 without inventing data', async () => {
+    vi.mocked(apiFetch).mockResolvedValue(new Response(JSON.stringify({ ok: false }), { status: 404 }))
+    render(<EventerMonitor />)
+    await flushMicrotasks()
+
+    expect(screen.getAllByText('Event feed not available').length).toBeGreaterThanOrEqual(1)
+    expect(screen.queryByText('DEMO-101')).not.toBeInTheDocument()
+    for (const [, init] of vi.mocked(apiFetch).mock.calls) {
+      expect(init?.method ?? 'GET').toBe('GET')
+    }
+  })
+
+  it('renders all 4 stages, distinguishes owner/waiting_on/recipient/accepted/carried_out, and preserves GET-only replay', async () => {
+    const onOpenCard = vi.fn()
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
+      .mockResolvedValueOnce(sseResponse([': keepalive\n\n'], true))
+
+    const { container } = render(<EventerMonitor onOpenCard={onOpenCard} />)
+    await flushMicrotasks()
+
+    // Four stage headers in order
+    const headings = [...container.querySelectorAll('.ev-head')].map(el => el.childNodes[0]?.textContent?.trim())
+    expect(headings).toEqual(['Events', 'Listeners', 'Cards', 'Workers'])
+
+    // Unwired/manual card appears marked Manual with no listener invented
+    expect(screen.getByText('Manual')).toBeInTheDocument()
+
+    // Event card bold line shows short summary (not technical event_type) and linked worker shows card number + single state
+    const eventTitleEl = container.querySelector('.ev-ev .ev-ev-title')
+    expect(eventTitleEl?.textContent).toBe('PR #412 head updated on acme-iot/field-controller')
+    expect(screen.getByText('101 · Waiting')).toBeInTheDocument()
+
+    // Event log counts: 6 events, 2 unmatched
+    expect(screen.getByText('6 events · 2 unmatched')).toBeInTheDocument()
+    const logRegion = container.querySelector('.ev-log') as HTMLElement
+
+    // Replay a miss (PR #412 head updated)
+    const missRow = within(logRegion).getByRole('button', { name: /PR #412 head updated/i })
+    fireEvent.click(missRow)
+    expect(screen.getAllByText(/Replay ·/i).length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText(/Evaluated completely with no matching listener/i)).toBeInTheDocument()
+
+    // Replay a match (PR #412 merged into main) -> shows all 5 distinct facts
+    const matchRow = within(logRegion).getByRole('button', { name: /PR #412 merged into main/i })
+    fireEvent.click(matchRow)
+    const detail = container.querySelector('.ev-detail') as HTMLElement
+    expect(within(detail).getAllByText('mate-alpha').length).toBeGreaterThanOrEqual(1)
+    expect(within(detail).getAllByText(/GitHub PR merge/).length).toBeGreaterThanOrEqual(1)
+    expect(within(detail).getAllByText(/demo-task-401 \(mate-alpha\)/).length).toBeGreaterThanOrEqual(1)
+    expect(within(detail).getAllByText(/Accepted at/i).length).toBeGreaterThanOrEqual(1)
+    expect(within(detail).getAllByText(/carried out/i).length).toBeGreaterThanOrEqual(1)
+
+    // Selecting Open card details in Overview invokes onOpenCard
+    fireEvent.click(within(detail).getByRole('button', { name: /Open card details in Overview/i }))
+    expect(onOpenCard).toHaveBeenCalledWith('jira:demo.atlassian.invalid:10001:90101')
+
+    // Replay direct delivery (bulletin) -> shows endpoint without invented card, accepted vs execution not started
+    const directRow = within(logRegion).getByRole('button', { name: /Published release-updates bulletin/i })
+    fireEvent.click(directRow)
+    expect(within(detail).getByText(/Direct delivery · Demo Webhook Sink/i)).toBeInTheDocument()
+    expect(within(detail).getAllByText(/not started/i).length).toBeGreaterThanOrEqual(1)
+    expect(within(detail).getAllByText(/HTTP 503/i).length).toBeGreaterThanOrEqual(1)
+
+    // Spy check: zero non-GET requests left the page
+    expect(vi.mocked(apiFetch).mock.calls.length).toBeGreaterThanOrEqual(2)
+    for (const [, init] of vi.mocked(apiFetch).mock.calls) {
+      expect(init?.method ?? 'GET').toBe('GET')
+    }
+  })
+
+  it('catches up via history on delta cursor mismatch, rebuilds on expired_cursor, and recovers from stale 45s timeout', async () => {
+    const outOfOrderDelta: EventerDelta = {
+      ...bundle.deltas[0]!,
+      previous_cursor: 'ev:seq:999',
+      cursor: 'ev:seq:1000',
+      sequence: 1000,
+    }
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
+      // Stream 1 delivers an out-of-order delta -> triggers history catch-up
+      .mockResolvedValueOnce(sseResponse([`event: delta\ndata: ${JSON.stringify(outOfOrderDelta)}\n\n`]))
+      // History catch-up returns expired_cursor -> triggers fresh snapshot rebuild
+      .mockResolvedValueOnce(jsonResponse(bundle.resume_examples[2]))
+      // Fresh snapshot rebuild
+      .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
+      // Stream 2 opens and goes silent -> triggers 45s stale timeout
+      .mockResolvedValueOnce(sseResponse([], true))
+      // Catch-up after stale -> returns ok resume example (ev:seq:7)
+      .mockResolvedValueOnce(jsonResponse(bundle.resume_examples[0]))
+      // Stream 3 stays open with comment heartbeat
+      .mockResolvedValueOnce(sseResponse([': keepalive\n\n'], true))
+
+    render(<EventerMonitor />)
+    await flushMicrotasks(12)
+
+    // Expired cursor retention notice was applied and fresh snapshot rebuilt
+    expect(screen.getByText('6 events · 2 unmatched')).toBeInTheDocument()
+
+    expect(screen.getByText(/retention floor/)).toBeInTheDocument()
+
+    // Advance 45s without heartbeat -> feed marks itself stale and stops animating
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(STALE_FEED_TIMEOUT_MS + 100)
+    })
+    await flushMicrotasks(6)
+    expect(screen.getByText('Feed stale')).toBeInTheDocument()
+    expect(screen.getByText(/Animations paused/i)).toBeInTheDocument()
+
+    // Reconnect backoff runs and catches up ev:seq:7 without duplicates
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000)
+    })
+    await flushMicrotasks(10)
+
+    expect(screen.getByText(/7 events · 2 unmatched · 1 not evaluated/i)).toBeInTheDocument()
+    for (const [, init] of vi.mocked(apiFetch).mock.calls) {
+      expect(init?.method ?? 'GET').toBe('GET')
+    }
+  })
+
+  it('preserves user scroll position when scrolling away and jumps to latest on click', async () => {
+    let pushDelta!: (d: string) => void
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        pushDelta = text => ctrl.enqueue(encoder.encode(text))
+      },
+    })
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
+      .mockResolvedValueOnce(new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
+
+    const mounted = render(<EventerMonitor />)
+    await flushMicrotasks()
+
+    const liveLog = mounted.container.querySelector('.ev-log') as HTMLDivElement
+    let currentTop = 400
+    Object.defineProperty(liveLog, 'scrollHeight', { value: 600, configurable: true })
+    Object.defineProperty(liveLog, 'clientHeight', { value: 174, configurable: true })
+    Object.defineProperty(liveLog, 'scrollTop', {
+      get: () => currentTop,
+      set: v => { currentTop = v },
+      configurable: true,
+    })
+
+    currentTop = 120
+    fireEvent.scroll(liveLog)
+    expect(screen.getByRole('button', { name: /Jump to latest/i })).toBeInTheDocument()
+
+    pushDelta(`event: delta\ndata: ${JSON.stringify(bundle.deltas[0])}\n\n`)
+    await flushMicrotasks()
+
+    // Scroll position held at 120 while new entry counter updated
+    expect(currentTop).toBe(120)
+    expect(screen.getByRole('button', { name: /Latest ↓ · 1 new/i })).toBeInTheDocument()
+
+    // Clicking jump resumes following latest and scrolls to bottom
+    fireEvent.click(screen.getByRole('button', { name: /Latest ↓ · 1 new/i }))
+    expect(currentTop).toBe(600)
+    expect(screen.getByRole('button', { name: /Following latest/i })).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('reveals overflow items past the per-group limit without silent drops and bounds log DOM rows', () => {
+    const manyCards: EventerCardWait[] = Array.from({ length: MAX_GROUP_VISIBLE_ITEMS + 4 }, (_, idx) => ({
+      ...bundle.snapshot.cards[0]!,
+      card_id: `jira:demo.atlassian.invalid:10001:990${idx}`,
+      card_key: `DEMO-${200 + idx}`,
+      title: `Overflow card ${idx + 1}`,
+      project: 'Overflow Project',
+    }))
+
+    const manyHistory = Array.from({ length: MAX_RETAINED_EVENTS }, (_, idx) => ({
+      ...bundle.snapshot.recent_history[0]!,
+      cursor: `ev:seq:${idx + 1}`,
+      sequence: idx + 1,
+      event: {
+        ...bundle.snapshot.recent_history[0]!.event!,
+        event_id: `evt-dom-${idx + 1}`,
+        summary: `Event row #${idx + 1}`,
+      },
+    }))
+
+    const largeSnapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      snapshot_watermark: { cursor: `ev:seq:${MAX_RETAINED_EVENTS}`, sequence: MAX_RETAINED_EVENTS, captured_at: '2026-10-15T14:05:00Z' },
+      cards: manyCards,
+      recent_history: manyHistory,
+    }
+
+    const { container } = render(<StaticEventerMonitor snapshot={largeSnapshot} />)
+
+    // DOM renders at most LOG_PAGE_SIZE (100) rows initially while reporting all 1000 retained
+    expect(container.querySelectorAll('.ev-entry')).toHaveLength(LOG_PAGE_SIZE)
+    expect(screen.getByText(/1000 events · 1000 unmatched/i)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show 100 older retained' }))
+    expect(container.querySelectorAll('.ev-entry')).toHaveLength(2 * LOG_PAGE_SIZE)
+    expect(apiFetch).not.toHaveBeenCalled()
+
+    // Overflow project shows +4 more and expands all 16 on click
+    expect(screen.queryByText('Overflow card 16')).not.toBeInTheDocument()
+    const moreButtons = screen.getAllByRole('button', { name: '+4 more' })
+    fireEvent.click(moreButtons[0]!)
+    expect(screen.getByText('Overflow card 16')).toBeInTheDocument()
+  })
+
+  it('parses SSE comment heartbeats and multiline data frames', () => {
+    const parsed = parseSseBuffer(': keepalive\n\nevent: delta\nid: ev:seq:7\ndata: {"a":1}\n\npartial')
+    expect(parsed.frames).toEqual([
+      { event: 'heartbeat', id: null, data: '', isCommentOnly: true },
+      { event: 'delta', id: 'ev:seq:7', data: '{"a":1}', isCommentOnly: false },
+    ])
+    expect(parsed.rest).toBe('partial')
+  })
+})

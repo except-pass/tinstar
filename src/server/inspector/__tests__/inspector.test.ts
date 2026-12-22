@@ -1,0 +1,1347 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createServer, type Server } from 'node:http'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  assembleReviewPacket,
+  attachSharedFixLinks,
+  buildQueueReport,
+  formatQueueReportMarkdown,
+  InspectorReader,
+  type AttachmentReadState,
+} from '../index'
+import {
+  isCriterionProven,
+  isPacketEligibleForBatch,
+  queueReportSchema,
+  reviewPacketSchema,
+} from '../../../shared/reviewPacket'
+import type { VerificationPlan } from '../../../shared/workflow'
+import { JiraWork } from '../../reconciliation/jiraWork'
+import type { JiraWorkConfig } from '../../reconciliation/config'
+import { ReconciliationMcp } from '../../reconciliation/mcp'
+import { seedOriginAllowlist } from '../../api/originAllowlist'
+import { buildQueue } from '../../reconciliation/queue'
+import { fixtureQueue, fixtureScene } from '../../../../test-fixtures/reconciliation/scenes'
+import { buildWorkerLinkReport } from '../../reconciliation/workerLinkReport'
+import { TswTendHandler, type TendJiraAdapter } from '../../reconciliation/tswTend'
+import type { TswTendConfig } from '../../reconciliation/config'
+
+const basePlan: VerificationPlan = {
+  schema: 'tinstar.verification-plan.v1',
+  criteria: [
+    {
+      criterion_id: 'AC-01',
+      outcome: {
+        given: 'Sample state A',
+        when: 'Action A runs',
+        expect: 'Expected result A',
+        fails_if: 'Failure condition A',
+      },
+      method: 'automated_check',
+      setup: {
+        environment: 'isolated-ci',
+        role: 'runner',
+        data: 'Sample dataset A',
+        build: 'rev-1',
+        equipment: 'Node 22',
+        steps: ['Run automated check A'],
+      },
+      proof_required: 'Test log for AC-01',
+      reviewer: 'inspector:review-bot',
+      owner_reserved: null,
+      release_checks: [],
+    },
+    {
+      criterion_id: 'AC-02',
+      outcome: {
+        given: 'Sample state B',
+        when: 'Action B runs',
+        expect: 'Expected result B',
+        fails_if: 'Failure condition B',
+      },
+      method: 'independent_test',
+      setup: {
+        environment: 'staging-web',
+        role: 'reviewer',
+        data: 'Sample dataset B',
+        build: 'rev-1',
+        equipment: 'Headless browser',
+        steps: ['Verify behavior B independently'],
+      },
+      proof_required: 'Attachment trace for AC-02',
+      reviewer: 'inspector:review-bot',
+      owner_reserved: null,
+      release_checks: [],
+    },
+  ],
+}
+
+const jiraWorkConfig: JiraWorkConfig = {
+  mode: 'work',
+  url: 'https://example.atlassian.net',
+  cloudId: '11111111-2222-4333-8444-555555555555',
+  projectId: '10001',
+  issueTypes: { Task: '10100', Epic: '10101' },
+  fields: {
+    owner: 'customfield_10010',
+    decisions: 'customfield_10011',
+    blockerType: 'customfield_10012',
+    blockerTarget: 'customfield_10013',
+    blockerCondition: 'customfield_10014',
+  },
+  blocksLinkTypeId: '10000',
+  token: 'fixture-jira-token',
+}
+
+const servers: Server[] = []
+const dirs: string[] = []
+
+afterEach(async () => {
+  while (servers.length) {
+    const server = servers.pop()!
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+  while (dirs.length) {
+    await rm(dirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+describe('Inspector assembler', () => {
+  it('retrieves comment & attachment proof, marks missing proof as missing, and flags inaccessible attachments without calling them missing', () => {
+    const card = {
+      id: 'jira:example.atlassian.net:10001:425',
+      key: 'DEMO-425',
+      title: 'Verify comment and attachment evidence',
+      status: 'Ready for Review',
+      url: 'https://example.atlassian.net/browse/DEMO-425',
+      updated_at: '2026-12-22T14:00:00Z',
+      owner: 'Firstmate',
+      assignee: null,
+      description: 'Verification target',
+      links: [],
+    }
+
+    const packet = assembleReviewPacket({
+      card,
+      contract: { hash: 'a'.repeat(64), verification_plan: basePlan },
+      comments: {
+        items: [
+          {
+            id: '101',
+            body: '[independent check] AC-01 PASS on build: rev-1 env: isolated-ci',
+            created_at: '2026-12-22T13:50:00Z',
+            author: 'inspector:review-bot',
+            kind: 'independent_check',
+            criterion_ids: ['AC-01'],
+            outcome: 'pass',
+            build_revision: 'rev-1',
+            environment: 'isolated-ci',
+          },
+        ],
+        complete: true,
+      },
+      attachments: {
+        status: 'available',
+        items: [
+          {
+            id: '9001',
+            filename: 'ac02-trace.log',
+            mime_type: 'text/plain',
+            size: 120,
+            created_at: '2026-12-22T13:55:00Z',
+            author: 'worker:builder-1',
+            access: 'inaccessible',
+            access_reason: 'HTTP 403 from attachment store',
+            criterion_ids: ['AC-02'],
+            build_revision: 'rev-1',
+          },
+        ],
+      },
+      assembled_at: '2026-12-22T14:05:00Z',
+    })
+
+    expect(reviewPacketSchema.parse(packet)).toBeTruthy()
+    expect(packet.import_kind).toBe('live')
+    expect(isCriterionProven(packet, 'AC-01')).toBe(true)
+    expect(packet.findings.find(f => f.criterion_id === 'AC-02')?.state).toBe('inaccessible')
+    expect(packet.recommendation.action).toBe('gathering')
+    expect(packet.recommendation.eligible).toBe(false)
+
+    // With complete comments and empty attachment inventory, missing AC-02 is marked missing (not pass or blank)
+    const missingPacket = assembleReviewPacket({
+      card: { ...card, key: 'DEMO-470', id: 'jira:example.atlassian.net:10001:470' },
+      contract: { hash: 'b'.repeat(64), verification_plan: basePlan },
+      comments: { items: [], complete: true },
+      attachments: { status: 'available', items: [] },
+      assembled_at: '2026-12-22T14:05:00Z',
+    })
+    expect(missingPacket.findings.map(f => f.state)).toEqual(['missing', 'missing'])
+
+    // When attachment route is not deployed yet, never call unverified criteria "missing"
+    const notReadablePacket = assembleReviewPacket({
+      card: { ...card, key: 'DEMO-470', id: 'jira:example.atlassian.net:10001:470' },
+      contract: { hash: 'b'.repeat(64), verification_plan: basePlan },
+      comments: { items: [], complete: true },
+      attachments: { status: 'not_readable_yet', reason: 'Attachments not readable yet' },
+      assembled_at: '2026-12-22T14:05:00Z',
+    })
+    expect(notReadablePacket.findings.map(f => f.state)).toEqual(['unknown', 'unknown'])
+
+    // When comments are truncated, never call unverified criteria "missing"
+    const truncatedComments = assembleReviewPacket({
+      card,
+      contract: { hash: 'a'.repeat(64), verification_plan: basePlan },
+      comments: { items: [], complete: false, truncated_reason: 'Truncated at 50' },
+      attachments: { status: 'available', items: [] },
+      assembled_at: '2026-12-22T14:05:00Z',
+    })
+    expect(truncatedComments.findings.map(f => f.state)).toEqual(['unknown', 'unknown'])
+  })
+
+  it('keeps reported, independent, owner-reserved, waived, blocked, substitute, stale, and inferred states distinct', () => {
+    const ownerPlan: VerificationPlan = {
+      schema: 'tinstar.verification-plan.v1',
+      criteria: [
+        basePlan.criteria[0]!,
+        {
+          ...basePlan.criteria[1]!,
+          criterion_id: 'AC-02',
+          owner_reserved: 'Only the owner may judge visual parity.',
+        },
+        { ...basePlan.criteria[0]!, criterion_id: 'AC-03' },
+        { ...basePlan.criteria[0]!, criterion_id: 'AC-04' },
+        { ...basePlan.criteria[0]!, criterion_id: 'AC-05' },
+        { ...basePlan.criteria[0]!, criterion_id: 'AC-06' },
+      ],
+    }
+
+    const packet = assembleReviewPacket({
+      card: {
+        id: 'jira:example.atlassian.net:10001:505',
+        key: 'DEMO-505',
+        title: 'Mixed evidence states',
+        status: 'Ready for Review',
+        updated_at: '2026-12-22T14:00:00Z',
+        links: [],
+      },
+      contract: {
+        hash: 'c'.repeat(64),
+        verification_plan: ownerPlan,
+        criterion_changed_at: { 'AC-06': '2026-12-22T13:15:00Z' },
+      },
+      build: { kind: 'web', revision: 'rev-2', url: 'https://demo.example.com/builds/rev-2' },
+      comments: {
+        complete: true,
+        items: [
+          {
+            id: '1',
+            body: 'Worker report: AC-01 PASS on build: rev-2',
+            created_at: '2026-12-22T13:30:00Z',
+            author: 'worker:builder-1',
+            kind: 'worker_report',
+            criterion_ids: ['AC-01'],
+            outcome: 'pass',
+            build_revision: 'rev-2',
+          },
+          {
+            id: '2',
+            body: 'Captured screenshot for AC-02 build: rev-2',
+            created_at: '2026-12-22T13:35:00Z',
+            author: 'inspector:review-bot',
+            kind: 'independent_check',
+            criterion_ids: ['AC-02'],
+            build_revision: 'rev-2',
+          },
+          {
+            id: '3',
+            body: 'Waive AC-03: legacy Safari tested manually by owner on rev-2',
+            created_at: '2026-12-22T13:40:00Z',
+            author: 'owner:demo-owner',
+            kind: 'waiver',
+            criterion_ids: ['AC-03'],
+            waiver: { source: 'owner:demo-owner', scope: 'AC-03 single cycle waiver' },
+            build_revision: 'rev-2',
+          },
+          {
+            id: '4',
+            body: 'AC-04 blocked by lab rig maintenance',
+            created_at: '2026-12-22T13:45:00Z',
+            author: 'inspector:review-bot',
+            kind: 'blocker',
+            criterion_ids: ['AC-04'],
+            outcome: 'blocked',
+            build_revision: 'rev-2',
+          },
+          {
+            id: '5',
+            body: 'AC-05 ran on simulator substitute only',
+            created_at: '2026-12-22T13:46:00Z',
+            author: 'worker:builder-1',
+            kind: 'substitute',
+            criterion_ids: ['AC-05'],
+            outcome: 'substitute',
+            build_revision: 'rev-2',
+          },
+          {
+            id: '6',
+            body: 'AC-06 passed before revision on rev-2',
+            created_at: '2026-12-22T13:00:00Z',
+            author: 'inspector:review-bot',
+            kind: 'independent_check',
+            criterion_ids: ['AC-06'],
+            outcome: 'pass',
+            build_revision: 'rev-2',
+          },
+        ],
+      },
+      attachments: { status: 'available', items: [] },
+      assembled_at: '2026-12-22T14:00:00Z',
+    })
+
+    const byId = (id: string) => packet.findings.find(f => f.criterion_id === id)!
+    expect(byId('AC-01')).toMatchObject({ state: 'pass', basis: 'reported' })
+    expect(isCriterionProven(packet, 'AC-01')).toBe(false)
+    expect(byId('AC-02')).toMatchObject({ state: 'unknown' })
+    expect(byId('AC-03')).toMatchObject({ state: 'waived', waiver: { source: 'owner:demo-owner', scope: 'AC-03 single cycle waiver' } })
+    expect(byId('AC-04')).toMatchObject({ state: 'blocked' })
+    expect(byId('AC-05')).toMatchObject({ state: 'substitute' })
+    expect(byId('AC-06')).toMatchObject({ state: 'stale' })
+    expect(isPacketEligibleForBatch(packet)).toBe(false)
+
+    // Legacy card without verification_plan is marked inferred
+    const inferred = assembleReviewPacket({
+      card: {
+        id: 'jira:example.atlassian.net:10001:107',
+        key: 'DEMO-107',
+        title: 'Legacy review card',
+        status: 'Ready for Review',
+        updated_at: '2026-12-22T12:00:00Z',
+        description: '- unrelated\n## Acceptance criteria\n1. Export CSV works\n2. Totals match\n## Notes\n- unrelated',
+      },
+      comments: { items: [], complete: true },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(inferred.import_kind).toBe('inferred')
+    expect(inferred.contract_version).toBeNull()
+    expect(inferred.plan.map(c => c.criterion_id)).toEqual(['AC-01', 'AC-02'])
+  })
+
+  it('keeps both card links and separate behavior checks when two cards share one PR fix', () => {
+    const sharedPr = 'https://github.com/example/repo/pull/405'
+    const singleCriterionPlan: VerificationPlan = {
+      schema: 'tinstar.verification-plan.v1',
+      criteria: [basePlan.criteria[0]!],
+    }
+
+    const p1 = assembleReviewPacket({
+      card: {
+        id: 'jira:example.atlassian.net:10001:431',
+        key: 'DEMO-431',
+        title: 'First card sharing fix',
+        status: 'Ready for Review',
+        updated_at: '2026-12-22T14:00:00Z',
+        links: [{ label: 'relates to', target_key: 'DEMO-432' }],
+      },
+      contract: { hash: 'd'.repeat(64), verification_plan: singleCriterionPlan },
+      build: { kind: 'pr', revision: 'rev-shared-405', url: sharedPr },
+      comments: {
+        complete: true,
+        items: [
+          {
+            id: '11',
+            body: `Independent check PASS on ${sharedPr} build: rev-shared-405`,
+            created_at: '2026-12-22T13:55:00Z',
+            author: 'inspector:review-bot',
+            kind: 'independent_check',
+            criterion_ids: ['AC-01'],
+            outcome: 'pass',
+            build_revision: 'rev-shared-405',
+          },
+        ],
+      },
+      attachments: { status: 'available', items: [] },
+      assembled_at: '2026-12-22T14:00:00Z',
+    })
+
+    const p2 = assembleReviewPacket({
+      card: {
+        id: 'jira:example.atlassian.net:10001:432',
+        key: 'DEMO-432',
+        title: 'Second card sharing fix',
+        status: 'Ready for Review',
+        updated_at: '2026-12-22T14:00:00Z',
+        links: [],
+      },
+      contract: { hash: 'e'.repeat(64), verification_plan: singleCriterionPlan },
+      build: { kind: 'pr', revision: 'rev-shared-405', url: sharedPr },
+      comments: { complete: true, items: [] },
+      attachments: { status: 'available', items: [] },
+      assembled_at: '2026-12-22T14:00:00Z',
+    })
+
+    const linked = attachSharedFixLinks([p1, p2])
+    expect(linked[0]!.related_cards.some(r => r.key === 'DEMO-432')).toBe(true)
+    expect(linked[1]!.related_cards.some(r => r.key === 'DEMO-431' && r.reason === 'same fix')).toBe(true)
+    expect(linked[0]!.recommendation.action).toBe('accept')
+    expect(linked[1]!.findings[0]!.state).toBe('missing')
+    expect(linked[1]!.recommendation.action).toBe('gathering')
+  })
+
+  it('demonstrates interrupted paging, replaced build staleness, and counts in queue reports', () => {
+    const singlePlan: VerificationPlan = {
+      schema: 'tinstar.verification-plan.v1',
+      criteria: [basePlan.criteria[0]!],
+    }
+
+    const foundPacket = assembleReviewPacket({
+      card: { id: 'jira:example.atlassian.net:10001:101', key: 'DEMO-101', title: 'Found card', status: 'Ready for Review', updated_at: '2026-12-22T14:00:00Z' },
+      contract: { hash: 'a'.repeat(64), verification_plan: singlePlan },
+      build: { kind: 'backend', revision: 'rev-1', url: null },
+      comments: {
+        complete: true,
+        items: [{
+          id: '1', body: 'Independent check PASS', created_at: '2026-12-22T13:55:00Z',
+          author: 'inspector:review-bot', kind: 'independent_check', criterion_ids: ['AC-01'], outcome: 'pass', build_revision: 'rev-1',
+        }],
+      },
+      attachments: { status: 'available', items: [] },
+      assembled_at: '2026-12-22T14:00:00Z',
+    })
+
+    // Replaced build: evidence was on rev-1, current build is rev-2
+    const stalePacket = assembleReviewPacket({
+      card: { id: 'jira:example.atlassian.net:10001:106', key: 'DEMO-106', title: 'Replaced build card', status: 'Ready for Review', updated_at: '2026-12-22T14:05:00Z' },
+      contract: { hash: 'b'.repeat(64), verification_plan: singlePlan },
+      build: { kind: 'backend', revision: 'rev-2', url: null },
+      comments: {
+        complete: true,
+        items: [{
+          id: '2', body: 'Independent check PASS on rev-1', created_at: '2026-12-22T13:00:00Z',
+          author: 'inspector:review-bot', kind: 'independent_check', criterion_ids: ['AC-01'], outcome: 'pass', build_revision: 'rev-1',
+        }],
+      },
+      attachments: { status: 'available', items: [] },
+      assembled_at: '2026-12-22T14:06:00Z',
+    })
+
+    const report = buildQueueReport({
+      snapshot_id: 'snap-demo-1',
+      taken_at: '2026-12-22T14:10:00Z',
+      expected: 4,
+      paging_complete: false,
+      paging_reason: 'Paging interrupted at offset 3 (HTTP 429)',
+      entries: [
+        { card_key: 'DEMO-101', card_title: 'Found card', packet: foundPacket },
+        { card_key: 'DEMO-106', card_title: 'Replaced build card', packet: stalePacket },
+        { card_key: 'DEMO-111', card_title: 'Failed card', error: 'HTTP 502 from board' },
+      ],
+    })
+
+    expect(queueReportSchema.parse(report)).toBeTruthy()
+    expect(report.coverage).toEqual({
+      complete: false,
+      expected: 4,
+      read: 3,
+      reason: 'Paging interrupted at offset 3 (HTTP 429); Read 3 of 4 expected cards; 1 card read(s) failed',
+    })
+    expect(report.counts).toEqual({ found: 2, inaccessible: 0, incomplete: 0, stale: 1, failed: 1 })
+    const md = formatQueueReportMarkdown(report)
+    expect(md).toContain('Counts: found=2 inaccessible=0 incomplete=0 stale=1 failed=1')
+    expect(md).toContain('DEMO-106 | stale |')
+  })
+
+  it('paginates every comment in InspectorReader and bounds concurrency to <= 4', async () => {
+    let activeReads = 0
+    let maxConcurrent = 0
+    const commentsPage1 = Array.from({ length: 50 }, (_, idx) => ({
+      id: String(1000 + idx),
+      body: `Note ${idx}`,
+      created: '2026-12-22T13:00:00.000Z',
+      author: { accountId: 'worker-1' },
+    }))
+    const commentsPage2 = [{
+      id: '1050',
+      body: '[independent check] AC-01 PASS build: rev-9 token=private-value https://example.org/proof?sig=hidden-signature',
+      created: '2026-12-22T13:55:00.000Z',
+      author: { accountId: 'inspector:review-bot' },
+    }]
+
+    const fetcher: typeof fetch = async (input) => {
+      const parsed = new URL(String(input))
+      const path = parsed.pathname.replace(/^.*\/rest\/api\/3\//, '')
+      if (path.startsWith('issue/') && !path.includes('/comment') && !path.includes('/changelog')) {
+        activeReads++
+        maxConcurrent = Math.max(maxConcurrent, activeReads)
+        await new Promise(resolve => setTimeout(resolve, 10))
+        activeReads--
+        const issueId = path.split('/')[1]!
+        return Response.json({
+          id: issueId,
+          key: `DEMO-${issueId}`,
+          fields: {
+            project: { id: '10001', key: 'DEMO' },
+            issuetype: { id: '10100', name: 'Task' },
+            summary: `Card ${issueId}`,
+            status: { id: '10078', name: 'Ready for Review' },
+            updated: '2026-12-22T14:00:00.000Z',
+            duedate: null,
+            labels: [],
+            assignee: null,
+            description: { type: 'doc', version: 1, content: [
+              { type: 'heading', content: [{ type: 'text', text: 'Acceptance criteria' }] },
+              { type: 'paragraph', content: [{ type: 'text', text: 'AC-01: Must handle:' }] },
+              { type: 'paragraph', content: [{ type: 'text', text: 'Given user signs in:' }] },
+              { type: 'heading', content: [{ type: 'text', text: 'Other information' }] },
+              { type: 'paragraph', content: [{ type: 'text', text: 'Unrelated text' }] },
+            ] },
+            issuelinks: [],
+            attachment: [
+              { id: '501', filename: 'proof.txt', mimeType: 'text/plain', size: 15, created: '2026-12-22T13:50:00.000Z', author: { displayName: 'worker' } },
+              { id: '502', filename: 'large.log', mimeType: 'text/plain', size: 65537 },
+              { id: '503', filename: 'stream.json', mimeType: 'application/json' },
+            ],
+            customfield_10010: { value: 'Firstmate' },
+            customfield_10011: '',
+            customfield_10012: null,
+            customfield_10013: null,
+            customfield_10014: null,
+          },
+          properties: {},
+        })
+      }
+      if (path.endsWith('/comment')) {
+        const startAt = Number(parsed.searchParams.get('startAt') ?? '0')
+        return Response.json(
+          startAt === 0
+            ? { startAt: 0, total: 51, comments: commentsPage1 }
+            : { startAt: 50, total: 51, comments: commentsPage2 },
+        )
+      }
+      if (path.endsWith('/changelog')) {
+        return Response.json({ startAt: 0, total: 0, values: [] })
+      }
+      if (path === 'attachment/content/503') return new Response('x'.repeat(65537))
+      if (path === 'attachment/content/501') {
+        return new Response('AC-01 PASS rev-9', { status: 200 })
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    }
+
+    const root = await mkdtemp(join(tmpdir(), 'inspector-reader-'))
+    dirs.push(root)
+    const jira = new JiraWork(jiraWorkConfig, root, fetcher)
+    const reader = new InspectorReader(jira, {
+      readImplementationContract: async () => ({
+        outcome: 'available',
+        manifest: { version: 'v1', revision_id: 'initial', hash: 'f'.repeat(64) },
+        verification_plan: { schema: 'tinstar.verification-plan.v1', criteria: [basePlan.criteria[0]!] },
+      }),
+    })
+
+    const targets = Array.from({ length: 6 }, (_, i) => ({
+      id: `jira:example.atlassian.net:10001:${200 + i}`,
+      key: `DEMO-${200 + i}`,
+      title: `Card ${200 + i}`,
+    }))
+
+    const { report, packets } = await reader.readQueue(
+      targets,
+      { expected: 6, paging_complete: true },
+      { snapshot_id: 'snap-reader-1', concurrency: 8, read_attachment_previews: true },
+    )
+    expect(JSON.stringify(packets)).not.toMatch(/private-value|hidden-signature/)
+    const failed = await new InspectorReader(jira, {
+      readImplementationContract: async () => ({ outcome: 'unavailable', code: 'source-unavailable', message: 'secret=private-value' }),
+    }).readQueue(targets.slice(0, 1), { expected: 1, paging_complete: true }, { snapshot_id: 'failed' })
+    expect(failed.report.counts.failed).toBe(1)
+    expect(failed.report.cards[0]?.error).toContain('source-unavailable')
+    expect(JSON.stringify(failed)).not.toContain('private-value')
+    const inferred = await new InspectorReader(jira).readCard(targets[0]!.id)
+    expect(inferred.plan.map(c => c.outcome.expect)).toEqual(['Must handle:', 'Given user signs in:'])
+    const ordinary = await jira.get(targets[0]!.id, false)
+    expect(ordinary.card?.description).toBe('Acceptance criteria\nAC-01: Must handle:\nGiven user signs in:\nOther information\nUnrelated text')
+    expect(maxConcurrent).toBeLessThanOrEqual(4)
+    expect(packets).toHaveLength(6)
+    expect(report.counts.found).toBe(6)
+    expect(report.counts.inaccessible).toBe(0)
+    for (const id of ['att-502', 'att-503']) {
+      expect(packets[0]!.evidence.find(e => e.evidence_id === id)?.access.status).toBe('available')
+    }
+    expect(packets[0]!.evidence.some(ev => ev.evidence_id === 'comment-1050')).toBe(true)
+    expect(packets[0]!.evidence.some(ev => ev.evidence_id === 'att-501')).toBe(true)
+  })
+
+  const card = { id: '101', key: 'DEMO-101', title: 'Legacy title', status: 'Review', updated_at: '2026-12-22T14:00:00Z' }
+  const old = '2026-12-22T12:00:00Z'
+  const recent = '2026-12-22T13:00:00Z'
+  const attachment = { id: '11', filename: 'proof.png', size: 12, mime_type: 'image/png', created_at: old, author: null, access: 'available' as const }
+
+  it.each([
+    ['PASS', 'pass', 'accept'],
+    ['FAIL', 'fail', 'return'],
+  ])('preserves independent %s notes on binary attachments', (verdict, state, action) => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: { ...basePlan, criteria: [basePlan.criteria[0]!] } },
+      comments: { complete: true, items: [{
+        id: '1', author_id: 'reviewer', created_at: recent,
+        body: `Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\n\n[independent check] AC-01 ${verdict} build: rev-2 — header alignment`,
+      }] },
+      attachments: { status: 'available', items: [attachment] },
+    })
+    expect(packet.findings[0]).toMatchObject({ state, basis: 'independent', verifier: 'reviewer', note: expect.stringContaining('header alignment') })
+    expect(packet.recommendation.action).toBe(action)
+    expect(packet.evidence.find(e => e.evidence_id === 'att-11')?.build_revision).toBe('rev-2')
+  })
+
+  const singlePlan = { ...basePlan, criteria: [basePlan.criteria[0]!] }
+  const deniedFile = { ...attachment, access: 'inaccessible' as const, access_reason: 'HTTP 403' }
+
+  function withAttachmentNote(note: string, attachments: AttachmentReadState) {
+    return assembleReviewPacket({
+      card, contract: { verification_plan: singlePlan },
+      comments: { complete: true, items: [{
+        id: '1', created_at: recent,
+        body: `Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\n\n${note}`,
+      }] },
+      attachments,
+    })
+  }
+
+  it.each(['unavailable', 'not_readable_yet'] as const)('reports %s inventory separately from readable verdicts', status => {
+    const packet = withAttachmentNote('[independent check] AC-01 FAIL build: rev-2', { status, reason: 'Cannot list files' })
+    expect(packet.findings[0]?.state).toBe('fail')
+    expect(packet.recommendation.action).toBe('return')
+    expect(packet.evidence[0]).toMatchObject({ source: { kind: 'jira_comment', id: '1' }, access: { status: 'available' } })
+    const report = buildQueueReport({ snapshot_id: 'gap', expected: 1, paging_complete: true, entries: [{ card_key: card.key, card_title: card.title, packet }] })
+    expect(report.counts).toMatchObject({ found: 1, inaccessible: 0 })
+    expect(report.coverage).toMatchObject({ complete: false, reason: expect.stringContaining('Attachments unknown') })
+    expect(withAttachmentNote('[independent check] AC-01 PASS build: rev-2', { status, reason: 'Cannot list files' }).findings[0]?.state).toBe('unknown')
+  })
+
+  it.each([
+    ['[independent check] AC-01 FAIL build: rev-2', 'fail'],
+    ['Waiver: AC-01 on mobile only', 'waived'],
+    ['AC-01 simulation only', 'substitute'],
+  ])('preserves %s when the referenced file is unreadable', (note, state) => {
+    const packet = withAttachmentNote(note, { status: 'available', items: [deniedFile] })
+    expect(packet.findings[0]?.state).toBe(state)
+    expect(packet.evidence.map(e => e.access.status)).toEqual(['available', 'inaccessible'])
+  })
+
+  it('retains a structured blocker despite an inaccessible companion file', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: singlePlan },
+      comments: { complete: true, items: [{
+        id: '1', created_at: recent, outcome: 'blocked',
+        body: 'Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\nAC-01 pending access',
+      }] },
+      attachments: { status: 'available', items: [deniedFile] },
+    })
+    expect(packet.findings[0]?.state).toBe('blocked')
+  })
+
+  it('does not let the later companion pass clear its own unreadable or missing file', () => {
+    for (const items of [[deniedFile], []]) {
+      const packet = withAttachmentNote('[independent check] AC-01 PASS build: rev-2', { status: 'available', items })
+      expect(packet.findings[0]?.state).toBe(items.length ? 'inaccessible' : 'missing')
+      expect(packet.recommendation).toMatchObject({ action: 'gathering', eligible: false })
+    }
+  })
+
+  it.each([
+    'did not pass', 'first pass review', 'did not PASS', "didn't PASS", 'never PASSED',
+    '0 tests PASSED', 'no PASS', 'not verified correct', 'not ok 1 - login renders', 'not OK',
+  ])('does not infer a passing verdict from "%s" in comments or logs', text => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [{ id: '1', created_at: recent, body: `[independent check] AC-01 build: rev-2 — ${text}` }] },
+      attachments: { status: 'available', items: [{ ...attachment, basis: 'independent', build_revision: 'rev-2', content_text: `AC-02\n${text}` }] },
+    })
+    expect(packet.findings.map(f => f.state)).not.toContain('pass')
+    expect(packet.recommendation.eligible).toBe(false)
+  })
+
+  it.each([
+    ['[independent check] AC-01 build: rev-2\nnot ok 1 - login renders', 'fail', 'return'],
+    ['AC-01 simulation only build: rev-2', 'substitute', 'needs_owner'],
+  ])('retains standalone verdicts and supersedes earlier passes for %s', (body, state, action) => {
+    const prior = { id: '1', created_at: old, body: 'Independent check AC-01 PASS build: rev-2' }
+    for (const earlier of [[], [prior]]) {
+      const packet = assembleReviewPacket({
+        card, contract: { verification_plan: singlePlan },
+        comments: { complete: true, items: [...earlier, { id: '2', created_at: recent, body }] },
+        attachments: { status: 'available', items: [] },
+      })
+      expect(packet.findings[0]).toMatchObject({ state, evidence_ids: ['comment-2'] })
+      expect(packet.recommendation).toMatchObject({ action, eligible: false })
+    }
+  })
+
+  it.each([
+    'PASS build: rev-2 — verified no errors, all 5 tests passed',
+    'build: rev-2 — verified old card was not modified; PASS',
+    'build: rev-2 — 0 tests PASSED initially; all 5 tests passed',
+  ])('keeps affirmative checks alongside unrelated negations in %s', body => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [{ id: '1', created_at: recent, body: '[independent check] AC-01 ' + body }] },
+      attachments: { status: 'available', items: [{ ...attachment, basis: 'independent', content_text: 'AC-02 build: rev-2\nTests: 0 failed, no warnings, 12 passed\nPASS' }] },
+    })
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'pass'])
+    expect(packet.recommendation.eligible).toBe(true)
+  })
+
+  it.each([null, 'Owner judges layout'])('keeps replaced checks stale despite submission notices or unattributed files (%s)', owner_reserved => {
+    const prior = { id: '1', created_at: old, body: 'Independent check AC-01 PASS build: rev-1' }
+    const submission = { id: '2', created_at: recent, body: 'Submit for Review via Tin Star (mate)\nUpdated build: rev-2' }
+    const contract = { verification_plan: { ...singlePlan, criteria: [{ ...singlePlan.criteria[0]!, owner_reserved }] } }
+    const comments = { complete: true, items: [prior, submission] }
+    for (const items of [[], [attachment]]) {
+      const packet = assembleReviewPacket({ card, contract, comments, attachments: { status: 'available', items } })
+      expect(packet.findings[0]).toMatchObject({ state: 'stale', evidence_ids: ['comment-1'] })
+      expect(packet.recommendation.action).toBe('gathering')
+      const report = buildQueueReport({ snapshot_id: 'replacement', expected: 1, paging_complete: true, entries: [{ card_key: card.key, card_title: card.title, packet }] })
+      expect(report.cards[0]?.read_status).toBe('stale')
+      expect(report.counts.stale).toBe(1)
+    }
+    const fresh = assembleReviewPacket({
+      card, contract, comments,
+      attachments: { status: 'available', items: [{ ...attachment, created_at: recent, build_revision: 'rev-2' }] },
+    })
+    expect(fresh.findings[0]?.state).toBe('unknown')
+    expect(fresh.recommendation.action).toBe(owner_reserved ? 'needs_owner' : 'gathering')
+  })
+
+  it('keeps an attached waiver and its scope separate from attachment text', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [{
+        id: '1', author: 'owner', created_at: recent,
+        body: 'Attached proof.txt (12 bytes) via Tin Star (mate) [Jira attachment 11]\n\nWaiver: AC-01 on mobile only',
+      }] },
+      attachments: { status: 'available', items: [{ ...attachment, filename: 'proof.txt', content_text: 'AC-01 PASS' }] },
+    })
+    expect(packet.findings[0]).toMatchObject({ state: 'waived', waiver: { source: 'owner (comment 1)', scope: 'AC-01 on mobile only' } })
+  })
+
+  it.each([null, 'Owner judges layout'])('keeps inaccessible proof ahead of worker reports with owner reservation %s', owner_reserved => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: { ...basePlan, criteria: [{ ...basePlan.criteria[0]!, owner_reserved }] } },
+      comments: { complete: true, items: [{ id: '1', created_at: recent, body: 'Submit for Review: AC-01 PASS build: rev-1' }] },
+      attachments: { status: 'available', items: [{ ...attachment, access: 'inaccessible', access_reason: 'HTTP 403' }] },
+    })
+    expect(packet.findings[0]).toMatchObject({ state: 'inaccessible', evidence_ids: ['att-11'], note: 'HTTP 403' })
+    expect(packet.recommendation.action).toBe('gathering')
+  })
+
+  it.each([
+    { owner: null, check: old, denied: recent, state: 'inaccessible' },
+    { owner: null, check: recent, denied: old, state: 'pass' },
+    { owner: null, check: recent, denied: recent, state: 'inaccessible' },
+    { owner: 'Owner judges layout', check: recent, denied: old, state: 'inaccessible' },
+  ])('resolves inaccessible attachments against independent checks ($owner, $check, $denied)', ({ owner, check, denied, state }) => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: { ...basePlan, criteria: [{ ...basePlan.criteria[0]!, owner_reserved: owner }] } },
+      comments: { complete: true, items: [{ id: '1', created_at: check, body: 'Independent check AC-01 PASS Build revision: rev-2' }] },
+      attachments: { status: 'available', items: [{ ...attachment, created_at: denied, access: 'inaccessible', access_reason: 'HTTP 403' }] },
+    })
+    expect(packet.findings[0]).toMatchObject({ state, evidence_ids: [state === 'pass' ? 'comment-1' : 'att-11'] })
+    expect(packet.recommendation).toMatchObject({ action: state === 'pass' ? 'accept' : 'gathering', eligible: state === 'pass' })
+  })
+
+  it('reserves stated IDs before numbering unlabelled and repeated legacy criteria', () => {
+    const packet = assembleReviewPacket({
+      card: { ...card, description: '## Acceptance criteria\nThe reviewer must verify:\n- AC-02: Logout works\n- Login works\n- AC-01: Search works\n- ac-01: Results are sorted' },
+      comments: { complete: true, items: [{ id: '1', created_at: recent, body: 'Independent check AC-01 PASS build: rev-1' }] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.plan.map(c => c.criterion_id)).toEqual(['AC-03', 'AC-02', 'AC-04', 'AC-01', 'AC-05'])
+    expect(packet.plan[3]?.outcome.expect).toBe('Search works')
+    expect(packet.findings.map(f => f.state)).toEqual(['missing', 'missing', 'missing', 'pass', 'missing'])
+  })
+
+  it('distinguishes authentication checks from evidence fetch errors', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [
+        { id: '1', created_at: recent, body: '[independent check] AC-01 PASS build: rev-1 — verified HTTP 401 and inaccessible attachments' },
+        { id: '2', created_at: recent, access_status: 'available', body: '[independent check] AC-02 FAIL build: rev-1 — missing HTTP 403 access denied response' },
+      ] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.evidence.map(e => e.access.status)).toEqual(['available', 'available'])
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'fail'])
+  })
+
+  it.each([
+    ['Build revision: rev-2', 'rev-2'],
+    ['Merge commit: a1b2c3d', 'a1b2c3d'],
+    ['Build SHA: a1b2c3d', 'a1b2c3d'],
+    ['Merged commit a1b2c3d', 'a1b2c3d'],
+    ['Merged 2026-12-22T14:00:00Z on commit a1b2c3d', 'a1b2c3d'],
+    ['Merged: 2026-12-22T14:00:00Z\nCommit: a1b2c3d', 'a1b2c3d'],
+    ['Merged: 2026-12-22T14:00:00Z', 'unidentified'],
+    ['Merged 2026-12-22 via https://github.com/org/repo/pull/405\nCommit: a1b2c3d', 'a1b2c3d'],
+    ['Commit 1 of 2: https://github.com/org/repo/commit/a1b2c3d', 'a1b2c3d'],
+    ['Build 2 tests passed on commit a1b2c3d', 'a1b2c3d'],
+    ['Merged DEMO-505 into main', 'unidentified'],
+    ['Merge AC-01', 'unidentified'],
+    ['Build 1234567 SHA=abcdef1', 'abcdef1'],
+    ['Commit: abcdef1 https://github.com/org/repo/commits/1234567', '1234567'],
+    ['build: 42', '42'],
+  ])('resolves build provenance consistently for %s', (text, revision) => {
+    const packet = assembleReviewPacket({
+      card: { ...card, description: text },
+      comments: { complete: true, items: [{ id: '1', created_at: recent, body: `Evidence: ${text}` }] },
+      attachments: { status: 'available', items: [{ ...attachment, content_text: text }] },
+    })
+    expect(packet.build.revision).toBe(revision)
+    const evidenceRevision = revision === 'unidentified' ? 'unreported' : revision
+    expect(packet.evidence.map(e => e.build_revision)).toEqual([evidenceRevision, evidenceRevision])
+  })
+
+  it('keeps untagged evidence unmapped and resolves custom IDs and newest submissions', () => {
+    const plan = { ...basePlan, criteria: [{ ...basePlan.criteria[0]!, criterion_id: 'ui.1+' }, basePlan.criteria[1]!] }
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: plan },
+      comments: { complete: true, items: [
+        { id: '3', body: 'Submit for Review build: rev-2', created_at: recent },
+        { id: '2', body: 'Independent check ui.1+ PASS build: rev-2', created_at: recent },
+        { id: '1', body: 'Submit for Review build: rev-1', created_at: old },
+        { id: '0', body: 'Independent check PASS build: rev-2', created_at: old },
+      ] },
+      attachments: { status: 'available', items: [attachment] },
+    })
+    expect(packet.review_cycle_id).toBe('rc-DEMO-101-c3')
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'missing'])
+    expect(packet.evidence.filter(e => e.evidence_id !== 'comment-2').every(e => !e.criterion_ids.length)).toBe(true)
+  })
+
+  it('retains attachment provenance, separates unreported builds and ignores zero failures', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [
+        { id: '1', body: 'Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\nAC-01 build: rev-2 env: lab role: tester', created_at: old },
+        { id: '2', body: 'Independent check AC-02 PASS', created_at: recent },
+        { id: '3', body: 'Independent check AC-01 PASS build: rev-2', created_at: old },
+      ] },
+      attachments: { status: 'available', items: [attachment, { ...attachment, id: '12', created_at: recent, content_text: 'AC-01 0 failed "error": null' }] },
+    })
+    expect(packet.evidence.find(e => e.evidence_id === 'att-11')).toMatchObject({ criterion_ids: ['AC-01'], build_revision: 'rev-2', environment: 'lab', role: 'tester' })
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'unknown'])
+  })
+
+  it('respects later checks, negative waiver language and independent report buckets', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [
+        { id: '4', body: 'Independent check AC-01 PASS build: rev-2', created_at: recent },
+        { id: '3', body: 'Cannot waive AC-02 — FAIL build: rev-2', created_at: recent },
+        { id: '2', body: 'Waiver: AC-01 build: rev-2', created_at: old },
+        { id: '1', body: 'AC-01 blocked build: rev-1', kind: 'blocker', created_at: old },
+      ] },
+      attachments: { status: 'not_readable_yet', reason: 'Inventory unavailable' },
+    })
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'fail'])
+    const report = buildQueueReport({ snapshot_id: 'example', expected: 1, paging_complete: true, entries: [{ card_key: card.key, card_title: card.title, packet }] })
+    expect(report.counts).toMatchObject({ found: 1, inaccessible: 0 })
+    expect(report.coverage.complete).toBe(false)
+    expect(report.coverage.reason).toContain('Attachments unknown')
+  })
+
+  it('counts overlapping evidence states once per card', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      build: { kind: 'web', revision: 'rev-2', url: null },
+      comments: { complete: true, items: [{ id: '1', body: 'AC-01 PASS commit 1234567', created_at: old }] },
+      attachments: { status: 'available', items: [{ ...attachment, access: 'inaccessible' }] },
+    })
+    const entry = { card_key: card.key, card_title: card.title, packet }
+    const report = buildQueueReport({ snapshot_id: 'counts', expected: 1, paging_complete: true, entries: [entry, entry] })
+    expect(report.counts).toEqual({ found: 1, inaccessible: 1, incomplete: 1, stale: 1, failed: 0 })
+  })
+
+  it('does not infer criteria or a build from unrelated lists, dates or IDs', () => {
+    const packet = assembleReviewPacket({
+      card: { ...card, description: '- Run 123456789\n- deployed 20261222' },
+      comments: { complete: true, items: [{ id: '1', created_at: old, body: 'Independent check PASS build pending account 12345678' }] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.build.revision).toBe('unidentified')
+    expect(packet.findings[0]).toMatchObject({ state: 'missing', note: 'The card states no criteria.' })
+  })
+
+  it.each([null, 'rev-1'])('accepts unattributed post-revision screenshots on build %s without returning pass', priorBuild => {
+    const ownerPlan = {
+      ...singlePlan,
+      criteria: [{ ...singlePlan.criteria[0]!, owner_reserved: 'Owner judges layout' }],
+    }
+    const packet = assembleReviewPacket({
+      card,
+      contract: {
+        verification_plan: ownerPlan,
+        criterion_changed_at: { 'AC-01': '2026-12-22T12:30:00Z' },
+      },
+      ...(priorBuild ? { build: { kind: 'web', revision: priorBuild, url: null } } : {}),
+      comments: { complete: true, items: [] },
+      attachments: {
+        status: 'available',
+        items: [
+          { ...attachment, id: '11', created_at: old, criterion_ids: ['AC-01'], ...(priorBuild ? { build_revision: priorBuild } : {}) },
+          { ...attachment, id: '12', created_at: recent, criterion_ids: ['AC-01'] },
+        ],
+      },
+    })
+    expect(packet.findings[0]).toMatchObject({ state: 'unknown', evidence_ids: ['att-12'] })
+    expect(packet.recommendation.action).toBe('needs_owner')
+  })
+
+  it.each(['check', 'screenshot'])('recognizes fresh proof after a prior build was replaced by a %s', source => {
+    const packet = assembleReviewPacket({
+      card,
+      contract: {
+        verification_plan: { ...singlePlan, criteria: [{ ...singlePlan.criteria[0]!, owner_reserved: 'Owner judges layout' }] },
+        criterion_changed_at: { 'AC-01': '2026-12-22T12:30:00Z' },
+      },
+      build: { kind: 'web', revision: 'rev-2', url: null },
+      comments: { complete: true, items: [
+        { id: '1', created_at: '2026-12-22T11:00:00Z', body: 'Independent check AC-01 PASS build: rev-1' },
+        ...(source === 'check' ? [{ id: '2', created_at: old, body: 'Independent check AC-01 PASS build: rev-2' }] : []),
+      ] },
+      attachments: { status: 'available', items: [
+        ...(source === 'screenshot' ? [{ ...attachment, build_revision: 'rev-2' }] : []),
+        { ...attachment, id: '12', created_at: recent },
+      ] },
+    })
+    expect(packet.findings[0]).toMatchObject({ state: 'unknown', evidence_ids: ['att-12'] })
+    expect(packet.recommendation.action).toBe('needs_owner')
+  })
+
+  it.each([
+    ['Independent check AC-01 PASS build: rev-2', 'fail', 'return'],
+    ['Submit for Review build: rev-2', 'fail', 'return'],
+    ['Independent check AC-01 PASS build: rev-2', 'inaccessible', 'gathering'],
+  ])('retains unattributed %s follow-up evidence (%s) despite late old checks', (body, state, action) => {
+    const created_at = '2026-12-22T13:15:00Z'
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: singlePlan },
+      build: { kind: 'backend', revision: 'rev-2', url: null },
+      comments: { complete: true, items: [
+        { id: '1', created_at: recent, body },
+        ...(state === 'fail' ? [{ id: '2', created_at, body: 'AC-01 FAIL' }] : []),
+        { id: '3', created_at: '2026-12-22T13:30:00Z', body: 'Independent check AC-01 PASS build: rev-1' },
+      ] },
+      attachments: { status: 'available', items: state === 'inaccessible' ? [{ ...deniedFile, created_at }] : [] },
+    })
+    expect(packet.findings[0]?.state).toBe(state)
+    expect(packet.recommendation).toMatchObject({ action, eligible: false })
+  })
+
+  it('does not let a late old-build comment hide fresh proof for the new build', () => {
+    const ownerPlan = {
+      ...singlePlan,
+      criteria: [{ ...singlePlan.criteria[0]!, owner_reserved: 'Owner judges layout' }],
+    }
+    const packet = assembleReviewPacket({
+      card,
+      contract: { verification_plan: ownerPlan },
+      build: { kind: 'backend', revision: 'rev-2', url: null },
+      comments: {
+        complete: true,
+        items: [
+          { id: '2', created_at: '2026-12-22T13:30:00Z', body: 'Independent check AC-01 PASS build: rev-1' },
+        ],
+      },
+      attachments: {
+        status: 'available',
+        items: [
+          { ...attachment, id: '21', created_at: '2026-12-22T13:00:00Z', criterion_ids: ['AC-01'], build_revision: 'rev-2' },
+        ],
+      },
+    })
+    expect(packet.findings[0]).toMatchObject({ state: 'unknown', evidence_ids: ['att-21'] })
+    expect(packet.recommendation.action).toBe('needs_owner')
+  })
+
+  it.each([
+    { body: 'AC-01 FAIL' },
+    { body: 'AC-01 FAIL', created_at: '2026-12-22T12:30:00Z' },
+    { body: 'AC-01 blocked', kind: 'blocker' as const },
+    { body: 'Waiver: AC-01 — temporary exception' },
+  ])('keeps superseded unreported verdict "$body" stale after build replacement', oldVerdict => {
+    const packet = assembleReviewPacket({
+      card,
+      contract: { verification_plan: singlePlan },
+      build: { kind: 'backend', revision: 'rev-2', url: null },
+      comments: {
+        complete: true,
+        items: [
+          { id: '1', created_at: '2026-12-22T12:00:00Z', ...oldVerdict },
+          { id: '2', created_at: '2026-12-22T12:30:00Z', body: 'Independent check AC-01 PASS build: rev-1' },
+        ],
+      },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings[0]).toMatchObject({ state: 'stale', evidence_ids: ['comment-2'] })
+    expect(packet.recommendation.action).toBe('gathering')
+  })
+
+  it.each([
+    ['blocker', 'blocked', 'gathering'],
+    ['substitute', 'substitute', 'needs_owner'],
+  ] as const)('honors structured %s over failure and waiver prose', (kind, state, action) => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: singlePlan },
+      comments: { complete: true, items: [{
+        id: '1', created_at: recent, kind, criterion_ids: ['AC-01'], build_revision: 'rev-2',
+        body: 'AC-01 test failed on hardware\nWaiver: AC-01 temporary exception',
+      }] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings[0]?.state).toBe(state)
+    expect(packet.recommendation.action).toBe(action)
+  })
+
+  it('retains both waiver scopes when each describes a failure', () => {
+    const scopes = ['AC-01 — test failed on Safari', 'AC-02 — test failed on mobile']
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [{
+        id: '1', created_at: recent, build_revision: 'rev-2',
+        body: scopes.map(scope => `Waiver: ${scope}`).join('\n'),
+      }] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings.map(f => f.state)).toEqual(['waived', 'waived'])
+    packet.findings.forEach((finding, i) => expect(finding.waiver?.scope).toContain(scopes[i]))
+    expect(packet.recommendation.action).toBe('needs_owner')
+  })
+
+  it('keeps a single-line waiver mentioning a failure as waived', () => {
+    const textWaiver = assembleReviewPacket({
+      card,
+      contract: { verification_plan: singlePlan },
+      comments: {
+        complete: true,
+        items: [{
+          id: '1',
+          author: 'owner',
+          created_at: recent,
+          body: 'Waiver: AC-01 — test failed; accepted for this cycle build: rev-2',
+        }],
+      },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(textWaiver.findings[0]).toMatchObject({
+      state: 'waived',
+      waiver: { source: 'owner (comment 1)', scope: 'AC-01 — test failed; accepted for this cycle build: rev-2' },
+    })
+    expect(textWaiver.recommendation.action).toBe('needs_owner')
+  })
+
+  it('keeps a structured waiver whose body mentions a failure as waived', () => {
+    const structuredWaiver = assembleReviewPacket({
+      card,
+      contract: { verification_plan: singlePlan },
+      comments: {
+        complete: true,
+        items: [{
+          id: '2',
+          author: 'owner',
+          kind: 'waiver',
+          criterion_ids: ['AC-01'],
+          build_revision: 'rev-2',
+          waiver: { source: 'owner:demo-owner', scope: 'AC-01 cycle waiver' },
+          body: 'Waive AC-01: test failed in CI',
+          created_at: recent,
+        }],
+      },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(structuredWaiver.findings[0]).toMatchObject({
+      state: 'waived',
+      waiver: { source: 'owner:demo-owner', scope: 'AC-01 cycle waiver' },
+    })
+    expect(structuredWaiver.recommendation.action).toBe('needs_owner')
+  })
+
+  it.each([
+    ['blocked', 'AC-01 test failed while waiting for rig build: rev-2', 'blocked'],
+    ['substitute', 'AC-01 test failed on hardware; simulation only build: rev-2', 'substitute'],
+    ['pass', 'AC-01 simulation only note: prior test failed; verified OK build: rev-2', 'pass'],
+  ] as const)('honors explicit comment.outcome %s over prose in comment.body', (outcome, body, expectedState) => {
+    const packet = assembleReviewPacket({
+      card,
+      contract: { verification_plan: singlePlan },
+      comments: {
+        complete: true,
+        items: [{
+          id: '3',
+          kind: 'independent_check',
+          criterion_ids: ['AC-01'],
+          outcome,
+          build_revision: 'rev-2',
+          body,
+          created_at: recent,
+        }],
+      },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings[0]?.state).toBe(expectedState)
+  })
+
+  it('still marks denied waivers, failures outside the waiver line, and unreadable companion passes appropriately', () => {
+    for (const body of [
+      'Waiver: AC-01 — denied because test failed build: rev-2',
+      'Waiver: AC-01 — accepted for this cycle build: rev-2\nAC-01 FAIL on Chrome',
+    ]) {
+      const packet = assembleReviewPacket({
+        card,
+        contract: { verification_plan: singlePlan },
+        comments: { complete: true, items: [{ id: '4', body, created_at: recent }] },
+        attachments: { status: 'available', items: [] },
+      })
+      expect(packet.findings[0]?.state).toBe('fail')
+      expect(packet.recommendation.action).toBe('return')
+    }
+
+    const guardedPass = assembleReviewPacket({
+      card,
+      contract: { verification_plan: singlePlan },
+      comments: {
+        complete: true,
+        items: [{
+          id: '5',
+          kind: 'independent_check',
+          criterion_ids: ['AC-01'],
+          outcome: 'pass',
+          build_revision: 'rev-2',
+          body: 'Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\nAC-01 PASS',
+          created_at: recent,
+        }],
+      },
+      attachments: { status: 'available', items: [deniedFile] },
+    })
+    expect(guardedPass.findings[0]?.state).toBe('inaccessible')
+  })
+
+  it.each(['unavailable', 'not_readable_yet'] as const)('counts cards with %s attachments as incomplete rather than found in queue reports', status => {
+    const packet = assembleReviewPacket({
+      card,
+      contract: { verification_plan: singlePlan },
+      comments: {
+        complete: true,
+        items: [{
+          id: '1',
+          body: 'Independent check AC-01 PASS build: rev-1',
+          created_at: recent,
+        }],
+      },
+      attachments: { status, reason: 'Attachment inventory unreachable' },
+    })
+    const report = buildQueueReport({
+      snapshot_id: `unread-${status}`,
+      expected: 1,
+      paging_complete: true,
+      entries: [{ card_key: card.key, card_title: card.title, packet }],
+    })
+    expect(report.cards[0]).toMatchObject({ read_status: 'incomplete', eligible: false })
+    expect(report.counts).toMatchObject({ found: 1, incomplete: 1 })
+  })
+})
+
+describe('Signed-in read-only attachment route', () => {
+  it('enforces auth, project scoping, size bounds, and safe headers on /api/reconciliation/attachments', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'tinstar-att-route-'))
+    dirs.push(root)
+    await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo-owner'] } }))
+
+    const fetcher: typeof fetch = async (input) => {
+      const path = new URL(String(input)).pathname.replace(/^.*\/rest\/api\/3\//, '')
+      if (path === 'issue/425') {
+        return Response.json({
+          id: '425',
+          key: 'DEMO-425',
+          fields: {
+            project: { id: '10001', key: 'DEMO' },
+            attachment: [
+              { id: '701', filename: 'report\u202fPM.html', mimeType: 'text/html', size: 12, created: '2026-12-22T12:00:00Z', author: { displayName: 'worker-a' } },
+              { id: '702', filename: 'huge.bin', mimeType: 'application/octet-stream', size: 20 * 1024 * 1024, created: '2026-12-22T12:00:00Z', author: { displayName: 'worker-a' } },
+            ],
+          },
+        })
+      }
+      if (path === 'attachment/content/701') {
+        return new Response('<b>hello</b>', { status: 200 })
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    }
+
+    const jira = new JiraWork(jiraWorkConfig, root, fetcher)
+    const mcp = new ReconciliationMcp({
+      jiraWork: jira,
+      authorizePulls: async req => req?.headers['tailscale-user-login'] === 'demo-owner',
+      scene: async () => fixtureScene(),
+      queue: async () => buildQueue(fixtureQueue() as any),
+      card: async () => ({}),
+      workerLinkReport: async () => buildWorkerLinkReport({ fleet: [], warnings: [] } as any),
+    }, root)
+
+    const server = createServer((req, res) => {
+      void mcp.handle(req, res).then(handled => {
+        if (!handled) { res.writeHead(404); res.end() }
+      })
+    })
+    servers.push(server)
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    seedOriginAllowlist(port)
+    const base = `http://127.0.0.1:${port}/api/reconciliation/attachments`
+    const cardId = 'jira:example.atlassian.net:10001:425'
+    const token = (await readFile(join(root, 'mcp-token'), 'utf8')).trim()
+
+    // Unauthenticated request is rejected
+    expect((await fetch(`${base}?card_id=${encodeURIComponent(cardId)}`)).status).toBe(401)
+
+    // Wrong project is rejected
+    expect((await fetch(`${base}?card_id=${encodeURIComponent('jira:example.atlassian.net:99999:425')}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })).status).toBe(400)
+
+    // Bearer-signed-in list works
+    const listRes = await fetch(`${base}?card_id=${encodeURIComponent(cardId)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+    expect(listRes.status).toBe(200)
+    const listJson = await listRes.json()
+    expect(listJson.data.attachments).toHaveLength(2)
+    expect(listJson.data.attachments[0]).toMatchObject({
+      id: '701',
+      filename: 'report\u202fPM.html',
+      mime_type: 'text/html',
+      size: 12,
+      author: 'worker-a',
+    })
+
+    // Tailscale owner signed-in content fetch serves HTML safely as attachment with nosniff + sandbox CSP
+    const contentRes = await fetch(`${base}?card_id=${encodeURIComponent(cardId)}&attachment_id=701`, {
+      headers: { 'Tailscale-User-Login': 'demo-owner' },
+    })
+    expect(contentRes.status).toBe(200)
+    expect(contentRes.headers.get('content-type')).toBe('application/octet-stream')
+    expect(contentRes.headers.get('content-disposition')).toBe('attachment; filename="report_PM.html"')
+    expect(contentRes.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(contentRes.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox")
+    expect(await contentRes.text()).toBe('<b>hello</b>')
+
+    // Missing attachment on card returns 404
+    expect((await fetch(`${base}?card_id=${encodeURIComponent(cardId)}&attachment_id=9999`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })).status).toBe(404)
+
+    // Oversized attachment returns 413
+    expect((await fetch(`${base}?card_id=${encodeURIComponent(cardId)}&attachment_id=702`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })).status).toBe(413)
+  })
+})
+
+describe('Ready for Review event hook', () => {
+  it('stays off by default and assembles read-only packet only when assembleReviewPacket is enabled', async () => {
+    const baseConfig: TswTendConfig = {
+      enabled: true,
+      dryRun: true,
+      server: 'nats://127.0.0.1:4222',
+      stream: 'TINSTAR_FACTS',
+      durable: 'tsw-tend',
+      filterSubject: 'tinstar.fact.jira.ticket.>',
+      projectKeys: ['DEMO'],
+      debounceMs: 0,
+      missingUnblockLabel: 'missing-unblock-condition',
+      fields: {},
+      transitions: { epicClose: { name: 'Close' }, resolveWait: { name: 'Resolve Wait' } },
+      teammates: [],
+      ownerReviewers: [],
+      neverQueue: [],
+      holdOwners: [],
+      holdPhrases: [],
+    }
+    const tendIssue = {
+      unsupportedReason: null,
+      cardId: 'jira:example.atlassian.net:10001:425',
+      issueId: '425',
+      key: 'DEMO-425',
+      url: 'https://example.atlassian.net/browse/DEMO-425',
+      projectId: '10001',
+      projectKey: 'DEMO',
+      issueTypeId: '10100',
+      issueType: 'Task',
+      status: 'Ready for Review',
+      summary: 'Review event check',
+      owner: 'Firstmate',
+      assignee: null,
+      assigneeId: null,
+      description: 'Test',
+      instructionText: 'Test',
+      externalBlocker: { type: null, target: '', unblocks_when: '' },
+      externalPresent: false,
+      dueDate: null,
+      nextCheckInAt: null,
+      labels: [],
+      flagged: false,
+      parent: null,
+      links: [],
+      decisionSummary: { open: [], answered: [], error: null },
+      prUrls: [],
+    }
+    const jiraAdapter: TendJiraAdapter = {
+      projectId: '10001',
+      cloudId: '11111111-2222-4333-8444-555555555555',
+      jiraSite: 'https://example.atlassian.net',
+      blocksLinkTypeId: '10000',
+      readTendIssue: async () => tendIssue,
+      readTendComments: async () => [],
+      writeDispatched: async () => false,
+      setTendLabel: async () => ({ outcome: 'saved' }),
+      epicChildren: async () => [],
+      closeTendEpic: async () => ({ outcome: 'saved' }),
+      waitingForTendCards: async () => [],
+      offersResolveWait: async () => false,
+      clearWaitForTend: async () => ({ outcome: 'saved' }),
+      transition: async () => ({ outcome: 'saved' }),
+    }
+    const burst = {
+      subjectId: '425',
+      issueId: '425',
+      issueKey: 'DEMO-425',
+      fromStatus: 'In Progress',
+      toStatus: 'Ready for Review',
+      lastEventId: 'evt-1',
+      occurredAt: '2026-12-22T14:00:00Z',
+      eventCount: 1,
+    }
+
+    const onReadyOff = vi.fn(async () => {})
+    const handlerOff = new TswTendHandler({
+      jira: jiraAdapter,
+      config: baseConfig,
+      publishWake: async () => {},
+      onReadyForReview: onReadyOff,
+    })
+    await handlerOff.evaluateAndHandle(burst)
+    expect(onReadyOff).not.toHaveBeenCalled()
+
+    const onReadyOn = vi.fn(async () => {})
+    const handlerOn = new TswTendHandler({
+      jira: jiraAdapter,
+      config: { ...baseConfig, assembleReviewPacket: true },
+      publishWake: async () => {},
+      onReadyForReview: onReadyOn,
+    })
+    await handlerOn.evaluateAndHandle(burst)
+    expect(onReadyOn).toHaveBeenCalledTimes(1)
+    expect(onReadyOn).toHaveBeenCalledWith(tendIssue)
+  })
+})

@@ -189,6 +189,7 @@ export interface TendRuntimeDependencies {
   jira: TendJiraAdapter
   config: TswTendConfig
   publishWake: (wake: TendWakeFact) => Promise<void>
+  onReadyForReview?: (issue: TendIssue) => Promise<void>
   log?: (message: string, detail?: Record<string, unknown>) => void
   now?: () => number
 }
@@ -865,6 +866,11 @@ export class TswTendHandler {
 
     // Evaluate whether the PM agent needs to wake for this card itself.
     if (effectiveTo === 'Ready for Review') {
+      if (config.assembleReviewPacket && this.deps.onReadyForReview) {
+        await this.deps.onReadyForReview(issue).catch(error => {
+          this.log(`Inspector packet assembly skipped for ${issue.key}: ${error instanceof Error ? error.message : String(error)}`)
+        })
+      }
       const noNamedReviewer = !issue.assignee || matchesConfiguredName(issue.assignee, config.ownerReviewers)
       if (noNamedReviewer) {
         const detail = issue.assignee

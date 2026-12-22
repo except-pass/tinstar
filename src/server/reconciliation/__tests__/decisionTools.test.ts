@@ -769,3 +769,98 @@ it.each(['answer_decision', 'return_to_mate'])('scopes %s notifications to the c
     tool === 'answer_decision' ? [{ remaining_open_questions: [] }, { remaining_open_questions: [] }] : [{}, {}],
   )
 }, 15_000)
+
+it('does not record owner-chatgpt attribution on answer_decision without a valid grant proof while preserving other callers', async () => {
+  const f = await createDecisionFixture()
+  const issue = f.make('60081', 'WORK-81', {
+    [config.fields.owner]: { value: 'agent-a' },
+    [config.fields.decisions]: jiraText('D1 [Open]: Approve?'),
+  })
+  f.issues.set(issue.id, issue)
+  const { sources, readBridge } = await f.connect('Decision reviewer')
+  const bridge = await readBridge()
+  const { port } = bridge
+  const token = (await readFile(join(f.root, 'mcp-token'), 'utf8')).trim()
+  const ownerToken = randomBytes(32).toString('hex')
+  const ownerTokenFile = join(f.root, 'owner-caller-token')
+  await writeFile(ownerTokenFile, `Bearer ${ownerToken}\n`, { mode: 0o600 })
+  const baseSettings = JSON.parse(await readFile(join(f.root, 'config.json'), 'utf8'))
+  const saveGrant = async (granted: boolean) => {
+    await writeFile(join(f.root, 'config.json'), JSON.stringify({
+      ...baseSettings,
+      ask: { ownerLogins: ['owner@example.test'], bridgeToken: randomBytes(32).toString('hex') },
+      mcp: { prReadGrants: granted ? [{ callerId: 'owner-chatgpt', callerTokenFile: ownerTokenFile, ownerLogin: 'owner@example.test' }] : [] },
+    }))
+  }
+  const callOverHttp = async (opId: string, answer: string, caller?: string, proof?: string) => {
+    const res = await fetch(`http://127.0.0.1:${port}/api/reconciliation/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${token}`,
+        ...(caller ? { 'X-Tinstar-Caller': caller } : {}),
+        ...(proof ? { 'X-Tinstar-Caller-Authorization': proof } : {}),
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'answer_decision',
+          arguments: { card_id: cardId(issue.id), operation_id: opId, question_id: 'D1', answer },
+        },
+      }),
+    })
+    const payload = await res.json() as { result: { content: Array<{ text: string }> } }
+    return JSON.parse(payload.result.content[0]!.text)
+  }
+  const resetDecision = () => {
+    issue.fields.status = { name: 'Decision' }
+    issue.fields[config.fields.decisions] = jiraText('D1 [Open]: Approve?')
+  }
+
+  // 1. Missing grant, missing proof, and wrong proof all fall back to Tin Star MCP.
+  await saveGrant(false)
+  for (const [opId, proof] of [
+    ['ans-no-grant-no-proof', undefined],
+    ['ans-no-grant-with-proof', `Bearer ${ownerToken}`],
+  ] as const) {
+    resetDecision()
+    expect(await callOverHttp(opId, `Reply ${opId}`, 'owner-chatgpt', proof)).toMatchObject({ outcome: 'saved' })
+  }
+  await saveGrant(true)
+  for (const [opId, proof] of [
+    ['ans-missing-proof', undefined],
+    ['ans-wrong-proof', 'Bearer wrong-owner-proof'],
+  ] as const) {
+    resetDecision()
+    expect(await callOverHttp(opId, `Reply ${opId}`, 'owner-chatgpt', proof)).toMatchObject({ outcome: 'saved' })
+  }
+
+  const unverifiedEvents = sources.leases.events().filter(row => row.type === 'decision-answered') as Array<{ detail: string }>
+  expect(unverifiedEvents).toHaveLength(4)
+  expect(unverifiedEvents.map(row => JSON.parse(row.detail).who)).toEqual(['Tin Star MCP', 'Tin Star MCP', 'Tin Star MCP', 'Tin Star MCP'])
+  expect(issue.comments.slice(0, 4).map(c => adfText(c.body))).toEqual([
+    expect.stringContaining('via Tin Star (Tin Star MCP)'),
+    expect.stringContaining('via Tin Star (Tin Star MCP)'),
+    expect.stringContaining('via Tin Star (Tin Star MCP)'),
+    expect.stringContaining('via Tin Star (Tin Star MCP)'),
+  ])
+  for (const item of await bridge.pending()) expect(item.body).toContain('Answered by: Tin Star MCP')
+
+  // 2. Valid grant + proof records owner-chatgpt.
+  resetDecision()
+  expect(await callOverHttp('ans-verified-owner', 'Verified owner reply', 'owner-chatgpt', `Bearer ${ownerToken}`)).toMatchObject({ outcome: 'saved' })
+  const latestEvent = sources.leases.events().filter(row => row.type === 'decision-answered').at(-1) as { detail: string }
+  expect(JSON.parse(latestEvent.detail).who).toBe('owner-chatgpt')
+  expect(adfText(issue.comments[0]!.body)).toContain('via Tin Star (owner-chatgpt)')
+  expect((await bridge.pending()).at(-1)!.body).toContain('Answered by: owner-chatgpt')
+
+  // 3. Another caller name remains unchanged.
+  resetDecision()
+  expect(await callOverHttp('ans-other-caller', 'Reviewer reply', 'Standard Reviewer')).toMatchObject({ outcome: 'saved' })
+  const otherEvent = sources.leases.events().filter(row => row.type === 'decision-answered').at(-1) as { detail: string }
+  expect(JSON.parse(otherEvent.detail).who).toBe('Standard Reviewer')
+  expect(adfText(issue.comments[0]!.body)).toContain('via Tin Star (Standard Reviewer)')
+}, 15_000)

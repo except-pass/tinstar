@@ -1,0 +1,1222 @@
+{
+  "schema": "tinstar.eventer.v1",
+  "description": "Invented v1 replay fixture covering PR miss-then-merge, unrelated device online miss, partial vs satisfied composite wait, shared answer satisfying two cards, failed destination retried without a second action, direct routes, and cursor recovery.",
+  "snapshot": {
+    "schema": "tinstar.eventer.v1",
+    "server_time": "2026-10-15T14:05:00Z",
+    "snapshot_watermark": {
+      "cursor": "ev:seq:6",
+      "sequence": 6,
+      "captured_at": "2026-10-15T14:05:00Z"
+    },
+    "retention": {
+      "oldest_cursor": "ev:seq:1",
+      "oldest_sequence": 1,
+      "newest_cursor": "ev:seq:6",
+      "newest_sequence": 6,
+      "max_events": 1000,
+      "max_age_ms": 604800000
+    },
+    "coverage": {
+      "status": "complete",
+      "lag_ms": 120,
+      "gaps": [],
+      "sources": [
+        {
+          "source_id": "github:linked-pulls",
+          "provider": "github",
+          "family": "github",
+          "health": "ok",
+          "reason": null,
+          "last_observed_at": "2026-10-15T14:04:50Z",
+          "last_success_at": "2026-10-15T14:04:50Z",
+          "fresh_until": "2026-10-15T14:09:50Z",
+          "journal_accounting": {
+            "from_position": 0,
+            "journal_position": 2,
+            "forwarded": 2,
+            "not_selected": 0,
+            "restricted": 0
+          }
+        },
+        {
+          "source_id": "guardian:lab:gw-demo-0412",
+          "provider": "guardian",
+          "family": "guardian",
+          "health": "ok",
+          "reason": null,
+          "last_observed_at": "2026-10-15T14:04:30Z",
+          "last_success_at": "2026-10-15T14:04:30Z",
+          "fresh_until": "2026-10-15T14:16:30Z",
+          "journal_accounting": {
+            "from_position": 2,
+            "journal_position": 3,
+            "forwarded": 1,
+            "not_selected": 0,
+            "restricted": 0
+          }
+        },
+        {
+          "source_id": "ci:batch-runner",
+          "provider": "ci",
+          "family": "ci",
+          "health": "ok",
+          "reason": null,
+          "last_observed_at": "2026-10-15T14:04:40Z",
+          "last_success_at": "2026-10-15T14:04:40Z",
+          "fresh_until": "2026-10-15T14:14:40Z",
+          "journal_accounting": {
+            "from_position": 3,
+            "journal_position": 4,
+            "forwarded": 1,
+            "not_selected": 0,
+            "restricted": 0
+          }
+        },
+        {
+          "source_id": "team:release-notes",
+          "provider": "team",
+          "family": "team",
+          "health": "ok",
+          "reason": null,
+          "last_observed_at": "2026-10-15T14:04:45Z",
+          "last_success_at": "2026-10-15T14:04:45Z",
+          "fresh_until": "2026-10-15T14:14:45Z",
+          "journal_accounting": {
+            "from_position": 4,
+            "journal_position": 6,
+            "forwarded": 2,
+            "not_selected": 0,
+            "restricted": 0
+          }
+        }
+      ]
+    },
+    "listeners": [
+      {
+        "listener_id": "sub-demo-101",
+        "revision": 1,
+        "operation_id": "op-demo-101",
+        "caller": {
+          "id": "mate-alpha",
+          "kind": "mate",
+          "verification": "proven"
+        },
+        "family": "github",
+        "label": "PR #412 merged into main",
+        "condition": {
+          "type": "next_occurrence",
+          "family": "github",
+          "event_type": "pr.merged",
+          "filters": [
+            { "field": "repo", "op": "eq", "value": "acme-iot/field-controller" },
+            { "field": "pr_number", "op": "eq", "value": 412 },
+            { "field": "base_branch", "op": "eq", "value": "main" }
+          ]
+        },
+        "lifetime": {
+          "kind": "once_with_deadline",
+          "deadline_at": "2026-10-22T14:00:00Z",
+          "notify_on_timeout": true
+        },
+        "armed_at": "2026-10-15T13:55:00Z",
+        "status": "matched",
+        "status_reason": null,
+        "action": {
+          "kind": "wake_me",
+          "target_id": "target:worker:mate-alpha:demo-task-401",
+          "message": "PR #412 merged into main; resume controller retry verification."
+        },
+        "card_binding": {
+          "card_id": "jira:demo.atlassian.invalid:10001:90101",
+          "card_key": "DEMO-101",
+          "wait_generation": "gen-101-1"
+        },
+        "partial_state": null
+      },
+      {
+        "listener_id": "sub-demo-102",
+        "revision": 1,
+        "operation_id": "op-demo-102",
+        "caller": {
+          "id": "mate-beta",
+          "kind": "mate",
+          "verification": "proven"
+        },
+        "family": "resource",
+        "label": "North bench calibrated",
+        "condition": {
+          "type": "current_state",
+          "topic": "tinstar.state.lab.bench-north",
+          "filters": [
+            { "field": "calibrated", "op": "eq", "value": true }
+          ]
+        },
+        "lifetime": { "kind": "once" },
+        "armed_at": "2026-10-15T13:55:00Z",
+        "status": "armed",
+        "status_reason": null,
+        "action": {
+          "kind": "wake_me",
+          "target_id": "target:mate:mate-beta",
+          "message": "North bench calibrated; recheck setup and resume DEMO-102."
+        },
+        "card_binding": {
+          "card_id": "jira:demo.atlassian.invalid:10001:90102",
+          "card_key": "DEMO-102",
+          "wait_generation": "gen-102-1"
+        },
+        "partial_state": null
+      },
+      {
+        "listener_id": "sub-demo-103",
+        "revision": 1,
+        "operation_id": "op-demo-103",
+        "caller": {
+          "id": "mate-alpha",
+          "kind": "mate",
+          "verification": "proven"
+        },
+        "family": "ci",
+        "label": "Nightly batch passes",
+        "condition": {
+          "type": "next_occurrence",
+          "family": "ci",
+          "event_type": "batch.nightly.completed",
+          "filters": [
+            { "field": "passed", "op": "eq", "value": true }
+          ]
+        },
+        "lifetime": { "kind": "once" },
+        "armed_at": "2026-10-15T13:55:00Z",
+        "status": "matched",
+        "status_reason": null,
+        "action": {
+          "kind": "wake_me",
+          "target_id": "target:mate:mate-alpha",
+          "message": "Nightly batch passed; resume DEMO-103."
+        },
+        "card_binding": {
+          "card_id": "jira:demo.atlassian.invalid:10001:90103",
+          "card_key": "DEMO-103",
+          "wait_generation": "gen-103-1"
+        },
+        "partial_state": null
+      },
+      {
+        "listener_id": "sub-demo-104",
+        "revision": 1,
+        "operation_id": "op-demo-104",
+        "caller": {
+          "id": "mate-beta",
+          "kind": "mate",
+          "verification": "proven"
+        },
+        "family": "ci",
+        "label": "Nightly batch AND staging approved",
+        "condition": {
+          "type": "all_of",
+          "parts": [
+            {
+              "kind": "event_in_window",
+              "part_id": "nightly-pass",
+              "label": "Nightly batch passed",
+              "window_ms": 86400000,
+              "family": "ci",
+              "event_type": "batch.nightly.completed",
+              "filters": [
+                { "field": "passed", "op": "eq", "value": true }
+              ]
+            },
+            {
+              "kind": "current_truth",
+              "part_id": "staging-approved",
+              "label": "Staging deployment approved",
+              "topic": "tinstar.state.deploy.staging",
+              "filters": [
+                { "field": "approved", "op": "eq", "value": true }
+              ]
+            }
+          ]
+        },
+        "lifetime": { "kind": "once" },
+        "armed_at": "2026-10-15T13:55:00Z",
+        "status": "armed",
+        "status_reason": null,
+        "action": {
+          "kind": "resolve_wait",
+          "target_id": "target:mate:mate-beta"
+        },
+        "card_binding": {
+          "card_id": "jira:demo.atlassian.invalid:10001:90104",
+          "card_key": "DEMO-104",
+          "wait_generation": "gen-104-1"
+        },
+        "partial_state": {
+          "satisfied_parts": ["nightly-pass"],
+          "pending_parts": ["staging-approved"],
+          "window_expires_at": "2026-10-16T14:02:00Z"
+        }
+      },
+      {
+        "listener_id": "sub-demo-105",
+        "revision": 1,
+        "operation_id": "op-demo-105",
+        "caller": {
+          "id": "mate-gamma",
+          "kind": "mate",
+          "verification": "proven"
+        },
+        "family": "team",
+        "label": "Release covering FW-201..205",
+        "condition": {
+          "type": "next_occurrence",
+          "family": "team",
+          "event_type": "team.release_note.posted",
+          "filters": [
+            { "field": "covers_group", "op": "in", "value": ["fw-a", "fw-all"] }
+          ]
+        },
+        "lifetime": { "kind": "once" },
+        "armed_at": "2026-10-15T13:55:00Z",
+        "status": "matched",
+        "status_reason": null,
+        "action": {
+          "kind": "wake_me",
+          "target_id": "target:mate:mate-gamma",
+          "message": "Firmware release note posted for group A; verify FW-201..205."
+        },
+        "card_binding": {
+          "card_id": "jira:demo.atlassian.invalid:10001:90105",
+          "card_key": "DEMO-105",
+          "wait_generation": "gen-105-1"
+        },
+        "partial_state": null
+      },
+      {
+        "listener_id": "sub-demo-106",
+        "revision": 1,
+        "operation_id": "op-demo-106",
+        "caller": {
+          "id": "mate-gamma",
+          "kind": "mate",
+          "verification": "proven"
+        },
+        "family": "team",
+        "label": "Release covering FW-206",
+        "condition": {
+          "type": "next_occurrence",
+          "family": "team",
+          "event_type": "team.release_note.posted",
+          "filters": [
+            { "field": "covers_group", "op": "in", "value": ["fw-b", "fw-all"] }
+          ]
+        },
+        "lifetime": { "kind": "once" },
+        "armed_at": "2026-10-15T13:55:00Z",
+        "status": "matched",
+        "status_reason": null,
+        "action": {
+          "kind": "wake_me",
+          "target_id": "target:mate:mate-gamma",
+          "message": "Firmware release note posted for group B; verify FW-206."
+        },
+        "card_binding": {
+          "card_id": "jira:demo.atlassian.invalid:10001:90106",
+          "card_key": "DEMO-106",
+          "wait_generation": "gen-106-1"
+        },
+        "partial_state": null
+      },
+      {
+        "listener_id": "sub-direct-201",
+        "revision": 2,
+        "operation_id": "op-direct-201",
+        "caller": {
+          "id": "ops-operator",
+          "kind": "operator",
+          "verification": "declared"
+        },
+        "family": "team",
+        "label": "Webhook on release bulletin",
+        "condition": {
+          "type": "next_occurrence",
+          "family": "team",
+          "event_type": "team.bulletin.published",
+          "filters": [
+            { "field": "channel", "op": "eq", "value": "release-updates" }
+          ]
+        },
+        "lifetime": {
+          "kind": "until_date",
+          "expires_at": "2026-10-30T00:00:00Z"
+        },
+        "armed_at": "2026-10-15T13:55:00Z",
+        "status": "armed",
+        "status_reason": null,
+        "action": {
+          "kind": "webhook",
+          "target_id": "target:endpoint:demo-hooks",
+          "message": "Forward release-updates bulletin to webhook sink."
+        },
+        "card_binding": null,
+        "partial_state": null
+      }
+    ],
+    "cards": [
+      {
+        "card_id": "jira:demo.atlassian.invalid:10001:90101",
+        "card_key": "DEMO-101",
+        "title": "Controller retry fix",
+        "url": "https://demo.atlassian.invalid/browse/DEMO-101",
+        "project": "Field Controller",
+        "status": "Waiting For",
+        "wait_type": "Event",
+        "wait_generation": "gen-101-1",
+        "wait_text": "acme-iot/field-controller#412 merges into main",
+        "owner": "mate-alpha",
+        "waiting_on": {
+          "kind": "system",
+          "label": "GitHub PR merge",
+          "id": "acme-iot/field-controller#412"
+        },
+        "wiring_status": "wired",
+        "listener_ids": ["sub-demo-101"],
+        "next_check_in": "2026-10-16T14:00:00Z"
+      },
+      {
+        "card_id": "jira:demo.atlassian.invalid:10001:90102",
+        "card_key": "DEMO-102",
+        "title": "North bench calibration",
+        "url": "https://demo.atlassian.invalid/browse/DEMO-102",
+        "project": "Lab Ops",
+        "status": "Waiting For",
+        "wait_type": "Event",
+        "wait_generation": "gen-102-1",
+        "wait_text": "Hardware technician confirms bench-north calibration",
+        "owner": "mate-beta",
+        "waiting_on": {
+          "kind": "person",
+          "label": "Hardware Technician",
+          "id": "tech-north"
+        },
+        "wiring_status": "wired",
+        "listener_ids": ["sub-demo-102"],
+        "next_check_in": "2026-10-16T15:00:00Z"
+      },
+      {
+        "card_id": "jira:demo.atlassian.invalid:10001:90103",
+        "card_key": "DEMO-103",
+        "title": "Single-gate nightly verification",
+        "url": "https://demo.atlassian.invalid/browse/DEMO-103",
+        "project": "CI",
+        "status": "Waiting For",
+        "wait_type": "Event",
+        "wait_generation": "gen-103-1",
+        "wait_text": "Nightly batch passes",
+        "owner": "mate-alpha",
+        "waiting_on": {
+          "kind": "system",
+          "label": "Nightly batch runner",
+          "id": "ci:batch-runner"
+        },
+        "wiring_status": "wired",
+        "listener_ids": ["sub-demo-103"],
+        "next_check_in": "2026-10-16T14:00:00Z"
+      },
+      {
+        "card_id": "jira:demo.atlassian.invalid:10001:90104",
+        "card_key": "DEMO-104",
+        "title": "Staging promotion after nightly pass",
+        "url": "https://demo.atlassian.invalid/browse/DEMO-104",
+        "project": "CI",
+        "status": "Waiting For",
+        "wait_type": "Event",
+        "wait_generation": "gen-104-1",
+        "wait_text": "Nightly batch passes AND staging deployment is approved",
+        "owner": "mate-beta",
+        "waiting_on": {
+          "kind": "team",
+          "label": "Release Ops",
+          "id": "team-release-ops"
+        },
+        "wiring_status": "wired",
+        "listener_ids": ["sub-demo-104"],
+        "next_check_in": "2026-10-16T14:00:00Z"
+      },
+      {
+        "card_id": "jira:demo.atlassian.invalid:10001:90105",
+        "card_key": "DEMO-105",
+        "title": "Firmware group A release",
+        "url": "https://demo.atlassian.invalid/browse/DEMO-105",
+        "project": "Firmware",
+        "status": "Waiting For",
+        "wait_type": "Actor",
+        "wait_generation": "gen-105-1",
+        "wait_text": "Firmware Lead names a release covering FW-201..205",
+        "owner": "mate-gamma",
+        "waiting_on": {
+          "kind": "person",
+          "label": "Firmware Lead",
+          "id": "lead-fw"
+        },
+        "wiring_status": "wired",
+        "listener_ids": ["sub-demo-105"],
+        "next_check_in": "2026-10-17T14:00:00Z"
+      },
+      {
+        "card_id": "jira:demo.atlassian.invalid:10001:90106",
+        "card_key": "DEMO-106",
+        "title": "Firmware group B release",
+        "url": "https://demo.atlassian.invalid/browse/DEMO-106",
+        "project": "Firmware",
+        "status": "Waiting For",
+        "wait_type": "Actor",
+        "wait_generation": "gen-106-1",
+        "wait_text": "Firmware Lead names a release covering FW-206",
+        "owner": "mate-gamma",
+        "waiting_on": {
+          "kind": "person",
+          "label": "Firmware Lead",
+          "id": "lead-fw"
+        },
+        "wiring_status": "wired",
+        "listener_ids": ["sub-demo-106"],
+        "next_check_in": "2026-10-17T14:00:00Z"
+      },
+      {
+        "card_id": "jira:demo.atlassian.invalid:10001:90107",
+        "card_key": "DEMO-107",
+        "title": "Partner contract confirmation",
+        "url": "https://demo.atlassian.invalid/browse/DEMO-107",
+        "project": "Partners",
+        "status": "Waiting For",
+        "wait_type": "Actor",
+        "wait_generation": "gen-107-1",
+        "wait_text": "Partner contact replies by email (manual check-in)",
+        "owner": "mate-alpha",
+        "waiting_on": {
+          "kind": "vendor",
+          "label": "Example Partner",
+          "id": "partner-example"
+        },
+        "wiring_status": "manual",
+        "listener_ids": [],
+        "next_check_in": "2026-10-20T14:00:00Z"
+      }
+    ],
+    "targets": [
+      {
+        "target_id": "target:worker:mate-alpha:demo-task-401",
+        "kind": "worker",
+        "home": "/srv/example-mates/mate-alpha",
+        "task_id": "demo-task-401",
+        "spawn_gen": "s1797900000.1001.1",
+        "liveness": "waiting",
+        "link_status": "linked",
+        "display_name": "demo-task-401 (mate-alpha)"
+      },
+      {
+        "target_id": "target:mate:mate-alpha",
+        "kind": "mate",
+        "mate": "mate-alpha",
+        "home": "/srv/example-mates/mate-alpha",
+        "display_name": "mate-alpha"
+      },
+      {
+        "target_id": "target:mate:mate-beta",
+        "kind": "mate",
+        "mate": "mate-beta",
+        "home": "/srv/example-mates/mate-beta",
+        "display_name": "mate-beta"
+      },
+      {
+        "target_id": "target:mate:mate-gamma",
+        "kind": "mate",
+        "mate": "mate-gamma",
+        "home": "/srv/example-mates/mate-gamma",
+        "display_name": "mate-gamma"
+      },
+      {
+        "target_id": "target:bot:ops-relay",
+        "kind": "bot",
+        "bot_id": "bot-ops-relay",
+        "route": "inbox.mate.bot-ops-relay",
+        "display_name": "Ops Relay Bot"
+      },
+      {
+        "target_id": "target:endpoint:demo-hooks",
+        "kind": "endpoint",
+        "endpoint_id": "demo-hooks",
+        "url": "https://hooks.demo.invalid/events",
+        "display_name": "Demo Webhook Sink"
+      }
+    ],
+    "current_states": [
+      {
+        "kind": "state",
+        "event_id": "state:gw-demo-0412:1",
+        "source_id": "guardian:lab:gw-demo-0412",
+        "environment": "lab",
+        "family": "guardian",
+        "topic": "tinstar.state.guardian.gw-demo-0412",
+        "subject": { "type": "guardian", "id": "guardian:lab:gw-demo-0412" },
+        "observed_at": "2026-10-15T14:01:30Z",
+        "fresh_until": "2026-10-15T14:13:30Z",
+        "revision": 1797948090000,
+        "freshness": "fresh",
+        "state": { "online": true },
+        "summary": "Gateway gw-demo-0412 reported online",
+        "evidence_pointer": "guardian:lab:gw-demo-0412#1"
+      },
+      {
+        "kind": "state",
+        "event_id": "state:staging:1",
+        "source_id": "ci:batch-runner",
+        "environment": "staging",
+        "family": "deployment",
+        "topic": "tinstar.state.deploy.staging",
+        "subject": { "type": "deployment", "id": "staging" },
+        "observed_at": "2026-10-15T13:50:00Z",
+        "fresh_until": "2026-10-15T14:20:00Z",
+        "revision": 4,
+        "freshness": "fresh",
+        "state": { "approved": false },
+        "summary": "Staging deployment awaiting sign-off",
+        "evidence_pointer": "deploy:staging#4"
+      }
+    ],
+    "recent_history": [
+      {
+        "cursor": "ev:seq:1",
+        "sequence": 1,
+        "recorded_at": "2026-10-15T14:00:10Z",
+        "kind": "fact",
+        "event": {
+          "kind": "fact",
+          "event_id": "evt-pr-412-update",
+          "source_id": "github:linked-pulls",
+          "environment": "prod",
+          "family": "github",
+          "event_type": "pr.updated",
+          "subject": { "type": "pr", "id": "github:pr:acme-iot/field-controller#412" },
+          "observed_at": "2026-10-15T14:00:10Z",
+          "occurred_at": "2026-10-15T14:00:08Z",
+          "timing_honesty": "source_occurred",
+          "summary": "PR #412 head updated on acme-iot/field-controller",
+          "evidence_pointer": "https://github.com/acme-iot/field-controller/pull/412",
+          "fields": {
+            "repo": "acme-iot/field-controller",
+            "pr_number": 412,
+            "base_branch": "main",
+            "state": "open"
+          }
+        },
+        "evaluation_status": "complete",
+        "outcome_summary": "no_match",
+        "outcomes": [],
+        "affected_card_keys": [],
+        "delivery_ids": [],
+        "gap": null
+      },
+      {
+        "cursor": "ev:seq:2",
+        "sequence": 2,
+        "recorded_at": "2026-10-15T14:01:00Z",
+        "kind": "fact",
+        "event": {
+          "kind": "fact",
+          "event_id": "evt-pr-412-merge",
+          "source_id": "github:linked-pulls",
+          "environment": "prod",
+          "family": "github",
+          "event_type": "pr.merged",
+          "subject": { "type": "pr", "id": "github:pr:acme-iot/field-controller#412" },
+          "observed_at": "2026-10-15T14:01:00Z",
+          "occurred_at": "2026-10-15T14:00:55Z",
+          "timing_honesty": "source_occurred",
+          "summary": "PR #412 merged into main on acme-iot/field-controller",
+          "evidence_pointer": "https://github.com/acme-iot/field-controller/pull/412",
+          "fields": {
+            "repo": "acme-iot/field-controller",
+            "pr_number": 412,
+            "base_branch": "main",
+            "state": "merged"
+          }
+        },
+        "evaluation_status": "complete",
+        "outcome_summary": "matched",
+        "outcomes": [
+          {
+            "listener_id": "sub-demo-101",
+            "listener_revision": 1,
+            "result": "matched",
+            "reason": "PR #412 merged into main",
+            "satisfied_parts": ["pr.merged"],
+            "pending_parts": [],
+            "card_key": "DEMO-101",
+            "delivery_id": "del-demo-101"
+          }
+        ],
+        "affected_card_keys": ["DEMO-101"],
+        "delivery_ids": ["del-demo-101"],
+        "gap": null
+      },
+      {
+        "cursor": "ev:seq:3",
+        "sequence": 3,
+        "recorded_at": "2026-10-15T14:01:30Z",
+        "kind": "state",
+        "event": {
+          "kind": "state",
+          "event_id": "state:gw-demo-0412:1",
+          "source_id": "guardian:lab:gw-demo-0412",
+          "environment": "lab",
+          "family": "guardian",
+          "topic": "tinstar.state.guardian.gw-demo-0412",
+          "subject": { "type": "guardian", "id": "guardian:lab:gw-demo-0412" },
+          "observed_at": "2026-10-15T14:01:30Z",
+          "fresh_until": "2026-10-15T14:13:30Z",
+          "revision": 1797948090000,
+          "freshness": "fresh",
+          "state": { "online": true },
+          "summary": "Gateway gw-demo-0412 reported online",
+          "evidence_pointer": "guardian:lab:gw-demo-0412#1"
+        },
+        "evaluation_status": "complete",
+        "outcome_summary": "no_match",
+        "outcomes": [],
+        "affected_card_keys": [],
+        "delivery_ids": [],
+        "gap": null
+      },
+      {
+        "cursor": "ev:seq:4",
+        "sequence": 4,
+        "recorded_at": "2026-10-15T14:02:00Z",
+        "kind": "fact",
+        "event": {
+          "kind": "fact",
+          "event_id": "evt-nightly-batch-1",
+          "source_id": "ci:batch-runner",
+          "environment": "staging",
+          "family": "ci",
+          "event_type": "batch.nightly.completed",
+          "subject": { "type": "ci_run", "id": "ci:batch-runner:2026-10-15" },
+          "observed_at": "2026-10-15T14:02:00Z",
+          "occurred_at": "2026-10-15T14:01:58Z",
+          "timing_honesty": "source_occurred",
+          "summary": "Nightly batch run completed cleanly",
+          "evidence_pointer": "ci:batch-runner:2026-10-15",
+          "fields": { "passed": true }
+        },
+        "evaluation_status": "complete",
+        "outcome_summary": "matched",
+        "outcomes": [
+          {
+            "listener_id": "sub-demo-103",
+            "listener_revision": 1,
+            "result": "matched",
+            "reason": "Nightly batch passed",
+            "satisfied_parts": ["batch.nightly.completed"],
+            "pending_parts": [],
+            "card_key": "DEMO-103",
+            "delivery_id": "del-demo-103"
+          },
+          {
+            "listener_id": "sub-demo-104",
+            "listener_revision": 1,
+            "result": "partial",
+            "reason": "Nightly batch passed; staging approval still pending",
+            "satisfied_parts": ["nightly-pass"],
+            "pending_parts": ["staging-approved"],
+            "card_key": "DEMO-104",
+            "delivery_id": null
+          }
+        ],
+        "affected_card_keys": ["DEMO-103", "DEMO-104"],
+        "delivery_ids": ["del-demo-103"],
+        "gap": null
+      },
+      {
+        "cursor": "ev:seq:5",
+        "sequence": 5,
+        "recorded_at": "2026-10-15T14:03:00Z",
+        "kind": "fact",
+        "event": {
+          "kind": "fact",
+          "event_id": "evt-fw-release-240",
+          "source_id": "team:release-notes",
+          "environment": "prod",
+          "family": "team",
+          "event_type": "team.release_note.posted",
+          "subject": { "type": "release_note", "id": "fw-release:2.4.0" },
+          "observed_at": "2026-10-15T14:03:00Z",
+          "occurred_at": "2026-10-15T14:02:55Z",
+          "timing_honesty": "source_occurred",
+          "summary": "Firmware Lead named v2.4.0 covering FW-201..206",
+          "evidence_pointer": "team:release_note:2.4.0",
+          "fields": { "version": "2.4.0", "covers_group": "fw-all" }
+        },
+        "evaluation_status": "complete",
+        "outcome_summary": "matched",
+        "outcomes": [
+          {
+            "listener_id": "sub-demo-105",
+            "listener_revision": 1,
+            "result": "matched",
+            "reason": "Release v2.4.0 covers fw-all",
+            "satisfied_parts": ["team.release_note.posted"],
+            "pending_parts": [],
+            "card_key": "DEMO-105",
+            "delivery_id": "del-demo-105"
+          },
+          {
+            "listener_id": "sub-demo-106",
+            "listener_revision": 1,
+            "result": "matched",
+            "reason": "Release v2.4.0 covers fw-all",
+            "satisfied_parts": ["team.release_note.posted"],
+            "pending_parts": [],
+            "card_key": "DEMO-106",
+            "delivery_id": "del-demo-106"
+          }
+        ],
+        "affected_card_keys": ["DEMO-105", "DEMO-106"],
+        "delivery_ids": ["del-demo-105", "del-demo-106"],
+        "gap": null
+      },
+      {
+        "cursor": "ev:seq:6",
+        "sequence": 6,
+        "recorded_at": "2026-10-15T14:04:00Z",
+        "kind": "fact",
+        "event": {
+          "kind": "fact",
+          "event_id": "evt-bulletin-1",
+          "source_id": "team:release-notes",
+          "environment": "prod",
+          "family": "team",
+          "event_type": "team.bulletin.published",
+          "subject": { "type": "bulletin", "id": "bulletin:2026-10-15-a" },
+          "observed_at": "2026-10-15T14:04:00Z",
+          "occurred_at": "2026-10-15T14:03:58Z",
+          "timing_honesty": "source_occurred",
+          "summary": "Published release-updates bulletin",
+          "evidence_pointer": "team:bulletin:2026-10-15-a",
+          "fields": { "channel": "release-updates" }
+        },
+        "evaluation_status": "complete",
+        "outcome_summary": "matched",
+        "outcomes": [
+          {
+            "listener_id": "sub-direct-201",
+            "listener_revision": 2,
+            "result": "matched",
+            "reason": "Bulletin posted to release-updates",
+            "satisfied_parts": ["team.bulletin.published"],
+            "pending_parts": [],
+            "card_key": null,
+            "delivery_id": "del-direct-201"
+          }
+        ],
+        "affected_card_keys": [],
+        "delivery_ids": ["del-direct-201"],
+        "gap": null
+      }
+    ],
+    "deliveries": [
+      {
+        "delivery_id": "del-demo-101",
+        "action_id": "act-demo-101",
+        "listener_id": "sub-demo-101",
+        "listener_revision": 1,
+        "cause": "match",
+        "match_event_id": "evt-pr-412-merge",
+        "card_id": "jira:demo.atlassian.invalid:10001:90101",
+        "card_key": "DEMO-101",
+        "owner": "mate-alpha",
+        "waiting_on": {
+          "kind": "system",
+          "label": "GitHub PR merge",
+          "id": "acme-iot/field-controller#412"
+        },
+        "recipient": {
+          "target_id": "target:worker:mate-alpha:demo-task-401",
+          "kind": "worker",
+          "home": "/srv/example-mates/mate-alpha",
+          "task_id": "demo-task-401",
+          "spawn_gen": "s1797900000.1001.1",
+          "liveness": "waiting",
+          "link_status": "linked",
+          "display_name": "demo-task-401 (mate-alpha)"
+        },
+        "status": "accepted",
+        "parked_reason": null,
+        "attempts": [
+          {
+            "attempt": 1,
+            "action_id": "act-demo-101",
+            "idempotency_key": "idem-demo-101",
+            "attempted_at": "2026-10-15T14:01:02Z",
+            "outcome": "accepted",
+            "http_status": null,
+            "receipt_id": "note-demo-101",
+            "error": null
+          }
+        ],
+        "acceptance": {
+          "accepted": true,
+          "accepted_at": "2026-10-15T14:01:02Z",
+          "receipt_id": "note-demo-101",
+          "via": "fm-inbox"
+        },
+        "execution": {
+          "status": "carried_out",
+          "observed_at": "2026-10-15T14:01:25Z",
+          "evidence_pointer": "worker:demo-task-401:resumed",
+          "summary": "Worker resumed E-demo testing after PR #412 merge"
+        }
+      },
+      {
+        "delivery_id": "del-demo-103",
+        "action_id": "act-demo-103",
+        "listener_id": "sub-demo-103",
+        "listener_revision": 1,
+        "cause": "match",
+        "match_event_id": "evt-nightly-batch-1",
+        "card_id": "jira:demo.atlassian.invalid:10001:90103",
+        "card_key": "DEMO-103",
+        "owner": "mate-alpha",
+        "waiting_on": {
+          "kind": "system",
+          "label": "Nightly batch runner",
+          "id": "ci:batch-runner"
+        },
+        "recipient": {
+          "target_id": "target:mate:mate-alpha",
+          "kind": "mate",
+          "mate": "mate-alpha",
+          "home": "/srv/example-mates/mate-alpha",
+          "display_name": "mate-alpha"
+        },
+        "status": "accepted",
+        "parked_reason": null,
+        "attempts": [
+          {
+            "attempt": 1,
+            "action_id": "act-demo-103",
+            "idempotency_key": "idem-demo-103",
+            "attempted_at": "2026-10-15T14:02:02Z",
+            "outcome": "accepted",
+            "http_status": null,
+            "receipt_id": "note-demo-103",
+            "error": null
+          }
+        ],
+        "acceptance": {
+          "accepted": true,
+          "accepted_at": "2026-10-15T14:02:02Z",
+          "receipt_id": "note-demo-103",
+          "via": "fm-inbox"
+        },
+        "execution": {
+          "status": "not_started",
+          "observed_at": null,
+          "evidence_pointer": null,
+          "summary": "Inbox saved wake; worker action not yet observed"
+        }
+      },
+      {
+        "delivery_id": "del-demo-105",
+        "action_id": "act-demo-105",
+        "listener_id": "sub-demo-105",
+        "listener_revision": 1,
+        "cause": "match",
+        "match_event_id": "evt-fw-release-240",
+        "card_id": "jira:demo.atlassian.invalid:10001:90105",
+        "card_key": "DEMO-105",
+        "owner": "mate-gamma",
+        "waiting_on": {
+          "kind": "person",
+          "label": "Firmware Lead",
+          "id": "lead-fw"
+        },
+        "recipient": {
+          "target_id": "target:mate:mate-gamma",
+          "kind": "mate",
+          "mate": "mate-gamma",
+          "home": "/srv/example-mates/mate-gamma",
+          "display_name": "mate-gamma"
+        },
+        "status": "accepted",
+        "parked_reason": null,
+        "attempts": [
+          {
+            "attempt": 1,
+            "action_id": "act-demo-105",
+            "idempotency_key": "idem-demo-105",
+            "attempted_at": "2026-10-15T14:03:02Z",
+            "outcome": "accepted",
+            "http_status": null,
+            "receipt_id": "note-demo-105",
+            "error": null
+          }
+        ],
+        "acceptance": {
+          "accepted": true,
+          "accepted_at": "2026-10-15T14:03:02Z",
+          "receipt_id": "note-demo-105",
+          "via": "fm-inbox"
+        },
+        "execution": {
+          "status": "unknown",
+          "observed_at": null,
+          "evidence_pointer": null,
+          "summary": null
+        }
+      },
+      {
+        "delivery_id": "del-demo-106",
+        "action_id": "act-demo-106",
+        "listener_id": "sub-demo-106",
+        "listener_revision": 1,
+        "cause": "match",
+        "match_event_id": "evt-fw-release-240",
+        "card_id": "jira:demo.atlassian.invalid:10001:90106",
+        "card_key": "DEMO-106",
+        "owner": "mate-gamma",
+        "waiting_on": {
+          "kind": "person",
+          "label": "Firmware Lead",
+          "id": "lead-fw"
+        },
+        "recipient": {
+          "target_id": "target:mate:mate-gamma",
+          "kind": "mate",
+          "mate": "mate-gamma",
+          "home": "/srv/example-mates/mate-gamma",
+          "display_name": "mate-gamma"
+        },
+        "status": "accepted",
+        "parked_reason": null,
+        "attempts": [
+          {
+            "attempt": 1,
+            "action_id": "act-demo-106",
+            "idempotency_key": "idem-demo-106",
+            "attempted_at": "2026-10-15T14:03:03Z",
+            "outcome": "accepted",
+            "http_status": null,
+            "receipt_id": "note-demo-106",
+            "error": null
+          }
+        ],
+        "acceptance": {
+          "accepted": true,
+          "accepted_at": "2026-10-15T14:03:03Z",
+          "receipt_id": "note-demo-106",
+          "via": "fm-inbox"
+        },
+        "execution": {
+          "status": "unknown",
+          "observed_at": null,
+          "evidence_pointer": null,
+          "summary": null
+        }
+      },
+      {
+        "delivery_id": "del-direct-201",
+        "action_id": "act-direct-201",
+        "listener_id": "sub-direct-201",
+        "listener_revision": 2,
+        "cause": "match",
+        "match_event_id": "evt-bulletin-1",
+        "card_id": null,
+        "card_key": null,
+        "owner": null,
+        "waiting_on": null,
+        "recipient": {
+          "target_id": "target:endpoint:demo-hooks",
+          "kind": "endpoint",
+          "endpoint_id": "demo-hooks",
+          "url": "https://hooks.demo.invalid/events",
+          "display_name": "Demo Webhook Sink"
+        },
+        "status": "accepted",
+        "parked_reason": null,
+        "attempts": [
+          {
+            "attempt": 1,
+            "action_id": "act-direct-201",
+            "idempotency_key": "idem-direct-201",
+            "attempted_at": "2026-10-15T14:04:01Z",
+            "outcome": "failed_transient",
+            "http_status": 503,
+            "receipt_id": null,
+            "error": "Destination temporarily unavailable (HTTP 503)"
+          },
+          {
+            "attempt": 2,
+            "action_id": "act-direct-201",
+            "idempotency_key": "idem-direct-201",
+            "attempted_at": "2026-10-15T14:04:16Z",
+            "outcome": "accepted",
+            "http_status": 200,
+            "receipt_id": "wh-rcpt-201-2",
+            "error": null
+          }
+        ],
+        "acceptance": {
+          "accepted": true,
+          "accepted_at": "2026-10-15T14:04:16Z",
+          "receipt_id": "wh-rcpt-201-2",
+          "via": "webhook"
+        },
+        "execution": {
+          "status": "not_started",
+          "observed_at": null,
+          "evidence_pointer": null,
+          "summary": "Webhook endpoint accepted payload; downstream execution unverified"
+        }
+      }
+    ]
+  },
+  "deltas": [
+    {
+      "schema": "tinstar.eventer.v1",
+      "server_time": "2026-10-15T14:05:30Z",
+      "previous_cursor": "ev:seq:6",
+      "cursor": "ev:seq:7",
+      "sequence": 7,
+      "replay_side_effects": false,
+      "changes": [
+        {
+          "kind": "event_evaluated",
+          "entry": {
+            "cursor": "ev:seq:7",
+            "sequence": 7,
+            "recorded_at": "2026-10-15T14:05:30Z",
+            "kind": "fact",
+            "event": {
+              "kind": "fact",
+              "event_id": "evt-unverified-source-7",
+              "source_id": "partner:feed",
+              "environment": "staging",
+              "family": "partner",
+              "event_type": "partner.signal.received",
+              "subject": { "type": "partner_msg", "id": "msg-77" },
+              "observed_at": "2026-10-15T14:05:30Z",
+              "occurred_at": null,
+              "timing_honesty": "observed_only",
+              "summary": "Partner feed event arrived while evaluator state was stale",
+              "evidence_pointer": "partner:feed#77"
+            },
+            "evaluation_status": "not_evaluated",
+            "outcome_summary": "not_evaluated",
+            "outcomes": [],
+            "affected_card_keys": [],
+            "delivery_ids": [],
+            "gap": null
+          }
+        }
+      ]
+    }
+  ],
+  "resume_examples": [
+    {
+      "status": "ok",
+      "schema": "tinstar.eventer.v1",
+      "server_time": "2026-10-15T14:05:35Z",
+      "cursor": "ev:seq:6",
+      "next_cursor": "ev:seq:7",
+      "has_more": false,
+      "retention": {
+        "oldest_cursor": "ev:seq:1",
+        "oldest_sequence": 1,
+        "newest_cursor": "ev:seq:7",
+        "newest_sequence": 7,
+        "max_events": 1000,
+        "max_age_ms": 604800000
+      },
+      "coverage": {
+        "status": "complete",
+        "lag_ms": 100,
+        "gaps": [],
+        "sources": []
+      },
+      "entries": [
+        {
+          "cursor": "ev:seq:7",
+          "sequence": 7,
+          "recorded_at": "2026-10-15T14:05:30Z",
+          "kind": "fact",
+          "event": {
+            "kind": "fact",
+            "event_id": "evt-unverified-source-7",
+            "source_id": "partner:feed",
+            "environment": "staging",
+            "family": "partner",
+            "event_type": "partner.signal.received",
+            "subject": { "type": "partner_msg", "id": "msg-77" },
+            "observed_at": "2026-10-15T14:05:30Z",
+            "occurred_at": null,
+            "timing_honesty": "observed_only",
+            "summary": "Partner feed event arrived while evaluator state was stale",
+            "evidence_pointer": "partner:feed#77"
+          },
+          "evaluation_status": "not_evaluated",
+          "outcome_summary": "not_evaluated",
+          "outcomes": [],
+          "affected_card_keys": [],
+          "delivery_ids": [],
+          "gap": null
+        }
+      ]
+    },
+    {
+      "status": "history_gap",
+      "schema": "tinstar.eventer.v1",
+      "server_time": "2026-10-15T14:06:00Z",
+      "requested_cursor": "ev:seq:7",
+      "gap": {
+        "gap_id": "gap:seq:8",
+        "source_id": "partner:feed",
+        "reason": "dropped_events",
+        "expected_count": 9,
+        "accounted_count": 8,
+        "missing_count": 1,
+        "from_cursor": "ev:seq:7",
+        "to_cursor": "ev:seq:9",
+        "detected_at": "2026-10-15T14:06:00Z",
+        "detail": "Detected one unaccounted journal event between sequence 7 and 9"
+      },
+      "retention": {
+        "oldest_cursor": "ev:seq:1",
+        "oldest_sequence": 1,
+        "newest_cursor": "ev:seq:9",
+        "newest_sequence": 9,
+        "max_events": 1000,
+        "max_age_ms": 604800000
+      },
+      "rebuild_required": true,
+      "entries": []
+    },
+    {
+      "status": "expired_cursor",
+      "schema": "tinstar.eventer.v1",
+      "server_time": "2026-10-25T14:06:00Z",
+      "requested_cursor": "ev:seq:1",
+      "retention": {
+        "oldest_cursor": "ev:seq:500",
+        "oldest_sequence": 500,
+        "newest_cursor": "ev:seq:1499",
+        "newest_sequence": 1499,
+        "max_events": 1000,
+        "max_age_ms": 604800000
+      },
+      "rebuild_required": true,
+      "reason": "Cursor ev:seq:1 precedes retention floor ev:seq:500; rebuild from a fresh snapshot"
+    }
+  ]
+}
