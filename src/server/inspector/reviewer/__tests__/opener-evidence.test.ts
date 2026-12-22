@@ -1181,6 +1181,7 @@ describe('Criterion 5 & Point 7: free-text background context, refusal guards, a
             worker_disclosed_gap: false,
             waiver_source: null,
             follow_up_card: null,
+            follow_up_status: null,
             note: 'Passed',
           }],
           proposed_action: 'accept',
@@ -1232,6 +1233,7 @@ describe('Criterion 5 & Point 7: free-text background context, refusal guards, a
             worker_disclosed_gap: false,
             waiver_source: null,
             follow_up_card: null,
+            follow_up_status: null,
             note: 'Verified',
           }],
           proposed_action: 'accept',
@@ -1342,6 +1344,7 @@ describe('Criterion 6: related_to_teaching group in blind replay', () => {
                 worker_disclosed_gap: true,
                 waiver_source: null,
                 follow_up_card: null,
+                follow_up_status: null,
                 note: 'Failed check',
               }],
               proposed_action: 'return',
@@ -2081,6 +2084,8 @@ if (tool === 'get_work') {
   })
 })
 
+const sourceAvailability = { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false }
+
 describe('Point 10 & 11: cited workflow run ranking, attempt 1 jobs, and job log reading', () => {
   it('discovers cited workflow names once, prioritizes post-merge workflow runs one-per-commit, reserves >= 2 cited runs up to 8, and compares attempt 1 on reruns', async () => {
     const runReadCounts = new Map<string, number>()
@@ -2165,6 +2170,8 @@ describe('Point 10 & 11: cited workflow run ranking, attempt 1 jobs, and job log
         },
       ],
       missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability,
     })
 
     const openedRunIds = (result?.newEvidence ?? [])
@@ -2289,6 +2296,8 @@ describe('Point 10 & 11: cited workflow run ranking, attempt 1 jobs, and job log
         },
       ],
       missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability,
     })
 
     // Up to 4 jobs in priority order: direct (40), higher card word match (30), card word match (20), attempt-1 fail (50); skips 5th (60)
@@ -2315,7 +2324,7 @@ describe('Point 10 & 11: cited workflow run ranking, attempt 1 jobs, and job log
     expect(combinedCaption).toMatch(/\d+ more result lines not shown/)
 
     // Unreadable job 50 recorded as unavailable
-    expect(result?.unavailableSources.some(u => u.source === 'github-job-log:acme/demo#50')).toBe(true)
+    expect(result?.unavailableSources?.some(u => u.source === 'github-job-log:acme/demo#50')).toBe(true)
 
     // Direct helper check on selectJobLogExcerpt caps cleanly at 8000 chars
     const huge = selectJobLogExcerpt(
@@ -2369,6 +2378,8 @@ describe('Point 12 & 13: whole PR diff budget sharing and unheaded bullet criter
       packet: makePacket({ card_key: 'DEMO-401', card_title: 'Large single PR change' }),
       recentComments: [{ id: '1', created_at: '2026-12-20T10:05:00Z', body: 'https://github.com/acme/demo/pull/101' }],
       missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability,
     })
 
     const prEv = singleRes?.newEvidence.find(e => e.evidence_id === 'opened-pr-acme/demo-101') as Record<string, unknown>
@@ -2402,6 +2413,8 @@ describe('Point 12 & 13: whole PR diff budget sharing and unheaded bullet criter
         body: 'https://github.com/acme/demo/pull/1 https://github.com/acme/demo/pull/2',
       }],
       missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability,
     })
     const pr2Ev = twoRes?.newEvidence.find(e => e.evidence_id === 'opened-pr-acme/demo-2') as Record<string, unknown>
     expect(pr2Ev.cut_diff_files).toEqual([])
@@ -3139,6 +3152,8 @@ describe('Point 17, 18 & 19: text attachments, cited single-job logs + PR last c
         ].join('\n'),
       }],
       missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability,
     })
 
     // Cited single-job run ("check" with no card word match!) is read FIRST in Tier 2, then 3-job run 702 jobs
@@ -3572,6 +3587,8 @@ describe('Point 22: 24-picture / 40 MB budget, named priority, summary line, and
       packet: makePacket({ card_key: 'DEMO-601' }),
       cardId: 'jira:demo:1:601',
       missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability,
     })
     expect(sizeRes?.openedImages).toHaveLength(MAX_TOTAL_PICTURE_BYTES / MAX_PICTURE_BYTES) // 8 * 5 MB = 40 MB
     expect(sizeRes?.unavailableSources).toEqual([{
@@ -3677,7 +3694,6 @@ describe('Static prompt injection checks', () => {
 })
 
 describe('Evidence selection safeguards', () => {
-  const sourceAvailability = { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false }
   const meta = { jobId: '2', jobName: 'Tests', runId: '1', attempt: 1, commit: null, cardTokens: new Set<string>() }
 
   it.each(['-----END RSA PRIVATE KEY-----', ''])('masks timestamped key lines with ending %s', end => {
