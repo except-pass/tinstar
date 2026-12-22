@@ -95,9 +95,28 @@ export function computeChapterDurationS(
 }
 
 /**
+ * Strips metadata labels, separators, and status prefixes so captions stay
+ * plain short sentences about what is asked, seen/heard, and checked.
+ */
+export function toPlainCaptionSentence(raw: string): string {
+  let clean = raw
+    .replace(/\[Original audio\]\s*/gi, '')
+    .replace(/\b(?:Asked|Question|Proposed|Inspector proposed|Status)\s*:\s*/gi, '')
+    .replace(/\bReal footage,\s*simulated review\s*[:.]?\s*/gi, '')
+    .replace(/\s*[·|]\s*/g, '. ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!clean) return ''
+  if (!/[.!?]$/.test(clean)) {
+    clean = `${clean}.`
+  }
+  return clean
+}
+
+/**
  * Generates synchronized captions and narration cues for a chapter:
- * opens with what was asked for, covers the decisive moment (silencing
- * narration during original audio), and closes with the open question & proposed action.
+ * three plain short sentences (what was asked, what happens now / what to listen for,
+ * and what to check), with no labels, separators, or status words.
  */
 export function buildChapterCaptionsAndNarration(
   directions: ProducerDirections,
@@ -130,8 +149,14 @@ export function buildChapterCaptionsAndNarration(
     })
     if (overlaps.length === 0) {
       return {
-        timed_captions: chapterDir.captions,
-        narration_cues: safeCues,
+        timed_captions: chapterDir.captions.map((c) => ({
+          ...c,
+          text: toPlainCaptionSentence(c.text),
+        })),
+        narration_cues: safeCues.map((q) => ({
+          ...q,
+          text: toPlainCaptionSentence(q.text),
+        })),
         silent_stretches: silentStretches,
       }
     }
@@ -140,32 +165,37 @@ export function buildChapterCaptionsAndNarration(
   const openEnd = Number(Math.min(durationS * 0.25, 6).toFixed(2))
   const closeStart = Number(Math.max(openEnd + 0.5, durationS * 0.72).toFixed(2))
 
-  const closingText = [
-    directions.open_question ? `Question: ${directions.open_question}` : null,
-    directions.proposed_action ? `Proposed: ${directions.proposed_action}` : null,
-  ]
-    .filter(Boolean)
-    .join(' · ') || `${chapterDir.card_key}: ready for owner judgement.`
+  const askedSentence = toPlainCaptionSentence(directions.intent_line)
 
-  const decisiveText = chapterDir.keep_original_audio
-    ? `[Original audio] ${chapterDir.summary ?? chapterDir.title}`
-    : chapterDir.summary ?? chapterDir.title
+  const middleSentence = chapterDir.keep_original_audio
+    ? toPlainCaptionSentence(
+        chapterDir.listen_for ??
+          `Listen to the original sound during ${chapterDir.title}.`,
+      )
+    : toPlainCaptionSentence(chapterDir.listen_for ?? chapterDir.summary ?? chapterDir.title)
+
+  const checkSentence = toPlainCaptionSentence(
+    chapterDir.what_to_check ??
+      directions.open_question ??
+      directions.proposed_action ??
+      'Check whether this matches what was asked.',
+  )
 
   const timed_captions: TinSnipCaption[] = [
     {
       start_s: 0,
       end_s: openEnd,
-      text: `Asked: ${directions.intent_line}`,
+      text: askedSentence,
     },
     {
       start_s: openEnd,
       end_s: closeStart,
-      text: decisiveText,
+      text: middleSentence,
     },
     {
       start_s: closeStart,
       end_s: durationS,
-      text: closingText,
+      text: checkSentence,
     },
   ]
 
@@ -174,21 +204,21 @@ export function buildChapterCaptionsAndNarration(
       cue_id: `${chapterDir.chapter_id}-cue-open`,
       start_s: 0,
       end_s: openEnd,
-      text: directions.intent_line,
+      text: askedSentence,
       role: 'context',
     },
     {
       cue_id: `${chapterDir.chapter_id}-cue-mid`,
       start_s: openEnd,
       end_s: closeStart,
-      text: chapterDir.summary ?? chapterDir.title,
+      text: middleSentence,
       role: 'takeaway',
     },
     {
       cue_id: `${chapterDir.chapter_id}-cue-close`,
       start_s: closeStart,
       end_s: durationS,
-      text: closingText,
+      text: checkSentence,
       role: 'question',
     },
   ]

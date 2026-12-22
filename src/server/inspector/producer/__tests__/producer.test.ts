@@ -108,8 +108,12 @@ describe('Inspector TinSnips producer (step b)', () => {
     expect(existsSync(cuesPath)).toBe(true)
     const vttText = readFileSync(vttPath, 'utf8')
     expect(vttText).toContain('WEBVTT')
-    expect(vttText).toContain('Asked: Keep speech going')
-    expect(vttText).toContain('Verify the transition at 0:08')
+    expect(vttText).toContain('Keep speech going while switching charts and answer about the latest chart.')
+    expect(vttText).toContain('Verify the transition at 0:08 has no audible glitch.')
+    // Plain sentences only: no labels, separators, or pass claims on original-audio stretch
+    expect(vttText).not.toMatch(/\b(?:Asked|Question|Proposed):|\[Original audio\]|·/i)
+    expect(vttText).not.toContain('continues smoothly')
+    expect(vttText).toContain('Listen to the original sound')
 
     // Narration stays silent during the original-audio silent stretch
     const demoBlock = first.record.chapters[0]!.chapter.blocks[0]!
@@ -190,6 +194,51 @@ describe('Inspector TinSnips producer (step b)', () => {
     expect(ffmpegExec).toHaveBeenCalledTimes(2)
     expect(ffmpegExec.mock.calls[0]?.[0]).toContain('-t')
     expect(ffmpegExec.mock.calls[0]?.[0]).toContain('27.00')
+  })
+
+  it('writes three plain caption sentences and uses listen_for on original-audio stretches without labels or separators', async () => {
+    const outDir = makeTempDir()
+    const sourceFile = join(outDir, 'voice.mp4')
+    writeFileSync(sourceFile, 'mp4-bytes')
+
+    const ffmpegExec = vi.fn<FfmpegExecutor>(async (args) => {
+      writeFileSync(args[args.length - 1]!, 'poster')
+      return { exitCode: 0, stderr: '' }
+    })
+
+    const res = await produceClip({
+      directions: makeDemoDirections({
+        intent_line: 'Keep speaking while you click another chart.',
+        open_question: 'Real footage, simulated review: Question: Listen for a break when the chart changes. · Proposed: Owner check',
+        chapters: [
+          {
+            ...makeDemoDirections().chapters[0]!,
+            listen_for: 'Listen for any cut or restart as the user clicks Grid then Battery.',
+            what_to_check: 'Listen for a break as the chart changes, then check which chart is answered.',
+          },
+        ],
+      }),
+      sources: [
+        {
+          evidence_id: 'ev-demo4-video',
+          media_kind: 'video',
+          local_path: sourceFile,
+          public_or_private_url: './media/voice.mp4',
+          has_original_audio: true,
+          access: { status: 'available', reason: null },
+        },
+      ],
+      registry: new InMemoryClipRegistry(),
+      outputDir: outDir,
+      ffmpegExec,
+    })
+
+    const captions = res.record.chapters[0]!.chapter.blocks[0]!.timed_captions
+    expect(captions.map((c) => c.text)).toEqual([
+      'Keep speaking while you click another chart.',
+      'Listen for any cut or restart as the user clicks Grid then Battery.',
+      'Listen for a break as the chart changes, then check which chart is answered.',
+    ])
   })
 
   it('inherits and enforces original access rules without opening inaccessible media', async () => {

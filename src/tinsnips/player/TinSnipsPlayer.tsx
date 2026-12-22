@@ -512,7 +512,7 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
             )}
             {activeNarrationText && (
               <div className="text-[11px] text-primary" data-testid="player-narration-text">
-                Narration: {activeNarrationText}
+                {activeNarrationText}
               </div>
             )}
           </div>

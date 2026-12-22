@@ -10,6 +10,7 @@ export {
   computeChapterDurationS,
   formatWebVtt,
   stripCuesInSilentStretches,
+  toPlainCaptionSentence,
 } from './captionsAndNarration'
 export {
   ClipJobBusyError,

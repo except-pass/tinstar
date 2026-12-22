@@ -81,6 +81,10 @@ export interface ProducerChapterDirection {
   captions?: TinSnipCaption[]
   narration_cues?: NarrationCue[]
   summary?: string
+  /** Plain sentence describing what to listen for during original-sound stretches (never states a pass). */
+  listen_for?: string
+  /** Plain sentence describing what the reviewer should check at the end of the clip. */
+  what_to_check?: string
   card_outcome_label?: string | null
   reconstruction_disclaimer?: string | null
 }
