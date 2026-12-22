@@ -5867,8 +5867,8 @@ it('restricts Accept Review and Accept Final to owner caller paths while keeping
   const { call: pmCall, client: pmClient, sources } = await f.connect('Firstmate')
 
   const { tools } = await pmClient.listTools()
-  expect(tools.find(t => t.name === 'transition_work')?.description).toContain('caller labels are self-declared')
-  expect(tools.find(t => t.name === 'update_work')?.description).toContain('caller labels are self-declared')
+  expect(tools.find(t => t.name === 'transition_work')?.description).toContain('the owner-chatgpt caller name and the owner connection’s credential proof')
+  expect(tools.find(t => t.name === 'update_work')?.description).toContain('the owner-chatgpt caller name and the owner connection’s credential proof')
 
   // Agent callers can still Submit for Review and Reject Review.
   expect(await pmCall('transition_work', {
