@@ -21,6 +21,16 @@ export {
   writeSummaryPosterSvg,
 } from './ffmpegRunner'
 export { produceClip } from './produceClip'
+export {
+  isClipCurrentForCard,
+  reconcileClipsForCards,
+  toPlayerChapters,
+  type ClipCurrencyCheck,
+  type ExpectedCardRevision,
+  type ReconcileCardInput,
+  type ReconcileClipsOptions,
+  type ReconcileClipsResult,
+} from './failures'
 export type {
   ClipRegistry,
   FfmpegExecResult,
