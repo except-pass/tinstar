@@ -31,6 +31,13 @@ export {
   type ReconcileClipsOptions,
   type ReconcileClipsResult,
 } from './failures'
+export {
+  assembleDailyReel,
+  type AssembleDailyReelOptions,
+  type DailyReel,
+  type DailyReelGap,
+  type DailyReelSourceLink,
+} from './dailyReel'
 export type {
   ClipRegistry,
   FfmpegExecResult,
