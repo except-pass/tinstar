@@ -135,7 +135,7 @@ failure. Complete evidence with finished runs is checked less often.
 A tag and its Actions runs describe release activity. PROD delivery requires
 separate verification. The observer only writes to the journal.
 
-For the latest `vX.Y.Z` tag and up to five oldest pending newly pushed tags (seen
+For the latest `vX.Y.Z` tag and all pending newly pushed tags (seen
 within seven days, unmoved, undeleted, and not yet announced), the observer
 checks three deploy workflows in
 `fortresspower/cmsandbox` — `Release applications`, `Release RA applications`,

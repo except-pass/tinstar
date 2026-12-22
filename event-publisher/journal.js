@@ -31,6 +31,11 @@ function appendState(append, source, entry) {
   append.run(event_id, source.source_id, source.type, entry.id, JSON.stringify(event))
 }
 
+const releaseStatusEvent = `json_extract(envelope, '$.event_type') IN (
+  'tag.pushed', 'tag.ref.changed', 'tag.deleted', 'tag.workflow.conflict', 'tag.catalog.conflict', '${releaseDeployedEventType}'
+)`
+const releaseMoved = `json_extract(envelope, '$.evidence.action') IN ('moved', 'deleted', 'restored')`
+
 const schema = `
 CREATE TABLE IF NOT EXISTS homes (
   home_id TEXT PRIMARY KEY,
@@ -105,6 +110,8 @@ CREATE TABLE IF NOT EXISTS events (
   subject_id TEXT NOT NULL,
   envelope TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS events_release_status ON events (source_id, subject_id)
+  WHERE ${releaseStatusEvent};
 CREATE INDEX IF NOT EXISTS events_live_state_topic ON events (
   json_extract(envelope, '$.stateObservation.topic'), sequence
 ) WHERE json_extract(envelope, '$.stateObservation.topic') IS NOT NULL
@@ -607,8 +614,7 @@ export class Journal {
     return this.db.prepare(`
       SELECT 1 FROM events
       WHERE source_id = ? AND subject_id = ?
-        AND json_extract(envelope, '$.event_type') IN ('tag.pushed', 'tag.ref.changed', 'tag.deleted', 'tag.workflow.conflict', 'tag.catalog.conflict')
-        AND json_extract(envelope, '$.evidence.action') IN ('moved', 'deleted', 'restored')
+        AND ${releaseStatusEvent} AND ${releaseMoved}
       LIMIT 1
     `).get(tagSource.source_id, id) !== undefined
   }
@@ -635,27 +641,21 @@ export class Journal {
         AND json_extract(ev.envelope, '$.event_type') = 'tag.pushed'
         AND json_extract(ev.envelope, '$.evidence.action') = 'created'
         AND NOT EXISTS (
-          SELECT 1 FROM events dep
-          WHERE dep.source_id = e.source_id
-            AND dep.subject_id = e.entity_id
-            AND json_extract(dep.envelope, '$.event_type') = ?
+          SELECT 1 FROM events
+          WHERE source_id = e.source_id AND subject_id = e.entity_id
+            AND ${releaseStatusEvent}
+            AND (json_extract(envelope, '$.event_type') = ? OR ${releaseMoved})
         )
     `).all(tagSource.source_id, releaseDeployedEventType)
-      .filter(row => {
-        const ageMatches = dropped ? Date.parse(row.created_at) <= cutoffMs : Date.parse(row.created_at) > cutoffMs
-        return ageMatches && !this.hasReleaseTagMoved(row.tag) && !this.hasEvent(releaseDeployedEventId(tagRepository, row.tag))
-      })
+      .filter(row => dropped ? Date.parse(row.created_at) <= cutoffMs : Date.parse(row.created_at) > cutoffMs)
       .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || compareReleaseVersions(a.tag, b.tag))
       .map(({ tag, sha, created_at }) => ({ tag, sha, createdAt: created_at }))
   }
 
-  /**
-   * Returns up to `limit` oldest pending release tags still within the 7-day window.
-   */
-  pendingReleaseDeployments(now, limit = 5) {
+  pendingReleaseDeployments(now) {
+    const latestTag = this.latestReleaseTag()?.tag
     return this.#releaseDeploymentCandidates(now)
-      .filter(entry => !this.hasReleaseTagConflict(`${entry.tag}/${entry.sha}`))
-      .slice(0, limit)
+      .filter(entry => entry.tag !== latestTag || !this.hasReleaseTagConflict(`${entry.tag}/${entry.sha}`))
   }
 
   /**

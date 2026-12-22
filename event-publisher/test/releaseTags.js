@@ -1119,13 +1119,14 @@ test('cmsandbox.release.deployed never announces baseline, moved, or deleted pen
   deepEqual(deployedTags, ['v1.4.0'])
 })
 
-test('cmsandbox.release.deployed caps pending observation at five, uses per-tag ETags, and drops unsettled tags after seven days', async t => {
+test('cmsandbox.release.deployed observes all pending tags, shares production reads, and expires superseded tags after seven days', async t => {
   const fixture = await setup(t)
   fixture.register()
   let time = Date.UTC(2026, 5, 1)
   const now = () => new Date(time)
   let tags = [row('v1.0.0', old)]
   let workflowCalls = 0
+  let productionCalls = 0
   let etagHits = 0
   const settled = new Set()
   const etagByEndpoint = new Map()
@@ -1157,6 +1158,7 @@ test('cmsandbox.release.deployed caps pending observation at five, uses per-tag 
       get: async (endpoint, etag) => {
         if (endpoint.startsWith(`repos/${tagRepository}/tags`)) return github(tags)
         workflowCalls++
+        if (endpoint.includes('/release-production.yml/')) productionCalls++
         const currentEtag = etagByEndpoint.get(endpoint) ?? `"${endpoint}"`
         if (etag && etag === currentEtag) {
           etagHits++
@@ -1184,7 +1186,7 @@ test('cmsandbox.release.deployed caps pending observation at five, uses per-tag 
   time += 120_000
   tags = [row('v1.6.0', head), row('v1.5.0', head), row('v1.4.0', head), row('v1.3.0', head), row('v1.2.0', head), row('v1.1.0', head), row('v1.0.0', old)]
   await observe(journal)
-  deepEqual(journal.pendingReleaseDeployments(now()).map(entry => entry.tag), ['v1.1.0', 'v1.2.0', 'v1.3.0', 'v1.4.0', 'v1.5.0'])
+  deepEqual(journal.pendingReleaseDeployments(now()).map(entry => entry.tag), ['v1.1.0', 'v1.2.0', 'v1.3.0', 'v1.4.0', 'v1.5.0', 'v1.6.0'])
 
   // Next poll with unchanged workflow state hits per-tag 304 ETag caches.
   etagHits = 0
@@ -1192,7 +1194,10 @@ test('cmsandbox.release.deployed caps pending observation at five, uses per-tag 
   await observe(journal)
   equal(etagHits, 6)
 
-  // Settle v1.6.0 (latest) and v1.1.0 (oldest pending); v1.1.0 is announced before v1.6.0.
+  journal.markReleaseTagConflict(`v1.6.0/${head}`, () => {})
+  equal(journal.pendingReleaseDeployments(now()).some(entry => entry.tag === 'v1.6.0'), false)
+  tags.unshift(row('v1.7.0', head))
+  settled.add('v1.7.0')
   settled.add('v1.1.0')
   settled.add('v1.6.0')
   etagByEndpoint.set(`repos/${tagRepository}/actions/workflows/release-applications.yml/runs?event=push&branch=v1.1.0&per_page=100`, '"v1.1.0-v2"')
@@ -1201,8 +1206,9 @@ test('cmsandbox.release.deployed caps pending observation at five, uses per-tag 
   await observe(journal)
   deepEqual(
     journal.events({ type: 'tag' }).filter(event => event.event_type === releaseDeployedEventType).map(event => event.change.after.tag),
-    ['v1.1.0', 'v1.6.0'],
+    ['v1.1.0', 'v1.6.0', 'v1.7.0'],
   )
+  equal(productionCalls, 1)
   equal(journal.sources().find(source => source.source_id === tagSource.source_id).health, 'ok')
 
   // Advance past 7 days: remaining unsettled tags v1.2.0..v1.5.0 are dropped and no longer read.
@@ -1223,17 +1229,18 @@ test('cmsandbox.release.deployed caps pending observation at five, uses per-tag 
 
   // The newest tag is never dropped however old: it settles on day nine and is announced once.
   time += 120_000
-  tags = [row('v1.7.0', head), ...tags]
+  tags = [row('v1.8.0', head), ...tags]
   await observe(journal)
   time += 9 * 24 * 3600_000
-  settled.add('v1.7.0')
-  etagByEndpoint.set(`repos/${tagRepository}/actions/workflows/release-applications.yml/runs?event=push&branch=v1.7.0&per_page=100`, '"v1.7.0-v2"')
+  settled.add('v1.8.0')
+  etagByEndpoint.set(`repos/${tagRepository}/actions/workflows/release-production.yml/runs?per_page=100&page=1`, '"production-v2"')
+  etagByEndpoint.set(`repos/${tagRepository}/actions/workflows/release-applications.yml/runs?event=push&branch=v1.8.0&per_page=100`, '"v1.8.0-v2"')
   await observe(journal)
   time += 120_000
   await observe(journal)
   deepEqual(
     journal.events({ type: 'tag' }).filter(event => event.event_type === releaseDeployedEventType).map(event => event.change.after.tag),
-    ['v1.1.0', 'v1.6.0', 'v1.7.0'],
+    ['v1.1.0', 'v1.6.0', 'v1.7.0', 'v1.8.0'],
   )
   const finalHealth = journal.sources().find(source => source.source_id === tagSource.source_id)
   equal(finalHealth.health, 'ok')

@@ -314,8 +314,9 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
   let publishRunTag = null
   let publishRunCache = null
   const deploymentCaches = new Map()
+  const releaseProdRunCaches = []
 
-  async function observeReleaseDeployment(target, journal, signal) {
+  async function observeReleaseDeployment(target, journal, signal, productionPages) {
     if (!target || signal?.aborted) return
     if (journal.hasEvent(releaseDeployedEventId(tagRepository, target.tag))) {
       deploymentCaches.delete(target.tag)
@@ -323,10 +324,10 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     }
     let cache = deploymentCaches.get(target.tag)
     if (!cache || cache.sha !== target.sha) {
-      cache = { sha: target.sha, deployRunCaches: new Map(), releaseProdRunCaches: [] }
+      cache = { sha: target.sha, deployRunCaches: new Map() }
       deploymentCaches.set(target.tag, cache)
     }
-    const { deployRunCaches, releaseProdRunCaches } = cache
+    const { deployRunCaches } = cache
     try {
       const deployRuns = []
       const matchingDeployRuns = []
@@ -351,8 +352,9 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       for (let page = 1; page <= releaseProductionMaxPages; page++) {
         if (signal?.aborted) return
         const endpoint = `repos/${tagRepository}/actions/workflows/release-production.yml/runs?per_page=100&page=${page}`
-        const sampled = await reader.sample(endpoint, releaseProdRunCaches[page - 1],
+        productionPages[page - 1] ??= reader.sample(endpoint, releaseProdRunCaches[page - 1],
           body => parseWorkflowRuns(body, releaseRecordWorkflow.path), signal)
+        const sampled = await productionPages[page - 1]
         releaseProdRunCaches[page - 1] = sampled
         const { totalCount, runs } = sampled.value
         for (const run of runs) {
@@ -362,7 +364,6 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
         }
         if ((page - 1) * 100 + runs.length === totalCount ||
             runs.some(run => Date.parse(run.createdAt) < earliestDeployCreatedMs - 60_000)) {
-          releaseProdRunCaches.length = page
           break
         }
         if (runs.length < 100 || page === releaseProductionMaxPages) return
@@ -536,9 +537,10 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       for (const tag of deploymentCaches.keys()) {
         if (!activeTags.has(tag)) deploymentCaches.delete(tag)
       }
+      const productionPages = []
       for (const candidate of deploymentTargets) {
         if (signal?.aborted) break
-        await observeReleaseDeployment(candidate, journal, signal)
+        await observeReleaseDeployment(candidate, journal, signal, productionPages)
       }
     }
     if (signal?.aborted) return
