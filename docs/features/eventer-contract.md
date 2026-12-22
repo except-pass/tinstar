@@ -50,6 +50,6 @@ Predicate filters may address `environment`, `subject.type`, `subject.id`, `sour
 
 - **Eventer backend service & persistence**: The SQLite subscription/timer/delivery engine, single shared JetStream consumers, and cutover guards for legacy wait/tend paths are deferred to subsequent service PRs.
 - **MCP tools & CLI**: The `events`, `publish`, and `subscriptions` MCP/CLI interfaces are not implemented yet.
-- **Waiting For integration & monitor UI**: Binding Jira waits directly during Waiting For transitions and rendering the live four-column monitor are separate downstream tasks.
+- **Waiting For integration**: Binding Jira waits directly during Waiting For transitions remains separate from the [read-only monitor](eventer-monitor.md).
 - **Authentication rollout**: `caller.verification` distinguishes `proven` from `declared` callers in the schema; enforcing per-caller credentials for direct MCP callers is deferred to the service implementation.
 - **Unconnected external sources**: Unlinked PR feeds, deployment audit lifecycle events, and external partner/utility/device signals remain unconnected until dedicated observers or `publish` workflows are added.

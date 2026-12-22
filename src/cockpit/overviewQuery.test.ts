@@ -27,7 +27,7 @@ describe('filterWorkers', () => {
 })
 
 describe('overview search params', () => {
-  it.each(['decisions', 'pulls', 'releases'] as const)('round-trips the %s tab and removes worker/card locators', page => {
+  it.each(['decisions', 'pulls', 'releases', 'eventer'] as const)('round-trips the %s tab and removes worker/card locators', page => {
     const next = { worker: null, home: null, key: null, q: '', page }
     const search = writeOverviewSearch('?worker=old&home=old&card=abc&extra=kept', next)
     expect(readOverviewSearch(search)).toEqual(next)

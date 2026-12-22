@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 
-type Section = 'overview' | 'pulls' | 'releases' | 'decisions'
+type Section = 'overview' | 'pulls' | 'releases' | 'decisions' | 'eventer'
 interface View { query?: string; sort?: string; filter?: unknown; group?: unknown }
 interface Snapshot extends View { section: Section }
 interface Adapter { capture: () => View }

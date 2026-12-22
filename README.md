@@ -13,7 +13,9 @@ Overview keeps waits on First Mate off the default view. See [Waiting on First M
 For Codex worker-state collection and machine-local setup, see the
 [Codex activity reference](docs/features/codex-activity.md).
 
-**Discuss** stays available across Overview, Decisions, PRs, Releases and worker views, retaining questions, drafts and answers while you navigate. Collapse or resize its desktop rail, or open it from the mobile Discuss button. See the [Ask reference](docs/features/ask.md) for sizing controls and saved preferences.
+Open **Eventer** from the activity bar or visit `?view=eventer` to [trace events through listeners, waiting cards and recipients](docs/features/eventer-monitor.md). Selecting a log row replays the route locally without sending a delivery.
+
+**Discuss** keeps questions, drafts and answers available as you navigate. Collapse or resize its desktop rail, or open it from the mobile Discuss button. See the [Ask reference](docs/features/ask.md) for sizing controls and saved preferences.
 
 Use **Update work** in a card’s Inspector to record assignments, checkpoints, waits, decisions and completion. Use **Start work** to link an executing worker. Authenticated agents create and update cards through MCP; see [shared workflow operations](docs/features/workflow.md) for requirements, readback and retained dependencies.
 
