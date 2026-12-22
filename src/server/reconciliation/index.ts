@@ -58,6 +58,7 @@ import { ownerCards, ownerReadyRequests, selectJiraMergeRequests, verifyOwnerMer
 import type { OwnerReadyRead } from '../../shared/ownerReady'
 import { releasePull } from '../../shared/pullIdentity'
 import { isWorkflowWait, type JiraEventWait, type WorkWakeRoute } from './waitProtocol'
+import { createJiraCardWaitAdapter } from './cardWaitBridge'
 
 export type SourceSnapshot = Omit<Awaited<ReturnType<ReconciliationSources['snapshot']>>, 'diagnostics'> & { jiraDispatch?: Observation<WorkData>; declarationIntentions?: Observation<WorkData>; explicitReferenceStatuses?: Record<string, ExplicitReferenceStatus> }
 export type CheckInSnapshot = SourceSnapshot & { checkIns?: SourceSnapshot['intentions'] }
@@ -190,7 +191,23 @@ export class ReconciliationSources {
 
   get workWaitSettings() { return this.config.workWaits }
   get tswTendSettings() { return this.config.tswTend }
+  get tswTendPolicySettings() { return this.config.tswTendPolicy }
   get eventerSettings() { return this.config.eventer }
+
+  createEventerCardWaitAdapter(options: {
+    mateLabels?: readonly string[]
+    callerGrantIds?: readonly { callerId: string; mate?: string; home?: string }[]
+  } = {}) {
+    if (!this.jiraWork) return undefined
+    return createJiraCardWaitAdapter({
+      jiraWork: this.jiraWork,
+      getTendPolicy: () => this.config.tswTend ?? this.config.tswTendPolicy,
+      ownerRouting: this.config.workWaits?.ownerRouting,
+      fleet: this.config.fleet,
+      mateLabels: options.mateLabels,
+      callerGrantIds: options.callerGrantIds,
+    })
+  }
 
   private ownerWakeRoute(wait: JiraEventWait): WorkWakeRoute | null | false {
     const { ownerRouting, routes } = this.config.workWaits!

@@ -31,6 +31,8 @@ import type { WorkerLinkReport } from './workerLinkReport'
 import { registerDomainReadTools, type DomainReadTools } from './domainReads'
 import { authorizePrReadGrant } from './prReadGrant'
 import { resolveEventerCaller } from './callerGrants'
+import { createJiraCardWaitAdapter, type TendHoldPolicy } from './cardWaitBridge'
+import { loadReconciliationConfig } from './config'
 import type { EventerService } from '../eventer/service'
 import { eventsToolSchema, subscriptionsToolSchema } from '../eventer/schemas'
 import { createToolCatalog } from './toolCatalog'
@@ -148,6 +150,7 @@ export class ReconciliationMcp {
     this.sessionProbe = new SessionProbe(root)
     let mateLabels: string[] = []
     let operatorLabels: string[] = []
+    let callerGrantIds: Array<{ callerId: string; mate?: string; home?: string }> = []
     let manualState: { journalPath: string; config: ManualStateConfig } | undefined
     try {
       const config = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'))
@@ -161,6 +164,13 @@ export class ReconciliationMcp {
       if (Array.isArray(operators)) operatorLabels = operators.filter((label): label is string => callerLabel.safeParse(label).success)
       if (!Array.isArray(operators) || operatorLabels.length !== operators.length) {
         console.warn('Tin Star ignored invalid entries in mcp.operatorLabels')
+      }
+      const grants: unknown = config.mcp?.callerGrants ?? []
+      if (Array.isArray(grants)) {
+        callerGrantIds = grants
+          .filter((g): g is { callerId: string; mate?: string; home?: string } =>
+            Boolean(g && typeof g === 'object' && typeof (g as { callerId?: unknown }).callerId === 'string'))
+          .map(g => ({ callerId: g.callerId, mate: g.mate, home: g.home }))
       }
       if (config.reconciliation?.manualState !== undefined) {
         const rawManual = config.reconciliation.manualState
@@ -187,6 +197,25 @@ export class ReconciliationMcp {
     this.mateLabels = mateLabels
     this.operatorLabels = operatorLabels
     this.manualState = manualState
+    if (this.eventer && this.readers.jiraWork) {
+      const jira = this.readers.jiraWork
+      jira.enforceEventerForEventWait = true
+      jira.setWaitChangeListener(({ cardId, reason }) => {
+        this.eventer?.retireCardWait(cardId, reason)
+      })
+      if (!this.eventer.getCardWaitAdapter()) {
+        const recConfig = loadReconciliationConfig(root)
+        const getTendPolicy = (): TendHoldPolicy | undefined => recConfig.tswTend ?? recConfig.tswTendPolicy
+        this.eventer.setCardWaitAdapter(createJiraCardWaitAdapter({
+          jiraWork: jira,
+          getTendPolicy,
+          ownerRouting: recConfig.workWaits?.ownerRouting,
+          fleet: recConfig.fleet,
+          mateLabels,
+          callerGrantIds,
+        }))
+      }
+    }
     // MCP config trouble degrades this interface only; source viewing still works.
     try { this.token = installToken(root) } catch { this.token = null }
   }
@@ -497,11 +526,21 @@ export class ReconciliationMcp {
       this.registerCheckWriteAccess(catalog, actor, jira)
       const writeAnnotations = { readOnlyHint: false, idempotentHint: true, openWorldHint: true }
       catalog.registerTool('transition_work', {
-        description: `Apply a named native Jira transition to one ticket. Use the requested destination for recovery and interrupt exits. Block requires blocker {type: Actor or Event, target, unblocks_when} and next_check_in (${allowDateTime ? 'YYYY-MM-DD Jira due date or ISO 8601 date-time with offset' : 'YYYY-MM-DD Jira due date'}). Supply outcome evidence, reasons or live-work disposition where applicable. Entry into Verify in Prod requires matching required and observed live revisions. Accept Review and Accept Final require the owner-chatgpt caller name and the owner connection’s credential proof and return not-saved (code: owner-only) for other callers. Without valid proof, Tin Star treats owner-chatgpt calls as unlabelled. Other caller labels remain self-declared. The browser review button uses the separate /api/reconciliation/workflow route. Retry the same operation ID and inputs.`,
+        description: `Apply a named native Jira transition to one ticket. Use the requested destination for recovery and interrupt exits. Block requires blocker {type: Actor or Event, target, unblocks_when} and next_check_in (${allowDateTime ? 'YYYY-MM-DD Jira due date or ISO 8601 date-time with offset' : 'YYYY-MM-DD Jira due date'}). For Event waits, supply either listener {condition, lifetime?, action? ('wake_me' default or 'resolve_wait'), label?, family?, message?} to register an Eventer listener in the same call, or manual_exception {condition, reason, owner} when the condition cannot be observed (never supply event-server subjects, credentials, or hand-written markers). Supply outcome evidence, reasons or live-work disposition where applicable. Entry into Verify in Prod requires matching required and observed live revisions. Accept Review and Accept Final require the owner-chatgpt caller name and the owner connection’s credential proof and return not-saved (code: owner-only) for other callers. Without valid proof, Tin Star treats owner-chatgpt calls as unlabelled. Other caller labels remain self-declared. The browser review button uses the separate /api/reconciliation/workflow route. Retry the same operation ID and inputs.`,
         inputSchema: jiraTransitionSchema,
         ...(allowDateTime ? {} : { discoverySchema: jiraTransitionDateOnlySchema }),
         annotations: { ...writeAnnotations, destructiveHint: false },
-      }, async input => result(jiraWorkReadback(await jira.transition(input, actor))))
+      }, async input => {
+        if (input.verb === 'Block' && this.eventer && (input.listener || input.manual_exception || input.blocker.type === 'Event')) {
+          const caller = await resolveEventerCaller(request, actor, {
+            root: this.root,
+            mateLabels: this.mateLabels,
+            operatorLabels: this.operatorLabels,
+          })
+          return result(jiraWorkReadback(await this.eventer.blockCardWait({ ...input, actor }, caller)))
+        }
+        return result(jiraWorkReadback(await jira.transition(input, actor)))
+      })
       catalog.registerTool('link_work', {
         description: 'Add a native Jira issue link from the ticket to a visible target key, including across projects. Inward Blocks means this ticket is blocked by the target. Remove a link by the exact ID returned by get_work. Retry the same operation ID and inputs.',
         inputSchema: jiraLinkSchema, annotations: { ...writeAnnotations, destructiveHint: true },

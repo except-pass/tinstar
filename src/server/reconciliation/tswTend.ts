@@ -333,7 +333,7 @@ function expectedWaitSatisfied(unblocksWhen: string, triggerStatus: string): 'sa
 }
 
 // Free-form descriptions without a distinct success condition need PM judgment.
-function hasInstructionsAndSuccessCriteria(text: string): boolean {
+export function hasInstructionsAndSuccessCriteria(text: string): boolean {
   // Normalize Setext headings before splitting so punctuation cannot hide a section boundary.
   const normalized = text.replace(/^[ \t]*(\S[^\r\n]*)\r?\n[ \t]*(?:=+|-+)[ \t]*$/gm, '## $1')
   const [instructions, criteria] = normalized.split(/(?:^|(?<=[.!?\n]))\s*(?:#{1,6}[ \t]+)?(?:success\s+(?:criteria|condition|means)|acceptance criteria|verify)\b[ \t]*:?/i)
@@ -438,7 +438,7 @@ function isEpicIssue(
     : issue.issueTypeName === 'Epic'
 }
 
-interface CompiledHoldPhrase {
+export interface CompiledHoldPhrase {
   phrase: string
   pattern: RegExp
 }
@@ -447,7 +447,7 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function compileHoldPhrases(phrases: readonly string[]): CompiledHoldPhrase[] {
+export function compileHoldPhrases(phrases: readonly string[]): CompiledHoldPhrase[] {
   const compiled: CompiledHoldPhrase[] = []
   for (const raw of phrases) {
     const phrase = raw.trim()
@@ -460,7 +460,7 @@ function compileHoldPhrases(phrases: readonly string[]): CompiledHoldPhrase[] {
   return compiled
 }
 
-function matchHoldPhrase(text: string, compiledPhrases: readonly CompiledHoldPhrase[]): string | null {
+export function matchHoldPhrase(text: string, compiledPhrases: readonly CompiledHoldPhrase[]): string | null {
   if (!text.trim() || !compiledPhrases.length) return null
   for (const { phrase, pattern } of compiledPhrases) {
     if (pattern.test(text)) return phrase
@@ -468,10 +468,10 @@ function matchHoldPhrase(text: string, compiledPhrases: readonly CompiledHoldPhr
   return null
 }
 
-function evaluateDependentHold(
+export function evaluateDependentHold(
   candidate: TendIssue,
-  trigger: TendIssue,
-  triggerStatus: string,
+  trigger: Pick<TendIssue, 'issueId' | 'key'> | undefined,
+  triggerStatus: string | undefined,
   config: Pick<TswTendConfig, 'holdOwners'>,
   compiledPhrases: readonly CompiledHoldPhrase[],
   epicIssueTypeId?: string,
@@ -490,7 +490,7 @@ function evaluateDependentHold(
   }
   const openRelates = candidate.links.flatMap(link => {
     if (link.type.trim().toLowerCase() !== 'relates') return []
-    const status = (link.target_id === trigger.issueId || link.target_key === trigger.key)
+    const status = (trigger && (link.target_id === trigger.issueId || link.target_key === trigger.key))
       ? triggerStatus
       : link.target_status
     if (status && TERMINAL_STATUSES.has(status)) return []
