@@ -9,6 +9,7 @@ import {
   buildQueueReport,
   formatQueueReportMarkdown,
   InspectorReader,
+  type AttachmentReadState,
 } from '../index'
 import {
   isCriterionProven,
@@ -496,7 +497,11 @@ describe('Inspector assembler', () => {
               { type: 'paragraph', content: [{ type: 'text', text: 'Unrelated text' }] },
             ] },
             issuelinks: [],
-            attachment: [{ id: '501', filename: 'proof.txt', mimeType: 'text/plain', size: 15, created: '2026-12-22T13:50:00.000Z', author: { displayName: 'worker' } }],
+            attachment: [
+              { id: '501', filename: 'proof.txt', mimeType: 'text/plain', size: 15, created: '2026-12-22T13:50:00.000Z', author: { displayName: 'worker' } },
+              { id: '502', filename: 'large.log', mimeType: 'text/plain', size: 65537 },
+              { id: '503', filename: 'stream.json', mimeType: 'application/json' },
+            ],
             customfield_10010: { value: 'Firstmate' },
             customfield_10011: '',
             customfield_10012: null,
@@ -517,6 +522,7 @@ describe('Inspector assembler', () => {
       if (path.endsWith('/changelog')) {
         return Response.json({ startAt: 0, total: 0, values: [] })
       }
+      if (path === 'attachment/content/503') return new Response('x'.repeat(65537))
       if (path === 'attachment/content/501') {
         return new Response('AC-01 PASS rev-9', { status: 200 })
       }
@@ -559,6 +565,10 @@ describe('Inspector assembler', () => {
     expect(maxConcurrent).toBeLessThanOrEqual(4)
     expect(packets).toHaveLength(6)
     expect(report.counts.found).toBe(6)
+    expect(report.counts.inaccessible).toBe(0)
+    for (const id of ['att-502', 'att-503']) {
+      expect(packets[0]!.evidence.find(e => e.evidence_id === id)?.access.status).toBe('available')
+    }
     expect(packets[0]!.evidence.some(ev => ev.evidence_id === 'comment-1050')).toBe(true)
     expect(packets[0]!.evidence.some(ev => ev.evidence_id === 'att-501')).toBe(true)
   })
@@ -583,6 +593,74 @@ describe('Inspector assembler', () => {
     expect(packet.findings[0]).toMatchObject({ state, basis: 'independent', verifier: 'reviewer', note: expect.stringContaining('header alignment') })
     expect(packet.recommendation.action).toBe(action)
     expect(packet.evidence.find(e => e.evidence_id === 'att-11')?.build_revision).toBe('rev-2')
+  })
+
+  const singlePlan = { ...basePlan, criteria: [basePlan.criteria[0]!] }
+  const deniedFile = { ...attachment, access: 'inaccessible' as const, access_reason: 'HTTP 403' }
+
+  function withAttachmentNote(note: string, attachments: AttachmentReadState) {
+    return assembleReviewPacket({
+      card, contract: { verification_plan: singlePlan },
+      comments: { complete: true, items: [{
+        id: '1', created_at: recent,
+        body: `Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\n\n${note}`,
+      }] },
+      attachments,
+    })
+  }
+
+  it.each(['unavailable', 'not_readable_yet'] as const)('reports %s inventory separately from readable verdicts', status => {
+    const packet = withAttachmentNote('[independent check] AC-01 FAIL build: rev-2', { status, reason: 'Cannot list files' })
+    expect(packet.findings[0]?.state).toBe('fail')
+    expect(packet.recommendation.action).toBe('return')
+    expect(packet.evidence[0]).toMatchObject({ source: { kind: 'jira_comment', id: '1' }, access: { status: 'available' } })
+    const report = buildQueueReport({ snapshot_id: 'gap', expected: 1, paging_complete: true, entries: [{ card_key: card.key, card_title: card.title, packet }] })
+    expect(report.counts).toMatchObject({ found: 1, inaccessible: 0 })
+    expect(report.coverage).toMatchObject({ complete: false, reason: expect.stringContaining('Attachments unknown') })
+    expect(withAttachmentNote('[independent check] AC-01 PASS build: rev-2', { status, reason: 'Cannot list files' }).findings[0]?.state).toBe('unknown')
+  })
+
+  it.each([
+    ['[independent check] AC-01 FAIL build: rev-2', 'fail'],
+    ['Waiver: AC-01 on mobile only', 'waived'],
+    ['AC-01 simulation only', 'substitute'],
+  ])('preserves %s when the referenced file is unreadable', (note, state) => {
+    const packet = withAttachmentNote(note, { status: 'available', items: [deniedFile] })
+    expect(packet.findings[0]?.state).toBe(state)
+    expect(packet.evidence.map(e => e.access.status)).toEqual(['available', 'inaccessible'])
+  })
+
+  it('retains a structured blocker despite an inaccessible companion file', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: singlePlan },
+      comments: { complete: true, items: [{
+        id: '1', created_at: recent, outcome: 'blocked',
+        body: 'Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\nAC-01 pending access',
+      }] },
+      attachments: { status: 'available', items: [deniedFile] },
+    })
+    expect(packet.findings[0]?.state).toBe('blocked')
+  })
+
+  it('does not let the later companion pass clear its own unreadable or missing file', () => {
+    for (const items of [[deniedFile], []]) {
+      const packet = withAttachmentNote('[independent check] AC-01 PASS build: rev-2', { status: 'available', items })
+      expect(packet.findings[0]?.state).toBe(items.length ? 'inaccessible' : 'missing')
+      expect(packet.recommendation).toMatchObject({ action: 'gathering', eligible: false })
+    }
+  })
+
+  it.each([
+    'did not pass', 'first pass review', 'did not PASS', "didn't PASS", 'never PASSED',
+    '0 tests PASSED', 'no PASS', 'not verified correct', 'not ok 1 - login renders', 'not OK',
+  ])('does not infer a passing verdict from "%s" in comments or logs', text => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [{ id: '1', created_at: recent, body: `[independent check] AC-01 build: rev-2 — ${text}` }] },
+      attachments: { status: 'available', items: [{ ...attachment, basis: 'independent', build_revision: 'rev-2', content_text: `AC-02\n${text}` }] },
+    })
+    expect(packet.findings.map(f => f.state)).not.toContain('pass')
+    expect(packet.recommendation.eligible).toBe(false)
   })
 
   it('keeps an attached waiver and its scope separate from attachment text', () => {

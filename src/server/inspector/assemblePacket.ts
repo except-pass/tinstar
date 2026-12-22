@@ -177,7 +177,14 @@ function criterionMatcher(validIds: ReadonlySet<string>) {
 
 function hasFailure(text: string): boolean {
   const results = text.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?fail(?:ed)?\b/gi, '')
-  return /\bFAIL\b|\bFAILED\b/.test(results) || /\b(?:tests?|checks?|verification|result|status|outcome|\d+)\s*[:=-]?\s+fail(?:ed)?\b|^\s*fail(?:ed)?\b|\bfailed with\b/im.test(results)
+  return /^\s*not ok\b/im.test(results) || /\bFAIL\b|\bFAILED\b/.test(results) || /\b(?:tests?|checks?|verification|result|status|outcome|\d+)\s*[:=-]?\s+fail(?:ed)?\b|^\s*fail(?:ed)?\b|\bfailed with\b/im.test(results)
+}
+
+function hasPass(text: string): boolean {
+  if (/\b(?:not|never|no|\w+n['’]t)\b[^\n]*\b(?:pass(?:ed)?|ok|verified correct)\b/i.test(text)) return false
+  if (/\b(?:0|zero)\s+(?:(?:tests?|checks?)\s+)?pass(?:ed)?\b/i.test(text)) return false
+  return /\bPASS(?:ED)?\b|^\s*OK\s*$/m.test(text)
+    || /\b(?:verified correct|all [1-9]\d* (?:tests?|checks?) pass(?:ed)?)\b/i.test(text)
 }
 
 function inferEnvironment(text: string): string {
@@ -350,7 +357,7 @@ function isIndependentComment(comment: InspectorComment): boolean {
 function isProofBearingComment(comment: InspectorComment): boolean {
   if (comment.outcome || comment.access_status === 'inaccessible' || (comment.kind && comment.kind !== 'note')) return true
   if (isRoutineStatusComment(comment.body)) return false
-  if (ATTACHED_COMMENT_PATTERN.test(comment.body) || WAIVER_PATTERN.test(comment.body)) return true
+  if (ATTACHED_COMMENT_PATTERN.test(comment.body) || WAIVER_PATTERN.test(comment.body) || hasPass(comment.body)) return true
   if (/\b(?:Submit for Review|Verification|Verified|Test(?:s)?\s+pass|Tests?\s+fail|FAIL(?:ED)?|PASS(?:ED)?|waive[dr]?|screenshot|evidence|proof)\b/i.test(comment.body)) {
     return true
   }
@@ -369,13 +376,12 @@ interface ParsedSignal {
   evidenceId: string
   criterionIds: string[]
   basis: FindingBasis
-  outcome: 'pass' | 'fail' | 'blocked' | 'substitute' | 'waived' | 'inaccessible' | 'info'
+  outcome: 'pass' | 'fail' | 'blocked' | 'substitute' | 'waived' | 'inaccessible' | 'missing' | 'info'
   verifier: string
   capturedAt: string
   buildRevision: string
   note: string
   waiver?: FindingWaiver
-  accessStatus: 'available' | 'inaccessible'
   accessReason: string | null
 }
 
@@ -452,13 +458,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       ?? comment.author_id
       ?? (independent ? 'inspector:review' : 'worker:reported'),
     )
-    const missingAttachmentId = !attachment ? attachedMatch?.[4] : undefined
-    const accessReason = comment.access_status === 'inaccessible'
-      ? comment.access_reason ?? 'Evidence link or attachment was inaccessible'
-      : missingAttachmentId
-        ? input.attachments.status === 'available' ? 'Attachment missing from inventory' : input.attachments.reason
-        : attachment?.access === 'inaccessible' ? attachment.access_reason ?? 'Attachment inaccessible' : null
-    const accessInaccessible = accessReason !== null
+    const accessInaccessible = comment.access_status === 'inaccessible'
+    const accessReason = accessInaccessible ? comment.access_reason ?? 'Evidence link or attachment was inaccessible' : null
 
     const media: EvidenceMedia[] = urls.map(url => ({
       kind: PR_URL_PATTERN.test(url) ? 'pr' : 'link',
@@ -479,8 +480,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       evidence_id: evidenceId,
       criterion_ids: criterionIds,
       source: {
-        kind: missingAttachmentId ? 'jira_attachment' : 'jira_comment',
-        id: missingAttachmentId ?? comment.id,
+        kind: 'jira_comment',
+        id: comment.id,
         url: cardUrl ? safeHttpOrRelativeUrl(`${cardUrl}?focusedCommentId=${encodeURIComponent(comment.id)}`) : null,
       },
       captured_at: capturedAt,
@@ -511,7 +512,9 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       outcome = 'blocked'
     } else if (comment.outcome === 'substitute' || comment.kind === 'substitute' || /\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(comment.body)) {
       outcome = 'substitute'
-    } else if (comment.outcome === 'pass' || /\b(?:PASS(?:ED)?|verified\s+correct|all\s+\d+\s+(?:tests?|checks?)\s+pass)\b/i.test(comment.body)) {
+    } else if (attachedMatch && input.attachments.status === 'available' && !attachment) {
+      outcome = 'missing'
+    } else if ((!attachedMatch || attachment?.access === 'available') && (comment.outcome === 'pass' || hasPass(comment.body))) {
       outcome = 'pass'
     }
 
@@ -525,7 +528,6 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       buildRevision: commentBuild,
       note: (comment.body.trim() || original.body).slice(0, 1000),
       waiver,
-      accessStatus: accessInaccessible ? 'inaccessible' : 'available',
       accessReason,
     })
   }
@@ -578,7 +580,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       if (isAvailable) {
         if (att.outcome) outcome = att.outcome
         else if (hasFailure(text)) outcome = 'fail'
-        else if (att.content_text && /\b(?:PASS(?:ED)?|OK)\b/i.test(att.content_text)) outcome = 'pass'
+        else if (hasPass(text)) outcome = 'pass'
       }
       signals.push({
         evidenceId,
@@ -591,7 +593,6 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         note: isAvailable
           ? `Attachment ${att.filename} (${att.size} bytes) available.`
           : `Attachment ${att.filename} inaccessible: ${att.access_reason ?? 'unavailable'}.`,
-        accessStatus: isAvailable ? 'available' : 'inaccessible',
         accessReason: isAvailable ? null : (att.access_reason ?? 'Attachment inaccessible'),
       })
     }
@@ -620,7 +621,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         note: unknown ? 'Contract revision time unavailable.' : `Evidence predates the criterion revision or targets a different build than ${build.revision}.`,
       }
     }
-    const available = currentSignals.filter(s => s.accessStatus === 'available')
+    const available = currentSignals.filter(s => s.outcome !== 'inaccessible' && s.outcome !== 'missing')
     const latestCheck = [...available].reverse().find(s => s.basis === 'independent'
       && (s.outcome === 'fail' || (s.outcome === 'pass' && s.buildRevision !== 'unreported' && build.revision !== 'unidentified')))
     const currentAvailable = latestCheck ? available.slice(available.indexOf(latestCheck)) : available
@@ -676,18 +677,18 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       }
     }
 
-    const currentInaccessible = currentSignals.filter(s => s.accessStatus === 'inaccessible'
+    const gaps = currentSignals.filter(s => (s.outcome === 'inaccessible' || s.outcome === 'missing')
       && (criterion.owner_reserved !== null || !latestCheck || s.capturedAt >= latestCheck.capturedAt))
-    if (currentInaccessible.length > 0) {
-      const latest = currentInaccessible.at(-1)!
+    if (gaps.length) {
+      const latest = gaps.at(-1)!
       return {
         criterion_id: cid,
-        state: 'inaccessible',
+        state: latest.outcome === 'missing' ? 'missing' : 'inaccessible',
         basis: 'independent',
         verifier: 'inspector:assembler',
         checked_at: assembledAt,
-        evidence_ids: currentInaccessible.map(s => s.evidenceId),
-        note: latest.accessReason ?? latest.note,
+        evidence_ids: gaps.map(s => s.evidenceId),
+        note: latest.accessReason ?? 'Referenced attachment missing from inventory.',
       }
     }
 

@@ -11,7 +11,7 @@ import { assembleReviewPacket, buildQueueReport } from './assemblePacket'
 import type { QueueReport, ReviewPacket } from '../../shared/reviewPacket'
 import { verificationPlanSchema } from '../../shared/workflow'
 import { jiraWorkReadback } from '../reconciliation/workReadback'
-import type { JiraAttachmentSummary, JiraWork } from '../reconciliation/jiraWork'
+import { JiraAttachmentTooLargeError, type JiraAttachmentSummary, type JiraWork } from '../reconciliation/jiraWork'
 
 const TEXT_ATTACHMENT_BYTES_LIMIT = 64 * 1024
 const PR_URL_PATTERN = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/gi
@@ -209,7 +209,7 @@ export class InspectorReader {
     const items: InspectorAttachment[] = []
     for (const entry of list) {
       if (/^tinstar-contract-[a-f0-9-]+\.json$/i.test(entry.filename)) continue
-      if (!options.readAttachmentPreviews || !isTextAttachment(entry.mime_type, entry.filename)) {
+      if (!options.readAttachmentPreviews || entry.size > TEXT_ATTACHMENT_BYTES_LIMIT || !isTextAttachment(entry.mime_type, entry.filename)) {
         items.push({
           ...entry,
           access: 'available',
@@ -224,7 +224,7 @@ export class InspectorReader {
           content_text: content.toString('utf8'),
         })
       } catch (error) {
-        items.push({
+        items.push(error instanceof JiraAttachmentTooLargeError ? { ...entry, access: 'available' } : {
           ...entry,
           access: 'inaccessible',
           access_reason: error instanceof Error ? error.message : 'Attachment content unreadable',
