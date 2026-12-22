@@ -64,31 +64,24 @@ export async function verifyCallerGrant<T extends { callerId: string; callerToke
   if (typeof callerId !== 'string' || typeof proof !== 'string') {
     return { ok: false, reason: 'missing_caller_headers' }
   }
-  let raw: Record<string, unknown>
   let grants: readonly T[]
   try {
-    raw = JSON.parse(await readFile(join(root, 'config.json'), 'utf8')) as Record<string, unknown>
-    grants = selectGrants(raw)
+    const raw = JSON.parse(await readFile(join(root, 'config.json'), 'utf8')) as Record<string, unknown>
+    grants = selectGrants(raw).filter(grant => grant.callerId === callerId && (!extraFilter || extraFilter(grant, raw)))
   } catch {
     return { ok: false, reason: 'config_unavailable' }
   }
-  let sawMatchingGrant = false
-  let sawCredentialFailure = false
   for (const grant of grants) {
-    if (grant.callerId !== callerId) continue
-    if (extraFilter && !extraFilter(grant, raw)) continue
-    sawMatchingGrant = true
     try {
       const credential = privateCredential(grant.callerTokenFile, true)
       if (!secretEquals(credential, installation) && secretEquals(proof, `Bearer ${credential}`)) {
         return { ok: true, grant }
       }
-      sawCredentialFailure = true
     } catch {
-      sawCredentialFailure = true
+      continue
     }
   }
-  return { ok: false, reason: sawCredentialFailure ? 'credential_invalid' : sawMatchingGrant ? 'credential_invalid' : 'no_matching_grant' }
+  return { ok: false, reason: grants.length ? 'credential_invalid' : 'no_matching_grant' }
 }
 
 export interface EventerCallerIdentity {

@@ -1319,21 +1319,14 @@ export class JiraWork extends JiraClient {
     const blocker = issue.externalBlocker
     const condition = parseWaitCondition(blocker.type, blocker.target, blocker.unblocks_when)
     if (!condition) return null
-    const generation = await this.eventWaitGeneration(id, signal)
+    const generation = await this.readWaitGeneration(id, signal)
+    if (generation === undefined) throw new Error('Jira wait has no verified change revision')
     const confirmed = await readIssue()
     if (!confirmed || confirmed.updated_at !== issue.updated_at) throw new Error('Jira wait changed during its history read')
     return { cardId, issueId: id, key: issue.key, generation, owner: issue.owner, condition }
   }
 
-  async readWaitGeneration(issueId: string, signal = AbortSignal.timeout(20_000)): Promise<string | undefined> {
-    try {
-      return await this.eventWaitGeneration(issueId, signal)
-    } catch {
-      return undefined
-    }
-  }
-
-  private async eventWaitGeneration(id: string, signal: AbortSignal) {
+  async readWaitGeneration(id: string, signal = AbortSignal.timeout(20_000)): Promise<string | undefined> {
     const { owner, blockerType, blockerTarget, blockerCondition } = this.config.fields
     const revisionFields = new Set(['status', owner, blockerType, blockerTarget, blockerCondition])
     let offset = 0
@@ -1354,10 +1347,10 @@ export class JiraWork extends JiraClient {
         })) generation = entry.id
       }
       offset += history.values.length
-      if (offset >= history.total && generation) return generation
-      if (!history.values.length || offset >= history.total) break
+      if (offset === history.total) return generation
+      if (!history.values.length || offset > history.total) break
     }
-    throw new Error('Jira wait has no verified change revision')
+    throw new Error('Incomplete Jira wait history')
   }
 
   readTswTargets(keys: readonly string[]) {

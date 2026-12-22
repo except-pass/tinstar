@@ -68,6 +68,7 @@ export interface BrokerInboxReceipt {
 export interface StoredDeliveryRecord {
   delivery: EventerDelivery
   cycle_attempts: number
+  cycle_start: number
   idempotency_key: string
   action_kind: EventerListenerAction['kind']
   message: string
@@ -171,6 +172,10 @@ function canonicalGapSignature(gap: EventerCoverageGap): string {
     detail: gap.detail,
   })
 }
+
+const hasWakeClaim = `(l.status = 'matched' OR (l.status = 'timed_out' AND EXISTS (
+  SELECT 1 FROM eventer_reservations r WHERE r.listener_id = l.listener_id
+)))`
 
 export class EventerStore {
   readonly dbPath: string
@@ -280,6 +285,7 @@ export class EventerStore {
         next_attempt_at_ms INTEGER,
         attempts_json TEXT NOT NULL,
         cycle_attempts INTEGER NOT NULL DEFAULT 0,
+        cycle_start INTEGER NOT NULL DEFAULT 0,
         acceptance_json TEXT NOT NULL,
         execution_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -343,6 +349,9 @@ export class EventerStore {
     }
     if (!delCols.has('cycle_attempts')) {
       this.db.exec('ALTER TABLE eventer_deliveries ADD COLUMN cycle_attempts INTEGER NOT NULL DEFAULT 0')
+    }
+    if (!delCols.has('cycle_start')) {
+      this.db.exec('ALTER TABLE eventer_deliveries ADD COLUMN cycle_start INTEGER NOT NULL DEFAULT 0')
     }
     const metaCols = new Set(this.db.prepare('PRAGMA table_info(eventer_feed_meta)').all().map(c => String(c.name)))
     if (!metaCols.has('pre_accounting_reported_seq')) {
@@ -496,11 +505,19 @@ export class EventerStore {
     }
     if (this.closedWatchRetentionMs !== null) {
       const closedCutoffIso = new Date(nowMs - this.closedWatchRetentionMs).toISOString()
+      this.db.prepare(`
+        DELETE FROM eventer_deliveries WHERE status IN ('accepted', 'obsolete') AND updated_at < ?
+          AND listener_id IN (SELECT listener_id FROM eventer_listeners l WHERE card_binding_json IS NOT NULL AND ${hasWakeClaim})
+      `).run(closedCutoffIso)
       const prunable = this.db.prepare(`
         SELECT l.listener_id FROM eventer_listeners l
         WHERE l.status IN ('matched', 'timed_out', 'expired', 'cancelled', 'failed_to_arm')
           AND l.updated_at < ?
-          AND NOT (l.status = 'matched' AND l.card_binding_json IS NOT NULL)
+          AND NOT (l.card_binding_json IS NOT NULL AND ${hasWakeClaim} AND NOT EXISTS (
+            SELECT 1 FROM eventer_listeners newer
+            WHERE json_extract(newer.card_binding_json, '$.card_id') = json_extract(l.card_binding_json, '$.card_id')
+              AND (newer.armed_at_ms, newer.rowid) > (l.armed_at_ms, l.rowid)
+          ))
           AND NOT EXISTS (
             SELECT 1 FROM eventer_deliveries d
             WHERE d.listener_id = l.listener_id
@@ -616,6 +633,7 @@ export class EventerStore {
     return {
       delivery,
       cycle_attempts: Number(row.cycle_attempts),
+      cycle_start: Number(row.cycle_start),
       idempotency_key: String(row.idempotency_key),
       action_kind: String(row.action_kind) as EventerListenerAction['kind'],
       message: String(row.message),
@@ -834,12 +852,28 @@ export class EventerStore {
     sources: readonly EventerSourceHealth[],
     expectedJournalTotal: number,
     nowMs = this.now(),
+    deconfigured: readonly { source_id: string; expected: number; accounted: number }[] = [],
   ): ReturnType<typeof reconcileJournalAccounting> {
     const nowIso = new Date(nowMs).toISOString()
     const reconciliation = reconcileJournalAccounting(sources, expectedJournalTotal, nowIso)
     const deltas: EventerDelta[] = []
     this.inTx(() => {
       const existingSources = this.readSourcesMap()
+      let removed = false
+      for (const { source_id, expected, accounted } of deconfigured) {
+        if (existingSources.has(source_id)) {
+          this.db.prepare('DELETE FROM eventer_sources WHERE source_id = ?').run(source_id)
+          removed = true
+        }
+        if (accounted >= expected) continue
+        reconciliation.status = 'coverage_gap'
+        reconciliation.gaps.push({
+          gap_id: `gap:retired:${source_id}`, source_id, reason: 'dropped_events',
+          expected_count: expected, accounted_count: accounted, missing_count: expected - accounted,
+          from_cursor: null, to_cursor: null, detected_at: nowIso,
+          detail: `Accounted ${accounted} of ${expected} journal events for deconfigured source ${source_id}`,
+        })
+      }
       const existingGaps = new Map(this.readGaps('accounting').map(g => [g.gap_id, g]))
       const meta = this.db.prepare('SELECT expected_journal_total FROM eventer_feed_meta WHERE id = 1')
         .get() as { expected_journal_total: number | null }
@@ -890,8 +924,8 @@ export class EventerStore {
         }
       }
 
+      if (removed || changes.length) this.latchAbsenceGaps(nowMs)
       if (changes.length) {
-        this.latchAbsenceGaps(nowMs)
         deltas.push(this.appendDelta(changes, nowIso, nowMs))
         this.pruneRetention(nowMs)
       }
@@ -1823,7 +1857,7 @@ export class EventerStore {
       }
       this.db.prepare(`
         UPDATE eventer_deliveries
-        SET cycle_attempts = 0, status = 'pending', parked_reason = NULL, next_attempt_at_ms = ?, updated_at = ?
+        SET cycle_attempts = 0, cycle_start = json_array_length(attempts_json), status = 'pending', parked_reason = NULL, next_attempt_at_ms = ?, updated_at = ?
         WHERE delivery_id = ?
       `).run(nowMs, nowIso, deliveryId)
       emitDelta = this.appendDelta([{ kind: 'delivery_updated', delivery: nextDelivery }], nowIso, nowMs)
@@ -1895,8 +1929,8 @@ export class EventerStore {
 
   isCardWaitClaimed(cardId: string, generation: string): boolean {
     return Boolean(this.db.prepare(`
-      SELECT 1 FROM eventer_listeners
-      WHERE status IN ('armed', 'paused', 'matched')
+      SELECT 1 FROM eventer_listeners l
+      WHERE (l.status IN ('armed', 'paused') OR ${hasWakeClaim})
         AND json_extract(card_binding_json, '$.card_id') = ?
         AND json_extract(card_binding_json, '$.wait_generation') = ?
       LIMIT 1

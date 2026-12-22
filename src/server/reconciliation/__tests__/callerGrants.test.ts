@@ -88,5 +88,17 @@ describe('Shared Option A caller grants (prReadGrant + Eventer caller identity)'
     expect(insecure.verification).toBe('declared')
     expect(insecure.failureReason).toContain('0600')
     expect(insecure.failureReason).not.toContain(mateSecret2)
+
+    for (const ask of [undefined, { ownerLogins: 'owner@example.test' }]) {
+      await writeFile(join(root, 'config.json'), JSON.stringify({
+        ask,
+        mcp: { prReadGrants: [{ callerId: 'owner-chatgpt', callerTokenFile: ownerFile, ownerLogin: 'owner@example.test' }] },
+      }))
+      await expect(authorizePrReadGrant(mockReq({
+        authorization: `Bearer ${mcpToken}`,
+        'x-tinstar-caller': 'owner-chatgpt',
+        'x-tinstar-caller-authorization': `Bearer ${ownerSecret}`,
+      }), root)).resolves.toBe(false)
+    }
   })
 })

@@ -1209,6 +1209,13 @@ export class Journal {
     `).all(relayName)
   }
 
+  eventCountsBySource(throughSequence = Number.MAX_SAFE_INTEGER, fromSequence = 0) {
+    return this.db.prepare(`
+      SELECT source_id, COUNT(*) AS n FROM events
+      WHERE sequence > ? AND sequence <= ? GROUP BY source_id
+    `).all(fromSequence, throughSequence)
+  }
+
   totalEventCount(throughSequence = Number.MAX_SAFE_INTEGER, fromSequence = 0) {
     return this.db.prepare('SELECT COUNT(*) AS n FROM events WHERE sequence > ? AND sequence <= ?')
       .get(fromSequence, throughSequence).n

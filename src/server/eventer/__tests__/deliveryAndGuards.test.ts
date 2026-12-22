@@ -561,6 +561,8 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     const inboxPublished: string[] = []
     const dispatcher = new EventerDeliveryDispatcher(store, {
       now: () => now,
+      maxAttempts: 2,
+      maxBackoffMs: 4000,
       targetResolver: id => liveTargets.get(id),
       getInboxBroker: () => ({
         async publish(mate, event, msgId) {
@@ -587,6 +589,17 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     expect(dRemotePending.status).toBe('retrying')
     expect(dRemotePending.attempts[0]?.error).toBe('waiting for the receiver')
     expect(inboxPublished).toHaveLength(1)
+
+    const remoteId = dRemotePending.delivery_id
+    for (const delay of [2000, 4000, 4000]) {
+      await dispatcher.deliverOne(remoteId)
+      expect(store.getDelivery(remoteId)).toMatchObject({
+        next_attempt_at_ms: now + delay, cycle_attempts: 0, delivery: { status: 'retrying' },
+      })
+    }
+    store.requeueDeliveryForRedeliver(remoteId, caller, now)
+    await dispatcher.deliverOne(remoteId)
+    expect(store.getDelivery(remoteId)?.next_attempt_at_ms).toBe(now + 1000)
 
     // Once subscriber acks -> accepted without re-publishing!
     subscriberAcked = true

@@ -591,6 +591,28 @@ describe('Eventer pure evaluator truth table', () => {
     expect(consecutive(1, 'second').reservation?.cause).toBe('match')
   })
 
+  it.each(['distinct', 'consecutive'] as const)('matches late %s facts without consuming the active interval', mode => {
+    const watch = makeWatch({
+      type: 'count', mode, ...(mode === 'distinct' ? { distinct_by: 'device' } : {}), target_count: 2, window_ms: 1000,
+      filters: [], reset_on: [{ field: 'reset', op: 'eq', value: true }],
+    }, { kind: 'until_cancelled' })
+    let sequence = 10
+    const send = (offset: number, device: string, reset = false) => {
+      const event = makeFact({ event_id: device, occurred_at: iso(T0 + offset), fields: { device, reset } })
+      const result = evaluateWatch(watch, { kind: 'fact', event, sequence: ++sequence, currentStates: new Map() }, T0 + 6000)
+      watch.progress = result.progress
+      return result
+    }
+    send(1000, 'a')
+    send(3000, 'reset', true)
+    send(5000, 'c')
+    const late = send(2000, 'b')
+    expect(late.reservation?.cause).toBe('match')
+    expect(late.nextPartialState?.count).toBe(1)
+    expect(send(3500, 'late-reset', true).nextPartialState?.count).toBe(1)
+    expect(send(5500, 'd').reservation?.cause).toBe('match')
+  })
+
   it('8. enforces until_date expiry and paused watches', () => {
     const cond: EventerCondition = { type: 'next_occurrence', family: 'ci', event_type: 'job.ok', filters: [] }
     const untilDate = makeWatch(cond, { kind: 'until_date', expires_at: iso(T0 + 10_000) })

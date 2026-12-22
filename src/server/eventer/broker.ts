@@ -178,10 +178,25 @@ export function syncFromLocalJournal(
         }>).find(r => r.name === relayName)
       : undefined
     const fromSeq = Number(relayRow?.accounting_from_seq ?? 0)
-    const expectedTotal = Number(relayRow ? journal.totalEventCount(relayRow.sequence, fromSeq) : journal.totalEventCount())
+    const retired = sources.filter(s => s.health === 'deconfigured')
+    const counts = new Map<string, number>()
+    if (retired.length) {
+      for (const row of journal.eventCountsBySource(relayRow?.sequence, fromSeq)) {
+        counts.set(String(row.source_id), Number(row.n))
+      }
+    }
+    const deconfigured = retired.map(({ source_id }) => {
+      const acc = accBySource.get(source_id)
+      const expected = counts.get(source_id) ?? 0
+      counts.delete(source_id)
+      return { source_id, expected, accounted: acc ? acc.forwarded + acc.not_selected + acc.restricted : 0 }
+    })
+    const expectedTotal = retired.length
+      ? [...counts.values()].reduce((sum, count) => sum + count, 0)
+      : Number(journal.totalEventCount(relayRow?.sequence, fromSeq))
 
     const mapped: EventerSourceHealth[] = sources
-      .filter(s => s.health !== 'deconfigured' || accBySource.has(s.source_id))
+      .filter(s => s.health !== 'deconfigured')
       .map(s => {
         const acc = accBySource.get(s.source_id)
         const health: EventerSourceHealth['health'] =
@@ -235,8 +250,8 @@ export function syncFromLocalJournal(
       )
     }
 
-    if (mapped.length > 0 && relayName) {
-      store.syncJournalAccounting(mapped, expectedTotal, nowMs)
+    if (relayName) {
+      store.syncJournalAccounting(mapped, expectedTotal, nowMs, deconfigured)
     }
   } catch (error) {
     log.warn('eventer', `Journal accounting sync failed: ${error instanceof Error ? error.message : String(error)}`)

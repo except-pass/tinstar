@@ -47,7 +47,7 @@ const { subjectToken } = req('../../../../event-publisher/state.js') as { subjec
 const { Journal } = req('../../../../event-publisher/journal.js') as {
   Journal: new (path: string, opts?: { readOnly?: boolean }) => {
     db: { exec(sql: string): void; prepare(sql: string): { run(...args: unknown[]): void; get(...args: unknown[]): unknown } }
-    registerSources(sources: Array<{ provider: string; source_id: string; home_path: string | null }>): void
+    registerSources(sources: Array<{ provider: string; source_id: string; home_path: string | null }>, options?: { reconcile: boolean }): void
     events(): Array<Record<string, unknown>>
     close(): void
   }
@@ -188,6 +188,53 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     }
     const hist = store.getHistory({ after: 'ev:seq:0', limit: 10 }, now)
     expect(eventerHistoryResumeSchema.parse(hist).status).toBe('ok')
+    store.close()
+  })
+
+  it.each(['matched', 'timeout', 'silent'])('retains only the latest waking card binding after cleanup (%s)', mode => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-claims-'))
+    dirs.push(dir)
+    const dbPath = join(dir, 'claims.sqlite')
+    const store = new EventerStore({ dbPath, closedWatchRetentionMs: 1000 })
+    const db = new DatabaseSync(dbPath)
+    const bind = (generation: string, at: number) => {
+      const { listener } = store.registerWatch({
+        operation_id: generation, label: generation,
+        condition: mode === 'matched'
+          ? { type: 'date_time', mode: 'at', at: iso(at + 1000), timezone: 'UTC' }
+          : { type: 'next_occurrence', family: 'ci', event_type: 'job.done', filters: [] },
+        lifetime: { kind: 'once_with_deadline', deadline_at: iso(at + 2000), notify_on_timeout: mode === 'timeout' },
+        caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
+        action: { kind: 'wake_me', target_id: 'target:mate:alpha' }, target: targetMate('alpha'),
+      }, at)
+      db.prepare('UPDATE eventer_listeners SET card_binding_json = ? WHERE listener_id = ?').run(
+        JSON.stringify({ card_id: 'card', card_key: 'DEMO-1', wait_generation: generation }), listener.listener_id,
+      )
+      return listener.listener_id
+    }
+    const cleanup = (at: number) => store.upsertSourceHealth({
+      source_id: 'ci:runner', family: 'ci', provider: 'ci', health: 'ok', reason: null,
+      last_observed_at: iso(at), last_success_at: iso(at), fresh_until: iso(at + 1000), journal_accounting: null,
+    }, at)
+    const first = bind('first', T0)
+    const { deliveries } = store.processTicks(T0 + 2000)
+    expect(deliveries).toHaveLength(mode === 'silent' ? 0 : 1)
+    for (const delivery of deliveries) {
+      store.recordDeliveryAttempt(delivery.delivery_id, {
+        outcome: 'accepted', nextStatus: 'accepted', receipt_id: 'receipt', http_status: null,
+        error: null, via: 'inbox', parked_reason: null, next_attempt_at_ms: null,
+      }, T0 + 2100)
+    }
+    expect(store.isCardWaitClaimed('card', 'first')).toBe(mode !== 'silent')
+    cleanup(T0 + 4000)
+    expect(store.listDeliveriesForListener(first)).toEqual([])
+    expect(store.isCardWaitClaimed('card', 'first')).toBe(mode !== 'silent')
+    bind('second', T0 + 5000)
+    cleanup(T0 + 5100)
+    expect(store.getListener(first)).toBeNull()
+    expect(store.isCardWaitClaimed('card', 'first')).toBe(false)
+    expect(store.isCardWaitClaimed('card', 'second')).toBe(true)
+    db.close()
     store.close()
   })
 
@@ -532,10 +579,18 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     expect(noticesAfter).toHaveLength(1)
 
     const updatedJournal = new Journal(journalPath)
-    updatedJournal.db.exec("UPDATE sources SET health = 'deconfigured' WHERE source_id = 'ci:active'")
-    updatedJournal.close()
+    updatedJournal.registerSources([{ provider: 'ci', source_id: 'ci:quiet', home_path: null }], { reconcile: true })
     syncFromLocalJournal(b9Store, journalPath, 'test-relay', now + 2000)
-    expect(b9Store.getCoverageSummary().gaps.some(g => g.reason === 'dropped_events')).toBe(false)
+    expect(b9Store.getCoverageSummary()).toMatchObject({ status: 'complete', gaps: [], sources: [{ source_id: 'ci:quiet' }] })
+    updatedJournal.registerSources([], { reconcile: true })
+    syncFromLocalJournal(b9Store, journalPath, 'test-relay', now + 3000)
+    expect(b9Store.getCoverageSummary()).toMatchObject({ status: 'complete', gaps: [], sources: [] })
+    updatedJournal.db.exec("UPDATE jetstream_relay_source_accounting SET forwarded = 0 WHERE source_id = 'ci:active'")
+    syncFromLocalJournal(b9Store, journalPath, 'test-relay', now + 4000)
+    expect(b9Store.getCoverageSummary().gaps).toMatchObject([
+      { source_id: 'ci:active', reason: 'dropped_events', expected_count: 1, accounted_count: 0, missing_count: 1 },
+    ])
+    updatedJournal.close()
     b9Store.close()
   })
 

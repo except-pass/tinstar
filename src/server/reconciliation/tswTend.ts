@@ -720,7 +720,7 @@ export class TswTendHandler {
       if (match.kind === 'no_match' || match.kind === 'unsatisfied') continue
       if (this.deps.isCardWaitClaimedByEventer && candidate.waitGeneration === undefined) {
         const generation = await jira.readWaitGeneration?.(candidate.issueId)
-        if (generation === undefined || this.deps.isCardWaitClaimedByEventer(candidate.cardId, generation)) continue
+        if (generation !== undefined && this.deps.isCardWaitClaimedByEventer(candidate.cardId, generation)) continue
       }
       const wakeDependent = (reason: 'ambiguous_dependent' | 'held_dependent' | 'resolve_failed', detail: string) =>
         this.emitOrLogWake(this.buildWakeFact(

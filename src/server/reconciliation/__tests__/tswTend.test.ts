@@ -729,6 +729,31 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     ])
   })
 
+  it('keeps unversioned dependent wakes and propagates failed generation reads', async () => {
+    const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done' })
+    const wait = makeIssue({
+      issueId: '11', key: 'PROJ-11', status: 'Waiting For', flagged: true, externalPresent: true,
+      externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: 'PROJ-10 Done' },
+    })
+    const { adapter } = makeAdapter(new Map([trigger, wait].map(issue => [issue.issueId, issue])))
+    const claimed = vi.fn(() => true)
+    const publishWake = vi.fn(async () => {})
+    const run = () => new TswTendHandler({
+      jira: adapter, config: makeConfig(), publishWake, isCardWaitClaimedByEventer: claimed,
+    }).evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
+    await run()
+    adapter.readWaitGeneration = async () => undefined
+    await run()
+    expect(publishWake).toHaveBeenCalledTimes(2)
+    expect(claimed).not.toHaveBeenCalled()
+    adapter.readWaitGeneration = async () => { throw new Error('Jira unavailable') }
+    await expect(run()).rejects.toThrow('Jira unavailable')
+    adapter.readWaitGeneration = async () => '23'
+    await run()
+    expect(claimed).toHaveBeenCalledWith(wait.cardId, '23')
+    expect(publishWake).toHaveBeenCalledTimes(2)
+  })
+
   it('holds flagged satisfied dependents even with filled Unblocks When, emitting one held_dependent wake naming Flag and writing nothing', async () => {
     const trigger = makeIssue({ issueId: '10', key: 'PROJ-10', status: 'Done' })
     const flaggedWait = makeIssue({

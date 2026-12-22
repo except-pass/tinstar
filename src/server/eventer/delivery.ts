@@ -395,7 +395,8 @@ export class EventerDeliveryDispatcher {
           next_attempt_at_ms: null,
         }, nowMs)
       }
-      const backoffMs = Math.min(this.maxBackoffMs, this.initialBackoffMs * (2 ** Math.max(0, attemptCount - 1)))
+      const priorAttempts = record.delivery.attempts.length - record.cycle_start
+      const backoffMs = Math.min(this.maxBackoffMs, this.initialBackoffMs * (2 ** priorAttempts))
       return this.store.recordDeliveryAttempt(deliveryId, {
         ...result,
         waitingForReceiver,
