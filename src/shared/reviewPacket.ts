@@ -486,7 +486,6 @@ export const reviewPacketFixtureBundleSchema = z.object({
 }).passthrough()
 export type ReviewPacketFixtureBundle = z.infer<typeof reviewPacketFixtureBundleSchema>
 
-/** Returns true when evidence was captured against a different build revision. */
 export function isEvidenceStaleForBuild(
   evidence: Pick<EvidenceItem, 'build_revision'>,
   buildRevision: string,
@@ -496,12 +495,6 @@ export function isEvidenceStaleForBuild(
   return evidence.build_revision.trim() !== expected
 }
 
-/**
- * A criterion counts as proven only when an independent pass exists and every
- * linked evidence item is available and matches the packet's current build.
- * Worker-reported passes, waivers, substitutes, stale, missing, blocked,
- * inaccessible, and unknown states never count as proven.
- */
 export function isCriterionProven(packet: ReviewPacket, criterionId: string): boolean {
   const criterion = packet.plan.find(item => item.criterion_id === criterionId)
   if (!criterion) return false
@@ -523,17 +516,10 @@ export function isCriterionProven(packet: ReviewPacket, criterionId: string): bo
   })
 }
 
-/** Returns planned criteria that are not yet independently proven for the current build. */
 export function unmetCriteria(packet: ReviewPacket): PlanCriterion[] {
   return packet.plan.filter(criterion => !isCriterionProven(packet, criterion.criterion_id))
 }
 
-/**
- * A packet is eligible for batch selection only when the Inspector recommends
- * accept, marks it eligible with no blockers or unmet criteria, no criterion is
- * reserved solely for the owner, no evidence request is open or blocked, and
- * the owner has not staged a Skip disposition.
- */
 export function isPacketEligibleForBatch(packet: ReviewPacket): boolean {
   const { recommendation } = packet
   if (recommendation.action !== 'accept' || !recommendation.eligible) return false

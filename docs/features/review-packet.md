@@ -5,14 +5,14 @@ batch review workflows. Defined in [reviewPacket.ts](../../src/shared/reviewPack
 with invented sample records in [reviewPackets.v1.json](../../src/shared/fixtures/reviewPackets.v1.json).
 
 The record is purely descriptive: nothing in it transitions a card, submits a
-review, or acts on Jira. All objects use `.passthrough()` so readers ignore
-unknown extra fields added in later revisions.
+review, or acts on Jira. The schemas preserve unknown fields so older readers can
+parse records with extra fields.
 
 The `build` identifies any deliverable. Its `kind` says what it is, for example a document.
 Build, evidence, clip and poster URLs allow up to 2,048 characters and must be
 credential-free HTTP(S) URLs or same-origin relative paths.
 
-## Exact field mapping
+## Field guide
 
 | Piece | Schema / Export | Key fields |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ credential-free HTTP(S) URLs or same-origin relative paths.
 | **Criterion findings** | `reviewFindingSchema` (`packet.findings[]`) | `criterion_id`, `state` (`pass` \| `fail` \| `missing` \| `inaccessible` \| `stale` \| `blocked` \| `substitute` \| `waived` \| `unknown`), `basis` (`reported` \| `independent`), `verifier`, `checked_at`, `evidence_ids[]`, `note`, `waiver` (`{ source, scope }`, required and allowed only when `state === 'waived'`) |
 | **Recommendation** | `reviewRecommendationSchema` (`packet.recommendation`) | `action` (`accept` \| `return` \| `needs_owner` \| `gathering`), `destination` (exact target status or `null`), `eligible`, `blockers[]`, `remaining_question`, `intent`, `unmet_criterion_ids[]` |
 | **TinSnip clip** | `tinSnipSchema` (`packet.tin_snip`, `clips[]`) | `snip_id`, `source_packet_version`, `media_url`, `poster_url`, `duration_s`, `captions[]` (`{ start_s, end_s, text }`), `chapters[]` (`{ chapter_id, card_key, title, start_s, end_s, criterion_ids[], open_question }`) |
-| **Owner staged choice** | `ownerChoiceSchema` (`packet.owner_choice`, `packet.playback_position_s`) | `kind`: `ship` (`{ destination }`), `later`, `more_evidence` (`{ request_text, prefilled_from, confirmed_at }`), `request_changes` (`{ reason, confirmed_at }`), with resume time stored only in `packet.playback_position_s` |
+| **Owner staged choice** | `ownerChoiceSchema` (`packet.owner_choice`) | `kind`: `ship` (`{ destination }`), `later`, `more_evidence` (`{ request_text, prefilled_from, confirmed_at }`), `request_changes` (`{ reason, confirmed_at }`), with resume time stored only in `packet.playback_position_s` |
 | **Evidence requests** | `evidenceRequestSchema` (`packet.evidence_requests[]`, `evidence_requests[]`) | `request_id`, `card_key`, `review_cycle_id`, `text`, `requested_at`, `state` (`open` \| `answered` \| `blocked`), `result` (`{ evidence_ids[], blocker }` or `null`) |
 | **Batch selection** | `batchSelectionSchema` (`batch_selections[]`) | `selection_id`, `snapshot_id`, `filter` (object or `null`), `items[]` (`{ card_key, review_cycle_id, contract_version, packet_version, build_revision, verb, destination }`) where `verb` is `Accept Review` or `Accept Final` |
 | **Approval record** | `approvalRecordSchema` (`approval_records[]`) | `operation_id`, `selection_id`, `approved_by`, `recommended_by` (distinct from `approved_by`), `approved_at`, `items[]` (`{ card_key, review_cycle_id, verb, destination, result, reason, receipt, read_back_at }`) with `result` in `accepted` \| `skipped` \| `failed` \| `uncertain` |
@@ -30,7 +30,11 @@ credential-free HTTP(S) URLs or same-origin relative paths.
 
 ## Pure helpers
 
+A packet stays readable when a finding references missing evidence or a caption
+or chapter extends past the clip duration. Use the helpers to evaluate proof before
+selecting cards for a batch.
+
 - `isEvidenceStaleForBuild(evidence, buildRevision)`: `true` when the target revision is blank or the trimmed revisions differ.
-- `isCriterionProven(packet, criterionId)`: `true` only when the finding has `state === 'pass'`, `basis === 'independent'`, at least one linked `evidence_id`, and every linked evidence item names the criterion, is `available` and non-stale for `packet.build.revision`.
+- `isCriterionProven(packet, criterionId)`: `true` only when the criterion is in the plan, its finding has `state === 'pass'`, `basis === 'independent'`, at least one linked `evidence_id`, and every linked evidence item names the criterion, is `available` and non-stale for `packet.build.revision`.
 - `unmetCriteria(packet)`: planned criteria for which `isCriterionProven` is `false`.
 - `isPacketEligibleForBatch(packet)`: `true` only when `recommendation.action === 'accept'`, `eligible === true`, `destination` is set, `blockers` and `unmet_criterion_ids` are empty, `unmetCriteria(packet)` is empty, no criterion sets `owner_reserved`, no evidence request is `open` or `blocked`, and `owner_choice` is either `null` or `ship` with the recommended destination.
