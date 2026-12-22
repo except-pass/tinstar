@@ -174,6 +174,7 @@ function canonicalSourceSignature(source: EventerSourceHealth): string {
     provider: source.provider,
     family: source.family,
     health: source.health,
+    hasSucceeded: source.health === 'unknown' && source.last_success_at !== null,
     reason: source.reason,
     fresh_until: source.fresh_until,
     journal_accounting: source.journal_accounting,
@@ -988,12 +989,7 @@ export class EventerStore {
     const deltas: EventerDelta[] = []
     this.inTx(() => {
       const existingSources = this.readSourcesMap()
-      let removed = false
       for (const { source_id, expected, accounted } of deconfigured) {
-        if (existingSources.has(source_id)) {
-          this.db.prepare('DELETE FROM eventer_sources WHERE source_id = ?').run(source_id)
-          removed = true
-        }
         if (accounted >= expected) continue
         reconciliation.status = 'coverage_gap'
         reconciliation.gaps.push({
@@ -1053,7 +1049,7 @@ export class EventerStore {
         }
       }
 
-      if (removed || changes.length) this.latchAbsenceGaps(nowMs)
+      if (changes.length) this.latchAbsenceGaps(nowMs)
       if (changes.length) {
         deltas.push(this.appendDelta(changes, nowIso, nowMs))
         this.pruneRetention(nowMs)

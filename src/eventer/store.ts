@@ -1,5 +1,6 @@
 import {
   hasIncompleteCoverage,
+  isBoardSource,
   eventerDeltaSchema,
   eventerHistoryResumeSchema,
   eventerSnapshotSchema,
@@ -168,26 +169,34 @@ export function formatSourceName(source: Pick<EventerSourceHealth, 'source_id' |
   return rule ? rule.label(source.source_id) : FAMILY_DISPLAY_NAMES[source.family]
 }
 
-/** True for sources that never report health (unknown with no last success). */
-export function isSilentHealthSource(source: Pick<EventerSourceHealth, 'health' | 'last_success_at'>): boolean {
-  return source.health === 'unknown' && source.last_success_at === null
+export function classifySourceHealth(sources: readonly EventerSourceHealth[]) {
+  const alarmSources: EventerSourceHealth[] = []
+  const nonReportingSources: EventerSourceHealth[] = []
+  for (const source of sources) {
+    if (source.health === 'ok') continue
+    if (source.health === 'unknown' && source.last_success_at === null && !isBoardSource(source)) {
+      nonReportingSources.push(source)
+    } else {
+      alarmSources.push(source)
+    }
+  }
+  return { alarmSources, nonReportingSources }
 }
 
-/** True for sources whose degraded/unavailable health should raise the coverage banner. */
-export function isAlarmHealthSource(source: Pick<EventerSourceHealth, 'health'>): boolean {
-  return source.health === 'stale' || source.health === 'partial' || source.health === 'unavailable'
-}
-
-/** Formats a single degraded or unavailable source into plain words without raw ids or reasons. */
 export function formatAlarmSourceSummary(
   source: Pick<EventerSourceHealth, 'source_id' | 'family' | 'health' | 'last_success_at' | 'last_observed_at'>,
   referenceNowMs: number,
 ): string {
   const name = formatSourceName(source)
-  const stateText =
-    source.health === 'unavailable' ? 'is not available'
-      : source.health === 'stale' ? 'is stale'
-        : 'is partial'
+  const stateText = {
+    ok: 'is healthy',
+    unavailable: 'is not available',
+    stale: 'is stale',
+    partial: 'is partial',
+    unconnected: 'is not connected',
+    deconfigured: 'is no longer configured',
+    unknown: 'has unknown coverage',
+  }[source.health]
   const sinceIso = source.last_success_at ?? source.last_observed_at
   if (!sinceIso) return `${name} ${stateText}`
   return `${name} ${stateText} since ${formatMonitorTime(sinceIso, referenceNowMs)} ${formatTimeZoneLabel(sinceIso, referenceNowMs)}`

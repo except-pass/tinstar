@@ -4,7 +4,7 @@ import { connect, nkeyAuthenticator, type NatsConnection } from '@nats-io/transp
 import { jetstream, jetstreamManager, JetStreamApiCodes, type Consumer } from '@nats-io/jetstream'
 import { Journal } from '../../../event-publisher/journal.js'
 import { workflowSubjectPrefix } from '../../../event-publisher/ownerRouting.js'
-import type { EventerRecipientTarget, EventerSourceHealth } from '../../shared/eventer'
+import { eventerSourceHealthValueSchema, type EventerRecipientTarget, type EventerSourceHealth } from '../../shared/eventer'
 import { log } from '../logger'
 import type { EventerConfig } from '../reconciliation/config'
 import type { EventerDeliveryDispatcher, InboxBrokerHandle } from './delivery'
@@ -195,52 +195,44 @@ export function syncFromLocalJournal(
       ? [...counts.values()].reduce((sum, count) => sum + count, 0)
       : Number(journal.totalEventCount(relayRow?.sequence, fromSeq))
 
-    const mapped: EventerSourceHealth[] = sources
-      .filter(s => s.health !== 'deconfigured')
-      .map(s => {
-        const acc = accBySource.get(s.source_id)
-        const health: EventerSourceHealth['health'] =
-          s.health === 'ok' ? 'ok'
-            : s.health === 'partial' ? 'partial'
-              : s.health === 'stale' ? 'stale'
-                : s.health === 'unavailable' ? 'unavailable'
-                  : s.health === 'unconnected' ? 'unconnected'
-                    : 'unknown'
-        return {
-          source_id: s.source_id,
-          provider: s.provider,
-          family: normalizeIncomingEvent('', {
-            schema: 'event-publisher.event.v1',
-            event_id: 'probe',
-            event_type: `${s.type}.observed`,
-            source: { provider: s.provider, environment: 'staging' },
-            subject: { type: s.type, id: 'probe' },
-            observed_at: new Date(nowMs).toISOString(),
-          })?.family ?? 'resource',
-          health,
-          reason: s.reason,
-          last_observed_at: s.last_attempt_at,
-          last_success_at: s.last_success_at,
-          fresh_until: null,
-          journal_accounting: acc
+    const mapped: EventerSourceHealth[] = sources.map(s => {
+      const acc = accBySource.get(s.source_id)
+      const health = eventerSourceHealthValueSchema.safeParse(s.health).data ?? 'unknown'
+      return {
+        source_id: s.source_id,
+        provider: s.provider,
+        family: normalizeIncomingEvent('', {
+          schema: 'event-publisher.event.v1',
+          event_id: 'probe',
+          event_type: `${s.type}.observed`,
+          source: { provider: s.provider, environment: 'staging' },
+          subject: { type: s.type, id: 'probe' },
+          observed_at: new Date(nowMs).toISOString(),
+        })?.family ?? 'resource',
+        health,
+        reason: s.reason,
+        last_observed_at: s.last_attempt_at,
+        last_success_at: s.last_success_at,
+        fresh_until: null,
+        journal_accounting: acc
+          ? {
+              from_position: acc.from_position,
+              journal_position: acc.journal_position,
+              forwarded: acc.forwarded,
+              not_selected: acc.not_selected,
+              restricted: acc.restricted,
+            }
+          : relayRow && health === 'ok'
             ? {
-                from_position: acc.from_position,
-                journal_position: acc.journal_position,
-                forwarded: acc.forwarded,
-                not_selected: acc.not_selected,
-                restricted: acc.restricted,
+                from_position: fromSeq,
+                journal_position: relayRow.sequence,
+                forwarded: 0,
+                not_selected: 0,
+                restricted: 0,
               }
-            : relayRow && health === 'ok'
-              ? {
-                  from_position: fromSeq,
-                  journal_position: relayRow.sequence,
-                  forwarded: 0,
-                  not_selected: 0,
-                  restricted: 0,
-                }
-              : null,
-        }
-      })
+            : null,
+      }
+    })
 
     if (relayName && relayRow && fromSeq > 0) {
       store.recordPreAccountingNoticeOnce(

@@ -617,10 +617,17 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     const updatedJournal = new Journal(journalPath)
     updatedJournal.registerSources([{ provider: 'ci', source_id: 'ci:quiet', home_path: null }], { reconcile: true })
     syncFromLocalJournal(b9Store, journalPath, 'test-relay', now + 2000)
-    expect(b9Store.getCoverageSummary()).toMatchObject({ status: 'complete', gaps: [], sources: [{ source_id: 'ci:quiet' }] })
+    expect(b9Store.getCoverageSummary()).toMatchObject({
+      status: 'unknown', gaps: [], sources: expect.arrayContaining([
+        expect.objectContaining({ source_id: 'ci:active', health: 'deconfigured' }),
+        expect.objectContaining({ source_id: 'ci:quiet', health: 'ok' }),
+      ]),
+    })
     updatedJournal.registerSources([], { reconcile: true })
     syncFromLocalJournal(b9Store, journalPath, 'test-relay', now + 3000)
-    expect(b9Store.getCoverageSummary()).toMatchObject({ status: 'complete', gaps: [], sources: [] })
+    expect(b9Store.getCoverageSummary()).toMatchObject({
+      status: 'unknown', gaps: [], sources: [{ health: 'deconfigured' }, { health: 'deconfigured' }],
+    })
     updatedJournal.db.exec("UPDATE jetstream_relay_source_accounting SET forwarded = 0 WHERE source_id = 'ci:active'")
     syncFromLocalJournal(b9Store, journalPath, 'test-relay', now + 4000)
     expect(b9Store.getCoverageSummary().gaps).toMatchObject([
@@ -1314,6 +1321,8 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
   })
 
   it.each([
+    ['cmsandbox.release.deployed', { after: { tag: 'v1', outcome: 'SUCCESS' } }, 'Release v1 deployed'],
+    ['release.deployed', { after: { outcome: 'SuCcEeDeD' } }, 'Release deployed'],
     ['cmsandbox.release.deployed', { after: { tag: 'v1', outcome: 'partial_failure' } }, 'Release v1 deployment partially failed'],
     ['deployment.revision.changed', { after: 'a'.repeat(40) }, 'Staging deployment updated'],
     ['deployment.gate_failed', {}, 'Staging deployment check failed'],

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fixtureBundle from '../../shared/eventer.fixture.json'
 import {
   eventerReplayFixtureBundleSchema,
+  reconcileJournalAccounting,
   type EventerCardWait,
   type EventerDelta,
   type EventerSnapshot,
@@ -12,8 +13,11 @@ import { apiFetch } from '../../apiClient'
 import { EventerMonitor } from '../EventerMonitor'
 import { EventerFeedController, parseSseBuffer, useEventerFeed } from '../client'
 import {
+  applyDelta,
+  applyHistoryResume,
   applySnapshot,
   createInitialMonitorState,
+  type EventerMonitorState,
   LOG_PAGE_SIZE,
   MAX_GROUP_VISIBLE_ITEMS,
   MAX_RETAINED_EVENTS,
@@ -21,7 +25,11 @@ import {
 } from '../store'
 
 function StaticEventerMonitor({ snapshot }: { snapshot: EventerSnapshot }) {
-  const feed = useEventerFeed(applySnapshot(createInitialMonitorState(), snapshot, Date.now()).state, false)
+  return <MonitorFromState state={applySnapshot(createInitialMonitorState(), snapshot, Date.now()).state} />
+}
+
+function MonitorFromState({ state }: { state: EventerMonitorState }) {
+  const feed = useEventerFeed(state, false)
   return <EventerMonitor feed={feed} />
 }
 
@@ -1254,6 +1262,47 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     expect(detail).toHaveTextContent(longCardTitle)
   })
 
+  it.each(['delta', 'history'] as const)('keeps healthy and quiet sources green after the first %s update', update => {
+    const sources = bundle.snapshot.coverage.sources.slice(0, 2).map((source, index) => ({
+      ...source, health: index ? 'unknown' as const : 'ok' as const, last_success_at: null, journal_accounting: null,
+    }))
+    const snapshot = { ...bundle.snapshot, coverage: { ...bundle.snapshot.coverage, status: 'unknown' as const, sources } }
+    const initial = applySnapshot(createInitialMonitorState(), snapshot, Date.now()).state
+    const { state } = update === 'delta'
+      ? applyDelta(initial, bundle.deltas[0], Date.now())
+      : applyHistoryResume(initial, bundle.resume_examples[0], Date.now())
+    expect(state.sequence).toBe(7)
+    const { container, rerender } = render(<MonitorFromState state={initial} />)
+    expect(screen.getByText('Live')).toHaveClass('is-live')
+    rerender(<MonitorFromState key={update} state={state} />)
+    expect(screen.getByText('Live')).toHaveClass('is-live')
+    expect(screen.getByText('1 source does not report health')).toBeInTheDocument()
+    expect(container.querySelector('.ev-banner')).toBeNull()
+  })
+
+  it.each([
+    ['stale', 'Release status is stale'],
+    ['partial', 'Release status is partial'],
+    ['unavailable', 'Release status is not available'],
+    ['unconnected', 'Release status is not connected'],
+    ['deconfigured', 'Release status is no longer configured'],
+    ['unknown', 'Release status has unknown coverage'],
+    ['unknown', 'Tin Star board has unknown coverage'],
+  ] as const)('names alarm sources and warns for %s (%s)', (health, message) => {
+    const board = message.startsWith('Tin Star')
+    const source = {
+      ...bundle.snapshot.coverage.sources[0]!, health,
+      source_id: board ? 'board:jira' : 'github:demo-release-state',
+      last_success_at: board ? null : bundle.snapshot.server_time,
+    }
+    const { container } = render(<StaticEventerMonitor snapshot={{
+      ...bundle.snapshot, coverage: { ...bundle.snapshot.coverage, status: 'unknown', sources: [source] },
+    }} />)
+    expect(container.querySelector('.ev-status-pill')).toHaveClass('is-warn')
+    expect(container.querySelector('.ev-banner')).toHaveTextContent(message)
+    expect(screen.queryByText(/does not report health/)).toBeNull()
+  })
+
   it('shows plain source coverage banners with raw reasons only in title and keeps silent unknown sources quiet in the header', () => {
     const alarmSource = {
       source_id: 'github:demo-release-state',
@@ -1350,36 +1399,29 @@ describe('EventerMonitor UI and feed lifecycle', () => {
       'ECONNREFUSED release host',
     )
 
-    // 4. All ok sources without accounting plus two silent ones -> green Live, quiet note extends title/aria-label with uncounted names
     cleanup()
     const okWithoutAccounting = bundle.snapshot.coverage.sources.slice(0, 2).map(s => ({
       ...s,
       health: 'ok' as const,
       journal_accounting: null,
     }))
-    render(
+    const sources = [...okWithoutAccounting, ...silentSources]
+    const { gaps } = reconcileJournalAccounting(sources, 0, bundle.snapshot.server_time)
+    const mixed = render(
       <StaticEventerMonitor
         snapshot={{
           ...bundle.snapshot,
           coverage: {
             ...bundle.snapshot.coverage,
-            status: 'unknown',
-            sources: [...okWithoutAccounting, ...silentSources],
+            status: 'coverage_gap', gaps, sources,
           },
         }}
       />,
     )
     expect(screen.getByText('Live')).toHaveClass('is-live')
     expect(screen.queryByText(/coverage unknown/i)).not.toBeInTheDocument()
-    const uncountedNote = screen.getByText('2 sources do not report health')
-    expect(uncountedNote).toHaveAttribute(
-      'title',
-      'Deployments, Version tags. Missing events cannot be counted yet for: GitHub, Gateway gw-demo-0412',
-    )
-    expect(uncountedNote).toHaveAttribute(
-      'aria-label',
-      '2 sources do not report health: Deployments, Version tags. Missing events cannot be counted yet for: GitHub, Gateway gw-demo-0412',
-    )
+    expect(screen.getByText('2 sources do not report health')).toHaveAttribute('title', 'Deployments, Version tags')
+    expect(mixed.container.querySelector('.ev-banner')).toBeNull()
 
     // 5. One source unknown with an earlier success still shows yellow "Live · coverage unknown"
     cleanup()

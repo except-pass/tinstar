@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  hasIncompleteCoverage,
+  sourceHealthGapId,
   type EventerCardWait,
   type EventerDelivery,
   type EventerHistoryEntry,
@@ -27,10 +27,9 @@ import {
   formatMonitorTime,
   formatSourceName,
   formatTimeZoneLabel,
-  isAlarmHealthSource,
+  classifySourceHealth,
   isCardOld,
   isListenerFinished,
-  isSilentHealthSource,
   listenerNodeKey,
   LOG_PAGE_SIZE,
   entryDeliveriesFor,
@@ -171,25 +170,16 @@ function usePrefersReducedMotion(): boolean {
   return reduced
 }
 
-function statusBadgeInfo(state: EventerMonitorState): { text: string; cls: string } {
+function statusBadgeInfo(state: EventerMonitorState, alarmSources: EventerMonitorState['sources'], hasGaps: boolean): { text: string; cls: string } {
   if (state.status === 'unavailable') return { text: 'Feed unavailable', cls: 'is-err' }
   if (state.status === 'offline') return { text: 'Offline', cls: 'is-err' }
   if (state.status === 'stale') return { text: 'Stale', cls: 'is-warn' }
   if (state.status === 'connecting') return { text: 'Connecting…', cls: '' }
-  if (state.coverage?.status === 'coverage_gap' || state.gaps.length > 0) {
-    return { text: 'Live · coverage gap', cls: 'is-warn' }
+  if (hasGaps) return { text: 'Live · coverage gap', cls: 'is-warn' }
+  if (!state.sources.length || (alarmSources.length && alarmSources.every(s => s.health === 'unknown'))) {
+    return { text: 'Live · coverage unknown', cls: 'is-warn' }
   }
-  if (state.coverage?.status === 'partial') {
-    return { text: 'Live · partial coverage', cls: 'is-warn' }
-  }
-  if (state.coverage?.status === 'unknown') {
-    const allSourcesOkOrSilent =
-      state.sources.length > 0 &&
-      state.sources.every(s => s.health === 'ok' || isSilentHealthSource(s))
-    if (!allSourcesOkOrSilent) {
-      return { text: 'Live · coverage unknown', cls: 'is-warn' }
-    }
-  }
+  if (alarmSources.length) return { text: 'Live · partial coverage', cls: 'is-warn' }
   return { text: 'Live', cls: 'is-live' }
 }
 
@@ -372,7 +362,11 @@ export function EventerMonitor({
   const activePath = useMemo(() => deriveActivePath(state), [state])
   const backgroundEdges = useMemo(() => deriveBackgroundEdges(state), [state])
   const counts = useMemo(() => deriveSummaryCounts(state), [state])
-  const badge = useMemo(() => statusBadgeInfo(state), [state])
+  const { alarmSources, nonReportingSources } = classifySourceHealth(state.sources)
+  const gaps = state.gaps.filter(gap =>
+    gap.source_id === null || gap.missing_count !== null || gap.gap_id !== sourceHealthGapId(gap.source_id),
+  )
+  const badge = statusBadgeInfo(state, alarmSources, gaps.length > 0)
 
   // SVG layout measurement & animation clock
   const [measured, setMeasured] = useState<{
@@ -757,23 +751,10 @@ export function EventerMonitor({
   const eventWaitCount = state.cards.filter(c => c.card.wait_type === 'Event').length
   const actorWaitCount = state.cards.filter(c => c.card.wait_type === 'Actor').length
   const workWaitCount = state.cards.filter(c => c.card.wait_type === 'Work').length
-  const alarmSources = state.sources.filter(isAlarmHealthSource)
-  const nonReportingSources = state.sources.filter(isSilentHealthSource)
-  const okWithoutAccountingSources = state.sources.filter(s => s.health === 'ok' && hasIncompleteCoverage(s))
   const nonReportingNames = nonReportingSources.map(formatSourceName).join(', ')
   const nonReportingLabel = `${nonReportingSources.length} ${
     nonReportingSources.length === 1 ? 'source does' : 'sources do'
   } not report health`
-  const uncountedText = okWithoutAccountingSources.length > 0
-    ? `Missing events cannot be counted yet for: ${okWithoutAccountingSources.map(formatSourceName).join(', ')}`
-    : ''
-  const quietHealthLabel = nonReportingSources.length > 0 ? nonReportingLabel : 'Missing events cannot be counted yet'
-  const quietHealthTitle = [nonReportingNames, uncountedText].filter(Boolean).join('. ')
-  const quietHealthAriaLabel = [
-    nonReportingSources.length > 0 ? `${nonReportingLabel}: ${nonReportingNames}` : '',
-    uncountedText,
-  ].filter(Boolean).join('. ')
-
   const showDetailPanel = state.selection.kind !== 'none'
   const selectedCursor = state.selection.kind === 'event' ? state.selection.cursor : null
   const selectedCardId = state.selection.kind === 'card'
@@ -826,13 +807,13 @@ export function EventerMonitor({
           </div>
           <div className="ev-controls">
             <span className={`ev-status-pill ${badge.cls}`}>{badge.text}</span>
-            {state.hasSnapshot && (nonReportingSources.length > 0 || okWithoutAccountingSources.length > 0) && (
+            {state.hasSnapshot && nonReportingSources.length > 0 && (
               <span
                 className="ev-stamp"
-                title={quietHealthTitle}
-                aria-label={quietHealthAriaLabel}
+                title={nonReportingNames}
+                aria-label={`${nonReportingLabel}: ${nonReportingNames}`}
               >
-                {quietHealthLabel}
+                {nonReportingLabel}
               </span>
             )}
             <span className="ev-stamp">
@@ -867,7 +848,7 @@ export function EventerMonitor({
           </div>
         )}
 
-        {(state.gaps.length > 0 || state.retentionNotice) && (
+        {(gaps.length > 0 || state.retentionNotice) && (
           <div className="ev-banner is-warn" role="status">
             <div className="ev-banner-row">
               <span>
@@ -877,14 +858,14 @@ export function EventerMonitor({
                     {state.retentionNotice}{' '}
                   </>
                 )}
-                {state.gaps.length > 0 && (
+                {gaps.length > 0 && (
                   <>
                     <strong>Missing events: </strong>
-                    {formatCoverageGapsSummary(state.gaps, referenceNowMs)}
+                    {formatCoverageGapsSummary(gaps, referenceNowMs)}
                   </>
                 )}
               </span>
-              {state.gaps.length > 0 && (
+              {gaps.length > 0 && (
                 <button
                   type="button"
                   aria-expanded={gapDetailsOpen}
@@ -894,9 +875,9 @@ export function EventerMonitor({
                 </button>
               )}
             </div>
-            {gapDetailsOpen && state.gaps.length > 0 && (
+            {gapDetailsOpen && gaps.length > 0 && (
               <div className="ev-banner-details">
-                {state.gaps.map(gap => (
+                {gaps.map(gap => (
                   <div key={gap.gap_id} className="ev-gap-detail">
                     <code>{gap.reason}</code>
                     {gap.source_id && <> · <code>{gap.source_id}</code></>}

@@ -45,7 +45,7 @@ export const eventerFamilies = [
 export const eventerFamilySchema = z.enum(eventerFamilies)
 export type EventerFamily = z.infer<typeof eventerFamilySchema>
 
-export const eventerSourceHealthValues = ['ok', 'partial', 'stale', 'unavailable', 'unconnected', 'unknown'] as const
+export const eventerSourceHealthValues = ['ok', 'partial', 'stale', 'unavailable', 'unconnected', 'deconfigured', 'unknown'] as const
 export const eventerSourceHealthValueSchema = z.enum(eventerSourceHealthValues)
 export type EventerSourceHealthValue = z.infer<typeof eventerSourceHealthValueSchema>
 
@@ -515,6 +515,9 @@ export const eventerSourceHealthSchema = z.object({
 export type EventerSourceHealth = z.infer<typeof eventerSourceHealthSchema>
 
 export const isBoardSource = (source: { source_id: string | null }) => source.source_id?.startsWith('board:') === true
+export const isActiveJournalSource = (source: EventerSourceHealth) =>
+  !isBoardSource(source) && source.health !== 'deconfigured'
+export const sourceHealthGapId = (sourceId: string) => `gap:source:${sourceId}`
 export const hasIncompleteCoverage = (source: EventerSourceHealth) =>
   source.health !== 'ok' || (!isBoardSource(source) && !source.journal_accounting)
 
@@ -745,11 +748,11 @@ export function reconcileJournalAccounting(
   const gaps: EventerCoverageGap[] = []
 
   for (const source of sources) {
-    if (isBoardSource(source)) continue
+    if (!isActiveJournalSource(source)) continue
     const acc = source.journal_accounting
     if (!acc || source.health !== 'ok') {
       gaps.push({
-        gap_id: `gap:source:${source.source_id}`,
+        gap_id: sourceHealthGapId(source.source_id),
         source_id: source.source_id,
         reason: source.health === 'stale' ? 'source_stale'
           : source.health === 'partial' || source.health === 'unknown' ? 'unobserved_window' : 'source_unavailable',

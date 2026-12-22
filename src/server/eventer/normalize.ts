@@ -376,7 +376,7 @@ function summarizeFact(input: {
     const outcome = nonEmptyString(after?.outcome) ?? nonEmptyString(evidence?.action)
     if (outcome === 'partial_failure') return tag ? `Release ${tag} deployment partially failed` : 'Release deployment partially failed'
     if (outcome === 'failed' || outcome === 'failure') return tag ? `Release ${tag} deploy failed` : 'Release deploy failed'
-    if (outcome && hasKnownConclusion(outcome) && outcome !== 'success' && outcome !== 'succeeded') {
+    if (outcome && hasKnownConclusion(outcome) && !['success', 'succeeded'].includes(outcome.toLowerCase())) {
       const phrase = humanizeConclusion(outcome)
       return tag ? `Release ${tag} deploy ${phrase}` : `Release deploy ${phrase}`
     }
