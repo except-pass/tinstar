@@ -55,23 +55,30 @@ export class InMemoryClipRegistry implements ClipRegistry {
   }
 
   set(record: ProducedClipRecord): void {
+    this.records.delete(record.clip_key)
     this.records.set(record.clip_key, record)
   }
 
   getLatestForCard(cardKey: string): ProducedClipRecord | undefined {
     const all = [...this.records.values()].filter(
-      (r) => r.card_key === cardKey && r.status !== 'superseded',
+      (r) => r.status !== 'superseded' &&
+        r.chapters.some((ch) => ch.chapter.card_key === cardKey && !ch.superseded_by_key),
     )
     return all.at(-1)
   }
 
-  markSuperseded(oldKey: string, newKey: string): void {
+  markSuperseded(oldKey: string, newKey: string, cardKey?: string): void {
     const existing = this.records.get(oldKey)
     if (existing && oldKey !== newKey) {
+      const chapters = existing.chapters.map((ch) =>
+        !cardKey || ch.chapter.card_key === cardKey ? { ...ch, superseded_by_key: newKey } : ch,
+      )
+      const allSuperseded = chapters.every((ch) => ch.superseded_by_key)
       this.records.set(oldKey, {
         ...existing,
-        status: 'superseded',
-        superseded_by_key: newKey,
+        chapters,
+        status: allSuperseded ? 'superseded' : existing.status,
+        superseded_by_key: allSuperseded ? newKey : null,
       })
     }
   }
@@ -114,8 +121,8 @@ export class FileClipRegistry implements ClipRegistry {
     return this.memory.getLatestForCard(cardKey)
   }
 
-  markSuperseded(oldKey: string, newKey: string): void {
-    this.memory.markSuperseded(oldKey, newKey)
+  markSuperseded(oldKey: string, newKey: string, cardKey?: string): void {
+    this.memory.markSuperseded(oldKey, newKey, cardKey)
     this.flush()
   }
 

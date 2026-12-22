@@ -10,6 +10,7 @@ import type {
   MemoryLimitWrapper,
   ProduceClipResult,
   ProducedClipRecord,
+  ProducedChapterArtifact,
   ProducerAccessChecker,
   ProducerDirections,
   ProducerSourceMedia,
@@ -37,34 +38,44 @@ export function isClipCurrentForCard(
   record: ProducedClipRecord,
   expected: ExpectedCardRevision,
 ): ClipCurrencyCheck {
-  if (record.status === 'superseded') {
+  const chapters = record.chapters.filter((ch) => ch.chapter.card_key === expected.card_key)
+  if (!chapters.length) {
+    return { current: false, reason: `Clip does not contain ${expected.card_key}.` }
+  }
+  for (const ch of chapters) {
+    const check = chapterCurrency(record, ch, expected)
+    if (!check.current) return check
+  }
+  return { current: true, reason: null }
+}
+
+function chapterCurrency(
+  record: ProducedClipRecord,
+  ch: ProducedChapterArtifact,
+  expected: Partial<ExpectedCardRevision>,
+): ClipCurrencyCheck {
+  if (record.status === 'superseded' || ch.superseded_by_key) {
     return {
       current: false,
-      reason: `Clip ${record.clip_key} was superseded by ${record.superseded_by_key ?? 'a newer clip'}.`,
+      reason: `Clip ${record.clip_key} was superseded by ${ch.superseded_by_key ?? record.superseded_by_key ?? 'a newer clip'}.`,
     }
   }
-  if (record.card_key !== expected.card_key) {
+  if (expected.review_cycle_id !== undefined && ch.review_cycle_id !== expected.review_cycle_id) {
     return {
       current: false,
-      reason: `Clip belongs to ${record.card_key}, not ${expected.card_key}.`,
+      reason: `Review cycle changed from ${ch.review_cycle_id} to ${expected.review_cycle_id}.`,
     }
   }
-  if (record.review_cycle_id !== expected.review_cycle_id) {
+  if (expected.build_revision !== undefined && ch.build_revision !== expected.build_revision) {
     return {
       current: false,
-      reason: `Review cycle changed from ${record.review_cycle_id} to ${expected.review_cycle_id}.`,
+      reason: `Build changed from ${ch.build_revision} to ${expected.build_revision}; outdated clip withheld.`,
     }
   }
-  if (record.build_revision !== expected.build_revision) {
+  if (expected.evidence_version !== undefined && ch.evidence_version !== expected.evidence_version) {
     return {
       current: false,
-      reason: `Build changed from ${record.build_revision} to ${expected.build_revision}; outdated clip withheld.`,
-    }
-  }
-  if (record.evidence_version !== expected.evidence_version) {
-    return {
-      current: false,
-      reason: `Evidence updated from ${record.evidence_version} to ${expected.evidence_version}; clip must be regenerated.`,
+      reason: `Evidence updated from ${ch.evidence_version} to ${expected.evidence_version}; clip must be regenerated.`,
     }
   }
   return { current: true, reason: null }
@@ -76,43 +87,25 @@ export function isClipCurrentForCard(
  */
 export function toPlayerChapters(
   record: ProducedClipRecord,
-  expected?: Partial<ExpectedCardRevision>,
+  revision?: Partial<ExpectedCardRevision> | ((cardKey: string) => Partial<ExpectedCardRevision> | undefined),
 ): PlayerChapterItem[] {
-  const currency =
-    expected &&
-    expected.review_cycle_id &&
-    expected.build_revision &&
-    expected.evidence_version
-      ? isClipCurrentForCard(record, {
-          card_key: expected.card_key ?? record.card_key,
-          review_cycle_id: expected.review_cycle_id,
-          build_revision: expected.build_revision,
-          evidence_version: expected.evidence_version,
-        })
-      : record.status === 'superseded'
-        ? {
-            current: false,
-            reason: `Clip ${record.clip_key} was superseded by ${record.superseded_by_key ?? 'a newer clip'}.`,
-          }
-        : expected?.build_revision && expected.build_revision !== record.build_revision
-          ? {
-              current: false,
-              reason: `Build changed from ${record.build_revision} to ${expected.build_revision}; outdated clip withheld.`,
-            }
-          : { current: true, reason: null }
-
   return record.chapters.map((ch) => {
+    const cardKey = ch.chapter.card_key
+    const expected = typeof revision === 'function'
+      ? revision(cardKey)
+      : (revision?.card_key ?? record.card_key) === cardKey ? revision : undefined
+    const currency = chapterCurrency(record, ch, expected ?? {})
     let fallback: ChapterFallbackNotice | null = null
-    if (!record.access_rule.allowed) {
+    if (!ch.access_rule.allowed) {
       fallback = {
         kind: 'access_denied',
-        reason: record.access_rule.reason ?? 'Source access closed.',
+        reason: ch.access_rule.reason ?? 'Source access closed.',
       }
     } else if (!currency.current) {
       fallback = {
         kind: 'stale_build',
         reason: currency.reason ?? 'Clip is outdated.',
-        previous_build_revision: record.build_revision,
+        previous_build_revision: ch.build_revision,
         current_build_revision: expected?.build_revision ?? null,
       }
     } else if (ch.fallback_kind) {
@@ -125,17 +118,17 @@ export function toPlayerChapters(
     return {
       chapter: ch.chapter,
       title: ch.title,
-      intent: record.intent_line,
-      open_question: record.open_question,
-      proposed_action: record.proposed_action,
-      build_revision: record.build_revision,
-      site_or_device: record.site_or_device,
+      intent: ch.intent_line,
+      open_question: ch.open_question,
+      proposed_action: ch.proposed_action,
+      build_revision: ch.build_revision,
+      site_or_device: ch.site_or_device,
       card_outcome_label: ch.card_outcome_label,
       duration_s: ch.duration_s,
-      primary_source_url: record.access_rule.allowed && currency.current ? ch.media_url : null,
+      primary_source_url: ch.access_rule.allowed && currency.current ? ch.source_url : null,
       fallback,
-      expected_build_revision: expected?.build_revision ?? record.build_revision,
-      access_policy_note: record.access_rule.policy_note ?? record.access_rule.reason,
+      expected_build_revision: expected?.build_revision ?? ch.build_revision,
+      access_policy_note: ch.access_rule.policy_note ?? ch.access_rule.reason,
     }
   })
 }
@@ -201,10 +194,9 @@ export async function reconcileClipsForCards(
       now: options.now,
     })
     results.push(res)
-    if (res.cache_hit) {
-      reused_cards.push(item.directions.card_key)
-    } else {
-      regenerated_cards.push(item.directions.card_key)
+    for (const cardKey of new Set(item.directions.chapters.map((ch) => ch.card_key))) {
+      if (res.regenerated_cards.includes(cardKey)) regenerated_cards.push(cardKey)
+      else reused_cards.push(cardKey)
     }
   }
 

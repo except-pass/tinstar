@@ -70,8 +70,7 @@ export function assembleDailyReel(
   let inaccessibleChapters = 0
 
   for (const record of records) {
-    const expected = options.expectedRevisions?.[record.card_key]
-    const mapped = toPlayerChapters(record, expected)
+    const mapped = toPlayerChapters(record, (cardKey) => options.expectedRevisions?.[cardKey])
     for (const item of mapped) {
       chapters.push(item)
       cardKeySet.add(item.chapter.card_key)
@@ -94,10 +93,10 @@ export function assembleDailyReel(
       source_links.push({
         card_key: item.chapter.card_key,
         chapter_id: item.chapter.chapter_id,
-        build_revision: record.build_revision,
-        site_or_device: record.site_or_device,
+        build_revision: item.build_revision!,
+        site_or_device: item.site_or_device,
         source_url: item.primary_source_url ?? null,
-        access_allowed: record.access_rule.allowed && item.fallback?.kind !== 'stale_build',
+        access_allowed: item.fallback?.kind !== 'access_denied' && item.fallback?.kind !== 'stale_build',
         reason: item.fallback?.reason ?? null,
       })
     }

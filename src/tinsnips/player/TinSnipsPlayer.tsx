@@ -403,7 +403,7 @@ export const TinSnipsPlayer = forwardRef<TinSnipsPlayerHandle, TinSnipsPlayerPro
               const active = idx === chapterIndex
               return (
                 <button
-                  key={ch.chapter.chapter_id}
+                  key={JSON.stringify([ch.chapter.card_key, ch.chapter.chapter_id])}
                   type="button"
                   role="tab"
                   aria-selected={active}

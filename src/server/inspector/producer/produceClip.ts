@@ -87,6 +87,7 @@ function buildFallbackBlock(params: {
 
 async function resolveAccessRule(
   options: ProduceClipOptions,
+  cardKey: string,
   referencedSources: ProducerSourceMedia[],
 ): Promise<ProducerAccessRule> {
   const deniedSource = referencedSources.find((s) => s.access.status === 'inaccessible')
@@ -103,7 +104,7 @@ async function resolveAccessRule(
 
   if (options.checkAccess) {
     const checked = await options.checkAccess({
-      card_key: options.directions.card_key,
+      card_key: cardKey,
       evidence_ids: referencedSources.map((s) => s.evidence_id),
       source_paths: referencedSources
         .map((s) => s.local_path)
@@ -126,12 +127,10 @@ async function resolveAccessRule(
   }
 }
 
-function hasUsableArtifacts(record: ProducedClipRecord): boolean {
-  for (const ch of record.chapters) {
-    if (ch.caption_vtt_path && !existsSync(ch.caption_vtt_path)) return false
-    if (ch.narration_cues_path && !existsSync(ch.narration_cues_path)) return false
-  }
-  return true
+function hasUsableArtifacts(ch: ProducedChapterArtifact): boolean {
+  return !ch.superseded_by_key &&
+    (!ch.caption_vtt_path || existsSync(ch.caption_vtt_path)) &&
+    (!ch.narration_cues_path || existsSync(ch.narration_cues_path))
 }
 
 /**
@@ -153,29 +152,13 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
   })
 
   const cached = registry.get(clipKey)
-  if (cached && cached.status !== 'superseded' && hasUsableArtifacts(cached)) {
-    return { record: cached, cache_hit: true }
+  if (cached && cached.status !== 'superseded' &&
+      cached.chapters.every((ch) => ch.artifact_key && hasUsableArtifacts(ch))) {
+    return { record: cached, cache_hit: true, regenerated_cards: [] }
   }
 
   mkdirSync(outputDir, { recursive: true })
-  const sourceById = new Map(options.sources.map((s) => [s.evidence_id, s]))
-
-  const allReferencedIds = new Set<string>()
-  for (const ch of directions.chapters) {
-    for (const id of ch.source_evidence_ids) allReferencedIds.add(id)
-    if (ch.before_after) {
-      allReferencedIds.add(ch.before_after.before_evidence_id)
-      allReferencedIds.add(ch.before_after.after_evidence_id)
-    }
-    if (ch.reference_actual) {
-      allReferencedIds.add(ch.reference_actual.actual_evidence_id)
-    }
-  }
-  const referencedSources = [...allReferencedIds]
-    .map((id) => sourceById.get(id))
-    .filter((s): s is ProducerSourceMedia => Boolean(s))
-
-  const accessRule = await resolveAccessRule(options, referencedSources)
+  const regenerated = new Set<string>()
   const producedChapters: ProducedChapterArtifact[] = []
   let timelineOffset = 0
   const tinSnipChapters: TinSnipChapter[] = []
@@ -183,22 +166,58 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
   let primaryMediaUrl: string | null = null
   let primaryPosterUrl: string | null = null
 
-  for (const chapterDir of directions.chapters) {
+  for (const input of directions.chapters) {
+    const { card_key, review_cycle_id, build_revision, evidence_version, site_or_device,
+      intent_line, open_question, proposed_action } = { ...directions, ...input }
+    const context = { card_key, review_cycle_id, build_revision, evidence_version, site_or_device,
+      intent_line, open_question, proposed_action }
+    const ids = new Set(input.source_evidence_ids)
+    if (input.before_after) {
+      ids.add(input.before_after.before_evidence_id)
+      ids.add(input.before_after.after_evidence_id)
+    }
+    if (input.reference_actual) ids.add(input.reference_actual.actual_evidence_id)
+    for (const step of input.sequence_steps ?? []) {
+      if (step.source_evidence_id) ids.add(step.source_evidence_id)
+    }
+    const chapterDir = { ...input, source_evidence_ids: [...ids] }
+    const sourceById = new Map<string, ProducerSourceMedia>()
+    for (const source of options.sources) {
+      if (source.card_key === card_key ||
+          (source.card_key === undefined && !sourceById.has(source.evidence_id))) {
+        sourceById.set(source.evidence_id, source)
+      }
+    }
+    const chapterSources = chapterDir.source_evidence_ids
+      .map((id) => sourceById.get(id))
+      .filter((s): s is ProducerSourceMedia => Boolean(s))
+    const accessRule = await resolveAccessRule(options, card_key, chapterSources)
+    const chapterDirections = { ...context, target_duration_s: directions.target_duration_s, chapters: [chapterDir] }
+    const artifactKey = computeClipCacheKey({ ...context, directions: chapterDirections })
+    const previous = registry.getLatestForCard(card_key)?.chapters.find(
+      (ch) => ch.artifact_key === artifactKey && hasUsableArtifacts(ch),
+    )
+    if (previous && previous.access_rule.allowed === accessRule.allowed) {
+      producedChapters.push({ ...previous, access_rule: accessRule })
+      continue
+    }
+    regenerated.add(card_key)
+    const packet = options.packet?.card_key === card_key ? options.packet : undefined
     const durationS = computeChapterDurationS(chapterDir, directions.target_duration_s)
     const { timed_captions, narration_cues, silent_stretches } =
-      buildChapterCaptionsAndNarration(directions, chapterDir, durationS)
+      buildChapterCaptionsAndNarration(chapterDirections, chapterDir, durationS)
 
-    const vttFilename = `${clipKey}-${chapterDir.chapter_id}.vtt`
+    const vttFilename = `${artifactKey}-${chapterDir.chapter_id}.vtt`
     const vttPath = join(outputDir, vttFilename)
     writeFileAtomic(vttPath, formatWebVtt(timed_captions))
 
-    const cuesFilename = `${clipKey}-${chapterDir.chapter_id}.cues.json`
+    const cuesFilename = `${artifactKey}-${chapterDir.chapter_id}.cues.json`
     const cuesPath = join(outputDir, cuesFilename)
     writeFileAtomic(
       cuesPath,
       JSON.stringify(
         {
-          clip_key: clipKey,
+          clip_key: artifactKey,
           chapter_id: chapterDir.chapter_id,
           card_key: chapterDir.card_key,
           narration_cues,
@@ -210,10 +229,6 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
       ),
     )
 
-    const chapterSources = chapterDir.source_evidence_ids
-      .map((id) => sourceById.get(id))
-      .filter((s): s is ProducerSourceMedia => Boolean(s))
-
     let blocks: PresentationBlock[] = []
     let playbackMode: PlaybackMode = 'summary_only'
     let chapterMediaUrl: string | null = null
@@ -224,12 +239,12 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
     if (!accessRule.allowed) {
       fallbackKind = 'access_denied'
       fallbackReason = accessRule.reason ?? 'Source access closed.'
-      const posterName = `${clipKey}-${chapterDir.chapter_id}-poster.svg`
+      const posterName = `${artifactKey}-${chapterDir.chapter_id}-poster.svg`
       writeSummaryPosterSvg({
         outputPath: join(outputDir, posterName),
         cardKey: chapterDir.card_key,
         title: chapterDir.title,
-        buildRevision: directions.build_revision,
+        buildRevision: context.build_revision,
         note: fallbackReason,
       })
       chapterPosterUrl = joinPublicUrl(publicBaseUrl, posterName)
@@ -279,7 +294,7 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
               chapterMediaUrl = videoSrc.public_or_private_url ?? videoSrc.local_path
             } else if (videoSrc.local_path && chapterDir.original_time_range) {
               playbackMode = 'cut_clip'
-              const cutFilename = `${clipKey}-${chapterDir.chapter_id}.mp4`
+              const cutFilename = `${artifactKey}-${chapterDir.chapter_id}.mp4`
               await cutClipWithOriginalTiming({
                 sourcePath: videoSrc.local_path,
                 startS: chapterDir.original_time_range.start_s,
@@ -303,7 +318,7 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
             if (videoSrc.poster_url) {
               chapterPosterUrl = videoSrc.poster_url
             } else if (videoSrc.local_path) {
-              const posterFilename = `${clipKey}-${chapterDir.chapter_id}-poster.png`
+              const posterFilename = `${artifactKey}-${chapterDir.chapter_id}-poster.png`
               const posterTime =
                 chapterDir.decisive_moment_s ??
                 chapterDir.original_time_range?.start_s ??
@@ -327,7 +342,7 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
               block_id: `${chapterDir.chapter_id}-demo`,
               format: 'demonstration',
               title: chapterDir.title,
-              summary: chapterDir.summary ?? directions.intent_line,
+              summary: chapterDir.summary ?? context.intent_line,
               source_evidence_ids: chapterDir.source_evidence_ids,
               criterion_ids: chapterDir.criterion_ids,
               original_time_range: chapterDir.original_time_range,
@@ -418,7 +433,7 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
               media_url: afterUrl,
               poster_url: afterSrc.poster_url ?? null,
               captured_at: afterSrc.captured_at ?? null,
-              build_revision: afterSrc.build_revision ?? directions.build_revision,
+              build_revision: afterSrc.build_revision ?? context.build_revision,
             },
             sync_playback: spec.sync_playback ?? beforeSrc.media_kind === 'video',
             default_mode: spec.default_mode ?? 'slider',
@@ -470,7 +485,7 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
             },
             actual: {
               label: spec.actual_label,
-              revision: actualSrc.build_revision ?? directions.build_revision,
+              revision: actualSrc.build_revision ?? context.build_revision,
               media_kind: actualSrc.media_kind === 'video' ? 'video' : 'image',
               media_url: actualUrl,
               poster_url: actualSrc.poster_url ?? null,
@@ -521,7 +536,7 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
           blocks.push(seqBlock)
         } else if (fmt === 'evidence_summary') {
           const unmetFromPacket =
-            options.packet?.findings
+            packet?.findings
               .filter(
                 (f) =>
                   chapterDir.criterion_ids.includes(f.criterion_id) && f.state !== 'pass',
@@ -533,7 +548,7 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
               })) ?? []
 
           const claimsFromPacket =
-            options.packet?.findings
+            packet?.findings
               .filter(
                 (f) =>
                   chapterDir.criterion_ids.includes(f.criterion_id) && f.state === 'pass',
@@ -552,7 +567,7 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
             block_id: `${chapterDir.chapter_id}-summary`,
             format: 'evidence_summary',
             title: chapterDir.title,
-            summary: chapterDir.summary ?? directions.intent_line,
+            summary: chapterDir.summary ?? context.intent_line,
             source_evidence_ids: chapterDir.source_evidence_ids,
             criterion_ids: chapterDir.criterion_ids,
             original_time_range: null,
@@ -598,13 +613,13 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
     }
 
     if (!chapterPosterUrl) {
-      const posterName = `${clipKey}-${chapterDir.chapter_id}-poster.svg`
+      const posterName = `${artifactKey}-${chapterDir.chapter_id}-poster.svg`
       writeSummaryPosterSvg({
         outputPath: join(outputDir, posterName),
         cardKey: chapterDir.card_key,
         title: chapterDir.title,
-        buildRevision: directions.build_revision,
-        note: fallbackReason ?? directions.open_question ?? directions.intent_line,
+        buildRevision: context.build_revision,
+        note: fallbackReason ?? context.open_question ?? context.intent_line,
       })
       chapterPosterUrl = joinPublicUrl(publicBaseUrl, posterName)
     }
@@ -616,29 +631,15 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
       blocks,
     })
 
-    if (!primaryMediaUrl && chapterMediaUrl) primaryMediaUrl = chapterMediaUrl
-    if (!primaryPosterUrl && chapterPosterUrl) primaryPosterUrl = chapterPosterUrl
-
-    tinSnipChapters.push({
-      chapter_id: chapterDir.chapter_id,
-      card_key: chapterDir.card_key,
-      title: chapterDir.title,
-      start_s: timelineOffset,
-      end_s: Number((timelineOffset + durationS).toFixed(2)),
-      criterion_ids: chapterDir.criterion_ids,
-      open_question: directions.open_question,
-    })
-
-    for (const cap of timed_captions) {
-      allCaptions.push({
-        start_s: Number((timelineOffset + cap.start_s).toFixed(2)),
-        end_s: Number((timelineOffset + cap.end_s).toFixed(2)),
-        text: cap.text,
-      })
-    }
-    timelineOffset = Number((timelineOffset + durationS).toFixed(2))
-
     producedChapters.push({
+      ...context,
+      artifact_key: artifactKey,
+      access_rule: accessRule,
+      source_url: accessRule.allowed
+        ? (blocks.find((block) => block.format === 'demonstration')?.jump_to_original_url ??
+          chapterMediaUrl ?? chapterDir.measurements?.find((row) => row.source_url)?.source_url ??
+          chapterSources.find((source) => source.access.status === 'available')?.public_or_private_url ?? null)
+        : null,
       chapter: chapterPresentation,
       title: chapterDir.title,
       duration_s: durationS,
@@ -653,13 +654,51 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
     })
   }
 
+  for (const ch of producedChapters) {
+    if (ch.chapter.card_key === directions.card_key) {
+      primaryMediaUrl ??= ch.media_url
+      primaryPosterUrl ??= ch.poster_url
+    }
+
+    tinSnipChapters.push({
+      chapter_id: ch.chapter.chapter_id,
+      card_key: ch.chapter.card_key,
+      title: ch.title,
+      start_s: timelineOffset,
+      end_s: Number((timelineOffset + ch.duration_s).toFixed(2)),
+      criterion_ids: ch.chapter.criterion_ids,
+      open_question: ch.open_question,
+      proposed_action: ch.proposed_action,
+      intent_line: ch.intent_line,
+      build_revision: ch.build_revision,
+      site_or_device: ch.site_or_device,
+      review_cycle_id: ch.review_cycle_id,
+      evidence_version: ch.evidence_version,
+      card_outcome_label: ch.card_outcome_label,
+      access_rule: ch.access_rule,
+      source_url: ch.source_url,
+    })
+
+    for (const cap of ch.chapter.blocks[0]!.timed_captions) {
+      allCaptions.push({
+        start_s: Number((timelineOffset + cap.start_s).toFixed(2)),
+        end_s: Number((timelineOffset + cap.end_s).toFixed(2)),
+        text: cap.text,
+      })
+    }
+    timelineOffset = Number((timelineOffset + ch.duration_s).toFixed(2))
+  }
+
+  const primary = producedChapters.find((ch) => ch.chapter.card_key === directions.card_key)
   const hasFallback = producedChapters.some((c) => c.fallback_kind !== null)
   const snip: TinSnip | null =
     tinSnipChapters.length > 0
       ? tinSnipSchema.parse({
           snip_id: clipKey,
-          source_packet_version: options.packet?.packet_version ?? directions.evidence_version,
-          media_url: accessRule.allowed ? primaryMediaUrl : null,
+          source_packet_version: options.packet?.card_key === directions.card_key
+            ? options.packet.packet_version
+            : primary?.evidence_version ?? directions.evidence_version,
+          media_url: primaryMediaUrl,
           poster_url: primaryPosterUrl,
           duration_s: timelineOffset,
           captions: allCaptions,
@@ -667,23 +706,28 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
         })
       : null
 
-  const previous = registry.getLatestForCard(directions.card_key)
-  if (previous && previous.clip_key !== clipKey) {
-    registry.markSuperseded(previous.clip_key, clipKey)
+  for (const previous of registry.listAll()) {
+    if (previous.status === 'superseded' || previous.clip_key === clipKey) continue
+    for (const cardKey of regenerated) {
+      if (previous.chapters.some((ch) => ch.chapter.card_key === cardKey && !ch.superseded_by_key)) {
+        registry.markSuperseded(previous.clip_key, clipKey, cardKey)
+      }
+    }
   }
 
+  const primaryContext = primary ?? directions
   const record: ProducedClipRecord = {
     clip_key: clipKey,
     card_key: directions.card_key,
-    review_cycle_id: directions.review_cycle_id,
-    build_revision: directions.build_revision,
-    evidence_version: directions.evidence_version,
-    site_or_device: directions.site_or_device,
-    intent_line: directions.intent_line,
-    open_question: directions.open_question,
-    proposed_action: directions.proposed_action,
+    review_cycle_id: primaryContext.review_cycle_id,
+    build_revision: primaryContext.build_revision,
+    evidence_version: primaryContext.evidence_version,
+    site_or_device: primaryContext.site_or_device,
+    intent_line: primaryContext.intent_line,
+    open_question: primaryContext.open_question,
+    proposed_action: primaryContext.proposed_action,
     status: hasFallback ? 'fallback' : 'ready',
-    access_rule: accessRule,
+    access_rule: primary?.access_rule ?? { allowed: false, reason: 'No primary chapter.', inherited_from_evidence_ids: [] },
     duration_s: timelineOffset,
     snip,
     chapters: producedChapters,
@@ -693,5 +737,5 @@ export async function produceClip(options: ProduceClipOptions): Promise<ProduceC
   }
 
   registry.set(record)
-  return { record, cache_hit: false }
+  return { record, cache_hit: false, regenerated_cards: [...regenerated] }
 }

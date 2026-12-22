@@ -25,6 +25,7 @@ export type ProducerAccessChecker = (input: {
 }) => ProducerAccessRule | Promise<ProducerAccessRule>
 
 export interface ProducerSourceMedia {
+  card_key?: string
   evidence_id: string
   media_kind: 'video' | 'image' | 'log'
   /** Local filesystem path to authorized source material (optional if media is missing/inaccessible). */
@@ -59,7 +60,17 @@ export interface ProducerReferenceActualSpec {
   differences: string[]
 }
 
-export interface ProducerChapterDirection {
+interface CardContext {
+  review_cycle_id: string
+  build_revision: string
+  evidence_version: string
+  site_or_device: string | null
+  intent_line: string
+  open_question: string | null
+  proposed_action: string | null
+}
+
+export interface ProducerChapterDirection extends Partial<CardContext> {
   chapter_id: string
   card_key: string
   title: string
@@ -89,15 +100,8 @@ export interface ProducerChapterDirection {
   reconstruction_disclaimer?: string | null
 }
 
-export interface ProducerDirections {
+export interface ProducerDirections extends CardContext {
   card_key: string
-  review_cycle_id: string
-  build_revision: string
-  evidence_version: string
-  site_or_device: string | null
-  intent_line: string
-  open_question: string | null
-  proposed_action: string | null
   /** Target duration in seconds (aims at 15-45s, shorter allowed, capped at <= 60s). */
   target_duration_s?: number
   chapters: ProducerChapterDirection[]
@@ -107,7 +111,11 @@ export type ProducedClipStatus = 'ready' | 'fallback' | 'superseded'
 
 export type PlaybackMode = 'original_range' | 'cut_clip' | 'interactive_only' | 'summary_only'
 
-export interface ProducedChapterArtifact {
+export interface ProducedChapterArtifact extends CardContext {
+  access_rule: ProducerAccessRule
+  source_url: string | null
+  artifact_key: string
+  superseded_by_key?: string
   chapter: ChapterPresentation
   title: string
   duration_s: number
@@ -121,16 +129,9 @@ export interface ProducedChapterArtifact {
   fallback_reason: string | null
 }
 
-export interface ProducedClipRecord {
+export interface ProducedClipRecord extends CardContext {
   clip_key: string
   card_key: string
-  review_cycle_id: string
-  build_revision: string
-  evidence_version: string
-  site_or_device: string | null
-  intent_line: string
-  open_question: string | null
-  proposed_action: string | null
   status: ProducedClipStatus
   access_rule: ProducerAccessRule
   duration_s: number
@@ -144,6 +145,7 @@ export interface ProducedClipRecord {
 export interface ProduceClipResult {
   record: ProducedClipRecord
   cache_hit: boolean
+  regenerated_cards: string[]
 }
 
 export interface FfmpegExecResult {
@@ -198,6 +200,6 @@ export interface ClipRegistry {
   get(clipKey: string): ProducedClipRecord | undefined
   set(record: ProducedClipRecord): void
   getLatestForCard(cardKey: string): ProducedClipRecord | undefined
-  markSuperseded(oldKey: string, newKey: string): void
+  markSuperseded(oldKey: string, newKey: string, cardKey?: string): void
   listAll(): ProducedClipRecord[]
 }
