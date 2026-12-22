@@ -501,7 +501,10 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     const gappedWm = gapped.container.querySelector('.ev-wm')!
     fireEvent.click(gapped.container.querySelector('.ev-entry')!)
     expect(gappedWm.querySelector('.ev-banner')).toBeInTheDocument()
-    expect(gappedWm.querySelector('.ev-detail')).toBeInTheDocument()
+    const details = screen.getByRole('region', { name: 'Selected item details' })
+    expect(details).toHaveAttribute('tabindex', '0')
+    details.focus()
+    expect(details).toHaveFocus()
     expect(gappedWm.querySelector('.ev-stage')).toBeInTheDocument()
     expect(gappedWm.querySelector('.ev-stream .ev-log')).toBeInTheDocument()
 
@@ -518,9 +521,12 @@ describe('EventerMonitor UI and feed lifecycle', () => {
   it('computes --ev-fit from stage height and tracks hidden overflow rows on scroll', () => {
     const clientHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
     const scrollHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight')
-    let availH = 500
-    let maxH = 900
-    let minH = 400
+    const wallStyle = document.createElement('style')
+    wallStyle.textContent = '.ev-field { overflow-y: auto }'
+    document.head.append(wallStyle)
+    let availH = 736
+    const maxH = 965
+    let minH = 524
     let scrollOffset = 0
 
     Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
@@ -533,13 +539,14 @@ describe('EventerMonitor UI and feed lifecycle', () => {
       configurable: true,
       get(this: HTMLElement) {
         if (this.classList.contains('ev-field-inner')) {
-          const natural = this.style.getPropertyValue('--ev-fit') === '0' ? minH : maxH
+          const fit = Number(this.style.getPropertyValue('--ev-fit') || 1)
+          const natural = Math.round(minH + (maxH - minH - 60) * fit) + (fit >= 0.43 ? 60 : 0)
           // Mimic min-height: 100% clamping scrollHeight to availH unless min-height is cleared during measurement.
           const clearedMin = this.style.minHeight === '0px' || this.style.minHeight === '0'
           return clearedMin ? natural : Math.max(natural, availH)
         }
         if (this.classList.contains('ev-field')) {
-          return minH > availH ? minH : availH
+          return this.querySelector('.ev-field-inner')!.scrollHeight
         }
         return 0
       },
@@ -562,8 +569,11 @@ describe('EventerMonitor UI and feed lifecycle', () => {
       const field = container.querySelector('.ev-field') as HTMLDivElement
       const inner = container.querySelector('.ev-field-inner') as HTMLDivElement
 
-      // Interpolates --ev-fit between 0 and 1 when full height > availH > minH: (500 - 2 - 400) / (900 - 400) = 0.1960
-      expect(Number(inner.style.getPropertyValue('--ev-fit'))).toBeCloseTo(0.196, 3)
+      const fit = Number(inner.style.getPropertyValue('--ev-fit'))
+      expect(fit).toBeGreaterThan(0.4)
+      expect(fit).toBeLessThan(0.43)
+      expect(inner.scrollHeight).toBeLessThanOrEqual(availH)
+      expect(field).not.toHaveAttribute('role')
       expect(container.querySelector('.ev-stage-hidden')).not.toBeInTheDocument()
 
       // When even minH overflows availH, --ev-fit clamps to 0 and hidden below count appears
@@ -583,6 +593,7 @@ describe('EventerMonitor UI and feed lifecycle', () => {
       // Indices 5..totalItems-1 are below 300.
       const hiddenBtn = screen.getByRole('button', { name: new RegExp(`${totalItems - 5} hidden below`, 'i') })
       expect(hiddenBtn).toBeInTheDocument()
+      expect(screen.getByRole('region', { name: 'Pipeline stages' })).toBe(field)
       expect(field).toHaveAttribute('tabindex', '0')
 
       // Clicking hidden count scrolls stages down and updates above/below counts on scroll
@@ -592,6 +603,7 @@ describe('EventerMonitor UI and feed lifecycle', () => {
       expect(screen.getByRole('button', { name: /hidden \(↑\d+ · ↓\d+\)/i })).toBeInTheDocument()
     } finally {
       rectSpy.mockRestore()
+      wallStyle.remove()
       if (clientHeightDesc) Object.defineProperty(HTMLElement.prototype, 'clientHeight', clientHeightDesc)
       else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight
       if (scrollHeightDesc) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', scrollHeightDesc)

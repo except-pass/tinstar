@@ -501,25 +501,29 @@ export function EventerMonitor({
     // Compute one shared --ev-fit value [0..1] when stages have a definite viewport height.
     // Clear min-height: 100% during measurement so scrollHeight reflects natural content height.
     const availH = fieldEl.clientHeight
-    if (availH > 0) {
-      let fit = 1
+    if (getComputedStyle(fieldEl).overflowY === 'visible') {
+      fieldInnerEl.style.removeProperty('--ev-fit')
+    } else if (availH > 0) {
       fieldInnerEl.style.minHeight = '0'
       try {
         fieldInnerEl.style.setProperty('--ev-fit', '1')
-        const maxH = fieldInnerEl.scrollHeight
-        if (maxH > availH + 1) {
+        if (fieldInnerEl.scrollHeight > availH) {
+          let fit = 0
           fieldInnerEl.style.setProperty('--ev-fit', '0')
-          const minH = fieldInnerEl.scrollHeight
-          if (minH >= availH - 2) {
-            fit = 0
-          } else if (maxH > minH) {
-            fit = Math.max(0, Math.min(1, (availH - 2 - minH) / (maxH - minH)))
+          if (fieldInnerEl.scrollHeight < availH) {
+            let upper = 1
+            for (let i = 0; i < 6; i++) {
+              const candidate = (fit + upper) / 2
+              fieldInnerEl.style.setProperty('--ev-fit', String(candidate))
+              if (fieldInnerEl.scrollHeight <= availH) fit = candidate
+              else upper = candidate
+            }
           }
+          fieldInnerEl.style.setProperty('--ev-fit', String(fit))
         }
       } finally {
         fieldInnerEl.style.minHeight = ''
       }
-      fieldInnerEl.style.setProperty('--ev-fit', fit === 0 ? '0' : fit === 1 ? '1' : fit.toFixed(4))
     }
 
     const nextHidden = computeStageHiddenCounts(fieldEl)
@@ -691,7 +695,8 @@ export function EventerMonitor({
   }
 
   return (
-    <section className="eventer-monitor" aria-label="Eventer monitor">
+    <section className="ev-viewport" aria-label="Eventer monitor">
+      <div className="eventer-monitor">
       <div className="ev-sr-only" aria-live="polite" aria-atomic="true">
         {statusLiveSummary}
       </div>
@@ -795,6 +800,7 @@ export function EventerMonitor({
           <div
             ref={fieldRef}
             className="ev-field"
+            role={stageHiddenTotal > 0 ? 'region' : undefined}
             tabIndex={stageHiddenTotal > 0 ? 0 : undefined}
             aria-label={stageHiddenTotal > 0 ? 'Pipeline stages' : undefined}
             onScroll={handleFieldScroll}
@@ -1320,7 +1326,7 @@ export function EventerMonitor({
         </div>
 
         {showDetailPanel && (
-          <section className="ev-detail" aria-label="Selected item details">
+          <section className="ev-detail" tabIndex={0} aria-label="Selected item details">
             {state.selection.kind === 'event' && activePath.entry && (() => {
               const entry = activePath.entry
               const entryDeliveries = entryDeliveriesFor(state, entry)
@@ -1589,6 +1595,7 @@ export function EventerMonitor({
             })()}
           </section>
         )}
+      </div>
       </div>
     </section>
   )
