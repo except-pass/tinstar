@@ -610,4 +610,112 @@ describe('EventerMonitor UI and feed lifecycle', () => {
       else delete (HTMLElement.prototype as { scrollHeight?: number }).scrollHeight
     }
   })
+
+  it('shows event happened time in arrival order, clamps long texts with on-demand full text, and shows plain missing-event notices with on-demand technical detail', () => {
+    const todayMorning = new Date(2026, 9, 15, 9, 15, 0).toISOString()
+    const yesterday = new Date(2026, 9, 14, 18, 45, 30).toISOString()
+    const receivedNow = new Date(2026, 9, 15, 14, 5, 0).toISOString()
+    const longSummary = 'Very long event description ' + 'token_'.repeat(30) + 'end'
+
+    const baseFactEntry = bundle.snapshot.recent_history[0]!
+    const baseStateEntry = bundle.snapshot.recent_history[2]!
+    const gapResume = bundle.resume_examples[1]!
+    if (gapResume.status !== 'history_gap') throw new Error('Expected gap fixture')
+
+    const customGap = {
+      ...gapResume.gap,
+      gap_id: 'gap:test:1',
+      missing_count: 3,
+      detected_at: yesterday,
+      detail: 'Rejected unnormalizable event on stream TINSTAR_STATES sequence 9001',
+    }
+
+    const snapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      server_time: receivedNow,
+      coverage: {
+        ...bundle.snapshot.coverage,
+        status: 'coverage_gap',
+        gaps: [customGap],
+      },
+      recent_history: [
+        {
+          ...baseFactEntry,
+          cursor: 'ev:seq:1',
+          sequence: 1,
+          recorded_at: receivedNow,
+          event: {
+            ...baseFactEntry.event!,
+            kind: 'fact',
+            event_id: 'evt-today-morning',
+            observed_at: todayMorning,
+            occurred_at: todayMorning,
+            timing_honesty: 'source_occurred',
+            summary: 'Morning event',
+          } as EventerSnapshot['recent_history'][number]['event'],
+        },
+        {
+          ...baseStateEntry,
+          cursor: 'ev:seq:2',
+          sequence: 2,
+          recorded_at: receivedNow,
+          event: {
+            ...baseStateEntry.event!,
+            kind: 'state',
+            event_id: 'evt-yesterday-state',
+            observed_at: yesterday,
+            summary: longSummary,
+          } as EventerSnapshot['recent_history'][number]['event'],
+        },
+        {
+          cursor: 'ev:seq:3',
+          sequence: 3,
+          recorded_at: receivedNow,
+          kind: 'coverage_gap',
+          event: null,
+          evaluation_status: 'partial_coverage',
+          outcome_summary: 'coverage_gap',
+          outcomes: [],
+          affected_card_keys: [],
+          delivery_ids: [],
+          gap: customGap,
+        },
+      ],
+    }
+
+    const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+
+    // Criterion 4: Log shows happened time (with day when not today) and keeps arrival order
+    const logRows = [...container.querySelectorAll<HTMLElement>('.ev-log .ev-entry')]
+    expect(logRows).toHaveLength(3)
+    expect(logRows[0]!.querySelector('.ev-when')?.textContent).toBe('09:15:00')
+    expect(logRows[1]!.querySelector('.ev-when')?.textContent).toBe('Oct 14 18:45:30')
+    expect(logRows[2]!.querySelector('.ev-when')?.textContent).toBe('Oct 14 18:45:30')
+
+    // Criterion 6: Gap banner says how many and since when in plain words; technical detail is on demand
+    const banner = container.querySelector('.ev-banner') as HTMLElement
+    expect(banner.textContent).toContain('3 events missing since Oct 14 18:45:30')
+    expect(banner.textContent).not.toContain('TINSTAR_STATES sequence 9001')
+    expect(logRows[2]!.querySelector('.ev-what')?.textContent).toBe('3 events missing since Oct 14 18:45:30')
+
+    const detailsToggle = within(banner).getByRole('button', { name: 'Technical details' })
+    fireEvent.click(detailsToggle)
+    expect(banner.textContent).toContain('Rejected unnormalizable event on stream TINSTAR_STATES sequence 9001')
+    fireEvent.click(within(banner).getByRole('button', { name: 'Hide details' }))
+    expect(banner.textContent).not.toContain('TINSTAR_STATES sequence 9001')
+
+    // Clicking the gap log row reveals technical detail in detail panel
+    fireEvent.click(logRows[2]!)
+    const gapDetail = screen.getByRole('region', { name: 'Selected item details' })
+    expect(gapDetail.textContent).toContain('Rejected unnormalizable event on stream TINSTAR_STATES sequence 9001')
+
+    // Criterion 5: Headline, event box, and log row expose full text on demand via title and detail panel
+    fireEvent.click(logRows[1]!)
+    const headlineSpan = container.querySelector('.ev-ticker .ev-headline-text') as HTMLElement
+    expect(headlineSpan).toHaveAttribute('title', longSummary)
+    const eventBoxTitle = [...container.querySelectorAll('.ev-ev .ev-ev-title')].find(el => el.textContent === longSummary)
+    expect(eventBoxTitle).toBeTruthy()
+    expect(logRows[1]).toHaveAttribute('title', expect.stringContaining(longSummary))
+    expect(screen.getByRole('region', { name: 'Selected item details' }).textContent).toContain(longSummary)
+  })
 })
