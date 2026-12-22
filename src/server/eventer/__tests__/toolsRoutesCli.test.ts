@@ -179,19 +179,36 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
     expect(wakeWithoutKey.status).toBe('failed_to_arm')
     expect(wakeWithoutKey.status_reason).toContain('callerGrants')
 
-    // resolve_wait and card_binding are refused with clear messages
-    const resolveWaitRefusal = parse(await unkeyedMate.callTool({
+    // A6: unproven caller cannot create notify watches or mutate subscriptions either, while reads stay open
+    const notifyWithoutKey = parse(await unkeyedMate.callTool({
       name: 'subscriptions',
       arguments: {
         action: 'create',
-        operation_id: 'op-resolve-wait',
-        label: 'Wait resolve attempt',
-        condition: { type: 'next_occurrence', family: 'ci', event_type: 'job.ok', filters: [] },
+        operation_id: 'op-notify-no-key',
+        label: 'Unproven notify',
+        condition: { type: 'next_occurrence', family: 'github', event_type: 'pr.merged', filters: [] },
         lifetime: { kind: 'once' },
-        watch_action: { kind: 'resolve_wait', target_id: 'target:mate:mate-alpha' },
+        watch_action: { kind: 'notify', target_id: 'target:mate:mate-alpha', message: 'Notify' },
       },
     }))
-    expect(resolveWaitRefusal).toMatchObject({ ok: false, status: 'failed_to_arm', code: 'resolve_wait_disabled' })
+    expect(notifyWithoutKey).toMatchObject({ ok: false, status: 'failed_to_arm', code: 'caller_not_proven' })
+
+    // A5: CLI caller without target:cli returns wake_target_unconfigured (never falls back to first mate)
+    const cliWakeLines: string[] = []
+    expect(await runEventerCli([
+      'subscriptions', 'create',
+      '--config-root', stack.root,
+      '--operation-id', 'op-cli-wake',
+      '--label', 'CLI wake without target:cli',
+      '--condition', JSON.stringify({ type: 'next_occurrence', family: 'ci', event_type: 'job.ok', filters: [] }),
+      '--lifetime', JSON.stringify({ kind: 'once' }),
+      '--watch-action', JSON.stringify({ kind: 'wake_me', message: 'Wake CLI' }),
+    ], { service: stack.eventer, stdout: l => cliWakeLines.push(l) })).toBe(1)
+    expect(JSON.parse(cliWakeLines.join('\n'))).toMatchObject({
+      ok: false,
+      status: 'failed_to_arm',
+      code: 'wake_target_unconfigured',
+    })
 
     // Configure Option A key for mate-alpha without restarting server
     const newSecret = randomBytes(32).toString('hex')
@@ -211,6 +228,20 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
       'X-Tinstar-Caller': 'mate-alpha',
       'X-Tinstar-Caller-Authorization': `Bearer ${newSecret}`,
     })
+
+    // resolve_wait and card_binding are refused with clear messages
+    const resolveWaitRefusal = parse(await keyedMate.callTool({
+      name: 'subscriptions',
+      arguments: {
+        action: 'create',
+        operation_id: 'op-resolve-wait',
+        label: 'Wait resolve attempt',
+        condition: { type: 'next_occurrence', family: 'ci', event_type: 'job.ok', filters: [] },
+        lifetime: { kind: 'once' },
+        watch_action: { kind: 'resolve_wait', target_id: 'target:mate:mate-alpha' },
+      },
+    }))
+    expect(resolveWaitRefusal).toMatchObject({ ok: false, status: 'failed_to_arm', code: 'resolve_wait_disabled' })
 
     // Cannot spoof target:mate:mate-beta on wake_me
     const spoofed = parse(await keyedMate.callTool({

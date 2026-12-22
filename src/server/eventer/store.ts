@@ -49,12 +49,19 @@ export interface EventerStoreOptions {
   now?: () => number
 }
 
+export interface BrokerInboxReceipt {
+  sequence: number
+  streamCreated: string
+  consumerCreated: string
+}
+
 export interface StoredDeliveryRecord {
   delivery: EventerDelivery
   idempotency_key: string
   action_kind: EventerListenerAction['kind']
   message: string
   webhook_token_file: string | null
+  broker_receipt: BrokerInboxReceipt | null
   next_attempt_at_ms: number | null
 }
 
@@ -220,6 +227,7 @@ export class EventerStore {
         action_kind TEXT NOT NULL,
         message TEXT NOT NULL,
         webhook_token_file TEXT,
+        broker_receipt_json TEXT,
         status TEXT NOT NULL,
         parked_reason TEXT,
         next_attempt_at_ms INTEGER,
@@ -231,7 +239,8 @@ export class EventerStore {
 
       CREATE TABLE IF NOT EXISTS eventer_targets (
         target_id TEXT PRIMARY KEY,
-        recipient_json TEXT NOT NULL
+        recipient_json TEXT NOT NULL,
+        route_meta_json TEXT
       );
 
       CREATE TABLE IF NOT EXISTS eventer_states (
@@ -279,6 +288,14 @@ export class EventerStore {
         delta_json TEXT NOT NULL
       );
     `)
+    const delCols = new Set(this.db.prepare('PRAGMA table_info(eventer_deliveries)').all().map(c => String(c.name)))
+    if (!delCols.has('broker_receipt_json')) {
+      this.db.exec('ALTER TABLE eventer_deliveries ADD COLUMN broker_receipt_json TEXT')
+    }
+    const targetCols = new Set(this.db.prepare('PRAGMA table_info(eventer_targets)').all().map(c => String(c.name)))
+    if (!targetCols.has('route_meta_json')) {
+      this.db.exec('ALTER TABLE eventer_targets ADD COLUMN route_meta_json TEXT')
+    }
   }
 
   close(): void {
@@ -441,6 +458,7 @@ export class EventerStore {
       message: String(row.message),
       webhook_token_file: row.webhook_token_file === null ? null : String(row.webhook_token_file),
       next_attempt_at_ms: row.next_attempt_at_ms === null ? null : Number(row.next_attempt_at_ms),
+      broker_receipt: row.broker_receipt_json ? JSON.parse(String(row.broker_receipt_json)) as BrokerInboxReceipt : null,
     }
   }
 
@@ -775,12 +793,17 @@ export class EventerStore {
     return {
       recipient: {
         target_id: listener.action.target_id,
-        kind: 'mate',
-        mate: listener.caller.id,
-        home: '/tmp/unconfigured',
+        kind: 'bot',
+        bot_id: listener.caller.id,
+        route: 'unconfigured',
         display_name: listener.caller.id,
       },
     }
+  }
+
+  setBrokerReceipt(deliveryId: string, receipt: BrokerInboxReceipt | null): void {
+    this.db.prepare('UPDATE eventer_deliveries SET broker_receipt_json = ?, updated_at = ? WHERE delivery_id = ?')
+      .run(receipt ? JSON.stringify(receipt) : null, new Date(this.now()).toISOString(), deliveryId)
   }
 
   ingestFact(
@@ -1151,16 +1174,13 @@ export class EventerStore {
   }
 
   private assertCanManageListener(listener: EventerListener, caller: EventerCaller): void {
-    const isOperator = caller.verification === 'proven' && (caller.kind === 'operator' || caller.kind === 'owner_session' || caller.kind === 'cli')
-    if (isOperator) return
-    if (listener.caller.verification === 'proven') {
-      if (caller.verification !== 'proven' || caller.id !== listener.caller.id) {
-        throw new EventerAuthorizationError(`Caller "${caller.id}" (${caller.verification}) is not authorized to manage watch ${listener.listener_id} owned by ${listener.caller.id}`)
-      }
-      return
+    if (caller.verification !== 'proven') {
+      throw new EventerAuthorizationError(`Caller "${caller.id}" must have a proven identity to manage watch ${listener.listener_id}`)
     }
+    const isOperator = caller.kind === 'operator' || caller.kind === 'owner_session' || caller.kind === 'cli'
+    if (isOperator) return
     if (caller.id !== listener.caller.id) {
-      throw new EventerAuthorizationError(`Caller "${caller.id}" is not authorized to manage watch ${listener.listener_id} owned by ${listener.caller.id}`)
+      throw new EventerAuthorizationError(`Caller "${caller.id}" (${caller.verification}) is not authorized to manage watch ${listener.listener_id} owned by ${listener.caller.id}`)
     }
   }
 

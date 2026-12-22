@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { connect } from '@nats-io/transport-node'
 import { jetstream, jetstreamManager } from '@nats-io/jetstream'
+import { Journal } from '../../../../event-publisher/journal.js'
+import { runSubscriber } from '../../../../event-publisher/subscriber.js'
 import { eventerDeliverySchema } from '../../../shared/eventer'
 import { CardLeases } from '../../reconciliation/cardLeases'
 import { classifyDependentMatch } from '../../reconciliation/tswTend'
@@ -15,8 +17,9 @@ import type { TendIssue } from '../../reconciliation/jiraWork'
 import type { JiraEventWait, WorkWakeRoute } from '../../reconciliation/waitProtocol'
 import { createWorkWaits } from '../../reconciliation/workWaitRuntime'
 import { startEventerRuntime } from '../broker'
-import { EventerDeliveryDispatcher } from '../delivery'
+import { EventerDeliveryDispatcher, type InboxBrokerHandle } from '../delivery'
 import { EventerAuthorizationError, EventerStore } from '../store'
+import type { ResolvedTargetBinding } from '../types'
 
 const dirs: string[] = []
 const servers: Server[] = []
@@ -200,11 +203,18 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     // Close and reopen store before sending
     store.close()
     store = new EventerStore({ dbPath, now: () => now })
+    const targetsMap = new Map([
+      ['target:endpoint:healthy', { recipient: wHealthy.listener.action as never, webhookTokenFile: tokenFile }],
+      ['target:endpoint:bad400', { recipient: w400.listener.action as never, webhookTokenFile: tokenFile }],
+      ['target:endpoint:down', { recipient: wDown.listener.action as never, webhookTokenFile: tokenFile }],
+      ['target:mate:mate-alpha', { recipient: { target_id: 'target:mate:mate-alpha', kind: 'mate' as const, mate: 'mate-alpha', home: mateHome, display_name: 'mate-alpha' }, local: true, home: mateHome }],
+    ])
     const dispatcher = new EventerDeliveryDispatcher(store, {
       maxAttempts: 3,
       initialBackoffMs: 1000,
       timeoutMs: 2000,
       now: () => now,
+      targetResolver: id => targetsMap.get(id) as never,
     })
 
     // First drain: healthy succeeds, 400 parks immediately, down retries, mate gets lost_ack and retries
@@ -385,7 +395,155 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     store.close()
   })
 
-  it('uses one shared durable JetStream consumer per stream across many watches on an isolated nats-server', async () => {
+  it('A1-A4: routes remote mates via inbox broker with waiting-for-receiver state, leaves missing webhook receipt null, parks unconfigured/unsafe-token targets, and honors bot routes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-a1-a4-'))
+    dirs.push(dir)
+    const now = T0
+    const store = new EventerStore({ dbPath: join(dir, 'eventer.sqlite'), now: () => now })
+    const caller = { id: 'mate-alpha', kind: 'mate' as const, verification: 'proven' as const }
+
+    // A2: webhook returning 200 with NO x-receipt-id header -> receipt_id must stay null
+    const noReceiptServer = createServer(async (req, res) => {
+      for await (const _ of req) { /* drain */ }
+      res.writeHead(200).end()
+    })
+    noReceiptServer.listen(0, '127.0.0.1')
+    servers.push(noReceiptServer)
+    await once(noReceiptServer, 'listening')
+    const noReceiptUrl = `http://127.0.0.1:${(noReceiptServer.address() as { port: number }).port}/hook`
+
+    // A3: bot webhook endpoint
+    const botHits: string[] = []
+    const botServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const c of req) chunks.push(Buffer.from(c))
+      botHits.push(Buffer.concat(chunks).toString('utf8'))
+      res.writeHead(204).end()
+    })
+    botServer.listen(0, '127.0.0.1')
+    servers.push(botServer)
+    await once(botServer, 'listening')
+    const botUrl = `http://127.0.0.1:${(botServer.address() as { port: number }).port}/bot`
+
+    // A4: unsafe-permission webhook token file (0644)
+    const unsafeTokenFile = join(dir, 'unsafe.token')
+    writeFileSync(unsafeTokenFile, 'leaked-token\n', { mode: 0o600 })
+    chmodSync(unsafeTokenFile, 0o644)
+
+    const remoteMate = { recipient: { target_id: 'target:mate:remote-beta', kind: 'mate' as const, mate: 'remote-beta', home: '/srv/remote/beta', display_name: 'remote-beta' } }
+    const noReceiptHook = { recipient: { target_id: 'target:endpoint:no-rcpt', kind: 'endpoint' as const, endpoint_id: 'no-rcpt', url: noReceiptUrl, display_name: 'NoRcpt' } }
+    const botTarget = { recipient: { target_id: 'target:bot:ops', kind: 'bot' as const, bot_id: 'ops-bot', route: 'ops-channel', display_name: 'OpsBot' }, webhookUrl: botUrl }
+    const unsafeHook = { recipient: { target_id: 'target:endpoint:unsafe', kind: 'endpoint' as const, endpoint_id: 'unsafe', url: noReceiptUrl, display_name: 'Unsafe' }, webhookTokenFile: unsafeTokenFile }
+    const removedTarget = { recipient: { target_id: 'target:mate:removed', kind: 'mate' as const, mate: 'removed', home: '/srv/removed', display_name: 'Removed' } }
+
+    const wRemote = store.registerWatch({
+      operation_id: 'op-a1', label: 'Remote mate',
+      condition: { type: 'next_occurrence', family: 'ci', event_type: 'a.test', filters: [] },
+      lifetime: { kind: 'once' },
+      action: { kind: 'notify', target_id: remoteMate.recipient.target_id, message: 'Hello remote' },
+      caller, target: remoteMate,
+    }, now)
+    const wNoRcpt = store.registerWatch({
+      operation_id: 'op-a2', label: 'No receipt',
+      condition: { type: 'next_occurrence', family: 'ci', event_type: 'a.test', filters: [] },
+      lifetime: { kind: 'once' },
+      action: { kind: 'webhook', target_id: noReceiptHook.recipient.target_id, message: 'No receipt' },
+      caller, target: noReceiptHook,
+    }, now)
+    const wBot = store.registerWatch({
+      operation_id: 'op-a3-bot', label: 'Bot webhook',
+      condition: { type: 'next_occurrence', family: 'ci', event_type: 'a.test', filters: [] },
+      lifetime: { kind: 'once' },
+      action: { kind: 'notify', target_id: botTarget.recipient.target_id, message: 'Bot alert' },
+      caller, target: botTarget,
+    }, now)
+    const wUnsafe = store.registerWatch({
+      operation_id: 'op-a4', label: 'Unsafe token',
+      condition: { type: 'next_occurrence', family: 'ci', event_type: 'a.test', filters: [] },
+      lifetime: { kind: 'once' },
+      action: { kind: 'webhook', target_id: unsafeHook.recipient.target_id, message: 'Unsafe' },
+      caller, target: unsafeHook,
+    }, now)
+    const wRemoved = store.registerWatch({
+      operation_id: 'op-a3-removed', label: 'Removed target',
+      condition: { type: 'next_occurrence', family: 'ci', event_type: 'a.test', filters: [] },
+      lifetime: { kind: 'once' },
+      action: { kind: 'notify', target_id: removedTarget.recipient.target_id, message: 'Removed' },
+      caller, target: removedTarget,
+    }, now)
+
+    const liveTargets = new Map<string, ResolvedTargetBinding>([
+      [remoteMate.recipient.target_id, remoteMate],
+      [noReceiptHook.recipient.target_id, noReceiptHook],
+      [botTarget.recipient.target_id, botTarget],
+      [unsafeHook.recipient.target_id, unsafeHook],
+      // removedTarget intentionally omitted to simulate config removal
+    ])
+
+    let subscriberAcked = false
+    const inboxPublished: string[] = []
+    const dispatcher = new EventerDeliveryDispatcher(store, {
+      now: () => now,
+      targetResolver: id => liveTargets.get(id),
+      getInboxBroker: () => ({
+        async publish(mate, event, msgId) {
+          inboxPublished.push(`${mate}:${event.topic}:${msgId}`)
+          return { sequence: 1, streamCreated: 's1', consumerCreated: 'c1' }
+        },
+        async receipt() {
+          return subscriberAcked ? 'acknowledged' : 'pending'
+        },
+      }),
+    })
+
+    store.ingestFact({
+      kind: 'fact', event_id: 'evt-a-all', source_id: 'ci:runner', environment: 'staging',
+      family: 'ci', event_type: 'a.test', subject: { type: 'job', id: 'j1' },
+      observed_at: iso(now + 1000), occurred_at: iso(now + 1000), timing_honesty: 'source_occurred',
+      summary: 'A test', evidence_pointer: null,
+    }, now + 1000, id => liveTargets.get(id))
+
+    await dispatcher.drainDue(now + 1000)
+
+    // A1: before subscriber ack -> retrying with 'waiting for the receiver'
+    const dRemotePending = store.listDeliveriesForListener(wRemote.listener.listener_id)[0]!
+    expect(dRemotePending.status).toBe('retrying')
+    expect(dRemotePending.attempts[0]?.error).toBe('waiting for the receiver')
+    expect(inboxPublished).toHaveLength(1)
+
+    // Once subscriber acks -> accepted without re-publishing!
+    subscriberAcked = true
+    await dispatcher.drainDue(now + 5000)
+    const dRemoteDone = store.listDeliveriesForListener(wRemote.listener.listener_id)[0]!
+    expect(dRemoteDone.status).toBe('accepted')
+    expect(dRemoteDone.acceptance.via).toBe('tinstar-inbox')
+    expect(inboxPublished).toHaveLength(1)
+
+    // A2: webhook without receipt stores null receipt_id and keeps http_status 200
+    const dNoRcpt = store.listDeliveriesForListener(wNoRcpt.listener.listener_id)[0]!
+    expect(dNoRcpt.status).toBe('accepted')
+    expect(dNoRcpt.acceptance.receipt_id).toBeNull()
+    expect(dNoRcpt.attempts[0]?.receipt_id).toBeNull()
+    expect(dNoRcpt.attempts[0]?.http_status).toBe(200)
+
+    // A3: bot webhookUrl was honored, and removed target parked cleanly
+    const dBot = store.listDeliveriesForListener(wBot.listener.listener_id)[0]!
+    expect(dBot.status).toBe('accepted')
+    expect(botHits).toHaveLength(1)
+    const dRemoved = store.listDeliveriesForListener(wRemoved.listener.listener_id)[0]!
+    expect(dRemoved.status).toBe('parked')
+    expect(dRemoved.parked_reason).toContain('no longer in the configuration')
+
+    // A4: unsafe token file parks with plain reason naming NO file path
+    const dUnsafe = store.listDeliveriesForListener(wUnsafe.listener.listener_id)[0]!
+    expect(dUnsafe.status).toBe('parked')
+    expect(dUnsafe.parked_reason).toBe('Webhook credential file unavailable or has unsafe permissions')
+    expect(dUnsafe.parked_reason).not.toContain(unsafeTokenFile)
+
+    store.close()
+  })
+
+  it('uses one shared durable JetStream consumer per stream and delivers remote mate wake through real TINSTAR_INBOX subscriber on isolated nats-server', async () => {
     if (!hasNatsServer()) {
       if (process.env.TINSTAR_REQUIRE_NATS_CHANNEL_RUNTIME === '1') {
         throw new Error('TINSTAR_REQUIRE_NATS_CHANNEL_RUNTIME=1 but nats-server is not installed')
@@ -404,10 +562,21 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     const nc = await connect({ servers: `nats://127.0.0.1:${port}` })
     try {
       const manager = await jetstreamManager(nc)
-      await manager.streams.add({ name: 'TINSTAR_FACTS', subjects: ['tinstar.fact.>'], storage: 'memory' })
-      await manager.streams.add({ name: 'TINSTAR_STATES', subjects: ['tinstar.state.>'], storage: 'memory' })
+      await manager.streams.add({ name: 'TINSTAR_FACTS', subjects: ['tinstar.fact.>'], storage: 'file' })
+      await manager.streams.add({ name: 'TINSTAR_STATES', subjects: ['tinstar.state.>'], storage: 'file' })
+      await manager.streams.add({ name: 'TINSTAR_INBOX', subjects: ['inbox.mate.>'], storage: 'file', retention: 'workqueue', discard: 'new', max_age: 0 })
+      await manager.consumers.add('TINSTAR_INBOX', { durable_name: 'alpha', filter_subject: 'inbox.mate.alpha', ack_policy: 'explicit' })
+
+      const alphaHome = join(dir, 'alpha')
+      mkdirSync(join(alphaHome, 'bin'), { recursive: true })
+      writeFileSync(join(alphaHome, 'bin', 'fm-inbox.sh'), `#!/bin/sh
+set -eu
+cat > "$FM_HOME/delivered-note.txt"
+printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-remote-1","saved":true,"announced":true}\\n' "$3"
+`, { mode: 0o700 })
 
       const store = new EventerStore({ dbPath: join(dir, 'eventer.sqlite') })
+      const alphaTarget = { recipient: { target_id: 'target:mate:alpha', kind: 'mate' as const, mate: 'alpha', home: alphaHome, display_name: 'alpha' } }
       for (let i = 1; i <= 5; i++) {
         store.registerWatch({
           operation_id: `op-js-${i}`,
@@ -416,18 +585,14 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
           lifetime: { kind: 'once' },
           action: { kind: 'notify', target_id: 'target:mate:alpha', message: `Build ${i}` },
           caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
-          target: { recipient: { target_id: 'target:mate:alpha', kind: 'mate', mate: 'alpha', home: join(dir, 'alpha'), display_name: 'alpha' } },
+          target: alphaTarget,
         })
       }
+      let inboxHandle: InboxBrokerHandle | undefined
       const dispatcher = new EventerDeliveryDispatcher(store, {
-        transport: {
-          async sendMate(_t, r) {
-            return { outcome: 'accepted', http_status: null, receipt_id: `rcpt-${r.delivery.delivery_id}`, error: null, via: 'stub' }
-          },
-          async sendWebhook() {
-            return { outcome: 'accepted', http_status: 200, receipt_id: 'rcpt', error: null, via: 'stub' }
-          },
-        },
+        initialBackoffMs: 100,
+        getInboxBroker: () => inboxHandle,
+        targetResolver: id => (id === 'target:mate:alpha' ? alphaTarget : undefined),
       })
 
       const stop = startEventerRuntime({
@@ -442,8 +607,17 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
           statesDurable: 'eventer-states',
           workflowsStream: 'TINSTAR_WORKFLOW_STATES',
           workflowsDurable: 'eventer-workflows',
+          inboxStream: 'TINSTAR_INBOX',
         },
-      }, store, dispatcher, { tickIntervalMs: 100 })
+      }, store, dispatcher, { tickIntervalMs: 100, onInboxBroker: h => { inboxHandle = h } })
+
+      // Start real subscriber.js for alpha
+      const subJournal = new Journal(join(dir, 'sub-alpha.sqlite'))
+      const subAbort = new AbortController()
+      const subTask = runSubscriber(subJournal, {
+        name: 'alpha', flavor: 'mate', stream: 'TINSTAR_INBOX', server: `nats://127.0.0.1:${port}`,
+        topics: ['inbox.mate.alpha'], destination: { home: alphaHome },
+      }, undefined, undefined, subAbort.signal).catch(() => {})
 
       try {
         const js = jetstream(nc)
@@ -457,12 +631,14 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
           occurred_at: new Date().toISOString(),
         })))
 
-        const deadline = Date.now() + 5000
+        const deadline = Date.now() + 8000
         while (Date.now() < deadline) {
-          if (store.listListeners({ status: 'matched' }).length === 5) break
+          const accepted = store.getSnapshot().deliveries.filter(d => d.status === 'accepted')
+          if (accepted.length === 5) break
           await new Promise(r => setTimeout(r, 50))
         }
         expect(store.listListeners({ status: 'matched' })).toHaveLength(5)
+        expect(store.getSnapshot().deliveries.filter(d => d.status === 'accepted')).toHaveLength(5)
 
         // Exactly ONE durable consumer per upstream stream across all 5 watches
         const factConsumers = await (await manager.consumers.list('TINSTAR_FACTS')).next()
@@ -470,6 +646,9 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
         expect(factConsumers.map(c => c.name)).toEqual(['eventer-facts'])
         expect(stateConsumers.map(c => c.name)).toEqual(['eventer-states'])
       } finally {
+        subAbort.abort()
+        await subTask
+        subJournal.close()
         stop()
         store.close()
       }

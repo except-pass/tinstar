@@ -17,7 +17,7 @@ import { privateCredential } from '../reconciliation/credentials'
 import { privatePeer } from '../reconciliation/mcp'
 import { secretEquals } from '../reconciliation/sessions'
 import { startEventerRuntime, syncFromLocalJournal } from './broker'
-import { EventerDeliveryDispatcher, type DeliveryDispatcherOptions } from './delivery'
+import { EventerDeliveryDispatcher, type DeliveryDispatcherOptions, type InboxBrokerHandle } from './delivery'
 import { eventsToolSchema, subscriptionsToolSchema, type EventsToolInput, type SubscriptionsToolInput } from './schemas'
 import {
   EventerAuthorizationError,
@@ -100,6 +100,8 @@ function toRecipientTarget(target: EventerConfig['targets'][number]): ResolvedTa
         home: target.home,
         display_name: target.display_name ?? target.mate,
       },
+      local: target.local,
+      home: target.home,
     }
   }
   if (target.kind === 'endpoint') {
@@ -111,6 +113,7 @@ function toRecipientTarget(target: EventerConfig['targets'][number]): ResolvedTa
         url: target.url,
         display_name: target.display_name ?? target.endpoint_id,
       },
+      webhookUrl: target.url,
       webhookTokenFile: target.tokenFile,
     }
   }
@@ -122,6 +125,9 @@ function toRecipientTarget(target: EventerConfig['targets'][number]): ResolvedTa
       route: target.route,
       display_name: target.display_name ?? target.bot_id,
     },
+    local: target.local,
+    home: target.home,
+    webhookUrl: target.webhookUrl,
     webhookTokenFile: target.webhookTokenFile,
   }
 }
@@ -146,6 +152,7 @@ export class EventerService {
   private readonly now: () => number
   private readonly tickIntervalMs: number
   private readonly targetsById = new Map<string, ResolvedTargetBinding>()
+  private inboxBroker?: InboxBrokerHandle
   private stopRuntime?: () => void
 
   constructor(readonly config: EventerConfig, options: EventerServiceOptions = {}) {
@@ -170,6 +177,8 @@ export class EventerService {
       maxBackoffMs: config.delivery.maxBackoffMs,
       timeoutMs: config.delivery.timeoutMs,
       now: this.now,
+      getInboxBroker: () => this.inboxBroker,
+      targetResolver: id => this.targetsById.get(id),
       ...options.dispatcherOptions,
     })
   }
@@ -181,6 +190,7 @@ export class EventerService {
       now: this.now,
       tickIntervalMs: this.tickIntervalMs,
       targetResolver: id => this.targetsById.get(id),
+      onInboxBroker: handle => { this.inboxBroker = handle },
     })
   }
 
@@ -238,7 +248,7 @@ export class EventerService {
       )
     }
     if (!derived && caller.kind === 'cli') {
-      const cliTarget = this.targetsById.get('target:cli') ?? [...this.targetsById.values()].find(b => b.recipient.kind === 'mate')
+      const cliTarget = this.targetsById.get('target:cli')
       if (cliTarget && (!requestedTargetId || requestedTargetId === cliTarget.recipient.target_id)) {
         derived = cliTarget
       }
@@ -454,6 +464,18 @@ export class EventerService {
       const deliveries = this.store.listDeliveriesForListener(listener.listener_id)
       const target = this.targetsById.get(listener.action.target_id)?.recipient ?? deliveries[0]?.recipient ?? null
       return { ok: true as const, listener, target, deliveries }
+    }
+
+    if (caller.verification !== 'proven') {
+      const reason = caller.failureReason ?? 'Caller identity is not proven.'
+      return {
+        ok: false as const,
+        outcome: 'refused' as const,
+        ...(input.action === 'create' ? { status: 'failed_to_arm' as const, status_reason: reason } : {}),
+        code: 'caller_not_proven',
+        message: reason,
+        what_to_do: 'Configure mcp.callerGrants with an owner-only callerTokenFile in config.json and send X-Tinstar-Caller-Authorization.',
+      }
     }
 
     if (input.action === 'create') {

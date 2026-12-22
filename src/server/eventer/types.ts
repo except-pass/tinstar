@@ -128,6 +128,9 @@ export interface EvaluationDecision {
 
 export interface ResolvedTargetBinding {
   recipient: EventerRecipientTarget
+  local?: boolean
+  home?: string
+  webhookUrl?: string
   webhookTokenFile?: string
 }
 

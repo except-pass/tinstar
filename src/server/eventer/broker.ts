@@ -7,15 +7,43 @@ import { workflowSubjectPrefix } from '../../../event-publisher/ownerRouting.js'
 import type { EventerRecipientTarget, EventerSourceHealth } from '../../shared/eventer'
 import { log } from '../logger'
 import type { EventerConfig } from '../reconciliation/config'
-import type { EventerDeliveryDispatcher } from './delivery'
+import type { EventerDeliveryDispatcher, InboxBrokerHandle } from './delivery'
 import { normalizeIncomingEvent } from './normalize'
-import type { EventerStore } from './store'
+import type { BrokerInboxReceipt, EventerStore } from './store'
 
 export interface EventerBrokerOptions {
   seed?: string
   now?: () => number
   tickIntervalMs?: number
   targetResolver?: (targetId: string) => { recipient: EventerRecipientTarget; webhookTokenFile?: string } | undefined
+  onInboxBroker?: (handle: InboxBrokerHandle | undefined) => void
+}
+
+export function createInboxBrokerHandle(nc: NatsConnection, inboxStream: string): InboxBrokerHandle {
+  const js = jetstream(nc, { timeout: 5_000, checkAPI: false })
+  let admin: ReturnType<typeof jetstreamManager> | undefined
+  const info = async (mate: string) => {
+    const manager = await (admin ??= jetstreamManager(nc, { timeout: 5_000, checkAPI: false }))
+    return Promise.all([manager.streams.info(inboxStream), manager.consumers.info(inboxStream, mate)])
+  }
+  return {
+    async publish(mate, event, msgID): Promise<BrokerInboxReceipt> {
+      const [stream, consumer] = await info(mate)
+      if (consumer.config.filter_subject !== event.topic || consumer.config.ack_policy !== 'explicit' ||
+          consumer.config.deliver_subject || (consumer.config.max_deliver ?? -1) > 0 ||
+          stream.config.retention !== 'workqueue' || stream.config.storage !== 'file' ||
+          stream.config.discard !== 'new' || stream.config.max_age > 0) {
+        throw new Error('The destination inbox durable does not match the approved route')
+      }
+      const ack = await js.publish(event.topic, Buffer.from(JSON.stringify(event)), { msgID, expect: { streamName: inboxStream } })
+      return { sequence: ack.seq, streamCreated: stream.created, consumerCreated: consumer.created }
+    },
+    async receipt(mate, receipt): Promise<'pending' | 'acknowledged' | 'replaced'> {
+      const [stream, consumer] = await info(mate)
+      if (consumer.created !== receipt.consumerCreated || stream.created !== receipt.streamCreated) return 'replaced'
+      return consumer.ack_floor.stream_seq >= receipt.sequence ? 'acknowledged' : 'pending'
+    },
+  }
 }
 
 function connectEventerBroker(server: string, seed?: string) {
@@ -189,6 +217,9 @@ export function startEventerRuntime(
         let nc: NatsConnection | undefined
         try {
           nc = await connectEventerBroker(broker.server, options.seed)
+          if (broker.inboxStream) {
+            options.onInboxBroker?.(createInboxBrokerHandle(nc, broker.inboxStream))
+          }
           const manager = await jetstreamManager(nc, { timeout: 5_000, checkAPI: false })
           const streamFeeds: Array<{ stream: string; durable: string; filter: string }> = []
           const candidates = [
@@ -254,6 +285,7 @@ export function startEventerRuntime(
             log.warn('eventer', `Eventer broker unavailable (${error instanceof Error ? error.message : String(error)}); retry in ${backoff / 1_000}s`)
           }
         } finally {
+          options.onInboxBroker?.(undefined)
           await nc?.close()
         }
         if (!signal.aborted) await sleep(backoff, undefined, { signal }).catch(() => {})

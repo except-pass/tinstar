@@ -104,6 +104,7 @@ const eventerTargetSchema = z.discriminatedUnion('kind', [
     kind: z.literal('mate'),
     mate: z.string().regex(mateToken),
     home: absolutePath,
+    local: z.boolean().optional(),
     display_name: z.string().trim().min(1).max(256).optional(),
   }).strict(),
   z.object({
@@ -113,6 +114,7 @@ const eventerTargetSchema = z.discriminatedUnion('kind', [
     route: z.string().trim().min(1).max(256),
     display_name: z.string().trim().min(1).max(256).optional(),
     home: absolutePath.optional(),
+    local: z.boolean().optional(),
     webhookUrl: credentialFreeHttpUrl.optional(),
     webhookTokenFile: absolutePath.optional(),
   }).strict(),
@@ -142,7 +144,7 @@ const eventerSchema = z.object({
     statesDurable: z.string().regex(natsName).default('eventer-states'),
     workflowsStream: z.string().regex(natsName).default('TINSTAR_WORKFLOW_STATES'),
     workflowsDurable: z.string().regex(natsName).default('eventer-workflows'),
-    inboxStream: z.string().regex(natsName).optional(),
+    inboxStream: z.string().regex(natsName).default('TINSTAR_INBOX'),
   }).optional(),
   targets: z.array(eventerTargetSchema).default([]),
   delivery: z.object({

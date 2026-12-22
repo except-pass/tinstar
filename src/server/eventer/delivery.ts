@@ -1,8 +1,17 @@
-import { readFileSync } from 'node:fs'
 import type { EventerDelivery, EventerDeliveryAttempt, EventerRecipientTarget } from '../../shared/eventer'
 import { privateCredential } from '../reconciliation/credentials'
 import { deliverMate, DeliveryError } from '../../../event-publisher/subscriber-destinations.js'
-import type { EventerStore, StoredDeliveryRecord } from './store'
+import type { BrokerInboxReceipt, EventerStore, StoredDeliveryRecord } from './store'
+import type { ResolvedTargetBinding } from './types'
+
+export interface InboxBrokerHandle {
+  publish(
+    mate: string,
+    event: { schema: 'tinstar.inbox.v1'; event_id: string; topic: string; body: string },
+    msgId: string,
+  ): Promise<BrokerInboxReceipt>
+  receipt(mate: string, receipt: BrokerInboxReceipt): Promise<'pending' | 'acknowledged' | 'replaced'>
+}
 
 export interface DeliveryTransportResult {
   outcome: EventerDeliveryAttempt['outcome']
@@ -31,12 +40,8 @@ export interface DeliveryDispatcherOptions {
   timeoutMs?: number
   now?: () => number
   transport?: DeliveryTransport
-  inboxPublish?: (mate: string, event: {
-    schema: 'tinstar.inbox.v1'
-    event_id: string
-    topic: string
-    body: string
-  }, msgId: string) => Promise<{ receiptId: string | null; status: 'accepted' | 'retrying' | 'lost_ack' }>
+  getInboxBroker?: () => InboxBrokerHandle | undefined
+  targetResolver?: (targetId: string) => ResolvedTargetBinding | undefined
 }
 
 const nonRetryableHttpStatuses = new Set([400, 401, 403, 404, 405, 410, 422])
@@ -46,18 +51,11 @@ function readWebhookToken(tokenFile: string | null): string | null {
   try {
     return privateCredential(tokenFile, false)
   } catch {
-    try {
-      return readFileSync(tokenFile, 'utf8').trim()
-    } catch {
-      throw new Error('Webhook token file could not be read')
-    }
+    throw new Error('Webhook credential file unavailable or has unsafe permissions')
   }
 }
 
-export function createDefaultDeliveryTransport(
-  timeoutMs = 15_000,
-  inboxPublish?: DeliveryDispatcherOptions['inboxPublish'],
-): DeliveryTransport {
+export function createDefaultDeliveryTransport(timeoutMs = 15_000): DeliveryTransport {
   return {
     async sendMate(target, record) {
       const mateName = target.kind === 'mate' ? target.mate : target.home.split('/').filter(Boolean).pop() ?? 'mate'
@@ -68,45 +66,6 @@ export function createDefaultDeliveryTransport(
         topic,
         body: record.message,
       }
-      if (inboxPublish) {
-        try {
-          const res = await inboxPublish(mateName, inboxEvent, record.idempotency_key)
-          if (res.status === 'accepted') {
-            return {
-              outcome: 'accepted',
-              http_status: null,
-              receipt_id: res.receiptId ?? record.delivery.delivery_id,
-              error: null,
-              via: 'tinstar-inbox',
-            }
-          }
-          if (res.status === 'lost_ack') {
-            return {
-              outcome: 'lost_ack',
-              http_status: null,
-              receipt_id: res.receiptId,
-              error: 'Inbox broker acknowledgment lost; retrying with same delivery identity',
-              via: 'tinstar-inbox',
-            }
-          }
-          return {
-            outcome: 'failed_transient',
-            http_status: null,
-            receipt_id: res.receiptId,
-            error: 'Inbox subscriber has not confirmed receipt yet',
-            via: 'tinstar-inbox',
-          }
-        } catch (error) {
-          return {
-            outcome: 'failed_transient',
-            http_status: null,
-            receipt_id: null,
-            error: error instanceof Error ? error.message : 'Inbox broker publish failed',
-            via: 'tinstar-inbox',
-          }
-        }
-      }
-
       try {
         const receiptId = await deliverMate({ home: target.home }, inboxEvent, record.idempotency_key)
         return {
@@ -173,13 +132,14 @@ export function createDefaultDeliveryTransport(
         }
       }
 
-      const receiptHeader = response.headers.get('x-receipt-id')
+      const rawReceipt = response.headers.get('x-receipt-id')?.trim()
+      const receiptId = rawReceipt && rawReceipt.length > 0 ? rawReceipt : null
       await response.body?.cancel().catch(() => {})
       if (response.ok) {
         return {
           outcome: 'accepted',
           http_status: response.status,
-          receipt_id: receiptHeader || idempotencyKey,
+          receipt_id: receiptId,
           error: null,
           via: 'webhook',
         }
@@ -210,6 +170,8 @@ export class EventerDeliveryDispatcher {
   private readonly maxBackoffMs: number
   private readonly now: () => number
   private readonly transport: DeliveryTransport
+  private readonly getInboxBroker?: () => InboxBrokerHandle | undefined
+  private readonly targetResolver?: (targetId: string) => ResolvedTargetBinding | undefined
   private readonly inFlight = new Set<string>()
 
   constructor(private readonly store: EventerStore, options: DeliveryDispatcherOptions = {}) {
@@ -217,7 +179,102 @@ export class EventerDeliveryDispatcher {
     this.initialBackoffMs = options.initialBackoffMs ?? 1000
     this.maxBackoffMs = options.maxBackoffMs ?? 60_000
     this.now = options.now ?? Date.now
-    this.transport = options.transport ?? createDefaultDeliveryTransport(options.timeoutMs ?? 15_000, options.inboxPublish)
+    this.transport = options.transport ?? createDefaultDeliveryTransport(options.timeoutMs ?? 15_000)
+    this.getInboxBroker = options.getInboxBroker
+    this.targetResolver = options.targetResolver
+  }
+
+  private async deliverViaInboxStream(
+    mateName: string,
+    record: StoredDeliveryRecord,
+  ): Promise<{ result: DeliveryTransportResult; waitingForReceiver: boolean }> {
+    const broker = this.getInboxBroker?.()
+    if (!broker) {
+      return {
+        result: {
+          outcome: 'failed_transient',
+          http_status: null,
+          receipt_id: null,
+          error: 'waiting for the receiver (inbox broker unavailable)',
+          via: 'tinstar-inbox',
+        },
+        waitingForReceiver: false,
+      }
+    }
+    const topic = `inbox.mate.${mateName}`
+    const inboxEvent = {
+      schema: 'tinstar.inbox.v1' as const,
+      event_id: record.delivery.delivery_id,
+      topic,
+      body: record.message,
+    }
+    let receipt = record.broker_receipt
+    if (!receipt) {
+      try {
+        receipt = await broker.publish(mateName, inboxEvent, record.idempotency_key)
+        this.store.setBrokerReceipt(record.delivery.delivery_id, receipt)
+      } catch (error) {
+        return {
+          result: {
+            outcome: 'failed_transient',
+            http_status: null,
+            receipt_id: null,
+            error: error instanceof Error ? error.message : 'Inbox broker publish failed',
+            via: 'tinstar-inbox',
+          },
+          waitingForReceiver: false,
+        }
+      }
+    }
+    try {
+      const state = await broker.receipt(mateName, receipt)
+      if (state === 'acknowledged') {
+        return {
+          result: {
+            outcome: 'accepted',
+            http_status: null,
+            receipt_id: `inbox:${receipt.sequence}`,
+            error: null,
+            via: 'tinstar-inbox',
+          },
+          waitingForReceiver: false,
+        }
+      }
+      if (state === 'replaced') {
+        this.store.setBrokerReceipt(record.delivery.delivery_id, null)
+        return {
+          result: {
+            outcome: 'lost_ack',
+            http_status: null,
+            receipt_id: null,
+            error: 'Inbox stream or consumer replaced before receiver acknowledgment',
+            via: 'tinstar-inbox',
+          },
+          waitingForReceiver: false,
+        }
+      }
+      return {
+        result: {
+          outcome: 'failed_transient',
+          http_status: null,
+          receipt_id: null,
+          error: 'waiting for the receiver',
+          via: 'tinstar-inbox',
+        },
+        waitingForReceiver: true,
+      }
+    } catch (error) {
+      return {
+        result: {
+          outcome: 'failed_transient',
+          http_status: null,
+          receipt_id: null,
+          error: error instanceof Error ? error.message : 'waiting for the receiver',
+          via: 'tinstar-inbox',
+        },
+        waitingForReceiver: true,
+      }
+    }
   }
 
   async deliverOne(deliveryId: string): Promise<EventerDelivery | null> {
@@ -230,38 +287,93 @@ export class EventerDeliveryDispatcher {
     this.inFlight.add(deliveryId)
     try {
       const { recipient } = record.delivery
+      const resolvedBinding = this.targetResolver ? this.targetResolver(recipient.target_id) : undefined
       let result: DeliveryTransportResult
-      try {
-        if (recipient.kind === 'mate' || recipient.kind === 'worker') {
-          result = await this.transport.sendMate(recipient, record)
-        } else if (recipient.kind === 'endpoint') {
-          const token = readWebhookToken(record.webhook_token_file)
-          result = await this.transport.sendWebhook(recipient.url, token, record)
-        } else {
-          // bot target: route via webhook if configured or mate inbox
-          if (record.webhook_token_file || recipient.route.startsWith('https://') || recipient.route.startsWith('http://')) {
-            const token = readWebhookToken(record.webhook_token_file)
-            result = await this.transport.sendWebhook(recipient.route, token, record)
-          } else {
-            const mate = recipient.route.startsWith('inbox.mate.')
-              ? recipient.route.slice('inbox.mate.'.length)
-              : recipient.bot_id
-            result = await this.transport.sendMate({
-              target_id: recipient.target_id,
-              kind: 'mate',
-              mate,
-              home: `/tmp/${mate}`,
-              display_name: recipient.display_name,
-            }, record)
-          }
-        }
-      } catch (error) {
+      let waitingForReceiver = false
+
+      if (this.targetResolver && !resolvedBinding) {
         result = {
           outcome: 'failed_terminal',
           http_status: null,
           receipt_id: null,
-          error: error instanceof Error ? error.message : 'Delivery transport failed',
-          via: recipient.kind === 'endpoint' ? 'webhook' : 'fm-inbox',
+          error: `Target ${recipient.target_id} is no longer in the configuration`,
+          via: recipient.kind === 'endpoint' ? 'webhook' : 'tinstar-inbox',
+        }
+      } else {
+        try {
+          if (recipient.kind === 'mate' || recipient.kind === 'worker') {
+            const mateName = recipient.kind === 'mate'
+              ? recipient.mate
+              : recipient.home.split('/').filter(Boolean).pop() ?? ''
+            if (resolvedBinding?.local === true) {
+              result = await this.transport.sendMate(recipient, record)
+            } else {
+              if (!mateName) {
+                result = {
+                  outcome: 'failed_terminal',
+                  http_status: null,
+                  receipt_id: null,
+                  error: 'Target has no mate inbox route',
+                  via: 'tinstar-inbox',
+                }
+              } else {
+                const inboxRes = await this.deliverViaInboxStream(mateName, record)
+                result = inboxRes.result
+                waitingForReceiver = inboxRes.waitingForReceiver
+              }
+            }
+          } else if (recipient.kind === 'endpoint') {
+            const token = readWebhookToken(resolvedBinding?.webhookTokenFile ?? record.webhook_token_file)
+            result = await this.transport.sendWebhook(recipient.url, token, record)
+          } else {
+            // bot target: use configured webhookUrl, local home, or inbox.mate.<mate>
+            const webhookUrl = resolvedBinding?.webhookUrl
+              ?? (recipient.route.startsWith('https://') || recipient.route.startsWith('http://') ? recipient.route : undefined)
+            const tokenFile = resolvedBinding?.webhookTokenFile ?? record.webhook_token_file
+            if (webhookUrl) {
+              const token = readWebhookToken(tokenFile)
+              result = await this.transport.sendWebhook(webhookUrl, token, record)
+            } else if (resolvedBinding?.local === true && resolvedBinding.home) {
+              result = await this.transport.sendMate({
+                target_id: recipient.target_id,
+                kind: 'mate',
+                mate: recipient.bot_id,
+                home: resolvedBinding.home,
+                display_name: recipient.display_name,
+              }, record)
+            } else if (recipient.route.startsWith('inbox.mate.')) {
+              const mateName = recipient.route.slice('inbox.mate.'.length)
+              if (!mateName) {
+                result = {
+                  outcome: 'failed_terminal',
+                  http_status: null,
+                  receipt_id: null,
+                  error: 'Bot target has an empty inbox route',
+                  via: 'tinstar-inbox',
+                }
+              } else {
+                const inboxRes = await this.deliverViaInboxStream(mateName, record)
+                result = inboxRes.result
+                waitingForReceiver = inboxRes.waitingForReceiver
+              }
+            } else {
+              result = {
+                outcome: 'failed_terminal',
+                http_status: null,
+                receipt_id: null,
+                error: 'Bot target has no configured delivery route',
+                via: 'tinstar-inbox',
+              }
+            }
+          }
+        } catch (error) {
+          result = {
+            outcome: 'failed_terminal',
+            http_status: null,
+            receipt_id: null,
+            error: error instanceof Error ? error.message : 'Delivery transport failed',
+            via: recipient.kind === 'endpoint' ? 'webhook' : 'tinstar-inbox',
+          }
         }
       }
 
@@ -275,7 +387,7 @@ export class EventerDeliveryDispatcher {
           next_attempt_at_ms: null,
         }, nowMs)
       }
-      if (result.outcome === 'failed_terminal' || result.outcome === 'rejected' || attemptCount >= this.maxAttempts) {
+      if (result.outcome === 'failed_terminal' || result.outcome === 'rejected' || (!waitingForReceiver && attemptCount >= this.maxAttempts)) {
         const parkedReason = result.error ?? `Delivery parked after ${attemptCount} attempt(s)`
         return this.store.recordDeliveryAttempt(deliveryId, {
           ...result,
