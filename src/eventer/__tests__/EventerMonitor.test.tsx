@@ -737,4 +737,90 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     expect(logRows[1]).toHaveAttribute('title', expect.stringContaining(longSummary))
     expect(screen.getByRole('region', { name: 'Selected item details' }).textContent).toContain(longSummary)
   })
+
+  it('shows the Old mark for cards from an old board reading, omits it for fresh cards, and renders Not wired', async () => {
+    const freshCard: EventerCardWait = {
+      ...bundle.snapshot.cards[0]!,
+      card_id: 'jira:demo.atlassian.invalid:10001:90501',
+      card_key: 'DEMO-501',
+      title: 'Fresh unwired card',
+      wiring_status: 'unwired',
+      listener_ids: [],
+      freshness: 'fresh',
+    }
+    const oldCard: EventerCardWait = {
+      ...bundle.snapshot.cards[1]!,
+      card_id: 'jira:demo.atlassian.invalid:10001:90502',
+      card_key: 'DEMO-502',
+      title: 'Old unwired card',
+      wiring_status: 'unwired',
+      listener_ids: [],
+      freshness: 'stale',
+    }
+
+    const { container } = render(
+      <StaticEventerMonitor
+        snapshot={{
+          ...bundle.snapshot,
+          coverage: {
+            ...bundle.snapshot.coverage,
+            status: 'partial',
+            sources: [
+              ...bundle.snapshot.coverage.sources,
+              {
+                source_id: 'board:jira',
+                provider: 'jira',
+                family: 'jira',
+                health: 'stale',
+                reason: 'Board data is stale',
+                last_observed_at: '2026-10-15T14:00:00Z',
+                last_success_at: '2026-10-15T14:00:00Z',
+                fresh_until: '2026-10-15T14:02:00Z',
+                journal_accounting: null,
+              },
+            ],
+          },
+          cards: [freshCard, oldCard],
+        }}
+      />,
+    )
+
+    const freshBtn = container.querySelector('[data-node-key="card:jira:demo.atlassian.invalid:10001:90501"]') as HTMLElement
+    const oldBtn = container.querySelector('[data-node-key="card:jira:demo.atlassian.invalid:10001:90502"]') as HTMLElement
+    expect(within(freshBtn).getByText('Not wired')).toBeInTheDocument()
+    expect(within(freshBtn).queryByText('Old')).not.toBeInTheDocument()
+    expect(within(oldBtn).getByText('Not wired')).toBeInTheDocument()
+    expect(within(oldBtn).getByText('Old')).toBeInTheDocument()
+    expect(screen.getByText(/Board or source coverage degraded/i)).toBeInTheDocument()
+  })
+
+  it('updates an unwired card from waiting to stopped via live delta without reload', async () => {
+    const unwiredCard: EventerCardWait = {
+      ...bundle.snapshot.cards[0]!,
+      card_id: 'jira:demo.atlassian.invalid:10001:90601',
+      card_key: 'DEMO-601',
+      title: 'Live delta card',
+      wiring_status: 'unwired',
+      listener_ids: [],
+      freshness: 'fresh',
+    }
+    const stopDelta: EventerDelta = {
+      ...bundle.deltas[0]!,
+      previous_cursor: bundle.snapshot.snapshot_watermark.cursor,
+      cursor: 'ev:seq:7',
+      sequence: 7,
+      changes: [{ kind: 'card_wait_changed', card: { ...unwiredCard, status: 'Done' } }],
+    }
+
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(jsonResponse({ ...bundle.snapshot, cards: [unwiredCard] }))
+      .mockResolvedValueOnce(sseResponse([`event: delta\nid: ev:seq:7\ndata: ${JSON.stringify(stopDelta)}\n\n`], true))
+
+    const { container } = render(<EventerMonitor />)
+    await flushMicrotasks()
+
+    const btn = container.querySelector('[data-node-key="card:jira:demo.atlassian.invalid:10001:90601"]') as HTMLElement
+    expect(btn).toHaveClass('is-ended')
+    expect(within(btn).getByText('Not wired')).toBeInTheDocument()
+  })
 })

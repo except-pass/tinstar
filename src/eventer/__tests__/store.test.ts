@@ -10,6 +10,7 @@ import {
   applyDelta,
   applyHistoryResume,
   applySnapshot,
+  cardFreshness,
   cardNodeKey,
   checkStaleness,
   createInitialMonitorState,
@@ -26,6 +27,7 @@ import {
   formatMonitorTime,
   formatSelectionOutcomeLabel,
   formatTimeZoneLabel,
+  isCardOld,
   listenerNodeKey,
   MAX_ACTIVE_ANIMATIONS,
   MAX_ENDED_ITEMS,
@@ -687,5 +689,30 @@ describe('EventerMonitor pure store', () => {
     expect(formatCoverageGapsSummary([gap1, gap2], refNow)).toBe('5 events missing since Oct 14 09:30:00')
     expect(formatCoverageGapsSummary([gapUnknown], refNow)).toBe('Some events may be missing since Oct 14 09:30:00')
     expect(formatCoverageGapsSummary([gap1, gapUnknown], refNow)).toBe('At least 1 event missing since Oct 14 09:30:00')
+  })
+
+  it('treats missing card freshness as unknown (never fresh) and updates unwired cards across deltas', () => {
+    const baseCard = bundle.snapshot.cards[0]!
+    expect(cardFreshness({ freshness: undefined })).toBe('unknown')
+    expect(isCardOld({ freshness: undefined })).toBe(false)
+    expect(isCardOld({ freshness: 'fresh' })).toBe(false)
+    expect(isCardOld({ freshness: 'stale' })).toBe(true)
+
+    const unwiredCard = {
+      ...baseCard,
+      card_id: 'jira:demo.atlassian.invalid:10001:90999',
+      card_key: 'DEMO-999',
+      wiring_status: 'unwired' as const,
+      listener_ids: [],
+      freshness: 'fresh' as const,
+    }
+    let state = applySnapshot(createInitialMonitorState(), { ...bundle.snapshot, cards: [unwiredCard] }, T0).state
+    expect(state.cards[0]?.ended).toBe(false)
+
+    state = advance(state, [{ kind: 'card_wait_changed', card: { ...unwiredCard, freshness: 'stale' } }], T0 + 10_000)
+    expect(isCardOld(state.cards[0]!.card)).toBe(true)
+
+    state = advance(state, [{ kind: 'card_wait_changed', card: { ...unwiredCard, status: 'Done', freshness: 'fresh' } }], T0 + 20_000)
+    expect(state.cards[0]?.ended).toBe(true)
   })
 })

@@ -7,6 +7,7 @@ import {
   type EventerCoverageSummary,
   type EventerDelivery,
   type EventerFamily,
+  type EventerFreshness,
   type EventerHistoryEntry,
   type EventerListener,
   type EventerRecipientTarget,
@@ -189,6 +190,15 @@ export function isListenerEnded(status: EventerListener['status']): boolean {
 
 export function isCardEnded(status: string): boolean {
   return status !== 'Waiting For'
+}
+
+export function cardFreshness(card: Pick<EventerCardWait, 'freshness'>): EventerFreshness {
+  return card.freshness ?? 'unknown'
+}
+
+export function isCardOld(card: Pick<EventerCardWait, 'freshness'>): boolean {
+  const freshness = cardFreshness(card)
+  return freshness === 'stale' || freshness === 'expired' || freshness === 'missing'
 }
 
 function listenerRevisionKey(listenerId: string, revision: number): string {
@@ -978,9 +988,11 @@ export function formatSelectionOutcomeLabel(subject: SelectionTargetSummary): st
     }
     case 'card': {
       const base = WAITING_ON_LABELS[subject.card.waiting_on.kind]
-      if (subject.partialOnly) return `${base} · partial gate`
-      const wiring = WIRING_STATUS_LABELS[subject.card.wiring_status]
-      return wiring ? `${base} · ${wiring}` : base
+      const wiring = subject.partialOnly ? 'partial gate' : WIRING_STATUS_LABELS[subject.card.wiring_status]
+      const parts = [base]
+      if (wiring) parts.push(wiring)
+      if (isCardOld(subject.card)) parts.push('old')
+      return parts.join(' · ')
     }
     case 'target':
       return TARGET_KIND_LABELS[subject.target.kind]
