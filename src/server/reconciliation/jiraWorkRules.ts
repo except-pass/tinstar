@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { checkInTime } from '../../shared/checkIn'
+import { eventerConditionSchema, eventerFamilySchema, eventerLifetimeSchema } from '../../shared/eventer'
 import { jiraWorkIdSchema } from '../../shared/workIdentity'
 import { jiraCreationProvider } from '../../shared/workflow'
 export { jiraWorkIdentity, jiraWorkIdSchema } from '../../shared/workIdentity'
@@ -101,6 +102,67 @@ export const jiraWaitSchema = z.object({ blocker: externalBlocker, next_check_in
 export const jiraWaitDateOnlySchema = z.object({ blocker: externalBlocker, next_check_in: jiraCheckInDateSchema }).strict()
 export type JiraWait = z.infer<typeof jiraWaitSchema>
 
+export const jiraWaitListenerSchema = z.object({
+  condition: eventerConditionSchema,
+  lifetime: eventerLifetimeSchema.optional(),
+  action: z.enum(['wake_me', 'resolve_wait']).optional(),
+  label: singleLine.max(256).optional(),
+  family: eventerFamilySchema.optional(),
+  message: multiline.refine(value => value.length <= 4000, 'Keep message at most 4000 characters').optional(),
+}).strict()
+export type JiraWaitListener = z.infer<typeof jiraWaitListenerSchema>
+
+export const jiraWaitManualExceptionSchema = z.object({
+  condition: multiline.refine(value => value.length <= 1000, 'Keep condition at most 1000 characters'),
+  reason: multiline.refine(value => value.length <= 1000, 'Keep reason at most 1000 characters'),
+  owner: singleLine.max(256),
+}).strict()
+export type JiraWaitManualException = z.infer<typeof jiraWaitManualExceptionSchema>
+
+function hasForbiddenBrokerSubject(topic: string): boolean {
+  return topic.includes('*') || topic.includes('>') || topic.startsWith('$JS.') || topic.startsWith('_INBOX.')
+}
+
+export function validateCardWaitBlockInput(input: {
+  blocker: JiraExternalBlocker
+  next_check_in: string
+  listener?: JiraWaitListener
+  manual_exception?: JiraWaitManualException
+}, nowMs = Date.now()): void {
+  if (input.listener && input.manual_exception) {
+    throw new JiraWorkInputError('Supply either listener or manual_exception on Block, not both.')
+  }
+  if (input.manual_exception && input.blocker.type !== 'Event') {
+    throw new JiraWorkInputError('manual_exception is only valid for Event waits.')
+  }
+  if (/^tinstar-wait-v1\b/i.test(input.blocker.unblocks_when.trimStart()) ||
+      /^tinstar-wait-v1\b/i.test(input.blocker.target.trimStart())) {
+    throw new JiraWorkInputError('Do not supply hand-written tinstar-wait-v1 markers; supply a typed listener.condition instead.')
+  }
+  if (input.blocker.type === 'Event' && !input.listener && !input.manual_exception) {
+    throw new JiraWorkInputError('A new Event wait requires either listener registration fields or an explicit manual_exception naming the unobservable condition, reason, owner, and future check-in.')
+  }
+  if (input.blocker.type === 'Event' || input.listener || input.manual_exception) {
+    const checkInMs = checkInTime(input.next_check_in)
+    if (!Number.isFinite(checkInMs) || checkInMs <= nowMs) {
+      throw new JiraWorkInputError('A new Event or registered wait requires next_check_in to be in the future.')
+    }
+  }
+  if (input.listener) {
+    const { condition } = input.listener
+    if (condition.type === 'current_state' && hasForbiddenBrokerSubject(condition.topic)) {
+      throw new JiraWorkInputError('Do not supply event-server wildcard or internal control subjects in listener.condition.topic.')
+    }
+    if (condition.type === 'all_of' || condition.type === 'any_of') {
+      for (const part of condition.parts) {
+        if (part.kind === 'current_truth' && hasForbiddenBrokerSubject(part.topic)) {
+          throw new JiraWorkInputError('Do not supply event-server wildcard or internal control subjects in listener.condition.parts.')
+        }
+      }
+    }
+  }
+}
+
 export const jiraCreateSchema = z.object({
   provider: jiraCreationProvider.default('jira'), operation_id: operation, name: singleLine.max(255), owner: singleLine.optional(),
   description: multiline.optional(), issue_type: issueType.optional(),
@@ -131,12 +193,16 @@ const transitionTail = [
     'Revision arguments are only accepted for Deployed or an interrupt exit into Verify in Prod',
   ),
 ] as const
+const blockWaitFields = {
+  listener: jiraWaitListenerSchema.optional(),
+  manual_exception: jiraWaitManualExceptionSchema.optional(),
+}
 export const jiraTransitionSchema = z.union([
-  transitionArguments.extend({ verb: z.literal('Block'), ...jiraWaitSchema.shape }).strict(),
+  transitionArguments.extend({ verb: z.literal('Block'), ...jiraWaitSchema.shape, ...blockWaitFields }).strict(),
   ...transitionTail,
 ])
 export const jiraTransitionDateOnlySchema = z.union([
-  transitionArguments.extend({ verb: z.literal('Block'), ...jiraWaitDateOnlySchema.shape }).strict(),
+  transitionArguments.extend({ verb: z.literal('Block'), ...jiraWaitDateOnlySchema.shape, ...blockWaitFields }).strict(),
   ...transitionTail,
 ])
 export const jiraLinkSchema = z.object({
@@ -459,7 +525,7 @@ export function jiraTransitionDestination(input: JiraTransition) {
 }
 
 type State = { status: string; owner: string | null; instructionText: string; decisions: string; blocker: boolean }
-export function checkJiraTransition(current: State, input: JiraTransition) {
+export function checkJiraTransition(current: State, input: JiraTransition, options: { skipBlockWaitPolicy?: boolean } = {}) {
   const [from, destinations] = jiraTransitions[input.verb]
   const to = jiraTransitionDestination(input)
   if (!to || !from.includes(current.status as JiraStatus)) {
@@ -490,6 +556,9 @@ export function checkJiraTransition(current: State, input: JiraTransition) {
   if (input.verb === 'Answer Decision') {
     const items = readJiraDecisions(current.decisions)
     if (!items.length || items.some(item => item.answer === undefined)) throw new JiraWorkInputError('All Decision questions must be answered before leaving Decision with Answer Decision')
+  }
+  if (input.verb === 'Block' && !options.skipBlockWaitPolicy) {
+    validateCardWaitBlockInput(input)
   }
   if (input.verb === 'Resolve Wait' && current.blocker) throw new JiraWorkInputError('Clear the primary blocker after it resolves')
   return to
