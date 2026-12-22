@@ -20,6 +20,7 @@ interface FormatBlockViewProps {
   videoRef?: React.RefObject<HTMLVideoElement | null>
   muted?: boolean
   onToggleMuted?: () => void
+  onActiveStepMediaChange?: (posterUrl: string | null) => void
 }
 
 const DemonstrationView: React.FC<{
@@ -96,15 +97,19 @@ const DemonstrationView: React.FC<{
       </div>
 
       {(block.has_original_audio || block.jump_to_original_s !== null) && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-slate-800 bg-surface-panel/95 px-2 py-1">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-slate-800 bg-surface-panel/95 px-2 py-1.5">
           {block.has_original_audio && onToggleMuted ? (
             <button
               type="button"
               onClick={onToggleMuted}
-              className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-2.5 text-[11px] font-semibold text-[#61e3db]"
+              className={`min-h-[44px] flex-1 rounded-lg px-3 text-xs font-bold ${
+                muted
+                  ? 'bg-[#61e3db] text-black shadow-sm active:bg-[#8cf0ea]'
+                  : 'border border-[#61e3db] bg-[#143437] text-[#61e3db]'
+              }`}
               data-testid="toggle-original-audio-btn"
             >
-              {muted ? 'Unmute original audio' : 'Original audio ON'}
+              {muted ? 'Turn on sound' : 'Sound on (tap to mute)'}
             </button>
           ) : (
             <span className="text-[11px] text-ink-mid">Original recording</span>
@@ -113,10 +118,10 @@ const DemonstrationView: React.FC<{
             <button
               type="button"
               onClick={() => onSeek(block.jump_to_original_s ?? 0)}
-              className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-2.5 text-[11px] font-semibold text-ink-high"
+              className="min-h-[44px] shrink-0 rounded-lg border border-slate-700 bg-surface-raised px-2.5 text-[11px] font-semibold text-ink-high"
               data-testid="jump-to-original-btn"
             >
-              Jump to original ({Math.floor(block.jump_to_original_s)}s)
+              Jump to {Math.floor(block.jump_to_original_s)}s
             </button>
           )}
         </div>
@@ -406,45 +411,110 @@ const MeasurementView: React.FC<{ block: MeasurementBlock }> = ({ block }) => (
 const SequenceView: React.FC<{
   block: SequenceBlock
   onSeek: (timeS: number) => void
-}> = ({ block, onSeek }) => (
-  <div
-    className="flex h-full w-full flex-col overflow-y-auto bg-surface-base p-2 space-y-1.5"
-    data-testid="format-sequence"
-  >
-    {block.steps.map((step) => (
-      <button
-        key={step.step_id}
-        type="button"
-        onClick={() => {
-          if (step.timestamp_s !== null) onSeek(step.timestamp_s)
-        }}
-        className={`w-full rounded-lg border px-2.5 py-2 text-left transition-colors ${
-          step.decisive
-            ? 'border-[#61e3db] bg-[#10272c] ring-1 ring-[#61e3db]/50'
-            : 'border-slate-800 bg-surface-panel'
-        }`}
-        data-testid={step.decisive ? `sequence-decisive-${step.step_id}` : `sequence-step-${step.step_id}`}
+  onActiveStepMediaChange?: (posterUrl: string | null) => void
+}> = ({ block, onSeek, onActiveStepMediaChange }) => {
+  const hasMediaSteps = block.steps.some((s) => Boolean(s.media_url))
+  const [activeStepId, setActiveStepId] = useState<string>(block.steps[0]?.step_id ?? '')
+
+  useEffect(() => {
+    setActiveStepId(block.steps[0]?.step_id ?? '')
+  }, [block.block_id])
+
+  const activeStep = block.steps.find((s) => s.step_id === activeStepId) ?? block.steps[0]
+
+  useEffect(() => {
+    if (onActiveStepMediaChange) {
+      onActiveStepMediaChange(activeStep?.poster_url ?? activeStep?.media_url ?? null)
+    }
+  }, [activeStep?.step_id, activeStep?.poster_url, activeStep?.media_url, onActiveStepMediaChange])
+
+  if (hasMediaSteps && activeStep) {
+    return (
+      <div
+        className="flex h-full w-full flex-col bg-surface-base"
+        data-testid="format-sequence-pictures"
       >
-        <div className="flex items-center justify-between gap-2">
-          <span className="tinsnips-mono text-[11px] font-bold text-[#61e3db]">
-            {step.timestamp_label} · {step.actor}
-          </span>
-          {step.decisive && (
-            <span className="rounded bg-[#61e3db] px-1.5 py-0.5 text-[10px] font-bold uppercase text-black">
-              Decisive
-            </span>
+        <div className="tinsnips-no-scrollbar flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-800 bg-surface-panel px-2 py-1">
+          {block.steps.map((step, idx) => {
+            const isSel = step.step_id === activeStep.step_id
+            return (
+              <button
+                key={step.step_id}
+                type="button"
+                onClick={() => setActiveStepId(step.step_id)}
+                className={`min-h-[44px] shrink-0 rounded-lg border px-2.5 text-[11px] font-semibold ${
+                  isSel
+                    ? 'border-[#61e3db] bg-[#143437] text-[#61e3db]'
+                    : 'border-slate-700 bg-surface-raised text-ink-mid'
+                }`}
+                data-testid={`sequence-picture-step-${idx + 1}`}
+              >
+                {step.timestamp_label}
+              </button>
+            )
+          })}
+        </div>
+        <div className="relative flex-1 min-h-0 overflow-hidden bg-black p-1">
+          {activeStep.media_url ? (
+            <img
+              src={activeStep.media_url}
+              alt={activeStep.media_caption ?? activeStep.action}
+              className="h-full w-full object-contain"
+            />
+          ) : (
+            <div className="flex h-full items-center justify-center p-3 text-xs text-ink-mid">
+              {activeStep.observation}
+            </div>
           )}
         </div>
-        <div className="mt-0.5 text-xs font-semibold text-ink-high">{step.action}</div>
-        <div className="text-[11px] text-ink-mid">{step.observation}</div>
-      </button>
-    ))}
-  </div>
-)
+        <div className="shrink-0 border-t border-slate-800 bg-surface-panel px-2.5 py-1.5 text-[11px]">
+          <div className="font-semibold text-ink-high">{activeStep.action}</div>
+          <div className="text-ink-mid">{activeStep.observation}</div>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div
+      className="flex w-full flex-col bg-surface-base p-2 space-y-1.5"
+      data-testid="format-sequence"
+    >
+      {block.steps.map((step) => (
+        <button
+          key={step.step_id}
+          type="button"
+          onClick={() => {
+            if (step.timestamp_s !== null) onSeek(step.timestamp_s)
+          }}
+          className={`w-full rounded-lg border px-2.5 py-2 text-left transition-colors ${
+            step.decisive
+              ? 'border-[#61e3db] bg-[#10272c] ring-1 ring-[#61e3db]/50'
+              : 'border-slate-800 bg-surface-panel'
+          }`}
+          data-testid={step.decisive ? `sequence-decisive-${step.step_id}` : `sequence-step-${step.step_id}`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="tinsnips-mono text-[11px] font-bold text-[#61e3db]">
+              {step.timestamp_label} · {step.actor}
+            </span>
+            {step.decisive && (
+              <span className="rounded bg-[#61e3db] px-1.5 py-0.5 text-[10px] font-bold uppercase text-black">
+                Decisive
+              </span>
+            )}
+          </div>
+          <div className="mt-0.5 text-xs font-semibold text-ink-high">{step.action}</div>
+          <div className="text-[11px] text-ink-mid">{step.observation}</div>
+        </button>
+      ))}
+    </div>
+  )
+}
 
 const EvidenceSummaryView: React.FC<{ block: EvidenceSummaryBlock }> = ({ block }) => (
   <div
-    className="flex h-full w-full flex-col overflow-y-auto bg-surface-base p-2.5 space-y-2 text-xs"
+    className="flex w-full flex-col bg-surface-base p-2.5 space-y-2 text-xs"
     data-testid="format-evidence-summary"
   >
     {block.fallback_reason !== 'primary' && (
@@ -504,6 +574,7 @@ export const FormatBlockView: React.FC<FormatBlockViewProps> = ({
   videoRef,
   muted = true,
   onToggleMuted,
+  onActiveStepMediaChange,
 }) => {
   switch (block.format) {
     case 'demonstration':
@@ -533,7 +604,13 @@ export const FormatBlockView: React.FC<FormatBlockViewProps> = ({
     case 'measurement':
       return <MeasurementView block={block} />
     case 'sequence':
-      return <SequenceView block={block} onSeek={onSeek} />
+      return (
+        <SequenceView
+          block={block}
+          onSeek={onSeek}
+          onActiveStepMediaChange={onActiveStepMediaChange}
+        />
+      )
     case 'evidence_summary':
       return <EvidenceSummaryView block={block} />
   }

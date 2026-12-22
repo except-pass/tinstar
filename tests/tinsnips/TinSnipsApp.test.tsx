@@ -253,7 +253,7 @@ describe('TinSnips prototype flow', () => {
     fireEvent.click(screen.getByTestId('open-card-DEMO-11'))
     expect(screen.getByTestId('detail-check-AC-02')).toHaveTextContent('INACCESSIBLE')
     expect(screen.getByTestId('detail-check-AC-02')).not.toHaveTextContent('Verified pass')
-    expect(screen.getByTestId('detail-check-AC-03')).toHaveTextContent('Untested')
+    expect(screen.getByTestId('detail-check-AC-03')).toHaveTextContent('Not tested')
     expect(screen.queryByText('Original media')).not.toBeInTheDocument()
     fireEvent.click(screen.getByTestId('detail-close-btn'))
 

@@ -72,6 +72,7 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
   const [videoFailed, setVideoFailed] = useState(false)
   const [muted, setMuted] = useState(true)
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null)
+  const [sequenceZoomUrl, setSequenceZoomUrl] = useState<string | null>(null)
 
   const blocks = chapterPresentation?.blocks ?? []
   const activeBlock = useMemo(
@@ -81,8 +82,46 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
 
   useEffect(() => {
     setSelectedBlockId(null)
+    setSequenceZoomUrl(null)
     setMuted(true)
   }, [cardKey, chapterPresentation?.chapter_id])
+
+  const hasPlayableVideo = useMemo(() => {
+    if (!activeBlock) return true
+    if (activeBlock.format === 'demonstration') return true
+    if (activeBlock.format === 'before_after') {
+      return activeBlock.before.media_kind === 'video' || activeBlock.after.media_kind === 'video'
+    }
+    return false
+  }, [activeBlock])
+
+  const hasMediaSteps =
+    activeBlock?.format === 'sequence' && activeBlock.steps.some((s) => Boolean(s.media_url))
+
+  const isGrowingCardFormat =
+    activeBlock?.format === 'evidence_summary' ||
+    activeBlock?.format === 'measurement' ||
+    activeBlock?.format === 'reference_actual' ||
+    (activeBlock?.format === 'sequence' && !hasMediaSteps)
+
+  const zoomImageUrl = useMemo(() => {
+    if (activeBlock?.format === 'before_after') {
+      return activeBlock.after.poster_url ?? activeBlock.after.media_url
+    }
+    if (activeBlock?.format === 'reference_actual') {
+      return activeBlock.actual.poster_url ?? activeBlock.actual.media_url
+    }
+    if (activeBlock?.format === 'sequence' && sequenceZoomUrl) {
+      return sequenceZoomUrl
+    }
+    return snip.poster_url
+  }, [activeBlock, sequenceZoomUrl, snip.poster_url])
+
+  const hasZoomTarget =
+    activeBlock?.format !== 'evidence_summary' &&
+    activeBlock?.format !== 'measurement' &&
+    !(activeBlock?.format === 'sequence' && !hasMediaSteps) &&
+    Boolean(zoomImageUrl)
 
   const cardChapter = useMemo(
     () =>
@@ -204,31 +243,33 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
 
   return (
     <div className="flex flex-col gap-1.5" data-testid="clip-player">
-      {/* Off-Picture Media Header Bar (timer + paused + CC toggle never cover the clip) */}
-      <div className="flex items-center justify-between gap-2 px-0.5">
-        <div className="flex items-center gap-1.5">
-          <span className="tinsnips-mono rounded bg-surface-raised px-2 py-0.5 text-[11px] font-medium text-ink-high border border-slate-800">
-            {formatTime(currentTime)} / {formatTime(snip.duration_s)}
-          </span>
-          {paused && (
-            <span
-              className="rounded bg-amber-500/90 px-2 py-0.5 text-[10px] font-bold uppercase text-black"
-              data-testid="clip-paused-badge"
-            >
-              Paused
+      {/* Off-Picture Media Header Bar — only show timer & captions toggle when clip plays */}
+      {hasPlayableVideo && (
+        <div className="flex items-center justify-between gap-2 px-0.5">
+          <div className="flex items-center gap-1.5">
+            <span className="tinsnips-mono rounded bg-surface-raised px-2 py-0.5 text-[11px] font-medium text-ink-high border border-slate-800">
+              {formatTime(currentTime)} / {formatTime(snip.duration_s)}
             </span>
-          )}
+            {paused && (
+              <span
+                className="rounded bg-amber-500/90 px-2 py-0.5 text-[10px] font-bold uppercase text-black"
+                data-testid="clip-paused-badge"
+              >
+                Paused
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setCaptionsOn((v) => !v)}
+            aria-pressed={captionsOn}
+            className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-3 text-xs font-semibold text-ink-high active:bg-surface-hover"
+            data-testid="toggle-captions-btn"
+          >
+            {captionsOn ? 'CC On' : 'CC Off'}
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => setCaptionsOn((v) => !v)}
-          aria-pressed={captionsOn}
-          className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-3 text-xs font-semibold text-ink-high active:bg-surface-hover"
-          data-testid="toggle-captions-btn"
-        >
-          {captionsOn ? 'CC On' : 'CC Off'}
-        </button>
-      </div>
+      )}
 
       {/* Format Switcher Pills when a chapter holds multiple presentation formats */}
       {blocks.length > 1 && (
@@ -254,15 +295,21 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
                 }`}
                 data-testid={`format-tab-${blk.format}`}
               >
-                {FORMAT_LABELS[blk.format]}
+                {blk.tab_label ?? FORMAT_LABELS[blk.format]}
               </button>
             )
           })}
         </div>
       )}
 
-      {/* Main Media Frame — renders active format block or falls back to base clip */}
-      <div className="relative mx-auto w-full overflow-hidden rounded-xl border border-slate-700/70 bg-surface-base h-[clamp(144px,31dvh,300px)]">
+      {/* Main Media Frame — grows cleanly for summaries/metrics, fixed frame for clips/comparisons */}
+      <div
+        className={`relative mx-auto w-full rounded-xl border border-slate-700/70 bg-surface-base ${
+          isGrowingCardFormat
+            ? 'min-h-[120px]'
+            : 'overflow-hidden h-[clamp(156px,33dvh,320px)]'
+        }`}
+      >
         {activeBlock && !videoFailed ? (
           <FormatBlockView
             block={activeBlock}
@@ -272,6 +319,7 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
             videoRef={videoRef}
             muted={muted}
             onToggleMuted={() => setMuted((m) => !m)}
+            onActiveStepMediaChange={setSequenceZoomUrl}
             onSeek={handleSeek}
             onTimeUpdate={(t) => {
               setCurrentTime(t)
@@ -326,7 +374,7 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
           {activeNarration.text}
         </div>
       )}
-      {captionsOn && (
+      {hasPlayableVideo && captionsOn && (
         <div
           className="min-h-[36px] flex items-center justify-center rounded-lg border border-slate-800 bg-surface-base px-2.5 py-1 text-center text-xs leading-snug text-ink-high"
           data-testid="clip-caption"
@@ -335,105 +383,121 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
         </div>
       )}
 
-      {/* Chapter Progress Bar */}
-      <div className="flex flex-col gap-1" data-testid="chapter-progress">
-        <div className="flex w-full items-stretch gap-1">
-          {snip.chapters.map((ch) => {
-            const span = Math.max(0.5, ch.end_s - ch.start_s)
-            const widthPct = (span / snip.duration_s) * 100
-            const isCardChapter = ch.card_key === cardKey
-            const chapterFill =
-              currentTime <= ch.start_s
-                ? 0
-                : currentTime >= ch.end_s
-                  ? 100
-                  : ((currentTime - ch.start_s) / span) * 100
+      {/* Chapter Progress Bar — show when multi-card chapters or playable video */}
+      {(snip.chapters.length > 1 || hasPlayableVideo) && (
+        <div className="flex flex-col gap-1" data-testid="chapter-progress">
+          <div className="flex w-full items-stretch gap-1">
+            {snip.chapters.map((ch) => {
+              const span = Math.max(0.5, ch.end_s - ch.start_s)
+              const widthPct = (span / snip.duration_s) * 100
+              const isCardChapter = ch.card_key === cardKey
+              const chapterFill =
+                currentTime <= ch.start_s
+                  ? 0
+                  : currentTime >= ch.end_s
+                    ? 100
+                    : ((currentTime - ch.start_s) / span) * 100
 
-            return (
-              <button
-                key={ch.chapter_id}
-                type="button"
-                onClick={() => handleChapterTap(ch)}
-                style={{ width: `${widthPct}%` }}
-                className={`group flex min-h-[44px] flex-col justify-center rounded-md border px-2 py-1 text-left transition-colors ${
-                  isCardChapter
-                    ? 'border-primary/60 bg-primary/10'
-                    : 'border-slate-700/70 bg-surface-panel'
-                }`}
-                data-testid={`chapter-${ch.card_key}`}
-              >
-                <div className="flex items-center justify-between gap-1 text-[11px] leading-tight">
-                  <span
-                    className={`truncate font-semibold ${
-                      isCardChapter ? 'text-primary' : 'text-ink-mid'
-                    }`}
-                  >
-                    {ch.title}
-                  </span>
-                  <span className="tinsnips-mono shrink-0 text-[10px] text-ink-low">
-                    {formatTime(ch.start_s)}
-                  </span>
-                </div>
-                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                  <div
-                    className={`h-full transition-all duration-150 ${
-                      isCardChapter ? 'bg-primary' : 'bg-slate-400'
-                    }`}
-                    style={{ width: `${chapterFill}%` }}
-                  />
-                </div>
-              </button>
-            )
-          })}
+              return (
+                <button
+                  key={ch.chapter_id}
+                  type="button"
+                  onClick={() => handleChapterTap(ch)}
+                  style={{ width: `${widthPct}%` }}
+                  className={`group flex min-h-[44px] flex-col justify-center rounded-md border px-2 py-1 text-left transition-colors ${
+                    isCardChapter
+                      ? 'border-primary/60 bg-primary/10'
+                      : 'border-slate-700/70 bg-surface-panel'
+                  }`}
+                  data-testid={`chapter-${ch.card_key}`}
+                >
+                  <div className="flex items-center justify-between gap-1 text-[11px] leading-tight">
+                    <span
+                      className={`truncate font-semibold ${
+                        isCardChapter ? 'text-primary' : 'text-ink-mid'
+                      }`}
+                    >
+                      {ch.title}
+                    </span>
+                    {hasPlayableVideo && (
+                      <span className="tinsnips-mono shrink-0 text-[10px] text-ink-low">
+                        {formatTime(ch.start_s)}
+                      </span>
+                    )}
+                  </div>
+                  {hasPlayableVideo && (
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className={`h-full transition-all duration-150 ${
+                          isCardChapter ? 'bg-primary' : 'bg-slate-400'
+                        }`}
+                        style={{ width: `${chapterFill}%` }}
+                      />
+                    </div>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+          {snip.chapters.length === 1 && hasPlayableVideo && (
+            <input
+              id={`tinsnips-seek-${cardKey}`}
+              name="clipSeek"
+              type="range"
+              min={0}
+              max={snip.duration_s}
+              step={0.25}
+              value={currentTime}
+              onChange={(e) => handleSeek(parseFloat(e.target.value))}
+              aria-label="Seek clip timeline"
+              className="h-3 w-full accent-cyan-400 cursor-pointer"
+              style={{
+                background: `linear-gradient(to right, rgba(0,240,255,0.4) ${progressPct}%, rgba(30,41,59,0.8) ${progressPct}%)`,
+              }}
+            />
+          )}
         </div>
-        {snip.chapters.length === 1 && (
-          <input
-            id={`tinsnips-seek-${cardKey}`}
-            name="clipSeek"
-            type="range"
-            min={0}
-            max={snip.duration_s}
-            step={0.25}
-            value={currentTime}
-            onChange={(e) => handleSeek(parseFloat(e.target.value))}
-            aria-label="Seek clip timeline"
-            className="h-3 w-full accent-cyan-400 cursor-pointer"
-            style={{
-              background: `linear-gradient(to right, rgba(0,240,255,0.4) ${progressPct}%, rgba(30,41,59,0.8) ${progressPct}%)`,
-            }}
-          />
-        )}
-      </div>
+      )}
 
-      {/* Thumb Controls (all >=44px) */}
-      <div className="grid grid-cols-4 gap-1.5">
-        <button
-          type="button"
-          onClick={() => onPausedChange(!paused)}
-          className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-2 text-xs font-semibold text-ink-high active:bg-surface-hover"
-          data-testid="clip-play-pause-btn"
-        >
-          {paused ? 'Play' : 'Pause'}
-        </button>
-        <button
-          type="button"
-          onClick={handleReplay}
-          className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-2 text-xs font-semibold text-ink-high active:bg-surface-hover"
-          data-testid="clip-replay-btn"
-        >
-          Replay
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            onPausedChange(true)
-            setZoomOpen(true)
-          }}
-          className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-2 text-xs font-semibold text-ink-high active:bg-surface-hover"
-          data-testid="clip-zoom-btn"
-        >
-          Zoom
-        </button>
+      {/* Thumb Controls (all >=44px) — hide Pause & Replay where nothing plays */}
+      <div
+        className={`grid gap-1.5 ${
+          hasPlayableVideo ? 'grid-cols-4' : hasZoomTarget ? 'grid-cols-2' : 'grid-cols-1'
+        }`}
+      >
+        {hasPlayableVideo && (
+          <button
+            type="button"
+            onClick={() => onPausedChange(!paused)}
+            className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-2 text-xs font-semibold text-ink-high active:bg-surface-hover"
+            data-testid="clip-play-pause-btn"
+          >
+            {paused ? 'Play' : 'Pause'}
+          </button>
+        )}
+        {hasPlayableVideo && (
+          <button
+            type="button"
+            onClick={handleReplay}
+            className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-2 text-xs font-semibold text-ink-high active:bg-surface-hover"
+            data-testid="clip-replay-btn"
+          >
+            Replay
+          </button>
+        )}
+        {(hasPlayableVideo || hasZoomTarget) && (
+          <button
+            type="button"
+            onClick={() => {
+              onPausedChange(true)
+              setZoomOpen(true)
+            }}
+            className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-2 text-xs font-semibold text-ink-high active:bg-surface-hover"
+            data-testid="clip-zoom-btn"
+          >
+            Zoom
+          </button>
+        )}
         <button
           type="button"
           onClick={() => {
@@ -491,7 +555,7 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
             </div>
             <div className="flex-1 overflow-auto rounded-xl border border-slate-800 bg-surface-base flex items-center justify-center">
               <img
-                src={snip.poster_url}
+                src={zoomImageUrl}
                 alt={`${cardKey} zoomed frame`}
                 style={{ transform: `scale(${zoomScale})`, transformOrigin: 'center center' }}
                 className="max-h-full max-w-full object-contain transition-transform duration-150"

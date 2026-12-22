@@ -109,6 +109,7 @@ export type SilentStretch = z.infer<typeof silentStretchSchema>
 
 const presentationBlockBaseSchema = z.object({
   block_id: shortLabel,
+  tab_label: nullableText.optional().default(null),
   title: nonEmptyText,
   summary: nonEmptyText,
   source_evidence_ids: z.array(shortLabel),
@@ -224,6 +225,9 @@ export const sequenceStepSchema = z
     observation: nonEmptyText,
     decisive: z.boolean(),
     source_evidence_id: nullableText,
+    media_url: nullableText.optional().default(null),
+    poster_url: nullableText.optional().default(null),
+    media_caption: nullableText.optional().default(null),
   })
   .passthrough()
 export type SequenceStep = z.infer<typeof sequenceStepSchema>
@@ -368,6 +372,7 @@ export type SourceHistoryEntry = z.infer<typeof sourceHistoryEntrySchema>
 
 export const checkDetailOverlaySchema = z
   .object({
+    status_label: nullableText.optional().default(null),
     worker_observation: nonEmptyText,
     inspector_result: nonEmptyText,
     gap: nullableText,

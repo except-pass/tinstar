@@ -29,10 +29,20 @@ interface CardDetailSheetProps {
 
 function checkStatusMeta(
   finding: ReviewFinding | undefined,
+  customLabel?: string | null,
 ): { label: string; cls: string } {
+  if (customLabel) {
+    const isWarn = /no saved|not tested|untested|missing|gap/i.test(customLabel)
+    return {
+      label: customLabel,
+      cls: isWarn
+        ? 'bg-[#352c20] text-[#ffcd85] border border-[#5b482c]'
+        : 'bg-[#163330] text-[#8ce3cd] border border-[#2a5c55]',
+    }
+  }
   if (!finding) {
     return {
-      label: 'Untested',
+      label: 'Not tested',
       cls: 'bg-[#352c20] text-[#ffcd85] border border-[#5b482c]',
     }
   }
@@ -43,9 +53,13 @@ function checkStatusMeta(
         cls: 'bg-[#163330] text-[#8ce3cd] border border-[#2a5c55]',
       }
     case 'missing':
+      return {
+        label: 'Not tested',
+        cls: 'bg-[#352c20] text-[#ffcd85] border border-[#5b482c]',
+      }
     case 'unknown':
       return {
-        label: finding.state === 'missing' ? 'Untested' : 'Unknown',
+        label: 'Unknown',
         cls: 'bg-[#352c20] text-[#ffcd85] border border-[#5b482c]',
       }
     case 'stale':
@@ -551,25 +565,38 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
                 <div>
                   <div className="ts-rev-caps text-[10px]">Related work (separate from parents)</div>
                   <div className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1.5">
-                    {ctx.related_work.map((rel) => (
-                      <span key={`${rel.key}-${rel.label}`} className="text-xs text-[#d1dce6]">
-                        {isSafeDisplayUrl(rel.url) ? (
-                          <a
-                            href={rel.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="font-medium text-[#61e3db] hover:underline"
-                          >
-                            {rel.key}: {rel.label} ↗︎
-                          </a>
-                        ) : (
-                          <span>
-                            <strong className="tinsnips-mono text-[#61e3db]">{rel.key}</strong> ·{' '}
-                            {rel.label} <span className="text-[#a8b7c6]">({rel.relationship})</span>
-                          </span>
-                        )}
-                      </span>
-                    ))}
+                    {ctx.related_work.map((rel) => {
+                      const alreadyNamed =
+                        rel.label.toUpperCase().includes(rel.key.toUpperCase()) ||
+                        rel.label.toUpperCase().replace(/#/g, '-') === rel.key.toUpperCase()
+                      const displayLabel = alreadyNamed ? rel.label : `${rel.key}: ${rel.label}`
+                      return (
+                        <span key={`${rel.key}-${rel.label}`} className="text-xs text-[#d1dce6]">
+                          {isSafeDisplayUrl(rel.url) ? (
+                            <a
+                              href={rel.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-medium text-[#61e3db] hover:underline"
+                            >
+                              {displayLabel} ↗︎
+                            </a>
+                          ) : (
+                            <span>
+                              {alreadyNamed ? (
+                                <strong className="tinsnips-mono text-[#61e3db]">{rel.label}</strong>
+                              ) : (
+                                <>
+                                  <strong className="tinsnips-mono text-[#61e3db]">{rel.key}</strong> ·{' '}
+                                  {rel.label}
+                                </>
+                              )}{' '}
+                              <span className="text-[#a8b7c6]">({rel.relationship})</span>
+                            </span>
+                          )}
+                        </span>
+                      )
+                    })}
                   </div>
                 </div>
               )}
@@ -706,7 +733,7 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
                   : finding?.basis !== 'independent'
                     ? 'Not checked by the Inspector.'
                     : null)
-              const badge = checkStatusMeta(finding)
+              const badge = checkStatusMeta(finding, detail?.status_label)
               const isFocused = focusedCriterionId === crit.criterion_id
 
               return (
