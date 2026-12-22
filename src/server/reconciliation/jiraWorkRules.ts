@@ -7,12 +7,11 @@ export { jiraWorkIdentity, jiraWorkIdSchema } from '../../shared/workIdentity'
 export const ownerCallerActor = 'owner-chatgpt'
 export const uiCallerActor = 'Tin Star UI'
 export const mcpDefaultActor = 'Tin Star MCP'
-export const ownerReviewActors: readonly string[] = [ownerCallerActor, uiCallerActor]
-export const nonMateActors: readonly string[] = ['Will', 'Owner', mcpDefaultActor, ...ownerReviewActors]
+export const nonMateActors: readonly string[] = ['Will', 'Owner', mcpDefaultActor, ownerCallerActor, uiCallerActor]
 export const ownerOnlyAcceptMessage = 'Only the owner can accept a review.'
 
 export function isOwnerReviewActor(actor: string) {
-  return ownerReviewActors.includes(actor)
+  return actor === ownerCallerActor
 }
 
 export function ownerOnlyAcceptRefusal(operationId: string, cardId?: string) {

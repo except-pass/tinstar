@@ -334,7 +334,7 @@ it.each(['reopened', 'added', 'partial', 'waiting', 'remaining', 'complete'])('r
   expect(text).toContain(JSON.stringify(accept.remaining_scope))
 })
 
-it('refuses MCP update_work accept_review for non-owner callers while keeping owner-chatgpt, Tin Star UI, and request_review_changes working', async () => {
+it('refuses MCP update_work accept_review for non-owner callers while preserving owner MCP acceptance, browser acceptance and request_review_changes', async () => {
   const f = await fixture(), workflow = f.restart()
   await workflow.update(submit(), 'Firstmate')
   const readers = { updateWork: workflow.update.bind(workflow) } as PresentationReaders
@@ -362,7 +362,7 @@ it('refuses MCP update_work accept_review for non-owner callers while keeping ow
 
     const patchesBefore = f.patches.length
     const commentsBefore = f.comments.length
-    for (const caller of ['Firstmate', 'Agent Alpha', undefined]) {
+    for (const caller of ['Firstmate', 'Agent Alpha', 'Tin Star UI', undefined]) {
       expect(await callMcp({
         kind: 'accept_review',
         operation_id: `refuse-${caller ?? 'unlabelled'}`,

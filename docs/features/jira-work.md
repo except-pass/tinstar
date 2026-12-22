@@ -72,8 +72,8 @@ from a fresh `search_work` result.
 | `get_work` | Returns the display key, native fields and links. The default detailed read includes up to 50 recent comments. Request `implementation_contract` to read verified chunks of an approved handoff. Set `details: false` to skip comments. In Jira work mode, the MCP schema omits `refresh`. |
 | `start_work` | See [Start work in Jira](#start-work-in-jira). |
 | `submit_handoff` | See [approved implementation handoffs](workflow.md#one-call-approved-implementation-handoffs). |
-| `update_work` | Use `kind: "jira_edit"` and the ticket ID. Edit `name`, `description`, `owner`, or `assignee`. Assignee must match the exact display name of one active, assignable Jira account. MCP readback exposes the display name and omits the account ID. Use `null` to clear description or Owner where allowed. Send `add_questions` with `id`, `question` and optional `options` and `recommendation`, or `answers` with `id` and `answer`. Set `blocker` with `type`, `target` and `unblocks_when`, clear it with `null`, or add a Jira comment with `note`. On MCP, `kind: "accept_review"` is restricted to owner caller labels (`owner-chatgpt` and `Tin Star UI`) and returns `not-saved` (`code: "owner-only"`) for other callers. |
-| `transition_work` | Supply `verb` and give `to` for verbs with several destinations. Block requires `blocker: {type, target, unblocks_when}` with type Actor or Event and `next_check_in` (`YYYY-MM-DD`, or an ISO 8601 date-time with offset when `fields.nextCheckInAt` is configured). Supply `evidence` and `reason` where relevant. Use `disposition` only for Park, Cancel, and Stop and Requeue. Entry into Verify in Prod requires identical `required_revision` and `live_revision`. `Accept Review` and `Accept Final` are restricted to owner caller labels (`owner-chatgpt` and `Tin Star UI`) and return `not-saved` (`code: "owner-only"`) for other callers, including unlabelled `Tin Star MCP` requests. The [transition rules](../../src/server/reconciliation/jiraWorkRules.ts) define allowed routes and required evidence, reasons and dispositions. |
+| `update_work` | Use `kind: "jira_edit"` and the ticket ID. Edit `name`, `description`, `owner`, or `assignee`. Assignee must match the exact display name of one active, assignable Jira account. MCP readback exposes the display name and omits the account ID. Use `null` to clear description or Owner where allowed. Send `add_questions` with `id`, `question` and optional `options` and `recommendation`, or `answers` with `id` and `answer`. Set `blocker` with `type`, `target` and `unblocks_when`, clear it with `null`, or add a Jira comment with `note`. On MCP, `kind: "accept_review"` is restricted to the owner caller label (`owner-chatgpt`) and returns `not-saved` (`code: "owner-only"`) for other callers. |
+| `transition_work` | Supply `verb` and give `to` for verbs with several destinations. Block requires `blocker: {type, target, unblocks_when}` with type Actor or Event and `next_check_in` (`YYYY-MM-DD`, or an ISO 8601 date-time with offset when `fields.nextCheckInAt` is configured). Supply `evidence` and `reason` where relevant. Use `disposition` only for Park, Cancel, and Stop and Requeue. Entry into Verify in Prod requires identical `required_revision` and `live_revision`. `Accept Review` and `Accept Final` are restricted to the owner caller label (`owner-chatgpt`) and return `not-saved` (`code: "owner-only"`) for other callers, including unlabelled `Tin Star MCP` requests. The [transition rules](../../src/server/reconciliation/jiraWorkRules.ts) define allowed routes and required evidence, reasons and dispositions. |
 | `link_work` | Set `action: "add"` with `target_key`, native link type `type`, and `direction` as displayed on this ticket. Set `action: "remove"` with the native `link_id`. |
 | `attach_work` | [Attach a file to a Jira Task or Epic](#attach-a-file-to-jira) and record a provenance comment. |
 
@@ -348,11 +348,13 @@ moving it to Verify in Prod. The owner records the passing production check
 before moving the card to Done.
 
 Tin Star restricts `Accept Review`, `Accept Final`, and MCP `update_work` with
-`kind: "accept_review"` to the owner caller labels (`owner-chatgpt` and
-`Tin Star UI`), returning `not-saved` (`code: "owner-only"`) before any Jira
+`kind: "accept_review"` to the owner caller label (`owner-chatgpt`),
+returning `not-saved` (`code: "owner-only"`) before any Jira
 write or receipt when called with any other label (including unlabelled
 `Tin Star MCP` requests). This check stops mistakes and does not prove who the
 caller is, because caller labels (`X-Tinstar-Caller`) are self-declared.
+The browser review button still saves through `/api/reconciliation/workflow`.
+Sending `Tin Star UI` as an MCP caller label does not grant acceptance.
 
 ## Deterministic Jira tend filter and handler
 

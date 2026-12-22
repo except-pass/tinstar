@@ -5907,6 +5907,7 @@ it('restricts Accept Review and Accept Final to owner caller paths while keeping
       { label: 'Agent Beta', header: 'Agent Beta' },
       { label: 'Agent Gamma', header: 'Agent Gamma' },
       { label: 'Firstmate', header: 'Firstmate' },
+      { label: 'Tin Star UI', header: 'Tin Star UI' },
       { label: 'Tin Star MCP', header: undefined },
     ]
     const requestsBefore = f.requests.length
@@ -5942,6 +5943,16 @@ it('restricts Accept Review and Accept Final to owner caller paths while keeping
         message: expect.stringContaining('Only the owner'),
       })
     }
+    for (const verb of ['Accept Review', 'Accept Final'] as const) {
+      const operation_id = `ui-direct-${verb}`
+      expect(await jira.transition({
+        card_id,
+        operation_id,
+        verb,
+        evidence: 'Demo evidence',
+      }, 'Tin Star UI')).toMatchObject({ outcome: 'not-saved', code: 'owner-only' })
+      expect(await jira.writeDispatched('Tin Star UI', operation_id)).toBe(false)
+    }
     expect(f.requests).toHaveLength(requestsBefore)
     expect(f.mutations()).toHaveLength(mutationsBefore)
 
@@ -5971,23 +5982,6 @@ it('restricts Accept Review and Accept Final to owner caller paths while keeping
       verb: 'Accept Final',
       evidence: 'Owner verified demo output.',
     }, 'owner-chatgpt')).toMatchObject({ outcome: 'saved', card: { status: 'Done' } })
-
-    // Direct Tin Star UI actor path also succeeds on JiraWork.transition for both transitions.
-    issue.fields.status = { name: 'Ready for Review' }
-    expect(await jira.transition({
-      card_id,
-      operation_id: 'ui-accept-review',
-      verb: 'Accept Review',
-      evidence: 'Owner accepted in UI.',
-    }, 'Tin Star UI')).toMatchObject({ outcome: 'saved', card: { status: 'Waiting for Prod Release' } })
-
-    issue.fields.status = { name: 'Ready for Review' }
-    expect(await jira.transition({
-      card_id,
-      operation_id: 'ui-accept-final',
-      verb: 'Accept Final',
-      evidence: 'Owner accepted in UI.',
-    }, 'Tin Star UI')).toMatchObject({ outcome: 'saved', card: { status: 'Done' } })
   } finally {
     await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
   }
