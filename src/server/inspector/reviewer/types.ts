@@ -285,6 +285,7 @@ export const inspectorVerdictSchema = z.object({
     evidence_ids: z.array(z.string().trim().min(1).max(128)),
     blocker: z.string().trim().min(1).max(1000).nullable(),
   }).nullable().default(null),
+  model_draft: z.record(z.unknown()).optional(),
   playbook_refs_used: z.array(z.string().trim().min(1).max(128)).default([]),
   prompt_injection_detected: z.boolean().default(false),
   logged_at: z.string().datetime({ offset: true }),

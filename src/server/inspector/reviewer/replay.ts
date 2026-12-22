@@ -221,6 +221,7 @@ export interface BlindReplayOptions {
   dateCutoff?: string | null
   runnerOptions?: ReviewerRunnerOptions
   now?: () => string
+  priorResults?: BlindReplayCaseResult[]
   onEpisodeComplete?: (result: BlindReplayCaseResult) => Promise<void> | void
 }
 
@@ -247,9 +248,34 @@ export async function runBlindReplay(
     summary: string
   }> = []
 
+  const priorByEpisodeId = new Map((options.priorResults ?? []).map(r => [r.episodeId, r]))
   let quotaStoppedReason: string | null = null
 
   for (const episode of sorted) {
+    const prior = priorByEpisodeId.get(episode.episodeId)
+    if (prior && prior.outcomeCategory !== 'not_reviewed') {
+      cases.push(prior)
+      if (prior.splitBucket === 'held_out' && !prior.reconstructable && prior.unreconstructableReason) {
+        unreconstructableCases.push({
+          cardKey: prior.cardKey,
+          episodeId: prior.episodeId,
+          reason: prior.unreconstructableReason,
+        })
+      }
+      if (prior.outcomeCategory === 'wrong_accept' && prior.defectCategory) {
+        missedCriticalByCategory[prior.defectCategory] = (missedCriticalByCategory[prior.defectCategory] ?? 0) + 1
+      }
+      if (episode.reconstructable && episode.groundTruth && !episode.excluded) {
+        priorAcceptedExamples.push({
+          card_key: episode.cardKey,
+          product_scope: episode.productScope,
+          action: episode.groundTruth.action,
+          interpretation: episode.groundTruth.interpretation,
+          summary: episode.groundTruth.reason ?? episode.cardTitle,
+        })
+      }
+      continue
+    }
     if (episode.isTeachingCase || teachingSet.has(episode.cardKey)) {
       const row: BlindReplayCaseResult = {
         episodeId: episode.episodeId,

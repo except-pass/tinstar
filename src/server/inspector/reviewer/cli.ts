@@ -193,7 +193,13 @@ export async function runInspectorCli(
         lesson: ep.groundTruth?.reason ?? ep.exclusionReason ?? ep.cardTitle,
       }))
 
-    if (values.log) {
+    let priorResults: import('./types').BlindReplayCaseResult[] = []
+    if (values.resume && values.log && existsSync(values.log)) {
+      priorResults = readFileSync(values.log, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map(line => JSON.parse(line) as import('./types').BlindReplayCaseResult)
+    } else if (values.log) {
       await mkdir(dirname(values.log), { recursive: true })
     }
 
@@ -208,6 +214,7 @@ export async function runInspectorCli(
       teachingKeys,
       dateCutoff: values['date-cutoff'] ?? null,
       runnerOptions: replayRunnerOptions,
+      priorResults,
       onEpisodeComplete: async row => {
         if (values.log) {
           await appendFile(values.log, JSON.stringify(row) + '\n', { encoding: 'utf8', mode: 0o600 })

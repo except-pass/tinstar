@@ -553,13 +553,6 @@ export async function reviewSinglePacket(
       state = 'unknown'
       basis = 'reported'
       note = note || `Owner-reserved judgment: ${criterion.owner_reserved}`
-    } else if (modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday) {
-      state = 'inaccessible'
-      basis = 'reported'
-      browserUnavailableHit = true
-      if (!/not checked:\s*no browser allowed on this machine today/i.test(note)) {
-        note = note ? `${note} (not checked: no browser allowed on this machine today)` : 'not checked: no browser allowed on this machine today'
-      }
     } else if (rawState === 'waived') {
       const waiverSource = waiverRecord?.source ?? modelFinding?.waiver_source?.trim() ?? null
       if (waiverSource) {
@@ -576,14 +569,30 @@ export async function reviewSinglePacket(
       }
     } else if (rawState === 'fail' && UNDECIDED_NOTE_RE.test(note)) {
       state = 'unknown'
-      basis = openedBacked ? 'independent' : 'reported'
-    } else if (rawState === 'fail' || rawState === 'substitute' || rawState === 'stale' || rawState === 'blocked') {
+      basis = 'reported'
+    } else if (rawState === 'fail' || rawState === 'substitute') {
       state = rawState
       // A worker-disclosed gap stays 'reported' even when a PR diff was opened alongside it.
       basis = openedBacked && !modelFinding?.worker_disclosed_gap ? 'independent' : 'reported'
       if (basis === 'reported' && (modelFinding?.worker_disclosed_gap || rawState === 'fail') && !/^worker[- ]disclosed/i.test(note)) {
         note = note ? `Worker-disclosed / reported: ${note}` : 'Worker-disclosed gap (not independently verified)'
       }
+      if (modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday) {
+        browserUnavailableHit = true
+        if (!/not checked:\s*no browser allowed on this machine today/i.test(note)) {
+          note = `${note} (not checked: no browser allowed on this machine today)`
+        }
+      }
+    } else if (modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday) {
+      state = 'inaccessible'
+      basis = 'reported'
+      browserUnavailableHit = true
+      if (!/not checked:\s*no browser allowed on this machine today/i.test(note)) {
+        note = note ? `${note} (not checked: no browser allowed on this machine today)` : 'not checked: no browser allowed on this machine today'
+      }
+    } else if (rawState === 'stale' || rawState === 'blocked') {
+      state = rawState
+      basis = openedBacked && !modelFinding?.worker_disclosed_gap ? 'independent' : 'reported'
     } else if (rawState === 'inaccessible' || rawState === 'missing') {
       state = rawState
       basis = 'reported'
@@ -665,8 +674,8 @@ export async function reviewSinglePacket(
     .filter(c => !isCriterionProven(updatedPacket, c.criterion_id))
     .map(c => c.criterion_id)
 
+  // Send-back is driven strictly by at least one failed or substitute criterion in finalFindings.
   const hasDefect = finalFindings.some(f => f.state === 'fail' || f.state === 'substitute')
-    || draft.proposed_action === 'return'
   const hasOwnerReserved = packet.plan.some(c => c.owner_reserved !== null)
   const hasWaiver = finalFindings.some(f => f.state === 'waived')
   const hasOpenOrBlockedRequest = packet.evidence_requests.some(r => r.state === 'open' || r.state === 'blocked')
@@ -793,6 +802,7 @@ export async function reviewSinglePacket(
       proposed_next_action: canAccept ? null : (draft.proposed_next_action ?? proposedVerb),
     },
     evidence_request_resolution: evidenceRequestResolution,
+    model_draft: draft,
     playbook_refs_used: draft.playbook_refs_used,
     prompt_injection_detected: promptInjectionDetected,
     logged_at: nowIso,

@@ -676,6 +676,73 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
     expect(browserRequired.findings[0]!.note).toContain('not checked: no browser allowed on this machine today')
   })
 
+  it('turns a proposed return into Gather Evidence when no criterion failed or used a substitute (Fix A)', async () => {
+    const noFailurePacket = makeBasePacket({ card_key: 'DEMO-291', evidence: [], findings: [] })
+    const verdict = await reviewSinglePacket(
+      { packet: noFailurePacket },
+      {
+        invokeModel: async () =>
+          makeDraft({
+            findings: [
+              {
+                criterion_id: 'AC-01',
+                state: 'unknown',
+                basis: 'reported',
+                evidence_ids: [],
+                opened_proof: null,
+                needs_browser: false,
+                worker_disclosed_gap: false,
+                waiver_source: null,
+                note: 'Evidence not opened yet.',
+              },
+            ],
+            proposed_action: 'return',
+            doubt: true,
+            open_question: 'Obtain missing verification proof.',
+            short_reason: 'Proof was not opened yet.',
+          }),
+      },
+    )
+    expect(verdict.findings[0]!.state).toBe('unknown')
+    expect(verdict.recommendation.action).toBe('gathering')
+    expect(verdict.proposed_verb).toBe('Gather Evidence')
+  })
+
+  it('keeps a worker-disclosed fail as fail while preserving browser note and unavailable source (Fix B)', async () => {
+    const disclosedBrowserPacket = makeBasePacket({ card_key: 'DEMO-457', evidence: [], findings: [] })
+    const verdict = await reviewSinglePacket(
+      { packet: disclosedBrowserPacket },
+      {
+        invokeModel: async () =>
+          makeDraft({
+            findings: [
+              {
+                criterion_id: 'AC-01',
+                state: 'fail',
+                basis: 'reported',
+                evidence_ids: [],
+                opened_proof: null,
+                needs_browser: true,
+                worker_disclosed_gap: true,
+                waiver_source: null,
+                note: 'Worker disclosed that UI toggle did not persist.',
+              },
+            ],
+            proposed_action: 'return',
+            doubt: true,
+            open_question: 'Fix toggle persistence before resubmit.',
+            short_reason: 'Worker disclosed toggle failure.',
+          }),
+      },
+    )
+    expect(verdict.findings[0]!.state).toBe('fail')
+    expect(verdict.findings[0]!.basis).toBe('reported')
+    expect(verdict.findings[0]!.note).toContain('not checked: no browser allowed on this machine today')
+    expect(verdict.unavailable_sources.some(s => s.source === 'browser')).toBe(true)
+    expect(verdict.proposed_verb).toBe('Reject Review')
+    expect(verdict.model_draft).toBeDefined()
+  })
+
   it('cancels a positive recommendation when a later comment conflicts with old proof', async () => {
     const baseVerdict = await reviewSinglePacket(
       { packet: makeBasePacket({ card_key: 'DEMO-16' }) },
