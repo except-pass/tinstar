@@ -7,7 +7,7 @@ import * as runner from '../runner'
 import type { ReviewPacket } from '../../../../shared/reviewPacket'
 import { resolveServerUrl, runInspectorCli } from '../cli'
 import { reconstructReviewEpisodes } from '../history'
-import { createDefaultRunReader, createReadOnlyEvidenceOpener, detectImageFormat, MAX_PICTURE_BYTES } from '../opener'
+import { createDefaultRunReader, createReadOnlyEvidenceOpener, detectImageFormat, MAX_PICTURE_BYTES, selectJobLogExcerpt } from '../opener'
 import { seedDefaultPlaybook } from '../playbook'
 import { applyConflictingComments, buildQueueAuditReport, formatPrivateReportMarkdown } from '../recommendations'
 import { buildPacketFromEpisode, extractCardCriteria, formatReplayReportMarkdown, FREE_TEXT_SENTENCE_CAP, runBlindReplay } from '../replay'
@@ -1595,15 +1595,15 @@ describe('Point 8 & 9: PR diff prioritization/budget, commit following, and run 
     const commitEv = res?.newEvidence.find(e => e.evidence_id.startsWith(`opened-commit-demo/app-${mergeSha.slice(0, 12)}`))
     expect(commitEv?.media[0]?.caption).toContain('Deploy Widget Sync | event=push | branch=main | attempt=2 (rerun > 1) | result=success')
 
-    // Opened runs: at most 4; post-merge matching run 9002 opened first, attempt > 1 noted, runner & labels shown, pre-merge runs labelled
-    expect(runReader).toHaveBeenCalledTimes(4)
-    expect(runReader.mock.calls[0]?.[1]).toBe('9002')
+    // Opened runs: up to 8; post-merge matching run 9002 opened, attempt > 1 noted, runner & labels shown, pre-merge runs labelled
+    expect(runReader).toHaveBeenCalledTimes(5)
+    const openedRunEvidence = res?.newEvidence.filter(e => e.opened_scope === 'ci_run_readback').map(e => e.source.id) ?? []
+    expect(openedRunEvidence).toContain('demo/app#run-9002')
     // Among pre-merge cited runs, newest cited (7002) comes before older cited (7001)
-    const openedOrder = runReader.mock.calls.map(c => c[1])
-    expect(openedOrder.indexOf('7002')).toBeLessThan(openedOrder.indexOf('7001'))
+    expect(openedRunEvidence.indexOf('demo/app#run-7002')).toBeLessThan(openedRunEvidence.indexOf('demo/app#run-7001'))
 
     const run9002 = res?.newEvidence.find(e => e.evidence_id === 'opened-run-demo/app-9002')
-    expect(run9002?.media.find(m => m.kind === 'run_summary')?.caption).toContain('Attempt: 2 (rerun: attempt > 1)')
+    expect(run9002?.media.find(m => m.kind === 'run_summary')?.caption).toContain('Attempt: 2 (rerun: attempt > 1 — not a first-attempt pass)')
     expect(run9002?.media.find(m => m.kind === 'run_jobs')?.caption).toContain('runner=mac-runner-1')
     expect(run9002?.media.find(m => m.kind === 'run_jobs')?.caption).toContain('labels=[self-hosted, macOS]')
 
@@ -1685,7 +1685,7 @@ describe('Point 8 & 9: PR diff prioritization/budget, commit following, and run 
 })
 
 describe('Criterion 2: GitHub Actions runs readback', () => {
-  it('opens up to 4 runs once each, records result/commit/branch/trigger/jobs, and surfaces failed or unavailable runs', async () => {
+  it('opens up to 8 runs once each, records result/commit/branch/trigger/jobs, and surfaces failed or unavailable runs', async () => {
     const packet = makePacket({ card_key: 'DEMO-120' })
     const runUrls = [
       'https://github.com/demo/app/actions/runs/1001/job/5001',
@@ -1693,7 +1693,11 @@ describe('Criterion 2: GitHub Actions runs readback', () => {
       'https://github.com/demo/app/actions/runs/1002',
       'https://github.com/demo/app/actions/runs/1003',
       'https://github.com/demo/app/actions/runs/1004',
-      'https://github.com/demo/app/actions/runs/1005', // exceeds 4-run cap
+      'https://github.com/demo/app/actions/runs/1005',
+      'https://github.com/demo/app/actions/runs/1006',
+      'https://github.com/demo/app/actions/runs/1007',
+      'https://github.com/demo/app/actions/runs/1008',
+      'https://github.com/demo/app/actions/runs/1009', // exceeds 8-run cap
     ]
     const runReader = vi.fn(async (_repo: string, runId: string) => {
       if (runId === '1002') {
@@ -1782,8 +1786,8 @@ describe('Criterion 2: GitHub Actions runs readback', () => {
       },
     )
 
-    expect(runReader).toHaveBeenCalledTimes(4)
-    expect(runReader.mock.calls.map(c => c[1])).toEqual(['1001', '1002', '1003', '1004'])
+    expect(runReader).toHaveBeenCalledTimes(8)
+    expect(runReader.mock.calls.map(c => c[1])).toEqual(['1001', '1002', '1003', '1004', '1005', '1006', '1007', '1008'])
     expect(verdict.unavailable_sources.some(u => u.source === 'github-run:demo/app#1004')).toBe(true)
     expect(verdict.proposed_verb).toBe('Reject Review')
     expect(verdict.proof_links.some(l => l.kind === 'ci_run_readback' && l.url.includes('1002'))).toBe(true)
@@ -2040,5 +2044,266 @@ if (tool === 'get_work') {
       },
     })
     expect(prompts[0]).not.toContain('Future post-decision contract text')
+  })
+})
+
+describe('Point 10 & 11: cited workflow run ranking, attempt 1 jobs, and job log reading', () => {
+  it('discovers cited workflow names once, prioritizes post-merge workflow runs one-per-commit, reserves >= 2 cited runs up to 8, and compares attempt 1 on reruns', async () => {
+    const runReadCounts = new Map<string, number>()
+    const opener = createReadOnlyEvidenceOpener({
+      pullReader: async () => ({
+        viewText: 'Merged fix PR',
+        checksText: 'ok',
+        diffText: 'diff --git a/src/widget.ts b/src/widget.ts\n--- a/src/widget.ts\n+++ b/src/widget.ts\n@@ -1 +1 @@\n+export const widget = 1\n',
+        changedFiles: ['src/widget.ts'],
+        mergeCommit: 'merge000000000000000000000000000000000001',
+        mergedAt: '2026-12-20T12:00:00Z',
+      }),
+      commitRunsReader: async (_repo, sha) => {
+        if (sha === 'merge000000000000000000000000000000000001') {
+          return {
+            commitSha: sha,
+            runs: [
+              // Workflow B has high card-word overlap ("Widget", "Smoke") but is NOT the cited workflow A ("CI Suite")
+              {
+                runId: '200',
+                workflowName: 'Widget Smoke Workflow',
+                displayTitle: 'Widget Smoke',
+                event: 'push',
+                headBranch: 'main',
+                headSha: 'commitB1',
+                attempt: 1,
+                status: 'completed',
+                conclusion: 'success',
+                startedAt: '2026-12-20T16:00:00Z',
+                createdAt: '2026-12-20T16:00:00Z',
+                url: 'https://github.com/acme/demo/actions/runs/200',
+              },
+              // 7 post-merge runs of Workflow A across 4 commits (two runs on commitA1: newest 105 and older 104)
+              { runId: '105', workflowName: 'CI Suite', displayTitle: 'Run 105', event: 'push', headBranch: 'main', headSha: 'commitA1', attempt: 1, status: 'completed', conclusion: 'success', startedAt: '2026-12-20T15:50:00Z', createdAt: '2026-12-20T15:50:00Z', url: 'https://github.com/acme/demo/actions/runs/105' },
+              { runId: '104', workflowName: 'CI Suite', displayTitle: 'Run 104', event: 'push', headBranch: 'main', headSha: 'commitA1', attempt: 1, status: 'completed', conclusion: 'success', startedAt: '2026-12-20T15:40:00Z', createdAt: '2026-12-20T15:40:00Z', url: 'https://github.com/acme/demo/actions/runs/104' },
+              { runId: '103', workflowName: 'CI Suite', displayTitle: 'Run 103', event: 'push', headBranch: 'main', headSha: 'commitA2', attempt: 1, status: 'completed', conclusion: 'success', startedAt: '2026-12-20T15:30:00Z', createdAt: '2026-12-20T15:30:00Z', url: 'https://github.com/acme/demo/actions/runs/103' },
+              { runId: '102', workflowName: 'CI Suite', displayTitle: 'Run 102', event: 'push', headBranch: 'main', headSha: 'commitA3', attempt: 1, status: 'completed', conclusion: 'success', startedAt: '2026-12-20T15:20:00Z', createdAt: '2026-12-20T15:20:00Z', url: 'https://github.com/acme/demo/actions/runs/102' },
+              { runId: '101', workflowName: 'CI Suite', displayTitle: 'Run 101', event: 'push', headBranch: 'main', headSha: 'commitA4', attempt: 1, status: 'completed', conclusion: 'success', startedAt: '2026-12-20T15:10:00Z', createdAt: '2026-12-20T15:10:00Z', url: 'https://github.com/acme/demo/actions/runs/101' },
+              { runId: '106', workflowName: 'CI Suite', displayTitle: 'Run 106', event: 'push', headBranch: 'main', headSha: 'commitA5', attempt: 1, status: 'completed', conclusion: 'success', startedAt: '2026-12-20T15:05:00Z', createdAt: '2026-12-20T15:05:00Z', url: 'https://github.com/acme/demo/actions/runs/106' },
+              { runId: '107', workflowName: 'CI Suite', displayTitle: 'Run 107', event: 'push', headBranch: 'main', headSha: 'commitA6', attempt: 1, status: 'completed', conclusion: 'success', startedAt: '2026-12-20T15:00:00Z', createdAt: '2026-12-20T15:00:00Z', url: 'https://github.com/acme/demo/actions/runs/107' },
+            ],
+          }
+        }
+        return { commitSha: sha, runs: [] }
+      },
+      runReader: async (_repo, runId) => {
+        runReadCounts.set(runId, (runReadCounts.get(runId) ?? 0) + 1)
+        const isCitedPreMerge = runId === '11' || runId === '12'
+        return {
+          runId,
+          workflowName: 'CI Suite',
+          displayTitle: `Run ${runId}`,
+          attempt: runId === '105' ? 2 : 1,
+          status: 'completed',
+          conclusion: 'success',
+          headSha: runId.startsWith('10') ? 'commitA' : 'premerge0',
+          headBranch: 'main',
+          event: 'push',
+          url: `https://github.com/acme/demo/actions/runs/${runId}`,
+          startedAt: isCitedPreMerge ? '2026-12-20T10:00:00Z' : '2026-12-20T15:00:00Z',
+          createdAt: isCitedPreMerge ? '2026-12-20T10:00:00Z' : '2026-12-20T15:00:00Z',
+          updatedAt: isCitedPreMerge ? '2026-12-20T10:05:00Z' : '2026-12-20T15:05:00Z',
+          jobs: [{ id: `j-${runId}`, name: 'unit-tests', status: 'completed', conclusion: 'success' }],
+          ...(runId === '105'
+            ? { attempt1Jobs: [{ id: `j-${runId}-a1`, name: 'unit-tests', status: 'completed', conclusion: 'failure' }] }
+            : {}),
+        }
+      },
+    })
+
+    const packet = makePacket({
+      card_key: 'DEMO-150',
+      card_title: 'Fix widget smoke test',
+    })
+    const result = await opener({
+      packet,
+      recentComments: [
+        {
+          id: '1',
+          created_at: '2026-12-20T11:00:00Z',
+          body: 'PR https://github.com/acme/demo/pull/50 and runs https://github.com/acme/demo/actions/runs/11 https://github.com/acme/demo/actions/runs/12',
+        },
+      ],
+      missingCriterionIds: ['AC-01'],
+    })
+
+    const openedRunIds = (result?.newEvidence ?? [])
+      .filter(e => e.opened_scope === 'ci_run_readback')
+      .map(e => e.source.id.replace('acme/demo#run-', ''))
+
+    // Up to 8 runs: 6 post-merge runs of workflow "CI Suite" (1 per commit before taking 2nd commitA1 run 104) + 2 reserved cited pre-merge runs
+    expect(openedRunIds).toHaveLength(8)
+    expect(openedRunIds.slice(0, 6)).toEqual(['105', '103', '102', '101', '106', '107'])
+    expect(openedRunIds).toContain('11')
+    expect(openedRunIds).toContain('12')
+    expect(openedRunIds).not.toContain('200')
+    expect(openedRunIds).not.toContain('104')
+
+    // Discovery reads for 11 and 12 were cached and not repeated
+    expect(runReadCounts.get('11')).toBe(1)
+    expect(runReadCounts.get('12')).toBe(1)
+    expect([...runReadCounts.values()].reduce((a, b) => a + b, 0)).toBe(8)
+
+    // Rerun attempt 2 records attempt 1 jobs and states rerun never proves first-attempt pass
+    const run105 = result?.newEvidence.find(e => e.source.id === 'acme/demo#run-105') as unknown as {
+      run_attempt?: number
+      attempt_1_jobs?: Array<{ conclusion: string | null }>
+      media: Array<{ kind: string; caption: string | null }>
+    }
+    expect(run105.run_attempt).toBe(2)
+    expect(run105.attempt_1_jobs?.[0]?.conclusion).toBe('failure')
+    expect(run105.media.find(m => m.kind === 'run_summary')?.caption).toContain('not a first-attempt pass')
+    expect(run105.media.find(m => m.kind === 'run_jobs')?.caption).toContain('Attempt 1: unit-tests')
+
+    // createDefaultRunReader fetches attempt 1 jobs endpoint when attempt > 1
+    const apiCalls: string[] = []
+    const defaultReader = createDefaultRunReader(async (_cmd, args) => {
+      const joined = args.join(' ')
+      apiCalls.push(joined)
+      if (args[0] === 'run' && args[1] === 'view') {
+        return {
+          stdout: JSON.stringify({
+            databaseId: 900,
+            workflowName: 'CI Suite',
+            attempt: 2,
+            status: 'completed',
+            conclusion: 'success',
+            headSha: 'abc123',
+            headBranch: 'main',
+            event: 'push',
+            jobs: [],
+          }),
+          stderr: '',
+        }
+      }
+      if (joined.includes('/attempts/1/jobs')) {
+        return {
+          stdout: JSON.stringify({ jobs: [{ id: 77, name: 'smoke', status: 'completed', conclusion: 'failure' }] }),
+          stderr: '',
+        }
+      }
+      return { stdout: JSON.stringify({ jobs: [{ id: 88, name: 'smoke', status: 'completed', conclusion: 'success' }] }), stderr: '' }
+    })
+    const parsedRerun = await defaultReader('acme/demo', '900')
+    expect(apiCalls.some(c => c.includes('/repos/acme/demo/actions/runs/900/attempts/1/jobs?per_page=100'))).toBe(true)
+    expect(parsedRerun.attempt1Jobs?.[0]?.conclusion).toBe('failure')
+  })
+
+  it('reads up to 4 job logs in priority order, cleans/masks/selects lines within 8000 chars and 4000-char chunks, records unreadable logs, and enforces rule 4 wording', async () => {
+    const readJobIds: string[] = []
+    const opener = createReadOnlyEvidenceOpener({
+      runReader: async (_repo, runId) => ({
+        runId,
+        workflowName: 'CI',
+        displayTitle: 'CI',
+        attempt: 2,
+        status: 'completed',
+        conclusion: 'success',
+        headSha: 'deadbeef0001',
+        headBranch: 'main',
+        event: 'push',
+        url: `https://github.com/acme/demo/actions/runs/${runId}`,
+        createdAt: '2026-12-20T13:00:00Z',
+        updatedAt: '2026-12-20T13:05:00Z',
+        jobs: [
+          { id: '10', name: 'lint', status: 'completed', conclusion: 'success' }, // unrelated
+          { id: '20', name: 'widget-integration', status: 'completed', conclusion: 'success' }, // Tier 2 word match ("widget")
+          { id: '30', name: 'widget-e2e-report', status: 'completed', conclusion: 'success' }, // Tier 2 higher overlap ("widget", "e2e")
+          { id: '40', name: 'direct-target', status: 'completed', conclusion: 'success' }, // Tier 1 direct job link
+        ],
+        attempt1Jobs: [
+          { id: '50', name: 'flaky-smoke', status: 'completed', conclusion: 'failure' }, // Tier 3 attempt-1 fail (read)
+          { id: '60', name: 'another-a1-fail', status: 'completed', conclusion: 'failure' }, // 5th candidate (over 4 cap -> skipped)
+        ],
+      }),
+      jobLogReader: async (_repo, _runId, jobId) => {
+        readJobIds.push(jobId)
+        if (jobId === '50') {
+          throw new Error('log expired 410')
+        }
+        const padding = Array.from({ length: 120 }, (_, i) =>
+          `job\tstep\t2026-12-20T13:01:00.000Z \u001b[32mPASS line ${i}: ` + 'x'.repeat(70) + '\u001b[0m',
+        ).join('\n')
+        return [
+          'direct-target\tRun checks\t2026-12-20T13:00:01.000Z Authorization: Bearer supersecrettoken12345',
+          'direct-target\tRun checks\t2026-12-20T13:00:02.000Z token=ghp_1234567890abcdefghij1234567890',
+          'direct-target\tRun checks\t2026-12-20T13:00:03.000Z context before failure',
+          'direct-target\tRun checks\t2026-12-20T13:00:04.000Z AssertionError: expected false to be true',
+          'direct-target\tRun checks\t2026-12-20T13:00:05.000Z context after failure',
+          'direct-target\tRun checks\t2026-12-20T13:00:06.000Z \u001b[32m✓ widget e2e flow passes\u001b[0m',
+          padding,
+        ].join('\n')
+      },
+    })
+
+    const packet = makePacket({
+      card_key: 'DEMO-151',
+      card_title: 'Widget e2e check',
+    })
+    const result = await opener({
+      packet,
+      recentComments: [
+        {
+          id: '1',
+          created_at: '2026-12-20T13:10:00Z',
+          body: 'See https://github.com/acme/demo/actions/runs/500/job/40',
+        },
+      ],
+      missingCriterionIds: ['AC-01'],
+    })
+
+    // Up to 4 jobs in priority order: direct (40), higher card word match (30), card word match (20), attempt-1 fail (50); skips 5th (60) and unrelated (10)
+    expect(readJobIds).toEqual(['40', '30', '20', '50'])
+
+    const directLog = result?.newEvidence.find(e => e.source.id === 'acme/demo#job-40')
+    expect(directLog?.opened_scope).toBe('job_log_readback')
+    expect(directLog?.media.every(m => (m.caption?.length ?? 0) <= 4000)).toBe(true)
+    const combinedCaption = directLog?.media.map(m => m.caption ?? '').join('') ?? ''
+    expect(combinedCaption.length).toBeLessThanOrEqual(8000)
+    expect(combinedCaption).toMatch(/^selected lines, \d+ of \d+ \| job=direct-target \(40\) \| run=500 \| attempt=2 \| commit=deadbeef0001/)
+    expect(combinedCaption).toContain('[credential omitted]')
+    expect(combinedCaption).not.toContain('ghp_1234567890abcdefghij1234567890')
+    expect(combinedCaption).not.toContain('supersecrettoken12345')
+    expect(combinedCaption).not.toContain('\u001b[')
+    expect(combinedCaption).not.toContain('direct-target\tRun checks\t')
+    // Card-matched line comes before assertion/general test lines
+    const cardIdx = combinedCaption.indexOf('✓ widget e2e flow passes')
+    const assertIdx = combinedCaption.indexOf('AssertionError: expected false to be true')
+    expect(cardIdx).toBeGreaterThan(-1)
+    expect(assertIdx).toBeGreaterThan(cardIdx)
+    expect(combinedCaption).toContain('context before failure')
+    expect(combinedCaption).toContain('context after failure')
+
+    // Unreadable job 50 recorded as unavailable
+    expect(result?.unavailableSources.some(u => u.source === 'github-job-log:acme/demo#50')).toBe(true)
+
+    // Direct helper check on selectJobLogExcerpt caps cleanly at 8000 chars
+    const huge = selectJobLogExcerpt(
+      Array.from({ length: 300 }, (_, i) => `job\tstep\t2026-12-20T00:00:00Z ✓ widget test ${i}: ${'a'.repeat(80)}`).join('\n'),
+      { jobId: '99', jobName: 'test', runId: '1', attempt: 1, commit: 'abc', cardTokens: new Set(['widget']) },
+    )
+    expect(huge.length).toBeLessThanOrEqual(8000)
+    expect(huge).toMatch(/^selected lines, \d+ of 300 \| job=test \(99\) \| run=1 \| attempt=1 \| commit=abc/)
+
+    // Prompt rule 4 mentions rerun attempt > 1 and job_log_readback semantics
+    const prompts: string[] = []
+    await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-152' }) },
+      {
+        invokeModel: async ({ prompt }) => {
+          prompts.push(prompt)
+          return makeDraft()
+        },
+      },
+    )
+    expect(prompts[0]).toContain('attempt > 1')
+    expect(prompts[0]).toContain('job_log_readback')
+    expect(prompts[0]).toContain('"not shown"')
   })
 })

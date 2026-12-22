@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
+import { redactSourceText } from '../../../shared/searchDocuments'
 import { cardProjects, normalizeCommentsChronological, reconstructReviewEpisodes } from './history'
 import type { IndependentCheckHandler } from './runner'
 import type {
@@ -30,7 +31,11 @@ const WANTS_RUN_RE = /\b(?:actions?\s+runs?|workflow\s+runs?|github\s+(?:actions
 const WANTS_PICTURE_RE = /\b(?:pictures?|images?|screenshots?|photos?)\b/i
 
 const MAX_PRS_PER_CARD = 3
-const MAX_RUNS_PER_CARD = 4
+const MAX_RUNS_PER_CARD = 8
+const MAX_JOB_LOGS_PER_CARD = 4
+const MAX_JOB_LOG_CHARS = 8_000
+const JOB_LOG_TIMEOUT_MS = 30_000
+const JOB_LOG_MAX_BYTES = 20 * 1024 * 1024
 const MAX_COMMITS_PER_CARD = 6
 const MAX_LINKED_CARDS = 6
 const MAX_PICTURES_PER_CARD = 8
@@ -249,7 +254,10 @@ export interface RunReadbackResult {
   createdAt: string | null
   updatedAt: string | null
   jobs: RunJobInfo[]
+  attempt1Jobs?: RunJobInfo[]
 }
+
+export type JobLogReader = (repo: string, runId: string, jobId: string) => Promise<string>
 
 export interface CommitRunSummary {
   runId: string
@@ -500,6 +508,39 @@ export function createDefaultRunReader(execCmd: ExecCommandFn = execFileAsync): 
         : []
     }
 
+    let attempt1Jobs: RunJobInfo[] | undefined
+    if ((attempt ?? 1) > 1) {
+      try {
+        const { stdout: a1Stdout } = await execCmd(
+          'gh',
+          ['api', `/repos/${repo}/actions/runs/${runId}/attempts/1/jobs?per_page=100`],
+          { timeout: GITHUB_READ_TIMEOUT_MS },
+        )
+        const a1Parsed = JSON.parse(a1Stdout) as {
+          jobs?: Array<{
+            id?: number | string
+            name?: string | null
+            status?: string | null
+            conclusion?: string | null
+            runner_name?: string | null
+            labels?: string[]
+          }>
+        }
+        if (Array.isArray(a1Parsed.jobs)) {
+          attempt1Jobs = a1Parsed.jobs.map(job => ({
+            id: String(job.id ?? ''),
+            name: job.name ?? 'unnamed-job',
+            status: job.status ?? 'unknown',
+            conclusion: job.conclusion ?? null,
+            runnerName: job.runner_name ?? null,
+            labels: Array.isArray(job.labels) ? job.labels : undefined,
+          }))
+        }
+      } catch {
+        // Optional attempt 1 jobs lookup falls back gracefully if unavailable
+      }
+    }
+
     return {
       runId: String(parsed.databaseId ?? runId),
       workflowName: parsed.workflowName ?? null,
@@ -515,11 +556,105 @@ export function createDefaultRunReader(execCmd: ExecCommandFn = execFileAsync): 
       createdAt: parsed.createdAt ?? null,
       updatedAt: parsed.updatedAt ?? null,
       jobs,
+      ...(attempt1Jobs ? { attempt1Jobs } : {}),
     }
   }
 }
 
 export const defaultRunReader: RunReader = createDefaultRunReader()
+
+export const defaultJobLogReader: JobLogReader = async (repo, _runId, jobId) => {
+  const { stdout } = await execFileAsync(
+    'gh',
+    ['run', 'view', '--repo', repo, '--job', jobId, '--log'],
+    { timeout: JOB_LOG_TIMEOUT_MS, maxBuffer: JOB_LOG_MAX_BYTES },
+  )
+  return stdout
+}
+
+export function maskLogSecrets(text: string): string {
+  return redactSourceText(text)
+    .replace(/\b(?:github_pat|npm|xox[baprs])_[A-Za-z0-9_-]{12,}\b/g, '[credential omitted]')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[credential omitted]')
+    .replace(/-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----/g, '[private key omitted]')
+}
+
+const ANSI_ESCAPE_RE = /[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><~]/g
+const TEST_RESULT_LINE_RE =
+  /[✔✓✗✖]|^\s*(?:ok|not ok)\b|\b(?:\d+\s+(?:passed|passing|failed|failing|skipped|pending|todo|tests?|assertions?)|(?:Tests?|Test Files?|Specs?|Assertions?)\s+\d+\s+(?:passed|failed)|PASS\b|FAIL\b|ELIFECYCLE\b)/i
+const FAILED_ASSERTION_LINE_RE =
+  /\b(?:AssertionError|Assertion failed|Expected:|Received:|FAIL\b|not ok\b|Exception:|Traceback)|[✗✖]/i
+
+export function selectJobLogExcerpt(
+  rawLog: string,
+  meta: {
+    jobId: string
+    jobName: string
+    runId: string
+    attempt: number
+    commit: string | null
+    cardTokens: Set<string>
+  },
+): string {
+  const cleanedLines = rawLog
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(line => {
+      let clean = line
+        .replace(/^[^\t\n]+\t[^\t\n]+\t(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*)?/, '')
+        .replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*/, '')
+        .replace(/^##\[(?:group|endgroup|command|section)\]/, '')
+        .trimEnd()
+      clean = maskLogSecrets(clean)
+      return clean
+    })
+    .filter(line => line.trim().length > 0)
+
+  const totalLines = cleanedLines.length
+  const cardMatchedIndices: number[] = []
+  const cardMatchedSet = new Set<number>()
+  const otherSelectedSet = new Set<number>()
+
+  for (let i = 0; i < cleanedLines.length; i++) {
+    const lower = cleanedLines[i]!.toLowerCase()
+    const sharesCardWord = [...meta.cardTokens].some(tok => lower.includes(tok))
+    if (sharesCardWord) {
+      cardMatchedIndices.push(i)
+      cardMatchedSet.add(i)
+    }
+    if (TEST_RESULT_LINE_RE.test(cleanedLines[i]!)) {
+      otherSelectedSet.add(i)
+    }
+    if (FAILED_ASSERTION_LINE_RE.test(cleanedLines[i]!)) {
+      for (let ctx = Math.max(0, i - 2); ctx <= Math.min(cleanedLines.length - 1, i + 2); ctx++) {
+        otherSelectedSet.add(ctx)
+      }
+    }
+  }
+
+  const orderedIndices = [
+    ...cardMatchedIndices,
+    ...[...otherSelectedSet].filter(i => !cardMatchedSet.has(i)).sort((a, b) => a - b),
+  ]
+
+  const headerPrefix = (n: number) =>
+    `selected lines, ${n} of ${totalLines} | job=${meta.jobName} (${meta.jobId}) | run=${meta.runId} | attempt=${meta.attempt} | commit=${meta.commit ?? 'unknown'}`
+  const headerOverhead = headerPrefix(totalLines).length + 1
+  const bodyBudget = Math.max(0, MAX_JOB_LOG_CHARS - headerOverhead)
+
+  const pickedLines: string[] = []
+  let usedChars = 0
+  for (const idx of orderedIndices) {
+    const line = cleanedLines[idx]!
+    const cost = (pickedLines.length > 0 ? 1 : 0) + line.length
+    if (usedChars + cost > bodyBudget) break
+    pickedLines.push(line)
+    usedChars += cost
+  }
+
+  return [headerPrefix(pickedLines.length), ...pickedLines].join('\n')
+}
 
 export const defaultCommitRunsReader: CommitRunsReader = async (repo, commitRef) => {
   let fullSha = commitRef.trim()
@@ -975,6 +1110,7 @@ export interface EvidenceOpenerDeps {
   pullReader?: PullReader
   runReader?: RunReader
   commitRunsReader?: CommitRunsReader
+  jobLogReader?: JobLogReader
   jiraReader?: JiraCardReader
   serverUrl?: string | null
   serverToken?: string | null
@@ -985,9 +1121,10 @@ export interface EvidenceOpenerDeps {
  * Create a bounded read-only evidence opener that reads:
  * 1. Pull requests (description, merge info, changed files, named checks, and file-prioritized diff)
  * 2. Commits (PR merge commits and commits named in comments, listing their runs)
- * 3. GitHub Actions runs (preferring post-merge runs matching the card, newest cited first)
- * 4. Attached PNG/JPEG/WebP pictures (checked by content, newest first)
- * 5. Linked Jira cards and exact cited comments (ranked with follow-ups first)
+ * 3. GitHub Actions runs (post-merge runs of cited workflows first, reserving >= 2 cited runs, then word match; plus attempt 1 jobs on reruns)
+ * 4. GitHub Actions job logs (direct job link > card word match > attempt-1 failure, up to 4 logs)
+ * 5. Attached PNG/JPEG/WebP pictures (checked by content, newest first)
+ * 6. Linked Jira cards and exact cited comments (ranked with follow-ups first)
  * Every opened item records exact provenance (`opened_scope`) so metadata-only
  * reads never masquerade as behavioral proof.
  */
@@ -995,6 +1132,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
   const pullReader = deps.pullReader ?? defaultPullReader
   const runReader = deps.runReader ?? defaultRunReader
   const commitRunsReader = deps.commitRunsReader ?? (deps.pullReader ? undefined : defaultCommitRunsReader)
+  const jobLogReader = deps.jobLogReader ?? (deps.runReader ? undefined : defaultJobLogReader)
   const jiraReader = deps.jiraReader
   const serverUrl = deps.serverUrl?.trim() || null
   const attachmentReader = deps.attachmentReader
@@ -1173,6 +1311,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       workflowName: string | null
       displayTitle: string | null
       startedAt: string | null
+      headSha: string | null
     }> = []
 
     const shouldFollowCommits = Boolean(commitRunsReader) && (!openEvidenceRequest || wantsRun || linkedEvidence)
@@ -1201,6 +1340,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
                 workflowName: r.workflowName,
                 displayTitle: r.displayTitle,
                 startedAt: start,
+                headSha: r.headSha ?? readback.commitSha,
               })
             }
             return [
@@ -1248,12 +1388,14 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
 
     // 2. Rank and open up to MAX_RUNS_PER_CARD GitHub Actions runs (one read each)
     const cardTokens = extractCardMatchTokens(packet, cardDescription)
-    const runCandidates = new Map<string, OrderedRunTarget & {
+    type RunCandidate = OrderedRunTarget & {
       citedOrder: number | null
       workflowName: string | null
       displayTitle: string | null
       startedAt: string | null
-    }>()
+      headSha: string | null
+    }
+    const runCandidates = new Map<string, RunCandidate>()
     runs.forEach((run, idx) => {
       runCandidates.set(`${run.repo}#${run.runId}`, {
         ...run,
@@ -1261,6 +1403,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         workflowName: null,
         displayTitle: null,
         startedAt: null,
+        headSha: null,
       })
     })
     for (const cRun of commitDiscoveredRuns) {
@@ -1270,6 +1413,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         existing.workflowName ??= cRun.workflowName
         existing.displayTitle ??= cRun.displayTitle
         existing.startedAt ??= cRun.startedAt
+        existing.headSha ??= cRun.headSha
       } else {
         runCandidates.set(key, {
           ...cRun,
@@ -1278,124 +1422,407 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       }
     }
 
-    const rankedRuns = [...runCandidates.values()].sort((a, b) => {
-      const mergeA = repoMergeMs.get(a.repo) ?? latestMergeMs
-      const mergeB = repoMergeMs.get(b.repo) ?? latestMergeMs
-      const startA = a.startedAt ? Date.parse(a.startedAt) : NaN
-      const startB = b.startedAt ? Date.parse(b.startedAt) : NaN
-      const phase = (mergeMs: number, startMs: number) => {
-        if (!Number.isFinite(mergeMs) || !Number.isFinite(startMs)) return 1
-        return startMs >= mergeMs ? 0 : 2
+    // Cache opened runs so discovery reads are never repeated later.
+    const openedRunCache = new Map<string, { ok: true; data: RunReadbackResult } | { ok: false; error: unknown }>()
+    const readRunCached = async (candidate: RunCandidate) => {
+      const key = `${candidate.repo}#${candidate.runId}`
+      const cached = openedRunCache.get(key)
+      if (cached) return cached
+      try {
+        const data = await runReader(candidate.repo, candidate.runId, candidate.jobIds[0] ?? null)
+        candidate.workflowName ??= data.workflowName
+        candidate.displayTitle ??= data.displayTitle
+        candidate.startedAt ??= data.startedAt ?? data.createdAt
+        candidate.headSha ??= data.headSha
+        const entry = { ok: true as const, data }
+        openedRunCache.set(key, entry)
+        return entry
+      } catch (error) {
+        const entry = { ok: false as const, error }
+        openedRunCache.set(key, entry)
+        return entry
       }
-      const pA = phase(mergeA, startA)
-      const pB = phase(mergeB, startB)
-      if (pA !== pB) return pA - pB
+    }
 
-      if (!Number.isFinite(latestMergeMs)) {
-        // Without a merge timestamp: newest cited runs first, then card-matched commit runs.
+    // Discover workflow names for cited runs missing from commit listings when commit runs exist to match against.
+    const hasUncitedCommitRuns = [...runCandidates.values()].some(c => c.citedOrder === null)
+    if (hasUncitedCommitRuns) {
+      const unknownCited = runs
+        .map(r => runCandidates.get(`${r.repo}#${r.runId}`)!)
+        .filter(c => !c.workflowName)
+      const discoveryCap = Math.min(unknownCited.length, Math.max(0, MAX_RUNS_PER_CARD - 2))
+      for (const candidate of unknownCited.slice(0, discoveryCap)) {
+        await readRunCached(candidate)
+      }
+    }
+
+    const citedWorkflowNames = new Set<string>()
+    for (const run of runs) {
+      const wf = runCandidates.get(`${run.repo}#${run.runId}`)?.workflowName?.trim().toLowerCase()
+      if (wf) citedWorkflowNames.add(wf)
+    }
+
+    const isPostMergeCandidate = (c: RunCandidate): boolean => {
+      const mergeMs = repoMergeMs.get(c.repo) ?? latestMergeMs
+      const startMs = c.startedAt ? Date.parse(c.startedAt) : NaN
+      return Number.isFinite(mergeMs) && Number.isFinite(startMs) && startMs >= mergeMs
+    }
+
+    // (1) Post-merge runs matching a cited workflow, newest first, 1 per commit before a 2nd for the same commit
+    const rawGroup1 = [...runCandidates.values()]
+      .filter(c => {
+        const wf = c.workflowName?.trim().toLowerCase()
+        return Boolean(wf && citedWorkflowNames.has(wf) && isPostMergeCandidate(c))
+      })
+      .sort((a, b) => {
+        const ta = a.startedAt ? Date.parse(a.startedAt) : 0
+        const tb = b.startedAt ? Date.parse(b.startedAt) : 0
+        if (ta !== tb) return tb - ta
+        return (a.citedOrder ?? Number.MAX_SAFE_INTEGER) - (b.citedOrder ?? Number.MAX_SAFE_INTEGER)
+      })
+
+    const group1ByCommit = new Map<string, RunCandidate[]>()
+    for (const c of rawGroup1) {
+      const commitKey = c.headSha ? `${c.repo}@${c.headSha.toLowerCase()}` : `${c.repo}#${c.runId}`
+      const bucket = group1ByCommit.get(commitKey) ?? []
+      bucket.push(c)
+      group1ByCommit.set(commitKey, bucket)
+    }
+    const group1RoundRobin: RunCandidate[] = []
+    for (let round = 0; ; round++) {
+      let added = false
+      for (const bucket of group1ByCommit.values()) {
+        if (round < bucket.length) {
+          group1RoundRobin.push(bucket[round]!)
+          added = true
+        }
+      }
+      if (!added) break
+    }
+
+    // Always reserve at least 2 places for cited runs even if they ran before the merge.
+    const citedReserve = runs
+      .slice(0, 2)
+      .map(r => runCandidates.get(`${r.repo}#${r.runId}`)!)
+    const selectedRuns: RunCandidate[] = []
+    const selectedRunKeys = new Set<string>()
+    const reservedKeySet = new Set(citedReserve.map(r => `${r.repo}#${r.runId}`))
+
+    for (const c of group1RoundRobin) {
+      const key = `${c.repo}#${c.runId}`
+      if (selectedRunKeys.has(key)) continue
+      const unpickedReserved = [...reservedKeySet].filter(rk => !selectedRunKeys.has(rk)).length
+      const slotsNeededAfterPick = reservedKeySet.has(key) ? unpickedReserved - 1 : unpickedReserved
+      if (selectedRuns.length + 1 + slotsNeededAfterPick > MAX_RUNS_PER_CARD) continue
+      selectedRuns.push(c)
+      selectedRunKeys.add(key)
+    }
+
+    // (2) Cited runs themselves (reserved first, then remaining cited runs)
+    for (const r of runs) {
+      if (selectedRuns.length >= MAX_RUNS_PER_CARD) break
+      const key = `${r.repo}#${r.runId}`
+      if (selectedRunKeys.has(key)) continue
+      const candidate = runCandidates.get(key)!
+      selectedRuns.push(candidate)
+      selectedRunKeys.add(key)
+    }
+
+    // (3) Present word match ranking for remaining candidates
+    const fallbackRanked = [...runCandidates.values()]
+      .filter(c => !selectedRunKeys.has(`${c.repo}#${c.runId}`))
+      .sort((a, b) => {
+        const mergeA = repoMergeMs.get(a.repo) ?? latestMergeMs
+        const mergeB = repoMergeMs.get(b.repo) ?? latestMergeMs
+        const startA = a.startedAt ? Date.parse(a.startedAt) : NaN
+        const startB = b.startedAt ? Date.parse(b.startedAt) : NaN
+        const phase = (mergeMs: number, startMs: number) => {
+          if (!Number.isFinite(mergeMs) || !Number.isFinite(startMs)) return 1
+          return startMs >= mergeMs ? 0 : 2
+        }
+        const pA = phase(mergeA, startA)
+        const pB = phase(mergeB, startB)
+        if (pA !== pB) return pA - pB
+
+        if (!Number.isFinite(latestMergeMs)) {
+          if (a.citedOrder !== null && b.citedOrder !== null) return a.citedOrder - b.citedOrder
+          if (a.citedOrder !== null) return -1
+          if (b.citedOrder !== null) return 1
+        }
+
+        const matchA = scoreWorkflowMatch(a.workflowName, a.displayTitle, cardTokens)
+        const matchB = scoreWorkflowMatch(b.workflowName, b.displayTitle, cardTokens)
+        if ((matchA > 0) !== (matchB > 0)) return matchA > 0 ? -1 : 1
+        if (matchA !== matchB) return matchB - matchA
+
         if (a.citedOrder !== null && b.citedOrder !== null) return a.citedOrder - b.citedOrder
         if (a.citedOrder !== null) return -1
         if (b.citedOrder !== null) return 1
+
+        if (Number.isFinite(startA) && Number.isFinite(startB) && startA !== startB) return startB - startA
+        return 0
+      })
+
+    for (const c of fallbackRanked) {
+      if (selectedRuns.length >= MAX_RUNS_PER_CARD) break
+      const key = `${c.repo}#${c.runId}`
+      if (!selectedRunKeys.has(key)) {
+        selectedRuns.push(c)
+        selectedRunKeys.add(key)
       }
+    }
 
-      const matchA = scoreWorkflowMatch(a.workflowName, a.displayTitle, cardTokens)
-      const matchB = scoreWorkflowMatch(b.workflowName, b.displayTitle, cardTokens)
-      if ((matchA > 0) !== (matchB > 0)) return matchA > 0 ? -1 : 1
-      if (matchA !== matchB) return matchB - matchA
+    interface JobLogCandidate {
+      repo: string
+      runId: string
+      runUrl: string
+      jobId: string
+      jobName: string
+      attempt: number
+      headSha: string | null
+      beforeMerge: boolean
+      criterionIds: string[]
+      isDirect: boolean
+      wordScore: number
+      isAttempt1Failure: boolean
+      orderIndex: number
+    }
+    const jobLogCandidates = new Map<string, JobLogCandidate>()
+    let jobCandidateOrder = 0
 
-      if (a.citedOrder !== null && b.citedOrder !== null) return a.citedOrder - b.citedOrder
-      if (a.citedOrder !== null) return -1
-      if (b.citedOrder !== null) return 1
-
-      if (Number.isFinite(startA) && Number.isFinite(startB) && startA !== startB) return startB - startA
-      return 0
-    })
-
-    for (const run of rankedRuns.slice(0, MAX_RUNS_PER_CARD)) {
-      try {
-        const readback = await runReader(run.repo, run.runId, run.jobIds[0] ?? null)
-        const startTime = readback.startedAt ?? readback.createdAt ?? null
-        const mergeMs = repoMergeMs.get(run.repo) ?? latestMergeMs
-        const startMs = startTime ? Date.parse(startTime) : NaN
-        const beforeMerge = Number.isFinite(mergeMs) && Number.isFinite(startMs) && startMs < mergeMs
-        const attemptNum = readback.attempt ?? 1
-        const attemptNote = attemptNum > 1 ? `${attemptNum} (rerun: attempt > 1)` : String(attemptNum)
-
-        const summaryText = [
-          `Workflow: ${readback.workflowName ?? 'unknown'}`,
-          `Title: ${readback.displayTitle ?? 'none'}`,
-          `Result: status=${readback.status}, conclusion=${readback.conclusion ?? 'none'}`,
-          `Attempt: ${attemptNote}`,
-          `Event: ${readback.event ?? 'unknown'}`,
-          `Branch: ${readback.headBranch ?? 'unknown'}`,
-          `Commit: ${readback.headSha ?? 'unknown'}`,
-          `Start time: ${startTime ?? 'unknown'}`,
-          beforeMerge ? 'Timing: before the merge' : null,
-        ].filter(Boolean).join(' | ')
-
-        const targetedJobs = run.jobIds.length
-          ? readback.jobs.filter(j => run.jobIds.includes(j.id))
-          : []
-        const jobsLines = readback.jobs.map(job => {
-          const runnerParts = [
-            job.runnerName ? `runner=${job.runnerName}` : null,
-            job.labels?.length ? `labels=[${job.labels.join(', ')}]` : null,
-          ].filter(Boolean)
-          const base = `- ${job.name} (id=${job.id || 'unknown'}): status=${job.status}, conclusion=${job.conclusion ?? 'none'}${runnerParts.length ? `, ${runnerParts.join(', ')}` : ''}`
-          const shouldShowSteps = targetedJobs.includes(job) || job.conclusion === 'failure'
-          if (!shouldShowSteps || !job.steps?.length) return base
-          const stepSummary = job.steps
-            .map(step => `${step.name}: ${step.conclusion ?? step.status}`)
-            .join('; ')
-          return `${base} [steps: ${stepSummary}]`
-        })
-        const jobsText = jobsLines.length > 0
-          ? `Jobs (${readback.jobs.length}):\n${jobsLines.join('\n')}`
-          : 'Jobs: none recorded'
-
-        const media: EvidenceItem['media'] = [
-          ...chunkCaptionMedia('run_summary', readback.url ?? run.url, summaryText),
-          ...chunkCaptionMedia('run_jobs', readback.url ?? run.url, jobsText),
-        ]
-
-        newEvidence.push(evidenceItemSchema.parse({
-          evidence_id: `opened-run-${run.repo}-${run.runId}`,
-          criterion_ids: run.criterionIds,
-          source: {
-            kind: 'ci_run_readback',
-            id: `${run.repo}#run-${run.runId}`,
-            url: readback.url ?? run.url,
-          },
-          captured_at: new Date().toISOString(),
-          environment: 'github-read-only',
-          role: 'inspector-gh',
-          build_revision: packet.build.revision,
-          reported_by: 'inspector:gh',
-          access: { status: 'available', reason: null },
-          media,
-          opened_scope: 'ci_run_readback',
-          run_result: readback.conclusion ?? readback.status,
-          run_attempt: attemptNum,
-          run_commit: readback.headSha,
-          run_branch: readback.headBranch,
-          run_trigger: readback.event,
-          run_started_at: startTime,
-          before_merge: beforeMerge,
-          run_jobs: readback.jobs.map(j => ({
-            id: j.id,
-            name: j.name,
-            status: j.status,
-            conclusion: j.conclusion,
-            ...(j.runnerName ? { runner_name: j.runnerName } : {}),
-            ...(j.labels?.length ? { labels: j.labels } : {}),
-          })),
-        }))
-      } catch (error) {
+    for (const run of selectedRuns) {
+      const key = `${run.repo}#${run.runId}`
+      if (!openedRunCache.has(key) && openedRunCache.size >= MAX_RUNS_PER_CARD) {
+        continue
+      }
+      const outcome = await readRunCached(run)
+      if (!outcome.ok) {
+        const error = outcome.error
         unavailableSources.push({
           source: `github-run:${run.repo}#${run.runId}`,
           reason: clip(error instanceof Error ? error.message : String(error), 1000) || 'Could not open requested GitHub Actions run',
           blocked_action: 'read-only GitHub Actions run inspection',
         })
+        continue
+      }
+      const readback = outcome.data
+      const startTime = readback.startedAt ?? readback.createdAt ?? null
+      const mergeMs = repoMergeMs.get(run.repo) ?? latestMergeMs
+      const startMs = startTime ? Date.parse(startTime) : NaN
+      const beforeMerge = Number.isFinite(mergeMs) && Number.isFinite(startMs) && startMs < mergeMs
+      const attemptNum = readback.attempt ?? 1
+      const attemptNote = attemptNum > 1
+        ? `${attemptNum} (rerun: attempt > 1 — not a first-attempt pass)`
+        : String(attemptNum)
+      const resolvedRunUrl = readback.url ?? run.url
+
+      const summaryText = [
+        `Workflow: ${readback.workflowName ?? 'unknown'}`,
+        `Title: ${readback.displayTitle ?? 'none'}`,
+        `Result: status=${readback.status}, conclusion=${readback.conclusion ?? 'none'}`,
+        `Attempt: ${attemptNote}`,
+        `Event: ${readback.event ?? 'unknown'}`,
+        `Branch: ${readback.headBranch ?? 'unknown'}`,
+        `Commit: ${readback.headSha ?? 'unknown'}`,
+        `Start time: ${startTime ?? 'unknown'}`,
+        beforeMerge ? 'Timing: before the merge' : null,
+      ].filter(Boolean).join(' | ')
+
+      const targetedJobs = run.jobIds.length
+        ? readback.jobs.filter(j => run.jobIds.includes(j.id))
+        : []
+      const formatJobLine = (job: RunJobInfo, prefix = '- ', showSteps = false) => {
+        const runnerParts = [
+          job.runnerName ? `runner=${job.runnerName}` : null,
+          job.labels?.length ? `labels=[${job.labels.join(', ')}]` : null,
+        ].filter(Boolean)
+        const base = `${prefix}${job.name} (id=${job.id || 'unknown'}): status=${job.status}, conclusion=${job.conclusion ?? 'none'}${runnerParts.length ? `, ${runnerParts.join(', ')}` : ''}`
+        if (!showSteps || !job.steps?.length) return base
+        const stepSummary = job.steps
+          .map(step => `${step.name}: ${step.conclusion ?? step.status}`)
+          .join('; ')
+        return `${base} [steps: ${stepSummary}]`
+      }
+      const jobsLines = readback.jobs.map(job =>
+        formatJobLine(job, '- ', targetedJobs.includes(job) || job.conclusion === 'failure'),
+      )
+      const attempt1Lines = attemptNum > 1
+        ? (readback.attempt1Jobs?.length
+          ? readback.attempt1Jobs.map(job => formatJobLine(job, '- Attempt 1: ', false))
+          : ['- Attempt 1 jobs: unavailable'])
+        : []
+      const combinedJobLines = [...jobsLines, ...attempt1Lines]
+      const jobsText = combinedJobLines.length > 0
+        ? `Jobs (${readback.jobs.length}${attemptNum > 1 ? `, attempt=${attemptNum} + attempt 1` : ''}):\n${combinedJobLines.join('\n')}`
+        : 'Jobs: none recorded'
+
+      const media: EvidenceItem['media'] = [
+        ...chunkCaptionMedia('run_summary', resolvedRunUrl, summaryText),
+        ...chunkCaptionMedia('run_jobs', resolvedRunUrl, jobsText),
+      ]
+
+      const registerJobCandidate = (job: RunJobInfo, jobAttempt: number) => {
+        if (!job.id) return
+        const jKey = `${run.repo}#${job.id}`
+        const isDirect = run.jobIds.includes(job.id)
+        const wordScore = scoreWorkflowMatch(job.name, null, cardTokens)
+        const isFail = job.conclusion === 'failure' || job.conclusion === 'timed_out' || job.conclusion === 'action_required'
+        const isAttempt1Failure = jobAttempt === 1 && isFail
+        const existing = jobLogCandidates.get(jKey)
+        if (existing) {
+          existing.isDirect = existing.isDirect || isDirect
+          existing.isAttempt1Failure = existing.isAttempt1Failure || isAttempt1Failure
+          return
+        }
+        jobLogCandidates.set(jKey, {
+          repo: run.repo,
+          runId: readback.runId || run.runId,
+          runUrl: resolvedRunUrl,
+          jobId: job.id,
+          jobName: job.name,
+          attempt: jobAttempt,
+          headSha: readback.headSha,
+          beforeMerge,
+          criterionIds: run.criterionIds,
+          isDirect,
+          wordScore,
+          isAttempt1Failure,
+          orderIndex: jobCandidateOrder++,
+        })
+      }
+
+      for (const job of readback.jobs) {
+        registerJobCandidate(job, attemptNum)
+      }
+      if (attemptNum > 1 && readback.attempt1Jobs) {
+        for (const a1Job of readback.attempt1Jobs) {
+          registerJobCandidate(a1Job, 1)
+        }
+      }
+      for (const directJobId of run.jobIds) {
+        const jKey = `${run.repo}#${directJobId}`
+        if (!jobLogCandidates.has(jKey)) {
+          jobLogCandidates.set(jKey, {
+            repo: run.repo,
+            runId: readback.runId || run.runId,
+            runUrl: resolvedRunUrl,
+            jobId: directJobId,
+            jobName: directJobId,
+            attempt: attemptNum,
+            headSha: readback.headSha,
+            beforeMerge,
+            criterionIds: run.criterionIds,
+            isDirect: true,
+            wordScore: 0,
+            isAttempt1Failure: false,
+            orderIndex: jobCandidateOrder++,
+          })
+        }
+      }
+
+      newEvidence.push(evidenceItemSchema.parse({
+        evidence_id: `opened-run-${run.repo}-${run.runId}`,
+        criterion_ids: run.criterionIds,
+        source: {
+          kind: 'ci_run_readback',
+          id: `${run.repo}#run-${run.runId}`,
+          url: resolvedRunUrl,
+        },
+        captured_at: new Date().toISOString(),
+        environment: 'github-read-only',
+        role: 'inspector-gh',
+        build_revision: packet.build.revision,
+        reported_by: 'inspector:gh',
+        access: { status: 'available', reason: null },
+        media,
+        opened_scope: 'ci_run_readback',
+        run_result: readback.conclusion ?? readback.status,
+        run_attempt: attemptNum,
+        run_commit: readback.headSha,
+        run_branch: readback.headBranch,
+        run_trigger: readback.event,
+        run_started_at: startTime,
+        before_merge: beforeMerge,
+        run_jobs: readback.jobs.map(j => ({
+          id: j.id,
+          name: j.name,
+          status: j.status,
+          conclusion: j.conclusion,
+          ...(j.runnerName ? { runner_name: j.runnerName } : {}),
+          ...(j.labels?.length ? { labels: j.labels } : {}),
+        })),
+        ...(attemptNum > 1 && readback.attempt1Jobs
+          ? {
+            attempt_1_jobs: readback.attempt1Jobs.map(j => ({
+              id: j.id,
+              name: j.name,
+              status: j.status,
+              conclusion: j.conclusion,
+              ...(j.runnerName ? { runner_name: j.runnerName } : {}),
+              ...(j.labels?.length ? { labels: j.labels } : {}),
+            })),
+          }
+          : {}),
+      }))
+    }
+
+    // 2b. Read up to MAX_JOB_LOGS_PER_CARD job logs (direct > card word match > attempt-1 failure)
+    if (jobLogReader && jobLogCandidates.size > 0) {
+      const rankedJobLogs = [...jobLogCandidates.values()]
+        .filter(j => j.isDirect || j.wordScore > 0 || j.isAttempt1Failure)
+        .sort((a, b) => {
+          const tier = (c: JobLogCandidate) => (c.isDirect ? 0 : c.wordScore > 0 ? 1 : 2)
+          const tA = tier(a)
+          const tB = tier(b)
+          if (tA !== tB) return tA - tB
+          if (tA === 1 && a.wordScore !== b.wordScore) return b.wordScore - a.wordScore
+          if (a.beforeMerge !== b.beforeMerge) return a.beforeMerge ? 1 : -1
+          return a.orderIndex - b.orderIndex
+        })
+        .slice(0, MAX_JOB_LOGS_PER_CARD)
+
+      for (const job of rankedJobLogs) {
+        try {
+          const rawLog = await jobLogReader(job.repo, job.runId, job.jobId)
+          const excerpt = selectJobLogExcerpt(rawLog, {
+            jobId: job.jobId,
+            jobName: job.jobName,
+            runId: job.runId,
+            attempt: job.attempt,
+            commit: job.headSha,
+            cardTokens,
+          })
+          const jobUrl = `${job.runUrl}/job/${job.jobId}`
+          newEvidence.push(evidenceItemSchema.parse({
+            evidence_id: `opened-job-log-${job.repo}-${job.jobId}`,
+            criterion_ids: job.criterionIds,
+            source: {
+              kind: 'job_log_readback',
+              id: `${job.repo}#job-${job.jobId}`,
+              url: jobUrl,
+            },
+            captured_at: new Date().toISOString(),
+            environment: 'github-read-only',
+            role: 'inspector-gh',
+            build_revision: packet.build.revision,
+            reported_by: 'inspector:gh',
+            access: { status: 'available', reason: null },
+            media: chunkCaptionMedia('job_log', jobUrl, excerpt),
+            opened_scope: 'job_log_readback',
+            run_id: job.runId,
+            job_id: job.jobId,
+            job_name: job.jobName,
+            run_attempt: job.attempt,
+            run_commit: job.headSha,
+            before_merge: job.beforeMerge,
+          }))
+        } catch (error) {
+          unavailableSources.push({
+            source: `github-job-log:${job.repo}#${job.jobId}`,
+            reason: clip(error instanceof Error ? error.message : String(error), 1000) || 'Could not read GitHub Actions job log',
+            blocked_action: 'read-only GitHub Actions job log inspection',
+          })
+        }
       }
     }
 
