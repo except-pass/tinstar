@@ -9,6 +9,94 @@ import type {
   UnavailableSourceNotice,
 } from './types'
 
+export const MAX_QUESTION_WORDS = 25
+
+export function countQuestionWords(text: string): number {
+  const trimmed = text.trim()
+  return trimmed ? trimmed.split(/\s+/).length : 0
+}
+
+/**
+ * Remove criterion IDs and comment numbers from a question string while
+ * keeping ordinary card keys and plain words intact.
+ */
+export function stripTechnicalIdsFromQuestion(text: string, criterionIds: readonly string[] = []): string {
+  let cleaned = text
+  for (const id of criterionIds) {
+    const trimmed = id.trim()
+    if (!trimmed) continue
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    cleaned = cleaned.replace(new RegExp(`(?:\\b(?:for|on|in|to|of)\\s+)?\\(?(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])\\)?(?:\\s*[:\\-])?`, 'giu'), ' ')
+  }
+  cleaned = cleaned
+    .replace(/(?:\b(?:for|on|in|to|of)\s+)?\(?\b(?:AC|OMITTED)-\d+\b\)?(?:\s*[:\-])?/gi, ' ')
+    .replace(/(?:\b(?:from|in|on|at|see)\s+)?\bcomments?\s*(?:id\s*)?#?\d+\b/gi, ' ')
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .replace(/^\s*[:\-–—]+\s*/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  return cleaned
+}
+
+/**
+ * Shorten text to fit both `maxChars` and `maxWords` without cutting any word.
+ */
+export function shortenWordsWithoutCutting(
+  text: string,
+  maxChars: number,
+  maxWords: number,
+  ellipsis = '...',
+): string {
+  const normalized = text.replace(/\s+/g, ' ').trim()
+  if (!normalized) return ''
+  const words = normalized.split(/\s+/)
+  if (words.length <= maxWords && normalized.length <= maxChars) {
+    return normalized
+  }
+  const kept: string[] = []
+  for (const word of words) {
+    if (kept.length >= maxWords) break
+    const candidate = [...kept, word].join(' ')
+    if (candidate.length + ellipsis.length > maxChars) break
+    kept.push(word)
+  }
+  if (kept.length === 0) {
+    return ellipsis.length <= maxChars ? ellipsis : ''
+  }
+  const joined = kept.join(' ').replace(/[,;:\-]+$/, '')
+  return `${joined || kept.join(' ')}${ellipsis}`
+}
+
+export function questionFragment(text: string, maxWords: number, maxChars = 300): string {
+  const plain = text.replace(/[!?]+|\.+(?=\s|$)/g, ' ').trim()
+  return shortenWordsWithoutCutting(plain, maxChars, maxWords, '…')
+}
+
+/**
+ * Enforce at most one plain-sentence question of at most 25 words without
+ * criterion or comment numbers, never cutting a word mid-token.
+ */
+export function formatPlainQuestion(
+  raw: string | null | undefined,
+  options: { criterionIds?: readonly string[]; maxWords?: number; maxChars?: number } = {},
+): string | null {
+  const maxWords = options.maxWords ?? MAX_QUESTION_WORDS
+  const maxChars = options.maxChars ?? 1000
+  const normalized = (raw ?? '').replace(/\s+/g, ' ').trim()
+  if (!normalized) return null
+
+  const stripped = stripTechnicalIdsFromQuestion(normalized, options.criterionIds)
+  if (!stripped) return null
+  const sentences = stripped
+    .split(/(?<=[.!])\s+|(?<=\?)\s*/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  const firstQuestion = sentences.find(s => s.endsWith('?')) ?? sentences[0] ?? stripped
+  const suffix = firstQuestion.endsWith('?') ? '...?' : '...'
+  const result = shortenWordsWithoutCutting(firstQuestion, maxChars, maxWords, suffix)
+  return result && result !== suffix ? result : null
+}
+
 export function formatRelevantEvidence({ label, url }: ProofLink): string {
   if (url.length > 500) return label
   if (url.length >= 498) return url
@@ -103,10 +191,14 @@ export function applyConflictingComments(
   const reasonText = wasPositive
     ? `Cancelled positive proposal due to comment ${first.comment_id}: ${first.summary}`
     : `Hold due to later comment ${first.comment_id}: ${first.summary}`
-  const question = `Later comment ${first.comment_id} (${first.summary}) conflicts with earlier proof. Hold or return?`
+  const summary = stripTechnicalIdsFromQuestion(first.summary, verdict.findings.map(f => f.criterion_id))
+  const question = formatPlainQuestion(
+    `Does the later comment (${questionFragment(summary, 16)}) require a hold or return?`,
+  ) ?? 'Does the later comment require a hold or return?'
 
   return {
     ...verdict,
+    open_question: question,
     recommendation: {
       action: 'needs_owner',
       destination: null,
