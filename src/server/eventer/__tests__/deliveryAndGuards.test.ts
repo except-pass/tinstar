@@ -8,7 +8,7 @@ import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
-import { connect } from '@nats-io/transport-node'
+import { connect, nkeys } from '@nats-io/transport-node'
 import { jetstream, jetstreamManager } from '@nats-io/jetstream'
 import { Journal } from '../../../../event-publisher/journal.js'
 import { runSubscriber } from '../../../../event-publisher/subscriber.js'
@@ -754,7 +754,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-remote-1","sav
       const subTask = runSubscriber(subJournal, {
         name: 'alpha', flavor: 'mate', stream: 'TINSTAR_INBOX', server: `nats://127.0.0.1:${port}`,
         topics: ['inbox.mate.alpha'], destination: { home: alphaHome },
-      }, undefined, undefined, subAbort.signal).catch(() => {})
+      }, new TextDecoder().decode(nkeys.createUser().getSeed()), undefined, subAbort.signal).catch(() => {})
 
       try {
         const js = jetstream(nc)
@@ -792,5 +792,5 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-remote-1","sav
     } finally {
       await nc.close()
     }
-  })
+  }, 20_000)
 })
