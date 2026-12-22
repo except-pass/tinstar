@@ -786,7 +786,7 @@ describe('Inspector assembler', () => {
     ['Merged 2026-12-22 via https://github.com/org/repo/pull/405\nCommit: a1b2c3d', 'a1b2c3d'],
     ['Commit 1 of 2: https://github.com/org/repo/commit/a1b2c3d', 'a1b2c3d'],
     ['Build 2 tests passed on commit a1b2c3d', 'a1b2c3d'],
-    ['Merged TSW-505 into main', 'unidentified'],
+    ['Merged DEMO-505 into main', 'unidentified'],
     ['Merge AC-01', 'unidentified'],
     ['Build 1234567 SHA=abcdef1', 'abcdef1'],
     ['Commit: abcdef1 https://github.com/org/repo/commits/1234567', '1234567'],
@@ -871,6 +871,284 @@ describe('Inspector assembler', () => {
     })
     expect(packet.build.revision).toBe('unidentified')
     expect(packet.findings[0]).toMatchObject({ state: 'missing', note: 'The card states no criteria.' })
+  })
+
+  it.each([null, 'rev-1'])('accepts unattributed post-revision screenshots on build %s without returning pass', priorBuild => {
+    const ownerPlan = {
+      ...singlePlan,
+      criteria: [{ ...singlePlan.criteria[0]!, owner_reserved: 'Owner judges layout' }],
+    }
+    const packet = assembleReviewPacket({
+      card,
+      contract: {
+        verification_plan: ownerPlan,
+        criterion_changed_at: { 'AC-01': '2026-12-22T12:30:00Z' },
+      },
+      ...(priorBuild ? { build: { kind: 'web', revision: priorBuild, url: null } } : {}),
+      comments: { complete: true, items: [] },
+      attachments: {
+        status: 'available',
+        items: [
+          { ...attachment, id: '11', created_at: old, criterion_ids: ['AC-01'], ...(priorBuild ? { build_revision: priorBuild } : {}) },
+          { ...attachment, id: '12', created_at: recent, criterion_ids: ['AC-01'] },
+        ],
+      },
+    })
+    expect(packet.findings[0]).toMatchObject({ state: 'unknown', evidence_ids: ['att-12'] })
+    expect(packet.recommendation.action).toBe('needs_owner')
+  })
+
+  it.each(['check', 'screenshot'])('recognizes fresh proof after a prior build was replaced by a %s', source => {
+    const packet = assembleReviewPacket({
+      card,
+      contract: {
+        verification_plan: { ...singlePlan, criteria: [{ ...singlePlan.criteria[0]!, owner_reserved: 'Owner judges layout' }] },
+        criterion_changed_at: { 'AC-01': '2026-12-22T12:30:00Z' },
+      },
+      build: { kind: 'web', revision: 'rev-2', url: null },
+      comments: { complete: true, items: [
+        { id: '1', created_at: '2026-12-22T11:00:00Z', body: 'Independent check AC-01 PASS build: rev-1' },
+        ...(source === 'check' ? [{ id: '2', created_at: old, body: 'Independent check AC-01 PASS build: rev-2' }] : []),
+      ] },
+      attachments: { status: 'available', items: [
+        ...(source === 'screenshot' ? [{ ...attachment, build_revision: 'rev-2' }] : []),
+        { ...attachment, id: '12', created_at: recent },
+      ] },
+    })
+    expect(packet.findings[0]).toMatchObject({ state: 'unknown', evidence_ids: ['att-12'] })
+    expect(packet.recommendation.action).toBe('needs_owner')
+  })
+
+  it.each([
+    ['Independent check AC-01 PASS build: rev-2', 'fail', 'return'],
+    ['Submit for Review build: rev-2', 'fail', 'return'],
+    ['Independent check AC-01 PASS build: rev-2', 'inaccessible', 'gathering'],
+  ])('retains unattributed %s follow-up evidence (%s) despite late old checks', (body, state, action) => {
+    const created_at = '2026-12-22T13:15:00Z'
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: singlePlan },
+      build: { kind: 'backend', revision: 'rev-2', url: null },
+      comments: { complete: true, items: [
+        { id: '1', created_at: recent, body },
+        ...(state === 'fail' ? [{ id: '2', created_at, body: 'AC-01 FAIL' }] : []),
+        { id: '3', created_at: '2026-12-22T13:30:00Z', body: 'Independent check AC-01 PASS build: rev-1' },
+      ] },
+      attachments: { status: 'available', items: state === 'inaccessible' ? [{ ...deniedFile, created_at }] : [] },
+    })
+    expect(packet.findings[0]?.state).toBe(state)
+    expect(packet.recommendation).toMatchObject({ action, eligible: false })
+  })
+
+  it('does not let a late old-build comment hide fresh proof for the new build', () => {
+    const ownerPlan = {
+      ...singlePlan,
+      criteria: [{ ...singlePlan.criteria[0]!, owner_reserved: 'Owner judges layout' }],
+    }
+    const packet = assembleReviewPacket({
+      card,
+      contract: { verification_plan: ownerPlan },
+      build: { kind: 'backend', revision: 'rev-2', url: null },
+      comments: {
+        complete: true,
+        items: [
+          { id: '2', created_at: '2026-12-22T13:30:00Z', body: 'Independent check AC-01 PASS build: rev-1' },
+        ],
+      },
+      attachments: {
+        status: 'available',
+        items: [
+          { ...attachment, id: '21', created_at: '2026-12-22T13:00:00Z', criterion_ids: ['AC-01'], build_revision: 'rev-2' },
+        ],
+      },
+    })
+    expect(packet.findings[0]).toMatchObject({ state: 'unknown', evidence_ids: ['att-21'] })
+    expect(packet.recommendation.action).toBe('needs_owner')
+  })
+
+  it.each([
+    { body: 'AC-01 FAIL' },
+    { body: 'AC-01 FAIL', created_at: '2026-12-22T12:30:00Z' },
+    { body: 'AC-01 blocked', kind: 'blocker' as const },
+    { body: 'Waiver: AC-01 — temporary exception' },
+  ])('keeps superseded unreported verdict "$body" stale after build replacement', oldVerdict => {
+    const packet = assembleReviewPacket({
+      card,
+      contract: { verification_plan: singlePlan },
+      build: { kind: 'backend', revision: 'rev-2', url: null },
+      comments: {
+        complete: true,
+        items: [
+          { id: '1', created_at: '2026-12-22T12:00:00Z', ...oldVerdict },
+          { id: '2', created_at: '2026-12-22T12:30:00Z', body: 'Independent check AC-01 PASS build: rev-1' },
+        ],
+      },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings[0]).toMatchObject({ state: 'stale', evidence_ids: ['comment-2'] })
+    expect(packet.recommendation.action).toBe('gathering')
+  })
+
+  it.each([
+    ['blocker', 'blocked', 'gathering'],
+    ['substitute', 'substitute', 'needs_owner'],
+  ] as const)('honors structured %s over failure and waiver prose', (kind, state, action) => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: singlePlan },
+      comments: { complete: true, items: [{
+        id: '1', created_at: recent, kind, criterion_ids: ['AC-01'], build_revision: 'rev-2',
+        body: 'AC-01 test failed on hardware\nWaiver: AC-01 temporary exception',
+      }] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings[0]?.state).toBe(state)
+    expect(packet.recommendation.action).toBe(action)
+  })
+
+  it('retains both waiver scopes when each describes a failure', () => {
+    const scopes = ['AC-01 — test failed on Safari', 'AC-02 — test failed on mobile']
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [{
+        id: '1', created_at: recent, build_revision: 'rev-2',
+        body: scopes.map(scope => `Waiver: ${scope}`).join('\n'),
+      }] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings.map(f => f.state)).toEqual(['waived', 'waived'])
+    packet.findings.forEach((finding, i) => expect(finding.waiver?.scope).toContain(scopes[i]))
+    expect(packet.recommendation.action).toBe('needs_owner')
+  })
+
+  it('keeps a single-line waiver mentioning a failure as waived', () => {
+    const textWaiver = assembleReviewPacket({
+      card,
+      contract: { verification_plan: singlePlan },
+      comments: {
+        complete: true,
+        items: [{
+          id: '1',
+          author: 'owner',
+          created_at: recent,
+          body: 'Waiver: AC-01 — test failed; accepted for this cycle build: rev-2',
+        }],
+      },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(textWaiver.findings[0]).toMatchObject({
+      state: 'waived',
+      waiver: { source: 'owner (comment 1)', scope: 'AC-01 — test failed; accepted for this cycle build: rev-2' },
+    })
+    expect(textWaiver.recommendation.action).toBe('needs_owner')
+  })
+
+  it('keeps a structured waiver whose body mentions a failure as waived', () => {
+    const structuredWaiver = assembleReviewPacket({
+      card,
+      contract: { verification_plan: singlePlan },
+      comments: {
+        complete: true,
+        items: [{
+          id: '2',
+          author: 'owner',
+          kind: 'waiver',
+          criterion_ids: ['AC-01'],
+          build_revision: 'rev-2',
+          waiver: { source: 'owner:demo-owner', scope: 'AC-01 cycle waiver' },
+          body: 'Waive AC-01: test failed in CI',
+          created_at: recent,
+        }],
+      },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(structuredWaiver.findings[0]).toMatchObject({
+      state: 'waived',
+      waiver: { source: 'owner:demo-owner', scope: 'AC-01 cycle waiver' },
+    })
+    expect(structuredWaiver.recommendation.action).toBe('needs_owner')
+  })
+
+  it.each([
+    ['blocked', 'AC-01 test failed while waiting for rig build: rev-2', 'blocked'],
+    ['substitute', 'AC-01 test failed on hardware; simulation only build: rev-2', 'substitute'],
+    ['pass', 'AC-01 simulation only note: prior test failed; verified OK build: rev-2', 'pass'],
+  ] as const)('honors explicit comment.outcome %s over prose in comment.body', (outcome, body, expectedState) => {
+    const packet = assembleReviewPacket({
+      card,
+      contract: { verification_plan: singlePlan },
+      comments: {
+        complete: true,
+        items: [{
+          id: '3',
+          kind: 'independent_check',
+          criterion_ids: ['AC-01'],
+          outcome,
+          build_revision: 'rev-2',
+          body,
+          created_at: recent,
+        }],
+      },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings[0]?.state).toBe(expectedState)
+  })
+
+  it('still marks denied waivers, failures outside the waiver line, and unreadable companion passes appropriately', () => {
+    for (const body of [
+      'Waiver: AC-01 — denied because test failed build: rev-2',
+      'Waiver: AC-01 — accepted for this cycle build: rev-2\nAC-01 FAIL on Chrome',
+    ]) {
+      const packet = assembleReviewPacket({
+        card,
+        contract: { verification_plan: singlePlan },
+        comments: { complete: true, items: [{ id: '4', body, created_at: recent }] },
+        attachments: { status: 'available', items: [] },
+      })
+      expect(packet.findings[0]?.state).toBe('fail')
+      expect(packet.recommendation.action).toBe('return')
+    }
+
+    const guardedPass = assembleReviewPacket({
+      card,
+      contract: { verification_plan: singlePlan },
+      comments: {
+        complete: true,
+        items: [{
+          id: '5',
+          kind: 'independent_check',
+          criterion_ids: ['AC-01'],
+          outcome: 'pass',
+          build_revision: 'rev-2',
+          body: 'Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\nAC-01 PASS',
+          created_at: recent,
+        }],
+      },
+      attachments: { status: 'available', items: [deniedFile] },
+    })
+    expect(guardedPass.findings[0]?.state).toBe('inaccessible')
+  })
+
+  it.each(['unavailable', 'not_readable_yet'] as const)('counts cards with %s attachments as incomplete rather than found in queue reports', status => {
+    const packet = assembleReviewPacket({
+      card,
+      contract: { verification_plan: singlePlan },
+      comments: {
+        complete: true,
+        items: [{
+          id: '1',
+          body: 'Independent check AC-01 PASS build: rev-1',
+          created_at: recent,
+        }],
+      },
+      attachments: { status, reason: 'Attachment inventory unreachable' },
+    })
+    const report = buildQueueReport({
+      snapshot_id: `unread-${status}`,
+      expected: 1,
+      paging_complete: true,
+      entries: [{ card_key: card.key, card_title: card.title, packet }],
+    })
+    expect(report.cards[0]).toMatchObject({ read_status: 'incomplete', eligible: false })
+    expect(report.counts).toMatchObject({ found: 1, incomplete: 1 })
   })
 })
 

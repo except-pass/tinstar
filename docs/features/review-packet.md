@@ -30,8 +30,11 @@ Check `coverage.complete` and `coverage.reason` before relying on the totals.
 Interrupted paging and failed reads can leave a partial snapshot. Failed reads
 appear in the report without packets. The four evidence counts overlap.
 For example, a card with readable proof for one criterion and stale proof for
-another counts toward both `found` and `stale`. Finding evidence does not
-establish that a check passed.
+another counts toward both `found` and `stale`. If Inspector cannot read the
+attachment list, the card counts toward `incomplete` even when readable
+comments count toward `found`. Its `read_status` is `incomplete` unless
+`stale` or `inaccessible` takes precedence. Finding evidence does not establish
+that a check passed.
 
 Inspector matches Jira comments and attachments to the
 [handoff plan](workflow.md#one-call-approved-implementation-handoffs).
@@ -41,6 +44,18 @@ with the observed result. The label identifies the check in the comment.
 Worker reports remain separate. The report reads text attachments up to
 64 KiB and uses metadata for larger or binary files. See
 [attachment downloads](jira-work.md#read-jira-attachments) to inspect those files.
+
+After a criterion changes, a fresh screenshot without a build ID can clear
+`stale` if there is no unresolved build mismatch. It cannot establish an
+independent pass. A late comment about an older build does not displace
+current-build proof or revive a verdict that a later check superseded.
+
+Put each waiver on its own line starting with `Waiver:`. An active waiver
+can describe the failure it covers. Inspector still checks denied waivers
+and text outside waiver lines for failures. Explicit comment outcomes take
+precedence over structured waiver, blocker or substitute details, which in
+turn take precedence over wording in the comment. An explicit pass still
+requires access to the attachment in a Tin Star upload comment.
 
 Packets without a handoff plan are marked `inferred`. Cards sharing a GitHub
 pull request link to one another and retain separate findings.
