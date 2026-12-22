@@ -607,6 +607,48 @@ function resolveTrustedRecorder(
 
 export interface ExtractRelayedOptions {
   ownerName?: string | null
+  cardKey?: string | null
+}
+
+function extractDecisionRefFromText(text: string): { decisionCard: string | null; decisionId: string | null } {
+  const cardBefore = /\b(?<card>[A-Z][A-Z0-9_]*-[1-9]\d*)\s+(?:decision\s+)?(?<dec>D[1-9]\d*)\b/i.exec(text)
+  if (cardBefore?.groups) {
+    return {
+      decisionCard: cardBefore.groups.card!.toUpperCase(),
+      decisionId: cardBefore.groups.dec!.toUpperCase(),
+    }
+  }
+  const cardAfter = /\b(?<dec>D[1-9]\d*)\s+(?:on|of|for)\s+(?<card>[A-Z][A-Z0-9_]*-[1-9]\d*)\b/i.exec(text)
+  if (cardAfter?.groups) {
+    return {
+      decisionCard: cardAfter.groups.card!.toUpperCase(),
+      decisionId: cardAfter.groups.dec!.toUpperCase(),
+    }
+  }
+  const bare = /\b(D[1-9]\d*)\b/i.exec(text)
+  return {
+    decisionCard: null,
+    decisionId: bare ? bare[1]!.toUpperCase() : null,
+  }
+}
+
+function resolveDecisionCard(explicitCard: string | null | undefined, contextCardKey?: string | null): string {
+  return explicitCard?.trim().toUpperCase() || contextCardKey?.trim().toUpperCase() || '__CURRENT__'
+}
+
+function textNamesDecisionOnCard(
+  text: string,
+  decisionId: string,
+  recordCard: string,
+  defaultCard: string,
+): boolean {
+  const decEsc = escapeRegExp(decisionId)
+  const re = new RegExp(`(?:\\b([A-Z][A-Z0-9_]*-[1-9]\\d*)\\s+(?:decision\\s+)?)?\\b${decEsc}\\b`, 'gi')
+  for (const match of text.matchAll(re)) {
+    const matchedCard = match[1]?.toUpperCase() || defaultCard
+    if (matchedCard === recordCard) return true
+  }
+  return false
 }
 
 /**
@@ -641,6 +683,8 @@ export function extractRelayedOwnerAnswers(
       if (!recorder) continue
       const rest = decision.groups?.rest ?? ''
       const decisionId = decision.groups?.decisionId?.trim().toUpperCase() || null
+      const headerRef = extractDecisionRefFromText(rest.split(/\r?\n/, 1)[0] ?? '')
+      const decisionCard = headerRef.decisionCard
       const inlineQuote = extractInlineQuoteFromText(rest)
       if (inlineQuote && isStatusOnlyRelayedStatement(inlineQuote)) continue
       if (!inlineQuote && isDecisionRestStatusOnly(rest)) {
@@ -652,6 +696,7 @@ export function extractRelayedOwnerAnswers(
             recorder,
             raw_quote: '',
             decision_id: decisionId,
+            decision_card: decisionCard,
             source_kind: 'answer_decision',
             withdrawn: true,
             raw_note: firstMeaningfulLine(rest),
@@ -669,6 +714,7 @@ export function extractRelayedOwnerAnswers(
         recorder,
         raw_quote: inlineQuote ?? '',
         decision_id: decisionId,
+        decision_card: decisionCard,
         chosen_option: optionMatch,
         source_kind: 'answer_decision',
         raw_note: firstMeaningfulLine(rest),
@@ -696,14 +742,15 @@ export function extractRelayedOwnerAnswers(
         const inlineQuote = extractInlineQuoteFromText(line)
         if (inlineQuote !== null && !hasNegativeOwnerSentenceGuard(prefixBeforeColon, ownerAlt)) {
           if (!isStatusOnlyRelayedStatement(inlineQuote)) {
-            const decMatch = /\b(D[1-9]\d*)\b/i.exec(prefixBeforeColon)
+            const decRef = extractDecisionRefFromText(prefixBeforeColon)
             rawRecords.push({
               comment_id: comment.id,
               date: extractDateFromSentence(prefixBeforeColon, comment.created_at),
               comment_date: comment.created_at,
               recorder,
               raw_quote: inlineQuote,
-              decision_id: decMatch ? decMatch[1]!.toUpperCase() : null,
+              decision_id: decRef.decisionId,
+              decision_card: decRef.decisionCard,
               source_kind: 'comment',
             })
             foundAnyInComment = true
@@ -722,14 +769,15 @@ export function extractRelayedOwnerAnswers(
           let matchedSpan = false
           for (const span of spans) {
             if (!isAttributedOwnerQuoteSpan(sentence, span, ownerAlt)) continue
-            const decMatch = /\b(D[1-9]\d*)\b/i.exec(outside)
+            const decRef = extractDecisionRefFromText(outside)
             rawRecords.push({
               comment_id: comment.id,
               date: extractDateFromSentence(outside, comment.created_at),
               comment_date: comment.created_at,
               recorder,
               raw_quote: span.quote,
-              decision_id: decMatch ? decMatch[1]!.toUpperCase() : null,
+              decision_id: decRef.decisionId,
+              decision_card: decRef.decisionCard,
               source_kind: 'comment',
             })
             matchedSpan = true
@@ -803,36 +851,46 @@ export function extractRelayedOwnerAnswers(
     }
   }
 
-  // Point 3 resolution:
-  // - If a pointing/unquoted note shares a decision_id with a quoted record on the card, use that quote (drop the unquoted pointing note).
-  // - If a decision_id is withdrawn or overtaken by a later record for the same decision_id, mark it so it never becomes a question.
+  // Point 3 resolution (scoped by card + decision_id):
+  // - If a pointing/unquoted note shares a (card, decision_id) with a quoted record on the card, use that quote (drop the unquoted pointing note).
+  // - If a (card, decision_id) is withdrawn or overtaken by a later record for the same (card, decision_id), mark it so it never becomes a question.
+  const scopedKey = (card: string | null | undefined, decId: string | null | undefined): string | null => {
+    if (!decId) return null
+    return `${resolveDecisionCard(card, options.cardKey)}::${decId.toUpperCase()}`
+  }
+  const currentCardNorm = resolveDecisionCard(null, options.cardKey)
   const quotedDecisionIds = new Set<string>([
-    ...ownerDecisionRecords.map(d => d.number.toUpperCase()),
-    ...rawRecords.filter(r => r.raw_quote.trim().length > 0 && r.decision_id).map(r => r.decision_id!.toUpperCase()),
+    ...ownerDecisionRecords.map(d => `${currentCardNorm}::${d.number.toUpperCase()}`),
+    ...rawRecords
+      .filter(r => r.raw_quote.trim().length > 0 && r.decision_id)
+      .map(r => scopedKey(r.decision_card, r.decision_id)!),
   ])
   const withdrawnDecisionIds = new Set<string>(
-    rawRecords.filter(r => r.withdrawn && r.decision_id).map(r => r.decision_id!.toUpperCase()),
+    rawRecords
+      .filter(r => r.withdrawn && r.decision_id)
+      .map(r => scopedKey(r.decision_card, r.decision_id)!),
   )
   const latestIndexByDecision = new Map<string, number>()
   rawRecords.forEach((rec, idx) => {
-    if (rec.decision_id) {
-      latestIndexByDecision.set(rec.decision_id.toUpperCase(), idx)
+    const key = scopedKey(rec.decision_card, rec.decision_id)
+    if (key) {
+      latestIndexByDecision.set(key, idx)
     }
   })
 
   const resolved: RelayedOwnerAnswer[] = []
   for (let i = 0; i < rawRecords.length; i++) {
     const rec = rawRecords[i]!
-    const decId = rec.decision_id?.toUpperCase() ?? null
+    const key = scopedKey(rec.decision_card, rec.decision_id)
     if (!rec.raw_quote.trim()) {
-      if (decId && quotedDecisionIds.has(decId)) {
+      if (key && quotedDecisionIds.has(key)) {
         continue
       }
-      const isWithdrawn = Boolean(rec.withdrawn || (decId && withdrawnDecisionIds.has(decId)))
+      const isWithdrawn = Boolean(rec.withdrawn || (key && withdrawnDecisionIds.has(key)))
       const isOvertaken = Boolean(
-        decId && (
-          (latestIndexByDecision.get(decId) ?? i) > i
-          || ownerDecisionRecords.some(d => d.number.toUpperCase() === decId)
+        key && (
+          (latestIndexByDecision.get(key) ?? i) > i
+          || ownerDecisionRecords.some(d => `${currentCardNorm}::${d.number.toUpperCase()}` === key)
         ),
       )
       resolved.push({
@@ -937,29 +995,45 @@ export function evaluateRelayedOwnerAnswer(
   })
 
   const recordDecisionId = record.decision_id?.trim().toUpperCase() || null
+  const recordCard = resolveDecisionCard(record.decision_card, options.cardKey)
+  const defaultCard = resolveDecisionCard(null, options.cardKey)
   const normalizedQuote = normalizeComparableText(quote)
   const normalizedOption = normalizeComparableText(record.chosen_option)
   const cardKey = options.cardKey?.trim() || null
   const cardKeyRe = cardKey ? new RegExp(`\\b${escapeRegExp(cardKey)}\\b`, 'i') : null
-  const recordDecRe = recordDecisionId ? new RegExp(`\\b${escapeRegExp(recordDecisionId)}\\b`, 'i') : null
   const laterNotes: Array<{ date: string | null; recorder: string; text: string }> = []
 
   const checkStatementAgainstRecord = (params: {
     laterDecisionId: string | null
+    laterDecisionCard?: string | null
     laterOption: string | null
     laterText: string
     laterFullText: string
     laterDate: string
     laterRecorder: string
+    laterCommentId: string
     isRejectReceipt?: boolean
+    isOwnerChannelDecision?: boolean
   }): RelayedAnswerEvaluation | null => {
-    const { laterDecisionId, laterOption, laterText, laterFullText, laterDate, laterRecorder, isRejectReceipt } = params
+    const {
+      laterDecisionId,
+      laterDecisionCard,
+      laterOption,
+      laterText,
+      laterFullText,
+      laterDate,
+      laterRecorder,
+      laterCommentId,
+      isRejectReceipt,
+      isOwnerChannelDecision,
+    } = params
     if (isRejectReceipt) {
       return {
         status: 'contradicted',
         otherText: laterText,
         otherDate: laterDate,
         otherRecorder: laterRecorder,
+        otherCommentId: laterCommentId,
       }
     }
     if (normalizeComparableText(laterText) === normalizedQuote && (!laterOption || !record.chosen_option || normalizeComparableText(laterOption) === normalizedOption)) {
@@ -971,28 +1045,68 @@ export function evaluateRelayedOwnerAnswer(
 
     const withdrawOrLimit = CONTRADICT_WITHDRAW_OR_LIMIT_RE.test(laterFullText)
     const laterDecUpper = laterDecisionId?.trim().toUpperCase() || null
+    const laterCard = resolveDecisionCard(laterDecisionCard, options.cardKey)
 
-    // 1. Same decision number with another choice or withdrawal/limit/replacement
+    // 1. Same (card, decision number) with another choice or withdrawal/limit/replacement
     if (recordDecisionId && laterDecUpper && recordDecisionId === laterDecUpper) {
+      if (recordCard !== laterCard) {
+        // Different card: neither replaces nor contradicts
+        laterNotes.push({
+          date: formatPlainDay(laterDate) ?? laterDate,
+          recorder: laterRecorder,
+          text: laterText,
+        })
+        return null
+      }
+      if (isOwnerChannelDecision) {
+        return {
+          status: 'replaced',
+          replacedByDate: formatPlainDay(laterDate) ?? laterDate,
+          replacedByNumber: laterDecUpper,
+        }
+      }
       return {
         status: 'contradicted',
         otherText: laterText,
         otherDate: laterDate,
         otherRecorder: laterRecorder,
+        otherCommentId: laterCommentId,
       }
     }
 
-    // 2. Later owner statement naming that decision, card, or action AND withdrawing/limiting/replacing it
-    const namesDecision = Boolean(recordDecRe && recordDecRe.test(laterFullText))
-    const namesCard = Boolean(cardKeyRe && cardKeyRe.test(laterFullText))
-    const namesAction = sharesActionOrCriterion(quote, laterText, options.criterionText)
+    // 2. Later owner-channel Answer Decision that names the old decision on the same card (e.g. changing executor/superseding)
+    const namesDecision = Boolean(
+      recordDecisionId && textNamesDecisionOnCard(laterFullText, recordDecisionId, recordCard, defaultCard),
+    )
+    if (isOwnerChannelDecision && namesDecision) {
+      return {
+        status: 'replaced',
+        replacedByDate: formatPlainDay(laterDate) ?? laterDate,
+        replacedByNumber: laterDecUpper,
+      }
+    }
+
+    // 3. Later mate/bot record or free comment naming that decision, card, or action AND withdrawing/limiting/replacing it
+    const namesCard = Boolean(
+      (record.decision_card ? new RegExp(`\\b${escapeRegExp(record.decision_card)}\\b`, 'i').test(laterFullText) : false)
+      || (!record.decision_card && cardKeyRe && cardKeyRe.test(laterFullText)),
+    )
+    const namesAction = (recordCard === defaultCard) && sharesActionOrCriterion(quote, laterText, options.criterionText)
 
     if (withdrawOrLimit && (namesDecision || (namesCard && (namesAction || !recordDecisionId)) || namesAction)) {
+      if (isOwnerChannelDecision) {
+        return {
+          status: 'replaced',
+          replacedByDate: formatPlainDay(laterDate) ?? laterDate,
+          replacedByNumber: laterDecUpper,
+        }
+      }
       return {
         status: 'contradicted',
         otherText: laterText,
         otherDate: laterDate,
         otherRecorder: laterRecorder,
+        otherCommentId: laterCommentId,
       }
     }
 
@@ -1012,19 +1126,24 @@ export function evaluateRelayedOwnerAnswer(
     const decision = ANSWER_DECISION_RE.exec(body)
     if (decision) {
       const laterActor = (decision.groups?.actor ?? '').trim() || comment.author_id?.trim() || 'later comment'
+      const isOwnerChannelDecision = classifyOwnerSource(laterActor, body) === 'owner-chatgpt'
       const laterDecisionId = decision.groups?.decisionId?.trim().toUpperCase() || null
       const rest = decision.groups?.rest ?? ''
+      const laterHeaderRef = extractDecisionRefFromText(rest.split(/\r?\n/, 1)[0] ?? '')
       const laterOption = rest.match(/^(?:Chosen option|Option|Choice|Decision):\s*(.+)$/im)?.[1]?.trim() ?? null
       const laterOwnerWords = rest.match(/^Owner words:\s*(.+)$/im)?.[1]?.trim() ?? null
       const laterQuote = laterOwnerWords ? stripOuterQuotes(laterOwnerWords) : extractInlineQuoteFromText(rest)
       const otherText = laterQuote ?? laterOption ?? firstMeaningfulLine(rest)
       const hit = checkStatementAgainstRecord({
         laterDecisionId,
+        laterDecisionCard: laterHeaderRef.decisionCard,
         laterOption,
         laterText: otherText,
         laterFullText: rest,
         laterDate: comment.created_at,
         laterRecorder: laterActor,
+        laterCommentId: comment.id,
+        isOwnerChannelDecision,
       })
       if (hit) return hit
       continue
@@ -1042,6 +1161,7 @@ export function evaluateRelayedOwnerAnswer(
           laterFullText: reason,
           laterDate: comment.created_at,
           laterRecorder: receipt[2]!.trim(),
+          laterCommentId: comment.id,
           isRejectReceipt: /^Reject Review$/i.test(action),
         })
         if (hit) return hit
@@ -1054,18 +1174,22 @@ export function evaluateRelayedOwnerAnswer(
     const isOwnerChannel = classifyOwnerSource(viaActor || comment.author_id || '', body) === 'owner-chatgpt'
       || isOwnerAuthoredComment(body)
 
-    const extractedFromLater = extractRelayedOwnerAnswers([comment], { ownerName: options.ownerName })
-      .filter(item => item.raw_quote.trim().length > 0)
+    const extractedFromLater = extractRelayedOwnerAnswers([comment], {
+      ownerName: options.ownerName,
+      cardKey: options.cardKey,
+    }).filter(item => item.raw_quote.trim().length > 0)
 
     if (extractedFromLater.length > 0) {
       for (const laterRec of extractedFromLater) {
         const hit = checkStatementAgainstRecord({
           laterDecisionId: laterRec.decision_id ?? null,
+          laterDecisionCard: laterRec.decision_card ?? null,
           laterOption: laterRec.chosen_option ?? null,
           laterText: laterRec.raw_quote,
-          laterFullText: `${laterRec.decision_id ?? ''} ${laterRec.raw_quote} ${body}`,
+          laterFullText: `${laterRec.decision_card ? `${laterRec.decision_card} ` : ''}${laterRec.decision_id ?? ''} ${laterRec.raw_quote} ${body}`,
           laterDate: laterRec.date || comment.created_at,
           laterRecorder: laterRec.recorder,
+          laterCommentId: comment.id,
         })
         if (hit) return hit
       }
@@ -1081,15 +1205,17 @@ export function evaluateRelayedOwnerAnswer(
         laterFullText: body,
         laterDate: comment.created_at,
         laterRecorder: viaActor || comment.author_id?.trim() || 'later comment',
+        laterCommentId: comment.id,
       })
       if (hit) return hit
       continue
     }
 
-    // Explicit non-owner withdrawal naming this decision in the same sentence/line
+    // Explicit non-owner withdrawal naming this decision on the same card in the same sentence/line
     const withdrawnLine = recordDecisionId
       ? splitQuoteAwareSentences(body).find(
-          s => recordDecRe?.test(s) && /\b(?:withdraw(?:n|s|ing)?|retract(?:ed|s|ing)?|cancelled|revoked|supersed(?:e|ed|es|ing))\b/i.test(s),
+          s => textNamesDecisionOnCard(s, recordDecisionId, recordCard, defaultCard)
+            && /\b(?:withdraw(?:n|s|ing)?|retract(?:ed|s|ing)?|cancelled|revoked|supersed(?:e|ed|es|ing))\b/i.test(s),
         )
       : undefined
     if (withdrawnLine) {
@@ -1098,6 +1224,7 @@ export function evaluateRelayedOwnerAnswer(
         otherText: withdrawnLine,
         otherDate: comment.created_at,
         otherRecorder: viaActor || comment.author_id?.trim() || 'later comment',
+        otherCommentId: comment.id,
       }
     }
   }

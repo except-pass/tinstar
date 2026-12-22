@@ -235,15 +235,27 @@ describe('history reconstruction and exclusions', () => {
     expect(extracted).toHaveLength(1)
     expect(evaluateRelayedOwnerAnswer(extracted[0]!, [dated, normalWorker])).toEqual({ status: 'counts' })
 
-    const laterContradiction = {
+    const laterMateContradiction = {
       id: '12',
       created_at: '2026-01-06T08:00:00Z',
-      author_id: 'owner-chatgpt',
-      body: 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nChosen option: B\nOwner words: Require live check.',
+      author_id: 'worker-bob',
+      body: 'Answer Decision (D1) via Tin Star (worker-bob)\nChosen option: B\nOwner words: Require live check.',
     }
-    expect(evaluateRelayedOwnerAnswer(extracted[0]!, [dated, normalWorker, laterContradiction])).toMatchObject({
+    expect(evaluateRelayedOwnerAnswer(extracted[0]!, [dated, normalWorker, laterMateContradiction])).toMatchObject({
       status: 'contradicted',
       otherText: 'Require live check.',
+    })
+
+    const laterOwnerReplacement = {
+      id: '12b',
+      created_at: '2026-01-06T09:00:00Z',
+      author_id: 'shared-service',
+      body: 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nChosen option: B\nOwner words: Require live check.',
+    }
+    expect(evaluateRelayedOwnerAnswer(extracted[0]!, [dated, normalWorker, laterOwnerReplacement])).toEqual({
+      status: 'replaced',
+      replacedByDate: '2026-01-06',
+      replacedByNumber: 'D1',
     })
 
     const noDate = { ...dated, id: '13', created_at: '' }

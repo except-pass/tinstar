@@ -404,6 +404,7 @@ export interface RelayedOwnerAnswer {
   recorder: string
   raw_quote: string
   decision_id?: string | null
+  decision_card?: string | null
   chosen_option?: string | null
   source_kind?: 'answer_decision' | 'comment'
   withdrawn?: boolean
@@ -414,7 +415,8 @@ export interface RelayedOwnerAnswer {
 
 export type RelayedAnswerEvaluation =
   | { status: 'counts'; laterNotes?: Array<{ date: string | null; recorder: string; text: string }> }
-  | { status: 'contradicted'; otherText: string; otherDate?: string | null; otherRecorder?: string | null }
+  | { status: 'replaced'; replacedByDate: string; replacedByNumber?: string | null }
+  | { status: 'contradicted'; otherText: string; otherDate?: string | null; otherRecorder?: string | null; otherCommentId?: string | null }
   | { status: 'no_quote' }
   | { status: 'no_date' }
 

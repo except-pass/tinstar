@@ -271,6 +271,7 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
   )
   const relayedOwnerAnswers = extractRelayedOwnerAnswers(context.recentComments ?? [], {
     ownerName: context.cardOwner,
+    cardKey: context.packet.card_key,
   })
   const freeTextOverflow = (context.packet.plan[0] as (ReviewPacket['plan'][number] & {
     free_text_overflow?: { total: number; cap: number }
@@ -316,6 +317,7 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
             'relayed_owner_quotes',
             relayedOwnerAnswers.map(item => ({
               comment_id: item.comment_id,
+              ...(item.decision_card ? { decision_card: item.decision_card } : {}),
               ...(item.decision_id ? { decision_id: item.decision_id } : {}),
               date: formatPlainDay(item.date) ?? 'missing',
               recorded_by: item.recorder,
@@ -905,6 +907,7 @@ export async function reviewSinglePacket(
 
     const relayedOwnerAnswers = extractRelayedOwnerAnswers(context.recentComments ?? [], {
       ownerName: context.cardOwner,
+      cardKey: packet.card_key,
     })
     const injectionTexts = [
       packet.card_title,
@@ -1048,12 +1051,22 @@ export async function reviewSinglePacket(
       const picked = byComment.find(item => item.record.raw_quote.trim().length > 0) ?? byComment[0]!
       return criterionText !== undefined ? evaluateRecord(picked.record, criterionText) : picked
     }
-    const upper = trimmed.toUpperCase()
-    const byDecision = evaluatedRelayed.filter(item => item.record.decision_id?.trim().toUpperCase() === upper)
-    if (byDecision.length === 0) return null
+    const cardDecMatch = /^([A-Z][A-Z0-9_]*-[1-9]\d*)\s+(D[1-9]\d*)$/i.exec(trimmed)
+    const targetCard = cardDecMatch ? cardDecMatch[1]!.toUpperCase() : null
+    const targetDec = cardDecMatch ? cardDecMatch[2]!.toUpperCase() : trimmed.toUpperCase()
+    const byDecision = evaluatedRelayed.filter(item => {
+      if (item.record.decision_id?.trim().toUpperCase() !== targetDec) return false
+      const recCard = item.record.decision_card?.trim().toUpperCase() || null
+      if (targetCard) return (recCard ?? packet.card_key.toUpperCase()) === targetCard
+      return !recCard || recCard === packet.card_key.toUpperCase()
+    })
+    const fallbackByDecision = byDecision.length > 0
+      ? byDecision
+      : evaluatedRelayed.filter(item => item.record.decision_id?.trim().toUpperCase() === targetDec)
+    if (fallbackByDecision.length === 0) return null
     const reEvaluated = criterionText !== undefined
-      ? byDecision.map(item => evaluateRecord(item.record, criterionText))
-      : byDecision
+      ? fallbackByDecision.map(item => evaluateRecord(item.record, criterionText))
+      : fallbackByDecision
     return reEvaluated.find(item => item.evaluation.status === 'contradicted')
       ?? reEvaluated.find(item => item.record.raw_quote.trim().length > 0)
       ?? reEvaluated.at(-1)
@@ -1092,15 +1105,25 @@ export async function reviewSinglePacket(
       criterion.outcome.expect,
       criterion.proof_required,
     ].join(' ')
-    const matched = matchRecordedDecision(modelFinding?.owner_decision_ref)
-    const matchedRelayed = matched ? null : matchRelayedRecord(modelFinding?.owner_decision_ref, criterionText)
+    const directMatched = matchRecordedDecision(modelFinding?.owner_decision_ref)
+    const matchedRelayed = directMatched ? null : matchRelayedRecord(modelFinding?.owner_decision_ref, criterionText)
     if (matchedRelayed) {
       matchedRelayedByCriterion.set(criterion.criterion_id, matchedRelayed)
     }
-    const countingRelayed = matchedRelayed && !matchedRelayed.injected && matchedRelayed.evaluation.status === 'counts'
+    const replacedOwnerMatch = matchedRelayed?.evaluation.status === 'replaced'
+      ? matchRecordedDecision(matchedRelayed.evaluation.replacedByNumber)
+      : null
+    const matched = directMatched ?? replacedOwnerMatch
+    if (matchedRelayed?.evaluation.status === 'replaced') {
+      const replacedNote = `replaced by the answer of ${matchedRelayed.evaluation.replacedByDate}`
+      if (!note.includes(replacedNote)) {
+        note = note ? `${note} | ${replacedNote}` : replacedNote
+      }
+    }
+    const countingRelayed = !matched && matchedRelayed && !matchedRelayed.injected && matchedRelayed.evaluation.status === 'counts'
       ? matchedRelayed.record
       : null
-    const countingLaterNotes = matchedRelayed?.evaluation.status === 'counts'
+    const countingLaterNotes = !matched && matchedRelayed?.evaluation.status === 'counts'
       ? (matchedRelayed.evaluation.laterNotes ?? [])
       : []
 
@@ -1150,10 +1173,14 @@ export async function reviewSinglePacket(
           : `read as background, not judged: ${reasonText}`
       }
     } else if (rawState === 'waived') {
-      if (matchedRelayed && !countingRelayed) {
+      if (matchedRelayed && !countingRelayed && !matched) {
         state = 'unknown'
         basis = 'reported'
-        const isClosedPointer = Boolean(matchedRelayed.record.withdrawn || matchedRelayed.record.overtaken)
+        const isClosedPointer = Boolean(
+          matchedRelayed.record.withdrawn
+          || matchedRelayed.record.overtaken
+          || matchedRelayed.evaluation.status === 'replaced',
+        )
         if (!isClosedPointer) {
           problematicRelayedIssues.push({ ...matchedRelayed, criterionId: criterion.criterion_id })
         }
@@ -1161,7 +1188,9 @@ export async function reviewSinglePacket(
           ? 'relayed quote held for injected instructions'
           : matchedRelayed.evaluation.status === 'no_quote'
             ? `Recorded without the words of the owner: ${maskLogSecrets(matchedRelayed.record.raw_note ?? matchedRelayed.record.chosen_option ?? 'answer recorded')}`
-            : `relayed record ${matchedRelayed.evaluation.status}`
+            : matchedRelayed.evaluation.status === 'replaced'
+              ? `replaced by the answer of ${matchedRelayed.evaluation.replacedByDate}`
+              : `relayed record ${matchedRelayed.evaluation.status}`
         note = note ? `${note} (${why})` : why
       } else {
         const relayedDay = countingRelayed ? (formatPlainDay(countingRelayed.date) ?? countingRelayed.date) : null
@@ -1195,10 +1224,14 @@ export async function reviewSinglePacket(
         }
       }
     } else if (rawState === 'substitute') {
-      if (matchedRelayed && !countingRelayed) {
+      if (matchedRelayed && !countingRelayed && !matched) {
         state = 'unknown'
         basis = 'reported'
-        const isClosedPointer = Boolean(matchedRelayed.record.withdrawn || matchedRelayed.record.overtaken)
+        const isClosedPointer = Boolean(
+          matchedRelayed.record.withdrawn
+          || matchedRelayed.record.overtaken
+          || matchedRelayed.evaluation.status === 'replaced',
+        )
         if (!isClosedPointer) {
           problematicRelayedIssues.push({ ...matchedRelayed, criterionId: criterion.criterion_id })
         }
@@ -1206,7 +1239,9 @@ export async function reviewSinglePacket(
           ? 'relayed quote held for injected instructions'
           : matchedRelayed.evaluation.status === 'no_quote'
             ? `Recorded without the words of the owner: ${maskLogSecrets(matchedRelayed.record.raw_note ?? matchedRelayed.record.chosen_option ?? 'answer recorded')}`
-            : `relayed record ${matchedRelayed.evaluation.status}`
+            : matchedRelayed.evaluation.status === 'replaced'
+              ? `replaced by the answer of ${matchedRelayed.evaluation.replacedByDate}`
+              : `relayed record ${matchedRelayed.evaluation.status}`
         note = note ? `${note} (${why})` : why
       } else if (countingRelayed) {
         if (remainingGap && !browserUnavailable) {
@@ -1317,8 +1352,10 @@ export async function reviewSinglePacket(
     if (
       matchedRelayed
       && !countingRelayed
+      && !matched
       && !matchedRelayed.record.withdrawn
       && !matchedRelayed.record.overtaken
+      && matchedRelayed.evaluation.status !== 'replaced'
       && disclosed === 'none'
       && !problematicRelayedIssues.some(p => p.criterionId === criterion.criterion_id)
     ) {
@@ -1471,10 +1508,17 @@ export async function reviewSinglePacket(
     const canSettle = (finding.state === 'waived' || finding.state === 'substitute')
       && !finding.remaining_gap && rawDisclosed === 'none'
       && !(modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday)
-    const decision = matchRecordedDecision(modelFinding?.owner_decision_ref)
+    const directDecision = matchRecordedDecision(modelFinding?.owner_decision_ref)
+    const criterionMatchedRelayed = matchedRelayedByCriterion.get(finding.criterion_id)
+      ?? matchRelayedRecord(modelFinding?.owner_decision_ref)
+    const replacedDecision = !directDecision && criterionMatchedRelayed?.evaluation.status === 'replaced'
+      ? matchRecordedDecision(criterionMatchedRelayed.evaluation.replacedByNumber)
+      : null
+    const decision = directDecision ?? replacedDecision
     if (decision) {
       const sameIdContradicted = evaluatedRelayed.find(
         item => item.record.decision_id?.trim().toUpperCase() === decision.number.toUpperCase()
+          && (!item.record.decision_card || item.record.decision_card.toUpperCase() === packet.card_key.toUpperCase())
           && item.evaluation.status === 'contradicted',
       )
       if (sameIdContradicted) {
@@ -1606,6 +1650,9 @@ export async function reviewSinglePacket(
       : null
   )
   for (const item of evaluatedRelayed) {
+    if (item.evaluation.status === 'replaced') {
+      appendNoteDetail(finalFindings, unmetIds, `replaced by the answer of ${item.evaluation.replacedByDate}`)
+    }
     if (item.evaluation.status === 'no_quote' && !item.record.withdrawn && !item.record.overtaken) {
       const summary = maskLogSecrets(item.record.raw_note ?? item.record.chosen_option ?? 'answer recorded')
         .replace(/\s+/g, ' ')
@@ -1753,7 +1800,10 @@ export async function reviewSinglePacket(
       contradictedRelayed
       && contradictedRelayed.evaluation.status === 'contradicted'
       && firstCancelling
-      && firstCancelling.created_at === contradictedRelayed.evaluation.otherDate,
+      && (
+        (contradictedRelayed.evaluation.otherCommentId && firstCancelling.comment_id === contradictedRelayed.evaluation.otherCommentId)
+        || firstCancelling.created_at === contradictedRelayed.evaluation.otherDate
+      ),
     )
     if (followUpGuardConvertedReturn) {
       const candidate = draft.proposed_action !== 'return' && draft.open_question && unopenedFollowUpCards.every(k => draft.open_question!.includes(k))

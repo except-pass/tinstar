@@ -4930,7 +4930,7 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     expect(noQuote.open_question).toContain('Primary flow works')
     expect(countQuestionWords(noQuote.open_question!)).toBeLessThanOrEqual(25)
 
-    // 4c. With a later contradiction (shows the two short quotes side by side on their own lines, plain days)
+    // 4c. With a later mate contradiction (shows the two short quotes side by side on their own lines, plain days)
     const contradicted = await reviewSinglePacket(
       {
         packet: makePacket({ card_key: 'DEMO-804C' }),
@@ -4944,8 +4944,8 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
           {
             id: '523',
             created_at: '2026-01-06T16:45:00Z',
-            author_id: 'shared-tinstar-service-account',
-            body: 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nChosen option: B\nOwner words: Run the mobile layout check before merge.',
+            author_id: 'worker-bob',
+            body: 'Answer Decision (D1) via Tin Star (worker-bob)\nChosen option: B\nOwner words: Run the mobile layout check before merge.',
           },
         ],
       },
@@ -4982,7 +4982,7 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     expect(lines[0]).toContain('2026-01-05')
     expect(lines[0]).toContain('2026-01-06')
     expect(lines[1]).toContain("Recorded (2026-01-05, worker-alex): 'Waive the mobile layout check'")
-    expect(lines[2]).toContain("Contradiction (2026-01-06, owner-chatgpt): 'Run the mobile layout check before merge'")
+    expect(lines[2]).toContain("Contradiction (2026-01-06, worker-bob): 'Run the mobile layout check before merge'")
     expect(contradicted.open_question).not.toContain('T09:00:00Z')
     expect(contradicted.open_question).not.toContain('T16:45:00Z')
 
@@ -5168,8 +5168,8 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
           {
             id: '602',
             created_at: '2026-01-06T10:00:00Z',
-            author_id: 'owner-chatgpt',
-            body: 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nChosen option: B\nOwner words: Require live proof.',
+            author_id: 'worker-bob',
+            body: 'Answer Decision (D1) via Tin Star (worker-bob)\nChosen option: B\nOwner words: Require live proof.',
           },
         ],
       },
@@ -5568,5 +5568,219 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
       number: 'D3',
       date: '2026-01-05T11:00:00Z',
     }])
+  })
+
+  it('replaces older relayed decisions with newer owner-channel decisions without asking, scopes decision numbers by card, and asks on mate contradictions', async () => {
+    // 1. Newer owner-channel decision with another option on the same number -> replaced, newer counts, no question
+    const replacedSameNum = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-830' }),
+        recentComments: [
+          {
+            id: '830',
+            created_at: '2026-01-05T09:00:00Z',
+            author_id: 'worker-alex',
+            body: 'Owner answer to D1 (2026-01-05, in chat): "Use proxy log A."',
+          },
+          {
+            id: '831',
+            created_at: '2026-01-06T11:00:00Z',
+            author_id: 'shared-tinstar-service-account',
+            body: 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nChosen option: B - Use staging log B\nOwner words: Accept staging log B as substitute.',
+          },
+        ],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: 'D1',
+            note: 'Relies on D1.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          question_for: null,
+          open_question: null,
+          short_reason: 'Accepted via D1.',
+        }),
+      },
+    )
+    expect(replacedSameNum.recommendation.eligible).toBe(true)
+    expect(replacedSameNum.proposed_verb).toBe('Accept Final')
+    expect(replacedSameNum.open_question).toBeNull()
+    expect(replacedSameNum.relied_owner_decisions).toEqual([{
+      criterion_id: 'AC-01',
+      number: 'D1',
+      date: '2026-01-06T11:00:00Z',
+    }])
+    expect(replacedSameNum.findings[0]?.note).toContain('replaced by the answer of 2026-01-06')
+
+    // 2. Newer owner-channel decision that names the old number in its text and changes the executor -> replaced, no question
+    const replacedExecutor = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-831' }),
+        recentComments: [
+          {
+            id: '832',
+            created_at: '2026-01-05T09:00:00Z',
+            author_id: 'worker-alex',
+            body: 'Owner answer to D9 (2026-01-05, in chat): "dev only is ok, worker-sam runs it".',
+          },
+          {
+            id: '833',
+            created_at: '2026-01-06T14:00:00Z',
+            author_id: 'shared-tinstar-service-account',
+            body: 'Answer Decision (D10) via Tin Star (owner-chatgpt)\nChosen option: A - Coordinator executes\nOwner words: For D9, coordinator runs the check instead of worker-sam.',
+          },
+        ],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: 'D9',
+            note: 'Uses D9.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          question_for: null,
+          open_question: null,
+          short_reason: 'Accepted under updated owner decision.',
+        }),
+      },
+    )
+    expect(replacedExecutor.recommendation.eligible).toBe(true)
+    expect(replacedExecutor.proposed_verb).toBe('Accept Final')
+    expect(replacedExecutor.open_question).toBeNull()
+    expect(replacedExecutor.relied_owner_decisions).toEqual([{
+      criterion_id: 'AC-01',
+      number: 'D10',
+      date: '2026-01-06T14:00:00Z',
+    }])
+    expect(replacedExecutor.findings[0]?.note).toContain('replaced by the answer of 2026-01-06')
+
+    // 3. Same decision number from another card ("DEMO-1 D1" on card "DEMO-2" alongside "DEMO-2 D1") -> DEMO-1 D1 still counts
+    const otherCardSameNum = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-2' }),
+        recentComments: [
+          {
+            id: '834',
+            created_at: '2026-01-05T09:00:00Z',
+            author_id: 'worker-alex',
+            body: 'Owner answer to DEMO-1 D1 (2026-01-05, in chat): "A, the second one".',
+          },
+          {
+            id: '835',
+            created_at: '2026-01-06T10:00:00Z',
+            author_id: 'shared-tinstar-service-account',
+            body: 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nChosen option: B - Different choice on current card\nOwner words: Use B for this card.',
+          },
+        ],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: 'DEMO-1 D1',
+            note: 'Uses DEMO-1 D1.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          question_for: null,
+          open_question: null,
+          short_reason: 'Accepted via DEMO-1 D1.',
+        }),
+      },
+    )
+    expect(otherCardSameNum.recommendation.eligible).toBe(true)
+    expect(otherCardSameNum.proposed_verb).toBe('Accept Final')
+    expect(otherCardSameNum.open_question).toBeNull()
+    expect(otherCardSameNum.relied_owner_decisions).toEqual([{
+      criterion_id: 'AC-01',
+      number: 'D1',
+      date: '2026-01-05',
+      recorded_by: 'worker-alex',
+      quote: 'A, the second one',
+    }])
+
+    // 4. Mate record with a different quote for the same decision afterwards -> contradicted (side-by-side question)
+    const mateContradiction = await reviewSinglePacket(
+      {
+        packet: makePacket({ card_key: 'DEMO-832' }),
+        recentComments: [
+          {
+            id: '836',
+            created_at: '2026-01-05T09:00:00Z',
+            author_id: 'worker-alex',
+            body: 'Owner answer to D1 (2026-01-05, in chat): "Accept staging proxy log."',
+          },
+          {
+            id: '837',
+            created_at: '2026-01-06T09:00:00Z',
+            author_id: 'worker-bob',
+            body: 'Owner answer to D1 (2026-01-06, in chat): "Do not accept proxy log; run live check."',
+          },
+        ],
+      },
+      {
+        invokeModel: async () => makeDraft({
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'substitute',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            owner_decision_ref: 'D1',
+            note: 'Relies on D1.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          question_for: null,
+          open_question: null,
+          short_reason: 'Try accept.',
+        }),
+      },
+    )
+    expect(mateContradiction.recommendation.eligible).toBe(false)
+    expect(mateContradiction.proposed_verb).toBe('Hold / Needs Owner')
+    expect(mateContradiction.open_question).toContain("Recorded (2026-01-05, worker-alex): 'Accept staging proxy log'")
+    expect(mateContradiction.open_question).toContain("Contradiction (2026-01-06, worker-bob): 'Do not accept proxy log; run live check'")
   })
 })
