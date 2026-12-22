@@ -283,9 +283,7 @@ function retainMonitorItems(state: EventerMonitorState): EventerMonitorState {
   const deliveries = pruneDeliveries(history, state.deliveries)
   const referenced = new Set(listeners.map(item => item.listener.action.target_id))
   for (const delivery of Object.values(deliveries)) referenced.add(delivery.recipient.target_id)
-  const unused = state.targets.filter(t => t.kind === 'worker' &&
-    (t.link_status === 'finished' || t.link_status === 'stale' || t.liveness === 'finished') &&
-    !referenced.has(t.target_id))
+  const unused = state.targets.filter(t => t.kind === 'worker' && !referenced.has(t.target_id))
   const removed = new Set(unused.slice(0, -MAX_ENDED_ITEMS))
   const targets = state.targets.filter(target => !removed.has(target))
   const selected = state.selection
@@ -407,19 +405,22 @@ export function applySnapshot(
     card,
     ended: isCardEnded(card.status),
   }))
+  const { history, evictedDelta } = upsertHistoryEntries([], snap.recent_history)
+  const deliveries: Record<string, EventerDelivery> = {}
+  for (const entry of history) {
+    for (const delivery of entryDeliveriesFor(state, entry)) deliveries[delivery.delivery_id] = delivery
+  }
+  for (const delivery of snap.deliveries) deliveries[delivery.delivery_id] = delivery
+
   const targetById = new Map<string, EventerRecipientTarget>()
   for (const target of snap.targets) targetById.set(target.target_id, target)
-  for (const delivery of snap.deliveries) {
+  for (const delivery of Object.values(deliveries)) {
     if (!targetById.has(delivery.recipient.target_id)) {
       targetById.set(delivery.recipient.target_id, delivery.recipient)
     }
   }
 
-  const deliveries: Record<string, EventerDelivery> = {}
-  for (const delivery of snap.deliveries) deliveries[delivery.delivery_id] = delivery
-
-  const { history, evictedDelta } = upsertHistoryEntries([], snap.recent_history)
-  const historicalListeners = pruneHistoricalListeners(history, listeners, {})
+  const historicalListeners = pruneHistoricalListeners(history, listeners, state.historicalListeners)
   const gaps = mergeGaps([], snap.coverage.gaps)
   const latest = history[history.length - 1]
 
@@ -900,14 +901,19 @@ export function entryDeliveriesFor(state: EventerMonitorState, entry: EventerHis
   return [...ids].map(id => state.deliveries[id]).filter((d): d is EventerDelivery => !!d)
 }
 
+export function deliveryCardRef(state: EventerMonitorState, delivery: EventerDelivery) {
+  const binding = resolveListenerForOutcome(state, delivery.listener_id, delivery.listener_revision)?.card_binding
+  return delivery.card_key ?? binding?.card_key ?? delivery.card_id
+}
+
 export function resolveOutcome(state: EventerMonitorState, entry: EventerHistoryEntry, outcome: EventerListenerOutcome) {
   const delivery = outcome.delivery_id ? state.deliveries[outcome.delivery_id] : entryDeliveriesFor(state, entry)
     .find(d => d.listener_id === outcome.listener_id && d.listener_revision === outcome.listener_revision)
   const listener = resolveListenerForOutcome(state, outcome.listener_id, outcome.listener_revision)
   const binding = listener?.card_binding
   const card = resolveCardByKeyOrId(state.cards, outcome.card_key ?? delivery?.card_id ?? delivery?.card_key ?? binding?.card_id ?? null)
-  const cardKey = outcome.card_key ?? delivery?.card_key ?? card?.card_key ?? binding?.card_key
-  return { delivery, listener, card, cardKey }
+  const cardKey = outcome.card_key ?? delivery?.card_key ?? binding?.card_key ?? card?.card_key ?? delivery?.card_id
+  return { outcome, delivery, listener, card, cardKey }
 }
 
 function evaluationLabel(entry: EventerHistoryEntry): string {
@@ -1390,8 +1396,9 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
 
     for (const delivery of Object.values(state.deliveries)) {
       if (delivery.recipient.target_id !== target.target_id) continue
-      if (delivery.card_id || delivery.card_key) {
-        const card = resolveCardByKeyOrId(state.cards, delivery.card_id ?? delivery.card_key)
+      const cardRef = delivery.card_id ?? deliveryCardRef(state, delivery)
+      if (cardRef) {
+        const card = resolveCardByKeyOrId(state.cards, cardRef)
         if (card) {
           hitKeys.add(cardNodeKey(card.card_id))
           const edgeId = `sel:ca-wo:${card.card_id}:${target.target_id}`
@@ -1513,17 +1520,15 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
       active: true,
     })
 
-    const { delivery, card } = resolveOutcome(state, selectedEvent, outcome)
-
+    const { delivery, card, cardKey } = resolveOutcome(state, selectedEvent, outcome)
+    if (cardKey) {
+      if (isPartial) partialCards.add(cardKey)
+      else matchedCards.add(cardKey)
+    }
     if (card) {
       const caKey = cardNodeKey(card.card_id)
-      if (isPartial) {
-        halfKeys.push(caKey)
-        partialCards.add(card.card_key)
-      } else {
-        hitKeys.push(caKey)
-        matchedCards.add(card.card_key)
-      }
+      if (isPartial) halfKeys.push(caKey)
+      else hitKeys.push(caKey)
       activeEdges.push({
         id: `act:li-ca:${outcome.listener_id}:${card.card_id}`,
         fromKey: liKey,
@@ -1532,36 +1537,21 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
         stageSpan: 'li-ca',
         active: true,
       })
-
-      if (!isPartial && delivery) {
-        const woKey = targetNodeKey(delivery.recipient.target_id)
-        if (delivery.status === 'parked') errKeys.push(woKey)
-        else hitKeys.push(woKey)
-        reachedTargets.add(delivery.recipient.display_name)
-        activeEdges.push({
-          id: `act:ca-wo:${card.card_id}:${delivery.recipient.target_id}:${delivery.delivery_id}`,
-          fromKey: caKey,
-          toKey: woKey,
-          tone: delivery.status === 'parked' ? 'err' : 'hot',
-          stageSpan: 'ca-wo',
-          active: true,
-        })
-      }
-    } else if (!isPartial && delivery) {
-      // Direct delivery without an invented card.
-      const woKey = targetNodeKey(delivery.recipient.target_id)
-      if (delivery.status === 'parked') errKeys.push(woKey)
-      else hitKeys.push(woKey)
-      reachedTargets.add(delivery.recipient.display_name)
-      activeEdges.push({
-        id: `act:li-wo:${outcome.listener_id}:${delivery.recipient.target_id}:${delivery.delivery_id}`,
-        fromKey: liKey,
-        toKey: woKey,
-        tone: delivery.status === 'parked' ? 'err' : 'hot',
-        stageSpan: 'li-wo',
-        active: true,
-      })
     }
+    if (isPartial || !delivery) continue
+    const woKey = targetNodeKey(delivery.recipient.target_id)
+    if (delivery.status === 'parked') errKeys.push(woKey)
+    else hitKeys.push(woKey)
+    reachedTargets.add(delivery.recipient.display_name)
+    if (cardKey && !card) continue
+    activeEdges.push({
+      id: `act:${card ? 'ca-wo' : 'li-wo'}:${card?.card_id ?? outcome.listener_id}:${delivery.recipient.target_id}:${delivery.delivery_id}`,
+      fromKey: card ? cardNodeKey(card.card_id) : liKey,
+      toKey: woKey,
+      tone: delivery.status === 'parked' ? 'err' : 'hot',
+      stageSpan: card ? 'ca-wo' : 'li-wo',
+      active: true,
+    })
   }
 
   let outcomeLabel: string
@@ -1640,6 +1630,12 @@ function routeVerdict(entry: EventerHistoryEntry, state: EventerMonitorState): E
 
   const targets = [...new Set(entryDeliveries.map(d => d.recipient.display_name))]
   const cards = [...new Set(matched.map(cardKey).filter((k): k is string => !!k))]
+  if (!cards.length) {
+    for (const delivery of entryDeliveries) {
+      const key = deliveryCardRef(state, delivery)
+      if (key && !cards.includes(key)) cards.push(key)
+    }
+  }
   const prefix = cards.length > 0 ? cards.join(', ') : 'Direct'
   const dest = targets.length > 0 ? targets.join(', ') : 'matched'
   const routePart = `${prefix} → ${dest}`

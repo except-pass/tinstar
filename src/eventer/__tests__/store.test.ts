@@ -28,6 +28,7 @@ import {
   MAX_ENDED_ITEMS,
   type EventerMonitorState,
   MAX_RETAINED_EVENTS,
+  resolveListenerForOutcome,
   selectMonitorItem,
   setFollowingLatest,
   STALE_FEED_TIMEOUT_MS,
@@ -149,7 +150,16 @@ describe('EventerMonitor pure store', () => {
     const worker = initial.targets[0]!
     if (worker.kind !== 'worker') throw new Error('Expected worker')
     for (let hour = 1; hour <= 24 * 14; hour++) {
+      const entry = makeEntry(state.sequence! + 1, true)
+      const deliveryId = `match-${hour}`
+      entry.delivery_ids = [deliveryId]
+      entry.outcomes[0]!.delivery_id = deliveryId
       state = advance(state, [
+        { kind: 'event_evaluated', entry },
+        { kind: 'delivery_updated', delivery: {
+          ...bundle.snapshot.deliveries[0]!, delivery_id: deliveryId, match_event_id: entry.event!.event_id,
+          recipient: { ...worker, target_id: `linked-${hour}` },
+        } },
         { kind: 'listener_changed', listener: { ...bundle.snapshot.listeners[0]!, listener_id: `old-${hour}`, status: 'expired' } },
         { kind: 'card_wait_changed', card: { ...bundle.snapshot.cards[0]!, card_id: `old-${hour}`, status: 'Done' } },
         { kind: 'delivery_updated', delivery: {
@@ -164,6 +174,14 @@ describe('EventerMonitor pure store', () => {
     expect(state.cards.filter(c => !c.ended)).toEqual(initial.cards.filter(c => !c.ended))
     expect(state.listeners.at(-1)?.listener.listener_id).toBe('old-336')
     expect(state.cards.at(-1)?.card.card_id).toBe('old-336')
+    expect(state.targets.filter(t => t.target_id.startsWith('linked-'))).toHaveLength(336)
+    const entries = Array.from({ length: MAX_RETAINED_EVENTS }, (_, i) => makeEntry(state.sequence! + i + 1))
+    state = applyHistoryResume(state, {
+      ...bundle.resume_examples[0], cursor: state.cursor, next_cursor: entries.at(-1)!.cursor, entries,
+    }, T0 + 15 * 86400000).state
+    expect(state.deliveries['match-336']).toBeUndefined()
+    expect(state.targets.some(t => t.target_id === 'linked-1')).toBe(false)
+    expect(state.targets.some(t => t.target_id === 'linked-336')).toBe(true)
     expect(state.targets.length).toBeLessThanOrEqual(initial.targets.length + 2 * MAX_ENDED_ITEMS)
     expect(Object.values(state.deliveries).filter(d => d.cause === 'timeout')).toHaveLength(MAX_ENDED_ITEMS)
   })
@@ -422,6 +440,28 @@ describe('EventerMonitor pure store', () => {
     const rebuilt = applySnapshot(state, slimSnap, T0 + 120_000).state
     expect(rebuilt.listeners.some(l => l.listener.listener_id === 'sub-demo-101')).toBe(false)
     expect(rebuilt.cards.some(c => c.card.card_id === 'jira:demo.atlassian.invalid:10001:90101')).toBe(false)
+  })
+
+  it('retains the recorded listener and card route after both leave the snapshot', () => {
+    const rebuilt = applySnapshot(initial, { ...bundle.snapshot, listeners: [], cards: [], deliveries: [] }, T0).state
+    expect(resolveListenerForOutcome(rebuilt, 'sub-demo-101', 1)).toEqual(bundle.snapshot.listeners[0])
+    const replay = deriveActivePath(selectMonitorItem(rebuilt, { kind: 'event', cursor: 'ev:seq:2', replay: true }))
+    expect(replay.outcomeLabel).toBe('DEMO-101 → demo-task-401 (mate-alpha)')
+    expect(replay.activeEdges.some(edge => edge.stageSpan === 'li-wo')).toBe(false)
+    expect(replay.hitKeys).toContain(targetNodeKey(initial.targets[0]!.target_id))
+    const batch = deriveActivePath(selectMonitorItem(rebuilt, { kind: 'event', cursor: 'ev:seq:4', replay: true }))
+    expect(batch.outcomeLabel).toBe('DEMO-103 matched · DEMO-104 still waiting')
+  })
+
+  it('uses the recorded card ID when no card key or registration is available', () => {
+    const hit = initial.history[1]!
+    const entry = { ...hit, outcomes: hit.outcomes.map(o => ({ ...o, card_key: null })) }
+    const delivery = { ...bundle.snapshot.deliveries[0]!, card_key: null }
+    const state = applySnapshot(createInitialMonitorState(), {
+      ...bundle.snapshot, listeners: [], cards: [], recent_history: [entry], deliveries: [delivery],
+    }, T0).state
+    expect(deriveActivePath(state).outcomeLabel).toContain(delivery.card_id)
+    expect(formatEntryVerdict(entry, state).routePart).toContain(delivery.card_id)
   })
 
   it('keeps history, deliveries, historical listeners, and pulses bounded over thousands of events', () => {

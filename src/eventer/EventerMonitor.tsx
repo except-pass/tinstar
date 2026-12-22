@@ -10,6 +10,7 @@ import { useEventerFeed, type EventerFeedHook } from './client'
 import './eventerMonitor.css'
 import {
   cardNodeKey,
+  deliveryCardRef,
   deriveActivePath,
   deriveActivePathAtProgress,
   deriveBackgroundEdges,
@@ -188,14 +189,14 @@ function DeliveryFacts({ delivery, referenceNowMs }: { delivery: EventerDelivery
     <dl className="ev-facts" aria-label={`Delivery ${delivery.delivery_id} facts`}>
       <div>
         <dt>Card owner</dt>
-        <dd>{delivery.owner ?? (delivery.card_id ? 'Unassigned' : 'None (direct route)')}</dd>
+        <dd>{delivery.owner ?? '—'}</dd>
       </div>
       <div>
         <dt>Waiting on</dt>
         <dd>
           {delivery.waiting_on
             ? `${delivery.waiting_on.label} (${delivery.waiting_on.kind}${delivery.waiting_on.id ? ` · ${delivery.waiting_on.id}` : ''})`
-            : 'None (direct listener)'}
+            : '—'}
         </dd>
       </div>
       <div>
@@ -1217,6 +1218,13 @@ export function EventerMonitor({
               const routes = entry.outcomes.map(outcome => resolveOutcome(state, entry, outcome))
               const matchedCards = new Map<string, EventerCardWait>()
               for (const { card } of routes) if (card) matchedCards.set(card.card_id, card)
+              const deliveries = entryDeliveries.map(delivery => {
+                const route = routes.find(item => item.delivery === delivery)
+                const cardKey = route?.cardKey ?? deliveryCardRef(state, delivery)
+                const card = route ? route.card : resolveCardByKeyOrId(state.cards, delivery.card_id ?? cardKey)
+                if (card) matchedCards.set(card.card_id, card)
+                return { delivery, card, cardKey }
+              })
               return (
                 <>
                   <div className="ev-detail-head">
@@ -1259,7 +1267,7 @@ export function EventerMonitor({
                       </div>
                     </dl>
                   )}
-                  {entry.outcomes.length === 0 && (
+                  {entry.outcomes.length === 0 && !deliveries.length && (
                     <p className="ev-explain">
                       {entry.evaluation_status !== 'complete'
                         ? `Evaluation status is ${entry.evaluation_status}; absence of a match is not confirmed.`
@@ -1271,10 +1279,7 @@ export function EventerMonitor({
                       .filter(route => route.card?.card_id === card.card_id)
                       .map(route => route.listener)
                       .filter((l): l is EventerListener => !!l)
-                    const cardDeliveries = entryDeliveries.filter(
-                      d => d.card_id === card.card_id || d.card_key === card.card_key ||
-                        routes.some(route => route.card === card && route.delivery === d),
-                    )
+                    const cardDeliveries = deliveries.filter(item => item.card === card).map(item => item.delivery)
                     return (
                       <CardDetailBlock
                         key={card.card_id}
@@ -1286,17 +1291,30 @@ export function EventerMonitor({
                       />
                     )
                   })}
-                  {entryDeliveries
-                    .filter(d => !d.card_id && !d.card_key && !routes.some(route => route.card && route.delivery === d))
-                    .map(direct => (
-                      <div key={direct.delivery_id} className="ev-case">
+                  {routes.map(({ outcome, listener, card, cardKey }) => {
+                    if (card && listener) return null
+                    return (
+                      <div key={`${outcome.listener_id}@${outcome.listener_revision}`} className="ev-case">
                         <div className="ev-casehead">
-                          <b>Direct delivery · {direct.recipient.display_name}</b>
-                          <span>Listener {direct.listener_id} (rev {direct.listener_revision}) · no intermediate card</span>
+                          <b>{cardKey ?? 'Listener'} · {outcome.result}</b>
+                          <span>Listener <code>{outcome.listener_id}</code> (rev {outcome.listener_revision})</span>
                         </div>
-                        <DeliveryFacts delivery={direct} referenceNowMs={referenceNowMs} />
+                        {listener && <div className="ev-condition">{listener.label} · {describeCondition(listener)}</div>}
+                        {outcome.reason && <div className="ev-explain">{outcome.reason}</div>}
+                        {outcome.satisfied_parts.length > 0 && <div className="ev-explain">Satisfied · {outcome.satisfied_parts.join(', ')}</div>}
+                        {outcome.pending_parts.length > 0 && <div className="ev-explain">Pending · {outcome.pending_parts.join(', ')}</div>}
                       </div>
-                    ))}
+                    )
+                  })}
+                  {deliveries.filter(item => !item.card).map(({ delivery, cardKey }) => (
+                    <div key={delivery.delivery_id} className="ev-case">
+                      <div className="ev-casehead">
+                        <b>{cardKey ?? 'Direct delivery'} · {delivery.recipient.display_name}</b>
+                        <span>Listener {delivery.listener_id} (rev {delivery.listener_revision})</span>
+                      </div>
+                      <DeliveryFacts delivery={delivery} referenceNowMs={referenceNowMs} />
+                    </div>
+                  ))}
                 </>
               )
             })()}

@@ -188,6 +188,33 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     expect(within(container.querySelector<HTMLElement>('.ev-detail')!).getByText('sub-demo-101')).toBeInTheDocument()
   })
 
+  it('replays delivery facts after a resolved card and its listener leave the snapshot', () => {
+    const snapshot = { ...bundle.snapshot, cards: [], listeners: [] }
+    const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+    const log = within(container.querySelector<HTMLElement>('.ev-log')!)
+    fireEvent.click(log.getByRole('button', { name: /PR #412 merged into main/i }))
+    const detail = within(screen.getByRole('region', { name: 'Selected item details' }))
+    expect(detail.getByText('sub-demo-101')).toBeInTheDocument()
+    expect(detail.getByText('DEMO-101 · matched')).toBeInTheDocument()
+    expect(detail.queryByText(/Direct delivery/)).not.toBeInTheDocument()
+    const facts = within(detail.getByLabelText('Delivery del-demo-101 facts'))
+    for (const label of [/^mate-alpha$/, /GitHub PR merge/, /^demo-task-401 \(mate-alpha\)/, /Accepted at/, /carried out/]) {
+      expect(facts.getByText(label)).toBeInTheDocument()
+    }
+  })
+
+  it('shows matched and partial outcomes awaiting delivery without live cards', () => {
+    const hit = bundle.snapshot.recent_history[3]!
+    const snapshot = { ...bundle.snapshot, cards: [], deliveries: [], recent_history: [hit] }
+    const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+    fireEvent.click(container.querySelector('.ev-entry')!)
+    const detail = within(screen.getByRole('region', { name: 'Selected item details' }))
+    expect(detail.getByText('DEMO-103 · matched')).toBeInTheDocument()
+    expect(detail.getByText('DEMO-104 · partial')).toBeInTheDocument()
+    expect(detail.getByText('sub-demo-104')).toBeInTheDocument()
+    expect(detail.getByText(/Pending · staging-approved/)).toBeInTheDocument()
+  })
+
   it('shows "Event feed not available" and an empty frame on 404 without inventing data', async () => {
     vi.mocked(apiFetch).mockResolvedValue(new Response(JSON.stringify({ ok: false }), { status: 404 }))
     render(<EventerMonitor />)
