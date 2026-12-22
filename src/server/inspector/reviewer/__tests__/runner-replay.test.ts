@@ -1345,3 +1345,63 @@ describe('review evidence and replay boundaries', () => {
     }
   })
 })
+
+describe('evidence target selection', () => {
+  it('ignores technical tokens before building history, selecting cards or resolving requests', async () => {
+    const tokens = 'UTF-8 HTTP-409 SHA-256 AC-10'
+    const comments = [{ id: '1', created_at: '2026-01-01T08:00:00Z', body: tokens + ' DEMO-42' }]
+    const episodes = reconstructReviewEpisodes({
+      card: { id: 'sample', key: 'DEMO-10', status: 'Ready for Review', description: tokens + ' OTHER-7' },
+      comments: [...comments, {
+        id: '2', created_at: '2026-01-01T09:00:00Z', body: 'Reject Review via Tin Star (owner-chatgpt)',
+      }, { ...comments[0]!, id: '3', created_at: '2026-01-01T10:00:00Z' }],
+    }, { includeOpenEpisode: true })
+    expect(episodes.map(ep => ep.relatedKeys)).toEqual([['DEMO-42'], ['DEMO-42']])
+    const packet = makeBasePacket({ related_cards: [{ key: 'DEMO-42', reason: 'mentioned' }] })
+    packet.evidence[0]!.media = [{ kind: 'summary', url: null, caption: tokens }]
+    packet.plan[0]!.proof_required = tokens
+    const jiraReader = vi.fn(async (key: string) => key === 'DEMO-42' ? { card: { id: key, key } } : null)
+    const opener = createReadOnlyEvidenceOpener({
+      jiraReader,
+      recentComments: [...comments, { ...comments[0]!, body: 'https://github.com/demo/sample/pull/9' }],
+      pullReader: async () => ({ viewText: 'Summary', checksText: 'Pass', diffText: '+ change', changedFiles: [] }),
+    })
+    for (const text of [null, 'Check UTF-8 handling in the PR diff', 'Verify UTF-8 handling on DEMO-42']) {
+      const result = await opener({
+        packet, missingCriterionIds: ['AC-01'],
+        sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+        openEvidenceRequest: text === null ? null : {
+          request_id: 'sample', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+          requested_at: packet.assembled_at, text, state: 'open', result: null,
+        },
+      })
+      expect(result?.unavailableSources).toEqual([])
+      if (text) expect(result?.resolvedEvidenceRequest?.state).toBe('answered')
+    }
+    expect(jiraReader.mock.calls).toEqual([['DEMO-42'], ['DEMO-42']])
+  })
+
+  it('requires both reads when either a PR or a linked card is implicit', async () => {
+    const packet = makeBasePacket()
+    const url = 'https://github.com/demo/sample/pull/9'
+    const opener = createReadOnlyEvidenceOpener({
+      jiraReader: async key => ({ card: { id: key, key } }),
+      pullReader: async () => ({ viewText: 'Summary', checksText: 'Pass', diffText: '+ change', changedFiles: [] }),
+    })
+    for (const text of ['Check the PR diff and DEMO-42', `Check ${url} and the linked card`]) {
+      for (const available of [true, false]) {
+        const result = await opener({
+          packet, missingCriterionIds: [],
+          recentComments: available ? [{ id: '1', created_at: packet.assembled_at, body: `${url} DEMO-42` }] : [],
+          sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+          openEvidenceRequest: {
+            request_id: 'sample', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+            requested_at: packet.assembled_at, text, state: 'open', result: null,
+          },
+        })
+        expect(result?.resolvedEvidenceRequest?.state).toBe(available ? 'answered' : 'blocked')
+        if (available) expect(result?.newEvidence.map(item => item.source.id)).toEqual(['demo/sample#9', 'DEMO-42'])
+      }
+    }
+  })
+})

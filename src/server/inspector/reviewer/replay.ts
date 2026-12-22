@@ -1,5 +1,5 @@
 import type { PlanCriterion, ReviewPacket } from '../../../shared/reviewPacket'
-import { extractRelatedKeys } from './history'
+import { cardProjects, extractRelatedKeys } from './history'
 import { retrievePlaybookLessons } from './playbook'
 import {
   QuotaRefusalError,
@@ -243,20 +243,17 @@ export async function runBlindReplay(
   for (const ep of sorted) {
     if (ep.isTeachingCase) teachingSet.add(ep.cardKey)
   }
-  const project = (key: string) => key.split('-')[0]!
-  const projects = new Set([...teachingSet, ...sorted.map(ep => ep.cardKey)].map(project))
-  const isCardKey = (key: string) => projects.has(project(key))
+  const projects = cardProjects([...teachingSet, ...sorted.map(ep => ep.cardKey)])
   const related = new Map<string, Set<string>>()
   for (const ep of sorted) {
     const references = extractRelatedKeys(ep.cardKey, [
-      ep.cardTitle, ep.groundTruth?.reason, ep.asOfInput.description, ep.asOfInput.contractText, ...ep.asOfInput.labels,
+      ...ep.relatedKeys, ep.cardTitle, ep.groundTruth?.reason, ep.asOfInput.description, ep.asOfInput.contractText, ...ep.asOfInput.labels,
       ep.asOfInput.submissionReason, ep.asOfInput.submissionEvidence, ...ep.asOfInput.linkedUrls,
       ...ep.asOfInput.priorComments.map(comment => comment.body),
       ...ep.asOfInput.verificationPlan.map(criterion => JSON.stringify(criterion, (key, value) => key === 'criterion_id' ? undefined : value)),
       ...ep.postDecisionComments.map(comment => comment.body),
-    ])
-    for (const key of [...ep.relatedKeys, ...references]) {
-      if (!isCardKey(key)) continue
+    ], projects)
+    for (const key of references) {
       if (!related.has(ep.cardKey)) related.set(ep.cardKey, new Set())
       if (!related.has(key)) related.set(key, new Set())
       related.get(ep.cardKey)!.add(key)
@@ -352,7 +349,7 @@ export async function runBlindReplay(
       continue
     }
 
-    const packet = buildPacketFromEpisode({ ...episode, relatedKeys: episode.relatedKeys.filter(isCardKey) })
+    const packet = buildPacketFromEpisode({ ...episode, relatedKeys: extractRelatedKeys(episode.cardKey, episode.relatedKeys, projects) })
     const relatedSet = new Set([episode.cardKey, ...(related.get(episode.cardKey) ?? [])])
     const lessons = retrievePlaybookLessons(options.playbook, {
       productScope: episode.productScope,
@@ -360,7 +357,7 @@ export async function runBlindReplay(
       asOf: episode.asOfInput.asOfTime,
     }).filter(lesson => !extractRelatedKeys('', [
       ...lesson.sourceLinks, lesson.ownerConfirmationRef, lesson.summary, lesson.guidance,
-    ]).some(key => isCardKey(key) && (excludedKeys.has(key) || relatedSet.has(key))))
+    ], projects).some(key => excludedKeys.has(key) || relatedSet.has(key)))
     const blindExamples = examples
       .filter(ex => decisionTime(ex) < decisionTime(episode) && ex.productScope === episode.productScope
         && !relatedSet.has(ex.cardKey) && ![...(related.get(ex.cardKey) ?? [])].some(key => relatedSet.has(key)))

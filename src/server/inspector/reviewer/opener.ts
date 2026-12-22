@@ -1,14 +1,13 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
-import { normalizeCommentsChronological, reconstructReviewEpisodes } from './history'
+import { cardProjects, extractRelatedKeys, normalizeCommentsChronological, reconstructReviewEpisodes } from './history'
 import type { IndependentCheckHandler } from './runner'
 import type { RawWorkCardRecord, RawWorkComment, UnavailableSourceNotice } from './types'
 
 const execFileAsync = promisify(execFile)
 
 const PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9]\d*)(?:[/?#][^\s)]*)?/g
-const CARD_KEY_RE = /\b([A-Z][A-Z0-9_]*-[1-9]\d*)\b/g
 const COMMENT_ID_RE = /\b(?:focusedCommentId|comment(?:Id)?)[\s:#=-]+([1-9]\d*)\b/gi
 
 const MAX_PRS_PER_CARD = 3
@@ -110,6 +109,7 @@ function collectOrderedPullUrls(packet: ReviewPacket, recentComments: RawWorkCom
 function collectLinkedCardKeys(
   packet: ReviewPacket,
   recentComments: RawWorkComment[],
+  allowedProjects: ReadonlySet<string>,
   request?: string,
 ): { keys: string[]; citedCommentIds: Set<string> } {
   const keys: string[] = []
@@ -117,8 +117,7 @@ function collectLinkedCardKeys(
   const citedCommentIds = new Set<string>()
 
   const scan = (text: string) => {
-    for (const match of text.matchAll(CARD_KEY_RE)) {
-      const key = match[1]!
+    for (const key of extractRelatedKeys('', [text], allowedProjects)) {
       if (!seen.has(key)) {
         seen.add(key)
         if (request || keys.length < MAX_LINKED_CARDS) keys.push(key)
@@ -154,6 +153,7 @@ function collectLinkedCardKeys(
 }
 
 export interface EvidenceOpenerDeps {
+  allowedProjects?: ReadonlySet<string>
   recentComments?: RawWorkComment[]
   pullReader?: PullReader
   jiraReader?: JiraCardReader
@@ -174,19 +174,23 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     const comments = recentComments ?? []
     const request = openEvidenceRequest?.text
     const prs = collectOrderedPullUrls(packet, comments, request)
-    const { keys, citedCommentIds } = collectLinkedCardKeys(packet, comments, request)
-    if (request && !prs.length && !keys.length) {
-      if (/\b(?:PRs?|pull requests?|diffs?|linked evidence)\b/i.test(request)) {
-        prs.push(...collectOrderedPullUrls(packet, comments))
-      }
-      if (/\b(?:cards?|tickets?|issues?|linked evidence)\b/i.test(request)) {
-        keys.push(...collectLinkedCardKeys(packet, comments).keys)
-      }
+    const projects = new Set([...cardProjects([packet.card_key]), ...(deps.allowedProjects ?? [])])
+    const { keys, citedCommentIds } = collectLinkedCardKeys(packet, comments, projects, request)
+    const requestText = request?.replace(PR_URL_RE, '') ?? ''
+    const wantsPull = /\b(?:PRs?|pull requests?|diffs?)\b/i.test(requestText)
+    const wantsCard = /\b(?:cards?|tickets?|issues?)\b/i.test(requestText)
+    const linkedEvidence = /\blinked evidence\b/i.test(requestText)
+    if (!prs.length && (wantsPull || linkedEvidence)) {
+      prs.push(...collectOrderedPullUrls(packet, comments))
     }
+    if (!keys.length && (wantsCard || linkedEvidence)) {
+      keys.push(...collectLinkedCardKeys(packet, comments, projects).keys)
+    }
+    const missingTarget = (wantsPull && !prs.length) || (wantsCard && !keys.length)
     const noTarget = openEvidenceRequest && !prs.length && !keys.length
     if (noTarget && missingCriterionIds.length) {
       prs.push(...collectOrderedPullUrls(packet, comments))
-      keys.push(...collectLinkedCardKeys(packet, comments).keys)
+      keys.push(...collectLinkedCardKeys(packet, comments, projects).keys)
     }
     const newEvidence: EvidenceItem[] = []
     const unavailableSources: UnavailableSourceNotice[] = []
@@ -311,7 +315,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     }
 
     if (openEvidenceRequest) {
-      const answered = !noTarget && newEvidence.length > 0 && newEvidence.length === prs.length + keys.length
+      const answered = !noTarget && !missingTarget && newEvidence.length > 0 && newEvidence.length === prs.length + keys.length
         && newEvidence.every(item => item.opened_scope !== 'pr_metadata_only')
         && [...citedCommentIds].every(id => newEvidence.some(item =>
           Array.isArray(item.opened_comment_ids) && item.opened_comment_ids.includes(id)))

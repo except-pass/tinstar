@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import { reviewPacketSchema, type ReviewPacket } from '../../../shared/reviewPacket'
 import {
+  cardProjects,
   inferCardKey,
   reconstructReviewEpisodes,
 } from './history'
@@ -184,6 +185,7 @@ export async function runInspectorCli(
       .map(s => s.trim())
       .filter(Boolean),
   )
+  const allowedProjects = cardProjects([...teachingKeys, ...(values.mode === 'replay' ? records.map(inferCardKey) : [])])
   const timeoutMs = Number(values['timeout-ms'])
   const playbook = seedDefaultPlaybook()
   const mcpTool = resolveMcpToolPath(values['mcp-tool'])
@@ -194,12 +196,12 @@ export async function runInspectorCli(
   const runnerOptions: ReviewerRunnerOptions = {
     model: values.model,
     timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_REVIEWER_TIMEOUT_MS,
-    independentCheck: createReadOnlyEvidenceOpener({ jiraReader }),
+    independentCheck: createReadOnlyEvidenceOpener({ jiraReader, allowedProjects }),
   }
 
   if (values.mode === 'replay') {
     const episodes: ReviewEpisode[] = records.flatMap(record =>
-      reconstructReviewEpisodes(record, { teachingKeys, includeExplicitOwnerDecisions: true }),
+      reconstructReviewEpisodes(record, { teachingKeys, allowedProjects, includeExplicitOwnerDecisions: true }),
     )
     const teachingSummaries = episodes
       .filter(ep => ep.isTeachingCase)
@@ -276,7 +278,7 @@ export async function runInspectorCli(
         continue
       }
 
-      const episodes = reconstructReviewEpisodes(record, { teachingKeys, includeOpenEpisode: true })
+      const episodes = reconstructReviewEpisodes(record, { teachingKeys, allowedProjects, includeOpenEpisode: true })
       const openEp = episodes.at(-1)
       if (!openEp) {
         failedCards.push({

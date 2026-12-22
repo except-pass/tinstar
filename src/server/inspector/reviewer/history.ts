@@ -46,13 +46,26 @@ export function extractUrls(texts: Array<string | null | undefined>): string[] {
   return [...seen]
 }
 
-export function extractRelatedKeys(cardKey: string, texts: Array<string | null | undefined>): string[] {
+export function cardProjects(keys: Iterable<string>): Set<string> {
+  const projects = new Set<string>()
+  for (const key of keys) {
+    const prefix = /^([A-Z][A-Z0-9_]*)-[1-9]\d*$/.exec(key)?.[1]
+    if (prefix) projects.add(prefix)
+  }
+  return projects
+}
+
+export function extractRelatedKeys(
+  cardKey: string,
+  texts: Array<string | null | undefined>,
+  allowedProjects?: ReadonlySet<string>,
+): string[] {
+  const projects = cardProjects([cardKey])
   const keys = new Set<string>()
-  const keyRe = /\b[A-Z][A-Z0-9_]*-[1-9]\d*\b/g
   for (const text of texts) {
     if (!text) continue
-    for (const match of text.match(keyRe) ?? []) {
-      if (match !== cardKey) keys.add(match)
+    for (const [key, prefix] of text.matchAll(/\b([A-Z][A-Z0-9_]*)-[1-9]\d*\b/g)) {
+      if (key !== cardKey && (projects.has(prefix!) || allowedProjects?.has(prefix!))) keys.add(key)
     }
   }
   return [...keys].sort()
@@ -249,6 +262,7 @@ function previousReviewExitTime(changelog: RawStatusChange[] | undefined, before
 
 export interface ReconstructOptions {
   teachingKeys?: ReadonlySet<string>
+  allowedProjects?: ReadonlySet<string>
   includeOpenEpisode?: boolean
   /**
    * Also reconstruct review-equivalent episodes from explicit owner decision
@@ -271,6 +285,7 @@ export function reconstructReviewEpisodes(
   const cardTitle = record.card.name?.trim() || cardKey
   const sourceUrl = record.card.url || null
   const productScope = inferProductScope(record)
+  const allowedProjects = options.allowedProjects ?? cardProjects(options.teachingKeys ?? [])
   const isTeachingCase = options.teachingKeys?.has(cardKey) ?? false
   const syntheticCheck = isSyntheticOrFixture(record)
   const comments = normalizeCommentsChronological(record.comments)
@@ -425,7 +440,7 @@ export function reconstructReviewEpisodes(
       cardTitle,
       sourceUrl,
       productScope,
-      relatedKeys: extractRelatedKeys(cardKey, asOfTexts),
+      relatedKeys: extractRelatedKeys(cardKey, asOfTexts, allowedProjects),
       episodeDate: event.comment.created_at.slice(0, 10),
       reconstructable,
       unreconstructableReason,
@@ -486,7 +501,7 @@ export function reconstructReviewEpisodes(
         cardTitle,
         sourceUrl,
         productScope,
-        relatedKeys: extractRelatedKeys(cardKey, asOfTexts),
+        relatedKeys: extractRelatedKeys(cardKey, asOfTexts, allowedProjects),
         episodeDate: (submission?.comment.created_at ?? record.card.last_edited_time ?? new Date().toISOString()).slice(0, 10),
         reconstructable: !(record.more_comments && windowComments.length === 0),
         unreconstructableReason: record.more_comments && windowComments.length === 0
