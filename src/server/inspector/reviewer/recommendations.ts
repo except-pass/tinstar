@@ -470,7 +470,11 @@ export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
     lines.push('', '## Relied Owner Decisions')
     for (const card of cardsWithDecisions) {
       for (const item of card.relied_owner_decisions!) {
-        lines.push(`- ${card.card_key} (${item.criterion_id}): relies on the recorded owner decision ${item.number} of ${item.date}`)
+        if (item.recorded_by && item.quote) {
+          lines.push(`- ${card.card_key} (${item.criterion_id}): relies on the relayed owner record (${item.date}, recorded by ${item.recorded_by}): "${item.quote}"`)
+        } else {
+          lines.push(`- ${card.card_key} (${item.criterion_id}): relies on the recorded owner decision ${item.number} of ${item.date}`)
+        }
       }
     }
   }

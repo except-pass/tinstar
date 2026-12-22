@@ -9,6 +9,7 @@ import type {
   RawWorkCardRecord,
   RawWorkComment,
   RecordedOwnerDecision,
+  RelayedAnswerEvaluation,
   RelayedOwnerAnswer,
   ReviewEpisode,
 } from './types'
@@ -234,41 +235,104 @@ const RELAYED_VIA_HEADER_RE = /^[^(\r\n]+?\s+via Tin Star\s*\((?<actor>[^)]+)\)(
 const RELAYED_OWNER_QUOTE_RE =
   /^(?:Owner\s+(?:said|answered|replied|confirmed|wrote|approved|decided|told\s+us)|(?:Relayed|Quoted)\s+owner\s+(?:answer|words|reply|decision))(?:\s*\((?:recorded\s+by\s+)?(?<recorder>[^)]+)\))?\s*[:\-]\s*(?<quote>.+)$/im
 const RELAYED_OWNER_QUOTED_SPEECH_RE =
-  /^Owner\s+(?:said|answered|replied|confirmed|wrote)\s*["'“](?<quote>[^"'”]+)["'”](?:\s*\((?:recorded\s+by\s+)?(?<recorder>[^)]+)\))?/im
+  /^Owner\s+(?:said|answered|replied|confirmed|wrote|approved|decided)\s*["'“](?<quote>[^"'”]+)["'”](?:\s*\((?:recorded\s+by\s+)?(?<recorder>[^)]+)\))?/im
 const RELAYED_BY_LINE_RE =
   /^(?:Recorded|Relayed|Noted)\s+by\s+(?<recorder>[^:\n]+?)\s*:\s*Owner\s+(?:said|answered|words|replied|confirmed)\s*[:\-]\s*(?<quote>.+)$/im
-const RECORDED_BY_TAG_RE = /\(\s*recorded\s+by\s+([^)]+)\)/i
-const RECORDED_BY_FIELD_RE = /^Recorded\s+by\s*:\s*(.+)$/im
+const RELAYED_UNQUOTED_CLAIM_RE =
+  /^(?:(?:Owner\s+(?:said|answered|replied|confirmed|wrote|approved|decided|told\s+us)|(?:Relayed|Quoted)\s+owner\s+(?:answer|words|reply|decision))(?:\s*\([^)]*\))?\s*[:\-]\s*(?:""|''|“”)?\s*$|Owner\s+words\s*:\s*(?:""|''|“”)?\s*$|Owner\s+answered\s+(?:decision\s+)?[a-z]+\d+\b)/im
+const STATUS_ONLY_RELAYED_RE =
+  /^(?:(?:decision\s+)?[a-z]+\d+\s+(?:was\s+|is\s+|marked\s+(?:as\s+)?|recorded\s+(?:as\s+)?)?|(?:owner|it|this)\s+(?:was\s+|is\s+)?|(?:marked|recorded)\s+(?:as\s+)?)?(?:answered|withdrawn|settled)(?:\s+by\s+[^\n.!?]+)?[.!]?$/i
+const CONTRADICT_WITHDRAW_OR_LIMIT_RE =
+  /\b(?:withdraw(?:n|s|ing)?|retract(?:ed|s|ing)?|cancel(?:led|s|ing)?|revok(?:e|ed|es|ing)|rescind(?:ed|s|ing)?|supersed(?:e|ed|es|ing)|overrid(?:e|es|den|ing)|changed?\s+(?:my\s+|their\s+|the\s+)?mind|no\s+longer|do\s+not\s+(?:accept|waive|skip|use|approve)|don't\s+(?:accept|waive|skip|use|approve)|not\s+(?:waived|approved|accepted)|must\s+still|still\s+(?:need|require[sd]?|must)|only\s+(?:for|on|in|if|when|until)|limited\s+to|limit(?:ed|s)?\s+(?:to|it)|narrow(?:ed|s)?|except\b|unless\b|instead\b|rather\s+than|hold\b|stop\b|reject(?:ed|s)?|disagree|wrong|invalid)\b/i
+const PURE_AGREEMENT_RE = /^(?:confirmed|agreed|yes|ok|okay|looks good|same|ack)[.!]?$/i
 
-function extractQuoteFromDecisionRest(rest: string): string {
-  const ownerWords = rest.match(/^Owner words:\s*(.+)$/im)?.[1]?.trim()
-  if (ownerWords) return ownerWords
-  const answerLine = rest.match(/^(?:Answer|Decision|Chosen option|Reason):\s*(.+)$/im)?.[1]?.trim()
-  if (answerLine) return answerLine
-  const bodyLines = rest
+export function formatPlainDay(date: string | null | undefined): string | null {
+  const trimmed = date?.trim()
+  if (!trimmed) return null
+  const dayMatch = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/.exec(trimmed)
+  if (dayMatch) {
+    const year = Number(dayMatch[1])
+    const month = Number(dayMatch[2])
+    const day = Number(dayMatch[3])
+    const check = new Date(Date.UTC(year, month - 1, day))
+    if (
+      check.getUTCFullYear() !== year
+      || check.getUTCMonth() + 1 !== month
+      || check.getUTCDate() !== day
+    ) {
+      return null
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed
+  }
+  const ms = Date.parse(trimmed)
+  if (!Number.isFinite(ms)) return null
+  return dayMatch ? `${dayMatch[1]}-${dayMatch[2]}-${dayMatch[3]}` : new Date(ms).toISOString().slice(0, 10)
+}
+
+function stripOuterQuotes(text: string): string {
+  const trimmed = text.trim()
+  if (trimmed.length >= 2) {
+    const first = trimmed[0]
+    const last = trimmed[trimmed.length - 1]
+    if ((first === '"' && last === '"') || (first === '“' && last === '”') || (first === "'" && last === "'")) {
+      return trimmed.slice(1, -1).trim()
+    }
+  }
+  return trimmed
+}
+
+export function isStatusOnlyRelayedStatement(text: string): boolean {
+  const cleaned = stripOuterQuotes(text).replace(/\s+/g, ' ').trim()
+  return Boolean(cleaned) && STATUS_ONLY_RELAYED_RE.test(cleaned)
+}
+
+function normalizeComparableText(text: string | null | undefined): string {
+  return stripOuterQuotes(text ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+function extractInlineQuoteFromText(text: string): string | null {
+  const ownerWords = text.match(/^Owner words:\s*(.+)$/im)?.[1]
+  if (ownerWords !== undefined) {
+    const stripped = stripOuterQuotes(ownerWords)
+    return stripped || null
+  }
+  const byLine = text.match(RELAYED_BY_LINE_RE)?.groups?.quote
+  if (byLine !== undefined) {
+    const stripped = stripOuterQuotes(byLine)
+    return stripped || null
+  }
+  const quoteMatch = text.match(RELAYED_OWNER_QUOTE_RE) ?? text.match(RELAYED_OWNER_QUOTED_SPEECH_RE)
+  if (quoteMatch?.groups?.quote !== undefined) {
+    const stripped = stripOuterQuotes(quoteMatch.groups.quote)
+    return stripped || null
+  }
+  return null
+}
+
+function isDecisionRestStatusOnly(rest: string): boolean {
+  const meaningfulLines = rest
     .split(/\r?\n/)
     .map(l => l.trim())
     .filter(l => l && !/^(?:At|Operation):\s*/i.test(l))
-  return bodyLines.join(' ').trim()
+    .map(l => l.replace(/^(?:Status|Reason|Answer|Decision|Chosen option|Option|Choice|Owner words):\s*/i, '').trim())
+    .filter(Boolean)
+  return meaningfulLines.length > 0 && meaningfulLines.every(l => isStatusOnlyRelayedStatement(l))
 }
 
-function resolveRecorderName(
-  body: string,
+function resolveTrustedRecorder(
   viaActor: string | null,
   authorId: string | undefined,
-): string {
-  const inlineRecorder = body.match(RECORDED_BY_TAG_RE)?.[1]?.trim()
-    ?? body.match(RECORDED_BY_FIELD_RE)?.[1]?.trim()
-  if (inlineRecorder) return inlineRecorder
+): string | null {
   if (viaActor?.trim()) return viaActor.trim()
   if (authorId?.trim()) return authorId.trim()
-  return 'someone else'
+  return null
 }
 
 /**
- * Extract owner answers quoted or recorded through someone else (such as an
- * `Answer Decision` recorded by a worker/relay, or a card comment quoting
- * the owner's words). These are NEVER treated as owner authority.
+ * Extract owner answers quoted or recorded through someone else on the card
+ * (only from a comment with a Tin Star receipt line naming its writer, or a
+ * comment whose author the card data names). Records that only say "answered",
+ * "withdrawn", or "settled" by somebody else are excluded.
  */
 export function extractRelayedOwnerAnswers(comments: RawWorkComment[]): RelayedOwnerAnswer[] {
   const relayed: RelayedOwnerAnswer[] = []
@@ -285,13 +349,23 @@ export function extractRelayedOwnerAnswers(comments: RawWorkComment[]): RelayedO
     if (decision) {
       const actor = (decision.groups?.actor ?? '').trim()
       if (classifyOwnerSource(actor, body) === 'owner-chatgpt') continue
-      const quote = extractQuoteFromDecisionRest(decision.groups?.rest ?? '')
-      if (!quote) continue
+      const recorder = resolveTrustedRecorder(actor, comment.author_id)
+      if (!recorder) continue
+      const rest = decision.groups?.rest ?? ''
+      const inlineQuote = extractInlineQuoteFromText(rest)
+      if (inlineQuote && isStatusOnlyRelayedStatement(inlineQuote)) continue
+      if (!inlineQuote && isDecisionRestStatusOnly(rest)) continue
+      const optionMatch = rest.match(/^(?:Chosen option|Option|Choice|Decision):\s*(.+)$/im)?.[1]?.trim() ?? null
+      const hasBodyContent = Boolean(inlineQuote || optionMatch || rest.split(/\r?\n/).some(l => l.trim() && !/^(?:At|Operation):\s*/i.test(l.trim())))
+      if (!hasBodyContent) continue
       relayed.push({
         comment_id: comment.id,
         date: comment.created_at,
-        recorder: resolveRecorderName(body, actor, comment.author_id),
-        raw_quote: quote,
+        recorder,
+        raw_quote: inlineQuote ?? '',
+        decision_id: decision.groups?.decisionId?.trim() || null,
+        chosen_option: optionMatch,
+        source_kind: 'answer_decision',
       })
       continue
     }
@@ -302,29 +376,187 @@ export function extractRelayedOwnerAnswers(comments: RawWorkComment[]): RelayedO
       continue
     }
 
-    const ownerWords = body.match(/^Owner words:\s*(.+)$/im)?.[1]?.trim()
-    const byLine = body.match(RELAYED_BY_LINE_RE)
-    const quoteMatch = body.match(RELAYED_OWNER_QUOTE_RE) ?? body.match(RELAYED_OWNER_QUOTED_SPEECH_RE)
+    const recorder = resolveTrustedRecorder(viaActor, comment.author_id)
+    if (!recorder) continue
 
-    const rawQuote = ownerWords
-      ?? byLine?.groups?.quote?.trim()
-      ?? quoteMatch?.groups?.quote?.trim()
-      ?? ''
-    if (!rawQuote) continue
+    const inlineQuote = extractInlineQuoteFromText(body)
+    if (inlineQuote !== null) {
+      if (isStatusOnlyRelayedStatement(inlineQuote)) continue
+      relayed.push({
+        comment_id: comment.id,
+        date: comment.created_at,
+        recorder,
+        raw_quote: inlineQuote,
+        source_kind: 'comment',
+      })
+      continue
+    }
 
-    const explicitRecorder = byLine?.groups?.recorder?.trim()
-      ?? quoteMatch?.groups?.recorder?.trim()
-      ?? null
-    const recorder = explicitRecorder || resolveRecorderName(body, viaActor, comment.author_id)
-
-    relayed.push({
-      comment_id: comment.id,
-      date: comment.created_at,
-      recorder,
-      raw_quote: rawQuote,
-    })
+    const bodyWithoutHeader = viaHeader?.groups?.rest?.trim() || body
+    if (isStatusOnlyRelayedStatement(bodyWithoutHeader)) continue
+    if (RELAYED_UNQUOTED_CLAIM_RE.test(bodyWithoutHeader)) {
+      relayed.push({
+        comment_id: comment.id,
+        date: comment.created_at,
+        recorder,
+        raw_quote: '',
+        source_kind: 'comment',
+      })
+    }
   }
   return relayed
+}
+
+function firstMeaningfulLine(text: string): string {
+  const lines = text
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => l && !/^(?:At|Operation):\s*/i.test(l))
+  return lines[0] ?? text.trim()
+}
+
+/**
+ * Single decision point for relayed owner records: evaluates a relayed record
+ * against later comments on the card and returns `counts`, `contradicted` (with
+ * the other text), `no_quote`, or `no_date`.
+ */
+export function evaluateRelayedOwnerAnswer(
+  record: RelayedOwnerAnswer,
+  laterComments: RawWorkComment[],
+): RelayedAnswerEvaluation {
+  const quote = record.raw_quote?.trim() ?? ''
+  if (!quote || isStatusOnlyRelayedStatement(quote)) {
+    return { status: 'no_quote' }
+  }
+  if (!formatPlainDay(record.date)) {
+    return { status: 'no_date' }
+  }
+
+  const recordMs = Date.parse(record.date)
+  const recordNumId = Number(record.comment_id)
+  const orderedLater = normalizeCommentsChronological(laterComments).filter(comment => {
+    if (comment.id === record.comment_id) return false
+    const commentMs = Date.parse(comment.created_at)
+    if (Number.isFinite(recordMs) && Number.isFinite(commentMs)) {
+      if (commentMs < recordMs) return false
+      if (commentMs === recordMs && Number.isFinite(recordNumId) && Number.isFinite(Number(comment.id))) {
+        return Number(comment.id) > recordNumId
+      }
+    }
+    return true
+  })
+
+  const recordDecisionId = record.decision_id?.trim().toUpperCase() || null
+  const normalizedQuote = normalizeComparableText(quote)
+  const normalizedOption = normalizeComparableText(record.chosen_option)
+
+  for (const comment of orderedLater) {
+    const body = comment.body?.trim()
+    if (!body) continue
+
+    const decision = ANSWER_DECISION_RE.exec(body)
+    if (decision) {
+      const laterActor = (decision.groups?.actor ?? '').trim() || comment.author_id?.trim() || 'later comment'
+      const laterDecisionId = decision.groups?.decisionId?.trim().toUpperCase() || null
+      const rest = decision.groups?.rest ?? ''
+      const laterOption = rest.match(/^(?:Chosen option|Option|Choice|Decision):\s*(.+)$/im)?.[1]?.trim() ?? null
+      const laterOwnerWords = rest.match(/^Owner words:\s*(.+)$/im)?.[1]?.trim() ?? null
+      const laterQuote = laterOwnerWords ? stripOuterQuotes(laterOwnerWords) : extractInlineQuoteFromText(rest)
+      const otherText = laterQuote ?? laterOption ?? firstMeaningfulLine(rest)
+      const sameDecision = Boolean(recordDecisionId && laterDecisionId && recordDecisionId === laterDecisionId)
+      const distinctDecision = Boolean(recordDecisionId && laterDecisionId && recordDecisionId !== laterDecisionId)
+
+      if (sameDecision) {
+        const sameWords = normalizeComparableText(laterQuote ?? otherText) === normalizedQuote
+        const sameOption = !record.chosen_option || !laterOption || normalizeComparableText(laterOption) === normalizedOption
+        if (!sameWords || !sameOption || CONTRADICT_WITHDRAW_OR_LIMIT_RE.test(rest)) {
+          return {
+            status: 'contradicted',
+            otherText,
+            otherDate: comment.created_at,
+            otherRecorder: laterActor,
+          }
+        }
+        continue
+      }
+
+      if (!distinctDecision) {
+        const sameWords = normalizeComparableText(laterQuote ?? otherText) === normalizedQuote
+        if (!sameWords || CONTRADICT_WITHDRAW_OR_LIMIT_RE.test(rest)) {
+          return {
+            status: 'contradicted',
+            otherText,
+            otherDate: comment.created_at,
+            otherRecorder: laterActor,
+          }
+        }
+        continue
+      }
+
+      const mentionsRecordDecision = new RegExp(`\\b${recordDecisionId!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(rest)
+      if (mentionsRecordDecision && CONTRADICT_WITHDRAW_OR_LIMIT_RE.test(rest)) {
+        return {
+          status: 'contradicted',
+          otherText,
+          otherDate: comment.created_at,
+          otherRecorder: laterActor,
+        }
+      }
+      continue
+    }
+
+    const receipt = OWNER_RECEIPT_RE.exec(body)
+    if (receipt && classifyOwnerSource(receipt[2]!, body) === 'owner-chatgpt') {
+      const action = receipt[1]!
+      const reason = fieldLines(receipt[3]).reason ?? body.split('\n')[0]?.trim() ?? action
+      if (/^Reject Review$/i.test(action) || CONTRADICT_WITHDRAW_OR_LIMIT_RE.test(reason)) {
+        return {
+          status: 'contradicted',
+          otherText: reason,
+          otherDate: comment.created_at,
+          otherRecorder: receipt[2]!.trim(),
+        }
+      }
+      continue
+    }
+
+    const viaHeader = RELAYED_VIA_HEADER_RE.exec(body)
+    const viaActor = viaHeader?.groups?.actor?.trim() ?? ''
+    const isOwnerChannel = classifyOwnerSource(viaActor || comment.author_id || '', body) === 'owner-chatgpt'
+      || isOwnerAuthoredComment(body)
+    const relayedQuote = extractInlineQuoteFromText(body)
+
+    if (isOwnerChannel || relayedQuote !== null) {
+      const otherText = relayedQuote ?? body.replace(/^Owner(?:\s+words)?:\s*/i, '').split('\n')[0]?.trim() ?? body
+      const normalizedOther = normalizeComparableText(otherText)
+      if (normalizedOther === normalizedQuote || PURE_AGREEMENT_RE.test(otherText)) {
+        continue
+      }
+      return {
+        status: 'contradicted',
+        otherText,
+        otherDate: comment.created_at,
+        otherRecorder: viaActor || comment.author_id?.trim() || 'later comment',
+      }
+    }
+
+    const isDecisionWithdrawal = /\b(?:withdraw(?:n|s|ing)?|retract(?:ed|s|ing)?|cancelled|revoked)\b/i.test(body)
+      && (
+        (recordDecisionId && new RegExp(`\\b${recordDecisionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(body))
+        || /\b(?:owner|decision|waiver|claim|answer)\b/i.test(body)
+        || isStatusOnlyRelayedStatement(body)
+      )
+    if (isDecisionWithdrawal) {
+      return {
+        status: 'contradicted',
+        otherText: firstMeaningfulLine(body),
+        otherDate: comment.created_at,
+        otherRecorder: viaActor || comment.author_id?.trim() || 'later comment',
+      }
+    }
+  }
+
+  return { status: 'counts' }
 }
 
 /**

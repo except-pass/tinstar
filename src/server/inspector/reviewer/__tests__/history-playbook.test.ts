@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import {
   classifyOwnerSource,
   detectConflictingComments,
+  evaluateRelayedOwnerAnswer,
+  extractRelayedOwnerAnswers,
   inventoryOwnerSources,
   reconstructReviewEpisodes,
 } from '../history'
@@ -213,6 +215,55 @@ describe('history reconstruction and exclusions', () => {
     expect(classifyOwnerSource('owner-chatgpt', 'Worker relay posted via Tin Star (owner-chatgpt)')).toBe('unknown')
     expect(classifyOwnerSource('owner-chatgpt', 'Accept Review via Tin Star (owner-chatgpt)\nReason: Verified')).toBe('owner-chatgpt')
     expect(classifyOwnerSource('owner-chatgpt', 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nOwner words: Proceed')).toBe('owner-chatgpt')
+  })
+
+  it('evaluates relayed owner records into counts, contradicted, no_quote, or no_date and skips status-only notes', () => {
+    const dated = {
+      id: '10',
+      created_at: '2026-01-05T09:00:00Z',
+      author_id: 'worker-alex',
+      body: 'Answer Decision (D1) via Tin Star (worker-alex)\nChosen option: A\nOwner words: Accept staging check.',
+    }
+    const normalWorker = {
+      id: '11',
+      created_at: '2026-01-05T10:00:00Z',
+      author_id: 'worker-alex',
+      body: 'Submit for Review via Tin Star (worker-alex)\nEvidence: https://demo.example.com/11',
+    }
+    const extracted = extractRelayedOwnerAnswers([dated, normalWorker])
+    expect(extracted).toHaveLength(1)
+    expect(evaluateRelayedOwnerAnswer(extracted[0]!, [dated, normalWorker])).toEqual({ status: 'counts' })
+
+    const laterContradiction = {
+      id: '12',
+      created_at: '2026-01-06T08:00:00Z',
+      author_id: 'owner-chatgpt',
+      body: 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nChosen option: B\nOwner words: Require live check.',
+    }
+    expect(evaluateRelayedOwnerAnswer(extracted[0]!, [dated, normalWorker, laterContradiction])).toMatchObject({
+      status: 'contradicted',
+      otherText: 'Require live check.',
+    })
+
+    const noDate = { ...dated, id: '13', created_at: '' }
+    const [noDateRec] = extractRelayedOwnerAnswers([noDate])
+    expect(evaluateRelayedOwnerAnswer(noDateRec!, [])).toEqual({ status: 'no_date' })
+
+    const noQuote = {
+      id: '14',
+      created_at: '2026-01-05T09:00:00Z',
+      author_id: 'worker-alex',
+      body: 'Answer Decision (D1) via Tin Star (worker-alex)\nChosen option: A - Accept staging check',
+    }
+    const [noQuoteRec] = extractRelayedOwnerAnswers([noQuote])
+    expect(evaluateRelayedOwnerAnswer(noQuoteRec!, [])).toEqual({ status: 'no_quote' })
+
+    const statusOnly = [
+      { id: '15', created_at: '2026-01-05T09:00:00Z', author_id: 'worker-alex', body: 'answered by worker-alex' },
+      { id: '16', created_at: '2026-01-05T09:00:00Z', author_id: 'worker-alex', body: 'D1 withdrawn by worker-alex' },
+      { id: '17', created_at: '2026-01-05T09:00:00Z', author_id: 'worker-alex', body: 'Answer Decision (D1) via Tin Star (worker-alex)\nReason: settled by worker-alex' },
+    ]
+    expect(extractRelayedOwnerAnswers(statusOnly)).toEqual([])
   })
 })
 
