@@ -499,19 +499,25 @@ export function EventerMonitor({
     if (!fieldEl || !fieldInnerEl) return
 
     // Compute one shared --ev-fit value [0..1] when stages have a definite viewport height.
+    // Clear min-height: 100% during measurement so scrollHeight reflects natural content height.
     const availH = fieldEl.clientHeight
     if (availH > 0) {
-      fieldInnerEl.style.setProperty('--ev-fit', '1')
-      const maxH = fieldInnerEl.scrollHeight
       let fit = 1
-      if (maxH > availH + 1) {
-        fieldInnerEl.style.setProperty('--ev-fit', '0')
-        const minH = fieldInnerEl.scrollHeight
-        if (minH >= availH - 2) {
-          fit = 0
-        } else if (maxH > minH) {
-          fit = Math.max(0, Math.min(1, (availH - 2 - minH) / (maxH - minH)))
+      fieldInnerEl.style.minHeight = '0'
+      try {
+        fieldInnerEl.style.setProperty('--ev-fit', '1')
+        const maxH = fieldInnerEl.scrollHeight
+        if (maxH > availH + 1) {
+          fieldInnerEl.style.setProperty('--ev-fit', '0')
+          const minH = fieldInnerEl.scrollHeight
+          if (minH >= availH - 2) {
+            fit = 0
+          } else if (maxH > minH) {
+            fit = Math.max(0, Math.min(1, (availH - 2 - minH) / (maxH - minH)))
+          }
         }
+      } finally {
+        fieldInnerEl.style.minHeight = ''
       }
       fieldInnerEl.style.setProperty('--ev-fit', fit === 0 ? '0' : fit === 1 ? '1' : fit.toFixed(4))
     }

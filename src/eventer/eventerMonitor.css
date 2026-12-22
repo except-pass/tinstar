@@ -263,7 +263,7 @@
   position: relative;
   grid-template-columns: 18fr 22fr 23fr 17fr;
   gap: 6.1cqw;
-  padding: 0 1.3cqw calc(6px + 8px * var(--ev-fit, 1));
+  padding: 0 1.3cqw calc(4px + 10px * var(--ev-fit, 1));
   min-height: 100%;
 }
 
@@ -317,8 +317,9 @@
 .eventer-monitor .ev-head {
   font-weight: 670;
   font-size: calc(15px + (clamp(15px, 1.85cqw, 21px) - 15px) * var(--ev-fit, 1));
+  line-height: calc(1.15 + 0.15 * var(--ev-fit, 1));
   letter-spacing: -0.035em;
-  padding: calc(5px + 6px * var(--ev-fit, 1)) 0 calc(4px + 5px * var(--ev-fit, 1));
+  padding: calc(4px + 7px * var(--ev-fit, 1)) 0 calc(3px + 6px * var(--ev-fit, 1));
   border-bottom: 1.5px solid var(--cold);
 }
 
@@ -336,10 +337,11 @@
 
 .eventer-monitor .ev-groupname {
   font-size: calc(11px + (clamp(11px, 1.18cqw, 13px) - 11px) * var(--ev-fit, 1));
+  line-height: calc(1.1 + 0.15 * var(--ev-fit, 1));
   font-weight: 650;
   letter-spacing: 0.045em;
   text-transform: uppercase;
-  margin: calc(3px + 8px * var(--ev-fit, 1)) 0 calc(1px + 4px * var(--ev-fit, 1));
+  margin: calc(2px + 9px * var(--ev-fit, 1)) 0 calc(1px + 4px * var(--ev-fit, 1));
 }
 
 .eventer-monitor .ev-group {
@@ -887,11 +889,29 @@
 }
 
 @media (pointer: coarse) {
-  .eventer-monitor button.ev-item,
   .eventer-monitor .ev-controls button,
   .eventer-monitor .ev-entry,
   .eventer-monitor .ev-logbar .ev-follow {
     min-height: 44px;
+  }
+  .eventer-monitor .ev-log {
+    height: clamp(88px, calc(32vh - 166px), 180px);
+  }
+  .eventer-monitor .ev-top {
+    padding-block: clamp(3px, calc(1.3vh - 7px), 9px);
+  }
+  .eventer-monitor .ev-logbar {
+    padding-block: clamp(3px, calc(1.3vh - 7px), 8px);
+  }
+  @container (max-width: 650px) {
+    .eventer-monitor button.ev-item,
+    .eventer-monitor .ev-ca button.ev-item,
+    .eventer-monitor .ev-li button.ev-item {
+      min-height: 44px;
+    }
+    .eventer-monitor .ev-log {
+      height: clamp(110px, 24dvh, 210px);
+    }
   }
 }
 

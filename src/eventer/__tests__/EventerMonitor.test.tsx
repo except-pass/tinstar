@@ -533,7 +533,10 @@ describe('EventerMonitor UI and feed lifecycle', () => {
       configurable: true,
       get(this: HTMLElement) {
         if (this.classList.contains('ev-field-inner')) {
-          return this.style.getPropertyValue('--ev-fit') === '0' ? minH : maxH
+          const natural = this.style.getPropertyValue('--ev-fit') === '0' ? minH : maxH
+          // Mimic min-height: 100% clamping scrollHeight to availH unless min-height is cleared during measurement.
+          const clearedMin = this.style.minHeight === '0px' || this.style.minHeight === '0'
+          return clearedMin ? natural : Math.max(natural, availH)
         }
         if (this.classList.contains('ev-field')) {
           return minH > availH ? minH : availH
