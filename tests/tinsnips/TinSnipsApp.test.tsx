@@ -135,4 +135,56 @@ describe('TinSnips prototype flow', () => {
     expect(screen.getByTestId('approve-selected-btn')).toHaveTextContent('Approve selected (0)')
     expect(screen.queryByTestId('return-changes-action-btn')).not.toBeInTheDocument()
   })
+
+  it('opens Details and Evidence while preserving playback state, captions, selection, and flags revision changes', () => {
+    render(<TinSnipsApp />)
+
+    // Stage Checkout group selection before opening feed
+    fireEvent.click(screen.getByTestId('select-group-grp-checkout'))
+    expect(screen.getByTestId('approve-selected-btn')).toHaveTextContent('Approve selected (5)')
+
+    // Open TinSnips feed on DEMO-1, toggle captions off, pause playback, then open Evidence
+    fireEvent.click(screen.getByTestId('open-tinsnips-btn'))
+    fireEvent.click(screen.getByTestId('toggle-captions-btn'))
+    expect(screen.getByTestId('toggle-captions-btn')).toHaveTextContent('CC Off')
+
+    fireEvent.click(screen.getByTestId('clip-play-pause-btn'))
+    expect(screen.getByTestId('clip-play-pause-btn')).toHaveTextContent('Play')
+
+    // Evidence opens at Checks focused on AC-01 with Jump to context available
+    fireEvent.click(screen.getByTestId('clip-evidence-btn'))
+    expect(screen.getByTestId('card-detail-sheet')).toBeInTheDocument()
+    expect(screen.getByTestId('detail-card-key')).toHaveTextContent('DEMO-1')
+    expect(screen.getByTestId('detail-jump-context-btn')).toBeInTheDocument()
+    expect(screen.getByTestId('detail-check-AC-01')).toHaveAttribute('open')
+
+    // Return to clip: stays paused, captions remain Off, same card active
+    fireEvent.click(screen.getByTestId('detail-close-btn'))
+    expect(screen.queryByTestId('card-detail-sheet')).not.toBeInTheDocument()
+    expect(screen.getByTestId('active-snip-card')).toHaveTextContent('DEMO-1')
+    expect(screen.getByTestId('clip-play-pause-btn')).toHaveTextContent('Play')
+    expect(screen.getByTestId('toggle-captions-btn')).toHaveTextContent('CC Off')
+
+    // Resume playing, then open Details and simulate revision bump while inspecting
+    fireEvent.click(screen.getByTestId('clip-play-pause-btn'))
+    expect(screen.getByTestId('clip-play-pause-btn')).toHaveTextContent('Pause')
+    fireEvent.click(screen.getByTestId('feed-proof-btn'))
+    expect(screen.getByTestId('detail-original-intent')).toBeInTheDocument()
+    expect(screen.getByTestId('detail-amendments')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('simulate-revision-change-btn'))
+    expect(screen.getByTestId('detail-revision-warning')).toBeInTheDocument()
+
+    // Returning after revision change pauses playback and blocks Ship until reviewed
+    fireEvent.click(screen.getByTestId('detail-close-btn'))
+    expect(screen.getByTestId('feed-revision-warning')).toBeInTheDocument()
+    expect(screen.getByTestId('clip-play-pause-btn')).toHaveTextContent('Play')
+    expect(screen.getByTestId('feed-ship-btn')).toHaveTextContent('Review update first')
+
+    // Mark updated proof reviewed -> restores Ship capability; Checkout selection preserved
+    fireEvent.click(screen.getByTestId('feed-mark-revision-reviewed-btn'))
+    expect(screen.getByTestId('feed-ship-btn')).toHaveTextContent('Ship →')
+    fireEvent.click(screen.getByTestId('feed-back-btn'))
+    expect(screen.getByTestId('approve-selected-btn')).toHaveTextContent('Approve selected (5)')
+  })
 })

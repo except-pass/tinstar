@@ -30,11 +30,24 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
   const adapter = useMemo(() => propAdapter ?? new SampleTinSnipsAdapter(), [propAdapter])
   const [state, setState] = useState<TinSnipsWorkspaceState>(() => adapter.loadInitialState())
   const [view, setView] = useState<'summary' | 'feed'>('summary')
+  const [feedPaused, setFeedPaused] = useState(false)
+  const [feedCaptionsOn, setFeedCaptionsOn] = useState(true)
+  const [feedActiveChapterId, setFeedActiveChapterId] = useState<string | null>(null)
+  const [feedRestoreNonce, setFeedRestoreNonce] = useState(0)
   const [detailTarget, setDetailTarget] = useState<{
     cardKey: string
     section: 'context' | 'checks'
     criterionId: string | null
     fromFeed: boolean
+    returnSnapshot?: {
+      cardKey: string
+      chapterId: string | null
+      positionS: number
+      wasPlaying: boolean
+      captionsOn: boolean
+      packetVersion: string
+      buildRevision: string
+    }
   } | null>(null)
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false)
   const [simulateMixedOutcomes, setSimulateMixedOutcomes] = useState(true)
@@ -329,6 +342,76 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
     setState((prev) => adapter.simulateLaterArrival(prev))
   }
 
+  const handleSimulateRevisionChange = (cardKey: string) => {
+    if (!adapter.simulateRevisionChange) return
+    setState((prev) => adapter.simulateRevisionChange!(prev, cardKey))
+  }
+
+  const handleMarkRevisionReviewed = (cardKey: string) => {
+    updateState((prev) => {
+      const cur = prev.card_states[cardKey]
+      if (!cur) return prev
+      return {
+        ...prev,
+        card_states: {
+          ...prev.card_states,
+          [cardKey]: {
+            ...cur,
+            revision_review_required: null,
+          },
+        },
+        notice: `${cardKey} updated proof marked reviewed.`,
+      }
+    })
+  }
+
+  const handleCloseDetail = () => {
+    if (detailTarget?.returnSnapshot) {
+      const snap = detailTarget.returnSnapshot
+      const latestPkt = state.packets.find((p) => p.card_key === snap.cardKey)
+      const revisionChanged = Boolean(
+        latestPkt &&
+          (latestPkt.packet_version !== snap.packetVersion ||
+            latestPkt.build.revision !== snap.buildRevision ||
+            state.card_states[snap.cardKey]?.revision_review_required),
+      )
+
+      updateState((prev) => {
+        const cur = prev.card_states[snap.cardKey] ?? {
+          choice: null,
+          playback_position_s: snap.positionS,
+          evidence_request: null,
+        }
+        return {
+          ...prev,
+          active_exception_key: snap.cardKey,
+          selected_keys: revisionChanged
+            ? prev.selected_keys.filter((k) => k !== snap.cardKey)
+            : prev.selected_keys,
+          card_states: {
+            ...prev.card_states,
+            [snap.cardKey]: {
+              ...cur,
+              playback_position_s: snap.positionS,
+              revision_review_required: revisionChanged
+                ? cur.revision_review_required ?? {
+                    previous_version: snap.packetVersion,
+                    current_version: latestPkt?.packet_version ?? snap.packetVersion,
+                  }
+                : null,
+            },
+          },
+        }
+      })
+
+      setFeedActiveChapterId(snap.chapterId)
+      setFeedCaptionsOn(snap.captionsOn)
+      setFeedPaused(revisionChanged ? true : !snap.wasPlaying)
+      setFeedRestoreNonce((n) => n + 1)
+    }
+    setDetailTarget(null)
+  }
+
   const selectedPackets = useMemo(() => {
     const selectedSet = new Set(state.selected_keys)
     return state.packets.filter((p) => selectedSet.has(p.card_key))
@@ -456,22 +539,43 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
             cardStates={state.card_states}
             activeKey={state.active_exception_key}
             selectedCount={state.selected_keys.length}
-            onSelectActiveKey={(key) =>
+            paused={feedPaused}
+            captionsOn={feedCaptionsOn}
+            activeChapterId={feedActiveChapterId}
+            restoreNonce={feedRestoreNonce}
+            onPausedChange={setFeedPaused}
+            onCaptionsChange={setFeedCaptionsOn}
+            onActiveChapterChange={setFeedActiveChapterId}
+            onSelectActiveKey={(key) => {
+              setFeedPaused(false)
+              setFeedActiveChapterId(null)
               updateState((prev) => ({ ...prev, active_exception_key: key }))
-            }
+            }}
             onBackToSummary={() => setView('summary')}
             onOpenBatchConfirm={() => {
               setSimulateMixedOutcomes(selectedPackets.length >= 3)
               setBatchConfirmOpen(true)
             }}
-            onOpenCardDetail={(key, opts) =>
+            onOpenCardDetail={(key, opts) => {
+              const pkt = state.packets.find((p) => p.card_key === key)
               setDetailTarget({
                 cardKey: key,
                 section: opts?.section ?? 'context',
                 criterionId: opts?.criterionId ?? null,
                 fromFeed: true,
+                returnSnapshot: opts?.snapshot
+                  ? {
+                      cardKey: key,
+                      chapterId: opts.snapshot.chapterId,
+                      positionS: opts.snapshot.positionS,
+                      wasPlaying: opts.snapshot.wasPlaying,
+                      captionsOn: opts.snapshot.captionsOn,
+                      packetVersion: pkt?.packet_version ?? '',
+                      buildRevision: pkt?.build.revision ?? '',
+                    }
+                  : undefined,
               })
-            }
+            }}
             onUpdatePlaybackPosition={handleUpdatePlaybackPosition}
             onShipCard={handleShipCard}
             onSkipLater={handleSkipLater}
@@ -480,6 +584,7 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
             onUndoChoice={handleUndoChoice}
             onEditFeedback={handleEditFeedback}
             onSimulateEvidenceOutcome={handleSimulateEvidenceOutcome}
+            onMarkRevisionReviewed={handleMarkRevisionReviewed}
           />
         )}
       </main>
@@ -494,7 +599,7 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
           focusedCriterionId={detailTarget.criterionId}
           openedFromFeed={detailTarget.fromFeed}
           isSample={adapter.isSample}
-          onClose={() => setDetailTarget(null)}
+          onClose={handleCloseDetail}
           onToggleSelect={handleToggleCard}
           onUndoChoice={handleUndoChoice}
           onEditFeedback={handleEditFeedback}
@@ -507,6 +612,10 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
               : undefined
           }
           onSimulateEvidence={handleSimulateEvidenceOutcome}
+          onMarkRevisionReviewed={handleMarkRevisionReviewed}
+          onSimulateRevisionChange={
+            adapter.simulateRevisionChange ? handleSimulateRevisionChange : undefined
+          }
         />
       )}
 

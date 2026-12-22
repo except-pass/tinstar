@@ -7,7 +7,12 @@ interface ClipPlayerProps {
   cardKey: string
   initialPositionS: number
   paused: boolean
+  captionsOn?: boolean
+  activeChapterId?: string | null
+  restoreNonce?: number
   onPausedChange: (paused: boolean) => void
+  onCaptionsChange?: (captionsOn: boolean) => void
+  onActiveChapterChange?: (chapterId: string) => void
   onPositionChange: (posS: number) => void
   onOpenEvidence: (criterionId: string | null, chapterId: string | null) => void
   onSelectChapterCard?: (cardKey: string) => void
@@ -25,34 +30,54 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
   cardKey,
   initialPositionS,
   paused,
+  captionsOn: controlledCaptionsOn,
+  activeChapterId = null,
+  restoreNonce = 0,
   onPausedChange,
+  onCaptionsChange,
+  onActiveChapterChange,
   onPositionChange,
   onOpenEvidence,
   onSelectChapterCard,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const [currentTime, setCurrentTime] = useState<number>(initialPositionS)
-  const [captionsOn, setCaptionsOn] = useState(true)
+  const [localCaptionsOn, setLocalCaptionsOn] = useState(true)
+  const captionsOn = controlledCaptionsOn ?? localCaptionsOn
+  const setCaptionsOn = (next: boolean | ((v: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(captionsOn) : next
+    setLocalCaptionsOn(resolved)
+    onCaptionsChange?.(resolved)
+  }
   const [zoomOpen, setZoomOpen] = useState(false)
   const [zoomScale, setZoomScale] = useState<1 | 1.5 | 2>(1.5)
   const [videoFailed, setVideoFailed] = useState(false)
 
   const cardChapter = useMemo(
-    () => snip.chapters.find((c) => c.card_key === cardKey) ?? snip.chapters[0] ?? null,
-    [snip.chapters, cardKey],
+    () =>
+      (activeChapterId
+        ? snip.chapters.find((c) => c.chapter_id === activeChapterId)
+        : undefined) ??
+      snip.chapters.find((c) => c.card_key === cardKey) ??
+      snip.chapters[0] ??
+      null,
+    [snip.chapters, cardKey, activeChapterId],
   )
 
-  // Determine start time: if saved position is > 0 use it, otherwise jump to this card's chapter start.
-  const effectiveStart = initialPositionS > 0.15 ? initialPositionS : (cardChapter?.start_s ?? 0)
+  // Determine start time on mount, card/chapter change, or return from Details/Evidence.
+  const initialPosRef = useRef(initialPositionS)
+  initialPosRef.current = initialPositionS
 
   useEffect(() => {
+    const startAt =
+      initialPosRef.current > 0.05 ? initialPosRef.current : (cardChapter?.start_s ?? 0)
     setVideoFailed(false)
-    setCurrentTime(effectiveStart)
+    setCurrentTime(startAt)
     const vid = videoRef.current
     if (!vid) return
     const applyStart = () => {
       try {
-        vid.currentTime = Math.min(effectiveStart, Math.max(0, (vid.duration || snip.duration_s) - 0.1))
+        vid.currentTime = Math.min(startAt, Math.max(0, (vid.duration || snip.duration_s) - 0.1))
       } catch {
         // Ignore seek errors before metadata is ready
       }
@@ -62,7 +87,7 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
     } else {
       vid.addEventListener('loadedmetadata', applyStart, { once: true })
     }
-  }, [snip.snip_id, cardKey, effectiveStart, snip.duration_s])
+  }, [snip.snip_id, cardKey, activeChapterId, restoreNonce, snip.duration_s, cardChapter?.start_s])
 
   useEffect(() => {
     const vid = videoRef.current
@@ -125,6 +150,7 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
 
   const handleChapterTap = (ch: TinSnipChapter) => {
     handleSeek(ch.start_s)
+    onActiveChapterChange?.(ch.chapter_id)
     if (ch.card_key !== cardKey && onSelectChapterCard) {
       onSelectChapterCard(ch.card_key)
     }

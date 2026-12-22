@@ -53,6 +53,7 @@ export function isCardApprovalEligible(
   packet: ReviewPacket,
   cardState: CardReviewState | undefined,
 ): boolean {
+  if (cardState?.revision_review_required) return false
   if (packet.recommendation.action === 'gathering') return false
   if (packet.recommendation.eligible) {
     // If an eligible card was explicitly skipped/returned/waiting, it cannot be batch-approved.
@@ -469,6 +470,55 @@ export class SampleTinSnipsAdapter implements TinSnipsAdapter {
       // IMPORTANT: Later arrivals are NEVER silently added to selected_keys!
       later_arrival_injected: true,
       notice: `${arrival.card_key} arrived after snapshot — not added to your selection.`,
+    }
+    this.persistState(nextState)
+    return nextState
+  }
+
+  simulateRevisionChange(state: TinSnipsWorkspaceState, cardKey: string): TinSnipsWorkspaceState {
+    const target = state.packets.find((p) => p.card_key === cardKey)
+    if (!target) return state
+
+    const prevVersion = target.packet_version
+    const nextVersion = `${prevVersion}-r${Date.now().toString().slice(-3)}`
+    const nextBuildRev = `${target.build.revision}.1`
+
+    const nextPackets = state.packets.map((pkt) =>
+      pkt.card_key === cardKey
+        ? {
+            ...pkt,
+            packet_version: nextVersion,
+            build: {
+              ...pkt.build,
+              replaced_revision: pkt.build.revision,
+              revision: nextBuildRev,
+            },
+          }
+        : pkt,
+    )
+
+    const prevCardState = state.card_states[cardKey] ?? {
+      choice: null,
+      playback_position_s: 0,
+      evidence_request: null,
+    }
+
+    const nextState: TinSnipsWorkspaceState = {
+      ...state,
+      packets: nextPackets,
+      selected_keys: state.selected_keys.filter((k) => k !== cardKey),
+      card_states: {
+        ...state.card_states,
+        [cardKey]: {
+          ...prevCardState,
+          choice: prevCardState.choice?.kind === 'ship' ? null : prevCardState.choice,
+          revision_review_required: {
+            previous_version: prevVersion,
+            current_version: nextVersion,
+          },
+        },
+      },
+      notice: `${cardKey} updated (${prevVersion} → ${nextVersion}) — review updated proof before submission.`,
     }
     this.persistState(nextState)
     return nextState

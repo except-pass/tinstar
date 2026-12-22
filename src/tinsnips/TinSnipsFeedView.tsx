@@ -9,12 +9,28 @@ interface TinSnipsFeedViewProps {
   cardStates: Record<string, CardReviewState>
   activeKey: string | null
   selectedCount: number
+  paused: boolean
+  captionsOn: boolean
+  activeChapterId: string | null
+  restoreNonce?: number
+  onPausedChange: (paused: boolean) => void
+  onCaptionsChange: (captionsOn: boolean) => void
+  onActiveChapterChange: (chapterId: string | null) => void
   onSelectActiveKey: (cardKey: string) => void
   onBackToSummary: () => void
   onOpenBatchConfirm: () => void
   onOpenCardDetail: (
     cardKey: string,
-    options?: { section?: 'context' | 'checks'; criterionId?: string | null },
+    options?: {
+      section?: 'context' | 'checks'
+      criterionId?: string | null
+      snapshot?: {
+        positionS: number
+        wasPlaying: boolean
+        captionsOn: boolean
+        chapterId: string | null
+      }
+    },
   ) => void
   onUpdatePlaybackPosition: (cardKey: string, positionS: number) => void
   onShipCard: (cardKey: string) => void
@@ -24,6 +40,7 @@ interface TinSnipsFeedViewProps {
   onUndoChoice: (cardKey: string) => void
   onEditFeedback: (cardKey: string, nextText: string) => void
   onSimulateEvidenceOutcome: (cardKey: string, outcome: 'answered' | 'blocked') => void
+  onMarkRevisionReviewed?: (cardKey: string) => void
 }
 
 function choicePill(packet: ReviewPacket, state: CardReviewState | undefined): {
@@ -82,6 +99,13 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
   cardStates,
   activeKey,
   selectedCount,
+  paused,
+  captionsOn,
+  activeChapterId,
+  restoreNonce = 0,
+  onPausedChange,
+  onCaptionsChange,
+  onActiveChapterChange,
   onSelectActiveKey,
   onBackToSummary,
   onOpenBatchConfirm,
@@ -94,6 +118,7 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
   onUndoChoice,
   onEditFeedback,
   onSimulateEvidenceOutcome,
+  onMarkRevisionReviewed,
 }) => {
   const feedCards = useMemo(
     () =>
@@ -112,7 +137,6 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
     [feedCards, activeKey],
   )
 
-  const [paused, setPaused] = useState(false)
   const [skipOpen, setSkipOpen] = useState(false)
   const [skipSnapshotPosS, setSkipSnapshotPosS] = useState(0)
   const [editSkipMode, setEditSkipMode] = useState<'menu' | 'more_evidence' | 'request_changes'>(
@@ -133,10 +157,16 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
   const latestPosRef = useRef<number>(0)
 
+  const prevCardKeyRef = useRef<string | null>(null)
+
   useEffect(() => {
     if (!currentPacket) return
     latestPosRef.current = cardStates[currentPacket.card_key]?.playback_position_s ?? 0
-    setPaused(false)
+    if (prevCardKeyRef.current !== null && prevCardKeyRef.current !== currentPacket.card_key) {
+      onPausedChange(false)
+      onActiveChapterChange(null)
+    }
+    prevCardKeyRef.current = currentPacket.card_key
     dragOffsetRef.current = { x: 0, y: 0 }
     setDragOffset({ x: 0, y: 0 })
     setVerticalHint(false)
@@ -168,6 +198,20 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
   const triggerShip = useCallback(() => {
     if (!currentPacket) return
     const key = currentPacket.card_key
+    if (cardStates[key]?.revision_review_required) {
+      onPausedChange(true)
+      onOpenCardDetail(key, {
+        section: 'context',
+        criterionId: null,
+        snapshot: {
+          positionS: latestPosRef.current,
+          wasPlaying: false,
+          captionsOn,
+          chapterId: activeChapterId,
+        },
+      })
+      return
+    }
     const dest = getCardDestination(currentPacket)
     const prevChoice = cardStates[key]?.choice ?? null
     onShipCard(key)
@@ -178,20 +222,30 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
     })
     const nextKey = findNextPendingKey(key)
     if (nextKey) onSelectActiveKey(nextKey)
-  }, [currentPacket, cardStates, onShipCard, findNextPendingKey, onSelectActiveKey])
+  }, [
+    currentPacket,
+    cardStates,
+    onShipCard,
+    findNextPendingKey,
+    onSelectActiveKey,
+    onPausedChange,
+    onOpenCardDetail,
+    captionsOn,
+    activeChapterId,
+  ])
 
   const openSkipSheet = useCallback(
     (mode: 'menu' | 'more_evidence' | 'request_changes' = 'menu', initialText?: string) => {
       if (!currentPacket) return
       const savedPos =
         latestPosRef.current || cardStates[currentPacket.card_key]?.playback_position_s || 0
-      setPaused(true)
+      onPausedChange(true)
       setSkipSnapshotPosS(savedPos)
       setEditSkipMode(mode)
       setEditInitialText(initialText)
       setSkipOpen(true)
     },
-    [currentPacket, cardStates],
+    [currentPacket, cardStates, onPausedChange],
   )
 
   const handleCancelSkip = () => {
@@ -200,7 +254,7 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
     if (currentPacket) {
       onUpdatePlaybackPosition(currentPacket.card_key, skipSnapshotPosS)
     }
-    setPaused(false)
+    onPausedChange(false)
   }
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -281,6 +335,7 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
   const curState = cardStates[currentPacket.card_key]
   const curChoice = curState?.choice ?? null
   const evReq = curState?.evidence_request ?? null
+  const revRequired = curState?.revision_review_required ?? null
   const dest = getCardDestination(currentPacket)
   const pendingCount = feedCards.filter(
     (p) => !cardStates[p.card_key]?.choice && cardStates[p.card_key]?.evidence_request?.state !== 'open',
@@ -335,8 +390,19 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
           <button
             type="button"
             onClick={() => {
-              setPaused(true)
-              onOpenCardDetail(currentPacket.card_key, { section: 'context', criterionId: null })
+              const wasPlaying = !paused
+              onPausedChange(true)
+              onUpdatePlaybackPosition(currentPacket.card_key, latestPosRef.current)
+              onOpenCardDetail(currentPacket.card_key, {
+                section: 'context',
+                criterionId: null,
+                snapshot: {
+                  positionS: latestPosRef.current,
+                  wasPlaying,
+                  captionsOn,
+                  chapterId: activeChapterId,
+                },
+              })
             }}
             className="min-h-[44px] rounded-lg border border-slate-700 bg-surface-raised px-3 text-xs font-semibold text-primary"
             data-testid="feed-proof-btn"
@@ -583,19 +649,55 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
           </div>
         )}
 
+        {/* Revision Changed Guard Banner */}
+        {revRequired && (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/50 bg-amber-400/15 px-2.5 py-2 text-xs text-amber-200"
+            data-testid="feed-revision-warning"
+          >
+            <span>
+              Revision changed ({revRequired.previous_version} → {revRequired.current_version}) —
+              review updated proof before shipping.
+            </span>
+            {onMarkRevisionReviewed && (
+              <button
+                type="button"
+                onClick={() => onMarkRevisionReviewed(currentPacket.card_key)}
+                className="min-h-[44px] rounded-lg bg-amber-300 px-2.5 text-xs font-bold text-black"
+                data-testid="feed-mark-revision-reviewed-btn"
+              >
+                Mark reviewed
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Primary Media Clip */}
         <ClipPlayer
           snip={currentPacket.snip}
           cardKey={currentPacket.card_key}
           initialPositionS={curState?.playback_position_s ?? 0}
           paused={paused}
-          onPausedChange={setPaused}
+          captionsOn={captionsOn}
+          activeChapterId={activeChapterId}
+          restoreNonce={restoreNonce}
+          onPausedChange={onPausedChange}
+          onCaptionsChange={onCaptionsChange}
+          onActiveChapterChange={(chId) => onActiveChapterChange(chId)}
           onPositionChange={handlePositionUpdate}
-          onOpenEvidence={(criterionId) => {
-            setPaused(true)
+          onOpenEvidence={(criterionId, chapterId) => {
+            const wasPlaying = !paused
+            onPausedChange(true)
+            onUpdatePlaybackPosition(currentPacket.card_key, latestPosRef.current)
             onOpenCardDetail(currentPacket.card_key, {
               section: 'checks',
               criterionId,
+              snapshot: {
+                positionS: latestPosRef.current,
+                wasPlaying,
+                captionsOn,
+                chapterId: chapterId ?? activeChapterId,
+              },
             })
           }}
           onSelectChapterCard={(targetKey) => {
@@ -659,10 +761,14 @@ export const TinSnipsFeedView: React.FC<TinSnipsFeedViewProps> = ({
           <button
             type="button"
             onClick={triggerShip}
-            className="min-h-[50px] rounded-xl bg-emerald-400 px-3 text-sm font-bold text-black active:bg-emerald-300"
+            className={`min-h-[50px] rounded-xl px-3 text-sm font-bold ${
+              revRequired
+                ? 'border border-amber-400/50 bg-amber-400/20 text-amber-200'
+                : 'bg-emerald-400 text-black active:bg-emerald-300'
+            }`}
             data-testid="feed-ship-btn"
           >
-            Ship →
+            {revRequired ? 'Review update first' : 'Ship →'}
           </button>
         </div>
       </div>
