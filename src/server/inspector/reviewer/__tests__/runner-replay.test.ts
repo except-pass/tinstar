@@ -414,6 +414,8 @@ describe('isolated samples, opened-evidence rule, doubts, conflicts, and quota h
     )
     expect(downgraded.findings[0]!.basis).toBe('reported')
     expect(downgraded.findings[0]!.state).not.toBe('pass')
+    expect(downgraded.findings[0]!.verifier).toBeNull()
+    expect((downgraded.findings[0] as { reported_by?: string }).reported_by).toBe('worker:agent-1')
     expect(downgraded.recommendation.eligible).toBe(false)
 
     // 2. DEMO-496 pattern: even if packet has opened evidence, any model doubt or doubt phrasing keeps batch_eligible=false

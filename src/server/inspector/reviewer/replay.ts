@@ -169,11 +169,12 @@ export function buildPacketFromEpisode(episode: ReviewEpisode): ReviewPacket {
     criterion_id: criterion.criterion_id,
     state: 'unknown' as const,
     basis: 'reported' as const,
-    verifier: asOfInput.submittedBy ?? null,
+    verifier: null,
+    reported_by: asOfInput.submittedBy ?? null,
     checked_at: null,
     evidence_ids: evidence.map(e => e.evidence_id),
     note: asOfInput.submissionReason
-      ? `Worker submission claim: ${asOfInput.submissionReason}`
+      ? `Worker submission claim (${asOfInput.submittedBy ?? 'unknown'}): ${asOfInput.submissionReason}`
       : 'No independent verification opened yet.',
   }))
 

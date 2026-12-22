@@ -603,12 +603,17 @@ export async function reviewSinglePacket(
       basis = 'reported'
     }
 
+    const existingSubmitter = (existingFinding as (ReviewFinding & { reported_by?: string | null }) | undefined)?.reported_by
+      ?? (existingFinding?.basis === 'reported' ? existingFinding.verifier : null)
+      ?? null
+    const verifiedByInspector = basis === 'independent' && !['missing', 'unknown', 'inaccessible'].includes(state)
     finalFindings.push({
       criterion_id: criterion.criterion_id,
       state,
       basis,
-      verifier: basis === 'independent' ? `inspector:${model}` : existingFinding?.verifier ?? null,
-      checked_at: basis === 'independent' ? nowIso : existingFinding?.checked_at ?? null,
+      verifier: verifiedByInspector ? `inspector:${model}` : null,
+      ...(existingSubmitter ? { reported_by: existingSubmitter } : {}),
+      checked_at: verifiedByInspector ? nowIso : null,
       evidence_ids: candidateEvidenceIds,
       note,
       ...(state === 'waived' && waiverRecord ? { waiver: waiverRecord } : {}),
