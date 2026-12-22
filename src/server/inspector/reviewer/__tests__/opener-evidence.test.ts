@@ -892,6 +892,250 @@ describe('Criterion 6: related_to_teaching group in blind replay', () => {
   })
 })
 
+describe('Point 8 & 9: PR diff prioritization/budget, commit following, and run facts', () => {
+  it('reads up to 12k PR view, 40k/PR and 80k total prioritized whole-file diffs, names cut/omitted files, and keeps large prompts on stdin', async () => {
+    const longView = 'PR-BODY-' + 'V'.repeat(11_500) + '-END'
+    const makeDiffFile = (path: string, bodyLen: number) =>
+      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n+${'x'.repeat(bodyLen)}`
+
+    // Total diff > 40,000 chars so docs/extra.md is cut and package-lock.json (generated/lock) is left out
+    const pr1Diff = [
+      makeDiffFile('package-lock.json', 22_000),
+      makeDiffFile('docs/guide.md', 12_000),
+      makeDiffFile('docs/extra.md', 12_000),
+      makeDiffFile('tsconfig.json', 3_000),
+      makeDiffFile('src/core.test.ts', 4_000),
+      makeDiffFile('src/core.ts', 6_000),
+      makeDiffFile('src/special-named.ts', 5_000),
+    ].join('\n')
+
+    const pr2Diff = makeDiffFile('src/second.ts', 39_500)
+    const pr3Diff = makeDiffFile('src/third.ts', 10_000) // total cap 80,000 reached after PR1+PR2 (~79.5k), leaving ~500 for PR3
+
+    const opener = createReadOnlyEvidenceOpener({
+      pullReader: async (_repo, prNumber) => {
+        if (prNumber === '1') {
+          return {
+            viewText: longView,
+            checksText: 'all green',
+            diffText: pr1Diff,
+            changedFiles: ['package-lock.json', 'docs/guide.md', 'docs/extra.md', 'tsconfig.json', 'src/core.test.ts', 'src/core.ts', 'src/special-named.ts'],
+            mergeCommit: '1111111111111111111111111111111111111111',
+            mergedAt: '2026-12-20T10:00:00Z',
+          }
+        }
+        if (prNumber === '2') {
+          return {
+            viewText: 'PR 2',
+            checksText: 'all green',
+            diffText: pr2Diff,
+            changedFiles: ['src/second.ts'],
+            mergeCommit: null,
+            mergedAt: null,
+          }
+        }
+        return {
+          viewText: 'PR 3',
+          checksText: 'all green',
+          diffText: pr3Diff,
+          changedFiles: ['src/third.ts'],
+          mergeCommit: null,
+          mergedAt: null,
+        }
+      },
+      commitRunsReader: async (_repo, sha) => ({ commitSha: sha, runs: [] }),
+    })
+
+    const packet = makePacket({ card_key: 'DEMO-300', card_title: 'Check src/special-named.ts export' })
+    const res = await opener({
+      packet,
+      recentComments: [{
+        id: '1',
+        created_at: '2026-12-20T10:05:00Z',
+        body: [
+          'https://github.com/demo/app/pull/1',
+          'https://github.com/demo/app/pull/2',
+          'https://github.com/demo/app/pull/3',
+        ].join('\n'),
+      }],
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+    })
+
+    const pr1Ev = res?.newEvidence.find(e => e.evidence_id === 'opened-pr-demo/app-1') as Record<string, unknown>
+    expect(pr1Ev.merge_commit).toBe('1111111111111111111111111111111111111111')
+    expect(pr1Ev.merged_at).toBe('2026-12-20T10:00:00Z')
+    const pr1Media = pr1Ev.media as Array<{ kind: string; caption: string }>
+    const fullViewText = pr1Media.filter(m => m.kind === 'pr_view').map(m => m.caption).join('')
+    expect(fullViewText).toContain('-END')
+    expect(fullViewText.length).toBeGreaterThan(11_000)
+    const pr1DiffText = pr1Media.filter(m => m.kind === 'pr_diff').map(m => m.caption).join('\n')
+    // Named file comes first, then source, tests, config; package-lock.json is omitted and named
+    expect(pr1DiffText.indexOf('src/special-named.ts')).toBeLessThan(pr1DiffText.indexOf('src/core.ts'))
+    expect(pr1DiffText.indexOf('src/core.ts')).toBeLessThan(pr1DiffText.indexOf('src/core.test.ts'))
+    expect(pr1DiffText.indexOf('src/core.test.ts')).toBeLessThan(pr1DiffText.indexOf('tsconfig.json'))
+    expect(pr1Ev.cut_diff_files).toContain('docs/extra.md')
+    expect(pr1Ev.omitted_diff_files).toContain('package-lock.json')
+    const coverageCaption = pr1Media.find(m => m.kind === 'pr_diff_coverage')?.caption ?? ''
+    expect(coverageCaption).toContain('docs/extra.md')
+    expect(coverageCaption).toContain('package-lock.json')
+
+    const pr3Ev = res?.newEvidence.find(e => e.evidence_id === 'opened-pr-demo/app-3') as Record<string, unknown>
+    expect((pr3Ev.cut_diff_files as string[]).length + (pr3Ev.omitted_diff_files as string[]).length).toBeGreaterThan(0)
+
+    // Prompts > 130 KB are never passed as a CLI argument (only '-' for stdin)
+    const args = buildCodexExecArgs({ model: 'gpt-6.3-astra', schemaPath: '/tmp/s.json', outputPath: '/tmp/v.json' })
+    expect(args.at(-1)).toBe('-')
+    expect(args.every(arg => arg.length < 1024)).toBe(true)
+  })
+
+  it('follows PR merge and named commits (resolving short hashes), lists runs, prefers post-merge card-matching runs, labels pre-merge runs, and orders newest cited first', async () => {
+    const mergeSha = 'aaaa1111bbbb2222cccc3333dddd4444eeee5555'
+    const shortCommentSha = 'beef123'
+    const resolvedCommentSha = 'beef1234567890abcdef1234567890abcdef1234'
+
+    const commitRunsReader = vi.fn(async (_repo: string, ref: string) => {
+      if (ref === mergeSha) {
+        return {
+          commitSha: mergeSha,
+          runs: [
+            {
+              runId: '9001',
+              workflowName: 'Lint All',
+              displayTitle: 'Lint',
+              event: 'push',
+              headBranch: 'main',
+              headSha: mergeSha,
+              attempt: 1,
+              status: 'completed',
+              conclusion: 'success',
+              startedAt: '2026-12-20T12:05:00Z',
+              createdAt: '2026-12-20T12:05:00Z',
+              url: 'https://github.com/demo/app/actions/runs/9001',
+            },
+            {
+              runId: '9002',
+              workflowName: 'Deploy Widget Sync',
+              displayTitle: 'Widget Sync Post-Merge',
+              event: 'push',
+              headBranch: 'main',
+              headSha: mergeSha,
+              attempt: 2,
+              status: 'completed',
+              conclusion: 'success',
+              startedAt: '2026-12-20T12:10:00Z',
+              createdAt: '2026-12-20T12:10:00Z',
+              url: 'https://github.com/demo/app/actions/runs/9002',
+            },
+          ],
+        }
+      }
+      if (ref === shortCommentSha) {
+        return {
+          commitSha: resolvedCommentSha,
+          runs: [
+            {
+              runId: '8001',
+              workflowName: 'PR Precheck',
+              displayTitle: 'Precheck',
+              event: 'pull_request',
+              headBranch: 'feat/widget',
+              headSha: resolvedCommentSha,
+              attempt: 1,
+              status: 'completed',
+              conclusion: 'success',
+              startedAt: '2026-12-20T11:30:00Z',
+              createdAt: '2026-12-20T11:30:00Z',
+              url: 'https://github.com/demo/app/actions/runs/8001',
+            },
+          ],
+        }
+      }
+      return { commitSha: ref, runs: [] }
+    })
+
+    const runReader = vi.fn(async (_repo: string, runId: string) => ({
+      runId,
+      workflowName: runId === '9002' ? 'Deploy Widget Sync' : 'Run ' + runId,
+      displayTitle: runId === '9002' ? 'Widget Sync Post-Merge' : 'Precheck',
+      attempt: runId === '9002' ? 2 : 1,
+      status: 'completed',
+      conclusion: 'success',
+      headSha: runId === '9002' ? mergeSha : resolvedCommentSha,
+      headBranch: runId === '9002' ? 'main' : 'feat/widget',
+      event: runId === '9002' ? 'push' : 'pull_request',
+      url: `https://github.com/demo/app/actions/runs/${runId}`,
+      startedAt: runId === '9002' ? '2026-12-20T12:10:00Z' : '2026-12-20T11:30:00Z',
+      createdAt: runId === '9002' ? '2026-12-20T12:10:00Z' : '2026-12-20T11:30:00Z',
+      updatedAt: '2026-12-20T12:15:00Z',
+      jobs: [{
+        id: '1',
+        name: 'deploy-widget',
+        status: 'completed',
+        conclusion: 'success',
+        runnerName: 'mac-runner-1',
+        labels: ['self-hosted', 'macOS'],
+      }],
+    }))
+
+    const opener = createReadOnlyEvidenceOpener({
+      pullReader: async () => ({
+        viewText: 'Merged PR',
+        checksText: 'pass',
+        diffText: '+ widget',
+        changedFiles: ['widget.ts'],
+        mergeCommit: mergeSha,
+        mergedAt: '2026-12-20T12:00:00Z',
+      }),
+      commitRunsReader,
+      runReader,
+    })
+
+    const res = await opener({
+      packet: makePacket({ card_key: 'DEMO-301', card_title: 'Widget Sync release' }),
+      recentComments: [
+        {
+          id: '1',
+          created_at: '2026-12-20T11:00:00Z',
+          body: 'Old pre-merge run https://github.com/demo/app/actions/runs/7001',
+        },
+        {
+          id: '2',
+          created_at: '2026-12-20T12:20:00Z',
+          body: `PR https://github.com/demo/app/pull/55 and commit ${shortCommentSha} plus newer run https://github.com/demo/app/actions/runs/7002`,
+        },
+      ],
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+    })
+
+    expect(commitRunsReader).toHaveBeenCalledWith('demo/app', mergeSha)
+    expect(commitRunsReader).toHaveBeenCalledWith('demo/app', shortCommentSha)
+
+    const commitEv = res?.newEvidence.find(e => e.evidence_id.startsWith(`opened-commit-demo/app-${mergeSha.slice(0, 12)}`))
+    expect(commitEv?.media[0]?.caption).toContain('Deploy Widget Sync | event=push | branch=main | attempt=2 (rerun > 1) | result=success')
+
+    // Opened runs: at most 4; post-merge matching run 9002 opened first, attempt > 1 noted, runner & labels shown, pre-merge runs labelled
+    expect(runReader).toHaveBeenCalledTimes(4)
+    expect(runReader.mock.calls[0]?.[1]).toBe('9002')
+    // Among pre-merge cited runs, newest cited (7002) comes before older cited (7001)
+    const openedOrder = runReader.mock.calls.map(c => c[1])
+    expect(openedOrder.indexOf('7002')).toBeLessThan(openedOrder.indexOf('7001'))
+
+    const run9002 = res?.newEvidence.find(e => e.evidence_id === 'opened-run-demo/app-9002')
+    expect(run9002?.media.find(m => m.kind === 'run_summary')?.caption).toContain('Attempt: 2 (rerun: attempt > 1)')
+    expect(run9002?.media.find(m => m.kind === 'run_jobs')?.caption).toContain('runner=mac-runner-1')
+    expect(run9002?.media.find(m => m.kind === 'run_jobs')?.caption).toContain('labels=[self-hosted, macOS]')
+
+    const run7002 = res?.newEvidence.find(e => e.evidence_id === 'opened-run-demo/app-7002')
+    expect(run7002?.media.find(m => m.kind === 'run_summary')?.caption).toContain('before the merge')
+    const shortCommitEv = res?.newEvidence.find(e => e.evidence_id.startsWith(`opened-commit-demo/app-${resolvedCommentSha.slice(0, 12)}`))
+    expect(shortCommitEv?.media[0]?.caption).toContain('[before the merge]')
+  })
+})
+
 describe('Criterion 2: GitHub Actions runs readback', () => {
   it('opens up to 4 runs once each, records result/commit/branch/trigger/jobs, and surfaces failed or unavailable runs', async () => {
     const packet = makePacket({ card_key: 'DEMO-120' })

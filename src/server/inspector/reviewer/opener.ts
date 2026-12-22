@@ -17,6 +17,9 @@ const execFileAsync = promisify(execFile)
 
 const PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9]\d*)(?:[/?#][^\s)]*)?/g
 const RUN_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/([1-9]\d*)(?:\/job\/([1-9]\d*))?(?:[/?#][^\s)]*)?/g
+const COMMIT_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/commit\/([0-9a-f]{7,40})(?:[/?#][^\s)]*)?/gi
+const PREFIXED_COMMIT_RE = /\b(?:commit|sha|head|merge(?:d)?(?:\s+commit)?|rev(?:ision)?)\b[\s:#=-]*([0-9a-f]{7,40})\b/gi
+const STANDALONE_COMMIT_RE = /\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])([0-9a-f]{7,40})\b/gi
 const COMMENT_ID_RE = /\b(?:focusedCommentId|comment(?:Id)?)[\s:#=-]+([1-9]\d*)\b/gi
 
 const FOLLOW_UP_STATEMENT_RE =
@@ -28,6 +31,7 @@ const WANTS_PICTURE_RE = /\b(?:pictures?|images?|screenshots?|photos?)\b/i
 
 const MAX_PRS_PER_CARD = 3
 const MAX_RUNS_PER_CARD = 4
+const MAX_COMMITS_PER_CARD = 6
 const MAX_LINKED_CARDS = 6
 const MAX_PICTURES_PER_CARD = 8
 export const MAX_PICTURE_BYTES = 5 * 1024 * 1024
@@ -35,8 +39,12 @@ const GITHUB_READ_TIMEOUT_MS = 20_000
 const ATTACHMENT_READ_TIMEOUT_MS = 20_000
 const MAX_COMMENTS_PER_LINKED_CARD = 6
 const MAX_BODY_CHARS = 3_000
-const MAX_CHECKS_CHARS = 2_500
+export const MAX_PR_VIEW_CHARS = 12_000
+export const MAX_PR_DIFF_CHARS = 40_000
+export const MAX_TOTAL_DIFF_CHARS = 80_000
+const MAX_CHECKS_CHARS = 4_000
 const MAX_CAPTION_CHARS = 4_000
+const MAX_MEDIA_CHUNK_CHARS = 3_900
 const MAX_COMMENT_CHARS = 1_500
 const CARD_UNAVAILABLE = 'Linked card unavailable via read-only get_work'
 const NON_IMAGE_EXTENSIONS = /\.(?:txt|log|json|csv|md|pdf|zip|tar|gz|html|htm|xml|svg|yml|yaml)$/i
@@ -67,11 +75,153 @@ function extractChangedFilesFromDiff(diffText: string): string[] {
   return files
 }
 
+function chunkCaptionMedia(kind: string, url: string | null, text: string): EvidenceItem['media'] {
+  const clean = text.trim()
+  if (!clean) return []
+  if (clean.length <= MAX_CAPTION_CHARS) {
+    return [{ kind, url, caption: clean }]
+  }
+  const media: EvidenceItem['media'] = []
+  for (let offset = 0; offset < clean.length; offset += MAX_MEDIA_CHUNK_CHARS) {
+    media.push({ kind, url, caption: clean.slice(offset, offset + MAX_MEDIA_CHUNK_CHARS) })
+  }
+  return media
+}
+
+interface DiffFileSection {
+  path: string
+  text: string
+}
+
+function splitDiffByFile(diffText: string): DiffFileSection[] {
+  const sections: DiffFileSection[] = []
+  let currentPath: string | null = null
+  let lines: string[] = []
+  for (const line of diffText.split('\n')) {
+    const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/)
+    if (match?.[2]) {
+      if (currentPath !== null) {
+        sections.push({ path: currentPath, text: lines.join('\n') })
+      }
+      currentPath = match[2]
+      lines = [line]
+    } else {
+      lines.push(line)
+    }
+  }
+  if (currentPath !== null) {
+    sections.push({ path: currentPath, text: lines.join('\n') })
+  }
+  return sections
+}
+
+function classifyDiffFile(path: string, namedTextCorpus: string): number {
+  const normalized = path.replace(/^\.\//, '')
+  const baseName = normalized.split('/').pop() ?? normalized
+  if (
+    namedTextCorpus.includes(normalized)
+    || (baseName.length >= 4 && namedTextCorpus.includes(baseName))
+  ) {
+    return 0
+  }
+  if (/(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|Gemfile\.lock|poetry\.lock|composer\.lock|(?:dist|build|generated)\/)|(?:\.min\.(?:js|css)|\.generated\.[^.]+|\.map)$/i.test(normalized)) {
+    return 5
+  }
+  if (/(?:^|\/)(?:__tests__|tests?|spec)(?:\/|$)|(?:\.(?:test|spec)\.[^./]+|_test\.[^./]+)$/i.test(normalized)) {
+    return 2
+  }
+  if (/(?:^|\/)(?:package\.json|tsconfig[^/]*\.json|\.[^/]+rc(?:\.[^/]+)?|Dockerfile[^/]*|\.github\/workflows\/.+)|(?:\.(?:config\.[^./]+|yml|yaml|toml|ini|env[^/]*))$/i.test(normalized)) {
+    return 3
+  }
+  if (/\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|swift|rb|php|c|cc|cpp|h|hpp|cs|vue|svelte)$/i.test(normalized)) {
+    return 1
+  }
+  return 4
+}
+
+function selectPrioritizedDiff(
+  diffText: string,
+  prBudget: number,
+  namedTextCorpus: string,
+): {
+  diff: string
+  includedWholeFiles: string[]
+  cutFiles: string[]
+  omittedFiles: string[]
+} {
+  if (prBudget <= 0) {
+    const sections = splitDiffByFile(diffText)
+    return {
+      diff: '',
+      includedWholeFiles: [],
+      cutFiles: [],
+      omittedFiles: sections.map(s => s.path),
+    }
+  }
+  const sections = splitDiffByFile(diffText)
+  if (sections.length === 0) {
+    const cut = diffText.length > prBudget
+    return {
+      diff: cut ? diffText.slice(0, prBudget) : diffText,
+      includedWholeFiles: [],
+      cutFiles: cut ? ['<diff>'] : [],
+      omittedFiles: [],
+    }
+  }
+
+  const ordered = sections
+    .map((sec, index) => ({ ...sec, index, priority: classifyDiffFile(sec.path, namedTextCorpus) }))
+    .sort((a, b) => a.priority - b.priority || a.index - b.index)
+
+  let remaining = prBudget
+  const chosen: Array<{ path: string; text: string }> = []
+  const includedWholeFiles: string[] = []
+  const cutFiles: string[] = []
+  const omitted: Array<{ path: string; text: string }> = []
+
+  // Pass 1: include whole files first in priority order.
+  for (const sec of ordered) {
+    const sepLen = chosen.length > 0 ? 1 : 0
+    if (sec.text.length + sepLen <= remaining) {
+      chosen.push({ path: sec.path, text: sec.text })
+      includedWholeFiles.push(sec.path)
+      remaining -= sec.text.length + sepLen
+    } else {
+      omitted.push({ path: sec.path, text: sec.text })
+    }
+  }
+
+  // Pass 2: if budget remains and high-priority files did not fit whole, include a bounded cut of the next file.
+  const finalOmitted: string[] = []
+  let didCut = false
+  for (const rem of omitted) {
+    const sepLen = chosen.length > 0 ? 1 : 0
+    if (!didCut && remaining - sepLen >= 400) {
+      const sliceLen = remaining - sepLen
+      chosen.push({ path: rem.path, text: `${rem.text.slice(0, Math.max(0, sliceLen - 16))}\n… [diff cut]` })
+      cutFiles.push(rem.path)
+      remaining = 0
+      didCut = true
+    } else {
+      finalOmitted.push(rem.path)
+    }
+  }
+
+  return {
+    diff: chosen.map(c => c.text).join('\n'),
+    includedWholeFiles,
+    cutFiles,
+    omittedFiles: finalOmitted,
+  }
+}
+
 export interface PullReadbackResult {
   viewText: string
   checksText: string | null
   diffText: string | null
   changedFiles: string[]
+  mergeCommit?: string | null
+  mergedAt?: string | null
 }
 
 export interface RunJobInfo {
@@ -79,6 +229,8 @@ export interface RunJobInfo {
   name: string
   status: string
   conclusion: string | null
+  runnerName?: string | null
+  labels?: string[]
   steps?: Array<{ name: string; status: string; conclusion: string | null }>
 }
 
@@ -86,15 +238,37 @@ export interface RunReadbackResult {
   runId: string
   workflowName: string | null
   displayTitle: string | null
+  attempt?: number | null
   status: string
   conclusion: string | null
   headSha: string | null
   headBranch: string | null
   event: string | null
   url: string | null
+  startedAt?: string | null
   createdAt: string | null
   updatedAt: string | null
   jobs: RunJobInfo[]
+}
+
+export interface CommitRunSummary {
+  runId: string
+  workflowName: string | null
+  displayTitle: string | null
+  event: string | null
+  headBranch: string | null
+  headSha: string | null
+  attempt: number | null
+  status: string
+  conclusion: string | null
+  startedAt: string | null
+  createdAt: string | null
+  url: string | null
+}
+
+export interface CommitRunsReadback {
+  commitSha: string
+  runs: CommitRunSummary[]
 }
 
 export interface AttachmentMeta {
@@ -113,6 +287,7 @@ export interface AttachmentReader {
 
 export type PullReader = (repo: string, prNumber: string) => Promise<PullReadbackResult>
 export type RunReader = (repo: string, runId: string, jobId?: string | null) => Promise<RunReadbackResult>
+export type CommitRunsReader = (repo: string, commitRef: string) => Promise<CommitRunsReadback>
 export type JiraCardReader = (cardKey: string) => Promise<RawWorkCardRecord | null>
 
 export function detectImageFormat(bytes: Uint8Array): { ext: 'png' | 'jpg' | 'webp'; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } | null {
@@ -175,25 +350,40 @@ export function createHttpAttachmentReader(serverUrl: string, bearerToken?: stri
 }
 
 export const defaultPullReader: PullReader = async (repo, prNumber) => {
-  const [viewRes, checksRes, diffRes] = await Promise.allSettled([
+  const [viewRes, checksRes, diffRes, metaRes] = await Promise.allSettled([
     execFileAsync('gh-axi', ['pr', 'view', prNumber, '--repo', repo, '--full'], { timeout: GITHUB_READ_TIMEOUT_MS }),
     execFileAsync('gh-axi', ['pr', 'checks', prNumber, '--repo', repo], { timeout: GITHUB_READ_TIMEOUT_MS }),
-    execFileAsync('gh-axi', ['pr', 'diff', prNumber, '--repo', repo], { timeout: GITHUB_READ_TIMEOUT_MS }),
+    execFileAsync('gh-axi', ['pr', 'diff', prNumber, '--repo', repo], { timeout: GITHUB_READ_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 }),
+    execFileAsync('gh', ['pr', 'view', prNumber, '--repo', repo, '--json', 'mergeCommit,mergedAt'], { timeout: GITHUB_READ_TIMEOUT_MS }),
   ])
 
   if (viewRes.status !== 'fulfilled') {
     throw viewRes.reason instanceof Error ? viewRes.reason : new Error(String(viewRes.reason))
   }
 
-  const diffText = diffRes.status === 'fulfilled' ? clip(diffRes.value.stdout, MAX_CAPTION_CHARS) : null
+  let mergeCommit: string | null = null
+  let mergedAt: string | null = null
+  if (metaRes.status === 'fulfilled') {
+    try {
+      const meta = JSON.parse(metaRes.value.stdout) as { mergeCommit?: { oid?: string | null } | null; mergedAt?: string | null }
+      mergeCommit = meta.mergeCommit?.oid ?? null
+      mergedAt = meta.mergedAt ?? null
+    } catch {
+      // Optional merge metadata fallback stays null if unparseable
+    }
+  }
+
+  const diffText = diffRes.status === 'fulfilled' ? diffRes.value.stdout : null
   const changedFiles = diffRes.status === 'fulfilled' ? extractChangedFilesFromDiff(diffRes.value.stdout) : []
   const checksText = checksRes.status === 'fulfilled' ? clip(checksRes.value.stdout, MAX_CHECKS_CHARS) : null
 
   return {
-    viewText: clip(viewRes.value.stdout, MAX_BODY_CHARS),
+    viewText: clip(viewRes.value.stdout, MAX_PR_VIEW_CHARS),
     checksText,
     diffText,
     changedFiles,
+    mergeCommit,
+    mergedAt,
   }
 }
 
@@ -203,7 +393,7 @@ export const defaultRunReader: RunReader = async (repo, runId) => {
     [
       'run', 'view', runId,
       '--repo', repo,
-      '--json', 'databaseId,displayTitle,workflowName,status,conclusion,headSha,headBranch,event,createdAt,updatedAt,url,jobs',
+      '--json', 'attempt,conclusion,createdAt,databaseId,displayTitle,event,headBranch,headSha,jobs,name,number,startedAt,status,updatedAt,url,workflowName',
     ],
     { timeout: GITHUB_READ_TIMEOUT_MS },
   )
@@ -211,11 +401,13 @@ export const defaultRunReader: RunReader = async (repo, runId) => {
     databaseId?: number | string
     displayTitle?: string | null
     workflowName?: string | null
+    attempt?: number | null
     status?: string | null
     conclusion?: string | null
     headSha?: string | null
     headBranch?: string | null
     event?: string | null
+    startedAt?: string | null
     createdAt?: string | null
     updatedAt?: string | null
     url?: string | null
@@ -224,6 +416,9 @@ export const defaultRunReader: RunReader = async (repo, runId) => {
       name?: string | null
       status?: string | null
       conclusion?: string | null
+      runnerName?: string | null
+      runner_name?: string | null
+      labels?: string[]
       steps?: Array<{ name?: string | null; status?: string | null; conclusion?: string | null }>
     }>
   }
@@ -231,12 +426,14 @@ export const defaultRunReader: RunReader = async (repo, runId) => {
     runId: String(parsed.databaseId ?? runId),
     workflowName: parsed.workflowName ?? null,
     displayTitle: parsed.displayTitle ?? null,
+    attempt: typeof parsed.attempt === 'number' ? parsed.attempt : null,
     status: parsed.status ?? 'unknown',
     conclusion: parsed.conclusion ?? null,
     headSha: parsed.headSha ?? null,
     headBranch: parsed.headBranch ?? null,
     event: parsed.event ?? null,
     url: parsed.url ?? null,
+    startedAt: parsed.startedAt ?? parsed.createdAt ?? null,
     createdAt: parsed.createdAt ?? null,
     updatedAt: parsed.updatedAt ?? null,
     jobs: Array.isArray(parsed.jobs)
@@ -245,6 +442,8 @@ export const defaultRunReader: RunReader = async (repo, runId) => {
         name: job.name ?? 'unnamed-job',
         status: job.status ?? 'unknown',
         conclusion: job.conclusion ?? null,
+        runnerName: job.runnerName ?? job.runner_name ?? null,
+        labels: Array.isArray(job.labels) ? job.labels : undefined,
         steps: Array.isArray(job.steps)
           ? job.steps.map(step => ({
             name: step.name ?? 'unnamed-step',
@@ -253,6 +452,66 @@ export const defaultRunReader: RunReader = async (repo, runId) => {
           }))
           : undefined,
       }))
+      : [],
+  }
+}
+
+export const defaultCommitRunsReader: CommitRunsReader = async (repo, commitRef) => {
+  let fullSha = commitRef.trim()
+  if (!/^[0-9a-f]{40}$/i.test(fullSha)) {
+    const { stdout: resolved } = await execFileAsync(
+      'gh',
+      ['api', `/repos/${repo}/commits/${fullSha}`, '--jq', '.sha'],
+      { timeout: GITHUB_READ_TIMEOUT_MS },
+    )
+    fullSha = resolved.trim()
+    if (!fullSha) {
+      throw new Error(`Could not resolve commit ${commitRef} in ${repo}`)
+    }
+  }
+  const { stdout } = await execFileAsync(
+    'gh',
+    [
+      'run', 'list',
+      '--commit', fullSha,
+      '--repo', repo,
+      '--limit', '20',
+      '--json', 'attempt,conclusion,createdAt,databaseId,displayTitle,event,headBranch,headSha,name,startedAt,status,url,workflowName',
+    ],
+    { timeout: GITHUB_READ_TIMEOUT_MS },
+  )
+  const rows = JSON.parse(stdout) as Array<{
+    databaseId?: number | string
+    workflowName?: string | null
+    name?: string | null
+    displayTitle?: string | null
+    event?: string | null
+    headBranch?: string | null
+    headSha?: string | null
+    attempt?: number | null
+    status?: string | null
+    conclusion?: string | null
+    startedAt?: string | null
+    createdAt?: string | null
+    url?: string | null
+  }>
+  return {
+    commitSha: fullSha,
+    runs: Array.isArray(rows)
+      ? rows.map(row => ({
+        runId: String(row.databaseId ?? ''),
+        workflowName: row.workflowName ?? row.name ?? null,
+        displayTitle: row.displayTitle ?? null,
+        event: row.event ?? null,
+        headBranch: row.headBranch ?? null,
+        headSha: row.headSha ?? fullSha,
+        attempt: typeof row.attempt === 'number' ? row.attempt : null,
+        status: row.status ?? 'unknown',
+        conclusion: row.conclusion ?? null,
+        startedAt: row.startedAt ?? row.createdAt ?? null,
+        createdAt: row.createdAt ?? null,
+        url: row.url ?? null,
+      })).filter(r => Boolean(r.runId))
       : [],
   }
 }
@@ -330,7 +589,6 @@ function collectOrderedRunUrls(
         if (jobId && !existing.jobIds.includes(jobId)) existing.jobIds.push(jobId)
         continue
       }
-      if (!request && found.length >= MAX_RUNS_PER_CARD) continue
       const entry: OrderedRunTarget = {
         repo,
         runId,
@@ -348,19 +606,136 @@ function collectOrderedRunUrls(
     addFromText(request, allCriteria)
     return found
   }
-  for (const item of packet.evidence) {
-    if (item.source.url) addFromText(item.source.url, item.criterion_ids.length ? item.criterion_ids : allCriteria)
-    for (const media of item.media) {
-      if (media.url) addFromText(media.url, item.criterion_ids.length ? item.criterion_ids : allCriteria)
-      if (media.caption) addFromText(media.caption, item.criterion_ids.length ? item.criterion_ids : allCriteria)
-    }
-  }
-  for (const c of recentComments) {
+  // Collect newest cited runs first: comments newest-first, then evidence newest-first, then description/contract.
+  const newestComments = [...recentComments].sort((a, b) => {
+    const ta = Date.parse(a.created_at)
+    const tb = Date.parse(b.created_at)
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
+    return 0
+  })
+  for (const c of newestComments) {
     if (c.body) addFromText(c.body, allCriteria)
+  }
+  const newestEvidence = [...packet.evidence].sort((a, b) => {
+    const ta = Date.parse(a.captured_at)
+    const tb = Date.parse(b.captured_at)
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
+    return 0
+  })
+  for (const item of newestEvidence) {
+    const cIds = item.criterion_ids.length ? item.criterion_ids : allCriteria
+    if (item.source.url) addFromText(item.source.url, cIds)
+    for (const media of item.media) {
+      if (media.url) addFromText(media.url, cIds)
+      if (media.caption) addFromText(media.caption, cIds)
+    }
   }
   if (cardDescription) addFromText(cardDescription, allCriteria)
   if (contractText) addFromText(contractText, allCriteria)
-  return found.slice(0, MAX_RUNS_PER_CARD)
+  return found
+}
+
+interface CommitTarget {
+  repo: string
+  sha: string
+  mergedAt: string | null
+  source: 'pr_merge' | 'comment'
+}
+
+function extractCommitTargets(
+  recentComments: RawWorkComment[],
+  openedPrs: Array<{ repo: string; mergeCommit: string | null; mergedAt: string | null }>,
+  request?: string,
+): CommitTarget[] {
+  const targets: CommitTarget[] = []
+  const seen = new Set<string>()
+  const defaultRepos = [...new Set(openedPrs.map(p => p.repo))]
+  const mergedAtByRepo = new Map<string, string | null>()
+  for (const pr of openedPrs) {
+    if (pr.mergedAt && !mergedAtByRepo.has(pr.repo)) mergedAtByRepo.set(pr.repo, pr.mergedAt)
+  }
+
+  const addCommit = (repo: string, rawSha: string, mergedAt: string | null, source: 'pr_merge' | 'comment') => {
+    const sha = rawSha.toLowerCase()
+    const prefixKey = `${repo}@${sha}`
+    if (seen.has(prefixKey)) return
+    // Deduplicate short hashes that are prefixes of an already added full SHA in the same repo
+    if ([...seen].some(existing => existing.startsWith(`${repo}@`) && (existing.slice(repo.length + 1).startsWith(sha) || sha.startsWith(existing.slice(repo.length + 1))))) {
+      return
+    }
+    seen.add(prefixKey)
+    targets.push({ repo, sha, mergedAt, source })
+  }
+
+  // 1. Merge commit of each opened PR
+  for (const pr of openedPrs) {
+    if (pr.mergeCommit) {
+      addCommit(pr.repo, pr.mergeCommit, pr.mergedAt, 'pr_merge')
+    }
+  }
+
+  // 2. Commits named in comments (newest comments first) and request
+  const scanText = (text: string) => {
+    for (const match of text.matchAll(COMMIT_URL_RE)) {
+      const repo = match[1]!
+      addCommit(repo, match[2]!, mergedAtByRepo.get(repo) ?? null, 'comment')
+    }
+    if (defaultRepos.length === 0) return
+    const stripped = text.replace(COMMIT_URL_RE, '').replace(PR_URL_RE, '').replace(RUN_URL_RE, '')
+    for (const re of [PREFIXED_COMMIT_RE, STANDALONE_COMMIT_RE]) {
+      for (const match of stripped.matchAll(re)) {
+        const sha = match[1]!
+        for (const repo of defaultRepos) {
+          addCommit(repo, sha, mergedAtByRepo.get(repo) ?? null, 'comment')
+        }
+      }
+    }
+  }
+
+  if (request) scanText(request)
+  const newestComments = [...recentComments].sort((a, b) => {
+    const ta = Date.parse(a.created_at)
+    const tb = Date.parse(b.created_at)
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
+    return 0
+  })
+  for (const c of newestComments) {
+    if (c.body) scanText(c.body)
+  }
+
+  return targets.slice(0, MAX_COMMITS_PER_CARD)
+}
+
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'card', 'work',
+  'check', 'checks', 'test', 'tests', 'when', 'done', 'should', 'must', 'ensure',
+])
+
+function extractCardMatchTokens(
+  packet: ReviewPacket,
+  cardDescription?: string | null,
+): Set<string> {
+  const corpus = [
+    packet.card_title,
+    cardDescription ?? '',
+    ...packet.plan.map(p => p.outcome.expect),
+  ].join(' ').toLowerCase()
+  const tokens = new Set<string>()
+  for (const token of corpus.matchAll(/\b[a-z0-9][a-z0-9_-]{2,}\b/g)) {
+    const word = token[0]
+    if (!STOP_WORDS.has(word)) tokens.add(word)
+  }
+  return tokens
+}
+
+function scoreWorkflowMatch(workflowName: string | null, displayTitle: string | null, cardTokens: Set<string>): number {
+  const hay = `${workflowName ?? ''} ${displayTitle ?? ''}`.toLowerCase()
+  if (!hay.trim() || cardTokens.size === 0) return 0
+  let score = 0
+  for (const token of cardTokens) {
+    if (hay.includes(token)) score++
+  }
+  return score
 }
 
 function splitStatements(text: string): string[] {
@@ -534,6 +909,7 @@ export interface EvidenceOpenerDeps {
   recentComments?: RawWorkComment[]
   pullReader?: PullReader
   runReader?: RunReader
+  commitRunsReader?: CommitRunsReader
   jiraReader?: JiraCardReader
   serverUrl?: string | null
   serverToken?: string | null
@@ -542,16 +918,18 @@ export interface EvidenceOpenerDeps {
 
 /**
  * Create a bounded read-only evidence opener that reads:
- * 1. Pull requests (description, changed files, named checks, and bounded diff)
- * 2. GitHub Actions runs (result, commit, branch, trigger, and jobs)
- * 3. Attached PNG/JPEG/WebP pictures (checked by content, newest first)
- * 4. Linked Jira cards and exact cited comments (ranked with follow-ups first)
+ * 1. Pull requests (description, merge info, changed files, named checks, and file-prioritized diff)
+ * 2. Commits (PR merge commits and commits named in comments, listing their runs)
+ * 3. GitHub Actions runs (preferring post-merge runs matching the card, newest cited first)
+ * 4. Attached PNG/JPEG/WebP pictures (checked by content, newest first)
+ * 5. Linked Jira cards and exact cited comments (ranked with follow-ups first)
  * Every opened item records exact provenance (`opened_scope`) so metadata-only
  * reads never masquerade as behavioral proof.
  */
 export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): IndependentCheckHandler {
   const pullReader = deps.pullReader ?? defaultPullReader
   const runReader = deps.runReader ?? defaultRunReader
+  const commitRunsReader = deps.commitRunsReader ?? (deps.pullReader ? undefined : defaultCommitRunsReader)
   const jiraReader = deps.jiraReader
   const serverUrl = deps.serverUrl?.trim() || null
   const attachmentReader = deps.attachmentReader
@@ -614,26 +992,73 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     const allCriteria = packet.plan.map(c => c.criterion_id)
 
     // 1. Open up to MAX_PRS_PER_CARD pull requests
+    const namedFileCorpus = [
+      request ?? '',
+      packet.card_title,
+      cardDescription ?? '',
+      contractText ?? '',
+      ...comments.map(c => c.body ?? ''),
+      ...packet.plan.map(p => `${p.outcome.expect} ${p.proof_required}`),
+      ...packet.findings.map(f => f.note),
+    ].join('\n')
+
+    let remainingTotalDiffBudget = MAX_TOTAL_DIFF_CHARS
+    const openedPrMeta: Array<{ repo: string; mergeCommit: string | null; mergedAt: string | null }> = []
+
     for (const pr of prs.slice(0, MAX_PRS_PER_CARD)) {
       try {
         const readback = await pullReader(pr.repo, pr.number)
+        const mergeCommit = readback.mergeCommit ?? null
+        const mergedAt = readback.mergedAt ?? null
+        openedPrMeta.push({ repo: pr.repo, mergeCommit, mergedAt })
+
+        const prBudget = Math.min(MAX_PR_DIFF_CHARS, remainingTotalDiffBudget)
+        const diffSelection = readback.diffText
+          ? selectPrioritizedDiff(readback.diffText, prBudget, namedFileCorpus)
+          : { diff: '', includedWholeFiles: [], cutFiles: [], omittedFiles: [] }
+        if (diffSelection.diff) {
+          remainingTotalDiffBudget = Math.max(0, remainingTotalDiffBudget - diffSelection.diff.length)
+        }
+
         const hasDiffAndChecks = Boolean(readback.diffText && readback.checksText)
         const openedScope = hasDiffAndChecks ? 'pr_full_readback' : 'pr_metadata_only'
+        const boundedViewText = clip(readback.viewText, MAX_PR_VIEW_CHARS)
         const media: EvidenceItem['media'] = [
-          { kind: 'pr_view', url: pr.url, caption: readback.viewText },
+          ...chunkCaptionMedia('pr_view', pr.url, boundedViewText),
         ]
-        if (readback.checksText) {
-          media.push({ kind: 'pr_checks', url: pr.url, caption: readback.checksText })
-        }
-        if (readback.changedFiles.length > 0) {
+        if (mergeCommit || mergedAt) {
           media.push({
-            kind: 'changed_files',
+            kind: 'pr_merge',
             url: pr.url,
-            caption: `Changed files (${readback.changedFiles.length}): ${readback.changedFiles.slice(0, 40).join(', ')}`,
+            caption: clip(`Merge commit: ${mergeCommit ?? 'none'} | Merged at: ${mergedAt ?? 'not merged'}`, MAX_CAPTION_CHARS),
           })
         }
-        if (readback.diffText) {
-          media.push({ kind: 'pr_diff', url: pr.url, caption: readback.diffText })
+        if (readback.checksText) {
+          media.push(...chunkCaptionMedia('pr_checks', pr.url, clip(readback.checksText, MAX_CHECKS_CHARS)))
+        }
+        if (readback.changedFiles.length > 0) {
+          media.push(...chunkCaptionMedia(
+            'changed_files',
+            pr.url,
+            `Changed files (${readback.changedFiles.length}): ${readback.changedFiles.join(', ')}`,
+          ))
+        }
+        if (diffSelection.cutFiles.length > 0 || diffSelection.omittedFiles.length > 0) {
+          const coverageParts = [
+            diffSelection.includedWholeFiles.length > 0
+              ? `Included whole files (${diffSelection.includedWholeFiles.length}): ${diffSelection.includedWholeFiles.join(', ')}`
+              : 'Included whole files: none',
+            diffSelection.cutFiles.length > 0
+              ? `Cut (truncated) diff files (${diffSelection.cutFiles.length}): ${diffSelection.cutFiles.join(', ')}`
+              : null,
+            diffSelection.omittedFiles.length > 0
+              ? `Left-out (omitted) diff files (${diffSelection.omittedFiles.length}): ${diffSelection.omittedFiles.join(', ')}`
+              : null,
+          ].filter(Boolean).join(' | ')
+          media.push(...chunkCaptionMedia('pr_diff_coverage', pr.url, coverageParts))
+        }
+        if (diffSelection.diff) {
+          media.push(...chunkCaptionMedia('pr_diff', pr.url, diffSelection.diff))
         }
 
         newEvidence.push(evidenceItemSchema.parse({
@@ -650,9 +1075,13 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           build_revision: packet.build.revision,
           reported_by: 'inspector:gh-axi',
           access: { status: 'available', reason: null },
-          media: media.map(item => ({ ...item, caption: clip(item.caption, MAX_CAPTION_CHARS) })),
+          media,
           opened_scope: openedScope,
           changed_files: readback.changedFiles,
+          merge_commit: mergeCommit,
+          merged_at: mergedAt,
+          cut_diff_files: diffSelection.cutFiles,
+          omitted_diff_files: diffSelection.omittedFiles,
         }))
       } catch (error) {
         unavailableSources.push({
@@ -663,25 +1092,191 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       }
     }
 
-    // 2. Open up to MAX_RUNS_PER_CARD GitHub Actions runs (one read each)
-    for (const run of runs.slice(0, MAX_RUNS_PER_CARD)) {
+    // 1b. Follow PR merge commits and commits named in comments (at most MAX_COMMITS_PER_CARD)
+    const repoMergeMs = new Map<string, number>()
+    let latestMergeMs = NaN
+    for (const prMeta of openedPrMeta) {
+      if (!prMeta.mergedAt) continue
+      const ms = Date.parse(prMeta.mergedAt)
+      if (!Number.isFinite(ms)) continue
+      const prev = repoMergeMs.get(prMeta.repo)
+      if (prev === undefined || ms > prev) repoMergeMs.set(prMeta.repo, ms)
+      if (!Number.isFinite(latestMergeMs) || ms > latestMergeMs) latestMergeMs = ms
+    }
+
+    const commitDiscoveredRuns: Array<OrderedRunTarget & {
+      workflowName: string | null
+      displayTitle: string | null
+      startedAt: string | null
+    }> = []
+
+    const shouldFollowCommits = Boolean(commitRunsReader) && (!openEvidenceRequest || wantsRun || linkedEvidence)
+    if (shouldFollowCommits && commitRunsReader) {
+      const commitTargets = extractCommitTargets(comments, openedPrMeta, request)
+      const resolvedSeen = new Set<string>()
+      for (const target of commitTargets) {
+        try {
+          const readback = await commitRunsReader(target.repo, target.sha)
+          const fullKey = `${target.repo}@${readback.commitSha.toLowerCase()}`
+          if (resolvedSeen.has(fullKey)) continue
+          resolvedSeen.add(fullKey)
+
+          const mergeMs = repoMergeMs.get(target.repo) ?? latestMergeMs
+          const runLines = readback.runs.map(r => {
+            const start = r.startedAt ?? r.createdAt
+            const startMs = start ? Date.parse(start) : NaN
+            const beforeMerge = Number.isFinite(mergeMs) && Number.isFinite(startMs) && startMs < mergeMs
+            if (r.runId) {
+              commitDiscoveredRuns.push({
+                repo: target.repo,
+                runId: r.runId,
+                jobIds: [],
+                url: r.url ?? `https://github.com/${target.repo}/actions/runs/${r.runId}`,
+                criterionIds: allCriteria,
+                workflowName: r.workflowName,
+                displayTitle: r.displayTitle,
+                startedAt: start,
+              })
+            }
+            return [
+              `- ${r.workflowName ?? r.displayTitle ?? 'unknown-workflow'}`,
+              `event=${r.event ?? 'unknown'}`,
+              `branch=${r.headBranch ?? 'unknown'}`,
+              `attempt=${r.attempt ?? 1}${(r.attempt ?? 1) > 1 ? ' (rerun > 1)' : ''}`,
+              `result=${r.conclusion ?? r.status}`,
+              `start=${start ?? 'unknown'}${beforeMerge ? ' [before the merge]' : ''}`,
+              r.url ?? `https://github.com/${target.repo}/actions/runs/${r.runId}`,
+            ].join(' | ')
+          })
+
+          const summaryCaption = runLines.length > 0
+            ? `Runs for commit ${readback.commitSha} (${runLines.length}):\n${runLines.join('\n')}`
+            : `Runs for commit ${readback.commitSha}: none found`
+
+          newEvidence.push(evidenceItemSchema.parse({
+            evidence_id: `opened-commit-${target.repo}-${readback.commitSha.slice(0, 12)}`,
+            criterion_ids: allCriteria,
+            source: {
+              kind: 'commit_runs_readback',
+              id: `${target.repo}@${readback.commitSha}`,
+              url: `https://github.com/${target.repo}/commit/${readback.commitSha}`,
+            },
+            captured_at: new Date().toISOString(),
+            environment: 'github-read-only',
+            role: 'inspector-gh',
+            build_revision: packet.build.revision,
+            reported_by: 'inspector:gh',
+            access: { status: 'available', reason: null },
+            media: chunkCaptionMedia('commit_runs', `https://github.com/${target.repo}/commit/${readback.commitSha}`, summaryCaption),
+            opened_scope: 'commit_runs_readback',
+            commit_sha: readback.commitSha,
+          }))
+        } catch (error) {
+          unavailableSources.push({
+            source: `github-commit:${target.repo}@${target.sha}`,
+            reason: clip(error instanceof Error ? error.message : String(error), 1000) || 'Could not resolve commit or list runs',
+            blocked_action: 'read-only commit runs inspection',
+          })
+        }
+      }
+    }
+
+    // 2. Rank and open up to MAX_RUNS_PER_CARD GitHub Actions runs (one read each)
+    const cardTokens = extractCardMatchTokens(packet, cardDescription)
+    const runCandidates = new Map<string, OrderedRunTarget & {
+      citedOrder: number | null
+      workflowName: string | null
+      displayTitle: string | null
+      startedAt: string | null
+    }>()
+    runs.forEach((run, idx) => {
+      runCandidates.set(`${run.repo}#${run.runId}`, {
+        ...run,
+        citedOrder: idx,
+        workflowName: null,
+        displayTitle: null,
+        startedAt: null,
+      })
+    })
+    for (const cRun of commitDiscoveredRuns) {
+      const key = `${cRun.repo}#${cRun.runId}`
+      const existing = runCandidates.get(key)
+      if (existing) {
+        existing.workflowName ??= cRun.workflowName
+        existing.displayTitle ??= cRun.displayTitle
+        existing.startedAt ??= cRun.startedAt
+      } else {
+        runCandidates.set(key, {
+          ...cRun,
+          citedOrder: null,
+        })
+      }
+    }
+
+    const rankedRuns = [...runCandidates.values()].sort((a, b) => {
+      const mergeA = repoMergeMs.get(a.repo) ?? latestMergeMs
+      const mergeB = repoMergeMs.get(b.repo) ?? latestMergeMs
+      const startA = a.startedAt ? Date.parse(a.startedAt) : NaN
+      const startB = b.startedAt ? Date.parse(b.startedAt) : NaN
+      const phase = (mergeMs: number, startMs: number) => {
+        if (!Number.isFinite(mergeMs) || !Number.isFinite(startMs)) return 1
+        return startMs >= mergeMs ? 0 : 2
+      }
+      const pA = phase(mergeA, startA)
+      const pB = phase(mergeB, startB)
+      if (pA !== pB) return pA - pB
+
+      if (!Number.isFinite(latestMergeMs)) {
+        // Without a merge timestamp: newest cited runs first, then card-matched commit runs.
+        if (a.citedOrder !== null && b.citedOrder !== null) return a.citedOrder - b.citedOrder
+        if (a.citedOrder !== null) return -1
+        if (b.citedOrder !== null) return 1
+      }
+
+      const matchA = scoreWorkflowMatch(a.workflowName, a.displayTitle, cardTokens)
+      const matchB = scoreWorkflowMatch(b.workflowName, b.displayTitle, cardTokens)
+      if ((matchA > 0) !== (matchB > 0)) return matchA > 0 ? -1 : 1
+      if (matchA !== matchB) return matchB - matchA
+
+      if (a.citedOrder !== null && b.citedOrder !== null) return a.citedOrder - b.citedOrder
+      if (a.citedOrder !== null) return -1
+      if (b.citedOrder !== null) return 1
+
+      if (Number.isFinite(startA) && Number.isFinite(startB) && startA !== startB) return startB - startA
+      return 0
+    })
+
+    for (const run of rankedRuns.slice(0, MAX_RUNS_PER_CARD)) {
       try {
         const readback = await runReader(run.repo, run.runId, run.jobIds[0] ?? null)
+        const startTime = readback.startedAt ?? readback.createdAt ?? null
+        const mergeMs = repoMergeMs.get(run.repo) ?? latestMergeMs
+        const startMs = startTime ? Date.parse(startTime) : NaN
+        const beforeMerge = Number.isFinite(mergeMs) && Number.isFinite(startMs) && startMs < mergeMs
+        const attemptNum = readback.attempt ?? 1
+        const attemptNote = attemptNum > 1 ? `${attemptNum} (rerun: attempt > 1)` : String(attemptNum)
+
         const summaryText = [
           `Workflow: ${readback.workflowName ?? 'unknown'}`,
           `Title: ${readback.displayTitle ?? 'none'}`,
           `Result: status=${readback.status}, conclusion=${readback.conclusion ?? 'none'}`,
-          `Commit: ${readback.headSha ?? 'unknown'}`,
+          `Attempt: ${attemptNote}`,
+          `Event: ${readback.event ?? 'unknown'}`,
           `Branch: ${readback.headBranch ?? 'unknown'}`,
-          `Trigger: ${readback.event ?? 'unknown'}`,
-          readback.createdAt ? `Created: ${readback.createdAt}` : null,
+          `Commit: ${readback.headSha ?? 'unknown'}`,
+          `Start time: ${startTime ?? 'unknown'}`,
+          beforeMerge ? 'Timing: before the merge' : null,
         ].filter(Boolean).join(' | ')
 
         const targetedJobs = run.jobIds.length
           ? readback.jobs.filter(j => run.jobIds.includes(j.id))
           : []
         const jobsLines = readback.jobs.map(job => {
-          const base = `- ${job.name} (id=${job.id || 'unknown'}): status=${job.status}, conclusion=${job.conclusion ?? 'none'}`
+          const runnerParts = [
+            job.runnerName ? `runner=${job.runnerName}` : null,
+            job.labels?.length ? `labels=[${job.labels.join(', ')}]` : null,
+          ].filter(Boolean)
+          const base = `- ${job.name} (id=${job.id || 'unknown'}): status=${job.status}, conclusion=${job.conclusion ?? 'none'}${runnerParts.length ? `, ${runnerParts.join(', ')}` : ''}`
           const shouldShowSteps = targetedJobs.includes(job) || job.conclusion === 'failure'
           if (!shouldShowSteps || !job.steps?.length) return base
           const stepSummary = job.steps
@@ -690,12 +1285,12 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           return `${base} [steps: ${stepSummary}]`
         })
         const jobsText = jobsLines.length > 0
-          ? clip(`Jobs (${readback.jobs.length}):\n${jobsLines.join('\n')}`, MAX_CAPTION_CHARS)
+          ? `Jobs (${readback.jobs.length}):\n${jobsLines.join('\n')}`
           : 'Jobs: none recorded'
 
         const media: EvidenceItem['media'] = [
-          { kind: 'run_summary', url: readback.url ?? run.url, caption: clip(summaryText, MAX_CAPTION_CHARS) },
-          { kind: 'run_jobs', url: readback.url ?? run.url, caption: jobsText },
+          ...chunkCaptionMedia('run_summary', readback.url ?? run.url, summaryText),
+          ...chunkCaptionMedia('run_jobs', readback.url ?? run.url, jobsText),
         ]
 
         newEvidence.push(evidenceItemSchema.parse({
@@ -715,10 +1310,20 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           media,
           opened_scope: 'ci_run_readback',
           run_result: readback.conclusion ?? readback.status,
+          run_attempt: attemptNum,
           run_commit: readback.headSha,
           run_branch: readback.headBranch,
           run_trigger: readback.event,
-          run_jobs: readback.jobs.map(j => ({ id: j.id, name: j.name, status: j.status, conclusion: j.conclusion })),
+          run_started_at: startTime,
+          before_merge: beforeMerge,
+          run_jobs: readback.jobs.map(j => ({
+            id: j.id,
+            name: j.name,
+            status: j.status,
+            conclusion: j.conclusion,
+            ...(j.runnerName ? { runner_name: j.runnerName } : {}),
+            ...(j.labels?.length ? { labels: j.labels } : {}),
+          })),
         }))
       } catch (error) {
         unavailableSources.push({
