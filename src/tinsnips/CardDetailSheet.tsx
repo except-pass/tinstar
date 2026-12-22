@@ -311,7 +311,7 @@ export const CardDetailSheet: React.FC<CardDetailSheetProps> = ({
         </div>
 
         {/* Footer Actions */}
-        <div className="flex items-center gap-2 border-t border-slate-800 px-4 py-3">
+        <div className="tinsnips-safe-bottom flex items-center gap-2 border-t border-slate-800 px-4 pt-3">
           {onOpenInTinSnips && packet.snip && (
             <button
               type="button"

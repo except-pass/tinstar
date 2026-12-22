@@ -261,7 +261,8 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
       const pkt = prev.packets.find((p) => p.card_key === cardKey)
       const cur = prev.card_states[cardKey]
       if (!cur) return prev
-      const shouldDropSelection = !pkt?.recommendation.eligible
+      const shouldDropSelection =
+        !pkt?.recommendation.eligible || Boolean(cur.evidence_request)
       return {
         ...prev,
         selected_keys: shouldDropSelection
@@ -388,10 +389,10 @@ export const TinSnipsApp: React.FC<TinSnipsAppProps> = ({ adapter: propAdapter }
     : null
 
   return (
-    <div className="tinsnips-root">
+    <div className={`tinsnips-root ${view === 'feed' ? 'tinsnips-feed-shell' : ''}`}>
       <SampleBanner onResetSample={handleResetSample} isSample={adapter.isSample} />
 
-      <main>
+      <main className={view === 'feed' ? 'flex-1 min-h-0 flex flex-col' : ''}>
         {view === 'summary' ? (
           <QueueSummaryView
             packets={state.packets}

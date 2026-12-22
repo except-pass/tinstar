@@ -160,8 +160,8 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
         </button>
       </div>
 
-      {/* Main Media Frame — completely unobstructed */}
-      <div className="relative mx-auto w-full overflow-hidden rounded-xl border border-slate-700/70 bg-surface-base aspect-[3/4] max-h-[34dvh]">
+      {/* Main Media Frame — shrinks cleanly on short browser viewports without clipping controls */}
+      <div className="relative mx-auto w-full overflow-hidden rounded-xl border border-slate-700/70 bg-surface-base h-[clamp(132px,29dvh,280px)]">
         {!videoFailed ? (
           <video
             ref={videoRef}
@@ -318,15 +318,15 @@ export const ClipPlayer: React.FC<ClipPlayerProps> = ({
       {zoomOpen &&
         createPortal(
           <div
-            className="fixed inset-0 z-50 flex flex-col bg-black/95 p-3"
+            className="fixed inset-0 z-50 flex flex-col bg-black px-3 pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-[max(0.75rem,env(safe-area-inset-bottom,0px))]"
             role="dialog"
             aria-modal="true"
             aria-label={`Zoomed clip for ${cardKey}`}
             data-testid="clip-zoom-modal"
           >
             <div className="flex items-center justify-between gap-2 pb-2">
-              <span className="text-sm font-semibold text-ink-high">
-                {cardKey} — Zoom ({zoomScale}x)
+              <span className="truncate text-xs font-semibold text-ink-high">
+                {cardKey} · Zoom ({zoomScale}x)
               </span>
               <div className="flex items-center gap-1.5">
                 {([1, 1.5, 2] as const).map((s) => (
