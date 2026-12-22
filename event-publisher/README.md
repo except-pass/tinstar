@@ -152,8 +152,10 @@ attempt by start time for each workflow. The latest `Release production`
 attempt must start at or after the last deploy update (`updated_at`).
 An initial `push` attempt must start strictly later. The observer withholds
 the event if the tag and SHA are disputed or the workflow search is incomplete.
-Newly pushed tags that fail to settle within seven days are dropped from
-observation and reported in `github:cmsandbox-tags` source health.
+Superseded newly pushed tags that fail to settle within seven days are dropped
+from observation and counted in `counts.dropped_deployments` on
+`github:cmsandbox-tags` (keeping source health `ok` and `reason` null); the
+newest tag stays under observation until it settles.
 
 The journal records `cmsandbox.release.deployed` once per repository and tag
 with a stable `event_id` derived from `repo` and `tag`. Its `change.after` payload carries

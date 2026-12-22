@@ -1212,24 +1212,33 @@ test('cmsandbox.release.deployed caps pending observation at five, uses per-tag 
   equal(workflowCalls, callsBeforeExpiry)
   deepEqual(journal.pendingReleaseDeployments(now()), [])
   const sourceHealth = journal.sources().find(source => source.source_id === tagSource.source_id)
-  equal(sourceHealth.health, 'partial')
+  equal(sourceHealth.health, 'ok')
+  equal(sourceHealth.reason, null)
   equal(sourceHealth.counts.dropped_deployments, 4)
-  match(sourceHealth.reason, /4 unsettled release deployments dropped after 7 days/)
 
   // Subsequent poll also performs zero workflow reads for dropped tags.
   time += 120_000
   await observe(journal)
   equal(workflowCalls, callsBeforeExpiry)
 
-  // Even when a dropped tag is itself the newest tag, it stops being read after seven days.
+  // The newest tag is never dropped however old: it settles on day nine and is announced once.
   time += 120_000
   tags = [row('v1.7.0', head), ...tags]
   await observe(journal)
-  time += 7 * 24 * 3600_000
-  const callsBeforeLatestExpiry = workflowCalls
+  time += 9 * 24 * 3600_000
+  settled.add('v1.7.0')
+  etagByEndpoint.set(`repos/${tagRepository}/actions/workflows/release-applications.yml/runs?event=push&branch=v1.7.0&per_page=100`, '"v1.7.0-v2"')
   await observe(journal)
-  equal(workflowCalls, callsBeforeLatestExpiry)
-  equal(journal.sources().find(source => source.source_id === tagSource.source_id).counts.dropped_deployments, 5)
+  time += 120_000
+  await observe(journal)
+  deepEqual(
+    journal.events({ type: 'tag' }).filter(event => event.event_type === releaseDeployedEventType).map(event => event.change.after.tag),
+    ['v1.1.0', 'v1.6.0', 'v1.7.0'],
+  )
+  const finalHealth = journal.sources().find(source => source.source_id === tagSource.source_id)
+  equal(finalHealth.health, 'ok')
+  equal(finalHealth.reason, null)
+  equal(finalHealth.counts.dropped_deployments, 4)
 })
 
 test('cmsandbox.release.deployed isolates per-tag read errors and keeps newest tag behavior unchanged', async t => {

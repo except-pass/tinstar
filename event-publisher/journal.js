@@ -480,7 +480,6 @@ export class Journal {
         return false
       }
       const counts = { observed: tags?.size ?? 0, unconfirmed_missing: 0, deleted: 0, dropped_deployments: 0 }
-      let dropped = 0
       if (tags) {
         const baseline = new Map(this.db.prepare('SELECT entity_id, fields FROM entities WHERE source_id = ?').all(sourceId)
           .map(row => [row.entity_id, JSON.parse(row.fields)]))
@@ -541,15 +540,10 @@ export class Journal {
         }
         this.db.prepare('UPDATE sources SET last_success_at = ?, last_snapshot_id = ? WHERE source_id = ?')
           .run(observedAt, snapshot, sourceId)
-        dropped = this.droppedReleaseDeployments(observedAt).length
-        counts.dropped_deployments = dropped
+        counts.dropped_deployments = this.droppedReleaseDeployments(observedAt).length
       }
-      const sourceHealth = tags ? (dropped ? 'partial' : 'ok') : 'unavailable'
-      const sourceReason = tags
-        ? (dropped ? `${dropped} unsettled release ${dropped === 1 ? 'deployment' : 'deployments'} dropped after 7 days` : null)
-        : reason
       this.db.prepare('UPDATE sources SET last_attempt_at = ?, health = ?, reason = ?, counts = ? WHERE source_id = ?')
-        .run(observedAt, sourceHealth, sourceReason, JSON.stringify(counts), sourceId)
+        .run(observedAt, tags ? 'ok' : 'unavailable', reason, JSON.stringify(counts), sourceId)
       beforeCommit?.(tags ? this.latestReleaseTag() : null)
       this.db.exec('COMMIT')
       return !!tags
@@ -665,10 +659,12 @@ export class Journal {
   }
 
   /**
-   * Returns unsettled newly pushed release tags whose 7-day observation window has expired.
+   * Returns unsettled superseded newly pushed release tags whose 7-day observation window has expired.
    */
   droppedReleaseDeployments(now) {
+    const latestTag = this.latestReleaseTag()?.tag
     return this.#releaseDeploymentCandidates(now, { dropped: true })
+      .filter(entry => entry.tag !== latestTag)
   }
 
   recordReleaseDeployed({ tag, sha, outcome, workflows, observedAt }) {

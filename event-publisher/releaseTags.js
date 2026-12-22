@@ -525,10 +525,8 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       healthy = recordReleaseState(journal, { startedAt: stateStartedAt, observedAt, latest, publication })
     }
     if (accepted) {
-      const pending = journal.pendingReleaseDeployments(inventoryAt)
-      const dropped = new Set(journal.droppedReleaseDeployments(inventoryAt).map(entry => entry.tag))
-      const deploymentTargets = [...pending]
-      if (latest && !disputed && !dropped.has(latest.tag) &&
+      const deploymentTargets = journal.pendingReleaseDeployments(inventoryAt)
+      if (latest && !disputed &&
           !journal.hasReleaseTagMoved(latest.tag) &&
           !journal.hasEvent(releaseDeployedEventId(tagRepository, latest.tag)) &&
           !deploymentTargets.some(entry => entry.tag === latest.tag)) {
