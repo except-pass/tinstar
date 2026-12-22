@@ -139,6 +139,15 @@ Check Jira and retry with the same caller, operation ID and inputs. Tin Star
 checks for the dispatched upload without sending the file again and can
 finish posting the comment. A new operation ID can create a second copy.
 
+### Read Jira attachments
+
+Use `GET /api/reconciliation/attachments` with the canonical Jira `card_id`
+query parameter and either the server bearer token or an authorized owner
+session. The response lists attachment metadata. Add the numeric
+`attachment_id` to download a file belonging to that card. An optional positive
+integer `max_bytes` can lower the server limit. Oversized downloads return
+HTTP 413 without a partial file.
+
 ### Start work in Jira
 
 Use `start_work` on a card of a configured work issue type. Supply the
@@ -360,6 +369,8 @@ moving it to Verify in Prod. The owner records the passing production check
 before moving the card to Done.
 
 ## Deterministic Jira tend filter and handler
+
+The optional `reconciliation.tswTend.assembleReviewPacket` setting defaults to false. When enabled, a Ready for Review event assembles a read-only packet, logs only a summary, and stores nothing.
 
 With [Jira work mode](#private-server-configuration) enabled, add `reconciliation.tswTend` alongside `reconciliation.jira` on the standalone server. Replace the example project key, field and transition IDs, names and exclusions with the board's values. Populate `neverQueue` with issue keys or numeric issue IDs, `holdOwners` with owner names whose cards should not auto-queue, and `holdPhrases` with case-insensitive word-boundary hold phrases before enabling live writes. All three default to empty lists.
 

@@ -176,7 +176,7 @@ export class WorkflowContent {
     if (this.jiraWork?.owns(id)) return this.jiraWork.handoffSections(id)
     const jira = this.jira(id)
     if (jira) return jira.sections(id, complete)
-    const result: Array<{ id: string; text: string; type: string }> = []; let cursor: string | undefined
+    const result: Array<{ id: string; text: string; type: string; createdAt?: string }> = []; let cursor: string | undefined
     const cursors = new Set<string>()
     // Only an explicit full-contract read/write requests complete pagination.
     // Normal managed-brief operations retain their existing bounded reads.
@@ -184,7 +184,7 @@ export class WorkflowContent {
       const query = new URLSearchParams({ page_size: '100', ...(cursor ? { start_cursor: cursor } : {}) })
       const body = await this.request(`blocks/${id}/children?${query}`)
       if (!Array.isArray(body.results) || typeof body.has_more !== 'boolean') throw new Error('Incomplete body read')
-      for (const block of body.results) if ((block.type === 'paragraph' || includeStructured && ['heading_2', 'code'].includes(block.type)) && !block.archived && !block.in_trash) result.push({ id: block.id, type: block.type, text: plainText(block[block.type]?.rich_text) })
+      for (const block of body.results) if ((block.type === 'paragraph' || includeStructured && ['heading_2', 'code'].includes(block.type)) && !block.archived && !block.in_trash) result.push({ createdAt: block.created_time, id: block.id, type: block.type, text: plainText(block[block.type]?.rich_text) })
       if (!body.has_more) return result
       const nextCursor = body.next_cursor
       if (typeof nextCursor !== 'string' || !nextCursor || cursors.has(nextCursor)) break

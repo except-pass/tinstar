@@ -31,7 +31,7 @@ export class JiraWriteError extends Error {
 export class JiraAttachmentPreflightError extends Error {}
 export class JiraMappingError extends Error {}
 export class JiraConflictError extends Error {}
-export interface JiraSection { id: string; type: string; text: string }
+export interface JiraSection { createdAt?: string; id: string; type: string; text: string }
 export const jiraText = (text: string) => ({ type: 'doc', version: 1, content: text.split('\n').map(line => ({ type: 'paragraph', content: line ? [{ type: 'text', text: line }] : [] })) })
 function adfLinkHref(node: Record<string, unknown>) {
   const link = Array.isArray(node.marks) ? node.marks.find(mark => record(mark).type === 'link') : null
@@ -168,7 +168,7 @@ export class JiraClient {
       if (body.schema !== 'tinstar.contract-sections.v1' || !Array.isArray(body.sections)) throw new Error('Invalid Jira contract attachment')
       for (const [index, section] of body.sections.entries()) {
         if (typeof section.text !== 'string' || !['paragraph', 'heading_2', 'code'].includes(section.type)) throw new Error('Malformed Jira contract section')
-        batch.push({ id: `${cacheKey}:${index}`, type: section.type, text: section.text })
+        batch.push({ createdAt: attachment.created, id: `${cacheKey}:${index}`, type: section.type, text: section.text })
       }
       cache?.set(cacheKey, batch)
       sections.push(...batch)

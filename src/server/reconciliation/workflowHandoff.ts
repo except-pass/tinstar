@@ -64,6 +64,7 @@ export class HandoffOperations {
           record: { state: verified ? wasRecorded ? 'already-recorded' : state.created ? 'created' : 'updated' : card ? 'partially-saved' : 'not-saved',
             ...(card ? { card_id: card.id, url: card.url ?? `https://www.notion.so/${card.id}`, fields_readback: current ? 'confirmed' : 'unavailable', verified_fields: current ? Object.fromEntries(Object.entries(current.properties).map(([name, property]) => [name, property.value])) : {} } : {}),
             spec_version: contract.manifest.version, spec_hash: contract.manifest.hash, spec_length: contract.manifest.length,
+            ...(contract.plan ? { verification_plan: { schema: contract.plan.schema, criteria_count: contract.plan.criteria.length, criterion_ids: contract.plan.criteria.map(criterion => criterion.criterion_id), ...(spec?.outcome === 'available' && 'changed_criterion_ids' in spec && Array.isArray(spec.changed_criterion_ids) ? { changed_criterion_ids: spec.changed_criterion_ids } : {}) } } : {}),
             full_spec_readback: verified ? 'verified' : 'incomplete', confirmed_chunks: confirmed,
             missing_chunks: contract.chunks.map((_text, index) => index).filter(index => !confirmed.some(chunk => chunk.index === index)),
             references: 'Caller-declared durable links saved verbatim; linked media is not copied or independently verified',
