@@ -15,8 +15,11 @@ import {
   deriveActivePathAtProgress,
   deriveBackgroundEdges,
   deriveSummaryCounts,
+  entryDisplayTime,
   eventNodeKey,
   findLinkedCardKeyForWorker,
+  formatCoverageGapEntrySummary,
+  formatCoverageGapsSummary,
   formatEntryVerdict,
   formatMonitorTime,
   formatTimeZoneLabel,
@@ -339,6 +342,7 @@ export function EventerMonitor({
   const fieldInnerRef = useRef<HTMLDivElement>(null)
   const logRef = useRef<HTMLDivElement>(null)
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
+  const [gapDetailsOpen, setGapDetailsOpen] = useState(false)
   const [stageHidden, setStageHidden] = useState<{ above: number; below: number }>({ above: 0, below: 0 })
 
   const activePath = useMemo(() => deriveActivePath(state), [state])
@@ -748,16 +752,45 @@ export function EventerMonitor({
 
         {(state.gaps.length > 0 || state.retentionNotice) && (
           <div className="ev-banner is-warn" role="status">
-            <span>
-              {state.retentionNotice && <strong>Retention boundary: </strong>}
-              {state.retentionNotice}{' '}
+            <div className="ev-banner-row">
+              <span>
+                {state.retentionNotice && (
+                  <>
+                    <strong>Retention boundary: </strong>
+                    {state.retentionNotice}{' '}
+                  </>
+                )}
+                {state.gaps.length > 0 && (
+                  <>
+                    <strong>Missing events: </strong>
+                    {formatCoverageGapsSummary(state.gaps, referenceNowMs)}
+                  </>
+                )}
+              </span>
               {state.gaps.length > 0 && (
-                <>
-                  <strong>Coverage gap ({state.gaps.length}): </strong>
-                  {state.gaps[state.gaps.length - 1]!.detail}
-                </>
+                <button
+                  type="button"
+                  aria-expanded={gapDetailsOpen}
+                  onClick={() => setGapDetailsOpen(open => !open)}
+                >
+                  {gapDetailsOpen ? 'Hide details' : 'Technical details'}
+                </button>
               )}
-            </span>
+            </div>
+            {gapDetailsOpen && state.gaps.length > 0 && (
+              <div className="ev-banner-details">
+                {state.gaps.map(gap => (
+                  <div key={gap.gap_id} className="ev-gap-detail">
+                    <code>{gap.reason}</code>
+                    {gap.source_id && <> · <code>{gap.source_id}</code></>}
+                    {gap.missing_count !== null && <> · missing {gap.missing_count}</>}
+                    {(gap.from_cursor || gap.to_cursor) && <> · {gap.from_cursor ?? '?'}..{gap.to_cursor ?? '?'}</>}
+                    <> · {formatMonitorTime(gap.detected_at, referenceNowMs)}</>
+                    <> — {gap.detail}</>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -775,14 +808,27 @@ export function EventerMonitor({
           <div className="ev-live">
             {activePath.isReplay && activePath.entry && (
               <span className="ev-replay-badge">
-                Replay · {formatMonitorTime(activePath.entry.recorded_at, referenceNowMs)}
+                Replay · {formatMonitorTime(entryDisplayTime(activePath.entry), referenceNowMs)}
               </span>
             )}
-            <span>
-              {state.status === 'unavailable' && !state.hasSnapshot
+            {(() => {
+              const headlineText = state.status === 'unavailable' && !state.hasSnapshot
                 ? 'Event feed not available'
-                : activePath.headline}
-            </span>
+                : activePath.headline
+              return activePath.entry ? (
+                <button
+                  type="button"
+                  className="ev-headline-btn"
+                  onClick={() => select({ kind: 'event', cursor: activePath.entry!.cursor, replay: true })}
+                >
+                  <span className="ev-headline-text" title={headlineText}>{headlineText}</span>
+                </button>
+              ) : (
+                <span className="ev-headline-text" title={headlineText}>
+                  {headlineText}
+                </span>
+              )
+            })()}
             {!activePath.isReplay && latestBurstPulse && latestBurstPulse.coalescedCount > 1 && (
               <span className="ev-stamp">({latestBurstPulse.coalescedCount} events in burst)</span>
             )}
@@ -1305,17 +1351,18 @@ export function EventerMonitor({
             )}
             {visibleLogEntries.map(entry => {
               const verdict = formatEntryVerdict(entry, state)
-              const familyText = entry.event ? topicGroupForFamily(entry.event.family).logLabel : 'Coverage gap'
-              const whatText = entry.event?.summary ?? entry.gap?.detail ?? 'Coverage gap'
+              const familyText = entry.event ? topicGroupForFamily(entry.event.family).logLabel : 'Missing events'
+              const whatText = entry.event?.summary ?? formatCoverageGapEntrySummary(entry.gap, referenceNowMs)
               return (
                 <button
                   key={entry.cursor}
                   type="button"
                   className="ev-entry"
+                  title={`${whatText} · ${verdict.text}`}
                   aria-pressed={selectedCursor === entry.cursor}
                   onClick={() => select({ kind: 'event', cursor: entry.cursor, replay: true })}
                 >
-                  <span className="ev-when">{formatMonitorTime(entry.recorded_at, referenceNowMs)}</span>
+                  <span className="ev-when">{formatMonitorTime(entryDisplayTime(entry), referenceNowMs)}</span>
                   <span className="ev-family">{familyText}</span>
                   <span className="ev-what">{whatText}</span>
                   <span className={`ev-verdict ${verdict.tone}`}>{verdict.text}</span>
@@ -1344,13 +1391,46 @@ export function EventerMonitor({
                 <>
                   <div className="ev-detail-head">
                     <div>
-                      <span className="ev-replay-badge">Replay · {formatMonitorTime(entry.recorded_at, referenceNowMs)}</span>{' '}
-                      <strong>{entry.event?.summary ?? entry.gap?.detail ?? 'Coverage gap'}</strong>
+                      <span className="ev-replay-badge">Replay · {formatMonitorTime(entryDisplayTime(entry), referenceNowMs)}</span>{' '}
+                      <strong>{entry.event?.summary ?? formatCoverageGapEntrySummary(entry.gap, referenceNowMs)}</strong>
                     </div>
                     <button type="button" className="ev-detail-btn" onClick={() => select({ kind: 'none' })}>
                       Close details
                     </button>
                   </div>
+                  {entry.kind === 'coverage_gap' && entry.gap && (
+                    <dl className="ev-facts">
+                      <div>
+                        <dt>Summary</dt>
+                        <dd>{formatCoverageGapEntrySummary(entry.gap, referenceNowMs)}</dd>
+                      </div>
+                      <div>
+                        <dt>Reason &amp; source</dt>
+                        <dd>
+                          {entry.gap.reason}
+                          {entry.gap.source_id ? ` · ${entry.gap.source_id}` : ''}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Missing count</dt>
+                        <dd>
+                          {entry.gap.missing_count ?? 'unknown'}
+                          {entry.gap.expected_count !== null
+                            ? ` (expected ${entry.gap.expected_count}, accounted ${entry.gap.accounted_count ?? '?'})`
+                            : ''}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Technical detail</dt>
+                        <dd>
+                          {entry.gap.detail}
+                          {(entry.gap.from_cursor || entry.gap.to_cursor)
+                            ? ` · cursors ${entry.gap.from_cursor ?? '?'}..${entry.gap.to_cursor ?? '?'}`
+                            : ''}
+                        </dd>
+                      </div>
+                    </dl>
+                  )}
                   {entry.event && (
                     <dl className="ev-facts">
                       <div>

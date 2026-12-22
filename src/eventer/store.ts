@@ -1020,6 +1020,63 @@ export function formatTimeZoneLabel(referenceIso: string | null, fallbackNowMs =
   return 'local'
 }
 
+/** Returns the timestamp of when an entry actually happened (`occurred_at` fallback `observed_at` for facts, `observed_at` for states). */
+export function entryDisplayTime(entry: EventerHistoryEntry): string {
+  if (entry.event) {
+    if (entry.event.kind === 'fact') {
+      return entry.event.occurred_at ?? entry.event.observed_at
+    }
+    return entry.event.observed_at
+  }
+  return entry.gap?.detected_at ?? entry.recorded_at
+}
+
+/** Formats one or more coverage gaps into a plain-language missing-events summary with count and start time. */
+export function formatCoverageGapsSummary(
+  gaps: readonly EventerCoverageGap[],
+  referenceNowMs: number,
+): string {
+  if (gaps.length === 0) return 'No missing events'
+  let earliestMs = Infinity
+  let earliestIso = gaps[0]!.detected_at
+  let knownMissing = 0
+  let hasUnknownCount = false
+
+  for (const gap of gaps) {
+    const ms = Date.parse(gap.detected_at)
+    if (Number.isFinite(ms) && ms < earliestMs) {
+      earliestMs = ms
+      earliestIso = gap.detected_at
+    }
+    const missing = gap.missing_count ?? (
+      gap.expected_count !== null && gap.accounted_count !== null
+        ? gap.expected_count - gap.accounted_count : 0
+    )
+    if (missing > 0) {
+      knownMissing += missing
+    } else {
+      hasUnknownCount = true
+    }
+  }
+
+  const since = formatMonitorTime(earliestIso, referenceNowMs)
+  if (knownMissing > 0 && !hasUnknownCount) {
+    return `${knownMissing} ${knownMissing === 1 ? 'event' : 'events'} missing since ${since}`
+  }
+  if (knownMissing > 0 && hasUnknownCount) {
+    return `At least ${knownMissing} ${knownMissing === 1 ? 'event' : 'events'} missing since ${since}`
+  }
+  return `Some events may be missing since ${since}`
+}
+
+export function formatCoverageGapEntrySummary(
+  gap: EventerCoverageGap | null | undefined,
+  referenceNowMs: number,
+): string {
+  if (!gap) return 'Some events may be missing'
+  return formatCoverageGapsSummary([gap], referenceNowMs)
+}
+
 /** Formats timestamps in 24-hour HH:MM:SS, prefixing `Mon D` only when the local date differs from today. */
 export function formatMonitorTime(iso: string | null, referenceNowMs: number): string {
   if (!iso) return '—'
@@ -1453,8 +1510,8 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
       activeEdges: [],
       missGroupId: null,
       missUncertain: true,
-      headline: selectedEvent.gap?.detail ?? 'Coverage gap recorded',
-      outcomeLabel: 'Coverage gap',
+      headline: formatCoverageGapEntrySummary(selectedEvent.gap, state.lastReceivedAtMs ?? Date.now()),
+      outcomeLabel: 'Missing events',
       outcomeTone: 'err',
     }
   }

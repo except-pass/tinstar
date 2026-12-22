@@ -19,6 +19,10 @@ See the [Eventer service guide](eventer-service.md) for persistence, MCP and CLI
 
 Predicate filters may address `environment`, `subject.type`, `subject.id`, `source_id`, and the keys inside `fields` or `state`.
 
+## State observations in history
+
+Eventer records the first observation for a topic and each change to its state values. A newer observation with unchanged values refreshes the current state and still goes through listener evaluation. It produces no history row or `event_evaluated` change unless it matches a listener. If registration, resume or deferred evaluation later matches an unrecorded observation, Eventer records it then so the delivery’s `match_event_id` points to its history entry.
+
 ## Distinguishing unknown from zero
 
 - The event summary `no_match` is valid only when `evaluation_status === 'complete'` and every recorded listener result is `no_match` or `reset`.

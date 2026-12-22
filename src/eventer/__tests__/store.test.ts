@@ -17,8 +17,11 @@ import {
   deriveActivePathAtProgress,
   deriveBackgroundEdges,
   deriveSummaryCounts,
+  entryDisplayTime,
   eventNodeKey,
   findLinkedCardKeyForWorker,
+  formatCoverageGapEntrySummary,
+  formatCoverageGapsSummary,
   formatEntryVerdict,
   formatMonitorTime,
   formatSelectionOutcomeLabel,
@@ -609,5 +612,80 @@ describe('EventerMonitor pure store', () => {
     const verdict = formatEntryVerdict(bundle.snapshot.recent_history[1]!, state)
     expect(verdict.routePart).toBe('DEMO-101 → demo-task-401 (mate-alpha)')
     expect(verdict.statusPart).toBe('· carried out')
+  })
+
+  it('uses event happened time rather than recorded_at and formats missing-event notices plainly', () => {
+    const refNow = new Date(2026, 9, 15, 14, 5, 0).getTime()
+    const yesterday = new Date(2026, 9, 14, 9, 30, 0).toISOString()
+    const earlierToday = new Date(2026, 9, 15, 11, 20, 0).toISOString()
+    const receivedNow = new Date(2026, 9, 15, 14, 5, 0).toISOString()
+
+    const baseFact = makeEntry(1)
+    expect(baseFact.kind).toBe('fact')
+    if (baseFact.kind !== 'fact' || !baseFact.event || baseFact.event.kind !== 'fact') throw new Error('Expected fact')
+
+    const factWithOccurred = {
+      ...baseFact,
+      recorded_at: receivedNow,
+      event: { ...baseFact.event, occurred_at: yesterday, observed_at: earlierToday },
+    }
+    expect(entryDisplayTime(factWithOccurred)).toBe(yesterday)
+    expect(formatMonitorTime(entryDisplayTime(factWithOccurred), refNow)).toBe('Oct 14 09:30:00')
+
+    const factObservedOnly = {
+      ...baseFact,
+      recorded_at: receivedNow,
+      event: { ...baseFact.event, occurred_at: null, timing_honesty: 'observed_only' as const, observed_at: earlierToday },
+    }
+    expect(entryDisplayTime(factObservedOnly)).toBe(earlierToday)
+    expect(formatMonitorTime(entryDisplayTime(factObservedOnly), refNow)).toBe('11:20:00')
+
+    const stateEntry = {
+      ...makeEntry(2),
+      kind: 'state' as const,
+      recorded_at: receivedNow,
+      event: { ...bundle.snapshot.current_states[0]!, observed_at: yesterday },
+    }
+    expect(entryDisplayTime(stateEntry)).toBe(yesterday)
+
+    const gap1 = {
+      gap_id: 'gap-1',
+      source_id: null,
+      reason: 'dropped_events' as const,
+      expected_count: 1,
+      accounted_count: 0,
+      missing_count: 1,
+      from_cursor: '1',
+      to_cursor: '1',
+      detected_at: earlierToday,
+      detail: 'Technical stream detail 1',
+    }
+    const gap2 = {
+      ...gap1,
+      gap_id: 'gap-2',
+      missing_count: 4,
+      detected_at: yesterday,
+      detail: 'Technical stream detail 2',
+    }
+    const gapUnknown = {
+      ...gap1,
+      gap_id: 'gap-3',
+      reason: 'unobserved_window' as const,
+      expected_count: null,
+      accounted_count: null,
+      missing_count: null,
+      detected_at: yesterday,
+      detail: 'not observed before yesterday',
+    }
+
+    const zero = { ...gap1, missing_count: 0 }
+    const balanced = { ...gap2, missing_count: null, accounted_count: 1 }
+    expect(formatCoverageGapEntrySummary(zero, refNow)).toBe('Some events may be missing since 11:20:00')
+    expect(formatCoverageGapsSummary([balanced, gapUnknown], refNow)).toBe('Some events may be missing since Oct 14 09:30:00')
+    expect(formatCoverageGapsSummary([gap1, balanced], refNow)).toBe('At least 1 event missing since Oct 14 09:30:00')
+    expect(formatCoverageGapEntrySummary(gap1, refNow)).toBe('1 event missing since 11:20:00')
+    expect(formatCoverageGapsSummary([gap1, gap2], refNow)).toBe('5 events missing since Oct 14 09:30:00')
+    expect(formatCoverageGapsSummary([gapUnknown], refNow)).toBe('Some events may be missing since Oct 14 09:30:00')
+    expect(formatCoverageGapsSummary([gap1, gapUnknown], refNow)).toBe('At least 1 event missing since Oct 14 09:30:00')
   })
 })
