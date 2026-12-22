@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createServer, type Server } from 'node:http'
+import { createServer, IncomingMessage, ServerResponse, type Server } from 'node:http'
+import { Socket } from 'node:net'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,7 +9,10 @@ import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { ReconciliationMcp, privatePeer } from '../mcp'
+import { ReconciliationMcp, attachmentClientAddress, privatePeer } from '../mcp'
+import { log } from '../../logger'
+import { JiraAttachmentNotFoundError, JiraAttachmentTooLargeError } from '../jiraWork'
+import { jiraWorkIdSchema } from '../jiraWorkRules'
 import { fixtureScene, fixtureSources, fixtureQueue } from '../../../../test-fixtures/reconciliation/scenes'
 import { buildQueue } from '../queue'
 import { buildWorkerLinkReport } from '../workerLinkReport'
@@ -359,3 +363,148 @@ describe('authenticated real MCP transport', () => {
     for (const ip of ['192.168.1.2', '8.8.8.8', '100.63.1.2', '100.128.2.1', '']) expect(privatePeer(ip)).toBe(false)
   })
 }, 30_000)
+
+describe('attachment read audit log', () => {
+  it('logs one sanitized line per signed-in attachment request and never alters responses on log failure', async () => {
+    root = await mkdtemp(join(tmpdir(), 'tinstar-att-audit-'))
+    const cardId = 'jira:example.atlassian.net:10001:425'
+    const secretContent = 'SECRET_ATTACHMENT_BODY_DO_NOT_LOG'
+    const secretFilename = 'secret-report-name.txt'
+    const sourceErrorText = 'UPSTREAM_JIRA_SECRET_ERROR_TEXT'
+    const jiraWork = {
+      cardIdSchema: jiraWorkIdSchema,
+      listAttachments: async () => [{ id: '701', filename: secretFilename, mime_type: 'text/plain', size: secretContent.length }],
+      readAttachmentContent: async (_cardId: string, attachmentId: string) => {
+        if (attachmentId === '701') {
+          return {
+            attachment: { id: '701', filename: secretFilename, mime_type: 'text/plain', size: secretContent.length },
+            content: Buffer.from(secretContent, 'utf8'),
+          }
+        }
+        if (attachmentId === '702') throw new JiraAttachmentTooLargeError('too big')
+        if (attachmentId === '703') throw Object.assign(new Error(sourceErrorText), { status: 403 })
+        if (attachmentId === '704') throw Object.assign(new Error(sourceErrorText), { status: 500 })
+        throw new JiraAttachmentNotFoundError('missing')
+      },
+    }
+    const mcp = new ReconciliationMcp({
+      jiraWork: jiraWork as never,
+      authorizePulls: async req => req?.headers['tailscale-user-login'] === 'demo-owner',
+      scene: async () => fixtureScene(),
+      queue: async () => fixtureQueue(),
+      card: async () => ({}),
+      workerLinkReport: async () => buildWorkerLinkReport(fixtureSources()),
+    }, root)
+
+    server = createServer((req, res) => {
+      void mcp.handle(req, res).then(handled => {
+        if (!handled) { res.writeHead(404); res.end() }
+      })
+    })
+    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/reconciliation/attachments`
+    const token = (await readFile(join(root, 'mcp-token'), 'utf8')).trim()
+    const infoSpy = vi.spyOn(log, 'info').mockImplementation(() => {})
+
+    try {
+      // Unauthenticated request writes no audit log line
+      expect((await fetch(`${base}?card_id=${encodeURIComponent(cardId)}`)).status).toBe(401)
+      expect(infoSpy).not.toHaveBeenCalled()
+
+      // Server-token list read
+      const listRes = await fetch(`${base}?card_id=${encodeURIComponent(cardId)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      expect(listRes.status).toBe(200)
+      expect(infoSpy).toHaveBeenCalledTimes(1)
+      expect(infoSpy.mock.calls[0]).toEqual([
+        'reconciliation.attachments',
+        'attachment_read',
+        { card: cardId, attachment: 'list', address: '127.0.0.1', auth: 'server-token', result: 'served' },
+      ])
+
+      // Owner-session download with trusted loopback proxy X-Forwarded-For
+      const dlRes = await fetch(`${base}?card_id=${encodeURIComponent(cardId)}&attachment_id=701`, {
+        headers: { 'Tailscale-User-Login': 'demo-owner', 'X-Forwarded-For': '100.64.0.10' },
+      })
+      expect(dlRes.status).toBe(200)
+      expect(await dlRes.text()).toBe(secretContent)
+      expect(infoSpy).toHaveBeenCalledTimes(2)
+      expect(infoSpy.mock.calls[1]).toEqual([
+        'reconciliation.attachments',
+        'attachment_read',
+        { card: cardId, attachment: '701', address: '100.64.0.10', auth: 'owner-session', result: 'served' },
+      ])
+
+      // Outcome categories: not found, too large, refused (403, 405, 400), failed (502)
+      expect((await fetch(`${base}?card_id=${encodeURIComponent(cardId)}&attachment_id=999`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(404)
+      expect((await fetch(`${base}?card_id=${encodeURIComponent(cardId)}&attachment_id=702`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(413)
+      expect((await fetch(`${base}?card_id=${encodeURIComponent(cardId)}&attachment_id=703`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(403)
+      expect((await fetch(`${base}?card_id=${encodeURIComponent(cardId)}`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })).status).toBe(405)
+      expect((await fetch(`${base}?card_id=bad-card&attachment_id=abc`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(400)
+      expect((await fetch(`${base}?card_id=${encodeURIComponent(cardId)}&attachment_id=704`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(502)
+
+      expect(infoSpy.mock.calls.slice(2).map(call => call[2])).toEqual([
+        { card: cardId, attachment: '999', address: '127.0.0.1', auth: 'server-token', result: 'not found' },
+        { card: cardId, attachment: '702', address: '127.0.0.1', auth: 'server-token', result: 'too large' },
+        { card: cardId, attachment: '703', address: '127.0.0.1', auth: 'server-token', result: 'refused' },
+        { card: cardId, attachment: 'list', address: '127.0.0.1', auth: 'server-token', result: 'refused' },
+        { card: 'invalid', attachment: 'invalid', address: '127.0.0.1', auth: 'server-token', result: 'refused' },
+        { card: cardId, attachment: '704', address: '127.0.0.1', auth: 'server-token', result: 'failed' },
+      ])
+
+      const serialized = JSON.stringify(infoSpy.mock.calls)
+      for (const forbidden of [secretContent, secretFilename, token, 'Bearer', sourceErrorText]) {
+        expect(serialized).not.toContain(forbidden)
+      }
+
+      // Log write failure must never change the HTTP response
+      infoSpy.mockImplementationOnce(() => { throw new Error('disk full') })
+      const resilientRes = await fetch(`${base}?card_id=${encodeURIComponent(cardId)}&attachment_id=701`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      expect(resilientRes.status).toBe(200)
+      expect(await resilientRes.text()).toBe(secretContent)
+    } finally {
+      infoSpy.mockRestore()
+    }
+  })
+
+  it('ignores spoofed or multi-hop X-Forwarded-For and handles unknown socket addresses', async () => {
+    expect(attachmentClientAddress({ headers: { 'x-forwarded-for': '100.64.0.9' }, socket: { remoteAddress: '::ffff:127.0.0.1' } as Socket })).toBe('100.64.0.9')
+    expect(attachmentClientAddress({ headers: { 'x-forwarded-for': '100.64.0.9, 10.0.0.1' }, socket: { remoteAddress: '127.0.0.1' } as Socket })).toBe('127.0.0.1')
+    expect(attachmentClientAddress({ headers: { 'x-forwarded-for': 'not-an-ip' }, socket: { remoteAddress: '::1' } as Socket })).toBe('::1')
+    expect(attachmentClientAddress({ headers: { 'x-forwarded-for': '100.99.99.99' }, socket: { remoteAddress: '100.64.0.5' } as Socket })).toBe('100.64.0.5')
+    expect(attachmentClientAddress({ headers: {}, socket: {} as Socket })).toBe('unknown')
+
+    root = await mkdtemp(join(tmpdir(), 'tinstar-att-peer-'))
+    const mcp = new ReconciliationMcp({
+      scene: async () => fixtureScene(),
+      queue: async () => fixtureQueue(),
+      card: async () => ({}),
+      workerLinkReport: async () => buildWorkerLinkReport(fixtureSources()),
+    }, root)
+    const token = (await readFile(join(root, 'mcp-token'), 'utf8')).trim()
+    const socket = new Socket()
+    Object.defineProperty(socket, 'remoteAddress', { value: '100.64.0.5' })
+    const req = new IncomingMessage(socket)
+    req.method = 'GET'
+    req.url = '/api/reconciliation/attachments?card_id=jira:example.atlassian.net:10001:425'
+    req.headers = { authorization: `Bearer ${token}`, 'x-forwarded-for': '100.99.99.99' }
+    const res = new ServerResponse(req)
+    const infoSpy = vi.spyOn(log, 'info').mockImplementation(() => {})
+    try {
+      await mcp.handle(req, res)
+      expect(res.statusCode).toBe(503)
+      expect(infoSpy).toHaveBeenCalledWith('reconciliation.attachments', 'attachment_read', {
+        card: 'jira:example.atlassian.net:10001:425',
+        attachment: 'list',
+        address: '100.64.0.5',
+        auth: 'server-token',
+        result: 'failed',
+      })
+    } finally {
+      infoSpy.mockRestore()
+    }
+  })
+})

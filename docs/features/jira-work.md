@@ -145,6 +145,22 @@ session. The response lists attachment metadata. Add the numeric
 integer `max_bytes` can lower the server limit. Oversized downloads return
 HTTP 413 without a partial file.
 
+For each request that passes sign-in, Tin Star writes one
+`[INFO] [reconciliation.attachments] attachment_read` line to standard output
+and to `server.log` under the Tin Star config root. The line includes a UTC
+timestamp, the Jira `card` ID, the numeric `attachment` ID, the caller’s
+`address`, the `auth` method (`server-token` or `owner-session`), and the
+`result` (`served`, `not found`, `too large`, `refused`, or `failed`).
+Missing or empty IDs appear as `none` for the card and `list` for the
+attachment. Malformed IDs appear as `invalid`.
+
+Tin Star uses the socket address or `unknown` if unavailable. It accepts a
+single valid IP address from `X-Forwarded-For` only on loopback connections.
+A local process can supply that header just as the private network proxy can.
+
+The line excludes file content, filenames, tokens, authorization headers, and
+source error text. Log write failures never alter the HTTP response.
+
 ### Start work in Jira
 
 Use `start_work` on a card of a configured work issue type. Supply the
