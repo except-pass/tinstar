@@ -93,7 +93,7 @@ Authenticated via `Authorization: Bearer <mcp-token>` or an authorized owner ses
 
 - `GET /api/reconciliation/eventer/snapshot`: returns `EventerSnapshot` in `{ ok: true, data }`.
 - `GET /api/reconciliation/eventer/stream?after=<cursor>`: SSE stream (`Last-Event-ID` wins over `after`) emitting `event: delta` (`EventerDelta`, `replay_side_effects: false`) or `event: resume` (`EventerHistoryResume`) before closing, plus `: keepalive` comments every 15 seconds.
-- `GET /api/reconciliation/eventer/history?after=<cursor>&limit=<1..500>` (or `before=<cursor>`): returns `EventerHistoryResume` with entries oldest first.
+- `GET /api/reconciliation/eventer/history?after=<cursor>&limit=<1..500>`: returns `EventerHistoryResume` with entries oldest first. Omit `after` to start at the oldest retained entry.
 
 Reading or replaying the feed never sends, retries, or acknowledges deliveries.
 
@@ -102,7 +102,7 @@ Reading or replaying the feed never sends, retries, or acknowledges deliveries.
 - **Single shared JetStream consumer per stream**: uses one pull consumer per upstream stream (`eventer-facts`, `eventer-states`, `eventer-workflows`), never per-subscription consumers.
 - **Atomic SQLite reservation**: one-time match reservations and delivery rows commit in a single `BEGIN IMMEDIATE` transaction (`PRAGMA synchronous = FULL`), so deadlines cannot cancel an already-reserved delivery.
 - **Independent delivery state**: failures are retried per delivery with the same `action_id` and `idempotency_key`; non-retryable HTTP `4xx` responses (e.g. `400`) park cleanly for inspection and authorized `redeliver`; receiver `acceptance` and `execution.status` stay separate.
-- **No double wakes**: `WorkWaits` and `TswTendHandler` skip any `(card_id, wait_generation)` claimed by an active Eventer subscription (or a `matched` subscription whose delivery is still unfinished).
+- **No double wakes**: `WorkWaits` and `TswTendHandler` skip any `(card_id, wait_generation)` claimed by an active Eventer subscription (or a `matched` subscription for that exact generation, including after acceptance).
 
 ## NATS Subjects Required by the Eventer Broker Login
 

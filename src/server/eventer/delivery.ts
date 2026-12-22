@@ -198,7 +198,7 @@ export class EventerDeliveryDispatcher {
           error: 'waiting for the receiver (inbox broker unavailable)',
           via: 'tinstar-inbox',
         },
-        waitingForReceiver: false,
+        waitingForReceiver: true,
       }
     }
     const topic = `inbox.mate.${mateName}`
@@ -328,7 +328,6 @@ export class EventerDeliveryDispatcher {
           } else {
             // bot target: use configured webhookUrl, local home, or inbox.mate.<mate>
             const webhookUrl = resolvedBinding?.webhookUrl
-              ?? (recipient.route.startsWith('https://') || recipient.route.startsWith('http://') ? recipient.route : undefined)
             const tokenFile = resolvedBinding?.webhookTokenFile ?? record.webhook_token_file
             if (webhookUrl) {
               const token = readWebhookToken(tokenFile)
@@ -378,7 +377,7 @@ export class EventerDeliveryDispatcher {
       }
 
       const nowMs = this.now()
-      const attemptCount = record.delivery.attempts.length + 1
+      const attemptCount = record.cycle_attempts + 1
       if (result.outcome === 'accepted') {
         return this.store.recordDeliveryAttempt(deliveryId, {
           ...result,
@@ -399,6 +398,7 @@ export class EventerDeliveryDispatcher {
       const backoffMs = Math.min(this.maxBackoffMs, this.initialBackoffMs * (2 ** Math.max(0, attemptCount - 1)))
       return this.store.recordDeliveryAttempt(deliveryId, {
         ...result,
+        waitingForReceiver,
         nextStatus: 'retrying',
         parked_reason: null,
         next_attempt_at_ms: nowMs + backoffMs,

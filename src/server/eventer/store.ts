@@ -30,7 +30,7 @@ import {
   type EventerSourceHealth,
   type EventerStateObservation,
 } from '../../shared/eventer'
-import { computeNextDueAtMs, evaluateWatch, isValidIanaTimezone } from './evaluator'
+import { absenceCoverageFailure, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone } from './evaluator'
 import {
   createInitialProgress,
   type StoredWatch,
@@ -67,6 +67,7 @@ export interface BrokerInboxReceipt {
 
 export interface StoredDeliveryRecord {
   delivery: EventerDelivery
+  cycle_attempts: number
   idempotency_key: string
   action_kind: EventerListenerAction['kind']
   message: string
@@ -278,6 +279,7 @@ export class EventerStore {
         parked_reason TEXT,
         next_attempt_at_ms INTEGER,
         attempts_json TEXT NOT NULL,
+        cycle_attempts INTEGER NOT NULL DEFAULT 0,
         acceptance_json TEXT NOT NULL,
         execution_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -285,8 +287,7 @@ export class EventerStore {
 
       CREATE TABLE IF NOT EXISTS eventer_targets (
         target_id TEXT PRIMARY KEY,
-        recipient_json TEXT NOT NULL,
-        route_meta_json TEXT
+        recipient_json TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS eventer_states (
@@ -340,9 +341,8 @@ export class EventerStore {
     if (!delCols.has('broker_receipt_json')) {
       this.db.exec('ALTER TABLE eventer_deliveries ADD COLUMN broker_receipt_json TEXT')
     }
-    const targetCols = new Set(this.db.prepare('PRAGMA table_info(eventer_targets)').all().map(c => String(c.name)))
-    if (!targetCols.has('route_meta_json')) {
-      this.db.exec('ALTER TABLE eventer_targets ADD COLUMN route_meta_json TEXT')
+    if (!delCols.has('cycle_attempts')) {
+      this.db.exec('ALTER TABLE eventer_deliveries ADD COLUMN cycle_attempts INTEGER NOT NULL DEFAULT 0')
     }
     const metaCols = new Set(this.db.prepare('PRAGMA table_info(eventer_feed_meta)').all().map(c => String(c.name)))
     if (!metaCols.has('pre_accounting_reported_seq')) {
@@ -500,6 +500,7 @@ export class EventerStore {
         SELECT l.listener_id FROM eventer_listeners l
         WHERE l.status IN ('matched', 'timed_out', 'expired', 'cancelled', 'failed_to_arm')
           AND l.updated_at < ?
+          AND NOT (l.status = 'matched' AND l.card_binding_json IS NOT NULL)
           AND NOT EXISTS (
             SELECT 1 FROM eventer_deliveries d
             WHERE d.listener_id = l.listener_id
@@ -614,6 +615,7 @@ export class EventerStore {
     }
     return {
       delivery,
+      cycle_attempts: Number(row.cycle_attempts),
       idempotency_key: String(row.idempotency_key),
       action_kind: String(row.action_kind) as EventerListenerAction['kind'],
       message: String(row.message),
@@ -745,6 +747,7 @@ export class EventerStore {
         VALUES (?, 'stream', ?, ?)
         ON CONFLICT(gap_id) DO UPDATE SET owner = 'stream', detected_at_ms = excluded.detected_at_ms, gap_json = excluded.gap_json
       `).run(gap.gap_id, Date.parse(gap.detected_at), JSON.stringify(gap))
+      this.latchAbsenceGaps(nowMs)
       const built = this.appendHistoryAndDelta({
         recorded_at: nowIso,
         kind: 'coverage_gap',
@@ -761,10 +764,6 @@ export class EventerStore {
     })
     this.emitDeltas([res.delta])
     return res
-  }
-
-  setExpectedJournalTotal(total: number | null): void {
-    this.db.prepare('UPDATE eventer_feed_meta SET expected_journal_total = ? WHERE id = 1').run(total)
   }
 
   recordPreAccountingNoticeOnce(
@@ -809,6 +808,26 @@ export class EventerStore {
     })
     if (emitDelta) this.emitDeltas([emitDelta])
     return { recorded }
+  }
+
+  private latchAbsenceGaps(nowMs: number): void {
+    const rows = this.db.prepare(`
+      SELECT * FROM eventer_listeners WHERE status = 'armed'
+        AND json_extract(condition_json, '$.type') = 'missing_expected_event'
+        AND NOT json_extract(progress_json, '$.missing_had_gap')
+    `).all() as Array<Record<string, unknown>>
+    if (!rows.length) return
+    const sources = this.readSourcesMap()
+    const gaps = this.readGaps()
+    for (const row of rows) {
+      const watch = this.rowToStoredWatch(row)
+      const reason = absenceCoverageFailure(watch, sources, gaps, nowMs)
+      if (!reason) continue
+      watch.progress.missing_had_gap = true
+      watch.progress.missing_gap_reason = reason
+      this.db.prepare('UPDATE eventer_listeners SET progress_json = ? WHERE listener_id = ?')
+        .run(JSON.stringify(watch.progress), watch.listener.listener_id)
+    }
   }
 
   syncJournalAccounting(
@@ -872,6 +891,7 @@ export class EventerStore {
       }
 
       if (changes.length) {
+        this.latchAbsenceGaps(nowMs)
         deltas.push(this.appendDelta(changes, nowIso, nowMs))
         this.pruneRetention(nowMs)
       }
@@ -1027,11 +1047,14 @@ export class EventerStore {
     return outcome
   }
 
+  getTarget(targetId: string): EventerRecipientTarget | undefined {
+    const targetRow = this.db.prepare('SELECT recipient_json FROM eventer_targets WHERE target_id = ?').get(targetId) as { recipient_json: string } | undefined
+    return targetRow ? JSON.parse(targetRow.recipient_json) as EventerRecipientTarget : undefined
+  }
+
   private resolveTargetForListener(listener: EventerListener): { recipient: EventerRecipientTarget; webhookTokenFile?: string } {
-    const targetRow = this.db.prepare('SELECT recipient_json FROM eventer_targets WHERE target_id = ?').get(listener.action.target_id) as { recipient_json: string } | undefined
-    if (targetRow) {
-      return { recipient: JSON.parse(targetRow.recipient_json) as EventerRecipientTarget }
-    }
+    const recipient = this.getTarget(listener.action.target_id)
+    if (recipient) return { recipient }
     return {
       recipient: {
         target_id: listener.action.target_id,
@@ -1109,7 +1132,7 @@ export class EventerStore {
         const updatedListener: EventerListener = {
           ...watch.listener,
           status: decision.nextStatus,
-          status_reason: decision.nextStatusReason ?? decision.outcome?.reason ?? watch.listener.status_reason,
+          status_reason: decision.nextStatusReason,
           partial_state: decision.nextPartialState,
         }
 
@@ -1269,7 +1292,7 @@ export class EventerStore {
         const updatedListener: EventerListener = {
           ...watch.listener,
           status: decision.nextStatus,
-          status_reason: decision.nextStatusReason ?? decision.outcome?.reason ?? watch.listener.status_reason,
+          status_reason: decision.nextStatusReason,
           partial_state: decision.nextPartialState,
         }
 
@@ -1471,7 +1494,7 @@ export class EventerStore {
         const updatedListener: EventerListener = {
           ...watch.listener,
           status: decision.nextStatus,
-          status_reason: decision.nextStatusReason ?? decision.outcome?.reason ?? watch.listener.status_reason,
+          status_reason: decision.nextStatusReason,
           partial_state: decision.nextPartialState,
         }
 
@@ -1574,6 +1597,10 @@ export class EventerStore {
       if (watch.listener.status === 'armed') return { listener: watch.listener, delivery: null }
       if (watch.listener.status !== 'paused') {
         throw new EventerStateTransitionError(`Cannot resume subscription ${listenerId} in status ${watch.listener.status}`)
+      }
+      if (watch.listener.condition.type === 'missing_expected_event') {
+        watch.progress.missing_had_gap = true
+        watch.progress.missing_gap_reason = 'Watch was paused during the observation window'
       }
       const armedWatch: StoredWatch = {
         ...watch,
@@ -1703,6 +1730,7 @@ export class EventerStore {
       receipt_id: string | null
       error: string | null
       via: string | null
+      waitingForReceiver?: boolean
       nextStatus: EventerDelivery['status']
       parked_reason: string | null
       next_attempt_at_ms: number | null
@@ -1746,9 +1774,10 @@ export class EventerStore {
       }
       this.db.prepare(`
         UPDATE eventer_deliveries
-        SET status = ?, parked_reason = ?, next_attempt_at_ms = ?, attempts_json = ?, acceptance_json = ?, updated_at = ?
+        SET cycle_attempts = cycle_attempts + ?, status = ?, parked_reason = ?, next_attempt_at_ms = ?, attempts_json = ?, acceptance_json = ?, updated_at = ?
         WHERE delivery_id = ?
       `).run(
+        attemptResult.waitingForReceiver ? 0 : 1,
         nextDelivery.status,
         nextDelivery.parked_reason,
         attemptResult.next_attempt_at_ms,
@@ -1779,9 +1808,8 @@ export class EventerStore {
       if (!delRow) throw new EventerNotFoundError(`Delivery ${deliveryId} not found`)
       const current = this.rowToDelivery(delRow)
       const listenerRow = this.db.prepare('SELECT * FROM eventer_listeners WHERE listener_id = ?').get(current.delivery.listener_id) as Record<string, unknown> | undefined
-      if (listenerRow) {
-        this.assertCanManageListener(this.rowToStoredWatch(listenerRow).listener, caller)
-      }
+      if (!listenerRow) throw new EventerAuthorizationError(`Cannot verify ownership of delivery ${deliveryId}`)
+      this.assertCanManageListener(this.rowToStoredWatch(listenerRow).listener, caller)
       if (current.delivery.status === 'accepted') {
         throw new EventerStateTransitionError(`Delivery ${deliveryId} was already accepted (receipt: ${current.delivery.acceptance.receipt_id ?? 'recorded'})`)
       }
@@ -1795,7 +1823,7 @@ export class EventerStore {
       }
       this.db.prepare(`
         UPDATE eventer_deliveries
-        SET status = 'pending', parked_reason = NULL, next_attempt_at_ms = ?, updated_at = ?
+        SET cycle_attempts = 0, status = 'pending', parked_reason = NULL, next_attempt_at_ms = ?, updated_at = ?
         WHERE delivery_id = ?
       `).run(nowMs, nowIso, deliveryId)
       emitDelta = this.appendDelta([{ kind: 'delivery_updated', delivery: nextDelivery }], nowIso, nowMs)
@@ -1841,6 +1869,7 @@ export class EventerStore {
         ON CONFLICT(source_id) DO UPDATE SET health_json = excluded.health_json, updated_at = excluded.updated_at
       `).run(source.source_id, JSON.stringify(source), nowIso)
       if (changed) {
+        this.latchAbsenceGaps(nowMs)
         emitDelta = this.appendDelta([{ kind: 'source_health_changed', source }], nowIso, nowMs)
         this.pruneRetention(nowMs)
       }
@@ -1848,38 +1877,30 @@ export class EventerStore {
     if (emitDelta) this.emitDeltas([emitDelta])
   }
 
-  clearSourceHealth(sourceId: string): void {
-    this.db.prepare('DELETE FROM eventer_sources WHERE source_id = ?').run(sourceId)
+  clearSourceHealth(sourceId: string, nowMs = this.now()): void {
+    const nowIso = new Date(nowMs).toISOString()
+    const delta = this.inTx(() => {
+      const prev = this.readSourcesMap().get(sourceId)
+      if (!prev) return
+      this.db.prepare('DELETE FROM eventer_sources WHERE source_id = ?').run(sourceId)
+      const source: EventerSourceHealth = {
+        ...prev, health: 'ok', reason: null, last_observed_at: nowIso, last_success_at: nowIso,
+      }
+      const recovery = this.appendDelta([{ kind: 'source_health_changed', source }], nowIso, nowMs)
+      this.pruneRetention(nowMs)
+      return recovery
+    })
+    if (delta) this.emitDeltas([delta])
   }
 
-  /**
-   * Cutover guard query: returns true when an armed, paused, or
-   * matched-with-unfinished-delivery Eventer subscription owns `(cardId, generation)`
-   * so legacy WorkWaits / TswTend never emit a second wake.
-   */
-  isCardWaitClaimed(cardId: string, generation?: string): boolean {
-    const rows = this.db.prepare(`
-      SELECT l.card_binding_json FROM eventer_listeners l
-      WHERE l.card_binding_json IS NOT NULL
-        AND (
-          l.status IN ('armed', 'paused')
-          OR (
-            l.status = 'matched'
-            AND EXISTS (
-              SELECT 1 FROM eventer_deliveries d
-              WHERE d.listener_id = l.listener_id
-                AND d.status IN ('pending', 'retrying', 'parked')
-            )
-          )
-        )
-    `).all() as Array<{ card_binding_json: string }>
-    for (const row of rows) {
-      const binding = JSON.parse(row.card_binding_json) as NonNullable<EventerListener['card_binding']>
-      if (binding.card_id === cardId && (generation === undefined || binding.wait_generation === generation)) {
-        return true
-      }
-    }
-    return false
+  isCardWaitClaimed(cardId: string, generation: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM eventer_listeners
+      WHERE status IN ('armed', 'paused', 'matched')
+        AND json_extract(card_binding_json, '$.card_id') = ?
+        AND json_extract(card_binding_json, '$.wait_generation') = ?
+      LIMIT 1
+    `).get(cardId, generation))
   }
 
   getRetention(): EventerRetention {
@@ -2042,7 +2063,7 @@ export class EventerStore {
   }
 
   getHistory(
-    options: { after?: string; before?: string; limit?: number } = {},
+    options: { after?: string; limit?: number } = {},
     nowMs = this.now(),
   ): EventerHistoryResume {
     const nowIso = new Date(nowMs).toISOString()
@@ -2054,46 +2075,7 @@ export class EventerStore {
     const retention = this.getRetention()
     const coverage = this.getCoverageSummary(nowMs)
 
-    if (options.before !== undefined) {
-      const beforeSeq = parseCursorSeq(options.before)
-      if (beforeSeq === null || beforeSeq > meta.last_seq + 1) {
-        return {
-          status: 'unknown',
-          schema: EVENTER_CONTRACT_SCHEMA,
-          server_time: nowIso,
-          reason: `Cursor ${options.before} is unknown`,
-        }
-      }
-      if (retention.oldest_sequence !== null && beforeSeq <= meta.evicted_through_seq) {
-        return {
-          status: 'expired_cursor',
-          schema: EVENTER_CONTRACT_SCHEMA,
-          server_time: nowIso,
-          requested_cursor: options.before,
-          retention,
-          rebuild_required: true,
-          reason: `Cursor ${options.before} precedes retention floor ${retention.oldest_cursor ?? cursorForSeq(meta.evicted_through_seq)}`,
-        }
-      }
-      const rows = (this.db.prepare('SELECT entry_json FROM eventer_history WHERE sequence < ? ORDER BY sequence DESC LIMIT ?')
-        .all(beforeSeq, limit + 1) as Array<{ entry_json: string }>)
-      const hasMore = rows.length > limit
-      const slice = rows.slice(0, limit).reverse().map(r => JSON.parse(r.entry_json) as EventerHistoryEntry)
-      const nextCursor = slice.length > 0 ? slice[slice.length - 1]!.cursor : (hasMore ? null : options.before)
-      return {
-        status: 'ok',
-        schema: EVENTER_CONTRACT_SCHEMA,
-        server_time: nowIso,
-        cursor: options.before,
-        next_cursor: nextCursor,
-        has_more: hasMore,
-        retention,
-        coverage,
-        entries: slice,
-      }
-    }
-
-    const afterCursor = options.after ?? cursorForSeq(0)
+    const afterCursor = options.after ?? cursorForSeq(meta.evicted_through_seq)
     const afterSeq = parseCursorSeq(afterCursor)
     if (afterSeq === null || afterSeq > meta.last_seq) {
       return {

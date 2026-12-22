@@ -21,6 +21,7 @@ import { ReconciliationMcp, installToken } from '../../reconciliation/mcp'
 import { buildWorkerLinkReport } from '../../reconciliation/workerLinkReport'
 import { runEventerCli } from '../cli'
 import { EventerService } from '../service'
+import { EventerStore } from '../store'
 
 const dirs: string[] = []
 const servers: Server[] = []
@@ -323,6 +324,82 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
     expect(JSON.stringify(afterRotate)).not.toContain(rotatedSecret)
 
     stack.eventer?.stop()
+  })
+
+  it('streams external and interleaved writes in order and requests resync after live eviction', async () => {
+    const stack = await setupStack({ maxDeltas: 3 })
+    const local = stack.eventer!.store
+    const other = new EventerStore({ dbPath: local.dbPath, maxDeltas: 3, maxAgeMs: null })
+    const abort = new AbortController()
+    try {
+      const cursor = local.getSnapshot().snapshot_watermark.cursor
+      const response = await fetch(`${stack.baseUrl}/api/reconciliation/eventer/stream?after=${cursor}`, {
+        headers: { Authorization: `Bearer ${stack.mcpToken}` }, signal: abort.signal,
+      })
+      const reader = response.body!.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      const read = async () => {
+        while (!buffer.includes('\n\n')) {
+          const chunk = await reader.read()
+          if (chunk.done) throw new Error('Stream closed early')
+          buffer += decoder.decode(chunk.value, { stream: true })
+        }
+        const end = buffer.indexOf('\n\n')
+        const frame = buffer.slice(0, end)
+        buffer = buffer.slice(end + 2)
+        return JSON.parse(frame.split('data: ')[1]!)
+      }
+      const write = (store: EventerStore, id: string) => store.upsertSourceHealth({
+        source_id: id, family: 'resource', provider: 'nats', health: 'unavailable', reason: 'Offline',
+        last_observed_at: null, last_success_at: null, fresh_until: null, journal_accounting: null,
+      })
+      write(other, 'eventer:broker')
+      const first = eventerDeltaSchema.parse(await read())
+      expect(first.previous_cursor).toBe(cursor)
+      write(other, 'ci:external')
+      local.clearSourceHealth('eventer:broker')
+      write(local, 'ci:local')
+      const second = eventerDeltaSchema.parse(await read())
+      const third = eventerDeltaSchema.parse(await read())
+      const fourth = eventerDeltaSchema.parse(await read())
+      expect([second.previous_cursor, third.previous_cursor, fourth.previous_cursor]).toEqual([first.cursor, second.cursor, third.cursor])
+      expect(third.changes[0]).toMatchObject({ kind: 'source_health_changed', source: { source_id: 'eventer:broker', health: 'ok' } })
+      expect(fourth.cursor).toBe(local.getSnapshot().snapshot_watermark.cursor)
+      for (let i = 0; i < 4; i++) write(other, `ci:overflow-${i}`)
+      write(local, 'ci:notify')
+      expect(eventerHistoryResumeSchema.parse(await read())).toMatchObject({ status: 'expired_cursor', requested_cursor: fourth.cursor })
+    } finally {
+      abort.abort()
+      other.close()
+      stack.eventer!.stop()
+    }
+  }, 10_000)
+
+  it('delivers a grant-only wake after restart without charging brokerless dispatch', async () => {
+    const stack = await setupStack()
+    const service = stack.eventer!
+    const caller = { id: 'gamma', kind: 'mate' as const, verification: 'proven' as const, mate: 'gamma', home: join(stack.root, 'gamma') }
+    const result = await service.subscriptionsTool({
+      action: 'create', operation_id: 'grant-only', label: 'Grant only',
+      condition: { type: 'date_time', at: '2026-10-15T14:00:00Z', timezone: 'UTC', mode: 'not_before' },
+      lifetime: { kind: 'once' }, watch_action: { kind: 'wake_me', message: 'Wake gamma' },
+    }, caller)
+    expect(result).toMatchObject({ ok: true, delivery: { status: 'retrying' } })
+    const id = service.store.getSnapshot().deliveries[0]!.delivery_id
+    service.stop()
+    const publish = vi.fn(async () => ({ sequence: 1, streamCreated: 's1', consumerCreated: 'c1' }))
+    const restarted = new EventerService(service.config, {
+      configRoot: stack.root,
+      dispatcherOptions: { getInboxBroker: () => ({ publish, receipt: async () => 'acknowledged' }) },
+    })
+    try {
+      expect(restarted.store.getDelivery(id)?.cycle_attempts).toBe(0)
+      expect((await restarted.dispatcher.deliverOne(id))?.status).toBe('accepted')
+      expect(publish).toHaveBeenCalledWith('gamma', expect.objectContaining({ event_id: id }), expect.any(String))
+    } finally {
+      restarted.stop()
+    }
   })
 
   it('serves snapshot, SSE delta stream with Last-Event-ID & resume, bounded history, and journal accounting without restricted leaks', async () => {

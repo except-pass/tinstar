@@ -36,15 +36,11 @@ export async function runEventerCli(
   const stdout = options.stdout ?? (line => { process.stdout.write(line + '\n') })
   const stderr = options.stderr ?? (line => { process.stderr.write(line + '\n') })
 
-  const [tool, subcommand] = argv
+  const [tool] = argv
   if (tool !== 'events' && tool !== 'subscriptions') {
     stderr('Usage: tinstar <events|subscriptions> <subcommand> [options]')
     return 2
   }
-  if (!subcommand) {
-    // Let parseArgs handle --help cleanly if invoked as `tinstar events --help`
-  }
-
   const parsed = parseArgs({
     args: [...argv.slice(1)],
     allowPositionals: true,
@@ -55,7 +51,6 @@ export async function runEventerCli(
       'event-type': { type: 'string' },
       kind: { type: 'string' },
       after: { type: 'string' },
-      before: { type: 'string' },
       limit: { type: 'string' },
       'event-id': { type: 'string' },
       'operation-id': { type: 'string' },
@@ -70,15 +65,14 @@ export async function runEventerCli(
       reason: { type: 'string' },
       status: { type: 'string' },
       'caller-id': { type: 'string' },
-      json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   })
 
   if (parsed.values.help || !parsed.positionals[0]) {
     stdout(tool === 'events'
-      ? 'Usage: tinstar events <discover|sources|history|inspect> [event-id] [--family F] [--event-type T] [--after C] [--before C] [--limit N] [--input JSON] [--config-root DIR] [--json]'
-      : 'Usage: tinstar subscriptions <create|list|inspect|pause|resume|cancel|redeliver> [id] [--operation-id ID] [--label L] [--condition JSON] [--lifetime JSON] [--watch-action JSON] [--input JSON] [--config-root DIR] [--json]')
+      ? 'Usage: tinstar events <discover|sources|history|inspect> [event-id] [--family F] [--event-type T] [--after C] [--limit N] [--input JSON] [--config-root DIR]\nOutput is always JSON.'
+      : 'Usage: tinstar subscriptions <create|list|inspect|pause|resume|cancel|redeliver> [id] [--operation-id ID] [--label L] [--condition JSON] [--lifetime JSON] [--watch-action JSON] [--input JSON] [--config-root DIR]\nOutput is always JSON.')
     return 0
   }
 
@@ -113,7 +107,6 @@ export async function runEventerCli(
       if (parsed.values['event-type']) payload.event_type = parsed.values['event-type']
       if (parsed.values.kind) payload.kind = parsed.values.kind
       if (parsed.values.after) payload.after = parsed.values.after
-      if (parsed.values.before) payload.before = parsed.values.before
       if (parsed.values.limit) payload.limit = Number(parsed.values.limit)
       if (parsed.values['event-id'] ?? (action === 'inspect' ? idArg : undefined)) {
         payload.event_id = parsed.values['event-id'] ?? idArg

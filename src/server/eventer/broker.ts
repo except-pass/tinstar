@@ -181,7 +181,7 @@ export function syncFromLocalJournal(
     const expectedTotal = Number(relayRow ? journal.totalEventCount(relayRow.sequence, fromSeq) : journal.totalEventCount())
 
     const mapped: EventerSourceHealth[] = sources
-      .filter(s => s.health !== 'deconfigured')
+      .filter(s => s.health !== 'deconfigured' || accBySource.has(s.source_id))
       .map(s => {
         const acc = accBySource.get(s.source_id)
         const health: EventerSourceHealth['health'] =

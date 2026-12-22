@@ -79,7 +79,7 @@ export class ReconciliationSources {
   readOwnerInventory?: (repositories: ReadonlySet<string>, force: boolean, scene: FloorScene) => Promise<ReconciliationPullsRead>
   onWorkRefresh?: (cards: WorkCard[]) => Promise<void>
   checkInIndicators?: () => Promise<Map<string, NonNullable<SceneCard['checkInRequest']>>>
-  isCardWaitClaimedByEventer?: (cardId: string, generation?: string) => boolean
+  isCardWaitClaimedByEventer?: (cardId: string, generation: string) => boolean
   private associations: AssociationStore
   private fleet
   private workReader

@@ -1,9 +1,9 @@
+import { createHash } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import {
   EVENTER_CONTRACT_SCHEMA,
   eventerFamilies,
-  type EventerDelta,
   type EventerListenerAction,
   type EventerSourceHealth,
 } from '../../shared/eventer'
@@ -89,6 +89,10 @@ const builtinFamilyCatalog = [
     fields: ['environment', 'subject.type', 'subject.id', 'source_id'],
   },
 ] as const
+
+function grantTargetId(mate: string, home: string): string {
+  return 'target:grant:' + createHash('sha256').update(JSON.stringify([mate, home])).digest('hex')
+}
 
 function toRecipientTarget(target: EventerConfig['targets'][number]): ResolvedTargetBinding {
   if (target.kind === 'mate') {
@@ -181,9 +185,16 @@ export class EventerService {
       timeoutMs: config.delivery.timeoutMs,
       now: this.now,
       getInboxBroker: () => this.inboxBroker,
-      targetResolver: id => this.targetsById.get(id),
+      targetResolver: id => this.resolveTarget(id),
       ...options.dispatcherOptions,
     })
+  }
+
+  private resolveTarget(id: string): ResolvedTargetBinding | undefined {
+    const configured = this.targetsById.get(id)
+    if (configured || !id.startsWith('target:grant:')) return configured
+    const recipient = this.store.getTarget(id)
+    return recipient?.kind === 'mate' && id === grantTargetId(recipient.mate, recipient.home) ? { recipient } : undefined
   }
 
   start(brokerSeed?: string): void {
@@ -192,7 +203,7 @@ export class EventerService {
       seed: brokerSeed,
       now: this.now,
       tickIntervalMs: this.tickIntervalMs,
-      targetResolver: id => this.targetsById.get(id),
+      targetResolver: id => this.resolveTarget(id),
       onInboxBroker: handle => { this.inboxBroker = handle },
     })
   }
@@ -203,7 +214,7 @@ export class EventerService {
     this.store.close()
   }
 
-  isCardWaitClaimed(cardId: string, generation?: string): boolean {
+  isCardWaitClaimed(cardId: string, generation: string): boolean {
     return this.store.isCardWaitClaimed(cardId, generation)
   }
 
@@ -233,11 +244,9 @@ export class EventerService {
       )
     }
     if (!derived && caller.home) {
-      derived = [...this.targetsById.values()].find(
-        b => b.recipient.kind === 'mate' && b.recipient.home === caller.home,
-      ) ?? {
+      derived = {
         recipient: {
-          target_id: `target:mate:${caller.mate ?? caller.id}`,
+          target_id: grantTargetId(caller.mate ?? caller.id, caller.home),
           kind: 'mate',
           mate: caller.mate ?? caller.id,
           home: caller.home,
@@ -245,7 +254,7 @@ export class EventerService {
         },
       }
     }
-    if (!derived) {
+    if (!derived && !caller.mate) {
       derived = [...this.targetsById.values()].find(
         b => b.recipient.kind === 'mate' && b.recipient.mate === caller.id,
       )
@@ -362,16 +371,8 @@ export class EventerService {
     }
 
     if (input.action === 'history') {
-      if (input.after !== undefined && input.before !== undefined) {
-        return {
-          ok: false as const,
-          code: 'invalid_input',
-          message: 'Specify either after or before, not both.',
-        }
-      }
       const resume = this.store.getHistory({
         after: input.after,
-        before: input.before,
         limit: input.limit ?? 50,
       }, nowMs)
       if (resume.status !== 'ok') return { ok: true as const, ...resume }
@@ -465,7 +466,7 @@ export class EventerService {
         return { ok: false as const, code: 'not_found', message: `Subscription "${input.listener_id}" not found.` }
       }
       const deliveries = this.store.listDeliveriesForListener(listener.listener_id)
-      const target = this.targetsById.get(listener.action.target_id)?.recipient ?? deliveries[0]?.recipient ?? null
+      const target = this.resolveTarget(listener.action.target_id)?.recipient ?? deliveries[0]?.recipient ?? null
       return { ok: true as const, listener, target, deliveries }
     }
 
@@ -671,7 +672,7 @@ export class EventerService {
         return { ok: true as const, outcome: 'paused' as const, listener }
       }
       if (input.action === 'resume') {
-        const res = this.store.resumeListener(input.listener_id, callerRecord, nowMs, id => this.targetsById.get(id))
+        const res = this.store.resumeListener(input.listener_id, callerRecord, nowMs, id => this.resolveTarget(id))
         let delivery = res.delivery
         if (delivery && (delivery.status === 'pending' || delivery.status === 'retrying')) {
           await this.dispatcher.deliverOne(delivery.delivery_id)
@@ -748,10 +749,6 @@ export class EventerService {
 
     if (pathname === '/api/reconciliation/eventer/history') {
       const afterParam = url.searchParams.get('after') ?? undefined
-      const beforeParam = url.searchParams.get('before') ?? undefined
-      if (afterParam !== undefined && beforeParam !== undefined) {
-        return fail(res, 'BAD_REQUEST', 'Specify either after or before, not both', { headers })
-      }
       const limitRaw = url.searchParams.get('limit')
       let limit = 100
       if (limitRaw !== null) {
@@ -761,7 +758,7 @@ export class EventerService {
         }
         limit = parsedLimit
       }
-      return ok(res, this.store.getHistory({ after: afterParam, before: beforeParam, limit }, nowMs), { headers })
+      return ok(res, this.store.getHistory({ after: afterParam, limit }, nowMs), { headers })
     }
 
     // SSE stream: Last-Event-ID header wins over after query parameter.
@@ -782,30 +779,28 @@ export class EventerService {
     })
     res.flushHeaders()
 
-    const writeDelta = (delta: EventerDelta) => {
-      if (!res.destroyed && !res.writableEnded) {
+    let cursor = afterCursor
+    const sendStored = () => {
+      if (res.destroyed || res.writableEnded) return
+      let batch
+      try {
+        batch = this.store.getDeltasAfter(cursor)
+      } catch {
+        res.destroy()
+        return
+      }
+      if (!batch.ok) {
+        res.end(`event: resume\ndata: ${JSON.stringify(batch.resume)}\n\n`)
+        return
+      }
+      for (const delta of batch.deltas) {
         res.write(`event: delta\nid: ${delta.cursor}\ndata: ${JSON.stringify(delta)}\n\n`)
+        cursor = delta.cursor
       }
     }
-
-    const catchup = this.store.getDeltasAfter(afterCursor, nowMs)
-    if (!catchup.ok) {
-      res.write(`event: resume\ndata: ${JSON.stringify(catchup.resume)}\n\n`)
-      res.end()
-      return true
-    }
-
-    let lastSentSeq = 0
-    for (const delta of catchup.deltas) {
-      writeDelta(delta)
-      lastSentSeq = delta.sequence
-    }
-
-    const unsubscribe = this.store.subscribeDeltas(delta => {
-      if (delta.sequence <= lastSentSeq) return
-      lastSentSeq = delta.sequence
-      writeDelta(delta)
-    })
+    const unsubscribe = this.store.subscribeDeltas(sendStored)
+    const poll = setInterval(sendStored, 2_000)
+    poll.unref()
 
     const keepalive = setInterval(() => {
       if (!res.destroyed && !res.writableEnded) {
@@ -815,12 +810,13 @@ export class EventerService {
     keepalive.unref()
 
     const cleanup = () => {
+      clearInterval(poll)
       clearInterval(keepalive)
       unsubscribe()
     }
     res.once('close', cleanup)
     res.once('error', cleanup)
-    req.once('close', cleanup)
+    sendStored()
     return true
   }
 }

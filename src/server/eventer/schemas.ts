@@ -15,7 +15,6 @@ export const eventsToolSchema = z.object({
   event_type: shortLabel.optional(),
   kind: z.enum(['fact', 'state', 'coverage_gap']).optional(),
   after: shortLabel.optional(),
-  before: shortLabel.optional(),
   limit: z.number().int().min(1).max(500).optional(),
   event_id: identifier.optional(),
 }).strict()

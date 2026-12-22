@@ -143,11 +143,13 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     }, now)
     expect(first.deliveries).toHaveLength(0)
     expect(store.getListener(reg.listener.listener_id)?.partial_state?.satisfied_parts).toEqual(['pr'])
+    expect(store.getListener(reg.listener.listener_id)?.status_reason).toBeNull()
 
     // Close and reopen store (simulating restart)
     store.close()
     store = new EventerStore({ dbPath, now: () => now })
     expect(store.getListener(reg.listener.listener_id)?.partial_state?.satisfied_parts).toEqual(['pr'])
+    expect(store.getListener(reg.listener.listener_id)?.status_reason).toBeNull()
 
     // Second part arrives at exact deadline -> match wins and creates delivery atomically
     now = T0 + 120_000
@@ -186,6 +188,38 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     }
     const hist = store.getHistory({ after: 'ev:seq:0', limit: 10 }, now)
     expect(eventerHistoryResumeSchema.parse(hist).status).toBe('ok')
+    store.close()
+  })
+
+  it.each(['pause', 'stale', 'unavailable', 'accounting', 'late gap', 'healthy'])('checks absence coverage through %s', mode => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const source = {
+      source_id: 'ci:runner', provider: 'ci', family: 'ci' as const, health: 'ok' as const,
+      reason: null, last_observed_at: iso(T0), last_success_at: iso(T0), fresh_until: iso(T0 + 20_000),
+      journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
+    }
+    store.syncJournalAccounting([source], 1, T0)
+    const { listener } = store.registerWatch({
+      operation_id: 'absence', label: 'Missing heartbeat',
+      condition: { type: 'missing_expected_event', family: 'ci', event_type: 'heartbeat', filters: [], window_ms: 10_000, deadline_at: iso(T0 + 10_000), require_complete_coverage: true },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:alpha', message: 'Absent' },
+      caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('alpha'),
+    }, T0)
+    if (mode === 'pause') {
+      store.pauseListener(listener.listener_id, listener.caller, undefined, T0 + 1000)
+      store.resumeListener(listener.listener_id, listener.caller, T0 + 2000)
+    }
+    if (mode === 'stale') store.syncJournalAccounting([{ ...source, health: 'stale' }], 1, T0 + 1000)
+    if (mode === 'unavailable') store.upsertSourceHealth({ ...source, health: 'unavailable' }, T0 + 1000)
+    if (mode === 'accounting') store.syncJournalAccounting([source], 2, T0 + 1000)
+    store.syncJournalAccounting([source], 1, T0 + 3000)
+    if (mode === 'late gap') store.recordCoverageGap({
+      gap_id: 'gap:late', source_id: null, reason: 'dropped_events', expected_count: 1, accounted_count: 0,
+      missing_count: 1, from_cursor: null, to_cursor: null, detected_at: iso(T0 + 11_000), detail: 'Gap during catch-up',
+    }, T0 + 11_000)
+    expect(store.processTicks(T0 + 12_000).deliveries).toHaveLength(mode === 'healthy' ? 1 : 0)
     store.close()
   })
 
@@ -242,13 +276,14 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       rebuild_required: true,
     })
 
-    // Before pagination returns oldest-first entries
+    expect(store.getHistory({ after: 'ev:seq:0' }, now).status).toBe('expired_cursor')
     const ret = store.getRetention()
-    const paged = store.getHistory({ before: ret.newest_cursor!, limit: 2 }, now)
+    const paged = store.getHistory({ limit: 2 }, now)
     const parsedPage = eventerHistoryResumeSchema.parse(paged)
     expect(parsedPage.status).toBe('ok')
     if (parsedPage.status === 'ok') {
-      expect(parsedPage.entries.length).toBeLessThanOrEqual(2)
+      expect(parsedPage.entries[0]?.cursor).toBe(ret.oldest_cursor)
+      expect(parsedPage.entries).toHaveLength(2)
       if (parsedPage.entries.length === 2) {
         expect(parsedPage.entries[0]!.sequence).toBeLessThan(parsedPage.entries[1]!.sequence)
       }
@@ -496,6 +531,11 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       .filter(e => e.kind === 'coverage_gap' && e.gap?.reason === 'unobserved_window')
     expect(noticesAfter).toHaveLength(1)
 
+    const updatedJournal = new Journal(journalPath)
+    updatedJournal.db.exec("UPDATE sources SET health = 'deconfigured' WHERE source_id = 'ci:active'")
+    updatedJournal.close()
+    syncFromLocalJournal(b9Store, journalPath, 'test-relay', now + 2000)
+    expect(b9Store.getCoverageSummary().gaps.some(g => g.reason === 'dropped_events')).toBe(false)
     b9Store.close()
   })
 

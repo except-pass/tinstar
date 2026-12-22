@@ -48,7 +48,7 @@ export function startTswTend(
           expect: { streamName: settings.stream },
         })
       },
-      isCardWaitClaimedByEventer: (cardId, generation) => sources.isCardWaitClaimedByEventer?.(cardId, generation) ?? false,
+      isCardWaitClaimedByEventer: sources.isCardWaitClaimedByEventer,
       ...(inspector ? {
         onReadyForReview: async issue => {
           const packet = await inspector.readCard(issue.cardId)

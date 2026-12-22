@@ -237,6 +237,12 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     const dDown = store.listDeliveriesForListener(wDown.listener.listener_id)[0]!
     expect(eventerDeliverySchema.parse(dDown).status).toBe('retrying')
 
+    expect((await dispatcher.deliverOne(dDown.delivery_id))?.status).toBe('retrying')
+    expect((await dispatcher.deliverOne(dDown.delivery_id))?.status).toBe('parked')
+    store.requeueDeliveryForRedeliver(dDown.delivery_id, caller, now)
+    expect(await dispatcher.deliverOne(dDown.delivery_id)).toMatchObject({ status: 'retrying' })
+    expect(store.getDelivery(dDown.delivery_id)?.delivery.attempts).toHaveLength(4)
+
     const dMate = store.listDeliveriesForListener(wMate.listener.listener_id)[0]!
     expect(eventerDeliverySchema.parse(dMate).status).toBe('retrying')
     expect(dMate.attempts[0]?.outcome).toBe('lost_ack')
@@ -264,6 +270,10 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     expect(eventerDeliverySchema.parse(d400Fixed).status).toBe('accepted')
     expect(d400Fixed.attempts).toHaveLength(2)
     expect(hook2Keys[0]).toBe(hook2Keys[1])
+    const db = new DatabaseSync(dbPath)
+    db.prepare('DELETE FROM eventer_listeners WHERE listener_id = ?').run(wDown.listener.listener_id)
+    db.close()
+    expect(() => store.requeueDeliveryForRedeliver(dDown.delivery_id, caller, now)).toThrow(EventerAuthorizationError)
     store.close()
   }, 15_000)
 
@@ -305,16 +315,32 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
       caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
       target: { recipient: { target_id: 'target:mate:alpha', kind: 'mate', mate: 'alpha', home: '/tmp/alpha', display_name: 'alpha' } },
     }, now)
+    const cancelled = store.registerWatch({
+      operation_id: 'op-guard-cancel',
+      label: 'Cancelled claim',
+      condition: claimedWatch.listener.condition,
+      lifetime: { kind: 'once' },
+      action: claimedWatch.listener.action,
+      caller: claimedWatch.listener.caller,
+      target: { recipient: claimedWatch.target },
+    }, now)
     store.close()
     const rawDb = new DatabaseSync(dbPath) as SqliteDatabase
     rawDb.prepare('UPDATE eventer_listeners SET card_binding_json = ? WHERE listener_id = ?').run(
       JSON.stringify({ card_id: cardA.cardId, card_key: cardA.key, wait_generation: cardA.generation }),
       claimedWatch.listener.listener_id,
     )
+    rawDb.prepare('UPDATE eventer_listeners SET card_binding_json = ? WHERE listener_id = ?').run(
+      JSON.stringify({ card_id: cardB.cardId, card_key: cardB.key, wait_generation: cardB.generation }),
+      cancelled.listener.listener_id,
+    )
     rawDb.close()
     const reopenedStore = new EventerStore({ dbPath, now: () => now })
     const useStore = reopenedStore
 
+    expect(useStore.isCardWaitClaimed(cardB.cardId, cardB.generation)).toBe(true)
+    useStore.cancelListener(cancelled.listener.listener_id, cancelled.listener.caller)
+    expect(useStore.isCardWaitClaimed(cardB.cardId, cardB.generation)).toBe(false)
     const publishedLegacy: string[] = []
     const waits = createWorkWaits({
       leases,
@@ -415,7 +441,6 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     })
     expect(laterGenMatch).not.toEqual({ kind: 'unsatisfied', reason: 'Managed by Eventer' })
 
-    // D20: Once the matched watch's delivery finishes (accepted), the claim is released
     useStore.recordDeliveryAttempt(eventerIngest.deliveries[0]!.delivery_id, {
       outcome: 'accepted',
       nextStatus: 'accepted',
@@ -426,11 +451,15 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
       parked_reason: null,
       next_attempt_at_ms: null,
     }, now)
-    expect(useStore.isCardWaitClaimed(cardA.cardId, cardA.generation)).toBe(false)
-    expect(useStore.isCardWaitClaimed(cardA.cardId)).toBe(false)
+    expect(useStore.isCardWaitClaimed(cardA.cardId, cardA.generation)).toBe(true)
     expect(classifyDependentMatch(tendCandidate, triggerIssue, 'Done', 'https://demo.atlassian.invalid', '10000', {
       isClaimedByEventer: (cardId, gen) => useStore.isCardWaitClaimed(cardId, gen),
-    })).not.toEqual({ kind: 'unsatisfied', reason: 'Managed by Eventer' })
+    })).toEqual({ kind: 'unsatisfied', reason: 'Managed by Eventer' })
+    await waits.reconcile()
+    expect(publishedLegacy.filter(id => id.startsWith('alpha:'))).toHaveLength(0)
+    cardA.generation = 'gen-101-later'
+    await waits.reconcile()
+    expect(publishedLegacy.filter(id => id.startsWith('alpha:'))).toHaveLength(1)
     useStore.close()
   })
 
@@ -512,7 +541,15 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
       caller, target: removedTarget,
     }, now)
 
+    const routeOnly = { recipient: { ...botTarget.recipient, target_id: 'target:bot:route-only', route: botUrl } }
+    const routeWatch = store.registerWatch({
+      operation_id: 'op-route-only', label: 'Route only',
+      condition: wRemote.listener.condition, lifetime: { kind: 'once' },
+      action: { kind: 'notify', target_id: routeOnly.recipient.target_id, message: 'Route only' },
+      caller, target: routeOnly,
+    }, now)
     const liveTargets = new Map<string, ResolvedTargetBinding>([
+      [routeOnly.recipient.target_id, routeOnly],
       [remoteMate.recipient.target_id, remoteMate],
       [noReceiptHook.recipient.target_id, noReceiptHook],
       [botTarget.recipient.target_id, botTarget],
@@ -569,6 +606,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-alpha-1","save
     // A3: bot webhookUrl was honored, and removed target parked cleanly
     const dBot = store.listDeliveriesForListener(wBot.listener.listener_id)[0]!
     expect(dBot.status).toBe('accepted')
+    expect(store.listDeliveriesForListener(routeWatch.listener.listener_id)[0]?.status).toBe('parked')
     expect(botHits).toHaveLength(1)
     const dRemoved = store.listDeliveriesForListener(wRemoved.listener.listener_id)[0]!
     expect(dRemoved.status).toBe('parked')

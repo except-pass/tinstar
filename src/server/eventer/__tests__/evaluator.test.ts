@@ -331,6 +331,24 @@ describe('Eventer pure evaluator truth table', () => {
     expect(expiredTick.nextPartialState?.pending_parts).toEqual(['part-a', 'part-b'])
   })
 
+  it('completes recurring all_of when expired truth recovers during the event window', () => {
+    const original = makeState({ fresh_until: iso(T0 + 1000) })
+    const states = new Map([[original.topic, original]])
+    const watch = makeWatch({
+      type: 'all_of', parts: [
+        { kind: 'current_truth', part_id: 'ready', topic: original.topic, filters: [{ field: 'calibrated', op: 'eq', value: true }] },
+        { kind: 'event_in_window', part_id: 'done', window_ms: 10_000, family: 'ci', event_type: 'build.completed', filters: [] },
+      ],
+    }, { kind: 'until_cancelled' })
+    watch.progress = evaluateWatch(watch, { kind: 'registration_check', currentStates: states, sourceHealth: new Map() }, T0).progress
+    const partial = evaluateWatch(watch, { kind: 'fact', event: makeFact(), sequence: 11, currentStates: states }, T0 + 1000)
+    expect(partial.reservation).toBeNull()
+    const state = makeState({ event_id: 'restored', revision: 2, observed_at: iso(T0 + 2000) })
+    states.set(state.topic, state)
+    const restored = evaluateWatch({ ...watch, progress: partial.progress }, { kind: 'state', state, sequence: 12, currentStates: states }, T0 + 2000)
+    expect(restored.reservation?.cause).toBe('match')
+  })
+
   it('4. any_of (OR) matches on any event_in_window or current_truth part', () => {
     const cond: EventerCondition = {
       type: 'any_of',
@@ -543,6 +561,34 @@ describe('Eventer pure evaluator truth table', () => {
       currentStates: new Map(),
     }, T0 + 10_000)
     expect(d2.nextStatus).toBe('matched')
+  })
+
+  it('orders resets and late counts by event time across calendar boundaries', () => {
+    const start = Date.parse('2026-03-08T06:30:00Z')
+    const hour = 3_600_000
+    const count = (mode: 'distinct' | 'consecutive') => {
+      const watch = makeWatch({
+        type: 'count', mode, target_count: 2, timezone: 'America/New_York',
+        ...(mode === 'distinct' ? { distinct_by: 'device', calendar_period: 'day' as const } : { calendar_period: 'hour' as const }),
+        filters: [], reset_on: [{ field: 'reset', op: 'eq', value: true }],
+      }, { kind: 'once' }, { armed_at_ms: start })
+      let sequence = 10
+      return (offset: number, device: string, reset = false) => {
+        const event = makeFact({ event_id: device, occurred_at: iso(start + offset * hour), fields: { device, reset } })
+        const result = evaluateWatch(watch, { kind: 'fact', event, sequence: ++sequence, currentStates: new Map() }, start + 24 * hour)
+        watch.progress = result.progress
+        return result
+      }
+    }
+    const distinct = count('distinct')
+    distinct(3, 'a')
+    distinct(2, 'reset', true)
+    expect(distinct(1, 'early').reservation).toBeNull()
+    expect(distinct(4, 'b').reservation?.cause).toBe('match')
+    const consecutive = count('consecutive')
+    consecutive(0, 'first')
+    consecutive(2, 'later-reset', true)
+    expect(consecutive(1, 'second').reservation?.cause).toBe('match')
   })
 
   it('8. enforces until_date expiry and paused watches', () => {

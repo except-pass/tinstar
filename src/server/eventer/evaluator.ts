@@ -1,6 +1,7 @@
 import type {
   EventerCompositePart,
   EventerCondition,
+  EventerCoverageGap,
   EventerEvaluationStatus,
   EventerFact,
   EventerFamily,
@@ -58,46 +59,27 @@ export function isValidIanaTimezone(timezone: string): boolean {
 
 /**
  * Formats a UTC millisecond timestamp into a deterministic calendar bucket
- * string in the given IANA timezone ('YYYY-MM-DD' or 'YYYY-MM-DDTHH').
+ * string for a local day or UTC hour.
  */
 export function calendarPeriodKey(
   ms: number,
   timezone: string,
   period: 'hour' | 'day',
 ): string {
+  if (period === 'hour') return new Date(ms).toISOString().slice(0, 13)
   const formatter = new Intl.DateTimeFormat('en-CA', {
     timeZone: timezone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-    ...(period === 'hour' ? { hour: '2-digit', hourCycle: 'h23' } : {}),
   })
-  const parts = Object.fromEntries(
-    formatter.formatToParts(new Date(ms)).map(part => [part.type, part.value]),
-  )
-  const base = `${parts.year}-${parts.month}-${parts.day}`
-  return period === 'hour' ? `${base}T${parts.hour}` : base
+  const parts = Object.fromEntries(formatter.formatToParts(ms).map(part => [part.type, part.value]))
+  return `${parts.year}-${parts.month}-${parts.day}`
 }
 
-/**
- * Computes exact calendar step distance between two period keys produced by
- * `calendarPeriodKey` without DST drift.
- */
-function periodStepDelta(
-  earlierKey: string,
-  laterKey: string,
-  period: 'hour' | 'day',
-): number {
-  const parseKey = (key: string): number => {
-    if (period === 'day') {
-      const [y, m, d] = key.split('-').map(Number)
-      return Math.floor(Date.UTC(y!, m! - 1, d!) / 86_400_000)
-    }
-    const [datePart, hourPart] = key.split('T')
-    const [y, m, d] = datePart!.split('-').map(Number)
-    return Math.floor(Date.UTC(y!, m! - 1, d!, Number(hourPart!)) / 3_600_000)
-  }
-  return parseKey(laterKey) - parseKey(earlierKey)
+function periodStepDelta(earlierKey: string, laterKey: string, period: 'hour' | 'day'): number {
+  const suffix = period === 'hour' ? ':00:00Z' : 'T00:00:00Z'
+  return (Date.parse(laterKey + suffix) - Date.parse(earlierKey + suffix)) / (period === 'hour' ? 3_600_000 : 86_400_000)
 }
 
 export function factEventTimeMs(event: EventerFact): number {
@@ -422,7 +404,7 @@ function isSourceHealthyFor(
     return null
   }
   if (source) return checkOne(source) ?? { ok: true, status: 'complete', reason: null }
-  const relevant = [...sourceHealth.values()].filter(s => family === undefined || s.family === family)
+  const relevant = [...sourceHealth.values()].filter(s => family === undefined || s.family === family || s.source_id === 'eventer:broker')
   if (!relevant.length) {
     return { ok: false, status: 'source_missing', reason: family ? `No configured source for family ${family}` : 'No configured sources' }
   }
@@ -433,16 +415,34 @@ function isSourceHealthyFor(
   return { ok: true, status: 'complete', reason: null }
 }
 
+export function absenceCoverageFailure(
+  watch: StoredWatch,
+  sources: ReadonlyMap<string, EventerSourceHealth>,
+  gaps: readonly EventerCoverageGap[],
+  nowMs: number,
+): string | null {
+  const { condition } = watch.listener
+  if (condition.type !== 'missing_expected_event') return null
+  const start = Math.min(watch.armed_at_ms, Date.parse(condition.deadline_at) - condition.window_ms)
+  const gap = gaps.find(g => {
+    const detected = Date.parse(g.detected_at)
+    if (detected < start || detected > nowMs) return false
+    return g.reason === 'history_evicted' || condition.family === undefined || g.source_id === null ||
+      sources.get(g.source_id)?.family === condition.family || g.source_id.startsWith(`${condition.family}:`)
+  })
+  return gap?.detail ?? isSourceHealthyFor(sources, undefined, condition.family, nowMs).reason
+}
+
 function recomputeCountStreak(
   records: readonly CountEventRecord[],
   condition: Extract<EventerCondition, { type: 'count' }>,
   nowMs: number,
-): { streak: number; lastAtMs: number | null; lastPeriodKey: string | null } {
-  const ordered = [...records].sort((a, b) => a.at_ms - b.at_ms || a.event_id.localeCompare(b.event_id))
+): { streak: number; peak: number; lastPeriodKey: string | null } {
+  let peak = 0
   let streak = 0
   let lastAtMs: number | null = null
   let lastPeriodKey: string | null = null
-  for (const rec of ordered) {
+  for (const rec of records) {
     if (rec.is_reset) {
       streak = 0
       lastAtMs = null
@@ -462,6 +462,7 @@ function recomputeCountStreak(
       }
     }
     streak += 1
+    peak = Math.max(peak, streak)
     lastAtMs = rec.at_ms
     lastPeriodKey = rec.period_key
   }
@@ -476,26 +477,33 @@ function recomputeCountStreak(
       }
     }
   }
-  return { streak, lastAtMs, lastPeriodKey }
+  return { streak, peak, lastPeriodKey }
 }
 
 function recomputeDistinctKeys(
   records: readonly CountEventRecord[],
   condition: Extract<EventerCondition, { type: 'count' }>,
   anchorMs: number,
+  includeLate = false,
 ): Array<{ key: string; at_ms: number; period_key: string | null }> {
   const currentPeriod = condition.calendar_period
     ? calendarPeriodKey(anchorMs, condition.timezone ?? 'UTC', condition.calendar_period)
     : null
   const byKey = new Map<string, { key: string; at_ms: number; period_key: string | null }>()
+  let first = 0
   for (const rec of records) {
     if (rec.is_reset || rec.distinct_key === null) continue
-    if (condition.window_ms !== undefined && anchorMs - rec.at_ms > condition.window_ms) continue
     if (currentPeriod !== null && rec.period_key !== currentPeriod) continue
-    const prev = byKey.get(rec.distinct_key)
-    if (!prev || rec.at_ms > prev.at_ms) {
-      byKey.set(rec.distinct_key, { key: rec.distinct_key, at_ms: rec.at_ms, period_key: rec.period_key })
+    if (condition.window_ms !== undefined) {
+      if (anchorMs - rec.at_ms > condition.window_ms) continue
+      if (rec.at_ms > anchorMs && (!includeLate || rec.at_ms - anchorMs > condition.window_ms)) break
+      while (records[first]!.at_ms < rec.at_ms - condition.window_ms) {
+        const old = records[first++]!
+        if (old.distinct_key !== null && byKey.get(old.distinct_key)?.at_ms === old.at_ms) byKey.delete(old.distinct_key)
+      }
     }
+    byKey.set(rec.distinct_key, { key: rec.distinct_key, at_ms: rec.at_ms, period_key: rec.period_key })
+    if (includeLate && byKey.size >= condition.target_count) break
   }
   return [...byKey.values()]
 }
@@ -536,7 +544,7 @@ export function evaluateWatch(
     evaluationStatus: EventerEvaluationStatus = 'complete',
     outcome: EventerListenerOutcome | null = null,
     nextStatus: EventerListener['status'] = listener.status,
-    nextStatusReason: string | null = listener.status_reason,
+    nextStatusReason: string | null = listener.status === 'armed' ? null : listener.status_reason,
   ): EvaluationDecision => {
     const partialState = buildPartialState(condition, progress, nowMs, input.currentStates)
     return {
@@ -575,28 +583,11 @@ export function evaluateWatch(
         progress.missing_had_gap = true
         progress.missing_gap_reason = check.reason
       }
-    } else if (input.kind === 'tick') {
-      const check = isSourceHealthyFor(input.sourceHealth, undefined, condition.family, nowMs)
-      if (!check.ok) {
+    } else if (input.kind === 'tick' || input.kind === 'registration_check') {
+      const reason = absenceCoverageFailure(watch, input.sourceHealth, input.kind === 'tick' ? input.coverageGaps : [], nowMs)
+      if (reason) {
         progress.missing_had_gap = true
-        progress.missing_gap_reason = check.reason
-      }
-      const deadlineMs = Date.parse(condition.deadline_at)
-      const windowStartMs = deadlineMs - condition.window_ms
-      const earliestWindowMs = Math.min(watch.armed_at_ms, windowStartMs)
-      const relevantGap = input.coverageGaps.find(g => {
-        const gapMs = Date.parse(g.detected_at)
-        if (g.reason === 'history_evicted') {
-          return earliestWindowMs <= gapMs
-        }
-        if (gapMs < earliestWindowMs || gapMs > deadlineMs) return false
-        if (condition.family === undefined || g.source_id === null) return true
-        const gapSourceFamily = input.sourceHealth.get(g.source_id)?.family
-        return gapSourceFamily === condition.family || g.source_id.startsWith(`${condition.family}:`)
-      })
-      if (relevantGap) {
-        progress.missing_had_gap = true
-        progress.missing_gap_reason = relevantGap.detail
+        progress.missing_gap_reason = reason
       }
     }
   }
@@ -795,7 +786,8 @@ export function evaluateWatch(
         progress.part_last_state_event_id[part.part_id] = check.nextPrev.eventId
         progress.part_last_state_revision[part.part_id] = check.nextPrev.revision
         progress.part_last_state_observed_at_ms[part.part_id] = check.nextPrev.observedAtMs
-        progress.part_last_state_matched[part.part_id] = check.nextPrev.lastMatched
+        progress.part_last_state_matched[part.part_id] = check.kind === 'stale' || check.kind === 'missing'
+          ? false : check.nextPrev.lastMatched
         if (check.evaluationStatus === 'source_stale') worstStatus = 'source_stale'
         if (check.matched) satisfied.push(part.part_id)
         else pending.push(part.part_id)
@@ -873,7 +865,8 @@ export function evaluateWatch(
         progress.part_last_state_event_id[part.part_id] = check.nextPrev.eventId
         progress.part_last_state_revision[part.part_id] = check.nextPrev.revision
         progress.part_last_state_observed_at_ms[part.part_id] = check.nextPrev.observedAtMs
-        progress.part_last_state_matched[part.part_id] = check.nextPrev.lastMatched
+        progress.part_last_state_matched[part.part_id] = check.kind === 'stale' || check.kind === 'missing'
+          ? false : check.nextPrev.lastMatched
         lastReason = check.reason
         if (check.kind === 'stale' || check.kind === 'missing') anyStaleOrMissing = check.evaluationStatus
         if (check.kind === 'matched' && (!isRecurring(lifetime) || !wasMatched)) {
@@ -904,7 +897,10 @@ export function evaluateWatch(
           if (otherCheck.matched) satisfied.push(part.part_id)
           else {
             pending.push(part.part_id)
-            if (otherCheck.kind === 'stale' || otherCheck.kind === 'missing') anyStaleOrMissing ??= otherCheck.evaluationStatus
+            if (otherCheck.kind === 'stale' || otherCheck.kind === 'missing') {
+              progress.part_last_state_matched[part.part_id] = false
+              anyStaleOrMissing ??= otherCheck.evaluationStatus
+            }
           }
         }
       }
@@ -1001,7 +997,10 @@ export function evaluateWatch(
         if (check.matched) satisfied.push(part.part_id)
         else {
           pending.push(part.part_id)
-          if (check.kind === 'stale' || check.kind === 'missing') staleOrMissingTruth = check.evaluationStatus
+          if (check.kind === 'stale' || check.kind === 'missing') {
+            progress.part_last_state_matched[part.part_id] = false
+            staleOrMissingTruth = check.evaluationStatus
+          }
         }
       }
     }
@@ -1057,6 +1056,9 @@ export function evaluateWatch(
     if (!isFactAtOrAfterRegistration(watch, event, sequence)) {
       return noAction('complete', makeOutcome(listener, 'no_match', 'Event predates registration boundary'))
     }
+    if (!withinLifetimeForMatch(lifetime, nowMs, eventMs)) {
+      return noAction('complete', makeOutcome(listener, 'no_match', 'Event arrived past subscription lifetime'))
+    }
     if (condition.family !== undefined && event.family !== condition.family) {
       return noAction('complete', makeOutcome(listener, 'no_match', 'Event family does not match'))
     }
@@ -1074,32 +1076,32 @@ export function evaluateWatch(
       ? calendarPeriodKey(eventMs, condition.timezone ?? 'UTC', condition.calendar_period)
       : null
 
-    if (condition.mode === 'distinct') {
-      if (isReset) {
-        progress.count_records = []
-        progress.count_distinct_keys = []
-        return noAction('complete', makeOutcome(listener, 'reset', 'Distinct counter reset by reset_on event'))
-      }
-      const rawKey = readPredicateField(event, condition.distinct_by!)
-      if (rawKey === undefined) {
-        return noAction('complete', makeOutcome(listener, 'no_match', `Distinct field ${condition.distinct_by} absent`))
-      }
-      progress.count_records.push({
-        event_id: event.event_id,
-        at_ms: eventMs,
-        period_key: periodKey,
-        distinct_key: JSON.stringify(rawKey),
-        is_reset: false,
-      })
-      if (progress.count_records.length > MAX_COUNT_RECORDS) {
-        progress.count_records.splice(0, progress.count_records.length - MAX_COUNT_RECORDS)
-      }
-      const anchorMs = Math.max(nowMs, eventMs)
-      progress.count_distinct_keys = recomputeDistinctKeys(progress.count_records, condition, anchorMs)
+    const distinct = condition.mode === 'distinct'
+    const rawKey = distinct && !isReset ? readPredicateField(event, condition.distinct_by!) : undefined
+    if (distinct && !isReset && rawKey === undefined) {
+      return noAction('complete', makeOutcome(listener, 'no_match', `Distinct field ${condition.distinct_by} absent`))
+    }
+    progress.count_records.push({
+      event_id: event.event_id,
+      at_ms: eventMs,
+      period_key: periodKey,
+      distinct_key: rawKey === undefined ? null : JSON.stringify(rawKey),
+      is_reset: isReset,
+    })
+    progress.count_records.sort((a, b) => a.at_ms - b.at_ms || a.event_id.localeCompare(b.event_id))
+    if (progress.count_records.length > MAX_COUNT_RECORDS) progress.count_records.shift()
+
+    if (distinct) {
+      const resetIndex = progress.count_records.map(r => r.is_reset).lastIndexOf(true)
+      if (resetIndex > 0) progress.count_records.splice(0, resetIndex)
+      const resetAt = progress.count_records[0]?.is_reset ? progress.count_records[0].at_ms : -Infinity
+      if (eventMs < resetAt) return noAction('complete', makeOutcome(listener, 'no_match', 'Event predates counter reset'))
+      progress.count_distinct_keys = recomputeDistinctKeys(progress.count_records, condition, eventMs, true)
+      if (isReset) return noAction('complete', makeOutcome(listener, 'reset', 'Distinct counter reset by reset_on event'))
       const count = progress.count_distinct_keys.length
-      if (count >= condition.target_count && withinLifetimeForMatch(lifetime, nowMs, eventMs)) {
+      if (count >= condition.target_count) {
         if (isRecurring(lifetime)) {
-          progress.count_records = []
+          progress.count_records = progress.count_records.filter(r => r.is_reset)
           progress.count_distinct_keys = []
         }
         return finalizeMatch(event.event_id, `Distinct count reached ${count}/${condition.target_count}`, ['count'])
@@ -1107,26 +1109,15 @@ export function evaluateWatch(
       return noAction('complete', makeOutcome(listener, 'partial', `Distinct count ${count}/${condition.target_count}`))
     }
 
-    // consecutive mode
-    progress.count_records.push({
-      event_id: event.event_id,
-      at_ms: eventMs,
-      period_key: periodKey,
-      distinct_key: null,
-      is_reset: isReset,
-    })
-    if (progress.count_records.length > MAX_COUNT_RECORDS) {
-      progress.count_records.splice(0, progress.count_records.length - MAX_COUNT_RECORDS)
-    }
-    const recomputed = recomputeCountStreak(progress.count_records, condition, nowMs)
+    const recomputed = recomputeCountStreak(progress.count_records, condition, eventMs)
     progress.count_streak = recomputed.streak
     progress.count_last_period_key = recomputed.lastPeriodKey
 
     if (isReset) {
       return noAction('complete', makeOutcome(listener, 'reset', 'Consecutive streak reset by reset_on event'))
     }
-    if (recomputed.streak >= condition.target_count && withinLifetimeForMatch(lifetime, nowMs, eventMs)) {
-      const achieved = recomputed.streak
+    if (recomputed.peak >= condition.target_count) {
+      const achieved = recomputed.peak
       if (isRecurring(lifetime)) {
         progress.count_records = []
         progress.count_streak = 0
