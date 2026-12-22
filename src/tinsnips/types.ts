@@ -3,6 +3,8 @@
  * Mirrors the v0 shared fields contract without coupling to any backend transport.
  */
 
+import type { PacketPresentationOverlay } from './presentation'
+
 export type ImportKind = 'live' | 'inferred'
 
 export type FindingState =
@@ -198,6 +200,8 @@ export interface ReviewPacket {
   snip: TinSnip | null
   /** Optional simulated updated clip used only by the sample "return with new proof" action. */
   sample_resolved_snip?: TinSnip
+  /** Marks cards backed by real private footage in simulated demo mode. */
+  is_real_footage?: boolean
 }
 
 export interface QueueReport {
@@ -278,6 +282,10 @@ export interface CardReviewState {
   choice: OwnerChoice | null
   playback_position_s: number
   evidence_request: EvidenceRequest | null
+  revision_review_required?: {
+    previous_version: string
+    current_version: string
+  } | null
 }
 
 export interface TinSnipsWorkspaceState {
@@ -287,6 +295,7 @@ export interface TinSnipsWorkspaceState {
   queue_report: QueueReport
   selected_keys: string[]
   card_states: Record<string, CardReviewState>
+  presentation_overlays?: Record<string, PacketPresentationOverlay>
   active_filter: QueueFilterKey
   search_query: string
   current_page: number
@@ -316,4 +325,5 @@ export interface TinSnipsAdapter {
     outcome: 'answered' | 'blocked',
   ): TinSnipsWorkspaceState
   simulateLaterArrival(state: TinSnipsWorkspaceState): TinSnipsWorkspaceState
+  simulateRevisionChange?(state: TinSnipsWorkspaceState, cardKey: string): TinSnipsWorkspaceState
 }

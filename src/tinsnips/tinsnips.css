@@ -45,3 +45,132 @@
   user-select: none;
   -webkit-user-select: none;
 }
+
+/* Binding Details & Evidence layout matching TinSnips-Review.html */
+.ts-rev-shell {
+  background: #090f15;
+  color: #f3f7fb;
+  --ts-mut: #a8b7c6;
+  --ts-line: #293844;
+  --ts-accent: #61e3db;
+  --ts-amber: #ffcd85;
+}
+
+.ts-rev-container {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 0 24px 28px;
+}
+
+.ts-rev-brand-mark {
+  display: inline-block;
+  transform: skew(-18deg);
+  background: var(--ts-accent);
+  box-shadow: 8px 0 #308e92;
+  width: 5px;
+  height: 16px;
+  margin: 0 14px 0 3px;
+  vertical-align: -1px;
+}
+
+.ts-rev-caps {
+  font: 600 11px/1.5 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  text-transform: uppercase;
+  color: var(--ts-mut);
+  letter-spacing: 0.8px;
+}
+
+.ts-rev-article {
+  border: 1px solid var(--ts-line);
+  border-radius: 16px;
+  overflow: hidden;
+  background: #101a23;
+}
+
+.ts-rev-story {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.ts-rev-story > div,
+.ts-rev-outcome,
+.ts-rev-gap {
+  padding: 19px 22px;
+}
+
+.ts-rev-story > div + div {
+  border-left: 1px solid var(--ts-line);
+}
+
+.ts-rev-outcome {
+  background: #10272c;
+  border-top: 1px solid #234048;
+}
+
+.ts-rev-gap {
+  background: #211f1b;
+  border-top: 1px solid #463c2c;
+}
+
+.ts-rev-details {
+  background: #101922;
+  margin-bottom: 8px;
+  border: 1px solid var(--ts-line);
+  border-radius: 11px;
+}
+
+.ts-rev-details summary {
+  cursor: pointer;
+  padding: 13px 16px;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ts-rev-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.ts-rev-details summary::after {
+  content: '+';
+  color: #b2c8d7;
+  font-size: 19px;
+  line-height: 1;
+}
+
+.ts-rev-details[open] summary::after {
+  content: '−';
+}
+
+.ts-rev-details summary:hover {
+  background: #172632;
+  border-radius: 11px;
+}
+
+@media (max-width: 680px) {
+  .ts-rev-container {
+    max-width: 540px;
+    padding: 0 14px 24px;
+  }
+
+  .ts-rev-story {
+    display: block;
+  }
+
+  .ts-rev-story > div + div {
+    padding-top: 0;
+    border-left: 0;
+  }
+
+  .ts-rev-story > div,
+  .ts-rev-outcome,
+  .ts-rev-gap {
+    padding: 15px;
+  }
+
+  .ts-rev-details summary {
+    padding: 12px;
+    gap: 8px;
+  }
+}
