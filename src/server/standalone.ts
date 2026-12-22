@@ -94,6 +94,7 @@ export function startServer(opts: ServerOptions) {
     : undefined
   if (eventer) {
     reconciliation.isCardWaitClaimedByEventer = (cardId, generation) => eventer.isCardWaitClaimed(cardId, generation)
+    reconciliation.onBoardObservation = (observation, removed) => eventer.syncBoardObservation(observation, removed)
     eventer.start(eventerBrokerSeed)
   }
   const stopWorkWaits = startWorkWaits(reconciliation, waitBrokerSeed)

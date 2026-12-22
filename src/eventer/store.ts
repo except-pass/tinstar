@@ -1,4 +1,5 @@
 import {
+  hasIncompleteCoverage,
   eventerDeltaSchema,
   eventerHistoryResumeSchema,
   eventerSnapshotSchema,
@@ -7,6 +8,7 @@ import {
   type EventerCoverageSummary,
   type EventerDelivery,
   type EventerFamily,
+  type EventerFreshness,
   type EventerHistoryEntry,
   type EventerListener,
   type EventerRecipientTarget,
@@ -189,6 +191,15 @@ export function isListenerEnded(status: EventerListener['status']): boolean {
 
 export function isCardEnded(status: string): boolean {
   return status !== 'Waiting For'
+}
+
+export function cardFreshness(card: Pick<EventerCardWait, 'freshness'>): EventerFreshness {
+  return card.freshness ?? 'unknown'
+}
+
+export function isCardOld(card: Pick<EventerCardWait, 'freshness'>): boolean {
+  const freshness = cardFreshness(card)
+  return freshness === 'stale' || freshness === 'expired' || freshness === 'missing'
 }
 
 function listenerRevisionKey(listenerId: string, revision: number): string {
@@ -524,6 +535,11 @@ export function applyDelta(
         else listeners.push(stored)
         break
       }
+      case 'card_removed': {
+        const idx = cards.findIndex(item => item.card.card_id === change.card_id)
+        if (idx >= 0) cards.splice(idx, 1)
+        break
+      }
       case 'card_wait_changed': {
         const nextCard = change.card
         const idx = cards.findIndex(item => item.card.card_id === nextCard.card_id)
@@ -562,7 +578,7 @@ export function applyDelta(
   if (coverage) {
     const nextStatus = gaps.length > 0
       ? 'coverage_gap'
-      : sources.some(s => s.health !== 'ok' || !s.journal_accounting)
+      : sources.some(hasIncompleteCoverage)
         ? 'partial'
         : sources.length && delta.changes.some(change => change.kind === 'source_health_changed')
           ? 'complete'
@@ -689,7 +705,7 @@ export function applyHistoryResume(
   const gaps = mergeGaps(state.gaps, resume.coverage.gaps)
   const sources = resume.coverage.sources.length ? resume.coverage.sources : state.sources
   const status = gaps.length ? 'coverage_gap'
-    : sources.some(source => source.health !== 'ok' || !source.journal_accounting) ? 'partial'
+    : sources.some(hasIncompleteCoverage) ? 'partial'
     : resume.coverage.status
   const pulses = recordPulses(state.pulses, resume.entries, nowMs)
 
@@ -978,9 +994,11 @@ export function formatSelectionOutcomeLabel(subject: SelectionTargetSummary): st
     }
     case 'card': {
       const base = WAITING_ON_LABELS[subject.card.waiting_on.kind]
-      if (subject.partialOnly) return `${base} · partial gate`
-      const wiring = WIRING_STATUS_LABELS[subject.card.wiring_status]
-      return wiring ? `${base} · ${wiring}` : base
+      const wiring = subject.partialOnly ? 'partial gate' : WIRING_STATUS_LABELS[subject.card.wiring_status]
+      const parts = [base]
+      if (wiring) parts.push(wiring)
+      if (isCardOld(subject.card)) parts.push('old')
+      return parts.join(' · ')
     }
     case 'target':
       return TARGET_KIND_LABELS[subject.target.kind]

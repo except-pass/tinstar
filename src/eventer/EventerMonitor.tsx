@@ -9,6 +9,7 @@ import type {
 import { useEventerFeed, type EventerFeedHook } from './client'
 import './eventerMonitor.css'
 import {
+  cardFreshness,
   cardNodeKey,
   deliveryCardRef,
   deriveActivePath,
@@ -23,6 +24,7 @@ import {
   formatEntryVerdict,
   formatMonitorTime,
   formatTimeZoneLabel,
+  isCardOld,
   listenerNodeKey,
   LOG_PAGE_SIZE,
   entryDeliveriesFor,
@@ -95,7 +97,7 @@ function safeHttpUrl(value: string | null | undefined): string | null {
 }
 
 function shortCardNumber(cardKey: string): string {
-  const match = /^[A-Z][A-Z0-9]*-(\d+)$/.exec(cardKey)
+  const match = /^[A-Z][A-Z0-9_]*-(\d+)$/.exec(cardKey)
   return match ? match[1]! : cardKey
 }
 
@@ -172,6 +174,9 @@ function statusBadgeInfo(state: EventerMonitorState): { text: string; cls: strin
   }
   if (state.coverage?.status === 'partial') {
     return { text: 'Live · partial coverage', cls: 'is-warn' }
+  }
+  if (state.coverage?.status === 'unknown') {
+    return { text: 'Live · coverage unknown', cls: 'is-warn' }
   }
   return { text: 'Live', cls: 'is-live' }
 }
@@ -262,12 +267,14 @@ function CardDetailBlock({
   onOpenCard?: (cardId: string) => void
 }) {
   const sourceUrl = safeHttpUrl(card.url)
+  const freshness = cardFreshness(card)
+  const old = isCardOld(card)
   return (
     <div className="ev-case">
       <div className="ev-casehead">
         <b>{card.card_key} · {card.title}</b>
         <span>
-          {card.wait_type} wait · {card.wiring_status} · owner {card.owner ?? 'unassigned'} · waiting on{' '}
+          {card.wait_type} wait · {card.wiring_status}{old ? ' · old' : ''} · owner {card.owner ?? 'unassigned'} · waiting on{' '}
           {card.waiting_on.label}
         </span>
       </div>
@@ -297,6 +304,10 @@ function CardDetailBlock({
           <dd>
             {card.wait_generation ?? 'none'} · next check-in {formatMonitorTime(card.next_check_in, referenceNowMs)}
           </dd>
+        </div>
+        <div>
+          <dt>Board freshness</dt>
+          <dd>{old ? `Old (${freshness})` : freshness}</dd>
         </div>
       </dl>
       {listeners.map(listener => (
@@ -668,6 +679,7 @@ export function EventerMonitor({
   const eventWaitCount = state.cards.filter(c => c.card.wait_type === 'Event').length
   const actorWaitCount = state.cards.filter(c => c.card.wait_type === 'Actor').length
   const workWaitCount = state.cards.filter(c => c.card.wait_type === 'Work').length
+  const unhealthySources = state.sources.filter(s => s.health !== 'ok')
 
   const showDetailPanel = state.selection.kind !== 'none'
   const selectedCursor = state.selection.kind === 'event' ? state.selection.cursor : null
@@ -791,6 +803,15 @@ export function EventerMonitor({
                 ))}
               </div>
             )}
+          </div>
+        )}
+
+        {state.hasSnapshot && unhealthySources.length > 0 && (
+          <div className="ev-banner is-warn" role="status">
+            <span>
+              <strong>Board or source coverage {unhealthySources.some(s => s.health === 'unavailable') ? 'unavailable' : 'degraded'}:</strong>{' '}
+              {unhealthySources.map(s => `${s.source_id} (${s.health}${s.reason ? `: ${s.reason}` : ''})`).join(' · ')}
+            </span>
           </div>
         )}
 
@@ -1130,6 +1151,7 @@ export function EventerMonitor({
                       {visibleItems.map(({ card, ended }) => {
                         const key = cardNodeKey(card.card_id)
                         const nodeState = nodeStates.get(key)
+                        const old = isCardOld(card)
                         return (
                           <button
                             key={card.card_id}
@@ -1137,13 +1159,14 @@ export function EventerMonitor({
                             className={`ev-item${ended ? ' is-ended' : ''}`}
                             data-node-key={key}
                             data-state={nodeState}
-                            title={`${card.card_key} · ${card.title} (${card.wiring_status})`}
-                            aria-label={`${card.card_key} ${card.title} (${card.wiring_status})`}
+                            title={`${card.card_key} · ${card.title} (${card.wiring_status}${old ? ', old' : ''})`}
+                            aria-label={`${card.card_key} ${card.title} (${card.wiring_status}${old ? ', old' : ''})`}
                             onClick={() => select({ kind: 'card', cardId: card.card_id })}
                           >
                             <span className="ev-id">{shortCardNumber(card.card_key)}</span>
                             <span className="ev-long">{card.title}</span>
                             <span className="ev-short">{shortLabelText(card.title, 12)}</span>
+                            {old && <span className="ev-tag ev-tag-warn">Old</span>}
                             {card.wiring_status === 'unwired' && <span className="ev-tag ev-tag-warn">Not wired</span>}
                             {card.wiring_status === 'manual' && <span className="ev-tag">Manual</span>}
                             {card.wiring_status === 'exception' && <span className="ev-tag ev-tag-warn">Exception</span>}
