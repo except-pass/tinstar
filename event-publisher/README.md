@@ -109,7 +109,8 @@ publish the current release state.
 
 The first complete inventory establishes a baseline without emitting
 `tag.pushed`. An unchanged inventory produces no new ref events on restart.
-The latest tag can still qualify for a deployment event on either pass. Subsequent
+The latest tag can still qualify for a deployment event on either pass.
+Baseline tags never enter the pending list. Subsequent
 `tag.pushed` events name the repository, tag, commit SHA and time the publisher
 observed it. A move to a SHA with no recorded push emits a push with action
 `moved` and the previous SHA in `change.before`. Returning to an already
@@ -135,12 +136,17 @@ failure. Complete evidence with finished runs is checked less often.
 A tag and its Actions runs describe release activity. PROD delivery requires
 separate verification. The observer only writes to the journal.
 
-For the latest `vX.Y.Z` tag, the observer checks three deploy workflows in
+Each successful inventory poll checks every pending release and the latest
+`vX.Y.Z` tag if still unannounced. Newly created tags stay pending across restarts
+and newer tags until announced or expired. Moved or deleted tags are ineligible.
+
+For each eligible tag, the observer checks three deploy workflows in
 `fortresspower/cmsandbox` — `Release applications`, `Release RA applications`,
 and `Release RA then Manager`. Each requires a `push` run for the exact tag
 and commit SHA. The fourth workflow, `Release production`, accepts the same
 `push` match or a `workflow_run` or `workflow_dispatch` with the tag as
-`head_branch` or as a distinct token in `display_title` or `name`. These
+`head_branch` or as a distinct token in `display_title` or `name` (never matching
+a run whose `head_branch` names a different `vX.Y.Z` tag). These
 non-push runs must have been created no earlier than one minute before
 the first matching deploy run.
 
@@ -149,16 +155,19 @@ attempt by start time for each workflow. The latest `Release production`
 attempt must start at or after the last deploy update (`updated_at`).
 An initial `push` attempt must start strictly later. The observer withholds
 the event if the tag and SHA are disputed or the workflow search is incomplete.
+Once a newer tag exists, observation ends seven days after the publisher
+first observed the older tag's creation. The latest tag has no time limit.
+Each successful inventory reports the number of expired, unannounced tags
+in `counts.dropped_deployments` on `github:cmsandbox-tags`. Expiration alone
+leaves health `ok` and `reason` null.
 
 The journal records `cmsandbox.release.deployed` once per repository and tag
 with a stable `event_id` derived from `repo` and `tag`. Its `change.after` payload carries
 `repo`, `tag`, `sha`, `outcome`, and
 `workflows` (`name`, `conclusion`, `run_attempt`, `run_url`). The outcome is
 `succeeded` when all four workflows succeed, `failed` when none of the three
-deploy workflows succeed, and `partial_failure` otherwise. Because emission
-is strictly once per `(repo, tag)` and only the current latest tag is
-evaluated, a later rerun that changes a settled outcome does not re-emit, and a
-tag superseded by a newer `vX.Y.Z` tag before settling is not announced. See
+deploy workflows succeed, and `partial_failure` otherwise. A rerun that
+changes the outcome after announcement produces no further event. See
 [JetStream webhook subscribers](subscribers.md#webhook) to forward this fact to
 an owner-operated release webhook.
 

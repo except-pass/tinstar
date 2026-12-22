@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path'
 import { entityId, fleetCommand, prLinkSource, withPullRequests } from './firstmate.js'
 
 const { DatabaseSync } = /** @type {typeof import('node:sqlite')} */ (createRequire(import.meta.url)('node:sqlite'))
-import { compareReleaseVersions, pendingTagEvidence, releaseDeployedEventId, releaseDeployedEventType, releaseStateSource, tagRepository, tagSource } from './releaseTags.js'
+import { compareReleaseVersions, pendingTagEvidence, releaseDeployedEventId, releaseDeployedEventType, releaseDeploymentMaxAgeMs, releaseStateSource, tagRepository, tagSource } from './releaseTags.js'
 import { ManualStateConflictError, manualStateEventId, manualStateReceiptSchema, manualStateSource, manualStateSourceId } from './manualState.js'
 import { migrationSource, migrationSourceId } from './routing.js'
 
@@ -30,6 +30,11 @@ function appendState(append, source, entry) {
   }
   append.run(event_id, source.source_id, source.type, entry.id, JSON.stringify(event))
 }
+
+const releaseStatusEvent = `json_extract(envelope, '$.event_type') IN (
+  'tag.pushed', 'tag.ref.changed', 'tag.deleted', 'tag.workflow.conflict', 'tag.catalog.conflict', '${releaseDeployedEventType}'
+)`
+const releaseMoved = `json_extract(envelope, '$.evidence.action') IN ('moved', 'deleted', 'restored')`
 
 const schema = `
 CREATE TABLE IF NOT EXISTS homes (
@@ -105,6 +110,8 @@ CREATE TABLE IF NOT EXISTS events (
   subject_id TEXT NOT NULL,
   envelope TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS events_release_status ON events (source_id, subject_id)
+  WHERE ${releaseStatusEvent};
 CREATE INDEX IF NOT EXISTS events_live_state_topic ON events (
   json_extract(envelope, '$.stateObservation.topic'), sequence
 ) WHERE json_extract(envelope, '$.stateObservation.topic') IS NOT NULL
@@ -479,7 +486,7 @@ export class Journal {
         this.db.exec('COMMIT')
         return false
       }
-      const counts = { observed: tags?.size ?? 0, unconfirmed_missing: 0, deleted: 0 }
+      const counts = { observed: tags?.size ?? 0, unconfirmed_missing: 0, deleted: 0, dropped_deployments: 0 }
       if (tags) {
         const baseline = new Map(this.db.prepare('SELECT entity_id, fields FROM entities WHERE source_id = ?').all(sourceId)
           .map(row => [row.entity_id, JSON.parse(row.fields)]))
@@ -540,6 +547,7 @@ export class Journal {
         }
         this.db.prepare('UPDATE sources SET last_success_at = ?, last_snapshot_id = ? WHERE source_id = ?')
           .run(observedAt, snapshot, sourceId)
+        counts.dropped_deployments = this.droppedReleaseDeployments(observedAt).length
       }
       this.db.prepare('UPDATE sources SET last_attempt_at = ?, health = ?, reason = ?, counts = ? WHERE source_id = ?')
         .run(observedAt, tags ? 'ok' : 'unavailable', reason, JSON.stringify(counts), sourceId)
@@ -606,14 +614,57 @@ export class Journal {
     return this.db.prepare(`
       SELECT 1 FROM events
       WHERE source_id = ? AND subject_id = ?
-        AND json_extract(envelope, '$.event_type') IN ('tag.pushed', 'tag.ref.changed', 'tag.deleted', 'tag.workflow.conflict', 'tag.catalog.conflict')
-        AND json_extract(envelope, '$.evidence.action') IN ('moved', 'deleted', 'restored')
+        AND ${releaseStatusEvent} AND ${releaseMoved}
       LIMIT 1
     `).get(tagSource.source_id, id) !== undefined
   }
 
   hasEvent(eventId) {
     return this.db.prepare('SELECT 1 FROM events WHERE event_id = ?').get(eventId) !== undefined
+  }
+
+  /**
+   * Queries newly pushed, unmoved, undeployed release tags partitioned at the 7-day settlement window.
+   */
+  #releaseDeploymentCandidates(now, { dropped = false } = {}) {
+    const nowMs = now instanceof Date ? now.getTime() : typeof now === 'number' ? now : Date.parse(now)
+    const cutoffMs = nowMs - releaseDeploymentMaxAgeMs
+    return this.db.prepare(`
+      SELECT
+        json_extract(e.fields, '$.tag') AS tag,
+        json_extract(e.fields, '$.sha') AS sha,
+        json_extract(ev.envelope, '$.observed_at') AS created_at
+      FROM entities e
+      JOIN events ev ON ev.event_id = json_extract(e.fields, '$.push_event_id')
+      WHERE e.source_id = ?
+        AND json_extract(e.fields, '$.missing') = 0
+        AND json_extract(ev.envelope, '$.event_type') = 'tag.pushed'
+        AND json_extract(ev.envelope, '$.evidence.action') = 'created'
+        AND NOT EXISTS (
+          SELECT 1 FROM events
+          WHERE source_id = e.source_id AND subject_id = e.entity_id
+            AND ${releaseStatusEvent}
+            AND (json_extract(envelope, '$.event_type') = ? OR ${releaseMoved})
+        )
+    `).all(tagSource.source_id, releaseDeployedEventType)
+      .filter(row => dropped ? Date.parse(row.created_at) <= cutoffMs : Date.parse(row.created_at) > cutoffMs)
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || compareReleaseVersions(a.tag, b.tag))
+      .map(({ tag, sha, created_at }) => ({ tag, sha, createdAt: created_at }))
+  }
+
+  pendingReleaseDeployments(now) {
+    const latestTag = this.latestReleaseTag()?.tag
+    return this.#releaseDeploymentCandidates(now)
+      .filter(entry => entry.tag !== latestTag || !this.hasReleaseTagConflict(`${entry.tag}/${entry.sha}`))
+  }
+
+  /**
+   * Returns unsettled superseded newly pushed release tags whose 7-day observation window has expired.
+   */
+  droppedReleaseDeployments(now) {
+    const latestTag = this.latestReleaseTag()?.tag
+    return this.#releaseDeploymentCandidates(now, { dropped: true })
+      .filter(entry => entry.tag !== latestTag)
   }
 
   recordReleaseDeployed({ tag, sha, outcome, workflows, observedAt }) {
