@@ -123,7 +123,7 @@ const URL_PATTERN = /https?:\/\/[^\s<>)"']+/gi
 const CONTRACT_ATTACHMENT_PATTERN = /^tinstar-contract-[a-f0-9-]+\.json$/i
 const ATTACHED_COMMENT_PATTERN = /^Attached\s+(.+?)\s+\((\d+)\s+bytes\)\s+via\s+Tin\s+Star\s+\(([^)]+)\)\s+\[Jira attachment (\d+)\]/m
 const WAIVER_PATTERN = /^[ \t]*(?:waiver granted|waived|waive|waiver)[ \t]*:[ \t]*(?!no\b|not\b|denied\b|none\b|requested\b)(\S.*)$/im
-const SHA_PATTERN = /\b(?:build|revision|sha|commit|merged?)(?:[ \t]*[:=][ \t]*|[ \t]+)([A-Za-z0-9._-]{1,64})\b/gi
+const SHA_PATTERN = /\b(?:build|revision|sha|commit|merged?)([ \t]*[:=][ \t]*|[ \t]+)([A-Za-z0-9._-]{1,64})\b/gi
 const ROLE_PATTERN = /\brole\s*[:=]\s*([\w.-]+)/i
 const ENV_PATTERN = /\benv(?:ironment)?\s*[:=]\s*([A-Za-z0-9._-]{2,64})\b/i
 const PR_URL_PATTERN = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/i
@@ -191,24 +191,19 @@ function inferEnvironment(text: string): string {
   return 'unspecified'
 }
 
-const NON_BUILD_TOKENS = new Set([
-  'pass', 'passed', 'fail', 'failed', 'ok', 'true', 'false', 'none', 'null',
-  'unknown', 'ready', 'done', 'error', 'skipped', 'pending', 'verified', 'open',
-])
-
-function isPlausibleBuildToken(token: string): boolean {
-  const lower = token.toLowerCase()
-  if (NON_BUILD_TOKENS.has(lower)) return false
-  return /\d/.test(token) || /^[a-f0-9]{7,40}$/i.test(token) || /^v?\d+\.\d+/i.test(token)
-}
-
 function inferBuildFromText(text: string): { revision: string | null; url: string | null } {
   const pr = safeHttpOrRelativeUrl(PR_URL_PATTERN.exec(text)?.[0])
   const commit = /https?:\/\/[^\s/]+\/[^\s?#]+?\/commits?\/([a-f0-9]{7,40})\b/i.exec(text)
-  for (const match of text.matchAll(SHA_PATTERN)) {
-    if (isPlausibleBuildToken(match[1]!)) return { revision: match[1]!, url: pr }
-  }
   if (commit) return { revision: commit[1]!, url: safeHttpOrRelativeUrl(commit[0]) }
+  let prose: string | undefined
+  for (const match of text.matchAll(SHA_PATTERN)) {
+    const token = match[2]!
+    if (/^\d{4}-\d{2}-\d{2}\b|^[A-Z]+-\d+$/.test(token)) continue
+    if (!/\d/.test(token) && !/^[a-f]{7,40}$/i.test(token)) continue
+    if (match[1]!.trim()) return { revision: token, url: pr }
+    if (!/^\d{1,6}$/.test(token)) prose ??= token
+  }
+  if (prose) return { revision: prose, url: pr }
   return { revision: pr ? clampLabel(pr) : null, url: pr }
 }
 
@@ -219,7 +214,7 @@ function statedCriteria(description: string): string[] {
     const line = raw.trim().replace(/\*\*/g, '')
     if (/^(?:#+\s*)?(?:acceptance(?: criteria)?|success(?: criteria)?|done[- ]when)\s*:?$/i.test(line)) {
       active = true
-    } else if (/^#|^[^\d*•-].*:$/.test(line) || /^Tin Star /i.test(line)) {
+    } else if (/^(?:#|Tin Star |(?:notes?|context|out of scope|scope|background|references|implementation|dependencies|testing|description|requirements|non-goals):$)/i.test(line)) {
       active = false
     } else if (active && line) {
       lines.push(line.replace(/^(?:[-*•]|\d+[.)])?\s*(?:\[[ xX]\])?\s*/, ''))
@@ -311,7 +306,7 @@ function resolveBuild(
         url: safeHttpOrRelativeUrl(extractUrls(comment.body)[0]) ?? safeHttpOrRelativeUrl(input.card.url),
       }
     }
-    const inferred = inferBuildFromText(comment.body)
+    const inferred = inferBuildFromText(comment.body.replace(ATTACHED_COMMENT_PATTERN, ''))
     if (inferred.revision) {
       return {
         kind: inferred.url && PR_URL_PATTERN.test(inferred.url) ? 'pr' : 'deliverable',
@@ -340,7 +335,7 @@ function isIndependentComment(comment: InspectorComment): boolean {
 }
 
 function isProofBearingComment(comment: InspectorComment): boolean {
-  if (comment.kind && comment.kind !== 'note') return true
+  if (comment.outcome || comment.access_status === 'inaccessible' || (comment.kind && comment.kind !== 'note')) return true
   if (isRoutineStatusComment(comment.body)) return false
   if (ATTACHED_COMMENT_PATTERN.test(comment.body) || WAIVER_PATTERN.test(comment.body)) return true
   if (/\b(?:Submit for Review|Verification|Verified|Test(?:s)?\s+pass|Tests?\s+fail|FAIL(?:ED)?|PASS(?:ED)?|waive[dr]?|screenshot|evidence|proof)\b/i.test(comment.body)) {
@@ -415,11 +410,13 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     evidence.push(item)
   }
 
-  for (const comment of input.comments.items) {
+  for (const original of input.comments.items) {
+    if (!isProofBearingComment(original)) continue
+    const attachedMatch = ATTACHED_COMMENT_PATTERN.exec(original.body)
+    const comment = attachedMatch ? { ...original, body: original.body.replace(ATTACHED_COMMENT_PATTERN, '').trim() } : original
     const capturedAt = comment.created_at
-    const attachedMatch = ATTACHED_COMMENT_PATTERN.exec(comment.body)
-    if (!isProofBearingComment(comment)) continue
-    const textCriteria = extractCriterionIds(comment.body)
+    const noteCriteria = extractCriterionIds(comment.body)
+    const textCriteria = attachedMatch && !noteCriteria.length ? extractCriterionIds(attachedMatch[1]!) : noteCriteria
     const criterionIds = comment.criterion_ids?.filter(id => validCriteria.has(id))
       ?? (textCriteria.length || !singleCriterionId ? textCriteria : [singleCriterionId])
 
@@ -429,9 +426,12 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     const commentBuild = clampLabel(comment.build_revision ?? inferBuildFromText(comment.body).revision ?? 'unreported')
     const environment = clampLabel(comment.environment ?? inferEnvironment(comment.body))
     const role = clampLabel(comment.role ?? ROLE_PATTERN.exec(comment.body)?.[1] ?? (independent ? 'independent-reviewer' : comment.kind === 'waiver' ? 'owner' : 'worker'))
-    if (attachedMatch && input.attachments.status === 'available' && input.attachments.items.some(a => a.id === attachedMatch[4])) {
-      provenance.set(attachedMatch[4]!, { ids: criterionIds, build: commentBuild, environment, role })
-      continue
+    const attachment = attachedMatch && input.attachments.status === 'available'
+      ? input.attachments.items.find(a => a.id === attachedMatch[4])
+      : undefined
+    if (attachment) {
+      provenance.set(attachment.id, { ids: criterionIds, build: commentBuild, environment, role })
+      if (!comment.body && !comment.outcome && !comment.kind && !comment.waiver && !comment.verifier && !comment.access_status) continue
     }
     const reportedBy = clampLabel(
       comment.verifier
@@ -439,17 +439,13 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       ?? comment.author_id
       ?? (independent ? 'inspector:review' : 'worker:reported'),
     )
-    const isAttachmentRef = Boolean(attachedMatch)
-    const accessInaccessible = comment.access_status === 'inaccessible'
-      || isAttachmentRef
-      || /\b(?:HTTP\s*40[13]|inaccessible|access\s+denied)\b/i.test(comment.body)
+    const missingAttachmentId = !attachment ? attachedMatch?.[4] : undefined
     const accessReason = comment.access_status === 'inaccessible'
-      ? (comment.access_reason ?? 'Evidence link or attachment was inaccessible')
-      : isAttachmentRef && input.attachments.status !== 'available'
-        ? input.attachments.reason
-        : /\b(?:HTTP\s*40[13]|inaccessible|access\s+denied)\b/i.test(comment.body)
-          ? 'Referenced evidence reported inaccessible'
-          : null
+      ? comment.access_reason ?? 'Evidence link or attachment was inaccessible'
+      : missingAttachmentId
+        ? input.attachments.status === 'available' ? 'Attachment missing from inventory' : input.attachments.reason
+        : attachment?.access === 'inaccessible' ? attachment.access_reason ?? 'Attachment inaccessible' : null
+    const accessInaccessible = accessReason !== null
 
     const media: EvidenceMedia[] = urls.map(url => ({
       kind: PR_URL_PATTERN.test(url) ? 'pr' : 'link',
@@ -459,7 +455,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     if (attachedMatch && media.length === 0) {
       media.push({
         kind: 'attachment',
-        url: null,
+        url: safeHttpOrRelativeUrl(attachment?.url),
         caption: `${attachedMatch[1]} (${attachedMatch[2]} bytes)`,
       })
     }
@@ -470,8 +466,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       evidence_id: evidenceId,
       criterion_ids: criterionIds,
       source: {
-        kind: isAttachmentRef ? 'jira_attachment' : 'jira_comment',
-        id: attachedMatch?.[4] ?? comment.id,
+        kind: missingAttachmentId ? 'jira_attachment' : 'jira_comment',
+        id: missingAttachmentId ?? comment.id,
         url: cardUrl ? safeHttpOrRelativeUrl(`${cardUrl}?focusedCommentId=${encodeURIComponent(comment.id)}`) : null,
       },
       captured_at: capturedAt,
@@ -480,7 +476,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       build_revision: commentBuild,
       reported_by: reportedBy,
       access: accessInaccessible
-        ? { status: 'inaccessible', reason: accessReason ?? 'Inaccessible evidence' }
+        ? { status: 'inaccessible', reason: accessReason }
         : { status: 'available', reason: null },
       media,
     })
@@ -514,7 +510,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       verifier: reportedBy,
       capturedAt,
       buildRevision: commentBuild,
-      note: comment.body.trim().slice(0, 1000),
+      note: (comment.body.trim() || original.body).slice(0, 1000),
       waiver,
       accessStatus: accessInaccessible ? 'inaccessible' : 'available',
       accessReason,
@@ -668,6 +664,19 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       }
     }
 
+    if (currentInaccessible.length > 0 && !latestCheck) {
+      const latest = currentInaccessible.at(-1)!
+      return {
+        criterion_id: cid,
+        state: 'inaccessible',
+        basis: 'independent',
+        verifier: 'inspector:assembler',
+        checked_at: assembledAt,
+        evidence_ids: currentInaccessible.map(s => s.evidenceId),
+        note: latest.accessReason ?? latest.note,
+      }
+    }
+
     if (criterion.owner_reserved !== null && currentAvailable.length > 0) {
       const latest = currentAvailable.at(-1)!
       return {
@@ -690,19 +699,6 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         checked_at: latestCheck.capturedAt,
         evidence_ids: [latestCheck.evidenceId],
         note: latestCheck.note,
-      }
-    }
-
-    if (currentInaccessible.length > 0 && currentAvailable.length === 0) {
-      const latest = currentInaccessible.at(-1)!
-      return {
-        criterion_id: cid,
-        state: 'inaccessible',
-        basis: 'independent',
-        verifier: 'inspector:assembler',
-        checked_at: assembledAt,
-        evidence_ids: currentInaccessible.map(s => s.evidenceId),
-        note: latest.accessReason ?? latest.note,
       }
     }
 

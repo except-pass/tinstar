@@ -760,6 +760,10 @@ export class JiraWork extends JiraClient {
   }
 
   private async read(id: string, allowOtherTypes = false, signal?: AbortSignal, boardOnly = false, request = this.observationRequest, decisionTool?: 'answer' | 'return'): Promise<Issue> {
+    return this.projectWorkIssue(await this.readWorkIssue(id, signal, request), allowOtherTypes, boardOnly, decisionTool)
+  }
+
+  private async readWorkIssue(id: string, signal?: AbortSignal, request = this.observationRequest) {
     await this.checkProject(id, signal, request)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
     const raw = await this.readExactIssue(id, fields.join(','), signal, { request, properties: [followOnProperty, ...workCardProperties].join(',') })
@@ -767,7 +771,7 @@ export class JiraWork extends JiraClient {
     if (this.evictIfProjectMoved(id, raw) || raw.id !== id || f?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Jira readback did not confirm the configured issue identity and project')
     }
-    return this.projectWorkIssue(raw, allowOtherTypes, boardOnly, decisionTool)
+    return raw
   }
 
   private projectWorkIssue(raw: Record<string, any>, allowOtherTypes = false, boardOnly = false, decisionTool?: 'answer' | 'return'): Issue {
@@ -1047,9 +1051,10 @@ export class JiraWork extends JiraClient {
     return { observedAt: new Date().toISOString(), coverage: last && reviewer ? 'complete' as const : 'partial' as const, data: [...issues.values()] }
   }
 
-  async get(cardId: string, details: boolean) {
+  async get(cardId: string, details: boolean, headingPrefix = '') {
     try {
-      const issue = await this.read(this.id(cardId))
+      const raw = await this.readWorkIssue(this.id(cardId))
+      const issue = this.projectWorkIssue(raw)
       const prerequisite = await this.prerequisite(issue, undefined, issue.status === 'To Do' && !!issue.followOn)
       const receipt = issue.followOn
       let followOn: ReturnType<JiraWork['publicFollowOn']> | undefined
@@ -1066,6 +1071,9 @@ export class JiraWork extends JiraClient {
         }
       }
       const card = this.view(issue, prerequisite, followOn, hold)
+      if (headingPrefix && typeof raw.fields.description !== 'string') {
+        card.description = adfText(raw.fields.description, true, false, false, headingPrefix)
+      }
       if (!details) return { outcome: 'available', card }
       try {
         const page = await this.notes(card.issue_id)

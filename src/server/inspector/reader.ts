@@ -137,7 +137,7 @@ export class InspectorReader {
       now?: () => string
     } = {},
   ): Promise<ReviewPacket> {
-    const issueResult = await this.jira.get(cardId, false)
+    const issueResult = await this.jira.get(cardId, false, '## ')
     if (issueResult.outcome !== 'available' || !issueResult.card) {
       throw new Error(issueResult.message ?? `Card ${cardId} unavailable`)
     }
