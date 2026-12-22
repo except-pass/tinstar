@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { retryJournalBusy } from './journal.js'
 
 export const githubSource = {
   source_id: 'github:linked-pulls', provider: 'github', type: 'pr', mode: 'live', home_path: null,
@@ -215,8 +216,8 @@ export function githubObserver({ repositories = [], get, now = () => new Date(),
     if (counts.deferred) reason ??= deferred() ?? 'some linked PRs were deferred'
     const health = reason ? entries.length ? 'partial' : 'unavailable' : counts.linked ? 'ok' : 'unconnected'
     if (health === 'unconnected') reason = 'no allowlisted PR links in the accepted live task backlog'
-    return journal.recordProviderPoll(githubSource, {
+    return retryJournalBusy(() => journal.recordProviderPoll(githubSource, {
       startedAt, observedAt: now().toISOString(), entries, health, reason, counts,
-    }, githubDiff)
+    }, githubDiff), { signal, tracker: journal?.busyTracker })
   }
 }

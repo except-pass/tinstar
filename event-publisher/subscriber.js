@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { jetstream } from '@nats-io/jetstream'
 import { connectBroker, isBrokerServer, natsName } from './jetstream.js'
-import { SubscriberJournalError } from './journal.js'
+import { isJournalBusyError, retryJournalBusy, SubscriberJournalError } from './journal.js'
 import { DeliveryError, deliverMate, deliverWebhook, mateDestination, webhookDestination } from './subscriber-destinations.js'
 
 export class SubscriberConfigurationError extends Error {}
@@ -79,41 +79,55 @@ export function deliveryRequestId(event) {
   return 'tinstar-' + createHash('sha256').update(event.topic + '\n' + event.event_id).digest('hex')
 }
 
-export async function deliverMessage(journal, config, message, token, verifyWorkWait) {
+export async function deliverMessage(journal, config, message, token, verifyWorkWait, { signal } = {}) {
+  const tracker = journal?.busyTracker
   let requestId = null
   let receiptId = null
   let obsolete = false
   try {
     let event = readMessage(message, config.topics)
     requestId = deliveryRequestId(event)
-    receiptId = journal.subscriberReceipt(config.name, requestId)
+    receiptId = await retryJournalBusy(() => journal.subscriberReceipt(config.name, requestId), { signal, tracker })
     if (!receiptId) {
       if (config.flavor === 'mate' && event.kind === 'work_wait') {
         if (typeof event.route_key !== 'string' || !/^[0-9a-f]{64}$/.test(event.route_key)) {
           throw new DeliveryError('Jira work wake requires an exact route key')
         }
         message.working()
-        const attempt = journal.subscriberWaitAttempt(config.name, requestId, event.route_key)
+        const attempt = await retryJournalBusy(
+          () => journal.subscriberWaitAttempt(config.name, requestId, event.route_key),
+          { signal, tracker },
+        )
         const verified = await verifyWorkWait?.(event, false, attempt)
         const decision = verified?.status === 'verified' ? await verifyWorkWait(event, true, attempt) : verified
         obsolete = decision?.status === 'obsolete'
         if (!obsolete) {
-          if (decision?.status !== 'current' || typeof decision.body !== 'string' ||
-              !journal.startSubscriberWaitAttempt(config.name, requestId, event.route_key, attempt)) {
+          if (decision?.status !== 'current' || typeof decision.body !== 'string') {
             throw new DeliveryError('Jira work wait verification is pending')
           }
+          const started = await retryJournalBusy(
+            () => journal.startSubscriberWaitAttempt(config.name, requestId, event.route_key, attempt),
+            { signal, tracker },
+          )
+          if (!started) throw new DeliveryError('Jira work wait verification is pending')
           event = { ...event, body: decision.body }
         }
       }
       if (!obsolete) {
         receiptId = await flavors[config.flavor].deliver(config.destination, event, requestId, token)
-        journal.recordSubscriberReceipt(config.name, requestId, event.event_id, receiptId)
+        await retryJournalBusy(
+          () => journal.recordSubscriberReceipt(config.name, requestId, event.event_id, receiptId),
+          { signal, tracker },
+        )
       }
     }
   } catch (error) {
     if (!(error instanceof DeliveryError)) throw error
     const reason = `stream message #${message.seq}: ${error.message}`
-    journal.updateSubscriber(config.name, 'retrying', reason, { sequence: message.seq, requestId, receiptId: error.receiptId })
+    await retryJournalBusy(
+      () => journal.updateSubscriber(config.name, 'retrying', reason, { sequence: message.seq, requestId, receiptId: error.receiptId }),
+      { signal, tracker },
+    )
     console.error(`JetStream subscriber ${config.name}: ${reason}`)
     const attempt = message.info.deliveryCount
     message.nak(Math.min(60, 2 ** Math.min(attempt, 6)) * 1000)
@@ -121,14 +135,28 @@ export async function deliverMessage(journal, config, message, token, verifyWork
   }
   // A lost broker acknowledgment can cause redelivery. The durable local
   // receipt makes the next attempt skip the external side effect.
-  if (!obsolete) journal.updateSubscriber(config.name, 'received', null, { sequence: message.seq, requestId, receiptId })
+  if (!obsolete) {
+    await retryJournalBusy(
+      () => journal.updateSubscriber(config.name, 'received', null, { sequence: message.seq, requestId, receiptId }),
+      { signal, tracker },
+    )
+  }
   const confirmed = await message.ackAck({ timeout: 5000 }).catch(() => false)
   if (!confirmed) throw new DeliveryError('broker did not confirm the acknowledgment')
-  journal.updateSubscriber(config.name, obsolete ? 'obsolete' : 'ok', null, { sequence: message.seq, requestId, receiptId })
+  await retryJournalBusy(
+    () => journal.updateSubscriber(config.name, obsolete ? 'obsolete' : 'ok', null, { sequence: message.seq, requestId, receiptId }),
+    { signal: signal?.aborted ? undefined : signal, tracker, maxWaitMs: signal?.aborted ? 1000 : Infinity },
+  )
 }
 
 export async function runSubscriber(journal, config, seed, token, signal) {
-  journal.registerSubscriber(config)
+  const tracker = journal?.busyTracker
+  try {
+    await retryJournalBusy(() => journal.registerSubscriber(config), { signal, tracker })
+  } catch (error) {
+    if (signal.aborted && (error.name === 'AbortError' || isJournalBusyError(error))) return
+    throw error
+  }
   let delay = 1000
   while (!signal.aborted) {
     let nc
@@ -152,7 +180,7 @@ export async function runSubscriber(journal, config, seed, token, signal) {
           JSON.stringify([...filters].sort()) !== JSON.stringify(config.topics)) {
         throw new DeliveryError('broker durable must be a pull consumer with explicit ack and the configured topic filters')
       }
-      journal.updateSubscriber(config.name, 'connected')
+      await retryJournalBusy(() => journal.updateSubscriber(config.name, 'connected'), { signal, tracker })
       delay = 1000
       const messages = await consumer.consume({ max_messages: 1 })
       const stop = () => messages.stop()
@@ -161,7 +189,7 @@ export async function runSubscriber(journal, config, seed, token, signal) {
         if (signal.aborted) stop()
         for await (const message of messages) {
           if (signal.aborted) break
-          await deliverMessage(journal, config, message, token, verifyWorkWait)
+          await deliverMessage(journal, config, message, token, verifyWorkWait, { signal })
         }
         if (!signal.aborted) throw new DeliveryError('broker delivery stopped')
       } finally {
@@ -170,9 +198,13 @@ export async function runSubscriber(journal, config, seed, token, signal) {
       }
     } catch (error) {
       if (error instanceof SubscriberJournalError) throw error
+      if (signal.aborted && (error.name === 'AbortError' || isJournalBusyError(error))) break
       if (signal.aborted) break
       const reason = error instanceof DeliveryError ? error.message : 'broker connection or consumer pull failed'
-      journal.updateSubscriber(config.name, 'retrying', reason)
+      await retryJournalBusy(() => journal.updateSubscriber(config.name, 'retrying', reason), { signal, tracker })
+        .catch(err => {
+          if (!(signal.aborted && (err.name === 'AbortError' || isJournalBusyError(err)))) throw err
+        })
       console.error(`JetStream subscriber ${config.name}: ${reason}; retry in ${delay / 1000}s`)
       await sleep(delay, undefined, { signal }).catch(error => {
         if (error.name !== 'AbortError') throw error
@@ -182,5 +214,9 @@ export async function runSubscriber(journal, config, seed, token, signal) {
       await nc?.close()
     }
   }
-  journal.updateSubscriber(config.name, 'stopped')
+  try {
+    await retryJournalBusy(() => journal.updateSubscriber(config.name, 'stopped'), { tracker, maxWaitMs: 1000 })
+  } catch (error) {
+    if (!isJournalBusyError(error)) throw error
+  }
 }

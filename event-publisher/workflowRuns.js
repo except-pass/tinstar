@@ -1,4 +1,5 @@
 import { GitHubReadError, repositoryPattern } from './github.js'
+import { retryJournalBusy } from './journal.js'
 import { workflowCompletionTopic, workflowToken, workflowSubjectPrefix } from './ownerRouting.js'
 import { recordStatePoll } from './state.js'
 
@@ -176,7 +177,7 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
       confidence_basis: 'latest successful GitHub Actions workflow run on the configured branch',
     },
   }] : []
-  return recordStatePoll(journal, deployment.source, {
+  return retryJournalBusy(() => recordStatePoll(journal, deployment.source, {
     startedAt,
     observedAt: now().toISOString(),
     maxAgeMs: 3 * workflowInterval * 1000,
@@ -184,7 +185,7 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
     reason,
     partial: reason !== null,
     emptyHealthy: true,
-  })
+  }), { signal, tracker: journal?.busyTracker })
 }
 
 export function workflowRunObserver(workflows, reader, { now = () => new Date(), activeWaits } = {}) {
@@ -246,7 +247,7 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
       const { repository, path, source, deployment } = workflow
       if (signal?.aborted) return false
       const sourceId = source.source_id
-      const scan = journal.workflowScan(sourceId, startedAt)
+      const scan = await retryJournalBusy(() => journal.workflowScan(sourceId, startedAt), { signal, tracker: journal?.busyTracker })
       const watermark = journal.providerWatermark(sourceId)
       const samples = active.get(sourceId) ?? new Map()
       const add = sample => {
@@ -279,7 +280,10 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
             if (ref.attempt > 1 && Date.parse(ref.updatedAt) >= Date.parse(scan.since) - 1000 &&
                 (Date.parse(ref.updatedAt) >= Date.parse(watermark ?? scan.since) - 1000 ||
                   !sample || !journal.providerEvidence(sourceId, sample.id))) {
-              journal.queueWorkflowAttempts(sourceId, ref.id, ref.attempt - 1)
+              await retryJournalBusy(
+                () => journal.queueWorkflowAttempts(sourceId, ref.id, ref.attempt - 1),
+                { signal, tracker: journal?.busyTracker },
+              )
             }
           }
           if (runs.length < pageSize) {
@@ -307,11 +311,16 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
         checked.push({ id, attempt, resolved })
       }
       if (signal?.aborted) return false
-      const accepted = recordStatePoll(journal, source, { startedAt, observedAt: now().toISOString(),
-        generatedAt: caughtUp ? scanStarted : undefined, maxAgeMs: 3 * workflowInterval * 1000,
-        samples: [...samples.values()], reason, partial: reason !== null, emptyHealthy: true })
-      for (const { id, attempt, resolved } of checked) journal.updateWorkflowAttempt(sourceId, id, attempt, startedAt, resolved)
-      journal.saveWorkflowScan(sourceId, scanStarted, caughtUp ? 1 : page)
+      const accepted = await retryJournalBusy(
+        () => recordStatePoll(journal, source, { startedAt, observedAt: now().toISOString(),
+          generatedAt: caughtUp ? scanStarted : undefined, maxAgeMs: 3 * workflowInterval * 1000,
+          samples: [...samples.values()], reason, partial: reason !== null, emptyHealthy: true }),
+        { signal, tracker: journal?.busyTracker },
+      )
+      await retryJournalBusy(
+        () => journal.completeWorkflowScan(sourceId, scanStarted, caughtUp ? 1 : page, checked, startedAt),
+        { signal, tracker: journal?.busyTracker },
+      )
       healthy = accepted && healthy
       if (deployment) {
         if (signal?.aborted) return false

@@ -60,7 +60,13 @@ and accepts whole seconds from 15 through 3600. GitHub has its own cadence.
 Leave one polling collector running per journal. In a second terminal, add the
 `event-publisher` directory to `PATH` and export the same `EVENTS_DB` before
 starting the tail. Ctrl-C stops either process. The collector finishes
-an in-progress bounded read before exiting.
+an in-progress bounded read before exiting. When the shared SQLite journal is
+temporarily busy or locked, `serve`, `relay`, and `subscribe` retry the affected
+journal step with short capped backoff (logging once if a busy episode lasts
+at least a second and once when it clears), while Jira webhooks that cannot be
+stored within the request retry budget respond with HTTP 503. Real journal
+faults (missing path, permissions, corrupt file, disk full) still stop the
+process with the specific fault reason.
 
 ```sh
 events sources

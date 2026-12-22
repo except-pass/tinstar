@@ -327,7 +327,10 @@ the procedure below.
 
 `events sources --db <path>` reports the last recorded relay state, the processed
 sequence, the last broker acknowledgment and the failing sequence during
-retries. If a checkpoint write fails, the relay exits with the attempted
+retries. Busy or locked journal checkpoint writes (`SQLITE_BUSY` / `SQLITE_LOCKED`)
+are retried with bounded backoff without ending the relay or re-sending
+published events; sustained busy periods log once on start and once when cleared.
+If a non-busy checkpoint write fails, the relay exits with the attempted
 sequence and state in supervisor output. The status command continues to show
 the last successful write. A failure to initialize or reload the checkpoint
 identifies the relay in supervisor output. Compare the saved sequence with

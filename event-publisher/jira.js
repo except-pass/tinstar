@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
+import { describeJournalFault, isJournalBusyError, retryJournalBusy } from './journal.js'
 import { normalizeActorTarget, resolveOwnerRoute, workflowCompletionTopic } from './ownerRouting.js'
 import { recordStatePoll, subjectToken } from './state.js'
 
@@ -804,9 +805,12 @@ export function jiraStateObserver(config, issueIds, token, { fetchIssue = fetch,
       }))
       if (signal?.aborted) return
       const observedAt = now().toISOString()
-      const accepted = recordStatePoll(journal, source, { startedAt, observedAt, samples: batch,
-        maxAgeMs: 3 * jiraStateInterval * 1000, reason: token ? null : 'Jira state read token is not configured' },
-      { previousBatchAt })
+      const accepted = await retryJournalBusy(
+        () => recordStatePoll(journal, source, { startedAt, observedAt, samples: batch,
+          maxAgeMs: 3 * jiraStateInterval * 1000, reason: token ? null : 'Jira state read token is not configured' },
+        { previousBatchAt }),
+        { signal, tracker: journal?.busyTracker },
+      )
       previousBatchAt = observedAt
       healthy = healthy && accepted
     }
@@ -830,6 +834,13 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     const hidden = projector(secret)(value)
     return token.length >= 12 && typeof hidden === 'string' ? projector(token)(hidden) : hidden
   }
+  const webhookBusyWaitMs = 2000
+  const shutdown = new AbortController()
+  const withBusyRetry = fn => retryJournalBusy(fn, {
+    signal: shutdown.signal,
+    tracker: journal?.busyTracker,
+    maxWaitMs: webhookBusyWaitMs,
+  })
   const readIssue = issueId => readJiraIssue(config, token, issueId)
   const acceptLink = async (delivery, body) => {
     const style = body.issueLink?.issueLinkType?.style
@@ -838,7 +849,7 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     if (!link) return { status: 400 }
     const action = body.webhookEvent === 'issuelink_deleted' ? 'deleted' : 'created'
     const native = `issuelink:${action}:${link.id}`
-    if (journal.hasJiraDelivery(config.source.source_id, delivery, native)) return { status: 204 }
+    if (await withBusyRetry(() => journal.hasJiraDelivery(config.source.source_id, delivery, native))) return { status: 204 }
     if (!token) return { status: 503 }
     const [sourceSide, destinationSide] = await Promise.all([readIssue(link.sourceId), readIssue(link.destinationId)])
     if (sourceSide.kind === 'transient' || destinationSide.kind === 'transient') return { status: 503 }
@@ -913,7 +924,7 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     if (linkEvents.has(body?.webhookEvent)) {
       if (!validDeliveryId(deliveryId, secret)) return respond(res, 400)
       const outcome = await acceptLink(deliveryId, body)
-      if (outcome.notice) journal.recordJiraDelivery(config.source.source_id, deliveryId, outcome.notice)
+      if (outcome.notice) await withBusyRetry(() => journal.recordJiraDelivery(config.source.source_id, deliveryId, outcome.notice))
       return respond(res, outcome.status)
     }
     if (!acceptedEvents.has(body?.webhookEvent)) return respond(res, 204)
@@ -926,11 +937,15 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     notice.events = routed.events
     notice.unrouted = routed.unrouted
     notice.unmappedActors = routed.unmappedActors
-    journal.recordJiraDelivery(config.source.source_id, deliveryId, notice)
+    await withBusyRetry(() => journal.recordJiraDelivery(config.source.source_id, deliveryId, notice))
     respond(res, 204)
   }
   const server = createServer({ headersTimeout: 5000, requestTimeout: 10000 }, (req, res) => {
-    void receive(req, res).catch(() => {
+    void receive(req, res).catch(error => {
+      if (!isJournalBusyError(error) && error.name !== 'AbortError') {
+        const fault = describeJournalFault(error)
+        if (fault) console.error(`events: Jira webhook storage failed: ${fault}`)
+      }
       if (!res.destroyed && !res.headersSent) respond(res, 503)
     })
   })
@@ -947,6 +962,7 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
   return {
     url: `http://${host}:${server.address().port}${webhookPath}`,
     close: () => new Promise(resolve => {
+      shutdown.abort()
       server.close(resolve)
       server.closeAllConnections()
     }),
