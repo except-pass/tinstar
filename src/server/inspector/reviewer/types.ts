@@ -396,6 +396,13 @@ export interface RecordedOwnerDecision {
   comment_link?: string
 }
 
+export interface RelayedOwnerAnswer {
+  comment_id: string
+  date: string
+  recorder: string
+  raw_quote: string
+}
+
 export interface ReviewerPacketContext {
   packet: ReviewPacket
   cardId?: string | null
