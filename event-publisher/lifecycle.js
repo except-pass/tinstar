@@ -3,6 +3,7 @@ import { readFile, readdir, realpath } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { entityId, fleetInventory } from './firstmate.js'
 import { readJiraIssue } from './jira.js'
+import { retryJournalBusy } from './journal.js'
 import { preserveStateRevision, subjectToken } from './state.js'
 
 export const lifecycleInterval = 20
@@ -167,8 +168,8 @@ function recoverLegacyOutcome(journal, sourceId, id, spawn, previous, reference,
     ? { type, at, witness: witness ?? String(at), cancellation: !witness } : null
 }
 
-function commit(journal, source, startedAt, observedAt, generatedAt, entries, partial) {
-  return journal.recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries,
+function commit(journal, source, startedAt, observedAt, generatedAt, entries, partial, signal) {
+  return retryJournalBusy(() => journal.recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries,
     health: partial ? 'partial' : 'ok', reason: partial ?? null,
     counts: { observed: entries.length, unverified: partial ? 1 : 0 },
   }, (before, fields, { entry }) => {
@@ -183,7 +184,7 @@ function commit(journal, source, startedAt, observedAt, generatedAt, entries, pa
       before = { ...before, knownState: fields.state, conflict: false }
     }
     return { changes: entry.facts, ...preserveStateRevision(before, fields, entry.stateObservation) }
-  })
+  }), { signal, tracker: journal?.busyTracker })
 }
 
 export function lifecycleObserver(home, mainMate, jira, token, { now = () => new Date(), readIssue = readJiraIssue } = {}) {
@@ -405,8 +406,8 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       ? [partial, 'terminal receipts with unverified worker eligibility'].filter(Boolean).join(', ') : partial
     // The fleet generation orders task snapshots. Archive generations and
     // terminal receipts have their own independent native ordering.
-    const workerOk = commit(journal, workerSource, startedAt, observedAt, null, entries, workerPartial)
-    const taskOk = commit(journal, taskSource, startedAt, observedAt, generatedAt, tasks, partial)
+    const workerOk = await commit(journal, workerSource, startedAt, observedAt, null, entries, workerPartial, signal)
+    const taskOk = await commit(journal, taskSource, startedAt, observedAt, generatedAt, tasks, partial, signal)
     return workerOk && taskOk
   }
 }

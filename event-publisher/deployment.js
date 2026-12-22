@@ -1,4 +1,5 @@
 import { hostname } from 'node:os'
+import { retryJournalBusy } from './journal.js'
 
 const shaPattern = /^[a-f0-9]{40}$/
 const deploymentEndpoint = 'http://127.0.0.1:5281/api/deployment'
@@ -101,8 +102,8 @@ export async function observeDeploymentEndpoint(journal, signal, { fetchEndpoint
       confidence_basis: deploymentSource.coverage,
     },
   }] : []
-  return journal.recordProviderPoll(deploymentSource, {
+  return retryJournalBusy(() => journal.recordProviderPoll(deploymentSource, {
     startedAt, observedAt, entries, health: revision ? 'ok' : 'unavailable',
     reason: reason ?? null, counts: { observed: entries.length },
-  }, deploymentDiff)
+  }, deploymentDiff), { signal, tracker: journal?.busyTracker })
 }

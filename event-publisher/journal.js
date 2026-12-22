@@ -223,27 +223,10 @@ function writerPath(path) {
   return path
 }
 
-const expectedSchemaObjects = [
-  'homes',
-  'sources',
-  'workflow_scans',
-  'workflow_attempt_ranges',
-  'entities',
-  'fleet_windows',
-  'worker_samples',
-  'worker_samples_inventory',
-  'jira_deliveries',
-  'events',
-  'events_live_state_topic',
-  'release_tag_evidence',
-  'release_tag_conflicts',
-  'jetstream_relays',
-  'jetstream_relay_source_accounting',
-  'jetstream_subscribers',
-  'jetstream_subscriber_receipts',
-  'jetstream_subscriber_wait_attempts',
-  'manual_state_operations',
-]
+const expectedSchemaObjects = Array.from(
+  schema.matchAll(/CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+([a-zA-Z0-9_]+)/gi),
+  match => match[1],
+)
 
 function isSchemaCurrent(db) {
   const existing = new Set(

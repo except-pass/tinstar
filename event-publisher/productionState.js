@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
+import { retryJournalBusy } from './journal.js'
 import { tagRepository } from './releaseTags.js'
 import { recordStatePoll } from './state.js'
 
@@ -44,7 +45,7 @@ export function productionObserver({ snapshotFile, components }, { readSnapshot 
     const observedAt = now().toISOString()
     const revision = typeof snapshot?.captured_at === 'string' ? Date.parse(snapshot.captured_at) : NaN
     const captured = Number.isFinite(revision) && revision <= Date.parse(observedAt)
-    return recordStatePoll(journal, productionSource, { startedAt, observedAt, maxAgeMs: freshnessMs,
+    return retryJournalBusy(() => recordStatePoll(journal, productionSource, { startedAt, observedAt, maxAgeMs: freshnessMs,
       reason: captured ? null : 'live production snapshot unavailable',
       samples: components.map(component => {
         const state = captured ? componentState(snapshot.components?.[component]) : null
@@ -57,6 +58,6 @@ export function productionObserver({ snapshotFile, components }, { readSnapshot 
             confidence_basis: 'component identity in the native live production snapshot' },
         }
       }),
-    })
+    }), { signal, tracker: journal?.busyTracker })
   }
 }

@@ -11,10 +11,10 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { test } from 'node:test'
-import { githubObserver, githubSource } from '../github.js'
+import { githubObserver, githubReader, githubSource } from '../github.js'
 import { publishPage, runRelay } from '../jetstream.js'
 import { jiraConfig, startJiraWebhook } from '../jira.js'
-import { tagSource } from '../releaseTags.js'
+import { releaseTagObserver, tagSource } from '../releaseTags.js'
 import {
   BusyTracker,
   describeJournalFault,
@@ -600,4 +600,68 @@ test('real faults end the CLI with distinct clear messages naming the fault', as
   // 4. Disk full mapping (SQLITE_FULL and ENOSPC)
   match(describeJournalFault({ code: 'ERR_SQLITE_ERROR', errcode: 13 }), /disk is full/)
   match(describeJournalFault({ code: 'ENOSPC' }), /disk is full/)
+})
+
+test('busy journal during releaseTagObserver does not repeat GitHub requests', async t => {
+  const dir = await sandbox(t)
+  const dbPath = join(dir, 'journal.sqlite')
+  const journal = new Journal(dbPath)
+  t.after(() => journal.close())
+  journal.registerSources([tagSource])
+
+  let tagCalls = 0
+  let deployCalls = 0
+  let lock = null
+  const observe = releaseTagObserver({
+    reader: githubReader({
+      get: async path => {
+        if (path.includes('/tags?')) {
+          tagCalls++
+          // Acquire a write lock after the GitHub tag fetch completes so recordReleaseTags hits SQLITE_BUSY.
+          lock = await holdWriteLock(dbPath, 450)
+          return {
+            status: 200,
+            headers: new Map([['x-ratelimit-remaining', '4000']]),
+            body: JSON.stringify([{ name: 'v1.0.0', commit: { sha: 'a'.repeat(40) } }]),
+          }
+        }
+        deployCalls++
+        return {
+          status: 200,
+          headers: new Map([['x-ratelimit-remaining', '4000']]),
+          body: JSON.stringify({ total_count: 0, workflow_runs: [] }),
+        }
+      },
+    }),
+  })
+
+  const ctrl = new AbortController()
+  let passes = 0
+  await pollProvider(async (j, sig) => {
+    passes++
+    const res = await observe(j, sig)
+    if (passes === 1) ctrl.abort()
+    return res
+  }, journal, 60, ctrl.signal)
+  if (lock) await lock.done
+
+  equal(tagCalls, 1)
+  equal(deployCalls, 1)
+  equal(journal.sources().find(s => s.source_id === tagSource.source_id)?.health, 'ok')
+})
+
+test('opening an existing journal recreates any missing schema index automatically', async t => {
+  const dir = await sandbox(t)
+  const dbPath = join(dir, 'journal.sqlite')
+  const initial = new Journal(dbPath)
+  initial.close()
+
+  const raw = new DatabaseSync(dbPath)
+  raw.exec('DROP INDEX events_live_state_topic')
+  equal(raw.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'events_live_state_topic'").get(), undefined)
+  raw.close()
+
+  const reopened = new Journal(dbPath)
+  t.after(() => reopened.close())
+  ok(reopened.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'events_live_state_topic'").get())
 })
