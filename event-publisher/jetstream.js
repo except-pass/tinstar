@@ -117,6 +117,7 @@ export async function publishPage(journal, config, js, sequence, signal) {
   for (const event of journal.events({ after: sequence, limit: pageSize })) {
     if (signal.aborted) break
     let ackAt = null
+    let outcome = 'not_selected'
     if (event.source.mode !== 'fixture') {
       const frame = relayFrame(journal, config, event)
       try {
@@ -129,10 +130,18 @@ export async function publishPage(journal, config, js, sequence, signal) {
         // and exact journal position without copying credentials or payloads.
         throw new RelayTransportError(`publish at journal #${event.sequence} failed (${error.name})`)
       }
-      if (frame) ackAt = new Date().toISOString()
+      if (frame) {
+        ackAt = new Date().toISOString()
+        outcome = 'forwarded'
+      } else if (restrictedComment(event)) {
+        outcome = 'restricted'
+      }
     }
     sequence = event.sequence
-    journal.updateRelay(config.name, sequence, 'ok', null, ackAt)
+    journal.updateRelay(config.name, sequence, 'ok', null, ackAt, {
+      sourceId: event.source?.source_id ?? 'unknown',
+      outcome,
+    })
   }
   return sequence
 }

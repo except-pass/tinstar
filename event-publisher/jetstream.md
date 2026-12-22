@@ -313,7 +313,11 @@ observation. The journal sequence is local to the originating journal.
 
 The committed journal is the durable outbox. The relay advances its SQLite
 cursor past a selected event only after a publish acknowledgment from the
-expected stream. A crash or lost acknowledgment reuses the original
+expected stream. Each checkpoint commits the per-source counts of forwarded, unselected and
+restricted events in the same transaction. On upgrade, accounting starts at
+the existing checkpoint. Eventer reports the earlier range as a coverage gap.
+
+A crash or lost acknowledgment reuses the original
 `event_id` as the NATS message ID. JetStream deduplicates inside its
 configured window. Consumers must deduplicate logical effects by the stable
 event ID even after that window. A broker acknowledgment confirms that the
@@ -361,13 +365,16 @@ without storing them again. If the destination changed, update the relay config.
 
 Keep the named relay stopped until the final stream recreation or replacement
 is complete and its checkpoint has been removed.
-As the journal owner on Hulk, remove only that relay's checkpoint from the
-live journal, then restart the relay to replay eligible facts from zero.
+As the journal owner on Hulk, remove that relay's per-source counts and
+checkpoint together from the live journal, then restart the relay to replay eligible facts from zero.
 For the shipped `hulk-jira` relay, run:
 
 ```sh
 sqlite3 -cmd '.timeout 5000' /home/farm/srv/event-publisher/data/journal.sqlite \
-  "DELETE FROM jetstream_relays WHERE name = 'hulk-jira';"
+  "BEGIN IMMEDIATE;
+   DELETE FROM jetstream_relay_source_accounting WHERE relay_name = 'hulk-jira';
+   DELETE FROM jetstream_relays WHERE name = 'hulk-jira';
+   COMMIT;"
 ```
 
 Replay uses the original event IDs. JetStream suppresses duplicate IDs within

@@ -1,0 +1,1227 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createRequire } from 'node:module'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
+import { JetStreamApiCodes, JetStreamApiError } from '@nats-io/jetstream'
+import {
+  eventerDeltaSchema,
+  eventerHistoryEntrySchema,
+  eventerHistoryResumeSchema,
+  eventerSnapshotSchema,
+  type EventerDelta,
+} from '../../../shared/eventer'
+import { probeBrokerStreams, processStreamMessage, startEventerRuntime, syncFromLocalJournal } from '../broker'
+import { evaluateWatch } from '../evaluator'
+import { normalizeIncomingEvent } from '../normalize'
+import {
+  EventerAuthorizationError,
+  EventerOperationConflictError,
+  EventerStore,
+  EventerValidationError,
+} from '../store'
+import { createInitialProgress, type StoredWatch, type StreamCategory, type StreamConsumerCatchup, type WatchRegistrationInput } from '../types'
+
+const req = createRequire(import.meta.url)
+const { DatabaseSync } = req('node:sqlite') as typeof import('node:sqlite')
+const { factTopic } = req('../../../../event-publisher/jetstream.js') as { factTopic(e: unknown): string }
+const { deploymentDiff, deploymentSource, observeDeploymentEndpoint, parseFloorAudit } = req('../../../../event-publisher/deployment.js') as {
+  deploymentDiff(b: unknown, a: unknown): { changes: Array<Record<string, unknown>> }
+  deploymentSource: Record<string, unknown> & { source_id: string }
+  observeDeploymentEndpoint(
+    journal: unknown,
+    signal: AbortSignal | undefined,
+    opts: { fetchEndpoint: () => Promise<Response>; now: () => Date },
+  ): Promise<boolean>
+  parseFloorAudit(jsonl: string, opts: { target: string }): Array<{ id: string; event_type: string; occurredAt: string; fields: Record<string, unknown>; evidence: Record<string, unknown> }>
+}
+const { releaseStateSource, tagSource } = req('../../../../event-publisher/releaseTags.js') as {
+  releaseStateSource: Record<string, unknown>
+  tagSource: Record<string, unknown>
+}
+const { githubSource } = req('../../../../event-publisher/github.js') as { githubSource: Record<string, unknown> }
+const { guardianSource } = req('../../../../event-publisher/guardian.js') as { guardianSource(opts: { serial: string }): Record<string, unknown> }
+const { sourcesFor } = req('../../../../event-publisher/firstmate.js') as { sourcesFor(h: { id: string; path: string; mode: string }): Array<Record<string, unknown>> }
+const { subjectToken } = req('../../../../event-publisher/state.js') as { subjectToken(s: string): string }
+
+const { Journal } = req('../../../../event-publisher/journal.js') as {
+  Journal: new (path: string, opts?: { readOnly?: boolean }) => {
+    db: { exec(sql: string): void; prepare(sql: string): { run(...args: unknown[]): void; get(...args: unknown[]): unknown } }
+    registerSources(sources: Array<{ provider: string; source_id: string; home_path: string | null }>, options?: { reconcile: boolean }): void
+    events(): Array<Record<string, unknown>>
+    close(): void
+  }
+}
+
+const dirs: string[] = []
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+const T0 = Date.parse('2026-10-15T14:00:00Z')
+const iso = (ms: number) => new Date(ms).toISOString()
+
+function targetMate(mate = 'mate-alpha') {
+  return {
+    recipient: {
+      target_id: `target:mate:${mate}`,
+      kind: 'mate' as const,
+      mate,
+      home: `/tmp/${mate}`,
+      display_name: mate,
+    },
+  }
+}
+
+describe('EventerStore SQLite persistence, atomicity, restart & cursor retention', () => {
+  it('persists watches, partial progress, atomic once reservation + delivery across store close/reopen', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-store-'))
+    dirs.push(dir)
+    let now = T0
+    const dbPath = join(dir, 'eventer.sqlite')
+
+    let store = new EventerStore({ dbPath, now: () => now })
+    const reg = store.registerWatch({
+      operation_id: 'op-all-of-1',
+      label: 'PR merged and bench calibrated',
+      condition: {
+        type: 'all_of',
+        parts: [
+          { kind: 'event_in_window', part_id: 'pr', window_ms: 120_000, family: 'github', event_type: 'pr.merged', filters: [{ field: 'pr_number', op: 'eq', value: 101 }] },
+          { kind: 'current_truth', part_id: 'bench', topic: 'tinstar.state.lab.bench-north', filters: [{ field: 'calibrated', op: 'eq', value: true }] },
+        ],
+      },
+      lifetime: { kind: 'once_with_deadline', deadline_at: iso(T0 + 120_000), notify_on_timeout: true },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Resume check' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    expect(reg.duplicate).toBe(false)
+    expect(reg.listener.status).toBe('armed')
+
+    // Idempotent operation_id returns identical registration without creating a second watch
+    const dup = store.registerWatch({
+      operation_id: 'op-all-of-1',
+      label: 'PR merged and bench calibrated',
+      condition: reg.listener.condition,
+      lifetime: reg.listener.lifetime,
+      action: reg.listener.action,
+      caller: reg.listener.caller,
+      target: targetMate('mate-alpha'),
+    }, now + 1000)
+    expect(dup.duplicate).toBe(true)
+    expect(dup.listener.listener_id).toBe(reg.listener.listener_id)
+    expect(store.listListeners()).toHaveLength(1)
+
+    // Same operation_id with different params throws conflict
+    expect(() => store.registerWatch({
+      operation_id: 'op-all-of-1',
+      label: 'Different label',
+      condition: reg.listener.condition,
+      lifetime: reg.listener.lifetime,
+      action: reg.listener.action,
+      caller: reg.listener.caller,
+      target: targetMate('mate-alpha'),
+    }, now + 1000)).toThrow(EventerOperationConflictError)
+
+    // Latch first part before restart
+    now += 10_000
+    const first = store.ingestFact({
+      kind: 'fact',
+      event_id: 'evt-pr-101',
+      source_id: 'github:linked-pulls',
+      environment: 'prod',
+      family: 'github',
+      event_type: 'pr.merged',
+      subject: { type: 'pr', id: 'acme/repo#101' },
+      observed_at: iso(now),
+      occurred_at: iso(now),
+      timing_honesty: 'source_occurred',
+      summary: 'PR 101 merged',
+      evidence_pointer: 'https://github.com/acme/repo/pull/101',
+      fields: { pr_number: 101 },
+    }, now)
+    expect(first.deliveries).toHaveLength(0)
+    expect(store.getListener(reg.listener.listener_id)?.partial_state?.satisfied_parts).toEqual(['pr'])
+    expect(store.getListener(reg.listener.listener_id)?.status_reason).toBeNull()
+
+    // Close and reopen store (simulating restart)
+    store.close()
+    store = new EventerStore({ dbPath, now: () => now })
+    expect(store.getListener(reg.listener.listener_id)?.partial_state?.satisfied_parts).toEqual(['pr'])
+    expect(store.getListener(reg.listener.listener_id)?.status_reason).toBeNull()
+
+    // Second part arrives at exact deadline -> match wins and creates delivery atomically
+    now = T0 + 120_000
+    const calibration = {
+      kind: 'state',
+      event_id: 'state-bench-1',
+      source_id: 'lab:bench',
+      environment: 'lab',
+      family: 'resource',
+      topic: 'tinstar.state.lab.bench-north',
+      subject: { type: 'resource', id: 'bench-north' },
+      observed_at: iso(now),
+      fresh_until: iso(now + 60_000),
+      revision: 1,
+      freshness: 'fresh',
+      state: { calibrated: true },
+      summary: 'Bench calibrated',
+      evidence_pointer: 'lab:bench#1',
+    } as const
+    const early = store.ingestState({ ...calibration, event_id: 'early-bench', revision: 0 }, now - 1000)
+    expect(eventerHistoryEntrySchema.parse(early.entry)).toMatchObject({
+      evaluation_status: 'not_evaluated', outcomes: [{ result: 'not_evaluated' }],
+    })
+    const second = store.ingestState(calibration, now)
+    expect(second.deliveries).toHaveLength(1)
+    expect(store.getListener(reg.listener.listener_id)?.status).toBe('matched')
+
+    // Deadline tick after match cannot cancel or create a timeout delivery
+    const tick = store.processTicks(now)
+    expect(tick.deliveries).toHaveLength(0)
+    expect(store.getListener(reg.listener.listener_id)?.status).toBe('matched')
+    expect(store.listDeliveriesForListener(reg.listener.listener_id)).toHaveLength(1)
+
+    // Snapshot, deltas, and history all validate strictly against shared contract schemas
+    const snapshot = store.getSnapshot(now)
+    expect(eventerSnapshotSchema.parse(snapshot).listeners).toHaveLength(1)
+    const deltas = store.getDeltasAfter('ev:seq:0', now)
+    expect(deltas.ok).toBe(true)
+    if (deltas.ok) {
+      for (const d of deltas.deltas) eventerDeltaSchema.parse(d)
+    }
+    const hist = store.getHistory({ after: 'ev:seq:0', limit: 10 }, now)
+    expect(eventerHistoryResumeSchema.parse(hist).status).toBe('ok')
+    store.close()
+  })
+
+  it.each(['timer', 'deadline', 'expiry'])('resolves operation retries after the %s passes', mode => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const cutoff = iso(T0 + 1000)
+    const input: WatchRegistrationInput = {
+      operation_id: 'retry', label: 'Time boundary',
+      condition: mode === 'timer'
+        ? { type: 'date_time', mode: 'at', timezone: 'UTC', at: cutoff }
+        : { type: 'next_occurrence', family: 'ci', event_type: 'job.done', filters: [] },
+      lifetime: mode === 'timer' ? { kind: 'once' }
+        : mode === 'deadline' ? { kind: 'once_with_deadline', deadline_at: cutoff, notify_on_timeout: true }
+          : { kind: 'until_date', expires_at: cutoff },
+      caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
+      action: { kind: 'wake_me', target_id: 'target:mate:alpha', message: 'Wake' }, target: targetMate('alpha'),
+    }
+    const original = store.registerWatch(input, T0)
+    store.processTicks(T0 + 1000)
+    const before = store.getSnapshot(T0 + 2000)
+    const retry = store.registerWatch(input, T0 + 2000)
+    expect(retry.duplicate).toBe(true)
+    expect(retry.listener.listener_id).toBe(original.listener.listener_id)
+    expect(retry.listener).toEqual(before.listeners[0])
+    expect(store.getSnapshot(T0 + 2000)).toEqual(before)
+    expect(() => store.registerWatch({ ...input, label: 'Changed' }, T0 + 2000)).toThrow(EventerOperationConflictError)
+    expect(() => store.registerWatch({ ...input, operation_id: 'new' }, T0 + 2000)).toThrow(EventerValidationError)
+    store.close()
+  })
+
+  it.each(['matched', 'timeout', 'silent'])('retains only the latest waking card binding after cleanup (%s)', mode => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-claims-'))
+    dirs.push(dir)
+    const dbPath = join(dir, 'claims.sqlite')
+    const store = new EventerStore({ dbPath, closedWatchRetentionMs: 1000 })
+    const db = new DatabaseSync(dbPath)
+    const bind = (generation: string, at: number, operationId = generation) => {
+      const { listener } = store.registerWatch({
+        operation_id: operationId, label: generation,
+        condition: mode === 'matched'
+          ? { type: 'date_time', mode: 'at', at: iso(at + 1000), timezone: 'UTC' }
+          : { type: 'next_occurrence', family: 'ci', event_type: 'job.done', filters: [] },
+        lifetime: { kind: 'once_with_deadline', deadline_at: iso(at + 2000), notify_on_timeout: mode === 'timeout' },
+        caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
+        action: { kind: 'wake_me', target_id: 'target:mate:alpha' }, target: targetMate('alpha'),
+      }, at)
+      db.prepare('UPDATE eventer_listeners SET card_binding_json = ? WHERE listener_id = ?').run(
+        JSON.stringify({ card_id: 'card', card_key: 'DEMO-1', wait_generation: generation }), listener.listener_id,
+      )
+      return listener.listener_id
+    }
+    const cleanup = (at: number) => store.upsertSourceHealth({
+      source_id: 'ci:runner', family: 'ci', provider: 'ci', health: 'ok', reason: null,
+      last_observed_at: iso(at), last_success_at: iso(at), fresh_until: iso(at + 1000), journal_accounting: null,
+    }, at)
+    const first = bind('first', T0)
+    const { deliveries } = store.processTicks(T0 + 2000)
+    expect(deliveries).toHaveLength(mode === 'silent' ? 0 : 1)
+    for (const delivery of deliveries) {
+      store.recordDeliveryAttempt(delivery.delivery_id, {
+        outcome: 'accepted', nextStatus: 'accepted', receipt_id: 'receipt', http_status: null,
+        error: null, via: 'inbox', parked_reason: null, next_attempt_at_ms: null,
+      }, T0 + 2100)
+    }
+    expect(store.isCardWaitClaimed('card', 'first')).toBe(mode !== 'silent')
+    const cancelled = bind('first', T0 + 2200, 'cancelled')
+    store.cancelListener(cancelled, { id: 'alpha', kind: 'mate', verification: 'proven' }, undefined, T0 + 2300)
+    cleanup(T0 + 4000)
+    expect(store.getListener(cancelled)).toBeNull()
+    expect(store.listDeliveriesForListener(first)).toEqual([])
+    expect(store.isCardWaitClaimed('card', 'first')).toBe(mode !== 'silent')
+    bind('second', T0 + 5000)
+    cleanup(T0 + 5100)
+    expect(store.getListener(first)).toBeNull()
+    expect(store.isCardWaitClaimed('card', 'first')).toBe(false)
+    expect(store.isCardWaitClaimed('card', 'second')).toBe(true)
+    db.close()
+    store.close()
+  })
+
+  it.each(['pause', 'stale', 'unavailable', 'accounting', 'late gap', 'healthy'])('checks absence coverage through %s', mode => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const source = {
+      source_id: 'ci:runner', provider: 'ci', family: 'ci' as const, health: 'ok' as const,
+      reason: null, last_observed_at: iso(T0), last_success_at: iso(T0), fresh_until: iso(T0 + 20_000),
+      journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
+    }
+    store.syncJournalAccounting([source], 1, T0)
+    const { listener } = store.registerWatch({
+      operation_id: 'absence', label: 'Missing heartbeat',
+      condition: { type: 'missing_expected_event', family: 'ci', event_type: 'heartbeat', filters: [], window_ms: 10_000, deadline_at: iso(T0 + 10_000), require_complete_coverage: true },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:alpha', message: 'Absent' },
+      caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('alpha'),
+    }, T0)
+    if (mode === 'pause') {
+      store.pauseListener(listener.listener_id, listener.caller, undefined, T0 + 1000)
+      store.resumeListener(listener.listener_id, listener.caller, T0 + 2000)
+    }
+    if (mode === 'stale') store.syncJournalAccounting([{ ...source, health: 'stale' }], 1, T0 + 1000)
+    if (mode === 'unavailable') store.upsertSourceHealth({ ...source, health: 'unavailable' }, T0 + 1000)
+    if (mode === 'accounting') store.syncJournalAccounting([source], 2, T0 + 1000)
+    store.syncJournalAccounting([source], 1, T0 + 3000)
+    if (mode === 'late gap') store.recordCoverageGap({
+      gap_id: 'gap:late', source_id: null, reason: 'dropped_events', expected_count: 1, accounted_count: 0,
+      missing_count: 1, from_cursor: null, to_cursor: null, detected_at: iso(T0 + 11_000), detail: 'Gap during catch-up',
+    }, T0 + 11_000)
+    expect(store.processTicks(T0 + 12_000).deliveries).toHaveLength(mode === 'healthy' ? 1 : 0)
+    store.close()
+  })
+
+  it('enforces pause, resume, cancel, authorization, and retention cursor expiry', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-ret-'))
+    dirs.push(dir)
+    let now = T0
+    const store = new EventerStore({ dbPath: join(dir, 'eventer.sqlite'), maxEvents: 3, now: () => now })
+
+    const reg = store.registerWatch({
+      operation_id: 'op-pause-1',
+      label: 'Pause test',
+      condition: { type: 'next_occurrence', family: 'ci', event_type: 'job.done', filters: [] },
+      lifetime: { kind: 'until_cancelled' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Job done' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+
+    // Wrong caller cannot pause
+    expect(() => store.pauseListener(reg.listener.listener_id, { id: 'mate-beta', kind: 'mate', verification: 'proven' }))
+      .toThrow(EventerAuthorizationError)
+
+    const paused = store.pauseListener(reg.listener.listener_id, reg.listener.caller, 'Maintenance')
+    expect(paused.status).toBe('paused')
+
+    // Emit 5 events (exceeding maxEvents: 3) while paused
+    for (let i = 1; i <= 5; i++) {
+      now += 1000
+      store.ingestFact({
+        kind: 'fact',
+        event_id: `evt-job-${i}`,
+        source_id: 'ci:runner',
+        environment: 'staging',
+        family: 'ci',
+        event_type: 'job.done',
+        subject: { type: 'job', id: `j-${i}` },
+        observed_at: iso(now),
+        occurred_at: iso(now),
+        timing_honesty: 'source_occurred',
+        summary: `Job ${i}`,
+        evidence_pointer: null,
+      }, now)
+    }
+    expect(store.listDeliveriesForListener(reg.listener.listener_id)).toHaveLength(0)
+
+    const resumed = store.resumeListener(reg.listener.listener_id, reg.listener.caller, now)
+    expect(resumed.listener.status).toBe('armed')
+
+    // Expired cursor returns expired_cursor with rebuild_required: true
+    const expiredHist = store.getHistory({ after: 'ev:seq:1' }, now)
+    expect(eventerHistoryResumeSchema.parse(expiredHist)).toMatchObject({
+      status: 'expired_cursor',
+      rebuild_required: true,
+    })
+
+    expect(store.getHistory({ after: 'ev:seq:0' }, now).status).toBe('expired_cursor')
+    const ret = store.getRetention()
+    const paged = store.getHistory({ limit: 2 }, now)
+    const parsedPage = eventerHistoryResumeSchema.parse(paged)
+    expect(parsedPage.status).toBe('ok')
+    if (parsedPage.status === 'ok') {
+      expect(parsedPage.entries[0]?.cursor).toBe(ret.oldest_cursor)
+      expect(parsedPage.entries).toHaveLength(2)
+      if (parsedPage.entries.length === 2) {
+        expect(parsedPage.entries[0]!.sequence).toBeLessThan(parsedPage.entries[1]!.sequence)
+      }
+    }
+
+    const cancelled = store.cancelListener(reg.listener.listener_id, reg.listener.caller, 'No longer needed', now)
+    expect(cancelled.status).toBe('cancelled')
+    store.close()
+  })
+
+  it('B8, B9, B11, B12, B13, B14: keeps fact source unknown until healthy, reconciles pre-upgrade journal once, records invalid/throwing stream events as gaps without payload, rejects missing env/fresh_until, re-evaluates future states on tick, and preserves journal_accounting across states', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-b-fixes-'))
+    dirs.push(dir)
+    let now = T0
+    const store = new EventerStore({ dbPath: join(dir, 'eventer.sqlite'), now: () => now })
+
+    // B8: Ingesting a fact from an unknown source must NOT mark health 'ok' or set last_success_at
+    store.ingestFact({
+      kind: 'fact',
+      event_id: 'fact-unk-src-1',
+      source_id: 'ci:new-runner',
+      environment: 'staging',
+      family: 'ci',
+      event_type: 'job.ok',
+      subject: { type: 'job', id: 'j-1' },
+      observed_at: iso(now),
+      occurred_at: iso(now),
+      timing_honesty: 'source_occurred',
+      summary: 'Job finished',
+      evidence_pointer: null,
+    }, now)
+    const srcHealth = store.getSnapshot(now).coverage.sources.find(s => s.source_id === 'ci:new-runner')
+    expect(srcHealth?.health).toBe('unknown')
+    expect(srcHealth?.last_success_at).toBeNull()
+
+    // B14: seed journal_accounting via syncJournalAccounting, then ingest a state for the same source -> accounting preserved
+    store.syncJournalAccounting([{
+      source_id: 'lab:sensor-1',
+      provider: 'lab',
+      family: 'resource',
+      health: 'ok',
+      reason: null,
+      last_observed_at: iso(now),
+      last_success_at: iso(now),
+      fresh_until: null,
+      journal_accounting: {
+        from_position: 10,
+        journal_position: 15,
+        forwarded: 3,
+        not_selected: 2,
+        restricted: 0,
+      },
+    }], 5, now)
+    store.ingestState({
+      kind: 'state',
+      event_id: 'st-preserve-acc',
+      source_id: 'lab:sensor-1',
+      environment: 'lab',
+      family: 'resource',
+      topic: 'tinstar.state.lab.sensor-1',
+      subject: { type: 'bench', id: 'sensor-1' },
+      observed_at: iso(now),
+      fresh_until: iso(now + 60_000),
+      freshness: 'fresh',
+      revision: 1,
+      state: { calibrated: false },
+      summary: 'Bench uncalibrated',
+      evidence_pointer: null,
+    }, now)
+    const preserved = store.getSnapshot(now).coverage.sources.find(s => s.source_id === 'lab:sensor-1')
+    expect(preserved?.journal_accounting).toEqual({
+      from_position: 10,
+      journal_position: 15,
+      forwarded: 3,
+      not_selected: 2,
+      restricted: 0,
+    })
+
+    // B13: future-dated state observation is re-evaluated once the clock reaches observed_at_ms
+    store.registerWatch({
+      operation_id: 'op-future-state',
+      label: 'Wait for future calibration',
+      condition: {
+        type: 'current_state',
+        topic: 'tinstar.state.lab.sensor-1',
+        filters: [{ field: 'calibrated', op: 'eq', value: true }],
+      },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Calibrated!' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    store.ingestState({
+      kind: 'state',
+      event_id: 'st-future-calibrated',
+      source_id: 'lab:sensor-1',
+      environment: 'lab',
+      family: 'resource',
+      topic: 'tinstar.state.lab.sensor-1',
+      subject: { type: 'bench', id: 'sensor-1' },
+      observed_at: iso(now + 5_000),
+      fresh_until: iso(now + 60_000),
+      freshness: 'fresh',
+      revision: 2,
+      state: { calibrated: true },
+      summary: 'Bench calibrated',
+      evidence_pointer: null,
+    }, now)
+    // Not yet matched before observed_at
+    expect(store.listListeners({ status: 'matched' })).toHaveLength(0)
+    // Advance clock past observed_at and run processTicks -> evaluates future state and matches
+    now += 5_000
+    const tickRes = store.processTicks(now)
+    expect(tickRes.deliveries).toHaveLength(1)
+    expect(store.listListeners({ status: 'matched' })).toHaveLength(1)
+
+    // B12: never guess prod; reject state missing fresh_until
+    expect(normalizeIncomingEvent('tinstar.fact.ci.job.1', {
+      schema: 'event-publisher.event.v1',
+      event_id: 'no-env-1',
+      event_type: 'job.ok',
+      source: { provider: 'ci' },
+      subject: { type: 'job', id: 'j-1' },
+      observed_at: iso(now),
+    })).toBeNull()
+    expect(normalizeIncomingEvent('tinstar.state.lab.bench.1', {
+      schema: 'tinstar.state.v1',
+      event_id: 'no-fresh-until-1',
+      topic: 'tinstar.state.lab.bench.1',
+      environment: 'lab',
+      source: { provider: 'lab', environment: 'lab' },
+      subject: { type: 'bench', id: 'b-1' },
+      observed_at: iso(now),
+      state: { calibrated: true },
+    })).toBeNull()
+    expect(normalizeIncomingEvent('tinstar.state.lab.bench.1', {
+      kind: 'state',
+      event_id: 'no-fresh-until-2',
+      source_id: 'lab:bench',
+      environment: 'lab',
+      family: 'resource',
+      topic: 'tinstar.state.lab.bench.1',
+      subject: { type: 'bench', id: 'b-1' },
+      observed_at: iso(now),
+      freshness: 'fresh',
+      state: { calibrated: true },
+    })).toBeNull()
+
+    // B11: bad JSON, null normalized event, and repeated store throws record coverage gaps without payload and nak/ack properly
+    let acked = 0
+    let naks = 0
+    await processStreamMessage('TINSTAR_FACTS', {
+      subject: 'tinstar.fact.ci.bad',
+      seq: 101,
+      info: { deliveryCount: 1 },
+      json() { throw new SyntaxError('Unexpected token <SECRET_PAYLOAD>') },
+      async ackAck() { acked++; return true },
+      nak() { naks++ },
+    }, store, now)
+    expect(acked).toBe(1)
+    expect(store.getSnapshot(now).coverage.gaps.some(g => g.gap_id === 'gap:stream:TINSTAR_FACTS:101' && g.reason === 'dropped_events' && !g.detail.includes('SECRET_PAYLOAD'))).toBe(true)
+
+    await processStreamMessage('TINSTAR_FACTS', {
+      subject: 'tinstar.fact.ci.noenv',
+      seq: 102,
+      info: { deliveryCount: 1 },
+      json() {
+        return {
+          schema: 'event-publisher.event.v1',
+          event_id: 'no-env-stream',
+          event_type: 'job.ok',
+          source: { provider: 'ci' },
+          subject: { type: 'job', id: 'j-9' },
+          observed_at: iso(now),
+        }
+      },
+      async ackAck() { acked++; return true },
+      nak() { naks++ },
+    }, store, now)
+    expect(acked).toBe(2)
+    expect(store.getSnapshot(now).coverage.gaps.some(g => g.gap_id === 'gap:stream:TINSTAR_FACTS:102')).toBe(true)
+
+    const failingStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      ingestFact() { throw new Error('synthetic sqlite error') },
+    }) as EventerStore
+    const validMsg = (deliveryCount: number) => ({
+      subject: 'tinstar.fact.ci.job.throw',
+      seq: 103,
+      info: { deliveryCount },
+      json() {
+        return {
+          schema: 'event-publisher.event.v1',
+          event_id: 'evt-throw-1',
+          event_type: 'job.ok',
+          source: { provider: 'ci', source_id: 'ci:runner', environment: 'staging' },
+          subject: { type: 'job', id: 'j-throw' },
+          observed_at: iso(now),
+        }
+      },
+      async ackAck() { acked++; return true },
+      nak() { naks++ },
+    })
+    expect(await processStreamMessage('TINSTAR_FACTS', validMsg(1), failingStore, now)).toBe('retry')
+    expect(naks).toBe(1)
+    expect(await processStreamMessage('TINSTAR_FACTS', validMsg(2), failingStore, now)).toBe('retry')
+    expect(naks).toBe(2)
+    expect(await processStreamMessage('TINSTAR_FACTS', validMsg(3), failingStore, now)).toBe('gap')
+    expect(acked).toBe(3)
+    expect(store.getSnapshot(now).coverage.gaps.some(g => g.gap_id === 'gap:stream:TINSTAR_FACTS:103')).toBe(true)
+
+    store.close()
+
+    // B9: Pre-upgrade journal with historical events and accounting starting at seq 2 reports zero dropped gap + single unobserved_window notice in history
+    const b9Store = new EventerStore({ dbPath: join(dir, 'eventer-b9.sqlite'), now: () => now })
+    const journalPath = join(dir, 'journal.sqlite')
+    const journal = new Journal(journalPath)
+    journal.registerSources([
+      { provider: 'ci', source_id: 'ci:active', home_path: null },
+      { provider: 'ci', source_id: 'ci:quiet', home_path: null },
+    ])
+    journal.db.exec(`
+      UPDATE sources SET health = 'ok', last_attempt_at = '${iso(now)}', last_success_at = '${iso(now)}';
+      INSERT INTO events (event_id, source_id, subject_type, subject_id, envelope)
+      VALUES
+        ('pre-1', 'ci:active', 'job', '1', '{}'),
+        ('pre-2', 'ci:active', 'job', '2', '{}'),
+        ('post-3', 'ci:active', 'job', '3', '{}');
+      INSERT INTO jetstream_relays (name, stream, sequence, health, accounting_from_seq, accounting_started_at)
+      VALUES ('test-relay', 'TINSTAR_FACTS', 3, 'ok', 2, '2026-10-15T14:00:00Z');
+      INSERT INTO jetstream_relay_source_accounting (relay_name, source_id, from_position, journal_position, forwarded, not_selected, restricted, updated_at)
+      VALUES ('test-relay', 'ci:active', 2, 3, 1, 0, 0, '2026-10-15T14:00:01Z');
+    `)
+    journal.close()
+
+    syncFromLocalJournal(b9Store, journalPath, 'test-relay', now)
+    expect(b9Store.getSnapshot(now).coverage.gaps).toEqual([])
+    const notices = (b9Store.getHistory({}) as { entries: Array<{ kind: string; gap?: { reason: string; detail: string } | null }> }).entries
+      .filter(e => e.kind === 'coverage_gap' && e.gap?.reason === 'unobserved_window')
+    expect(notices).toHaveLength(1)
+    expect(notices[0]!.gap!.detail).toContain('not observed before')
+
+    // Syncing again does NOT duplicate the unobserved_window notice
+    syncFromLocalJournal(b9Store, journalPath, 'test-relay', now + 1000)
+    const noticesAfter = (b9Store.getHistory({}) as { entries: Array<{ kind: string; gap?: { reason: string } | null }> }).entries
+      .filter(e => e.kind === 'coverage_gap' && e.gap?.reason === 'unobserved_window')
+    expect(noticesAfter).toHaveLength(1)
+
+    const updatedJournal = new Journal(journalPath)
+    updatedJournal.registerSources([{ provider: 'ci', source_id: 'ci:quiet', home_path: null }], { reconcile: true })
+    syncFromLocalJournal(b9Store, journalPath, 'test-relay', now + 2000)
+    expect(b9Store.getCoverageSummary()).toMatchObject({ status: 'complete', gaps: [], sources: [{ source_id: 'ci:quiet' }] })
+    updatedJournal.registerSources([], { reconcile: true })
+    syncFromLocalJournal(b9Store, journalPath, 'test-relay', now + 3000)
+    expect(b9Store.getCoverageSummary()).toMatchObject({ status: 'complete', gaps: [], sources: [] })
+    updatedJournal.db.exec("UPDATE jetstream_relay_source_accounting SET forwarded = 0 WHERE source_id = 'ci:active'")
+    syncFromLocalJournal(b9Store, journalPath, 'test-relay', now + 4000)
+    expect(b9Store.getCoverageSummary().gaps).toMatchObject([
+      { source_id: 'ci:active', reason: 'dropped_events', expected_count: 1, accounted_count: 0, missing_count: 1 },
+    ])
+    updatedJournal.close()
+    b9Store.close()
+  })
+
+  it('C15-C18: suppresses no-op accounting deltas, separates history/delta limits, throttles journal reads, keeps tick/delivery reasons, prunes processed events & closed watches, and rejects repeating one-shot conditions', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-c-fixes-'))
+    dirs.push(dir)
+    let now = T0
+    const dbPath = join(dir, 'eventer-c.sqlite')
+    const deltas: EventerDelta[] = []
+    const store = new EventerStore({
+      dbPath,
+      maxEvents: 2,
+      maxDeltas: 10,
+      maxAgeMs: null,
+      processedRetentionMs: 10_000,
+      closedWatchRetentionMs: 10_000,
+      now: () => now,
+    })
+    store.subscribeDeltas(d => deltas.push(d))
+
+    // C18: refuse repeating lifetimes on date_time and missing_expected_event
+    expect(() => store.registerWatch({
+      operation_id: 'op-repeat-dt',
+      label: 'Bad repeating timer',
+      condition: { type: 'date_time', at: iso(now + 5000), timezone: 'UTC', mode: 'at' },
+      lifetime: { kind: 'until_cancelled' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Ping' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)).toThrow(EventerValidationError)
+    expect(() => store.registerWatch({
+      operation_id: 'op-repeat-missing',
+      label: 'Bad repeating absence',
+      condition: { type: 'missing_expected_event', family: 'ci', event_type: 'hb', filters: [], window_ms: 5000, deadline_at: iso(now + 5000), require_complete_coverage: true },
+      lifetime: { kind: 'until_date', expires_at: iso(now + 10_000) },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Missing' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)).toThrow(EventerValidationError)
+
+    // C15: syncJournalAccounting writes a delta once when sources appear, NOT on repeated identical calls with newer timestamps
+    const makeAccSources = (tsMs: number, health: 'ok' | 'stale' = 'ok') => ([{
+      source_id: 'ci:runner',
+      provider: 'ci',
+      family: 'ci' as const,
+      health,
+      reason: health === 'stale' ? 'Poller stalled' : null,
+      last_observed_at: iso(tsMs),
+      last_success_at: iso(tsMs),
+      fresh_until: null,
+      journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
+    }])
+    store.syncJournalAccounting(makeAccSources(now), 1, now)
+    expect(deltas).toHaveLength(1)
+    now += 1000
+    store.syncJournalAccounting(makeAccSources(now), 1, now)
+    now += 1000
+    store.syncJournalAccounting(makeAccSources(now), 1, now)
+    expect(deltas).toHaveLength(1)
+
+    // When health actually changes, a new delta is emitted
+    now += 1000
+    store.syncJournalAccounting(makeAccSources(now, 'stale'), 1, now)
+    expect(deltas).toHaveLength(2)
+
+    // C15: Separate limits — 4 history entries prune old history (maxEvents: 2) while deltas (maxDeltas: 10) keep cursor ev:seq:1 readable
+    for (let i = 1; i <= 4; i++) {
+      now += 1000
+      store.ingestFact({
+        kind: 'fact',
+        event_id: `evt-sep-${i}`,
+        source_id: 'ci:runner',
+        environment: 'staging',
+        family: 'ci',
+        event_type: 'job.ok',
+        subject: { type: 'job', id: `j-${i}` },
+        observed_at: iso(now),
+        occurred_at: iso(now),
+        timing_honesty: 'source_occurred',
+        summary: `Job ${i}`,
+        evidence_pointer: null,
+      }, now)
+    }
+    expect(store.getDeltasAfter('ev:seq:1', now).ok).toBe(true)
+    expect(store.getHistory({ after: 'ev:seq:1' }, now).status).toBe('expired_cursor')
+
+    // C16: Tick outcomes (date_time fired, once_with_deadline timeout, missing_expected_event unknown) carry reasons on listener_changed AND delivery message
+    const timerWatch = store.registerWatch({
+      operation_id: 'op-c16-timer',
+      label: 'Timer fire reason',
+      condition: { type: 'date_time', at: iso(now + 2000), timezone: 'UTC', mode: 'at' },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Alarm' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    const timeoutWatch = store.registerWatch({
+      operation_id: 'op-c16-timeout',
+      label: 'Timeout reason',
+      condition: { type: 'next_occurrence', family: 'ci', event_type: 'never.happens', filters: [] },
+      lifetime: { kind: 'once_with_deadline', deadline_at: iso(now + 2000), notify_on_timeout: true },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Watch timed' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    const missingWatch = store.registerWatch({
+      operation_id: 'op-c16-missing',
+      label: 'Missing unknown reason',
+      condition: { type: 'missing_expected_event', family: 'ci', event_type: 'hb', filters: [], window_ms: 2000, deadline_at: iso(now + 2000), require_complete_coverage: true },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Absent' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+
+    const deltaCountBeforeTick = deltas.length
+    now += 2000
+    const c16Tick = store.processTicks(now)
+    expect(c16Tick.deliveries).toHaveLength(2)
+    const tickDeltas = deltas.slice(deltaCountBeforeTick)
+    const listenerChanges = tickDeltas.flatMap(d => d.changes)
+      .filter((c): c is Extract<EventerDelta['changes'][number], { kind: 'listener_changed' }> => c.kind === 'listener_changed')
+    const byId = new Map(listenerChanges.map(c => [c.listener.listener_id, c.listener]))
+    expect(byId.get(timerWatch.listener.listener_id)?.status_reason).toMatch(/Timer fired/i)
+    expect(byId.get(timeoutWatch.listener.listener_id)?.status_reason).toMatch(/Timed out/i)
+    expect(byId.get(missingWatch.listener.listener_id)?.status_reason).toMatch(/Unknown because/i)
+
+    const timerDelivery = store.listDeliveriesForListener(timerWatch.listener.listener_id)[0]!
+    const timeoutDelivery = store.listDeliveriesForListener(timeoutWatch.listener.listener_id)[0]!
+    expect(store.getDelivery(timerDelivery.delivery_id)?.message).toMatch(/Timer fired/i)
+    expect(store.getDelivery(timeoutDelivery.delivery_id)?.message).toMatch(/Timed out/i)
+
+    // C17: Prune old processed events and finished closed watches; keep unfinished closed watches
+    store.recordDeliveryAttempt(timerDelivery.delivery_id, {
+      outcome: 'accepted',
+      nextStatus: 'accepted',
+      http_status: null,
+      receipt_id: 'rcpt-c17',
+      via: 'inbox',
+      error: null,
+      parked_reason: null,
+      next_attempt_at_ms: null,
+    }, now)
+    now += 15_000
+    store.ingestFact({
+      kind: 'fact',
+      event_id: 'evt-prune-trigger',
+      source_id: 'ci:runner',
+      environment: 'staging',
+      family: 'ci',
+      event_type: 'job.ok',
+      subject: { type: 'job', id: 'j-prune' },
+      observed_at: iso(now),
+      occurred_at: iso(now),
+      timing_honesty: 'source_occurred',
+      summary: 'Prune trigger',
+      evidence_pointer: null,
+    }, now)
+
+    expect(store.getListener(timerWatch.listener.listener_id)).toBeNull()
+    expect(store.getListener(timeoutWatch.listener.listener_id)).not.toBeNull()
+    store.close()
+    const rawDb = new DatabaseSync(dbPath) as SqliteDatabase
+    const oldProcessed = rawDb.prepare("SELECT 1 FROM eventer_processed_events WHERE event_id = 'evt-sep-1'").get()
+    const recentProcessed = rawDb.prepare("SELECT 1 FROM eventer_processed_events WHERE event_id = 'evt-prune-trigger'").get()
+    rawDb.close()
+    expect(oldProcessed).toBeUndefined()
+    expect(recentProcessed).toBeDefined()
+
+    // C15: Runtime tick loop throttles journal reads to at most once every 30s
+    const jPath = join(dir, 'throttle-journal.sqlite')
+    const j = new Journal(jPath)
+    j.registerSources([{ provider: 'ci', source_id: 'ci:throttle', home_path: null }])
+    j.db.exec(`
+      INSERT INTO jetstream_relays (name, stream, sequence, health, accounting_from_seq, accounting_started_at)
+      VALUES ('r-throttle', 'TINSTAR_FACTS', 0, 'ok', 0, '${iso(now)}');
+    `)
+    j.close()
+
+    const throttleStore = new EventerStore({ dbPath: join(dir, 'eventer-throttle.sqlite'), now: () => now })
+    const syncSpy = vi.spyOn(throttleStore, 'syncJournalAccounting')
+    let simNow = now
+    const stop = startEventerRuntime({
+      journalPath: jPath,
+      relayName: 'r-throttle',
+      retention: { maxEvents: 100, maxDeltas: 500, maxAgeMs: null, processedRetentionMs: null, closedWatchRetentionMs: null },
+      targets: [],
+      delivery: { maxAttempts: 3, initialBackoffMs: 100, maxBackoffMs: 1000, timeoutMs: 2000 },
+    }, throttleStore, {
+      drainDue: async () => {},
+    } as never, { now: () => simNow, tickIntervalMs: 15 })
+    await new Promise(r => setTimeout(r, 35))
+    expect(syncSpy).toHaveBeenCalledTimes(1)
+    simNow += 10_000
+    await new Promise(r => setTimeout(r, 40))
+    expect(syncSpy).toHaveBeenCalledTimes(1)
+    simNow += 25_000
+    await new Promise(r => setTimeout(r, 40))
+    expect(syncSpy).toHaveBeenCalledTimes(2)
+    stop()
+    throttleStore.close()
+  })
+
+  it('E24-E26: infers environment across all real publisher shapes without gaps, distinguishes StreamNotFound from timeouts/permission errors, and preserves stream gaps across accounting runs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-e-fixes-'))
+    dirs.push(dir)
+    const now = T0
+    const nowIso = iso(now)
+    const freshIso = iso(now + 120_000)
+    const store = new EventerStore({ dbPath: join(dir, 'eventer-e.sqlite'), maxStreamGaps: 2, now: () => now })
+
+    // E24: Build real-shaped events across all publishers (using publisher exports where available)
+    const fmSources = sourcesFor({ id: 'mate-alpha', path: '/srv/example-mates/mate-alpha', mode: 'live' })
+    const fmTaskSrc = fmSources.find(s => s.type === 'task')!
+    const fmWorkerSrc = fmSources.find(s => s.type === 'worker')!
+    const floorSha = 'a'.repeat(40)
+    const floorObs = parseFloorAudit(JSON.stringify({ action: 'floor-deployment', time: nowIso, newSha: floorSha, id: `floor:${floorSha}` }), { target: 'demo-host' })[0]!
+    const floorDiff = deploymentDiff({ revision: 'b'.repeat(40) }, { revision: floorSha }).changes[0]!
+    const gSrc = guardianSource({ serial: 'G-DEMO-1' })
+
+    const publisherPayloads: Array<{ subject: string; payload: Record<string, unknown>; expectedEnv: string }> = [
+      // 1 & 2. Jira facts without mode -> prod
+      {
+        subject: 'tinstar.fact.jira.ticket.tsw-1',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-jira-comment',
+          event_type: 'ticket.comment.created',
+          source: { provider: 'jira', source_id: 'jira:cloud:demo:project:10001' },
+          subject: { type: 'ticket', id: 'jira:ticket:demo:1' },
+          observed_at: nowIso,
+          occurred_at: nowIso,
+          evidence: { source_reference: { issue_id: '1', issue_key: 'DEMO-1', comment_id: 'c1', comment_visibility_restricted: false } },
+        },
+      },
+      {
+        subject: 'tinstar.fact.jira.ticket.tsw-2',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-jira-status',
+          event_type: 'ticket.status.changed',
+          source: { provider: 'jira', source_id: 'jira:cloud:demo:project:10001' },
+          subject: { type: 'ticket', id: 'jira:ticket:demo:2' },
+          observed_at: nowIso,
+          occurred_at: nowIso,
+          change: { field: 'status', before: 'In Progress', after: 'Done' },
+          evidence: { source_reference: { issue_id: '2', issue_key: 'DEMO-2' } },
+        },
+      },
+      // 3. Jira ticket state observation without mode -> prod
+      {
+        subject: `tinstar.state.jira.ticket.${subjectToken('jira:ticket:demo:3')}`,
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'e24-jira-state',
+          topic: `tinstar.state.jira.ticket.${subjectToken('jira:ticket:demo:3')}`,
+          source_id: 'jira:ticket:demo:project:10001',
+          observed_at: nowIso,
+          fresh_until: freshIso,
+          revision: 1,
+          state: { status: 'In Progress' },
+        },
+      },
+      // 4. GitHub workflow state observation (bare frame) -> prod
+      {
+        subject: 'tinstar.state.github.workflow.demo_repo.ci_yml.main',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'e24-workflow-state',
+          topic: 'tinstar.state.github.workflow.demo_repo.ci_yml.main',
+          source_id: 'github:workflow-completion',
+          observed_at: nowIso,
+          fresh_until: freshIso,
+          state: { conclusion: 'success' },
+        },
+      },
+      // 5. Release state observation (publisher source & .prod. topic) -> prod
+      {
+        subject: 'tinstar.state.release.cmsandbox.prod',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'e24-release-state',
+          topic: 'tinstar.state.release.cmsandbox.prod',
+          source_id: String(releaseStateSource.source_id),
+          observed_at: nowIso,
+          fresh_until: freshIso,
+          state: { version: 'v1.0.0' },
+        },
+      },
+      // 6. GitHub tag.pushed (mode: live) -> prod
+      {
+        subject: factTopic({ source: tagSource, subject: { type: 'tag', id: 'tag-1' } }),
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-tag-pushed',
+          event_type: 'tag.pushed',
+          source: { provider: tagSource.provider, source_id: tagSource.source_id, mode: tagSource.mode },
+          subject: { type: 'tag', id: 'github:tag:acme/app:v1.0.0' },
+          observed_at: nowIso,
+          occurred_at: nowIso,
+          change: { field: 'sha', before: null, after: floorSha },
+          evidence: { source_reference: { repo: 'acme/app', tag: 'v1.0.0' } },
+        },
+      },
+      // 7. GitHub pr.checks.observed (mode: live) -> prod
+      {
+        subject: 'tinstar.fact.github.pr.pr-1',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-pr-checks',
+          event_type: 'pr.checks.observed',
+          source: { provider: githubSource.provider, source_id: githubSource.source_id, mode: githubSource.mode },
+          subject: { type: 'pr', id: 'https://github.com/acme/app/pull/1' },
+          observed_at: nowIso,
+          change: { after: { state: 'passed' } },
+          evidence: { source_reference: { repository: 'acme/app', number: 1 } },
+        },
+      },
+      // 8 & 9. Firstmate worker.current_state.changed & task.state.changed (mode: live) -> prod
+      {
+        subject: 'tinstar.fact.firstmate.worker.w1',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-worker-state',
+          event_type: 'worker.current_state.changed',
+          source: { provider: 'firstmate', source_id: fmWorkerSrc.source_id, mode: fmWorkerSrc.mode },
+          subject: { type: 'worker', id: 'worker:mate-alpha:1' },
+          observed_at: nowIso,
+          change: { field: 'current_state', before: 'idle', after: 'working' },
+          evidence: { source_reference: { spawn_gen: 'g1' } },
+        },
+      },
+      {
+        subject: 'tinstar.fact.firstmate.task.t1',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-task-state',
+          event_type: 'task.state.changed',
+          source: { provider: 'firstmate', source_id: fmTaskSrc.source_id, mode: fmTaskSrc.mode },
+          subject: { type: 'task', id: 'task:mate-alpha:t1' },
+          observed_at: nowIso,
+          change: { field: 'state', before: 'open', after: 'done' },
+          evidence: { source_reference: { task_id: 't1' } },
+        },
+      },
+      // 10. Floor deployment.revision.changed -> prod
+      {
+        subject: 'tinstar.fact.deployment.deployment.floor',
+        expectedEnv: 'prod',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          event_id: 'e24-deploy-floor',
+          event_type: String(floorDiff.event_type),
+          source: { provider: 'deployment', source_id: 'deployment:demo-host', mode: 'live' },
+          subject: { type: 'deployment', id: floorObs.id },
+          observed_at: nowIso,
+          occurred_at: floorObs.occurredAt,
+          fields: floorObs.fields,
+          change: floorDiff.change,
+          evidence: floorObs.evidence,
+        },
+      },
+      // 11. Guardian state with explicit lab environment -> lab
+      {
+        subject: 'tinstar.state.guardian.G-DEMO-1',
+        expectedEnv: 'lab',
+        payload: {
+          schema: 'tinstar.state.v1',
+          kind: 'state',
+          event_id: 'e24-guardian-lab',
+          topic: 'tinstar.state.guardian.G-DEMO-1',
+          source_id: String(gSrc.source_id),
+          observed_at: nowIso,
+          fresh_until: freshIso,
+          revision: 1,
+          state: { online: true },
+          evidence: { source_reference: { environment: 'lab', serial: 'G-DEMO-1' } },
+        },
+      },
+    ]
+
+    for (let i = 0; i < publisherPayloads.length; i++) {
+      const item = publisherPayloads[i]!
+      const normalized = normalizeIncomingEvent(item.subject, item.payload, nowIso)
+      expect(normalized).not.toBeNull()
+      expect(normalized?.environment).toBe(item.expectedEnv)
+      const outcome = await processStreamMessage('TINSTAR_FACTS', {
+        subject: item.subject,
+        seq: i + 1,
+        info: { deliveryCount: 1 },
+        json: () => item.payload,
+        async ackAck() { return true },
+        nak() {},
+      }, store, now)
+      expect(outcome).toBe('ingested')
+    }
+    // Whole batch leaves ZERO gaps
+    expect(store.getSnapshot(now).coverage.gaps).toEqual([])
+
+    // Bare guardian / unknown deployment / unknown provider without env or topic or floor -> refused under Point 11
+    expect(normalizeIncomingEvent('tinstar.state.guardian.G-DEMO-1', {
+      schema: 'tinstar.state.v1',
+      kind: 'state',
+      event_id: 'e24-guardian-no-env',
+      topic: 'tinstar.state.guardian.G-DEMO-1',
+      source_id: String(gSrc.source_id),
+      observed_at: nowIso,
+      fresh_until: freshIso,
+      state: { online: true },
+    }, nowIso)).toBeNull()
+    expect(normalizeIncomingEvent('tinstar.fact.deployment.unknown', {
+      schema: 'event-publisher.event.v1',
+      event_id: 'e24-deploy-no-env',
+      event_type: 'deployment.revision.changed',
+      source: { provider: 'deployment', source_id: 'deployment:other', mode: 'live' },
+      subject: { type: 'deployment', id: 'other' },
+      observed_at: nowIso,
+    }, nowIso)).toBeNull()
+
+    // E25: probeBrokerStreams removes StreamNotFoundError, keeps timeout/permission errors as disconnected & retries -> waiting then unknown
+    const catchupNotFound = new Map<StreamCategory, StreamConsumerCatchup>([
+      ['facts', { stream: 'TINSTAR_FACTS', connected: false, caughtUp: false, caughtUpAtMs: null, disconnectedSinceMs: now, reason: null }],
+      ['workflows', { stream: 'TINSTAR_WORKFLOW_STATES', connected: false, caughtUp: false, caughtUpAtMs: null, disconnectedSinceMs: now, reason: null }],
+    ])
+    const activeFeeds = await probeBrokerStreams({
+      async info(stream) {
+        if (stream === 'TINSTAR_WORKFLOW_STATES') {
+          throw new JetStreamApiError({ code: 404, err_code: JetStreamApiCodes.StreamNotFound, description: 'stream not found' })
+        }
+        return {}
+      },
+    }, [
+      { category: 'facts', stream: 'TINSTAR_FACTS', durable: 'eventer-facts', filter: 'tinstar.fact.>' },
+      { category: 'workflows', stream: 'TINSTAR_WORKFLOW_STATES', durable: 'eventer-workflows', filter: 'workflow.state.>' },
+    ], catchupNotFound, now)
+    expect(activeFeeds.map(f => f.stream)).toEqual(['TINSTAR_FACTS'])
+    expect(catchupNotFound.has('workflows')).toBe(false)
+
+    const catchupError = new Map<StreamCategory, StreamConsumerCatchup>([
+      ['facts', { stream: 'TINSTAR_FACTS', connected: true, caughtUp: true, caughtUpAtMs: now, disconnectedSinceMs: null, reason: null }],
+    ])
+    await expect(probeBrokerStreams({
+      async info() { throw new Error('Permissions Violation for $JS.API.STREAM.INFO.TINSTAR_FACTS') },
+    }, [
+      { category: 'facts', stream: 'TINSTAR_FACTS', durable: 'eventer-facts', filter: 'tinstar.fact.>' },
+    ], catchupError, now)).rejects.toThrow(/Permissions Violation/)
+    expect(catchupError.get('facts')?.connected).toBe(false)
+    expect(catchupError.get('facts')?.reason).toMatch(/Permissions Violation/)
+
+    const e25Reg = store.registerWatch({
+      operation_id: 'op-e25-missing',
+      label: 'E25 stream unreachable wait',
+      condition: { type: 'missing_expected_event', family: 'ci', event_type: 'hb', filters: [], window_ms: 10_000, deadline_at: iso(now + 10_000), require_complete_coverage: true },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Missing hb' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    const e25Watch: StoredWatch = {
+      listener: e25Reg.listener,
+      armed_at_ms: now,
+      armed_after_seq: 0,
+      progress: createInitialProgress(),
+      due_at_ms: now + 10_000,
+    }
+    const waitDecision = evaluateWatch(e25Watch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: new Map([['ci:hb', {
+        source_id: 'ci:hb', provider: 'ci', family: 'ci', health: 'ok', reason: null,
+        last_observed_at: iso(now + 10_000), last_success_at: iso(now + 10_000), fresh_until: null, journal_accounting: null,
+      }]]),
+      coverageGaps: [],
+      catchup: { graceMs: 30_000, streams: catchupError },
+    }, now + 10_000)
+    expect(waitDecision.nextStatus).toBe('armed')
+    const unknownDecision = evaluateWatch(e25Watch, {
+      kind: 'tick',
+      currentStates: new Map(),
+      sourceHealth: new Map([['ci:hb', {
+        source_id: 'ci:hb', provider: 'ci', family: 'ci', health: 'ok', reason: null,
+        last_observed_at: iso(now + 50_000), last_success_at: iso(now + 50_000), fresh_until: null, journal_accounting: null,
+      }]]),
+      coverageGaps: [],
+      catchup: { graceMs: 30_000, streams: catchupError },
+    }, now + 40_001)
+    expect(unknownDecision.nextStatus).toBe('expired')
+    expect(unknownDecision.outcome?.result).toBe('unknown')
+
+    // E26: Stream gaps survive clean accounting runs and keep missing_expected_event honest (unknown)
+    await processStreamMessage('TINSTAR_FACTS', {
+      subject: 'tinstar.fact.ci.corrupt',
+      seq: 501,
+      info: { deliveryCount: 1 },
+      json() { throw new SyntaxError('bad json') },
+      async ackAck() { return true },
+      nak() {},
+    }, store, now + 5_000)
+
+    // Clean accounting sync with 0 accounting gaps must NOT wipe out gap:stream:TINSTAR_FACTS:501
+    store.syncJournalAccounting([{
+      source_id: 'ci:runner',
+      provider: 'ci',
+      family: 'ci',
+      health: 'ok',
+      reason: null,
+      last_observed_at: iso(now + 10_000),
+      last_success_at: iso(now + 10_000),
+      fresh_until: null,
+      journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
+    }], 1, now + 6_000)
+    expect(store.getSnapshot(now + 6_000).coverage.gaps.some(g => g.gap_id === 'gap:stream:TINSTAR_FACTS:501')).toBe(true)
+
+    const e26Tick = store.processTicks(now + 10_000)
+    const e26Listener = store.getListener(e25Reg.listener.listener_id)
+    expect(e26Listener?.status).toBe('expired')
+    expect(e26Listener?.status_reason).toMatch(/Unknown because/i)
+    expect(e26Tick.deliveries).toHaveLength(0)
+
+    // E26 limit: exceeding maxStreamGaps (2) records gap:stream:evicted-before floor so overlapping window still reports unknown
+    await processStreamMessage('TINSTAR_FACTS', {
+      subject: 'tinstar.fact.ci.corrupt2',
+      seq: 502,
+      info: { deliveryCount: 1 },
+      json() { throw new SyntaxError('bad json 2') },
+      async ackAck() { return true },
+      nak() {},
+    }, store, now + 11_000)
+    await processStreamMessage('TINSTAR_FACTS', {
+      subject: 'tinstar.fact.ci.corrupt3',
+      seq: 503,
+      info: { deliveryCount: 1 },
+      json() { throw new SyntaxError('bad json 3') },
+      async ackAck() { return true },
+      nak() {},
+    }, store, now + 12_000)
+    const floorGap = store.getSnapshot(now + 12_000).coverage.gaps.find(g => g.gap_id === 'gap:stream:evicted-before')
+    expect(floorGap?.reason).toBe('history_evicted')
+
+    // Point 27: real deployment.revision.changed emitted by observeDeploymentEndpoint (no floor field) is accepted as prod,
+    // while other deployment events without environment remain refused.
+    const depJournal = new Journal(join(dir, 'deploy-journal.sqlite'))
+    depJournal.registerSources([{ provider: 'deployment', source_id: deploymentSource.source_id, home_path: null }])
+    const sha1 = '1'.repeat(40)
+    const sha2 = '2'.repeat(40)
+    let depNow = now
+    await observeDeploymentEndpoint(depJournal, undefined, {
+      fetchEndpoint: async () => Response.json({ ok: true, data: { sha: sha1 } }),
+      now: () => { depNow += 100; return new Date(depNow) },
+    })
+    await observeDeploymentEndpoint(depJournal, undefined, {
+      fetchEndpoint: async () => Response.json({ ok: true, data: { sha: sha2 } }),
+      now: () => { depNow += 1000; return new Date(depNow) },
+    })
+    const depRevEvent = depJournal.events().find(e => e.event_type === 'deployment.revision.changed')!
+    depJournal.close()
+    expect(depRevEvent).toBeDefined()
+    const normalizedDeploy = normalizeIncomingEvent(factTopic(depRevEvent), depRevEvent, iso(depNow))
+    expect(normalizedDeploy).not.toBeNull()
+    expect(normalizedDeploy?.kind).toBe('fact')
+    expect(normalizedDeploy?.environment).toBe('prod')
+
+    // Non-/api/deployment deployment event or deployment.gate_failed without env still refused
+    expect(normalizeIncomingEvent('tinstar.fact.deployment.other', {
+      schema: 'event-publisher.event.v1',
+      event_id: 'e27-other-deploy-endpoint',
+      event_type: 'deployment.revision.changed',
+      source: { provider: 'deployment', source_id: 'deployment:other', mode: 'live' },
+      subject: { type: 'deployment', id: 'other' },
+      observed_at: iso(depNow),
+      change: { field: 'revision', before: sha1, after: sha2 },
+      evidence: { source_reference: { endpoint: 'http://127.0.0.1:9999/other' } },
+    }, iso(depNow))).toBeNull()
+    expect(normalizeIncomingEvent('tinstar.fact.deployment.gate', {
+      schema: 'event-publisher.event.v1',
+      event_id: 'e27-other-deploy-type',
+      event_type: 'deployment.gate_failed',
+      source: { provider: 'deployment', source_id: 'deployment:other', mode: 'live' },
+      subject: { type: 'deployment', id: 'other' },
+      observed_at: iso(depNow),
+      evidence: { source_reference: { endpoint: 'http://127.0.0.1:5281/api/deployment' } },
+    }, iso(depNow))).toBeNull()
+
+    store.close()
+  })
+})

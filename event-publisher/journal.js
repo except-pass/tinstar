@@ -124,7 +124,20 @@ CREATE TABLE IF NOT EXISTS jetstream_relays (
   health TEXT NOT NULL DEFAULT 'pending',
   reason TEXT,
   last_ack_at TEXT,
-  updated_at TEXT
+  updated_at TEXT,
+  accounting_from_seq INTEGER NOT NULL DEFAULT 0,
+  accounting_started_at TEXT
+);
+CREATE TABLE IF NOT EXISTS jetstream_relay_source_accounting (
+  relay_name TEXT NOT NULL REFERENCES jetstream_relays(name),
+  source_id TEXT NOT NULL,
+  from_position INTEGER NOT NULL,
+  journal_position INTEGER NOT NULL,
+  forwarded INTEGER NOT NULL DEFAULT 0,
+  not_selected INTEGER NOT NULL DEFAULT 0,
+  restricted INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (relay_name, source_id)
 );
 CREATE TABLE IF NOT EXISTS jetstream_subscribers (
   name TEXT PRIMARY KEY,
@@ -219,7 +232,27 @@ function openJournal(path, readOnly) {
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL')
       db.exec('BEGIN IMMEDIATE')
       const hadConflicts = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'release_tag_conflicts'").get()
+      const hadAccounting = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'jetstream_relay_source_accounting'").get()
+      const relayCols = new Set(db.prepare('PRAGMA table_info(jetstream_relays)').all().map(c => String(c.name)))
       db.exec(schema)
+      if (relayCols.size > 0 && !relayCols.has('accounting_from_seq')) {
+        db.exec('ALTER TABLE jetstream_relays ADD COLUMN accounting_from_seq INTEGER NOT NULL DEFAULT 0')
+      }
+      if (relayCols.size > 0 && !relayCols.has('accounting_started_at')) {
+        db.exec('ALTER TABLE jetstream_relays ADD COLUMN accounting_started_at TEXT')
+      }
+      if (!hadAccounting) {
+        db.prepare(`
+          UPDATE jetstream_relays
+          SET accounting_from_seq = sequence,
+              accounting_started_at = COALESCE(
+                (SELECT json_extract(envelope, '$.observed_at') FROM events WHERE sequence = jetstream_relays.sequence),
+                updated_at,
+                ?
+              )
+          WHERE sequence > 0
+        `).run(new Date().toISOString())
+      }
       if (!hadConflicts) {
         db.prepare(`
           INSERT INTO release_tag_conflicts (candidate)
@@ -1131,17 +1164,61 @@ export class Journal {
     }
   }
 
-  updateRelay(name, sequence, health, reason = null, ackAt = null) {
+  updateRelay(name, sequence, health, reason = null, ackAt = null, accounting = null) {
+    const now = new Date().toISOString()
     try {
+      this.db.exec('BEGIN IMMEDIATE')
       this.db.prepare(`
         UPDATE jetstream_relays
         SET sequence = MAX(sequence, ?), health = ?, reason = ?,
             last_ack_at = COALESCE(?, last_ack_at), updated_at = ?
         WHERE name = ?
-      `).run(sequence, health, reason, ackAt, new Date().toISOString(), name)
+      `).run(sequence, health, reason, ackAt, now, name)
+      if (accounting && accounting.sourceId) {
+        const forwarded = accounting.outcome === 'forwarded' ? 1 : 0
+        const notSelected = accounting.outcome === 'not_selected' ? 1 : 0
+        const restricted = accounting.outcome === 'restricted' ? 1 : 0
+        const fromPos = Math.max(0, sequence - 1)
+        this.db.prepare(`
+          INSERT INTO jetstream_relay_source_accounting (
+            relay_name, source_id, from_position, journal_position, forwarded, not_selected, restricted, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(relay_name, source_id) DO UPDATE SET
+            journal_position = MAX(journal_position, excluded.journal_position),
+            forwarded = forwarded + CASE WHEN excluded.journal_position > jetstream_relay_source_accounting.journal_position THEN excluded.forwarded ELSE 0 END,
+            not_selected = not_selected + CASE WHEN excluded.journal_position > jetstream_relay_source_accounting.journal_position THEN excluded.not_selected ELSE 0 END,
+            restricted = restricted + CASE WHEN excluded.journal_position > jetstream_relay_source_accounting.journal_position THEN excluded.restricted ELSE 0 END,
+            updated_at = excluded.updated_at
+        `).run(name, accounting.sourceId, fromPos, sequence, forwarded, notSelected, restricted, now)
+      }
+      this.db.exec('COMMIT')
     } catch {
+      try { this.db.exec('ROLLBACK') } catch { /* already rolled back */ }
       throw new RelayCheckpointError(`JetStream relay ${name} could not save checkpoint at journal #${sequence} (state ${health})`)
     }
+  }
+
+  relaySourceAccounting(relayName) {
+    const present = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'jetstream_relay_source_accounting'").get()
+    if (!present) return []
+    return this.db.prepare(`
+      SELECT source_id, from_position, journal_position, forwarded, not_selected, restricted, updated_at
+      FROM jetstream_relay_source_accounting
+      WHERE relay_name = ?
+      ORDER BY source_id
+    `).all(relayName)
+  }
+
+  eventCountsBySource(throughSequence = Number.MAX_SAFE_INTEGER, fromSequence = 0) {
+    return this.db.prepare(`
+      SELECT source_id, COUNT(*) AS n FROM events
+      WHERE sequence > ? AND sequence <= ? GROUP BY source_id
+    `).all(fromSequence, throughSequence)
+  }
+
+  totalEventCount(throughSequence = Number.MAX_SAFE_INTEGER, fromSequence = 0) {
+    return this.db.prepare('SELECT COUNT(*) AS n FROM events WHERE sequence > ? AND sequence <= ?')
+      .get(fromSequence, throughSequence).n
   }
 
   relayStatus() {

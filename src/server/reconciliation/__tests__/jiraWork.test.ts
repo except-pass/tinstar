@@ -120,6 +120,14 @@ it('reads one Jira Event wait and keeps its revision across unrelated and cosmet
   fields[blockerCondition] = changed
   history.push({ id: '30', items: [{ fieldId: blockerCondition, fromString: current, toString: changed }] })
   await expect(jira.eventWait(card)).resolves.toMatchObject({ generation: '30', condition: { equals: false } })
+  await expect(jira.readWaitGeneration(id)).resolves.toBe('30')
+  history.length = 0
+  await expect(jira.readWaitGeneration(id)).resolves.toBeUndefined()
+  await expect(jira.eventWait(card)).rejects.toThrow('no verified change revision')
+  const incomplete = new JiraWork(config, '/unused-for-read-only-test', async () => response({ startAt: 0, total: 1, values: [] }))
+  await expect(incomplete.readWaitGeneration(id)).rejects.toThrow('Incomplete Jira wait history')
+  const failed = new JiraWork(config, '/unused-for-read-only-test', async () => response({}, 503))
+  await expect(failed.readWaitGeneration(id)).rejects.toThrow('Jira HTTP 503')
   fields.status.name = 'Canceled'
   await expect(jira.eventWait(card)).resolves.toBeNull()
   unavailable = true

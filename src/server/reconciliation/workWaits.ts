@@ -23,6 +23,7 @@ type WakeDependencies = {
   publish: (route: WorkWakeRoute, wake: InboxNote) => Promise<BrokerReceipt>
   receipt: (route: WorkWakeRoute, receipt: BrokerReceipt) => Promise<'pending' | 'acknowledged' | 'replaced'>
   warn: (message: string) => void
+  claimedByEventer?: (cardId: string, generation: string) => boolean
 }
 const readDelivery = (db: DatabaseSync, id: string) =>
   db.prepare('SELECT * FROM work_wait_deliveries WHERE id = ?').get(id) as unknown as Delivery | undefined
@@ -140,6 +141,10 @@ export class WorkWaits {
   }
 
   private async checkWait(wait: JiraEventWait) {
+    if (this.dependencies.claimedByEventer?.(wait.cardId, wait.generation)) {
+      await this.index(wait.cardId, wait, 'eventer-owned', 'Managed by Eventer subscription')
+      return
+    }
     const id = workWakeId(wait)
     const current = this.store.readStorage(db => readDelivery(db, id))
     if (current?.status === 'retired' || current?.status === 'obsolete') {
@@ -325,6 +330,15 @@ export class WorkWaits {
   async verify(id: string, mate: string, routeKey: string, reserve: boolean, attempt: WorkWakeAttempt): Promise<WakeVerification> {
     const delivery = this.store.readStorage(db => readDelivery(db, id))
     if (!delivery) return { status: 'retry' }
+    if (this.dependencies.claimedByEventer?.(delivery.card, delivery.generation)) {
+      if (delivery.status !== 'retired' && delivery.status !== 'obsolete') {
+        await this.store.writeStorage(db => db.prepare(`
+          UPDATE work_wait_deliveries SET status = 'obsolete'
+          WHERE id = ? AND approved != ? AND status IN ('pending','queued')
+        `).run(id, inboxAttempted))
+      }
+      return { status: 'obsolete' }
+    }
     const previousRoute = JSON.parse(delivery.route) as WorkWakeRoute
     if (previousRoute.mate !== mate || workWakeRouteKey(previousRoute) !== routeKey ||
         delivery.status === 'obsolete' || delivery.status === 'retired') return { status: 'obsolete' }

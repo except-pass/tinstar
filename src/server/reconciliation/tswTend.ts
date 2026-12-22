@@ -168,6 +168,7 @@ export interface TendJiraAdapter {
     actor: string,
   ): Promise<TendWriteResult>
   waitingForTendCards(options?: { flaggedField?: string; waitingStatus?: string }): Promise<TendIssue[]>
+  readWaitGeneration?(issueId: string): Promise<string | undefined>
   offersResolveWait(cardId: string, preferred: { id?: string; name?: string }): Promise<boolean>
   clearWaitForTend(
     cardId: string,
@@ -190,6 +191,7 @@ export interface TendRuntimeDependencies {
   config: TswTendConfig
   publishWake: (wake: TendWakeFact) => Promise<void>
   onReadyForReview?: (issue: TendIssue) => Promise<void>
+  isCardWaitClaimedByEventer?: (cardId: string, generation: string) => boolean
   log?: (message: string, detail?: Record<string, unknown>) => void
   now?: () => number
 }
@@ -353,11 +355,15 @@ export function classifyDependentMatch(
   triggerStatus: string,
   site: string,
   blocksLinkTypeId: string,
+  options?: { isClaimedByEventer?: (cardId: string, generation: string) => boolean },
 ): DependentClassification {
   const blockerTarget = candidate.externalBlocker.target
   const unblocksWhen = candidate.externalBlocker.unblocks_when
   if (/^tinstar-wait-v1\b/.test(unblocksWhen.trimStart())) {
     return { kind: 'unsatisfied', reason: 'Managed by WorkWaits' }
+  }
+  if (candidate.waitGeneration !== undefined && options?.isClaimedByEventer?.(candidate.cardId, candidate.waitGeneration)) {
+    return { kind: 'unsatisfied', reason: 'Managed by Eventer' }
   }
   const targetMatches = matchesTextMention(blockerTarget, trigger, site)
   const conditionMatches = matchesTextMention(unblocksWhen, trigger, site)
@@ -709,8 +715,13 @@ export class TswTendHandler {
         effectiveTo,
         jira.jiraSite,
         jira.blocksLinkTypeId,
+        { isClaimedByEventer: this.deps.isCardWaitClaimedByEventer },
       )
       if (match.kind === 'no_match' || match.kind === 'unsatisfied') continue
+      if (this.deps.isCardWaitClaimedByEventer && candidate.waitGeneration === undefined) {
+        const generation = await jira.readWaitGeneration?.(candidate.issueId)
+        if (generation !== undefined && this.deps.isCardWaitClaimedByEventer(candidate.cardId, generation)) continue
+      }
       const wakeDependent = (reason: 'ambiguous_dependent' | 'held_dependent' | 'resolve_failed', detail: string) =>
         this.emitOrLogWake(this.buildWakeFact(
           candidate, candidate.status, candidate.status, reason, detail, lastEventId, occurredAt, issue.issueId, issue.key,

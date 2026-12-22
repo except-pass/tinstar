@@ -16,6 +16,7 @@ import { FirstmateUpdates } from './reconciliation/firstmateUpdates'
 import { WaitingOnMain, mainWaitNotifier } from './reconciliation/waitingOnMain'
 import { startWorkWaits } from './reconciliation/workWaitRuntime'
 import { startTswTend } from './reconciliation/tswTendRuntime'
+import { EventerService } from './eventer/service'
 import { CheckInWatchdog } from './reconciliation/checkInWatchdog'
 import { ReleasesApi } from './releases/routes'
 import { ReleaseAutomationWriter } from './releases/writer'
@@ -84,8 +85,17 @@ export function startServer(opts: ServerOptions) {
   const reconciliation = new ReconciliationSources()
   const waitBrokerSeed = process.env.TINSTAR_WAIT_NKEY_SEED?.trim()
   const tendBrokerSeed = process.env.TINSTAR_TEND_NKEY_SEED?.trim() || waitBrokerSeed
+  const eventerBrokerSeed = process.env.TINSTAR_EVENTER_NKEY_SEED?.trim() || waitBrokerSeed
   delete process.env.TINSTAR_WAIT_NKEY_SEED
   delete process.env.TINSTAR_TEND_NKEY_SEED
+  delete process.env.TINSTAR_EVENTER_NKEY_SEED
+  const eventer = reconciliation.eventerSettings
+    ? new EventerService(reconciliation.eventerSettings, { configRoot: configDir })
+    : undefined
+  if (eventer) {
+    reconciliation.isCardWaitClaimedByEventer = (cardId, generation) => eventer.isCardWaitClaimed(cardId, generation)
+    eventer.start(eventerBrokerSeed)
+  }
   const stopWorkWaits = startWorkWaits(reconciliation, waitBrokerSeed)
   const stopTswTend = startTswTend(reconciliation, tendBrokerSeed)
   const recoverSourceWrites = () => { void reconciliation.recoverSourceWrites().catch(() => log.warn('workflow', 'Source write recovery unavailable; reservations retained for the next pass')) }
@@ -129,7 +139,7 @@ export function startServer(opts: ServerOptions) {
   const actions = new ActionsApi()
   const reconciliationMcp = new ReconciliationMcp(reconciliation, configDir, new DomainReadTools(pulls, releases,
     req => authorizePrReadGrant(req, configDir), recheck => reconciliation.ownerReadyWithPulls(recheck)),
-    (finding, caller) => fleet.deliverWatchdogFinding(finding, caller))
+    (finding, caller) => fleet.deliverWatchdogFinding(finding, caller), undefined, eventer)
   const asks = new AskApi(reconciliation, undefined, undefined, { sendMerge: (input, actor) => pulls.sendMerge(input, actor), actionReceipt: id => actions.receipt(id), pulls: () => pulls.read(), pullOrigin: url => pulls.origin(url), pullRelationships: id => pulls.relationships(id), releases: () => releases.read() }, checkIns, workUpdates)
   asks.mainWaits = mainWaits
   asks.watchdogFindings = fleet
@@ -160,6 +170,7 @@ export function startServer(opts: ServerOptions) {
     getDefaultUserEmail: () => process.env.TINSTAR_USER_EMAIL ?? '',
   })
   const shutdown = async () => {
+    eventer?.stop()
     stopWorkWaits()
     stopTswTend()
     clearInterval(sourceWriteRecoveryTimer)
@@ -207,6 +218,7 @@ export function startServer(opts: ServerOptions) {
       if (await actions.handle(req, res)) return
       if (await asks.handle(req, res)) return
       if (await decisionDesk.handle(req, res)) return
+      if (eventer && await eventer.handleHttp(req, res, { authorizePulls: request => pulls.authorized(request), root: configDir })) return
       if (await reconciliationMcp.handle(req, res)) return
       if (await releases.handle(req, res)) return
       if (await pulls.handle(req, res)) return

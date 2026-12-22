@@ -2,7 +2,7 @@
 import { join } from 'node:path'
 
 const commands = new Set([
-  'doctor', 'status', 'reach', 'ask-puller', 'voice',
+  'doctor', 'status', 'reach', 'ask-puller', 'voice', 'events', 'subscriptions',
   'install-service', 'uninstall-service', 'start', 'stop', 'restart', 'logs', 'help',
 ])
 
@@ -19,9 +19,11 @@ async function main() {
       console.log('Commands: doctor, status, reach, ask-puller, install-service, uninstall-service, start, stop, restart, logs')
       console.log('Ask: tinstar ask-puller install|uninstall|enable|disable|status|restart')
       console.log('Voice: tinstar voice install|status')
+      console.log('Eventer: tinstar events <discover|sources|history|inspect> ... | tinstar subscriptions <create|list|inspect|pause|resume|cancel|redeliver> ...')
       console.log('Ask journal: tinstar ask-puller journal retire|resume --origin URL --reason TEXT')
       return
     }
+    if (command === 'events' || command === 'subscriptions') return (await import('../dist/server/cliMain.js'))
     if (command === 'doctor') return (await import('./doctor.js')).doctor()
     if (command === 'status') return (await import('./tinstar/status.js')).run(process.argv)
     if (command === 'reach') return (await import('./tinstar/commands/reach.js')).run(process.argv.slice(3))
