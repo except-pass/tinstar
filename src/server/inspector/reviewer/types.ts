@@ -245,6 +245,7 @@ export const inspectorFindingSchema = z.object({
   checked_at: z.string().datetime({ offset: true }).nullable(),
   evidence_ids: z.array(z.string().trim().min(1).max(256)),
   note: z.string().max(12000),
+  remaining_gap: z.string().trim().min(1).max(1000).nullable().optional(),
   waiver: findingWaiverSchema.nullable().optional(),
 }).passthrough().superRefine((value, ctx) => {
   if (value.state === 'waived' && !value.waiver) {
@@ -328,6 +329,10 @@ export const inspectorVerdictSchema = z.object({
   falsifying_tests: z.array(falsifyingCheckSchema),
   findings: z.array(inspectorFindingSchema),
   omitted_criteria_caught: z.array(z.string().trim().min(1).max(500)).default([]),
+  limits_named_by_reviewer: z.array(z.object({
+    criterion_id: z.string().trim().min(1).max(256),
+    sentences: z.array(z.string().trim().min(1).max(2000)).min(1),
+  })).default([]).optional(),
   conflicting_comments: z.array(conflictingCommentSchema).default([]),
   unavailable_sources: z.array(unavailableSourceSchema).default([]),
   effort_saved_estimate: z.string().trim().min(1).max(256),
@@ -477,6 +482,7 @@ export interface QueueAuditCardLine {
   conflicting_comments: ConflictingCommentFinding[]
   unavailable_sources: UnavailableSourceNotice[]
   background_context?: Array<{ criterion_id: string; reason: string }>
+  limits_named_by_reviewer?: Array<{ criterion_id: string; sentences: string[] }>
 }
 
 export interface QueueAuditReport {

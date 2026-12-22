@@ -15,7 +15,7 @@ import {
   buildCodexExecArgs,
   MAX_CONTRACT_CHARS,
   reviewSinglePacket,
-  type ModelVerdictDraft,
+  type ModelVerdictDraftInput,
 } from '../runner'
 import type { RawWorkCardRecord } from '../types'
 
@@ -80,7 +80,7 @@ function makePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
   }
 }
 
-function makeDraft(overrides: Partial<ModelVerdictDraft> = {}): ModelVerdictDraft {
+function makeDraft(overrides: Partial<ModelVerdictDraftInput> = {}): ModelVerdictDraftInput {
   return {
     falsifying_tests: [
       {
@@ -104,6 +104,7 @@ function makeDraft(overrides: Partial<ModelVerdictDraft> = {}): ModelVerdictDraf
         waiver_source: null,
         follow_up_card: null,
         follow_up_status: null,
+        remaining_gap: null,
         note: 'Pending',
       },
     ],
@@ -2682,5 +2683,185 @@ describe('Point 12 & 13: whole PR diff budget sharing and unheaded bullet criter
       },
     )
     expect(nonHeadingVerdict.findings[1]?.state).toBe('context')
+  })
+})
+
+describe('Point 16: remaining_gap pass gating and caution limits preservation', () => {
+  it('keeps a pass with a caution phrase (remaining_gap=null) as Accept Final and lists the sentence under Limits named by the reviewer', async () => {
+    const packet = makePacket({
+      card_key: 'DEMO-501',
+      card_title: 'Verify retry backoff in CI',
+      evidence: [{
+        evidence_id: 'opened-run-501',
+        criterion_ids: ['AC-01'],
+        source: { kind: 'ci_run_readback', id: 'acme/demo#run-501', url: 'https://github.com/acme/demo/actions/runs/501' },
+        captured_at: '2026-12-20T12:00:00Z',
+        environment: 'github-read-only',
+        role: 'inspector-gh',
+        build_revision: 'rev-100-a',
+        reported_by: 'inspector:gh',
+        access: { status: 'available', reason: null },
+        media: [{ kind: 'run_summary', url: 'https://github.com/acme/demo/actions/runs/501', caption: 'conclusion=success on attempt=1' }],
+        opened_scope: 'ci_run_readback',
+      }],
+    })
+
+    let seenPrompt = ''
+    const verdict = await reviewSinglePacket(
+      { packet },
+      {
+        invokeModel: async ({ prompt }) => {
+          seenPrompt = prompt
+          return makeDraft({
+            falsifying_tests: [{
+              criterion_id: 'AC-01',
+              hypothesis: 'Backoff fails under CI',
+              check_attempted: 'Opened run 501',
+              result: 'confirmed_true',
+              evidence_ids: ['opened-run-501'],
+              note: 'Passed on attempt 1',
+            }],
+            findings: [{
+              criterion_id: 'AC-01',
+              state: 'pass',
+              basis: 'independent',
+              evidence_ids: ['opened-run-501'],
+              opened_proof: 'Opened run 501 passed on merged commit.',
+              needs_browser: false,
+              worker_disclosed_gap: false,
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              remaining_gap: null,
+              note: 'Run 501 verified the retry backoff tests cleanly. This does not establish that future runs can never time out.',
+            }],
+            proposed_action: 'accept',
+            doubt: false,
+            open_question: null,
+            short_reason: 'All criteria independently verified via run 501.',
+          })
+        },
+      },
+    )
+
+    expect(seenPrompt).toContain('remaining_gap')
+    expect(seenPrompt).toContain('future, other systems')
+    expect(verdict.findings[0]?.state).toBe('pass')
+    expect(verdict.recommendation.eligible).toBe(true)
+    expect(verdict.proposed_verb).toBe('Accept Final')
+    expect(verdict.limits_named_by_reviewer).toEqual([{
+      criterion_id: 'AC-01',
+      sentences: ['This does not establish that future runs can never time out.'],
+    }])
+
+    const report = buildQueueAuditReport({
+      snapshotId: 'snap-16',
+      takenAt: '2026-12-22T20:00:00Z',
+      verdicts: [verdict],
+      cardMetaByKey: new Map([['DEMO-501', { card_title: 'Verify retry backoff in CI', source_url: '' }]]),
+    })
+    const md = formatPrivateReportMarkdown(report)
+    expect(md).toContain('## Limits named by the reviewer')
+    expect(md).toContain('DEMO-501 (AC-01): This does not establish that future runs can never time out.')
+  })
+
+  it('stops a pass when remaining_gap is filled or another pass guard fails, preserving the original note and naming the stop reason', async () => {
+    const packet = makePacket({
+      card_key: 'DEMO-502',
+      card_title: 'Verify retry backoff on Mac and Linux',
+      evidence: [{
+        evidence_id: 'opened-run-502',
+        criterion_ids: ['AC-01'],
+        source: { kind: 'ci_run_readback', id: 'acme/demo#run-502', url: 'https://github.com/acme/demo/actions/runs/502' },
+        captured_at: '2026-12-20T12:00:00Z',
+        environment: 'github-read-only',
+        role: 'inspector-gh',
+        build_revision: 'rev-100-a',
+        reported_by: 'inspector:gh',
+        access: { status: 'available', reason: null },
+        media: [{ kind: 'run_summary', url: null, caption: 'Linux passed' }],
+        opened_scope: 'ci_run_readback',
+      }],
+    })
+
+    const gapVerdict = await reviewSinglePacket(
+      { packet },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: [{
+            criterion_id: 'AC-01',
+            hypothesis: 'Fails',
+            check_attempted: 'Opened run 502',
+            result: 'confirmed_true',
+            evidence_ids: ['opened-run-502'],
+            note: 'Checked',
+          }],
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'pass',
+            basis: 'independent',
+            evidence_ids: ['opened-run-502'],
+            opened_proof: 'Linux run passed.',
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: 'Missing macOS test run asked for by AC-01',
+            note: 'Linux leg passed on merged commit.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+          short_reason: 'Accepted',
+        }),
+      },
+    )
+
+    expect(gapVerdict.findings[0]?.state).toBe('unknown')
+    expect(gapVerdict.findings[0]?.note).toContain('Linux leg passed on merged commit.')
+    expect(gapVerdict.findings[0]?.note).toContain('pass stopped (remaining_gap: Missing macOS test run asked for by AC-01)')
+    expect(gapVerdict.recommendation.eligible).toBe(false)
+    expect(gapVerdict.proposed_verb).not.toBe('Accept Final')
+    expect(gapVerdict.short_reason).toContain('Missing macOS test run asked for by AC-01')
+    expect(gapVerdict.open_question).toContain('Missing macOS test run asked for by AC-01')
+
+    // Missing independent basis also stops pass WITHOUT replacing original note
+    const unbackedVerdict = await reviewSinglePacket(
+      { packet },
+      {
+        invokeModel: async () => makeDraft({
+          falsifying_tests: [{
+            criterion_id: 'AC-01',
+            hypothesis: 'Fails',
+            check_attempted: 'Read comment',
+            result: 'confirmed_true',
+            evidence_ids: [],
+            note: 'Worker said pass',
+          }],
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'pass',
+            basis: 'reported',
+            evidence_ids: [],
+            opened_proof: null,
+            needs_browser: false,
+            worker_disclosed_gap: false,
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            note: 'Original model observation preserved here.',
+          }],
+          proposed_action: 'accept',
+          doubt: false,
+          open_question: null,
+          short_reason: 'Accepted',
+        }),
+      },
+    )
+    expect(unbackedVerdict.findings[0]?.state).toBe('unknown')
+    expect(unbackedVerdict.findings[0]?.note).toContain('Original model observation preserved here.')
+    expect(unbackedVerdict.findings[0]?.note).toContain('basis is "reported" instead of "independent"')
   })
 })

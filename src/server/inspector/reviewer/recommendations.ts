@@ -198,6 +198,7 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       conflicting_comments: verdict.conflicting_comments,
       unavailable_sources: verdict.unavailable_sources,
       ...(backgroundContext.length > 0 ? { background_context: backgroundContext } : {}),
+      ...(verdict.limits_named_by_reviewer?.length ? { limits_named_by_reviewer: verdict.limits_named_by_reviewer } : {}),
     })
   }
 
@@ -355,6 +356,18 @@ export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
     for (const card of cardsWithBackground) {
       for (const item of card.background_context!) {
         lines.push(`- ${card.card_key} (${item.criterion_id}): read as background, not judged — ${item.reason}`)
+      }
+    }
+  }
+
+  const cardsWithLimits = report.cards.filter(card => card.limits_named_by_reviewer?.length)
+  if (cardsWithLimits.length > 0) {
+    lines.push('', '## Limits named by the reviewer')
+    for (const card of cardsWithLimits) {
+      for (const item of card.limits_named_by_reviewer!) {
+        for (const sentence of item.sentences) {
+          lines.push(`- ${card.card_key} (${item.criterion_id}): ${sentence}`)
+        }
       }
     }
   }

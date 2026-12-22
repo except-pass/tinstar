@@ -27,7 +27,7 @@ import {
   reviewQueueSequentially,
   reviewSinglePacket,
   type HeadlessModelInvoker,
-  type ModelVerdictDraft,
+  type ModelVerdictDraftInput,
 } from '../runner'
 import type { RawWorkCardRecord } from '../types'
 
@@ -116,7 +116,7 @@ function makeBasePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
   }
 }
 
-function makeDraft(overrides: Partial<ModelVerdictDraft> = {}): ModelVerdictDraft {
+function makeDraft(overrides: Partial<ModelVerdictDraftInput> = {}): ModelVerdictDraftInput {
   return {
     falsifying_tests: [
       {
@@ -140,6 +140,7 @@ function makeDraft(overrides: Partial<ModelVerdictDraft> = {}): ModelVerdictDraf
         waiver_source: null,
         follow_up_card: null,
         follow_up_status: null,
+        remaining_gap: null,
         note: 'Opened CI run confirmed 1 job',
       },
     ],
