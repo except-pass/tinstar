@@ -14,19 +14,21 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { ReconciliationMcp } from '../mcp'
 import { createTunnelFacade } from '../tunnel'
+import { EventerService } from '../../eventer/service'
 import { fixtureScene, fixtureSources } from '../../../../test-fixtures/reconciliation/scenes'
 import { buildWorkerLinkReport } from '../workerLinkReport'
 import { initialPresentation, applyPresentationAction } from '../../../shared/reconciliationPresentation'
 
-const servers: Server[] = [], clients: Client[] = [], roots: string[] = []
+const servers: Server[] = [], clients: Client[] = [], roots: string[] = [], eventers: EventerService[] = []
 const callerToken = randomBytes(32).toString('hex')
 const parse = (result: unknown) => JSON.parse((result as { content: Array<{ text: string }> }).content[0]!.text)
 afterEach(async () => {
   await Promise.all(clients.splice(0).map(client => client.close()))
   await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => server.close(() => resolve()))))
+  for (const eventer of eventers.splice(0)) eventer.stop()
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
-async function setup(allowView = true) {
+async function setup(allowView = true, withEventer = false) {
   const root = await mkdtemp(join(tmpdir(), 'tinstar-tunnel-')); roots.push(root)
   const callerTokenFile = join(root, 'caller-header')
   await writeFile(callerTokenFile, `Bearer ${callerToken}\n`, { mode: 0o600 })
@@ -37,12 +39,19 @@ async function setup(allowView = true) {
   const scene = fixtureScene()
   scene.coverage.intentions.status = 'stale'
   const updateWork = vi.fn(async () => ({ outcome: 'saved' }))
+  const eventer = withEventer ? new EventerService({
+    retention: { maxEvents: 50, maxDeltas: 250, maxAgeMs: null, processedRetentionMs: null, closedWatchRetentionMs: null },
+    targets: [{ target_id: 'target:mate:alpha', kind: 'mate', mate: 'alpha', home: join(root, 'mates', 'alpha') }],
+    delivery: { maxAttempts: 5, initialBackoffMs: 1000, maxBackoffMs: 60_000, timeoutMs: 15_000 },
+  }, { configRoot: root }) : undefined
+  if (eventer) eventers.push(eventer)
   const mcp = new ReconciliationMcp({ updateWork, scene: async () => scene, card: async () => ({ outcome: 'unavailable' }),
     queue: async () => ({ outcome: 'queue-source-unavailable', message: 'Source unavailable' }),
     workerLinkReport: async () => buildWorkerLinkReport(fixtureSources()),
-  }, root)
+  }, root, undefined, undefined, undefined, eventer)
   const backend = createServer((req, res) => { void mcp.handle(req, res) }); servers.push(backend)
   await new Promise<void>(resolve => backend.listen(0, '127.0.0.1', resolve))
+  const backendUrl = new URL(`http://127.0.0.1:${(backend.address() as { port: number }).port}/api/reconciliation/mcp`)
   const installToken = (await readFile(join(root, 'mcp-token'), 'utf8')).trim()
   const options = { configRoot: root, upstreamPort: (backend.address() as { port: number }).port, installToken, caller: { id: 'owner-chatgpt', token: callerToken, allowView } }
   const facade = createTunnelFacade(options); servers.push(facade.server)
@@ -50,7 +59,7 @@ async function setup(allowView = true) {
   const url = new URL(`http://127.0.0.1:${(facade.server.address() as { port: number }).port}/mcp`)
   const client = new Client({ name: 'tunnel-test', version: '1' }); clients.push(client)
   await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${callerToken}` } } }))
-  return { mcp, scene, url, client, options, updateWork }
+  return { mcp, scene, url, backendUrl, client, options, updateWork }
 }
 async function post(url: URL, method: string, version = '2026-07-28', params: Record<string, unknown> = {}, headers: Record<string, string> = {}) {
   return fetch(url, { method: 'POST', headers: {
@@ -398,3 +407,48 @@ it('starts from the shared Authorization file and rejects invalid caller values'
     }
   }
 }, 120_000)
+
+it('excludes unapproved event-service tools from the facade while keeping them on the direct endpoint', async () => {
+  const approvedTools: string[] = JSON.parse(await readFile(new URL('../../../../scripts/deploy/approved-tools.json', import.meta.url), 'utf8'))
+  const baseline = await setup(true, false)
+  const baselineDirect = new Client({ name: 'direct-baseline', version: '1' }); clients.push(baselineDirect)
+  await baselineDirect.connect(new StreamableHTTPClientTransport(baseline.backendUrl, {
+    requestInit: { headers: { Authorization: `Bearer ${baseline.options.installToken}` } },
+  }))
+  const baselineDirectNames = new Set((await baselineDirect.listTools()).tools.map(tool => tool.name))
+
+  const configured = await setup(true, true)
+  const direct = new Client({ name: 'direct-eventer', version: '1' }); clients.push(direct)
+  await direct.connect(new StreamableHTTPClientTransport(configured.backendUrl, {
+    requestInit: { headers: { Authorization: `Bearer ${configured.options.installToken}` } },
+  }))
+  const directNames = (await direct.listTools()).tools.map(tool => tool.name)
+  const eventerOnlyTools = directNames.filter(name => !baselineDirectNames.has(name))
+  expect(eventerOnlyTools.sort()).toEqual(['events', 'subscriptions'])
+  expect(parse(await direct.callTool({ name: 'events', arguments: { action: 'discover' } }))).toMatchObject({ ok: true })
+  expect(parse(await direct.callTool({ name: 'subscriptions', arguments: { action: 'list' } }))).toMatchObject({ ok: true })
+
+  for (const version of ['2026-07-28', '2025-11-25'] as const) {
+    const listed = await (await post(configured.url, 'tools/list', version)).json()
+    const facadeNames: string[] = listed.result.tools.map((tool: { name: string }) => tool.name)
+    for (const tool of eventerOnlyTools) {
+      if (!approvedTools.includes(tool)) expect(facadeNames).not.toContain(tool)
+    }
+    expect(facadeNames.sort()).toEqual(approvedTools)
+  }
+
+  expect((await configured.client.listTools()).tools.map(tool => tool.name).sort()).toEqual(approvedTools)
+  const unforwardedRefusal = await configured.client.callTool({ name: 'echo', arguments: {} })
+  expect(unforwardedRefusal).toMatchObject({ isError: true })
+  for (const [name, args] of [['events', { action: 'discover' }], ['subscriptions', { action: 'list' }]] as const) {
+    expect(await configured.client.callTool({ name, arguments: args })).toEqual(unforwardedRefusal)
+    const modernRefusal = await (await post(configured.url, 'tools/call', '2026-07-28', { name, arguments: args })).json()
+    expect(modernRefusal.result).toMatchObject({ isError: true, content: [{ type: 'text', text: 'Tool outside configured caller scope' }] })
+  }
+
+  const readOnly = await setup(false, true)
+  const readOnlyNames = (await readOnly.client.listTools()).tools.map(tool => tool.name)
+  expect(readOnlyNames).not.toContain('events')
+  expect(readOnlyNames).not.toContain('subscriptions')
+  expect(readOnlyNames).toHaveLength(31)
+}, 20_000)

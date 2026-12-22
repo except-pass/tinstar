@@ -284,7 +284,7 @@ The table describes the standard catalog. See [Tin Star work tools for mates](#t
 
 | Tool | Result |
 | --- | --- |
-| `events(...)`, `subscriptions(...)` | [Event discovery and durable watches](eventer-service.md) when configured. The tunnel forwards both tools. |
+| `events(...)`, `subscriptions(...)` | [Event discovery and durable watches](eventer-service.md) when configured. The [outbound tunnel facade](#scoped-outbound-tunnel-facade) excludes both tools. |
 | `search_work(...)` | Scoped, paginated work properties, UI search predicates, links, evidence and coverage without a browser |
 | `get_work(...)` | Exact configured-board card, bounded body/comments, linked worker/PR evidence and freshness without a browser |
 | `get_workflow_rules()` | Current code-enforced [workflow rules and operation contracts](workflow.md) |
