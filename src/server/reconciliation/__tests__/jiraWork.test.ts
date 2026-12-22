@@ -2182,6 +2182,7 @@ async function tswFixture() {
   ]
   const sources = new ReconciliationSources({ warnings: [], fleet })
   const { call } = await f.connect(undefined, fleet)
+  const { call: ownerCall } = await f.connect('owner-chatgpt', fleet)
   const create = (type: string) => call('create_work', {
     provider: 'jira', operation_id: 'create-' + type, name: `Synthetic ${type}`, description: 'Complete this workflow test.',
   })
@@ -2201,7 +2202,7 @@ async function tswFixture() {
       if (interruptSubmit && entry.result === 'write-planned' && entry.operationId?.slice('tsw-'.length + 64) === (typeof interruptSubmit === 'string' ? interruptSubmit : '-ready-for-review')) throw new Error('Interrupted before write')
     },
   })
-  return { ...f, call, create, publish, publishBackup, run }
+  return { ...f, call, ownerCall, create, publish, publishBackup, run }
 }
 
 async function followOnFixture(successorStatus = 'To Do', predecessorStatus = 'In Progress') {
@@ -2814,7 +2815,7 @@ it('walks TSW from Backlog through review and owner-driven release, preserving i
   expect(await f.run(true)).toMatchObject({ plans: [] })
   expect(issue.fields.status.name).toBe('Ready for Review')
   const { id: card_id } = await f.jira().readTswCard('TSW-1')
-  expect(await f.call('transition_work', { card_id, operation_id: 'owner-release', verb: 'Accept Review',
+  expect(await f.ownerCall('transition_work', { card_id, operation_id: 'owner-release', verb: 'Accept Review',
     evidence: 'The owner accepted the DEV fixture result.' })).toMatchObject({ card: { status: 'Waiting for Prod Release' } })
   expect(await f.call('transition_work', { card_id, operation_id: 'owner-deployed', verb: 'Deployed',
     required_revision: fixtureMerge, live_revision: fixtureMerge, evidence: 'The fixture revision is live.' }))
@@ -3319,7 +3320,7 @@ it('uses the current exact-head pull despite a retained completion for a differe
     event: { target: 'Ready for Review', pull: fixturePull, head: fixtureHead, actor: 'Firstmate backup, Firstmate fleet' },
   }] })
   expect((await f.jira().readTswCard(key)).status).toBe('Ready for Review')
-  expect(await f.call('transition_work', { card_id, operation_id: 'owner-final', verb: 'Accept Final',
+  expect(await f.ownerCall('transition_work', { card_id, operation_id: 'owner-final', verb: 'Accept Final',
     evidence: 'The owner verified the completed fixture.' })).toMatchObject({ card: { status: 'Done' } })
 })
 
@@ -3759,6 +3760,7 @@ it('keeps the handoff in Backlog when the completion marker disappears before ve
 it('uses the existing MCP tools for native ticket edits, decision history, blockers, links and disposition', async () => {
   const f = await fixture()
   const { client, call } = await f.connect()
+  const { call: ownerCall } = await f.connect('owner-chatgpt')
   const names = (await client.listTools()).tools.map(tool => tool.name)
   for (const name of ['create_work', 'get_work', 'update_work', 'transition_work', 'link_work', 'attach_work']) expect(names.filter(tool => tool === name)).toHaveLength(1)
   const created = await call('create_work', { provider: 'jira', operation_id: 'create', name: 'Synthetic Jira Work' })
@@ -3840,7 +3842,7 @@ it('uses the existing MCP tools for native ticket edits, decision history, block
   })
   expect(await move('cleared', 'Resolve Wait', { to: 'In Progress', evidence: 'The blocker cleared and the worker resumed execution.' })).toMatchObject({ outcome: 'saved' })
   expect(await move('review', 'Submit for Review', { evidence: 'Fixture log is attached.' })).toMatchObject({ outcome: 'saved', card: { status: 'Ready for Review' } })
-  expect(await move('accept', 'Accept Review', { evidence: 'Fixture was reviewed. A release remains.' })).toMatchObject({ outcome: 'saved', card: { status: 'Waiting for Prod Release' } })
+  expect(await ownerCall('transition_work', { card_id, operation_id: 'accept', verb: 'Accept Review', evidence: 'Fixture was reviewed. A release remains.' })).toMatchObject({ outcome: 'saved', card: { status: 'Waiting for Prod Release' } })
   expect(await move('wrong-revision', 'Deployed', { required_revision: 'rev-a', live_revision: 'rev-b', evidence: 'Observed release status.' })).toMatchObject({ outcome: 'not-saved' })
   expect(await move('deployed', 'Deployed', { required_revision: 'rev-a', live_revision: 'rev-a', evidence: 'Observed release status.' })).toMatchObject({ outcome: 'saved', card: { status: 'Verify in Prod' } })
   expect(await move('verify', 'Verify Passed', { evidence: 'Production fixture prints both question IDs.' })).toMatchObject({ outcome: 'saved', card: { status: 'Done' } })
@@ -5851,3 +5853,136 @@ it('attaches files via attach_work with multipart upload, provenance comment, id
     await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
   }
 }, 20_000)
+
+it('restricts Accept Review and Accept Final to owner caller paths while keeping Submit for Review and Reject Review open', async () => {
+  const f = await fixture()
+  const issue = f.make('60901', 'DEMO-1', config.projectId, {
+    status: { name: 'In Progress' },
+    description: jiraText('Run the demo checks and verify they pass.'),
+    [config.fields.owner]: { value: 'Firstmate' },
+  })
+  f.issues.set(issue.id, issue)
+  const card_id = `jira:${new URL(config.url).hostname}:${config.projectId}:${issue.id}`
+  const { call: pmCall, client: pmClient, sources } = await f.connect('Firstmate')
+
+  const { tools } = await pmClient.listTools()
+  expect(tools.find(t => t.name === 'transition_work')?.description).toContain('caller labels are self-declared')
+  expect(tools.find(t => t.name === 'update_work')?.description).toContain('caller labels are self-declared')
+
+  // Agent callers can still Submit for Review and Reject Review.
+  expect(await pmCall('transition_work', {
+    card_id,
+    operation_id: 'demo-submit-review',
+    verb: 'Submit for Review',
+    evidence: 'Demo checks passed.',
+  })).toMatchObject({ outcome: 'saved', card: { status: 'Ready for Review' } })
+
+  // Non-owner callers (3 agents, PM agent, and unlabelled HTTP MCP -> Tin Star MCP)
+  // are refused for both Accept Review and Accept Final before any Jira write or receipt.
+  const mcp = new ReconciliationMcp(sources, f.root)
+  const http = createServer((req, res) => { void mcp.handle(req, res) })
+  await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve))
+  const jira = f.jira()
+  try {
+    const address = http.address()
+    if (!address || typeof address === 'string') throw new Error('Expected fixture port')
+    const token = installToken(f.root)
+    const callOverHttp = async (name: string, args: Record<string, unknown>, callerHeader?: string) => {
+      const res = await fetch(`http://127.0.0.1:${address.port}/api/reconciliation/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${token}`,
+          ...(callerHeader ? { 'X-Tinstar-Caller': callerHeader } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      })
+      const payload = await res.json() as { result: { content: Array<{ text: string }> } }
+      return JSON.parse(payload.result.content[0]!.text)
+    }
+
+    const refusedCallers: Array<{ label: string; header?: string }> = [
+      { label: 'Agent Alpha', header: 'Agent Alpha' },
+      { label: 'Agent Beta', header: 'Agent Beta' },
+      { label: 'Agent Gamma', header: 'Agent Gamma' },
+      { label: 'Firstmate', header: 'Firstmate' },
+      { label: 'Tin Star UI', header: 'Tin Star UI' },
+      { label: 'Tin Star MCP', header: undefined },
+    ]
+    const requestsBefore = f.requests.length
+    const mutationsBefore = f.mutations().length
+    for (const { label, header } of refusedCallers) {
+      for (const verb of ['Accept Review', 'Accept Final'] as const) {
+        const opId = `refuse-${label}-${verb}`
+        expect(await callOverHttp('transition_work', {
+          card_id,
+          operation_id: opId,
+          verb,
+          evidence: 'Demo evidence',
+        }, header)).toMatchObject({
+          outcome: 'not-saved',
+          code: 'owner-only',
+          operation_id: opId,
+          card_id,
+          message: expect.stringContaining('Only the owner'),
+        })
+        expect(await jira.writeDispatched(label, opId)).toBe(false)
+      }
+      expect(await callOverHttp('update_work', {
+        kind: 'accept_review',
+        card_id: `${jiraCardPrefix}60901`,
+        operation_id: `refuse-accept-review-${label}`,
+        submission_key: 'demo-sub',
+        feedback: 'Agent tried to accept',
+        remaining_scope: [],
+        scope_complete: true,
+      }, header)).toMatchObject({
+        outcome: 'not-saved',
+        code: 'owner-only',
+        message: expect.stringContaining('Only the owner'),
+      })
+    }
+    for (const verb of ['Accept Review', 'Accept Final'] as const) {
+      const operation_id = `ui-direct-${verb}`
+      expect(await jira.transition({
+        card_id,
+        operation_id,
+        verb,
+        evidence: 'Demo evidence',
+      }, 'Tin Star UI')).toMatchObject({ outcome: 'not-saved', code: 'owner-only' })
+      expect(await jira.writeDispatched('Tin Star UI', operation_id)).toBe(false)
+    }
+    expect(f.requests).toHaveLength(requestsBefore)
+    expect(f.mutations()).toHaveLength(mutationsBefore)
+
+    // Reject Review remains allowed for an agent caller.
+    expect(await pmCall('transition_work', {
+      card_id,
+      operation_id: 'demo-reject-review',
+      verb: 'Reject Review',
+      to: 'Queued',
+      reason: 'Missing a check in demo.',
+    })).toMatchObject({ outcome: 'saved', card: { status: 'Queued' } })
+
+    // Re-enter Ready for Review and verify owner-chatgpt succeeds for Accept Review.
+    issue.fields.status = { name: 'Ready for Review' }
+    expect(await callOverHttp('transition_work', {
+      card_id,
+      operation_id: 'owner-accept-review',
+      verb: 'Accept Review',
+      evidence: 'Owner accepted demo output.',
+    }, 'owner-chatgpt')).toMatchObject({ outcome: 'saved', card: { status: 'Waiting for Prod Release' } })
+
+    // Reset to Ready for Review and verify owner-chatgpt succeeds for Accept Final.
+    issue.fields.status = { name: 'Ready for Review' }
+    expect(await callOverHttp('transition_work', {
+      card_id,
+      operation_id: 'owner-accept-final',
+      verb: 'Accept Final',
+      evidence: 'Owner verified demo output.',
+    }, 'owner-chatgpt')).toMatchObject({ outcome: 'saved', card: { status: 'Done' } })
+  } finally {
+    await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
+  }
+})

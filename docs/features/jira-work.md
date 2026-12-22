@@ -72,8 +72,8 @@ from a fresh `search_work` result.
 | `get_work` | Returns the display key, native fields and links. The default detailed read includes up to 50 recent comments. Request `implementation_contract` to read verified chunks of an approved handoff. Set `details: false` to skip comments. In Jira work mode, the MCP schema omits `refresh`. |
 | `start_work` | See [Start work in Jira](#start-work-in-jira). |
 | `submit_handoff` | See [approved implementation handoffs](workflow.md#one-call-approved-implementation-handoffs). |
-| `update_work` | Use `kind: "jira_edit"` and the ticket ID. Edit `name`, `description`, `owner`, or `assignee`. Assignee must match the exact display name of one active, assignable Jira account. MCP readback exposes the display name and omits the account ID. Use `null` to clear description or Owner where allowed. Send `add_questions` with `id`, `question` and optional `options` and `recommendation`, or `answers` with `id` and `answer`. Set `blocker` with `type`, `target` and `unblocks_when`, clear it with `null`, or add a Jira comment with `note`. |
-| `transition_work` | Supply `verb` and give `to` for verbs with several destinations. Block requires `blocker: {type, target, unblocks_when}` with type Actor or Event and `next_check_in` (`YYYY-MM-DD`, or an ISO 8601 date-time with offset when `fields.nextCheckInAt` is configured). Supply `evidence` and `reason` where relevant. Use `disposition` only for Park, Cancel, and Stop and Requeue. Entry into Verify in Prod requires identical `required_revision` and `live_revision`. The [transition rules](../../src/server/reconciliation/jiraWorkRules.ts) define allowed routes and required evidence, reasons and dispositions. |
+| `update_work` | Use `kind: "jira_edit"` and the ticket ID. Edit `name`, `description`, `owner`, or `assignee`. Assignee must match the exact display name of one active, assignable Jira account. MCP readback exposes the display name and omits the account ID. Use `null` to clear description or Owner where allowed. Send `add_questions` with `id`, `question` and optional `options` and `recommendation`, or `answers` with `id` and `answer`. Set `blocker` with `type`, `target` and `unblocks_when`, clear it with `null`, or add a Jira comment with `note`. For `accept_review`, see [Owner-only review acceptance](#owner-only-review-acceptance). |
+| `transition_work` | Supply `verb` and give `to` for verbs with several destinations. Block requires `blocker: {type, target, unblocks_when}` with type Actor or Event and `next_check_in` (`YYYY-MM-DD`, or an ISO 8601 date-time with offset when `fields.nextCheckInAt` is configured). Supply `evidence` and `reason` where relevant. Use `disposition` only for Park, Cancel, and Stop and Requeue. Entry into Verify in Prod requires identical `required_revision` and `live_revision`. For `Accept Review` and `Accept Final`, see [Owner-only review acceptance](#owner-only-review-acceptance). The [transition rules](../../src/server/reconciliation/jiraWorkRules.ts) define allowed routes and required evidence, reasons and dispositions. |
 | `link_work` | Set `action: "add"` with `target_key`, native link type `type`, and `direction` as displayed on this ticket. Set `action: "remove"` with the native `link_id`. |
 | `attach_work` | [Attach a file to a Jira Task or Epic](#attach-a-file-to-jira) and record a provenance comment. |
 
@@ -110,6 +110,18 @@ Require fresh, complete `coverage.intentions` before pickup. The verdict
 includes the configured work sources. An unread Jira result page or incomplete
 issue record can prevent complete coverage. Card-level Decision verification
 warnings leave complete, fresh Jira census coverage intact.
+
+### Owner-only review acceptance
+
+In the standard MCP catalog, only the `owner-chatgpt` caller label can use
+`transition_work` with `Accept Review` or `Accept Final`, or `update_work` with
+`kind: "accept_review"`. Other callers, including `Tin Star UI` and unlabelled
+requests (`Tin Star MCP`), receive `not-saved` with `code: "owner-only"` before
+any write or receipt. Agents can still submit for review and reject a review.
+
+The `X-Tinstar-Caller` label is self-declared, so this check prevents accidental
+acceptance without verifying identity. The browser review button saves through
+the separate `/api/reconciliation/workflow` route.
 
 ### Attach a file to Jira
 
