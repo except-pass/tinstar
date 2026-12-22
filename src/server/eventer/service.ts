@@ -867,6 +867,9 @@ export class EventerService {
     // Step 5: arm the listener (replays missed facts and checks current state).
     const armed = await this.armCardWait(input.operation_id)
     if (armed.intent.phase !== 'armed') return this.stoppedCardWait(armed.intent)
+    const listener = armed.deliveries.length
+      ? this.store.getListener(armed.listener.listener_id) ?? armed.listener
+      : armed.listener
     const first = armed.deliveries[0]
     const delivery = first && (this.store.getDelivery(first.delivery_id)?.delivery ?? first)
 
@@ -883,17 +886,17 @@ export class EventerService {
         next_check_in: armed.intent.next_check_in,
         owner: armed.intent.expected_owner,
       },
-      listener_id: armed.listener.listener_id,
-      revision: armed.listener.revision,
-      status: armed.listener.status,
-      status_reason: armed.listener.status_reason,
-      condition: armed.listener.condition,
+      listener_id: listener.listener_id,
+      revision: listener.revision,
+      status: listener.status,
+      status_reason: listener.status_reason,
+      condition: listener.condition,
       target: armed.intent.target.recipient,
-      lifetime: armed.listener.lifetime,
-      armed_at: armed.listener.armed_at,
-      start: armed.listener.armed_at,
-      deadline_at: deadlineForLifetime(armed.listener.lifetime),
-      listener: armed.listener,
+      lifetime: listener.lifetime,
+      armed_at: listener.armed_at,
+      start: listener.armed_at,
+      deadline_at: deadlineForLifetime(listener.lifetime),
+      listener,
       ...(delivery ? { delivery } : {}),
     }
   }

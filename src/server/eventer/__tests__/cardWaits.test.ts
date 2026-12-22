@@ -1564,6 +1564,43 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
     expect(iRaceReentry.fields.status.name).toBe('Waiting For')
   })
 
+  it('ends recurring resolve_wait listeners after accepting queued and kept-waiting matches', async () => {
+    let interrupt = true
+    const s = await setupStack({
+      onCardWaitStep(step) { if (interrupt && step === 'after_pending') throw new Error('Interrupted') },
+    })
+    const alpha = await s.connect(s.alphaAuth)
+    const queued = s.jiraFixture.addIssue({ id: '90601', key: 'DEMO-601', owner: 'mate-alpha' })
+    const waiting = s.jiraFixture.addIssue({ id: '90602', key: 'DEMO-602', owner: 'mate-alpha' })
+    const register = async (issue: FixtureIssue, lifetime: object) => parse(await alpha.callTool({
+      name: 'transition_work',
+      arguments: {
+        ...block(s.cardId(issue.id), `op-recurring-${issue.id}`),
+        listener: { condition, action: 'resolve_wait', lifetime },
+      },
+    }))
+    const lifetime = { kind: 'until_cancelled' }
+    expect(await register(queued, lifetime)).toMatchObject({ status: 'paused' })
+    interrupt = false
+    publish(s, 'evt-resolve-replay')
+    const replay = await register(queued, lifetime)
+    expect(replay).toMatchObject({ status: 'cancelled', listener: { status: 'cancelled' } })
+    expect(queued.fields.status.name).toBe('Queued')
+
+    const live = await register(waiting, { kind: 'until_date', expires_at: new Date(s.getNow() + 60_000).toISOString() })
+    s.jiraFixture.addLink(waiting.id, queued.id)
+    publish(s, 'evt-resolve-live')
+    await s.eventer.dispatcher.drainDue(s.getNow())
+    expect(waiting.fields.status.name).toBe('Waiting For')
+    publish(s, 'evt-resolve-again')
+    for (const registration of [replay, live]) {
+      expect(s.eventer.store.getListener(registration.listener_id)?.status).toBe('cancelled')
+      expect(s.eventer.store.listDeliveriesForListener(registration.listener_id)).toMatchObject([
+        { status: 'accepted', execution: { status: 'carried_out' } },
+      ])
+    }
+  })
+
   it('Criterion 6: notification default vs explicit resolve_wait with holds, flags, neverQueue, open decisions, two waits on one card, and permissions', { timeout: 15_000 }, async () => {
     const s = await setupStack({
       flaggedField: 'customfield_11099',
@@ -1645,6 +1682,7 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
     // Notification card stayed Waiting For; resolve_wait card moved to Queued (never started work)
     expect(iWake.fields.status.name).toBe('Waiting For')
     expect(iResolve.fields.status.name).toBe('Queued')
+    expect(s.eventer.store.getListener(rResolve.listener_id)?.status).toBe('matched')
     expect(s.eventer.store.listDeliveriesForListener(rResolve.listener_id)[0]).toMatchObject({
       status: 'accepted',
       execution: { status: 'carried_out' },

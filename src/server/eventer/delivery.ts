@@ -404,7 +404,7 @@ export class EventerDeliveryDispatcher {
             }, heldNow)
           }
           const doneNow = this.now()
-          return this.store.recordDeliveryAttempt(deliveryId, {
+          const accepted = this.store.recordDeliveryAttempt(deliveryId, {
             outcome: 'accepted',
             http_status: null,
             receipt_id: resolved.receipt_id,
@@ -420,6 +420,11 @@ export class EventerDeliveryDispatcher {
               summary: resolved.summary,
             },
           }, doneNow)
+          const current = this.store.getListener(listener.listener_id)
+          if (accepted.status === 'accepted' && current?.status === 'armed') {
+            this.store.cancelListener(current.listener_id, current.caller, resolved.summary, doneNow)
+          }
+          return accepted
         }
       }
 
