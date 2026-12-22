@@ -663,6 +663,57 @@ describe('Inspector assembler', () => {
     expect(packet.recommendation.eligible).toBe(false)
   })
 
+  it.each([
+    ['[independent check] AC-01 build: rev-2\nnot ok 1 - login renders', 'fail', 'return'],
+    ['AC-01 simulation only build: rev-2', 'substitute', 'needs_owner'],
+  ])('retains standalone verdicts and supersedes earlier passes for %s', (body, state, action) => {
+    const prior = { id: '1', created_at: old, body: 'Independent check AC-01 PASS build: rev-2' }
+    for (const earlier of [[], [prior]]) {
+      const packet = assembleReviewPacket({
+        card, contract: { verification_plan: singlePlan },
+        comments: { complete: true, items: [...earlier, { id: '2', created_at: recent, body }] },
+        attachments: { status: 'available', items: [] },
+      })
+      expect(packet.findings[0]).toMatchObject({ state, evidence_ids: ['comment-2'] })
+      expect(packet.recommendation).toMatchObject({ action, eligible: false })
+    }
+  })
+
+  it.each([
+    'PASS build: rev-2 — verified no errors, all 5 tests passed',
+    'build: rev-2 — verified old card was not modified; PASS',
+    'build: rev-2 — 0 tests PASSED initially; all 5 tests passed',
+  ])('keeps affirmative checks alongside unrelated negations in %s', body => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [{ id: '1', created_at: recent, body: '[independent check] AC-01 ' + body }] },
+      attachments: { status: 'available', items: [{ ...attachment, basis: 'independent', content_text: 'AC-02 build: rev-2\nTests: 0 failed, no warnings, 12 passed\nPASS' }] },
+    })
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'pass'])
+    expect(packet.recommendation.eligible).toBe(true)
+  })
+
+  it.each([null, 'Owner judges layout'])('keeps replaced checks stale despite submission notices or unattributed files (%s)', owner_reserved => {
+    const prior = { id: '1', created_at: old, body: 'Independent check AC-01 PASS build: rev-1' }
+    const submission = { id: '2', created_at: recent, body: 'Submit for Review via Tin Star (mate)\nUpdated build: rev-2' }
+    const contract = { verification_plan: { ...singlePlan, criteria: [{ ...singlePlan.criteria[0]!, owner_reserved }] } }
+    const comments = { complete: true, items: [prior, submission] }
+    for (const items of [[], [attachment]]) {
+      const packet = assembleReviewPacket({ card, contract, comments, attachments: { status: 'available', items } })
+      expect(packet.findings[0]).toMatchObject({ state: 'stale', evidence_ids: ['comment-1'] })
+      expect(packet.recommendation.action).toBe('gathering')
+      const report = buildQueueReport({ snapshot_id: 'replacement', expected: 1, paging_complete: true, entries: [{ card_key: card.key, card_title: card.title, packet }] })
+      expect(report.cards[0]?.read_status).toBe('stale')
+      expect(report.counts.stale).toBe(1)
+    }
+    const fresh = assembleReviewPacket({
+      card, contract, comments,
+      attachments: { status: 'available', items: [{ ...attachment, created_at: recent, build_revision: 'rev-2' }] },
+    })
+    expect(fresh.findings[0]?.state).toBe('unknown')
+    expect(fresh.recommendation.action).toBe(owner_reserved ? 'needs_owner' : 'gathering')
+  })
+
   it('keeps an attached waiver and its scope separate from attachment text', () => {
     const packet = assembleReviewPacket({
       card, contract: { verification_plan: basePlan },

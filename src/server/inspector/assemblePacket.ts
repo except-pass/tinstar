@@ -180,11 +180,13 @@ function hasFailure(text: string): boolean {
   return /^\s*not ok\b/im.test(results) || /\bFAIL\b|\bFAILED\b/.test(results) || /\b(?:tests?|checks?|verification|result|status|outcome|\d+)\s*[:=-]?\s+fail(?:ed)?\b|^\s*fail(?:ed)?\b|\bfailed with\b/im.test(results)
 }
 
-function hasPass(text: string): boolean {
-  if (/\b(?:not|never|no|\w+n['’]t)\b[^\n]*\b(?:pass(?:ed)?|ok|verified correct)\b/i.test(text)) return false
-  if (/\b(?:0|zero)\s+(?:(?:tests?|checks?)\s+)?pass(?:ed)?\b/i.test(text)) return false
-  return /\bPASS(?:ED)?\b|^\s*OK\s*$/m.test(text)
-    || /\b(?:verified correct|all [1-9]\d* (?:tests?|checks?) pass(?:ed)?)\b/i.test(text)
+function textVerdict(text: string) {
+  if (hasFailure(text)) return 'fail'
+  if (/\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(text)) return 'substitute'
+  const results = text.replace(/\b(?:not|never|no|\w+n['’]t|0|zero)\s+(?:(?:a|yet|(?:all\s+)?\d+)\s+)?(?:(?:tests?|checks?)\s+)?(?:pass(?:ed)?|ok|verified correct)\b/gi, '')
+  if (/\bPASS(?:ED)?\b|^\s*OK\s*$/m.test(results)
+    || /\b(?:verified correct|all [1-9]\d* (?:tests?|checks?) pass(?:ed)?)\b/i.test(results)) return 'pass'
+  return 'info'
 }
 
 function inferEnvironment(text: string): string {
@@ -354,10 +356,10 @@ function isIndependentComment(comment: InspectorComment): boolean {
   return /^\s*(?:\[?independent(?:\s+check)?\]?|inspector\s*:)/im.test(comment.body)
 }
 
-function isProofBearingComment(comment: InspectorComment): boolean {
+function isProofBearingComment(comment: InspectorComment, verdict: ReturnType<typeof textVerdict>): boolean {
   if (comment.outcome || comment.access_status === 'inaccessible' || (comment.kind && comment.kind !== 'note')) return true
   if (isRoutineStatusComment(comment.body)) return false
-  if (ATTACHED_COMMENT_PATTERN.test(comment.body) || WAIVER_PATTERN.test(comment.body) || hasPass(comment.body)) return true
+  if (ATTACHED_COMMENT_PATTERN.test(comment.body) || WAIVER_PATTERN.test(comment.body) || verdict !== 'info') return true
   if (/\b(?:Submit for Review|Verification|Verified|Test(?:s)?\s+pass|Tests?\s+fail|FAIL(?:ED)?|PASS(?:ED)?|waive[dr]?|screenshot|evidence|proof)\b/i.test(comment.body)) {
     return true
   }
@@ -373,6 +375,7 @@ function mediaKindFromMime(mimeType: string): string {
 }
 
 interface ParsedSignal {
+  hasProof: boolean
   evidenceId: string
   criterionIds: string[]
   basis: FindingBasis
@@ -430,9 +433,10 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
   }
 
   for (const original of input.comments.items) {
-    if (!isProofBearingComment(original)) continue
     const attachedMatch = ATTACHED_COMMENT_PATTERN.exec(original.body)
     const comment = attachedMatch ? { ...original, body: original.body.replace(ATTACHED_COMMENT_PATTERN, '').trim() } : original
+    const verdict = textVerdict(comment.body)
+    if (!isProofBearingComment(original, verdict)) continue
     const capturedAt = comment.created_at
     const noteCriteria = extractCriterionIds(comment.body)
     const textCriteria = attachedMatch && !noteCriteria.length ? extractCriterionIds(attachedMatch[1]!) : noteCriteria
@@ -500,7 +504,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     const scope = WAIVER_PATTERN.exec(comment.body)?.[1]?.trim()
     if (accessInaccessible) {
       outcome = 'inaccessible'
-    } else if (comment.outcome === 'fail' || hasFailure(comment.body)) {
+    } else if (comment.outcome === 'fail' || verdict === 'fail') {
       outcome = 'fail'
     } else if (comment.kind === 'waiver' && comment.waiver) {
       outcome = 'waived'
@@ -510,15 +514,16 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       waiver = { source: clampLabel(`${reportedBy} (comment ${comment.id})`), scope: scope.slice(0, 1000) }
     } else if (comment.outcome === 'blocked' || comment.kind === 'blocker') {
       outcome = 'blocked'
-    } else if (comment.outcome === 'substitute' || comment.kind === 'substitute' || /\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(comment.body)) {
+    } else if (comment.outcome === 'substitute' || comment.kind === 'substitute' || verdict === 'substitute') {
       outcome = 'substitute'
     } else if (attachedMatch && input.attachments.status === 'available' && !attachment) {
       outcome = 'missing'
-    } else if ((!attachedMatch || attachment?.access === 'available') && (comment.outcome === 'pass' || hasPass(comment.body))) {
+    } else if ((!attachedMatch || attachment?.access === 'available') && (comment.outcome === 'pass' || verdict === 'pass')) {
       outcome = 'pass'
     }
 
     signals.push({
+      hasProof: media.some(item => item.kind !== 'pr' && item.url !== null),
       evidenceId,
       criterionIds,
       basis,
@@ -576,13 +581,9 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
           : [],
       })
 
-      let outcome: ParsedSignal['outcome'] = isAvailable ? 'info' : 'inaccessible'
-      if (isAvailable) {
-        if (att.outcome) outcome = att.outcome
-        else if (hasFailure(text)) outcome = 'fail'
-        else if (hasPass(text)) outcome = 'pass'
-      }
+      const outcome = isAvailable ? att.outcome ?? textVerdict(text) : 'inaccessible'
       signals.push({
+        hasProof: isAvailable,
         evidenceId,
         criterionIds,
         basis: att.basis ?? 'reported',
@@ -604,12 +605,21 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     const matchedSignals = signals.filter(s => s.criterionIds.includes(cid))
     const changes = input.contract?.criterion_changed_at
     const changedAt = changes && Object.hasOwn(changes, cid) ? Date.parse(changes[cid] ?? '') : undefined
-    const currentSignals = matchedSignals.filter(s =>
-      (changedAt === undefined || Date.parse(s.capturedAt) >= changedAt)
-      && (s.buildRevision === 'unreported' || build.revision === 'unidentified'
-        || !isEvidenceStaleForBuild({ build_revision: s.buildRevision }, build.revision)),
-    )
-    if (matchedSignals.length && !currentSignals.length) {
+    const currentSignals: ParsedSignal[] = []
+    const staleSignals: ParsedSignal[] = []
+    for (const signal of matchedSignals) {
+      const current = (changedAt === undefined || Date.parse(signal.capturedAt) >= changedAt)
+        && (signal.buildRevision === 'unreported' || build.revision === 'unidentified'
+          || !isEvidenceStaleForBuild({ build_revision: signal.buildRevision }, build.revision))
+      if (current) currentSignals.push(signal)
+      else staleSignals.push(signal)
+    }
+    const latestStale = staleSignals.at(-1)
+    const hasCurrentVerdict = currentSignals.some(s => s.outcome !== 'info'
+      && (s.outcome !== 'pass' || s.buildRevision !== 'unreported'))
+    const hasNewProof = latestStale && currentSignals.some(s => s.capturedAt > latestStale.capturedAt
+      && s.buildRevision === build.revision && s.hasProof)
+    if (latestStale && !hasCurrentVerdict && !hasNewProof) {
       const unknown = changedAt !== undefined && !Number.isFinite(changedAt)
       return {
         criterion_id: cid,
@@ -617,7 +627,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         basis: 'independent',
         verifier: 'inspector:assembler',
         checked_at: assembledAt,
-        evidence_ids: matchedSignals.map(s => s.evidenceId),
+        evidence_ids: staleSignals.map(s => s.evidenceId),
         note: unknown ? 'Contract revision time unavailable.' : `Evidence predates the criterion revision or targets a different build than ${build.revision}.`,
       }
     }
