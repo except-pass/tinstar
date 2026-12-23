@@ -306,6 +306,45 @@ describe('history reconstruction and exclusions', () => {
     expect(extractRelayedOwnerAnswers([ownerNoWordsHeader])).toEqual([])
   })
 
+  it.each([false, true])('checks withdrawals alongside unrelated quotes in either order (quote first: %s)', quoteFirst => {
+    const original = { id: '1', created_at: '2026-01-05', author_id: 'Alex', body: 'Owner answer to D1: "Accept staging proxy log."' }
+    const quote = 'Owner answer to D2: "Keep CSV header."'
+    const withdrawal = 'D1 withdrawn: require live check instead.'
+    const summary = {
+      id: '2', created_at: '2026-01-06', author_id: 'Sam',
+      body: (quoteFirst ? [quote, withdrawal] : [withdrawal, quote]).join('\n'),
+    }
+    const comments = [original, summary]
+    const [first, second] = extractRelayedOwnerAnswers(comments)
+    expect(evaluateRelayedOwnerAnswer(first!, comments)).toMatchObject({
+      status: 'contradicted', otherText: withdrawal, otherCommentId: '2',
+    })
+    expect(evaluateRelayedOwnerAnswer(second!, comments).status).toBe('counts')
+    expect(evaluateRelayedOwnerAnswer(first!, [...comments, {
+      id: '3', created_at: '2026-01-07', body: 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nOwner words: Require live check.',
+    }]).status).toBe('replaced')
+  })
+
+  it.each(['D1 on DEMO-1', 'D1 of DEMO-1', 'D1 for demo-1', 'DEMO-1 decision D1'])(
+    'scopes owner replacements and withdrawals to %s', ref => {
+      const options = { cardKey: 'DEMO-2' }
+      const read = (name: string) => extractRelayedOwnerAnswers([{
+        id: '1', created_at: '2026-01-05', author_id: 'Alex', body: `Owner answer to ${name}: "Accept staging proxy log."`,
+      }], options)[0]!
+      const local = read('D1')
+      const external = read(ref)
+      expect(external.decision_card).toBe('DEMO-1')
+      const later = { id: '2', created_at: '2026-01-06', author_id: 'Sam' }
+      const owner = { ...later, body: `Answer Decision (D2) via Tin Star (owner-chatgpt)\nOwner words: For ${ref}, use option B.` }
+      const withdrawal = { ...later, body: `${ref} withdrawn: require live check.` }
+      const relay = { ...later, body: `Owner answer to D2: "Withdraw ${ref} and stop using the staging proxy log."` }
+      for (const comment of [owner, withdrawal, relay]) {
+        expect(evaluateRelayedOwnerAnswer(local, [comment], options).status).toBe('counts')
+        expect(evaluateRelayedOwnerAnswer(external, [comment], options).status).toBe(comment === owner ? 'replaced' : 'contradicted')
+      }
+    },
+  )
+
   it('recognizes quoted chat/receipt forms, custom owner names, sentence dates/decisions, and rejects non-owner or negated quotes', () => {
     const multiReceipt = {
       id: '20',

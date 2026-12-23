@@ -697,14 +697,16 @@ function textNamesDecisionOnCard(
   decisionId: string,
   recordCard: string,
   defaultCard: string,
-): boolean {
+): boolean | null {
   const decEsc = escapeRegExp(decisionId)
-  const re = new RegExp(`(?:\\b([A-Z][A-Z0-9_]*-[1-9]\\d*)\\s+(?:decision\\s+)?)?\\b${decEsc}\\b`, 'gi')
+  const re = new RegExp(`(?:\\b([A-Z][A-Z0-9_]*-[1-9]\\d*)\\s+(?:decision\\s+)?)?\\b${decEsc}\\b(?:\\s+(?:on|of|for)\\s+([A-Z][A-Z0-9_]*-[1-9]\\d*)\\b)?`, 'gi')
+  let namedElsewhere = false
   for (const match of text.matchAll(re)) {
-    const matchedCard = match[1]?.toUpperCase() || defaultCard
+    const matchedCard = resolveDecisionCard(match[1] ?? match[2], defaultCard)
     if (matchedCard === recordCard) return true
+    namedElsewhere = true
   }
-  return false
+  return namedElsewhere ? false : null
 }
 
 /**
@@ -1097,13 +1099,13 @@ export function evaluateRelayedOwnerAnswer(
     const laterCard = resolveDecisionCard(laterDecisionCard, options.cardKey)
 
     const sameDecision = recordDecisionId && recordDecisionId === laterDecUpper
-    if (sameDecision && recordCard !== laterCard) {
+    const namesDecision = recordDecisionId
+      ? textNamesDecisionOnCard(laterFullText, recordDecisionId, recordCard, defaultCard)
+      : null
+    if (sameDecision ? recordCard !== laterCard : namesDecision === false) {
       laterNotes.push({ date: formatPlainDay(laterDate) ?? laterDate, recorder: laterRecorder, text: laterText })
       return null
     }
-    const namesDecision = Boolean(
-      recordDecisionId && textNamesDecisionOnCard(laterFullText, recordDecisionId, recordCard, defaultCard),
-    )
     if (isOwnerChannelDecision && (sameDecision || namesDecision)) {
       return {
         status: 'replaced',
@@ -1228,10 +1230,10 @@ export function evaluateRelayedOwnerAnswer(
         })
         contradiction ??= hit
       }
-      continue
+      if (sameComment || contradiction) continue
     }
 
-    if (isOwnerChannel) {
+    if (isOwnerChannel && extractedFromLater.length === 0) {
       const otherText = body.replace(/^Owner(?:\s+words)?:\s*/i, '').split('\n')[0]?.trim() ?? body
       const hit = checkStatementAgainstRecord({
         laterDecisionId: null,
