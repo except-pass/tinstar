@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { checkInCalendarDate, checkInTime, effectiveCheckIn } from '../../shared/checkIn'
 import { pullUrlPattern, releasePull } from '../../shared/pullIdentity'
+import type { HierarchyRef } from '../../shared/designContext'
 import { waitLine } from '../../shared/waitingForPolicy'
 import { jiraProjectCardIdSchema } from '../../shared/workIdentity'
 import { acquireLock } from '../infra/lock'
@@ -193,6 +194,7 @@ function tendIssueLinks(value: unknown): TendLink[] {
   return issueLinkEntries(value).map(({ link, targetStatus }) => targetStatus ? { ...link, target_status: targetStatus } : link)
 }
 type Issue = {
+  initiative?: HierarchyRef; epic?: HierarchyRef
   id: string; issue_id: string; key: string; url: string; project_id: string; projectName?: string | null; issue_type: string; status: string; name: string;
   description: string; instructionText: string; owner: string | null; decisions: string; decisionDocument: any; updated_at: string; due_date: string | null; next_check_in_at: string | null; labels?: string[]; links: Link[];
   blockerConditionText: string;
@@ -783,7 +785,7 @@ export class JiraWork extends JiraClient {
 
   private async readWorkIssue(id: string, signal?: AbortSignal, request = this.observationRequest) {
     await this.checkProject(id, signal, request)
-    const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks']
+    const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks', 'parent']
     const raw = await this.readExactIssue(id, fields.join(','), signal, { request, properties: [followOnProperty, ...workCardProperties].join(',') })
     const f = raw.fields
     if (this.evictIfProjectMoved(id, raw) || raw.id !== id || f?.project?.id !== this.config.projectId) {
@@ -1073,6 +1075,22 @@ export class JiraWork extends JiraClient {
     try {
       const raw = await this.readWorkIssue(this.id(cardId))
       const issue = this.projectWorkIssue(raw)
+      const parent = raw.fields.parent
+      const type = parent?.fields?.issuetype
+      const isEpic = type?.name === 'Epic' || (!!this.config.issueTypes.Epic && type?.id === this.config.issueTypes.Epic)
+      if (isEpic || type?.name === 'Initiative') {
+        const key = nonempty(parent.key) ? parent.key.trim() : null
+        const title = nonempty(parent.fields.summary) ? parent.fields.summary.trim() : null
+        issue[isEpic ? 'epic' : 'initiative'] = {
+          state: key && title ? 'assigned' : 'unknown', key, title,
+          url: key ? this.config.url + '/browse/' + encodeURIComponent(key) : null,
+          note: 'Jira parent of ' + issue.key,
+        }
+      } else if (parent != null && !nonempty(type?.name) && !nonempty(type?.id)) {
+        issue.epic = issue.initiative = {
+          state: 'unknown', key: null, title: null, url: null, note: 'Unreadable Jira parent type for ' + issue.key,
+        }
+      }
       const prerequisite = await this.prerequisite(issue, undefined, issue.status === 'To Do' && !!issue.followOn)
       const receipt = issue.followOn
       let followOn: ReturnType<JiraWork['publicFollowOn']> | undefined

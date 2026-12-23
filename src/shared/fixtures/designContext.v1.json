@@ -1,0 +1,62 @@
+{
+  "handoff": {
+    "submission_id": "demo-export",
+    "target": { "external_ref": "DEMO-1", "candidate_ids": [] },
+    "title": "Retry an export safely",
+    "area": "Reports",
+    "owner": "demo-owner",
+    "objective": "Let a reader retry a timed-out request.",
+    "spec_markdown": "Reuse the job for matching requests. Reject different filters under the same key.",
+    "acceptance_criteria": ["AC-01: Reuse the matching job.", "AC-02: Reject a filter mismatch."],
+    "decisions": [],
+    "forbidden_approaches": [],
+    "references": [],
+    "design_context": {
+      "schema": "tinstar.design-context.v1",
+      "initiative": { "state": "unassigned", "key": null, "title": null, "url": null, "note": "No initiative assigned." },
+      "epic": { "state": "assigned", "key": "DEMO-10", "title": "Reliable exports", "url": null, "note": "Assigned at scope approval." },
+      "background": "A reader may lose the response after the job starts.",
+      "broader_objective": "Make report downloads reliable.",
+      "problem": "Retrying queues duplicate work.",
+      "original_design_intent": "Keep one job per request.\nA retry returns its original ID.",
+      "rationale": "The reader can recover without a second export.",
+      "design_references": [{ "label": "Retry flow", "version": "v1", "url": "/design/exports/v1" }]
+    },
+    "verification_plan": {
+      "schema": "tinstar.verification-plan.v1",
+      "shared_setup": "Use an empty export queue.",
+      "criteria": [
+        {
+          "criterion_id": "AC-01",
+          "outcome": { "given": "An export started", "when": "The reader retries", "expect": "The same ID", "fails_if": "A second job starts" },
+          "method": "independent_test",
+          "setup": { "environment": "isolated", "role": "reader", "data": "one report", "equipment": "test client", "steps": ["Retry the export."] },
+          "proof_required": "Both IDs and the job count",
+          "reviewer": "demo-reviewer"
+        },
+        {
+          "criterion_id": "AC-02",
+          "outcome": { "given": "An existing key", "when": "Filters change", "expect": "Conflict", "fails_if": "The job changes" },
+          "method": "automated_check",
+          "setup": { "environment": "isolated", "role": "reader", "data": "two filters", "equipment": "test client", "steps": ["Change the filter."] },
+          "proof_required": "Conflict response and original job",
+          "reviewer": "demo-reviewer"
+        }
+      ]
+    }
+  },
+  "revision": {
+    "revision_id": "retry-window",
+    "original_design_intent": "Reuse the job for retries within 24 hours.",
+    "design_references": [{ "label": "Retry flow", "version": "v2", "url": "/design/exports/v2" }],
+    "amendment": {
+      "amendment_id": "retry-window",
+      "author": "demo-designer",
+      "date": "2026-02-02",
+      "reason": "Readers need to resume interrupted downloads the next morning.",
+      "approval_source": "DEMO-1 decision 2",
+      "criteria_affected": ["AC-01"],
+      "summary": "Specify a 24-hour retry window."
+    }
+  }
+}
