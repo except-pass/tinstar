@@ -288,6 +288,7 @@ export class EventerFeedController {
           for (const frame of parsed.frames) {
             if (controller.signal.aborted) return 'offline'
             if (frame.isCommentOnly || frame.event === 'heartbeat') {
+              this.reconnectAttempt = 0
               this.setState(recordHeartbeat(this.state, nowMs))
               continue
             }

@@ -340,12 +340,12 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
       const decoder = new TextDecoder()
       let buffer = ''
       const read = async () => {
-        while (!buffer.includes('\n\n')) {
+        while (!/data: [^\n]*\n\n/.test(buffer)) {
           const chunk = await reader.read()
           if (chunk.done) throw new Error('Stream closed early')
           buffer += decoder.decode(chunk.value, { stream: true })
         }
-        const end = buffer.indexOf('\n\n')
+        const end = buffer.indexOf('\n\n', buffer.indexOf('data: '))
         const frame = buffer.slice(0, end)
         buffer = buffer.slice(end + 2)
         return JSON.parse(frame.split('data: ')[1]!)
@@ -503,6 +503,14 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
     const reader = streamResp.body!.getReader()
     const decoder = new TextDecoder()
 
+    let sseBuffer = ''
+    while (!sseBuffer.includes('\n\n')) {
+      const { value, done } = await reader.read()
+      if (done) throw new Error('Stream ended before the initial heartbeat')
+      sseBuffer += decoder.decode(value, { stream: true })
+    }
+    expect(sseBuffer.split('\n\n')[0]).toBe(': keepalive')
+
     stack.advanceMs(1000)
     stack.eventer!.store.ingestFact({
       kind: 'fact',
@@ -519,8 +527,7 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
       evidence_pointer: null,
     })
 
-    let sseBuffer = ''
-    while (!sseBuffer.includes('\n\n')) {
+    while (!/data: [^\n]*\n\n/.test(sseBuffer)) {
       const { value, done } = await reader.read()
       if (done) break
       sseBuffer += decoder.decode(value, { stream: true })

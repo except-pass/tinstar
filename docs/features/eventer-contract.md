@@ -44,8 +44,8 @@ When Jira denies project access or Tin Star evicts a Jira issue, Eventer replace
 
 1. **Initial load**: A reader fetches one `EventerSnapshot` (`eventerSnapshotSchema`), records `snapshot_watermark.cursor` (and `snapshot_watermark.sequence`), and renders the current state, listeners, cards, targets, deliveries, and bounded `recent_history`.
 2. Open the stream after that watermark. On reconnect use the last applied cursor for both `after` and `Last-Event-ID`. Apply each delta only when its `previous_cursor` matches, then advance to its `cursor`. On a mismatch, reopen the stream from the last good cursor. Reading changes never dispatches actions (`replay_side_effects: false`).
-3. Handle stream resume notices. For `history_gap`, [show the gap](eventer-monitor.md#feed-health-reconnect--bounded-memory) and rebuild if `rebuild_required` is true. For `expired_cursor`, show the retention notice and rebuild. For `unknown`, show the stale state and last reliable time while fetching a new snapshot.
-4. On rebuild, merge the snapshot’s recent rows with the bounded log. Refresh deliveries, listeners, cards, targets and source health from the snapshot and reopen the stream at its watermark.
+3. Handle stream resume notices. For `history_gap`, [show the gap](eventer-monitor.md#feed-health-reconnect--bounded-memory) and always clear the cursor and rebuild. For `expired_cursor`, show the retention notice and rebuild. For `unknown`, show the stale state and last reliable time while fetching a new snapshot.
+4. On the same timeline, merge recent rows into the bounded log. Keep deliveries and recipients for retained rows, replacing them with snapshot records when present. After an unknown cursor or a lower snapshot sequence, discard the previous timeline. Refresh listeners, cards and source health from the snapshot and reopen the stream at its watermark.
 
 The history endpoint pages through event rows only. Its `next_cursor` is for reading more history. Advancing the stream to that cursor would skip changes between rows, including delivery results for earlier events.
 

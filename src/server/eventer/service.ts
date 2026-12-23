@@ -1488,7 +1488,7 @@ export class EventerService {
     res.flushHeaders()
 
     let cursor = afterCursor
-    const sendStored = () => {
+    const sendStored = (initial = false) => {
       if (res.destroyed || res.writableEnded) return
       let batch
       try {
@@ -1501,12 +1501,13 @@ export class EventerService {
         res.end(`event: resume\ndata: ${JSON.stringify(batch.resume)}\n\n`)
         return
       }
+      if (initial && !batch.deltas.length) res.write(': keepalive\n\n')
       for (const delta of batch.deltas) {
         res.write(`event: delta\nid: ${delta.cursor}\ndata: ${JSON.stringify(delta)}\n\n`)
         cursor = delta.cursor
       }
     }
-    const unsubscribe = this.store.subscribeDeltas(sendStored)
+    const unsubscribe = this.store.subscribeDeltas(() => sendStored())
     const poll = setInterval(sendStored, 2_000)
     poll.unref()
 
@@ -1524,7 +1525,7 @@ export class EventerService {
     }
     res.once('close', cleanup)
     res.once('error', cleanup)
-    sendStored()
+    sendStored(true)
     return true
   }
 }

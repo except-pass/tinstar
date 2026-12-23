@@ -569,6 +569,9 @@ export function applySnapshot(
   }
 
   const snap = parsed.data
+  if (state.hasSnapshot && (state.sequence === null || snap.snapshot_watermark.sequence < state.sequence)) {
+    state = createInitialMonitorState()
+  }
   const listeners: StoredListener[] = snap.listeners.map(listener => ({
     listener,
     ended: isListenerEnded(listener.status),
@@ -583,10 +586,8 @@ export function applySnapshot(
     rebuilding ? state.history : [], snap.recent_history,
   )
   const deliveries: Record<string, EventerDelivery> = {}
-  if (!rebuilding) {
-    for (const entry of history) {
-      for (const delivery of entryDeliveriesFor(state, entry)) deliveries[delivery.delivery_id] = delivery
-    }
+  for (const entry of history) {
+    for (const delivery of entryDeliveriesFor(state, entry)) deliveries[delivery.delivery_id] = delivery
   }
   for (const delivery of snap.deliveries) deliveries[delivery.delivery_id] = delivery
 
@@ -819,7 +820,7 @@ export function applyHistoryResume(
         status: 'stale',
         statusDetail: resume.reason,
         cursor: null,
-        retentionNotice: resume.reason,
+        sequence: null,
         serverTime: resume.server_time,
         pulses: [],
       },
@@ -847,7 +848,7 @@ export function applyHistoryResume(
       ? { ...state.coverage, status: 'coverage_gap' as const, gaps }
       : { status: 'coverage_gap' as const, lag_ms: null, gaps, sources: state.sources }
     return {
-      action: resume.rebuild_required ? 'rebuild_snapshot' : 'connect_stream',
+      action: 'rebuild_snapshot',
       state: retainMonitorItems({
         ...state,
         status: 'live',
@@ -860,7 +861,7 @@ export function applyHistoryResume(
         coverage,
         history,
         retentionEvictedCount: state.retentionEvictedCount + evictedDelta,
-        cursor: resume.rebuild_required ? null : state.cursor,
+        cursor: null,
         historicalListeners: pruneHistoricalListeners(history, state.listeners, state.historicalListeners),
         newSincePause: state.followingLatest ? 0 : state.newSincePause + addedCount,
         visibleLogLimit: !state.followingLatest && addedRows > 0

@@ -476,7 +476,7 @@ describe('EventerStore waiting cards sync & freshness', () => {
       const reader = stream.body!.getReader()
       const decoder = new TextDecoder()
       let frame = ''
-      while (!frame.includes('\n\n')) {
+      while (!/data: [^\n]*\n\n/.test(frame)) {
         const { value, done } = await reader.read()
         if (done) throw new Error('Stream ended before the board delta')
         frame += decoder.decode(value, { stream: true })
