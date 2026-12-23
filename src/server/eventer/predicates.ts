@@ -4,37 +4,28 @@ import type { EventerCondition, EventerFact, EventerFamily, EventerPredicateFilt
 
 export type ScalarValue = boolean | number | string
 
-type FilterMode = 'register' | 'inspect'
-
 function stateField(field: string) {
   return field.startsWith('state.') ? field.slice('state.'.length) : field
 }
 
-// The report inspects literal comparisons as stored. Only new registrations may
-// translate a commit or fill in the publisher's exact release proof.
-function checkStateFilters(topic: string, filters: EventerPredicateFilter[], mode: FilterMode): EventerPredicateFilter[] | string {
+function checkStateFilters(topic: string, filters: EventerPredicateFilter[]): string | null {
   if (workflowBranchTopic.test(topic)) {
-    const result: EventerPredicateFilter[] = []
-    for (const filter of filters) {
-      if (stateField(filter.field) !== 'revision' || filter.op === 'exists') {
-        result.push(filter)
-        continue
+    const revisions = filters.filter(f => stateField(f.field) === 'revision')
+    for (const filter of revisions) {
+      if (filter.op === 'exists') continue
+      if (filter.op !== 'eq' && filter.op !== 'neq' && filter.op !== 'in') {
+        return 'A workflow revision is an opaque token and cannot be compared by order or substring.'
       }
       const values = Array.isArray(filter.value) ? filter.value : [filter.value]
-      const tokens: string[] = []
       for (const value of values) {
-        if (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)) {
-          tokens.push(value)
-        } else if (typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value)) {
-          if (mode === 'inspect') return 'workflow revisions require a hashed revision token instead of literal equality'
-          tokens.push(workflowToken(value.toLowerCase()))
-        } else {
-          return 'For a workflow revision, provide a full 40-character hexadecimal commit ID or the published 64-character lowercase hexadecimal token.'
+        if (typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value)) {
+          return `For workflow revision ${value}, use the published token ${workflowToken(value.toLowerCase())}.`
+        }
+        if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) {
+          return 'A workflow revision requires the published 64-character lowercase hexadecimal token.'
         }
       }
-      result.push({ ...filter, value: filter.op === 'in' ? tokens : tokens[0] })
     }
-    const revisions = result.filter(f => stateField(f.field) === 'revision')
     const exact = revisions.find(f => f.op === 'eq' || f.op === 'in')
     if (exact) {
       const candidates = Array.isArray(exact.value) ? exact.value : [exact.value]
@@ -42,59 +33,60 @@ function checkStateFilters(topic: string, filters: EventerPredicateFilter[], mod
         return 'Provide workflow revision filters that agree on at least one published token.'
       }
     }
-    return result
+    if (filters.some(f => ['status', 'publishedRevision'].includes(stateField(f.field)))) {
+      return 'A workflow branch publishes only revision in its state.'
+    }
+    return null
   }
 
-  if (!topic.startsWith('tinstar.state.release.')) return filters
-  const equality = (name: string) => filters.find(f => stateField(f.field) === name && f.op === 'eq')
-  const published = equality('publishedRevision')
-  const revision = equality('revision')
-  const status = equality('status')
-  const exact = published ?? revision
-  if (!exact) return filters
-  // A tag revision alone could mean either tagged or published. Only the
-  // publication-specific field on the known topic implies a particular status.
-  if (!status && (!published || topic !== releaseTopic)) {
-    return 'Include a status equality filter to specify which release state should wake this listener.'
+  if (!topic.startsWith('tinstar.state.release.')) return null
+  if (topic !== releaseTopic) {
+    const hasEquality = (field: string) => filters.some(f => stateField(f.field) === field && f.op === 'eq')
+    return (hasEquality('revision') || hasEquality('publishedRevision')) && !hasEquality('status')
+      ? 'Include a status equality filter to specify which release state should wake this listener.'
+      : null
   }
-  if (topic !== releaseTopic || (!published && status?.value !== 'published')) return filters
 
-  const value = exact.value
-  if (typeof value !== 'string' || !shaPattern.test(value)) {
-    return 'Provide a published release revision of 40 to 64 lowercase hexadecimal characters.'
-  }
-  const result = [...filters]
-  for (const [field, expected] of [['status', 'published'], ['revision', value], ['publishedRevision', value]] as const) {
-    if (filters.some(f => stateField(f.field) === field && !matchesValue(f, expected))) {
-      return 'A published release requires status equal to published and matching revision and publishedRevision values.'
+  const values = new Map<string, string>()
+  for (const filter of filters) {
+    const field = stateField(filter.field)
+    if (!['revision', 'publishedRevision', 'status'].includes(field)) continue
+    if (filter.op !== 'eq') return `Use an equality filter for release ${field}.`
+    const value = filter.value
+    if (field === 'status') {
+      if (value !== 'published' && value !== 'tagged') return 'Set release status to published or tagged.'
+    } else if (typeof value !== 'string' || !shaPattern.test(value)) {
+      return `Set release ${field} to 40 to 64 lowercase hexadecimal characters.`
     }
-    if (!equality(field)) {
-      if (mode === 'inspect') return 'release publication requires published status and matching valid revisions'
-      result.push({ field, op: 'eq', value: expected })
-    }
+    if (values.has(field) && values.get(field) !== value) return `Conflicting release ${field} filters must agree.`
+    values.set(field, value)
   }
-  return result
+  const status = values.get('status')
+  const revision = values.get('revision')
+  const published = values.get('publishedRevision')
+  if (status === 'tagged') {
+    return published ? 'A tagged release has no publishedRevision. Set status to published for a publication wait.' : null
+  }
+  const sha = published ?? revision
+  if (!sha) return null
+  if (revision && published && revision !== published) return 'Release revision and publishedRevision must agree.'
+  const missing = []
+  if (!status) missing.push('status = published')
+  if (!revision) missing.push(`revision = ${sha}`)
+  if (!published) missing.push(`publishedRevision = ${sha}`)
+  return missing.length ? `For a published release, add equality filters for ${missing.join(', ')}.` : null
 }
 
-export function checkListenerCondition(condition: EventerCondition, mode: FilterMode): EventerCondition | string {
-  if (condition.type === 'current_state') {
-    const filters = checkStateFilters(condition.topic, condition.filters, mode)
-    return typeof filters === 'string' ? filters : { ...condition, filters }
-  }
+export function checkListenerCondition(condition: EventerCondition): string | null {
+  if (condition.type === 'current_state') return checkStateFilters(condition.topic, condition.filters)
   if (condition.type === 'all_of' || condition.type === 'any_of') {
-    const parts = []
     for (const part of condition.parts) {
-      if (part.kind === 'event_in_window') {
-        parts.push(part)
-        continue
-      }
-      const filters = checkStateFilters(part.topic, part.filters, mode)
-      if (typeof filters === 'string') return filters
-      parts.push({ ...part, filters })
+      if (part.kind !== 'current_truth') continue
+      const issue = checkStateFilters(part.topic, part.filters)
+      if (issue) return issue
     }
-    return { ...condition, parts }
   }
-  return condition
+  return null
 }
 
 /**

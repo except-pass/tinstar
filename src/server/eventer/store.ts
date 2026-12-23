@@ -44,6 +44,7 @@ import {
   type EventerWaitRegistrationState,
   type EventerWaitingOn,
 } from '../../shared/eventer'
+import { workflowBranchTopic } from '../../../event-publisher/ownerRouting.js'
 import { parseWaitLine } from '../../shared/waitingForPolicy'
 import type { JiraRemoval } from '../reconciliation/jiraWork'
 import { parseWaitCondition, type WaitCondition } from '../reconciliation/waitProtocol'
@@ -1203,6 +1204,8 @@ export class EventerStore {
   }
 
   private validateConditionAndLifetime(condition: EventerCondition, lifetime: EventerLifetime, nowMs: number): void {
+    const issue = checkListenerCondition(condition)
+    if (issue) throw new EventerValidationError(issue)
     if (
       (condition.type === 'missing_expected_event' || condition.type === 'date_time') &&
       (lifetime.kind === 'until_date' || lifetime.kind === 'until_cancelled')
@@ -3581,8 +3584,9 @@ export class EventerStore {
 
       const { targetId, typed, parseError } = this.deriveWaitCondition(card)
       let proposedListener = this.buildProposedListener(card, typed)
-      const checkedProposal = proposedListener && checkListenerCondition(proposedListener.condition, 'inspect')
-      const proposalIssue = typeof checkedProposal === 'string' ? checkedProposal : null
+      const proposalIssue = typed?.field === 'revision' && workflowBranchTopic.test(typed.topic)
+        ? 'A workflow revision marker names a commit. Use its hashed revision token in a listener.'
+        : proposedListener && checkListenerCondition(proposedListener.condition)
       if (proposalIssue) proposedListener = null
 
       let registrationState: EventerWaitRegistrationState = 'unregistered'
@@ -3598,10 +3602,10 @@ export class EventerStore {
         : undefined
 
       const armed = armedListeners.length === 1 ? armedListeners[0] : undefined
-      const checked = armed && checkListenerCondition(armed.condition, 'inspect')
-      if (armed && typeof checked === 'string') {
+      const checked = armed && checkListenerCondition(armed.condition)
+      if (armed && checked) {
         registrationState = 'failed_registration'
-        needsPersonReason = `Armed listener ${armed.listener_id} needs a person to replace its condition because ${checked}`
+        needsPersonReason = `Armed listener ${armed.listener_id} needs a person to replace its condition. ${checked}`
         proposedListener = null
         waitGeneration = waitGeneration ?? armed.card_binding!.wait_generation
       } else if (armed) {
@@ -3670,7 +3674,7 @@ export class EventerStore {
         }
       }
 
-      if (!armed && proposalIssue && needsPersonReason) needsPersonReason = `${proposalIssue}. ${needsPersonReason}`
+      if (!armed && proposalIssue && needsPersonReason) needsPersonReason = `${proposalIssue} ${needsPersonReason}`
       const eventSources = new Map<string, EventerWaitComparisonSource>()
       const ageSource = (source: EventerWaitComparisonSource): EventerWaitComparisonSource => {
         const future = source.last_observed_at !== null && Date.parse(source.last_observed_at) > nowMs

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as predicates from '../predicates'
 import { Ajv2020 } from 'ajv/dist/2020'
 import addFormats from 'ajv-formats'
 import { randomBytes } from 'node:crypto'
@@ -233,6 +234,7 @@ describe('Eventer read-only waiting card comparison report', () => {
 
     // Stored before revision checks were introduced, with no typed marker on the card.
     const token = 'a'.repeat(64)
+    const legacy = vi.spyOn(predicates, 'checkListenerCondition').mockReturnValue(null)
     const legacyWorkflow = register('workflow', 'workflow', 'armed', {
       type: 'current_state', topic: `tinstar.coordinator.workflow.${token}.${token}.${token}`,
       filters: [{ field: 'revision', op: 'eq', value: 'b'.repeat(40) }],
@@ -241,6 +243,7 @@ describe('Eventer read-only waiting card comparison report', () => {
       type: 'current_state', topic: 'tinstar.state.release.cmsandbox.prod',
       filters: [{ field: 'publishedRevision', op: 'eq', value: 'b'.repeat(40) }],
     })!
+    legacy.mockRestore()
     const old = register('replaced', 'previous')!
     const current = register('replaced', 'current')!
     expect(store.getListener(old.listener_id)?.status).toBe('cancelled')
@@ -428,14 +431,6 @@ describe('Eventer read-only waiting card comparison report', () => {
         source_id: 'guardian:bench', freshness: 'stale', health: 'stale', reason: 'The source has not reported in time',
       }])
     }
-    // A future sample preserves the last source deadline. Refresh it first
-    // so this case isolates clock skew from the expired source above.
-    store.ingestState({
-      kind: 'state', event_id: 'refresh', source_id: 'guardian:bench', environment: 'fixture',
-      family: 'guardian', topic, subject: { type: 'resource', id: 'bench' }, observed_at: iso(T0 + 35_000),
-      fresh_until: iso(T0 + 60_000), revision: null, freshness: 'fresh', state: { online: false },
-      summary: 'Offline', evidence_pointer: null,
-    })
     store.ingestState({
       kind: 'state', event_id: 'future', source_id: 'guardian:bench', environment: 'fixture',
       family: 'guardian', topic, subject: { type: 'resource', id: 'bench' }, observed_at: iso(T0 + 50_000),
@@ -493,11 +488,11 @@ describe('Eventer read-only waiting card comparison report', () => {
     eventer.stop()
   })
 
-  it('keeps special revision markers visible without proposing literal comparisons', async () => {
+  it.each([40, 64])('keeps %i-character revision markers visible without proposing literal comparisons', async length => {
     const { eventer } = await setupHarness()
     const token = 'a'.repeat(64)
     const marker = (key: string, waitId: string, field: string) => jiraCard({
-      issueId: key, key, waitId, waitText: 'tinstar-wait-v1 ' + JSON.stringify({ field, equals: 'b'.repeat(40) }),
+      issueId: key, key, waitId, waitText: 'tinstar-wait-v1 ' + JSON.stringify({ field, equals: 'b'.repeat(length) }),
     })
     eventer.syncBoardObservation(boardObservation([
       marker('workflow', `tinstar.coordinator.workflow.${token}.${token}.${token}`, 'revision'),
