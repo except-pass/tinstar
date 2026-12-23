@@ -77,7 +77,7 @@ Example configuration using invented stand-in targets:
 
 ## Tools and CLI Parity
 
-The MCP tools and CLI share the same service layer.
+The MCP tools and CLI share the same service layer. Run `tinstar <tool> --help` for CLI options.
 
 - `events`: `discover`, `sources`, `history`, `inspect`, `wait_report`
   - When `history` is called with filters (`family`, `event_type`, `kind`), a page can contain fewer entries than `limit`; `next_cursor` always advances past all scanned entries in the page.
@@ -85,9 +85,10 @@ The MCP tools and CLI share the same service layer.
     - Each card appears once with its wait, type, condition, owner, and either proof of a single matching armed listener or a reason it needs a person. For a pending registration, repeat the original operation to finish or repair it. A paused registration is a separate state. If the sole matching armed listener fails the [revision filter checks](#revision-filters), the report returns `failed_registration` with a reason in `needs_person_reason` and no proof of registration. The report leaves the listener unchanged.
     - `source` describes board freshness. `event_sources` shows observations by topic for state conditions and by family for event conditions. An unobserved topic is marked missing.
     - A structured `tinstar-wait-v1` marker can yield a listener proposal for review. The report never arms it or guesses from free text. It omits proposals when a simple equality check cannot express the required workflow revision or release publication checks.
+- [`publish`](#publishing-and-scheduled-observations) for verified mates when enabled
 - `subscriptions`: `create`, `list`, `inspect`, `pause`, `resume`, `cancel`, `redeliver`
 
-For `create`, supply `operation_id`, `label`, `condition`, `lifetime` and `watch_action`. The CLI accepts the same JSON object via `--input`. It runs locally as `cli` and checks ownership of the configuration directory and file on Unix. For CLI `wake_me`, configure a mate named `cli` or a fallback target with ID `target:cli`. The running backend handles ongoing evaluation and retries.
+For `subscriptions create`, supply `operation_id`, `label`, `condition`, `lifetime` and `watch_action`. The CLI accepts the same JSON object via `--input`. It runs locally as `cli` and checks ownership of the configuration directory and file on Unix. For CLI `wake_me`, configure a mate named `cli` or a fallback target with ID `target:cli`. The running backend handles ongoing evaluation and retries.
 
 While the watch is retained, repeating the same `create` request returns the existing watch without triggering another delivery attempt. Different parameters conflict. Use a fresh operation ID for each new watch because pruning a closed watch also removes its operation record.
 
@@ -103,11 +104,11 @@ For new `subscriptions create` and [Jira Block](jira-work.md#eventer-card-waits)
 
 Check `events sources` for existing feeds first. `inventory` distinguishes supported families from waits without an integration. `publishing` lists registered versions and permitted source names, fields, environments and minimum intervals. The three example waits for CSIP admission, target snapshots and utility cancellation have no built-in connector.
 
-Publishing defaults to off. To allow manual fixture events, set `reconciliation.eventer.publish` to `{"enabled":true,"environments":["fixture"]}` and restart the service. Only a mate with an existing caller grant can publish. The direct mate MCP catalog checks the key on each request. For local CLI commands supply `--caller-id` and `--caller-token-file` using the same grant. The ChatGPT connection does not expose this tool.
+Publishing defaults to off. To allow manual fixture events, set `reconciliation.eventer.publish` to `{"enabled":true,"environments":["fixture"]}` and restart the service. Only a mate with an existing [caller grant](#caller-identity-option-a) can publish. The direct mate MCP catalog checks the key on each request. For local CLI commands supply `--caller-id` and `--caller-token-file` using the same grant. The ChatGPT connection does not expose this tool.
 
 Run `publish list` to get your namespace and observers. For a namespace of `mate.demo.`, use these inputs via MCP or pass each JSON object to `tinstar publish <action> --input` along with the caller options.
 
-```json
+```jsonl
 {"action":"register","name":"mate.demo.sample","version":1,"family":"team","fields":{"ready":"boolean"},"operation_id":"schema"}
 {"action":"fact","name":"mate.demo.sample","version":1,"environment":"fixture","values":{"ready":true},"operation_id":"sample"}
 {"action":"state","name":"mate.demo.sample","version":1,"environment":"fixture","values":{"ready":true},"ttl_ms":60000,"operation_id":"status"}
@@ -115,7 +116,9 @@ Run `publish list` to get your namespace and observers. For a namespace of `mate
 
 Registration returns the versioned event type `mate.demo.sample.v1`. Facts return an event ID and source ID. States also return a topic for `current_state` watches. Use a new version for schema changes and a new operation ID for each mutation. A retry returns the recorded result with `duplicate_operation`. Custom families are `team` and `partner`. Declare 1–32 public string, boolean or number fields. Every observation must supply all declared fields. Keep secrets out of names, IDs and values.
 
-The optional `publish.sources` array defaults to empty. Each entry needs a unique `name`, an exact credential-free HTTPS `url` (loopback HTTP is allowed for tests), `fields` and `environments` arrays, and `minIntervalMs`. Only configure public JSON fields suitable for the shared feed. The service reads a flat JSON object and projects the declared fields. It sends no caller headers and follows no redirects.
+The optional `publish.sources` array defaults to empty. Each entry needs a unique `name`, a unique credential-free HTTPS `url` without a query or fragment (loopback HTTP is allowed for tests), `fields` and `environments` arrays, and `minIntervalMs`. The source’s own `environments` list controls scheduled reads. The top-level `publish.environments` controls manual facts and states. Invalid publish settings disable publishing while leaving otherwise valid Eventer settings in effect.
+
+Only configure public JSON fields suitable for the shared feed. The service reads a flat JSON object and projects the declared fields. It sends no caller headers and follows no redirects.
 
 For an approved source named `sample`, this request returns an `observer_id` and a state `topic` inside `observer`.
 
@@ -123,7 +126,11 @@ For an approved source named `sample`, this request returns an `observer_id` and
 {"action":"create","name":"mate.demo.sample","version":1,"environment":"fixture","source":"sample","interval_ms":60000,"operation_id":"schedule"}
 ```
 
-Use `pause`, `resume` or `cancel` with the observer ID and a new operation ID. The running backend shares each due read across observers, limits concurrency to four reads, and caps each read at five seconds and 64 KiB. Intervals and manual state lifetimes range from one second to one day. Observations expire after two intervals. A failure marks the source unavailable or stale immediately. Three consecutive failures pause the observer until resumed. Check `events sources` or the monitor status badge for the last successful observation.
+When any observer is due, the backend reads the source once for all active, authorized observers of that source. Each observer can receive an early update and starts its next interval from that read. The backend limits concurrency to four reads and caps each read at five seconds and 64 KiB.
+
+Intervals and manual state lifetimes range from one second to one day. Observations expire after two intervals. A failure marks the source unavailable or stale immediately. Three consecutive failures pause the observer until resumed. Check `events sources` or hover over the monitor status badge for the last successful observation.
+
+Use `pause`, `resume` or `cancel` with the observer ID and a new operation ID. Pausing keeps the source visible as stale with a reason. Resuming schedules a read subject to the source’s minimum interval. Cancelling permanently stops the observer and [removes its source and current state](eventer-contract.md#state-observations-in-history). The cancelled record remains in `publish list`.
 
 ## Read-Only Feed Routes
 

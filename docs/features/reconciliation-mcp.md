@@ -53,6 +53,7 @@ In the backend's private `config.json`, list the exact mate labels in
 `mcp.mateLabels`, then restart the backend. Tin Star registers the Jira work
 tools when a work project is configured. Without a work project, the mate
 catalog opens when manual state or [Eventer](eventer-service.md) is configured.
+For access to the mate-only `publish` tool, see [publishing and scheduled observations](eventer-service.md#publishing-and-scheduled-observations).
 
 ```json
 {

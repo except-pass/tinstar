@@ -23,6 +23,8 @@ Predicate filters may address `environment`, `subject.type`, `subject.id`, `sour
 
 Eventer records the first observation for a topic and each change to its state values. A newer observation with unchanged values refreshes the current state and still goes through listener evaluation. It produces no history row or `event_evaluated` change unless it matches a listener. If registration, resume or deferred evaluation later matches an unrecorded observation, Eventer records it then so the delivery’s `match_event_id` points to its history entry.
 
+On `source_removed`, replace local coverage with the supplied `coverage` and discard current state for the removed `source_id`. Keep historical observations. A listener that requires the removed source treats it as unavailable. Removal cannot prove that an expected event failed to occur.
+
 ## Board waits
 
 The snapshot includes last known `Waiting For` cards even when no listener is bound. A `card_wait_changed` delta adds or updates a wait by `card_id`. A status other than `Waiting For` ends the wait and subsequent snapshots omit it. Absence alone ends a wait only after a fresh, complete read of its source. Treat omitted card `freshness` as unknown.
