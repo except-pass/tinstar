@@ -128,7 +128,7 @@ For an approved source named `sample`, this request returns an `observer_id` and
 
 When any observer is due, the backend reads the source once for all active, authorized observers of that source. Each observer can receive an early update and starts its next interval from that read. The backend limits concurrency to four reads and caps each read at five seconds and 64 KiB.
 
-Intervals and manual state lifetimes range from one second to one day. Observations expire after two intervals. A failure marks the source unavailable or stale immediately. Three consecutive failures pause the observer until resumed. Check `events sources` or hover over the monitor status badge for the last successful observation.
+Intervals and manual state lifetimes range from one second to one day. Manual states use `ttl_ms`. A scheduled observation becomes stale after two intervals without a refresh. A failed read marks the source unavailable or stale immediately. Three consecutive failures pause the observer until resumed. Check `events sources` or hover over the monitor status badge for the last successful observation.
 
 Use `pause`, `resume` or `cancel` with the observer ID and a new operation ID. Pausing keeps the source visible as stale with a reason. Resuming schedules a read subject to the source’s minimum interval. Cancelling permanently stops the observer and [removes its source and current state](eventer-contract.md#state-observations-in-history). The cancelled record remains in `publish list`.
 
