@@ -433,7 +433,10 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
     generatedAt: new Date(now).toISOString(), scope: input.scope, warnings: input.warnings,
     coverage: { absenceConclusions: absenceCovered && !unknownActivityHomes.size ? 'sufficient-configured-sources' : 'suppressed',
       wholeFarm: 'not-certified', intentions: metadata(ageObservation(input.intentions, now)),
-      homes: fleet.map(home => ({ source: home.source, observation: metadata(home.observation) })) },
+      homes: fleet.map(home => {
+        const orphanIds = home.observation.data?.main_inventory?.orphan_in_flight
+        return { source: home.source, observation: metadata(home.observation), ...(orphanIds ? { orphanIds } : {}) }
+      }) },
     statusOptions: intentions.data?.schema.Status?.options ?? [],
     cards: displayCards, executions, backlog, claims, findings, arrangements,
     cardRollups: displayCards.map(card => {
@@ -531,7 +534,9 @@ export class SceneReconciler {
       const card = scene.cards.find(card => card.id === previous.cardId)
       const notionKnown = fresh(legacy) &&
         !legacy.data?.hasMore && card && declaredLinks(card.source).status === 'valid'
-      const retired = notionKnown && home?.observation.status === 'fresh' && home.observation.coverage === 'complete' &&
+      // Missing local metadata does not end the relationship of a named in-flight task.
+      const retired = notionKnown && !home?.orphanIds?.includes(previous.identity.task_id ?? '') &&
+        home?.observation.status === 'fresh' && home.observation.coverage === 'complete' &&
         (!replacement || scene.claims.some(claim => claim.executionId === replacement.id && claim.basis === 'explicit' && claim.verification === 'confirmed' && claim.state === 'current'))
       this.known.set(id, { ...previous, state: retired || previous.endedAt ? 'historical' : 'last-known',
         endedAt: previous.endedAt ?? (retired ? home.observation.observedAt : null) })

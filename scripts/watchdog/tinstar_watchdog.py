@@ -1484,16 +1484,7 @@ def check_card_worker_reconciliation(
 
     search_ok = finding("card_reconciliation:search_work", "ok", "Tin Star search_work completed", check=check)
     coverage = data.get("coverage") or {}
-    intentions = coverage.get("intentions") or {}
-    if not _is_observation_fresh_and_complete(intentions):
-        return [search_ok, finding(
-            "card_reconciliation:unknown_coverage",
-            "unknown",
-            f"Work source coverage is {intentions.get('status')}/{intentions.get('coverage')}; suppressing card gap alerts",
-            check=check,
-            evidence=f"observedAt={intentions.get('observedAt')} error={intentions.get('error')}",
-        )]
-
+    results: list[dict] = []
     home_by_id: dict[str, dict] = {}
     home_by_label: dict[str, dict] = {}
     for entry in coverage.get("homes") or []:
@@ -1503,7 +1494,26 @@ def check_card_worker_reconciliation(
         if src.get("label"):
             home_by_label[str(src["label"]).lower()] = entry
 
-    results: list[dict] = []
+        observation = entry.get("observation") or {}
+        observed = parse_iso(observation.get("observedAt"))
+        home = src.get("home") or src.get("label")
+        if home and observation.get("status") == "stale" and observed is not None and now - observed > 1200:
+            results.append(finding(
+                f"stale_worker_list:{home}", "warn",
+                f"Worker list of {src.get('label') or home} not updated since {iso_utc(observed)}",
+                check=check,
+            ))
+
+    intentions = coverage.get("intentions") or {}
+    if not _is_observation_fresh_and_complete(intentions):
+        return [search_ok, *results, finding(
+            "card_reconciliation:unknown_coverage",
+            "unknown",
+            f"Work source coverage is {intentions.get('status')}/{intentions.get('coverage')}; suppressing card gap alerts",
+            check=check,
+            evidence=f"observedAt={intentions.get('observedAt')} error={intentions.get('error')}",
+        )]
+
     uncovered_in_progress: list[str] = []
     unavailable_decisions: list[str] = []
     uncertain_gaps: list[str] = []
@@ -2226,7 +2236,7 @@ def _unverified_covers_incident(result: dict, key: str, check: str) -> bool:
         "clawson_pickup:freshness": ("clawson_pickup:queued_unclaimed:",),
         "discuss_delivery:credential": ("discuss_delivery:bridge", "discuss_delivery:puller_stale", "discuss_delivery:puller_upgrade"),
         "discuss_delivery:puller_health": ("discuss_delivery:puller_stale", "discuss_delivery:puller_upgrade"),
-        "card_reconciliation:search_work": ("card_gap:", "orphan_worker:", "worker_", "hidden_request_wait:",
+        "card_reconciliation:search_work": ("stale_worker_list:", "card_gap:", "orphan_worker:", "worker_", "hidden_request_wait:",
                                              "hidden_decision_", "answered_decision_", "waiting_no_checkin:",
                                              "waiting_checkin_overdue:", "waiting_external_actor_stalled:"),
         "ci_capacity:aws_query": ("ci_capacity:",),

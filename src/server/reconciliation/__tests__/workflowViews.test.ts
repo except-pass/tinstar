@@ -49,6 +49,18 @@ describe('per-source advisory execution warnings', () => {
     worker.source.endpoint.exists = null
     expect(warning()).toBe(state === 'waiting' ? 'no-running-worker' : 'unknown')
   })
+  it('keeps a missing declared worker uncertain only if its home names it as in flight', () => {
+    const scene = fixtureScene({ now })
+    const worker = scene.executions.find(row => row.identity.task_id === 'linked-worker')!
+    const home = scene.coverage.homes.find(row => row.source.home === worker.home)!
+    scene.executions = []
+    const warning = () => executionWarnings(scene, now).find(row => row.cardId === fixtureId(1))?.state
+    home.orphanIds = ['other']
+    expect(warning()).toBe('no-running-worker')
+    home.orphanIds = ['linked-worker']
+    expect(warning()).toBe('unknown')
+  })
+
   it('preserves unknown links and detects a declared missing worker only in its own fresh complete source', () => {
     const scene = fixtureScene({ now }), card = scene.cards.find(card => card.id === fixtureId(1))!
     const declared = JSON.parse(String(card.source.properties['First Mate tasks']!.value))

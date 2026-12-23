@@ -468,6 +468,22 @@ class CardGapTests(unittest.TestCase):
         self.run_at(21)
         self.assertIn("step finished", self.notes[0][1])
 
+    def test_stale_home_warns_coordinator_once_until_fresh(self):
+        observation = self.coverage["homes"][0]["observation"]
+        observation.update(status="stale", observedAt=wd.iso_utc(self.start))
+        self.run_at(20)
+        self.assertFalse(self.bridge)
+        self.run_at(21)
+        self.run_at(30)
+        self.assertEqual(len(self.bridge), 1)
+        self.assertIn("Worker list of mate-a not updated since " + wd.iso_utc(self.start), self.bridge[0]["body"])
+        self.assertFalse(self.notes)
+        self.assertEqual(list(self.state["incidents"]), ["stale_worker_list:" + self.home])
+        self.coverage = make_coverage(self.start + 31 * 60)
+        self.link("executing", "working")
+        self.run_at(31)
+        self.assertFalse(self.state["incidents"])
+
     def test_stopped_worker_needs_readable_home_and_board(self):
         self.link("unknown", "paused", "last-known")
         self.card["findings"] = [{"kind": "unknown-stale-source"}]

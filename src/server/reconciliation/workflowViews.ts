@@ -60,6 +60,11 @@ export function executionWarnings(
         unknown = true; reasons.push(`Worker identity conflicts: ${link.fm_home}/${link.task_id}`); continue
       }
       const worker = matches[0]
+      if (!worker && home.orphanIds?.includes(link.task_id)) {
+        unknown = true
+        reasons.push(`In-flight task has no local worker metadata: ${link.fm_home}/${link.task_id}`)
+        continue
+      }
       if (!worker) { reasons.push(`Declared worker absent from its complete fresh source: ${link.fm_home}/${link.task_id}`); continue }
       const activity = currentActivity(worker, now)
       if (activity === 'working' || declaredPausedWait(worker.source, now, home.observation)) running = true

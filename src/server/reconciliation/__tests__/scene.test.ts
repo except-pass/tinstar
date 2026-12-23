@@ -201,6 +201,16 @@ describe('claim evidence and stable identity', () => {
     expect(restarted.claims[0]?.id).not.toBe(reassigned.claims[0]?.id)
   })
 
+  it('keeps the prior claim only for the named in-flight task without local metadata', () => {
+    const model = new SceneReconciler()
+    model.reconcile(snapshot([task(), task('other')]), now)
+    const next = snapshot()
+    next.fleet[0]!.observation.data!.main_inventory.orphan_in_flight = ['worker']
+    const { claimHistory } = model.reconcile(next, now + 1000)
+    expect(claimHistory.find(claim => claim.identity.task_id === 'worker')).toMatchObject({ state: 'last-known', endedAt: null })
+    expect(claimHistory.find(claim => claim.identity.task_id === 'other')).toMatchObject({ state: 'historical', endedAt: at })
+  })
+
   it('does not retire relationships when a home read fails', () => {
     const model = new SceneReconciler()
     const source = snapshot([task()]); model.reconcile(source, now)
