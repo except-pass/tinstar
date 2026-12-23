@@ -196,6 +196,26 @@ export class ReconciliationSources {
   get onBoardObservation() { return this.workReader.onBoardObservation }
   set onBoardObservation(cb: WorkReader['onBoardObservation']) { this.workReader.onBoardObservation = cb }
 
+  startEventerBoardRefresh() {
+    if (!this.eventerSettings || !this.jiraWork) return
+    let pending = false
+    const refresh = async () => {
+      if (pending) return
+      pending = true
+      try {
+        await this.workReader.query({}, false, true, true)
+      } catch {
+        // Leave the last observation to age and retry on the next tick.
+      } finally {
+        pending = false
+      }
+    }
+    const timer = setInterval(refresh, 30_000)
+    timer.unref()
+    void refresh()
+    return () => clearInterval(timer)
+  }
+
   createEventerCardWaitAdapter(options: {
     mateLabels?: readonly string[]
     callerGrantIds?: readonly { callerId: string; mate?: string; home?: string }[]
