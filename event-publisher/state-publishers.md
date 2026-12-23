@@ -12,6 +12,7 @@ source exports and service credentials outside the checkout.
 | Lab Guardian | 10 minutes | `tinstar.state.guardian.<serial>` | `online` |
 | cmsandbox release (latest version tag) | 75 seconds between poll starts | `tinstar.state.release.cmsandbox.prod` | `tag`, `revision` (tag SHA), `status`, `publishedRevision` |
 | cmsandbox runtime | 60 seconds | `tinstar.state.deployment.cmsandbox.prod.<component>` | `revision`, `artifactDigest` |
+| Workflow scan health | Once per completed pass that checks at least one workflow for finished runs | `tinstar.coordinator.workflow.scan` | `health`, optional `reason` |
 | Workflow run | 60 seconds after each pass | `tinstar.coordinator.workflow.<repository-token>.<run-id>.<attempt>` | `conclusion` |
 | Workflow deployment (`latestOnBranch`) | 60 seconds after each pass | `tinstar.coordinator.workflow.<repository-token>.<path-token>.<branch-token>` | `revision` (SHA-256 of lowercase commit SHA) |
 | First Mate | 20 seconds per home | `tinstar.state.firstmate.{worker,task}.<encoded-id>` | `state`, plus `jiraIssue` on linked workers |
@@ -270,6 +271,14 @@ across restarts. A new sweep starts at page one and can traverse retained
 history again. A failed historical attempt stays pending and holds its run's
 later historical attempts while other runs and list pages can progress.
 
+The publisher reports scan health even when no runs finish. A pass is `ok`
+when checks succeed for all configured workflows, `partial` when some checks succeed and others
+fail or are deferred, and `unavailable` when none succeed. Aborted passes and
+passes that check only deployments produce no scan report. Each report is
+fresh for three minutes. The workflow relay forwards every report so a queued
+recovery cannot hide an earlier failure. Scan frames carry the source ID
+`github:workflow-completion` and omit provider evidence.
+
 With `latestOnBranch`, a separate scan reads all returned pages of successful
 runs on that branch. Each poll reaffirms the completed success with the latest
 update time, including reruns of older runs. The branch topic first appears
@@ -286,11 +295,12 @@ Provision a dedicated file-backed `TINSTAR_WORKFLOW_STATES` stream on
 `tinstar.coordinator.workflow.>`. Run a relay configured with
 `"kind": "workflow-state"` and `"stream": "TINSTAR_WORKFLOW_STATES"`
 using a private publish credential scoped to that prefix and its reply
-subjects. Give read and consumer access only to the work wait coordinator
+subjects. Give read and consumer access only to the work wait coordinator,
+[Eventer](../docs/features/eventer-service.md#nats-subjects-required-by-the-eventer-broker-login)
 and the administering identity. Keep the workflow prefix out of shared
 streams, cross-account exports, and home credentials. Exact-attempt subjects carry the
 repository token, run ID and attempt, with the conclusion in the state.
-Both frame types carry only the workflow display name and short repository
+Exact-attempt and branch frames carry only the workflow display name and short repository
 name in `evidence.source_reference`. They omit the repository owner, workflow
 path, branch, plaintext commit SHA and raw provider evidence.
 See the [work wait routing rules](work-waits.md#set-up-the-coordinator)

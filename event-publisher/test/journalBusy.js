@@ -12,7 +12,7 @@ import { promisify } from 'node:util'
 import { test } from 'node:test'
 import { githubObserver, githubReader, githubSource } from '../github.js'
 import { publishPage } from '../jetstream.js'
-import { workflowRunObserver, workflowRunSources } from '../workflowRuns.js'
+import { workflowRunObserver, workflowScanSource, workflowRunSources } from '../workflowRuns.js'
 import { releaseTagObserver, tagSource } from '../releaseTags.js'
 import {
   BusyTracker,
@@ -186,7 +186,7 @@ test('workflow runs and branch reads resume independently and honor the inner bu
   t.after(() => journal.close())
   const workflow = { repository: 'example/repo', path: '.github/workflows/deploy.yml', latestOnBranch: 'main' }
   const sources = workflowRunSources(workflow)
-  journal.registerSources(sources)
+  journal.registerSources([...sources, workflowScanSource])
   const requests = []
   const reader = { sample: async path => {
     requests.push(path)

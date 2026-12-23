@@ -132,7 +132,7 @@ export function matchesFilter(
   return matchesValue(filter, readPredicateField(event, filter.field))
 }
 
-function matchesValue(filter: EventerPredicateFilter, actual: ScalarValue | undefined): boolean {
+export function matchesValue(filter: EventerPredicateFilter, actual: ScalarValue | undefined): boolean {
   switch (filter.op) {
     case 'exists':
       return actual !== undefined

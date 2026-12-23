@@ -158,6 +158,7 @@ export function syncFromLocalJournal(
       type: string
       health: string
       reason: string | null
+      maxAgeMs?: number
       last_attempt_at: string | null
       last_success_at: string | null
     }>
@@ -222,7 +223,9 @@ export function syncFromLocalJournal(
           reason: s.reason,
           last_observed_at: s.last_attempt_at,
           last_success_at: s.last_success_at,
-          fresh_until: null,
+          fresh_until: s.type === 'workflow-scan' && s.last_attempt_at && s.maxAgeMs
+            ? new Date(Date.parse(s.last_attempt_at) + s.maxAgeMs).toISOString() : null,
+          ...(s.type === 'workflow-scan' && s.last_attempt_at ? { workflow_scan: true as const } : {}),
           journal_accounting: acc
             ? {
                 from_position: acc.from_position,

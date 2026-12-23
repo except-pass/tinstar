@@ -502,6 +502,7 @@ export const eventerSourceAccountingSchema = z.object({
 export type EventerSourceAccounting = z.infer<typeof eventerSourceAccountingSchema>
 
 export const eventerSourceHealthSchema = z.object({
+  workflow_scan: z.literal(true).optional(),
   source_id: identifier,
   provider: shortLabel,
   family: eventerFamilySchema,

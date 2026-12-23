@@ -422,6 +422,150 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.close()
   })
 
+  function scanFrame(at: number, health: string, reason = 'Read failed') {
+    const topic = 'tinstar.coordinator.workflow.scan'
+    const frame = normalizeIncomingEvent(topic, {
+      schema: 'tinstar.state.v1', topic, event_id: topic + at, source_id: 'github:workflow-completion',
+      observed_at: iso(at), fresh_until: iso(at + 180_000), state: { health, reason },
+    }, iso(at))
+    if (frame?.kind !== 'state') throw new Error('Expected workflow scan')
+    return frame
+  }
+
+  it('accepts one interval of CI scan clock skew and respects the original expiry', () => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    store.ingestState(scanFrame(T0 + 60_000, 'ok'), T0)
+    store.ingestState(scanFrame(T0 + 60_001, 'unavailable'), T0)
+    expect(store.getCoverageSummary(T0).sources[0]).toMatchObject({
+      health: 'ok', last_observed_at: iso(T0 + 60_000), fresh_until: iso(T0 + 240_000),
+    })
+    expect(store.getCoverageSummary(T0 + 240_001).sources[0]?.health).toBe('stale')
+    store.close()
+  })
+
+  it('keeps only trimmed CI scan reasons within the source health limit', () => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    for (const [index, reason] of ['  Read failed  ', '   ', 'x'.repeat(4001)].entries()) {
+      store.ingestState(scanFrame(T0 + index, 'partial', reason), T0 + index)
+      expect(store.getCoverageSummary(T0 + index).sources[0]?.reason)
+        .toBe(index === 0 ? 'Read failed' : 'Could not read all CI runs')
+    }
+    store.close()
+  })
+
+  it.each([180_002, 190_000])('streams CI scan expiry once with a future run at tick %i', tick => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    store.ingestState(scanFrame(T0, 'ok'), T0)
+    const deltas: EventerDelta[] = []
+    store.subscribeDeltas(delta => deltas.push(eventerDeltaSchema.parse(delta)))
+    const topic = `tinstar.coordinator.workflow.${'a'.repeat(64)}.42.1`
+    const run = normalizeIncomingEvent(topic, {
+      schema: 'tinstar.state.v1', topic, event_id: 'future-run', source_id: 'github:workflow-completion',
+      observed_at: iso(T0 + 190_000), fresh_until: iso(T0 + 370_000), state: { conclusion: 'success' },
+    }, iso(T0 + 180_001))
+    if (run?.kind !== 'state') throw new Error('Expected workflow run')
+    store.ingestState(run, T0 + 180_001)
+    store.processTicks(T0 + tick)
+    store.processTicks(T0 + 190_001)
+    expect(deltas.flatMap(d => d.changes).filter(c => c.kind === 'source_health_changed')).toMatchObject([
+      { source: { source_id: 'github:workflow-completion', health: 'stale' } },
+    ])
+    store.close()
+  })
+
+  function armMissingCiWatch(store: EventerStore) {
+    return store.registerWatch({
+      operation_id: 'absence', label: 'Missing CI event',
+      condition: { type: 'missing_expected_event', family: 'github', event_type: 'heartbeat',
+        filters: [{ field: 'source_id', op: 'eq', value: 'github:workflow-completion' }], window_ms: 9000,
+        deadline_at: iso(T0 + 10_000), require_complete_coverage: true },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:alpha', message: 'Absent' },
+      caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('alpha'),
+    }, T0 + 1000)
+  }
+
+  describe.each(['stream', 'journal'])('CI scan recovery via %s', path => {
+    it.each(['unavailable', 'partial', 'unknown', 'absent', 'run only', 'ok'])('preserves coverage at registration (%s)', initial => {
+      const store = new EventerStore({ dbPath: ':memory:' })
+      const source_id = 'github:workflow-completion'
+      if (initial === 'run only') {
+        const topic = `tinstar.coordinator.workflow.${'a'.repeat(64)}.42.1`
+        const run = normalizeIncomingEvent(topic, {
+          schema: 'tinstar.state.v1', topic, event_id: 'finished-run', source_id,
+          observed_at: iso(T0), fresh_until: iso(T0 + 180_000), state: { conclusion: 'success' },
+        }, iso(T0))
+        if (run?.kind !== 'state') throw new Error('Expected workflow run')
+        store.ingestState(run, T0)
+      } else if (initial === 'unknown') {
+        store.upsertSourceHealth({
+          source_id, provider: 'github', family: 'github', health: 'unknown', reason: 'Scan pending',
+          last_observed_at: null, last_success_at: null, fresh_until: null, journal_accounting: null,
+        }, T0)
+      } else if (initial !== 'absent') {
+        store.ingestState(scanFrame(T0, initial), T0)
+      }
+      const { listener } = armMissingCiWatch(store)
+      expect(listener.status).toBe('armed')
+      const at = T0 + 4000
+      if (path === 'stream') {
+        store.ingestState(scanFrame(at, 'ok'), at)
+      } else {
+        const result = store.syncJournalAccounting([{
+          source_id, provider: 'github', family: 'github', workflow_scan: true, health: 'ok', reason: null,
+          last_observed_at: iso(at), last_success_at: iso(at), fresh_until: iso(at + 180_000),
+          journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
+        }], 1, at)
+        expect(result.status).toBe('complete')
+      }
+      expect(store.getCoverageSummary(at).sources[0]).toMatchObject({ workflow_scan: true, health: 'ok', last_success_at: iso(at) })
+      expect(store.processTicks(T0 + 11_000).deliveries).toHaveLength(initial === 'ok' ? 1 : 0)
+      if (initial !== 'ok') expect(store.getListener(listener.listener_id)?.status_reason).toMatch(/^Unknown because/)
+      store.close()
+    })
+  })
+
+  it.each(['run only', 'ok', 'partial', 'unavailable', 'expired', 'late failure', 'overlap', 'recovered', 'expired before window'])('requires scan coverage for missing CI events (%s)', mode => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const source_id = 'github:workflow-completion'
+    const send = (topic: string, at: number, state: Record<string, string>, ttl = 180_000) => {
+      const frame = normalizeIncomingEvent(topic, {
+        schema: 'tinstar.state.v1', topic, event_id: topic + at, source_id,
+        observed_at: iso(at), fresh_until: iso(at + ttl), state,
+      }, iso(at))
+      if (frame?.kind !== 'state') throw new Error('Expected workflow state')
+      return store.ingestState(frame, at)
+    }
+    const scan = 'tinstar.coordinator.workflow.scan'
+    const run = `tinstar.coordinator.workflow.${'a'.repeat(64)}.42.1`
+    const failure = mode === 'partial' || mode === 'unavailable'
+    if (mode !== 'run only') {
+      expect(send(scan, T0, failure ? { health: mode, reason: 'Read failed' } : { health: 'ok' },
+        mode === 'expired' ? 5000 : 180_000).entry).toBeNull()
+    }
+    send(run, T0 + 1, { conclusion: 'success' })
+    const health = (at: number) => store.getCoverageSummary(at).sources[0]
+    if (failure) expect(health(T0 + 1)).toMatchObject({ health: mode, reason: 'Read failed' })
+    else expect(health(T0 + 1)?.health).toBe('ok')
+    const { listener } = armMissingCiWatch(store)
+    const gap = mode === 'late failure' || mode === 'overlap'
+    const covered = mode === 'ok' || mode === 'recovered' || mode === 'expired before window'
+    if (gap || mode === 'recovered' || mode === 'expired before window') {
+      const recovery = mode === 'recovered' ? T0 + 1000 : T0 + 4000
+      store.ingestState(scanFrame(recovery, 'ok'), recovery)
+      const late = scanFrame(T0 + (mode === 'late failure' ? 2000 : 500), 'unavailable')
+      if (mode === 'expired before window') late.fresh_until = iso(T0 + 1000)
+      expect(store.ingestState(late, T0 + 5000).duplicate).toBe(false)
+      expect(store.ingestState(late, T0 + 6000).duplicate).toBe(true)
+      expect(health(T0 + 6000)).toMatchObject({ health: 'ok', last_observed_at: iso(recovery) })
+    }
+    expect(store.processTicks(T0 + 11_000).deliveries).toHaveLength(covered ? 1 : 0)
+    if (gap) expect(store.getListener(listener.listener_id)?.status_reason).toMatch(/^Unknown because/)
+    expect(health(T0 + 185_000)?.health).toBe(failure ? mode : mode === 'run only' ? 'unknown' : 'stale')
+    store.close()
+  })
+
   it.each(['pause', 'stale', 'unavailable', 'accounting', 'late gap', 'expired', 'recovery with tick', 'recovery without tick', 'quiet CI recovery', 'boundary', 'healthy'])('checks absence coverage through %s', mode => {
     const store = new EventerStore({ dbPath: ':memory:' })
     const source = {

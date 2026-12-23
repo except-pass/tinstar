@@ -14,7 +14,7 @@ const insertEvent = 'INSERT INTO events (event_id, source_id, subject_type, subj
 
 function appendState(append, source, entry) {
   const { topic, state, freshUntil, revision } = entry.stateObservation
-  const event_id = 'event:state-' + createHash('sha256')
+  const event_id = source.type === 'workflow-scan' ? `event:${randomUUID()}` : 'event:state-' + createHash('sha256')
     .update(JSON.stringify([source.source_id, entry.id, entry.observedAt])).digest('hex')
   const stateObservation = {
     schema: 'tinstar.state.v1', kind: 'state', event_id, topic, source_id: source.source_id,
@@ -1030,6 +1030,21 @@ export class Journal {
       return health === 'ok' || health === 'unconnected'
     }
     return inTransaction ? runPoll() : this.#writeTransaction(runPoll)
+  }
+
+  recordWorkflowHealth(source, topic, observedAt, health, reason) {
+    this.#writeTransaction(() => {
+      this.db.prepare(`
+        UPDATE sources SET health = ?, reason = ?, last_attempt_at = ?,
+          last_success_at = COALESCE(?, last_success_at), last_generated_at = ?
+        WHERE source_id = ?
+      `).run(health, reason, observedAt, health === 'ok' ? observedAt : null, observedAt, source.source_id)
+      appendState(this.db.prepare(insertEvent), source, {
+        id: topic, observedAt, related: [], evidence: {},
+        stateObservation: { topic, state: reason ? { health, reason } : { health },
+          freshUntil: new Date(Date.parse(observedAt) + source.maxAgeMs).toISOString() },
+      })
+    })
   }
 
   workflowScan(sourceId, startedAt) {

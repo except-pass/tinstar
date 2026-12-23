@@ -1,3 +1,5 @@
+import { workflowInterval } from '../../../event-publisher/workflowRuns.js'
+import { workflowScanTopic } from '../../../event-publisher/ownerRouting.js'
 import { isDeepStrictEqual } from 'node:util'
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync } from 'node:fs'
@@ -7,6 +9,7 @@ import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import {
   EVENTER_CONTRACT_SCHEMA,
   eventerCardWaitSchema,
+  eventerSourceHealthSchema,
   eventerWaitComparisonReportSchema,
   hasIncompleteCoverage,
   isBoardSource,
@@ -50,7 +53,7 @@ import type { JiraRemoval } from '../reconciliation/jiraWork'
 import { parseWaitCondition, type WaitCondition } from '../reconciliation/waitProtocol'
 import type { Observer, PublisherType, PublishMutation } from './publish'
 import type { BoardSourceSync } from './boardCards'
-import { checkListenerCondition } from './predicates'
+import { checkListenerCondition, matchesValue } from './predicates'
 import { absenceCoverageFailure, buildPartialState, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone, stateTopics } from './evaluator'
 import {
   createInitialProgress,
@@ -200,6 +203,7 @@ function canonicalSourceSignature(source: EventerSourceHealth): string {
     provider: source.provider,
     family: source.family,
     health: source.health,
+    workflow_scan: source.workflow_scan,
     hasSucceeded: source.health === 'unknown' && source.last_success_at !== null,
     reason: source.reason,
     fresh_until: source.fresh_until,
@@ -239,6 +243,8 @@ function stateSourceHealth(
   nowMs: number,
 ): EventerSourceHealth {
   const isFutureObservation = Date.parse(state.observed_at) > nowMs
+  // A run describes one attempt and cannot renew or recover the scan.
+  if (existingSource?.workflow_scan) return isFutureObservation ? existingSource : effectiveSourceHealth(existingSource, nowMs)
   const freshUntilMs = Date.parse(state.fresh_until)
   const sourceHealthValue: EventerSourceHealth['health'] =
     isFutureObservation
@@ -272,7 +278,7 @@ function stateSourceHealth(
 
 function effectiveSourceHealth(source: EventerSourceHealth, nowMs: number): EventerSourceHealth {
   if (source.fresh_until === null) return source
-  if (source.health === 'stale' && source.source_id === 'github:workflow-completion' &&
+  if (source.health === 'stale' && !source.workflow_scan && source.source_id === 'github:workflow-completion' &&
       Date.parse(source.fresh_until) <= nowMs &&
       (source.reason === sourceTimeoutReason || /^State \S+ is (fresh|stale)$/.test(source.reason ?? ''))) {
     return quietCiSource(source)
@@ -282,7 +288,7 @@ function effectiveSourceHealth(source: EventerSourceHealth, nowMs: number): Even
   const deadline = Date.parse(source.fresh_until)
   // Absence listeners count coverage through the deadline itself. Boards expire at the boundary.
   if (deadline < nowMs || (board && deadline === nowMs)) {
-    if (source.source_id === 'github:workflow-completion') {
+    if (!source.workflow_scan && source.source_id === 'github:workflow-completion') {
       return quietCiSource(source)
     }
     return {
@@ -1288,7 +1294,7 @@ export class EventerStore {
     }
   }
 
-  private latchAbsenceGaps(nowMs: number): void {
+  private latchAbsenceGaps(nowMs: number, lateFailure?: EventerSourceHealth & { untilMs: number }): void {
     const rows = this.db.prepare(`
       SELECT * FROM eventer_listeners WHERE status = 'armed'
         AND json_extract(condition_json, '$.type') = 'missing_expected_event'
@@ -1299,13 +1305,37 @@ export class EventerStore {
     const gaps = this.readGaps()
     for (const row of rows) {
       const watch = this.rowToStoredWatch(row)
-      const reason = absenceCoverageFailure(watch, sources, gaps, nowMs)
+      if (lateFailure) {
+        const { condition } = watch.listener
+        if (condition.type !== 'missing_expected_event' || (condition.family && condition.family !== lateFailure.family) ||
+            condition.filters.some(f => f.field === 'source_id' && !matchesValue(f, lateFailure.source_id))) continue
+        const deadline = Date.parse(condition.deadline_at)
+        const start = Math.max(watch.armed_at_ms, deadline - condition.window_ms)
+        if (nowMs > deadline || (nowMs < start && lateFailure.untilMs <= start)) continue
+      }
+      const reason = lateFailure ? lateFailure.reason : absenceCoverageFailure(watch, sources, gaps, nowMs)
       if (!reason) continue
       watch.progress.missing_had_gap = true
       watch.progress.missing_gap_reason = reason
       this.db.prepare('UPDATE eventer_listeners SET progress_json = ? WHERE listener_id = ?')
         .run(JSON.stringify(watch.progress), watch.listener.listener_id)
     }
+  }
+
+  private scanReport(report: EventerSourceHealth, prev: EventerSourceHealth | undefined, nowMs: number) {
+    const observed = Date.parse(report.last_observed_at ?? '')
+    const freshUntil = Date.parse(report.fresh_until ?? '')
+    if (!(observed <= nowMs + workflowInterval * 1000 && freshUntil > observed)) return null
+    const reason = eventerSourceHealthSchema.shape.reason.safeParse(report.reason)
+    const scan = { ...report, reason: report.health === 'ok' ? null : reason.data ?? 'Could not read all CI runs' }
+    const latest = prev?.workflow_scan && prev.last_observed_at ? Date.parse(prev.last_observed_at) : null
+    if (latest !== null && latest >= observed) {
+      if (scan.health === 'partial' || scan.health === 'unavailable') {
+        this.latchAbsenceGaps(observed, { ...scan, untilMs: Math.min(latest, freshUntil) })
+      }
+      return null
+    }
+    return scan
   }
 
   syncJournalAccounting(
@@ -1320,6 +1350,12 @@ export class EventerStore {
       const existingSources = this.readSourcesMap()
       const effectiveSources = sources.map(report => {
         const prev = existingSources.get(report.source_id)
+        if (report.workflow_scan) {
+          const scan = this.scanReport(report, prev, nowMs)
+          if (scan) return effectiveSourceHealth(scan, nowMs)
+          if (prev) return effectiveSourceHealth({ ...prev, journal_accounting: report.journal_accounting }, nowMs)
+          return { ...report, health: 'unknown' as const, reason: null, last_observed_at: null, last_success_at: null, fresh_until: null }
+        }
         // Journal accounting can repeat the same poll without the state frame's deadline.
         const samePoll = report.health === 'ok' && report.fresh_until === null && prev?.fresh_until &&
           report.last_success_at === prev.last_success_at
@@ -2435,6 +2471,28 @@ export class EventerStore {
     nowMs = this.now(),
     targetResolver?: (targetId: string) => { recipient: EventerRecipientTarget; webhookTokenFile?: string } | undefined,
   ): { duplicate: boolean; entry: EventerHistoryEntry | null; deliveries: EventerDelivery[] } {
+    if (state.topic === workflowScanTopic && state.source_id === 'github:workflow-completion') {
+      const health = state.state?.health
+      if (health !== 'ok' && health !== 'partial' && health !== 'unavailable') {
+        return { duplicate: false, entry: null, deliveries: [] }
+      }
+      return this.publishTransaction(() => {
+        const receipt = this.db.prepare('INSERT OR IGNORE INTO eventer_processed_events (event_id, processed_at) VALUES (?, ?)')
+          .run(state.event_id, new Date(nowMs).toISOString())
+        if (!receipt.changes) return { duplicate: true, entry: null, deliveries: [] }
+        const previous = this.readSourcesMap().get(state.source_id)
+        const scan = this.scanReport({
+          source_id: state.source_id, provider: 'github', family: state.family, workflow_scan: true,
+          health, reason: typeof state.state?.reason === 'string' ? state.state.reason : null,
+          last_observed_at: state.observed_at,
+          last_success_at: health === 'ok' ? state.observed_at
+            : previous?.workflow_scan ? previous.last_success_at : null,
+          fresh_until: state.fresh_until, journal_accounting: previous?.journal_accounting ?? null,
+        }, previous, nowMs)
+        if (scan) this.upsertSourceHealth(scan, nowMs)
+        return { duplicate: false, entry: null, deliveries: [] }
+      })
+    }
     const nowIso = new Date(nowMs).toISOString()
     let emitDelta: EventerDelta | null = null
 

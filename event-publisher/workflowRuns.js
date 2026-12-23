@@ -1,6 +1,6 @@
 import { GitHubReadError, repositoryPattern } from './github.js'
 import { retryJournalBusy } from './journal.js'
-import { workflowCompletionTopic, workflowToken, workflowSubjectPrefix } from './ownerRouting.js'
+import { workflowCompletionTopic, workflowScanTopic, workflowToken, workflowSubjectPrefix } from './ownerRouting.js'
 import { recordStatePoll } from './state.js'
 
 const workflowPath = /^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/
@@ -10,6 +10,11 @@ const pageSize = 100
 const pagesPerTick = 2
 const attemptsPerTick = 8
 export const workflowInterval = 60
+export const workflowScanSource = {
+  source_id: 'github:workflow-completion', provider: 'github', type: 'workflow-scan',
+  home_path: null, mode: 'live', command: 'GitHub REST workflow runs and attempts',
+  coverage: 'completion checks across configured workflows', maxAgeMs: 3 * workflowInterval * 1000,
+}
 
 function isBranchName(value) {
   return typeof value === 'string' && value.length > 0 && value.trim() === value &&
@@ -235,6 +240,11 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
       return attempts.get(key)
     }
 
+    let rateLimited = false
+    const noteReadFailure = error => {
+      // A later deployment read shares the quota but is not part of this scan.
+      if (error instanceof GitHubReadError && error.message === reader.deferred?.()) rateLimited = true
+    }
     let activeReason = null
     try {
       for (const topic of new Set(repositories.size ? await activeWaits(signal) : [])) {
@@ -248,7 +258,8 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
             if (!active.has(sourceId)) active.set(sourceId, new Map())
             active.get(sourceId).set(sample.id, sample)
           }
-        } catch {
+        } catch (error) {
+          noteReadFailure(error)
           activeReason = 'an active Jira workflow wait attempt could not be verified'
         }
       }
@@ -289,6 +300,7 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
             }, signal)
           runs = response.value
         } catch (error) {
+          noteReadFailure(error)
           reason ??= error instanceof GitHubReadError ? error.message : 'workflow run read unavailable'
           break
         }
@@ -313,7 +325,8 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
           let result
           try {
             result = await readAttempt(repository, id, attempt)
-          } catch {
+          } catch (error) {
+            noteReadFailure(error)
             reason ??= 'a historical workflow attempt could not be verified'
           }
           resolved = result?.ref.path === path && result.sample !== null
@@ -330,16 +343,31 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
       return accepted
     }
 
+    let checked = 0
+    let successful = 0
     let healthy = true
     for (const workflow of configured.values()) {
       if (signal?.aborted) return false
-      if (isReady(workflow.source)) healthy = await observeRuns(workflow) && healthy
+      if (isReady(workflow.source)) {
+        checked++
+        if (await observeRuns(workflow)) successful++
+        else healthy = false
+      }
       const { deployment } = workflow
       if (deployment && isReady(deployment.source)) {
         if (signal?.aborted) return false
         const deployAccepted = await observeLatestOnBranch({ workflow, deployment, reader, journal, startedAt, now, signal })
         healthy = deployAccepted && healthy
       }
+    }
+    if (checked && !signal?.aborted) {
+      const health = successful === configured.size ? 'ok' : successful ? 'partial' : 'unavailable'
+      const reason = health === 'ok' ? null
+        : rateLimited ? 'GitHub rate limit delayed CI checks'
+          : checked < configured.size ? 'Some CI checks were deferred'
+            : 'Could not read all CI runs'
+      await retryBusy(() => journal.recordWorkflowHealth(workflowScanSource, workflowScanTopic,
+        now().toISOString(), health, reason))
     }
     return healthy
   }

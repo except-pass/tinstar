@@ -4,7 +4,7 @@ import { jetstream, JetStreamApiCodes, JetStreamApiError } from '@nats-io/jetstr
 import { connect, nkeyAuthenticator } from '@nats-io/transport-node'
 import { jiraOwnerInbox, restrictedComment } from './jira.js'
 import { isJournalBusyError, retryJournalBusy } from './journal.js'
-import { workflowBranchTopic, workflowCompletionTopic, workflowStateStream, workflowToken } from './ownerRouting.js'
+import { workflowBranchTopic, workflowCompletionTopic, workflowScanTopic, workflowStateStream, workflowToken } from './ownerRouting.js'
 
 export const natsName = /^[a-zA-Z0-9_-]+$/
 const eventTypePattern = /^[a-z0-9_]+(?:\.[a-z0-9_]+)+$/
@@ -93,6 +93,12 @@ function relayFrame(journal, config, event) {
   if (config.kind === 'jira-owner') return event.jiraOwnerRoute === config.mate && jiraOwnerInbox(event)
   if (config.kind === 'state' || config.kind === 'workflow-state') {
     const state = event.stateObservation
+    // Preserve failures even if a recovery is queued before the relay catches up.
+    if (state?.topic === workflowScanTopic && event.event_type === 'workflow-scan.state.observed') {
+      if (config.kind !== 'workflow-state') return
+      const { schema, kind, event_id, topic, source_id, observed_at, fresh_until, state: result } = state
+      return { schema, kind, event_id, topic, source_id, observed_at, fresh_until, state: result }
+    }
     if (!state || journal.latestLiveStateSequence(state.topic) !== event.sequence) return
     if (config.kind === 'workflow-state') {
       const { schema, kind, event_id, topic, observed_at, fresh_until } = state
