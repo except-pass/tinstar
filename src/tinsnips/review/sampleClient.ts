@@ -1,7 +1,7 @@
 import { TINSNIPS_API_FIXTURE_V1 } from '../../shared/tinsnipsApi.fixture'
 import type { TinsnipsCardAnswer, TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import { mapCardAnswer, mapQueueAnswer } from './mapAnswer'
-import type { ApproveIntent, SkipInput, TinSnipsClient } from './client'
+import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from './client'
 import type { CardAnswer, CardReceipt, QueueAnswer } from './types'
 
 function cloneQueue(): TinsnipsQueueAnswer {
@@ -48,7 +48,8 @@ export class SampleTinSnipsClient implements TinSnipsClient {
     }
   }
 
-  async approve(cardIds: string[], _snapshotId: string, _intent: ApproveIntent): Promise<CardReceipt[]> {
+  async approve(items: ApproveItem[], _snapshotId: string, _intent: ApproveIntent, _purpose: 'single' | 'batch'): Promise<CardReceipt[]> {
+    const cardIds = items.map((item) => item.id)
     const receipts = cardIds.map((id) => {
       const card = this.queue.cards.find((item) => item.card_key === id)
       return {

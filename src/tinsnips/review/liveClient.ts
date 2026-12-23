@@ -10,7 +10,7 @@ import {
   type TinsnipsOperationAnswer,
 } from '../../shared/tinsnipsApi'
 import { mapCardAnswer, mapQueueAnswer } from './mapAnswer'
-import type { ApproveIntent, SkipInput, TinSnipsClient } from './client'
+import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from './client'
 import type { ActionResult, CardAnswer, CardReceipt, QueueAnswer } from './types'
 
 const UI_HEADERS = { 'X-Tinstar-UI': '1' }
@@ -54,7 +54,7 @@ function asResult(value: string): ActionResult {
 function receiptsFrom(operation: TinsnipsOperationAnswer): CardReceipt[] {
   return operation.items.map((item) => ({
     id: item.card_key,
-    title: item.card_key,
+    title: item.card_title,
     destination: item.destination,
     result: asResult(item.result),
     reason: item.reason,
@@ -78,7 +78,7 @@ function skipReceiptFrom(operation: TinsnipsOperationAnswer, cardId: string): Ca
   if (!item) throw new Error('The skip answer did not include a receipt.')
   return {
     id: item.card_key,
-    title: item.card_key,
+    title: item.card_title,
     destination: item.destination,
     result: asResult(item.result),
     reason: item.reason,
@@ -171,7 +171,12 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     }
   }
 
-  async approve(cardIds: string[], snapshotId: string, intent: ApproveIntent): Promise<CardReceipt[]> {
+  async approve(
+    items: ApproveItem[],
+    snapshotId: string,
+    intent: ApproveIntent,
+    purpose: 'single' | 'batch',
+  ): Promise<CardReceipt[]> {
     const select = async () => {
       const selectionResponse = await apiFetch(`${TINSNIPS_API_BASE}/selection`, {
         method: 'POST',
@@ -179,8 +184,9 @@ export class LiveTinSnipsClient implements TinSnipsClient {
         body: JSON.stringify({
           operation_id: intent.selectionOperationId,
           snapshot_id: snapshotId,
-          card_keys: cardIds,
-          filter: { filter: 'recommended' },
+          purpose,
+          items: items.map((item) => ({ card_key: item.id, packet_version: item.packetVersion })),
+          filter: purpose === 'batch' ? { filter: 'recommended' } : null,
         }),
       })
       return readOk(selectionResponse, (value) => tinsnipsSelectionOkSchema.parse(value))

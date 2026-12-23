@@ -28,6 +28,9 @@ describe('TinSnips live client', () => {
       const url = String(input)
       calls.push(`${init?.method ?? 'GET'} ${url}`)
       if (url.includes('/selection')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { purpose?: string; items?: Array<{ card_key: string; packet_version: string }> }
+        expect(body.purpose).toBe('single')
+        expect(body.items).toEqual([{ card_key: 'DEMO-202', packet_version: 'pkt-demo-202-1' }])
         return new Response(JSON.stringify({ ok: true, data: TINSNIPS_API_FIXTURE_V1.selection }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -45,10 +48,15 @@ describe('TinSnips live client', () => {
       throw new Error(`unexpected ${url}`)
     })
     vi.stubGlobal('fetch', fetchMock)
-    const receipts = await new LiveTinSnipsClient().approve(['DEMO-202'], 'snap-demo-1', {
-      selectionOperationId: 'op-select-1',
-      approveOperationId: 'op-approve-1',
-    })
+    const receipts = await new LiveTinSnipsClient().approve(
+      [{ id: 'DEMO-202', packetVersion: 'pkt-demo-202-1' }],
+      'snap-demo-1',
+      {
+        selectionOperationId: 'op-select-1',
+        approveOperationId: 'op-approve-1',
+      },
+      'single',
+    )
     expect(calls.some((call) => call.includes('/operation/op-approve-1'))).toBe(true)
     expect(calls.filter((call) => call.includes('/approve')).length).toBe(1)
     expect(receipts[0]?.result).toBe('accepted')

@@ -1,3 +1,5 @@
+import type { PresentationBlock } from '../presentation'
+
 export type QueueGroup = 'needs_input' | 'recommended' | 'gathering'
 export type QueueFilter = 'all' | 'needs' | 'recommended'
 export type SourceState = 'available' | 'missing' | 'stale' | 'closed'
@@ -65,6 +67,7 @@ export interface ChapterView {
   captions: TimedText[]
   narrationCues: TimedText[]
   silentStretches: Array<{ startS: number; endS: number; reason: string }>
+  blocks: PresentationBlock[]
 }
 
 export interface MediaView {

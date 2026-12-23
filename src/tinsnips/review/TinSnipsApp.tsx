@@ -214,7 +214,12 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     setBusy(true)
     setCardError(null)
     try {
-      const nextReceipts = await client.approve([detail.id], liveQueue.snapshotId, approveIntent.current)
+      const nextReceipts = await client.approve(
+        [{ id: detail.id, packetVersion: detail.packetVersion }],
+        liveQueue.snapshotId,
+        approveIntent.current,
+        'single',
+      )
       const item = nextReceipts.find((receipt) => receipt.id === detail.id) ?? nextReceipts[0]
       if (item?.result === 'accepted') {
         approveIntent.current = null
@@ -402,6 +407,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           onConfirm={() => {
             if (!batchCards.length) return
             if (!actionsEnabled) return
+            if (batchCards.some((card) => !card.packetVersion)) {
+              setBatchError('A selected card is missing its packet version.')
+              return
+            }
             if (!batchIntent.current) {
               batchIntent.current = {
                 selectionOperationId: newOperationId(),
@@ -410,7 +419,12 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             }
             setBusy(true)
             setBatchError(null)
-            void client.approve(batchCards.map((card) => card.id), liveQueue.snapshotId, batchIntent.current).then(async (nextReceipts) => {
+            void client.approve(
+              batchCards.map((card) => ({ id: card.id, packetVersion: card.packetVersion! })),
+              liveQueue.snapshotId,
+              batchIntent.current,
+              batchCards.length === 1 ? 'single' : 'batch',
+            ).then(async (nextReceipts) => {
               setReceipts(nextReceipts)
               await reloadQueue()
             }).catch((err: unknown) => {

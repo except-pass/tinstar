@@ -1,6 +1,7 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { resetApiBaseFromGlobal } from '../../apiClient'
+import './formats.css'
 import { LiveTinSnipsClient } from './liveClient'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from './TinSnipsApp'

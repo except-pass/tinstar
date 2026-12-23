@@ -39,4 +39,15 @@ describe('TinSnips answer mapping', () => {
     expect(mapped.chapters[0]?.startS).toBe(0)
     expect(mapped.criteria[0]?.citedTimeS).toBe(8)
   })
+
+  it('maps area, problem and request from the presentation overlay', () => {
+    const card = TINSNIPS_API_FIXTURE_V1.cards.find((item) => item.packet.card_key === 'DEMO-201')
+    const mapped = mapCardAnswer(card!, true).card
+    expect(mapped.area).toBe(card!.presentation?.context.area)
+    expect(mapped.problem).toBe(card!.presentation?.context.problem)
+    expect(mapped.askedFor).toBe(card!.presentation?.context.original_design_intent)
+    expect(mapped.problem).not.toBe(card!.packet.card_title)
+    expect(mapped.area).not.toBe('Isolated review record')
+    expect(mapped.chapters[0]?.blocks[0]?.format).toBe('demonstration')
+  })
 })

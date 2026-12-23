@@ -14,11 +14,21 @@ export interface ApproveIntent {
   approveOperationId: string
 }
 
+export interface ApproveItem {
+  id: string
+  packetVersion: string
+}
+
 export interface TinSnipsClient {
   readonly sample: boolean
   loadQueue(): Promise<QueueAnswer>
   loadCard(cardId: string): Promise<CardAnswer>
   refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer>
   skip(input: SkipInput): Promise<CardReceipt>
-  approve(cardIds: string[], snapshotId: string, intent: ApproveIntent): Promise<CardReceipt[]>
+  approve(
+    items: ApproveItem[],
+    snapshotId: string,
+    intent: ApproveIntent,
+    purpose: 'single' | 'batch',
+  ): Promise<CardReceipt[]>
 }

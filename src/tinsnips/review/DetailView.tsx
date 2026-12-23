@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { FormatStage } from './FormatStage'
 import { readSwipe, swipeAllowed } from './gestures'
 import { Icon } from './icons'
 import { ContextAnchor, sameOriginMediaUrl, sourceStateLabel } from './links'
@@ -85,6 +86,8 @@ export function DetailView({
   const [chapterId, setChapterId] = useState(restore?.chapterId ?? card.chapters[0]?.id ?? null)
   const [playback, setPlayback] = useState<'original' | 'clip'>('original')
   const [timeS, setTimeS] = useState(restore?.timeS ?? 0)
+  const [enlarge, setEnlarge] = useState<{ src: string; label: string } | null>(null)
+  const [paused, setPaused] = useState(true)
   const originalSrc = sameOriginMediaUrl(card.media.originalSrc)
   const clipSrc = sameOriginMediaUrl(card.media.clipSrc)
   const mediaSrc = playback === 'clip' ? clipSrc ?? originalSrc : originalSrc ?? sameOriginMediaUrl(card.media.src)
@@ -96,6 +99,10 @@ export function DetailView({
   const caption = activeChapter?.captions.find((item) => timeS >= item.startS && timeS < item.endS)?.text ?? null
   const cue = silent ? null : activeChapter?.narrationCues.find((item) => timeS >= item.startS && timeS < item.endS)?.text ?? null
   const subtitle = cue ?? caption ?? (silent ? silent.reason : card.media.caption)
+  const formatBlocks = (activeChapter?.blocks ?? []).filter(
+    (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
+  )
+  const localTime = Math.max(0, timeS - (activeChapter ? chapterTime(activeChapter) : 0))
 
   const snapshot = (): PlaybackSnapshot => {
     const video = videoRef.current
@@ -253,6 +260,8 @@ export function DetailView({
                     src={mediaSrc}
                     poster={sameOriginMediaUrl(card.media.poster) ?? undefined}
                     aria-label={card.media.label}
+                    onPlay={() => setPaused(false)}
+                    onPause={() => setPaused(true)}
                   />
                 </div>
                 {card.chapters.length > 0 ? (
@@ -275,7 +284,9 @@ export function DetailView({
             {card.media.kind === 'image' ? (
               <div className="viewer">
                 {mediaSrc ? (
-                  <img className="shot" alt={card.media.label} src={mediaSrc} />
+                  <button className="shot" type="button" aria-label="Enlarge evidence" onClick={() => setEnlarge({ src: mediaSrc, label: card.media.label })}>
+                    <img alt={card.media.label} src={mediaSrc} />
+                  </button>
                 ) : (
                   <ThumbArt seed={card.id} label={card.area} />
                 )}
@@ -297,6 +308,17 @@ export function DetailView({
             ) : null}
             {subtitle ? <div className="subtitle">{subtitle}</div> : null}
             {card.media.sourceNote && !sourceNotice ? <div className="subtitle">{card.media.sourceNote}</div> : null}
+            <FormatStage
+              blocks={formatBlocks}
+              currentTime={localTime}
+              paused={paused}
+              onTimeUpdate={(next) => {
+                const origin = activeChapter ? chapterTime(activeChapter) : 0
+                jump(origin + next, activeChapter?.id ?? '')
+              }}
+              onOpenOriginal={() => setPlayback('original')}
+              onEnlarge={(src, label) => setEnlarge({ src, label })}
+            />
           </figure>
           <aside className="finding">
             {card.finding.form === 'recommend' ? (
@@ -446,6 +468,26 @@ export function DetailView({
           </div>
         </div>
       </footer>
+      {enlarge ? (
+        <dialog
+          id="sheet"
+          className="zoom"
+          open
+          aria-label={enlarge.label}
+          onCancel={(event) => {
+            event.preventDefault()
+            setEnlarge(null)
+          }}
+        >
+          <div className="space">
+            <h2>{enlarge.label}</h2>
+            <button className="icon" type="button" aria-label="Close panel" onClick={() => setEnlarge(null)}>
+              <Icon id="close" />
+            </button>
+          </div>
+          <img src={enlarge.src} alt={enlarge.label} />
+        </dialog>
+      ) : null}
     </dialog>
   )
 }

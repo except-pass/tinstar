@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import type { ApproveIntent, SkipInput, TinSnipsClient } from '../../src/tinsnips/review/client'
+import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { SAMPLE_QUEUE } from '../../src/tinsnips/review/sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -50,7 +50,7 @@ class FakeClient implements TinSnipsClient {
   constructor(queue: QueueAnswer, details: Record<string, CardDetail>) {
     this.queue = queue
     this.details = details
-    this.approveImpl = async (ids) => ids.map((id) => receipt(id, 'accepted'))
+    this.approveImpl = async (items) => items.map((item) => receipt(item.id, 'accepted'))
     this.skipImpl = async (input) => receipt(input.cardId, 'skipped')
     this.refreshImpl = async (cardId) => this.loadCard(cardId)
     this.loadCardImpl = async (cardId) => this.cardAnswer(cardId)
@@ -84,9 +84,14 @@ class FakeClient implements TinSnipsClient {
     return this.skipImpl(input)
   }
 
-  approve(cardIds: string[], snapshotId: string, intent: ApproveIntent): Promise<CardReceipt[]> {
+  approve(
+    items: ApproveItem[],
+    snapshotId: string,
+    intent: ApproveIntent,
+    purpose: 'single' | 'batch',
+  ): Promise<CardReceipt[]> {
     this.approveCalls.push(intent)
-    return this.approveImpl(cardIds, snapshotId, intent)
+    return this.approveImpl(items, snapshotId, intent, purpose)
   }
 }
 
@@ -138,7 +143,7 @@ describe('TinSnips action honesty', () => {
     const first = client.approveCalls[0]!
     release?.()
     expect(await screen.findByText('The write answer was lost.')).toBeInTheDocument()
-    client.approveImpl = async (ids) => ids.map((id) => receipt(id, 'accepted'))
+    client.approveImpl = async (items) => items.map((item) => receipt(item.id, 'accepted'))
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     await waitFor(() => expect(client.approveCalls).toHaveLength(2))
     expect(client.approveCalls[1]).toEqual(first)
@@ -147,8 +152,8 @@ describe('TinSnips action honesty', () => {
   it('stays on a card unless approval is accepted, and counts batch receipts by result', async () => {
     const queue = liveQueue()
     const client = new FakeClient(queue, detailsFromQueue(queue))
-    client.approveImpl = async (ids) => {
-      if (ids.length === 1) return [receipt(ids[0]!, 'failed', 'The review cycle changed.')]
+    client.approveImpl = async (items) => {
+      if (items.length === 1) return [receipt(items[0]!.id, 'failed', 'The review cycle changed.')]
       return [
         receipt('DEMO-202', 'accepted'),
         receipt('DEMO-203', 'skipped', 'Card changed after selection'),
