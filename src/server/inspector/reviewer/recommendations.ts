@@ -302,6 +302,8 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
 
     cards.push({
       plan: verdict.plan,
+      ...(verdict.problem && { problem: verdict.problem, problem_quote: verdict.problem_quote }),
+      ...(verdict.asked_for && { asked_for: verdict.asked_for, asked_for_quote: verdict.asked_for_quote }),
       judging_passes: verdict.judging_passes,
       model_calls: verdict.model_calls,
       elapsed_seconds: verdict.elapsed_seconds,

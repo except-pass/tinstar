@@ -14,12 +14,14 @@ import {
 } from '../../../shared/reviewPacket'
 import {
   buildPlanPrompt,
+  cardSentenceSchema,
   citationInstructions,
   detectPromptInjection,
   foundCriteria,
   expandOmissions,
   omittedSourceSchema,
   planDraftSchema,
+  verifiedCardSentence,
   wrapUntrustedCardData,
   type PlanDraft,
 } from './criteria'
@@ -292,7 +294,8 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     '10. If you have any doubt, open question, missing independent check, waiver (needs named owner record), or later conflicting comment, set doubt=true and proposed_action to "return", "needs_owner", or "gathering". Never set proposed_action="accept" when doubt=true or open_question is non-null. Set question_for="owner" ONLY when the question asks the owner for a brand-new choice, an untested part to test or accept, or to resolve a relayed record that is contradicted, missing a date, or exceeded by action_beyond_owner_words; set question_for="worker" whenever asking for missing proof or checks; set question_for=null only when proposed_action="accept". Whenever question_for="owner", set question_kind="confirms_earlier_answer" if the question asks to confirm an earlier answer, confirm the scope of an earlier approval, or confirm whether an unquoted note is covered by earlier/later decisions; set question_kind="new_decision" only for a genuinely new decision/choice or untested part; set question_kind=null when not asking the owner.',
     '11. Each finding has follow_up_card and follow_up_status: if a fault, gap, or open point for that criterion was moved, split, or tracked in another card, set follow_up_card to that card key and set follow_up_status to what the opened follow-up card shows about this fault ("unfixed", "reported_fixed", or "unclear"; use "unclear" if the follow-up card was not opened or could not be read); otherwise set both to null. If all failures are tracked on cards opened in this run and still "unfixed", keep the failures and propose gathering to wait for those cards. Return any separate untracked failure. If a follow-up shows "reported_fixed", "unclear", or was not opened, ask for independent proof of the fix or to open the card instead (proposed_action="gathering", question_for="worker").',
     '12. Ask ONLY for proof that could actually change your proposal: never request nice-to-have checks, older history, extra records that would not alter the decision, or the original/raw copy of an artifact, PR, CI run, linked card, or picture whose result is already confirmed in opened Inspector evidence. Keep open_question and key_question to at most one question in one plain sentence of at most 25 words, with no criterion or comment numbers; put details in per-criterion notes, and when several things are missing ask for the most decisive one and add "and N more, see the notes". Do not treat background facts as failed criteria. If a later comment by the same worker only corrects or narrows what was tested, verify whether the opened independent proof still covers the full criteria; if you reject or hold because of a comment, name the comment and what in it matters in the notes.',
-    '13. Output valid JSON matching the schema only.',
+    '13. For the owner, extract problem (what was wrong for the user) and asked_for (what was requested). For each, select one plain sentence of at most 200 characters verbatim from the card title, description or recorded owner words, and give its exact supporting quote containing that sentence. Use null when the card does not say it. Never use reviewer instructions, worker comments, or proof as sources.',
+    '14. Output valid JSON matching the schema only.',
     '',
     'Playbook lessons (trusted, owner-confirmed):',
     JSON.stringify(lessons, null, 2),
@@ -394,6 +397,8 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
 }
 
 export const modelVerdictDraftSchema = z.object({
+  problem: cardSentenceSchema,
+  asked_for: cardSentenceSchema,
   falsifying_tests: z.array(z.object({
     criterion_id: z.string().min(1),
     hypothesis: z.string(),
@@ -437,10 +442,8 @@ export const modelVerdictDraftSchema = z.object({
   prompt_injection_detected: z.boolean(),
 }).strict()
 export type ModelVerdictDraft = z.infer<typeof modelVerdictDraftSchema>
-export type ModelVerdictDraftInput = Omit<ModelVerdictDraft, 'findings' | 'question_for' | 'question_kind' | 'omitted_sources'> & {
-  omitted_sources?: ModelVerdictDraft['omitted_sources']
-  question_for?: ModelVerdictDraft['question_for']
-  question_kind?: ModelVerdictDraft['question_kind']
+type OptionalDraftFields = 'question_for' | 'question_kind' | 'omitted_sources' | 'problem' | 'asked_for'
+export type ModelVerdictDraftInput = Omit<ModelVerdictDraft, 'findings' | OptionalDraftFields> & Partial<Pick<ModelVerdictDraft, OptionalDraftFields>> & {
   findings: Array<
     Omit<ModelVerdictDraft['findings'][number], 'disclosed' | 'remaining_gap' | 'action_beyond_owner_words' | 'owner_decision_ref'> & {
       disclosed?: ModelVerdictDraft['findings'][number]['disclosed']
@@ -1023,8 +1026,12 @@ export async function reviewSinglePacket(
   const optionalText = (value: string | null, limit = 1000) => value?.trim().slice(0, limit) || null
   const cleanList = (values: string[], limit: number) =>
     values.map(value => value.trim().slice(0, limit)).filter(Boolean)
+  const problem = verifiedCardSentence(raw.problem, sources, packet.card_title)
+  const askedFor = verifiedCardSentence(raw.asked_for, sources, packet.card_title)
   const draft = {
     ...raw,
+    problem,
+    asked_for: askedFor,
     short_reason: optionalText(raw.short_reason),
     exact_consequence: optionalText(raw.exact_consequence),
     open_question: raw.open_question?.trim() || null,
@@ -1989,6 +1996,8 @@ export async function reviewSinglePacket(
   return inspectorVerdictSchema.parse({
     schema: INSPECTOR_VERDICT_SCHEMA,
     plan: packet.plan,
+    ...(problem && { problem: problem.sentence, problem_quote: problem.quote }),
+    ...(askedFor && { asked_for: askedFor.sentence, asked_for_quote: askedFor.quote }),
     judging_passes: judgingPasses,
     model_calls: modelCalls,
     elapsed_seconds: Math.round(performance.now() - started) / 1000,
