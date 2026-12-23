@@ -105,6 +105,7 @@ export class Reviews {
           : { evidence_ids: [], blocker: resolution?.blocker || 'Inspector could not verify the requested evidence.' }
       }
       scope.store.saveVerdict(target.key, { ...verdict, revision_id: run.revision_id })
+      scope.verdictSaved?.(target.key)
       run.state = 'succeeded'
       run.message = request?.result?.blocker ?? 'Inspector finished the read-only review.'
     } catch (error) {

@@ -168,7 +168,7 @@ export function buildPresentationOverlay(input: {
           criterion_ids: chapterValue.criterion_ids,
           original_time_range: chapterValue.original_start_s === null
             ? null
-            : { start_s: chapterValue.original_start_s, end_s: chapterValue.original_start_s + chapterValue.duration_s },
+            : { start_s: chapterValue.original_start_s, end_s: chapterValue.original_end_s ?? chapterValue.original_start_s + chapterValue.duration_s },
           timed_captions: chapterValue.captions,
           narration_cues: chapterValue.narration_cues,
           silent_stretches: chapterValue.silent_stretches.filter(stretch => stretch.end_s > stretch.start_s),

@@ -28,6 +28,7 @@ import {
   writeFileAtomic,
   writeSummaryPosterSvg,
 } from './ffmpegRunner'
+import { makeNarratedClip } from './narratedClip'
 import type {
   ClipRegistry,
   PlaybackMode,
@@ -138,6 +139,16 @@ function hasUsableArtifacts(ch: ProducedChapterArtifact): boolean {
     const file = statSync(path, { throwIfNoEntry: false })
     return file?.isFile() && file.size > 0
   })
+}
+
+function clipJobOptions(options: ProduceClipOptions) {
+  const { ffmpegExec, detectMemoryLimiter, detectFlock, lockFilePath, lockMode, lockWaitTimeoutMs, jobTimeoutMs } = options
+  return { ffmpegExec, detectMemoryLimiter, detectFlock, lockFilePath, lockMode, lockWaitTimeoutMs, jobTimeoutMs }
+}
+
+function failureText(error: unknown, fallback: string): string {
+  return error instanceof ClipJobBusyError || error instanceof ClipTimeoutError ||
+    error instanceof ClipResourceLimitError ? error.message : fallback
 }
 
 const pending = new WeakMap<ClipRegistry, Promise<void>>()
@@ -264,7 +275,7 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
           card_key: chapterDir.card_key,
           narration_cues,
           silent_stretches,
-          voice_open_point: NARRATION_VOICE_OPEN_POINT,
+          voice_open_point: chapterDir.narrated?.voice.length ? null : NARRATION_VOICE_OPEN_POINT,
         },
         null,
         2,
@@ -297,7 +308,7 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
       for (const fmt of chapterDir.formats) {
         if (fmt === 'demonstration') {
           const canUseRange = videoSrc?.public_or_private_url && preferOriginalRange &&
-            !chapterDir.cut_required && isDirectlyRangePlayable(videoSrc.public_or_private_url)
+            !chapterDir.cut_required && !chapterDir.narrated && isDirectlyRangePlayable(videoSrc.public_or_private_url)
           if (!videoSrc || (!canUseRange && !videoSrc.local_path)) {
             fallbackKind = 'missing_media'
             fallbackReason = `No source video found for ${chapterDir.card_key} (${chapterDir.chapter_id}).`
@@ -324,27 +335,33 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
             } else if (videoSrc.local_path) {
               playbackMode = 'cut_clip'
               const cutFilename = `${artifactKey}-${chapterDir.chapter_id}.mp4`
-              await cutClipWithOriginalTiming({
-                sourcePath: videoSrc.local_path,
-                startS: chapterDir.original_time_range?.start_s ?? 0,
-                endS: chapterDir.original_time_range?.end_s ?? durationS,
-                outputPath: join(outputDir, cutFilename),
-                keepAudio: chapterDir.keep_original_audio,
-                ffmpegExec: options.ffmpegExec,
-                detectMemoryLimiter: options.detectMemoryLimiter,
-                detectFlock: options.detectFlock,
-                lockFilePath: options.lockFilePath,
-                lockMode: options.lockMode,
-                lockWaitTimeoutMs: options.lockWaitTimeoutMs,
-                jobTimeoutMs: options.jobTimeoutMs,
-              })
+              const startS = chapterDir.original_time_range?.start_s ?? 0
+              const endS = chapterDir.original_time_range?.end_s ?? durationS
+              if (chapterDir.narrated) {
+                await makeNarratedClip({
+                  spec: chapterDir.narrated,
+                  source: { path: videoSrc.local_path, startS, endS },
+                  stills: [],
+                  outputPath: join(outputDir, cutFilename),
+                  ...clipJobOptions(options),
+                })
+              } else {
+                await cutClipWithOriginalTiming({
+                  sourcePath: videoSrc.local_path,
+                  startS,
+                  endS,
+                  outputPath: join(outputDir, cutFilename),
+                  keepAudio: chapterDir.keep_original_audio,
+                  ...clipJobOptions(options),
+                })
+              }
               generatedPaths.push(join(outputDir, cutFilename))
               chapterMediaUrl = joinPublicUrl(publicBaseUrl, cutFilename)
             }
 
             if (videoSrc.poster_url) {
               chapterPosterUrl = videoSrc.poster_url
-            } else if (videoSrc.local_path) {
+            } else if (videoSrc.local_path && chapterDir.narrated?.has_video !== false) {
               failure = 'Poster extraction failed.'
               const posterFilename = `${artifactKey}-${chapterDir.chapter_id}-poster.png`
               const posterTime =
@@ -355,13 +372,7 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
                 sourcePath: videoSrc.local_path,
                 timeS: posterTime,
                 outputPath: join(outputDir, posterFilename),
-                ffmpegExec: options.ffmpegExec,
-                detectMemoryLimiter: options.detectMemoryLimiter,
-                detectFlock: options.detectFlock,
-                lockFilePath: options.lockFilePath,
-                lockMode: options.lockMode,
-                lockWaitTimeoutMs: options.lockWaitTimeoutMs,
-                jobTimeoutMs: options.jobTimeoutMs,
+                ...clipJobOptions(options),
               })
               generatedPaths.push(join(outputDir, posterFilename))
               chapterPosterUrl = joinPublicUrl(publicBaseUrl, posterFilename)
@@ -391,9 +402,7 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
             blocks.push(demoBlock)
           } catch (error) {
             fallbackKind = 'render_failed'
-            fallbackReason =
-              error instanceof ClipJobBusyError || error instanceof ClipTimeoutError ||
-              error instanceof ClipResourceLimitError ? error.message : failure
+            fallbackReason = failureText(error, failure)
             playbackMode = 'summary_only'
             chapterMediaUrl = null
             blocks.push(
@@ -546,6 +555,32 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
         } else if (fmt === 'sequence') {
           if (!chapterDir.sequence_steps || chapterDir.sequence_steps.length === 0) {
             continue
+          }
+          if (chapterDir.narrated?.stills?.length) {
+            const name = `${artifactKey}-${chapterDir.chapter_id}`
+            try {
+              const stills = chapterDir.narrated.stills.map((still) => {
+                const path = sourceById.get(still.evidence_id)?.local_path
+                if (!path) throw new Error(`Picture ${still.evidence_id} is not available.`)
+                return { path, durationS: still.duration_s }
+              })
+              const clipPath = join(outputDir, `${name}.mp4`)
+              await makeNarratedClip({
+                spec: chapterDir.narrated, source: null, stills, outputPath: clipPath, ...clipJobOptions(options),
+              })
+              generatedPaths.push(clipPath)
+              const posterPath = join(outputDir, `${name}-poster.png`)
+              await extractPosterFrame({
+                sourcePath: clipPath, timeS: 0.5, outputPath: posterPath, ...clipJobOptions(options),
+              })
+              generatedPaths.push(posterPath)
+              playbackMode = 'cut_clip'
+              chapterMediaUrl = joinPublicUrl(publicBaseUrl, `${name}.mp4`)
+              chapterPosterUrl = joinPublicUrl(publicBaseUrl, `${name}-poster.png`)
+            } catch (error) {
+              fallbackKind = 'render_failed'
+              fallbackReason = failureText(error, 'Picture sequence failed.')
+            }
           }
           if (playbackMode === 'summary_only') playbackMode = 'interactive_only'
           const seqBlock: SequenceBlock = {
@@ -759,7 +794,9 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
     duration_s: timelineOffset,
     snip,
     chapters: producedChapters,
-    narration_open_point: NARRATION_VOICE_OPEN_POINT,
+    narration_open_point: directions.chapters.some((ch) => ch.narrated?.voice.length)
+      ? 'Spoken narration is part of the clip.'
+      : NARRATION_VOICE_OPEN_POINT,
     created_at: now(),
     superseded_by_key: null,
   }

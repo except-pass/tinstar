@@ -9,6 +9,7 @@ import {
   tinsnipsCardAnswerSchema,
   tinsnipsQueueAnswerSchema,
   type TinsnipsCardAnswer,
+  type TinsnipsChapter,
   type TinsnipsHold,
   type TinsnipsQueueAnswer,
   type TinsnipsQueueCard,
@@ -20,6 +21,7 @@ import { TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
 import type { CardSource, CardFacts } from './source'
 import type { TinsnipsStore } from './store'
+import type { ChapterService } from './chapters/service'
 import { cardVoiceState } from './voice'
 
 export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0]) {
@@ -191,6 +193,8 @@ export async function buildCardAnswer(input: {
   cardKey: string
   snapshotId: string
   packet?: ReviewPacket | null
+  /** Clips made from the live card. Without it the stored sample chapters are used. */
+  clips?: ChapterService
 }): Promise<TinsnipsCardAnswer> {
   const target = await resolveCardTarget(input.source, input.cardKey)
   if (!target) throw new TinsnipsNotFoundError(`Card ${input.cardKey} is not in the current queue`)
@@ -214,7 +218,9 @@ export async function buildCardAnswer(input: {
   const request = saved?.answer.skip?.evidence_request
   if (request) packet.evidence_requests = [...packet.evidence_requests.filter(item => item.request_id !== request.request_id), request]
   const run = input.store.reviewRun(target.key)
-  const storedChapters = input.store.chapters(target.key, packet.packet_version).map(chapter => {
+  const clips = input.clips?.read(target.key, packet.packet_version, media)
+  // The clip service has already checked its originals, including those of related cards.
+  const storedChapters: TinsnipsChapter[] = clips?.chapters ?? input.store.chapters(target.key, packet.packet_version).map(chapter => {
     if (!chapter.current || !chapter.original_url) return chapter
     const original = media.find(item => item.media_url === chapter.original_url)
     if (original?.current && original.access === 'available') return chapter
@@ -247,6 +253,7 @@ export async function buildCardAnswer(input: {
       ? { complete: false, expected: 1, read: 1, reason: packet.read_gaps.join('; ') }
       : { complete: true, expected: 1, read: 1, reason: null },
     chapters: storedChapters,
+    chapter_notes: clips?.notes ?? [],
     media,
     history: [{
       entry_id: `assembled-${packet.packet_version}`,
