@@ -7,6 +7,7 @@ import {
   tinsnipsApproveRequestSchema,
   tinsnipsCardAnswerSchema,
   tinsnipsQueueAnswerSchema,
+  tinsnipsSelectionRequestSchema,
   tinsnipsSkipRequestSchema,
 } from '../tinsnipsApi'
 import {
@@ -67,10 +68,40 @@ describe('tinsnips API types and invented fixture', () => {
     )
     expect(fixture.operation.approved_by).not.toBe(fixture.operation.recommended_by)
     expect(fixture.operation.live_write).toBe(false)
+    expect(fixture.operation.items.every(item => item.card_title.length > 0)).toBe(true)
     expect(fixture.selection.destinations.map(item => item.destination)).toEqual([
       'Done',
       'Waiting for Prod Release',
     ])
+  })
+
+  it('puts recorded card context on the queue and presentation overlay', () => {
+    expect(queueCard('DEMO-202').area).toBe('Not recorded')
+    expect(queueCard('DEMO-202').card_url).toBeNull()
+    const overlay = card('DEMO-202').presentation
+    expect(overlay?.card_key).toBe('DEMO-202')
+    expect(overlay?.context.area).toBe('Not recorded')
+    expect(overlay?.context.problem.length).toBeGreaterThan(0)
+    expect(overlay?.context.check_details['AC-01']?.cited_time_s).toBeNull()
+    expect(overlay?.chapters[0]?.blocks.length).toBeGreaterThan(0)
+  })
+
+  it('selects cards by the packet version the owner saw', () => {
+    expect(tinsnipsSelectionRequestSchema.parse(fixture.requests.selection).purpose).toBe('batch')
+    expect(tinsnipsSelectionRequestSchema.parse(fixture.requests.selection).items).toEqual([
+      { card_key: 'DEMO-202', packet_version: 'pkt-demo-202-1' },
+      { card_key: 'DEMO-203', packet_version: 'pkt-demo-203-1' },
+    ])
+    expect(tinsnipsSelectionRequestSchema.safeParse({
+      ...fixture.requests.selection,
+      purpose: 'single',
+    }).success).toBe(false)
+    expect(tinsnipsSelectionRequestSchema.parse({
+      operation_id: 'op-demo-select-single',
+      snapshot_id: 'snap-demo-1',
+      purpose: 'single',
+      items: [{ card_key: 'DEMO-201', packet_version: 'pkt-demo-201-1' }],
+    }).items).toHaveLength(1)
   })
 
   it('requires explicit approve confirmation and a reason for request changes', () => {
