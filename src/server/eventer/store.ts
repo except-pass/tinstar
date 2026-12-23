@@ -3536,9 +3536,10 @@ export class EventerStore {
         .find(e => matchesWait(e.exception.wait_generation, e.blocker))?.exception ?? null
 
       const armedListeners = matchingListeners.filter(l => l.status === 'armed')
-      const pausedListeners = matchingListeners.filter(l => l.status === 'paused')
       const pendingIntents = matchingIntents.filter(i =>
         i.phase === 'intent_written' || i.phase === 'listener_pending' || i.phase === 'card_written')
+      const pausedListeners = matchingListeners.filter(l =>
+        l.status === 'paused' && !pendingIntents.some(i => i.listener_id === l.listener_id))
       const ended = matchingListeners.filter(l => ['matched', 'timed_out', 'expired', 'cancelled'].includes(l.status))
         .sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0]
       const failed = [
@@ -3590,18 +3591,18 @@ export class EventerStore {
         registrationState = 'unregistered'
         needsPersonReason = `needs a person, because multiple active listeners (${armedListeners.map(l => l.listener_id).join(', ')}) are bound to this card; retire stale registrations`
         waitGeneration = waitGeneration ?? armedListeners[0]!.card_binding?.wait_generation ?? null
-      } else if (pausedListeners.length > 0 && (!activeException || intentIsNewerThanException(pausedIntent))) {
-        const paused = pausedListeners[0]!
-        conditions.push(paused.condition)
-        registrationState = 'paused_registration'
-        needsPersonReason = `needs a person, because listener ${paused.listener_id} is paused (${paused.status_reason ?? 'incomplete registration or manually paused'}) and not actively armed`
-        waitGeneration = waitGeneration ?? paused.card_binding?.wait_generation ?? null
       } else if (pendingIntents.length > 0 && (!activeException || intentIsNewerThanException(pendingIntents[0]))) {
         const pending = pendingIntents[0]!
         conditions.push(pending.condition)
         registrationState = 'pending_registration'
         needsPersonReason = `needs a person, because wait registration ${pending.operation_id} is pending in phase ${pending.phase}${pending.status_reason ? ` (${pending.status_reason})` : ''}; repeat the operation to complete or repair it`
         waitGeneration = waitGeneration ?? pending.wait_generation
+      } else if (pausedListeners.length > 0 && (!activeException || intentIsNewerThanException(pausedIntent))) {
+        const paused = pausedListeners[0]!
+        conditions.push(paused.condition)
+        registrationState = 'paused_registration'
+        needsPersonReason = `needs a person, because listener ${paused.listener_id} is paused (${paused.status_reason ?? 'manually paused'}) and not actively armed`
+        waitGeneration = waitGeneration ?? paused.card_binding?.wait_generation ?? null
       } else if (activeException) {
         registrationState = 'manual_exception'
         needsPersonReason = `needs a person, because explicit manual exception is active (${activeException.reason}); owner ${activeException.owner}, next check-in ${activeException.next_check_in}`
@@ -3636,13 +3637,17 @@ export class EventerStore {
       if (proposalIssue && needsPersonReason) needsPersonReason = `${proposalIssue}. ${needsPersonReason}`
       const eventSources = new Map<string, EventerWaitComparisonSource>()
       const ageSource = (source: EventerWaitComparisonSource): EventerWaitComparisonSource => {
-        if (source.last_observed_at && Date.parse(source.last_observed_at) > nowMs) {
-          return { ...source, health: 'unknown', freshness: 'unknown', reason: 'Observation timestamp is in the future' }
+        const future = source.last_observed_at !== null && Date.parse(source.last_observed_at) > nowMs
+        const expired = source.fresh_until !== null && Date.parse(source.fresh_until) <= nowMs
+        if (!future && !expired) return source
+        const aged = future ? 'unknown' : 'stale'
+        return {
+          ...source,
+          health: source.health === 'ok' ? aged : source.health,
+          freshness: source.freshness === 'fresh' ? aged : source.freshness,
+          reason: source.health !== 'ok' ? source.reason
+            : future ? 'Observation timestamp is in the future' : 'Observation freshness expired',
         }
-        if (source.fresh_until && Date.parse(source.fresh_until) <= nowMs) {
-          return { ...source, health: 'stale', freshness: 'stale', reason: 'Observation freshness expired' }
-        }
-        return source
       }
       const addTopic = (topic: string) => {
         const state = states.get(topic)

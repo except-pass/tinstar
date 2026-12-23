@@ -382,6 +382,22 @@ describe('Eventer read-only waiting card comparison report', () => {
       expect(eventer.eventsTool({ action: 'wait_report', ...filter }).ok).toBe(false)
     }
 
+    for (const phase of ['intent_written', 'listener_pending', 'card_written']) {
+      if (phase === 'listener_pending') store.registerPendingCardWaitListener('pending')
+      if (phase === 'card_written') store.markCardWaitWritten('pending', 'generation-pending', 'pending')
+      const comparison = eventer.waitComparisonReport()
+      expect(comparison.summary).toMatchObject({ pending_count: 1, paused_count: 1 })
+      expect(comparison.cards.find(c => c.wait.card_key === 'pending')).toMatchObject({
+        registration_state: 'pending_registration',
+        wait: { wait_generation: phase === 'card_written' ? 'generation-pending' : null },
+        needs_person_reason: expect.stringContaining(phase),
+      })
+      expect(comparison.cards.find(c => c.wait.card_key === 'pending')?.needs_person_reason).toContain('repeat the operation')
+      expect(comparison.cards.find(c => c.wait.card_key === 'paused')).toMatchObject({
+        registration_state: 'paused_registration', wait: { wait_generation: 'generation-paused' },
+      })
+    }
+
     // Aging past fresh_until updates reported source health and card freshness without mutating SQLite.
     harness.advanceMs(35_000)
     const stale = eventer.waitComparisonReport()
@@ -408,6 +424,22 @@ describe('Eventer read-only waiting card comparison report', () => {
     const agedReport = harness.eventer.waitComparisonReport()
     expect(agedReport.board_coverage.status).toBe('unknown')
     expect(agedReport.cards[0]!.source).toMatchObject({ health: 'stale', freshness: 'stale' })
+
+    for (const freshness of ['missing', 'expired', 'unknown', 'stale'] as const) {
+      store.ingestState({
+        kind: 'state', event_id: freshness, source_id: 'guardian:bench', environment: 'fixture',
+        family: 'guardian', topic, subject: { type: 'resource', id: 'bench' }, observed_at: iso(T0 + 140_000),
+        fresh_until: iso(T0 + 150_000), revision: null, freshness, state: null,
+        summary: 'No current reading', evidence_pointer: null,
+      })
+      const comparison = eventer.waitComparisonReport()
+      const health = freshness === 'missing' ? 'unavailable' : freshness === 'stale' ? 'stale' : 'unknown'
+      const reason = `State ${topic} is ${freshness}`
+      expect(comparison.cards.find(c => c.wait.card_key === 'proposal')?.event_sources)
+        .toMatchObject([{ health, freshness, reason }])
+      expect(comparison.cards.find(c => c.wait.card_key === 'paused')?.event_sources)
+        .toMatchObject([{ health, freshness: health === 'stale' ? 'stale' : 'unknown', reason }])
+    }
 
     harness.eventer.stop()
   })
