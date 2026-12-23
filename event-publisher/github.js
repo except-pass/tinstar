@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { retryJournalBusy } from './journal.js'
 
 export const githubSource = {
   source_id: 'github:linked-pulls', provider: 'github', type: 'pr', mode: 'live', home_path: null,
@@ -144,7 +145,8 @@ export function githubObserver({ repositories = [], get, now = () => new Date(),
 
   return async (journal, signal) => {
     const startedAt = now().toISOString()
-    const targets = eligibleTargets(journal)
+    const retryBusy = fn => retryJournalBusy(fn, { signal, tracker: journal?.busyTracker })
+    const targets = await retryBusy(() => eligibleTargets(journal))
     for (const url of caches.keys()) if (!targets.has(url)) caches.delete(url)
     // Poll least recently attempted links first so a large backlog cannot starve any PR.
     const candidates = [...targets].sort((a, b) => (caches.get(a)?.attempt ?? 0) - (caches.get(b)?.attempt ?? 0))
@@ -154,7 +156,7 @@ export function githubObserver({ repositories = [], get, now = () => new Date(),
     let reason = null
     for (const url of candidates.slice(0, pullsPerPass)) {
       if (signal?.aborted || deferred()) break
-      if (!journal.linkedPulls(url).length) continue
+      if (!await retryBusy(() => journal.linkedPulls(url).length)) continue
       const [, repository, numberText] = pullUrl.exec(url)
       const number = Number(numberText)
       const attempt = now()
@@ -162,50 +164,53 @@ export function githubObserver({ repositories = [], get, now = () => new Date(),
       cache.attempt = attempt.getTime()
       caches.set(url, cache)
       attempted.add(url)
+      let pull
       try {
-        const pull = await sample(`repos/${repository}/pulls/${number}`, cache.pull,
+        pull = await sample(`repos/${repository}/pulls/${number}`, cache.pull,
           body => prFields(body, repository, number), signal)
-        cache.pull = pull
-        const head = pull.value.head_sha
-        if (cache.head !== head) {
-          cache.head = head
-          cache.checks = null
-        }
-        let checks
-        let observedAt = now().toISOString()
-        try {
-          if (signal?.aborted) return
-          if (!journal.linkedPulls(url).length) throw new GitHubReadError('verified task link no longer available')
-          checks = await sample(`repos/${repository}/commits/${head}/check-runs?filter=all&per_page=100`,
-            cache.checks, (body, headers) => checkFields(body, repository, head, headers), signal)
-          cache.checks = checks
-          observedAt = now().toISOString()
-        } catch (error) {
-          counts.checks_unavailable++
-          reason ??= error instanceof GitHubReadError ? error.message : 'invalid GitHub check response'
-        }
-        entries.push({
-          id: `github:pr:${repository}#${number}`,
-          startedAt: attempt.toISOString(), observedAt,
-          fields: { ...pull.value, checks: checks?.value },
-          evidence: {
-            source_reference: { url, repository, number, head_sha: head },
-            check_coverage: checks ? 'verified' : 'unavailable',
-            confidence_basis: checks ? 'matching GitHub PR identity and check runs for its exact head SHA' :
-              'matching GitHub PR identity',
-          },
-        })
-        counts.observed++
       } catch (error) {
         counts.failed++
         // JSON parse errors can include response text. Only surface fixed diagnostics.
         reason ??= error instanceof GitHubReadError ? error.message : 'invalid GitHub response'
+        continue
       }
+      cache.pull = pull
+      const head = pull.value.head_sha
+      if (cache.head !== head) {
+        cache.head = head
+        cache.checks = null
+      }
+      let checks
+      let observedAt = now().toISOString()
+      if (signal?.aborted) return
+      const linked = await retryBusy(() => journal.linkedPulls(url).length)
+      try {
+        if (!linked) throw new GitHubReadError('verified task link no longer available')
+        checks = await sample(`repos/${repository}/commits/${head}/check-runs?filter=all&per_page=100`,
+          cache.checks, (body, headers) => checkFields(body, repository, head, headers), signal)
+        cache.checks = checks
+        observedAt = now().toISOString()
+      } catch (error) {
+        counts.checks_unavailable++
+        reason ??= error instanceof GitHubReadError ? error.message : 'invalid GitHub check response'
+      }
+      entries.push({
+        id: `github:pr:${repository}#${number}`,
+        startedAt: attempt.toISOString(), observedAt,
+        fields: { ...pull.value, checks: checks?.value },
+        evidence: {
+          source_reference: { url, repository, number, head_sha: head },
+          check_coverage: checks ? 'verified' : 'unavailable',
+          confidence_basis: checks ? 'matching GitHub PR identity and check runs for its exact head SHA' :
+            'matching GitHub PR identity',
+        },
+      })
+      counts.observed++
     }
     if (signal?.aborted) return
-    counts.deferred = [...eligibleTargets(journal)].filter(url => !attempted.has(url)).length
+    counts.deferred = [...await retryBusy(() => eligibleTargets(journal))].filter(url => !attempted.has(url)).length
     counts.linked = attempted.size + counts.deferred
-    const taskSources = journal.sources().filter(source =>
+    const taskSources = (await retryBusy(() => journal.sources())).filter(source =>
       source.source_id.startsWith('firstmate:home:') && source.type === 'task' && source.mode === 'live' && source.health !== 'deconfigured')
     const discoveryIncomplete = taskSources.filter(source => source.health !== 'ok' || source.counts?.pr_links_unobserved).length
     if (discoveryIncomplete) {
@@ -215,8 +220,8 @@ export function githubObserver({ repositories = [], get, now = () => new Date(),
     if (counts.deferred) reason ??= deferred() ?? 'some linked PRs were deferred'
     const health = reason ? entries.length ? 'partial' : 'unavailable' : counts.linked ? 'ok' : 'unconnected'
     if (health === 'unconnected') reason = 'no allowlisted PR links in the accepted live task backlog'
-    return journal.recordProviderPoll(githubSource, {
+    return retryBusy(() => journal.recordProviderPoll(githubSource, {
       startedAt, observedAt: now().toISOString(), entries, health, reason, counts,
-    }, githubDiff)
+    }, githubDiff))
   }
 }

@@ -2,10 +2,11 @@ import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, lstatSync, mkdirSync, openSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { entityId, fleetCommand, prLinkSource, withPullRequests } from './firstmate.js'
 
 const { DatabaseSync } = /** @type {typeof import('node:sqlite')} */ (createRequire(import.meta.url)('node:sqlite'))
-import { compareReleaseVersions, pendingTagEvidence, releaseDeployedEventId, releaseDeployedEventType, releaseStateSource, tagRepository, tagSource } from './releaseTags.js'
+import { compareReleaseVersions, pendingTagEvidence, releaseDeployedEventId, releaseDeployedEventType, releaseDeploymentMaxAgeMs, releaseStateSource, tagRepository, tagSource } from './releaseTags.js'
 import { ManualStateConflictError, manualStateEventId, manualStateReceiptSchema, manualStateSource, manualStateSourceId } from './manualState.js'
 import { migrationSource, migrationSourceId } from './routing.js'
 
@@ -13,7 +14,7 @@ const insertEvent = 'INSERT INTO events (event_id, source_id, subject_type, subj
 
 function appendState(append, source, entry) {
   const { topic, state, freshUntil, revision } = entry.stateObservation
-  const event_id = 'event:state-' + createHash('sha256')
+  const event_id = source.type === 'workflow-scan' ? `event:${randomUUID()}` : 'event:state-' + createHash('sha256')
     .update(JSON.stringify([source.source_id, entry.id, entry.observedAt])).digest('hex')
   const stateObservation = {
     schema: 'tinstar.state.v1', kind: 'state', event_id, topic, source_id: source.source_id,
@@ -30,6 +31,11 @@ function appendState(append, source, entry) {
   }
   append.run(event_id, source.source_id, source.type, entry.id, JSON.stringify(event))
 }
+
+const releaseStatusEvent = `json_extract(envelope, '$.event_type') IN (
+  'tag.pushed', 'tag.ref.changed', 'tag.deleted', 'tag.workflow.conflict', 'tag.catalog.conflict', '${releaseDeployedEventType}'
+)`
+const releaseMoved = `json_extract(envelope, '$.evidence.action') IN ('moved', 'deleted', 'restored')`
 
 const schema = `
 CREATE TABLE IF NOT EXISTS homes (
@@ -89,6 +95,14 @@ CREATE TABLE IF NOT EXISTS worker_samples (
   PRIMARY KEY (source_id, entity_id)
 );
 CREATE INDEX IF NOT EXISTS worker_samples_inventory ON worker_samples (source_id, snapshot_id, entity_id);
+CREATE TABLE IF NOT EXISTS jira_catchup (
+  source_id TEXT PRIMARY KEY REFERENCES sources(source_id),
+  floor INTEGER NOT NULL,
+  through INTEGER NOT NULL,
+  resume TEXT,
+  failed INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS jira_deliveries (
   source_id TEXT NOT NULL REFERENCES sources(source_id),
   delivery_id TEXT NOT NULL,
@@ -105,6 +119,8 @@ CREATE TABLE IF NOT EXISTS events (
   subject_id TEXT NOT NULL,
   envelope TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS events_release_status ON events (source_id, subject_id)
+  WHERE ${releaseStatusEvent};
 CREATE INDEX IF NOT EXISTS events_live_state_topic ON events (
   json_extract(envelope, '$.stateObservation.topic'), sequence
 ) WHERE json_extract(envelope, '$.stateObservation.topic') IS NOT NULL
@@ -124,7 +140,20 @@ CREATE TABLE IF NOT EXISTS jetstream_relays (
   health TEXT NOT NULL DEFAULT 'pending',
   reason TEXT,
   last_ack_at TEXT,
-  updated_at TEXT
+  updated_at TEXT,
+  accounting_from_seq INTEGER NOT NULL DEFAULT 0,
+  accounting_started_at TEXT
+);
+CREATE TABLE IF NOT EXISTS jetstream_relay_source_accounting (
+  relay_name TEXT NOT NULL REFERENCES jetstream_relays(name),
+  source_id TEXT NOT NULL,
+  from_position INTEGER NOT NULL,
+  journal_position INTEGER NOT NULL,
+  forwarded INTEGER NOT NULL DEFAULT 0,
+  not_selected INTEGER NOT NULL DEFAULT 0,
+  restricted INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (relay_name, source_id)
 );
 CREATE TABLE IF NOT EXISTS jetstream_subscribers (
   name TEXT PRIMARY KEY,
@@ -201,7 +230,21 @@ function writerPath(path) {
   return path
 }
 
-function openJournal(path, readOnly) {
+const expectedSchemaObjects = Array.from(
+  schema.matchAll(/CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+([a-zA-Z0-9_]+)/gi),
+  match => match[1],
+)
+
+function isSchemaCurrent(db) {
+  const existing = new Set(
+    db.prepare("SELECT name FROM sqlite_schema WHERE type IN ('table', 'index')").all().map(row => row.name),
+  )
+  if (!expectedSchemaObjects.every(name => existing.has(name))) return false
+  const relayCols = new Set(db.prepare('PRAGMA table_info(jetstream_relays)').all().map(column => String(column.name)))
+  return relayCols.has('accounting_from_seq') && relayCols.has('accounting_started_at')
+}
+
+function openJournal(path, readOnly, busyTimeoutMs) {
   if (!readOnly) {
     path = writerPath(path)
     for (const suffix of ['', '-wal', '-shm', '-journal']) {
@@ -214,22 +257,59 @@ function openJournal(path, readOnly) {
   }
   const db = new DatabaseSync(path, { readOnly })
   try {
-    db.exec('PRAGMA busy_timeout = 5000')
+    if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 2147483647) {
+      throw new JournalConfigurationError('invalid journal busy timeout')
+    }
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`)
     if (!readOnly) {
-      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL')
-      db.exec('BEGIN IMMEDIATE')
-      const hadConflicts = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'release_tag_conflicts'").get()
-      db.exec(schema)
-      if (!hadConflicts) {
-        db.prepare(`
-          INSERT INTO release_tag_conflicts (candidate)
-          SELECT json_extract(fields, '$.tag') || '/' || json_extract(fields, '$.sha')
-          FROM entities
-          WHERE source_id = ? AND json_extract(fields, '$.missing') < 2
-            AND EXISTS (SELECT 1 FROM sources WHERE source_id = ? AND health = 'unavailable')
-        `).run(tagSource.source_id, releaseStateSource.source_id)
+      if (db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'wal') {
+        db.exec('PRAGMA journal_mode = WAL')
       }
-      db.exec('COMMIT')
+      db.exec('PRAGMA synchronous = FULL')
+      if (!isSchemaCurrent(db)) {
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          if (!isSchemaCurrent(db)) {
+            const hadConflicts = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'release_tag_conflicts'").get()
+            const hadAccounting = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'jetstream_relay_source_accounting'").get()
+            const relayCols = new Set(db.prepare('PRAGMA table_info(jetstream_relays)').all().map(c => String(c.name)))
+            db.exec(schema)
+            if (relayCols.size > 0 && !relayCols.has('accounting_from_seq')) {
+              db.exec('ALTER TABLE jetstream_relays ADD COLUMN accounting_from_seq INTEGER NOT NULL DEFAULT 0')
+            }
+            if (relayCols.size > 0 && !relayCols.has('accounting_started_at')) {
+              db.exec('ALTER TABLE jetstream_relays ADD COLUMN accounting_started_at TEXT')
+            }
+            if (!hadAccounting) {
+              db.prepare(`
+                UPDATE jetstream_relays
+                SET accounting_from_seq = sequence,
+                    accounting_started_at = COALESCE(
+                      (SELECT json_extract(envelope, '$.observed_at') FROM events WHERE sequence = jetstream_relays.sequence),
+                      updated_at,
+                      ?
+                    )
+                WHERE sequence > 0
+              `).run(new Date().toISOString())
+            }
+            if (!hadConflicts) {
+              db.prepare(`
+                INSERT INTO release_tag_conflicts (candidate)
+                SELECT json_extract(fields, '$.tag') || '/' || json_extract(fields, '$.sha')
+                FROM entities
+                WHERE source_id = ? AND json_extract(fields, '$.missing') < 2
+                  AND EXISTS (SELECT 1 FROM sources WHERE source_id = ? AND health = 'unavailable')
+              `).run(tagSource.source_id, releaseStateSource.source_id)
+            }
+          }
+          db.exec('COMMIT')
+        } catch (error) {
+          if (db.isTransaction) {
+            try { db.exec('ROLLBACK') } catch { /* already rolled back */ }
+          }
+          throw error
+        }
+      }
     }
   } catch (error) {
     db.close()
@@ -280,19 +360,176 @@ function releaseTagEvent(subject, tag, sha, observed_at, event_type, label, chan
 export class JournalConfigurationError extends Error {}
 export class RelayCheckpointError extends Error {}
 export class SubscriberJournalError extends Error {}
+export class JournalBusyError extends Error {
+  constructor(cause) {
+    super('journal is busy or locked', { cause })
+    this.errcode = cause?.errcode
+  }
+}
+
+/**
+ * Detect SQLITE_BUSY (5) and SQLITE_LOCKED (6), including extended result codes,
+ * strictly by SQLite result code rather than error message text.
+ */
+export function isJournalBusyError(error) {
+  if (error instanceof JournalBusyError) return true
+  if (error?.cause && error.cause !== error && isJournalBusyError(error.cause)) return true
+  if (error?.code !== 'ERR_SQLITE_ERROR' || !Number.isInteger(error?.errcode)) return false
+  const primary = error.errcode & 0xff
+  return primary === 5 || primary === 6
+}
+
+/**
+ * Map real filesystem and SQLite fault codes to clear, safe diagnostics.
+ */
+export function describeJournalFault(error) {
+  const cause = error?.cause && error.cause !== error ? error.cause : error
+  const code = cause?.code
+  if (code === 'ENOENT') return 'journal path or directory does not exist'
+  if (code === 'ENOTDIR') return 'journal parent path is not a directory'
+  if (code === 'EACCES' || code === 'EPERM') return 'permission denied accessing the journal'
+  if (code === 'EROFS') return 'journal filesystem is read-only'
+  if (code === 'ENOSPC' || code === 'EDQUOT') return 'disk is full; cannot write to the journal'
+  if (code === 'ELOOP') return 'too many symbolic links in journal path'
+  if (code === 'ERR_SQLITE_ERROR' && Number.isInteger(cause?.errcode)) {
+    const primary = cause.errcode & 0xff
+    if (primary === 5 || primary === 6) return 'journal is busy or locked'
+    if (primary === 3) return 'journal permission denied; check file and directory permissions'
+    if (primary === 8) return 'journal is read-only; check file and directory permissions'
+    if (primary === 10) return 'journal I/O error; check disk health and permissions'
+    if (primary === 11 || primary === 26) return 'journal file is corrupt or not a valid SQLite database'
+    if (primary === 13) return 'disk is full; cannot write to the journal'
+    if (primary === 14) return 'cannot open the journal file; check its path and permissions'
+    if (primary === 22) return 'journal exceeds maximum database size'
+    return 'journal SQLite error; check the journal file and permissions'
+  }
+  return null
+}
+
+/**
+ * Track sustained busy episodes per process/journal so long busy periods log
+ * once on start and once on recovery rather than once per attempt.
+ */
+export class BusyTracker {
+  constructor({ maxWaitMs = Infinity, log = message => console.error(`events: ${message}`), logAfterMs = 1000, now = () => Date.now() } = {}) {
+    this.maxWaitMs = maxWaitMs
+    this.log = log
+    this.logAfterMs = logAfterMs
+    this.now = now
+    this.active = 0
+    this.startedAt = null
+    this.loggedStart = false
+    this.attempts = 0
+  }
+
+  enter() {
+    if (this.active === 0 && this.startedAt === null) {
+      this.startedAt = this.now()
+      this.loggedStart = false
+      this.attempts = 0
+    }
+    this.active++
+    let closed = false
+    return {
+      attempt: () => {
+        this.attempts++
+        const elapsed = this.now() - this.startedAt
+        if (!this.loggedStart && elapsed >= this.logAfterMs) {
+          this.loggedStart = true
+          this.log('journal is busy or locked; retrying until available')
+        }
+      },
+      finish: (succeeded) => {
+        if (closed) return
+        closed = true
+        this.active--
+        if (this.active === 0) {
+          if (this.loggedStart) {
+            const elapsed = Math.max(0, Math.round(this.now() - this.startedAt))
+            this.log(succeeded
+              ? `journal is available again after ${elapsed}ms (${this.attempts} retry attempt(s))`
+              : `journal remained busy after ${elapsed}ms (${this.attempts} retry attempt(s))`)
+          }
+          this.startedAt = null
+          this.loggedStart = false
+          this.attempts = 0
+        }
+      },
+    }
+  }
+}
+
+/**
+ * Retry synchronous or asynchronous journal operations on SQLITE_BUSY/LOCKED
+ * with short capped exponential backoff, honoring AbortSignal.
+ */
+export async function retryJournalBusy(fn, {
+  signal,
+  tracker,
+  maxWaitMs = tracker?.maxWaitMs ?? Infinity,
+  initialDelayMs = 50,
+  maxDelayMs = 500,
+} = {}) {
+  let delay = initialDelayMs
+  let session = null
+  const deadline = Number.isFinite(maxWaitMs) ? Date.now() + maxWaitMs : Infinity
+  try {
+    while (true) {
+      try {
+        const result = await fn()
+        session?.finish(true)
+        session = null
+        return result
+      } catch (error) {
+        if (!isJournalBusyError(error)) {
+          session?.finish(false)
+          session = null
+          throw error
+        }
+        session ??= tracker?.enter() ?? null
+        session?.attempt()
+        const remaining = deadline - Date.now()
+        if (signal?.aborted || remaining <= 0) {
+          session?.finish(false)
+          session = null
+          throw error
+        }
+        await sleep(Math.min(delay, remaining), undefined, signal ? { signal } : undefined)
+        delay = Math.min(delay * 2, maxDelayMs)
+      }
+    }
+  } catch (error) {
+    session?.finish(false)
+    throw error
+  }
+}
 
 export class Journal {
-  constructor(path, { readOnly = false } = {}) {
-    this.db = openJournal(path, readOnly)
+  constructor(path, { readOnly = false, busyTimeoutMs = 5000, busyTracker = new BusyTracker() } = {}) {
+    this.db = openJournal(path, readOnly, busyTimeoutMs)
+    this.busyTracker = busyTracker
   }
 
   close() {
     this.db.close()
   }
 
-  registerSources(sources, { reconcile = false } = {}) {
+  #writeTransaction(fn) {
     this.db.exec('BEGIN IMMEDIATE')
     try {
+      const result = fn()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      if (this.db.isTransaction) {
+        try { this.db.exec('ROLLBACK') } catch { /* already rolled back */ }
+      }
+      throw error
+    }
+  }
+
+  registerSources(sources, { reconcile = false } = {}) {
+    this.#writeTransaction(() => {
       for (const source of sources) this.register(source)
       if (reconcile) {
         // Local CLI/MCP receipts have no collector entry in the configuration.
@@ -301,11 +538,7 @@ export class Journal {
           WHERE source_id NOT IN (?, ?) AND source_id NOT IN (SELECT value FROM json_each(?))
         `).run(migrationSourceId, manualStateSourceId, JSON.stringify(sources.map(source => source.source_id)))
       }
-      this.db.exec('COMMIT')
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   register({ home_path, ...source }) {
@@ -333,8 +566,7 @@ export class Journal {
   }
 
   recordMigration(event) {
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    return this.#writeTransaction(() => {
       if (event.source.mode === 'fixture' && this.db.prepare(`
         SELECT 1 FROM sources
         WHERE json_extract(description, '$.mode') = 'live'
@@ -354,12 +586,8 @@ export class Journal {
         `).run(event.observed_at, event.observed_at, migrationSourceId)
         receipt = { ...event, sequence }
       }
-      this.db.exec('COMMIT')
       return receipt
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   *migrationReceipts() {
@@ -372,6 +600,33 @@ export class Journal {
     for (const row of rows.iterate(migrationSourceId)) yield readEvent(row)
   }
 
+  jiraCatchupState(sourceId, floor) {
+    // Pin the initial lower bound even if the very first search fails.
+    this.db.prepare(`
+      INSERT INTO jira_catchup (source_id, floor, through) VALUES (?, ?, ?)
+      ON CONFLICT DO NOTHING
+    `).run(sourceId, floor, floor)
+    const row = this.db.prepare('SELECT * FROM jira_catchup WHERE source_id = ?').get(sourceId)
+    return { ...row, resume: JSON.parse(row.resume) }
+  }
+
+  saveJiraCatchup(state, through, resume = null) {
+    // An overlapping pass may already have finished this window.
+    this.db.prepare(`
+      UPDATE jira_catchup SET through = ?, resume = ?, failed = 0, revision = revision + 1
+      WHERE source_id = ? AND revision = ?
+    `).run(through, resume && JSON.stringify(resume), state.source_id, state.revision)
+  }
+
+  markJiraCatchupFailure(state) {
+    // Log an outage once across restarts, ignoring stale failures from an
+    // overlapping pass that already completed successfully.
+    return this.db.prepare(`
+      UPDATE jira_catchup SET failed = 1
+      WHERE source_id = ? AND revision = ? AND failed = 0
+    `).run(state.source_id, state.revision).changes
+  }
+
   hasJiraDelivery(sourceId, deliveryId, native) {
     return this.db.prepare(`
       SELECT 1 FROM jira_deliveries
@@ -381,9 +636,8 @@ export class Journal {
   }
 
   recordJiraDelivery(sourceId, deliveryId, { native, observedAt, events, reason, unrouted: explicitUnrouted, unmappedActors = 0 }) {
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
-      let unrouted = 0
+    const unrouted = this.#writeTransaction(() => {
+      let unroutedCount = 0
       const registered = this.db.prepare(`
         SELECT 1 FROM sources WHERE source_id = ?
           AND json_extract(description, '$.provider') = 'jira'
@@ -402,23 +656,21 @@ export class Journal {
           const event_id = `event:${randomUUID()}`
           append.run(event_id, sourceId, entry.subject.type, entry.subject.id, JSON.stringify({ ...entry, event_id }))
         }
-        unrouted = explicitUnrouted ?? events.filter(entry => entry.jiraOwnerRoute === null).length
+        unroutedCount = explicitUnrouted ?? events.filter(entry => entry.jiraOwnerRoute === null).length
         const existingCounts = this.db.prepare('SELECT counts FROM sources WHERE source_id = ?').get(sourceId)?.counts
         const counts = existingCounts ? JSON.parse(existingCounts) : {}
-        if (unrouted > 0) counts.unrouted = (counts.unrouted ?? 0) + unrouted
+        if (unroutedCount > 0) counts.unrouted = (counts.unrouted ?? 0) + unroutedCount
         if (unmappedActors > 0) counts.unmapped_actors = (counts.unmapped_actors ?? 0) + unmappedActors
         const nextCounts = Object.keys(counts).length ? JSON.stringify(counts) : null
         this.db.prepare(`
           UPDATE sources SET last_attempt_at = ?, last_success_at = ?, health = ?, reason = ?, counts = ?
           WHERE source_id = ?
-        `).run(observedAt, observedAt, (reason || unrouted) ? 'partial' : 'ok', reason ?? (unrouted ? 'Jira Owner has no configured route' : null), nextCounts, sourceId)
+        `).run(observedAt, observedAt, (reason || unroutedCount) ? 'partial' : 'ok', reason ?? (unroutedCount ? 'Jira Owner has no configured route' : null), nextCounts, sourceId)
       }
-      this.db.exec('COMMIT')
-      if (unrouted) console.error(`Jira Owner routing: ${unrouted} event(s) have no configured route`)
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+      return accepted ? unroutedCount : null
+    })
+    if (unrouted) console.error(`Jira Owner routing: ${unrouted} event(s) have no configured route`)
+    return unrouted !== null
   }
 
   linkedPulls(url = null) {
@@ -439,14 +691,12 @@ export class Journal {
 
   recordReleaseTags({ startedAt, observedAt, tags, reason }, beforeCommit) {
     const { source_id: sourceId, type } = tagSource
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    return this.#writeTransaction(() => {
       const previous = this.db.prepare('SELECT last_attempt_at, last_success_at FROM sources WHERE source_id = ?').get(sourceId)
       if (observedAt < startedAt || startedAt <= (previous.last_attempt_at ?? '')) {
-        this.db.exec('COMMIT')
         return false
       }
-      const counts = { observed: tags?.size ?? 0, unconfirmed_missing: 0, deleted: 0 }
+      const counts = { observed: tags?.size ?? 0, unconfirmed_missing: 0, deleted: 0, dropped_deployments: 0 }
       if (tags) {
         const baseline = new Map(this.db.prepare('SELECT entity_id, fields FROM entities WHERE source_id = ?').all(sourceId)
           .map(row => [row.entity_id, JSON.parse(row.fields)]))
@@ -507,16 +757,13 @@ export class Journal {
         }
         this.db.prepare('UPDATE sources SET last_success_at = ?, last_snapshot_id = ? WHERE source_id = ?')
           .run(observedAt, snapshot, sourceId)
+        counts.dropped_deployments = this.droppedReleaseDeployments(observedAt).length
       }
       this.db.prepare('UPDATE sources SET last_attempt_at = ?, health = ?, reason = ?, counts = ? WHERE source_id = ?')
         .run(observedAt, tags ? 'ok' : 'unavailable', reason, JSON.stringify(counts), sourceId)
       beforeCommit?.(tags ? this.latestReleaseTag() : null)
-      this.db.exec('COMMIT')
       return !!tags
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   latestReleaseTag() {
@@ -532,15 +779,10 @@ export class Journal {
   }
 
   markReleaseTagConflict(candidate, beforeCommit) {
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    return this.#writeTransaction(() => {
       this.db.prepare('INSERT OR IGNORE INTO release_tag_conflicts (candidate) VALUES (?)').run(candidate)
       beforeCommit()
-      this.db.exec('COMMIT')
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   clearReleaseTagConflict(candidate) {
@@ -556,16 +798,11 @@ export class Journal {
       { action: 'moved', ...(workflowRunId ? { workflow_run_id: workflowRunId } : {}) })
     event.observation = { method: 'comparison', coverage: tagSource.coverage,
       read_method: workflowRunId ? 'GitHub REST GET workflow runs and tags' : 'loopback GET /api/releases and GitHub REST GET tags' }
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    return this.#writeTransaction(() => {
       this.db.prepare(insertEvent + ' ON CONFLICT(event_id) DO NOTHING')
         .run(event_id, tagSource.source_id, tagSource.type, id, JSON.stringify({ ...event, event_id }))
       beforeCommit()
-      this.db.exec('COMMIT')
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   hasReleaseTagMoved(tag) {
@@ -573,14 +810,57 @@ export class Journal {
     return this.db.prepare(`
       SELECT 1 FROM events
       WHERE source_id = ? AND subject_id = ?
-        AND json_extract(envelope, '$.event_type') IN ('tag.pushed', 'tag.ref.changed', 'tag.deleted', 'tag.workflow.conflict', 'tag.catalog.conflict')
-        AND json_extract(envelope, '$.evidence.action') IN ('moved', 'deleted', 'restored')
+        AND ${releaseStatusEvent} AND ${releaseMoved}
       LIMIT 1
     `).get(tagSource.source_id, id) !== undefined
   }
 
   hasEvent(eventId) {
     return this.db.prepare('SELECT 1 FROM events WHERE event_id = ?').get(eventId) !== undefined
+  }
+
+  /**
+   * Queries newly pushed, unmoved, undeployed release tags partitioned at the 7-day settlement window.
+   */
+  #releaseDeploymentCandidates(now, { dropped = false } = {}) {
+    const nowMs = now instanceof Date ? now.getTime() : typeof now === 'number' ? now : Date.parse(now)
+    const cutoffMs = nowMs - releaseDeploymentMaxAgeMs
+    return this.db.prepare(`
+      SELECT
+        json_extract(e.fields, '$.tag') AS tag,
+        json_extract(e.fields, '$.sha') AS sha,
+        json_extract(ev.envelope, '$.observed_at') AS created_at
+      FROM entities e
+      JOIN events ev ON ev.event_id = json_extract(e.fields, '$.push_event_id')
+      WHERE e.source_id = ?
+        AND json_extract(e.fields, '$.missing') = 0
+        AND json_extract(ev.envelope, '$.event_type') = 'tag.pushed'
+        AND json_extract(ev.envelope, '$.evidence.action') = 'created'
+        AND NOT EXISTS (
+          SELECT 1 FROM events
+          WHERE source_id = e.source_id AND subject_id = e.entity_id
+            AND ${releaseStatusEvent}
+            AND (json_extract(envelope, '$.event_type') = ? OR ${releaseMoved})
+        )
+    `).all(tagSource.source_id, releaseDeployedEventType)
+      .filter(row => dropped ? Date.parse(row.created_at) <= cutoffMs : Date.parse(row.created_at) > cutoffMs)
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || compareReleaseVersions(a.tag, b.tag))
+      .map(({ tag, sha, created_at }) => ({ tag, sha, createdAt: created_at }))
+  }
+
+  pendingReleaseDeployments(now) {
+    const latestTag = this.latestReleaseTag()?.tag
+    return this.#releaseDeploymentCandidates(now)
+      .filter(entry => entry.tag !== latestTag || !this.hasReleaseTagConflict(`${entry.tag}/${entry.sha}`))
+  }
+
+  /**
+   * Returns unsettled superseded newly pushed release tags whose 7-day observation window has expired.
+   */
+  droppedReleaseDeployments(now) {
+    const latestTag = this.latestReleaseTag()?.tag
+    return this.#releaseDeploymentCandidates(now, { dropped: true })
+      .filter(entry => entry.tag !== latestTag)
   }
 
   recordReleaseDeployed({ tag, sha, outcome, workflows, observedAt }) {
@@ -601,16 +881,11 @@ export class Journal {
       read_method: 'GitHub REST GET workflow runs and tags',
       coverage: tagSource.coverage,
     }
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    return this.#writeTransaction(() => {
       const result = this.db.prepare(insertEvent + ' ON CONFLICT(event_id) DO NOTHING')
         .run(event_id, tagSource.source_id, tagSource.type, id, JSON.stringify({ ...event, event_id }))
-      this.db.exec('COMMIT')
       return result.changes > 0
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   nextReleaseTagEvidence(now) {
@@ -624,8 +899,7 @@ export class Journal {
   }
 
   recordReleaseTagEvidence(target, detail, observedAt, nextAttemptAt) {
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    return this.#writeTransaction(() => {
       const current = this.db.prepare(`
         SELECT detail FROM release_tag_evidence JOIN entities
           ON event_id = json_extract(fields, '$.push_event_id')
@@ -664,16 +938,11 @@ export class Journal {
         this.db.prepare('UPDATE release_tag_evidence SET next_attempt_at = ?, detail = ? WHERE event_id = ?')
           .run(nextAttemptAt, updated, target.event_id)
       }
-      this.db.exec('COMMIT')
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries, health, reason, counts }, diff, { inTransaction = false, previousBatchAt } = {}) {
-    if (!inTransaction) this.db.exec('BEGIN IMMEDIATE')
-    try {
+    const runPoll = () => {
       const previous = this.db.prepare('SELECT last_attempt_at, last_generated_at, reason, counts FROM sources WHERE source_id = ?').get(source.source_id)
       if (!previous) throw new Error('observation source was not registered')
       let accepted = 0, inconsistent = 0
@@ -703,7 +972,7 @@ export class Journal {
           // A provider can recognize an older source revision after restart.
           if (result === null) continue
           const { changes, fields = entry.fields, stateObservation = entry.stateObservation } = result
-          const related = source.provider === 'github' && source.type === 'pr' ?
+          const related = changes.length && source.provider === 'github' && source.type === 'pr' ?
             this.linkedPulls(entry.evidence.source_reference.url).map(({ task_id }) => ({
               relation: 'linked-task', subject: { type: 'task', id: task_id },
             })) : entry.related
@@ -758,12 +1027,24 @@ export class Journal {
         `).run(observedAt, health, reason, JSON.stringify(counts), accepted ? snapshot : null,
           accepted ? observedAt : null, generatedAt ?? null, source.source_id)
       } else health = 'stale'
-      if (!inTransaction) this.db.exec('COMMIT')
       return health === 'ok' || health === 'unconnected'
-    } catch (error) {
-      if (!inTransaction) this.db.exec('ROLLBACK')
-      throw error
     }
+    return inTransaction ? runPoll() : this.#writeTransaction(runPoll)
+  }
+
+  recordWorkflowHealth(source, topic, observedAt, health, reason) {
+    this.#writeTransaction(() => {
+      this.db.prepare(`
+        UPDATE sources SET health = ?, reason = ?, last_attempt_at = ?,
+          last_success_at = COALESCE(?, last_success_at), last_generated_at = ?
+        WHERE source_id = ?
+      `).run(health, reason, observedAt, health === 'ok' ? observedAt : null, observedAt, source.source_id)
+      appendState(this.db.prepare(insertEvent), source, {
+        id: topic, observedAt, related: [], evidence: {},
+        stateObservation: { topic, state: reason ? { health, reason } : { health },
+          freshUntil: new Date(Date.parse(observedAt) + source.maxAgeMs).toISOString() },
+      })
+    })
   }
 
   workflowScan(sourceId, startedAt) {
@@ -795,6 +1076,21 @@ export class Journal {
       UPDATE workflow_attempt_ranges SET next_attempt = next_attempt + ?, checked_at = ?
       WHERE source_id = ? AND run_id = ? AND next_attempt = ?
     `).run(Number(resolved), checkedAt, sourceId, runId, attempt)
+  }
+
+  completeWorkflowScan(sourceId, startedAt, page, checked, checkedAt) {
+    this.#writeTransaction(() => {
+      if (checked.length) {
+        const update = this.db.prepare(`
+          UPDATE workflow_attempt_ranges SET next_attempt = next_attempt + ?, checked_at = ?
+          WHERE source_id = ? AND run_id = ? AND next_attempt = ?
+        `)
+        for (const { id, attempt, resolved } of checked) {
+          update.run(Number(resolved), checkedAt, sourceId, id, attempt)
+        }
+      }
+      this.db.prepare('UPDATE workflow_scans SET started_at = ?, page = ? WHERE source_id = ?').run(startedAt, page, sourceId)
+    })
   }
 
   providerWatermark(sourceId) {
@@ -834,20 +1130,17 @@ export class Journal {
   }
 
   recordAttempts(observations) {
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    const sorted = observations.map(observation => observation.entries
+      ? { ...observation, entries: [...observation.entries].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0) }
+      : observation)
+    return this.#writeTransaction(() => {
       const batchIds = { task: randomUUID(), fleet: randomUUID() }
       const selectFleet = this.db.prepare('SELECT * FROM fleet_windows WHERE home_id = ?')
-      const priorFleetWindows = new Map(observations.filter(({ source }) => source.type === 'worker')
+      const priorFleetWindows = new Map(sorted.filter(({ source }) => source.type === 'worker')
         .map(({ source }) => [source.home_id, selectFleet.get(source.home_id)]))
-      const results = observations.map(observation =>
+      return sorted.map(observation =>
         this.#recordAttempt(observation, batchIds, selectFleet, priorFleetWindows.get(observation.source.home_id)))
-      this.db.exec('COMMIT')
-      return results
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   #recordAttempt(observation, batchIds, selectFleet, priorFleetWindow) {
@@ -981,7 +1274,7 @@ export class Journal {
           current_snapshot: snapshotId,
           observed_between: { after: context.startedAt ?? null, by: eventObservedAt },
         },
-        related: this.relationships(source, entry, started_at),
+        related: relatedFor(entry),
         evidence: {
           source_reference: { interface: pullRequestChange ? fleetCommand : source.command, task_id: evidence.task_id,
             ...(evidence.spawn_gen ? { spawn_gen: evidence.spawn_gen } : {}) },
@@ -996,7 +1289,20 @@ export class Journal {
       append.run(envelope.event_id, source.source_id, source.type, entry.id, JSON.stringify(envelope))
       count++
     }
-    const entries = [...observation.entries].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    const entries = observation.entries
+    const selectTaskRelation = isWorker ? this.db.prepare(`
+      SELECT 1 FROM entities e JOIN sources s USING (source_id)
+      WHERE e.source_id = ? AND e.entity_id = ? AND e.last_seen_snapshot = s.last_snapshot_id
+        AND s.health = 'ok' AND json_extract(s.description, '$.mode') = ?
+        AND s.last_success_at <= ?
+    `) : null
+    const taskSource = isWorker ? entityId('home', source.home_id, 'task') : null
+    const relatedFor = entry => {
+      if (!isWorker) return entry.related
+      const taskId = entityId('task', source.home_id, entry.evidence.task_id)
+      const task = selectTaskRelation.get(taskSource, taskId, source.mode, started_at)
+      return task ? [{ relation: 'executes', subject: { type: 'task', id: taskId } }] : []
+    }
     for (const entry of entries) {
       const prior = select.get(source.source_id, entry.id)
       const sample = selectWorker?.get(source.source_id, entry.id)
@@ -1116,6 +1422,13 @@ export class Journal {
 
   registerRelay({ name, stream }) {
     try {
+      const existing = this.db.prepare('SELECT stream, sequence FROM jetstream_relays WHERE name = ?').get(name)
+      if (existing) {
+        if (existing.stream !== stream) {
+          throw new JournalConfigurationError('use a distinct relay name when changing the destination stream')
+        }
+        return existing.sequence
+      }
       this.db.prepare(`
         INSERT INTO jetstream_relays (name, stream, sequence) VALUES (?, ?, 0)
         ON CONFLICT(name) DO NOTHING
@@ -1127,21 +1440,85 @@ export class Journal {
       return row.sequence
     } catch (error) {
       if (error instanceof JournalConfigurationError) throw error
-      throw new RelayCheckpointError(`JetStream relay ${name} could not initialize or reload checkpoint`)
+      if (isJournalBusyError(error)) throw new JournalBusyError(error)
+      throw new RelayCheckpointError(`JetStream relay ${name} could not initialize or reload checkpoint`, { cause: error })
     }
   }
 
-  updateRelay(name, sequence, health, reason = null, ackAt = null) {
-    try {
-      this.db.prepare(`
-        UPDATE jetstream_relays
-        SET sequence = MAX(sequence, ?), health = ?, reason = ?,
-            last_ack_at = COALESCE(?, last_ack_at), updated_at = ?
-        WHERE name = ?
-      `).run(sequence, health, reason, ackAt, new Date().toISOString(), name)
-    } catch {
-      throw new RelayCheckpointError(`JetStream relay ${name} could not save checkpoint at journal #${sequence} (state ${health})`)
+  updateRelay(name, sequence, health, reason = null, ackAt = null, accounting = null) {
+    const now = new Date().toISOString()
+    const items = Array.isArray(accounting) ? accounting : accounting?.sourceId ? [{ ...accounting, sequence }] : []
+    const bySource = new Map()
+    for (const item of items) {
+      if (!item?.sourceId) continue
+      const prev = bySource.get(item.sourceId) ?? {
+        minSeq: item.sequence ?? sequence,
+        maxSeq: item.sequence ?? sequence,
+        forwarded: 0,
+        notSelected: 0,
+        restricted: 0,
+      }
+      const seq = item.sequence ?? sequence
+      prev.minSeq = Math.min(prev.minSeq, seq)
+      prev.maxSeq = Math.max(prev.maxSeq, seq)
+      if (item.outcome === 'forwarded') prev.forwarded++
+      else if (item.outcome === 'not_selected') prev.notSelected++
+      else if (item.outcome === 'restricted') prev.restricted++
+      bySource.set(item.sourceId, prev)
     }
+    try {
+      this.#writeTransaction(() => {
+        this.db.prepare(`
+          UPDATE jetstream_relays
+          SET sequence = MAX(sequence, ?), health = ?, reason = ?,
+              last_ack_at = COALESCE(?, last_ack_at), updated_at = ?
+          WHERE name = ?
+        `).run(sequence, health, reason, ackAt, now, name)
+        if (bySource.size > 0) {
+          const upsert = this.db.prepare(`
+            INSERT INTO jetstream_relay_source_accounting (
+              relay_name, source_id, from_position, journal_position, forwarded, not_selected, restricted, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(relay_name, source_id) DO UPDATE SET
+              journal_position = MAX(journal_position, excluded.journal_position),
+              forwarded = forwarded + CASE WHEN excluded.journal_position > jetstream_relay_source_accounting.journal_position THEN excluded.forwarded ELSE 0 END,
+              not_selected = not_selected + CASE WHEN excluded.journal_position > jetstream_relay_source_accounting.journal_position THEN excluded.not_selected ELSE 0 END,
+              restricted = restricted + CASE WHEN excluded.journal_position > jetstream_relay_source_accounting.journal_position THEN excluded.restricted ELSE 0 END,
+              updated_at = excluded.updated_at
+          `)
+          for (const [sourceId, stats] of bySource) {
+            upsert.run(name, sourceId, Math.max(0, stats.minSeq - 1), stats.maxSeq,
+              stats.forwarded, stats.notSelected, stats.restricted, now)
+          }
+        }
+      })
+    } catch (error) {
+      if (isJournalBusyError(error)) throw new JournalBusyError(error)
+      throw new RelayCheckpointError(`JetStream relay ${name} could not save checkpoint at journal #${sequence} (state ${health})`, { cause: error })
+    }
+  }
+
+  relaySourceAccounting(relayName) {
+    const present = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'jetstream_relay_source_accounting'").get()
+    if (!present) return []
+    return this.db.prepare(`
+      SELECT source_id, from_position, journal_position, forwarded, not_selected, restricted, updated_at
+      FROM jetstream_relay_source_accounting
+      WHERE relay_name = ?
+      ORDER BY source_id
+    `).all(relayName)
+  }
+
+  eventCountsBySource(throughSequence = Number.MAX_SAFE_INTEGER, fromSequence = 0) {
+    return this.db.prepare(`
+      SELECT source_id, COUNT(*) AS n FROM events
+      WHERE sequence > ? AND sequence <= ? GROUP BY source_id
+    `).all(fromSequence, throughSequence)
+  }
+
+  totalEventCount(throughSequence = Number.MAX_SAFE_INTEGER, fromSequence = 0) {
+    return this.db.prepare('SELECT COUNT(*) AS n FROM events WHERE sequence > ? AND sequence <= ?')
+      .get(fromSequence, throughSequence).n
   }
 
   relayStatus() {
@@ -1153,6 +1530,13 @@ export class Journal {
     const route = flavor === 'mate' ? destination.home : destination.url.origin + destination.url.pathname
     const fingerprint = createHash('sha256').update(JSON.stringify([flavor, route])).digest('hex')
     try {
+      const existing = this.db.prepare('SELECT stream, destination_fingerprint FROM jetstream_subscribers WHERE name = ?').get(name)
+      if (existing) {
+        if (existing.stream !== stream || existing.destination_fingerprint !== fingerprint) {
+          throw new JournalConfigurationError('subscriber stream or destination does not match its journal registration; use a distinct subscriber name and durable')
+        }
+        return
+      }
       this.db.prepare(`
         INSERT INTO jetstream_subscribers (name, stream, flavor, destination_fingerprint) VALUES (?, ?, ?, ?)
         ON CONFLICT(name) DO NOTHING
@@ -1163,7 +1547,8 @@ export class Journal {
       }
     } catch (error) {
       if (error instanceof JournalConfigurationError) throw error
-      throw new SubscriberJournalError(`JetStream subscriber ${name} could not initialize its journal`)
+      if (isJournalBusyError(error)) throw new JournalBusyError(error)
+      throw new SubscriberJournalError(`JetStream subscriber ${name} could not initialize its journal`, { cause: error })
     }
   }
 
@@ -1181,8 +1566,9 @@ export class Journal {
                               THEN :receiptId ELSE receipt_id END
         WHERE name = ?
       `).run({ sequence, reason, requestId, receiptId }, health, new Date().toISOString(), name)
-    } catch {
-      throw new SubscriberJournalError(`JetStream subscriber ${name} could not save its delivery status`)
+    } catch (error) {
+      if (isJournalBusyError(error)) throw new JournalBusyError(error)
+      throw new SubscriberJournalError(`JetStream subscriber ${name} could not save its delivery status`, { cause: error })
     }
   }
 
@@ -1191,8 +1577,9 @@ export class Journal {
       return this.db.prepare(`
         SELECT receipt_id FROM jetstream_subscriber_receipts WHERE name = ? AND request_id = ?
       `).get(name, requestId)?.receipt_id
-    } catch {
-      throw new SubscriberJournalError(`JetStream subscriber ${name} could not read receipt ${requestId}`)
+    } catch (error) {
+      if (isJournalBusyError(error)) throw new JournalBusyError(error)
+      throw new SubscriberJournalError(`JetStream subscriber ${name} could not read receipt ${requestId}`, { cause: error })
     }
   }
 
@@ -1204,8 +1591,9 @@ export class Journal {
         SET sequence = sequence + (started = 0)
         RETURNING epoch, sequence, started
       `).get(name, requestId, routeKey, randomUUID())
-    } catch {
-      throw new SubscriberJournalError(`JetStream subscriber ${name} could not prepare work wake ${requestId}`)
+    } catch (error) {
+      if (isJournalBusyError(error)) throw new JournalBusyError(error)
+      throw new SubscriberJournalError(`JetStream subscriber ${name} could not prepare work wake ${requestId}`, { cause: error })
     }
   }
 
@@ -1217,8 +1605,9 @@ export class Journal {
         UPDATE jetstream_subscriber_wait_attempts SET started = 1
         WHERE name = ? AND request_id = ? AND route_key = ? AND epoch = ? AND sequence = ?
       `).run(name, requestId, routeKey, epoch, sequence).changes !== 0
-    } catch {
-      throw new SubscriberJournalError(`JetStream subscriber ${name} could not record work wake ${requestId} start`)
+    } catch (error) {
+      if (isJournalBusyError(error)) throw new JournalBusyError(error)
+      throw new SubscriberJournalError(`JetStream subscriber ${name} could not record work wake ${requestId} start`, { cause: error })
     }
   }
 
@@ -1228,8 +1617,9 @@ export class Journal {
         INSERT INTO jetstream_subscriber_receipts (name, request_id, event_id, receipt_id, delivered_at)
         VALUES (?, ?, ?, ?, ?) ON CONFLICT(name, request_id) DO NOTHING
       `).run(name, requestId, eventId, receiptId, new Date().toISOString())
-    } catch {
-      throw new SubscriberJournalError(`JetStream subscriber ${name} could not save receipt ${requestId}`)
+    } catch (error) {
+      if (isJournalBusyError(error)) throw new JournalBusyError(error)
+      throw new SubscriberJournalError(`JetStream subscriber ${name} could not save receipt ${requestId}`, { cause: error })
     }
   }
 
@@ -1292,14 +1682,12 @@ export class Journal {
     freshUntil,
   }) {
     const source = manualStateSource()
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    return this.#writeTransaction(() => {
       const existing = this.db.prepare('SELECT request_signature, receipt FROM manual_state_operations WHERE operation_id = ?').get(operationId)
       if (existing) {
         if (existing.request_signature !== requestSignature) {
           throw new ManualStateConflictError(`operation_id "${operationId}" was already used for a different manual state publication`)
         }
-        this.db.exec('COMMIT')
         return JSON.parse(existing.receipt)
       }
       this.register(source)
@@ -1408,12 +1796,8 @@ export class Journal {
         UPDATE sources SET last_attempt_at = ?, last_success_at = ?, health = 'ok', reason = NULL
         WHERE source_id = ?
       `).run(observedAt, observedAt, source.source_id)
-      this.db.exec('COMMIT')
       return receipt
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   manualStateReceipt(eventId) {

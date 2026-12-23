@@ -8,7 +8,7 @@ import type {
   InspectorStatusChange,
 } from './assemblePacket'
 import { assembleReviewPacket, buildQueueReport } from './assemblePacket'
-import type { QueueReport, ReviewPacket } from '../../shared/reviewPacket'
+import { designHistorySchema, type QueueReport, type ReviewPacket } from '../../shared/reviewPacket'
 import { verificationPlanSchema } from '../../shared/workflow'
 import { jiraWorkReadback } from '../reconciliation/workReadback'
 import { JiraAttachmentTooLargeError, type JiraAttachmentSummary, type JiraWork } from '../reconciliation/jiraWork'
@@ -118,6 +118,7 @@ function parseContractReadback(raw: unknown): InspectorContractInput | null {
     version: typeof manifest.version === 'string' ? manifest.version : null,
     revision_id: typeof manifest.revision_id === 'string' ? manifest.revision_id : null,
     hash: typeof manifest.hash === 'string' ? manifest.hash : null,
+    design_context: obj.design_context == null ? undefined : designHistorySchema.parse(obj.design_context),
     verification_plan: obj.verification_plan == null ? null : verificationPlanSchema.parse(obj.verification_plan),
     criterion_changed_at: changed,
   }
@@ -178,6 +179,8 @@ export class InspectorReader {
         owner: card.owner,
         assignee: card.assignee,
         description: card.description,
+        initiative: card.initiative,
+        epic: card.epic,
         links: card.links as InspectorCardLink[],
       },
       contract,

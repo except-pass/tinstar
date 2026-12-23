@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest'
 import {
   classifyOwnerSource,
   detectConflictingComments,
+  evaluateRelayedOwnerAnswer,
+  extractRecordedOwnerDecisions,
+  extractRelayedOwnerAnswers,
   inventoryOwnerSources,
   reconstructReviewEpisodes,
 } from '../history'
@@ -60,6 +63,7 @@ describe('history reconstruction and exclusions', () => {
     })
     const [owner, relay] = reconstructReviewEpisodes(record)
     expect(owner?.asOfInput.priorComments.map(c => c.id)).toEqual(['2'])
+    expect(owner?.asOfInput.cardOwner).toBe('owner:demo-owner')
     expect(owner?.reconstructable).toBe(true)
     expect(relay).toMatchObject({ excluded: true, reconstructable: false })
   })
@@ -213,6 +217,273 @@ describe('history reconstruction and exclusions', () => {
     expect(classifyOwnerSource('owner-chatgpt', 'Worker relay posted via Tin Star (owner-chatgpt)')).toBe('unknown')
     expect(classifyOwnerSource('owner-chatgpt', 'Accept Review via Tin Star (owner-chatgpt)\nReason: Verified')).toBe('owner-chatgpt')
     expect(classifyOwnerSource('owner-chatgpt', 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nOwner words: Proceed')).toBe('owner-chatgpt')
+  })
+
+  it('evaluates relayed owner records into counts, contradicted, no_quote, or no_date and skips status-only notes', () => {
+    const dated = {
+      id: '10',
+      created_at: '2026-01-05T09:00:00Z',
+      author_id: 'worker-alex',
+      body: 'Answer Decision (D1) via Tin Star (worker-alex)\nChosen option: A\nOwner words: Accept staging check.',
+    }
+    const normalWorker = {
+      id: '11',
+      created_at: '2026-01-05T10:00:00Z',
+      author_id: 'worker-alex',
+      body: 'Submit for Review via Tin Star (worker-alex)\nEvidence: https://demo.example.com/11',
+    }
+    const extracted = extractRelayedOwnerAnswers([dated, normalWorker])
+    expect(extracted).toHaveLength(1)
+    expect(evaluateRelayedOwnerAnswer(extracted[0]!, [dated, normalWorker])).toEqual({ status: 'counts' })
+
+    const laterMateContradiction = {
+      id: '12',
+      created_at: '2026-01-06T08:00:00Z',
+      author_id: 'worker-bob',
+      body: 'Answer Decision (D1) via Tin Star (worker-bob)\nChosen option: B\nOwner words: Require live check.',
+    }
+    expect(evaluateRelayedOwnerAnswer(extracted[0]!, [dated, normalWorker, laterMateContradiction])).toMatchObject({
+      status: 'contradicted',
+      otherText: 'Require live check.',
+    })
+
+    const laterOwnerReplacement = {
+      id: '12b',
+      created_at: '2026-01-06T09:00:00Z',
+      author_id: 'shared-service',
+      body: 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nChosen option: B\nOwner words: Require live check.',
+    }
+    expect(evaluateRelayedOwnerAnswer(extracted[0]!, [dated, normalWorker, laterOwnerReplacement])).toEqual({
+      status: 'replaced',
+      replacedByDate: '2026-01-06',
+      replacedByNumber: 'D1',
+    })
+
+    const tied = [dated, { ...laterMateContradiction, id: '12b', created_at: dated.created_at }]
+    const [first, second] = extractRelayedOwnerAnswers(tied)
+    expect(evaluateRelayedOwnerAnswer(first!, tied).status).toBe('contradicted')
+    expect(evaluateRelayedOwnerAnswer(second!, tied).status).toBe('counts')
+    const resolved = [...tied, { ...laterOwnerReplacement, id: '13b' }]
+    for (const item of extractRelayedOwnerAnswers(resolved)) {
+      expect(evaluateRelayedOwnerAnswer(item, resolved).status).toBe('replaced')
+    }
+
+    const noDate = { ...dated, id: '13', created_at: '' }
+    const [noDateRec] = extractRelayedOwnerAnswers([noDate])
+    expect(evaluateRelayedOwnerAnswer(noDateRec!, [])).toEqual({ status: 'no_date' })
+
+    const noQuote = {
+      id: '14',
+      created_at: '2026-01-05T09:00:00Z',
+      author_id: 'worker-alex',
+      body: 'Answer Decision (D1) via Tin Star (worker-alex)\nChosen option: A - Accept staging check',
+    }
+    const [noQuoteRec] = extractRelayedOwnerAnswers([noQuote])
+    expect(evaluateRelayedOwnerAnswer(noQuoteRec!, [])).toEqual({ status: 'no_quote' })
+
+    const statusOnly = [
+      { id: '15', created_at: '2026-01-05T09:00:00Z', author_id: 'worker-alex', body: 'answered by worker-alex' },
+      { id: '16', created_at: '2026-01-05T09:00:00Z', author_id: 'worker-alex', body: 'D1 withdrawn by worker-alex' },
+      { id: '17', created_at: '2026-01-05T09:00:00Z', author_id: 'worker-alex', body: 'Answer Decision (D1) via Tin Star (worker-alex)\nReason: settled by worker-alex' },
+    ]
+    expect(extractRelayedOwnerAnswers(statusOnly)).toEqual([])
+
+    // Owner's own channel with Answer Decision header and no "Owner words:" line still counts as owner-chatgpt
+    const ownerNoWordsHeader = {
+      id: '18',
+      created_at: '2026-01-05T11:00:00Z',
+      author_id: 'shared-service',
+      body: 'Answer Decision (D3) via Tin Star (owner-chatgpt)\nD3: the owner reports the key is installed',
+    }
+    expect(classifyOwnerSource('owner-chatgpt', ownerNoWordsHeader.body)).toBe('owner-chatgpt')
+    expect(extractRecordedOwnerDecisions([ownerNoWordsHeader])).toEqual([{
+      number: 'D3',
+      date: '2026-01-05T11:00:00Z',
+      chosen_option: null,
+      owner_words: 'D3: the owner reports the key is installed',
+      comment_id: '18',
+    }])
+    expect(extractRelayedOwnerAnswers([ownerNoWordsHeader])).toEqual([])
+  })
+
+  it.each([false, true])('checks withdrawals alongside unrelated quotes in either order (quote first: %s)', quoteFirst => {
+    const original = { id: '1', created_at: '2026-01-05', author_id: 'Alex', body: 'Owner answer to D1: "Accept staging proxy log."' }
+    const quote = 'Owner answer to D2: "Keep CSV header."'
+    const withdrawal = 'D1 withdrawn: require live check instead.'
+    const summary = {
+      id: '2', created_at: '2026-01-06', author_id: 'Sam',
+      body: (quoteFirst ? [quote, withdrawal] : [withdrawal, quote]).join('\n'),
+    }
+    const comments = [original, summary]
+    const [first, second] = extractRelayedOwnerAnswers(comments)
+    expect(evaluateRelayedOwnerAnswer(first!, comments)).toMatchObject({
+      status: 'contradicted', otherText: withdrawal, otherCommentId: '2',
+    })
+    expect(evaluateRelayedOwnerAnswer(second!, comments).status).toBe('counts')
+    expect(evaluateRelayedOwnerAnswer(first!, [...comments, {
+      id: '3', created_at: '2026-01-07', body: 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nOwner words: Require live check.',
+    }]).status).toBe('replaced')
+  })
+
+  it.each(['D1 on DEMO-1', 'D1 of DEMO-1', 'd1 FoR DEMO-1', 'DEMO-1 DeCiSiOn d1', 'stage-1 d1 ON DEMO-1'])(
+    'scopes owner replacements and withdrawals to %s', ref => {
+      const options = { cardKey: 'DEMO-2' }
+      const read = (name: string) => extractRelayedOwnerAnswers([{
+        id: '1', created_at: '2026-01-05', author_id: 'Alex', body: `Owner answer to ${name}: "Accept staging proxy log."`,
+      }], options)[0]!
+      const local = read('D1')
+      const external = read(ref)
+      expect(external.decision_card).toBe('DEMO-1')
+      const later = { id: '2', created_at: '2026-01-06', author_id: 'Sam' }
+      const owner = { ...later, body: `Answer Decision (D2) via Tin Star (owner-chatgpt)\nOwner words: For ${ref}, use option B.` }
+      const withdrawal = { ...later, body: `${ref} withdrawn: require live check.` }
+      const relay = { ...later, body: `Owner answer to D2: "Withdraw ${ref} and stop using the staging proxy log."` }
+      for (const comment of [owner, withdrawal, relay]) {
+        expect(evaluateRelayedOwnerAnswer(local, [comment], options).status).toBe('counts')
+        expect(evaluateRelayedOwnerAnswer(external, [comment], options).status).toBe(comment === owner ? 'replaced' : 'contradicted')
+      }
+    },
+  )
+
+  it.each(['D1 for phase-2', 'stage-1 d1', 'd1 ON stage-2', 'D1 of tier-1', 'pr-42 decision D1', 'D1 for demo-1'])(
+    'keeps %s on the current card during extraction, withdrawal and replacement', ref => {
+      const options = { cardKey: 'DEMO-2' }
+      const original = { id: '1', created_at: '2026-01-05', author_id: 'Alex', body: `Owner answer to ${ref}: "Accept staging proxy log."` }
+      const [record] = extractRelayedOwnerAnswers([original], options)
+      expect(record).toMatchObject({ decision_id: 'D1', decision_card: null })
+      const evaluate = (body: string) => evaluateRelayedOwnerAnswer(record!, [
+        original, { id: '2', created_at: '2026-01-06', author_id: 'Sam', body },
+      ], options)
+      const withdrawal = `${ref} withdrawn: require live check instead.`
+      expect(evaluate(`Owner answer to D2: "Keep CSV header."\n${withdrawal}`)).toMatchObject({
+        status: 'contradicted', otherText: withdrawal,
+      })
+      expect(evaluate(`Owner answer to D2: "Withdraw ${ref}."`).status).toBe('contradicted')
+      expect(evaluate(`Answer Decision (D2) via Tin Star (owner-chatgpt)\nOwner words: For ${ref}, require live check.`).status).toBe('replaced')
+      expect(evaluate('Owner answer to DEMO-2 D1: "Require live check."').status).toBe('contradicted')
+    },
+  )
+
+  it('recognizes quoted chat/receipt forms, custom owner names, sentence dates/decisions, and rejects non-owner or negated quotes', () => {
+    const multiReceipt = {
+      id: '20',
+      created_at: '2026-01-08T15:00:00Z',
+      author_id: 'shared-service',
+      body: [
+        'Submit for Review via Tin Star (worker-coordinator)',
+        'Reason: Owner answer to D9 (2026-01-05, in chat): "dev only is ok". = A: the worker creates the dev bundle.',
+        'Owner answer to DEMO-1 D1 (2026-01-05, in chat): "A, the second one". Moved from backlog.',
+        'Owner update (2026-01-05, via the coordinator), verbatim: "the key is ready. copy it as needed."',
+        'The owner (via the coordinator, 2026-01-05): "use the sandbox endpoint."',
+        'The owner gave the direct OK in the operator\'s chat on Jan 5, 2026 at 9:20 PM EST ("Yes remove the 4").',
+        'The owner\'s direct approval in chat at 3:46 PM ET: "Yes, go ahead and remove fallback"',
+        'The owner\'s Jan 5 12:35 PM ET instruction ("merge these all")',
+        'OWNER DIRECTIVE - supersedes D9 for staging: \'finish all the other sites.\'',
+      ].join('\n'),
+    }
+    const records = extractRelayedOwnerAnswers([multiReceipt])
+    expect(records.map(r => ({ quote: r.raw_quote, decision: r.decision_id, date: r.date.slice(0, 10) }))).toEqual([
+      { quote: 'dev only is ok', decision: 'D9', date: '2026-01-05' },
+      { quote: 'A, the second one', decision: 'D1', date: '2026-01-05' },
+      { quote: 'the key is ready. copy it as needed.', decision: null, date: '2026-01-05' },
+      { quote: 'use the sandbox endpoint.', decision: null, date: '2026-01-05' },
+      { quote: 'Yes remove the 4', decision: null, date: '2026-01-05' },
+      { quote: 'Yes, go ahead and remove fallback', decision: null, date: '2026-01-08' },
+      { quote: 'merge these all', decision: null, date: '2026-01-05' },
+      { quote: 'finish all the other sites.', decision: 'D9', date: '2026-01-08' },
+    ])
+
+    expect(evaluateRelayedOwnerAnswer(records[0]!, [multiReceipt])).toMatchObject({
+      status: 'contradicted', otherText: 'finish all the other sites.',
+    })
+    expect(evaluateRelayedOwnerAnswer(records.at(-1)!, [multiReceipt]).status).toBe('counts')
+
+    // Custom owner name from card input and curly quotes
+    const custom = extractRelayedOwnerAnswers([{
+      id: '21',
+      created_at: '2026-01-08T15:00:00Z',
+      author_id: 'worker-sam',
+      body: 'Jordan Taylor (2026-01-05, in chat): “Accept staging proxy log.”',
+    }], { ownerName: 'owner:Jordan Taylor' })
+    expect(custom).toHaveLength(1)
+    expect(custom[0]).toMatchObject({ raw_quote: 'Accept staging proxy log.', date: '2026-01-05' })
+
+    // Negative cases that must NEVER match
+    const negatives = extractRelayedOwnerAnswers([{
+      id: '22',
+      created_at: '2026-01-08T15:00:00Z',
+      author_id: 'worker-sam',
+      body: [
+        'We checked the owner\'s "everything" list.',
+        'There have been four "no reply" events this week.',
+        'The owner asked what "ready" means.',
+        'The owner did not say "dev only is ok".',
+        'We asked the owner "is dev only ok?"',
+        'The owner should say "dev only is ok".',
+      ].join('\n'),
+    }])
+    expect(negatives).toEqual([])
+  })
+
+  it('takes dates and decision references from attribution and ignores trailing bullets', () => {
+    const read = (body: string, author_id = 'Wolfgang', created_at = '') =>
+      extractRelayedOwnerAnswers([{ id: '1', body, author_id, created_at }])[0]!
+    const receipt = 'Answer Decision (D1) via Tin Star (worker-sam)\nOwner words: Keep waiver until 2026-06-30.'
+    expect(evaluateRelayedOwnerAnswer(read(receipt), []).status).toBe('no_date')
+    expect(read(receipt, 'Sam', '2026-01-02').date).toBe('2026-01-02')
+    expect(read('Owner said (2026-01-05): Accept proxy log').date).toBe('2026-01-05')
+    expect(read('Owner answered (DEMO-1 D1): Accept proxy log')).toMatchObject({ decision_card: 'DEMO-1', decision_id: 'D1' })
+    expect(read('The owner said "dev only is ok" in chat on 2026-01-05.').date).toBe('2026-01-05')
+    const line = 'Owner answered: "Accept staging log" for D1.\n- Passed'
+    expect(read(line)).toMatchObject({ decision_id: 'D1', recorder: 'Wolfgang' })
+    expect(read(line, 'worker01').recorder).toBe('worker01')
+    expect(read(line, 'U12345678').recorder).toBe('a mate')
+  })
+
+  it('never exposes raw account ids as recorder and falls back to mate name from text or "a mate"', () => {
+    const rawId = '712020:1a2b3c4d-5e6f-7890-abcd-ef1234567890'
+    const rawHex = '5e4b2c1a9f8e7d0012345678'
+    const records = extractRelayedOwnerAnswers([
+      {
+        id: '31',
+        created_at: '2026-01-05T10:00:00Z',
+        author_id: rawId,
+        body: 'Owner said: "Accept the staging run log."',
+      },
+      {
+        id: '32',
+        created_at: '2026-01-05T11:00:00Z',
+        author_id: rawHex,
+        body: 'Recorded by Maya: Owner said: "Waive legacy check on dev."',
+      },
+      {
+        id: '33',
+        created_at: '2026-01-06T09:00:00Z',
+        author_id: rawId,
+        body: 'Owner said (recorded by Sam): "Run full mobile check before release."',
+      },
+    ])
+    expect(records.map(r => r.recorder)).toEqual(['a mate', 'Maya', 'Sam'])
+
+    const contradicted = evaluateRelayedOwnerAnswer(records[0]!, [
+      {
+        id: '31',
+        created_at: '2026-01-05T10:00:00Z',
+        author_id: rawId,
+        body: 'Owner said: "Accept the staging run log."',
+      },
+      {
+        id: '34',
+        created_at: '2026-01-06T12:00:00Z',
+        author_id: rawHex,
+        body: 'Owner said: "Do not accept the staging run log; run prod check."',
+      },
+    ])
+    expect(contradicted.status).toBe('contradicted')
+    if (contradicted.status === 'contradicted') {
+      expect(contradicted.otherRecorder).toBe('a mate')
+      expect(contradicted.otherRecorder).not.toContain(rawHex)
+    }
   })
 })
 

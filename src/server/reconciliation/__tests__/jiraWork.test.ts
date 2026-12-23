@@ -15,7 +15,7 @@ import { loadReconciliationConfig, type JiraWorkConfig } from '../config'
 import { ReconciliationSources, handleReconciliationRequest } from '..'
 import { installToken, ReconciliationMcp } from '../mcp'
 import { buildQueue } from '../queue'
-import { formatJiraDecisions, jiraTransitions, jiraVerbs, readJiraDecisions } from '../jiraWorkRules'
+import { editJiraDecisions, formatJiraDecisions, jiraEditSchema, jiraTransitions, jiraVerbs, readJiraDecisions } from '../jiraWorkRules'
 import { JiraWork } from '../jiraWork'
 import { NotionApi } from '../notionApi'
 import { followOnProperty } from '../jiraFollowOn'
@@ -120,6 +120,14 @@ it('reads one Jira Event wait and keeps its revision across unrelated and cosmet
   fields[blockerCondition] = changed
   history.push({ id: '30', items: [{ fieldId: blockerCondition, fromString: current, toString: changed }] })
   await expect(jira.eventWait(card)).resolves.toMatchObject({ generation: '30', condition: { equals: false } })
+  await expect(jira.readWaitGeneration(id)).resolves.toBe('30')
+  history.length = 0
+  await expect(jira.readWaitGeneration(id)).resolves.toBeUndefined()
+  await expect(jira.eventWait(card)).rejects.toThrow('no verified change revision')
+  const incomplete = new JiraWork(config, '/unused-for-read-only-test', async () => response({ startAt: 0, total: 1, values: [] }))
+  await expect(incomplete.readWaitGeneration(id)).rejects.toThrow('Incomplete Jira wait history')
+  const failed = new JiraWork(config, '/unused-for-read-only-test', async () => response({}, 503))
+  await expect(failed.readWaitGeneration(id)).rejects.toThrow('Jira HTTP 503')
   fields.status.name = 'Canceled'
   await expect(jira.eventWait(card)).resolves.toBeNull()
   unavailable = true
@@ -151,7 +159,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
   const decisionHistory = { moveOnForbidden: '', deleteBeforeHistory: '', deleteOnForbidden: '', deleteAfterHistory: '',
     timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
   let pendingScopeTimeout = ''
-  const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, refuseTransitionFor: '', omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, loseAttachment: false, attachmentStatus: 0, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
+  const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, refuseTransitionFor: '', omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', changeDecisionsOnCommentReadback: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, loseAttachment: false, attachmentStatus: 0, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   type FixtureIssue = { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }
   const issues = new Map<string, FixtureIssue>()
   const propertyWrite = { outcome: undefined as 'lost-response' | 'ignored' | undefined }
@@ -402,6 +410,10 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
           appendHistory(issue.id, [{ fieldId: 'status', fromString: issue.fields.status.name, toString: controls.statusDuringCommentRead }])
           issue.fields.status = { name: controls.statusDuringCommentRead }
         }
+      }
+      if (controls.changeDecisionsOnCommentReadback && requests.some(request => request.method === 'POST' && request.path === `issue/${issue.id}/comment`)) {
+        issue.fields[config.fields.decisions] = jiraText(controls.changeDecisionsOnCommentReadback)
+        controls.changeDecisionsOnCommentReadback = ''
       }
       if (commentId) {
         const comment = issue.comments.find(comment => comment.id === commentId)
@@ -5301,6 +5313,234 @@ it('preserves blank and zero-width-only paragraph break lines inside Decision Qu
     outcome: 'not-saved',
     message: expect.stringContaining('Invalid Decision Questions line in D1: "Unindented invalid continuation."'),
   })
+})
+
+it('validates repair IDs and rejects repair through ordinary decision edits', () => {
+  expect(() => editJiraDecisions('D5: Missing?', { repair_open_marker: 'D5' })).toThrow(/repair_open_marker/)
+  expect(jiraEditSchema.safeParse({ kind: 'jira_edit', card_id: `${jiraCardPrefix}1`, operation_id: 'op-1', repair_open_marker: 'D5' }).success).toBe(true)
+  expect(jiraEditSchema.safeParse({ kind: 'jira_edit', card_id: `${jiraCardPrefix}1`, operation_id: 'op-1', repair_open_marker: 'D0' }).success).toBe(false)
+})
+
+it('repairs one missing [Open] marker in place with backup comment, structure preservation, and post-repair edits', async () => {
+  const f = await fixture()
+  const { call, client } = await f.connect('Worker A')
+  const { tools } = await client.listTools()
+  expect(tools.find(t => t.name === 'update_work')?.description).toContain('repair_open_marker')
+
+  const { card: { id: card_id } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-repair-card', name: 'Demo repair card', owner: 'Avery', description: 'Check repair.',
+  })
+  const issue = f.issues.get('60001')!
+  issue.fields.status = { name: 'To Do' }
+
+  const linkNode = { type: 'text', text: 'DEMO-10', marks: [{ type: 'link', attrs: { href: 'https://example.test/browse/DEMO-10' } }] }
+  const inlineCardNode = { type: 'inlineCard', attrs: { url: 'https://example.test/browse/DEMO-11' } }
+  const line = (text: string) => ({ type: 'text', text })
+  const originalDoc = {
+    type: 'doc',
+    version: 1,
+    content: [
+      { type: 'paragraph', content: [line('D1 [Answered A, 03 Feb 04:15Z]: Avery merged '), { ...linkNode, text: 'https://example.test/org/demo/pull/101', marks: [{ type: 'link', attrs: { href: 'https://example.test/org/demo/pull/101' } }] }, line(' (history fix).')] },
+      { type: 'paragraph', content: [line('D2 [Answered]: Ship the health check route update in v2.1? Recommendation: A')] },
+      { type: 'paragraph', content: [line('Option: A: ship now')] },
+      { type: 'paragraph', content: [line('  Option: B: hold')] },
+      { type: 'paragraph', content: [line('Answer: A: merged and shipped in v2.1.')] },
+      { type: 'paragraph', content: [line('D4 [Answered]: Approve the rollout checklist? Recommendation A.')] },
+      { type: 'paragraph', content: [line('  Option: A (recommended): approve now')] },
+      { type: 'paragraph', content: [line('Option: B: defer')] },
+      { type: 'paragraph', content: [line('Answer: A: approved by Avery.')] },
+      { type: 'paragraph', content: [line('D5: OK to clean up three leftover local demo branches? (1) the '), linkNode, line(' branch; (2) '), inlineCardNode, line(' branch. Recommendation A.')] },
+      { type: 'paragraph', content: [line('Option: (A) Clean up all three branches (recommended)')] },
+      { type: 'paragraph', content: [line('  Option: (B) Keep them')] },
+    ],
+  }
+  issue.fields[config.fields.decisions] = structuredClone(originalDoc)
+  const expectedOldText = adfText(originalDoc, true, false, true)
+
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'blocked-add', add_questions: [{ id: 'D6', question: 'Follow-up?' }],
+  })).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('Invalid Decision Questions line in D4') })
+  expect(await call('transition_work', {
+    card_id, operation_id: 'blocked-decision', verb: 'Request Decision', evidence: 'Need D5.',
+  })).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('Invalid Decision Questions line in D4') })
+
+  const reqStart = f.requests.length
+  const repaired = await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'repair-d5-op', repair_open_marker: 'D5',
+  })
+  expect(repaired).toMatchObject({ outcome: 'saved', code: 'confirmed' })
+
+  // Verify exact order: backup comment POST -> comment readback GET -> pre-write field GET -> field PUT -> post-write field GET.
+  const repairRequests = f.requests.slice(reqStart)
+  const commentPostIdx = repairRequests.findIndex(r => r.method === 'POST' && r.path === 'issue/60001/comment')
+  const commentReadIdx = repairRequests.findIndex((r, i) => i > commentPostIdx && r.method === 'GET' && r.path.startsWith('issue/60001/comment/'))
+  const preWriteReadIdx = repairRequests.findIndex((r, i) => i > commentReadIdx && r.method === 'GET' && r.path === 'issue/60001' && r.fields?.includes(config.fields.decisions))
+  const fieldPutIdx = repairRequests.findIndex(r => r.method === 'PUT' && r.path === 'issue/60001')
+  const postWriteReadIdx = repairRequests.findIndex((r, i) => i > fieldPutIdx && r.method === 'GET' && r.path === 'issue/60001' && r.fields?.includes(config.fields.decisions))
+  expect(commentPostIdx).toBeGreaterThanOrEqual(0)
+  expect(commentReadIdx).toBeGreaterThan(commentPostIdx)
+  expect(preWriteReadIdx).toBeGreaterThan(commentReadIdx)
+  expect(fieldPutIdx).toBeGreaterThan(preWriteReadIdx)
+  expect(postWriteReadIdx).toBeGreaterThan(fieldPutIdx)
+
+  expect(issue.comments).toHaveLength(1)
+  const backupBody = adfText(issue.comments[0]!.body)
+  expect(backupBody).toContain('Decision Questions backup before repairing [Open] marker on D5 via Tin Star (Worker A)')
+  expect(backupBody).toContain(`Operation: repair-d5-op\n\n${expectedOldText}`)
+
+  // Only the one text piece in D5 changed; links, inlineCard, mixed indents, and [Answered A, 03 Feb 04:15Z] stayed identical.
+  const expectedDoc = structuredClone(originalDoc)
+  expectedDoc.content[9]!.content[0] = line('D5 [Open]: OK to clean up three leftover local demo branches? (1) the ')
+  expect(issue.fields[config.fields.decisions]).toEqual(expectedDoc)
+
+  // Retry with the same operation_id does not add a second comment or a second [Open] marker.
+  const mutationsBeforeRetry = f.mutations().length
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'repair-d5-op', repair_open_marker: 'D5',
+  })).toMatchObject({ outcome: 'saved', code: 'already-saved' })
+  expect(f.mutations()).toHaveLength(mutationsBeforeRetry)
+  expect(issue.comments).toHaveLength(1)
+  expect(issue.fields[config.fields.decisions]).toEqual(expectedDoc)
+
+  // After repair, card can enter Decision, add a new question, and answer both open questions.
+  expect(await call('transition_work', {
+    card_id, operation_id: 'enter-decision', verb: 'Request Decision', evidence: 'D5 is now open.',
+  })).toMatchObject({ outcome: 'saved', card: { status: 'Decision' } })
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'add-d6', add_questions: [{ id: 'D6', question: 'Confirm cleanup completed?' }],
+  })).toMatchObject({ outcome: 'saved' })
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'answer-d5-d6',
+    answers: [{ id: 'D5', answer: 'A' }, { id: 'D6', answer: 'Yes' }],
+  })).toMatchObject({ outcome: 'saved' })
+  const finalDecisions = (await call('get_work', { card_id })).card.decision_questions
+  expect(finalDecisions.find((q: { id: string }) => q.id === 'D5')?.answer).toBe('A')
+  expect(finalDecisions.find((q: { id: string }) => q.id === 'D6')?.answer).toBe('Yes')
+})
+
+it('refuses invalid repair_open_marker requests, protects against failures/races, masks only tool readback, and handles interrupted retries', async () => {
+  const f = await fixture()
+  const { call } = await f.connect('Worker A')
+  const { card: { id: card_id } } = await call('create_work', {
+    provider: 'jira', operation_id: 'create-refusals', name: 'Demo repair guards', owner: 'Avery', description: 'Check guards.',
+  })
+  const issue = f.issues.get('60001')!
+
+  const validBroken = 'D1 [Answered]: Prior?\n  Answer: Yes\nD5: Missing open marker?\n  Option: (A) Yes\n  Option: (B) No'
+  issue.fields[config.fields.decisions] = validBroken
+
+  const reqBeforeMix = f.requests.length
+  for (const extra of [
+    { note: 'Repair note' },
+    { name: 'Other name' },
+    { description: 'Other desc' },
+    { owner: 'Taylor' },
+    { assignee: 'Robyn A' },
+    { blocker: typedWait.blocker },
+    { next_check_in: '2099-01-04' },
+    { add_questions: [{ id: 'D6', question: 'Extra?' }] },
+    { answers: [{ id: 'D1', answer: 'No' }] },
+  ]) {
+    expect(await call('update_work', {
+      kind: 'jira_edit', card_id, operation_id: `mix-${Object.keys(extra)[0]}`, repair_open_marker: 'D5', ...extra,
+    })).toMatchObject({ outcome: 'not-saved', code: 'invalid-work', message: expect.stringContaining('cannot be combined') })
+  }
+  expect(f.requests).toHaveLength(reqBeforeMix)
+
+  // Already has [Open] or [Answered] marker, has an Answer line, missing ID, duplicate ID, or another broken entry.
+  const refusals: Array<{ label: string; stored: string; target: string; expectMsg: RegExp }> = [
+    { label: 'already-open', stored: 'D5 [Open]: Already open?', target: 'D5', expectMsg: /already has a \[Open\] marker/ },
+    { label: 'already-answered', stored: 'D5 [Answered]: Done?\n  Answer: Yes', target: 'D5', expectMsg: /already has a \[Answered\] marker/ },
+    { label: 'has-answer-line', stored: 'D5: Unmarked but answered?\n  Option: A\n  Answer: A', target: 'D5', expectMsg: /Answer line/ },
+    { label: 'missing-id', stored: validBroken, target: 'D9', expectMsg: /was not found/ },
+    { label: 'duplicate-unmarked', stored: 'D5: First?\nD5: Second?', target: 'D5', expectMsg: /appears multiple times/ },
+    { label: 'duplicate-mixed', stored: 'D5 [Open]: First?\nD5: Second?', target: 'D5', expectMsg: /appears multiple times/ },
+    { label: 'other-entry-broken', stored: 'D1 [Answered]: Prior?\n  Bogus: line\nD5: Missing?', target: 'D5', expectMsg: /Invalid Decision Questions line in D1/ },
+  ]
+  for (const { label, stored, target, expectMsg } of refusals) {
+    issue.fields[config.fields.decisions] = jiraText(stored)
+    const mutationsBefore = f.mutations().length
+    expect(await call('update_work', {
+      kind: 'jira_edit', card_id, operation_id: `refuse-${label}`, repair_open_marker: target,
+    })).toMatchObject({ outcome: 'not-saved', code: 'invalid-work', message: expect.stringMatching(expectMsg) })
+    expect(f.mutations()).toHaveLength(mutationsBefore)
+    expect(issue.comments).toHaveLength(0)
+  }
+
+  // Old text too long for one comment -> refused before any write.
+  issue.fields[config.fields.decisions] = jiraText(`D5: ${'x'.repeat(32_800)}`)
+  const mutationsBeforeLong = f.mutations().length
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'refuse-too-long', repair_open_marker: 'D5',
+  })).toMatchObject({ outcome: 'not-saved', code: 'invalid-work', message: expect.stringContaining('too long') })
+  expect(f.mutations()).toHaveLength(mutationsBeforeLong)
+
+  // Comment save fails -> field untouched.
+  issue.fields[config.fields.decisions] = jiraText(validBroken)
+  f.controls.commentResponse = 'rejected'
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'comment-rejected', repair_open_marker: 'D5',
+  })).toMatchObject({ outcome: 'not-saved' })
+  expect(adfText(issue.fields[config.fields.decisions])).toBe(validBroken)
+  f.controls.commentResponse = undefined
+
+  f.controls.omitComment = true
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'comment-omitted', repair_open_marker: 'D5',
+  })).toMatchObject({ outcome: 'partially-saved', code: 'unconfirmed' })
+  expect(adfText(issue.fields[config.fields.decisions])).toBe(validBroken)
+  f.controls.omitComment = false
+
+  // Field changed between reading and writing -> stops and leaves concurrent edit untouched.
+  const concurrentEdit = 'D1 [Answered]: Prior?\n  Answer: Yes\nD5: Concurrent update?'
+  f.controls.changeDecisionsOnCommentReadback = concurrentEdit
+  const putsBeforeRace = f.requests.filter(r => r.method === 'PUT').length
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'race-changed', repair_open_marker: 'D5',
+  })).toMatchObject({ outcome: 'partially-saved', code: 'invalid-work', message: expect.stringContaining('changed between reading and writing') })
+  expect(f.requests.filter(r => r.method === 'PUT')).toHaveLength(putsBeforeRace)
+  expect(adfText(issue.fields[config.fields.decisions])).toBe(concurrentEdit)
+
+  issue.comments.length = 0
+  const withSecret = 'D1 [Open]: Keep?\nD5: Rotate token=fixtureSecretValue123?'
+  issue.fields[config.fields.decisions] = jiraText(withSecret)
+  const repaired = await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'repair-exact', repair_open_marker: 'D5',
+  })
+  expect(repaired).toMatchObject({
+    outcome: 'saved', code: 'confirmed', card: { decision_text: expect.stringContaining('token=[credential omitted]') },
+  })
+  expect(JSON.stringify(repaired)).not.toContain('fixtureSecretValue123')
+  expect(issue.comments).toHaveLength(1)
+  expect(adfText(issue.comments[0]!.body)).toBe(
+    `Decision Questions backup before repairing [Open] marker on D5 via Tin Star (Worker A)\nOperation: repair-exact\n\n${withSecret}`,
+  )
+  expect(adfText(issue.fields[config.fields.decisions])).toBe('D1 [Open]: Keep?\nD5 [Open]: Rotate token=fixtureSecretValue123?')
+
+  // Interrupted PUT (loseEdit) + interrupted comment POST (commentResponse = 'unavailable' then retry) never duplicate comments or markers.
+  issue.comments.length = 0
+  issue.fields[config.fields.decisions] = jiraText(validBroken)
+  f.controls.commentResponse = 'unavailable'
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'retry-after-comment-503', repair_open_marker: 'D5',
+  })).toMatchObject({ outcome: 'partially-saved', code: 'unconfirmed' })
+  expect(issue.comments).toHaveLength(0)
+  f.controls.commentResponse = undefined
+  f.controls.loseEdit = true
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'retry-after-comment-503', repair_open_marker: 'D5',
+  })).toMatchObject({ outcome: 'partially-saved', code: 'unconfirmed' })
+  expect(issue.comments).toHaveLength(1)
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'retry-after-comment-503', repair_open_marker: 'D5',
+  })).toMatchObject({ outcome: 'saved', code: 'already-saved' })
+  expect(issue.comments).toHaveLength(1)
+  expect(adfText(issue.fields[config.fields.decisions])).toBe('D1 [Answered]: Prior?\n  Answer: Yes\nD5 [Open]: Missing open marker?\n  Option: (A) Yes\n  Option: (B) No')
+
+  // Reusing the same operation_id with different repair arguments is refused.
+  expect(await call('update_work', {
+    kind: 'jira_edit', card_id, operation_id: 'retry-after-comment-503', repair_open_marker: 'D1',
+  })).toMatchObject({ outcome: 'not-saved', code: 'invalid-work', message: expect.stringContaining('Operation ID') })
 })
 
 it('attaches a native First Mate worker on In Progress and Decision without false partial readback', async () => {

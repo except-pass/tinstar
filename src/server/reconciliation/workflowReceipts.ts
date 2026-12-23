@@ -57,7 +57,7 @@ export interface AttachmentReceiptState {
   rejected?: { outcome: 'not-saved'; code: 'jira-unavailable'; operation_id: string; card_id: string; message: string }
   outcome?: { attachment: { id: string; filename: string; size: number } }
 }
-interface Receipt { input: string; cardId?: string; handoff?: HandoffReceiptState; review?: ReviewReceiptState; jiraWork?: { dispatched: boolean; staged?: boolean; destination?: string; history?: { total: number; last: string | null }; outcome?: JiraWorkOutcome }; decisionTool?: DecisionToolReceiptState; jiraAttachment?: AttachmentReceiptState; clawsonMerge?: { plan: ClawsonMergePlan; stagedCardId?: string } }
+interface Receipt { input: string; cardId?: string; handoff?: HandoffReceiptState; review?: ReviewReceiptState; jiraWork?: { dispatched: boolean; waitChangeReason?: string; staged?: boolean; destination?: string; history?: { total: number; last: string | null }; outcome?: JiraWorkOutcome }; decisionTool?: DecisionToolReceiptState; jiraAttachment?: AttachmentReceiptState; clawsonMerge?: { plan: ClawsonMergePlan; stagedCardId?: string } }
 const writers = new Map<string, Promise<unknown>>()
 
 /** Creation latches and handoff reconciliation state share this receipt store.
@@ -98,8 +98,8 @@ export class CreationReceipts {
   put(key: string, input: string, cardId?: string, handoff?: HandoffReceiptState) {
     return this.change(values => { values[key] = { input, ...(cardId ? { cardId } : {}), ...(handoff ? { handoff } : {}) } })
   }
-  putJiraWork(key: string, kind: string, dispatched: boolean, outcome?: JiraWorkOutcome, staged = false, destination?: string, history?: { total: number; last: string | null }) {
-    return this.change(values => { values[key] = { input: kind, jiraWork: { dispatched, ...(history ? { history } : {}), ...(destination ? { destination } : {}), ...(staged ? { staged } : {}), ...(outcome ? { outcome } : {}) } } })
+  putJiraWork(key: string, kind: string, dispatched: boolean, outcome?: JiraWorkOutcome, staged = false, destination?: string, history?: { total: number; last: string | null }, waitChangeReason?: string) {
+    return this.change(values => { values[key] = { input: kind, jiraWork: { dispatched, ...(waitChangeReason ? { waitChangeReason } : {}), ...(history ? { history } : {}), ...(destination ? { destination } : {}), ...(staged ? { staged } : {}), ...(outcome ? { outcome } : {}) } } })
   }
   putDecisionTool(key: string, kind: 'answer_decision' | 'return_to_mate', decisionTool: DecisionToolReceiptState) {
     return this.change(values => { values[key] = { input: kind, decisionTool } })

@@ -813,6 +813,22 @@ downloaded or independently verified: the response states this limitation. Do
 not label temporary/unsaved media durable; replace it with a durable reference
 before submission.
 
+Include [design context](../../src/shared/fixtures/designContext.v1.json) in the
+same scope approval. Record the initiative and epic, background, broader
+objective, problem, design intent, rationale and each design reference with its
+version. Use an empty reference list when none apply. The optional
+`design_context` section uses `tinstar.design-context.v1` and rejects unknown
+fields, including those inside parents, references and amendments. The contract takes
+the criteria and plan from the rest of the handoff.
+
+For a revision, submit the complete updated handoff with `revision_id` and the
+current `expected_contract_hash`. In the example, merge the remaining fields of
+`revision` into `handoff.design_context`. Set `original_design_intent` to the
+wording approved for that revision. Its `amendment` records the author, date,
+reason, approval source, summary and affected IDs. The [review packet](review-packet.md#design-history)
+keeps the first wording and each subsequent change. For paged contract reads,
+retain `design_context` from the first page (`offset: 0`). Later pages omit it.
+
 To agree on proof before work starts, include an optional `verification_plan`
 alongside `acceptance_criteria`. Approve it with the scope in the same handoff.
 This requires no separate owner approval and leaves final review open.
@@ -823,8 +839,12 @@ the owner can judge and which release checks remain. A card can combine methods.
 
 Keep each criterion's unique ID across revisions. Changing a criterion makes
 its earlier evidence stale. Changing shared setup affects every criterion.
-Contract readback includes the plan when present and, for revisions with a
-plan, the changed IDs and change times. Older handoffs need no migration.
+Contract readback includes the plan when present. IDs listed in an amendment's
+`criteria_affected` also invalidate earlier proof, even without a plan.
+`changed_criterion_ids` lists changes in the requested revision.
+`criterion_changed_at` gives each affected ID's latest known revision completion
+time across readable history, or `null` if that timestamp is unavailable.
+Older handoffs need no migration.
 See [review packets](review-packet.md#inspect-the-jira-review-queue) for how
 Inspector matches proof to criteria.
 
@@ -851,8 +871,7 @@ tables, code fences, acceptance, decisions, constraints and references are retai
 without normalization or truncation. Each version records the input identity,
 SHA-256, UTF-16 length, UTF-8 byte length, exact source-spec offset/length and
 previous hash. The whole reconstructed contract is compared before the completion
-marker or assignment is confirmed. A later approval needs an explicit
-`revision_id` and `expected_contract_hash`; previous versions remain readable.
+marker or assignment is confirmed. Previous versions remain readable.
 Ordinary progress notes remain outside the approved contract.
 
 The contract bound is 1,500,000 UTF-8 bytes. Chunks are at most 8,000 UTF-16

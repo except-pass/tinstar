@@ -1,11 +1,22 @@
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
+import { eventerEnvironmentSchema } from '../../shared/eventer'
 import { loadOwnerRouting, mateToken } from '../../../event-publisher/ownerRouting.js'
 import { natsName } from '../../../event-publisher/jetstream.js'
 import { getConfigRoot } from '../configRoot'
 
 const absolutePath = z.string().refine(isAbsolute, 'expected an absolute path')
+const credentialFreeHttpUrl = z.string().trim().min(1).max(2048).refine(value => {
+  if (value.charCodeAt(0) < 32 || value.startsWith('//') || value.includes('\\') || /[\t\r\n]/.test(value)) return false
+  try {
+    const url = new URL(value)
+    return (url.protocol === 'https:' || (url.protocol === 'http:' && ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(url.hostname))) &&
+      !url.username && !url.password
+  } catch {
+    return false
+  }
+}, 'expected a credential-free HTTPS URL (or loopback HTTP URL)')
 const natsServerUrl = z.string().refine(value => {
   const url = URL.parse(value)
   return !!url && ['nats:', 'tls:'].includes(url.protocol) && !!url.hostname &&
@@ -88,7 +99,87 @@ const tswTendSchema = z.object({
   holdPhrases: z.array(z.string().trim().min(1)).default([]),
 })
 export type TswTendConfig = Omit<z.infer<typeof tswTendSchema>, 'server'> & { server: string }
-export interface ReconciliationConfig { fleet: FleetSource[]; notion?: z.infer<typeof notionSchema>; jira?: JiraConfig; jiraWork?: JiraWorkConfig; workWaits?: WorkWaitConfig; tswTend?: TswTendConfig; warnings: string[] }
+export type TswTendPolicyConfig = z.infer<typeof tswTendSchema>
+const eventerTargetSchema = z.discriminatedUnion('kind', [
+  z.object({
+    target_id: z.string().trim().min(1).max(256),
+    kind: z.literal('mate'),
+    mate: z.string().regex(mateToken),
+    home: absolutePath,
+    local: z.boolean().optional(),
+    display_name: z.string().trim().min(1).max(256).optional(),
+  }).strict(),
+  z.object({
+    target_id: z.string().trim().min(1).max(256),
+    kind: z.literal('bot'),
+    bot_id: z.string().trim().min(1).max(256),
+    route: z.string().trim().min(1).max(256),
+    display_name: z.string().trim().min(1).max(256).optional(),
+    home: absolutePath.optional(),
+    local: z.boolean().optional(),
+    webhookUrl: credentialFreeHttpUrl.optional(),
+    webhookTokenFile: absolutePath.optional(),
+  }).strict(),
+  z.object({
+    target_id: z.string().trim().min(1).max(256),
+    kind: z.literal('endpoint'),
+    endpoint_id: z.string().trim().min(1).max(256),
+    url: credentialFreeHttpUrl,
+    tokenFile: absolutePath.optional(),
+    display_name: z.string().trim().min(1).max(256).optional(),
+  }).strict(),
+])
+
+const observerSource = z.object({
+  name: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,47}$/),
+  // A scheduled request may never carry a URL token or follow a caller-supplied destination.
+  url: credentialFreeHttpUrl.refine(value => !/[?#]/.test(value)).transform(value => new URL(value).href),
+  fields: z.array(z.string()).min(1),
+  environments: z.array(eventerEnvironmentSchema).min(1),
+  minIntervalMs: z.number().int().min(1000).max(86_400_000),
+}).strict()
+
+const eventerSchema = z.object({
+  publish: z.object({
+    enabled: z.boolean().default(false),
+    environments: z.array(eventerEnvironmentSchema).default([]),
+    sources: z.array(observerSource).default([]).refine(sources =>
+      new Set(sources.map(s => s.name)).size === sources.length &&
+      new Set(sources.map(s => s.url)).size === sources.length, 'Use one name per address to share reads and enforce cadence'),
+  }).strict().optional(),
+  dbPath: absolutePath.optional(),
+  journalPath: absolutePath.optional(),
+  relayName: z.string().trim().min(1).max(256).optional(),
+  requireWaitRegistration: z.boolean().default(false),
+  retention: z.object({
+    maxEvents: z.number().int().min(1).max(100_000).default(1000),
+    maxDeltas: z.number().int().min(1).max(500_000).default(5000),
+    maxAgeMs: z.number().int().min(1000).nullable().default(7 * 24 * 3600_000),
+    processedRetentionMs: z.number().int().min(1000).nullable().default(35 * 24 * 3600_000),
+    closedWatchRetentionMs: z.number().int().min(1000).nullable().default(35 * 24 * 3600_000),
+  }).default({}),
+  broker: z.object({
+    server: natsServerUrl,
+    factsStream: z.string().regex(natsName).default('TINSTAR_FACTS'),
+    factsDurable: z.string().regex(natsName).default('eventer-facts'),
+    statesStream: z.string().regex(natsName).default('TINSTAR_STATES'),
+    statesDurable: z.string().regex(natsName).default('eventer-states'),
+    workflowsStream: z.string().regex(natsName).default('TINSTAR_WORKFLOW_STATES'),
+    workflowsDurable: z.string().regex(natsName).default('eventer-workflows'),
+    inboxStream: z.string().regex(natsName).default('TINSTAR_INBOX'),
+    catchupGraceMs: z.number().int().min(1000).max(3600_000).default(60_000),
+  }).optional(),
+  targets: z.array(eventerTargetSchema).default([]),
+  delivery: z.object({
+    maxAttempts: z.number().int().min(1).max(20).default(5),
+    initialBackoffMs: z.number().int().min(100).max(60_000).default(1000),
+    maxBackoffMs: z.number().int().min(1000).max(3600_000).default(60_000),
+    timeoutMs: z.number().int().min(500).max(60_000).default(15_000),
+  }).default({}),
+}).strict()
+export type EventerConfig = z.infer<typeof eventerSchema>
+
+export interface ReconciliationConfig { fleet: FleetSource[]; notion?: z.infer<typeof notionSchema>; jira?: JiraConfig; jiraWork?: JiraWorkConfig; workWaits?: WorkWaitConfig; tswTend?: TswTendConfig; tswTendPolicy?: TswTendPolicyConfig; eventer?: EventerConfig; warnings: string[] }
 
 export function loadReconciliationConfig(root = getConfigRoot()): ReconciliationConfig {
   try {
@@ -113,10 +204,17 @@ export function loadReconciliationConfig(root = getConfigRoot()): Reconciliation
     const parsedWork = jiraWorkSchema.optional().safeParse(workMode ? credentials : undefined)
     const parsedWaits = workWaitSchema.optional().safeParse(raw.reconciliation?.workWaits)
     const parsedTend = tswTendSchema.optional().safeParse(raw.reconciliation?.tswTend)
+    let parsedEventer = eventerSchema.optional().safeParse(raw.reconciliation?.eventer)
+    // A bad observer policy must fail closed without disabling existing watches.
+    if (!parsedEventer.success && parsedEventer.error.issues.some(i => i.path[0] === 'publish')) {
+      warnings.push('Publishing disabled because the Eventer publish settings are invalid')
+      parsedEventer = eventerSchema.safeParse({ ...raw.reconciliation.eventer, publish: undefined })
+    }
     if (!parsedJira.success) warnings.push('Invalid Jira pilot settings; configure the authorized TSSPIKE site/project and credentials')
     if (!parsedWork.success) warnings.push('Invalid Jira work settings; check cloud/project, native field and issue type IDs, and the service token')
     if (!parsedWaits.success) warnings.push('Invalid work wait settings; check the broker and exact mate routes')
     if (!parsedTend.success) warnings.push('Invalid Jira tend settings; check projectKeys, field IDs, transition settings, and broker URL')
+    if (!parsedEventer.success) warnings.push('Invalid Eventer settings; check paths, target configurations, and broker settings')
     let workWaits: WorkWaitConfig | undefined
     if (parsedWaits.success && parsedWaits.data) {
       try {
@@ -132,13 +230,15 @@ export function loadReconciliationConfig(root = getConfigRoot()): Reconciliation
       }
     }
     let tswTend: TswTendConfig | undefined
+    const tswTendPolicy: TswTendPolicyConfig | undefined = parsedTend.success ? parsedTend.data : undefined
     if (parsedTend.success && parsedTend.data?.enabled) {
       const server = parsedTend.data.server ?? workWaits?.server
       if (!server) warnings.push('Invalid Jira tend settings; configure server or workWaits.server')
       else tswTend = { ...parsedTend.data, server }
     }
     return { fleet, notion: parsedNotion.success ? parsedNotion.data : undefined, jira: parsedJira.success ? parsedJira.data : undefined,
-      jiraWork: parsedWork.success ? parsedWork.data : undefined, workWaits, tswTend, warnings }
+      jiraWork: parsedWork.success ? parsedWork.data : undefined, workWaits, tswTend, tswTendPolicy,
+      eventer: parsedEventer.success ? parsedEventer.data : undefined, warnings }
   } catch (error) {
     return { fleet: [], warnings: [(error as NodeJS.ErrnoException).code === 'ENOENT'
       ? 'Tin Star config.json is absent; sources are not configured' : 'Tin Star config.json could not be read'] }

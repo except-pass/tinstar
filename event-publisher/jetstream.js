@@ -3,7 +3,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { jetstream, JetStreamApiCodes, JetStreamApiError } from '@nats-io/jetstream'
 import { connect, nkeyAuthenticator } from '@nats-io/transport-node'
 import { jiraOwnerInbox, restrictedComment } from './jira.js'
-import { workflowBranchTopic, workflowCompletionTopic, workflowStateStream, workflowToken } from './ownerRouting.js'
+import { isJournalBusyError, retryJournalBusy } from './journal.js'
+import { workflowBranchTopic, workflowCompletionTopic, workflowScanTopic, workflowStateStream, workflowToken } from './ownerRouting.js'
 
 export const natsName = /^[a-zA-Z0-9_-]+$/
 const eventTypePattern = /^[a-z0-9_]+(?:\.[a-z0-9_]+)+$/
@@ -92,10 +93,21 @@ function relayFrame(journal, config, event) {
   if (config.kind === 'jira-owner') return event.jiraOwnerRoute === config.mate && jiraOwnerInbox(event)
   if (config.kind === 'state' || config.kind === 'workflow-state') {
     const state = event.stateObservation
+    // Preserve failures even if a recovery is queued before the relay catches up.
+    if (state?.topic === workflowScanTopic && event.event_type === 'workflow-scan.state.observed') {
+      if (config.kind !== 'workflow-state') return
+      const { schema, kind, event_id, topic, source_id, observed_at, fresh_until, state: result } = state
+      return { schema, kind, event_id, topic, source_id, observed_at, fresh_until, state: result }
+    }
     if (!state || journal.latestLiveStateSequence(state.topic) !== event.sequence) return
     if (config.kind === 'workflow-state') {
       const { schema, kind, event_id, topic, observed_at, fresh_until } = state
       const frame = { schema, kind, event_id, topic, observed_at, fresh_until }
+      // Project only the two display labels, never the private provider reference.
+      const ref = state.evidence?.source_reference
+      if (typeof ref?.workflow === 'string' && typeof ref.repository === 'string') {
+        frame.evidence = { source_reference: { workflow: ref.workflow, repository: ref.repository.split('/').at(-1) } }
+      }
       if (workflowBranchTopic.test(topic)) {
         return { ...frame, source_id: 'github:workflow-deployment',
           state: state.state && { revision: workflowToken(state.state.revision.toLowerCase()) } }
@@ -114,26 +126,60 @@ function relayFrame(journal, config, event) {
 }
 
 export async function publishPage(journal, config, js, sequence, signal) {
-  for (const event of journal.events({ after: sequence, limit: pageSize })) {
+  const tracker = journal?.busyTracker
+  const skipped = []
+  const flushSkipped = async () => {
+    if (!skipped.length || signal.aborted) return
+    const last = skipped.at(-1).sequence
+    await retryJournalBusy(
+      () => journal.updateRelay(config.name, last, 'ok', null, null, skipped),
+      { signal, tracker },
+    )
+    sequence = last
+    skipped.length = 0
+  }
+  const rows = await retryJournalBusy(
+    () => journal.events({ after: sequence, limit: pageSize }),
+    { signal, tracker },
+  )
+  for (const event of rows) {
     if (signal.aborted) break
     let ackAt = null
+    let outcome = 'not_selected'
+    let frame = null
     if (event.source.mode !== 'fixture') {
-      const frame = relayFrame(journal, config, event)
-      try {
-        if (frame) await js.publish(frame.topic, Buffer.from(JSON.stringify(frame)), {
-          msgID: event.event_id,
-          expect: { streamName: config.stream },
-        })
-      } catch (error) {
-        // SDK errors can include connection details. Persist the failure class
-        // and exact journal position without copying credentials or payloads.
-        throw new RelayTransportError(`publish at journal #${event.sequence} failed (${error.name})`)
+      frame = await retryJournalBusy(() => relayFrame(journal, config, event), { signal, tracker })
+      if (frame) {
+        await flushSkipped()
+        if (signal.aborted) break
+        try {
+          await js.publish(frame.topic, Buffer.from(JSON.stringify(frame)), {
+            msgID: event.event_id,
+            expect: { streamName: config.stream },
+          })
+        } catch (error) {
+          // SDK errors can include connection details. Persist the failure class
+          // and exact journal position without copying credentials or payloads.
+          throw new RelayTransportError(`publish at journal #${event.sequence} failed (${error.name})`)
+        }
+        ackAt = new Date().toISOString()
+        outcome = 'forwarded'
+      } else if (restrictedComment(event)) {
+        outcome = 'restricted'
       }
-      if (frame) ackAt = new Date().toISOString()
     }
-    sequence = event.sequence
-    journal.updateRelay(config.name, sequence, 'ok', null, ackAt)
+    const entry = { sequence: event.sequence, sourceId: event.source?.source_id ?? 'unknown', outcome }
+    if (frame) {
+      await retryJournalBusy(
+        () => journal.updateRelay(config.name, event.sequence, 'ok', null, ackAt, entry),
+        { signal: signal.aborted ? undefined : signal, tracker, maxWaitMs: signal.aborted ? 1000 : Infinity },
+      )
+      sequence = event.sequence
+    } else {
+      skipped.push(entry)
+    }
   }
+  await flushSkipped()
   return sequence
 }
 
@@ -149,7 +195,13 @@ export async function checkOwnerSubject(config, js) {
 }
 
 export async function runRelay(journal, config, seed, signal) {
-  let sequence = journal.registerRelay(config)
+  const tracker = journal?.busyTracker
+  let sequence = await retryJournalBusy(() => journal.registerRelay(config), { signal, tracker })
+    .catch(error => {
+      if (signal.aborted && (error.name === 'AbortError' || isJournalBusyError(error))) return null
+      throw error
+    })
+  if (sequence === null) return
   let nc
   let js
   let delay = 1000
@@ -163,21 +215,31 @@ export async function runRelay(journal, config, seed, signal) {
           } catch (error) {
             throw new RelayTransportError(`broker connection failed (${error.name})`)
           }
+          if (signal.aborted) break
           if (config.kind === 'jira-owner') await checkOwnerSubject(config, js)
-          journal.updateRelay(config.name, sequence, 'connected')
+          await retryJournalBusy(() => journal.updateRelay(config.name, sequence, 'connected'), { signal, tracker })
         }
         const next = await publishPage(journal, config, js, sequence, signal)
         delay = 1000
         if (next === sequence) await sleep(delay, undefined, { signal })
         sequence = next
       } catch (error) {
-        if (signal.aborted && error.name === 'AbortError') break
+        if (signal.aborted && (error.name === 'AbortError' || isJournalBusyError(error))) break
         if (!(error instanceof RelayTransportError)) throw error
-        journal.updateRelay(config.name, sequence, 'retrying', error.message)
+        await retryJournalBusy(
+          () => journal.updateRelay(config.name, sequence, 'retrying', error.message),
+          { signal, tracker },
+        ).catch(err => {
+          if (!(signal.aborted && (err.name === 'AbortError' || isJournalBusyError(err)))) throw err
+        })
         console.error(`JetStream relay ${config.name}: ${error.message}; retry in ${delay / 1000}s`)
         await nc?.close()
         nc = undefined
-        sequence = journal.registerRelay(config)
+        if (signal.aborted) break
+        sequence = await retryJournalBusy(() => journal.registerRelay(config), { signal, tracker }).catch(err => {
+          if (signal.aborted && (err.name === 'AbortError' || isJournalBusyError(err))) return sequence
+          throw err
+        })
         await sleep(delay, undefined, { signal }).catch(error => {
           if (error.name !== 'AbortError') throw error
         })
@@ -187,5 +249,9 @@ export async function runRelay(journal, config, seed, signal) {
   } finally {
     await nc?.close()
   }
-  journal.updateRelay(config.name, sequence, 'stopped')
+  try {
+    await retryJournalBusy(() => journal.updateRelay(config.name, sequence, 'stopped'), { tracker, maxWaitMs: 1000 })
+  } catch (error) {
+    if (!isJournalBusyError(error)) throw error
+  }
 }

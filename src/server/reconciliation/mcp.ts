@@ -30,6 +30,11 @@ import { buildStartWorkSchema, cardIdSchema, waitSchema, searchWorkSchema, getWo
 import type { WorkerLinkReport } from './workerLinkReport'
 import { registerDomainReadTools, type DomainReadTools } from './domainReads'
 import { authorizePrReadGrant } from './prReadGrant'
+import { resolveEventerCaller, type EventerCallerIdentity } from './callerGrants'
+import { createJiraCardWaitAdapter, type TendHoldPolicy } from './cardWaitBridge'
+import { loadReconciliationConfig } from './config'
+import type { EventerService } from '../eventer/service'
+import { eventsToolSchema, publishToolSchema, subscriptionsToolSchema } from '../eventer/schemas'
 import { createToolCatalog } from './toolCatalog'
 import { SessionProbe } from './sessionProbe'
 import type { CockpitFleet } from '../fleet/cockpit'
@@ -109,9 +114,9 @@ type CardInput<T> = T extends unknown ? Omit<T, 'lease_token'> : never
 const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] })
 const callerLabel = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,99}$/)
 const mateWorkRead = getWorkSchema.pick({ details: true }).extend({ card_id: jiraWorkIdSchema }).strict()
-const mateWorkEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true })
+const mateWorkEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true, manual_exception: true })
   .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
-const mateWorkDateOnlyEdit = jiraEditDateOnlySchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true })
+const mateWorkDateOnlyEdit = jiraEditDateOnlySchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true, manual_exception: true })
   .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
 const renderedSchema = renderedObservationSchema
 const ackSchema = z.object({ command_id: z.string().max(128), scene_id: z.string().uuid(), outcome: z.enum(['applied', 'unknown-id', 'stale-revision', 'expired', 'queue-source-unavailable']), revision: z.number().int().nonnegative().optional(), applied_at: z.number().optional(), delivery: deliverySchema.optional(), state: stateSchema.optional() }).strict()
@@ -139,11 +144,13 @@ export class ReconciliationMcp {
   private readonly operatorLabels: readonly string[]
   private readonly manualState: { journalPath: string; config: ManualStateConfig } | undefined
   constructor(private readers: PresentationReaders, private root = getConfigRoot(), private domainReads?: DomainReadTools,
-    private deliverWatchdogFinding?: CockpitFleet['deliverWatchdogFinding'], private now: () => Date = () => new Date()) {
+    private deliverWatchdogFinding?: CockpitFleet['deliverWatchdogFinding'], private now: () => Date = () => new Date(),
+    private eventer?: EventerService) {
     this.leases = readers.leases ?? new CardLeases(root)
     this.sessionProbe = new SessionProbe(root)
     let mateLabels: string[] = []
     let operatorLabels: string[] = []
+    let callerGrantIds: Array<{ callerId: string; mate?: string; home?: string }> = []
     let manualState: { journalPath: string; config: ManualStateConfig } | undefined
     try {
       const config = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'))
@@ -157,6 +164,13 @@ export class ReconciliationMcp {
       if (Array.isArray(operators)) operatorLabels = operators.filter((label): label is string => callerLabel.safeParse(label).success)
       if (!Array.isArray(operators) || operatorLabels.length !== operators.length) {
         console.warn('Tin Star ignored invalid entries in mcp.operatorLabels')
+      }
+      const grants: unknown = config.mcp?.callerGrants ?? []
+      if (Array.isArray(grants)) {
+        callerGrantIds = grants
+          .filter((g): g is { callerId: string; mate?: string; home?: string } =>
+            Boolean(g && typeof g === 'object' && typeof (g as { callerId?: unknown }).callerId === 'string'))
+          .map(g => ({ callerId: g.callerId, mate: g.mate, home: g.home }))
       }
       if (config.reconciliation?.manualState !== undefined) {
         const rawManual = config.reconciliation.manualState
@@ -183,8 +197,52 @@ export class ReconciliationMcp {
     this.mateLabels = mateLabels
     this.operatorLabels = operatorLabels
     this.manualState = manualState
+    if (this.eventer && this.readers.jiraWork) {
+      const jira = this.readers.jiraWork
+      jira.requireWaitRegistration = this.eventer.requireWaitRegistration
+      jira.setWaitChangeListener(({ cardId, reason }) => {
+        this.eventer?.retireCardWait(cardId, reason)
+      })
+      if (!this.eventer.getCardWaitAdapter()) {
+        const recConfig = loadReconciliationConfig(root)
+        const getTendPolicy = (): TendHoldPolicy | undefined => recConfig.tswTend ?? recConfig.tswTendPolicy
+        this.eventer.setCardWaitAdapter(createJiraCardWaitAdapter({
+          jiraWork: jira,
+          getTendPolicy,
+          ownerRouting: recConfig.workWaits?.ownerRouting,
+          fleet: recConfig.fleet,
+          mateLabels,
+          callerGrantIds,
+        }))
+      }
+    }
     // MCP config trouble degrades this interface only; source viewing still works.
     try { this.token = installToken(root) } catch { this.token = null }
+  }
+  private async recordEditManualException<T extends Record<string, unknown>>(res: T, input: Pick<JiraEdit, 'operation_id' | 'card_id' | 'blocker' | 'next_check_in' | 'manual_exception'>, actor: string) {
+    if (!this.eventer || res.outcome !== 'saved' || !input.manual_exception || !input.blocker || !input.next_check_in) return res
+    const card = await this.readers.jiraWork!.readBackCardWait(input.card_id, input.blocker, input.next_check_in)
+    if (card.status !== 'confirmed') {
+      return { outcome: 'partially-saved', code: 'unconfirmed', operation_id: input.operation_id, card_id: input.card_id,
+        message: card.reason, repair: 'Check Jira and retry the same operation_id to confirm the manual exception.' }
+    }
+    const nowMs = this.now().getTime()
+    const record = this.eventer.store.recordManualWaitException({
+      operation_id: input.operation_id,
+      card_id: input.card_id,
+      card_key: card.card_key,
+      wait_generation: card.wait_generation,
+      blocker: input.blocker,
+      condition: input.manual_exception.condition,
+      reason: input.manual_exception.reason,
+      owner: input.manual_exception.owner,
+      next_check_in: input.next_check_in,
+      recorded_by: actor,
+      recorded_at: new Date(nowMs).toISOString(),
+      active: true,
+    }, nowMs)
+    if ('outcome' in record) return record
+    return { ...res, manual_exception: record }
   }
   private registerManualStateTools(server: McpServer, catalog: ReturnType<typeof createToolCatalog>, actor: string, authorized: boolean) {
     const manualState = this.manualState
@@ -288,7 +346,35 @@ export class ReconciliationMcp {
       return result(jiraWorkReadback(await jira.attach({ ...input, note }, actor)))
     })
   }
-  private createMateServer(actor: string, jira?: JiraWork) {
+  private registerEventerTools(catalog: ReturnType<typeof createToolCatalog>, actor: string, request?: IncomingMessage, publisher?: EventerCallerIdentity) {
+    const eventer = this.eventer
+    if (!eventer) return
+    catalog.registerTool('events', {
+      description: 'Read-only discovery and inspection for Tin Star Eventer: discover event families, fields, condition types, lifetimes, and approved targets; check source health and journal accounting (sources); page retained evaluation history (history); inspect one event or state by ID (inspect); or compare currently waiting board cards with registrations and manual exceptions without extra card reads or mutations (wait_report). Reading never triggers deliveries.',
+      inputSchema: eventsToolSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, async input => result(eventer.eventsTool(input)))
+    catalog.registerTool('subscriptions', {
+      description: 'Create, list, inspect, pause, resume, cancel, and redeliver Eventer watches. Repeat the same operation_id for idempotency. wake_me requires a proven caller identity (Option A caller key) and targets only that proven identity. Standalone subscriptions refuse card_binding and resolve_wait. For card waits, use transition_work with verb Block and a listener.',
+      inputSchema: subscriptionsToolSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, async input => {
+      const caller = await resolveEventerCaller(request, actor, {
+        root: this.root,
+        mateLabels: this.mateLabels,
+        operatorLabels: this.operatorLabels,
+      })
+      return result(await eventer.subscriptionsTool(input, caller))
+    })
+    if (publisher?.kind === 'mate' && publisher.verification === 'proven') {
+      catalog.registerTool('publish', {
+        description: 'List your namespace and observers. Register a team or partner name and version, emit a typed fact or state, or create, pause, resume or cancel scheduled observations. Reuse operation_id on retries. Check events sources for existing feeds and permitted inputs first.',
+        inputSchema: publishToolSchema,
+        annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
+      }, async input => result(eventer.publishTool(input, publisher)))
+    }
+  }
+  private createMateServer(actor: string, jira?: JiraWork, request?: IncomingMessage, publisher?: EventerCallerIdentity) {
     const server = new McpServer({ name: 'tinstar-mate', version: '6.0.0' })
     const catalog = createToolCatalog(server)
     if (jira) {
@@ -307,15 +393,19 @@ export class ReconciliationMcp {
         // Jira readers recognize control lines such as "Will: merge". Keep every
         // line of a mate's free-form note visibly quoted as reported content.
         const note = input.note?.split('\n').map(line => `> ${line}`).join('\n')
-        return result(jiraWorkReadback(await jira.editAsMate({ ...input, note }, actor)))
+        const conflict = this.eventer?.store.manualWaitConflict(input, actor)
+        if (conflict) return result(conflict)
+        const saved = await jira.editAsMate({ ...input, note }, actor)
+        return result(jiraWorkReadback(await this.recordEditManualException(saved, input, actor)))
       })
       this.registerAttachWork(catalog, actor, jira, true)
     }
     this.registerManualStateTools(server, catalog, actor, this.operatorLabels.includes(actor))
+    this.registerEventerTools(catalog, actor, request, publisher)
     catalog.publish()
     return server
   }
-  createServer(actor = mcpDefaultActor, request?: IncomingMessage) {
+  createServer(actor = mcpDefaultActor, request?: IncomingMessage, publisher?: EventerCallerIdentity) {
     const server = new McpServer({ name: 'tinstar-overview', version: '6.0.0' })
     const catalog = createToolCatalog(server)
     const jira = this.readers.jiraWork
@@ -448,7 +538,7 @@ export class ReconciliationMcp {
     })
     catalog.registerTool('get_work_views', { description: 'Read canonical review-status cards in reviews (independent of owner/asks), with truthful coverage, plus the same Needs Will requests, associated PR/check evidence, honest request age and per-source execution warnings as Decisions. ownerReady groups current source requests by repository. For scoped live PR heads or an explicit return recheck, call list_prs with view owner-ready using the existing PR-read grant. Operational reconciliation and uncached review history refresh in the background; warnings identify unconfirmed evidence. Passing checks alone never create a merge ask; unknown/stale sources never prove a stranded worker. No scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: {}, annotations: { ...readAnnotations, readOnlyHint: false, idempotentHint: true, openWorldHint: true } }, async () => result(await (this.readers.workViews?.() ?? this.readers.queue()).catch(() => ({ outcome: 'queue-source-unavailable', message: 'Workflow views unavailable; retained client data is last-known' }))))
     catalog.registerTool('get_workflow_rules', { description: 'Read code-enforced workflow rules, required fields, tracked native/external workers, coupled decisions, checkpoint limits and safe retry rules. No separate rules-page permission required.', inputSchema: {}, annotations: readAnnotations }, async () => result(workflowRules))
-    catalog.registerTool('submit_handoff', { description: 'Record a complete approved implementation contract in one call. Supply a stable submission_id, explicit card_id or stable external_ref to create a Jira TSW ticket, declared owner/area, complete caller-written specification, and verification_plan (tinstar.verification-plan.v1) using the prepro verification template: shared_setup, criteria[] with stable criterion_id (e.g. AC-01), outcome {given, when, expect, fails_if}, method (mixing automated_check, independent_test, visual_comparison, human_experience, explicit_authorization as needed), setup {environment, role, data, build?, equipment, steps}, proof_required, proof_location, reviewer, owner_reserved (or null), release_checks ([] if none), and release_boundary. Plan approval rides with scope approval and never pre-authorizes the final review; revisions preserve criterion_id and invalidate evidence for changed criteria. No fuzzy title matching. Exact multipart source readback/hash, durable same-ID reconciliation and explicit revisions; preserves existing status/worker/waits unless assignment intent is declared. New cards queue only after full verification. Returns separate record, assignment, Firstmate inbox delivery and tracked execution outcomes; inbox delivery never means worker acceptance. Retrieve all exact contract chunks through get_work implementation_contract; refresh connector catalog once after deployment. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: handoffSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async input => result(await cardCall(input, async clean => await this.readers.submitHandoff?.(clean, actor)) ?? { outcome: 'not-saved', code: 'unavailable' }))
+    catalog.registerTool('submit_handoff', { description: 'Record a complete approved implementation contract in one call. Supply a stable submission_id, explicit card_id or stable external_ref to create a Jira TSW ticket, declared owner/area, complete caller-written specification, and verification_plan (tinstar.verification-plan.v1) using the prepro verification template: shared_setup, criteria[] with stable criterion_id (e.g. AC-01), outcome {given, when, expect, fails_if}, method (mixing automated_check, independent_test, visual_comparison, human_experience, explicit_authorization as needed), setup {environment, role, data, build?, equipment, steps}, proof_required, proof_location, reviewer, owner_reserved (or null), release_checks ([] if none), and release_boundary. Include design_context (tinstar.design-context.v1) with hierarchy, background, broader objective, problem, intent, rationale and versioned references in the same scope approval as the plan. On revision include amendment author, date, reason, approval source, summary and affected criterion IDs. Scope approval never pre-authorizes the final review; revisions preserve criterion_id and invalidate evidence for changed criteria. No fuzzy title matching. Exact multipart source readback/hash, durable same-ID reconciliation and explicit revisions; preserves existing status/worker/waits unless assignment intent is declared. New cards queue only after full verification. Returns separate record, assignment, Firstmate inbox delivery and tracked execution outcomes; inbox delivery never means worker acceptance. Retrieve all exact contract chunks through get_work implementation_contract; refresh connector catalog once after deployment. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: handoffSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async input => result(await cardCall(input, async clean => await this.readers.submitHandoff?.(clean, actor)) ?? { outcome: 'not-saved', code: 'unavailable' }))
     catalog.registerTool('start_work', { description: 'Record a real execution: merge exact tracked worker provenance and set In Progress together, attributed to the authenticated caller. Requires Owner (and Area outside native Jira work); rejects stale/historical/owner-only evidence. Returns confirmed readback or precise not-saved/partially-saved result. Retry identical operation_id/input; no checkpoint/ask changes. External running evidence is explicitly consumer-reported. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: startSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async input => result(await cardCall(input, async clean => await this.readers.startWork?.(clean, actor, true)) ?? { outcome: 'not-saved', code: 'unavailable' }))
     catalog.registerTool('create_work', {
       description: 'Create a ticket in Jira TSW. Jira is the only creation target. Supply a name and operation_id. Task is the default. Epic, description and Owner are optional. Jira confirms Backlog on creation.',
@@ -459,8 +549,13 @@ export class ReconciliationMcp {
       audit: (cardId: string, type: string, detail: unknown) => this.leases.writeStorage(db => this.leases.auditInStorage(db, cardId, type, detail)),
       onChanged: (card: { id: string }) => this.readers.onWorkChange?.(card.id),
     }
-    catalog.registerTool('update_work', { description: (jira ? `For native Jira use kind:jira_edit with an exact ticket ID and operation_id. Edit description, Owner or Assignee (assignable Jira display name), add D1-style questions, answer them by ID, set or clear one typed external blocker, set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while in Waiting For, or append a note. Use transition_work for status and link_work for Jira links. ` : '') + 'Shared workflow operation: submit_for_review requires deployed SHA/receipt, canonical PR/card links, live proof and scope; accept_review/request_review_changes explicitly record owner feedback. accept_review requires the owner-chatgpt caller name and the owner connection’s credential proof and returns not-saved (code: owner-only) for other callers. Without valid proof, Tin Star treats owner-chatgpt calls as unlabelled. Other caller labels remain self-declared. The browser review button uses the separate /api/reconciliation/workflow route. Review retries reconcile durable receipts and preserve feedback. Other operations: close_worker explicitly removes one exact First Mate home/task/spawn declaration with done/failed/absent/cancelled disposition and evidence, preserving siblings and card status; release_wait adds awaited PR URLs to a Waiting for Prod Release card without converting it to generic Waiting For. edit ordinary properties/brief/acceptance or note; assign/handoff; evidence-backed checkpoint (provisional or owner-confirmed); wait requires type (Actor/Event/Work), id, dependency, unblocks_when, follow_up_by and future next_check_in and rejects worker pickup, queue position and a check-in date alone. Supply replace_wait with the exact current entry to replace; withdraw_decision retires an exact open card-native request_id with a reason. supersede_decision also records replacement {request_id,question,requested_from,options?} with a fresh ID in the same audit note; request/answer a specific decision with declared next owner/status (source_request binds an exact First Mate home/task/id/kind; its answer is delivered through the existing receipt bridge and remains pending until acknowledgment plus source closure); complete/park with supported disposition. In Progress requires worker evidence, other asks/history survive. Returns exact saved fields and partial results. Retry identical operation_id/input; no scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: updateSchema, ...(updateDiscoverySchema ? { discoverySchema: updateDiscoverySchema } : {}), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async (input: UpdateWorkInput | JiraEdit) => {
-      if (input.kind === 'jira_edit') return result(jiraWorkReadback(await jira?.edit(input, actor) ?? { outcome: 'not-saved', code: 'unavailable' }))
+    catalog.registerTool('update_work', { description: (jira ? `For native Jira use kind:jira_edit with an exact ticket ID and operation_id. Edit description, Owner or Assignee (assignable Jira display name), add D1-style questions, answer them by ID, repair one entry missing its [Open] marker with repair_open_marker (use alone, without a note, to save the exact prior field text in a comment before repair), set or clear one typed external blocker, set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while in Waiting For, or append a note. Use transition_work for status and link_work for Jira links. ` : '') + 'Shared workflow operation: submit_for_review requires deployed SHA/receipt, canonical PR/card links, live proof and scope; accept_review/request_review_changes explicitly record owner feedback. accept_review requires the owner-chatgpt caller name and the owner connection’s credential proof and returns not-saved (code: owner-only) for other callers. Without valid proof, Tin Star treats owner-chatgpt calls as unlabelled. Other caller labels remain self-declared. The browser review button uses the separate /api/reconciliation/workflow route. Review retries reconcile durable receipts and preserve feedback. Other operations: close_worker explicitly removes one exact First Mate home/task/spawn declaration with done/failed/absent/cancelled disposition and evidence, preserving siblings and card status; release_wait adds awaited PR URLs to a Waiting for Prod Release card without converting it to generic Waiting For. edit ordinary properties/brief/acceptance or note; assign/handoff; evidence-backed checkpoint (provisional or owner-confirmed); wait requires type (Actor/Event/Work), id, dependency, unblocks_when, follow_up_by and future next_check_in and rejects worker pickup, queue position and a check-in date alone. Supply replace_wait with the exact current entry to replace; withdraw_decision retires an exact open card-native request_id with a reason. supersede_decision also records replacement {request_id,question,requested_from,options?} with a fresh ID in the same audit note; request/answer a specific decision with declared next owner/status (source_request binds an exact First Mate home/task/id/kind; its answer is delivered through the existing receipt bridge and remains pending until acknowledgment plus source closure); complete/park with supported disposition. In Progress requires worker evidence, other asks/history survive. Returns exact saved fields and partial results. Retry identical operation_id/input; no scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: updateSchema, ...(updateDiscoverySchema ? { discoverySchema: updateDiscoverySchema } : {}), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async (input: UpdateWorkInput | JiraEdit) => {
+      if (input.kind === 'jira_edit') {
+        const conflict = this.eventer?.store.manualWaitConflict(input, actor)
+        if (conflict) return result(conflict)
+        const saved = jira ? await jira.edit(input, actor) : { outcome: 'not-saved' as const, code: 'unavailable' as const }
+        return result(jiraWorkReadback(await this.recordEditManualException(saved, input, actor)))
+      }
       if (input.kind === 'accept_review' && !isOwnerReviewActor(actor)) {
         return result({ ...ownerOnlyAcceptRefusal(input.operation_id, input.card_id), saved_fields: [] })
       }
@@ -471,11 +566,30 @@ export class ReconciliationMcp {
       this.registerCheckWriteAccess(catalog, actor, jira)
       const writeAnnotations = { readOnlyHint: false, idempotentHint: true, openWorldHint: true }
       catalog.registerTool('transition_work', {
-        description: `Apply a named native Jira transition to one ticket. Use the requested destination for recovery and interrupt exits. Block requires blocker {type: Actor or Event, target, unblocks_when} and next_check_in (${allowDateTime ? 'YYYY-MM-DD Jira due date or ISO 8601 date-time with offset' : 'YYYY-MM-DD Jira due date'}). Supply outcome evidence, reasons or live-work disposition where applicable. Entry into Verify in Prod requires matching required and observed live revisions. Accept Review and Accept Final require the owner-chatgpt caller name and the owner connection’s credential proof and return not-saved (code: owner-only) for other callers. Without valid proof, Tin Star treats owner-chatgpt calls as unlabelled. Other caller labels remain self-declared. The browser review button uses the separate /api/reconciliation/workflow route. Retry the same operation ID and inputs.`,
+        description: `Apply a named native Jira transition to one ticket. Use the requested destination for recovery and interrupt exits. Block requires blocker {type: Actor or Event, target, unblocks_when} and next_check_in (${allowDateTime ? 'YYYY-MM-DD Jira due date or ISO 8601 date-time with offset' : 'YYYY-MM-DD Jira due date'}). For Event waits, supply either listener {condition, lifetime?, action? ('wake_me' default or 'resolve_wait'), label?, family?, message?} to register an Eventer listener in the same call, or manual_exception {condition, reason, owner} when the condition cannot be observed (never supply event-server subjects, credentials, or hand-written markers). Supply outcome evidence, reasons or live-work disposition where applicable. Entry into Verify in Prod requires matching required and observed live revisions. Accept Review and Accept Final require the owner-chatgpt caller name and the owner connection’s credential proof and return not-saved (code: owner-only) for other callers. Without valid proof, Tin Star treats owner-chatgpt calls as unlabelled. Other caller labels remain self-declared. The browser review button uses the separate /api/reconciliation/workflow route. Retry the same operation ID and inputs.`,
         inputSchema: jiraTransitionSchema,
         ...(allowDateTime ? {} : { discoverySchema: jiraTransitionDateOnlySchema }),
         annotations: { ...writeAnnotations, destructiveHint: false },
-      }, async input => result(jiraWorkReadback(await jira.transition(input, actor))))
+      }, async input => {
+        if (input.verb === 'Block' && (input.listener || input.manual_exception || (input.blocker.type === 'Event' && this.eventer?.requireWaitRegistration))) {
+          if (!this.eventer) {
+            return result({
+              outcome: 'not-saved',
+              code: 'invalid-work',
+              operation_id: input.operation_id,
+              card_id: input.card_id,
+              message: 'Eventer is not configured; listener registration and manual_exception require an eventer block.',
+            })
+          }
+          const caller = await resolveEventerCaller(request, actor, {
+            root: this.root,
+            mateLabels: this.mateLabels,
+            operatorLabels: this.operatorLabels,
+          })
+          return result(jiraWorkReadback(await this.eventer.blockCardWait({ ...input, actor }, caller)))
+        }
+        return result(jiraWorkReadback(await jira.transition(input, actor)))
+      })
       catalog.registerTool('link_work', {
         description: 'Add a native Jira issue link from the ticket to a visible target key, including across projects. Inward Blocks means this ticket is blocked by the target. Remove a link by the exact ID returned by get_work. Retry the same operation ID and inputs.',
         inputSchema: jiraLinkSchema, annotations: { ...writeAnnotations, destructiveHint: true },
@@ -536,6 +650,7 @@ export class ReconciliationMcp {
     registerDomainReadTools(catalog, this.domainReads, request)
     const operatorCaller = Boolean(request && request.headers['x-tinstar-caller'] === actor && this.operatorLabels.includes(actor))
     this.registerManualStateTools(server, catalog, actor, operatorCaller)
+    this.registerEventerTools(catalog, actor, request, publisher)
     catalog.publish()
     return server
   }
@@ -697,8 +812,12 @@ export class ReconciliationMcp {
         : mcpDefaultActor
       const mate = forwarded.success && this.mateLabels.includes(actor)
       const jira = this.readers.jiraWork
-      if (mate && !jira && !this.manualState) return fail(res, 'CONFIG_UNAVAILABLE', 'Tin Star mate work tools require a configured work project', { headers })
-      const server = mate ? this.createMateServer(actor, jira) : this.createServer(actor, req)
+      if (mate && !jira && !this.manualState && !this.eventer) return fail(res, 'CONFIG_UNAVAILABLE', 'Tin Star mate work tools require a configured work project', { headers })
+      // Resolve on every request so key rotation revokes discovery and use together in either catalog.
+      const publisher = this.eventer?.config.publish?.enabled
+        ? await resolveEventerCaller(req, actor, { root: this.root })
+        : undefined
+      const server = mate ? this.createMateServer(actor, jira, req, publisher) : this.createServer(actor, req, publisher)
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
       for (const [key, value] of Object.entries(headers)) res.setHeader(key, value)
       res.on('close', () => { void transport.close(); void server.close() })

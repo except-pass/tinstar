@@ -19,8 +19,6 @@ import {
   type MonitorSelection,
 } from './store'
 
-const HISTORY_PAGE_LIMIT = 500
-const MAX_CATCHUP_PAGES = 20
 const UNAVAILABLE_RETRY_MS = 30_000
 const BASE_RECONNECT_MS = 2_000
 const MAX_RECONNECT_MS = 30_000
@@ -222,52 +220,7 @@ export class EventerFeedController {
     }
   }
 
-  private async catchUpHistory(signal: AbortSignal): Promise<'stream' | 'snapshot' | 'unavailable' | 'offline'> {
-    for (let page = 0; page < MAX_CATCHUP_PAGES; page++) {
-      if (signal.aborted) return 'offline'
-      const cursor = this.state.cursor
-      if (!cursor) return 'snapshot'
-      const controller = new AbortController()
-      this.abortController = controller
-      try {
-        const res = await apiFetch(
-          `/api/reconciliation/eventer/history?after=${encodeURIComponent(cursor)}&limit=${HISTORY_PAGE_LIMIT}`,
-          { method: 'GET', signal: controller.signal },
-        )
-        if (controller.signal.aborted) return 'offline'
-        if (res.status === 404 || res.status === 501) {
-          this.setState(markUnavailable(this.state, 'Event feed not available'))
-          return 'unavailable'
-        }
-        if (!res.ok) {
-          this.setState(markOffline(this.state, `History catch-up failed (HTTP ${res.status}); reconnecting.`))
-          return 'offline'
-        }
-        const env = parseEnvelope(await res.text())
-        if (controller.signal.aborted) return 'offline'
-        if (!env.ok) {
-          this.setState(markOffline(this.state, `${env.reason}; retrying.`))
-          return 'offline'
-        }
-        const resApply = applyHistoryResume(this.state, env.data, Date.now())
-        this.setState(resApply.state)
-        if (resApply.action === 'rebuild_snapshot') return 'snapshot'
-        if (resApply.action === 'connect_stream') return 'stream'
-        if (resApply.action === 'retry_later' || resApply.action === 'warn') return 'offline'
-        // action === 'fetch_more' continues the loop with the updated cursor
-      } catch {
-        if (!controller.signal.aborted) {
-          this.setState(markOffline(this.state, 'Feed connection lost during catch-up; reconnecting.'))
-        }
-        return 'offline'
-      } finally {
-        if (this.abortController === controller) this.abortController = null
-      }
-    }
-    return 'snapshot'
-  }
-
-  private async openStream(): Promise<'history' | 'snapshot' | 'unavailable' | 'offline'> {
+  private async openStream(): Promise<'snapshot' | 'unavailable' | 'offline'> {
     const cursor = this.state.cursor
     if (!cursor) return 'snapshot'
     const controller = new AbortController()
@@ -306,6 +259,7 @@ export class EventerFeedController {
       }
 
       const openedAt = Date.now()
+      let hadHealthyFrame = false
       const reader = res.body.getReader()
       const onAbort = () => {
         void reader.cancel().catch(() => {})
@@ -330,11 +284,10 @@ export class EventerFeedController {
           buffer = parsed.rest
           const nowMs = Date.now()
 
-          if (nowMs - openedAt >= BASE_RECONNECT_MS && parsed.frames.length) this.reconnectAttempt = 0
-
           for (const frame of parsed.frames) {
             if (controller.signal.aborted) return 'offline'
             if (frame.isCommentOnly || frame.event === 'heartbeat') {
+              hadHealthyFrame = true
               this.setState(recordHeartbeat(this.state, nowMs))
               continue
             }
@@ -345,8 +298,12 @@ export class EventerFeedController {
                 continue
               }
               const resDelta = applyDelta(this.state, payload, nowMs)
+              if (resDelta.action === 'applied' || resDelta.action === 'noop') hadHealthyFrame = true
               this.setState(resDelta.state)
-              if (resDelta.action === 'need_history') return 'history'
+              if (resDelta.action === 'reconnect') {
+                this.setState(markOffline(this.state, 'Event stream out of order; reconnecting from the last update.'))
+                return 'offline'
+              }
               continue
             }
             if (frame.event === 'resume') {
@@ -359,11 +316,14 @@ export class EventerFeedController {
               this.setState(resResume.state)
               if (resResume.action === 'rebuild_snapshot') return 'snapshot'
               if (resResume.action === 'connect_stream') continue
-              return resResume.action === 'fetch_more' ? 'history' : 'offline'
+              return 'offline'
             }
           }
         }
       } finally {
+        if (this.abortController === controller && hadHealthyFrame && Date.now() - openedAt >= BASE_RECONNECT_MS) {
+          this.reconnectAttempt = 0
+        }
         controller.signal.removeEventListener('abort', onAbort)
         if (!controller.signal.aborted) onAbort()
       }
@@ -379,54 +339,22 @@ export class EventerFeedController {
   }
 
   private async loop(signal: AbortSignal): Promise<void> {
-    let nextPhase: 'snapshot' | 'history' | 'stream' = this.state.hasSnapshot && this.state.cursor ? 'history' : 'snapshot'
-
     while (!signal.aborted) {
-      if (nextPhase === 'snapshot') {
-        const res = await this.fetchSnapshot()
+      if (!this.state.hasSnapshot || !this.state.cursor) {
+        const result = await this.fetchSnapshot()
         if (signal.aborted) break
-        if (res === 'connected') {
-          nextPhase = 'stream'
+        if (result !== 'connected') {
+          await this.wait(this.backoffDelay(result === 'unavailable'), signal)
           continue
         }
-        await this.wait(this.backoffDelay(res === 'unavailable'), signal)
-        nextPhase = 'snapshot'
-        continue
       }
 
-      if (nextPhase === 'history') {
-        const res = await this.catchUpHistory(signal)
-        if (signal.aborted) break
-        if (res === 'stream') {
-          nextPhase = 'stream'
-          continue
-        }
-        if (res === 'snapshot') {
-          nextPhase = 'snapshot'
-          continue
-        }
-        await this.wait(this.backoffDelay(res === 'unavailable'), signal)
-        nextPhase = res === 'unavailable' ? 'snapshot' : 'history'
-        continue
-      }
-
-      const streamResult = await this.openStream()
+      // Only the stream carries every change between event rows.
+      const result = await this.openStream()
       if (signal.aborted) break
-      if (streamResult === 'snapshot') {
-        nextPhase = 'snapshot'
-        continue
+      if (result !== 'snapshot') {
+        await this.wait(this.backoffDelay(result === 'unavailable'), signal)
       }
-      if (streamResult === 'unavailable') {
-        await this.wait(this.backoffDelay(true), signal)
-        nextPhase = 'snapshot'
-        continue
-      }
-      if (streamResult === 'history') {
-        nextPhase = 'history'
-        continue
-      }
-      await this.wait(this.backoffDelay(false), signal)
-      nextPhase = this.state.cursor ? 'history' : 'snapshot'
     }
   }
 }

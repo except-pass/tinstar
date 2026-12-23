@@ -68,8 +68,9 @@ The display cache lasts 20 seconds after completion; concurrent reads share its
 pending refresh. `?refresh=1` invalidates that display cache, scheduling a subsequent
 refresh if one is already pending. If it starts a new operational read, that read
 requests fresh source observations.
-The UI polls one second after a response with `refreshing: true`, otherwise 20
-seconds after each read, with a 60-second request deadline. A confirmed or partial
+Outside [Eventer’s slower background refresh](eventer-monitor.md#background-refresh),
+the UI polls one second after a response with `refreshing: true` and 20 seconds
+after other reads. The request deadline is always 60 seconds. A confirmed or partial
 local workflow save triggers an immediate `?refresh=1` read and supersedes any
 pending UI read; superseded responses cannot replace the current result. Read
 failure retains labeled last-known candidates and downgrades displayed readiness.

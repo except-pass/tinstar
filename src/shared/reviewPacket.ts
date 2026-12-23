@@ -1,4 +1,6 @@
 import { z } from 'zod'
+import { cardAmendmentSchema, DESIGN_CONTEXT_SCHEMA, storedDesignContextSchema, hierarchyRefSchema, reviewUrlSchema } from './designContext'
+import { verificationPlanSchema } from './workflow'
 
 export const REVIEW_PACKET_SCHEMA = 'tinstar.review-packet.v1' as const
 
@@ -6,17 +8,7 @@ const nonEmptyText = z.string().trim().min(1).max(12000)
 const shortLabel = z.string().trim().min(1).max(256)
 const isoDateTime = z.string().datetime({ offset: true })
 const nullableText = z.string().trim().min(1).max(12000).nullable()
-const nullableUrl = z.string().trim().min(1).max(2048).refine(value => {
-  if (value.charCodeAt(0) < 32 || value.startsWith('//') || value.includes('\\') || /[\t\r\n]/.test(value)) return false
-  try {
-    const absolute = /^[a-z][a-z\d+.-]*:/i.test(value)
-    const url = new URL(value, absolute ? undefined : 'https://review.invalid')
-    return (url.protocol === 'https:' || url.protocol === 'http:') &&
-      !url.username && !url.password && (absolute || url.origin === 'https://review.invalid')
-  } catch {
-    return false
-  }
-}, 'Expected a credential-free HTTP(S) URL or same-origin path').nullable()
+const nullableUrl = reviewUrlSchema.nullable()
 const nonNegSeconds = z.number().finite().min(0)
 const nonNegInt = z.number().int().min(0)
 
@@ -90,6 +82,9 @@ export const evidenceMediaSchema = z.object({
 }).passthrough()
 export type EvidenceMedia = z.infer<typeof evidenceMediaSchema>
 
+export const findingBasisSchema = z.enum(['reported', 'independent'])
+export type FindingBasis = z.infer<typeof findingBasisSchema>
+
 export const evidenceItemSchema = z.object({
   evidence_id: shortLabel,
   criterion_ids: z.array(shortLabel),
@@ -99,6 +94,8 @@ export const evidenceItemSchema = z.object({
   role: shortLabel,
   build_revision: shortLabel,
   reported_by: shortLabel,
+  basis: findingBasisSchema.optional(),
+  observation: z.string().max(12000).optional(),
   access: evidenceAccessSchema,
   media: z.array(evidenceMediaSchema),
 }).passthrough()
@@ -108,6 +105,7 @@ export const findingStates = [
   'pass',
   'fail',
   'missing',
+  'not_generated',
   'inaccessible',
   'stale',
   'blocked',
@@ -117,9 +115,6 @@ export const findingStates = [
 ] as const
 export const findingStateSchema = z.enum(findingStates)
 export type FindingState = z.infer<typeof findingStateSchema>
-
-export const findingBasisSchema = z.enum(['reported', 'independent'])
-export type FindingBasis = z.infer<typeof findingBasisSchema>
 
 export const findingWaiverSchema = z.object({
   source: nonEmptyText,
@@ -314,6 +309,35 @@ function uniqueBy<K extends string>(key: K) {
   }
 }
 
+// Null denotes unknown text in a reconstructed revision. Parent assignment
+// has its own state so a missing parent never becomes an inferred relationship.
+export const designRevisionSchema = storedDesignContextSchema.omit({ amendment: true }).extend({
+  initiative: hierarchyRefSchema,
+  epic: hierarchyRefSchema,
+  background: z.string().nullable(),
+  broader_objective: z.string().nullable(),
+  problem: z.string().nullable(),
+  original_design_intent: z.string().nullable(),
+  rationale: z.string().nullable(),
+  acceptance_criteria: z.array(z.string()),
+  verification_plan: verificationPlanSchema.nullable(),
+  contract_version: nullableText,
+  revision_id: nullableText,
+  inferred: z.boolean(),
+  source: nonEmptyText,
+})
+export type DesignRevision = z.infer<typeof designRevisionSchema>
+
+export const designHistorySchema = z.object({
+  schema: z.literal(DESIGN_CONTEXT_SCHEMA),
+  original: designRevisionSchema,
+  history_incomplete: z.boolean().optional(),
+  amendments: z.array(cardAmendmentSchema.extend({ revision: designRevisionSchema, inferred: z.boolean() })),
+  effective_revision: nullableText,
+  effective_design_intent: z.string().nullable(),
+}).passthrough()
+export type DesignHistory = z.infer<typeof designHistorySchema>
+
 export const reviewPacketSchema = z.object({
   schema: z.literal(REVIEW_PACKET_SCHEMA),
   card_key: shortLabel,
@@ -324,6 +348,7 @@ export const reviewPacketSchema = z.object({
   packet_version: shortLabel,
   assembled_at: isoDateTime,
   import_kind: importKindSchema,
+  design_context: designHistorySchema.optional(),
   related_cards: z.array(relatedCardSchema).default([]),
   plan: z.array(planCriterionSchema).min(1).superRefine(uniqueBy('criterion_id')),
   evidence: z.array(evidenceItemSchema).superRefine(uniqueBy('evidence_id')),

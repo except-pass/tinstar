@@ -1,3 +1,4 @@
+import { designContextSchema } from './designContext'
 import { releasePull } from './pullIdentity'
 import { reviewEvidenceSchema, reviewResponseSchema } from './reviews'
 import { z } from 'zod'
@@ -162,6 +163,7 @@ export const submitHandoffSchema = z.object({
   priority: label.optional(), parent_card_id: cardIdSchema.optional(),
   objective: z.string().min(1).max(12000), spec_markdown: z.string().min(1).max(1000000),
   acceptance_criteria: z.array(z.string().min(1).max(100000)).min(1).max(200),
+  design_context: designContextSchema.optional(),
   verification_plan: verificationPlanSchema.optional(),
   decisions: z.array(z.string().min(1).max(100000)).max(200),
   forbidden_approaches: z.array(z.string().min(1).max(100000)).max(200),

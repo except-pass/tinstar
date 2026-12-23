@@ -1,7 +1,7 @@
 # Event Publisher
 
-A standalone publisher for First Mate task and worker observations, signed
-Jira ticket changes, GitHub pull requests and cmsandbox tags, the revision
+A standalone publisher for First Mate task and worker observations,
+[Jira ticket changes](#receive-jira-ticket-changes), GitHub pull requests and cmsandbox tags, the revision
 answering at the deployment endpoint, operator-recorded mate migrations, and
 [manual resource availability](state-publishers.md#manual-operator-state).
 All sources share one SQLite journal and terminal reader.
@@ -57,10 +57,23 @@ events serve --interval 20
 The First Mate and deployment endpoint polling interval defaults to 20 seconds
 and accepts whole seconds from 15 through 3600. GitHub has its own cadence.
 
+On restart, `events serve` checks each GitHub source independently, including
+linked PRs, release tags, workflow runs and each `latestOnBranch` source.
+To conserve API quota while the ETag cache is empty, it waits until ten minutes
+after that source's last recorded pass (`last_attempt_at`), even if the pass
+was partial or deferred. New sources and those already due start without
+this delay. Normal polling intervals apply after the first pass.
+
 Leave one polling collector running per journal. In a second terminal, add the
 `event-publisher` directory to `PATH` and export the same `EVENTS_DB` before
 starting the tail. Ctrl-C stops either process. The collector finishes
-an in-progress bounded read before exiting.
+an in-progress bounded read before exiting. When the shared SQLite journal is
+temporarily busy or locked, `serve`, `relay`, and `subscribe` retry the affected
+journal step with short capped backoff without repeating network reads.
+If retries continue for at least a second, the process logs once and then
+reports whether the lock cleared when retries end. If a poll, relay or
+subscriber encounters another journal fault, such as a missing path, denied
+access, a corrupt file or a full disk, the process exits and reports the cause.
 
 ```sh
 events sources
@@ -101,15 +114,16 @@ Keep any other keys already in `github`. This source can run on its own or
 alongside other sources. The observer uses the service account's existing
 authenticated `gh` CLI with read access to `fortresspower/cmsandbox`. It reads
 all pages of GitHub's tag catalog and keeps refs named `vMAJOR.MINOR.PATCH`.
-With tag-only observation, it polls on startup and every 90 seconds after a
-pass, independently of fleet reads. It uses conditional GETs and shares the
+With tag-only observation, it waits 90 seconds after each pass,
+independently of fleet reads. It uses conditional GETs and shares the
 linked-PR observer's quota reserve and backoff. See
 [release state setup](state-publishers.md#release-and-deployment) to also
 publish the current release state.
 
 The first complete inventory establishes a baseline without emitting
 `tag.pushed`. An unchanged inventory produces no new ref events on restart.
-The latest tag can still qualify for a deployment event on either pass. Subsequent
+The latest tag can still qualify for a deployment event on either pass.
+Baseline tags never enter the pending list. Subsequent
 `tag.pushed` events name the repository, tag, commit SHA and time the publisher
 observed it. A move to a SHA with no recorded push emits a push with action
 `moved` and the previous SHA in `change.before`. Returning to an already
@@ -135,12 +149,17 @@ failure. Complete evidence with finished runs is checked less often.
 A tag and its Actions runs describe release activity. PROD delivery requires
 separate verification. The observer only writes to the journal.
 
-For the latest `vX.Y.Z` tag, the observer checks three deploy workflows in
+Each successful inventory poll checks every pending release and the latest
+`vX.Y.Z` tag if still unannounced. Newly created tags stay pending across restarts
+and newer tags until announced or expired. Moved or deleted tags are ineligible.
+
+For each eligible tag, the observer checks three deploy workflows in
 `fortresspower/cmsandbox` — `Release applications`, `Release RA applications`,
 and `Release RA then Manager`. Each requires a `push` run for the exact tag
 and commit SHA. The fourth workflow, `Release production`, accepts the same
 `push` match or a `workflow_run` or `workflow_dispatch` with the tag as
-`head_branch` or as a distinct token in `display_title` or `name`. These
+`head_branch` or as a distinct token in `display_title` or `name` (never matching
+a run whose `head_branch` names a different `vX.Y.Z` tag). These
 non-push runs must have been created no earlier than one minute before
 the first matching deploy run.
 
@@ -149,16 +168,19 @@ attempt by start time for each workflow. The latest `Release production`
 attempt must start at or after the last deploy update (`updated_at`).
 An initial `push` attempt must start strictly later. The observer withholds
 the event if the tag and SHA are disputed or the workflow search is incomplete.
+Once a newer tag exists, observation ends seven days after the publisher
+first observed the older tag's creation. The latest tag has no time limit.
+Each successful inventory reports the number of expired, unannounced tags
+in `counts.dropped_deployments` on `github:cmsandbox-tags`. Expiration alone
+leaves health `ok` and `reason` null.
 
 The journal records `cmsandbox.release.deployed` once per repository and tag
 with a stable `event_id` derived from `repo` and `tag`. Its `change.after` payload carries
 `repo`, `tag`, `sha`, `outcome`, and
 `workflows` (`name`, `conclusion`, `run_attempt`, `run_url`). The outcome is
 `succeeded` when all four workflows succeed, `failed` when none of the three
-deploy workflows succeed, and `partial_failure` otherwise. Because emission
-is strictly once per `(repo, tag)` and only the current latest tag is
-evaluated, a later rerun that changes a settled outcome does not re-emit, and a
-tag superseded by a newer `vX.Y.Z` tag before settling is not announced. See
+deploy workflows succeed, and `partial_failure` otherwise. A rerun that
+changes the outcome after announcement produces no further event. See
 [JetStream webhook subscribers](subscribers.md#webhook) to forward this fact to
 an owner-operated release webhook.
 
@@ -310,6 +332,8 @@ the three Waiting For fields.
       "blockerTarget": "customfield_12004",
       "blockerCondition": "customfield_12005"
     },
+    "catchup": false,
+    "catchupLookbackMinutes": 60,
     "dependencyNotices": true,
     "suppressSelfComments": true
   }
@@ -345,8 +369,43 @@ the token. New issue-link deliveries that require lookups return HTTP 503 so
 Jira can retry, and the publisher warns at startup.
 [Atlassian admin webhook registration and signing](https://developer.atlassian.com/cloud/jira/platform/webhooks/#secure-admin-webhooks)
 
-The receiver verifies SHA-256 HMAC over the raw body before JSON decoding. A
-delivery must identify a ticket in the configured project. For issue and comment
+### Optional Jira catch-up
+
+Set `jira.catchup` to `true` to add a five-minute comparison to `events serve`.
+It requires the webhook listener (`jira.webhook` defaults to `true`) and
+`EVENTS_JIRA_READ_TOKEN`.
+The account must be able to see the issues, comments and history to recover.
+Jira can only return the current body and visibility of a comment that still exists.
+
+The first run starts `jira.catchupLookbackMinutes` minutes in the past (default
+60, range 1–10080). The journal saves this starting point before the first read.
+Each new scan covers the entire backlog up to two minutes before the scan
+starts, allowing time for webhooks. It overlaps the previous scan by up to
+five minutes for indexing lag.
+A search with no matching issues costs one request. The limit is **80 Jira
+requests per pass**, including search pages, comment pages, changelog counts
+and pages, and any routing lookups. If a scan needs more requests, the
+next pass resumes from the saved position with the same cutoff. The following
+scan picks up later changes. A failed read, including a routing lookup,
+leaves the comparison time unchanged and warns once until a successful
+comparison. No network read holds a journal transaction.
+
+Recovered comments and tracked changes use the webhook event types and routes.
+Their observation method is `catch-up`. The publisher logs the issue key, event
+type and Jira comment or changelog ID for each event it adds. Webhooks and
+catch-up share the same durable native receipts. With catch-up enabled,
+`events sources` shows the last accepted observation from either path.
+A quiet comparison does not update that timestamp.
+
+### Webhook verification and identity
+
+The receiver verifies SHA-256 HMAC over the raw body before JSON decoding.
+For each signed delivery it ignores or refuses, it logs one line with the
+sanitized delivery ID (or a placeholder), HTTP status and reason. Each
+journal operation has a two-second busy retry budget. If the journal remains
+locked, the receiver returns HTTP 503 so Jira can retry.
+
+A delivery must identify a ticket in the configured project. For issue and comment
 webhooks, the payload supplies the project and any issue self URL must use the
 configured site. Jira retries use the same delivery
 ID. The journal commits the delivery receipt and its event group together, with
@@ -378,7 +437,7 @@ without writing to the journal. If either lookup fails with HTTP 401, 403, 408, 
 5xx, a redirect, or a network error or timeout, the publisher returns HTTP 503 without
 writing to the journal. Link removals caused by deleting a TSW issue are
 outside the scope of link activity coverage.
-A missing changelog is reported as partial coverage. Custom field changes are identified by their configured Jira field IDs. Hulk journal readers inherit the owner's TSW visibility and may receive restricted comment IDs, times, actions and author account IDs. Restricted comment bodies are omitted. If an unrestricted comment contains unsupported rich content, its available prose is preserved and the delivery reports partial coverage. The source shows signed Jira observations. Runtime-specific
+A missing changelog is reported as partial coverage. Custom field changes are identified by their configured Jira field IDs. Hulk journal readers inherit the owner's TSW visibility and may receive restricted comment IDs, times, actions and author account IDs. Restricted comment bodies are omitted. If an unrestricted comment contains unsupported rich content, its available prose is preserved and the delivery reports partial coverage. The source includes signed deliveries and any recovered observations. Runtime-specific
 MCP and UI proof must be correlated with the actual ticket changes.
 
 ```sh
@@ -484,7 +543,8 @@ Stop the publisher, run `events observe`, and check `events sources` before
 restarting it. This performs one pass of the configured polling sources and
 updates the journal. The one-pass command requires a configured First Mate home
 or `"deployment": true` and exits with status 1 if a read fails or has incomplete
-coverage. It still uses the GitHub batch limit. Use `events serve` for Jira
+coverage. It skips the restart delay but still uses the GitHub batch limit.
+Each journal operation has a 30-second busy retry budget. Use `events serve` for Jira
 webhooks and scheduled retries of polling sources.
 
 - If GitHub reports unavailable, verify `gh auth status --hostname github.com`

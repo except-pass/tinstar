@@ -54,7 +54,7 @@ function inboxBroker(nc: Awaited<ReturnType<typeof connect>>) {
 }
 
 /** Creates a WorkWaits controller wired to the reconciliation sources and inbox broker. */
-export function createWorkWaits(sources: Pick<ReconciliationSources, 'leases' | 'jiraWork' | 'workWaitSettings' | 'workWakeRoute'>,
+export function createWorkWaits(sources: Pick<ReconciliationSources, 'leases' | 'jiraWork' | 'workWaitSettings' | 'workWakeRoute' | 'isCardWaitClaimedByEventer'>,
   broker: {
     publish: (mate: string, event: InboxEvent, msgID: string) => Promise<InboxReceipt>
     receipt: (mate: string, receipt: InboxReceipt) => Promise<'pending' | 'acknowledged' | 'replaced'>
@@ -68,6 +68,7 @@ export function createWorkWaits(sources: Pick<ReconciliationSources, 'leases' | 
     publish: (route, event) => broker.publish(route.mate, event, event.route_key ? `${event.event_id}:${event.route_key}` : event.event_id),
     receipt: (route, receipt) => broker.receipt(route.mate, receipt),
     warn,
+    claimedByEventer: (cardId, generation) => sources.isCardWaitClaimedByEventer?.(cardId, generation) ?? false,
   }, Date.now, { respentNudgeHours: settings.respentNudgeHours })
 }
 

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { checkInTime } from '../../shared/checkIn'
+import { eventerConditionSchema, eventerFamilySchema, eventerLifetimeSchema } from '../../shared/eventer'
 import { jiraWorkIdSchema } from '../../shared/workIdentity'
 import { jiraCreationProvider } from '../../shared/workflow'
 export { jiraWorkIdentity, jiraWorkIdSchema } from '../../shared/workIdentity'
@@ -101,6 +102,108 @@ export const jiraWaitSchema = z.object({ blocker: externalBlocker, next_check_in
 export const jiraWaitDateOnlySchema = z.object({ blocker: externalBlocker, next_check_in: jiraCheckInDateSchema }).strict()
 export type JiraWait = z.infer<typeof jiraWaitSchema>
 
+export const jiraWaitListenerSchema = z.object({
+  condition: eventerConditionSchema,
+  lifetime: eventerLifetimeSchema.optional(),
+  action: z.enum(['wake_me', 'resolve_wait']).optional(),
+  label: singleLine.max(256).optional(),
+  family: eventerFamilySchema.optional(),
+  message: multiline.refine(value => value.length <= 4000, 'Keep message at most 4000 characters').optional(),
+}).strict()
+export type JiraWaitListener = z.infer<typeof jiraWaitListenerSchema>
+
+export const jiraWaitManualExceptionSchema = z.object({
+  condition: multiline.refine(value => value.length <= 1000, 'Keep condition at most 1000 characters'),
+  reason: multiline.refine(value => value.length <= 1000, 'Keep reason at most 1000 characters'),
+  owner: singleLine.max(256),
+}).strict()
+export type JiraWaitManualException = z.infer<typeof jiraWaitManualExceptionSchema>
+
+export const unmonitoredEventWaitNotice = 'No Eventer listener is registered for this Event wait; nobody is listening for it.'
+
+function hasForbiddenBrokerSubject(topic: string): boolean {
+  return topic.includes('*') || topic.includes('>') || topic.startsWith('$JS.') || topic.startsWith('_INBOX.')
+}
+
+function rejectHandWrittenWaitMarker(blocker: JiraExternalBlocker): void {
+  if (/^tinstar-wait-v1\b/i.test(blocker.unblocks_when.trimStart()) ||
+      /^tinstar-wait-v1\b/i.test(blocker.target.trimStart())) {
+    throw new JiraWorkInputError('Do not supply hand-written tinstar-wait-v1 markers; supply a typed listener.condition instead.')
+  }
+}
+
+export function validateCardWaitBlockInput(
+  input: {
+    blocker: JiraExternalBlocker
+    next_check_in: string
+    listener?: JiraWaitListener
+    manual_exception?: JiraWaitManualException
+  },
+  nowOrOptions: number | { nowMs?: number; requireWaitRegistration?: boolean } = {},
+): void {
+  const nowMs = typeof nowOrOptions === 'number' ? nowOrOptions : (nowOrOptions.nowMs ?? Date.now())
+  const requireWaitRegistration = typeof nowOrOptions === 'number' ? true : (nowOrOptions.requireWaitRegistration ?? true)
+  if (input.listener && input.manual_exception) {
+    throw new JiraWorkInputError('Supply either listener or manual_exception on Block, not both.')
+  }
+  if (input.manual_exception && input.blocker.type !== 'Event') {
+    throw new JiraWorkInputError('manual_exception is only valid for Event waits.')
+  }
+  if (requireWaitRegistration || input.listener || input.manual_exception) {
+    rejectHandWrittenWaitMarker(input.blocker)
+  }
+  if (requireWaitRegistration && input.blocker.type === 'Event' && !input.listener && !input.manual_exception) {
+    throw new JiraWorkInputError('A new Event wait requires either listener registration fields or an explicit manual_exception naming the unobservable condition, reason, owner, and future check-in.')
+  }
+  if ((requireWaitRegistration && input.blocker.type === 'Event') || input.listener || input.manual_exception) {
+    const checkInMs = checkInTime(input.next_check_in)
+    if (!Number.isFinite(checkInMs) || checkInMs <= nowMs) {
+      throw new JiraWorkInputError('A new Event or registered wait requires next_check_in to be in the future.')
+    }
+  }
+  if (input.listener) {
+    const { condition } = input.listener
+    if (condition.type === 'current_state' && hasForbiddenBrokerSubject(condition.topic)) {
+      throw new JiraWorkInputError('Do not supply event-server wildcard or internal control subjects in listener.condition.topic.')
+    }
+    if (condition.type === 'all_of' || condition.type === 'any_of') {
+      for (const part of condition.parts) {
+        if (part.kind === 'current_truth' && hasForbiddenBrokerSubject(part.topic)) {
+          throw new JiraWorkInputError('Do not supply event-server wildcard or internal control subjects in listener.condition.parts.')
+        }
+      }
+    }
+  }
+}
+
+export function validateEventBlockerEditInput(
+  input: {
+    blocker?: JiraExternalBlocker | null
+    next_check_in?: string
+    manual_exception?: JiraWaitManualException
+  },
+  options: { nowMs?: number; requireWaitRegistration?: boolean; blockerChanged?: boolean } = {},
+): void {
+  const nowMs = options.nowMs ?? Date.now()
+  const requireWaitRegistration = options.requireWaitRegistration ?? false
+  const blockerChanged = options.blockerChanged ?? true
+  if (input.manual_exception && input.blocker?.type !== 'Event') {
+    throw new JiraWorkInputError('manual_exception is only valid when setting an Event blocker.')
+  }
+  if (input.blocker && (requireWaitRegistration || input.manual_exception)) {
+    rejectHandWrittenWaitMarker(input.blocker)
+  }
+  if (input.manual_exception) {
+    const checkInMs = input.next_check_in ? checkInTime(input.next_check_in) : NaN
+    if (!Number.isFinite(checkInMs) || checkInMs <= nowMs) {
+      throw new JiraWorkInputError('manual_exception requires next_check_in to be in the future.')
+    }
+  }
+  if (requireWaitRegistration && blockerChanged && input.blocker?.type === 'Event' && !input.manual_exception) {
+    throw new JiraWorkInputError('A new Event wait requires either listener registration fields (via transition_work Block) or an explicit manual_exception naming the unobservable condition, reason, and accountable owner.')
+  }
+}
+
 export const jiraCreateSchema = z.object({
   provider: jiraCreationProvider.default('jira'), operation_id: operation, name: singleLine.max(255), owner: singleLine.optional(),
   description: multiline.optional(), issue_type: issueType.optional(),
@@ -111,7 +214,9 @@ export const jiraEditSchema = z.object({
   assignee: singleLine.optional(),
   add_questions: z.array(question.omit({ answer: true })).min(1).optional(),
   answers: z.array(z.object({ id: decisionId, answer: multiline }).strict()).min(1).optional(),
+  repair_open_marker: decisionId.optional(),
   blocker: externalBlocker.nullable().optional(), next_check_in: jiraWaitSchema.shape.next_check_in.optional(), note: multiline.optional(),
+  manual_exception: jiraWaitManualExceptionSchema.optional(),
 }).strict()
 export const jiraEditDateOnlySchema = jiraEditSchema.extend({ next_check_in: jiraCheckInDateSchema.optional() }).strict()
 const transitionArguments = z.object({
@@ -130,12 +235,16 @@ const transitionTail = [
     'Revision arguments are only accepted for Deployed or an interrupt exit into Verify in Prod',
   ),
 ] as const
+const blockWaitFields = {
+  listener: jiraWaitListenerSchema.optional(),
+  manual_exception: jiraWaitManualExceptionSchema.optional(),
+}
 export const jiraTransitionSchema = z.union([
-  transitionArguments.extend({ verb: z.literal('Block'), ...jiraWaitSchema.shape }).strict(),
+  transitionArguments.extend({ verb: z.literal('Block'), ...jiraWaitSchema.shape, ...blockWaitFields }).strict(),
   ...transitionTail,
 ])
 export const jiraTransitionDateOnlySchema = z.union([
-  transitionArguments.extend({ verb: z.literal('Block'), ...jiraWaitDateOnlySchema.shape }).strict(),
+  transitionArguments.extend({ verb: z.literal('Block'), ...jiraWaitDateOnlySchema.shape, ...blockWaitFields }).strict(),
   ...transitionTail,
 ])
 export const jiraLinkSchema = z.object({
@@ -188,9 +297,12 @@ export class JiraWorkInputError extends Error {
 
 const answeredState = 'Answered(?:(?:\\s|:|-|,|\\()[^\\]\\n]*)?'
 const header = new RegExp(`^(D[1-9]\\d*) \\[(Open|${answeredState})\\]: (.*)$`)
+const bracketedHeader = /^(D[1-9]\d*) \[([^\]]*)\]: (.*)$/
+const unmarkedHeader = /^(D[1-9]\d*): (.*)$/
 const decisionBlockSplit = new RegExp(`\\n(?=D[1-9]\\d* \\[(?:Open|${answeredState})\\]:)`)
 const decisionFormatChar = /[\u200B\u200C\u200D\u2060\uFEFF]/.source
 const decisionFormatChars = new RegExp(decisionFormatChar, 'g')
+const leadingFormatCharsPrefix = new RegExp(`^${decisionFormatChar}*`)
 export const leadingDecisionFormatChars = new RegExp(`^${decisionFormatChar}+`, 'gm')
 export const decisionHeadingPattern = new RegExp(`^${decisionFormatChar}*(D[1-9]\\d*) \\[(?:Open|${answeredState})\\]: `, 'gm')
 const decisionBlankLine = `(?!${decisionFormatChar}* {4})(?:(?!\\n)[\\s${decisionFormatChar.slice(1, -1)}])*`
@@ -198,6 +310,58 @@ export const decisionTrailingBlankLines = new RegExp(`(?:\\n${decisionBlankLine}
 export const hasLeadingDecisionFormatChars = (text: string) => text.search(leadingDecisionFormatChars) !== -1
 
 const decisionField = /^(?:  )?(Option|Recommendation|Answer): ([^\n]*)$/
+
+type DecisionHeaderEntry = {
+  id: string
+  marked: boolean
+  state?: string
+  lineIndex: number
+  lineStart: number
+  insertOffset: number
+}
+
+function scanDecisionHeaders(text: string): DecisionHeaderEntry[] {
+  const entries: DecisionHeaderEntry[] = []
+  const lines = text.split('\n')
+  let offset = 0
+  for (const [lineIndex, rawLine] of lines.entries()) {
+    const lineNoCr = rawLine.replace(/\r$/, '')
+    const prefixLen = leadingFormatCharsPrefix.exec(lineNoCr)?.[0].length ?? 0
+    const stripped = lineNoCr.slice(prefixLen)
+    const marked = header.exec(stripped) ?? bracketedHeader.exec(stripped)
+    if (marked) {
+      entries.push({
+        id: marked[1]!,
+        marked: true,
+        state: marked[2]!,
+        lineIndex,
+        lineStart: offset,
+        insertOffset: offset + prefixLen + marked[1]!.length,
+      })
+    } else {
+      const unmarked = unmarkedHeader.exec(stripped)
+      if (unmarked) {
+        entries.push({
+          id: unmarked[1]!,
+          marked: false,
+          lineIndex,
+          lineStart: offset,
+          insertOffset: offset + prefixLen + unmarked[1]!.length,
+        })
+      }
+    }
+    offset += rawLine.length + 1
+  }
+  return entries
+}
+
+function decisionEntryHasAnswerLine(lines: readonly string[], startLine: number, endLine: number) {
+  for (let index = startLine + 1; index < endLine; index++) {
+    const stripped = lines[index]!.replace(/\r$/, '').replace(leadingFormatCharsPrefix, '')
+    if (decisionField.exec(stripped)?.[1] === 'Answer') return true
+  }
+  return false
+}
 
 export function normalizedDecisionLines(text: string) {
   const lines = text.split('\n')
@@ -293,6 +457,80 @@ export function readJiraDecisions(text: string): JiraDecision[] {
   return decisions
 }
 
+function splitRawDecisionBlocks(text: string) {
+  const headers = scanDecisionHeaders(text)
+  if (!headers.length) return { prefix: text, blocks: [] as Array<{ id: string; raw: string }> }
+  return {
+    prefix: text.slice(0, headers[0]!.lineStart),
+    blocks: headers.map((entry, index) => ({
+      id: entry.id,
+      raw: text.slice(entry.lineStart, index + 1 < headers.length ? headers[index + 1]!.lineStart : text.length),
+    })),
+  }
+}
+
+export function planDecisionOpenMarkerRepair(text: string, targetId: string) {
+  if (!decisionId.safeParse(targetId).success) {
+    throw new JiraWorkInputError(`Invalid Decision question ID: ${targetId}`)
+  }
+  const headers = scanDecisionHeaders(text)
+  const matches = headers.filter(entry => entry.id === targetId)
+  if (!matches.length) {
+    throw new JiraWorkInputError(`Question ${targetId} was not found in Decision Questions`)
+  }
+  if (matches.length > 1) {
+    throw new JiraWorkInputError(`Question ${targetId} appears multiple times in Decision Questions`)
+  }
+  const target = matches[0]!
+  if (target.marked) {
+    throw new JiraWorkInputError(`Question ${targetId} already has a [${target.state}] marker`)
+  }
+  const lines = text.split('\n')
+  const targetIndex = headers.indexOf(target)
+  const nextLine = targetIndex + 1 < headers.length ? headers[targetIndex + 1]!.lineIndex : lines.length
+  if (decisionEntryHasAnswerLine(lines, target.lineIndex, nextLine)) {
+    throw new JiraWorkInputError(`Question ${targetId} has an Answer line and cannot be repaired as [Open]`)
+  }
+  const repairedText = text.slice(0, target.insertOffset) + ' [Open]' + text.slice(target.insertOffset)
+  return { insertOffset: target.insertOffset, repairedText }
+}
+
+export function verifyDecisionOpenMarkerRepair(oldText: string, newText: string, targetId: string, insertOffset: number) {
+  const marker = ' [Open]'
+  if (newText.slice(insertOffset, insertOffset + marker.length) !== marker ||
+    newText.slice(0, insertOffset) + newText.slice(insertOffset + marker.length) !== oldText) {
+    throw new JiraWorkInputError('Repaired Decision Questions text differs from the original outside the inserted [Open] marker')
+  }
+  const parsedNew = readJiraDecisions(newText)
+  const rawOld = splitRawDecisionBlocks(oldText)
+  const rawNew = splitRawDecisionBlocks(newText)
+  if (rawOld.prefix !== rawNew.prefix || rawOld.blocks.length !== rawNew.blocks.length ||
+    parsedNew.length !== rawOld.blocks.length) {
+    throw new JiraWorkInputError('Repaired Decision Questions entry structure changed outside the repaired marker')
+  }
+  let targetFound = false
+  for (let index = 0; index < parsedNew.length; index++) {
+    const actualItem = parsedNew[index]!
+    const oldBlock = rawOld.blocks[index]!
+    const newBlock = rawNew.blocks[index]!
+    if (oldBlock.id !== actualItem.id || newBlock.id !== actualItem.id) {
+      throw new JiraWorkInputError('Repaired Decision Questions entries changed order or IDs')
+    }
+    if (actualItem.id === targetId) {
+      targetFound = true
+      if (actualItem.answer !== undefined) {
+        throw new JiraWorkInputError(`Repaired question ${targetId} is not open`)
+      }
+    } else if (newBlock.raw !== oldBlock.raw) {
+      throw new JiraWorkInputError(`Repairing ${targetId} would alter another Decision entry (${actualItem.id})`)
+    }
+  }
+  if (!targetFound) {
+    throw new JiraWorkInputError(`Repaired question ${targetId} was not found in parsed Decision Questions`)
+  }
+  return parsedNew
+}
+
 export function formatJiraDecisions(items: JiraDecision[]) {
   const multiline = (value: string) => value.replace(/\r\n/g, '\n').replace(/\n/g, '\n    ')
   return items.map(item => [
@@ -303,7 +541,10 @@ export function formatJiraDecisions(items: JiraDecision[]) {
   ].join('\n')).join('\n\n')
 }
 
-export function editJiraDecisions(text: string, { add_questions = [], answers = [] }: Pick<JiraEdit, 'add_questions' | 'answers'>) {
+export function editJiraDecisions(text: string, { add_questions = [], answers = [], repair_open_marker }: Pick<JiraEdit, 'add_questions' | 'answers' | 'repair_open_marker'>) {
+  if (repair_open_marker !== undefined) {
+    throw new JiraWorkInputError('repair_open_marker cannot be combined with add_questions or answers')
+  }
   const prior = readJiraDecisions(text)
   const items = new Map(prior.map(item => [item.id, item]))
   for (const item of add_questions) {
@@ -326,7 +567,7 @@ export function jiraTransitionDestination(input: JiraTransition) {
 }
 
 type State = { status: string; owner: string | null; instructionText: string; decisions: string; blocker: boolean }
-export function checkJiraTransition(current: State, input: JiraTransition) {
+export function checkJiraTransition(current: State, input: JiraTransition, options: { skipBlockWaitPolicy?: boolean; requireWaitRegistration?: boolean } = {}) {
   const [from, destinations] = jiraTransitions[input.verb]
   const to = jiraTransitionDestination(input)
   if (!to || !from.includes(current.status as JiraStatus)) {
@@ -357,6 +598,9 @@ export function checkJiraTransition(current: State, input: JiraTransition) {
   if (input.verb === 'Answer Decision') {
     const items = readJiraDecisions(current.decisions)
     if (!items.length || items.some(item => item.answer === undefined)) throw new JiraWorkInputError('All Decision questions must be answered before leaving Decision with Answer Decision')
+  }
+  if (input.verb === 'Block' && !options.skipBlockWaitPolicy) {
+    validateCardWaitBlockInput(input, { requireWaitRegistration: options.requireWaitRegistration ?? false })
   }
   if (input.verb === 'Resolve Wait' && current.blocker) throw new JiraWorkInputError('Clear the primary blocker after it resolves')
   return to

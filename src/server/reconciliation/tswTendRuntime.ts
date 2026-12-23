@@ -20,7 +20,7 @@ function connectTendBroker(server: string, seed: string) {
 }
 
 export function startTswTend(
-  sources: Pick<ReconciliationSources, 'jiraWork' | 'tswTendSettings'> & { workflow?: Pick<ReconciliationSources['workflow'], 'readImplementationContract'> },
+  sources: Pick<ReconciliationSources, 'jiraWork' | 'tswTendSettings' | 'isCardWaitClaimedByEventer'> & { workflow?: Pick<ReconciliationSources['workflow'], 'readImplementationContract'> },
   seed?: string,
 ) {
   const settings = sources.tswTendSettings
@@ -48,6 +48,7 @@ export function startTswTend(
           expect: { streamName: settings.stream },
         })
       },
+      isCardWaitClaimedByEventer: sources.isCardWaitClaimedByEventer,
       ...(inspector ? {
         onReadyForReview: async issue => {
           const packet = await inspector.readCard(issue.cardId)

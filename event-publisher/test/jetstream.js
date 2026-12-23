@@ -1,5 +1,5 @@
 import { deepEqual, equal, match, rejects } from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -269,4 +269,78 @@ test('jira-owner relay selects by recorded route across dependency and actor not
     ['ticket.dependency.changed', 'WORK-1, which WORK-2 waits on, moved to Done. Recheck WORK-2.'],
     ['ticket.actor.waiting', 'WORK-3 (Group A) is waiting on you: Check the build'],
   ])
+})
+
+test('relay tracks per-source forwarded, not_selected, and restricted counts without exposing restricted payloads', async t => {
+  const path = join(await tempDirectory(t), 'journal.sqlite')
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources([{ ...source, home_path: null }])
+  record(journal, 'sel-1', 'ticket.status.changed')
+  record(journal, 'unsel-1', 'ticket.created')
+  record(journal, 'restr-1', 'ticket.comment.created', {
+    change: { field: 'comment', after: null },
+    evidence: {
+      source_reference: { issue_id: '456', issue_key: 'DEMO-456', comment_id: 'c-1', comment_visibility_restricted: true },
+    },
+  })
+  const published = []
+  await publishPage(journal, config, {
+    publish: async (topic, bytes) => published.push({ topic, payload: JSON.parse(bytes) }),
+  }, journal.registerRelay(config), signal)
+
+  equal(published.length, 1)
+  const accounting = journal.relaySourceAccounting(config.name)
+  equal(accounting.length, 1)
+  equal(accounting[0].source_id, source.source_id)
+  equal(accounting[0].forwarded, 1)
+  equal(accounting[0].not_selected, 1)
+  equal(accounting[0].restricted, 1)
+  equal(accounting[0].from_position, 0)
+  equal(accounting[0].journal_position, 3)
+  equal(journal.totalEventCount(), 3)
+  equal(JSON.stringify(accounting).includes('DEMO-456'), false)
+})
+
+test('upgrading a pre-accounting journal sets accounting_from_seq and counts post-upgrade events accurately', async t => {
+  const path = join(await tempDirectory(t), 'preupgrade-journal.sqlite')
+  const seedJournal = new Journal(path)
+  seedJournal.registerSources([{ ...source, home_path: null }])
+  record(seedJournal, 'old-1', 'ticket.status.changed')
+  record(seedJournal, 'old-2', 'ticket.created')
+  // Roll back the schema to pre-accounting state: no jetstream_relay_source_accounting and no accounting_from_seq column
+  seedJournal.db.exec(`
+    DROP TABLE jetstream_relay_source_accounting;
+    CREATE TABLE jetstream_relays_legacy (
+      name TEXT PRIMARY KEY,
+      stream TEXT NOT NULL,
+      sequence INTEGER NOT NULL DEFAULT 0,
+      health TEXT NOT NULL DEFAULT 'ok',
+      reason TEXT,
+      last_ack_at TEXT,
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    INSERT INTO jetstream_relays_legacy (name, stream, sequence, health, last_ack_at)
+    VALUES ('${config.name}', '${config.stream}', 2, 'ok', '${observedAt}');
+    DROP TABLE jetstream_relays;
+    ALTER TABLE jetstream_relays_legacy RENAME TO jetstream_relays;
+  `)
+  seedJournal.close()
+
+  const journal = new Journal(path)
+  t.after(() => journal.close())
+  const status = journal.relayStatus().find(r => r.name === config.name)
+  equal(status.accounting_from_seq, 2)
+  equal(typeof status.accounting_started_at, 'string')
+  equal(journal.totalEventCount(status.sequence, status.accounting_from_seq), 0)
+
+  journal.registerSources([{ ...source, home_path: null }])
+  record(journal, 'new-3', 'ticket.status.changed')
+  await publishPage(journal, config, { publish: async () => {} }, status.sequence, signal)
+  const afterStatus = journal.relayStatus().find(r => r.name === config.name)
+  const acc = journal.relaySourceAccounting(config.name)
+  equal(afterStatus.accounting_from_seq, 2)
+  equal(acc[0].from_position, 2)
+  equal(acc[0].forwarded, 1)
+  equal(journal.totalEventCount(afterStatus.sequence, afterStatus.accounting_from_seq), 1)
 })

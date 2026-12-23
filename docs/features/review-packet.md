@@ -9,8 +9,38 @@ review, or acts on Jira. The schemas preserve unknown fields so older readers ca
 parse records with extra fields.
 
 The `build` identifies any deliverable. Its `kind` says what it is, for example a document.
-Build, evidence, clip and poster URLs allow up to 2,048 characters and must be
-credential-free HTTP(S) URLs or same-origin relative paths.
+Build, evidence, clip, poster, hierarchy and design reference URLs must be
+credential-free HTTP(S) URLs or same-origin relative paths of at most 2,048 characters.
+
+## Design history
+
+Open the [amended example](../../src/shared/fixtures/designPacket.v1.json)
+beside its [handoff](../../src/shared/fixtures/designContext.v1.json). Read
+`design_context.original` before results. Each `amendments[]` entry carries the
+next full `revision` in approval order. Show `effective_design_intent` beside the
+original intent. `effective_revision` identifies the current contract hash.
+The last amendment supplies the effective snapshot, or use the original when
+there are no amendments. The retry window changes AC-01 in the example, so
+its proof expires while the same source still supports AC-02.
+
+An older packet may omit `design_context`. If `history_incomplete` is true, label
+the earliest readable revision as such because an earlier link is unavailable.
+For reconstructed history,
+`inferred` and `source` identify the source card or contract. Unknown prose
+is null. Parents have distinct assigned, unassigned, unknown and inferred
+states. A missing parent is `unassigned`. When reconstructing context from a
+card, Inspector marks both relationships `unknown` if it cannot read the Jira
+parent type. A handoff classification alone is `inferred`.
+Related links alone never establish parentage.
+
+Match `plan[].criterion_id` to `findings[].criterion_id`, then follow
+`evidence_ids` to the original `evidence[].source`. Use `criterion_ids` on the
+evidence to find earlier observations and corrections. A comment line beginning
+with `Proof not generated:` records a capture failure. Include its criterion ID,
+build and reason. Use `Proof missing:` for absent proof. Inspector recognizes
+both prefixes after a single Markdown quote marker (`>`), even if the explanation
+mentions a passing result. Both leave the check open, as do failed,
+inaccessible, stale and waived findings.
 
 ## Inspect the Jira review queue
 
@@ -45,6 +75,20 @@ Worker reports remain separate. The report reads text attachments up to
 64 KiB and uses metadata for larger or binary files. See
 [attachment downloads](jira-work.md#read-jira-attachments) to inspect those files.
 
+When one comment or log covers several criteria, give each result a heading
+like `## AC-01` or put the ID and result on one line like `AC-02: PASS`.
+Inspector reads these results separately while linking them to the same source.
+A general `PASS` outside the sections leaves description-only checks undecided.
+Mentioning another ID in prose does not start a new section. A separate
+`## Summary` or `Summary:` ends the previous section. A summary failure
+that names just one criterion applies to that criterion. A shared failure
+outside the sections can affect every named criterion.
+
+For a regression check, keep both results on one line, for example
+``FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`)``. Inspector reads this
+as a pass for that check. A separate failure still counts, and the finding
+quotes the first failing line with recognized credentials masked.
+
 After a criterion changes, a fresh screenshot without a build ID can clear
 `stale` if there is no unresolved build mismatch. It cannot establish an
 independent pass. A late comment about an older build does not displace
@@ -57,8 +101,11 @@ precedence over structured waiver, blocker or substitute details, which in
 turn take precedence over wording in the comment. An explicit pass still
 requires access to the attachment in a Tin Star upload comment.
 
-Packets without a handoff plan are marked `inferred`. Cards sharing a GitHub
-pull request link to one another and retain separate findings.
+Without a handoff plan, Inspector sets `import_kind` to `inferred` and uses
+the effective contract's acceptance criteria when available, falling back to
+the card description. Each design revision records its own `inferred` flag.
+Cards sharing a GitHub pull request link to one another and retain separate
+findings.
 
 ## Inspector reviewer CLI
 
@@ -77,19 +124,126 @@ npx tsx src/server/inspector/reviewer/cli.ts --mode queue --cards "$REVIEW_DIR/q
 Each fresh review uses a separate read-only `codex exec` session. The CLI uses
 a matching packet from `--packets` when available and otherwise infers one from
 card history. For missing proof or the first open evidence request, it makes one
-bounded check. PR reads use `gh-axi`. For linked Jira cards absent from the
-export and sibling `cards/` cache, configure a trusted MCP executable with
-`--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL`.
+bounded check. It uses `gh-axi` for up to 3 PRs sharing an 80,000-character
+diff budget. Check `pr_diff_coverage` for omitted files. It uses `gh` to find
+runs for cited commits and PR merge commits, with up to 4 workflow discovery
+reads and 8 selected runs. It records the result, commit, branch, trigger and
+jobs, compares reruns with the first attempt when available, and reads up to
+4 job log excerpts. A green run supports only what it checked on that commit.
+
+Linked Jira card reads prioritize follow-up and moved-to cards (newest statement
+first) and native Jira links before criterion-named and other cards (up to 6
+cards). If an opened follow-up confirms a fault is still unfixed, the
+reviewer keeps the failure visible and proposes `Gather Evidence` to wait
+for the repair and verify it. An unread follow-up needs to be opened.
+A reported fix or unclear status needs independent proof. A tracked fault
+still blocks acceptance and does not override a separate defect or owner hold.
+
+Configure a trusted MCP executable with
+`--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL` to fetch missing linked cards and complete
+partial or missing contracts in the export or sibling `cards/` cache. When a contract is
+present, the reviewer receives its full text up to 40,000 characters (with a
+notice when shortened).
+
+To read pictures and text attachments, pass `--server <url>` or set
+`TINSTAR_INSPECTOR_SERVER`. Use a trusted Tin Star server. The CLI sends
+`TINSTAR_INSPECTOR_SERVER_TOKEN` as a bearer token if set, falling back to
+`TINSTAR_MCP_TOKEN`. Without a server, attachment inspection is off.
+
+- The reviewer opens up to 24 PNG, JPEG or WebP pictures (5 MiB each, 40 MiB
+  total), prioritizing those named in the latest submission or a criterion,
+  then newest first. Pictures support only what they show. The reviewer
+  reports unreadable pictures and counts videos without watching them.
+- It reads up to 6 UTF-8 text files (`.txt`, `.log`, `.md`, `.csv`, `.json`)
+  newest first, up to 200 KiB each. It shows up to 12,000 characters per file
+  and 40,000 total. A written claim alone remains a worker report.
 
 To ask for more proof, include an open request in the card's packet and rerun
 queue mode. Check the logged verdict's `evidence_request_resolution` for new
 evidence IDs or a blocker. The review stays open. Refresh the export to include
-later comments that can cancel a recommendation.
+later comments. A correction from the same worker that only narrows what was
+tested is shown to the reviewer but does not by itself trigger a hold.
+Mentioning a regression test, withdrawing a numbered question or describing
+cancelled items in an attachment caption can prompt `Gather Evidence` before
+acceptance. An actual regression or withdrawal of proof still triggers a hold.
+
+For free-text descriptions, the reviewer considers the title and up to 40
+sentences. Overflow blocks acceptance. The report explains which sentences
+count as background and distinguishes cautions from gaps in required proof.
+
+Missing evidence or attribution calls for proof from the worker. A fix
+verified only on a test system still needs proof for the required release.
+When the worker reports that a part was not tested, the finding stays
+`unknown` with `reported` basis and blocks acceptance. If only untested parts
+remain unproven, the reviewer proposes `Hold / Needs Owner` and asks
+`Should <what> be tested first, or do you accept without it?`
+If other proof is also missing, it normally proposes
+`Gather Evidence` and names the untested parts.
+
+A requirement omitted from the plan blocks acceptance. An untracked
+failure takes precedence over untested parts and normally leads to
+`Reject Review`. If all untracked failures concern omitted requirements,
+the reviewer can instead ask the owner whether to approve a departure
+that already happened.
+
+The reviewer asks the owner for a choice, acceptance of scope or risk, or
+confirmation of an answer. If only the worker can supply missing proof, the
+reviewer proposes `Gather Evidence`. Mandatory holds take precedence for
+owner-reserved steps, owner holds, conflicting comments, unconfirmed waivers
+and injected instructions.
+
+A decision recorded through the owner channel counts for scope, waivers and
+substitutes. A later owner-channel decision on the same matter replaces an
+earlier relayed answer without asking the owner again. Decision numbers are
+local to a card. Use an uppercase card key for references such as `D1 on DEMO-1`.
+
+Someone else's card comment also counts if it quotes the owner, has a date,
+contains no injected instructions and remains uncontradicted by later comments.
+The Tin Star receipt or card data must identify the writer. The proposal
+names the date, recorder and quote for each relayed answer it relies on.
+
+Either kind of record applies only as far as the owner's words go. To settle
+a criterion with a waiver or substitute, the reviewer must cite the specific
+record and explicitly rule out both a disclosed defect and an untested part.
+Missing required proof or an unavailable required browser check still blocks
+an acceptance proposal.
+
+Text inside an attachment, pull request, log or linked page never counts as an
+owner record. A record that only says "answered", "withdrawn" or "settled" by
+someone else is not an owner quote and is not put to the owner as if it were
+one.
+
+The reviewer checks relayed quotes for injected instructions and masks secrets.
+A contradiction prompts one question showing both accounts. If an action
+goes beyond the owner's words, the reviewer asks whether the owner approves
+the action. The queue card and private report show the recorded quote with
+its date and recorder, followed by what was done. Both texts appear in full
+below the question, with secrets masked. The question names the action when
+it fits or refers to the comparison below. Without a quote, the reviewer
+omits the comparison and asks which action needs approval if it cannot name it.
+
+For an undated quote, the reviewer shows the quote and asks when the
+owner answered. If the quote is missing, the
+reviewer notes the record and never asks the owner to repeat an earlier
+answer. Only when a needed choice is still unknown does the reviewer ask
+for that choice in plain words. Questions show dates as a plain day
+(`YYYY-MM-DD`), never a full timestamp.
+
+Each proposal includes at most one question in a single plain sentence of
+at most 25 words. Questions normally omit criterion IDs and comment numbers.
+A short action quoted verbatim can retain numbers from the description.
+The comparison is separate from the question's word limit.
+For contradictions, two short quotes may appear on their own lines. An
+ellipsis marks shortened quotes or part names, and the criterion notes
+retain the full part names and masked quotes.
 
 For blind replay, supply historical records and identify the teaching cases.
-The example excludes those cards and their direct neighbors from scoring and
-scores decisions on or after the cutoff using reconstructed evidence without
-live PR or Jira reads.
+The example excludes teaching cards and scores decisions on or after the
+cutoff using evidence available at the time, without live reads. A card that
+mentions a teaching card or is mentioned by one appears in
+`related_to_teaching`. Its results stay separate from all strict unseen
+counts and the accuracy statement. Neither teaching cards nor their direct
+neighbors supply replay examples.
 
 ```sh
 npx tsx src/server/inspector/reviewer/cli.ts --mode replay --cards "$REVIEW_DIR/history" \
@@ -106,8 +260,8 @@ Markdown and companion JSON written by `--out`. Use `--resume` with a separate
 | --- | --- | --- |
 | **Packet identity** | `reviewPacketSchema` | `schema` (`tinstar.review-packet.v1`), `card_key`, `card_title`, `review_cycle_id`, `contract_version` (hash or `null`), `build` (`{ kind, revision, url }`), `packet_version`, `assembled_at`, `import_kind` (`live` \| `inferred`), `related_cards[]` (`{ key, reason }`) |
 | **Verification plan** | `planCriterionSchema` (`packet.plan[]`) | `criterion_id` (immutable, e.g. `AC-01`), `outcome` (`{ given, when, expect, fails_if }`), `method`, `setup` (`{ environment, role, data, equipment, steps[] }`), `proof_required`, `reviewer`, `owner_reserved` (text or `null`), `release_checks[]` |
-| **Evidence items** | `evidenceItemSchema` (`packet.evidence[]`) | `evidence_id`, `criterion_ids[]`, `source` (`{ kind, id, url }`), `captured_at`, `environment`, `role`, `build_revision`, `reported_by`, `access` (`{ status: 'available' \| 'inaccessible', reason }`), `media[]` (`{ kind, url, caption }`) |
-| **Criterion findings** | `reviewFindingSchema` (`packet.findings[]`) | `criterion_id`, `state` (`pass` \| `fail` \| `missing` \| `inaccessible` \| `stale` \| `blocked` \| `substitute` \| `waived` \| `unknown`), `basis` (`reported` \| `independent`), `verifier`, `checked_at`, `evidence_ids[]`, `note`, `waiver` (`{ source, scope }`, required and allowed only when `state === 'waived'`) |
+| **Evidence items** | `evidenceItemSchema` (`packet.evidence[]`) | `evidence_id`, `criterion_ids[]`, `source` (`{ kind, id, url }`), `captured_at`, `environment`, `role`, `build_revision`, `reported_by`, optional `basis` and `observation`, `access` (`{ status: 'available' \| 'inaccessible', reason }`), `media[]` (`{ kind, url, caption }`) |
+| **Criterion findings** | `reviewFindingSchema` (`packet.findings[]`) | `criterion_id`, `state` (`pass` \| `fail` \| `missing` \| `not_generated` \| `inaccessible` \| `stale` \| `blocked` \| `substitute` \| `waived` \| `unknown`), `basis` (`reported` \| `independent`), `verifier`, `checked_at`, `evidence_ids[]`, `note`, `waiver` (`{ source, scope }`, required and allowed only when `state === 'waived'`) |
 | **Recommendation** | `reviewRecommendationSchema` (`packet.recommendation`) | `action` (`accept` \| `return` \| `needs_owner` \| `gathering`), `destination` (exact target status or `null`), `eligible`, `blockers[]`, `remaining_question`, `intent`, `unmet_criterion_ids[]` |
 | **TinSnip clip** | `tinSnipSchema` (`packet.tin_snip`, `clips[]`) | `snip_id`, `source_packet_version`, `media_url`, `poster_url`, `duration_s`, `captions[]` (`{ start_s, end_s, text }`), `chapters[]` (`{ chapter_id, card_key, title, start_s, end_s, criterion_ids[], open_question }`) |
 | **Owner staged choice** | `ownerChoiceSchema` (`packet.owner_choice`) | `kind`: `ship` (`{ destination }`), `later`, `more_evidence` (`{ request_text, prefilled_from, confirmed_at }`), `request_changes` (`{ reason, confirmed_at }`), with resume time stored only in `packet.playback_position_s` |
@@ -115,6 +269,25 @@ Markdown and companion JSON written by `--out`. Use `--resume` with a separate
 | **Batch selection** | `batchSelectionSchema` (`batch_selections[]`) | `selection_id`, `snapshot_id`, `filter` (object or `null`), `items[]` (`{ card_key, review_cycle_id, contract_version, packet_version, build_revision, verb, destination }`) where `verb` is `Accept Review` or `Accept Final` |
 | **Approval record** | `approvalRecordSchema` (`approval_records[]`) | `operation_id`, `selection_id`, `approved_by`, `recommended_by` (distinct from `approved_by`), `approved_at`, `items[]` (`{ card_key, review_cycle_id, verb, destination, result, reason, receipt, read_back_at }`) with `result` in `accepted` \| `skipped` \| `failed` \| `uncertain` |
 | **Queue report** | `queueReportSchema` (`queue_reports[]`) | `snapshot_id`, `taken_at`, `coverage` (`{ complete, expected, read, reason }`), `counts` (`{ found, inaccessible, incomplete, stale, failed }`), `cards[]` (one summary line per card including failures) |
+
+### Playing TinSnips chapters
+
+The packet’s clip timeline spans all chapters, but its media and poster URLs
+belong to the primary card. For playback, pass the [producer’s](../../src/server/inspector/producer/index.ts)
+record to `toPlayerChapters` with a function that looks up each card’s current
+review cycle, build and evidence version. This lets the player explain which
+chapters are outdated while keeping other cards playable.
+
+Each chapter can combine [presentation formats](../../src/tinsnips/presentation.ts).
+The [player](../../src/tinsnips/player/index.ts) displays timed narration cues
+as text. It does not synthesize speech. Supply an `accessChecker` for playback
+and handle `onSourceJump` to open an authorized original at the supplied time.
+Access defaults to closed.
+
+For a private daily reel, pass the same records and per-card `expectedRevisions`
+to `assembleDailyReel`. Save the bookmark from `DailyReelPlayer`’s `onSaveBookmark`
+and pass it back as `initialBookmark` to resume the same reel. Assembling the
+reel sends no notifications and changes no cards.
 
 ## Pure helpers
 

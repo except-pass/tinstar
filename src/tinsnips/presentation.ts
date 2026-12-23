@@ -1,4 +1,9 @@
 import { z } from 'zod'
+import { hierarchyRefSchema, cardAmendmentSchema, type HierarchyRef } from '../shared/designContext'
+export {
+  hierarchyStates, hierarchyStateSchema, hierarchyRefSchema, cardAmendmentSchema,
+  type HierarchyState, type HierarchyRef, type CardAmendment,
+} from '../shared/designContext'
 import {
   findingBasisSchema,
   findingStateSchema,
@@ -135,6 +140,7 @@ export type DemonstrationFocusArea = z.infer<typeof demonstrationFocusAreaSchema
 export const demonstrationBlockSchema = presentationBlockBaseSchema
   .extend({
     format: z.literal('demonstration'),
+    media_start_s: nonNegSeconds.optional(),
     media_url: shortLabel,
     poster_url: nullableText,
     has_original_audio: z.boolean(),
@@ -227,8 +233,7 @@ export const sequenceStepSchema = z
     source_evidence_id: nullableText,
     media_url: nullableText.optional().default(null),
     poster_url: nullableText.optional().default(null),
-    media_caption: nullableText.optional().default(null),
-  })
+    media_caption: nullableText.optional().default(null),  })
   .passthrough()
 export type SequenceStep = z.infer<typeof sequenceStepSchema>
 
@@ -297,47 +302,6 @@ export const chapterPresentationSchema = z
   })
   .passthrough()
 export type ChapterPresentation = z.infer<typeof chapterPresentationSchema>
-
-/**
- * Hierarchy reference preserving assigned, unassigned, unknown, and inferred as
- * distinct states.
- */
-export const hierarchyStates = ['assigned', 'unassigned', 'unknown', 'inferred'] as const
-export const hierarchyStateSchema = z.enum(hierarchyStates)
-export type HierarchyState = z.infer<typeof hierarchyStateSchema>
-
-export const hierarchyRefSchema = z
-  .object({
-    state: hierarchyStateSchema,
-    key: nullableText,
-    title: nullableText,
-    url: nullableText,
-    note: nonEmptyText,
-  })
-  .passthrough()
-  .superRefine((ref, ctx) => {
-    if (ref.state === 'assigned' && (!ref.key || !ref.title)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['key'],
-        message: 'Assigned initiative or epic must provide both key and title',
-      })
-    }
-  })
-export type HierarchyRef = z.infer<typeof hierarchyRefSchema>
-
-export const cardAmendmentSchema = z
-  .object({
-    amendment_id: shortLabel,
-    author: shortLabel,
-    date: shortLabel,
-    reason: nonEmptyText,
-    approval_source: shortLabel,
-    criteria_affected: z.array(shortLabel),
-    summary: nonEmptyText,
-  })
-  .passthrough()
-export type CardAmendment = z.infer<typeof cardAmendmentSchema>
 
 export const contextLinkSchema = z
   .object({

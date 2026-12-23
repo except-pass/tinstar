@@ -1,0 +1,217 @@
+{
+  "schema": "tinstar.review-packet.v1",
+  "card_key": "DEMO-1",
+  "card_title": "Retry an export safely",
+  "review_cycle_id": "rc-DEMO-1-current",
+  "contract_version": "254b7342011f52e721c9adf494b6fe68c61a2d1a8008fc339bdba27e7d94cc71",
+  "build": {"kind": "test", "revision": "r1", "url": null},
+  "packet_version": "pkt-c0667f86ecad",
+  "assembled_at": "2026-02-03T00:00:00.000Z",
+  "import_kind": "live",
+  "design_context": {
+    "schema": "tinstar.design-context.v1",
+    "original": {
+      "schema": "tinstar.design-context.v1",
+      "initiative": {"state": "unassigned", "key": null, "title": null, "url": null, "note": "No initiative assigned."},
+      "epic": {"state": "assigned", "key": "DEMO-10", "title": "Reliable exports", "url": null, "note": "Assigned at scope approval."},
+      "background": "A reader may lose the response after the job starts.",
+      "background_inferred": false,
+      "background_source": null,
+      "broader_objective": "Make report downloads reliable.",
+      "problem": "Retrying queues duplicate work.",
+      "original_design_intent": "Keep one job per request.\nA retry returns its original ID.",
+      "rationale": "The reader can recover without a second export.",
+      "design_references": [{"label": "Retry flow", "version": "v1", "url": "/design/exports/v1"}],
+      "acceptance_criteria": ["AC-01: Reuse the matching job.", "AC-02: Reject a filter mismatch."],
+      "verification_plan": {
+        "schema": "tinstar.verification-plan.v1",
+        "shared_setup": "Use an empty export queue.",
+        "criteria": [
+          {
+            "criterion_id": "AC-01",
+            "outcome": {"given": "An export started", "when": "The reader retries", "expect": "The same ID", "fails_if": "A second job starts"},
+            "method": "independent_test",
+            "setup": {
+              "environment": "isolated",
+              "role": "reader",
+              "data": "one report",
+              "build": null,
+              "equipment": "test client",
+              "steps": ["Retry the export."]
+            },
+            "proof_required": "Both IDs and the job count",
+            "reviewer": "demo-reviewer",
+            "owner_reserved": null,
+            "release_checks": []
+          },
+          {
+            "criterion_id": "AC-02",
+            "outcome": {"given": "An existing key", "when": "Filters change", "expect": "Conflict", "fails_if": "The job changes"},
+            "method": "automated_check",
+            "setup": {
+              "environment": "isolated",
+              "role": "reader",
+              "data": "two filters",
+              "build": null,
+              "equipment": "test client",
+              "steps": ["Change the filter."]
+            },
+            "proof_required": "Conflict response and original job",
+            "reviewer": "demo-reviewer",
+            "owner_reserved": null,
+            "release_checks": []
+          }
+        ]
+      },
+      "contract_version": "996de917a13562ff1b3c94720ad653224fb2e3ab17106b1c6aa4fbc71d800cc7",
+      "revision_id": "initial",
+      "inferred": false,
+      "source": "Implementation contract 029ccc950e5c270f16fc93f5ec5987a5119ca29b241991e329f112b1f398b6d6"
+    },
+    "amendments": [
+      {
+        "amendment_id": "retry-window",
+        "author": "demo-designer",
+        "date": "2026-02-02",
+        "reason": "Readers need to resume interrupted downloads the next morning.",
+        "approval_source": "DEMO-1 decision 2",
+        "criteria_affected": ["AC-01"],
+        "summary": "Specify a 24-hour retry window.",
+        "revision": {
+          "schema": "tinstar.design-context.v1",
+          "initiative": {"state": "unassigned", "key": null, "title": null, "url": null, "note": "No initiative assigned."},
+          "epic": {"state": "assigned", "key": "DEMO-10", "title": "Reliable exports", "url": null, "note": "Assigned at scope approval."},
+          "background": "A reader may lose the response after the job starts.",
+          "background_inferred": false,
+          "background_source": null,
+          "broader_objective": "Make report downloads reliable.",
+          "problem": "Retrying queues duplicate work.",
+          "original_design_intent": "Reuse the job for retries within 24 hours.",
+          "rationale": "The reader can recover without a second export.",
+          "design_references": [{"label": "Retry flow", "version": "v2", "url": "/design/exports/v2"}],
+          "acceptance_criteria": ["AC-01: Reuse the matching job.", "AC-02: Reject a filter mismatch."],
+          "verification_plan": {
+            "schema": "tinstar.verification-plan.v1",
+            "shared_setup": "Use an empty export queue.",
+            "criteria": [
+              {
+                "criterion_id": "AC-01",
+                "outcome": {"given": "An export started", "when": "The reader retries", "expect": "The same ID", "fails_if": "A second job starts"},
+                "method": "independent_test",
+                "setup": {
+                  "environment": "isolated",
+                  "role": "reader",
+                  "data": "one report",
+                  "build": null,
+                  "equipment": "test client",
+                  "steps": ["Retry the export."]
+                },
+                "proof_required": "Both IDs and the job count",
+                "reviewer": "demo-reviewer",
+                "owner_reserved": null,
+                "release_checks": []
+              },
+              {
+                "criterion_id": "AC-02",
+                "outcome": {"given": "An existing key", "when": "Filters change", "expect": "Conflict", "fails_if": "The job changes"},
+                "method": "automated_check",
+                "setup": {
+                  "environment": "isolated",
+                  "role": "reader",
+                  "data": "two filters",
+                  "build": null,
+                  "equipment": "test client",
+                  "steps": ["Change the filter."]
+                },
+                "proof_required": "Conflict response and original job",
+                "reviewer": "demo-reviewer",
+                "owner_reserved": null,
+                "release_checks": []
+              }
+            ]
+          },
+          "contract_version": "254b7342011f52e721c9adf494b6fe68c61a2d1a8008fc339bdba27e7d94cc71",
+          "revision_id": "retry-window",
+          "inferred": false,
+          "source": "Implementation contract 4413af6ea8e685815ffe63eb72af1ac526081521763ff78066a6cc49a2e6954b"
+        },
+        "inferred": false
+      }
+    ],
+    "effective_revision": "254b7342011f52e721c9adf494b6fe68c61a2d1a8008fc339bdba27e7d94cc71",
+    "effective_design_intent": "Reuse the job for retries within 24 hours."
+  },
+  "related_cards": [],
+  "plan": [
+    {
+      "criterion_id": "AC-01",
+      "outcome": {"given": "An export started", "when": "The reader retries", "expect": "The same ID", "fails_if": "A second job starts"},
+      "method": "independent_test",
+      "setup": {"environment": "isolated", "role": "reader", "data": "one report", "equipment": "test client", "steps": ["Retry the export."]},
+      "proof_required": "Both IDs and the job count",
+      "reviewer": "demo-reviewer",
+      "owner_reserved": null,
+      "release_checks": []
+    },
+    {
+      "criterion_id": "AC-02",
+      "outcome": {"given": "An existing key", "when": "Filters change", "expect": "Conflict", "fails_if": "The job changes"},
+      "method": "automated_check",
+      "setup": {"environment": "isolated", "role": "reader", "data": "two filters", "equipment": "test client", "steps": ["Change the filter."]},
+      "proof_required": "Conflict response and original job",
+      "reviewer": "demo-reviewer",
+      "owner_reserved": null,
+      "release_checks": []
+    }
+  ],
+  "evidence": [
+    {
+      "evidence_id": "comment-1",
+      "criterion_ids": ["AC-01", "AC-02"],
+      "source": {"kind": "jira_comment", "id": "1", "url": null},
+      "captured_at": "2026-02-01T12:00:00.000Z",
+      "environment": "unspecified",
+      "role": "independent-reviewer",
+      "build_revision": "r1",
+      "reported_by": "inspector:review",
+      "basis": "independent",
+      "observation": "Both checks passed",
+      "access": {"status": "available", "reason": null},
+      "media": []
+    }
+  ],
+  "findings": [
+    {
+      "criterion_id": "AC-01",
+      "state": "stale",
+      "basis": "independent",
+      "verifier": "inspector:assembler",
+      "checked_at": "2026-02-03T00:00:00.000Z",
+      "evidence_ids": ["comment-1"],
+      "note": "Evidence predates the criterion revision or targets a different build than r1."
+    },
+    {
+      "criterion_id": "AC-02",
+      "state": "pass",
+      "basis": "independent",
+      "verifier": "inspector:review",
+      "checked_at": "2026-02-01T12:00:00.000Z",
+      "evidence_ids": ["comment-1"],
+      "note": "Both checks passed"
+    }
+  ],
+  "recommendation": {
+    "action": "gathering",
+    "destination": null,
+    "eligible": false,
+    "blockers": ["AC-01 (stale): Evidence predates the criterion revision or targets a different build than r1."],
+    "remaining_question": "Collect missing, inaccessible, stale, or independent proof for AC-01.",
+    "intent": "Gather remaining proof for DEMO-1 before owner review.",
+    "unmet_criterion_ids": ["AC-01"]
+  },
+  "tin_snip": null,
+  "owner_choice": null,
+  "playback_position_s": 0,
+  "evidence_requests": [],
+  "coverage_notes": {"comments_complete": true, "attachments_status": "available"}
+}

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import fixtureBundle from '../../shared/eventer.fixture.json'
 import {
   eventerReplayFixtureBundleSchema,
+  reconcileJournalAccounting,
   type EventerDelta,
   type EventerHistoryEntry,
   type EventerSnapshot,
@@ -10,6 +11,7 @@ import {
   applyDelta,
   applyHistoryResume,
   applySnapshot,
+  cardFreshness,
   cardNodeKey,
   checkStaleness,
   createInitialMonitorState,
@@ -17,17 +19,26 @@ import {
   deriveActivePathAtProgress,
   deriveBackgroundEdges,
   deriveSummaryCounts,
+  entryDisplayTime,
   eventNodeKey,
   findLinkedCardKeyForWorker,
+  formatAlarmSourceSummary,
+  formatCoverageGapEntrySummary,
+  formatCoverageGapsSummary,
   formatEntryVerdict,
   formatMonitorTime,
   formatSelectionOutcomeLabel,
+  formatSourceName,
   formatTimeZoneLabel,
+  isCardOld,
+  isListenerEnded,
+  isListenerFinished,
   listenerNodeKey,
   MAX_ACTIVE_ANIMATIONS,
   MAX_ENDED_ITEMS,
   type EventerMonitorState,
   MAX_RETAINED_EVENTS,
+  partitionGroupItems,
   resolveListenerForOutcome,
   selectMonitorItem,
   setFollowingLatest,
@@ -97,11 +108,12 @@ function advance(state: EventerMonitorState, changes: EventerDelta['changes'], n
 describe('EventerMonitor pure store', () => {
   const initial = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0).state
 
-  it('preserves known sources when catch-up omits source details', () => {
+  it('does not treat history rows as applied feed changes', () => {
     const { state } = applyHistoryResume(initial, bundle.resume_examples[0], T0)
     expect(state.sources).toEqual(initial.sources)
     expect(state.coverage?.sources).toEqual(initial.sources)
-    expect(state.history).toHaveLength(7)
+    expect(state.cursor).toBe(initial.cursor)
+    expect(state.history).toEqual(initial.history)
   })
 
   it('pages gap rows without counting them as logged or newly arrived events', () => {
@@ -112,14 +124,101 @@ describe('EventerMonitor pure store', () => {
       outcome_summary: 'coverage_gap', evaluation_status: 'partial_coverage',
     }
     const paused = setFollowingLatest({ ...initial, visibleLogLimit: 2 }, false)
-    const { state } = applyHistoryResume(paused, { ...resume, entries: [gap, makeEntry(8)] }, T0)
+    const { state, action } = applyHistoryResume(paused, {
+      ...resume, rebuild_required: false, entries: [gap, makeEntry(8)],
+    }, T0)
+    expect(action).toBe('rebuild_snapshot')
+    expect(state.cursor).toBeNull()
     expect(state.history).toHaveLength(8)
     expect(deriveSummaryCounts(state)).toMatchObject({ totalRetained: 7, newSincePause: 1, visibleLogStart: 4 })
   })
 
-  it('keeps the expiry notice across the required snapshot rebuild', () => {
-    const expired = applyHistoryResume(initial, bundle.resume_examples[2], T0).state
-    expect(applySnapshot(expired, bundle.snapshot, T0).state.retentionNotice).toContain('retention floor')
+  it('keeps a reported gap, older rows and the paused window when rebuilding from a shorter snapshot', () => {
+    const selection = { kind: 'event', cursor: initial.history[0]!.cursor, replay: true } as const
+    const paused = selectMonitorItem({ ...initial, visibleLogLimit: 6 }, selection)
+    const gap = applyHistoryResume(paused, bundle.resume_examples[1], T0).state
+    const snap = {
+      ...bundle.snapshot,
+      snapshot_watermark: { ...bundle.snapshot.snapshot_watermark, sequence: 7, cursor: 'ev:seq:7' },
+      recent_history: [makeEntry(7)],
+      deliveries: [], listeners: [], targets: [], cards: [],
+    }
+    const rebuilt = applySnapshot(gap, snap, T0).state
+    expect(rebuilt.gaps).toEqual(gap.gaps)
+    expect(rebuilt.coverage?.status).toBe('coverage_gap')
+    expect(rebuilt.history).toEqual([...initial.history, makeEntry(7)])
+    expect(rebuilt.selection).toEqual(selection)
+    expect(rebuilt.visibleLogLimit).toBe(7)
+    expect(rebuilt.newSincePause).toBe(1)
+    expect(rebuilt.deliveries).toEqual(initial.deliveries)
+    const recipients = Object.values(initial.deliveries).map(delivery => delivery.recipient)
+    expect(rebuilt.targets).toEqual([...new Map(recipients.map(target => [target.target_id, target])).values()])
+    const uninterrupted = advance(paused, [{ kind: 'event_evaluated', entry: makeEntry(7) }])
+    const verdict = formatEntryVerdict(uninterrupted.history[5]!, uninterrupted)
+    expect(verdict.text).toContain('accepted')
+    expect(formatEntryVerdict(rebuilt.history[5]!, rebuilt)).toEqual(verdict)
+  })
+
+  it.each(['unknown', 'rollback'])('replaces the prior timeline after %s', reason => {
+    const paused = selectMonitorItem({
+      ...initial, retentionEvictedCount: 3, visibleLogLimit: 6, newSincePause: 2,
+    }, { kind: 'event', cursor: 'ev:seq:2', replay: true })
+    const gap = applyHistoryResume(paused, bundle.resume_examples[1], T0).state
+    const expired = applyHistoryResume(gap, bundle.resume_examples[2], T0).state
+    expect(expired.retentionNotice).not.toBeNull()
+    const pending = reason === 'unknown' ? applyHistoryResume(expired, {
+      schema: bundle.snapshot.schema, status: 'unknown', server_time: bundle.snapshot.server_time,
+      reason: 'Unknown cursor',
+    }, T0).state : expired
+    if (reason === 'unknown') {
+      expect(pending.status).toBe('stale')
+      expect(pending.retentionNotice).toEqual(expired.retentionNotice)
+      expect(pending.lastReliableAt).toBe(gap.lastReliableAt)
+      expect(pending.history).toEqual(gap.history)
+    }
+    const sequence = reason === 'unknown' ? 6 : 2
+    const snap = {
+      ...bundle.snapshot,
+      snapshot_watermark: { ...bundle.snapshot.snapshot_watermark, sequence, cursor: `ev:seq:${sequence}` },
+      recent_history: [makeEntry(2, true)], listeners: [], cards: [], deliveries: [], targets: [],
+    }
+    const fresh = applySnapshot(createInitialMonitorState(), snap, T0)
+    expect(fresh.ok).toBe(true)
+    expect(applySnapshot(pending, snap, T0)).toEqual(fresh)
+  })
+
+  it('extends expiry through the next snapshot only and combines successive interruptions', () => {
+    const refusal = bundle.resume_examples[2]!
+    const expired = applyHistoryResume(initial, refusal, T0).state
+    expect(expired.retentionNotice).toMatchObject({ from: initial.lastReliableAt, to: refusal.server_time })
+    expect(applySnapshot(expired, bundle.snapshot, T0).state.retentionNotice?.to).toBe(bundle.snapshot.server_time)
+    const snapshot = { ...bundle.snapshot, server_time: '2026-10-25T14:07:00Z' }
+    const rebuilt = applySnapshot(expired, snapshot, T0).state
+    expect(rebuilt.retentionNotice).toMatchObject({ from: initial.lastReliableAt, to: snapshot.server_time })
+    const resumed = applyHistoryResume(rebuilt, bundle.resume_examples[0], T0).state
+    const later = applySnapshot(resumed, { ...snapshot, server_time: '2026-10-25T14:08:00Z' }, T0).state
+    expect(later.retentionNotice).toEqual(rebuilt.retentionNotice)
+    const second = applyHistoryResume(later, { ...refusal, server_time: '2026-10-25T14:09:00Z' }, T0).state
+    const to = '2026-10-25T14:10:00Z'
+    expect(applySnapshot(second, { ...snapshot, server_time: to }, T0).state.retentionNotice)
+      .toMatchObject({ from: initial.lastReliableAt, to })
+  })
+
+  it('clears the notice only after eviction moves the oldest event past the gap', () => {
+    const expired = applyHistoryResume({ ...initial, lastReliableAt: null }, {
+      ...bundle.resume_examples[2], server_time: makeEntry(2).recorded_at,
+    }, T0).state
+    const history = Array.from({ length: MAX_RETAINED_EVENTS }, (_, i) => makeEntry(i + 1))
+    const last = history.at(-1)!
+    let state = applySnapshot({ ...expired, history: [] }, {
+      ...bundle.snapshot, recent_history: history, server_time: makeEntry(2).recorded_at,
+      snapshot_watermark: { ...bundle.snapshot.snapshot_watermark, sequence: last.sequence, cursor: last.cursor },
+    }, T0).state
+    expect(state.retentionNotice?.from).toBeNull()
+    state = advance(state, [{ kind: 'event_evaluated', entry: makeEntry(last.sequence + 1) }])
+    expect(state.retentionNotice?.to).toBe(makeEntry(2).recorded_at)
+    state = advance(state, [{ kind: 'event_evaluated', entry: makeEntry(last.sequence + 2) }])
+    expect(state.retentionNotice).toBeNull()
   })
 
   it.each([
@@ -134,13 +233,18 @@ describe('EventerMonitor pure store', () => {
     expect(applySnapshot(selected, empty, T0).state.selection.kind).toBe('none')
   })
 
-  it('counts unique delta and catch-up events while paused at capacity', () => {
+  it('counts unique events across a snapshot rebuild while paused at capacity', () => {
     const history = Array.from({ length: MAX_RETAINED_EVENTS }, (_, i) => makeEntry(i + 1))
     let state = setFollowingLatest({ ...initial, history }, false)
     const next = makeEntry(MAX_RETAINED_EVENTS + 1)
     state = advance(state, [{ kind: 'event_evaluated', entry: next }])
     const last = makeEntry(next.sequence + 1)
-    state = applyHistoryResume(state, { ...bundle.resume_examples[0], entries: [next, last], next_cursor: last.cursor }, T0).state
+    const expired = applyHistoryResume(state, bundle.resume_examples[2], T0).state
+    state = applySnapshot(expired, {
+      ...bundle.snapshot, recent_history: [next, last],
+      snapshot_watermark: { ...bundle.snapshot.snapshot_watermark, sequence: last.sequence, cursor: last.cursor },
+    }, T0).state
+    expect(state.history).toHaveLength(MAX_RETAINED_EVENTS)
     expect(deriveSummaryCounts(state).newSincePause).toBe(2)
     expect(deriveSummaryCounts(setFollowingLatest(state, true)).newSincePause).toBe(0)
   })
@@ -176,9 +280,7 @@ describe('EventerMonitor pure store', () => {
     expect(state.cards.at(-1)?.card.card_id).toBe('old-336')
     expect(state.targets.filter(t => t.target_id.startsWith('linked-'))).toHaveLength(336)
     const entries = Array.from({ length: MAX_RETAINED_EVENTS }, (_, i) => makeEntry(state.sequence! + i + 1))
-    state = applyHistoryResume(state, {
-      ...bundle.resume_examples[0], cursor: state.cursor, next_cursor: entries.at(-1)!.cursor, entries,
-    }, T0 + 15 * 86400000).state
+    state = advance(state, entries.map(entry => ({ kind: 'event_evaluated', entry })), T0 + 15 * 86400000)
     expect(state.deliveries['match-336']).toBeUndefined()
     expect(state.targets.some(t => t.target_id === 'linked-1')).toBe(false)
     expect(state.targets.some(t => t.target_id === 'linked-336')).toBe(true)
@@ -195,10 +297,10 @@ describe('EventerMonitor pure store', () => {
     expect(state.cards.map(c => c.card.card_id)).toEqual(cards.slice(0, -1).map(c => c.card_id))
   })
 
-  it('retains timeout evidence through unrelated deltas and catch-up', () => {
+  it('retains timeout evidence through unrelated deltas', () => {
     const delivery = { ...bundle.snapshot.deliveries[0]!, cause: 'timeout' as const, delivery_id: 'timeout', match_event_id: null }
     const updated = advance(initial, [{ kind: 'delivery_updated', delivery }])
-    const { state } = applyHistoryResume(advance(updated, []), bundle.resume_examples[0], T0)
+    const state = advance(updated, [])
     expect(state.deliveries.timeout).toEqual(delivery)
   })
 
@@ -220,6 +322,47 @@ describe('EventerMonitor pure store', () => {
     const stale = advance(initial, [{ kind: 'source_health_changed', source: { ...source, health: 'stale' } }])
     expect(stale.coverage?.status).toBe('partial')
     expect(advance(stale, [{ kind: 'source_health_changed', source }]).coverage?.status).toBe('complete')
+  })
+
+  it('retains a history gap through source removal and applies later changes in the same delta', () => {
+    const publisher = { ...initial.sources[0]!, source_id: 'publish:mate.alpha.sample.v1:fixture:one', health: 'stale' as const, journal_accounting: null }
+    const { gaps, status } = reconcileJournalAccounting([publisher], 0, bundle.snapshot.server_time)
+    const interrupted = applyHistoryResume(initial, bundle.resume_examples[1], T0).state
+    const rebuilt = applySnapshot(interrupted, {
+      ...bundle.snapshot, coverage: { ...bundle.snapshot.coverage, status, gaps, sources: [...initial.sources, publisher] },
+    }, T0).state
+    expect(rebuilt.gaps).toHaveLength(2)
+    const removal = { kind: 'source_removed' as const, source_id: publisher.source_id, coverage: bundle.snapshot.coverage }
+    const removed = advance(rebuilt, [removal])
+    expect(removed.gaps).toEqual(interrupted.gaps)
+    expect(removed.coverage).toMatchObject({ status: 'coverage_gap', gaps: interrupted.gaps, sources: initial.sources })
+    const stale = { ...initial.sources[0]!, health: 'stale' as const }
+    const another = { ...gaps[0]!, gap_id: 'gap:other', source_id: stale.source_id }
+    const mixed = advance(rebuilt, [removal, { kind: 'source_health_changed', source: stale }, { kind: 'coverage_gap_recorded', gap: another }])
+    expect(mixed.sources[0]).toEqual(stale)
+    expect(mixed.gaps).toEqual([...interrupted.gaps, another])
+    expect(mixed.coverage).toMatchObject({ status: 'coverage_gap', gaps: mixed.gaps, sources: mixed.sources })
+  })
+
+  it('clears only the recovered source health gap from live and rebuilt coverage', () => {
+    const publisher = { ...initial.sources[0]!, source_id: 'publish:mate.alpha.sample.v1:fixture:one', provider: 'publish', family: 'team' as const }
+    const other = initial.sources[0]!
+    const sources = [publisher, other].map(source => ({ ...source, health: 'stale' as const, journal_accounting: null }))
+    const { gaps, status } = reconcileJournalAccounting(sources, 0, bundle.snapshot.server_time)
+    const snapshot = { ...bundle.snapshot, coverage: { sources, gaps, status, lag_ms: null } }
+    const start = applySnapshot(createInitialMonitorState(), snapshot, T0).state
+    expect(start.gaps).toHaveLength(2)
+    const pending = advance(start, [{ kind: 'source_health_changed', source: { ...publisher, journal_accounting: null } }])
+    expect(pending.gaps).toEqual(start.gaps)
+    const live = advance(pending, [{ kind: 'source_health_changed', source: publisher }])
+    expect(live.gaps).toEqual([gaps[1]])
+    expect(live.coverage).toMatchObject({ status: 'coverage_gap', gaps: live.gaps })
+    const recovered = advance(live, [{ kind: 'source_health_changed', source: other }])
+    expect(recovered.gaps).toEqual([])
+    expect(recovered.coverage).toMatchObject({ status: 'complete', gaps: [] })
+    const rebuilt = applySnapshot({ ...start, cursor: null }, { ...snapshot, coverage: recovered.coverage! }, T0)
+    expect(rebuilt.state.gaps).toEqual([])
+    expect(rebuilt.state.coverage).toEqual(recovered.coverage)
   })
 
   it.each(['source_missing', 'source_stale', 'partial_coverage'] as const)('shows %s on uncertain paths', status => {
@@ -302,7 +445,7 @@ describe('EventerMonitor pure store', () => {
     expect(formatEntryVerdict(bundle.snapshot.recent_history[5]!, state).text).toContain('accepted')
   })
 
-  it('distinguishes not_evaluated from no_match on delta arrival and requests history on cursor mismatch', () => {
+  it('distinguishes not_evaluated from no_match on delta arrival and requests reconnect on cursor mismatch', () => {
     const { state: s1 } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
 
     // Matching previous_cursor applies cleanly
@@ -313,7 +456,7 @@ describe('EventerMonitor pure store', () => {
     expect(counts.unmatchedRetained).toBe(2)
     expect(counts.notEvaluatedRetained).toBe(1)
 
-    // Out-of-order delta (previous_cursor !== current cursor) refuses to apply and requests history catch-up
+    // Out-of-order delta (previous_cursor !== current cursor) refuses to apply and requests reconnect
     const gapDelta: EventerDelta = {
       ...bundle.deltas[0]!,
       previous_cursor: 'ev:seq:99',
@@ -321,7 +464,7 @@ describe('EventerMonitor pure store', () => {
       sequence: 100,
     }
     const resGap = applyDelta(s2, gapDelta, T0 + 40_000)
-    expect(resGap.action).toBe('need_history')
+    expect(resGap.action).toBe('reconnect')
     expect(resGap.state.cursor).toBe('ev:seq:7')
   })
 
@@ -377,7 +520,6 @@ describe('EventerMonitor pure store', () => {
     expect(badDelta.state.cards).toHaveLength(7)
     expect(badDelta.state.parseWarnings).toHaveLength(2)
 
-    // History gap resume records gap and requests snapshot rebuild when rebuild_required is true
     const gapResume = applyHistoryResume(s1, bundle.resume_examples[1], T0 + 3000)
     expect(gapResume.action).toBe('rebuild_snapshot')
     expect(gapResume.state.gaps).toHaveLength(1)
@@ -386,7 +528,7 @@ describe('EventerMonitor pure store', () => {
     // Expired cursor resume records retention notice and triggers rebuild_snapshot
     const expiredResume = applyHistoryResume(s1, bundle.resume_examples[2], T0 + 4000)
     expect(expiredResume.action).toBe('rebuild_snapshot')
-    expect(expiredResume.state.retentionNotice).toContain('retention floor')
+    expect(expiredResume.state.retentionNotice?.reason).toContain('retention floor')
     expect(expiredResume.state.cursor).toBeNull()
   })
 
@@ -609,5 +751,180 @@ describe('EventerMonitor pure store', () => {
     const verdict = formatEntryVerdict(bundle.snapshot.recent_history[1]!, state)
     expect(verdict.routePart).toBe('DEMO-101 → demo-task-401 (mate-alpha)')
     expect(verdict.statusPart).toBe('· carried out')
+  })
+
+  it('uses event happened time rather than recorded_at and formats missing-event notices plainly', () => {
+    const refNow = new Date(2026, 9, 15, 14, 5, 0).getTime()
+    const yesterday = new Date(2026, 9, 14, 9, 30, 0).toISOString()
+    const earlierToday = new Date(2026, 9, 15, 11, 20, 0).toISOString()
+    const receivedNow = new Date(2026, 9, 15, 14, 5, 0).toISOString()
+
+    const baseFact = makeEntry(1)
+    expect(baseFact.kind).toBe('fact')
+    if (baseFact.kind !== 'fact' || !baseFact.event || baseFact.event.kind !== 'fact') throw new Error('Expected fact')
+
+    const factWithOccurred = {
+      ...baseFact,
+      recorded_at: receivedNow,
+      event: { ...baseFact.event, occurred_at: yesterday, observed_at: earlierToday },
+    }
+    expect(entryDisplayTime(factWithOccurred)).toBe(yesterday)
+    expect(formatMonitorTime(entryDisplayTime(factWithOccurred), refNow)).toBe('Oct 14 09:30:00')
+
+    const factObservedOnly = {
+      ...baseFact,
+      recorded_at: receivedNow,
+      event: { ...baseFact.event, occurred_at: null, timing_honesty: 'observed_only' as const, observed_at: earlierToday },
+    }
+    expect(entryDisplayTime(factObservedOnly)).toBe(earlierToday)
+    expect(formatMonitorTime(entryDisplayTime(factObservedOnly), refNow)).toBe('11:20:00')
+
+    const stateEntry = {
+      ...makeEntry(2),
+      kind: 'state' as const,
+      recorded_at: receivedNow,
+      event: { ...bundle.snapshot.current_states[0]!, observed_at: yesterday },
+    }
+    expect(entryDisplayTime(stateEntry)).toBe(yesterday)
+
+    const gap1 = {
+      gap_id: 'gap-1',
+      source_id: null,
+      reason: 'dropped_events' as const,
+      expected_count: 1,
+      accounted_count: 0,
+      missing_count: 1,
+      from_cursor: '1',
+      to_cursor: '1',
+      detected_at: earlierToday,
+      detail: 'Technical stream detail 1',
+    }
+    const gap2 = {
+      ...gap1,
+      gap_id: 'gap-2',
+      missing_count: 4,
+      detected_at: yesterday,
+      detail: 'Technical stream detail 2',
+    }
+    const gapUnknown = {
+      ...gap1,
+      gap_id: 'gap-3',
+      reason: 'unobserved_window' as const,
+      expected_count: null,
+      accounted_count: null,
+      missing_count: null,
+      detected_at: yesterday,
+      detail: 'not observed before yesterday',
+    }
+
+    const zero = { ...gap1, missing_count: 0 }
+    const balanced = { ...gap2, missing_count: null, accounted_count: 1 }
+    expect(formatCoverageGapEntrySummary(zero, refNow)).toBe('Some events may be missing since 11:20:00')
+    expect(formatCoverageGapsSummary([balanced, gapUnknown], refNow)).toBe('Some events may be missing since Oct 14 09:30:00')
+    expect(formatCoverageGapsSummary([gap1, balanced], refNow)).toBe('At least 1 event missing since Oct 14 09:30:00')
+    expect(formatCoverageGapEntrySummary(gap1, refNow)).toBe('1 event missing since 11:20:00')
+    expect(formatCoverageGapsSummary([gap1, gap2], refNow)).toBe('5 events missing since Oct 14 09:30:00')
+    expect(formatCoverageGapsSummary([gapUnknown], refNow)).toBe('Some events may be missing since Oct 14 09:30:00')
+    expect(formatCoverageGapsSummary([gap1, gapUnknown], refNow)).toBe('At least 1 event missing since Oct 14 09:30:00')
+  })
+
+  it('treats missing card freshness as unknown (never fresh) and updates unwired cards across deltas', () => {
+    const baseCard = bundle.snapshot.cards[0]!
+    expect(cardFreshness({ freshness: undefined })).toBe('unknown')
+    expect(isCardOld({ freshness: undefined })).toBe(false)
+    expect(isCardOld({ freshness: 'fresh' })).toBe(false)
+    expect(isCardOld({ freshness: 'stale' })).toBe(true)
+
+    const unwiredCard = {
+      ...baseCard,
+      card_id: 'jira:demo.atlassian.invalid:10001:90999',
+      card_key: 'DEMO-999',
+      wiring_status: 'unwired' as const,
+      listener_ids: [],
+      freshness: 'fresh' as const,
+    }
+    let state = applySnapshot(createInitialMonitorState(), { ...bundle.snapshot, cards: [unwiredCard] }, T0).state
+    expect(state.cards[0]?.ended).toBe(false)
+
+    state = advance(state, [{ kind: 'card_wait_changed', card: { ...unwiredCard, freshness: 'stale' } }], T0 + 10_000)
+    expect(isCardOld(state.cards[0]!.card)).toBe(true)
+
+    state = advance(state, [{ kind: 'card_wait_changed', card: { ...unwiredCard, status: 'Done', freshness: 'fresh' } }], T0 + 20_000)
+    expect(state.cards[0]?.ended).toBe(true)
+    state = selectMonitorItem(state, { kind: 'card', cardId: unwiredCard.card_id })
+    state = advance(state, [{ kind: 'card_removed', card_id: 'another-card' }], T0 + 25_000)
+    expect(state.selection).toEqual({ kind: 'card', cardId: unwiredCard.card_id })
+    state = advance(state, [{ kind: 'card_removed', card_id: unwiredCard.card_id }], T0 + 30_000)
+    expect(state.cards).toEqual([])
+    expect(state.selection).toEqual({ kind: 'none' })
+  })
+
+  it('keeps failed_to_arm active for display without changing isListenerEnded trimming semantics', () => {
+    expect(isListenerEnded('armed')).toBe(false)
+    expect(isListenerEnded('paused')).toBe(false)
+    expect(isListenerEnded('failed_to_arm')).toBe(true)
+    expect(isListenerEnded('matched')).toBe(true)
+
+    expect(isListenerFinished('armed')).toBe(false)
+    expect(isListenerFinished('paused')).toBe(false)
+    expect(isListenerFinished('failed_to_arm')).toBe(false)
+    for (const status of ['matched', 'timed_out', 'expired', 'cancelled'] as const) {
+      expect(isListenerFinished(status)).toBe(true)
+    }
+
+    const items = [
+      { id: 'f1', finished: true, pinned: false },
+      { id: 'a1', finished: false, pinned: false },
+      { id: 'f2', finished: true, pinned: true },
+      { id: 'a2', finished: false, pinned: false },
+    ]
+    const collapsed = partitionGroupItems(items, {
+      isFinished: item => item.finished,
+      isPinned: item => item.pinned,
+      activeExpanded: false,
+      finishedExpanded: false,
+      maxActiveVisible: 1,
+    })
+    expect(collapsed.visibleActive.map(i => i.id)).toEqual(['a1'])
+    expect(collapsed.hiddenActiveCount).toBe(1)
+    expect(collapsed.visibleFinished.map(i => i.id)).toEqual(['f2'])
+    expect(collapsed.collapsibleFinishedCount).toBe(1)
+    expect(collapsed.totalFinishedCount).toBe(2)
+
+    const expanded = partitionGroupItems(items, {
+      isFinished: item => item.finished,
+      isPinned: item => item.pinned,
+      activeExpanded: true,
+      finishedExpanded: true,
+      maxActiveVisible: 1,
+    })
+    expect(expanded.visibleActive.map(i => i.id)).toEqual(['a1', 'a2'])
+    expect(expanded.visibleFinished.map(i => i.id)).toEqual(['f1', 'f2'])
+  })
+
+  it('formats plain source names and alarm summaries', () => {
+    expect(formatSourceName({ source_id: 'jira:cloud:demo:project:10001', family: 'jira' })).toBe('Jira')
+    expect(formatSourceName({ source_id: 'jira:cloud:demo:project:10001:state', family: 'jira' })).toBe('Jira status')
+    expect(formatSourceName({ source_id: 'github:workflow-completion', family: 'ci' })).toBe('CI runs')
+    expect(formatSourceName({ source_id: 'github:workflow-deployment', family: 'deployment' })).toBe('Deployments')
+    expect(formatSourceName({ source_id: 'github:demo-release-state', family: 'release' })).toBe('Release status')
+    expect(formatSourceName({ source_id: 'github:demo-release-tags', family: 'github' })).toBe('Version tags')
+    expect(formatSourceName({ source_id: 'guardian:lab:GW-DEMO-1', family: 'guardian' })).toBe('Gateway GW-DEMO-1')
+    expect(formatSourceName({ source_id: 'board:jira', family: 'jira' })).toBe('Tin Star board')
+    expect(formatSourceName({ source_id: 'partner:custom-feed', family: 'partner' })).toBe('Partner')
+
+    const lastSuccess = '2026-10-15T14:01:00Z'
+    const summary = formatAlarmSourceSummary({
+      source_id: 'github:demo-release-state',
+      family: 'release',
+      health: 'unavailable',
+      last_success_at: lastSuccess,
+      last_observed_at: '2026-10-15T14:04:00Z',
+    }, T0)
+    const localTime = new Date(lastSuccess).toLocaleTimeString('en-US', {
+      hourCycle: 'h23',
+      timeZoneName: 'short',
+    })
+    expect(summary).toBe(`Release status is not available since ${localTime}`)
   })
 })

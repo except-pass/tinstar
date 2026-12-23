@@ -61,7 +61,7 @@ export function AskCardAction({ cardId, subject, icon = false }: { cardId?: stri
     {icon ? <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M4 3h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8l-5 3v-3a2 2 0 0 1-2-2V5a2 2 0 0 1 3-2Z" /></svg> : 'Ask First Mate about this task'}
   </button>
 }
-export function AskProvider({ decisionItems, decisionUnavailable, scene, state, onReturn, onSourceReturn, canBack, onBack, children }: { decisionItems?: QueueItem[]; decisionUnavailable?: boolean; canBack?: boolean; onBack?: () => void; onSourceReturn?: () => void; scene: FloorScene | null; state: PresentationState; send: (action: PresentationAction) => void; onReturn: (origin: AskReturn) => void; children: ReactNode }) {
+export function AskProvider({ slowMs, decisionItems, decisionUnavailable, scene, state, onReturn, onSourceReturn, canBack, onBack, children }: { slowMs?: number; decisionItems?: QueueItem[]; decisionUnavailable?: boolean; canBack?: boolean; onBack?: () => void; onSourceReturn?: () => void; scene: FloorScene | null; state: PresentationState; send: (action: PresentationAction) => void; onReturn: (origin: AskReturn) => void; children: ReactNode }) {
   const [deskVisible, setDeskVisible] = useState(false)
   const [items, setItems] = useState<AskItem[]>([]), [error, setError] = useState<string | null>(null)
   const [composer, setComposer] = useState<{ seed: AskSeed; parent?: AskItem; key: string } | null>(null)
@@ -81,7 +81,8 @@ export function AskProvider({ decisionItems, decisionUnavailable, scene, state, 
     }
     catch (reason) { if (revision === refreshRevision.current) setError((reason as Error).message) }
   }, [])
-  useEffect(() => { void refresh(); const timer = setInterval(() => { void refresh() }, 5000); return () => { clearInterval(timer); refreshRevision.current++ } }, [refresh])
+  const pollMs = deskVisible ? 5000 : slowMs ?? 5000
+  useEffect(() => { void refresh(); const timer = setInterval(() => { void refresh() }, pollMs); return () => { clearInterval(timer); refreshRevision.current++ } }, [refresh, pollMs])
   const open = (seed: AskSeed = {}, parent?: AskItem) => {
     parent ??= items.find(item => item.request_id === seed.followUpTo)
     if (parent) {

@@ -1,28 +1,39 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type {
-  EventerCardWait,
-  EventerDelivery,
-  EventerHistoryEntry,
-  EventerListener,
-  EventerRecipientTarget,
+import {
+  sourceHealthGapId,
+  type EventerCardWait,
+  type EventerDelivery,
+  type EventerHistoryEntry,
+  type EventerListener,
+  type EventerRecipientTarget,
 } from '../shared/eventer'
 import { useEventerFeed, type EventerFeedHook } from './client'
 import './eventerMonitor.css'
 import {
+  cardFreshness,
   cardNodeKey,
   deliveryCardRef,
   deriveActivePath,
   deriveActivePathAtProgress,
   deriveBackgroundEdges,
   deriveSummaryCounts,
+  entryDisplayTime,
   eventNodeKey,
   findLinkedCardKeyForWorker,
+  formatAlarmSourceSummary,
+  formatCoverageGapEntrySummary,
+  formatCoverageGapsSummary,
   formatEntryVerdict,
   formatMonitorTime,
+  formatSourceName,
   formatTimeZoneLabel,
+  classifySourceHealth,
+  isCardOld,
+  isListenerFinished,
   listenerNodeKey,
   LOG_PAGE_SIZE,
   entryDeliveriesFor,
+  partitionGroupItems,
   resolveOutcome,
   MAX_EVENT_GROUP_ITEMS,
   MAX_GROUP_VISIBLE_ITEMS,
@@ -61,6 +72,23 @@ interface MeasuredMiss {
   d: string
 }
 
+function computeStageHiddenCounts(fieldEl: HTMLElement): { above: number; below: number } {
+  if (fieldEl.clientHeight <= 0 || fieldEl.scrollHeight <= fieldEl.clientHeight + 2) {
+    return { above: 0, below: 0 }
+  }
+  const fieldRect = fieldEl.getBoundingClientRect()
+  if (fieldRect.height <= 0) return { above: 0, below: 0 }
+  let above = 0
+  let below = 0
+  for (const item of fieldEl.querySelectorAll<HTMLElement>('.ev-item')) {
+    const box = item.getBoundingClientRect()
+    if (box.height <= 0) continue
+    if (box.top < fieldRect.top - 3) above++
+    else if (box.bottom > fieldRect.bottom + 3) below++
+  }
+  return { above, below }
+}
+
 function safeHttpUrl(value: string | null | undefined): string | null {
   if (!value) return null
   try {
@@ -75,7 +103,7 @@ function safeHttpUrl(value: string | null | undefined): string | null {
 }
 
 function shortCardNumber(cardKey: string): string {
-  const match = /^[A-Z][A-Z0-9]*-(\d+)$/.exec(cardKey)
+  const match = /^[A-Z][A-Z0-9_]*-(\d+)$/.exec(cardKey)
   return match ? match[1]! : cardKey
 }
 
@@ -142,17 +170,16 @@ function usePrefersReducedMotion(): boolean {
   return reduced
 }
 
-function statusBadgeInfo(state: EventerMonitorState): { text: string; cls: string } {
+function statusBadgeInfo(state: EventerMonitorState, alarmSources: EventerMonitorState['sources'], hasGaps: boolean): { text: string; cls: string } {
   if (state.status === 'unavailable') return { text: 'Feed unavailable', cls: 'is-err' }
   if (state.status === 'offline') return { text: 'Offline', cls: 'is-err' }
   if (state.status === 'stale') return { text: 'Stale', cls: 'is-warn' }
   if (state.status === 'connecting') return { text: 'Connecting…', cls: '' }
-  if (state.coverage?.status === 'coverage_gap' || state.gaps.length > 0) {
-    return { text: 'Live · coverage gap', cls: 'is-warn' }
+  if (hasGaps) return { text: 'Live · coverage gap', cls: 'is-warn' }
+  if (!state.sources.length || (alarmSources.length && alarmSources.every(s => s.health === 'unknown'))) {
+    return { text: 'Live · coverage unknown', cls: 'is-warn' }
   }
-  if (state.coverage?.status === 'partial') {
-    return { text: 'Live · partial coverage', cls: 'is-warn' }
-  }
+  if (alarmSources.length) return { text: 'Live · partial coverage', cls: 'is-warn' }
   return { text: 'Live', cls: 'is-live' }
 }
 
@@ -242,12 +269,14 @@ function CardDetailBlock({
   onOpenCard?: (cardId: string) => void
 }) {
   const sourceUrl = safeHttpUrl(card.url)
+  const freshness = cardFreshness(card)
+  const old = isCardOld(card)
   return (
     <div className="ev-case">
       <div className="ev-casehead">
         <b>{card.card_key} · {card.title}</b>
         <span>
-          {card.wait_type} wait · {card.wiring_status} · owner {card.owner ?? 'unassigned'} · waiting on{' '}
+          {card.wait_type} wait · {card.wiring_status}{old ? ' · old' : ''} · owner {card.owner ?? 'unassigned'} · waiting on{' '}
           {card.waiting_on.label}
         </span>
       </div>
@@ -277,6 +306,10 @@ function CardDetailBlock({
           <dd>
             {card.wait_generation ?? 'none'} · next check-in {formatMonitorTime(card.next_check_in, referenceNowMs)}
           </dd>
+        </div>
+        <div>
+          <dt>Board freshness</dt>
+          <dd>{old ? `Old (${freshness})` : freshness}</dd>
         </div>
       </dl>
       {listeners.map(listener => (
@@ -319,13 +352,22 @@ export function EventerMonitor({
   const prefersReducedMotion = usePrefersReducedMotion()
 
   const fieldRef = useRef<HTMLDivElement>(null)
+  const fieldInnerRef = useRef<HTMLDivElement>(null)
   const logRef = useRef<HTMLDivElement>(null)
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
+  const [expandedFinishedGroups, setExpandedFinishedGroups] = useState<Record<string, boolean>>({})
+  const [gapDetailsOpen, setGapDetailsOpen] = useState(false)
+  const [stageHidden, setStageHidden] = useState<{ above: number; below: number }>({ above: 0, below: 0 })
 
   const activePath = useMemo(() => deriveActivePath(state), [state])
   const backgroundEdges = useMemo(() => deriveBackgroundEdges(state), [state])
   const counts = useMemo(() => deriveSummaryCounts(state), [state])
-  const badge = useMemo(() => statusBadgeInfo(state), [state])
+  const { alarmSources, nonReportingSources } = classifySourceHealth(state.sources)
+  const notice = state.retentionNotice
+  const gaps = state.gaps.filter(gap =>
+    gap.source_id === null || gap.missing_count !== null || gap.gap_id !== sourceHealthGapId(gap.source_id),
+  )
+  const badge = statusBadgeInfo(state, alarmSources, gaps.length > 0)
 
   // SVG layout measurement & animation clock
   const [measured, setMeasured] = useState<{
@@ -397,6 +439,15 @@ export function EventerMonitor({
     return map
   }, [progressivePath])
 
+  const activePathKeys = useMemo(() => {
+    const keys = new Set<string>()
+    for (const k of activePath.focusedKeys) keys.add(k)
+    for (const k of activePath.hitKeys) keys.add(k)
+    for (const k of activePath.halfKeys) keys.add(k)
+    for (const k of activePath.errKeys) keys.add(k)
+    return keys
+  }, [activePath])
+
   // Group events, listeners, cards, and targets while keeping positions stable
   const eventsByGroup = useMemo(() => {
     const byGroup = new Map<string, EventerHistoryEntry[]>()
@@ -464,14 +515,57 @@ export function EventerMonitor({
     return () => observer.disconnect()
   }, [])
 
+  useEffect(() => {
+    let active = true
+    void document.fonts?.ready.then(() => {
+      if (active) setLayoutVersion(v => v + 1)
+    })
+    return () => {
+      active = false
+    }
+  }, [])
+
   useLayoutEffect(() => {
     const fieldEl = fieldRef.current
-    if (!fieldEl) return
-    const rect = fieldEl.getBoundingClientRect()
+    const fieldInnerEl = fieldInnerRef.current
+    if (!fieldEl || !fieldInnerEl) return
+
+    // Compute one shared --ev-fit value [0..1] when stages have a definite viewport height.
+    // Clear min-height: 100% during measurement so scrollHeight reflects natural content height.
+    const availH = fieldEl.clientHeight
+    if (getComputedStyle(fieldEl).overflowY === 'visible') {
+      fieldInnerEl.style.removeProperty('--ev-fit')
+    } else if (availH > 0) {
+      fieldInnerEl.style.minHeight = '0'
+      try {
+        fieldInnerEl.style.setProperty('--ev-fit', '1')
+        if (fieldInnerEl.scrollHeight > availH) {
+          let fit = 0
+          fieldInnerEl.style.setProperty('--ev-fit', '0')
+          if (fieldInnerEl.scrollHeight < availH) {
+            let upper = 1
+            for (let i = 0; i < 6; i++) {
+              const candidate = (fit + upper) / 2
+              fieldInnerEl.style.setProperty('--ev-fit', String(candidate))
+              if (fieldInnerEl.scrollHeight <= availH) fit = candidate
+              else upper = candidate
+            }
+          }
+          fieldInnerEl.style.setProperty('--ev-fit', String(fit))
+        }
+      } finally {
+        fieldInnerEl.style.minHeight = ''
+      }
+    }
+
+    const nextHidden = computeStageHiddenCounts(fieldEl)
+    setStageHidden(prev => (prev.above === nextHidden.above && prev.below === nextHidden.below ? prev : nextHidden))
+
+    const rect = fieldInnerEl.getBoundingClientRect()
     if (!rect.width) return
 
     const endpoints = new Map<string, EndpointBox>()
-    for (const el of fieldEl.querySelectorAll<HTMLElement>('[data-node-key]')) {
+    for (const el of fieldInnerEl.querySelectorAll<HTMLElement>('[data-node-key]')) {
       const key = el.dataset.nodeKey
       if (!key) continue
       const box = el.getBoundingClientRect()
@@ -502,7 +596,7 @@ export function EventerMonitor({
     let miss: MeasuredMiss | null = null
     if (activePath.missGroupId && activePath.focusedKeys[0]) {
       const from = endpoints.get(activePath.focusedKeys[0])
-      const groupEl = fieldEl.querySelector<HTMLElement>(`[data-group-key="li:${activePath.missGroupId}"]`)
+      const groupEl = fieldInnerEl.querySelector<HTMLElement>(`[data-group-key="li:${activePath.missGroupId}"]`)
       if (from && groupEl) {
         const gBox = groupEl.getBoundingClientRect()
         const x = from.r
@@ -528,7 +622,7 @@ export function EventerMonitor({
       active: measureEdges(activePath.activeEdges),
       miss,
     })
-  }, [backgroundEdges, activePath, layoutVersion, state.listeners, state.cards, state.targets, state.history, expandedGroups])
+  }, [backgroundEdges, activePath, layoutVersion, state.hasSnapshot, state.listeners, state.cards, state.targets, state.history, expandedGroups, expandedFinishedGroups])
 
   // Auto-follow scroll management
   const visibleLogEntries = useMemo(
@@ -562,8 +656,93 @@ export function EventerMonitor({
     }
   }
 
+  const handleFieldScroll = () => {
+    const fieldEl = fieldRef.current
+    if (!fieldEl) return
+    const next = computeStageHiddenCounts(fieldEl)
+    setStageHidden(prev => (prev.above === next.above && prev.below === next.below ? prev : next))
+  }
+
+  const handleStageHiddenClick = () => {
+    const fieldEl = fieldRef.current
+    if (!fieldEl) return
+    const nextTop =
+      stageHidden.below > 0
+        ? Math.min(Math.max(0, fieldEl.scrollHeight - fieldEl.clientHeight), fieldEl.scrollTop + fieldEl.clientHeight * 0.8)
+        : 0
+    if (typeof fieldEl.scrollTo === 'function') {
+      fieldEl.scrollTo({ top: nextTop, behavior: prefersReducedMotion ? 'auto' : 'smooth' })
+    } else {
+      fieldEl.scrollTop = nextTop
+    }
+  }
+
+  const stageHiddenTotal = stageHidden.above + stageHidden.below
+  const stageHiddenLabel =
+    stageHidden.above > 0 && stageHidden.below > 0
+      ? `${stageHiddenTotal} hidden (↑${stageHidden.above} · ↓${stageHidden.below})`
+      : stageHidden.below > 0
+        ? `${stageHidden.below} hidden below`
+        : `${stageHidden.above} hidden above`
+
   const toggleGroupExpand = (key: string) => {
     setExpandedGroups(prev => ({ ...prev, [key]: !prev[key] }))
+  }
+
+  const toggleFinishedGroupExpand = (key: string) => {
+    setExpandedFinishedGroups(prev => ({ ...prev, [key]: !prev[key] }))
+  }
+
+  function renderGroupWithFinished<T>(
+    items: readonly T[],
+    options: {
+      expandKey: string
+      finishedKey: string
+      isFinished: (item: T) => boolean
+      isPinned: (item: T) => boolean
+      renderRow: (item: T) => React.ReactNode
+    },
+  ) {
+    const isExpanded = !!expandedGroups[options.expandKey]
+    const isFinishedExpanded = !!expandedFinishedGroups[options.finishedKey]
+    const {
+      visibleActive,
+      hiddenActiveCount,
+      visibleFinished,
+      collapsibleFinishedCount,
+      totalFinishedCount,
+    } = partitionGroupItems(items, {
+      isFinished: options.isFinished,
+      isPinned: options.isPinned,
+      activeExpanded: isExpanded,
+      finishedExpanded: isFinishedExpanded,
+    })
+    const showFinishedButton = totalFinishedCount > 0 && (isFinishedExpanded || collapsibleFinishedCount > 0)
+    return (
+      <>
+        {visibleActive.map(options.renderRow)}
+        {hiddenActiveCount > 0 && (
+          <button
+            type="button"
+            className="ev-more"
+            onClick={() => toggleGroupExpand(options.expandKey)}
+          >
+            {isExpanded ? 'Show fewer' : `+${hiddenActiveCount} more`}
+          </button>
+        )}
+        {visibleFinished.map(options.renderRow)}
+        {showFinishedButton && (
+          <button
+            type="button"
+            className="ev-finished-toggle"
+            aria-expanded={isFinishedExpanded}
+            onClick={() => toggleFinishedGroupExpand(options.finishedKey)}
+          >
+            {isFinishedExpanded ? 'Hide finished' : `${collapsibleFinishedCount} finished`}
+          </button>
+        )}
+      </>
+    )
   }
 
   const latestBurstPulse = state.pulses[state.pulses.length - 1]
@@ -573,9 +752,17 @@ export function EventerMonitor({
   const eventWaitCount = state.cards.filter(c => c.card.wait_type === 'Event').length
   const actorWaitCount = state.cards.filter(c => c.card.wait_type === 'Actor').length
   const workWaitCount = state.cards.filter(c => c.card.wait_type === 'Work').length
-
+  const publisherHealth = state.sources.filter(s => s.source_id.startsWith('publish:'))
+    .map(s => `${formatSourceName(s)} · ${s.health} · last success ${s.last_success_at ?? 'never'}`).join('\n')
+  const nonReportingNames = nonReportingSources.map(formatSourceName).join(', ')
+  const nonReportingLabel = `${nonReportingSources.length} ${
+    nonReportingSources.length === 1 ? 'source does' : 'sources do'
+  } not report health`
   const showDetailPanel = state.selection.kind !== 'none'
   const selectedCursor = state.selection.kind === 'event' ? state.selection.cursor : null
+  const selectedCardId = state.selection.kind === 'card'
+    ? resolveCardByKeyOrId(state.cards, state.selection.cardId)?.card_id ?? null
+    : null
 
   const statusLiveSummary = useMemo(() => {
     if (state.status === 'unavailable') return 'Event feed not available'
@@ -604,7 +791,8 @@ export function EventerMonitor({
   }
 
   return (
-    <section className="eventer-monitor" aria-label="Eventer monitor">
+    <section className="ev-viewport" aria-label="Eventer monitor">
+      <div className="eventer-monitor">
       <div className="ev-sr-only" aria-live="polite" aria-atomic="true">
         {statusLiveSummary}
       </div>
@@ -621,7 +809,16 @@ export function EventerMonitor({
             Eventer <span>Waiting For · {state.hasSnapshot ? state.cards.length : '—'}</span>
           </div>
           <div className="ev-controls">
-            <span className={`ev-status-pill ${badge.cls}`}>{badge.text}</span>
+            <span className={`ev-status-pill ${badge.cls}`} title={publisherHealth || undefined}>{badge.text}</span>
+            {state.hasSnapshot && nonReportingSources.length > 0 && (
+              <span
+                className="ev-stamp"
+                title={nonReportingNames}
+                aria-label={`${nonReportingLabel}: ${nonReportingNames}`}
+              >
+                {nonReportingLabel}
+              </span>
+            )}
             <span className="ev-stamp">
               {state.lastReliableAt
                 ? `Last reliable ${formatMonitorTime(state.lastReliableAt, referenceNowMs)} ${timeZoneLabel}`
@@ -654,17 +851,58 @@ export function EventerMonitor({
           </div>
         )}
 
-        {(state.gaps.length > 0 || state.retentionNotice) && (
+        {(gaps.length > 0 || notice) && (
+          <div className="ev-banner is-warn" role="status">
+            <div className="ev-banner-row">
+              <span>
+                <span title={notice?.reason}>
+                  <strong>Missing events: </strong>
+                  {notice && (
+                    <>
+                      {notice.from ? `between ${formatMonitorTime(notice.from, referenceNowMs)} and` : 'before'}{' '}
+                      {formatMonitorTime(notice.to, referenceNowMs)} events may be missing. They are no longer stored.
+                    </>
+                  )}
+                </span>
+                {gaps.length > 0 && <> {formatCoverageGapsSummary(gaps, referenceNowMs)}</>}
+              </span>
+              {gaps.length > 0 && (
+                <button
+                  type="button"
+                  aria-expanded={gapDetailsOpen}
+                  onClick={() => setGapDetailsOpen(open => !open)}
+                >
+                  {gapDetailsOpen ? 'Hide details' : 'Technical details'}
+                </button>
+              )}
+            </div>
+            {gapDetailsOpen && gaps.length > 0 && (
+              <div className="ev-banner-details">
+                {gaps.map(gap => (
+                  <div key={gap.gap_id} className="ev-gap-detail">
+                    <code>{gap.reason}</code>
+                    {gap.source_id && <> · <code>{gap.source_id}</code></>}
+                    {gap.missing_count !== null && <> · missing {gap.missing_count}</>}
+                    {(gap.from_cursor || gap.to_cursor) && <> · {gap.from_cursor ?? '?'}..{gap.to_cursor ?? '?'}</>}
+                    <> · {formatMonitorTime(gap.detected_at, referenceNowMs)}</>
+                    <> — {gap.detail}</>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {state.hasSnapshot && alarmSources.length > 0 && (
           <div className="ev-banner is-warn" role="status">
             <span>
-              {state.retentionNotice && <strong>Retention boundary: </strong>}
-              {state.retentionNotice}{' '}
-              {state.gaps.length > 0 && (
-                <>
-                  <strong>Coverage gap ({state.gaps.length}): </strong>
-                  {state.gaps[state.gaps.length - 1]!.detail}
-                </>
-              )}
+              <strong>Board or source coverage {alarmSources.some(s => s.health === 'unavailable') ? 'unavailable' : 'degraded'}:</strong>{' '}
+              {alarmSources.map((s, index) => (
+                <span key={s.source_id} title={s.reason ?? undefined}>
+                  {index > 0 ? ' · ' : ''}
+                  {formatAlarmSourceSummary(s, referenceNowMs)}
+                </span>
+              ))}
             </span>
           </div>
         )}
@@ -683,14 +921,27 @@ export function EventerMonitor({
           <div className="ev-live">
             {activePath.isReplay && activePath.entry && (
               <span className="ev-replay-badge">
-                Replay · {formatMonitorTime(activePath.entry.recorded_at, referenceNowMs)}
+                Replay · {formatMonitorTime(entryDisplayTime(activePath.entry), referenceNowMs)}
               </span>
             )}
-            <span>
-              {state.status === 'unavailable' && !state.hasSnapshot
+            {(() => {
+              const headlineText = state.status === 'unavailable' && !state.hasSnapshot
                 ? 'Event feed not available'
-                : activePath.headline}
-            </span>
+                : activePath.headline
+              return activePath.entry ? (
+                <button
+                  type="button"
+                  className="ev-headline-btn"
+                  onClick={() => select({ kind: 'event', cursor: activePath.entry!.cursor, replay: true })}
+                >
+                  <span className="ev-headline-text" title={headlineText}>{headlineText}</span>
+                </button>
+              ) : (
+                <span className="ev-headline-text" title={headlineText}>
+                  {headlineText}
+                </span>
+              )
+            })()}
             {!activePath.isReplay && latestBurstPulse && latestBurstPulse.coalescedCount > 1 && (
               <span className="ev-stamp">({latestBurstPulse.coalescedCount} events in burst)</span>
             )}
@@ -704,12 +955,21 @@ export function EventerMonitor({
           </div>
         </div>
 
-        <div ref={fieldRef} className="ev-field">
-          <svg
-            className="ev-wiring"
-            aria-hidden="true"
-            viewBox={measured.width > 0 ? `0 0 ${measured.width} ${measured.height}` : undefined}
+        <div className="ev-stage">
+          <div
+            ref={fieldRef}
+            className="ev-field"
+            role={stageHiddenTotal > 0 ? 'region' : undefined}
+            tabIndex={stageHiddenTotal > 0 ? 0 : undefined}
+            aria-label={stageHiddenTotal > 0 ? 'Pipeline stages' : undefined}
+            onScroll={handleFieldScroll}
           >
+            <div ref={fieldInnerRef} className="ev-field-inner">
+              <svg
+                className="ev-wiring"
+                aria-hidden="true"
+                viewBox={measured.width > 0 ? `0 0 ${measured.width} ${measured.height}` : undefined}
+              >
             {measured.bg.map(({ edge, d }) => (
               <path
                 key={edge.id}
@@ -909,53 +1169,56 @@ export function EventerMonitor({
                 </div>
                 {TOPIC_GROUPS.map(group => {
                   const items = listenersByGroup.get(group.id) ?? []
-                  const expandKey = `li:${group.id}`
-                  const isExpanded = !!expandedGroups[expandKey]
-                  const hiddenCount = Math.max(0, items.length - MAX_GROUP_VISIBLE_ITEMS)
-                  const visibleItems = isExpanded ? items : items.slice(0, MAX_GROUP_VISIBLE_ITEMS)
                   return (
                     <div key={group.id} className="ev-group" data-group-key={`li:${group.id}`}>
                       <div className="ev-groupname">
                         <span className="ev-long">{group.label}</span>
                         <span className="ev-short">{group.shortLabel}</span>
                       </div>
-                      {visibleItems.map(({ listener, ended }) => {
-                        const key = listenerNodeKey(listener.listener_id)
-                        const nodeState = nodeStates.get(key) ?? (listener.partial_state !== null && listener.status === 'armed' ? 'half' : undefined)
-                        const progress = listener.partial_state
-                        const parts = progress && progress.satisfied_parts.length + progress.pending_parts.length
-                        const partialText = !progress ? null
-                          : progress.target_count !== undefined || progress.count !== undefined || !parts
-                            ? `${progress.count ?? '?'}/${progress.target_count ?? '?'}`
-                            : `${progress.satisfied_parts.length}/${parts}`
-                        return (
-                          <button
-                            key={listener.listener_id}
-                            type="button"
-                            className={`ev-item${ended ? ' is-ended' : ''}`}
-                            data-node-key={key}
-                            data-state={nodeState}
-                            title={`${listener.label} · ${listener.status} · ${describeCondition(listener)}`}
-                            aria-label={`Inspect listener ${listener.label} (${listener.status})`}
-                            onClick={() => select({ kind: 'listener', listenerId: listener.listener_id })}
-                          >
-                            <span className="ev-long">{listener.label}</span>
-                            <span className="ev-short">{shortLabelText(listener.label, 14)}</span>
-                            {listener.status === 'failed_to_arm' && <span className="ev-tag ev-tag-err">failed</span>}
-                            {partialText && <span className="ev-tag ev-tag-warn">{partialText}</span>}
-                            {!listener.card_binding && <span className="ev-tag ev-tag-blue">direct</span>}
-                          </button>
-                        )
+                      {renderGroupWithFinished(items, {
+                        expandKey: `li:${group.id}`,
+                        finishedKey: `li:finished:${group.id}`,
+                        isFinished: item => isListenerFinished(item.listener.status),
+                        isPinned: item => {
+                          const key = listenerNodeKey(item.listener.listener_id)
+                          return (
+                            nodeStates.has(key) ||
+                            activePathKeys.has(key) ||
+                            (state.selection.kind === 'listener' && state.selection.listenerId === item.listener.listener_id)
+                          )
+                        },
+                        renderRow: ({ listener }) => {
+                          const key = listenerNodeKey(listener.listener_id)
+                          const finished = isListenerFinished(listener.status)
+                          const nodeState = nodeStates.get(key) ?? (listener.partial_state !== null && listener.status === 'armed' ? 'half' : undefined)
+                          const progress = listener.partial_state
+                          const parts = progress && progress.satisfied_parts.length + progress.pending_parts.length
+                          const partialText = !progress ? null
+                            : progress.target_count !== undefined || progress.count !== undefined || !parts
+                              ? `${progress.count ?? '?'}/${progress.target_count ?? '?'}`
+                              : `${progress.satisfied_parts.length}/${parts}`
+                          return (
+                            <button
+                              key={listener.listener_id}
+                              type="button"
+                              className={`ev-item${finished ? ' is-ended' : ''}`}
+                              data-node-key={key}
+                              data-state={nodeState}
+                              title={`${listener.label} · ${listener.status} · ${describeCondition(listener)}`}
+                              aria-label={`Inspect listener ${listener.label} (${listener.status})`}
+                              onClick={() => select({ kind: 'listener', listenerId: listener.listener_id })}
+                            >
+                              <span className="ev-row-label">
+                                <span className="ev-long">{listener.label}</span>
+                                <span className="ev-short">{shortLabelText(listener.label, 14)}</span>
+                              </span>
+                              {listener.status === 'failed_to_arm' && <span className="ev-tag ev-tag-err">failed</span>}
+                              {partialText && <span className="ev-tag ev-tag-warn">{partialText}</span>}
+                              {!listener.card_binding && <span className="ev-tag ev-tag-blue">direct</span>}
+                            </button>
+                          )
+                        },
                       })}
-                      {hiddenCount > 0 && (
-                        <button
-                          type="button"
-                          className="ev-more"
-                          onClick={() => toggleGroupExpand(expandKey)}
-                        >
-                          {isExpanded ? 'Show fewer' : `+${hiddenCount} more`}
-                        </button>
-                      )}
                     </div>
                   )
                 })}
@@ -969,20 +1232,24 @@ export function EventerMonitor({
                     {workWaitCount > 0 ? ` · ${workWaitCount} work` : ''}
                   </small>
                 </div>
-                {cardGroups.map(group => {
-                  const expandKey = `ca:${group.project}`
-                  const isExpanded = !!expandedGroups[expandKey]
-                  const hiddenCount = Math.max(0, group.items.length - MAX_GROUP_VISIBLE_ITEMS)
-                  const visibleItems = isExpanded ? group.items : group.items.slice(0, MAX_GROUP_VISIBLE_ITEMS)
-                  return (
-                    <div key={group.project} className="ev-group" data-group-key={`ca:${group.project}`}>
-                      <div className="ev-groupname">
-                        <span className="ev-long">{group.project}</span>
-                        <span className="ev-short">{shortLabelText(group.project, 12)}</span>
-                      </div>
-                      {visibleItems.map(({ card, ended }) => {
+                {cardGroups.map(group => (
+                  <div key={group.project} className="ev-group" data-group-key={`ca:${group.project}`}>
+                    <div className="ev-groupname">
+                      <span className="ev-long">{group.project}</span>
+                      <span className="ev-short">{shortLabelText(group.project, 12)}</span>
+                    </div>
+                    {renderGroupWithFinished(group.items, {
+                      expandKey: `ca:${group.project}`,
+                      finishedKey: `ca:finished:${group.project}`,
+                      isFinished: item => item.ended,
+                      isPinned: item => {
+                        const key = cardNodeKey(item.card.card_id)
+                        return nodeStates.has(key) || activePathKeys.has(key) || selectedCardId === item.card.card_id
+                      },
+                      renderRow: ({ card, ended }) => {
                         const key = cardNodeKey(card.card_id)
                         const nodeState = nodeStates.get(key)
+                        const old = isCardOld(card)
                         return (
                           <button
                             key={card.card_id}
@@ -990,32 +1257,26 @@ export function EventerMonitor({
                             className={`ev-item${ended ? ' is-ended' : ''}`}
                             data-node-key={key}
                             data-state={nodeState}
-                            title={`${card.card_key} · ${card.title} (${card.wiring_status})`}
-                            aria-label={`${card.card_key} ${card.title} (${card.wiring_status})`}
+                            title={`${card.card_key} · ${card.title} (${card.wiring_status}${old ? ', old' : ''})`}
+                            aria-label={`${card.card_key} ${card.title} (${card.wiring_status}${old ? ', old' : ''})`}
                             onClick={() => select({ kind: 'card', cardId: card.card_id })}
                           >
                             <span className="ev-id">{shortCardNumber(card.card_key)}</span>
-                            <span className="ev-long">{card.title}</span>
-                            <span className="ev-short">{shortLabelText(card.title, 12)}</span>
+                            <span className="ev-row-label">
+                              <span className="ev-long">{card.title}</span>
+                              <span className="ev-short">{shortLabelText(card.title, 12)}</span>
+                            </span>
+                            {old && <span className="ev-tag ev-tag-warn">Old</span>}
                             {card.wiring_status === 'unwired' && <span className="ev-tag ev-tag-warn">Not wired</span>}
                             {card.wiring_status === 'manual' && <span className="ev-tag">Manual</span>}
                             {card.wiring_status === 'exception' && <span className="ev-tag ev-tag-warn">Exception</span>}
                             {card.wiring_status === 'unknown' && <span className="ev-tag">Wiring ?</span>}
                           </button>
                         )
-                      })}
-                      {hiddenCount > 0 && (
-                        <button
-                          type="button"
-                          className="ev-more"
-                          onClick={() => toggleGroupExpand(expandKey)}
-                        >
-                          {isExpanded ? 'Show fewer' : `+${hiddenCount} more`}
-                        </button>
-                      )}
-                    </div>
-                  )
-                })}
+                      },
+                    })}
+                  </div>
+                ))}
               </div>
 
               <div className="ev-lane ev-wo">
@@ -1138,6 +1399,18 @@ export function EventerMonitor({
               </div>
             </>
           )}
+            </div>
+          </div>
+          {stageHiddenTotal > 0 && (
+            <button
+              type="button"
+              className="ev-stage-hidden"
+              aria-label={`${stageHiddenLabel}. Scroll stages to view hidden rows.`}
+              onClick={handleStageHiddenClick}
+            >
+              {stageHiddenLabel}
+            </button>
+          )}
         </div>
 
         <div className="ev-stream">
@@ -1176,9 +1449,7 @@ export function EventerMonitor({
               <div className="ev-log-boundary">
                 <span>
                   {counts.isRetentionBounded
-                    ? `Retention limit: oldest retained sequence ${state.history[0]?.sequence ?? '—'}${
-                        state.retentionEvictedCount > 0 ? ` (${state.retentionEvictedCount} older trimmed from memory)` : ''
-                      }`
+                    ? 'Older entries were removed'
                     : `Showing latest ${visibleLogEntries.length} of ${state.history.length} retained rows`}
                 </span>
                 <div>
@@ -1192,17 +1463,18 @@ export function EventerMonitor({
             )}
             {visibleLogEntries.map(entry => {
               const verdict = formatEntryVerdict(entry, state)
-              const familyText = entry.event ? topicGroupForFamily(entry.event.family).logLabel : 'Coverage gap'
-              const whatText = entry.event?.summary ?? entry.gap?.detail ?? 'Coverage gap'
+              const familyText = entry.event ? topicGroupForFamily(entry.event.family).logLabel : 'Missing events'
+              const whatText = entry.event?.summary ?? formatCoverageGapEntrySummary(entry.gap, referenceNowMs)
               return (
                 <button
                   key={entry.cursor}
                   type="button"
                   className="ev-entry"
+                  title={`${whatText} · ${verdict.text}`}
                   aria-pressed={selectedCursor === entry.cursor}
                   onClick={() => select({ kind: 'event', cursor: entry.cursor, replay: true })}
                 >
-                  <span className="ev-when">{formatMonitorTime(entry.recorded_at, referenceNowMs)}</span>
+                  <span className="ev-when">{formatMonitorTime(entryDisplayTime(entry), referenceNowMs)}</span>
                   <span className="ev-family">{familyText}</span>
                   <span className="ev-what">{whatText}</span>
                   <span className={`ev-verdict ${verdict.tone}`}>{verdict.text}</span>
@@ -1213,7 +1485,7 @@ export function EventerMonitor({
         </div>
 
         {showDetailPanel && (
-          <section className="ev-detail" aria-label="Selected item details">
+          <section className="ev-detail" tabIndex={0} aria-label="Selected item details">
             {state.selection.kind === 'event' && activePath.entry && (() => {
               const entry = activePath.entry
               const entryDeliveries = entryDeliveriesFor(state, entry)
@@ -1231,13 +1503,46 @@ export function EventerMonitor({
                 <>
                   <div className="ev-detail-head">
                     <div>
-                      <span className="ev-replay-badge">Replay · {formatMonitorTime(entry.recorded_at, referenceNowMs)}</span>{' '}
-                      <strong>{entry.event?.summary ?? entry.gap?.detail ?? 'Coverage gap'}</strong>
+                      <span className="ev-replay-badge">Replay · {formatMonitorTime(entryDisplayTime(entry), referenceNowMs)}</span>{' '}
+                      <strong>{entry.event?.summary ?? formatCoverageGapEntrySummary(entry.gap, referenceNowMs)}</strong>
                     </div>
                     <button type="button" className="ev-detail-btn" onClick={() => select({ kind: 'none' })}>
                       Close details
                     </button>
                   </div>
+                  {entry.kind === 'coverage_gap' && entry.gap && (
+                    <dl className="ev-facts">
+                      <div>
+                        <dt>Summary</dt>
+                        <dd>{formatCoverageGapEntrySummary(entry.gap, referenceNowMs)}</dd>
+                      </div>
+                      <div>
+                        <dt>Reason &amp; source</dt>
+                        <dd>
+                          {entry.gap.reason}
+                          {entry.gap.source_id ? ` · ${entry.gap.source_id}` : ''}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Missing count</dt>
+                        <dd>
+                          {entry.gap.missing_count ?? 'unknown'}
+                          {entry.gap.expected_count !== null
+                            ? ` (expected ${entry.gap.expected_count}, accounted ${entry.gap.accounted_count ?? '?'})`
+                            : ''}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Technical detail</dt>
+                        <dd>
+                          {entry.gap.detail}
+                          {(entry.gap.from_cursor || entry.gap.to_cursor)
+                            ? ` · cursors ${entry.gap.from_cursor ?? '?'}..${entry.gap.to_cursor ?? '?'}`
+                            : ''}
+                        </dd>
+                      </div>
+                    </dl>
+                  )}
                   {entry.event && (
                     <dl className="ev-facts">
                       <div>
@@ -1482,6 +1787,7 @@ export function EventerMonitor({
             })()}
           </section>
         )}
+      </div>
       </div>
     </section>
   )

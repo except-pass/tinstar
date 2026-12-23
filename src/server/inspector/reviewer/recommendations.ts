@@ -1,5 +1,5 @@
 import { appendFile, readFile } from 'node:fs/promises'
-import { detectConflictingComments } from './history'
+import { assessLaterComments } from './history'
 import type {
   InspectorVerdict,
   ProofLink,
@@ -9,10 +9,109 @@ import type {
   UnavailableSourceNotice,
 } from './types'
 
+export const MAX_QUESTION_WORDS = 25
+
+export function countQuestionWords(text: string): number {
+  const trimmed = text.trim()
+  return trimmed ? trimmed.split(/\s+/).length : 0
+}
+
+/**
+ * Remove criterion IDs and comment numbers from a question string while
+ * keeping ordinary card keys and plain words intact.
+ */
+export function stripTechnicalIdsFromQuestion(text: string, criterionIds: readonly string[] = []): string {
+  let cleaned = text
+  for (const id of criterionIds) {
+    const trimmed = id.trim()
+    if (!trimmed) continue
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    cleaned = cleaned.replace(new RegExp(`(?:\\b(?:for|on|in|to|of)\\s+)?\\(?(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])\\)?(?:\\s*[:\\-])?`, 'giu'), ' ')
+  }
+  cleaned = cleaned
+    .replace(/(?:\b(?:for|on|in|to|of)\s+)?\(?\b(?:AC|OMITTED)-\d+\b\)?(?:\s*[:\-])?/gi, ' ')
+    .replace(/(?:\b(?:from|in|on|at|see)\s+)?\bcomments?\s*(?:id\s*)?#?\d+\b/gi, ' ')
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .replace(/^\s*[:\-–—]+\s*/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  return cleaned
+}
+
+/**
+ * Shorten text to fit both `maxChars` and `maxWords` without cutting any word.
+ */
+export function shortenWordsWithoutCutting(
+  text: string,
+  maxChars: number,
+  maxWords: number,
+  ellipsis = '...',
+): string {
+  const normalized = text.replace(/\s+/g, ' ').trim()
+  if (!normalized) return ''
+  const words = normalized.split(/\s+/)
+  if (words.length <= maxWords && normalized.length <= maxChars) {
+    return normalized
+  }
+  const kept: string[] = []
+  for (const word of words) {
+    if (kept.length >= maxWords) break
+    const candidate = [...kept, word].join(' ')
+    if (candidate.length + ellipsis.length > maxChars) break
+    kept.push(word)
+  }
+  if (kept.length === 0) {
+    return ellipsis.length <= maxChars ? ellipsis : ''
+  }
+  const joined = kept.join(' ').replace(/[,;:\-]+$/, '')
+  return `${joined || kept.join(' ')}${ellipsis}`
+}
+
+export function questionFragment(text: string, maxWords: number, maxChars = 300): string {
+  const plain = text.replace(/[!?]+|\.+(?=\s|$)/g, ' ').trim()
+  return shortenWordsWithoutCutting(plain, maxChars, maxWords, '…')
+}
+
+/**
+ * Enforce at most one plain-sentence question of at most 25 words without
+ * criterion or comment numbers, never cutting a word mid-token.
+ */
+export function formatPlainQuestion(
+  raw: string | null | undefined,
+  options: { criterionIds?: readonly string[]; maxWords?: number; maxChars?: number } = {},
+): string | null {
+  const maxWords = options.maxWords ?? MAX_QUESTION_WORDS
+  const maxChars = options.maxChars ?? 1000
+  const normalized = (raw ?? '').replace(/\s+/g, ' ').trim()
+  if (!normalized) return null
+
+  const stripped = stripTechnicalIdsFromQuestion(normalized, options.criterionIds)
+  if (!stripped) return null
+  const sentences = stripped
+    .split(/(?<=[.!])\s+|(?<=\?)\s*/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  const firstQuestion = sentences.find(s => s.endsWith('?')) ?? sentences[0] ?? stripped
+  const suffix = firstQuestion.endsWith('?') ? '...?' : '...'
+  const result = shortenWordsWithoutCutting(firstQuestion, maxChars, maxWords, suffix)
+  return result && result !== suffix ? result : null
+}
+
 export function formatRelevantEvidence({ label, url }: ProofLink): string {
   if (url.length > 500) return label
   if (url.length >= 498) return url
   return `${label.slice(0, 498 - url.length)}: ${url}`
+}
+
+function formatExceptionQuestion(verdict: InspectorVerdict): string | null {
+  const { key_question, comparison } = verdict.exception_record
+  if (!key_question || !comparison) return key_question
+  const { owner, what_was_done } = comparison
+  return [
+    key_question,
+    `What the owner said (${owner.day}, recorded by ${owner.recorder}): ${owner.text}`,
+    `What was done: ${what_was_done}`,
+  ].join('\n')
 }
 
 export interface LoggedRecommendationEntry {
@@ -66,45 +165,83 @@ export async function readLoggedRecommendations(logPath: string): Promise<Logged
 }
 
 /**
- * Re-evaluate a previously computed verdict against fresh comments. Any later
- * comment that conflicts with old proof cancels an accept recommendation.
+ * Re-evaluate a previously computed verdict against fresh comments. Later
+ * owner comments, new faults, or withdrawn claims cancel an accept recommendation
+ * and name both the comment and what in it matters. Same-worker comments that
+ * only narrow a claim are recorded without cancelling by themselves.
  */
 export function applyConflictingComments(
   verdict: InspectorVerdict,
   comments: RawWorkComment[],
   proofTimestampIso: string | null,
   flagged = false,
+  submitterAuthorId?: string | null,
 ): InspectorVerdict {
-  const freshConflicts = detectConflictingComments(comments, proofTimestampIso, flagged)
-  if (freshConflicts.length === 0) return verdict
+  const { findings: allFresh, proofReview } = assessLaterComments(comments, proofTimestampIso, flagged, submitterAuthorId)
+  if (!allFresh.length && !proofReview) return verdict
 
   const existingIds = new Set(verdict.conflicting_comments.map(c => c.comment_id))
   const combined = [
     ...verdict.conflicting_comments,
-    ...freshConflicts.filter(c => !existingIds.has(c.comment_id)),
+    ...allFresh.filter(c => !existingIds.has(c.comment_id)),
   ]
-  const first = combined[0]!
+  const cancelling = combined.filter(c => c.cancels_recommendation)
+  if (!cancelling.length && proofReview && verdict.recommendation.action === 'accept') {
+    const { reason, question } = proofReview
+    return {
+      ...verdict,
+      recommendation: {
+        ...verdict.recommendation, action: 'gathering', destination: null, eligible: false,
+        blockers: [reason], remaining_question: question, intent: reason,
+      },
+      proposed_verb: 'Gather Evidence',
+      proposed_next_status: 'Ready for Review (Open)',
+      short_reason: reason,
+      open_question: question,
+      exact_consequence: `Dry-run: ${verdict.card_key} stays out of batch acceptance pending verification.`,
+      conflicting_comments: combined,
+      exception_record: { ...verdict.exception_record, needed: true, key_question: question, proposed_next_action: question },
+    }
+  }
+  if (cancelling.length === 0) {
+    return {
+      ...verdict,
+      conflicting_comments: combined,
+    }
+  }
+
+  const first = cancelling[0]!
   const blockers = [
     `Later conflicting comment ${first.comment_id}: ${first.summary}`,
     ...verdict.recommendation.blockers.filter(b => !b.includes(first.comment_id)),
   ]
-  const question = `Conflicting comment (${first.comment_id}) conflicts with earlier proof: ${first.summary}. Hold or return?`
+  const wasPositive = verdict.recommendation.action === 'accept'
+  const reasonText = wasPositive
+    ? `Cancelled positive proposal due to comment ${first.comment_id}: ${first.summary}`
+    : `Hold due to later comment ${first.comment_id}: ${first.summary}`
+  const summary = stripTechnicalIdsFromQuestion(first.summary, verdict.findings.map(f => f.criterion_id))
+  const question = formatPlainQuestion(
+    `Does the later comment (${questionFragment(summary, 16)}) require a hold or return?`,
+  ) ?? 'Does the later comment require a hold or return?'
 
   return {
     ...verdict,
+    open_question: question,
     recommendation: {
       action: 'needs_owner',
       destination: null,
       eligible: false,
       blockers,
       remaining_question: question,
-      intent: `Cancelled prior recommendation due to later conflict (${first.comment_id}).`,
+      intent: reasonText.slice(0, 1000),
       unmet_criterion_ids: verdict.recommendation.unmet_criterion_ids,
     },
     proposed_verb: 'Hold / Needs Owner',
     proposed_next_status: 'Ready for Review (Hold)',
-    short_reason: `Cancelled prior recommendation: ${first.summary}`,
-    exact_consequence: `Dry-run hold: ${verdict.card_key} removed from batch acceptance because later comment ${first.comment_id} conflicts with earlier proof.`,
+    short_reason: reasonText.slice(0, 1000),
+    exact_consequence: wasPositive
+      ? `Dry-run hold: ${verdict.card_key} removed from batch acceptance because later comment ${first.comment_id} (${first.summary}) conflicts with earlier proof.`
+      : `Dry-run hold: ${verdict.card_key} requires owner review due to later comment ${first.comment_id} (${first.summary}).`,
     conflicting_comments: combined,
     exception_record: {
       needed: true,
@@ -131,6 +268,7 @@ export interface BuildQueueAuditInput {
   failedCards?: FailedQueueCardInput[]
   routingExcluded?: Array<{ card_key: string; card_title: string; source_url: string; reason: string }>
   quotaNotReviewed?: Array<{ card_key: string; card_title: string; source_url: string; reason: string }>
+  additionalUnavailableSources?: UnavailableSourceNotice[]
 }
 
 /**
@@ -146,6 +284,8 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
     if (!sourceIndex.has(key)) sourceIndex.set(key, notice)
   }
 
+  for (const src of input.additionalUnavailableSources ?? []) registerSource(src)
+
   for (const verdict of input.verdicts) {
     const meta = input.cardMetaByKey.get(verdict.card_key)
     for (const src of verdict.unavailable_sources) registerSource(src)
@@ -153,6 +293,12 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
     const hasInaccessible = verdict.unavailable_sources.length > 0
       || verdict.findings.some(f => f.state === 'inaccessible')
     const hasStale = verdict.findings.some(f => f.state === 'stale')
+    const backgroundContext = verdict.findings
+      .filter(f => f.state === 'context')
+      .map(f => ({
+        criterion_id: f.criterion_id,
+        reason: f.note || 'read as background, not judged',
+      }))
 
     cards.push({
       card_key: verdict.card_key,
@@ -167,10 +313,13 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       proof_links: verdict.proof_links,
       effort_saved_estimate: verdict.effort_saved_estimate,
       awaiting_short: verdict.exception_record.needed,
-      exception_question: verdict.exception_record.key_question,
+      exception_question: formatExceptionQuestion(verdict),
       proposed_next_action: verdict.exception_record.proposed_next_action,
       conflicting_comments: verdict.conflicting_comments,
       unavailable_sources: verdict.unavailable_sources,
+      ...(backgroundContext.length > 0 ? { background_context: backgroundContext } : {}),
+      ...(verdict.limits_named_by_reviewer?.length ? { limits_named_by_reviewer: verdict.limits_named_by_reviewer } : {}),
+      ...(verdict.relied_owner_decisions?.length ? { relied_owner_decisions: verdict.relied_owner_decisions } : {}),
     })
   }
 
@@ -267,7 +416,9 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       routing_excluded: cards.filter(c => c.proposed_verb === 'Exclude (Routing)').length,
       read_failed_or_unavailable: cards.filter(c => c.proposed_verb === 'Unavailable').length,
       not_reviewed: cards.filter(c => c.proposed_verb === 'Not Reviewed').length,
-      cancelled_by_conflicting_comment: cards.filter(c => c.conflicting_comments.length > 0).length,
+      cancelled_by_conflicting_comment: cards.filter(c =>
+        c.conflicting_comments.some(cc => cc.cancels_recommendation) && /^cancelled\b/i.test(c.short_reason),
+      ).length,
       quota_not_reviewed: (input.quotaNotReviewed ?? []).length,
     },
     unavailable_sources: [...sourceIndex.values()],
@@ -305,13 +456,55 @@ export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
 
   for (const card of report.cards) {
     const link = [...new Set([card.source_url, ...card.proof_links.map(proof => proof.url)].filter(Boolean))].join(' | ') || 'no-link'
-    const conflictTag = card.conflicting_comments.length
-      ? ` [CONFLICT CANCELLED: ${card.conflicting_comments[0]!.comment_id}]`
+    const cancellingConflict = card.conflicting_comments.find(c => c.cancels_recommendation)
+    const conflictTag = cancellingConflict
+      ? (/^cancelled\b/i.test(card.short_reason)
+          ? ` [CONFLICT CANCELLED: ${cancellingConflict.comment_id}]`
+          : ` [CONFLICT HOLD: ${cancellingConflict.comment_id}]`)
       : ''
     const shortTag = card.awaiting_short ? ' [awaiting short]' : ''
+    const bgTag = card.background_context?.length
+      ? ` [read as background, not judged: ${card.background_context.map(b => b.criterion_id).join(', ')}]`
+      : ''
     lines.push(
-      `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate} | ${card.short_reason}${conflictTag}${shortTag} | ${link}`,
+      `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate} | ${card.short_reason}${conflictTag}${shortTag}${bgTag} | ${link}`,
     )
+  }
+
+  const cardsWithBackground = report.cards.filter(card => card.background_context?.length)
+  if (cardsWithBackground.length > 0) {
+    lines.push('', '## Background Context (read as background, not judged)')
+    for (const card of cardsWithBackground) {
+      for (const item of card.background_context!) {
+        lines.push(`- ${card.card_key} (${item.criterion_id}): read as background, not judged — ${item.reason}`)
+      }
+    }
+  }
+
+  const cardsWithLimits = report.cards.filter(card => card.limits_named_by_reviewer?.length)
+  if (cardsWithLimits.length > 0) {
+    lines.push('', '## Limits named by the reviewer')
+    for (const card of cardsWithLimits) {
+      for (const item of card.limits_named_by_reviewer!) {
+        for (const sentence of item.sentences) {
+          lines.push(`- ${card.card_key} (${item.criterion_id}): ${sentence}`)
+        }
+      }
+    }
+  }
+
+  const cardsWithDecisions = report.cards.filter(card => card.relied_owner_decisions?.length)
+  if (cardsWithDecisions.length > 0) {
+    lines.push('', '## Relied Owner Decisions')
+    for (const card of cardsWithDecisions) {
+      for (const item of card.relied_owner_decisions!) {
+        if (item.recorded_by && item.quote) {
+          lines.push(`- ${card.card_key} (${item.criterion_id}): relies on the relayed owner record (${item.date}, recorded by ${item.recorded_by}): "${item.quote}"`)
+        } else {
+          lines.push(`- ${card.card_key} (${item.criterion_id}): relies on the recorded owner decision ${item.number} of ${item.date}`)
+        }
+      }
+    }
   }
 
   lines.push('', '## Exceptions')

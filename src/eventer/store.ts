@@ -1,4 +1,7 @@
 import {
+  hasIncompleteCoverage,
+  isBoardSource,
+  sourceHealthGapId,
   eventerDeltaSchema,
   eventerHistoryResumeSchema,
   eventerSnapshotSchema,
@@ -7,6 +10,7 @@ import {
   type EventerCoverageSummary,
   type EventerDelivery,
   type EventerFamily,
+  type EventerFreshness,
   type EventerHistoryEntry,
   type EventerListener,
   type EventerRecipientTarget,
@@ -88,6 +92,118 @@ export const TOPIC_GROUPS: readonly TopicGroupDef[] = [
   },
 ] as const
 
+const FAMILY_DISPLAY_NAMES: Record<EventerFamily, string> = {
+  jira: 'Jira',
+  firstmate: 'First Mate',
+  github: 'GitHub',
+  ci: 'CI',
+  release: 'Release',
+  deployment: 'Deployment',
+  guardian: 'Gateway',
+  resource: 'Resource',
+  timer: 'Timer',
+  team: 'Team',
+  partner: 'Partner',
+  routing: 'Routing',
+}
+
+const GUARDIAN_ENV_SEGMENTS = new Set(['prod', 'staging', 'dev', 'lab'])
+
+const SOURCE_NAME_RULES: ReadonlyArray<{
+  match: (sourceId: string) => boolean
+  label: (sourceId: string) => string
+}> = [
+  { match: id => id.startsWith('publish:'), label: id => id.split(':').slice(1, 3).join(' · ') },
+  { match: id => id.startsWith('board:'), label: () => 'Tin Star board' },
+  {
+    match: id =>
+      id.startsWith('jira:ticket:') ||
+      (id.startsWith('jira:') && id.endsWith(':state')) ||
+      id.startsWith('tinstar.state.jira.ticket.'),
+    label: () => 'Jira status',
+  },
+  { match: id => id.startsWith('jira:'), label: () => 'Jira' },
+  {
+    match: id =>
+      id === 'github:workflow-completion' ||
+      id.startsWith('github:workflow:') ||
+      id.startsWith('tinstar.state.github.workflow.') ||
+      id.startsWith('tinstar.coordinator.workflow.'),
+    label: () => 'CI runs',
+  },
+  {
+    match: id =>
+      id === 'github:workflow-deployment' ||
+      id.startsWith('deployment:') ||
+      id.startsWith('tinstar.state.deployment.'),
+    label: () => 'Deployments',
+  },
+  {
+    match: id =>
+      (id.startsWith('github:') && id.endsWith('-release-state')) ||
+      id.startsWith('release:') ||
+      id.startsWith('tinstar.state.release.'),
+    label: () => 'Release status',
+  },
+  {
+    match: id => id.startsWith('github:') && id.endsWith('-tags'),
+    label: () => 'Version tags',
+  },
+  {
+    match: id => id.startsWith('guardian:') || id.startsWith('tinstar.state.guardian.'),
+    label: id => {
+      const serial = id.startsWith('tinstar.state.guardian.')
+        ? id.slice('tinstar.state.guardian.'.length).trim()
+        : id.split(':').pop()?.trim()
+      return serial &&
+        !serial.includes(':') &&
+        !GUARDIAN_ENV_SEGMENTS.has(serial) &&
+        !/^[a-f0-9]{20,}$/i.test(serial)
+        ? `Gateway ${serial}`
+        : 'Gateway'
+    },
+  },
+]
+
+/** Maps a source id to a plain wall-friendly name, falling back to the family display name. */
+export function formatSourceName(source: Pick<EventerSourceHealth, 'source_id' | 'family'>): string {
+  const rule = SOURCE_NAME_RULES.find(entry => entry.match(source.source_id))
+  return rule ? rule.label(source.source_id) : FAMILY_DISPLAY_NAMES[source.family]
+}
+
+export function classifySourceHealth(sources: readonly EventerSourceHealth[]) {
+  const alarmSources: EventerSourceHealth[] = []
+  const nonReportingSources: EventerSourceHealth[] = []
+  for (const source of sources) {
+    if (source.health === 'ok') continue
+    if (source.health === 'unknown' && !isBoardSource(source) &&
+        (source.last_success_at === null || source.source_id === 'github:workflow-completion')) {
+      nonReportingSources.push(source)
+    } else {
+      alarmSources.push(source)
+    }
+  }
+  return { alarmSources, nonReportingSources }
+}
+
+export function formatAlarmSourceSummary(
+  source: Pick<EventerSourceHealth, 'source_id' | 'family' | 'health' | 'last_success_at' | 'last_observed_at'>,
+  referenceNowMs: number,
+): string {
+  const name = formatSourceName(source)
+  const stateText = {
+    ok: 'is healthy',
+    unavailable: 'is not available',
+    stale: 'is stale',
+    partial: 'is partial',
+    unconnected: 'is not connected',
+    unknown: 'has unknown coverage',
+  }[source.health]
+  const sinceIso = source.last_success_at ?? source.last_observed_at
+  if (!sinceIso) return `${name} ${stateText}`
+  return `${name} ${stateText} since ${formatMonitorTime(sinceIso, referenceNowMs)} ${formatTimeZoneLabel(sinceIso, referenceNowMs)}`
+}
+
 const FAMILY_TO_GROUP = new Map<EventerFamily, TopicGroupDef>(
   TOPIC_GROUPS.flatMap(group => group.families.map(family => [family, group] as const)),
 )
@@ -132,7 +248,13 @@ export interface EventerMonitorState {
   cursor: string | null
   sequence: number | null
   retention: EventerRetention | null
-  retentionNotice: string | null
+  retentionNotice: {
+    from: string | null
+    to: string
+    reason: string
+    // Present only while waiting for a snapshot to replace the provisional refusal time.
+    previousTo?: string | null
+  } | null
   retentionEvictedCount: number
   coverage: EventerCoverageSummary | null
   gaps: EventerCoverageGap[]
@@ -187,8 +309,67 @@ export function isListenerEnded(status: EventerListener['status']): boolean {
   return status !== 'armed' && status !== 'paused'
 }
 
+/** Display helper: failed_to_arm stays visible as an actionable error rather than a finished listener. */
+export function isListenerFinished(status: EventerListener['status']): boolean {
+  return isListenerEnded(status) && status !== 'failed_to_arm'
+}
+
 export function isCardEnded(status: string): boolean {
   return status !== 'Waiting For'
+}
+
+export interface PartitionedGroupItems<T> {
+  visibleActive: T[]
+  hiddenActiveCount: number
+  visibleFinished: T[]
+  collapsibleFinishedCount: number
+  totalFinishedCount: number
+}
+
+/**
+ * Splits a group's items into active-first rows (capped at maxActiveVisible unless expanded)
+ * and finished rows (collapsed unless expanded or pinned by light/selection).
+ */
+export function partitionGroupItems<T>(
+  items: readonly T[],
+  options: {
+    isFinished: (item: T) => boolean
+    isPinned: (item: T) => boolean
+    activeExpanded: boolean
+    finishedExpanded: boolean
+    maxActiveVisible?: number
+  },
+): PartitionedGroupItems<T> {
+  const maxActive = options.maxActiveVisible ?? MAX_GROUP_VISIBLE_ITEMS
+  const active: T[] = []
+  const finished: T[] = []
+  for (const item of items) {
+    if (options.isFinished(item)) finished.push(item)
+    else active.push(item)
+  }
+  const hiddenActiveCount = Math.max(0, active.length - maxActive)
+  const visibleActive = options.activeExpanded ? active : active.slice(0, maxActive)
+  const collapsibleFinishedCount = finished.reduce(
+    (count, item) => (options.isPinned(item) ? count : count + 1),
+    0,
+  )
+  const visibleFinished = options.finishedExpanded ? finished : finished.filter(options.isPinned)
+  return {
+    visibleActive,
+    hiddenActiveCount,
+    visibleFinished,
+    collapsibleFinishedCount,
+    totalFinishedCount: finished.length,
+  }
+}
+
+export function cardFreshness(card: Pick<EventerCardWait, 'freshness'>): EventerFreshness {
+  return card.freshness ?? 'unknown'
+}
+
+export function isCardOld(card: Pick<EventerCardWait, 'freshness'>): boolean {
+  const freshness = cardFreshness(card)
+  return freshness === 'stale' || freshness === 'expired' || freshness === 'missing'
 }
 
 function listenerRevisionKey(listenerId: string, revision: number): string {
@@ -209,6 +390,19 @@ function mergeGaps(
   for (const gap of incoming) byId.set(gap.gap_id, gap)
   const values = [...byId.values()]
   return values.length > MAX_RETAINED_GAPS ? values.slice(values.length - MAX_RETAINED_GAPS) : values
+}
+
+function mergeCoverageGaps(existing: EventerCoverageGap[], coverage: EventerCoverageSummary, removedId?: string) {
+  const cleared = new Set(coverage.sources.filter(source => !hasIncompleteCoverage(source))
+    .map(source => sourceHealthGapId(source.source_id)))
+  if (removedId) {
+    cleared.add(sourceHealthGapId(removedId))
+  } else {
+    for (const gap of existing) {
+      if (gap.source_id?.startsWith('publish:')) cleared.add(sourceHealthGapId(gap.source_id))
+    }
+  }
+  return mergeGaps(existing.filter(gap => !cleared.has(gap.gap_id)), coverage.gaps)
 }
 
 function pruneHistoricalListeners(
@@ -292,7 +486,11 @@ function retainMonitorItems(state: EventerMonitorState): EventerMonitorState {
     (selected.kind === 'listener' && !listeners.some(item => item.listener.listener_id === selected.listenerId)) ||
     (selected.kind === 'card' && !resolveCardByKeyOrId(cards, selected.cardId)) ||
     (selected.kind === 'target' && !targets.some(target => target.target_id === selected.targetId))
-  return { ...state, history, listeners, cards, deliveries, targets, selection: missing ? { kind: 'none' } : selected }
+  // Compare server recording times in log order. A late fact can have an earlier occurrence time.
+  const notice = state.retentionNotice
+  const oldest = notice && state.retentionEvictedCount > 0 && history.find(entry => entry.event)
+  const retentionNotice = oldest && Date.parse(oldest.recorded_at) > Date.parse(notice.to) ? null : notice
+  return { ...state, retentionNotice, history, listeners, cards, deliveries, targets, selection: missing ? { kind: 'none' } : selected }
 }
 
 function upsertHistoryEntries(
@@ -397,6 +595,10 @@ export function applySnapshot(
   }
 
   const snap = parsed.data
+  if (state.hasSnapshot && (state.sequence === null || snap.snapshot_watermark.sequence < state.sequence)) {
+    state = createInitialMonitorState()
+  }
+  const notice = state.retentionNotice
   const listeners: StoredListener[] = snap.listeners.map(listener => ({
     listener,
     ended: isListenerEnded(listener.status),
@@ -405,7 +607,11 @@ export function applySnapshot(
     card,
     ended: isCardEnded(card.status),
   }))
-  const { history, evictedDelta } = upsertHistoryEntries([], snap.recent_history)
+  // A recovery snapshot can cover fewer rows than the reader has open.
+  const rebuilding = state.hasSnapshot && state.cursor === null
+  const { history, evictedDelta, addedCount, addedRows } = upsertHistoryEntries(
+    rebuilding ? state.history : [], snap.recent_history,
+  )
   const deliveries: Record<string, EventerDelivery> = {}
   for (const entry of history) {
     for (const delivery of entryDeliveriesFor(state, entry)) deliveries[delivery.delivery_id] = delivery
@@ -421,7 +627,7 @@ export function applySnapshot(
   }
 
   const historicalListeners = pruneHistoricalListeners(history, listeners, state.historicalListeners)
-  const gaps = mergeGaps([], snap.coverage.gaps)
+  const gaps = mergeCoverageGaps(rebuilding ? state.gaps : [], snap.coverage)
   const latest = history[history.length - 1]
 
   return {
@@ -437,8 +643,15 @@ export function applySnapshot(
       cursor: snap.snapshot_watermark.cursor,
       sequence: snap.snapshot_watermark.sequence,
       retention: snap.retention,
-      retentionEvictedCount: evictedDelta,
-      coverage: snap.coverage,
+      retentionNotice: notice?.previousTo !== undefined
+        ? { from: notice.from, to: laterTime(notice.previousTo, snap.server_time), reason: notice.reason }
+        : notice,
+      retentionEvictedCount: (rebuilding ? state.retentionEvictedCount : 0) + evictedDelta,
+      newSincePause: rebuilding && !state.followingLatest ? state.newSincePause + addedCount : state.newSincePause,
+      visibleLogLimit: rebuilding && !state.followingLatest
+        ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedRows)
+        : state.visibleLogLimit,
+      coverage: gaps.length ? { ...snap.coverage, status: 'coverage_gap', gaps } : snap.coverage,
       gaps,
       sources: snap.coverage.sources,
       listeners,
@@ -452,7 +665,7 @@ export function applySnapshot(
   }
 }
 
-export type DeltaApplyAction = 'applied' | 'noop' | 'need_history' | 'warn'
+export type DeltaApplyAction = 'applied' | 'noop' | 'reconnect' | 'warn'
 
 export function applyDelta(
   state: EventerMonitorState,
@@ -489,14 +702,14 @@ export function applyDelta(
   }
 
   if (state.cursor === null || delta.previous_cursor !== state.cursor) {
-    return { action: 'need_history', state }
+    return { action: 'reconnect', state }
   }
 
   const listeners = [...state.listeners]
   const cards = [...state.cards]
   const targets = [...state.targets]
   const deliveries = { ...state.deliveries }
-  const sources = [...state.sources]
+  let sources = [...state.sources]
   let gaps = [...state.gaps]
   let coverage = state.coverage
   const historicalListeners = { ...state.historicalListeners }
@@ -524,6 +737,11 @@ export function applyDelta(
         else listeners.push(stored)
         break
       }
+      case 'card_removed': {
+        const idx = cards.findIndex(item => item.card.card_id === change.card_id)
+        if (idx >= 0) cards.splice(idx, 1)
+        break
+      }
       case 'card_wait_changed': {
         const nextCard = change.card
         const idx = cards.findIndex(item => item.card.card_id === nextCard.card_id)
@@ -544,10 +762,20 @@ export function applyDelta(
         else targets.push(nextDelivery.recipient)
         break
       }
+      case 'source_removed': {
+        coverage = change.coverage
+        sources = [...coverage.sources]
+        gaps = mergeCoverageGaps(gaps, coverage, change.source_id)
+        break
+      }
       case 'source_health_changed': {
         const idx = sources.findIndex(s => s.source_id === change.source.source_id)
         if (idx >= 0) sources[idx] = change.source
         else sources.push(change.source)
+        if (!hasIncompleteCoverage(change.source)) {
+          const recovered = sourceHealthGapId(change.source.source_id)
+          gaps = gaps.filter(gap => gap.gap_id !== recovered)
+        }
         break
       }
       case 'coverage_gap_recorded': {
@@ -562,11 +790,9 @@ export function applyDelta(
   if (coverage) {
     const nextStatus = gaps.length > 0
       ? 'coverage_gap'
-      : sources.some(s => s.health !== 'ok' || !s.journal_accounting)
-        ? 'partial'
-        : sources.length && delta.changes.some(change => change.kind === 'source_health_changed')
-          ? 'complete'
-          : coverage.status
+      : delta.changes.some(change => change.kind === 'source_health_changed')
+        ? sources.some(hasIncompleteCoverage) ? 'partial' : 'complete'
+        : coverage.status
     coverage = { ...coverage, status: nextStatus, gaps, sources }
   }
 
@@ -603,7 +829,11 @@ export function applyDelta(
   }
 }
 
-export type HistoryResumeAction = 'connect_stream' | 'fetch_more' | 'rebuild_snapshot' | 'retry_later' | 'warn'
+function laterTime(a: string | null, b: string): string {
+  return a && Date.parse(a) > Date.parse(b) ? a : b
+}
+
+export type HistoryResumeAction = 'connect_stream' | 'rebuild_snapshot' | 'warn'
 
 export function applyHistoryResume(
   state: EventerMonitorState,
@@ -626,11 +856,13 @@ export function applyHistoryResume(
   const resume = parsed.data
   if (resume.status === 'unknown') {
     return {
-      action: 'retry_later',
+      action: 'rebuild_snapshot',
       state: {
         ...state,
         status: 'stale',
         statusDetail: resume.reason,
+        cursor: null,
+        sequence: null,
         serverTime: resume.server_time,
         pulses: [],
       },
@@ -638,12 +870,18 @@ export function applyHistoryResume(
   }
 
   if (resume.status === 'expired_cursor') {
+    const notice = state.retentionNotice
     return {
       action: 'rebuild_snapshot',
       state: {
         ...state,
         retention: resume.retention,
-        retentionNotice: resume.reason,
+        retentionNotice: {
+          from: notice ? notice.from : state.lastReliableAt,
+          to: laterTime(notice?.to ?? null, resume.server_time),
+          reason: resume.reason,
+          previousTo: notice?.to ?? null,
+        },
         serverTime: resume.server_time,
         cursor: null,
         pulses: [],
@@ -657,9 +895,8 @@ export function applyHistoryResume(
     const coverage = state.coverage
       ? { ...state.coverage, status: 'coverage_gap' as const, gaps }
       : { status: 'coverage_gap' as const, lag_ms: null, gaps, sources: state.sources }
-    const lastEntry = resume.entries[resume.entries.length - 1]
     return {
-      action: resume.rebuild_required ? 'rebuild_snapshot' : 'connect_stream',
+      action: 'rebuild_snapshot',
       state: retainMonitorItems({
         ...state,
         status: 'live',
@@ -672,8 +909,7 @@ export function applyHistoryResume(
         coverage,
         history,
         retentionEvictedCount: state.retentionEvictedCount + evictedDelta,
-        cursor: !resume.rebuild_required && lastEntry ? lastEntry.cursor : state.cursor,
-        sequence: !resume.rebuild_required && lastEntry ? lastEntry.sequence : state.sequence,
+        cursor: null,
         historicalListeners: pruneHistoricalListeners(history, state.listeners, state.historicalListeners),
         newSincePause: state.followingLatest ? 0 : state.newSincePause + addedCount,
         visibleLogLimit: !state.followingLatest && addedRows > 0
@@ -683,41 +919,8 @@ export function applyHistoryResume(
     }
   }
 
-  // status === 'ok'
-  const { history, evictedDelta, addedCount, addedRows } = upsertHistoryEntries(state.history, resume.entries)
-  const lastEntry = resume.entries[resume.entries.length - 1]
-  const gaps = mergeGaps(state.gaps, resume.coverage.gaps)
-  const sources = resume.coverage.sources.length ? resume.coverage.sources : state.sources
-  const status = gaps.length ? 'coverage_gap'
-    : sources.some(source => source.health !== 'ok' || !source.journal_accounting) ? 'partial'
-    : resume.coverage.status
-  const pulses = recordPulses(state.pulses, resume.entries, nowMs)
-
-  return {
-    action: resume.has_more ? 'fetch_more' : 'connect_stream',
-    state: retainMonitorItems({
-      ...state,
-      status: 'live',
-      statusDetail: null,
-      serverTime: resume.server_time,
-      lastReliableAt: resume.server_time,
-      lastReceivedAtMs: nowMs,
-      retention: resume.retention,
-      coverage: { ...resume.coverage, sources, gaps, status },
-      gaps,
-      sources,
-      history,
-      retentionEvictedCount: state.retentionEvictedCount + evictedDelta,
-      cursor: resume.next_cursor ?? lastEntry?.cursor ?? state.cursor,
-      sequence: lastEntry?.sequence ?? state.sequence,
-      historicalListeners: pruneHistoricalListeners(history, state.listeners, state.historicalListeners),
-      pulses,
-      newSincePause: state.followingLatest ? 0 : state.newSincePause + addedCount,
-      visibleLogLimit: !state.followingLatest && addedRows > 0
-        ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedRows)
-        : state.visibleLogLimit,
-    }),
-  }
+  // History entries cannot certify that intervening delivery or listener changes were applied.
+  return { action: 'connect_stream', state }
 }
 
 export function recordHeartbeat(state: EventerMonitorState, nowMs: number): EventerMonitorState {
@@ -978,9 +1181,11 @@ export function formatSelectionOutcomeLabel(subject: SelectionTargetSummary): st
     }
     case 'card': {
       const base = WAITING_ON_LABELS[subject.card.waiting_on.kind]
-      if (subject.partialOnly) return `${base} · partial gate`
-      const wiring = WIRING_STATUS_LABELS[subject.card.wiring_status]
-      return wiring ? `${base} · ${wiring}` : base
+      const wiring = subject.partialOnly ? 'partial gate' : WIRING_STATUS_LABELS[subject.card.wiring_status]
+      const parts = [base]
+      if (wiring) parts.push(wiring)
+      if (isCardOld(subject.card)) parts.push('old')
+      return parts.join(' · ')
     }
     case 'target':
       return TARGET_KIND_LABELS[subject.target.kind]
@@ -1018,6 +1223,63 @@ export function formatTimeZoneLabel(referenceIso: string | null, fallbackNowMs =
     // Fall back when Intl timezone name formatting is unavailable.
   }
   return 'local'
+}
+
+/** Returns the timestamp of when an entry actually happened (`occurred_at` fallback `observed_at` for facts, `observed_at` for states). */
+export function entryDisplayTime(entry: EventerHistoryEntry): string {
+  if (entry.event) {
+    if (entry.event.kind === 'fact') {
+      return entry.event.occurred_at ?? entry.event.observed_at
+    }
+    return entry.event.observed_at
+  }
+  return entry.gap?.detected_at ?? entry.recorded_at
+}
+
+/** Formats one or more coverage gaps into a plain-language missing-events summary with count and start time. */
+export function formatCoverageGapsSummary(
+  gaps: readonly EventerCoverageGap[],
+  referenceNowMs: number,
+): string {
+  if (gaps.length === 0) return 'No missing events'
+  let earliestMs = Infinity
+  let earliestIso = gaps[0]!.detected_at
+  let knownMissing = 0
+  let hasUnknownCount = false
+
+  for (const gap of gaps) {
+    const ms = Date.parse(gap.detected_at)
+    if (Number.isFinite(ms) && ms < earliestMs) {
+      earliestMs = ms
+      earliestIso = gap.detected_at
+    }
+    const missing = gap.missing_count ?? (
+      gap.expected_count !== null && gap.accounted_count !== null
+        ? gap.expected_count - gap.accounted_count : 0
+    )
+    if (missing > 0) {
+      knownMissing += missing
+    } else {
+      hasUnknownCount = true
+    }
+  }
+
+  const since = formatMonitorTime(earliestIso, referenceNowMs)
+  if (knownMissing > 0 && !hasUnknownCount) {
+    return `${knownMissing} ${knownMissing === 1 ? 'event' : 'events'} missing since ${since}`
+  }
+  if (knownMissing > 0 && hasUnknownCount) {
+    return `At least ${knownMissing} ${knownMissing === 1 ? 'event' : 'events'} missing since ${since}`
+  }
+  return `Some events may be missing since ${since}`
+}
+
+export function formatCoverageGapEntrySummary(
+  gap: EventerCoverageGap | null | undefined,
+  referenceNowMs: number,
+): string {
+  if (!gap) return 'Some events may be missing'
+  return formatCoverageGapsSummary([gap], referenceNowMs)
 }
 
 /** Formats timestamps in 24-hour HH:MM:SS, prefixing `Mon D` only when the local date differs from today. */
@@ -1453,8 +1715,8 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
       activeEdges: [],
       missGroupId: null,
       missUncertain: true,
-      headline: selectedEvent.gap?.detail ?? 'Coverage gap recorded',
-      outcomeLabel: 'Coverage gap',
+      headline: formatCoverageGapEntrySummary(selectedEvent.gap, state.lastReceivedAtMs ?? Date.now()),
+      outcomeLabel: 'Missing events',
       outcomeTone: 'err',
     }
   }

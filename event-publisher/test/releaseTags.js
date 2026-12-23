@@ -644,6 +644,7 @@ test('cmsandbox.release.deployed waits for all four workflows and a post-deploy 
   }
   const makeObserver = () => releaseTagObserver({
     now: fixture.now,
+    fetchEndpoint: async () => new Response(null, { status: 503 }),
     reader: githubReader({
       now: fixture.now,
       get: async endpoint => {
@@ -913,4 +914,399 @@ test('cmsandbox.release.deployed waits for undisputed, settled reruns and report
   equal(outcome, 'failed')
   deepEqual(workflows.map(run => run.conclusion), ['success', 'failure', 'cancelled', 'failure'])
   deepEqual(workflows.map(run => run.run_attempt), [2, 2, 2, 2])
+})
+
+test('cmsandbox.release.deployed announces an older release after a newer tag arrives, keeps order across restarts, and isolates overlapping runs', async t => {
+  const fixture = await setup(t)
+  fixture.register()
+  let tags = [row('v1.0.0', old)]
+  const runsByTag = new Map()
+  const productionRuns = []
+  const makeObserver = () => releaseTagObserver({
+    now: fixture.now,
+    fetchEndpoint: async () => new Response(null, { status: 503 }),
+    reader: githubReader({
+      now: fixture.now,
+      get: async endpoint => {
+        if (endpoint.startsWith(`repos/${tagRepository}/tags`)) return github(tags)
+        const url = new URL(endpoint, 'https://api.github.com/')
+        const workflow = /\/actions\/workflows\/([^/]+)\/runs/.exec(url.pathname)?.[1]
+        if (workflow === 'release-production.yml') {
+          return github({ total_count: productionRuns.length, workflow_runs: productionRuns })
+        }
+        const branch = url.searchParams.get('branch')
+        const rows = (runsByTag.get(branch)?.[workflow] ?? [])
+        return github({ total_count: rows.length, workflow_runs: rows })
+      },
+    }),
+  })
+  const deployed = () => fixture.events().filter(event => event.event_type === releaseDeployedEventType)
+
+  let observe = makeObserver()
+  equal(await fixture.poll(observe), true)
+
+  // Older release v1.1.0 starts with deploy workflows still running.
+  runsByTag.set('v1.1.0', {
+    'release-applications.yml': [workflowRun({
+      id: 810001, path: '.github/workflows/release-applications.yml', head_branch: 'v1.1.0', head_sha: head,
+      status: 'completed', conclusion: 'success', created_at: '2026-06-01T00:05:00Z', updated_at: '2026-06-01T00:10:00Z',
+    })],
+    'release-ra-applications.yml': [workflowRun({
+      id: 810002, path: '.github/workflows/release-ra-applications.yml', head_branch: 'v1.1.0', head_sha: head,
+      status: 'completed', conclusion: 'success', created_at: '2026-06-01T00:05:00Z', updated_at: '2026-06-01T00:10:00Z',
+    })],
+    'release-ra-manager.yml': [workflowRun({
+      id: 810003, path: '.github/workflows/release-ra-manager.yml', head_branch: 'v1.1.0', head_sha: head,
+      status: 'completed', conclusion: 'success', created_at: '2026-06-01T00:05:00Z', updated_at: '2026-06-01T00:10:00Z',
+    })],
+  })
+  tags = [row('v1.1.0', head), row('v1.0.0', old)]
+  await fixture.poll(observe)
+  equal(deployed().length, 0)
+
+  // Newer release v1.2.0 arrives and runs concurrently; its Release production runs must not match v1.1.0.
+  runsByTag.set('v1.2.0', {
+    'release-applications.yml': [workflowRun({
+      id: 820001, path: '.github/workflows/release-applications.yml', head_branch: 'v1.2.0', head_sha: moved,
+      status: 'in_progress', conclusion: null, created_at: '2026-06-01T00:07:00Z', updated_at: '2026-06-01T00:08:00Z',
+    })],
+    'release-ra-applications.yml': [workflowRun({
+      id: 820002, path: '.github/workflows/release-ra-applications.yml', head_branch: 'v1.2.0', head_sha: moved,
+      status: 'completed', conclusion: 'success', created_at: '2026-06-01T00:07:00Z', updated_at: '2026-06-01T00:09:00Z',
+    })],
+    'release-ra-manager.yml': [workflowRun({
+      id: 820003, path: '.github/workflows/release-ra-manager.yml', head_branch: 'v1.2.0', head_sha: moved,
+      status: 'completed', conclusion: 'success', created_at: '2026-06-01T00:07:00Z', updated_at: '2026-06-01T00:09:00Z',
+    })],
+  })
+  productionRuns.push(
+    workflowRun({
+      id: 820004, path: '.github/workflows/release-production.yml', event: 'workflow_run',
+      head_branch: 'main', head_sha: moved, status: 'completed', conclusion: 'success',
+      created_at: '2026-06-01T00:12:00Z', updated_at: '2026-06-01T00:12:20Z',
+      display_title: 'Release production — v1.2.0 (record only)',
+    }),
+    workflowRun({
+      id: 820005, path: '.github/workflows/release-production.yml', event: 'workflow_dispatch',
+      head_branch: 'v1.2.0', head_sha: moved, status: 'completed', conclusion: 'success',
+      created_at: '2026-06-01T00:13:00Z', updated_at: '2026-06-01T00:13:20Z',
+      display_title: 'Release production — v1.2.0 (after v1.1.0)',
+    }),
+  )
+  tags = [row('v1.2.0', moved), row('v1.1.0', head), row('v1.0.0', old)]
+  await fixture.poll(observe)
+  equal(deployed().length, 0)
+
+  // Now v1.1.0's own Release production run finishes while v1.2.0 is still in progress.
+  productionRuns.unshift(workflowRun({
+    id: 810004, path: '.github/workflows/release-production.yml', event: 'workflow_run',
+    head_branch: 'main', head_sha: head, status: 'completed', conclusion: 'success',
+    created_at: '2026-06-01T00:14:00Z', updated_at: '2026-06-01T00:14:20Z',
+    display_title: 'Release production — v1.1.0 (record only)',
+  }))
+  await fixture.poll(observe)
+  equal(deployed().length, 1)
+  equal(deployed()[0].change.after.tag, 'v1.1.0')
+  equal(deployed()[0].change.after.sha, head)
+  equal(deployed()[0].change.after.outcome, 'succeeded')
+  equal(deployed()[0].change.after.workflows[0].run_url, `https://github.com/${tagRepository}/actions/runs/810004`)
+
+  // Restart with a read-only check of pending tags, then settle v1.2.0.
+  const readonlyJournal = new Journal(fixture.path, { readOnly: true })
+  t.after(() => readonlyJournal.close())
+  deepEqual(readonlyJournal.pendingReleaseDeployments(fixture.now()).map(entry => entry.tag), ['v1.2.0'])
+
+  fixture.reopen()
+  observe = makeObserver()
+  runsByTag.get('v1.2.0')['release-applications.yml'][0].status = 'completed'
+  runsByTag.get('v1.2.0')['release-applications.yml'][0].conclusion = 'failure'
+  runsByTag.get('v1.2.0')['release-applications.yml'][0].updated_at = '2026-06-01T00:11:00Z'
+  await fixture.poll(observe)
+  await fixture.poll(observe)
+
+  const events = deployed()
+  equal(events.length, 2)
+  deepEqual(events.map(event => event.change.after.tag), ['v1.1.0', 'v1.2.0'])
+  equal(events[1].change.after.sha, moved)
+  equal(events[1].change.after.outcome, 'partial_failure')
+  equal(events[1].change.after.workflows[0].run_url, `https://github.com/${tagRepository}/actions/runs/820005`)
+  equal(events[1].change.after.workflows[1].conclusion, 'failure')
+})
+
+test('cmsandbox.release.deployed never announces baseline, moved, or deleted pending tags', async t => {
+  const fixture = await setup(t)
+  fixture.register()
+  let tags = [row('v1.0.0', old), row('v1.1.0', old)]
+  const completedSet = (tag, sha, baseId) => ({
+    'release-applications.yml': [workflowRun({
+      id: baseId + 1, path: '.github/workflows/release-applications.yml', head_branch: tag, head_sha: sha,
+      created_at: '2026-06-01T00:00:00Z', updated_at: '2026-06-01T00:05:00Z',
+    })],
+    'release-ra-applications.yml': [workflowRun({
+      id: baseId + 2, path: '.github/workflows/release-ra-applications.yml', head_branch: tag, head_sha: sha,
+      created_at: '2026-06-01T00:00:00Z', updated_at: '2026-06-01T00:05:00Z',
+    })],
+    'release-ra-manager.yml': [workflowRun({
+      id: baseId + 3, path: '.github/workflows/release-ra-manager.yml', head_branch: tag, head_sha: sha,
+      created_at: '2026-06-01T00:00:00Z', updated_at: '2026-06-01T00:05:00Z',
+    })],
+  })
+  const runsByTag = new Map([
+    ['v1.0.0', completedSet('v1.0.0', old, 100)],
+    ['v1.1.0', {
+      ...completedSet('v1.1.0', old, 200),
+      'release-applications.yml': [workflowRun({
+        id: 201, path: '.github/workflows/release-applications.yml', head_branch: 'v1.1.0', head_sha: old,
+        status: 'in_progress', conclusion: null, created_at: '2026-06-01T00:00:00Z', updated_at: '2026-06-01T00:05:00Z',
+      })],
+    }],
+    ['v1.2.0', completedSet('v1.2.0', head, 300)],
+    ['v1.3.0', completedSet('v1.3.0', head, 400)],
+    ['v1.4.0', completedSet('v1.4.0', head, 500)],
+  ])
+  const productionRuns = ['v1.0.0', 'v1.1.0', 'v1.2.0', 'v1.3.0', 'v1.4.0'].map((tag, index) => workflowRun({
+    id: 900 + index, path: '.github/workflows/release-production.yml', event: 'workflow_run',
+    head_branch: 'main', head_sha: head, created_at: '2026-06-01T00:10:00Z', updated_at: '2026-06-01T00:10:20Z',
+    display_title: `Release production — ${tag} (record only)`,
+  }))
+  const observe = releaseTagObserver({
+    now: fixture.now,
+    fetchEndpoint: async () => new Response(null, { status: 503 }),
+    reader: githubReader({
+      now: fixture.now,
+      get: async endpoint => {
+        if (endpoint.startsWith(`repos/${tagRepository}/tags`)) return github(tags)
+        const url = new URL(endpoint, 'https://api.github.com/')
+        const workflow = /\/actions\/workflows\/([^/]+)\/runs/.exec(url.pathname)?.[1]
+        if (workflow === 'release-production.yml') {
+          return github({ total_count: productionRuns.length, workflow_runs: productionRuns })
+        }
+        const branch = url.searchParams.get('branch')
+        const rows = runsByTag.get(branch)?.[workflow] ?? []
+        return github({ total_count: rows.length, workflow_runs: rows })
+      },
+    }),
+  })
+
+  // Poll 1: baseline establishes v1.0.0 and v1.1.0 (v1.1.0 still in progress).
+  await fixture.poll(observe)
+  equal(fixture.events().filter(event => event.event_type === releaseDeployedEventType).length, 0)
+
+  // Poll 2: baseline v1.1.0 finishes, while new pending tags v1.2.0 (to be moved), v1.3.0 (to be deleted), and v1.4.0 appear.
+  runsByTag.get('v1.1.0')['release-applications.yml'][0].status = 'completed'
+  runsByTag.get('v1.1.0')['release-applications.yml'][0].conclusion = 'success'
+  for (const tag of ['v1.2.0', 'v1.3.0', 'v1.4.0']) {
+    runsByTag.get(tag)['release-applications.yml'][0].status = 'in_progress'
+    runsByTag.get(tag)['release-applications.yml'][0].conclusion = null
+  }
+  tags = [row('v1.4.0', head), row('v1.3.0', head), row('v1.2.0', head), row('v1.1.0', old), row('v1.0.0', old)]
+  await fixture.poll(observe)
+  equal(fixture.events().filter(event => event.event_type === releaseDeployedEventType).length, 0)
+
+  // Poll 3 & 4: move v1.2.0 to moved SHA, delete v1.3.0 (requires two inventories), and settle v1.4.0.
+  runsByTag.set('v1.2.0', completedSet('v1.2.0', moved, 350))
+  runsByTag.get('v1.3.0')['release-applications.yml'][0].status = 'completed'
+  runsByTag.get('v1.3.0')['release-applications.yml'][0].conclusion = 'success'
+  runsByTag.get('v1.4.0')['release-applications.yml'][0].status = 'completed'
+  runsByTag.get('v1.4.0')['release-applications.yml'][0].conclusion = 'success'
+  tags = [row('v1.4.0', head), row('v1.2.0', moved), row('v1.1.0', old), row('v1.0.0', old)]
+  await fixture.poll(observe)
+  await fixture.poll(observe)
+
+  const deployedTags = fixture.events()
+    .filter(event => event.event_type === releaseDeployedEventType)
+    .map(event => event.change.after.tag)
+  deepEqual(deployedTags, ['v1.4.0'])
+})
+
+test('cmsandbox.release.deployed observes all pending tags, shares production reads, and expires superseded tags after seven days', async t => {
+  const fixture = await setup(t)
+  fixture.register()
+  let time = Date.UTC(2026, 5, 1)
+  const now = () => new Date(time)
+  let tags = [row('v1.0.0', old)]
+  let workflowCalls = 0
+  let productionCalls = 0
+  let etagHits = 0
+  const settled = new Set()
+  const etagByEndpoint = new Map()
+  const runsFor = (tag, workflow) => {
+    if (workflow === 'release-production.yml') {
+      return [...settled].map((doneTag, index) => workflowRun({
+        id: 2000 + index, path: '.github/workflows/release-production.yml', event: 'workflow_run',
+        head_branch: 'main', head_sha: head, created_at: '2026-06-01T00:05:00Z', updated_at: '2026-06-01T00:06:00Z',
+        display_title: `Release production — ${doneTag} (record only)`,
+      }))
+    }
+    const done = settled.has(tag)
+    return [workflowRun({
+      id: 1000 + Number(tag.split('.')[1]),
+      path: `.github/workflows/${workflow}`,
+      head_branch: tag,
+      head_sha: head,
+      status: done ? 'completed' : 'in_progress',
+      conclusion: done ? 'success' : null,
+      created_at: '2026-06-01T00:01:00Z',
+      updated_at: '2026-06-01T00:04:00Z',
+    })]
+  }
+  const observe = releaseTagObserver({
+    now,
+    fetchEndpoint: async () => new Response(null, { status: 503 }),
+    reader: githubReader({
+      now,
+      get: async (endpoint, etag) => {
+        if (endpoint.startsWith(`repos/${tagRepository}/tags`)) return github(tags)
+        workflowCalls++
+        if (endpoint.includes('/release-production.yml/')) productionCalls++
+        const currentEtag = etagByEndpoint.get(endpoint) ?? `"${endpoint}"`
+        if (etag && etag === currentEtag) {
+          etagHits++
+          return github(null, { status: 304, extra: [['etag', currentEtag]] })
+        }
+        const url = new URL(endpoint, 'https://api.github.com/')
+        const workflow = /\/actions\/workflows\/([^/]+)\/runs/.exec(url.pathname)?.[1]
+        const branch = url.searchParams.get('branch')
+        const rows = runsFor(branch, workflow)
+        return github({ total_count: rows.length, workflow_runs: rows }, { extra: [['etag', currentEtag]] })
+      },
+    }),
+  })
+
+  // Baseline
+  const journal = new Journal(fixture.path)
+  t.after(() => journal.close())
+  time += 120_000
+  await observe(journal)
+
+  // Push 6 pending tags: v1.1.0 first, then v1.2.0..v1.6.0.
+  time += 120_000
+  tags = [row('v1.1.0', head), row('v1.0.0', old)]
+  await observe(journal)
+  time += 120_000
+  tags = [row('v1.6.0', head), row('v1.5.0', head), row('v1.4.0', head), row('v1.3.0', head), row('v1.2.0', head), row('v1.1.0', head), row('v1.0.0', old)]
+  await observe(journal)
+  deepEqual(journal.pendingReleaseDeployments(now()).map(entry => entry.tag), ['v1.1.0', 'v1.2.0', 'v1.3.0', 'v1.4.0', 'v1.5.0', 'v1.6.0'])
+
+  // Next poll with unchanged workflow state hits per-tag 304 ETag caches.
+  etagHits = 0
+  time += 120_000
+  await observe(journal)
+  equal(etagHits, 6)
+
+  journal.markReleaseTagConflict(`v1.6.0/${head}`, () => {})
+  equal(journal.pendingReleaseDeployments(now()).some(entry => entry.tag === 'v1.6.0'), false)
+  tags.unshift(row('v1.7.0', head))
+  settled.add('v1.7.0')
+  settled.add('v1.1.0')
+  settled.add('v1.6.0')
+  etagByEndpoint.set(`repos/${tagRepository}/actions/workflows/release-applications.yml/runs?event=push&branch=v1.1.0&per_page=100`, '"v1.1.0-v2"')
+  etagByEndpoint.set(`repos/${tagRepository}/actions/workflows/release-applications.yml/runs?event=push&branch=v1.6.0&per_page=100`, '"v1.6.0-v2"')
+  time += 120_000
+  await observe(journal)
+  deepEqual(
+    journal.events({ type: 'tag' }).filter(event => event.event_type === releaseDeployedEventType).map(event => event.change.after.tag),
+    ['v1.1.0', 'v1.6.0', 'v1.7.0'],
+  )
+  equal(productionCalls, 1)
+  equal(journal.sources().find(source => source.source_id === tagSource.source_id).health, 'ok')
+
+  // Advance past 7 days: remaining unsettled tags v1.2.0..v1.5.0 are dropped and no longer read.
+  time += 7 * 24 * 3600_000
+  const callsBeforeExpiry = workflowCalls
+  equal(await observe(journal), true)
+  equal(workflowCalls, callsBeforeExpiry)
+  deepEqual(journal.pendingReleaseDeployments(now()), [])
+  const sourceHealth = journal.sources().find(source => source.source_id === tagSource.source_id)
+  equal(sourceHealth.health, 'ok')
+  equal(sourceHealth.reason, null)
+  equal(sourceHealth.counts.dropped_deployments, 4)
+
+  // Subsequent poll also performs zero workflow reads for dropped tags.
+  time += 120_000
+  await observe(journal)
+  equal(workflowCalls, callsBeforeExpiry)
+
+  // The newest tag is never dropped however old: it settles on day nine and is announced once.
+  time += 120_000
+  tags = [row('v1.8.0', head), ...tags]
+  await observe(journal)
+  time += 9 * 24 * 3600_000
+  settled.add('v1.8.0')
+  etagByEndpoint.set(`repos/${tagRepository}/actions/workflows/release-production.yml/runs?per_page=100&page=1`, '"production-v2"')
+  etagByEndpoint.set(`repos/${tagRepository}/actions/workflows/release-applications.yml/runs?event=push&branch=v1.8.0&per_page=100`, '"v1.8.0-v2"')
+  await observe(journal)
+  time += 120_000
+  await observe(journal)
+  deepEqual(
+    journal.events({ type: 'tag' }).filter(event => event.event_type === releaseDeployedEventType).map(event => event.change.after.tag),
+    ['v1.1.0', 'v1.6.0', 'v1.7.0', 'v1.8.0'],
+  )
+  const finalHealth = journal.sources().find(source => source.source_id === tagSource.source_id)
+  equal(finalHealth.health, 'ok')
+  equal(finalHealth.reason, null)
+  equal(finalHealth.counts.dropped_deployments, 4)
+})
+
+test('cmsandbox.release.deployed isolates per-tag read errors and keeps newest tag behavior unchanged', async t => {
+  const fixture = await setup(t)
+  fixture.register()
+  let tags = [row('v1.0.0', old)]
+  let failOldTag = true
+  const productionRuns = [
+    workflowRun({
+      id: 3001, path: '.github/workflows/release-production.yml', event: 'workflow_run',
+      head_branch: 'main', head_sha: head, created_at: '2026-06-01T00:10:00Z', updated_at: '2026-06-01T00:10:20Z',
+      display_title: 'Release production — v1.1.0 (record only)',
+    }),
+    workflowRun({
+      id: 3002, path: '.github/workflows/release-production.yml', event: 'workflow_run',
+      head_branch: 'main', head_sha: moved, created_at: '2026-06-01T00:10:00Z', updated_at: '2026-06-01T00:10:20Z',
+      display_title: 'Release production — v1.2.0 (record only)',
+    }),
+  ]
+  const observe = releaseTagObserver({
+    now: fixture.now,
+    fetchEndpoint: async () => new Response(null, { status: 503 }),
+    reader: githubReader({
+      now: fixture.now,
+      get: async endpoint => {
+        if (endpoint.startsWith(`repos/${tagRepository}/tags`)) return github(tags)
+        const url = new URL(endpoint, 'https://api.github.com/')
+        const workflow = /\/actions\/workflows\/([^/]+)\/runs/.exec(url.pathname)?.[1]
+        if (workflow === 'release-production.yml') {
+          return github({ total_count: productionRuns.length, workflow_runs: productionRuns })
+        }
+        const branch = url.searchParams.get('branch')
+        if (branch === 'v1.1.0' && failOldTag) return github(null, { status: 503 })
+        const sha = branch === 'v1.2.0' ? moved : head
+        return github({
+          total_count: 1,
+          workflow_runs: [workflowRun({
+            id: branch === 'v1.2.0' ? 3100 : 3200,
+            path: `.github/workflows/${workflow}`,
+            head_branch: branch,
+            head_sha: sha,
+            created_at: '2026-06-01T00:00:00Z',
+            updated_at: '2026-06-01T00:05:00Z',
+          })],
+        })
+      },
+    }),
+  })
+
+  await fixture.poll(observe)
+  tags = [row('v1.2.0', moved), row('v1.1.0', head), row('v1.0.0', old)]
+  await fixture.poll(observe)
+  deepEqual(
+    fixture.events().filter(event => event.event_type === releaseDeployedEventType).map(event => event.change.after.tag),
+    ['v1.2.0'],
+  )
+
+  failOldTag = false
+  await fixture.poll(observe)
+  deepEqual(
+    fixture.events().filter(event => event.event_type === releaseDeployedEventType).map(event => event.change.after.tag),
+    ['v1.2.0', 'v1.1.0'],
+  )
 })

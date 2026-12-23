@@ -37,8 +37,8 @@ export function useDeskWorkspace() {
   return value
 }
 
-export function DeskWorkspace({ views, origin, onNavigate, onClearOrigin, overviewActive, decisionsActive = false, decisionDeskActive = false, onOverview, onDecisions, workers, messages, submit, children }: {
-  views?: WorkspaceHistory; onClearOrigin?: () => void; origin?: AskReturn; onNavigate?: (origin: AskReturn) => void
+export function DeskWorkspace({ slowMs, views, origin, onNavigate, onClearOrigin, overviewActive, decisionsActive = false, decisionDeskActive = false, onOverview, onDecisions, workers, messages, submit, children }: {
+  slowMs?: number; views?: WorkspaceHistory; onClearOrigin?: () => void; origin?: AskReturn; onNavigate?: (origin: AskReturn) => void
   decisionsActive?: boolean; decisionDeskActive?: boolean; overviewActive: boolean; onOverview: () => void; onDecisions?: () => void
   workers: Worker[]; messages: OutboxMessage[]; submit: (draft: Draft) => Promise<SubmitResult>; children: ReactNode
 }) {
@@ -54,7 +54,7 @@ export function DeskWorkspace({ views, origin, onNavigate, onClearOrigin, overvi
   const [openRequest, setOpenRequest] = useState(0)
   const [closeRequest, setCloseRequest] = useState(0)
   const [waitingForReferences, setWaitingForReferences] = useState(false)
-  const floor = useFloorScene(overviewActive || decisionsActive, history, overviewActive && waitingForReferences), { queue, error: queueError } = useDeskQueue()
+  const floor = useFloorScene(overviewActive || decisionsActive, history, overviewActive && waitingForReferences), { queue, error: queueError } = useDeskQueue(slowMs)
   const presentation = usePresentation(floor.scene, queue, !!floor.error, overviewActive || decisionsActive, decisionsActive, !!queueError, action => {
     if (action.type === 'open-queue' || action.type === 'navigate-queue') {
       if (action.origin === 'assistant') setCloseRequest(value => value + 1)
@@ -124,7 +124,7 @@ export function DeskWorkspace({ views, origin, onNavigate, onClearOrigin, overvi
   const overviewSearch = { search, canvas, root, density, setDensity, openRelationships, setOpenRelationships, detailedCollapsed, setDetailedCollapsed }
   const workspace = { decisionTarget, consumeDecisionTarget, views, origin, clearOrigin: onClearOrigin, ...floor, ...presentation, setWaitingForReferences, overviewSearch, send, queue, queueError, openDesk, workers, messages, submit }
   return <WorkspaceContext.Provider value={workspace}>
-    <AskProvider decisionUnavailable={!!queueError || !!floor.error} decisionItems={queue?.needsWill ?? queue?.items} onSourceReturn={() => setCloseRequest(value => value + 1)} scene={floor.scene} state={presentation.state} send={send} canBack={views?.canBack} onBack={views?.back} onReturn={destination => {
+    <AskProvider slowMs={slowMs} decisionUnavailable={!!queueError || !!floor.error} decisionItems={queue?.needsWill ?? queue?.items} onSourceReturn={() => setCloseRequest(value => value + 1)} scene={floor.scene} state={presentation.state} send={send} canBack={views?.canBack} onBack={views?.back} onReturn={destination => {
       targetOrigin.current = decisionSourceKey(destination)
       const target = sourceTarget(destination)
       if (target) setDecisionTarget(target)
