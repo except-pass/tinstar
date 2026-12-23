@@ -781,13 +781,18 @@ describe('EventerMonitor pure store', () => {
     expect(formatSourceName({ source_id: 'board:jira', family: 'jira' })).toBe('Tin Star board')
     expect(formatSourceName({ source_id: 'partner:custom-feed', family: 'partner' })).toBe('Partner')
 
+    const lastSuccess = '2026-10-15T14:01:00Z'
     const summary = formatAlarmSourceSummary({
       source_id: 'github:demo-release-state',
       family: 'release',
       health: 'unavailable',
-      last_success_at: '2026-10-15T14:01:00Z',
+      last_success_at: lastSuccess,
       last_observed_at: '2026-10-15T14:04:00Z',
     }, T0)
-    expect(summary).toBe('Release status is not available since 14:01:00 UTC')
+    const localTime = new Date(lastSuccess).toLocaleTimeString('en-US', {
+      hourCycle: 'h23',
+      timeZoneName: 'short',
+    })
+    expect(summary).toBe(`Release status is not available since ${localTime}`)
   })
 })
