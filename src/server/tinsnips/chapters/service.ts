@@ -8,6 +8,7 @@ import {
   type TinsnipsMediaDescriptor,
   type TinsnipsReelAnswer,
 } from '../../../shared/tinsnipsApi'
+import type { SequenceStep } from '../../../tinsnips/presentation'
 import { getConfigRoot } from '../../configRoot'
 import {
   FileClipRegistry,
@@ -23,12 +24,15 @@ import {
 } from '../../inspector/producer'
 import type { ClipJobRunOptions } from '../../inspector/producer'
 import type { OpenedMedia } from '../source'
-import { evidenceFor, isRecording, planChapters } from './plan'
+import { buildInName, comparisonBlocks } from './comparisons'
+import { evidenceFor, isRecording, planChapters, sourceBuild } from './plan'
+import { holdsNumber, writtenBlocks } from './written'
 import { layOutClip, type ClipTimeline } from './timeline'
 import type { CardChapter, CardChapters, CardContext, ChapterFallback, ChapterPlan, FetchMedia, FetchedMedia, PlannedChapter } from './types'
 import { espeakVoice, type Speak } from './voice'
 
 const SOUND_ONLY_FRAME = { width: 1280, height: 720 }
+const PICTURE_FRAMES = [{ width: 1280, height: 720 }, { width: 960, height: 960 }, { width: 720, height: 1280 }]
 const CHANGED_TEXT = 'The card has changed since this clip was made. The clip must be made again.'
 
 interface StoredRow {
@@ -75,6 +79,25 @@ export interface ChapterServiceOptions {
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error)
 const safeName = (text: string) => text.replace(/[^\w-]+/g, '_')
+
+function pictureSteps(context: CardContext, planned: PlannedChapter): SequenceStep[] {
+  return planned.pictures.map((item, index) => {
+    const evidence = evidenceFor(context.packet, item)
+    return {
+      step_id: `picture-${index + 1}`,
+      timestamp_label: `Picture ${index + 1}`,
+      timestamp_s: null,
+      actor: evidence?.reported_by ?? 'worker',
+      action: item.filename,
+      observation: evidence?.observation?.slice(0, 500) || item.filename,
+      decisive: false,
+      source_evidence_id: item.media_id,
+      media_url: item.media_url,
+      poster_url: null,
+      media_caption: item.filename,
+    }
+  })
+}
 
 /** Brings an attachment to disk through the card source, so its access check runs again. */
 export function fetchThrough(open: (mediaId: string) => Promise<OpenedMedia>, dir: string): FetchMedia {
@@ -248,13 +271,16 @@ export class ChapterService {
 
   private asServed(chapter: CardChapter, version: string, media?: TinsnipsMediaDescriptor[]): CardChapter {
     const close = (fallback_reason: ChapterFallback, fallback_text: string): CardChapter =>
-      ({ ...chapter, current: false, media_url: null, poster_url: null, original_url: null, fallback_reason, fallback_text })
+      ({ ...chapter, current: false, blocks: undefined, media_url: null, poster_url: null, original_url: null, fallback_reason, fallback_text })
     if (chapter.packet_version !== version) return close('stale_build', CHANGED_TEXT)
-    if (!media || !chapter.source_media_id || chapter.source_card_key !== chapter.card_key) return chapter
-    const source = media.find(item => item.media_id === chapter.source_media_id)
-    if (!source) return close('missing_media', 'The original is no longer attached to the card.')
-    if (source.access !== 'available') return close('access_denied', source.access_reason ?? 'The original can no longer be opened.')
-    return source.current ? chapter : close('stale_build', CHANGED_TEXT)
+    if (!media || chapter.source_card_key !== chapter.card_key) return chapter
+    for (const id of chapter.source_media_ids) {
+      const source = media.find(item => item.media_id === id)
+      if (!source) return close('missing_media', 'The original is no longer attached to the card.')
+      if (source.access !== 'available') return close('access_denied', source.access_reason ?? 'The original can no longer be opened.')
+      if (!source.current) return close('stale_build', CHANGED_TEXT)
+    }
+    return chapter
   }
 
   private async makeNow(context: CardContext, fetchMedia: FetchMedia): Promise<CardChapters> {
@@ -307,6 +333,11 @@ export class ChapterService {
       const sources = new Map<string, ProducerSourceMedia>()
       for (const [index, planned] of plan.chapters.entries()) {
         const used = planned.recording ? [planned.recording] : planned.pictures
+        if (planned.written) {
+          await this.verifyNumbers(planned, plan.notes, fetchOnce)
+          rows.push(this.withoutClip(planned, planned.fallback!))
+          continue
+        }
         const problem = planned.fallback ?? used.map(item => problems.get(item.media_id)).find(Boolean) ?? null
         if (problem || !used.length) {
           rows.push(this.withoutClip(planned, problem ?? { kind: 'missing_media', reason: planned.decisive_moment }))
@@ -335,7 +366,7 @@ export class ChapterService {
           pending.push({ index, planned, timeline, key })
           rows.push(null)
         } else {
-          rows.push({ ...kept, chapter: this.served(context, planned, timeline, kept.chapter.media_id!, kept.poster_path !== null, kept.chapter.made_at) })
+          rows.push({ ...kept, chapter: this.served(context, planned, stored.probes, timeline, kept.chapter.media_id!, kept.poster_path !== null, kept.chapter.made_at) })
         }
         directions.push(direction)
         for (const media of used) {
@@ -389,7 +420,7 @@ export class ChapterService {
               clip_path,
               poster_path,
               files: [...made.generated_paths, made.caption_vtt_path, made.narration_cues_path].filter((path): path is string => Boolean(path)),
-              chapter: this.served(context, planned, timeline, `clip-${made.artifact_key.replace(/^snip-/, '')}`, poster_path !== null, this.now()),
+              chapter: this.served(context, planned, stored.probes, timeline, `clip-${made.artifact_key.replace(/^snip-/, '')}`, poster_path !== null, this.now()),
             }
           }
         } catch (error) {
@@ -409,13 +440,29 @@ export class ChapterService {
     }
   }
 
+  /** Keeps only measured values that the attached file really holds. */
+  private async verifyNumbers(planned: PlannedChapter, notes: string[], open: (media: TinsnipsMediaDescriptor) => Promise<FetchedMedia>) {
+    const written = planned.written!
+    const texts = new Map<string, string>()
+    for (const { source } of written.measurements) {
+      if (texts.has(source.media_id)) continue
+      const file = await open(source)
+      texts.set(source.media_id, file.ok ? readFileSync(file.path, 'utf8') : '')
+      if (!file.ok) notes.push(`${source.filename} could not be read, so its measured values are not shown. ${file.reason}`)
+    }
+    written.measurements = written.measurements.filter(item => holdsNumber(texts.get(item.source.media_id)!, item.observed))
+  }
+
   private async direct(context: CardContext, planned: PlannedChapter, probes: StoredCard['probes']) {
     const probe = planned.recording ? probes[planned.recording.media_id]! : null
     const shapes = planned.pictures.map(item => probes[item.media_id]!)
-    const tall = shapes.filter(item => item.height! > item.width!).length > shapes.length / 2
+    // The shape in which the pictures together appear largest.
+    const visible = (frame: { width: number; height: number }) => shapes.reduce((sum, item) =>
+      sum + Math.min(frame.width / item.width!, frame.height / item.height!) ** 2 * item.width! * item.height! / (frame.width * frame.height), 0)
+    const largest = [...PICTURE_FRAMES].sort((a, b) => visible(b) - visible(a))[0]!
     const frame = probe
       ? (probe.width && probe.height ? clipFrame(probe.width, probe.height) : SOUND_ONLY_FRAME)
-      : tall ? { width: 720, height: 1280 } : { width: 1280, height: 720 }
+      : largest
     const timeline = await layOutClip(planned, {
       speak: this.speak,
       voiceDir: join(this.dir, 'voice'),
@@ -441,21 +488,7 @@ export class ChapterService {
       captions: timeline.captions,
       narration_cues: timeline.cues,
       summary: planned.decisive_moment,
-      sequence_steps: planned.pictures.length
-        ? planned.pictures.map((item, index) => ({
-          step_id: `picture-${index + 1}`,
-          timestamp_label: `Picture ${index + 1}`,
-          timestamp_s: null,
-          actor: evidenceFor(context.packet, item)?.reported_by ?? 'worker',
-          action: item.filename,
-          observation: evidenceFor(context.packet, item)?.observation?.slice(0, 500) || item.filename,
-          decisive: false,
-          source_evidence_id: item.media_id,
-          media_url: item.media_url,
-          poster_url: null,
-          media_caption: item.filename,
-        }))
-        : undefined,
+      sequence_steps: planned.pictures.length ? pictureSteps(context, planned) : undefined,
       review_cycle_id: planned.review_cycle_id,
       build_revision: planned.build_revision,
       evidence_version: (planned.recording ? [planned.recording] : planned.pictures).map(item => `${item.media_id}:${item.size_bytes}`).join(','),
@@ -481,6 +514,7 @@ export class ChapterService {
       decisive_source: planned.decisive_source,
       decisive_s: planned.cited_times_s[0] ?? null,
       source_media_id: source?.media_id ?? null,
+      source_media_ids: (planned.recording ? [planned.recording] : planned.pictures).map(item => item.media_id),
       source_card_key: source?.card_key ?? null,
       source_label: source?.filename ?? null,
       source_build_revision: planned.source_build_revision,
@@ -491,8 +525,10 @@ export class ChapterService {
     }
   }
 
-  private served(context: CardContext, planned: PlannedChapter, timeline: ClipTimeline, mediaId: string, poster: boolean, made_at: string): CardChapter {
+  private served(context: CardContext, planned: PlannedChapter, probes: StoredCard['probes'], timeline: ClipTimeline, mediaId: string, poster: boolean, made_at: string): CardChapter {
     const source = planned.recording ?? planned.pictures[0]!
+    const ratio = (media: TinsnipsMediaDescriptor) => (probes[media.media_id]?.width ?? 0) / (probes[media.media_id]?.height ?? 1)
+    const sameShape = (a: TinsnipsMediaDescriptor, b: TinsnipsMediaDescriptor) => ratio(a) > 0 && Math.abs(ratio(a) / ratio(b) - 1) < 0.02
     return {
       ...this.base(planned),
       start_s: 0,
@@ -515,6 +551,13 @@ export class ChapterService {
       source_evidence_id: evidenceFor(context.packet, source)?.evidence_id ?? null,
       moment_id: timeline.play ? `${source.filename}:${source.size_bytes}@${Math.round(timeline.play.start_s)}` : null,
       made_at,
+      ...(planned.comparisons?.length ? { blocks: comparisonBlocks(planned.chapter_id, planned.comparisons, planned.criterion_ids,
+        item => sameShape(item.first, item.second), media => buildInName(media.filename) ?? sourceBuild(context.packet, media)) }
+        : planned.pictures.length > 1 ? { blocks: [{
+          block_id: `blk-${planned.chapter_id}-steps`, format: 'sequence' as const, title: 'Pictures in order', summary: planned.decisive_moment,
+          source_evidence_ids: planned.pictures.map(item => item.media_id), criterion_ids: planned.criterion_ids, original_time_range: null,
+          timed_captions: [], narration_cues: [], silent_stretches: [], evidence_categories: ['visual' as const], steps: pictureSteps(context, planned),
+        }] } : {}),
     }
   }
 
@@ -549,6 +592,8 @@ export class ChapterService {
         source_evidence_id: null,
         moment_id: null,
         made_at: this.now(),
+        // Nothing is wrong with a card that has only written proof. It is current and can be read.
+        ...(planned.written ? { current: true, blocks: writtenBlocks(planned.chapter_id, planned.written) } : {}),
       },
     }
   }

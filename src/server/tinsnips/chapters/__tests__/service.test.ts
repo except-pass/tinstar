@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { tinsnipsChapterSchema } from '../../../../shared/tinsnipsApi'
+import { presentationBlockSchema } from '../../../../tinsnips/presentation'
 import type { FfmpegExecutor } from '../../../inspector/producer'
 import { ChapterService, fetchThrough } from '../service'
 import { runPilot } from '../pilot'
@@ -169,6 +170,7 @@ describe('chapter service', () => {
     const media = [1, 2].map(id => demoMedia(String(id), `step-${id}.png`))
     const [chapter] = (await make().make({ packet: demoPacket(), verdict: demoVerdict(), media }, fetchMedia)).chapters
     expect(chapter).toMatchObject({ current: true, chapter_id: 'pictures', silent_stretches: [], original_start_s: null })
+    expect(presentationBlockSchema.parse(chapter!.blocks![0])).toMatchObject({ format: 'sequence', steps: [{ media_url: media[0]!.media_url }, { media_url: media[1]!.media_url }] })
     expect(chapter!.captions.map(item => item.text)).toContain('Does the lamp dim too long?')
   })
 

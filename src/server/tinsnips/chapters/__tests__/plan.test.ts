@@ -137,6 +137,8 @@ describe('chapter plan', () => {
     expect(plan.chapters[0]).toMatchObject({ kind: 'pictures', fallback: null })
     expect(plan.chapters[0]!.pictures).toHaveLength(4)
     expect(plan.chapters[0]!.decisive_moment).toContain('4 of 5')
+    const long = demoPacket({ recommendation: { ...demoPacket().recommendation, remaining_question: 'Is a result taking nearly three hours acceptable?' } })
+    expect(planChapters({ packet: long, media }).chapters[0]).toMatchObject({ kind: 'explanation' })
     const sound = demoPacket({ recommendation: { ...demoPacket().recommendation, remaining_question: 'Is the spoken answer cut off?' } })
     expect(planChapters({ packet: sound, media }).chapters[0]).toMatchObject({ kind: 'explanation', fallback: { kind: 'missing_media' } })
   })
