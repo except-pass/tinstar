@@ -766,7 +766,7 @@ describe('Inspector assembler', () => {
     ['## AC-01\nOK\n## AC-02\nObserved B (1 failed)', 'pass', 'fail'],
     ['## AC-01\nOK\n## AC-02\nObserved B (not ok 1 - row order)', 'pass', 'fail'],
     ['## AC-01\nOK\n## AC-02\nObserved B ("check failed")', 'pass', 'fail'],
-    ['## AC-01\nPASS\n## AC-02\nObserved B\n## Summary\nFAIL: AC-02 crashed', 'fail', 'fail'],
+    ['## AC-01\nPASS\n## AC-02\nObserved B\n## Summary\nFAIL: AC-02 crashed', 'pass', 'fail'],
     ['## Results for AC-01 and AC-02\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
     ['## AC-01\nPASS\n## AC-02\nNo observations\n## Summary\nFAIL setup', 'fail', 'fail'],
     ['AC-01\nPASS\nAC-02\nNo observations\n## Summary\nFAIL setup', 'fail', 'fail'],
@@ -802,6 +802,36 @@ describe('Inspector assembler', () => {
     for (const packet of [logPacket(text), commentPacket(text)]) {
       expect(packet.findings.map(f => f.state)).toEqual([first, second])
     }
+  })
+
+  it.each([
+    ['## AC-01\nAC-02 supplied the input. FAIL: count mismatch\n## AC-02\nPASS', 'fail', 'pass'],
+    ['## AC-01 and AC-02\n- AC-01: recorded\n- AC-02: recorded\nOverall run: PASS', 'unknown', 'unknown'],
+    ['## AC-01\nPASS\n## AC-02\nPending\n## Summary\nFAIL while saving AC-02', 'pass', 'fail'],
+    ['## AC-01\nPASS\n## AC-02\nPending\n## Summary\nFAIL during setup', 'fail', 'fail'],
+    ...[': FAIL', ' — FAIL', ' [FAIL]', ' (FAIL)', ' FAILED'].map(label =>
+      [`## AC-01\nPASS\nAC-02${label}`, 'pass', 'fail']),
+  ])('scopes log results without accepting the packet: %s', (text, first, second) => {
+    for (const packet of [logPacket(text!), commentPacket(text!)]) {
+      expect(packet.findings.map(f => f.state)).toEqual([first, second])
+      expect(packet.recommendation.action).not.toBe('accept')
+      expect(packet.recommendation.eligible).toBe(false)
+    }
+  })
+
+  it.each([
+    '## AC-01\nAC-02 sample had a PASS badge.\n## AC-02\nPASS',
+    'AC-01 sample had a PASS badge.\nAC-02 sample was blank.',
+    'AC-01\nAC-02 supplied the input.\nPASS\nAC-02\nPASS',
+    '## AC-01 and AC-02\n1. AC-01: PASS\n2. AC-02: queued\nOverall run: PASS',
+  ])('never promotes ambiguous prose or group totals to an independent accept: %s', body => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [{ id: 'check', created_at: recent, body, build_revision: 'rev-2', kind: 'independent_check' }] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.recommendation.action).not.toBe('accept')
+    expect(packet.recommendation.eligible).toBe(false)
   })
 
   it('narrows a group heading to each named section', () => {

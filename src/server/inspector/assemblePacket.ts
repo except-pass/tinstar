@@ -231,20 +231,23 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   const outside: string[] = []
   let active: string[] = []
   let depth = 0
+  let inSummary = false
   const lines = text.split(/\r?\n/)
   for (const line of lines) {
     const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
     let inline: string[] | undefined
-    if (heading) {
+    if (heading || /^\s*Summary:\s*$/i.test(line)) {
+      inSummary = /^\s*(?:#+\s+)?Summary\b/i.test(line)
       const ids = matchIds(line)
-      if (ids.length || !depth || heading <= depth) {
+      if (inSummary || ids.length || !depth || heading <= depth) {
         active = ids
         depth = ids.length ? heading : 0
       }
     } else {
       let rest = line.replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?/i, '')
       const ids: string[] = []
-      for (const id of matchIds(rest)) {
+      const mentioned = matchIds(rest)
+      for (const id of mentioned) {
         const separator = ids.length ? /^\s*(?:,|&|and\b)\s*/i.exec(rest)?.[0] : ''
         if (separator === undefined || !rest.startsWith(id, separator.length)) break
         const end = separator.length + id.length
@@ -255,9 +258,20 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
       if (ids.length && /^\s*:?\s*$/.test(rest)) {
         active = ids
         depth = 0
-      } else if (ids.length) {
+      } else if (ids.length && /^\s*(?:[:–—(\[-]|(?:pass(?:ed)?|fail(?:ed)?|(?:not )?ok)\b)/i.test(rest)) {
         inline = ids
+        if (!depth || (active.length > 1 && /^\s*(?:[-*+]|\d+[.)])\s+/.test(line))) {
+          active = []
+          depth = 0
+        }
+      } else if (inSummary && mentioned.length === 1 && hasFailure(line)) {
+        inline = mentioned
+      } else if (ids.length) {
+        // Prose can describe a failure in this section, but a quoted PASS isn't proof.
+        // Without a heading, don't extend a bare label across an ambiguous reference.
+        inline = active
         if (!depth) active = []
+        if (textVerdict(line) === 'pass') continue
       }
     }
     const targets = inline ?? active
