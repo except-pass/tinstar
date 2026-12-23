@@ -1,3 +1,4 @@
+import { useQuotaPolling } from './hooks/useQuotaMeters'
 import { NeedsYouPanel } from './cockpit/shell/NeedsYouPanel'
 import { useReviewQueue } from './reconciliation/useDeskQueue'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -58,6 +59,7 @@ export default function App() {
   const [drawer, setDrawer] = useState(isDrawerLayout)
   const [panelMode, setPanelMode] = useState<ContextPanelMode>(null)
   const slowMs = overviewLocation.page === 'eventer' && panelMode !== 'needs' ? 5 * 60_000 : undefined
+  useQuotaPolling(slowMs)
   const reviewQueue = useReviewQueue(slowMs)
   const reviews = reviewQueue.queue?.reviews ?? { items: [], complete: false, observedAt: null, warning: 'Review coverage is loading; an empty list does not establish that nothing needs review.' }
   const releases = useReleases(slowMs)
@@ -325,7 +327,7 @@ export default function App() {
         onCardOpen={card => { setPanelMode(null); applyOverviewLocation({ worker: null, home: null, key: null, q: overviewRef.current.q, card }, 'push') }} />}
       <div hidden={panelMode !== 'workers'}><WorkerSwitcherPanel workers={workers} currentKey={current?.key ?? null} query={jumpText} onQuery={setJumpText} onOpen={openWorker} /></div>
     </ContextPanel>
-    <DeskWorkspace views={views} onClearOrigin={() => { if (overviewRef.current.origin) applyOverviewLocation({ ...overviewRef.current, origin: undefined }, 'replace') }} origin={overviewLocation.origin} onNavigate={origin => {
+    <DeskWorkspace slowMs={slowMs} views={views} onClearOrigin={() => { if (overviewRef.current.origin) applyOverviewLocation({ ...overviewRef.current, origin: undefined }, 'replace') }} origin={overviewLocation.origin} onNavigate={origin => {
       const source = origin.view?.worker
       const matches = source && origin.target.kind === 'execution' ? workers.filter(worker => worker.home === source.home && worker.id === source.task_id) : []
       const worker = matches.length === 1 ? matches[0] : undefined

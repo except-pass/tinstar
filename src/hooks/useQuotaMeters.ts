@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react'
+import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { apiFetch } from '../apiClient'
 import type { QuotaMeterSnapshot } from '../server/quota/parse'
 
@@ -13,9 +13,7 @@ const EMPTY: QuotaMeterSnapshot = {
 
 let state: QuotaMeterSnapshot = EMPTY
 const listeners = new Set<() => void>()
-let timer: ReturnType<typeof setInterval> | null = null
 let inflight = false
-let mountCount = 0
 
 function emit() { for (const listener of listeners) listener() }
 
@@ -33,19 +31,20 @@ async function doFetch() {
   }
 }
 
-function ensurePolling() {
-  if (timer) return
-  void doFetch()
-  timer = setInterval(() => {
-    if (document.visibilityState !== 'hidden') void doFetch()
-  }, POLL_MS)
-  document.addEventListener('visibilitychange', onVisibility)
-}
-
-function stopPolling() {
-  if (timer) clearInterval(timer)
-  timer = null
-  document.removeEventListener('visibilitychange', onVisibility)
+export function useQuotaPolling(slowMs?: number) {
+  const started = useRef(false)
+  useEffect(() => {
+    if (!started.current || !slowMs) void doFetch()
+    started.current = true
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'hidden') void doFetch()
+    }, slowMs ?? POLL_MS)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [slowMs])
 }
 
 function onVisibility() {
@@ -54,13 +53,7 @@ function onVisibility() {
 
 function subscribe(listener: () => void): () => void {
   listeners.add(listener)
-  mountCount += 1
-  if (mountCount === 1) ensurePolling()
-  return () => {
-    listeners.delete(listener)
-    mountCount -= 1
-    if (mountCount === 0) stopPolling()
-  }
+  return () => { listeners.delete(listener) }
 }
 
 export function useQuotaMeters(): QuotaMeterSnapshot {

@@ -5,7 +5,7 @@ import { WORKFLOW_SAVED } from './workflowSaved'
 import { retainReviewEvidence, type ReviewQueueRead } from '../shared/reviews'
 import type { DeskQueue } from '../shared/reconciliationQueue'
 
-export const useDeskQueue = () => useQueueRead<DeskQueue>(false)
+export const useDeskQueue = (slowMs?: number) => useQueueRead<DeskQueue>(false, slowMs)
 export const useReviewQueue = (slowMs?: number) => useQueueRead<ReviewQueueRead>(true, slowMs)
 
 function useQueueRead<T extends DeskQueue | ReviewQueueRead>(reviewsOnly: boolean, slowMs?: number) {
