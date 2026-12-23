@@ -84,7 +84,7 @@ Both the MCP tools (`events`, `subscriptions`) and the CLI (`tinstar events ...`
 - `events`: `discover`, `sources`, `history`, `inspect`, `wait_report`
   - When `history` is called with filters (`family`, `event_type`, `kind`), a page can contain fewer entries than `limit`; `next_cursor` always advances past all scanned entries in the page.
   - Run `tinstar events wait_report` or call the MCP tool `events` with `{"action":"wait_report"}` to compare every synced waiting card with its registrations and manual exceptions. The report reads one stored snapshot without fetching cards or changing state. Check `board_coverage` before treating the list as complete. The CLI opens the existing Eventer database read-only and reports an error if it is missing or needs migration.
-    - Each card appears once with its wait, type, condition, owner, and either proof of a single matching armed listener or a reason it needs a person. For a pending registration, repeat the original operation to finish or repair it. A paused registration is a separate state.
+    - Each card appears once with its wait, type, condition, owner, and either proof of a single matching armed listener or a reason it needs a person. For a pending registration, repeat the original operation to finish or repair it. A paused registration is a separate state. If the sole matching armed listener fails the [revision filter checks](#revision-filters), the report returns `failed_registration` with a reason in `needs_person_reason` and no proof of registration. The report leaves the listener unchanged.
     - `source` describes board freshness. `event_sources` shows observations by topic for state conditions and by family for event conditions. An unobserved topic is marked missing.
     - A structured `tinstar-wait-v1` marker can yield a listener proposal for review. The report never arms it or guesses from free text. It omits proposals when a simple equality check cannot express the required workflow revision or release publication checks.
 - `subscriptions`: `create`, `list`, `inspect`, `pause`, `resume`, `cancel`, `redeliver`
@@ -92,6 +92,14 @@ Both the MCP tools (`events`, `subscriptions`) and the CLI (`tinstar events ...`
 For `create`, supply `operation_id`, `label`, `condition`, `lifetime` and `watch_action`. The CLI accepts the same JSON object via `--input`. It runs locally as `cli` and checks ownership of the configuration directory and file on Unix. For CLI `wake_me`, configure a mate named `cli` or a fallback target with ID `target:cli`. The running backend handles ongoing evaluation and retries.
 
 While the watch is retained, repeating the same `create` request returns the existing watch without triggering another delivery attempt. Different parameters conflict. Use a fresh operation ID for each new watch because pruning a closed watch also removes its operation record.
+
+### Revision filters
+
+For new `subscriptions create` and [Jira Block](jira-work.md#eventer-card-waits) requests, Eventer checks `current_state` filters and every `current_truth` part of `all_of` and `any_of`. A refusal explains how to correct the filters before anything is saved or armed. Retrying a recorded `operation_id` with its original inputs follows the recorded operation without rechecking these filters.
+
+- On a [workflow branch topic](../../event-publisher/state-publishers.md#find-a-workflow-topic), compare `revision` with the published token, the 64-character lowercase hexadecimal SHA-256 digest of the lowercase commit SHA text. A refusal for a 40-character SHA gives the exact token to use. Use `eq`, `neq`, `in` or `exists`. All filters must allow at least one common token.
+- On `tinstar.state.release.cmsandbox.prod`, use `eq` for `status`, `revision` and `publishedRevision`. To wait for publication of a specific commit, set `status` to `published` and both revision fields to the same SHA (40–64 lowercase hexadecimal characters). A refusal lists missing filters and their values. For a tag, use `status` equal to `tagged` and omit `publishedRevision`.
+- On other `tinstar.state.release.*` topics, any filter on either revision field requires a `status` equality that satisfies every other status filter.
 
 ## Read-Only Feed Routes
 
