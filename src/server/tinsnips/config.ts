@@ -31,7 +31,7 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
   const parsed = tinsnipsConfigSchema.parse(raw.tinsnips ?? {})
   let ownerLogins: string[] = []
   try {
-    ownerLogins = askConfigSchema.parse(raw.ask).ownerLogins
+    ownerLogins = askConfigSchema.pick({ ownerLogins: true }).parse(raw.ask).ownerLogins
   } catch {
     ownerLogins = []
   }

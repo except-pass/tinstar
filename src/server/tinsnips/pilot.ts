@@ -1,0 +1,71 @@
+import { createServer } from 'node:http'
+import { existsSync, createReadStream } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { parseArgs } from 'node:util'
+import { TINSNIPS_API_FIXTURE_V1 } from '../../shared/tinsnipsApi.fixture'
+import { seedOriginAllowlist } from '../api/originAllowlist'
+import { decideStaticServe } from '../staticServe'
+import { getConfigRoot } from '../configRoot'
+import { authorizeTinsnipsOwner, originAllowed } from './identity'
+import { TinsnipsApi } from './api'
+import { loadTinsnipsConfig } from './config'
+import { TinsnipsStore, tinsnipsStorePath } from './store'
+import { RemoteTinStarSource, MemoryCardSource } from './source'
+import { IsolatedSource } from './isolated'
+import { importVerdicts } from './import'
+
+export async function startPilot(page: string, port: number, results?: string, root = getConfigRoot()) {
+  if (!existsSync(join(page, 'tinsnips.html'))) throw new Error('Point --page at the built folder containing tinsnips.html.')
+  const config = await loadTinsnipsConfig(root)
+  if (!config.ownerLogins.length) throw new Error('Configure ask.ownerLogins before starting the private pilot.')
+  const live = new TinsnipsStore(tinsnipsStorePath(root))
+  const isolated = new TinsnipsStore(join(root, 'tinsnips', 'isolated.sqlite'))
+  const source = config.remote ? new RemoteTinStarSource(config.remote) : new MemoryCardSource('live', [])
+  const cards = TINSNIPS_API_FIXTURE_V1.cards
+  for (const card of cards) if (card.verdict && !isolated.latestVerdict(card.packet.card_key))
+    isolated.saveVerdict(card.packet.card_key, card.verdict)
+  const sample = new IsolatedSource(root, isolated, cards.map(card => card.packet))
+  if (results && config.remote) console.info('Saved reviews', await importVerdicts(results, source, live))
+  const api = new TinsnipsApi(source, sample, live, root, isolated)
+  const server = createServer(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store')
+    try {
+      if (await api.handle(req, res)) return
+      if (!originAllowed(req) || !await authorizeTinsnipsOwner(req, root)) {
+        res.writeHead(403).end('Signed-in owner required.')
+        return
+      }
+      const url = new URL(req.url ?? '/', 'http://local')
+      if (url.pathname === '/' || (url.pathname === '/tinsnips.html' && !url.searchParams.has('scope'))) {
+        if (!url.searchParams.has('scope')) url.searchParams.set('scope', 'isolated')
+        res.writeHead(302, { Location: '/tinsnips.html' + url.search }).end()
+        return
+      }
+      const file = decideStaticServe(url.pathname, page, existsSync)
+      if (file.kind !== 'file' || !(url.pathname === '/tinsnips.html' || url.pathname.startsWith('/assets/'))) {
+        res.writeHead(404).end()
+        return
+      }
+      res.writeHead(200, { 'Content-Type': file.mime, 'X-Content-Type-Options': 'nosniff' })
+      createReadStream(file.filePath).on('error', () => res.destroy()).pipe(res)
+    } catch { if (res.headersSent) res.destroy(); else res.writeHead(500).end('The private page could not be opened.') }
+  })
+  server.once('close', () => { live.close(); isolated.close() })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(port, '127.0.0.1', () => {
+      seedOriginAllowlist((server.address() as { port: number }).port)
+      resolve()
+    })
+  })
+  return server
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { values } = parseArgs({ options: {
+    page: { type: 'string', default: 'dist/client' }, port: { type: 'string', default: '8454' }, results: { type: 'string' },
+  } })
+  const server = await startPilot(resolve(values.page), Number(values.port), values.results)
+  console.info('Private TinSnips listening on loopback port', (server.address() as { port: number }).port)
+}

@@ -1,5 +1,5 @@
 import {
-  rankReviewQueueCard, reviewFindingSchema, reviewerVerdictCurrency,
+  rankReviewQueueCard, reviewFindingSchema, reviewerVerdictCurrency, evidenceItemSchema,
   type ReviewPacket,
   type ReviewerVerdictRef,
 } from '../../shared/reviewPacket'
@@ -39,7 +39,11 @@ export function reviewedPacket(raw: ReviewPacket, verdict: ReviewerVerdictRef | 
     if (!result.success || original.state === 'fail' || original.state === 'waived') return original
     return result.data
   })
-  return { ...raw, findings, recommendation: verdict.recommendation }
+  const evidence = new Map(raw.evidence.map(item => [item.evidence_id, item]))
+  for (const item of evidenceItemSchema.array().parse(verdict.opened_evidence ?? [])) {
+    if (item.reported_by.startsWith('inspector:') && !evidence.has(item.evidence_id)) evidence.set(item.evidence_id, item)
+  }
+  return { ...raw, findings, evidence: [...evidence.values()], recommendation: verdict.recommendation }
 }
 
 function mediaStatus(packet: ReviewPacket): TinsnipsQueueCard['media_status'] {
