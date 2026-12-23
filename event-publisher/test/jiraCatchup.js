@@ -380,6 +380,69 @@ test('a read cap pauses mid-issue and resumes after restart without skipping the
   equal(f.journal.events().length, f.logs.length)
 })
 
+async function pauseAfterProbe(f) {
+  f.searchSize = (jiraCatchupReadLimit - 4) / 2
+  f.issues = [...Array.from({ length: f.searchSize }, (_, i) => card(i + 1)), f.issues[0]]
+  const last = f.issues.at(-1)
+  last.id = String(f.issues.length)
+  last.key = 'SAMPLE-' + last.id
+  f.intercept = kind => {
+    if (kind !== 'jql' && !f.calls.at(-1).path.includes('/issue/' + last.id + '/')) {
+      return Response.json({ startAt: 0, total: 0, comments: [], values: [] })
+    }
+  }
+  equal(await f.pass(f.journal), true)
+  equal(f.calls.length, jiraCatchupReadLimit)
+  equal(f.state().resume.cursor.id, last.id)
+  f.restart()
+  f.clock += 5 * minute
+  f.calls.length = 0
+}
+
+for (const deleted of [1, 4, 28]) {
+  test(`resumed comment pagination recovers after deleting ${deleted} comments`, async t => {
+    const f = fixture(t)
+    f.comments = Array.from({ length: 28 }, (_, i) => comment(i + 1))
+    const ids = f.comments.map(c => c.id)
+    await pauseAfterProbe(f)
+    equal(f.state().resume.cursor.start, 25)
+    f.comments.splice(0, deleted)
+    equal(await f.pass(f.journal), true)
+    equal(f.state().through, epoch - 2 * minute)
+    deepEqual(f.journal.events().map(e => e.evidence.source_reference.comment_id),
+      deleted === 28 ? ids.slice(0, 25) : ids)
+    equal(f.logs.length, f.journal.events().length)
+    ok(f.calls.length < jiraCatchupReadLimit)
+  })
+}
+
+test('resumed routing uses the fields at the changelog probe and rewinds earlier changes', async t => {
+  const f = fixture(t)
+  const current = f.issues[0].fields
+  Object.assign(current, { status: { name: 'Waiting For' }, [fields.blockerType]: { value: 'Actor' },
+    [fields.blockerTarget]: null, [fields.blockerCondition]: token })
+  f.comments = [comment(1), comment(2, 6)]
+  f.changes = [change(1, 8), { ...change(2, 5), items: [
+    { fieldId: 'status', fromString: 'Queued', toString: 'Waiting For' },
+  ] }]
+  await pauseAfterProbe(f)
+  const snapshot = f.state().resume.cursor.fields
+  current.status = { name: 'Queued' }
+  current[fields.owner] = { value: 'Other' }
+  current[fields.blockerTarget] = 'Other'
+  f.changes.push({ ...change(3, -1), items: [
+    { fieldId: fields.owner, fromString: 'Group', toString: 'Other' },
+    { fieldId: 'status', fromString: 'Waiting For', toString: 'Queued' },
+  ] })
+  equal(await f.pass(f.journal), true)
+  const notes = f.journal.events().filter(e => e.event_type === 'ticket.comment.created')
+  deepEqual(notes.map(e => [e.jiraOwnerRoute, e.evidence.source_reference.issue_status]),
+    [['main', 'Waiting For'], ['main', 'Queued']])
+  deepEqual(snapshot, { status: { name: 'Waiting For' }, [fields.owner]: { value: 'Group' },
+    [fields.blockerType]: { value: 'Actor' }, [fields.blockerTarget]: null,
+    [fields.blockerCondition]: '[credential omitted]' })
+})
+
 test('catch-up is opt-in with finite first-run coverage', () => {
   equal(jiraConfig(raw).catchup, false)
   throws(() => jiraConfig({ ...raw, catchup: true, webhook: false }))

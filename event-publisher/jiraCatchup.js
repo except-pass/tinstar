@@ -33,7 +33,8 @@ async function readPage({ config, token, reads }, issue, kind, start, count) {
   const page = bytes && JSON.parse(decoder.decode(bytes))
   const rows = kind === 'comment' ? page?.comments : page?.values
   if (!Array.isArray(rows) || page.startAt !== start || !Number.isSafeInteger(page.total) ||
-      start + rows.length > page.total || (!rows.length && start < page.total)) {
+      page.total < 0 || (start + rows.length > page.total && (kind !== 'comment' || rows.length)) ||
+      (!rows.length && start < page.total)) {
     throw new Error('Incomplete Jira history')
   }
   return { rows, total: page.total, start }
@@ -48,18 +49,27 @@ function entry(kind, row) {
 }
 
 async function* commentsSince(pass, issue, cursor) {
+  let overlap = cursor.start > 0
   while (cursor.start !== null) {
-    const { rows, total, start } = await readPage(pass, issue, 'comment', cursor.start ?? 0, pageSize)
-    for (const row of rows) {
+    const offset = overlap ? cursor.start - 1 : cursor.start ?? 0
+    const { rows, total, start } = await readPage(pass, issue, 'comment', offset, pageSize)
+    if (overlap && total && (!cursor.lastComment || nativeId(rows[0]?.id) !== cursor.lastComment)) {
+      cursor.start = 0
+      overlap = false
+      continue
+    }
+    for (const row of overlap ? rows.slice(1) : rows) {
       const comment = entry('comment', row)
       if (comment.timestamp < pass.since) {
         cursor.start = null
         return
       }
       yield comment
+      cursor.lastComment = nativeId(row.id)
       cursor.start = (cursor.start ?? 0) + 1
     }
-    if (start + rows.length === total) cursor.start = null
+    overlap = false
+    if (start + rows.length >= total) cursor.start = null
   }
 }
 
@@ -68,6 +78,17 @@ async function* changesSince(pass, issue, cursor) {
   let probe
   if (cursor.end === undefined) {
     probe = await readPage(pass, issue, 'changelog', 0, 1)
+    const { owner, blockerType, blockerTarget, blockerCondition } = pass.config.fields
+    const { fields } = issue
+    cursor.fields = {}
+    for (const id of ['status', owner, blockerType, blockerTarget, blockerCondition]) {
+      if (!Object.hasOwn(fields, id)) continue
+      const value = fields[id]
+      if (value === null) cursor.fields[id] = null
+      else if (id === 'status') cursor.fields[id] = { name: pass.redact(value.name) }
+      else if (id === owner || id === blockerType) cursor.fields[id] = { value: pass.redact(value.value) }
+      else cursor.fields[id] = pass.redact(value)
+    }
     cursor.end = probe.total
   }
   while (cursor.end > 0) {
@@ -123,7 +144,7 @@ function rewind({ config: { fields }, redact }, cursor, row) {
 }
 
 async function scanIssue(pass, issue, scan) {
-  if (scan.cursor?.id !== issue.id) scan.cursor = { id: issue.id, fields: {} }
+  if (scan.cursor?.id !== issue.id) scan.cursor = { id: issue.id }
   const { cursor } = scan
   const comments = commentsSince(pass, issue, cursor)
   const changes = changesSince(pass, issue, cursor)
@@ -132,7 +153,7 @@ async function scanIssue(pass, issue, scan) {
   while (comment || change) {
     const next = !change || (comment && comment.timestamp >= change.timestamp) ? comment : change
     if (next.timestamp <= scan.until) {
-      await recover(pass, { ...issue, fields: { ...issue.fields, ...cursor.fields } }, next)
+      await recover(pass, { ...issue, fields: cursor.fields }, next)
     }
     if (next === change) {
       rewind(pass, cursor, change.row)
