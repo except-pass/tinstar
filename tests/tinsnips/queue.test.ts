@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { gatheringCount, needsInput, queueCounts, recommended, visibleCards } from '../../src/tinsnips/review/queue'
-import { SAMPLE_QUEUE } from '../../src/tinsnips/review/sampleQueue'
+import { needsInput, recommended, visibleCards } from '../../src/tinsnips/review/queue'
+import { SAMPLE_QUEUE } from './sampleClient'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 
 describe('TinSnips queue derivation', () => {
   it('takes list, counts and eligibility from the same answer', () => {
-    const counts = queueCounts(SAMPLE_QUEUE)
+    const counts = SAMPLE_QUEUE.counts
     expect(counts).toEqual({
       needs: TINSNIPS_API_FIXTURE_V1.queue.counts.needs_input,
       recommended: TINSNIPS_API_FIXTURE_V1.queue.counts.recommended,
@@ -13,7 +13,6 @@ describe('TinSnips queue derivation', () => {
     })
     expect(needsInput(SAMPLE_QUEUE.cards)).toHaveLength(counts.needs)
     expect(recommended(SAMPLE_QUEUE.cards)).toHaveLength(counts.recommended)
-    expect(gatheringCount(SAMPLE_QUEUE)).toBe(counts.gathering)
     expect(visibleCards(SAMPLE_QUEUE, 'all', '')).toHaveLength(counts.needs + counts.recommended)
     expect(recommended(SAMPLE_QUEUE.cards).every((card) => card.batchEligible)).toBe(true)
   })
@@ -28,7 +27,7 @@ describe('TinSnips queue derivation', () => {
     expect(visibleCards(SAMPLE_QUEUE, 'needs', '').every((card) => card.group === 'needs_input')).toBe(true)
     expect(visibleCards(SAMPLE_QUEUE, 'recommended', '').every((card) => card.batchEligible)).toBe(true)
     expect(visibleCards(SAMPLE_QUEUE, 'all', 'DEMO-202').map((card) => card.id)).toEqual(['DEMO-202'])
-    expect(queueCounts(SAMPLE_QUEUE).needs).toBe(TINSNIPS_API_FIXTURE_V1.queue.counts.needs_input)
+    expect(SAMPLE_QUEUE.counts.needs).toBe(TINSNIPS_API_FIXTURE_V1.queue.counts.needs_input)
   })
 
   it('uses only invented DEMO keys', () => {

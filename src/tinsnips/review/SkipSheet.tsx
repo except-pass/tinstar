@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Icon } from './icons'
 
-export type SkipChoice = 'later' | 'more_evidence' | 'request_changes'
-
 interface SkipSheetProps {
   cardId: string
   busy: boolean

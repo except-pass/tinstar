@@ -1,8 +1,8 @@
-import { TINSNIPS_API_FIXTURE_V1 } from '../../shared/tinsnipsApi.fixture'
-import type { TinsnipsCardAnswer, TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
-import { mapCardAnswer, mapQueueAnswer } from './mapAnswer'
-import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from './client'
-import type { CardAnswer, CardReceipt, QueueAnswer } from './types'
+import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
+import type { TinsnipsCardAnswer, TinsnipsQueueAnswer } from '../../src/shared/tinsnipsApi'
+import { mapCardAnswer, mapQueueAnswer } from '../../src/tinsnips/review/mapAnswer'
+import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from '../../src/tinsnips/review/client'
+import type { CardAnswer, CardReceipt, QueueAnswer } from '../../src/tinsnips/review/types'
 
 function cloneQueue(): TinsnipsQueueAnswer {
   return structuredClone(TINSNIPS_API_FIXTURE_V1.queue)
@@ -18,13 +18,13 @@ export class SampleTinSnipsClient implements TinSnipsClient {
   private cards = cloneCards()
 
   async loadQueue(): Promise<QueueAnswer> {
-    return mapQueueAnswer(this.queue, true)
+    return mapQueueAnswer(this.queue)
   }
 
   async loadCard(cardId: string): Promise<CardAnswer> {
     const card = this.cards.find((item) => item.packet.card_key === cardId)
     if (!card) throw new Error(`Sample card ${cardId} is not in this fixture.`)
-    return mapCardAnswer(card, true)
+    return mapCardAnswer(card)
   }
 
   async refreshEvidence(cardId: string, _operationId: string): Promise<CardAnswer> {
@@ -89,4 +89,4 @@ export class SampleTinSnipsClient implements TinSnipsClient {
   }
 }
 
-export const SAMPLE_QUEUE: QueueAnswer = mapQueueAnswer(TINSNIPS_API_FIXTURE_V1.queue, true)
+export const SAMPLE_QUEUE: QueueAnswer = mapQueueAnswer(TINSNIPS_API_FIXTURE_V1.queue)

@@ -1,5 +1,5 @@
 import { BrandMark, Icon } from './icons'
-import { needsInput, queueCounts, recommended, visibleCards } from './queue'
+import { needsInput, recommended, visibleCards } from './queue'
 import { CardThumb } from './thumb'
 import type { QueueAnswer, QueueCard, QueueFilter } from './types'
 
@@ -34,7 +34,7 @@ export function QueueView({
   onApproveBatch,
   onOpenCard,
 }: QueueViewProps) {
-  const counts = queueCounts(answer)
+  const counts = answer.counts
   const needs = needsInput(answer.cards)
   const rec = recommended(answer.cards)
   const visible = visibleCards(answer, filter, search)

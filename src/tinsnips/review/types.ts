@@ -18,7 +18,6 @@ export interface QueueCard {
   batchEligible: boolean
   poster: string | null
   packetVersion: string | null
-  reviewCycleId: string | null
 }
 
 export interface QueueAnswer {
@@ -83,17 +82,13 @@ export interface ChapterView {
 }
 
 export interface MediaView {
-  kind: 'video' | 'image' | 'metrics' | 'none'
-  src: string | null
+  kind: 'video' | 'image' | 'none'
   originalSrc: string | null
   clipSrc: string | null
-  poster: string | null
   label: string
   caption: string | null
   sourceState: SourceState
   sourceNote: string | null
-  metrics?: Array<{ value: string; label: string }>
-  wideNote?: string | null
 }
 
 export interface FindingView {
@@ -101,7 +96,6 @@ export interface FindingView {
   recommendation: string
   tone: 'mint' | 'gold'
   observation: string
-  testerSaw: string | null
   unverifiedNote: string | null
   remainingQuestion: string | null
   nextStep: string | null
@@ -119,9 +113,7 @@ export interface CardDetail {
   area: string
   title: string
   hold: string | null
-  revision: string
   destination: string | null
-  group: QueueGroup
   batchEligible: boolean
   workItem: ContextLink | null
   cardLink: ContextLink

@@ -100,7 +100,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const card = await reloadCard(cardId)
     const fresh = next.cards.find((item) => item.id === cardId) ?? null
     if (versionsDiffer(fresh, card)) setChangedMeanwhile(true)
-    return { queue: next, card, fresh }
   }
 
   useEffect(() => {
@@ -173,7 +172,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         const saved = loadReturnState()
         if (saved?.cardId === current.id) {
           clearReturnState()
-          if (saved.revision === answer.card.revision) setRestore(saved)
+          if (saved.revision === answer.card.packetVersion) setRestore(saved)
           else setChangedMeanwhile(true)
         }
         setDetail((previous) => {
@@ -216,8 +215,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         setChangedMeanwhile(true)
         if (versionReloadFor.current !== cardId) {
           versionReloadFor.current = cardId
-          const again = await reloadBoth(cardId)
-          if (!cancelled) setDetail(again.card)
+          await reloadBoth(cardId)
           return
         }
       }
@@ -492,7 +490,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               selectedIds: selected.map(card => card.id),
               selectedVersions: versions(selected),
               flowIds: flow.map(card => card.id),
-              revision: detail.revision,
+              revision: detail.packetVersion,
             })
           }}
           onRestoreUsed={onRestoreUsed}

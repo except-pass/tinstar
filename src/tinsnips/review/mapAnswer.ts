@@ -30,7 +30,7 @@ function approvalDestination(value: string | null) {
   return value === 'Done' || value === 'Waiting for Prod Release' ? value : null
 }
 
-export function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
+function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
   return {
     id: card.card_key,
     cardUrl: card.card_url,
@@ -44,11 +44,10 @@ export function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     batchEligible: card.eligible && !card.hold && Boolean(approvalDestination(card.destination)),
     poster: card.poster_url ?? null,
     packetVersion: card.packet_version,
-    reviewCycleId: card.review_cycle_id,
   }
 }
 
-export function mapQueueAnswer(answer: TinsnipsQueueAnswer, sample: boolean): QueueAnswer {
+export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
   const cards = answer.cards.map(mapQueueCard)
   // Failed reads can lack card metadata. Reuse the queue's Jira browse path only
   // when all recorded links point to one board, so keys never cross sites.
@@ -65,7 +64,7 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer, sample: boolean): Qu
   }
   return {
     snapshotId: answer.snapshot_id,
-    sample: sample || answer.scope === 'isolated',
+    sample: answer.scope === 'isolated',
     liveActionsEnabled: answer.live_actions_enabled,
     liveActionsNotice: answer.live_actions_notice,
     coverageReason: answer.coverage.complete ? null : answer.coverage.reason,
@@ -136,7 +135,7 @@ function criterionFromDetail(
   }
 }
 
-export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): CardAnswer {
+export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const packet = answer.packet
   const presentation: PacketPresentationOverlay | null = answer.presentation
   const context = presentation?.context
@@ -192,10 +191,8 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
     id: packet.card_key,
     area: answer.area ?? recorded(context?.area, 'Not recorded'),
     title: packet.card_title,
-    revision: packet.packet_version,
     destination: approvalDestination(answer.destination),
     hold: answer.hold?.text ?? null,
-    group: answer.bucket,
     batchEligible: answer.eligible,
     workItem: parentAssigned && workItem
       ? { label: workItem.label, url: workItem.url, unavailableReason: workItem.url ? null : 'No parent link is recorded.' }
@@ -219,10 +216,8 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
       .map(item => ({ src: item.media_url, label: item.filename })),
     media: {
       kind: clipSrc ? 'video' : !originalSrc ? 'none' : originalPicture ? 'image' : 'video',
-      src: clipSrc ?? originalSrc,
       originalSrc,
       clipSrc,
-      poster: chapter?.poster_url ?? null,
       label: !originalSrc && !clipSrc ? 'No media' : chapter?.original_url && !originalPicture ? 'Full recording · Original audio' : media?.filename ?? chapter?.title ?? 'Evidence',
       caption: chapter?.decisive_moment ?? media?.access_reason ?? null,
       sourceState,
@@ -260,7 +255,6 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
       recommendation: independentCurrent ? rec.text : 'Unverified',
       tone: independentCurrent ? rec.tone : 'gold',
       observation: independentCurrent ? observation : testerSaw,
-      testerSaw: independentCurrent ? null : testerSaw,
       unverifiedNote: independentCurrent
         ? null
         : answer.verdict_currency === 'stale' ? 'The independent check belongs to an older version of this card.'
@@ -305,7 +299,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
 
   return {
     snapshotId: answer.snapshot_id,
-    sample: sample || answer.record_kind === 'isolated',
+    sample: answer.record_kind === 'isolated',
     liveActionsEnabled: answer.live_actions_enabled,
     card: detail,
   }

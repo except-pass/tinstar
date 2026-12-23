@@ -8,11 +8,7 @@ export function recommended(cards: QueueCard[]): QueueCard[] {
   return cards.filter((card) => card.group === 'recommended' && card.batchEligible)
 }
 
-export function gatheringCount(answer: QueueAnswer): number {
-  return answer.counts.gathering
-}
-
-export function matchesSearch(card: QueueCard, term: string): boolean {
+function matchesSearch(card: QueueCard, term: string): boolean {
   if (!term) return true
   return [card.id, card.area, card.title].join(' ').toLowerCase().includes(term)
 }
@@ -27,12 +23,4 @@ export function visibleCards(
   const rec = recommended(answer.cards)
   const pool = filter === 'all' ? [...needs, ...rec] : filter === 'needs' ? needs : rec
   return pool.filter((card) => matchesSearch(card, term))
-}
-
-export function queueCounts(answer: QueueAnswer): {
-  needs: number
-  recommended: number
-  gathering: number
-} {
-  return answer.counts
 }

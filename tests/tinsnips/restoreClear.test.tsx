@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { SampleTinSnipsClient } from '../../src/tinsnips/review/sampleClient'
+import { SampleTinSnipsClient } from './sampleClient'
 import { clearReturnState, loadReturnState, saveReturnState } from '../../src/tinsnips/review/returnState'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 

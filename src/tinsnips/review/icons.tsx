@@ -1,6 +1,4 @@
-import type { ReactNode } from 'react'
-
-const shapes: Record<string, ReactNode> = {
+const shapes = {
   search: (
     <>
       <circle cx="10.5" cy="10.5" r="7.5" />
@@ -16,7 +14,6 @@ const shapes: Record<string, ReactNode> = {
       <path d="M12 7v5l3 2" />
     </>
   ),
-  pause: <path d="M8 5v14M16 5v14" strokeWidth="4" />,
   ask: (
     <>
       <path d="M20 11a8 8 0 0 1-8 8H8l-5 2 1-6a9 9 0 1 1 16-4Z" />

@@ -4,7 +4,7 @@ import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 
 describe('TinSnips answer mapping', () => {
   it('maps queue counts from the same fixture answer', () => {
-    const queue = mapQueueAnswer(TINSNIPS_API_FIXTURE_V1.queue, true)
+    const queue = mapQueueAnswer(TINSNIPS_API_FIXTURE_V1.queue)
     expect(queue.counts.needs).toBe(TINSNIPS_API_FIXTURE_V1.queue.counts.needs_input)
     expect(queue.counts.recommended).toBe(TINSNIPS_API_FIXTURE_V1.queue.counts.recommended)
     expect(queue.sample).toBe(true)
@@ -14,27 +14,27 @@ describe('TinSnips answer mapping', () => {
     const stale = TINSNIPS_API_FIXTURE_V1.cards.find((card) => card.packet.card_key === 'DEMO-205')
     const missing = TINSNIPS_API_FIXTURE_V1.cards.find((card) => card.packet.card_key === 'DEMO-204')
     const closed = TINSNIPS_API_FIXTURE_V1.cards.find((card) => card.packet.card_key === 'DEMO-206')
-    expect(mapCardAnswer(stale!, true).card.media.sourceState).toBe('stale')
-    expect(mapCardAnswer(missing!, true).card.criteria[0]?.sourceState).toBe('missing')
-    expect(mapCardAnswer(closed!, true).card.media.sourceState).toBe('closed')
+    expect(mapCardAnswer(stale!).card.media.sourceState).toBe('stale')
+    expect(mapCardAnswer(missing!).card.criteria[0]?.sourceState).toBe('missing')
+    expect(mapCardAnswer(closed!).card.media.sourceState).toBe('closed')
   })
 
   it('leaves a missing destination empty instead of inventing Done', () => {
     const gathering = TINSNIPS_API_FIXTURE_V1.cards.find((card) => card.packet.card_key === 'DEMO-204')
     expect(gathering?.packet.recommendation.destination).toBeNull()
-    expect(mapCardAnswer(gathering!, true).card.destination).toBeNull()
+    expect(mapCardAnswer(gathering!).card.destination).toBeNull()
     const queueCard = TINSNIPS_API_FIXTURE_V1.queue.cards.find((card) => card.card_key === 'DEMO-204')
-    expect(mapQueueAnswer(TINSNIPS_API_FIXTURE_V1.queue, true).cards.find((card) => card.id === 'DEMO-204')?.destination).toBe(
+    expect(mapQueueAnswer(TINSNIPS_API_FIXTURE_V1.queue).cards.find((card) => card.id === 'DEMO-204')?.destination).toBe(
       queueCard?.destination ?? null,
     )
   })
 
   it('prefers the clip and cites each criterion from its own chapter time', () => {
     const card = TINSNIPS_API_FIXTURE_V1.cards.find((item) => item.packet.card_key === 'DEMO-202')
-    const mapped = mapCardAnswer(card!, true).card
+    const mapped = mapCardAnswer(card!).card
     expect(mapped.media.originalSrc).toContain('/original')
     expect(mapped.media.clipSrc).toContain('/clip')
-    expect(mapped.media.src).toBe(mapped.media.clipSrc)
+    expect(mapped.media.kind).toBe('video')
     expect(mapped.chapters[0]?.originalStartS).toBe(8)
     expect(mapped.chapters[0]?.startS).toBe(0)
     expect(mapped.criteria[0]?.citedTimeS).toBe(8)
@@ -42,7 +42,7 @@ describe('TinSnips answer mapping', () => {
 
   it('maps area, problem and request from the presentation overlay', () => {
     const card = TINSNIPS_API_FIXTURE_V1.cards.find((item) => item.packet.card_key === 'DEMO-201')
-    const mapped = mapCardAnswer(card!, true).card
+    const mapped = mapCardAnswer(card!).card
     expect(mapped.area).toBe(card!.presentation?.context.area)
     expect(mapped.problem).toBe('Not recorded')
     expect(mapped.askedFor).toBe(card!.presentation?.context.original_design_intent)
@@ -58,7 +58,7 @@ describe('TinSnips answer mapping', () => {
     answer.eligible = false
     answer.destination = 'Queued'
     answer.packet.findings[0]!.basis = 'reported'
-    const card = mapCardAnswer(answer, false).card
+    const card = mapCardAnswer(answer).card
     expect(card.destination).toBeNull()
     expect(card.finding.remainingQuestion).toBe(answer.hold.text)
     expect(card.finding.nextStep).toBeNull()
@@ -72,11 +72,11 @@ describe('TinSnips answer mapping', () => {
     const log = { ...video, mime_type: 'text/plain', media_url: '/log' }
     answer.chapters = []
     answer.media = [log, image, video]
-    expect(mapCardAnswer(answer, true).card.media).toMatchObject({ kind: 'video', label: video.filename })
+    expect(mapCardAnswer(answer).card.media).toMatchObject({ kind: 'video', label: video.filename })
     answer.media.pop()
-    expect(mapCardAnswer(answer, true).card.media.kind).toBe('image')
+    expect(mapCardAnswer(answer).card.media.kind).toBe('image')
     answer.media.pop()
-    expect(mapCardAnswer(answer, true).card.media).toMatchObject({ kind: 'none', label: 'No media' })
+    expect(mapCardAnswer(answer).card.media).toMatchObject({ kind: 'none', label: 'No media' })
   })
 })
 
@@ -84,9 +84,9 @@ it('uses queue posters and preserves an explicitly empty area on a card', () => 
   const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[0]!)
   const queue = structuredClone(TINSNIPS_API_FIXTURE_V1.queue)
   queue.cards[0]!.poster_url = '/media/poster'
-  expect(mapQueueAnswer(queue, false).cards[0]?.poster).toBe('/media/poster')
+  expect(mapQueueAnswer(queue).cards[0]?.poster).toBe('/media/poster')
   answer.area = 'Review tools'
-  expect(mapCardAnswer(answer, false).card.area).toBe('Review tools')
+  expect(mapCardAnswer(answer).card.area).toBe('Review tools')
   answer.area = ''
-  expect(mapCardAnswer(answer, false).card.area).toBe('')
+  expect(mapCardAnswer(answer).card.area).toBe('')
 })

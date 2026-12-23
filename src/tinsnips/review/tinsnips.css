@@ -95,7 +95,7 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading nav{top:0;border-bottom:1px solid var(--line)}
 .reading footer{bottom:0;border-top:1px solid #343943;padding-bottom:env(safe-area-inset-bottom);margin-top:auto}
 .reading[open]{display:flex;flex-direction:column}
-.reading nav .wrap,.reading footer .wrap,.rc,.subline,.cite,.chapters,.choices,.ehead{display:flex;align-items:center;gap:10px}
+.reading nav .wrap,.reading footer .wrap,.rc,.cite,.chapters,.choices,.ehead{display:flex;align-items:center;gap:10px}
 .reading nav .wrap,.reading footer .wrap,.ehead{justify-content:space-between}
 .reading nav .wrap{min-height:57px}
 .reading footer .wrap{padding-block:13px}
@@ -133,7 +133,7 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .check b{font-size:.94rem;display:block;font-weight:600}
 .reading .check p,.reading details p{font-size:.9rem;margin:5px 0 8px}
 .reading .cite{gap:12px;flex-wrap:wrap;font-size:.89rem;padding:2px 0 12px}
-.cite button,.cite a.quiet{color:var(--mint);min-height:32px}
+.cite button{color:var(--mint);min-height:32px}
 .reading .choices{background:#212730;border-radius:11px;gap:4px;padding:4px;margin:0 0 8px}
 .reading .choices button{min-height:36px;flex:1;font-size:.87rem;color:#bac3d0}
 .reading .choices button.active{background:#384250;color:#fff}

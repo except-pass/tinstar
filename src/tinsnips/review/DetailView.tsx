@@ -386,17 +386,6 @@ export function DetailView({
                 </div>
               </>
             ) : null}
-            {card.media.kind === 'metrics' && card.media.metrics ? (
-              <div className="viewer metrics">
-                {card.media.metrics.map((metric) => (
-                  <span key={metric.label}>
-                    <strong>{metric.value}</strong>
-                    {metric.label}
-                  </span>
-                ))}
-                {card.media.wideNote ? <span className="wide">{card.media.wideNote}</span> : null}
-              </div>
-            ) : null}
             {card.media.kind === 'none' || sourceNotice ? (
               <p className="source-state">{sourceNotice ?? card.media.sourceNote ?? 'No media is available for this card.'}</p>
             ) : null}
@@ -439,7 +428,7 @@ export function DetailView({
             ) : (
               <>
                 <h3>What the tester saw</h3>
-                <FindingText tester text={card.finding.testerSaw ?? card.finding.observation} />
+                <FindingText tester text={card.finding.observation} />
                 <div className="review-note">
                   <h3>
                     Inspector <span className="gold">· Unverified</span>

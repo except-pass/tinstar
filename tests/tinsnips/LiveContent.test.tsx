@@ -2,7 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import type { TinSnipsClient } from '../../src/tinsnips/review/client'
 import { FindingText } from '../../src/tinsnips/review/FindingText'
-import { SampleTinSnipsClient } from '../../src/tinsnips/review/sampleClient'
+import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 
 it('folds a 3000-character report and preserves a long identifier and labelled observations', () => {
@@ -118,7 +118,7 @@ it('keeps one project label and omits missing context and narration on a picture
     problem: 'Not recorded', askedFor: 'Not recorded', chapters: [], recordings: [],
     pictures: [{ src: '/preview.png', label: 'Preview' }], voiceNotice: 'No narration available.',
   })
-  Object.assign(answer.card.media, { kind: 'image', src: '/preview.png', originalSrc: '/preview.png', clipSrc: null })
+  Object.assign(answer.card.media, { kind: 'image', originalSrc: '/preview.png', clipSrc: null })
   vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByText('Spot-check'))

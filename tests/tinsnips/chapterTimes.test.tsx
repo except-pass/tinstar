@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
-import { SampleTinSnipsClient } from '../../src/tinsnips/review/sampleClient'
+import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 
 describe('TinSnips chapter times', () => {
@@ -47,7 +47,7 @@ describe('TinSnips chapter times', () => {
     })
     answer.chapters.push({ ...chapter, chapter_id: 'next', title: 'Panel closes',
       original_start_s: 32, original_end_s: 40, media_url: '/second.mp4', poster_url: '/second.png' })
-    vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(answer, true))
+    vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(answer))
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByText('Spot-check'))
     const dialog = await screen.findByRole('dialog', { name: answer.packet.card_title })
@@ -93,7 +93,7 @@ describe('TinSnips chapter times', () => {
       answer.chapters = []
       answer.chapter_notes = [reason]
     }
-    vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(answer, true))
+    vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(answer))
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByText('Spot-check'))
     const dialog = await screen.findByRole('dialog', { name: answer.packet.card_title })

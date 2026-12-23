@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { describe, expect, it, vi } from 'vitest'
 import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
-import { SAMPLE_QUEUE } from '../../src/tinsnips/review/sampleClient'
+import { SAMPLE_QUEUE } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard } from '../../src/tinsnips/review/types'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
@@ -20,7 +20,7 @@ function liveQueue(overrides: Partial<QueueAnswer> = {}): QueueAnswer {
 
 function detailFor(id: string, patch: Partial<CardDetail> = {}): CardDetail {
   const answer = TINSNIPS_API_FIXTURE_V1.cards.find((card) => card.packet.card_key === id)
-  const mapped = mapCardAnswer(answer!, true).card
+  const mapped = mapCardAnswer(answer!).card
   return { ...mapped, ...patch }
 }
 
