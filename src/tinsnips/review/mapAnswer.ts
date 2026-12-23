@@ -117,9 +117,19 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
       sourceState: state,
       sourceUnavailableReason:
         evidence?.access.status === 'inaccessible' ? evidence.access.reason : state === 'available' ? null : 'This source is not available.',
-      citedTimeS: chapter?.original_start_s ?? null,
+      citedTimeS:
+        answer.chapters.find((item) => item.criterion_ids.includes(criterion.criterion_id))?.original_start_s ??
+        null,
     }
   })
+
+  const independentCurrent = answer.verdict_currency === 'current' && independent.length > 0
+  const testerSaw = reported.map((finding) => finding.note).filter(Boolean).join(' ') || packet.recommendation.intent
+  const requestNote =
+    answer.evidence_requests.find((item) => item.text)?.text ??
+    (answer.skip_path === 'more_evidence' || answer.skip_path === 'request_changes' ? packet.recommendation.remaining_question : null)
+  const originalSrc = sourceState === 'available' ? chapter?.original_url ?? media?.media_url ?? null : null
+  const clipSrc = sourceState === 'available' ? chapter?.media_url ?? null : null
 
   const detail: CardDetail = {
     id: packet.card_key,
@@ -141,10 +151,12 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
     problem: design?.problem ?? reported[0]?.note ?? packet.recommendation.blockers[0] ?? packet.card_title,
     askedFor: design?.original_design_intent ?? packet.plan[0]?.outcome.expect ?? packet.recommendation.intent,
     media: {
-      kind: media?.mime_type.startsWith('image/') ? 'image' : media?.media_url && sourceState === 'available' ? 'video' : 'none',
-      src: sourceState === 'available' ? media?.media_url ?? chapter?.media_url ?? null : null,
+      kind: media?.mime_type.startsWith('image/') ? 'image' : (originalSrc || clipSrc) && sourceState === 'available' ? 'video' : 'none',
+      src: originalSrc ?? clipSrc,
+      originalSrc,
+      clipSrc,
       poster: null,
-      label: media?.filename ?? chapter?.title ?? 'Evidence',
+      label: originalSrc ? 'Full recording · Original audio' : media?.filename ?? chapter?.title ?? 'Evidence',
       caption: chapter?.decisive_moment ?? media?.access_reason ?? null,
       sourceState,
       sourceNote: media?.access_reason ?? chapter?.fallback_reason ?? null,
@@ -153,15 +165,35 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
       id: item.chapter_id,
       title: item.title,
       startS: item.start_s,
+      originalStartS: item.original_start_s,
+      criterionIds: item.criterion_ids,
+      captions: item.captions.map((caption) => ({ startS: caption.start_s, endS: caption.end_s, text: caption.text })),
+      narrationCues: item.narration_cues.map((cue) => ({ startS: cue.start_s, endS: cue.end_s, text: cue.text })),
+      silentStretches: item.silent_stretches.map((stretch) => ({
+        startS: stretch.start_s,
+        endS: stretch.end_s,
+        reason: stretch.reason,
+      })),
     })),
     finding: {
-      recommendation: rec.text,
-      tone: rec.tone,
-      observation,
+      form: independentCurrent ? 'recommend' : 'unverified',
+      recommendation: independentCurrent ? rec.text : 'Unverified',
+      tone: independentCurrent ? rec.tone : 'gold',
+      observation: independentCurrent ? observation : testerSaw,
+      testerSaw: independentCurrent ? null : testerSaw,
+      unverifiedNote: independentCurrent
+        ? null
+        : 'Inspector has not independently verified this card.',
       remainingQuestion: packet.recommendation.remaining_question,
       nextStep: chapter?.proposed_action ?? packet.recommendation.intent,
       testGap: nonBlockingGap,
+      requestNote,
     },
+    reviewRun: {
+      state: answer.review_run.state,
+      message: answer.review_run.message,
+    },
+    voiceNotice: answer.voice_notice,
     criteriaIntro:
       answer.verdict_currency === 'current'
         ? 'Worker reports and independent results are listed separately for each check.'

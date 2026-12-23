@@ -127,8 +127,13 @@ export class LiveTinSnipsClient implements TinSnipsClient {
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({ operation_id: operationId, kind: 'refresh' }),
       })
-      await readOk(response, (value) => tinsnipsReviewOkSchema.parse(value))
-      return this.loadCard(cardId)
+      const started = await readOk(response, (value) => tinsnipsReviewOkSchema.parse(value))
+      let card = await this.loadCard(cardId)
+      for (let attempt = 0; attempt < 20 && (started.data.review_run.state === 'running' || card.card.reviewRun.state === 'running'); attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        card = await this.loadCard(cardId)
+      }
+      return card
     }
     try {
       return await post()

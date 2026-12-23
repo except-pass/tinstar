@@ -1,0 +1,22 @@
+import { fireEvent, render, screen } from '@testing-library/react'
+import { describe, expect, it } from 'vitest'
+import { SampleTinSnipsClient } from '../../src/tinsnips/review/sampleClient'
+import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
+
+describe('TinSnips chapter times', () => {
+  it('opens the original recording and jumps by the original timestamp', async () => {
+    render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+    fireEvent.click(await screen.findByText('Keep sample export jobs idempotent'))
+    const dialog = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
+    const video = dialog.querySelector('video')
+    expect(video?.getAttribute('src')).toContain('/original')
+    expect(screen.getByRole('button', { name: /Original recording/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Narrated clip/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /0:08/ })).toBeInTheDocument()
+    fireEvent.click(screen.getByText(/Acceptance criteria and evidence/))
+    expect(screen.getByRole('button', { name: 'Play at 0:08' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Narrated clip/ }))
+    expect(dialog.querySelector('video')?.getAttribute('src')).toContain('/clip')
+    expect(screen.getByRole('button', { name: /0:00/ })).toBeInTheDocument()
+  })
+})

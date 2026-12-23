@@ -50,15 +50,28 @@ export interface CriterionView {
   citedTimeS: number | null
 }
 
+export interface TimedText {
+  startS: number
+  endS: number
+  text: string
+}
+
 export interface ChapterView {
   id: string
   title: string
   startS: number
+  originalStartS: number | null
+  criterionIds: string[]
+  captions: TimedText[]
+  narrationCues: TimedText[]
+  silentStretches: Array<{ startS: number; endS: number; reason: string }>
 }
 
 export interface MediaView {
   kind: 'video' | 'image' | 'metrics' | 'none'
   src: string | null
+  originalSrc: string | null
+  clipSrc: string | null
   poster: string | null
   label: string
   caption: string | null
@@ -69,12 +82,21 @@ export interface MediaView {
 }
 
 export interface FindingView {
+  form: 'recommend' | 'unverified'
   recommendation: string
   tone: 'mint' | 'gold'
   observation: string
+  testerSaw: string | null
+  unverifiedNote: string | null
   remainingQuestion: string | null
   nextStep: string | null
   testGap: string | null
+  requestNote: string | null
+}
+
+export interface ReviewRunView {
+  state: 'idle' | 'running' | 'succeeded' | 'failed' | 'quota_exhausted'
+  message: string | null
 }
 
 export interface CardDetail {
@@ -93,6 +115,8 @@ export interface CardDetail {
   media: MediaView
   chapters: ChapterView[]
   finding: FindingView
+  reviewRun: ReviewRunView
+  voiceNotice: string | null
   criteriaIntro: string
   criteria: CriterionView[]
   background: string[]

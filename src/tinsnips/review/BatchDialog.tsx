@@ -112,7 +112,7 @@ export function BatchDialog({
             <strong>{waiting}</strong>
           </div>
           <hr />
-          <details open>
+          <details>
             <summary>View selected cards ({n})</summary>
             {cards.map((card) => (
               <div className="batch-row" key={card.id}>

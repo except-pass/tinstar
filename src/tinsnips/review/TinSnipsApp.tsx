@@ -353,6 +353,17 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             })
           }}
           onRestoreUsed={onRestoreUsed}
+          remainingApprovals={
+            flow.every((card) => card.group === 'recommended')
+              ? flow.slice(pos).filter((card) => card.batchEligible).length
+              : 0
+          }
+          onApproveRest={() => {
+            setReceipts(null)
+            setBatchError(null)
+            batchIntent.current = null
+            setBatchCards(flow.slice(pos).filter((card) => card.batchEligible))
+          }}
         />
       ) : null}
       {skipOpen && detailReady && detail ? (

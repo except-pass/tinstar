@@ -28,4 +28,15 @@ describe('TinSnips answer mapping', () => {
       queueCard?.destination ?? null,
     )
   })
+
+  it('plays the original recording and cites each criterion from its own chapter time', () => {
+    const card = TINSNIPS_API_FIXTURE_V1.cards.find((item) => item.packet.card_key === 'DEMO-202')
+    const mapped = mapCardAnswer(card!, true).card
+    expect(mapped.media.originalSrc).toContain('/original')
+    expect(mapped.media.clipSrc).toContain('/clip')
+    expect(mapped.media.src).toBe(mapped.media.originalSrc)
+    expect(mapped.chapters[0]?.originalStartS).toBe(8)
+    expect(mapped.chapters[0]?.startS).toBe(0)
+    expect(mapped.criteria[0]?.citedTimeS).toBe(8)
+  })
 })
