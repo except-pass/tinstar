@@ -422,7 +422,38 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.close()
   })
 
-  it.each(['run only', 'ok', 'partial', 'unavailable', 'expired'])('requires scan coverage for missing CI events (%s)', mode => {
+  function scanFrame(at: number, health: string, reason = 'Read failed') {
+    const topic = 'tinstar.coordinator.workflow.scan'
+    const frame = normalizeIncomingEvent(topic, {
+      schema: 'tinstar.state.v1', topic, event_id: topic + at, source_id: 'github:workflow-completion',
+      observed_at: iso(at), fresh_until: iso(at + 180_000), state: { health, reason },
+    }, iso(at))
+    if (frame?.kind !== 'state') throw new Error('Expected workflow scan')
+    return frame
+  }
+
+  it('accepts one interval of CI scan clock skew and respects the original expiry', () => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    store.ingestState(scanFrame(T0 + 60_000, 'ok'), T0)
+    store.ingestState(scanFrame(T0 + 60_001, 'unavailable'), T0)
+    expect(store.getCoverageSummary(T0).sources[0]).toMatchObject({
+      health: 'ok', last_observed_at: iso(T0 + 60_000), fresh_until: iso(T0 + 240_000),
+    })
+    expect(store.getCoverageSummary(T0 + 240_001).sources[0]?.health).toBe('stale')
+    store.close()
+  })
+
+  it('keeps only trimmed CI scan reasons within the source health limit', () => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    for (const [index, reason] of ['  Read failed  ', '   ', 'x'.repeat(4001)].entries()) {
+      store.ingestState(scanFrame(T0 + index, 'partial', reason), T0 + index)
+      expect(store.getCoverageSummary(T0 + index).sources[0]?.reason)
+        .toBe(index === 0 ? 'Read failed' : 'Could not read all CI runs')
+    }
+    store.close()
+  })
+
+  it.each(['run only', 'ok', 'partial', 'unavailable', 'expired', 'late failure'])('requires scan coverage for missing CI events (%s)', mode => {
     const store = new EventerStore({ dbPath: ':memory:' })
     const source_id = 'github:workflow-completion'
     const send = (topic: string, at: number, state: Record<string, string>, ttl = 180_000) => {
@@ -444,7 +475,7 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     const health = (at: number) => store.getCoverageSummary(at).sources[0]
     if (failure) expect(health(T0 + 1)).toMatchObject({ health: mode, reason: 'Read failed' })
     else expect(health(T0 + 1)?.health).toBe('ok')
-    store.registerWatch({
+    const { listener } = store.registerWatch({
       operation_id: 'absence', label: 'Missing CI event',
       condition: { type: 'missing_expected_event', family: 'github', event_type: 'heartbeat',
         filters: [{ field: 'source_id', op: 'eq', value: source_id }], window_ms: 9000,
@@ -454,8 +485,16 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
       target: targetMate('alpha'),
     }, T0 + 1)
+    if (mode === 'late failure') {
+      store.ingestState(scanFrame(T0 + 4000, 'ok'), T0 + 4000)
+      const late = scanFrame(T0 + 2000, 'unavailable')
+      expect(store.ingestState(late, T0 + 5000).duplicate).toBe(false)
+      expect(store.ingestState(late, T0 + 6000).duplicate).toBe(true)
+      expect(health(T0 + 6000)).toMatchObject({ health: 'ok', last_observed_at: iso(T0 + 4000) })
+    }
     expect(store.processTicks(T0 + 11_000).deliveries).toHaveLength(mode === 'ok' ? 1 : 0)
-    expect(health(T0 + 181_000)?.health).toBe(failure ? mode : mode === 'run only' ? 'unknown' : 'stale')
+    if (mode === 'late failure') expect(store.getListener(listener.listener_id)?.status_reason).toMatch(/^Unknown because/)
+    expect(health(T0 + 185_000)?.health).toBe(failure ? mode : mode === 'run only' ? 'unknown' : 'stale')
     store.close()
   })
 

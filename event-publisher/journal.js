@@ -1034,22 +1034,15 @@ export class Journal {
 
   recordWorkflowHealth(source, topic, observedAt, health, reason) {
     this.#writeTransaction(() => {
-      const previous = this.db.prepare(`
-        SELECT health, reason, last_generated_at FROM sources WHERE source_id = ?
-      `).get(source.source_id)
-      const now = Date.parse(observedAt)
-      // Renew after two passes, leaving one interval for delivery before expiry.
-      const publish = previous.health !== health || previous.reason !== reason ||
-        !previous.last_generated_at || now - Date.parse(previous.last_generated_at) >= source.maxAgeMs * 2 / 3
       this.db.prepare(`
         UPDATE sources SET health = ?, reason = ?, last_attempt_at = ?,
-          last_success_at = COALESCE(?, last_success_at), last_generated_at = COALESCE(?, last_generated_at)
+          last_success_at = COALESCE(?, last_success_at), last_generated_at = ?
         WHERE source_id = ?
-      `).run(health, reason, observedAt, health === 'ok' ? observedAt : null, publish ? observedAt : null, source.source_id)
-      if (publish) appendState(this.db.prepare(insertEvent), source, {
+      `).run(health, reason, observedAt, health === 'ok' ? observedAt : null, observedAt, source.source_id)
+      appendState(this.db.prepare(insertEvent), source, {
         id: topic, observedAt, related: [], evidence: {},
         stateObservation: { topic, state: reason ? { health, reason } : { health },
-          freshUntil: new Date(now + source.maxAgeMs).toISOString() },
+          freshUntil: new Date(Date.parse(observedAt) + source.maxAgeMs).toISOString() },
       })
     })
   }

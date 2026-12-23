@@ -392,9 +392,9 @@ test('quiet scans renew health, report failures and respect GitHub backoff witho
   }
   await poll()
   await poll()
-  equal(journal.tail(), 1)
-  await poll()
   equal(journal.tail(), 2)
+  await poll()
+  equal(journal.tail(), 3)
   status = 503
   await poll()
   status = 429
@@ -406,13 +406,14 @@ test('quiet scans renew health, report failures and respect GitHub backoff witho
   await publishPage(journal, relay, { publish: async (_, bytes) => frames.push(JSON.parse(bytes)) },
     journal.registerRelay(relay), signal)
   deepEqual(frames.map(frame => frame.state), [
-    { health: 'ok' }, { health: 'ok' },
+    { health: 'ok' }, { health: 'ok' }, { health: 'ok' },
     { health: 'partial', reason: 'Could not read all CI runs' },
+    { health: 'unavailable', reason: 'GitHub rate limit delayed CI checks' },
     { health: 'unavailable', reason: 'GitHub rate limit delayed CI checks' },
   ])
   equal(frames[0].topic, 'tinstar.coordinator.workflow.scan')
   equal(frames[0].source_id, 'github:workflow-completion')
   equal(frames[0].observed_at, '2026-01-02T12:00:00.000Z')
   equal(frames[0].fresh_until, '2026-01-02T12:03:00.000Z')
-  equal(frames[1].observed_at, '2026-01-02T12:02:00.000Z')
+  equal(frames[1].observed_at, '2026-01-02T12:01:00.000Z')
 })
