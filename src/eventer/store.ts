@@ -577,10 +577,16 @@ export function applySnapshot(
     card,
     ended: isCardEnded(card.status),
   }))
-  const { history, evictedDelta } = upsertHistoryEntries([], snap.recent_history)
+  // A recovery snapshot can cover fewer rows than the reader has open.
+  const rebuilding = state.hasSnapshot && state.cursor === null
+  const { history, evictedDelta, addedCount, addedRows } = upsertHistoryEntries(
+    rebuilding ? state.history : [], snap.recent_history,
+  )
   const deliveries: Record<string, EventerDelivery> = {}
-  for (const entry of history) {
-    for (const delivery of entryDeliveriesFor(state, entry)) deliveries[delivery.delivery_id] = delivery
+  if (!rebuilding) {
+    for (const entry of history) {
+      for (const delivery of entryDeliveriesFor(state, entry)) deliveries[delivery.delivery_id] = delivery
+    }
   }
   for (const delivery of snap.deliveries) deliveries[delivery.delivery_id] = delivery
 
@@ -593,7 +599,7 @@ export function applySnapshot(
   }
 
   const historicalListeners = pruneHistoricalListeners(history, listeners, state.historicalListeners)
-  const gaps = mergeGaps([], snap.coverage.gaps)
+  const gaps = mergeGaps(rebuilding ? state.gaps : [], snap.coverage.gaps)
   const latest = history[history.length - 1]
 
   return {
@@ -609,8 +615,12 @@ export function applySnapshot(
       cursor: snap.snapshot_watermark.cursor,
       sequence: snap.snapshot_watermark.sequence,
       retention: snap.retention,
-      retentionEvictedCount: evictedDelta,
-      coverage: snap.coverage,
+      retentionEvictedCount: (rebuilding ? state.retentionEvictedCount : 0) + evictedDelta,
+      newSincePause: rebuilding && !state.followingLatest ? state.newSincePause + addedCount : state.newSincePause,
+      visibleLogLimit: rebuilding && !state.followingLatest
+        ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedRows)
+        : state.visibleLogLimit,
+      coverage: gaps.length ? { ...snap.coverage, status: 'coverage_gap', gaps } : snap.coverage,
       gaps,
       sources: snap.coverage.sources,
       listeners,
@@ -624,7 +634,7 @@ export function applySnapshot(
   }
 }
 
-export type DeltaApplyAction = 'applied' | 'noop' | 'need_history' | 'warn'
+export type DeltaApplyAction = 'applied' | 'noop' | 'reconnect' | 'warn'
 
 export function applyDelta(
   state: EventerMonitorState,
@@ -661,7 +671,7 @@ export function applyDelta(
   }
 
   if (state.cursor === null || delta.previous_cursor !== state.cursor) {
-    return { action: 'need_history', state }
+    return { action: 'reconnect', state }
   }
 
   const listeners = [...state.listeners]
@@ -780,7 +790,7 @@ export function applyDelta(
   }
 }
 
-export type HistoryResumeAction = 'connect_stream' | 'fetch_more' | 'rebuild_snapshot' | 'retry_later' | 'warn'
+export type HistoryResumeAction = 'connect_stream' | 'rebuild_snapshot' | 'warn'
 
 export function applyHistoryResume(
   state: EventerMonitorState,
@@ -803,11 +813,13 @@ export function applyHistoryResume(
   const resume = parsed.data
   if (resume.status === 'unknown') {
     return {
-      action: 'retry_later',
+      action: 'rebuild_snapshot',
       state: {
         ...state,
         status: 'stale',
         statusDetail: resume.reason,
+        cursor: null,
+        retentionNotice: resume.reason,
         serverTime: resume.server_time,
         pulses: [],
       },
@@ -834,7 +846,6 @@ export function applyHistoryResume(
     const coverage = state.coverage
       ? { ...state.coverage, status: 'coverage_gap' as const, gaps }
       : { status: 'coverage_gap' as const, lag_ms: null, gaps, sources: state.sources }
-    const lastEntry = resume.entries[resume.entries.length - 1]
     return {
       action: resume.rebuild_required ? 'rebuild_snapshot' : 'connect_stream',
       state: retainMonitorItems({
@@ -849,8 +860,7 @@ export function applyHistoryResume(
         coverage,
         history,
         retentionEvictedCount: state.retentionEvictedCount + evictedDelta,
-        cursor: !resume.rebuild_required && lastEntry ? lastEntry.cursor : state.cursor,
-        sequence: !resume.rebuild_required && lastEntry ? lastEntry.sequence : state.sequence,
+        cursor: resume.rebuild_required ? null : state.cursor,
         historicalListeners: pruneHistoricalListeners(history, state.listeners, state.historicalListeners),
         newSincePause: state.followingLatest ? 0 : state.newSincePause + addedCount,
         visibleLogLimit: !state.followingLatest && addedRows > 0
@@ -860,41 +870,8 @@ export function applyHistoryResume(
     }
   }
 
-  // status === 'ok'
-  const { history, evictedDelta, addedCount, addedRows } = upsertHistoryEntries(state.history, resume.entries)
-  const lastEntry = resume.entries[resume.entries.length - 1]
-  const gaps = mergeGaps(state.gaps, resume.coverage.gaps)
-  const sources = resume.coverage.sources.length ? resume.coverage.sources : state.sources
-  const status = gaps.length ? 'coverage_gap'
-    : sources.some(hasIncompleteCoverage) ? 'partial'
-    : resume.coverage.status
-  const pulses = recordPulses(state.pulses, resume.entries, nowMs)
-
-  return {
-    action: resume.has_more ? 'fetch_more' : 'connect_stream',
-    state: retainMonitorItems({
-      ...state,
-      status: 'live',
-      statusDetail: null,
-      serverTime: resume.server_time,
-      lastReliableAt: resume.server_time,
-      lastReceivedAtMs: nowMs,
-      retention: resume.retention,
-      coverage: { ...resume.coverage, sources, gaps, status },
-      gaps,
-      sources,
-      history,
-      retentionEvictedCount: state.retentionEvictedCount + evictedDelta,
-      cursor: resume.next_cursor ?? lastEntry?.cursor ?? state.cursor,
-      sequence: lastEntry?.sequence ?? state.sequence,
-      historicalListeners: pruneHistoricalListeners(history, state.listeners, state.historicalListeners),
-      pulses,
-      newSincePause: state.followingLatest ? 0 : state.newSincePause + addedCount,
-      visibleLogLimit: !state.followingLatest && addedRows > 0
-        ? Math.min(MAX_RETAINED_EVENTS, state.visibleLogLimit + addedRows)
-        : state.visibleLogLimit,
-    }),
-  }
+  // History entries cannot certify that intervening delivery or listener changes were applied.
+  return { action: 'connect_stream', state }
 }
 
 export function recordHeartbeat(state: EventerMonitorState, nowMs: number): EventerMonitorState {

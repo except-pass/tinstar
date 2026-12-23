@@ -10,7 +10,7 @@ See the [Eventer service guide](eventer-service.md) for persistence, MCP and CLI
 | --- | --- | --- |
 | **Snapshot & watermark** | `eventerSnapshotSchema` | Point-in-time read of `listeners`, `cards`, `targets`, `current_states`, bounded `recent_history`, `deliveries`, `coverage`, `retention`, and the exact `snapshot_watermark` cursor/sequence where incremental deltas begin. |
 | **Ordered deltas** | `eventerDeltaSchema` | Ordered changes defined by [`eventerChangeSchema`](../../src/shared/eventer.ts) anchored to `previous_cursor -> cursor` with `replay_side_effects: false`. |
-| **Bounded history & resume** | `eventerHistoryResumeSchema` | Cursor-based catch-up returning `ok`, `expired_cursor`, `history_gap`, or `unknown`. |
+| **Bounded history & resume** | `eventerHistoryResumeSchema` | History pages and stream recovery notices returning `ok`, `expired_cursor`, `history_gap`, or `unknown`. |
 | **Facts vs state** | `eventerFactSchema`, `eventerStateObservationSchema` | Separates incoming facts (`kind: 'fact'`, `occurred_at` nullable with `timing_honesty`) from state observations (`kind: 'state'`, `topic`, `fresh_until`, `freshness`, nullable `state`). |
 | **Listeners, conditions & lifetimes** | `eventerListenerSchema`, `eventerConditionSchema`, `eventerLifetimeSchema` | Seven condition types (`next_occurrence`, `current_state`, `all_of`, `any_of`, `date_time`, `missing_expected_event`, `count`), four lifetimes (`once`, `once_with_deadline`, `until_date`, `until_cancelled`), separate `caller.verification` (`proven` vs `declared`, with `wake_me` and `resolve_wait` requiring `proven`), `status_reason`, action `message`, and nullable `card_binding`. |
 | **Evaluation history** | `eventerHistoryEntrySchema` | One record per logical event, with all listener outcomes, including zero matches and partial multi-condition progress (`satisfied_parts`, `pending_parts`). |
@@ -43,12 +43,11 @@ When Jira denies project access or Tin Star evicts a Jira issue, Eventer replace
 ## Catching up after a disconnect
 
 1. **Initial load**: A reader fetches one `EventerSnapshot` (`eventerSnapshotSchema`), records `snapshot_watermark.cursor` (and `snapshot_watermark.sequence`), and renders the current state, listeners, cards, targets, deliveries, and bounded `recent_history`.
-2. On reconnect, resume after the last processed cursor. Apply a delta only when `previous_cursor` matches that cursor. Advance to the delta’s `cursor` after applying its changes (`replay_side_effects: false`).
-3. Replay history without triggering deliveries. Handle each response by status.
-   - For `status: 'ok'`, apply `entries` in sequence order and save the last applied entry’s cursor. An empty page leaves the cursor unchanged. While `has_more` is true, request the next page using `next_cursor`.
-   - For `status: 'history_gap'`, display the response’s `gap` and fetch a fresh snapshot when `rebuild_required` is true. See [monitor gap reporting](eventer-monitor.md#feed-health-reconnect--bounded-memory).
-   - `status: 'expired_cursor'`: The cursor precedes `retention.oldest_cursor`. Discard incremental resume, show the retention boundary notice, and fetch a fresh `EventerSnapshot` from the server.
-   - `status: 'unknown'`: Surface an explicit stale/offline banner with the last reliable server timestamp until a healthy response arrives.
+2. Open the stream after that watermark. On reconnect use the last applied cursor for both `after` and `Last-Event-ID`. Apply each delta only when its `previous_cursor` matches, then advance to its `cursor`. On a mismatch, reopen the stream from the last good cursor. Reading changes never dispatches actions (`replay_side_effects: false`).
+3. Handle stream resume notices. For `history_gap`, [show the gap](eventer-monitor.md#feed-health-reconnect--bounded-memory) and rebuild if `rebuild_required` is true. For `expired_cursor`, show the retention notice and rebuild. For `unknown`, show the stale state and last reliable time while fetching a new snapshot.
+4. On rebuild, merge the snapshot’s recent rows with the bounded log. Refresh deliveries, listeners, cards, targets and source health from the snapshot and reopen the stream at its watermark.
+
+The history endpoint pages through event rows only. Its `next_cursor` is for reading more history. Advancing the stream to that cursor would skip changes between rows, including delivery results for earlier events.
 
 ## Replay fixture scenarios
 

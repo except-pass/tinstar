@@ -14,7 +14,6 @@ import { EventerMonitor } from '../EventerMonitor'
 import { EventerFeedController, parseSseBuffer, useEventerFeed } from '../client'
 import {
   applyDelta,
-  applyHistoryResume,
   applySnapshot,
   createInitialMonitorState,
   type EventerMonitorState,
@@ -119,7 +118,6 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     vi.mocked(apiFetch)
       .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
       .mockResolvedValueOnce(sseResponse([]))
-      .mockResolvedValueOnce(jsonResponse(bundle.resume_examples[0]))
       .mockResolvedValueOnce(sseResponse([]))
     const feed = new EventerFeedController()
     feed.start()
@@ -127,14 +125,16 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     expect(feed.getState().status).toBe('offline')
     expect(apiFetch).toHaveBeenCalledTimes(2)
     await vi.advanceTimersByTimeAsync(4000)
-    expect(apiFetch).toHaveBeenCalledTimes(4)
+    expect(apiFetch).toHaveBeenCalledTimes(3)
     feed.stop()
     await vi.advanceTimersByTimeAsync(30000)
-    expect(apiFetch).toHaveBeenCalledTimes(4)
+    expect(apiFetch).toHaveBeenCalledTimes(3)
   })
 
-  it('keeps reading deltas on the same stream after a complete resume', async () => {
-    const delta = { ...bundle.deltas[0]!, previous_cursor: 'ev:seq:7', sequence: 8, cursor: 'ev:seq:8', changes: [] }
+  it('applies the full delta even when a resume frame includes its event row', async () => {
+    const delta = { ...bundle.deltas[0]!, changes: [...bundle.deltas[0]!.changes, {
+      kind: 'card_removed', card_id: bundle.snapshot.cards[0]!.card_id,
+    }] }
     vi.mocked(apiFetch)
       .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
       .mockResolvedValueOnce(sseResponse([
@@ -144,7 +144,8 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     const feed = new EventerFeedController()
     feed.start()
     await flushMicrotasks()
-    expect(feed.getState().cursor).toBe('ev:seq:8')
+    expect(feed.getState().cursor).toBe('ev:seq:7')
+    expect(feed.getState().cards).toHaveLength(bundle.snapshot.cards.length - 1)
     expect(apiFetch).toHaveBeenCalledTimes(2)
     feed.stop()
   })
@@ -343,7 +344,7 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     }
   })
 
-  it('catches up via history on delta cursor mismatch, rebuilds on expired_cursor, and recovers from stale 45s timeout', async () => {
+  it('retries the stream on delta cursor mismatch, rebuilds on expired_cursor, and recovers from stale 45s timeout', async () => {
     const outOfOrderDelta: EventerDelta = {
       ...bundle.deltas[0]!,
       previous_cursor: 'ev:seq:999',
@@ -352,21 +353,16 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     }
     vi.mocked(apiFetch)
       .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
-      // Stream 1 delivers an out-of-order delta -> triggers history catch-up
       .mockResolvedValueOnce(sseResponse([`event: delta\ndata: ${JSON.stringify(outOfOrderDelta)}\n\n`]))
-      // History catch-up returns expired_cursor -> triggers fresh snapshot rebuild
-      .mockResolvedValueOnce(jsonResponse(bundle.resume_examples[2]))
-      // Fresh snapshot rebuild
+      .mockResolvedValueOnce(sseResponse([`event: resume\ndata: ${JSON.stringify(bundle.resume_examples[2])}\n\n`]))
       .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
-      // Stream 2 opens and goes silent -> triggers 45s stale timeout
       .mockResolvedValueOnce(sseResponse([], true))
-      // Catch-up after stale -> returns ok resume example (ev:seq:7)
-      .mockResolvedValueOnce(jsonResponse(bundle.resume_examples[0]))
-      // Stream 3 stays open with comment heartbeat
-      .mockResolvedValueOnce(sseResponse([': keepalive\n\n'], true))
+      .mockResolvedValueOnce(sseResponse([`event: delta\ndata: ${JSON.stringify(bundle.deltas[0])}\n\n`], true))
 
     render(<EventerMonitor />)
-    await flushMicrotasks(12)
+    await flushMicrotasks()
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(vi.mocked(apiFetch).mock.calls[2]![0]).toBe(vi.mocked(apiFetch).mock.calls[1]![0])
 
     // Expired cursor retention notice was applied and fresh snapshot rebuilt
     expect(screen.getByText('6 events · 2 unmatched')).toBeInTheDocument()
@@ -393,17 +389,11 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     }
   })
 
-  it('preserves user scroll position when scrolling away and jumps to latest on click', async () => {
-    let pushDelta!: (d: string) => void
-    const encoder = new TextEncoder()
-    const stream = new ReadableStream<Uint8Array>({
-      start(ctrl) {
-        pushDelta = text => ctrl.enqueue(encoder.encode(text))
-      },
-    })
+  it('holds the scroll position through reconnect and jumps to latest on click', async () => {
     vi.mocked(apiFetch)
       .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
-      .mockResolvedValueOnce(new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
+      .mockResolvedValueOnce(sseResponse([]))
+      .mockResolvedValueOnce(sseResponse([`event: delta\ndata: ${JSON.stringify(bundle.deltas[0])}\n\n`], true))
 
     const mounted = render(<EventerMonitor />)
     await flushMicrotasks()
@@ -422,8 +412,7 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     fireEvent.scroll(liveLog)
     expect(screen.getByRole('button', { name: /Jump to latest/i })).toBeInTheDocument()
 
-    pushDelta(`event: delta\ndata: ${JSON.stringify(bundle.deltas[0])}\n\n`)
-    await flushMicrotasks()
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
 
     // Scroll position held at 120 while new entry counter updated
     expect(currentTop).toBe(120)
@@ -1262,19 +1251,17 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     expect(detail).toHaveTextContent(longCardTitle)
   })
 
-  it.each(['delta', 'history'] as const)('keeps healthy and quiet sources green after the first %s update', update => {
+  it('keeps healthy and quiet sources green after the first delta', () => {
     const sources = bundle.snapshot.coverage.sources.slice(0, 2).map((source, index) => ({
       ...source, health: index ? 'unknown' as const : 'ok' as const, last_success_at: null, journal_accounting: null,
     }))
     const snapshot = { ...bundle.snapshot, coverage: { ...bundle.snapshot.coverage, status: 'unknown' as const, sources } }
     const initial = applySnapshot(createInitialMonitorState(), snapshot, Date.now()).state
-    const { state } = update === 'delta'
-      ? applyDelta(initial, bundle.deltas[0], Date.now())
-      : applyHistoryResume(initial, bundle.resume_examples[0], Date.now())
+    const { state } = applyDelta(initial, bundle.deltas[0], Date.now())
     expect(state.sequence).toBe(7)
     const { container, rerender } = render(<MonitorFromState state={initial} />)
     expect(screen.getByText('Live')).toHaveClass('is-live')
-    rerender(<MonitorFromState key={update} state={state} />)
+    rerender(<MonitorFromState key="updated" state={state} />)
     expect(screen.getByText('Live')).toHaveClass('is-live')
     expect(screen.getByText('1 source does not report health')).toBeInTheDocument()
     expect(container.querySelector('.ev-banner')).toBeNull()
