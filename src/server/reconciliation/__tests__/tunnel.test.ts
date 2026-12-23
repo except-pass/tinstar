@@ -155,9 +155,9 @@ it.each(['2026-07-28', '2025-11-25', '2025-06-18'])('publishes self-contained dr
   expect(tools).toHaveLength(33)
   const approvedTools = JSON.parse(await readFile(new URL('../../../../scripts/deploy/approved-tools.json', import.meta.url), 'utf8'))
   expect(tools.map(tool => tool.name).sort()).toEqual(approvedTools)
-  // About 65 KiB with structured waits and exact replacement inputs.
+  // About 73 KiB with the inline submit_handoff design context and amendment.
   // Catch accidental catalog expansion without an exact byte snapshot.
-  expect(Buffer.byteLength(text)).toBeLessThan(72 * 1024)
+  expect(Buffer.byteLength(text)).toBeLessThan(76 * 1024)
   const ajv = new Ajv2020({ strict: false })
   addFormats(ajv)
   const assertNoRefs = (value: unknown): void => {
