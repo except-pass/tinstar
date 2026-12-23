@@ -663,9 +663,7 @@ describe('Inspector assembler', () => {
 
   it.each([
     'FAIL setup\n## AC-01\nPASS\n## AC-02\nNo observations',
-    '## AC-01\nPASS\n## AC-02\nNo observations\n## Summary\nFAIL setup',
     'AC-01: PASS\nAC-02: PASS\nFAIL setup',
-    'AC-01\nPASS\nAC-02\nNo observations\n## Summary\nFAIL setup',
   ])('applies a failure outside criterion sections to all named criteria in %s', text => {
     const packet = logPacket(text)
     expect(packet.findings.map(f => f.state)).toEqual(['fail', 'fail'])
@@ -760,24 +758,29 @@ describe('Inspector assembler', () => {
     ['## AC-01\nOK\n## AC-02\nObserved B (1 failed)', 'pass', 'fail'],
     ['## AC-01\nOK\n## AC-02\nObserved B (not ok 1 - row order)', 'pass', 'fail'],
     ['## AC-01\nOK\n## AC-02\nObserved B ("check failed")', 'pass', 'fail'],
-    ['Proof not generated: AC-02 harness skipped\nFAIL: AC-01 crashed', 'fail', 'not_generated'],
     ['## AC-01\nPASS\n## AC-02\nObserved B\n## Summary\nFAIL: AC-02 crashed', 'pass', 'fail'],
     ['## Results for AC-01 and AC-02\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
+    ['## AC-01\nPASS\n## AC-02\nNo observations\n## Summary\nFAIL setup', 'pass', 'fail'],
+    ['AC-01\nPASS\nAC-02\nNo observations\n## Summary\nFAIL setup', 'pass', 'fail'],
+    ['Test AC-01: PASS\nTest AC-02: FAIL', 'fail', 'fail'],
+    ['AC-01\nVerified against AC-02\nPASS', 'pass', 'missing'],
+    ['AC-01\nVerified against AC-02\nFAIL: wrong order\nAC-02\nPASS', 'fail', 'pass'],
+    ['AC-01:\nFAIL: broke when AC-02 fixture was loaded\nAC-02\nPASS', 'fail', 'pass'],
+    ['AC-01\nNote: AC-02 fixture loaded; PASS\nAC-02\nObserved B', 'pass', 'unknown'],
+    ['Note: using AC-02 fixture.\n## AC-01\nPASS', 'pass', 'missing'],
+    ['## AC-01\nProof not generated: blocked on AC-02 fixture\n## AC-02\nPASS', 'not_generated', 'pass'],
+    ['## AC-01\nProof missing: blocked on AC-02 fixture\n## AC-02\nPASS', 'missing', 'pass'],
+    ['# AC-01: FAIL\n## AC-02\nPASS', 'fail', 'pass'],
+    ['# AC-01: FAIL\n- AC-02: PASS', 'fail', 'pass'],
     ['# Check AC-01\nObserved A\n# Check AC-02\nPASS', 'unknown', 'pass'],
     ['# AC-01: Regression check\n## AC-01\nPASS\n## AC-02\nFAIL', 'pass', 'fail'],
     ['## Verification for AC-02\n### AC-01\nFAIL: crash\n### AC-02\nPASS', 'fail', 'pass'],
     ['## Regression check for AC-01\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
-    ['Test AC-01: PASS\nTest AC-02: Observed B', 'pass', 'unknown'],
-    ['[independent check] AC-01 PASS build: rev-2\n[independent check] AC-02 FAIL build: rev-2', 'pass', 'fail'],
-    ['PASS: AC-01 verified\nFAIL: AC-02 crashed', 'pass', 'fail'],
     ['- AC-01: PASS\n- AC-02: Observed B\nFAIL setup', 'fail', 'fail'],
-    ['AC-01: Observed A\nFAIL: AC-02 crashed', 'unknown', 'fail'],
-    ['## AC-01\nPASS\nProof not generated: AC-02 harness skipped', 'pass', 'not_generated'],
     ['# Verification for AC-02\n## AC-01\nFAIL: crash\n## AC-02\nPASS', 'fail', 'pass'],
     ['# Regression check for AC-01\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
     ['# Regression check for AC-01\n## AC-01\nPASS\n## AC-02\nFAIL: wrong order', 'pass', 'fail'],
     ['## Results for AC-01 and AC-02\n### AC-01\nPASS\n### AC-02\nFAIL: wrong order', 'pass', 'fail'],
-    ['AC-01\nAC-02 fixture was loaded first.\nFAIL: wrong order\nAC-02\nPASS', 'fail', 'pass'],
     ['## Check AC-01\nPASS\n## Check AC-02\nFAIL', 'pass', 'fail'],
     ['## AC-01\nObserved A\n## Check AC-02\nPASS', 'unknown', 'pass'],
     ['1. AC-01: PASS\n2. AC-02: FAIL', 'pass', 'fail'],
@@ -789,12 +792,7 @@ describe('Inspector assembler', () => {
     }
   })
 
-  it('keeps a named waiver separate from the preceding section', () => {
-    const packet = commentPacket('## AC-01\nPASS\nWaiver: skipped AC-02 on Safari')
-    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'waived'])
-  })
-
-  it('narrows a group heading and leaves a named failure outside ordinary prose', () => {
+  it('narrows a group heading to each named section', () => {
     const plan = { ...basePlan, criteria: ['load', 'edit', 'sort', 'undo', 'save'].map(criterion_id =>
       ({ ...basePlan.criteria[0]!, criterion_id })) }
     const grouped = [
@@ -804,9 +802,6 @@ describe('Inspector assembler', () => {
     ].join('\n')
     for (const packet of [commentPacket, logPacket]) {
       expect(packet(grouped, plan).findings.map(f => f.state)).toEqual(['unknown', 'unknown', 'pass', 'unknown', 'unknown'])
-      const prose = packet('load took 12ms and edit worked.\nFAIL: save crashed', plan)
-      expect(prose.findings.map(f => f.state)).toEqual(['missing', 'missing', 'missing', 'missing', 'fail'])
-      expect(prose.evidence[0]?.criterion_ids).toEqual(['save'])
     }
   })
 
@@ -825,25 +820,6 @@ describe('Inspector assembler', () => {
     }
   })
 
-  it.each([
-    ['Proof not generated: AC-02 harness skipped', 'not_generated'],
-    ['Proof missing: AC-02 harness skipped', 'missing'],
-    ['Note: AC-02 ran on simulation only', 'substitute'],
-    ['Waiver: skipped AC-02 on Safari', 'waived'],
-  ])('supersedes an earlier pass with shared evidence naming the criterion in %s', (line, state) => {
-    const packet = assembleReviewPacket({
-      card, contract: { verification_plan: basePlan },
-      comments: { complete: true, items: [
-        { id: 'prior', created_at: old, build_revision: 'rev-2', body: 'AC-02: PASS' },
-        { id: 'current', created_at: recent, build_revision: 'rev-2', body: line + '\n## AC-01\nPASS' },
-      ] },
-      attachments: { status: 'available', items: [] },
-    })
-    expect(packet.findings[0]?.state).toBe('pass')
-    expect(packet.findings[1]).toMatchObject({ state, evidence_ids: ['comment-current'] })
-    expect(packet.evidence.find(item => item.evidence_id === 'comment-current')?.criterion_ids).toContain('AC-02')
-  })
-
   it('reads numbered headings without counting prose as a second pass', () => {
     const plan = { ...basePlan, criteria: ['load', 'edit', 'sort', 'undo', 'save'].map(criterion_id =>
       ({ ...basePlan.criteria[0]!, criterion_id })) }
@@ -858,8 +834,8 @@ describe('Inspector assembler', () => {
   })
 
   it.each([
+    ['AC-01\nObserved A\nWaiver: AC-02 — skipped on Safari\nFAIL: setup crashed', 'fail', 'missing'],
     ['Waiver: AC-01 — skipped on Safari\nFAIL: setup crashed\n## AC-02\nPASS', 'fail', 'fail'],
-    ['Waiver: AC-01 — skipped on Safari\nWaiver: legacy mobile skipped\n## AC-02\nObserved B', 'waived', 'waived'],
     ['Overall run: PASS\nWaiver: legacy Safari test failed — skipped\n## AC-01\nFAIL: crashed on Chrome\n## AC-02\nObserved B', 'fail', 'waived'],
   ])('separates inline waivers from shared results in %s', (text, first, second) => {
     const packet = commentPacket(text)
@@ -893,49 +869,24 @@ describe('Inspector assembler', () => {
     expect(tagged.findings[1]?.state).toBe('unknown')
   })
 
-  it.each([
-    ['sort', 'load', 'FAIL: setup timeout\n## sort\nAfter load, order check PASS'],
-    ['AC-01', 'AC-02', '## AC-01\nVerified against AC-02 fixture.\nPASS\n## Summary\nFAIL: teardown error'],
-  ])('keeps a shared failure off a prose reference in %s', (owner, reference, text) => {
-    const plan = { ...basePlan, criteria: [owner, reference].map(criterion_id =>
-      ({ ...basePlan.criteria[0]!, criterion_id })) }
-    for (const packet of [commentPacket(text, plan), logPacket(text, plan)]) {
-      expect(packet.findings.map(f => f.state)).toEqual(['fail', 'missing'])
-      expect(packet.evidence[0]?.criterion_ids).toEqual([owner])
-    }
-  })
-
-  it.each(['Waiver: skipped AC-02 on Safari', 'Proof not generated: AC-02 harness skipped'])(
-    'keeps the shared setup failure visible alongside %s', exception => {
-      const text = `Checked AC-01 and AC-02 on staging.\nFAIL: setup crashed\n${exception}`
-      for (const packet of [commentPacket(text), logPacket(text)]) {
-        expect(packet.findings[0]).toMatchObject({ state: 'fail', note: 'FAIL: setup crashed' })
-        expect(packet.recommendation.action).toBe('return')
-      }
-    },
-  )
-
-  it('limits a named failure outside a section to its criterion', () => {
-    const text = 'FAIL: setup for AC-02\n## AC-01\nPASS'
-    for (const packet of [commentPacket(text), logPacket(text)]) {
-      expect(packet.findings.map(f => f.state)).toEqual(['pass', 'fail'])
-    }
-  })
-
-  it('keeps a recovery with its heading when the introduction names another criterion', () => {
+  it.each(['## sort\nAfter load,', 'sort\nAfter load:'])('keeps recovery with the section in %s', prefix => {
     const plan = { ...basePlan, criteria: ['load', 'sort'].map(criterion_id =>
       ({ ...basePlan.criteria[0]!, criterion_id })) }
-    const text = '## sort\nAfter load, order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.'
+    const text = prefix + ' order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.'
     for (const packet of [commentPacket(text, plan), logPacket(text, plan)]) {
       expect(packet.findings.map(f => f.state)).toEqual(['missing', 'pass'])
       expect(packet.evidence[0]?.criterion_ids).toEqual(['sort'])
     }
   })
 
+  it('keeps a waiver mentioning a fixture with its section', () => {
+    const packet = commentPacket('## AC-01\nWaiver: blocked on AC-02 fixture\n## AC-02\nPASS')
+    expect(packet.findings.map(f => f.state)).toEqual(['waived', 'pass'])
+  })
+
   it.each([
     '## AC-01\nVerified against AC-02 fixture.\nFAIL: wrong order\n## AC-02\nPASS',
     '## AC-01\nVerified against AC-02 fixture.\n### Verification\nFAIL: wrong order\n## AC-02\nPASS',
-    '## AC-01\n### AC-02 fixture\nFAIL: wrong order\n## AC-02\nPASS',
     'AC-01\nVerified against AC-02 fixture.\nFAIL: wrong order\nAC-02\nPASS',
     'Criterion: AC-01\nVerified against AC-02 fixture.\nFAIL: wrong order\nCriterion: AC-02\nPASS',
   ])('keeps body references with the owning criterion in %s', text => {

@@ -228,67 +228,40 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   const sections = new Map(criterionIds.map(id => [id, [] as string[]]))
   const outside: string[] = []
   let active: string[] = []
-  let depth = 0
-  const lines = text.split(/\r?\n/).filter(line => line.trim())
-  for (const [index, line] of lines.entries()) {
-    const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
-    const named = matchIds(line)
-    if (heading && !index && named.length && line.replace(/^\s*#+\s+/, '').trim() !== named[0]) {
-      const next = lines[1] ?? ''
-      const nextDepth = /^\s*(#+)\s/.exec(next)?.[1]?.length ?? 0
-      const nextIds = matchIds(next)
-      if ((nextDepth > heading && nextIds.some(id => next.trimEnd().endsWith(id)))
-        || (nextIds.length && /^\s*(?:[-*+]|\d+[.)])\s+/.test(next))) {
-        outside.push(line)
-        continue
+  const lines = text.split(/\r?\n/)
+  for (const line of lines) {
+    const heading = /^\s*#+\s/.test(line)
+    let inline = false
+    if (heading) {
+      const ids = matchIds(line)
+      if (ids.length) active = ids
+    } else {
+      let rest = line.replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?/i, '')
+      const ids: string[] = []
+      for (const id of matchIds(rest)) {
+        if (!rest.startsWith(id) || /[\w-]/.test(rest.charAt(id.length))) break
+        ids.push(id)
+        rest = rest.slice(id.length)
+        const separator = /^\s*(?:,|&|and\b)\s*/i.exec(rest)
+        if (!separator) break
+        rest = rest.slice(separator[0].length)
+      }
+      if (ids.length) {
+        active = ids
+        inline = !/^\s*:?\s*$/.test(rest)
       }
     }
-    if (heading && (!depth || heading <= depth || (named.length && active.length > 1 && named.every(id => active.includes(id))))) {
-      active = named
-      depth = active.length ? heading : 0
-    }
-
-    let targets = active
-    if (!heading && named.length) {
-      const verdict = textVerdict(line)
-      if (grantedWaiver(line) || verdict === 'missing' || verdict === 'not_generated') {
-        targets = named
-      } else if (!depth || active.length > 1) {
-        const label = line.replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?[`*\[]*/i, '')
-        const first = named[0]!
-        const prefix = label.slice(0, label.indexOf(first))
-        let rest = label.slice(prefix.length)
-        const ids: string[] = []
-        for (const id of named) {
-          if (!rest.startsWith(id)) break
-          ids.push(id)
-          rest = rest.slice(id.length)
-          const separator = /^[`*\]]*\s*(?:,|&|and\b)\s*[`*\[]*/i.exec(rest)
-          if (!separator) break
-          rest = rest.slice(separator[0].length)
-        }
-        const boundary = /^[`*\]]*(?:\s*$|\s*[:(–—-]|\s+(?:PASS(?:ED)?|FAIL(?:ED)?|OK|not ok|simulation only|substitute evidence)\b)/i.test(rest)
-        if (ids.length && boundary) {
-          targets = ids
-          active = !prefix && /^[`*\]]*\s*:?\s*$/.test(rest) ? ids : []
-          depth = 0
-        } else if (verdict === 'fail' || verdict === 'substitute' || (verdict === 'pass' && prefix.trimEnd().endsWith(':'))
-          || (verdict === 'info' && !active.length && named.length === 1)) {
-          targets = named
-        }
-      }
-    }
-    if (!targets.length) outside.push(line)
-    for (const id of targets) sections.get(id)?.push(line)
+    if (!active.length) outside.push(line)
+    for (const id of active) sections.get(id)?.push(line)
+    if (inline) active = []
   }
 
   if (outside.length === lines.length) return [{ criterionIds, text }]
   const shared = outside.filter(line => !grantedWaiver(line)).join('\n')
-  const verdict = textVerdict(shared)
-  const common = verdict === 'pass' ? outside.filter(grantedWaiver) : outside
-  const sharedIds = verdict === 'fail' ? matchIds(shared) : []
+  const common = outside.filter(line => grantedWaiver(line) || textVerdict(line) !== 'pass')
+  const sharedFailure = textVerdict(shared) === 'fail'
   return [...sections]
-    .filter(([id, lines]) => explicit || lines.length || sharedIds.includes(id))
+    .filter(([, lines]) => explicit || lines.length || sharedFailure)
     .map(([id, lines]) => ({ criterionIds: [id], text: [...common, ...lines].join('\n') }))
 }
 
