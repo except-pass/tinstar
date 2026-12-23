@@ -229,45 +229,57 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   const outside: string[] = []
   let active: string[] = []
   let depth = 0
-  const lines = text.split(/\r?\n/)
-  for (const line of lines) {
+  const lines = text.split(/\r?\n/).filter(line => line.trim())
+  for (const [index, line] of lines.entries()) {
     const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
-    const ids = heading > 1 ? matchIds(line) : []
-    if (depth && heading > depth) {
-      const subset = ids.length < active.length && ids.every(id => active.includes(id))
-      if (!subset) ids.length = 0
-    }
-    if (heading === 1 || (!heading && (!depth || active.length > 1))) {
-      const label = (WAIVER_PATTERN.exec(line)?.[1] ?? line.replace(/^\s*#\s+/, ''))
-        .replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?[`*\[]*/i, '')
-      let rest = label
-      for (const id of matchIds(label)) {
-        if (!rest.startsWith(id)) break
-        ids.push(id)
-        rest = rest.slice(id.length)
-        const separator = /^[`*\]]*\s*(?:,|&|and\b)\s*[`*\[]*/i.exec(rest)
-        if (!separator) break
-        rest = rest.slice(separator[0].length)
+    const named = matchIds(line)
+    if (heading && !index && named.length && line.replace(/^\s*#+\s+/, '').trim() !== named[0]) {
+      const next = lines[1] ?? ''
+      const nextDepth = /^\s*(#+)\s/.exec(next)?.[1]?.length ?? 0
+      const nextIds = matchIds(next)
+      if ((nextDepth > heading && nextIds.some(id => next.trimEnd().endsWith(id)))
+        || (nextIds.length && /^\s*(?:[-*+]|\d+[.)])\s+/.test(next))) {
+        outside.push(line)
+        continue
       }
-      const boundary = /^[`*\]]*(?:\s*$|\s*[:(–—-]|\s+(?:PASS(?:ED)?|FAIL(?:ED)?|OK|not ok|simulation only|substitute evidence)\b)/i.test(rest)
-      if (!boundary && !WAIVER_PATTERN.test(line)) ids.length = 0
     }
-    if (ids.length) {
-      active = ids
-      depth = heading
-    } else if (heading && (!depth || heading <= depth)) {
-      active = []
-      depth = 0
+    if (heading && (!depth || heading <= depth || (named.length && active.length > 1 && named.every(id => active.includes(id))))) {
+      active = named
+      depth = active.length ? heading : 0
     }
+
     let targets = active
-    if (!targets.length) {
+    if (!heading && named.length) {
       const verdict = textVerdict(line)
-      if (grantedWaiver(line) || (verdict !== 'info' && verdict !== 'pass')) targets = matchIds(line)
-      if (!targets.length) outside.push(line)
+      if (grantedWaiver(line) || verdict === 'missing' || verdict === 'not_generated') {
+        targets = named
+      } else if (!depth || active.length > 1) {
+        const label = line.replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?[`*\[]*/i, '')
+        const first = named[0]!
+        const prefix = label.slice(0, label.indexOf(first))
+        let rest = label.slice(prefix.length)
+        const ids: string[] = []
+        for (const id of named) {
+          if (!rest.startsWith(id)) break
+          ids.push(id)
+          rest = rest.slice(id.length)
+          const separator = /^[`*\]]*\s*(?:,|&|and\b)\s*[`*\[]*/i.exec(rest)
+          if (!separator) break
+          rest = rest.slice(separator[0].length)
+        }
+        const boundary = /^[`*\]]*(?:\s*$|\s*[:(–—-]|\s+(?:PASS(?:ED)?|FAIL(?:ED)?|OK|not ok|simulation only|substitute evidence)\b)/i.test(rest)
+        if (ids.length && boundary) {
+          targets = ids
+          active = !prefix && /^[`*\]]*\s*:?\s*$/.test(rest) ? ids : []
+          depth = 0
+        } else if (verdict === 'fail' || verdict === 'substitute' || (verdict === 'pass' && prefix.trimEnd().endsWith(':'))
+          || (verdict === 'info' && !active.length && named.length === 1)) {
+          targets = named
+        }
+      }
     }
+    if (!targets.length) outside.push(line)
     for (const id of targets) sections.get(id)?.push(line)
-    // An inline result applies to its own line. A heading owns its following lines.
-    if (ids.length && !heading && (WAIVER_PATTERN.test(line) || textVerdict(line) !== 'info')) active = []
   }
 
   if (outside.length === lines.length) return [{ criterionIds, text }]

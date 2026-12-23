@@ -763,6 +763,16 @@ describe('Inspector assembler', () => {
     ['Proof not generated: AC-02 harness skipped\nFAIL: AC-01 crashed', 'fail', 'not_generated'],
     ['## AC-01\nPASS\n## AC-02\nObserved B\n## Summary\nFAIL: AC-02 crashed', 'pass', 'fail'],
     ['## Results for AC-01 and AC-02\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
+    ['# Check AC-01\nObserved A\n# Check AC-02\nPASS', 'unknown', 'pass'],
+    ['# AC-01: Regression check\n## AC-01\nPASS\n## AC-02\nFAIL', 'pass', 'fail'],
+    ['## Verification for AC-02\n### AC-01\nFAIL: crash\n### AC-02\nPASS', 'fail', 'pass'],
+    ['## Regression check for AC-01\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
+    ['Test AC-01: PASS\nTest AC-02: Observed B', 'pass', 'unknown'],
+    ['[independent check] AC-01 PASS build: rev-2\n[independent check] AC-02 FAIL build: rev-2', 'pass', 'fail'],
+    ['PASS: AC-01 verified\nFAIL: AC-02 crashed', 'pass', 'fail'],
+    ['- AC-01: PASS\n- AC-02: Observed B\nFAIL setup', 'fail', 'fail'],
+    ['AC-01: Observed A\nFAIL: AC-02 crashed', 'unknown', 'fail'],
+    ['## AC-01\nPASS\nProof not generated: AC-02 harness skipped', 'pass', 'not_generated'],
     ['# Verification for AC-02\n## AC-01\nFAIL: crash\n## AC-02\nPASS', 'fail', 'pass'],
     ['# Regression check for AC-01\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
     ['# Regression check for AC-01\n## AC-01\nPASS\n## AC-02\nFAIL: wrong order', 'pass', 'fail'],
@@ -777,6 +787,11 @@ describe('Inspector assembler', () => {
     for (const packet of [logPacket(text), commentPacket(text)]) {
       expect(packet.findings.map(f => f.state)).toEqual([first, second])
     }
+  })
+
+  it('keeps a named waiver separate from the preceding section', () => {
+    const packet = commentPacket('## AC-01\nPASS\nWaiver: skipped AC-02 on Safari')
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'waived'])
   })
 
   it('narrows a group heading and leaves a named failure outside ordinary prose', () => {
