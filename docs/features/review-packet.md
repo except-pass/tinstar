@@ -9,8 +9,8 @@ review, or acts on Jira. The schemas preserve unknown fields so older readers ca
 parse records with extra fields.
 
 The `build` identifies any deliverable. Its `kind` says what it is, for example a document.
-Build, evidence, clip and poster URLs allow up to 2,048 characters and must be
-credential-free HTTP(S) URLs or same-origin relative paths.
+Build, evidence, clip, poster, hierarchy and design reference URLs must be
+credential-free HTTP(S) URLs or same-origin relative paths of at most 2,048 characters.
 
 ## Design history
 
@@ -28,14 +28,19 @@ the earliest readable revision as such because an earlier link is unavailable.
 For reconstructed history,
 `inferred` and `source` identify the source card or contract. Unknown prose
 is null. Parents have distinct assigned, unassigned, unknown and inferred
-states. Related links alone never establish parentage.
+states. A missing parent is `unassigned`. When reconstructing context from a
+card, Inspector marks both relationships `unknown` if it cannot read the Jira
+parent type. A handoff classification alone is `inferred`.
+Related links alone never establish parentage.
 
 Match `plan[].criterion_id` to `findings[].criterion_id`, then follow
 `evidence_ids` to the original `evidence[].source`. Use `criterion_ids` on the
 evidence to find earlier observations and corrections. A comment line beginning
 with `Proof not generated:` records a capture failure. Include its criterion ID,
-build and reason. Use `Proof missing:` for absent proof. Both leave the check
-open, as do failed, inaccessible, stale and waived findings.
+build and reason. Use `Proof missing:` for absent proof. Inspector recognizes
+both prefixes after a single Markdown quote marker (`>`), even if the explanation
+mentions a passing result. Both leave the check open, as do failed,
+inaccessible, stale and waived findings.
 
 ## Inspect the Jira review queue
 
@@ -82,8 +87,11 @@ precedence over structured waiver, blocker or substitute details, which in
 turn take precedence over wording in the comment. An explicit pass still
 requires access to the attachment in a Tin Star upload comment.
 
-Packets without a handoff plan are marked `inferred`. Cards sharing a GitHub
-pull request link to one another and retain separate findings.
+Without a handoff plan, Inspector sets `import_kind` to `inferred` and uses
+the effective contract's acceptance criteria when available, falling back to
+the card description. Each design revision records its own `inferred` flag.
+Cards sharing a GitHub pull request link to one another and retain separate
+findings.
 
 ## Inspector reviewer CLI
 
