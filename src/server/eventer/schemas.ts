@@ -10,7 +10,7 @@ const identifier = z.string().trim().min(1).max(256)
 const bodyText = z.string().trim().min(1).max(4000)
 
 export const eventsToolSchema = z.object({
-  action: z.enum(['discover', 'sources', 'history', 'inspect']),
+  action: z.enum(['discover', 'sources', 'history', 'inspect', 'wait_report']),
   family: eventerFamilySchema.optional(),
   event_type: shortLabel.optional(),
   kind: z.enum(['fact', 'state', 'coverage_gap']).optional(),

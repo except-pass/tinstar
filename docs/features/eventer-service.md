@@ -81,8 +81,12 @@ Example configuration using invented stand-in targets:
 
 Both the MCP tools (`events`, `subscriptions`) and the CLI (`tinstar events ...`, `tinstar subscriptions ...`) share the same service layer:
 
-- `events`: `discover`, `sources`, `history`, `inspect`
+- `events`: `discover`, `sources`, `history`, `inspect`, `wait_report`
   - When `history` is called with filters (`family`, `event_type`, `kind`), a page can contain fewer entries than `limit`; `next_cursor` always advances past all scanned entries in the page.
+  - Run `tinstar events wait_report` or call the MCP tool `events` with `{"action":"wait_report"}` to compare every synced waiting card with its registrations and manual exceptions. The report reads one stored snapshot without fetching cards or changing state. Check `board_coverage` before treating the list as complete. The CLI opens the existing Eventer database read-only and reports an error if it is missing or needs migration.
+    - Each card appears once with its wait, type, condition, owner, and either proof of a single matching armed listener or a reason it needs a person. For a pending registration, repeat the original operation to finish or repair it. A paused registration is a separate state.
+    - `source` describes board freshness. `event_sources` shows observations by topic for state conditions and by family for event conditions. An unobserved topic is marked missing.
+    - A structured `tinstar-wait-v1` marker can yield a listener proposal for review. The report never arms it or guesses from free text. It omits proposals when a simple equality check cannot express the required workflow revision or release publication checks.
 - `subscriptions`: `create`, `list`, `inspect`, `pause`, `resume`, `cancel`, `redeliver`
 
 For `create`, supply `operation_id`, `label`, `condition`, `lifetime` and `watch_action`. The CLI accepts the same JSON object via `--input`. It runs locally as `cli` and checks ownership of the configuration directory and file on Unix. For CLI `wake_me`, configure a mate named `cli` or a fallback target with ID `target:cli`. The running backend handles ongoing evaluation and retries.
@@ -94,6 +98,7 @@ While the watch is retained, repeating the same `create` request returns the exi
 Authenticated via `Authorization: Bearer <mcp-token>` or an authorized owner session (`Tailscale-User-Login`):
 
 - `GET /api/reconciliation/eventer/snapshot`: returns `EventerSnapshot` in `{ ok: true, data }`.
+- `GET /api/reconciliation/eventer/wait-report`: returns `EventerWaitComparisonReport` in `{ ok: true, data }`.
 - `GET /api/reconciliation/eventer/stream?after=<cursor>`: SSE stream (`Last-Event-ID` wins over `after`) emitting `event: delta` (`EventerDelta`, `replay_side_effects: false`) or `event: resume` (`EventerHistoryResume`) before closing, plus `: keepalive` comments every 15 seconds.
 - `GET /api/reconciliation/eventer/history?after=<cursor>&limit=<1..500>`: returns `EventerHistoryResume` with entries oldest first. Omit `after` to start at the oldest retained entry.
 

@@ -350,7 +350,7 @@ export class ReconciliationMcp {
     const eventer = this.eventer
     if (!eventer) return
     catalog.registerTool('events', {
-      description: 'Read-only discovery and inspection for Tin Star Eventer: discover event families, fields, condition types, lifetimes, and approved targets; check source health and journal accounting (sources); page retained evaluation history (history); or inspect one event or state by ID (inspect). Reading never triggers deliveries.',
+      description: 'Read-only discovery and inspection for Tin Star Eventer: discover event families, fields, condition types, lifetimes, and approved targets; check source health and journal accounting (sources); page retained evaluation history (history); inspect one event or state by ID (inspect); or compare currently waiting board cards with registrations and manual exceptions without extra card reads or mutations (wait_report). Reading never triggers deliveries.',
       inputSchema: eventsToolSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async input => result(eventer.eventsTool(input)))

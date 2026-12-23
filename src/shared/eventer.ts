@@ -798,3 +798,162 @@ export function reconcileJournalAccounting(
     gaps,
   }
 }
+
+// --- Read-only waiting-card comparison report ---
+
+export const eventerWaitComparisonConditionSchema = z.object({
+  raw_text: bodyText,
+  target_id: shortLabel.nullable(),
+  typed: z.object({
+    topic: shortLabel,
+    field: shortLabel,
+    equals: scalarSchema,
+    reason: z.string().max(4000),
+  }).strict().nullable(),
+  parse_error: bodyText.nullable(),
+}).strict()
+export type EventerWaitComparisonCondition = z.infer<typeof eventerWaitComparisonConditionSchema>
+
+export const eventerWaitComparisonSourceSchema = z.object({
+  source_id: identifier,
+  provider: shortLabel,
+  health: eventerSourceHealthValueSchema,
+  freshness: eventerFreshnessSchema,
+  reason: bodyText.nullable(),
+  last_observed_at: isoDateTime.nullable(),
+  last_success_at: isoDateTime.nullable(),
+  fresh_until: isoDateTime.nullable(),
+}).strict()
+export type EventerWaitComparisonSource = z.infer<typeof eventerWaitComparisonSourceSchema>
+
+export const eventerWaitComparisonProposalSchema = z.object({
+  status: z.literal('proposal'),
+  basis: z.literal('deterministic_wait_marker'),
+  family: eventerFamilySchema,
+  label: shortLabel,
+  condition: eventerConditionSchema,
+  lifetime: eventerLifetimeSchema,
+  action: z.object({
+    kind: z.literal('wake_me'),
+  }).strict(),
+  note: bodyText,
+}).strict()
+export type EventerWaitComparisonProposal = z.infer<typeof eventerWaitComparisonProposalSchema>
+
+export const eventerWaitComparisonProofSchema = z.object({
+  listener_id: identifier,
+  revision: posInt,
+  operation_id: identifier,
+  status: z.literal('armed'),
+  armed_at: isoDateTime,
+  family: eventerFamilySchema,
+  label: shortLabel,
+  condition: eventerConditionSchema,
+  lifetime: eventerLifetimeSchema,
+  action: eventerListenerActionSchema,
+  target_id: identifier,
+  card_binding: z.object({
+    card_id: identifier,
+    card_key: shortLabel,
+    wait_generation: shortLabel,
+  }).strict(),
+}).strict()
+export type EventerWaitComparisonProof = z.infer<typeof eventerWaitComparisonProofSchema>
+
+export const eventerWaitComparisonExceptionSchema = z.object({
+  operation_id: identifier,
+  wait_generation: shortLabel,
+  condition: bodyText,
+  reason: bodyText,
+  owner: shortLabel,
+  next_check_in: z.union([z.string().date(), isoDateTime]),
+  recorded_by: shortLabel,
+  recorded_at: isoDateTime,
+}).strict()
+export type EventerWaitComparisonException = z.infer<typeof eventerWaitComparisonExceptionSchema>
+
+export const eventerWaitRegistrationStateValues = [
+  'registered',
+  'manual_exception',
+  'paused_registration',
+  'pending_registration',
+  'failed_registration',
+  'unregistered',
+] as const
+export const eventerWaitRegistrationStateSchema = z.enum(eventerWaitRegistrationStateValues)
+export type EventerWaitRegistrationState = z.infer<typeof eventerWaitRegistrationStateSchema>
+
+export const eventerWaitComparisonEntrySchema = z.object({
+  wait: z.object({
+    card_id: identifier,
+    card_key: shortLabel,
+    title: shortLabel,
+    url: credentialFreeUrl,
+    project: shortLabel,
+    status: shortLabel,
+    wait_generation: shortLabel.nullable(),
+    next_check_in: isoDateTime.nullable(),
+    waiting_on: eventerWaitingOnSchema,
+  }).strict(),
+  type: z.enum(waitingForTypes),
+  condition: eventerWaitComparisonConditionSchema,
+  source: eventerWaitComparisonSourceSchema,
+  event_sources: z.array(eventerWaitComparisonSourceSchema),
+  owner: shortLabel.nullable(),
+  proposed_listener: eventerWaitComparisonProposalSchema.nullable(),
+  registration_state: eventerWaitRegistrationStateSchema,
+  proof_of_registration: eventerWaitComparisonProofSchema.nullable(),
+  manual_exception: eventerWaitComparisonExceptionSchema.nullable(),
+  needs_person_reason: bodyText.nullable(),
+}).strict().superRefine((entry, ctx) => {
+  if (entry.proof_of_registration && entry.needs_person_reason !== null) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['needs_person_reason'],
+      message: 'Verified registrations must not also require a person',
+    })
+  }
+  if (!entry.proof_of_registration && !entry.needs_person_reason) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['needs_person_reason'],
+      message: 'Waiting cards without active proof of registration must explain why a person is needed',
+    })
+  }
+})
+export type EventerWaitComparisonEntry = z.infer<typeof eventerWaitComparisonEntrySchema>
+
+export const eventerWaitComparisonReportSchema = z.object({
+  schema: z.literal(EVENTER_CONTRACT_SCHEMA),
+  read_only: z.literal(true),
+  generated_at: isoDateTime,
+  board_coverage: z.object({
+    status: z.enum(['complete', 'partial', 'unknown', 'coverage_gap']),
+    sources: z.array(eventerWaitComparisonSourceSchema),
+  }).strict(),
+  summary: z.object({
+    total_waiting_cards: nonNegInt,
+    registered_count: nonNegInt,
+    manual_exception_count: nonNegInt,
+    paused_count: nonNegInt,
+    pending_count: nonNegInt,
+    failed_count: nonNegInt,
+    unregistered_count: nonNegInt,
+    needs_person_count: nonNegInt,
+    with_proposal_count: nonNegInt,
+  }).strict(),
+  cards: z.array(eventerWaitComparisonEntrySchema).superRefine((cards, ctx) => {
+    const seen = new Set<string>()
+    cards.forEach((entry, index) => {
+      if (seen.has(entry.wait.card_id)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [index, 'wait', 'card_id'],
+          message: `Duplicate waiting card ${entry.wait.card_id} in report`,
+        })
+      }
+      seen.add(entry.wait.card_id)
+    })
+  }),
+}).strict()
+export type EventerWaitComparisonReport = z.infer<typeof eventerWaitComparisonReportSchema>
