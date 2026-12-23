@@ -41,7 +41,7 @@ test('workflow catch-up resumes bounded pages and retries attempts independently
   journal.registerSources(sources)
   const initial = '2026-01-02T03:00:00.000Z'
   const updated = '2026-01-02T03:04:05.000Z'
-  const old = completed(39, '2026-01-01T00:00:00Z')
+  const old = { ...completed(39, '2026-01-01T00:00:00Z'), name: 'Evening checks' }
   const olderRelease = { ...old, id: 38, path: release }
   let now = new Date(initial)
   let runs = [completed(40, old.updated_at)]
@@ -73,6 +73,8 @@ test('workflow catch-up resumes bounded pages and retries attempts independently
 
   now = new Date('2026-01-02T03:05:30.000Z')
   runs = [completed(900, updated, 2), ...Array.from({ length: 203 }, (_, i) => completed(i + 100, updated)), ...runs]
+  runs[1].name = path
+  runs[2].name = runs[2].head_sha
   unavailableAttempt = true
   requested.length = 0
   equal(await observe(), false)
@@ -112,8 +114,14 @@ test('workflow catch-up resumes bounded pages and retries attempts independently
     schema: 'tinstar.state.v1', kind: 'state', event_id: frame.event_id, topic,
     source_id: 'github:workflow-completion', observed_at: now.toISOString(),
     fresh_until: '2026-01-02T03:10:30.000Z', state: { conclusion: 'success' },
+    evidence: { source_reference: { workflow: 'Evening checks', repository: 'application' } },
   })
   deepEqual(frames.get(prefix + '.302.1').state, { conclusion: 'success' })
+  for (const id of [100, 101, 302]) {
+    deepEqual(frames.get(`${prefix}.${id}.1`).evidence, {
+      source_reference: { workflow: 'deploy', repository: 'application' },
+    })
+  }
   ok(!frames.has(prefix + '.40.1'))
 })
 
@@ -245,7 +253,7 @@ test('latestOnBranch relays only the latest successful revision through the priv
   etag = '"v3"'
   branchRuns = [
     { id: 102, run_attempt: 1, status: 'completed', conclusion: 'success', head_branch: 'main',
-      head_sha: 'ABCd'.repeat(10), path: `${servicePath}@refs/heads/main`,
+      name: 'Preview rollout', head_sha: 'ABCd'.repeat(10), path: `${servicePath}@refs/heads/main`,
       repository: { full_name: repository }, updated_at: '2026-01-02T12:02:30Z' },
   ]
   equal(await observe(journal, signal), true)
@@ -312,6 +320,7 @@ test('latestOnBranch relays only the latest successful revision through the priv
     schema: 'tinstar.state.v1', kind: 'state', event_id: journal.events({ type: 'workflow' }).at(-1).event_id,
     topic, source_id: 'github:workflow-deployment', observed_at: '2026-01-02T12:03:04.000Z',
     fresh_until: '2026-01-02T12:06:04.000Z', state: { revision: digest('abcd'.repeat(10)) },
+    evidence: { source_reference: { workflow: 'Preview rollout', repository: 'application' } },
   })
   for (const secret of [repository, servicePath, 'main', 'abcd'.repeat(10)]) {
     ok(!JSON.stringify(frame).toLowerCase().includes(secret))

@@ -97,6 +97,11 @@ function relayFrame(journal, config, event) {
     if (config.kind === 'workflow-state') {
       const { schema, kind, event_id, topic, observed_at, fresh_until } = state
       const frame = { schema, kind, event_id, topic, observed_at, fresh_until }
+      // Project only the two display labels, never the private provider reference.
+      const ref = state.evidence?.source_reference
+      if (typeof ref?.workflow === 'string' && typeof ref.repository === 'string') {
+        frame.evidence = { source_reference: { workflow: ref.workflow, repository: ref.repository.split('/').at(-1) } }
+      }
       if (workflowBranchTopic.test(topic)) {
         return { ...frame, source_id: 'github:workflow-deployment',
           state: state.state && { revision: workflowToken(state.state.revision.toLowerCase()) } }
