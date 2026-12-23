@@ -174,7 +174,8 @@ export function classifySourceHealth(sources: readonly EventerSourceHealth[]) {
   const nonReportingSources: EventerSourceHealth[] = []
   for (const source of sources) {
     if (source.health === 'ok') continue
-    if (source.health === 'unknown' && source.last_success_at === null && !isBoardSource(source)) {
+    if (source.health === 'unknown' && !isBoardSource(source) &&
+        (source.last_success_at === null || source.source_id === 'github:workflow-completion')) {
       nonReportingSources.push(source)
     } else {
       alarmSources.push(source)

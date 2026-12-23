@@ -276,6 +276,7 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
 
   it.each([
     ['github:workflow-completion', 60_000, 180_000],
+    ['github:workflow-deployment', 60_000, 180_000],
     ['guardian:lab:sample', 600_000, 720_000],
   ] as const)('ages %s across restart and streams expiry and repeat recovery once', (source_id, interval, lifetime) => {
     const dir = mkdtempSync(join(tmpdir(), 'eventer-freshness-'))
@@ -301,21 +302,36 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     const expired = T0 + interval + lifetime + 1
     store = new EventerStore({ dbPath })
     listen()
-    const stale = { source_id, health: 'stale', reason: 'The source has not reported in time' }
-    expect(store.getSnapshot(expired).coverage.sources[0]).toMatchObject(stale)
+    const aged = source_id === 'github:workflow-completion'
+      ? { source_id, health: 'unknown', reason: 'Reports only when a CI run finishes', last_success_at: iso(T0 + interval) }
+      : { source_id, health: 'stale', reason: 'The source has not reported in time' }
+    expect(store.getSnapshot(expired).coverage.sources[0]).toMatchObject(aged)
     store.processTicks(expired)
     store.processTicks(expired + 1)
     store.close()
     store = new EventerStore({ dbPath })
     listen()
-    expect(store.getCoverageSummary(expired + 2).sources[0]).toMatchObject(stale)
+    expect(store.getCoverageSummary(expired + 2).sources[0]).toMatchObject(aged)
     expect(report(expired + 3).entry).toBeNull()
     expect(store.getSnapshot(expired + 3).coverage.sources[0]).toMatchObject({ health: 'ok', reason: null })
     expect(deltas.flatMap(d => d.changes).filter(c => c.kind === 'source_health_changed')).toMatchObject([
       { source: { health: 'ok', fresh_until: iso(T0 + interval + lifetime) } },
-      { source: stale },
+      { source: aged },
       { source: { health: 'ok', reason: null } },
     ])
+    store.close()
+  })
+
+  it('preserves a reported CI source failure after the observation expires', () => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const failure = {
+      source_id: 'github:workflow-completion', provider: 'github', family: 'github', health: 'unavailable',
+      reason: 'Cannot read runs', last_observed_at: iso(T0), last_success_at: iso(T0 - 1000),
+      fresh_until: iso(T0 + 180_000), journal_accounting: null,
+    } as const
+    store.upsertSourceHealth(failure, T0)
+    store.processTicks(T0 + 180_001)
+    expect(store.getCoverageSummary(T0 + 180_001).sources[0]).toMatchObject(failure)
     store.close()
   })
 
@@ -350,14 +366,15 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.close()
   })
 
-  it.each(['pause', 'stale', 'unavailable', 'accounting', 'late gap', 'expired', 'recovery with tick', 'recovery without tick', 'boundary', 'healthy'])('checks absence coverage through %s', mode => {
+  it.each(['pause', 'stale', 'unavailable', 'accounting', 'late gap', 'expired', 'recovery with tick', 'recovery without tick', 'quiet CI recovery', 'boundary', 'healthy'])('checks absence coverage through %s', mode => {
     const store = new EventerStore({ dbPath: ':memory:' })
     const source = {
-      source_id: 'ci:runner', provider: 'ci', family: 'ci' as const, health: 'ok' as const,
+      source_id: mode === 'quiet CI recovery' ? 'github:workflow-completion' : 'ci:runner',
+      provider: 'ci', family: 'ci' as const, health: 'ok' as const,
       reason: null, last_observed_at: iso(T0), last_success_at: iso(T0), fresh_until: iso(T0 + (mode === 'expired' ? 11_999 : mode === 'boundary' ? 12_000 : 20_000)),
       journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
     }
-    const recovers = mode === 'recovery with tick' || mode === 'recovery without tick'
+    const recovers = mode === 'recovery with tick' || mode === 'recovery without tick' || mode === 'quiet CI recovery'
     store.syncJournalAccounting([recovers ? { ...source, fresh_until: iso(T0 + 1000) } : source], 1, T0)
     const { listener } = store.registerWatch({
       operation_id: 'absence', label: 'Missing heartbeat',

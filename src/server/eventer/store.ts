@@ -228,6 +228,9 @@ function effectiveSourceHealth(source: EventerSourceHealth, nowMs: number): Even
   const deadline = Date.parse(source.fresh_until)
   // Absence listeners count coverage through the deadline itself. Boards expire at the boundary.
   if (deadline < nowMs || (board && deadline === nowMs)) {
+    if (source.source_id === 'github:workflow-completion') {
+      return { ...source, health: 'unknown', reason: 'Reports only when a CI run finishes' }
+    }
     return {
       ...source,
       health: 'stale',
@@ -1082,7 +1085,7 @@ export class EventerStore {
   }
 
   private latchExpiredSource(source: EventerSourceHealth | undefined, nowMs: number): void {
-    if (source && !isBoardSource(source) && effectiveSourceHealth(source, nowMs).health === 'stale') {
+    if (source && !isBoardSource(source) && (source.health === 'stale' || effectiveSourceHealth(source, nowMs).health !== source.health)) {
       this.latchAbsenceGaps(nowMs)
     }
   }

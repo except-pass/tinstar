@@ -1375,6 +1375,17 @@ describe('EventerMonitor UI and feed lifecycle', () => {
         fresh_until: null,
         journal_accounting: null,
       },
+      {
+        source_id: 'github:workflow-completion',
+        provider: 'github',
+        family: 'github' as const,
+        health: 'unknown' as const,
+        reason: 'Reports only when a CI run finishes',
+        last_observed_at: '2026-10-15T13:55:00Z',
+        last_success_at: '2026-10-15T13:55:00Z',
+        fresh_until: '2026-10-15T13:58:00Z',
+        journal_accounting: null,
+      },
     ]
 
     // 1. Only silent non-reporting sources: green Live badge, quiet header count with plain names on hover/SR, no banner
@@ -1392,9 +1403,9 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     )
     expect(screen.getByText('Live')).toHaveClass('is-live')
     expect(screen.queryByText(/coverage unknown/i)).not.toBeInTheDocument()
-    const quietNote = screen.getByText('2 sources do not report health')
-    expect(quietNote).toHaveAttribute('title', 'Deployments, Version tags')
-    expect(quietNote).toHaveAttribute('aria-label', '2 sources do not report health: Deployments, Version tags')
+    const quietNote = screen.getByText('3 sources do not report health')
+    expect(quietNote).toHaveAttribute('title', 'Deployments, Version tags, CI runs')
+    expect(quietNote).toHaveAttribute('aria-label', '3 sources do not report health: Deployments, Version tags, CI runs')
     expect(first.container.querySelector('.ev-banner')).not.toBeInTheDocument()
 
     // 2. Coverage unknown for another reason (no silent sources) still shows "Live · coverage unknown"
@@ -1462,7 +1473,7 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     )
     expect(screen.getByText('Live')).toHaveClass('is-live')
     expect(screen.queryByText(/coverage unknown/i)).not.toBeInTheDocument()
-    expect(screen.getByText('2 sources do not report health')).toHaveAttribute('title', 'Deployments, Version tags')
+    expect(screen.getByText('3 sources do not report health')).toHaveAttribute('title', 'Deployments, Version tags, CI runs')
     expect(mixed.container.querySelector('.ev-banner')).toBeNull()
 
     // 5. One source unknown with an earlier success still shows yellow "Live · coverage unknown"
