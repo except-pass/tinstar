@@ -55,6 +55,15 @@ export function tinsnipsOkSchema<T extends z.ZodTypeAny>(data: T) {
 export const tinsnipsScopeSchema = reviewRecordKindSchema
 export type TinsnipsScope = z.infer<typeof tinsnipsScopeSchema>
 
+export const tinsnipsHoldKindSchema = z.enum(['decision', 'blocker', 'waiting', 'unreadable', 'other'])
+export type TinsnipsHoldKind = z.infer<typeof tinsnipsHoldKindSchema>
+
+export const tinsnipsHoldSchema = z.object({
+  kind: tinsnipsHoldKindSchema,
+  text: nonEmptyText,
+}).passthrough()
+export type TinsnipsHold = z.infer<typeof tinsnipsHoldSchema>
+
 export const tinsnipsQueueQuerySchema = z.object({
   scope: tinsnipsScopeSchema.default('live'),
   search: z.string().trim().max(256).optional(),
@@ -83,7 +92,7 @@ export const tinsnipsQueueCardSchema = z.object({
   eligible: z.boolean(),
   destination: nullableText,
   remaining_question: nullableText,
-  hold: nullableText,
+  hold: tinsnipsHoldSchema.nullable(),
   skip_path: skipPathSchema.nullable(),
   media_status: tinsnipsMediaStatusSchema,
   record_kind: reviewRecordKindSchema,
@@ -262,6 +271,11 @@ export const tinsnipsCardAnswerSchema = z.object({
   presentation: packetPresentationOverlaySchema.nullable(),
   verdict: reviewerVerdictRefSchema.nullable(),
   verdict_currency: reviewerVerdictCurrencySchema,
+  bucket: reviewQueueBucketSchema,
+  eligible: z.boolean(),
+  destination: nullableText,
+  hold: tinsnipsHoldSchema.nullable(),
+  coverage: queueCoverageSchema,
   chapters: z.array(tinsnipsChapterSchema),
   media: z.array(tinsnipsMediaDescriptorSchema),
   history: z.array(tinsnipsHistoryEntrySchema),
@@ -278,6 +292,12 @@ export const tinsnipsCardAnswerSchema = z.object({
   if (!card.voice_available && !card.voice_notice) {
     ctx.addIssue({ code: 'custom', path: ['voice_notice'], message: 'Missing voice must be named on the card' })
   }
+  if (card.eligible && card.bucket !== 'recommended') {
+    ctx.addIssue({ code: 'custom', path: ['eligible'], message: 'Only recommended cards can be eligible' })
+  }
+  if (card.hold && card.eligible) {
+    ctx.addIssue({ code: 'custom', path: ['hold'], message: 'A held card cannot be eligible' })
+  }
 })
 export type TinsnipsCardAnswer = z.infer<typeof tinsnipsCardAnswerSchema>
 
@@ -290,6 +310,7 @@ export type TinsnipsMediaRequest = z.infer<typeof tinsnipsMediaRequestSchema>
 
 export const tinsnipsReviewRequestSchema = z.object({
   operation_id: operationIdSchema,
+  scope: tinsnipsScopeSchema,
   kind: z.enum(['start', 'refresh']),
 }).passthrough()
 export type TinsnipsReviewRequest = z.infer<typeof tinsnipsReviewRequestSchema>
@@ -312,6 +333,7 @@ export type TinsnipsSelectionItemRef = z.infer<typeof tinsnipsSelectionItemRefSc
 
 export const tinsnipsSelectionRequestSchema = z.object({
   operation_id: operationIdSchema,
+  scope: tinsnipsScopeSchema,
   snapshot_id: shortLabel,
   purpose: tinsnipsSelectionPurposeSchema,
   items: z.array(tinsnipsSelectionItemRefSchema).min(1),
@@ -331,6 +353,7 @@ export const tinsnipsSelectionRequestSchema = z.object({
 export type TinsnipsSelectionRequest = z.infer<typeof tinsnipsSelectionRequestSchema>
 
 export const tinsnipsSelectionAnswerSchema = batchSelectionSchema.extend({
+  scope: tinsnipsScopeSchema,
   destinations: z.array(z.object({
     card_key: shortLabel,
     verb: reviewVerbSchema,
@@ -348,6 +371,7 @@ export type TinsnipsApproveRequest = z.infer<typeof tinsnipsApproveRequestSchema
 
 export const tinsnipsSkipRequestSchema = z.object({
   operation_id: operationIdSchema,
+  scope: tinsnipsScopeSchema,
   card_key: shortLabel,
   review_cycle_id: shortLabel,
   packet_version: shortLabel,

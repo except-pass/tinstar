@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
@@ -110,10 +110,10 @@ describe('TinSnips action honesty', () => {
       throw new Error('This card is on hold.')
     }
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByText('Keep sample export jobs idempotent'))
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     expect(await screen.findByText('This card is on hold.')).toBeInTheDocument()
-    expect(screen.getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
+    expect(screen.getByRole('dialog', { name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
     expect(screen.getByText('Review queue')).toBeInTheDocument()
 
     client.skipImpl = async () => {
@@ -135,7 +135,7 @@ describe('TinSnips action honesty', () => {
       release = () => reject(new Error('The write answer was lost.'))
     })
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByText('Keep sample export jobs idempotent'))
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     const approve = await screen.findByRole('button', { name: 'Approve' })
     fireEvent.click(approve)
     await waitFor(() => expect(approve).toBeDisabled())
@@ -160,19 +160,20 @@ describe('TinSnips action honesty', () => {
       ]
     }
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByText('Keep sample export jobs idempotent'))
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     expect(await screen.findByText('The review cycle changed.')).toBeInTheDocument()
-    expect(screen.getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
+    expect(screen.getByRole('dialog', { name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
 
     fireEvent.click(screen.getByRole('button', { name: /Approve 2/ }))
     const confirm = screen.getAllByRole('button', { name: /Approve 2/ }).at(-1)!
     fireEvent.click(confirm)
     expect(await screen.findByText('1 accepted, 1 skipped, 0 failed, 0 uncertain')).toBeInTheDocument()
-    expect(screen.getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
-    expect(screen.getByText('Hold sample checkout until production verification')).toBeInTheDocument()
-    expect(screen.getByText(/Card changed after selection/)).toBeInTheDocument()
+    const receipts = screen.getByRole('dialog', { name: /accepted, 1 skipped/ })
+    expect(within(receipts).getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
+    expect(within(receipts).getByText('Hold sample checkout until production verification')).toBeInTheDocument()
+    expect(within(receipts).getByText(/Card changed after selection/)).toBeInTheDocument()
     expect(screen.queryByText('DEMO-202 DEMO-202')).not.toBeInTheDocument()
   })
 
@@ -190,11 +191,11 @@ describe('TinSnips action honesty', () => {
     }
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /Spot-check/ }))
-    expect(await screen.findByText('Keep sample export jobs idempotent')).toBeInTheDocument()
+    expect(await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     expect(await screen.findByText('2 of 2')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
-    expect(screen.queryByText('Keep sample export jobs idempotent')).not.toBeInTheDocument()
+    expect(screen.queryByRole('dialog', { name: 'Keep sample export jobs idempotent' })).not.toBeInTheDocument()
     expect(client.approveCalls).toHaveLength(1)
     releaseSecond?.()
     expect(await screen.findByText('Hold sample checkout until production verification')).toBeInTheDocument()
@@ -207,7 +208,7 @@ describe('TinSnips action honesty', () => {
     details['DEMO-202'] = detailFor('DEMO-202', { packetVersion: 'pkt-demo-202-changed' })
     const client = new FakeClient(queue, details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByText('Keep sample export jobs idempotent'))
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     expect(await screen.findByText('This card changed. Take a fresh look before you decide.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     expect(client.approveCalls).toHaveLength(0)
@@ -222,7 +223,7 @@ describe('TinSnips action honesty', () => {
     details['DEMO-202'] = detailFor('DEMO-202', { destination: null })
     const client = new FakeClient(queue, details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByText('Keep sample export jobs idempotent'))
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     expect(await screen.findByText('No destination is recorded.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
     expect(screen.queryByText('Done')).not.toBeInTheDocument()
@@ -235,13 +236,15 @@ describe('TinSnips action honesty', () => {
     })
     const client = new FakeClient(queue, detailsFromQueue(queue))
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByText('Keep sample export jobs idempotent'))
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     expect(await screen.findByRole('button', { name: 'Approve' })).toBeDisabled()
-    expect(screen.getByText(/Live actions are switched off/)).toBeInTheDocument()
+    const detail = screen.getByRole('dialog', { name: 'Keep sample export jobs idempotent' })
+    expect(within(detail).getByText(/Live actions are switched off/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
     fireEvent.click(screen.getByRole('button', { name: /Approve 2/ }))
-    expect(screen.getAllByText('Live actions are switched off.').length).toBeGreaterThan(1)
-    expect(screen.getAllByRole('button', { name: /Approve 2/ }).at(-1)).toBeDisabled()
+    const batch = screen.getByRole('dialog', { name: 'Approve 2 cards?' })
+    expect(within(batch).getByText('Live actions are switched off.')).toBeInTheDocument()
+    expect(within(batch).getByRole('button', { name: /Approve 2/ })).toBeDisabled()
   })
 
   it('uses the eligible recommended list for the count, the button and the dialog', async () => {
@@ -257,8 +260,8 @@ describe('TinSnips action honesty', () => {
     expect(await screen.findByRole('button', { name: /Approve 1/ })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Approve 5/ })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Approve 1/ }))
-    expect(screen.getByText('Approve 1 card?')).toBeInTheDocument()
-    expect(screen.getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
-    expect(screen.queryByText('Hold sample checkout until production verification')).not.toBeInTheDocument()
+    const dialog = screen.getByRole('dialog', { name: 'Approve 1 card?' })
+    expect(within(dialog).getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
+    expect(within(dialog).queryByText('Hold sample checkout until production verification')).not.toBeInTheDocument()
   })
 })

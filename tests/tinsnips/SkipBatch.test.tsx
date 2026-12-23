@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { SampleTinSnipsClient } from '../../src/tinsnips/review/sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -6,7 +6,7 @@ import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 describe('TinSnips skip and batch', () => {
   it('asks skip choices with no default and changes nothing on cancel', async () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-    fireEvent.click(await screen.findByText('Confirm sample cart footer spacing'))
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
     expect(screen.getByText('Skip DEMO-201?')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Review later/ })).toBeInTheDocument()
@@ -14,12 +14,13 @@ describe('TinSnips skip and batch', () => {
     expect(screen.getByRole('button', { name: /Request changes/ })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Close panel' }))
     expect(screen.queryByText('Skip DEMO-201?')).not.toBeInTheDocument()
-    expect(screen.getByText('Confirm sample cart footer spacing')).toBeInTheDocument()
+    const detail = screen.getByRole('dialog', { name: 'Confirm sample cart footer spacing' })
+    expect(within(detail).getByRole('heading', { level: 2, name: 'Confirm sample cart footer spacing' })).toBeInTheDocument()
   })
 
   it('requires a note for more evidence and request changes', async () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-    fireEvent.click(await screen.findByText('Confirm sample cart footer spacing'))
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
     fireEvent.click(screen.getByRole('button', { name: /Get more evidence/ }))
     expect(screen.getByRole('button', { name: 'Save and continue' })).toBeDisabled()
@@ -30,11 +31,11 @@ describe('TinSnips skip and batch', () => {
   it('opens batch confirmation from Approve N without approving yet', async () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
     fireEvent.click(await screen.findByRole('button', { name: /Approve 2/ }))
-    expect(screen.getByText('Approve 2 cards?')).toBeInTheDocument()
-    expect(screen.getByText('Done')).toBeInTheDocument()
-    expect(screen.getByText('Waiting for Prod Release')).toBeInTheDocument()
-    expect(screen.getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    const dialog = screen.getByRole('dialog', { name: 'Approve 2 cards?' })
+    expect(within(dialog).getByText('Done')).toBeInTheDocument()
+    expect(within(dialog).getByText('Waiting for Prod Release')).toBeInTheDocument()
+    expect(within(dialog).getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
     expect(screen.getByRole('button', { name: /Approve 2/ })).toBeInTheDocument()
   })
 
@@ -42,12 +43,12 @@ describe('TinSnips skip and batch', () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
     fireEvent.click(await screen.findByRole('button', { name: /Approve 2/ }))
     fireEvent.click(screen.getAllByRole('button', { name: 'Remove' })[0]!)
-    expect(screen.getByText('Approve 1 card?')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /Approve 1/ }))
+    const dialog = screen.getByRole('dialog', { name: 'Approve 1 card?' })
+    fireEvent.click(within(dialog).getByRole('button', { name: /Approve 1/ }))
     expect(await screen.findByText('Approval receipts')).toBeInTheDocument()
-    expect(screen.getByText(/1 accepted, 0 skipped, 0 failed, 0 uncertain/)).toBeInTheDocument()
-    expect(screen.getByText('Hold sample checkout until production verification')).toBeInTheDocument()
-    expect(screen.getByText(/accepted/)).toBeInTheDocument()
+    const receipts = screen.getByRole('dialog', { name: /1 accepted, 0 skipped/ })
+    expect(within(receipts).getByText('Hold sample checkout until production verification')).toBeInTheDocument()
+    expect(within(receipts).getByText(/accepted · Waiting for Prod Release/)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
   })
 })

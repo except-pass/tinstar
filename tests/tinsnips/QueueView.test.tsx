@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { SampleTinSnipsClient } from '../../src/tinsnips/review/sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -7,10 +7,11 @@ describe('TinSnips queue screen', () => {
   it('shows two summary rows, search, filters and a quiet gathering count', async () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
     expect(await screen.findByText('Need your input')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Review/ })).toBeEnabled()
+    const options = screen.getByRole('region', { name: 'Review options' })
+    expect(within(options).getByRole('button', { name: 'Review' })).toBeEnabled()
     expect(screen.getByText('Recommended for approval')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Spot-check/ })).toBeEnabled()
-    expect(screen.getByRole('button', { name: /Approve 2/ })).toBeEnabled()
+    expect(within(options).getByRole('button', { name: 'Spot-check' })).toBeEnabled()
+    expect(within(options).getByRole('button', { name: /Approve 2/ })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'All' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'Needs input' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Recommended' })).toBeInTheDocument()
@@ -44,7 +45,8 @@ describe('TinSnips queue screen', () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
     expect(await screen.findByRole('button', { name: /Approve 2/ })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Approve 2/ }))
-    expect(screen.getByText('Approve 2 cards?')).toBeInTheDocument()
-    expect(screen.getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
+    const dialog = screen.getByRole('dialog', { name: 'Approve 2 cards?' })
+    expect(dialog).toBeInTheDocument()
+    expect(within(dialog).getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
   })
 })

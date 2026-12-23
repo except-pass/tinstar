@@ -358,6 +358,21 @@ function cardAnswer(packetValue: ReviewPacket, extras: Partial<TinsnipsCardAnswe
     presentation: extras.presentation === undefined ? presentationFor(packetValue, chapters, media) : extras.presentation,
     verdict: extras.verdict,
     verdict_currency: extras.verdict_currency ?? currency,
+    bucket: extras.bucket ?? rankReviewQueueCard({
+      packet: packetValue,
+      readStatus: 'found',
+      verdict: extras.verdict,
+      hold: extras.hold?.text ?? null,
+    }).bucket,
+    eligible: extras.eligible ?? rankReviewQueueCard({
+      packet: packetValue,
+      readStatus: 'found',
+      verdict: extras.verdict,
+      hold: extras.hold?.text ?? null,
+    }).eligible,
+    destination: extras.destination ?? packetValue.recommendation.destination,
+    hold: extras.hold ?? null,
+    coverage: extras.coverage ?? { complete: true, expected: 1, read: 1, reason: null },
     chapters,
     media,
     history: extras.history ?? [{
@@ -388,7 +403,7 @@ function queueCard(answer: TinsnipsCardAnswer, extras: Partial<TinsnipsQueueCard
     packet: answer.packet,
     readStatus: extras.read_status ?? 'found',
     verdict: answer.verdict,
-    hold: extras.hold ?? null,
+    hold: extras.hold?.text ?? answer.hold?.text ?? null,
   })
   return {
     card_key: answer.packet.card_key,
@@ -402,7 +417,7 @@ function queueCard(answer: TinsnipsCardAnswer, extras: Partial<TinsnipsQueueCard
     eligible: extras.eligible ?? ranked.eligible,
     destination: extras.destination ?? ranked.destination,
     remaining_question: answer.packet.recommendation.remaining_question,
-    hold: extras.hold ?? null,
+    hold: extras.hold ?? answer.hold,
     skip_path: answer.skip_path,
     media_status: extras.media_status ?? (answer.media[0]?.access === 'inaccessible' ? 'inaccessible' : answer.chapters[0]?.fallback_reason === 'render_failed' ? 'failed' : 'available'),
     record_kind: 'isolated',
@@ -628,6 +643,7 @@ export const TINSNIPS_API_FIXTURE_V1: TinsnipsApiFixture = tinsnipsApiFixtureSch
   selection: {
     selection_id: 'sel-demo-1',
     snapshot_id: 'snap-demo-1',
+    scope: 'isolated',
     filter: { filter: 'recommended' },
     items: [
       {
@@ -723,9 +739,10 @@ export const TINSNIPS_API_FIXTURE_V1: TinsnipsApiFixture = tinsnipsApiFixtureSch
   },
   requests: {
     queue: { scope: 'isolated', filter: 'all' },
-    review: { operation_id: 'op-demo-review-1', kind: 'refresh' },
+    review: { operation_id: 'op-demo-review-1', scope: 'isolated', kind: 'refresh' },
     selection: {
       operation_id: 'op-demo-select-1',
+      scope: 'isolated',
       snapshot_id: 'snap-demo-1',
       purpose: 'batch',
       items: [
@@ -735,9 +752,9 @@ export const TINSNIPS_API_FIXTURE_V1: TinsnipsApiFixture = tinsnipsApiFixtureSch
       filter: { filter: 'recommended' },
     },
     approve: { operation_id: 'op-demo-approve-1', selection_id: 'sel-demo-1', confirmed: true },
-    skip_later: { operation_id: 'op-demo-skip-later', card_key: 'DEMO-201', review_cycle_id: 'rc-demo-201', packet_version: 'pkt-demo-201-1', path: 'later' },
-    skip_more_evidence: { operation_id: 'op-demo-skip-more', card_key: 'DEMO-204', review_cycle_id: 'rc-demo-204', packet_version: 'pkt-demo-204-1', path: 'more_evidence', request_text: 'Capture the missing sample recording.' },
-    skip_request_changes: { operation_id: 'op-demo-skip-changes', card_key: 'DEMO-201', review_cycle_id: 'rc-demo-201', packet_version: 'pkt-demo-201-1', path: 'request_changes', reason: 'Spacing still clips the third sample row.' },
+    skip_later: { operation_id: 'op-demo-skip-later', scope: 'isolated', card_key: 'DEMO-201', review_cycle_id: 'rc-demo-201', packet_version: 'pkt-demo-201-1', path: 'later' },
+    skip_more_evidence: { operation_id: 'op-demo-skip-more', scope: 'isolated', card_key: 'DEMO-204', review_cycle_id: 'rc-demo-204', packet_version: 'pkt-demo-204-1', path: 'more_evidence', request_text: 'Capture the missing sample recording.' },
+    skip_request_changes: { operation_id: 'op-demo-skip-changes', scope: 'isolated', card_key: 'DEMO-201', review_cycle_id: 'rc-demo-201', packet_version: 'pkt-demo-201-1', path: 'request_changes', reason: 'Spacing still clips the third sample row.' },
     media: { card_key: 'DEMO-202', media_id: 'original', range: 'bytes=0-1023' },
   },
   reel: {

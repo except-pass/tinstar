@@ -419,12 +419,12 @@ export function DetailView({
         </details>
         <details>
           <summary>Original design and background</summary>
-          {card.background.map((line) => (
-            <p key={line}>{line}</p>
+          {card.background.map((line, index) => (
+            <p key={`${index}-${line}`}>{line}</p>
           ))}
           <div className="cite">
-            {card.related.map((link) => (
-              <ContextAnchor key={link.label} link={link} onLeave={() => onLeaveForEvidence(snapshot())} />
+            {card.related.map((link, index) => (
+              <ContextAnchor key={`${index}-${link.label}-${link.url ?? ''}`} link={link} onLeave={() => onLeaveForEvidence(snapshot())} />
             ))}
             <ContextAnchor link={card.cardLink} onLeave={() => onLeaveForEvidence(snapshot())} />
           </div>
@@ -433,8 +433,8 @@ export function DetailView({
           <summary>Implementation and sources</summary>
           <p>{card.sourceLine}</p>
           <div className="cite">
-            {card.sources.map((link) => (
-              <ContextAnchor key={link.label} link={link} onLeave={() => onLeaveForEvidence(snapshot())} />
+            {card.sources.map((link, index) => (
+              <ContextAnchor key={`${index}-${link.label}-${link.url ?? ''}`} link={link} onLeave={() => onLeaveForEvidence(snapshot())} />
             ))}
           </div>
         </details>

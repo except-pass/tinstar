@@ -35,6 +35,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [changedMeanwhile, setChangedMeanwhile] = useState(false)
   const [busy, setBusy] = useState(false)
   const current = flow[pos] ?? null
+  const currentRef = useRef(current)
+  currentRef.current = current
   const liveQueue = useMemo(() => queue, [queue])
   const actionsEnabled = Boolean(liveQueue && (liveQueue.sample || liveQueue.liveActionsEnabled))
   const detailReady = Boolean(detail && current && detail.id === current.id)
@@ -113,7 +115,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }
     document.addEventListener('visibilitychange', onVisible)
     return () => document.removeEventListener('visibilitychange', onVisible)
-  }, [client, current, queue])
+  }, [client, current?.id, queue])
 
   useEffect(() => {
     approveIntent.current = null
@@ -125,19 +127,20 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }, [current?.id])
 
   useEffect(() => {
-    if (!current) {
+    if (!current?.id) {
       setDetail(null)
       return
     }
+    const cardId = current.id
     let cancelled = false
-    void client.loadCard(current.id).then(async (answer) => {
+    void client.loadCard(cardId).then(async (answer) => {
       if (cancelled) return
-      if (versionsDiffer(current, answer.card)) {
+      const queued = currentRef.current
+      if (queued && versionsDiffer(queued, answer.card)) {
         setChangedMeanwhile(true)
-        setCardError('This card changed. Take a fresh look before you decide.')
-        if (versionReloadFor.current !== current.id) {
-          versionReloadFor.current = current.id
-          const again = await reloadBoth(current.id)
+        if (versionReloadFor.current !== cardId) {
+          versionReloadFor.current = cardId
+          const again = await reloadBoth(cardId)
           if (!cancelled) setDetail(again.card)
           return
         }
@@ -149,7 +152,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     return () => {
       cancelled = true
     }
-  }, [client, current])
+  }, [client, current?.id])
 
   const openFlow = (cards: QueueCard[], index = 0) => {
     if (cards.length === 0) return
@@ -190,7 +193,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     if (!detailReady || !detail || !current) return false
     if (versionsDiffer(current, detail)) {
       setChangedMeanwhile(true)
-      setCardError('This card changed. Take a fresh look before you decide.')
       await reloadBoth(current.id)
       return false
     }
@@ -313,9 +315,23 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       {cardError && !detailReady ? (
         <p className="action-error">{cardError}</p>
       ) : null}
+      {current && !detailReady ? (
+        <dialog className="reading" open aria-label="Loading card">
+          <nav>
+            <div className="wrap">
+              <button type="button" onClick={closeDetail}>
+                Queue
+              </button>
+              <span className="progress">
+                {pos + 1} of {flow.length}
+              </span>
+            </div>
+          </nav>
+        </dialog>
+      ) : null}
       {detailReady && detail ? (
         <DetailView
-          key={detail.id}
+          key={`detail-${detail.id}`}
           card={detail}
           sample={liveQueue.sample}
           actionsEnabled={actionsEnabled}
@@ -373,7 +389,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       ) : null}
       {skipOpen && detailReady && detail ? (
         <SkipSheet
-          key={detail.id}
+          key={`skip-${detail.id}`}
           cardId={detail.id}
           busy={busy}
           error={skipError}

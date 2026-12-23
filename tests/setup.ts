@@ -20,3 +20,18 @@ import { tmpdir } from 'node:os'
 if (!process.env.TINSTAR_CONFIG_HOME && !process.env.TINSTAR_DATA_DIR) {
   process.env.TINSTAR_CONFIG_HOME = mkdtempSync(`${tmpdir()}/tinstar-test-config-`)
 }
+
+/**
+ * jsdom has no HTMLDialogElement.showModal / close. The TinSnips review
+ * dialogs call those methods; without a stand-in the open attribute is never
+ * set and dialog queries fail. Product code is left unchanged.
+ */
+if (typeof HTMLDialogElement !== 'undefined') {
+  HTMLDialogElement.prototype.showModal = function showModal() {
+    this.setAttribute('open', '')
+  }
+  HTMLDialogElement.prototype.close = function close() {
+    this.removeAttribute('open')
+    this.dispatchEvent(new Event('close'))
+  }
+}
