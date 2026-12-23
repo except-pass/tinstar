@@ -164,13 +164,15 @@ describe('EventerMonitor pure store', () => {
       ...initial, retentionEvictedCount: 3, visibleLogLimit: 6, newSincePause: 2,
     }, { kind: 'event', cursor: 'ev:seq:2', replay: true })
     const gap = applyHistoryResume(paused, bundle.resume_examples[1], T0).state
-    const pending = reason === 'unknown' ? applyHistoryResume(gap, {
+    const expired = applyHistoryResume(gap, bundle.resume_examples[2], T0).state
+    expect(expired.retentionNotice).not.toBeNull()
+    const pending = reason === 'unknown' ? applyHistoryResume(expired, {
       schema: bundle.snapshot.schema, status: 'unknown', server_time: bundle.snapshot.server_time,
       reason: 'Unknown cursor',
-    }, T0).state : gap
+    }, T0).state : expired
     if (reason === 'unknown') {
       expect(pending.status).toBe('stale')
-      expect(pending.retentionNotice).toBeNull()
+      expect(pending.retentionNotice).toEqual(expired.retentionNotice)
       expect(pending.lastReliableAt).toBe(gap.lastReliableAt)
       expect(pending.history).toEqual(gap.history)
     }

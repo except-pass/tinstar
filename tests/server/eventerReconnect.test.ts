@@ -153,6 +153,6 @@ describe('Eventer monitor reconnect against persisted feed changes', () => {
     expect(resumed.newSincePause).toBe(1)
     expect(resumed.listeners[0]!.ended).toBe(true)
     expect(resumed.deliveries[deliveries[0]!.delivery_id]!.status).toBe('accepted')
-    if (retention === 'expired') expect(resumed.retentionNotice).toContain('evicted feed floor')
+    if (retention === 'expired') expect(resumed.retentionNotice?.reason).toContain('evicted feed floor')
   })
 })

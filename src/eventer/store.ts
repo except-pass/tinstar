@@ -595,10 +595,10 @@ export function applySnapshot(
   }
 
   const snap = parsed.data
-  const notice = state.retentionNotice
   if (state.hasSnapshot && (state.sequence === null || snap.snapshot_watermark.sequence < state.sequence)) {
     state = createInitialMonitorState()
   }
+  const notice = state.retentionNotice
   const listeners: StoredListener[] = snap.listeners.map(listener => ({
     listener,
     ended: isListenerEnded(listener.status),
