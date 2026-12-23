@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useId, type MouseEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { usePollTimer } from '../hooks/usePollTimer'
 import { apiFetch } from '../apiClient'
 import { askItemSchema, askItemsSchema, askReturn, isArtifactTarget, type AskItem, type AskReturn, type AskSelectionInput } from '../shared/ask'
 import type { FloorScene, PresentationAction, PresentationState } from '../shared/reconciliationPresentation'
@@ -61,7 +62,7 @@ export function AskCardAction({ cardId, subject, icon = false }: { cardId?: stri
     {icon ? <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M4 3h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8l-5 3v-3a2 2 0 0 1-2-2V5a2 2 0 0 1 3-2Z" /></svg> : 'Ask First Mate about this task'}
   </button>
 }
-export function AskProvider({ decisionItems, decisionUnavailable, scene, state, onReturn, onSourceReturn, canBack, onBack, children }: { decisionItems?: QueueItem[]; decisionUnavailable?: boolean; canBack?: boolean; onBack?: () => void; onSourceReturn?: () => void; scene: FloorScene | null; state: PresentationState; send: (action: PresentationAction) => void; onReturn: (origin: AskReturn) => void; children: ReactNode }) {
+export function AskProvider({ slowMs, decisionItems, decisionUnavailable, scene, state, onReturn, onSourceReturn, canBack, onBack, children }: { slowMs?: number; decisionItems?: QueueItem[]; decisionUnavailable?: boolean; canBack?: boolean; onBack?: () => void; onSourceReturn?: () => void; scene: FloorScene | null; state: PresentationState; send: (action: PresentationAction) => void; onReturn: (origin: AskReturn) => void; children: ReactNode }) {
   const [deskVisible, setDeskVisible] = useState(false)
   const [items, setItems] = useState<AskItem[]>([]), [error, setError] = useState<string | null>(null)
   const [composer, setComposer] = useState<{ seed: AskSeed; parent?: AskItem; key: string } | null>(null)
@@ -81,7 +82,18 @@ export function AskProvider({ decisionItems, decisionUnavailable, scene, state, 
     }
     catch (reason) { if (revision === refreshRevision.current) setError((reason as Error).message) }
   }, [])
-  useEffect(() => { void refresh(); const timer = setInterval(() => { void refresh() }, 5000); return () => { clearInterval(timer); refreshRevision.current++ } }, [refresh])
+  const sentHere = useRef(new Set<string>())
+  const waiting = items.some(item => sentHere.current.has(item.request_id) && !item.dismissed_at && !item.reply && !deliveryFailed(item))
+  const poll = usePollTimer(deskVisible || waiting ? undefined : slowMs, 5000)
+  useEffect(() => {
+    let stopped = false
+    async function read() {
+      await refresh()
+      if (!stopped) poll.schedule(read, false)
+    }
+    void read()
+    return () => { stopped = true; poll.cancel(); refreshRevision.current++ }
+  }, [poll, refresh])
   const open = (seed: AskSeed = {}, parent?: AskItem) => {
     parent ??= items.find(item => item.request_id === seed.followUpTo)
     if (parent) {
@@ -95,7 +107,8 @@ export function AskProvider({ decisionItems, decisionUnavailable, scene, state, 
   }
   const action = (item: AskItem, value: 'retry' | 'dismiss' | 'restore') => {
     localRevision.current++
-    if (value !== 'retry') {
+    if (value === 'retry') sentHere.current.add(item.request_id)
+    else {
       setItems(rows => rows.map(row => row.conversation_id === item.conversation_id ? { ...row, dismissed_at: value === 'dismiss' ? new Date().toISOString() : null } : row))
       setExpanded(null)
     }
@@ -134,8 +147,10 @@ export function AskProvider({ decisionItems, decisionUnavailable, scene, state, 
 
   const retain = (item: AskItem) => {
     localRevision.current++
+    sentHere.current.add(item.request_id)
     setItems(previous => previous.some(old => old.request_id === item.request_id) ? previous.map(old => old.request_id === item.request_id ? item : old) : [...previous, item])
     setExpanded(item.conversation_id)
+    if (!slowMs || deskVisible || waiting) void refresh()
   }
   const submit = async (body: unknown) => {
     const item = await request<AskItem>('requests', body)

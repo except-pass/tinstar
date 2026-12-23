@@ -124,7 +124,7 @@ export function DeskWorkspace({ slowMs, views, origin, onNavigate, onClearOrigin
   const overviewSearch = { search, canvas, root, density, setDensity, openRelationships, setOpenRelationships, detailedCollapsed, setDetailedCollapsed }
   const workspace = { decisionTarget, consumeDecisionTarget, views, origin, clearOrigin: onClearOrigin, ...floor, ...presentation, setWaitingForReferences, overviewSearch, send, queue, queueError, openDesk, workers, messages, submit }
   return <WorkspaceContext.Provider value={workspace}>
-    <AskProvider decisionUnavailable={!!queueError || !!floor.error} decisionItems={queue?.needsWill ?? queue?.items} onSourceReturn={() => setCloseRequest(value => value + 1)} scene={floor.scene} state={presentation.state} send={send} canBack={views?.canBack} onBack={views?.back} onReturn={destination => {
+    <AskProvider slowMs={slowMs} decisionUnavailable={!!queueError || !!floor.error} decisionItems={queue?.needsWill ?? queue?.items} onSourceReturn={() => setCloseRequest(value => value + 1)} scene={floor.scene} state={presentation.state} send={send} canBack={views?.canBack} onBack={views?.back} onReturn={destination => {
       targetOrigin.current = decisionSourceKey(destination)
       const target = sourceTarget(destination)
       if (target) setDecisionTarget(target)
