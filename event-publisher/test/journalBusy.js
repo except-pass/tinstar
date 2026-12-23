@@ -1,9 +1,8 @@
-import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict'
+import { deepEqual, equal, match, ok, rejects, throws } from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createHmac } from 'node:crypto'
 import { once } from 'node:events'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -12,8 +11,8 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { test } from 'node:test'
 import { githubObserver, githubReader, githubSource } from '../github.js'
-import { publishPage, runRelay } from '../jetstream.js'
-import { jiraConfig, startJiraWebhook } from '../jira.js'
+import { publishPage } from '../jetstream.js'
+import { workflowRunObserver, workflowRunSources } from '../workflowRuns.js'
 import { releaseTagObserver, tagSource } from '../releaseTags.js'
 import {
   BusyTracker,
@@ -144,11 +143,80 @@ test('long-lasting busy episode logs once when it starts and once when it clears
   equal(quietLogs.length, 0)
 })
 
+test('relay stops at the last accounted event when aborted during selection or flush', async () => {
+  for (const abortAt of ['skip', 'select', 'flush']) {
+    const controller = new AbortController()
+    const source = { source_id: 'test' }
+    const stored = []
+    const journal = {
+      events: () => [
+        { sequence: 1, source: { ...source, mode: 'fixture' } },
+        { sequence: 2, source, stateObservation: { topic: 'test' } },
+      ],
+      latestLiveStateSequence() {
+        if (abortAt !== 'flush') controller.abort()
+        return abortAt === 'skip' ? 3 : 2
+      },
+      updateRelay(name, sequence, health, reason, ack, entries) {
+        stored.push(...entries.map(entry => entry.sequence))
+        controller.abort()
+      },
+    }
+    const config = { name: 'test', kind: 'state', subjectPrefixes: ['test'] }
+    const next = await publishPage(journal, config, { publish() { throw new Error('unexpected publish') } }, 0, controller.signal)
+    equal(next, abortAt === 'flush' ? 1 : 0)
+    deepEqual(stored, next ? [1] : [])
+  }
+})
+
+test('release transaction preserves the original fault after automatic rollback', async t => {
+  const journal = new Journal(join(await sandbox(t), 'journal.sqlite'))
+  t.after(() => journal.close())
+  equal(journal.db.prepare('PRAGMA busy_timeout').get().timeout, 5000)
+  const fault = Object.assign(new Error('disk full'), { code: 'ERR_SQLITE_ERROR', errcode: 13 })
+  throws(() => journal.markReleaseTagConflict('candidate', () => {
+    journal.db.exec('ROLLBACK')
+    throw fault
+  }), error => error === fault)
+  equal(journal.hasReleaseTagConflict('candidate'), false)
+})
+
+test('workflow runs and branch reads resume independently and honor the inner busy limit', async t => {
+  const journal = new Journal(join(await sandbox(t), 'journal.sqlite'), { busyTracker: new BusyTracker({ maxWaitMs: 0 }) })
+  t.after(() => journal.close())
+  const workflow = { repository: 'example/repo', path: '.github/workflows/deploy.yml', latestOnBranch: 'main' }
+  const sources = workflowRunSources(workflow)
+  journal.registerSources(sources)
+  const requests = []
+  const reader = { sample: async path => {
+    requests.push(path)
+    return { value: path.includes('branch=') ? { latest: null, count: 0 } : [] }
+  } }
+  let census = 0
+  const observe = workflowRunObserver([workflow], reader, { activeWaits: async () => { census++; return [] } })
+  const signal = new AbortController().signal
+  await observe(journal, signal, new Set([sources[0].source_id]))
+  equal(census, 1)
+  equal(requests.length, 1)
+  equal(requests[0].includes('branch='), false)
+  const original = journal.providerEvidence.bind(journal)
+  let busy = true
+  journal.providerEvidence = (...args) => {
+    if (!busy) return original(...args)
+    busy = false
+    throw new JournalBusyError({ errcode: 5 })
+  }
+  await rejects(pollProvider((j, sig) => observe(j, sig, new Set([sources[1].source_id])), journal, null, signal), isJournalBusyError)
+  equal(census, 1)
+  equal(requests.length, 2)
+  match(requests[1], /branch=main/)
+})
+
 test('relay retries busy checkpoints without resending published events or crashing', async t => {
   const dir = await sandbox(t)
   const dbPath = join(dir, 'journal.sqlite')
   const logs = []
-  const journal = new Journal(dbPath, { busyTracker: new BusyTracker({ log: m => logs.push(m), logAfterMs: 150 }) })
+  const journal = new Journal(dbPath, { busyTimeoutMs: 100, busyTracker: new BusyTracker({ log: m => logs.push(m), logAfterMs: 150 }) })
   t.after(() => journal.close())
 
   const source = { provider: 'jira', source_id: 'jira:cloud:test:project:1', type: 'ticket', home_path: null, coverage: 'test' }
@@ -196,7 +264,7 @@ test('relay retries busy checkpoints without resending published events or crash
 test('subscriber retries busy receipt store without acknowledging broker before storage', async t => {
   const dir = await sandbox(t)
   const dbPath = join(dir, 'sub.sqlite')
-  const journal = new Journal(dbPath)
+  const journal = new Journal(dbPath, { busyTimeoutMs: 100 })
   t.after(() => journal.close())
 
   const server = (await import('node:http')).createServer(async (req, res) => {
@@ -298,7 +366,12 @@ test('pollProvider and githubObserver survive busy journal without losing ETags 
   })
 
   // Verify transaction rollback on error inside write transaction.
-  const origPrepare = journal.db.prepare.bind(journal.db)
+  const linkedPulls = journal.linkedPulls.bind(journal)
+  let reads = 0
+  journal.linkedPulls = url => {
+    if (++reads === 3) throw new JournalBusyError({ errcode: 6 })
+    return linkedPulls(url)
+  }
   let failOnce = true
   const prBody = {
     number: 1, base: { repo: { full_name: 'example/repo' } }, state: 'open', merged: false,
@@ -344,6 +417,8 @@ test('pollProvider and githubObserver survive busy journal without losing ETags 
     return okResult
   }, journal, 1, ctrl.signal)
 
+  equal(ran, 1)
+  equal(seenEtags.length, 2)
   equal(journal.db.isTransaction, false)
   equal(journal.events({ provider: 'github' }).length, 2)
 
@@ -450,6 +525,9 @@ Server.prototype.listen = function (port, host) {
     },
     comment: { id: '11', body: 'edited' },
   })
+  equal((await signAndPost('ignored-link-1', JSON.stringify({
+    webhookEvent: 'issuelink_created', issueLink: { issueLinkType: { style: 'jira_subtask' } },
+  }))).status, 204)
   equal((await signAndPost('ignored-comment-1', ignoredComment)).status, 204)
   equal((await signAndPost('foreign-proj-1', JSON.stringify({
     timestamp: Date.UTC(2026, 0, 1, 12, 2),
@@ -460,19 +538,20 @@ Server.prototype.listen = function (port, host) {
   equal((await signAndPost('bad-json-1', '{not json')).status, 400)
   equal((await signAndPost(null, payload)).status, 400)
   await sleep(50)
+  equal(stderr.match(/busy-del-1.*503.*journal is busy/g)?.length, 1)
+  equal(stderr.match(/ignored-link-1.*ignored.*jira_subtask/g)?.length, 1)
   match(stderr, /ignored-comment-1.*unhandled webhookEvent comment_updated/)
   match(stderr, /foreign-proj-1.*403/)
   match(stderr, /bad-json-1.*invalid JSON body/)
   match(stderr, /invalid-or-missing.*invalid delivery identifier/)
 })
 
-test('GitHub full-read watermark prevents immediate re-read on restart within 10 minutes', async t => {
+test('GitHub last attempt prevents immediate re-read on restart within 10 minutes', async t => {
   const dir = await sandbox(t)
   const dbPath = join(dir, 'journal.sqlite')
   const journal = new Journal(dbPath)
   t.after(() => journal.close())
 
-  // 1. githubObserver records last_full_read_at only on a complete healthy pass (deferred === 0).
   journal.registerSources([githubSource, {
     source_id: 'firstmate:home:gh:task', provider: 'firstmate', type: 'task', home_id: 'gh',
     home_path: '/tmp/gh', mode: 'live', coverage: 'active-backlog', command: 'tasks-axi',
@@ -503,18 +582,7 @@ test('GitHub full-read watermark prevents immediate re-read on restart within 10
     }),
   })
   equal(await observe(journal), true)
-  ok(journal.lastFullReadAt([githubSource.source_id]), 'githubSource full read timestamp persisted')
-
-  // tagSource reports its last_success_at via lastFullReadAt.
-  journal.registerSources([tagSource])
-  equal(journal.lastFullReadAt([tagSource.source_id]), null)
-  journal.recordReleaseTags({
-    startedAt: '2026-12-01T00:00:00.000Z',
-    observedAt: '2026-12-01T00:01:00.000Z',
-    tags: new Map([['v1.0.0', 'a'.repeat(40)]]),
-    reason: null,
-  })
-  equal(journal.lastFullReadAt([tagSource.source_id]), '2026-12-01T00:01:00.000Z')
+  ok(journal.sources().find(source => source.source_id === githubSource.source_id).last_attempt_at)
 
   // 2. pollProvider waits initialDelayMs before first poll and keeps normal interval afterwards.
   const waits = []
@@ -550,8 +618,8 @@ exit 1
   recent.recordReleaseTags({
     startedAt: twoMinutesAgo,
     observedAt: twoMinutesAgo,
-    tags: new Map([['v1.0.0', 'a'.repeat(40)]]),
-    reason: null,
+    tags: null,
+    reason: 'deferred',
   })
   recent.close()
   const serveCfg = join(dir, 'tags-serve.json')
@@ -565,7 +633,7 @@ exit 1
   const [exitCode] = await once(restarted, 'exit')
   equal(exitCode, 0)
   const { readFile } = await import('node:fs/promises')
-  equal(await readFile(ghLog, 'utf8'), '', 'gh must not be called on restart within 10 minutes of last completed full read')
+  equal(await readFile(ghLog, 'utf8'), '', 'gh must not be called on restart within 10 minutes of last deferred pass')
 })
 
 test('real faults end the CLI with distinct clear messages naming the fault', async t => {
@@ -605,7 +673,7 @@ test('real faults end the CLI with distinct clear messages naming the fault', as
 test('busy journal during releaseTagObserver does not repeat GitHub requests', async t => {
   const dir = await sandbox(t)
   const dbPath = join(dir, 'journal.sqlite')
-  const journal = new Journal(dbPath)
+  const journal = new Journal(dbPath, { busyTimeoutMs: 100 })
   t.after(() => journal.close())
   journal.registerSources([tagSource])
 

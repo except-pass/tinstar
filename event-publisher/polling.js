@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises'
-import { isJournalBusyError, retryJournalBusy } from './journal.js'
+import { isJournalBusyError } from './journal.js'
 
 export async function pause(ms, signal) {
   try {
@@ -20,11 +20,7 @@ export async function pollProvider(observe, journal, interval, signal, {
     const start = now()
     let healthy
     try {
-      healthy = await retryJournalBusy(() => observe(journal, signal), {
-        signal,
-        tracker: journal?.busyTracker,
-        maxWaitMs: interval ? Infinity : 30_000,
-      })
+      healthy = await observe(journal, signal)
     } catch (error) {
       if (signal?.aborted && (error.name === 'AbortError' || isJournalBusyError(error))) return false
       throw error

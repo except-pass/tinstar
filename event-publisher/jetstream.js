@@ -119,11 +119,13 @@ export async function publishPage(journal, config, js, sequence, signal) {
   const skipped = []
   const flushSkipped = async () => {
     if (!skipped.length || signal.aborted) return
-    const batch = skipped.splice(0, skipped.length)
+    const last = skipped.at(-1).sequence
     await retryJournalBusy(
-      () => journal.updateRelay(config.name, sequence, 'ok', null, null, batch),
+      () => journal.updateRelay(config.name, last, 'ok', null, null, skipped),
       { signal, tracker },
     )
+    sequence = last
+    skipped.length = 0
   }
   const rows = await retryJournalBusy(
     () => journal.events({ after: sequence, limit: pageSize }),
@@ -138,6 +140,7 @@ export async function publishPage(journal, config, js, sequence, signal) {
       frame = await retryJournalBusy(() => relayFrame(journal, config, event), { signal, tracker })
       if (frame) {
         await flushSkipped()
+        if (signal.aborted) break
         try {
           await js.publish(frame.topic, Buffer.from(JSON.stringify(frame)), {
             msgID: event.event_id,
@@ -154,13 +157,13 @@ export async function publishPage(journal, config, js, sequence, signal) {
         outcome = 'restricted'
       }
     }
-    sequence = event.sequence
-    const entry = { sequence, sourceId: event.source?.source_id ?? 'unknown', outcome }
+    const entry = { sequence: event.sequence, sourceId: event.source?.source_id ?? 'unknown', outcome }
     if (frame) {
       await retryJournalBusy(
-        () => journal.updateRelay(config.name, sequence, 'ok', null, ackAt, entry),
+        () => journal.updateRelay(config.name, event.sequence, 'ok', null, ackAt, entry),
         { signal: signal.aborted ? undefined : signal, tracker, maxWaitMs: signal.aborted ? 1000 : Infinity },
       )
+      sequence = event.sequence
     } else {
       skipped.push(entry)
     }
@@ -201,6 +204,7 @@ export async function runRelay(journal, config, seed, signal) {
           } catch (error) {
             throw new RelayTransportError(`broker connection failed (${error.name})`)
           }
+          if (signal.aborted) break
           if (config.kind === 'jira-owner') await checkOwnerSubject(config, js)
           await retryJournalBusy(() => journal.updateRelay(config.name, sequence, 'connected'), { signal, tracker })
         }

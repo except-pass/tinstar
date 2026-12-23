@@ -49,7 +49,6 @@ CREATE TABLE IF NOT EXISTS sources (
   last_snapshot_id TEXT,
   last_success_at TEXT,
   last_generated_at TEXT,
-  last_full_read_at TEXT,
   health TEXT NOT NULL DEFAULT 'pending',
   reason TEXT,
   counts TEXT
@@ -233,13 +232,11 @@ function isSchemaCurrent(db) {
     db.prepare("SELECT name FROM sqlite_schema WHERE type IN ('table', 'index')").all().map(row => row.name),
   )
   if (!expectedSchemaObjects.every(name => existing.has(name))) return false
-  const sourceCols = new Set(db.prepare('PRAGMA table_info(sources)').all().map(column => String(column.name)))
-  if (!sourceCols.has('last_full_read_at')) return false
   const relayCols = new Set(db.prepare('PRAGMA table_info(jetstream_relays)').all().map(column => String(column.name)))
   return relayCols.has('accounting_from_seq') && relayCols.has('accounting_started_at')
 }
 
-function openJournal(path, readOnly) {
+function openJournal(path, readOnly, busyTimeoutMs) {
   if (!readOnly) {
     path = writerPath(path)
     for (const suffix of ['', '-wal', '-shm', '-journal']) {
@@ -252,9 +249,10 @@ function openJournal(path, readOnly) {
   }
   const db = new DatabaseSync(path, { readOnly })
   try {
-    // Keep busy_timeout short so synchronous SQLite calls never stall the event loop
-    // or webhook listener; callers retry busy errors asynchronously with backoff.
-    db.exec('PRAGMA busy_timeout = 100')
+    if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 2147483647) {
+      throw new JournalConfigurationError('invalid journal busy timeout')
+    }
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`)
     if (!readOnly) {
       if (db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'wal') {
         db.exec('PRAGMA journal_mode = WAL')
@@ -266,12 +264,8 @@ function openJournal(path, readOnly) {
           if (!isSchemaCurrent(db)) {
             const hadConflicts = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'release_tag_conflicts'").get()
             const hadAccounting = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'jetstream_relay_source_accounting'").get()
-            const sourceCols = new Set(db.prepare('PRAGMA table_info(sources)').all().map(c => String(c.name)))
             const relayCols = new Set(db.prepare('PRAGMA table_info(jetstream_relays)').all().map(c => String(c.name)))
             db.exec(schema)
-            if (sourceCols.size > 0 && !sourceCols.has('last_full_read_at')) {
-              db.exec('ALTER TABLE sources ADD COLUMN last_full_read_at TEXT')
-            }
             if (relayCols.size > 0 && !relayCols.has('accounting_from_seq')) {
               db.exec('ALTER TABLE jetstream_relays ADD COLUMN accounting_from_seq INTEGER NOT NULL DEFAULT 0')
             }
@@ -409,7 +403,8 @@ export function describeJournalFault(error) {
  * once on start and once on recovery rather than once per attempt.
  */
 export class BusyTracker {
-  constructor({ log = message => console.error(`events: ${message}`), logAfterMs = 1000, now = () => Date.now() } = {}) {
+  constructor({ maxWaitMs = Infinity, log = message => console.error(`events: ${message}`), logAfterMs = 1000, now = () => Date.now() } = {}) {
+    this.maxWaitMs = maxWaitMs
     this.log = log
     this.logAfterMs = logAfterMs
     this.now = now
@@ -463,7 +458,7 @@ export class BusyTracker {
 export async function retryJournalBusy(fn, {
   signal,
   tracker,
-  maxWaitMs = Infinity,
+  maxWaitMs = tracker?.maxWaitMs ?? Infinity,
   initialDelayMs = 50,
   maxDelayMs = 500,
 } = {}) {
@@ -502,8 +497,8 @@ export async function retryJournalBusy(fn, {
 }
 
 export class Journal {
-  constructor(path, { readOnly = false, busyTracker = new BusyTracker() } = {}) {
-    this.db = openJournal(path, readOnly)
+  constructor(path, { readOnly = false, busyTimeoutMs = 5000, busyTracker = new BusyTracker() } = {}) {
+    this.db = openJournal(path, readOnly, busyTimeoutMs)
     this.busyTracker = busyTracker
   }
 
@@ -637,9 +632,10 @@ export class Journal {
           WHERE source_id = ?
         `).run(observedAt, observedAt, (reason || unroutedCount) ? 'partial' : 'ok', reason ?? (unroutedCount ? 'Jira Owner has no configured route' : null), nextCounts, sourceId)
       }
-      return unroutedCount
+      return accepted ? unroutedCount : null
     })
     if (unrouted) console.error(`Jira Owner routing: ${unrouted} event(s) have no configured route`)
+    return unrouted !== null
   }
 
   linkedPulls(url = null) {
@@ -660,11 +656,9 @@ export class Journal {
 
   recordReleaseTags({ startedAt, observedAt, tags, reason }, beforeCommit) {
     const { source_id: sourceId, type } = tagSource
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    return this.#writeTransaction(() => {
       const previous = this.db.prepare('SELECT last_attempt_at, last_success_at FROM sources WHERE source_id = ?').get(sourceId)
       if (observedAt < startedAt || startedAt <= (previous.last_attempt_at ?? '')) {
-        this.db.exec('COMMIT')
         return false
       }
       const counts = { observed: tags?.size ?? 0, unconfirmed_missing: 0, deleted: 0, dropped_deployments: 0 }
@@ -733,12 +727,8 @@ export class Journal {
       this.db.prepare('UPDATE sources SET last_attempt_at = ?, health = ?, reason = ?, counts = ? WHERE source_id = ?')
         .run(observedAt, tags ? 'ok' : 'unavailable', reason, JSON.stringify(counts), sourceId)
       beforeCommit?.(tags ? this.latestReleaseTag() : null)
-      this.db.exec('COMMIT')
       return !!tags
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   latestReleaseTag() {
@@ -754,15 +744,10 @@ export class Journal {
   }
 
   markReleaseTagConflict(candidate, beforeCommit) {
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    return this.#writeTransaction(() => {
       this.db.prepare('INSERT OR IGNORE INTO release_tag_conflicts (candidate) VALUES (?)').run(candidate)
       beforeCommit()
-      this.db.exec('COMMIT')
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   clearReleaseTagConflict(candidate) {
@@ -778,16 +763,11 @@ export class Journal {
       { action: 'moved', ...(workflowRunId ? { workflow_run_id: workflowRunId } : {}) })
     event.observation = { method: 'comparison', coverage: tagSource.coverage,
       read_method: workflowRunId ? 'GitHub REST GET workflow runs and tags' : 'loopback GET /api/releases and GitHub REST GET tags' }
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    return this.#writeTransaction(() => {
       this.db.prepare(insertEvent + ' ON CONFLICT(event_id) DO NOTHING')
         .run(event_id, tagSource.source_id, tagSource.type, id, JSON.stringify({ ...event, event_id }))
       beforeCommit()
-      this.db.exec('COMMIT')
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   hasReleaseTagMoved(tag) {
@@ -866,16 +846,11 @@ export class Journal {
       read_method: 'GitHub REST GET workflow runs and tags',
       coverage: tagSource.coverage,
     }
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    return this.#writeTransaction(() => {
       const result = this.db.prepare(insertEvent + ' ON CONFLICT(event_id) DO NOTHING')
         .run(event_id, tagSource.source_id, tagSource.type, id, JSON.stringify({ ...event, event_id }))
-      this.db.exec('COMMIT')
       return result.changes > 0
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
   nextReleaseTagEvidence(now) {
@@ -889,8 +864,7 @@ export class Journal {
   }
 
   recordReleaseTagEvidence(target, detail, observedAt, nextAttemptAt) {
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
+    return this.#writeTransaction(() => {
       const current = this.db.prepare(`
         SELECT detail FROM release_tag_evidence JOIN entities
           ON event_id = json_extract(fields, '$.push_event_id')
@@ -929,14 +903,10 @@ export class Journal {
         this.db.prepare('UPDATE release_tag_evidence SET next_attempt_at = ?, detail = ? WHERE event_id = ?')
           .run(nextAttemptAt, updated, target.event_id)
       }
-      this.db.exec('COMMIT')
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
+    })
   }
 
-  recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries, health, reason, counts }, diff, { inTransaction = false, previousBatchAt, fullRead = false } = {}) {
+  recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries, health, reason, counts }, diff, { inTransaction = false, previousBatchAt } = {}) {
     const runPoll = () => {
       const previous = this.db.prepare('SELECT last_attempt_at, last_generated_at, reason, counts FROM sources WHERE source_id = ?').get(source.source_id)
       if (!previous) throw new Error('observation source was not registered')
@@ -1017,11 +987,10 @@ export class Journal {
         this.db.prepare(`
           UPDATE sources SET last_attempt_at = ?, health = ?, reason = ?, counts = ?,
             last_snapshot_id = COALESCE(?, last_snapshot_id), last_success_at = COALESCE(?, last_success_at),
-            last_generated_at = COALESCE(?, last_generated_at),
-            last_full_read_at = COALESCE(?, last_full_read_at)
+            last_generated_at = COALESCE(?, last_generated_at)
           WHERE source_id = ?
         `).run(observedAt, health, reason, JSON.stringify(counts), accepted ? snapshot : null,
-          accepted ? observedAt : null, generatedAt ?? null, fullRead ? observedAt : null, source.source_id)
+          accepted ? observedAt : null, generatedAt ?? null, source.source_id)
       } else health = 'stale'
       return health === 'ok' || health === 'unconnected'
     }
@@ -1395,20 +1364,6 @@ export class Journal {
       }
       return { ...source, ...health, counts }
     })
-  }
-
-  lastFullReadAt(sourceIds) {
-    if (!sourceIds?.length) return null
-    const select = this.db.prepare('SELECT last_full_read_at, last_success_at FROM sources WHERE source_id = ?')
-    let earliest = null
-    for (const sourceId of sourceIds) {
-      const row = select.get(sourceId)
-      // tagSource updates last_success_at in recordReleaseTags on every completed full inventory.
-      const at = row?.last_full_read_at ?? (sourceId === tagSource.source_id ? row?.last_success_at : null)
-      if (!at || !Number.isFinite(Date.parse(at))) return null
-      if (earliest === null || at < earliest) earliest = at
-    }
-    return earliest
   }
 
   tail() {
