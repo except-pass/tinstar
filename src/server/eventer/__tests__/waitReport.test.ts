@@ -405,7 +405,7 @@ describe('Eventer read-only waiting card comparison report', () => {
       const entry = stale.cards.find(c => c.wait.card_key === key)!
       expect(entry.source.freshness).toBe('fresh')
       expect(entry.event_sources).toMatchObject([{
-        source_id: 'guardian:bench', freshness: 'stale', health: 'stale', reason: expect.stringMatching(/expired/),
+        source_id: 'guardian:bench', freshness: 'stale', health: 'stale', reason: 'The source has not reported in time',
       }])
     }
     store.ingestState({
