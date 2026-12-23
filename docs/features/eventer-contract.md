@@ -29,13 +29,15 @@ The snapshot includes last known `Waiting For` cards even when no listener is bo
 
 When Jira denies project access or Tin Star evicts a Jira issue, Eventer replaces affected wait payloads in retained deltas with `card_removed` and sends the removal live. Discard the card by ID even if its wait already ended.
 
-`board:*` entries in `coverage.sources` describe board reads. Before the first read, health is `unknown` and `last_observed_at` is null. When a fresh read expires, the source and its waits become `stale`. A fresh, complete read restores freshness even if the wait text is unchanged. Board sources have no journal accounting and play no part in evaluating `missing_expected_event`.
+`board:*` entries in `coverage.sources` describe board reads. Before the first read, health is `unknown` and `last_observed_at` is null. At the read’s `fresh_until` deadline, the source and its waits become `stale`. A fresh, complete read restores freshness even if the wait text is unchanged. Board sources have no journal accounting and play no part in evaluating `missing_expected_event`.
 
 ## Distinguishing unknown from zero
 
 - The event summary `no_match` is valid only when `evaluation_status === 'complete'` and every recorded listener result is `no_match` or `reset`.
 - `not_evaluated`, `source_stale`, `source_missing`, `partial_coverage`, and `unknown` each carry distinct status values.
 - A `stale` observation may retain its last known value. For `expired`, `missing`, or `unknown` observations, `state` must be `null`.
+- A non-board source with health `ok` becomes `stale` once its `fresh_until` deadline has passed. Sources without a deadline do not age automatically. A fresh report can restore health and emit `source_health_changed` even when the state value is unchanged.
+- If a relevant source loses coverage while a `missing_expected_event` listener is armed, an event still missing at the deadline yields `unknown` even if the source recovered before then.
 - A matching journal total alone cannot establish complete coverage. See [`reconcileJournalAccounting`](../../src/shared/eventer.ts) for how source health and checkpoints affect the result.
 
 ## Catching up after a disconnect
