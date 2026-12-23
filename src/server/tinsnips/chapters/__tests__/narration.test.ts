@@ -32,6 +32,7 @@ describe('what the narrator says', () => {
 
   it('names the moment from the finding, else from its label', () => {
     expect(momentSentence({ text: 'lamp.mp4 stays blue', label: 'Lamp', at: '1:10' }, ['lamp.mp4'])).toBe('The recording stays blue.')
+    expect(momentSentence({ text: 'lamp.mp4 stays blue', label: null, at: '1:10', reported: true }, ['lamp.mp4'])).toBe('The worker reports: The recording stays blue.')
     expect(momentSentence({ text: null, label: 'LED ring', at: '1:10' }, [])).toBe('Watch for the LED ring.')
   })
 })

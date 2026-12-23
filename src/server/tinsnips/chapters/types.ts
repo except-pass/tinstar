@@ -1,3 +1,6 @@
+import type { PresentationBlock } from '../../../tinsnips/presentation'
+import type { Comparison } from './comparisons'
+import type { WrittenProof } from './written'
 import type { ReviewPacket } from '../../../shared/reviewPacket'
 import type { TinsnipsChapter, TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import type { InspectorVerdict } from '../../inspector/reviewer/types'
@@ -64,6 +67,10 @@ export interface PlannedChapter {
   pictures: TinsnipsMediaDescriptor[]
   /** Burned-in name of each picture, such as Before and After. */
   picture_labels: string[]
+  /** Every pair found. The clip may show only the first ones. */
+  comparisons?: Comparison[]
+  /** For a card without media: what can be read instead. */
+  written?: WrittenProof | null
   cited_times_s: number[]
   play: PlayWindow | null
   build_revision: string
@@ -104,6 +111,9 @@ export type CardChapter = TinsnipsChapter & {
   decisive_s: number | null
   decisive_origin: PlannedChapter['decisive_origin']
   decisive_source: string | null
+  /** Every original the clip shows. Losing one of them closes the clip. */
+  source_media_ids: string[]
+  blocks?: PresentationBlock[]
   fallback_text: string | null
   /** Equal for chapters of different cards that play the same seconds of the same recording. */
   moment_id: string | null

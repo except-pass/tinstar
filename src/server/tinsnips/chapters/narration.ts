@@ -44,9 +44,10 @@ export function requestSentence(candidates: Array<string | null | undefined>): s
   return null
 }
 
-export function momentSentence(moment: { text: string | null; label: string | null; at: string | null }, filenames: string[]): string | null {
+export function momentSentence(moment: { text: string | null; label: string | null; at: string | null; reported?: boolean }, filenames: string[]): string | null {
   const said = oneSentence(moment.text, MOMENT_WORDS, filenames)
-  if (said) return said
+  // The viewer still has to judge a worker's claim, so it is not spoken as a fact.
+  if (said) return moment.reported ? `The worker reports: ${said}` : said
   if (moment.label) {
     // Keep names and abbreviations as written. Only an ordinary first capital goes.
     const label = /^\p{Lu}\p{Ll}/u.test(moment.label) ? moment.label.charAt(0).toLowerCase() + moment.label.slice(1) : moment.label
