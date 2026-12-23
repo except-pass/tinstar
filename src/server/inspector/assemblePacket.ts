@@ -228,32 +228,39 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   const sections = new Map(criterionIds.map(id => [id, [] as string[]]))
   const outside: string[] = []
   let active: string[] = []
+  let depth = 0
   const lines = text.split(/\r?\n/)
   for (const line of lines) {
-    const heading = /^\s*#+\s/.test(line)
-    let inline = false
+    const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
+    let inline: string[] | undefined
     if (heading) {
       const ids = matchIds(line)
-      if (ids.length) active = ids
+      if (ids.length || !depth || heading <= depth) {
+        active = ids
+        depth = ids.length ? heading : 0
+      }
     } else {
       let rest = line.replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?/i, '')
       const ids: string[] = []
       for (const id of matchIds(rest)) {
-        if (!rest.startsWith(id) || /[\w-]/.test(rest.charAt(id.length))) break
+        const separator = ids.length ? /^\s*(?:,|&|and\b)\s*/i.exec(rest)?.[0] : ''
+        if (separator === undefined || !rest.startsWith(id, separator.length)) break
+        const end = separator.length + id.length
+        if (/[\w-]/.test(rest.charAt(end))) break
         ids.push(id)
-        rest = rest.slice(id.length)
-        const separator = /^\s*(?:,|&|and\b)\s*/i.exec(rest)
-        if (!separator) break
-        rest = rest.slice(separator[0].length)
+        rest = rest.slice(end)
       }
-      if (ids.length) {
+      if (ids.length && /^\s*:?\s*$/.test(rest)) {
         active = ids
-        inline = !/^\s*:?\s*$/.test(rest)
+        depth = 0
+      } else if (ids.length) {
+        inline = ids
+        if (!depth) active = []
       }
     }
-    if (!active.length) outside.push(line)
-    for (const id of active) sections.get(id)?.push(line)
-    if (inline) active = []
+    const targets = inline ?? active
+    if (!targets.length) outside.push(line)
+    for (const id of targets) sections.get(id)?.push(line)
   }
 
   if (outside.length === lines.length) return [{ criterionIds, text }]
