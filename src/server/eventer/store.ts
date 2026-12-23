@@ -222,19 +222,68 @@ function canonicalCardSignature(card: EventerCardWait): string {
   })
 }
 
+const sourceTimeoutReason = 'The source has not reported in time'
+
+function quietCiSource(source: EventerSourceHealth): EventerSourceHealth {
+  return { ...source, health: 'unknown', reason: 'Reports only when a CI run finishes' }
+}
+
+function stateSourceHealth(
+  state: EventerStateObservation,
+  existingSource: EventerSourceHealth | undefined,
+  nowMs: number,
+): EventerSourceHealth {
+  const isFutureObservation = Date.parse(state.observed_at) > nowMs
+  const freshUntilMs = Date.parse(state.fresh_until)
+  const sourceHealthValue: EventerSourceHealth['health'] =
+    isFutureObservation
+      ? (existingSource?.health ?? 'unknown')
+      : state.freshness === 'fresh' && nowMs < freshUntilMs ? 'ok'
+        : state.freshness === 'stale' || (state.freshness === 'fresh' && nowMs >= freshUntilMs) ? 'stale'
+          : state.freshness === 'missing' ? 'unavailable'
+            : 'unknown'
+  const sourceHealth: EventerSourceHealth = {
+    source_id: state.source_id,
+    provider: state.source_id.split(':')[0] ?? state.family,
+    family: state.family,
+    health: sourceHealthValue,
+    reason: isFutureObservation
+      ? (existingSource?.reason ?? 'State observation timestamp is ahead of clock')
+      : sourceHealthValue === 'ok' ? null : `State ${state.topic} is ${state.freshness}`,
+    last_observed_at: state.observed_at,
+    last_success_at: !isFutureObservation && sourceHealthValue === 'ok' ? state.observed_at : (existingSource?.last_success_at ?? null),
+    fresh_until: isFutureObservation ? (existingSource?.fresh_until ?? null) : state.fresh_until,
+    journal_accounting: existingSource?.journal_accounting ?? null,
+  }
+  if (!isFutureObservation && state.source_id === 'github:workflow-completion' &&
+      (sourceHealthValue === 'stale' || state.freshness === 'expired')) {
+    if (existingSource && existingSource.health !== 'ok' && existingSource.health !== 'unknown') {
+      return effectiveSourceHealth(existingSource, nowMs)
+    }
+    return quietCiSource(sourceHealth)
+  }
+  return sourceHealth
+}
+
 function effectiveSourceHealth(source: EventerSourceHealth, nowMs: number): EventerSourceHealth {
-  if (source.health !== 'ok' || source.fresh_until === null) return source
+  if (source.fresh_until === null) return source
+  if (source.health === 'stale' && source.source_id === 'github:workflow-completion' &&
+      Date.parse(source.fresh_until) <= nowMs &&
+      (source.reason === sourceTimeoutReason || /^State \S+ is (fresh|stale)$/.test(source.reason ?? ''))) {
+    return quietCiSource(source)
+  }
+  if (source.health !== 'ok') return source
   const board = isBoardSource(source)
   const deadline = Date.parse(source.fresh_until)
   // Absence listeners count coverage through the deadline itself. Boards expire at the boundary.
   if (deadline < nowMs || (board && deadline === nowMs)) {
     if (source.source_id === 'github:workflow-completion') {
-      return { ...source, health: 'unknown', reason: 'Reports only when a CI run finishes' }
+      return quietCiSource(source)
     }
     return {
       ...source,
       health: 'stale',
-      reason: board ? 'Board data is older than its freshness window' : 'The source has not reported in time',
+      reason: board ? 'Board data is older than its freshness window' : sourceTimeoutReason,
     }
   }
   return source
@@ -2272,26 +2321,7 @@ export class EventerStore {
 
       const existingSource = this.readSourcesMap().get(state.source_id)
       this.latchExpiredSource(existingSource, nowMs)
-      const sourceHealthValue: EventerSourceHealth['health'] =
-        isFutureObservation
-          ? (existingSource?.health ?? 'unknown')
-          : state.freshness === 'fresh' && nowMs < freshUntilMs ? 'ok'
-            : state.freshness === 'stale' || (state.freshness === 'fresh' && nowMs >= freshUntilMs) ? 'stale'
-              : state.freshness === 'missing' ? 'unavailable'
-                : 'unknown'
-      const sourceHealth: EventerSourceHealth = {
-        source_id: state.source_id,
-        provider: state.source_id.split(':')[0] ?? state.family,
-        family: state.family,
-        health: sourceHealthValue,
-        reason: isFutureObservation
-          ? (existingSource?.reason ?? 'State observation timestamp is ahead of clock')
-          : sourceHealthValue === 'ok' ? null : `State ${state.topic} is ${state.freshness}`,
-        last_observed_at: state.observed_at,
-        last_success_at: !isFutureObservation && sourceHealthValue === 'ok' ? state.observed_at : (existingSource?.last_success_at ?? null),
-        fresh_until: isFutureObservation ? (existingSource?.fresh_until ?? null) : state.fresh_until,
-        journal_accounting: existingSource?.journal_accounting ?? null,
-      }
+      const sourceHealth = stateSourceHealth(state, existingSource, nowMs)
       this.db.prepare(`
         INSERT INTO eventer_sources (source_id, health_json, updated_at) VALUES (?, ?, ?)
         ON CONFLICT(source_id) DO UPDATE SET health_json = excluded.health_json, updated_at = excluded.updated_at
@@ -2418,8 +2448,8 @@ export class EventerStore {
 
     const result = this.inTx(() => {
       const dueFutureStateRows = this.db.prepare(
-        'SELECT topic, state_json, fresh_until_ms FROM eventer_states WHERE pending_future_eval = 1 AND observed_at_ms <= ? ORDER BY observed_at_ms ASC, topic ASC',
-      ).all(nowMs) as Array<{ topic: string; state_json: string; fresh_until_ms: number }>
+        'SELECT topic, state_json FROM eventer_states WHERE pending_future_eval = 1 AND observed_at_ms <= ? ORDER BY observed_at_ms ASC, topic ASC',
+      ).all(nowMs) as Array<{ topic: string; state_json: string }>
 
       const changes: EventerChange[] = []
       const updatedListeners: EventerListener[] = []
@@ -2433,22 +2463,7 @@ export class EventerStore {
           const state = JSON.parse(stateRow.state_json) as EventerStateObservation
           const existingSource = this.readSourcesMap().get(state.source_id)
           this.latchExpiredSource(existingSource, nowMs)
-          const sourceHealthValue: EventerSourceHealth['health'] =
-            state.freshness === 'fresh' && nowMs < stateRow.fresh_until_ms ? 'ok'
-              : state.freshness === 'stale' || (state.freshness === 'fresh' && nowMs >= stateRow.fresh_until_ms) ? 'stale'
-                : state.freshness === 'missing' ? 'unavailable'
-                  : 'unknown'
-          const sourceHealth: EventerSourceHealth = {
-            source_id: state.source_id,
-            provider: state.source_id.split(':')[0] ?? state.family,
-            family: state.family,
-            health: sourceHealthValue,
-            reason: sourceHealthValue === 'ok' ? null : `State ${state.topic} is ${state.freshness}`,
-            last_observed_at: state.observed_at,
-            last_success_at: sourceHealthValue === 'ok' ? state.observed_at : (existingSource?.last_success_at ?? null),
-            fresh_until: state.fresh_until,
-            journal_accounting: existingSource?.journal_accounting ?? null,
-          }
+          const sourceHealth = stateSourceHealth(state, existingSource, nowMs)
           this.db.prepare(`
             INSERT INTO eventer_sources (source_id, health_json, updated_at) VALUES (?, ?, ?)
             ON CONFLICT(source_id) DO UPDATE SET health_json = excluded.health_json, updated_at = excluded.updated_at

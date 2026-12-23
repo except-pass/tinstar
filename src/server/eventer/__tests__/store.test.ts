@@ -322,6 +322,42 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.close()
   })
 
+  it.each(['replay', 'delayed tick'] as const)('keeps expired CI observations quiet on %s', mode => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const deltas: EventerDelta[] = []
+    store.subscribeDeltas(delta => deltas.push(delta))
+    const deadline = T0 + 180_000
+    store.ingestState({
+      kind: 'state', event_id: 'ci-run', source_id: 'github:workflow-completion', environment: 'lab', family: 'github',
+      topic: 'tinstar.state.lab.sample', subject: { type: 'sample', id: 'sample' },
+      observed_at: iso(T0), fresh_until: iso(deadline), freshness: mode === 'replay' ? 'stale' : 'fresh',
+      revision: null, state: { completed: true }, summary: 'Run finished', evidence_pointer: null,
+    }, mode === 'replay' ? deadline : T0 - 1)
+    store.processTicks(deadline)
+    const quiet = { health: 'unknown', reason: 'Reports only when a CI run finishes', last_success_at: null }
+    expect(store.getCoverageSummary(deadline).sources[0]).toMatchObject(quiet)
+    expect(deltas.flatMap(d => d.changes).filter(c => c.kind === 'source_health_changed')).toMatchObject([
+      { source: quiet },
+    ])
+    store.close()
+  })
+
+  it.each(['The source has not reported in time', 'State tinstar.state.lab.sample is stale',
+    'State tinstar.state.lab.sample is fresh', 'Publisher reported stale data'])('handles persisted CI staleness from %s', reason => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const source = {
+      source_id: 'github:workflow-completion', provider: 'github', family: 'github', health: 'stale',
+      reason, last_observed_at: iso(T0), last_success_at: iso(T0), fresh_until: iso(T0 + 180_000), journal_accounting: null,
+    } as const
+    store.upsertSourceHealth(source, T0)
+    const expected = reason === 'Publisher reported stale data'
+      ? source : { ...source, health: 'unknown', reason: 'Reports only when a CI run finishes' }
+    expect(store.getSnapshot(T0 + 180_001).coverage.sources[0]).toMatchObject(expected)
+    store.processTicks(T0 + 180_001)
+    expect(store.getCoverageSummary(T0 + 180_001).sources[0]).toMatchObject(expected)
+    store.close()
+  })
+
   it('preserves a reported CI source failure after the observation expires', () => {
     const store = new EventerStore({ dbPath: ':memory:' })
     const failure = {
