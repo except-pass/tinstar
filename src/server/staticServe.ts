@@ -58,6 +58,16 @@ export function decideStaticServe(
     return { kind: 'not-found' }
   }
 
+  // TinSnips is a separate client entry. /tinsnips must not fall through to the
+  // main review app's index.html.
+  if (pathname === '/tinsnips' || pathname === '/tinsnips/') {
+    const tinsnipsPath = join(clientDir, 'tinsnips.html')
+    if (fileExists(tinsnipsPath)) {
+      return { kind: 'file', filePath: tinsnipsPath, mime: 'text/html' }
+    }
+    return { kind: 'not-found' }
+  }
+
   const indexPath = join(clientDir, 'index.html')
   if (fileExists(indexPath)) return { kind: 'spa', indexPath }
   return { kind: 'not-found' }

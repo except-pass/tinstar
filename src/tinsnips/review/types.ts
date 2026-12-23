@@ -1,0 +1,100 @@
+export type QueueGroup = 'needs_input' | 'recommended' | 'gathering'
+export type ReviewDestination = 'Done' | 'Waiting for Prod Release'
+export type QueueFilter = 'all' | 'needs' | 'recommended'
+export type SourceState = 'available' | 'missing' | 'stale' | 'closed'
+
+export interface QueueCard {
+  id: string
+  area: string
+  title: string
+  group: QueueGroup
+  held: boolean
+  destination: ReviewDestination
+  batchEligible: boolean
+  hasPlayableMedia: boolean
+  thumbLabel: string
+}
+
+export interface QueueAnswer {
+  snapshotId: string
+  sample: boolean
+  liveActionsEnabled: boolean
+  cards: QueueCard[]
+}
+
+export interface ContextLink {
+  label: string
+  url: string | null
+  unavailableReason: string | null
+}
+
+export interface CriterionView {
+  id: string
+  expected: string
+  workerReport: string
+  independentResult: string
+  statusLabel: string
+  gap: string | null
+  sourceLabel: string
+  sourceUrl: string | null
+  sourceState: SourceState
+  sourceUnavailableReason: string | null
+  citedTimeS: number | null
+}
+
+export interface ChapterView {
+  id: string
+  title: string
+  startS: number
+}
+
+export interface MediaView {
+  kind: 'video' | 'image' | 'metrics' | 'none'
+  src: string | null
+  poster: string | null
+  label: string
+  caption: string | null
+  sourceState: SourceState
+  sourceNote: string | null
+  metrics?: Array<{ value: string; label: string }>
+  wideNote?: string | null
+}
+
+export interface FindingView {
+  recommendation: string
+  tone: 'mint' | 'gold'
+  observation: string
+  remainingQuestion: string | null
+  nextStep: string | null
+  testGap: string | null
+}
+
+export interface CardDetail {
+  id: string
+  area: string
+  title: string
+  revision: string
+  destination: ReviewDestination
+  group: QueueGroup
+  batchEligible: boolean
+  workItem: ContextLink | null
+  cardLink: ContextLink
+  related: ContextLink[]
+  problem: string
+  askedFor: string
+  media: MediaView
+  chapters: ChapterView[]
+  finding: FindingView
+  criteriaIntro: string
+  criteria: CriterionView[]
+  background: string[]
+  sources: ContextLink[]
+  sourceLine: string
+}
+
+export interface CardAnswer {
+  snapshotId: string
+  sample: boolean
+  liveActionsEnabled: boolean
+  card: CardDetail
+}

@@ -1,0 +1,158 @@
+import { BrandMark, Icon } from './icons'
+import { needsInput, queueCounts, visibleCards } from './queue'
+import { ThumbArt } from './thumb'
+import type { QueueAnswer, QueueCard, QueueFilter } from './types'
+
+interface QueueViewProps {
+  answer: QueueAnswer
+  filter: QueueFilter
+  searchOpen: boolean
+  search: string
+  onFilter: (filter: QueueFilter) => void
+  onToggleSearch: () => void
+  onSearch: (value: string) => void
+  onReview: () => void
+  onSpotCheck: () => void
+  onApproveBatch: () => void
+  onOpenCard: (card: QueueCard) => void
+}
+
+export function QueueView({
+  answer,
+  filter,
+  searchOpen,
+  search,
+  onFilter,
+  onToggleSearch,
+  onSearch,
+  onReview,
+  onSpotCheck,
+  onApproveBatch,
+  onOpenCard,
+}: QueueViewProps) {
+  const counts = queueCounts(answer)
+  const needs = needsInput(answer.cards)
+  const visible = visibleCards(answer, filter, search)
+  const term = search.trim()
+  const showGathering = filter === 'all' && !term && counts.gathering > 0
+
+  return (
+    <main>
+      <header>
+        <div className="brand">
+          <BrandMark />
+          TinSnips
+        </div>
+        <div className="actions">
+          {answer.sample ? <span className="tag">Sample</span> : null}
+        </div>
+      </header>
+      {!answer.liveActionsEnabled ? (
+        <p className="notice">Live actions are switched off.</p>
+      ) : null}
+      <section className="summary" aria-label="Review options">
+        <div className="line">
+          <div className="count">
+            <span className="num gold">{counts.needs}</span>
+            {counts.needs === 1 ? 'Needs' : 'Need'} your input
+          </div>
+          <button className="btn yellow" type="button" onClick={onReview} disabled={counts.needs === 0}>
+            <Icon id="play" size={17} />
+            Review
+          </button>
+        </div>
+        <div className="line">
+          <div className="count">
+            <span className="num mint">{counts.recommended}</span>
+            Recommended for approval
+          </div>
+          <div className="actions">
+            <button className="btn" type="button" onClick={onSpotCheck} disabled={counts.recommended === 0}>
+              <Icon id="play" size={17} />
+              Spot-check
+            </button>
+            <button className="btn green" type="button" onClick={onApproveBatch} disabled={counts.recommended === 0}>
+              <Icon id="yes" size={17} />
+              Approve {counts.recommended}
+            </button>
+          </div>
+        </div>
+      </section>
+      <div className="headline">
+        <h1>Review queue</h1>
+        <button className="icon" type="button" aria-label="Search cards" onClick={onToggleSearch}>
+          <Icon id={searchOpen ? 'close' : 'search'} />
+        </button>
+      </div>
+      <div className="searchbox" hidden={!searchOpen}>
+        <input
+          type="search"
+          placeholder="Search by title or card ID"
+          aria-label="Search by title or card ID"
+          value={search}
+          onChange={(event) => onSearch(event.target.value)}
+        />
+      </div>
+      <div className="filters" aria-label="Filter cards">
+        {(
+          [
+            ['all', 'All'],
+            ['needs', 'Needs input'],
+            ['recommended', 'Recommended'],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            className={`group ${filter === key ? 'on' : ''}`}
+            type="button"
+            aria-pressed={filter === key}
+            onClick={() => onFilter(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <section aria-label="Review cards">
+        {visible.length === 0 ? (
+          <p className="empty">{term ? 'No matching cards.' : 'No cards left in this view.'}</p>
+        ) : (
+          visible.map((card) => {
+            const ask = needs.includes(card)
+            const tone = ask ? 'gold' : 'mint'
+            return (
+              <button key={card.id} className="row" type="button" onClick={() => onOpenCard(card)}>
+                <span className="thumb">
+                  <ThumbArt seed={card.id} label={card.thumbLabel} />
+                  {card.hasPlayableMedia ? (
+                    <span className="play">
+                      <Icon id="play" size={16} />
+                    </span>
+                  ) : null}
+                </span>
+                <span>
+                  <span className="meta">
+                    <span className={tone}>{card.id}</span> · {card.area}
+                    {card.held ? ' · Held' : ''}
+                  </span>
+                  <h3>{card.title}</h3>
+                </span>
+                <span className={`status ${tone}`}>
+                  <Icon id={ask ? 'ask' : 'yes'} size={16} />
+                  {ask ? 'Needs input' : 'Recommended'}
+                </span>
+              </button>
+            )
+          })
+        )}
+      </section>
+      <div>
+        {showGathering ? (
+          <div className="foot">
+            <Icon id="clock" size={17} />
+            {counts.gathering} {counts.gathering === 1 ? 'card' : 'cards'} still gathering evidence
+          </div>
+        ) : null}
+      </div>
+    </main>
+  )
+}
