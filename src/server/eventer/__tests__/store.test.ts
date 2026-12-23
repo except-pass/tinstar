@@ -276,6 +276,7 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
 
   it.each([
     ['github:workflow-completion', 60_000, 180_000],
+    ['github:workflow-deployment', 60_000, 180_000],
     ['guardian:lab:sample', 600_000, 720_000],
   ] as const)('ages %s across restart and streams expiry and repeat recovery once', (source_id, interval, lifetime) => {
     const dir = mkdtempSync(join(tmpdir(), 'eventer-freshness-'))
@@ -301,21 +302,72 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     const expired = T0 + interval + lifetime + 1
     store = new EventerStore({ dbPath })
     listen()
-    const stale = { source_id, health: 'stale', reason: 'The source has not reported in time' }
-    expect(store.getSnapshot(expired).coverage.sources[0]).toMatchObject(stale)
+    const aged = source_id === 'github:workflow-completion'
+      ? { source_id, health: 'unknown', reason: 'Reports only when a CI run finishes', last_success_at: iso(T0 + interval) }
+      : { source_id, health: 'stale', reason: 'The source has not reported in time' }
+    expect(store.getSnapshot(expired).coverage.sources[0]).toMatchObject(aged)
     store.processTicks(expired)
     store.processTicks(expired + 1)
     store.close()
     store = new EventerStore({ dbPath })
     listen()
-    expect(store.getCoverageSummary(expired + 2).sources[0]).toMatchObject(stale)
+    expect(store.getCoverageSummary(expired + 2).sources[0]).toMatchObject(aged)
     expect(report(expired + 3).entry).toBeNull()
     expect(store.getSnapshot(expired + 3).coverage.sources[0]).toMatchObject({ health: 'ok', reason: null })
     expect(deltas.flatMap(d => d.changes).filter(c => c.kind === 'source_health_changed')).toMatchObject([
       { source: { health: 'ok', fresh_until: iso(T0 + interval + lifetime) } },
-      { source: stale },
+      { source: aged },
       { source: { health: 'ok', reason: null } },
     ])
+    store.close()
+  })
+
+  it.each(['replay', 'delayed tick'] as const)('keeps expired CI observations quiet on %s', mode => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const deltas: EventerDelta[] = []
+    store.subscribeDeltas(delta => deltas.push(delta))
+    const deadline = T0 + 180_000
+    store.ingestState({
+      kind: 'state', event_id: 'ci-run', source_id: 'github:workflow-completion', environment: 'lab', family: 'github',
+      topic: 'tinstar.state.lab.sample', subject: { type: 'sample', id: 'sample' },
+      observed_at: iso(T0), fresh_until: iso(deadline), freshness: mode === 'replay' ? 'stale' : 'fresh',
+      revision: null, state: { completed: true }, summary: 'Run finished', evidence_pointer: null,
+    }, mode === 'replay' ? deadline : T0 - 1)
+    store.processTicks(deadline)
+    const quiet = { health: 'unknown', reason: 'Reports only when a CI run finishes', last_success_at: null }
+    expect(store.getCoverageSummary(deadline).sources[0]).toMatchObject(quiet)
+    expect(deltas.flatMap(d => d.changes).filter(c => c.kind === 'source_health_changed')).toMatchObject([
+      { source: quiet },
+    ])
+    store.close()
+  })
+
+  it.each(['The source has not reported in time', 'State tinstar.state.lab.sample is stale',
+    'State tinstar.state.lab.sample is fresh', 'Publisher reported stale data'])('handles persisted CI staleness from %s', reason => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const source = {
+      source_id: 'github:workflow-completion', provider: 'github', family: 'github', health: 'stale',
+      reason, last_observed_at: iso(T0), last_success_at: iso(T0), fresh_until: iso(T0 + 180_000), journal_accounting: null,
+    } as const
+    store.upsertSourceHealth(source, T0)
+    const expected = reason === 'Publisher reported stale data'
+      ? source : { ...source, health: 'unknown', reason: 'Reports only when a CI run finishes' }
+    expect(store.getSnapshot(T0 + 180_001).coverage.sources[0]).toMatchObject(expected)
+    store.processTicks(T0 + 180_001)
+    expect(store.getCoverageSummary(T0 + 180_001).sources[0]).toMatchObject(expected)
+    store.close()
+  })
+
+  it('preserves a reported CI source failure after the observation expires', () => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const failure = {
+      source_id: 'github:workflow-completion', provider: 'github', family: 'github', health: 'unavailable',
+      reason: 'Cannot read runs', last_observed_at: iso(T0), last_success_at: iso(T0 - 1000),
+      fresh_until: iso(T0 + 180_000), journal_accounting: null,
+    } as const
+    store.upsertSourceHealth(failure, T0)
+    store.processTicks(T0 + 180_001)
+    expect(store.getCoverageSummary(T0 + 180_001).sources[0]).toMatchObject(failure)
     store.close()
   })
 
@@ -350,14 +402,15 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.close()
   })
 
-  it.each(['pause', 'stale', 'unavailable', 'accounting', 'late gap', 'expired', 'recovery with tick', 'recovery without tick', 'boundary', 'healthy'])('checks absence coverage through %s', mode => {
+  it.each(['pause', 'stale', 'unavailable', 'accounting', 'late gap', 'expired', 'recovery with tick', 'recovery without tick', 'quiet CI recovery', 'boundary', 'healthy'])('checks absence coverage through %s', mode => {
     const store = new EventerStore({ dbPath: ':memory:' })
     const source = {
-      source_id: 'ci:runner', provider: 'ci', family: 'ci' as const, health: 'ok' as const,
+      source_id: mode === 'quiet CI recovery' ? 'github:workflow-completion' : 'ci:runner',
+      provider: 'ci', family: 'ci' as const, health: 'ok' as const,
       reason: null, last_observed_at: iso(T0), last_success_at: iso(T0), fresh_until: iso(T0 + (mode === 'expired' ? 11_999 : mode === 'boundary' ? 12_000 : 20_000)),
       journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
     }
-    const recovers = mode === 'recovery with tick' || mode === 'recovery without tick'
+    const recovers = mode === 'recovery with tick' || mode === 'recovery without tick' || mode === 'quiet CI recovery'
     store.syncJournalAccounting([recovers ? { ...source, fresh_until: iso(T0 + 1000) } : source], 1, T0)
     const { listener } = store.registerWatch({
       operation_id: 'absence', label: 'Missing heartbeat',
