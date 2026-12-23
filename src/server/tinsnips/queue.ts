@@ -126,7 +126,7 @@ export async function buildQueueAnswer(input: {
       readStatus = 'failed'
       readReason = 'This card could not be read.'
     }
-    const verdict = input.store.latestVerdict(target.key)
+    const verdict = input.store.latestVerdict(target.key, target.id)
     if (packet) packet = reviewedPacket(packet, verdict)
     const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null })
     const skip = packet && input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
@@ -193,10 +193,10 @@ export async function buildCardAnswer(input: {
   const target = await resolveCardTarget(input.source, input.cardKey)
   if (!target) throw new TinsnipsNotFoundError(`Card ${input.cardKey} is not in the current queue`)
   const raw = input.packet ?? await input.source.readPacket(target)
-  const packet = { ...reviewedPacket(raw, input.store.latestVerdict(target.key)) }
+  const verdict = input.store.latestVerdict(target.key, target.id)
+  const packet = { ...reviewedPacket(raw, verdict) }
   const hold = input.source.readHold ? await input.source.readHold(target) : null
   const facts = input.source.readFacts ? await input.source.readFacts(target) : null
-  const verdict = input.store.latestVerdict(target.key)
   const ranked = rankCard({
     packet,
     readStatus: 'found',

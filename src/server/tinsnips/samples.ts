@@ -65,6 +65,7 @@ function blocks(packet: ReviewPacket, index: number, urls: string[]): Presentati
   }] }]
   if (index === 4) return [{ ...base, format: 'sequence', steps: [1, 8, 18].map((t, i) => ({
     step_id: String(i), timestamp_label: t + ' s', timestamp_s: t, actor: 'Timer', action: ['Start', 'Progress', 'Finish'][i]!,
+    media_url: null, poster_url: null, media_caption: null,
     observation: 'The timer reads ' + t + ' seconds.', decisive: i === 1, source_evidence_id: packet.evidence[0]!.evidence_id,
   })) }]
   if (index === 5) return [{ ...base, format: 'evidence_summary', fallback_reason: 'primary',

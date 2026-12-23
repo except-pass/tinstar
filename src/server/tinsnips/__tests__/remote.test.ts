@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { reviewerVerdictCurrency } from '../../../shared/reviewPacket'
+import { buildQueueAnswer } from '../queue'
 import { INSPECTOR_VERDICT_SCHEMA } from '../../inspector/reviewer/types'
 import { importVerdicts } from '../import'
 import { packetFromCopy, RemoteTinStarSource } from '../source'
@@ -57,10 +57,19 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
       exception_record: { needed: false, key_question: null, proposed_next_action: null },
       logged_at: at, model: 'sample', sandbox: 'read-only' }
     await writeFile(join(root, 'results.jsonl'), JSON.stringify({ ...verdict, verdict, build_revision: packet.build.revision }))
-    expect(await importVerdicts(root, source, store)).toMatchObject({ current: 1 })
+    const reads = vi.spyOn(source, 'readPacket')
+    const lists = vi.spyOn(source, 'listReviewCards')
+    expect(await importVerdicts(root, store)).toMatchObject({ imported: 1 })
+    expect(store.latestVerdict(key, 'another-record')).toBeNull()
+    expect(await importVerdicts(root, store)).toMatchObject({ unchanged: 1 })
+    expect(lists).not.toHaveBeenCalled()
+    expect(reads).not.toHaveBeenCalled()
+    const queue = () => buildQueueAnswer({ source, store, liveActions: false })
+    expect((await queue()).cards[0]?.verdict_currency).toBe('current')
+    expect(reads).toHaveBeenCalledTimes(1)
     record.comments[0]!.body += ' Correction: only one row.'
-    expect(await importVerdicts(root, source, store)).toMatchObject({ older: 1 })
-    expect(reviewerVerdictCurrency(await source.readPacket(target), store.latestVerdict(key))).toBe('stale')
+    expect((await queue()).cards[0]?.verdict_currency).toBe('stale')
+    expect(reads).toHaveBeenCalledTimes(2)
   } finally {
     vi.unstubAllGlobals()
     store.close()

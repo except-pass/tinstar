@@ -21,13 +21,11 @@ export async function startPilot(page: string, port: number, results?: string, r
   const live = new TinsnipsStore(tinsnipsStorePath(root))
   const isolated = new TinsnipsStore(join(root, 'tinsnips', 'isolated.sqlite'))
   const source = config.remote ? new RemoteTinStarSource(config.remote) : new MemoryCardSource('live', [])
-  const sample = await createSamples(root, isolated)
-  if (results && config.remote) console.info('Saved reviews', await importVerdicts(results, source, live))
-  const api = new TinsnipsApi(source, sample, live, root, isolated)
+  let ready: Promise<TinsnipsApi>
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
     try {
-      if (await api.handle(req, res)) return
+      if (req.url?.startsWith('/api/') && await (await ready).handle(req, res)) return
       if (!originAllowed(req) || !await authorizeTinsnipsOwner(req, root)) {
         res.writeHead(403).end('Signed-in owner required.')
         return
@@ -55,7 +53,19 @@ export async function startPilot(page: string, port: number, results?: string, r
       resolve()
     })
   })
-  return server
+  // Serve the page immediately. Only API requests need the local records to be ready.
+  ready = (async () => {
+    if (results && config.remote) console.info('Saved reviews', await importVerdicts(results, live))
+    const sample = await createSamples(root, isolated)
+    return new TinsnipsApi(source, sample, live, root, isolated)
+  })()
+  try {
+    await ready
+    return server
+  } catch (error) {
+    server.close()
+    throw error
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -74,11 +74,15 @@ export class TinsnipsStore {
     `).run(cardKey, verdict.review_cycle_id, verdict.packet_version, verdict.logged_at, JSON.stringify(verdict))
   }
 
-  latestVerdict(cardKey: string): ReviewerVerdictRef | null {
+  latestVerdict(cardKey: string, cardId?: string): ReviewerVerdictRef | null {
     const row = this.db.prepare(`
       SELECT payload FROM verdicts WHERE card_key = ? ORDER BY logged_at DESC LIMIT 1
     `).get(cardKey) as { payload: string } | undefined
-    return row ? JSON.parse(row.payload) as ReviewerVerdictRef : null
+    if (!row) return null
+    const verdict = JSON.parse(row.payload) as ReviewerVerdictRef
+    // A key reused for another record must not inherit the saved review.
+    if (cardId && verdict.saved_card_id && verdict.saved_card_id !== cardId) return null
+    return verdict
   }
 
   saveReviewRun(run: TinsnipsReviewRun) {

@@ -175,7 +175,7 @@ export class Actions {
         if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
         const raw = await scope.source.readPacket(target)
         const hold = await scope.source.readHold?.(target)
-        const verdict = scope.store.latestVerdict(target.key)
+        const verdict = scope.store.latestVerdict(target.key, target.id)
         const packet = reviewedPacket(raw, verdict)
         const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text })
         const skip = scope.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
