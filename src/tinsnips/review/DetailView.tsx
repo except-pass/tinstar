@@ -148,7 +148,7 @@ export function DetailView({
   const hasVisual = mediaSrc || shotSrc || formatBlocks.some(block =>
     block.format !== 'measurement' && block.format !== 'sequence')
   const missing = 'No recording or picture on this card.'
-  const mediaMessage = failed ?? noClip ?? (sourceNotice || !hasVisual
+  const mediaMessage = failed ?? noClip ?? card.media.chapterUnavailable ?? (sourceNotice || !hasVisual
     ? card.media.sourceNote ?? (card.media.sourceState === 'missing' ? missing : sourceNotice ?? missing)
     : null)
   const leaveForEvidence = () => {

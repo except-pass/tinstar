@@ -122,6 +122,7 @@ export type CardChapter = TinsnipsChapter & {
 }
 
 export interface CardChapters {
+  unavailable_reason?: string
   card_key: string
   /** `not_made` means no clip was attempted for this card yet. */
   state: 'made' | 'not_made'

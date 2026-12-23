@@ -245,19 +245,24 @@ export async function buildCardAnswer(input: {
   const request = saved?.answer.skip?.evidence_request
   if (request) packet.evidence_requests = [...packet.evidence_requests.filter(item => item.request_id !== request.request_id), request]
   const run = input.store.reviewRun(target.key)
-  const clips = input.clips && (readClips(target.key, () => {
-    const made = input.clips!.read(target.key, packet.packet_version, media)
-    tinsnipsChapterSchema.array().parse(made.chapters)
-    return made
-  }) ?? { chapters: [], notes: [] })
-  // The clip service has already checked its originals, including those of related cards.
-  const storedChapters: TinsnipsChapter[] = clips?.chapters ?? input.store.chapters(target.key, packet.packet_version).map(chapter => {
-    if (!chapter.current || !chapter.original_url) return chapter
-    const original = media.find(item => item.media_url === chapter.original_url)
-    if (original?.current && original.access === 'available') return chapter
-    return { ...chapter, current: false, voice_available: false, blocks: undefined,
-      original_url: null, media_url: null, fallback_reason: 'access_denied' as const }
-  })
+  const clips = readClips(target.key, () => {
+    if (input.clips) {
+      const made = input.clips.read(target.key, packet.packet_version, media)
+      tinsnipsChapterSchema.array().parse(made.chapters)
+      return made
+    }
+    // Stored sample chapters lack the live service's check of the original.
+    const saved = tinsnipsChapterSchema.array().parse(input.store.chapters(target.key, packet.packet_version))
+    const chapters = saved.map(chapter => {
+      if (!chapter.current || !chapter.original_url) return chapter
+      const original = media.find(item => item.media_url === chapter.original_url)
+      if (original?.current && original.access === 'available') return chapter
+      return { ...chapter, current: false, voice_available: false, blocks: undefined,
+        original_url: null, media_url: null, fallback_reason: 'access_denied' as const }
+    })
+    return { chapters, notes: [], unavailable_reason: undefined }
+  }) ?? { chapters: [], notes: [], unavailable_reason: 'The saved clip could not be read.' }
+  const storedChapters: TinsnipsChapter[] = clips.chapters
   const voice = cardVoiceState(storedChapters)
   return tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,
@@ -286,7 +291,8 @@ export async function buildCardAnswer(input: {
       ? { complete: false, expected: 1, read: 1, reason: packet.read_gaps.join('; ') }
       : { complete: true, expected: 1, read: 1, reason: null },
     chapters: storedChapters,
-    chapter_notes: clips?.notes ?? [],
+    chapter_notes: clips.notes,
+    chapter_unavailable_reason: clips.unavailable_reason,
     media,
     history: [{
       entry_id: `assembled-${packet.packet_version}`,

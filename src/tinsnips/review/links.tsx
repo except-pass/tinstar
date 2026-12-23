@@ -46,7 +46,8 @@ export function sourceStateLabel(state: 'available' | 'missing' | 'stale' | 'clo
 
 /** Keep the destination intact and leave punctuation outside the link. */
 export function LinkedText({ text, onLeave }: { text: string; onLeave?: () => void }) {
-  return text.split(/(https?:\/\/[^\s<>"']+)/gi).map((part, index) => {
+  const prose = text.replace(/\bPR\s+(?=https?:\/\/[^\s/]+\/[^\s/]+\/[^\s/]+\/pull\/\d+\b)/gi, '')
+  return prose.split(/(https?:\/\/[^\s<>"']+)/gi).map((part, index) => {
     if (index % 2 === 0) return part
     const url = part.replace(/[.,!?;:)\]}]+$/, '')
     if (!isSafeHttpUrl(url)) return part

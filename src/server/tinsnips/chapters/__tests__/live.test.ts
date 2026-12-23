@@ -138,12 +138,13 @@ it('keeps a card open when its clips were stored by an earlier version, and make
       return { status: response.status, body: await response.json() }
     }
     const card = async () => tinsnipsCardOkSchema.parse((await read()).body).data
-    expect((await card()).chapters).toEqual([])
+    expect(await card()).toMatchObject({ chapters: [], chapter_unavailable_reason: 'The saved clip needs to be refreshed.' })
     expect(clips.service.madeFor('DEMO-1', packet.packet_version)).toBe(false)
     expect(log).not.toHaveBeenCalled()
 
     await clips.request('DEMO-1', packet)
-    const { chapters } = await card()
+    const { chapters, chapter_unavailable_reason } = await card()
+    expect(chapter_unavailable_reason).toBeUndefined()
     expect(chapters).toHaveLength(old.rows.length)
     expect(chapters[0]).toMatchObject({ current: true, media_id: clip.chapter.media_id, source_media_ids: ['5001'] })
     expect(existsSync(clip.clip_path)).toBe(true)

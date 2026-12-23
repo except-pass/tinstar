@@ -189,7 +189,9 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const submission = packet.evidence.find(item => item.evidence_id === packet.submission_evidence_id &&
     item.source.kind === 'jira_comment' && item.basis === 'reported' && item.role === 'worker' &&
     !item.reported_by.startsWith('inspector:') && item.access.status === 'available')
-  const workerText = supplied(submission?.observation)
+  const workerText = supplied(submission?.observation
+    ?.replace(/^\s*Submit for Review via [^\r\n]*/im, '')
+    .replace(/^[ \t]*(?:Reason|Evidence):[ \t]*/gim, ''))
   const testerSaw = workerText !== reason && workerText !== question ? workerText : null
   const requestNote = answer.evidence_requests
     .filter(item => item.state !== 'answered' && item.review_cycle_id === packet.review_cycle_id)
@@ -240,6 +242,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       caption: supplied(chapter?.decisive_moment ?? media?.access_reason),
       sourceState,
       sourceNote: supplied(originalMedia?.access_reason),
+      chapterUnavailable: typeof answer.chapter_unavailable_reason === 'string' ? supplied(answer.chapter_unavailable_reason) : null,
     },
     chapterNotes,
     chapters: answer.chapters.map((item) => ({

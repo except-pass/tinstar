@@ -89,6 +89,7 @@ export interface MediaView {
   caption: string | null
   sourceState: SourceState
   sourceNote: string | null
+  chapterUnavailable: string | null
 }
 
 export interface FindingView {

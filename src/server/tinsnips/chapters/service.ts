@@ -159,7 +159,7 @@ export class ChapterService {
 
   read(cardKey: string, version: string, media?: TinsnipsMediaDescriptor[]): CardChapters {
     const card = this.load(cardKey)
-    const chapters = this.chapters(cardKey, version, media)
+    const chapters = card.rows.map(row => this.asServed(row.chapter, version, media))
     const playable = chapters.filter(item => item.media_url)
     const voice_available = playable.length > 0 && playable.every(item => item.voice_available)
     return {
@@ -167,6 +167,7 @@ export class ChapterService {
       state: card.made ? 'made' : 'not_made',
       chapters,
       notes: card.notes,
+      unavailable_reason: card.unavailable_reason,
       voice_available,
       voice_notice: voice_available || !playable.length ? null : VOICE_UNAVAILABLE_MESSAGE,
     }
@@ -264,10 +265,12 @@ export class ChapterService {
   }
 
   /** A chapter from an earlier version does not name its originals, so their access cannot be checked. It counts as not made. */
-  private load(cardKey: string): StoredCard {
+  private load(cardKey: string): StoredCard & { unavailable_reason?: string } {
     const stored = this.loadAll(cardKey)
     const rows = stored.rows.filter(row => Array.isArray(row.chapter.source_media_ids))
-    return { ...stored, made: stored.made && rows.length === stored.rows.length, rows }
+    if (rows.length === stored.rows.length) return stored
+    return { ...stored, made: false, rows,
+      unavailable_reason: rows.length ? undefined : 'The saved clip needs to be refreshed.' }
   }
 
   private loadAll(cardKey: string): StoredCard {

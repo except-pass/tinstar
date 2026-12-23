@@ -273,3 +273,35 @@ it('labels links in findings without losing the destination or surrounding punct
   fireEvent.click(link)
   expect(leave).toHaveBeenCalledOnce()
 })
+
+it('keeps a card readable when the server sets aside an older saved chapter', async () => {
+  const client = new SampleTinSnipsClient()
+  const raw = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
+  raw.chapters = []
+  raw.chapter_unavailable_reason = 'The saved clip needs to be refreshed.'
+  vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(raw))
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Spot-check'))
+  const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
+  const visual = dialog.querySelector<HTMLElement>('#visual')!
+  expect(visual.children).toHaveLength(1)
+  expect(visual).toHaveTextContent('The saved clip needs to be refreshed.')
+  expect(within(visual).getByRole('link', { name: 'Open original' })).toHaveAttribute('href', raw.media[0]!.media_url)
+  expect(within(dialog).getByText(/Acceptance criteria and evidence/)).toBeVisible()
+  expect(dialog).not.toHaveTextContent('The card could not be read.')
+})
+
+it('shows the submitted result without form labels or a repeated pull request label', async () => {
+  const raw = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[0]!)
+  const comment = raw.packet.evidence[0]!
+  raw.packet.submission_evidence_id = comment.evidence_id
+  Object.assign(comment, { basis: 'reported', role: 'worker', reported_by: 'worker:demo',
+    source: { kind: 'jira_comment', id: '7', url: null },
+    observation: 'Submit for Review via demo\nReason: The timer stayed visible.\nEvidence: PR https://code.example/demo/app/pull/17' })
+  const client = new SampleTinSnipsClient()
+  vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(raw))
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Review'))
+  const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
+  expect(dialog.querySelector('.finding-text')).toHaveTextContent(/^The timer stayed visible\. Pull request 17$/)
+})
