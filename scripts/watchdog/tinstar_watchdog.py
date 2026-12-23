@@ -704,21 +704,27 @@ def _watchdog_owner_home(cfg: dict, f: dict, homes: list[dict]) -> str | None:
     return owner_home
 
 
+def _is_main_label(label: str) -> bool:
+    # Match the bridge's main home aliases in shared/waitingOnMain.ts.
+    return label.strip().lower() in {"main", "first mate", "first mate (main)", "main firstmate"}
+
+
 def _watchdog_finding_body(f: dict, body: str) -> str:
     card = f.get("routing_card")
-    if card:
+    if card and not f["key"].startswith("card_gap:"):
         key, url = card
         body = f"Card: {key} {url}\n{body}"
     return body[:32_000]
 
 
 def _deliver_local_watchdog_finding(home: str, label: str, f: dict, first_seen_at: float, subject: str, body: str, *,
-                                    cmd_fn, deadline: float, dry_run: bool) -> dict:
+                                    cmd_fn, deadline: float, dry_run: bool, prefix=None) -> dict:
     if dry_run:
         return {"sent": True, "detail": f"dry-run: {subject}"}
     identity = json.dumps([f["key"], first_seen_at], separators=(",", ":")).encode()
     request_id = "tinstar-watchdog-" + sha256(identity).hexdigest()
-    command = [str(Path(home) / "bin" / "fm-inbox.sh"), "note", "--request-id", request_id, "--json", "-"]
+    prefix = prefix or [str(Path(home) / "bin" / "fm-inbox.sh")]
+    command = [*prefix, "note", "--request-id", request_id, "--json", "-"]
     try:
         code, stdout, stderr = cmd_fn(
             command, timeout=remaining_timeout(15, deadline),
@@ -1363,6 +1369,59 @@ def _is_home_entry_covered(home_entry: dict, now: float, max_age: float | None) 
     return _is_observation_fresh_and_complete(home_entry.get("observation"), now=now, max_age=max_age)
 
 
+def _running_remote_cards(command, now, cmd_fn, deadline) -> set[str] | None:
+    # A malformed snapshot cannot establish the absence of a job.
+    if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
+        return None
+    try:
+        code, stdout, _ = cmd_fn(command, timeout=remaining_timeout(5, deadline))
+        snapshot = json.loads(stdout)
+        observed = snapshot["observed_at"]
+        # The command can sample after the pass start time supplied as now.
+        if (code or type(observed) not in (int, float) or not now - 600 <= observed <= now + SERVICE_TIMEOUT_SECONDS
+                or not isinstance(snapshot["jobs"], list)):
+            return None
+        running = set()
+        for job in snapshot["jobs"]:
+            keys = job["card_keys"]
+            if (not isinstance(job["id"], str) or not job["id"].strip()
+                    or not isinstance(job["running"], bool) or not isinstance(keys, list)
+                    or not all(isinstance(key, str) and key.strip() for key in keys)):
+                return None
+            if job["running"]:
+                running.update(keys)
+        return running
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, PassBudgetExhausted):
+        return None
+
+
+def _worker_status(worker: dict) -> str:
+    src = worker.get("source") or {}
+    event = src.get("last_event") or {}
+    raw = str(src.get("lastEventText") or event.get("raw") or "").strip()
+    verb = re.match(r"^([a-z-]+)(?=\s|:|$)", raw, re.I)
+    return verb.group(1).lower() if verb else str(event.get("state") or "")
+
+
+_STOPPED = {"done": "finished", "failed": "failed", "paused": "is waiting for a go",
+            "needs-decision": "needs a decision", "blocked": "is blocked"}
+
+
+def _last_worker_summary(linked) -> str:
+    if not linked:
+        return ""
+
+    def age(worker):
+        seconds = ((worker.get("source") or {}).get("last_event") or {}).get("age_seconds")
+        return seconds if isinstance(seconds, (int, float)) else float("inf")
+
+    last = min(linked, key=age)
+    task = (last.get("identity") or {}).get("task_id") or last["id"]
+    status = _worker_status(last)
+    word = _STOPPED.get(status, "is waiting" if last.get("activity") == "waiting" else f"last reported {status or 'unknown'}")
+    return f"last worker {task} {word}"
+
+
 def check_card_worker_reconciliation(
     cfg: dict,
     now: float,
@@ -1371,6 +1430,7 @@ def check_card_worker_reconciliation(
     token_fn=read_token,
     deadline: float | None = None,
     prior_incidents=(),
+    cmd_fn=run_cmd,
     routing_homes: list[dict] | None = None,
     top_cfg: dict | None = None,
 ) -> list[dict]:
@@ -1449,7 +1509,17 @@ def check_card_worker_reconciliation(
     uncertain_gaps: list[str] = []
     uncertain_decisions: list[str] = []
     workers = [w for w in data.get("workers") or [] if w.get("kind") != "secondmate"]
-    unknown_runtime_homes = {w.get("home") for w in workers if w.get("activity") == "unknown"}
+    remote_cards = set()
+    remote_unknown: list[str] = []
+    if "remote_jobs_command" in cfg:
+        remote_cards = _running_remote_cards(cfg["remote_jobs_command"], now, cmd_fn, deadline)
+    uncertain_refs = set()
+    for worker in workers:
+        if worker.get("activity") == "unknown" and _worker_status(worker) not in _STOPPED:
+            src = worker.get("source") or {}
+            for source in (src, src.get("backlog") or {}):
+                uncertain_refs.update(ref.get("pageId") for ref in source.get("cardReferences") or [])
+            uncertain_refs.update(link.get("cardId") for link in worker.get("links") or [])
     covered_homes = {home for home, entry in home_by_id.items() if _is_home_entry_covered(entry, now, home_max_age)}
     observed_workers = {w["id"]: w for w in workers}
     uncertain_workers = {wid for wid, worker in observed_workers.items()
@@ -1485,20 +1555,8 @@ def check_card_worker_reconciliation(
 
         # 1. Execution gaps and untracked-worker findings from Tin Star scene.
         kinds = {f.get("kind") for f in findings_list}
-        suppress_gap = bool(kinds & {"legitimate-wait-planned", "unknown-stale-source", "unverified-conflicting", "outside-coverage"})
-        native = card_source.get("synthetic") is False
         for f in findings_list:
-            kind = f.get("kind")
-            if kind == "task-execution-gap" and status == "In Progress" and not native and not suppress_gap:
-                results.append(finding(
-                    f"card_gap:{card_id}",
-                    "fail",
-                    f"In Progress card {card_key} ({owner or 'unowned'}) has no confirmed live worker",
-                    check=check,
-                    evidence=f"url={card_url} owner={owner or 'unowned'} reason={f.get('reason', '')[:200]}",
-                    **routing,
-                ))
-            elif kind == "untracked-worker":
+            if f.get("kind") == "untracked-worker":
                 for wid in f.get("executionIds") or []:
                     if wid not in observed_workers or wid in uncertain_workers or wid in scene_orphans:
                         continue
@@ -1512,34 +1570,38 @@ def check_card_worker_reconciliation(
                         **routing,
                     ))
 
-        if status == "In Progress" and kinds & {"unknown-stale-source", "unverified-conflicting"} and not kinds & {"legitimate-wait-planned", "outside-coverage"}:
-            uncovered_in_progress.append(str(card_key))
-            uncertain_gaps.append(f"card_gap:{card_id}")
-
-        # Native Jira In Progress coverage check when scene suppresses task-execution-gap.
-        if native and not suppress_gap and status == "In Progress":
+        if status == "In Progress" and not kinds & {"legitimate-wait-planned", "outside-coverage"}:
+            gap_key = f"card_gap:{card_id}"
             confirmed_ids = {link.get("executionId") for link in links
                              if link.get("verification") == "confirmed" and link.get("state") == "current"}
-            linked_workers = [w for w in rec.get("workers") or [] if w.get("kind") != "secondmate"]
-            if not any(w.get("id") in confirmed_ids and w.get("activity") in ("executing", "waiting") for w in linked_workers):
-                acc_homes = _resolve_accountable_homes(owner, links, owner_home_map, home_by_id, home_by_label)
-                if (
-                    acc_homes
-                    and not any(w.get("activity") == "unknown" for w in linked_workers)
-                    and all(_is_home_entry_covered(h, now, home_max_age)
-                            and (h.get("source") or {}).get("home") not in unknown_runtime_homes for h in acc_homes)
-                ):
-                    results.append(finding(
-                        f"card_gap:{card_id}",
-                        "fail",
-                        f"In Progress card {card_key} ({owner or 'unowned'}) has no confirmed live worker",
-                        check=check,
-                        evidence=f"url={card_url} owner={owner or 'unowned'} homes={','.join(str((h.get('source') or {}).get('label') or '') for h in acc_homes)}",
-                        **routing,
-                    ))
-                else:
+            linked = {link["executionId"]: observed_workers[link["executionId"]] for link in links
+                      if link.get("executionId") in observed_workers}
+            linked.update({w["id"]: w for w in rec.get("workers") or [] if w.get("kind") != "secondmate"})
+            running = any(w["id"] in confirmed_ids and w.get("activity") == "executing" for w in linked.values())
+            if not running and card_key not in (remote_cards or ()):
+                homes = _resolve_accountable_homes(owner, links, owner_home_map, home_by_id, home_by_label)
+                stopped = bool(linked) and all(w.get("activity") != "executing" and _worker_status(w) in _STOPPED
+                                               for w in linked.values())
+                uncertain = (
+                    "unverified-conflicting" in kinds or ("unknown-stale-source" in kinds and not stopped)
+                    or card_id in uncertain_refs or card_key in uncertain_refs
+                    or any(w.get("activity") == "unknown" and _worker_status(w) not in _STOPPED for w in linked.values())
+                    or any(w.get("home") not in covered_homes for w in linked.values())
+                    or not all(_is_home_entry_covered(h, now, home_max_age) for h in homes)
+                    or (not homes and not stopped and "task-execution-gap" not in kinds)
+                    or not covered_homes
+                )
+                if remote_cards is None:
+                    remote_unknown.append(gap_key)
+                elif uncertain:
                     uncovered_in_progress.append(str(card_key))
-                    uncertain_gaps.append(f"card_gap:{card_id}")
+                    uncertain_gaps.append(gap_key)
+                elif card_source.get("synthetic") is False or "task-execution-gap" in kinds or linked:
+                    results.append(finding(
+                        gap_key, "fail", f"In Progress card {card_key} has no running worker",
+                        check=check, evidence=_last_worker_summary(linked.values()),
+                        routing_owner=owner.strip(), routing_card=(str(card_key), card_url),
+                    ))
 
         # 2. Hidden human request & missing/overdue check-in date on Waiting For cards.
         waiting_for = str((props.get("Waiting For") or {}).get("value") or "").strip()
@@ -1655,9 +1717,7 @@ def check_card_worker_reconciliation(
         le = src.get("last_event") or {}
         cur_state = str(cur.get("state") or "")
         le_state = str(le.get("state") or "")
-        raw = str(src.get("lastEventText") or le.get("raw") or "").strip()
-        verb = re.match(r"^([a-z-]+)(?=\s|:|$)", raw, re.I)
-        latest_status = verb.group(1).lower() if verb else le_state
+        latest_status = _worker_status(worker)
         observation = worker.get("observation") or {}
         if (_is_observation_fresh_and_complete(observation, now=now, max_age=home_max_age)
                 and backlog.get("state") != "superseded"
@@ -1728,6 +1788,10 @@ def check_card_worker_reconciliation(
                 routing_worker_homes=[home_path] if home_path else None,
             ))
 
+    if remote_cards is None:
+        results.append(finding("card_reconciliation:remote_jobs", "unknown",
+                               "Remote jobs could not be read from a fresh snapshot",
+                               check=check, preserves=remote_unknown))
     if uncovered_in_progress:
         results.append(finding(
             "card_reconciliation:coverage_gap_unknown",
@@ -2205,7 +2269,7 @@ def evaluate_once(
         ("jira_watcher", lambda c: check_jira_watcher(c, now, cmd_fn=cmd_fn, deadline=probe_deadline)),
         ("clawson_pickup", lambda c: check_clawson_pickup(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
         ("mate_connectivity", lambda c: check_mate_connectivity(c, now, http_fn=http_fn, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline)),
-        ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, top_cfg=config, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline, prior_incidents=prior_incidents, routing_homes=routing_homes)),
+        ("card_worker_reconciliation", lambda c: check_card_worker_reconciliation(c, now, top_cfg=config, mcp_fn=mcp_fn, token_fn=read_credential, deadline=probe_deadline, prior_incidents=prior_incidents, cmd_fn=cmd_fn, routing_homes=routing_homes)),
         ("ci_provider_capacity", lambda c, observed_at=now: check_ci_provider_capacity(c, observed_at, cmd_fn=cmd_fn, deadline=probe_deadline)),
         ("home_inbox", lambda c: check_home_inbox(c, now, top_cfg=config)),
     ]
@@ -2373,6 +2437,20 @@ def evaluate_once(
         required_age = persistence if page_owner else (
             checkin_grace if key.startswith("waiting_checkin_overdue:") else 0.0
         )
+        card_gap = key.startswith("card_gap:")
+        escalate = False
+        if card_gap:
+            if f.get("evidence"):
+                rec["last_worker"] = f["evidence"]
+            required_age = float(delivery_cfg.get("card_gap_grace_seconds", 1200))
+            escalate = age >= float(delivery_cfg.get("card_gap_main_after_seconds", 3600))
+            if escalate:
+                sent_at = "main_delivered_at"
+                # Older incidents only recorded the destination of the first confirmed save.
+                if rec.get("finding_delivered_at") is not None and any(
+                        row["home"] == rec.get("operator_home") and _is_main_label(row["label"])
+                        for row in routing_homes):
+                    continue
         is_ext_stalled = key.startswith("waiting_external_actor_stalled:")
         ext_card_id = key.split(":", 1)[1] if is_ext_stalled else ""
         delivery_identity_ts = float(rec["first_seen_at"])
@@ -2409,13 +2487,28 @@ def evaluate_once(
             ])
             if routed is not None:
                 local_home = delivery_cfg.get("local_home")
-                if local_home and not rec.get("coordinator_pending") and _watchdog_owner_home(delivery_cfg, f, routing_homes) == local_home:
-                    label = next(row["label"] for row in reversed(routing_homes) if row["home"] == local_home)
+                home = _watchdog_owner_home(delivery_cfg, f, routing_homes) if card_gap or local_home else None
+                prefix = None
+                if card_gap:
+                    card, url = f["routing_card"]
+                    subject = f"{subject_prefix}In Progress card {card}"
+                    reference = f"{card} ({url})" if url else card
+                    last_worker = rec.get("last_worker", "no worker is known")
+                    body = (f"Nobody has worked on {reference} for {int(age // 60)} minutes "
+                            f"({last_worker}), so start the next step or move the card.")
+                    prefix = (delivery_cfg.get("home_inbox_commands") or {}).get(home)
+                    if not isinstance(prefix, list) or not all(isinstance(arg, str) for arg in prefix):
+                        prefix = None
+                direct = home and (home == local_home or prefix)
+                if direct and not escalate and not rec.get("coordinator_pending"):
+                    label = next(row["label"] for row in reversed(routing_homes) if row["home"] == home)
                     delivery = _deliver_local_watchdog_finding(
-                        local_home, label, f, delivery_identity_ts, subject, body,
+                        home, label, f, delivery_identity_ts, subject, body, prefix=prefix,
                         cmd_fn=cmd_fn, deadline=alert_deadline, dry_run=dry_run_alert,
                     )
+                    to_main = card_gap and _is_main_label(label)
                 else:
+                    to_main = True
                     delivery = deliver_watchdog_finding(
                         delivery_cfg, f, delivery_identity_ts, subject, body, mcp_fn=mcp_fn,
                         token_fn=lambda spec: read_credential(spec, alert_deadline), deadline=alert_deadline, dry_run=dry_run_alert,
@@ -2431,6 +2524,9 @@ def evaluate_once(
 
             if delivery["sent"] and not dry_run_alert:
                 rec[sent_at] = now
+                if card_gap and to_main:
+                    rec["main_delivered_at"] = now
+                    rec.setdefault("finding_delivered_at", now)
                 if is_ext_stalled and ext_biz_date is not None:
                     ext_notified[ext_card_id] = ext_biz_date
             if routed is None:

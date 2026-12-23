@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -379,6 +380,198 @@ class MateAndSharedWriteAccessTests(unittest.TestCase):
             self.assertEqual(state["incidents"], {})
 
 
+class CardGapTests(unittest.TestCase):
+    def setUp(self):
+        self.start = 1_796_084_000.0
+        self.state = {}
+        self.home = "/srv/home-a"
+        self.settings = {"mcp_url": "fixture", "home_inbox_commands": {self.home: ["remote", "inbox"]}}
+        self.card = make_card("gap", "Example", "In Progress", synthetic=False)
+        self.coverage = make_coverage(self.start)
+        self.workers = []
+        self.notes = []
+        self.bridge = []
+        self.saved = True
+        self.jobs = []
+
+    def run_at(self, minute):
+        now = self.start + minute * 60
+
+        def mcp(url, token, tool, args, **kwargs):
+            if tool == "deliver_watchdog_finding":
+                self.bridge.append(args)
+                return 200, {"saved": True, "home": "/srv/main"}
+            return 200, {"coverage": self.coverage, "records": [self.card], "total": 1,
+                         "workers": self.workers, "worker_total": len(self.workers), "next_offset": None,
+                         "routing_homes": [h["source"] for h in self.coverage["homes"]]}
+
+        def command(argv, timeout, **kwargs):
+            if argv == ["jobs"]:
+                self.assertLessEqual(timeout, 5)
+                if isinstance(self.jobs, Exception):
+                    raise self.jobs
+                if isinstance(self.jobs, tuple):
+                    return self.jobs
+                return 0, json.dumps({"observed_at": now, "jobs": self.jobs}), ""
+            request = argv[argv.index("--request-id") + 1]
+            self.notes.append((request, kwargs["stdin_text"], argv))
+            return 0, json.dumps({"saved": self.saved, "id": "receipt", "request_id": request}), ""
+
+        self.state = json.loads(json.dumps(self.state))
+        return wd.evaluate_once({"checks": {"card_worker_reconciliation": self.settings}}, self.state,
+                                now, cmd_fn=command, mcp_fn=mcp)
+
+    def link(self, activity, word, state="current"):
+        link = {"executionId": "worker", "verification": "confirmed", "state": state, "cardId": "gap"}
+        worker = make_worker("worker", "step", activity=activity, links=[link], last_state=word)
+        self.card.update(links=[link], workers=[worker])
+        self.workers = [worker]
+        return worker
+
+    def test_remote_running_then_finished(self):
+        self.settings["remote_jobs_command"] = ["jobs"]
+        self.jobs = [{"id": "job", "card_keys": ["Example"], "running": True}]
+        self.run_at(0)
+        self.assertNotIn("card_gap:gap", self.state["incidents"])
+        self.jobs[0]["running"] = False
+        self.run_at(5)
+        self.run_at(25)
+        self.assertEqual(len(self.notes), 1)
+
+    def test_unknown_remote_snapshot_preserves_without_sending(self):
+        self.settings["remote_jobs_command"] = ["jobs"]
+        for bad in [(1, "", ""), (0, "invalid", ""), (0, "{}", ""), subprocess.TimeoutExpired("jobs", 5),
+                    (0, json.dumps({"jobs": [], "observed_at": self.start - 601}), ""),
+                    [{"id": "job", "card_keys": [], "running": "false"}]]:
+            self.jobs = bad
+            result = self.run_at(0)
+            self.assertEqual([f["key"] for f in result["findings"] if f["status"] == "unknown"],
+                             ["card_reconciliation:remote_jobs"])
+            self.assertFalse(self.state["incidents"])
+        self.jobs = []
+        self.run_at(1)
+        self.jobs = (1, "", "")
+        self.run_at(21)
+        self.assertIn("card_gap:gap", self.state["incidents"])
+        self.assertFalse(self.notes)
+        self.jobs = []
+        self.run_at(22)
+        self.assertEqual(len(self.notes), 1)
+
+    def test_finished_last_known_worker_and_stale_scene(self):
+        worker = self.link("unknown", "working", "last-known")
+        self.card["findings"] = [{"kind": "unknown-stale-source"}]
+        self.run_at(0)
+        self.assertFalse(self.state["incidents"])
+        worker["source"]["lastEventText"] = "done [at=100]: complete"
+        self.run_at(1)
+        self.run_at(21)
+        self.assertIn("step finished", self.notes[0][1])
+
+    def test_stopped_worker_needs_readable_home_and_board(self):
+        self.link("unknown", "paused", "last-known")
+        self.card["findings"] = [{"kind": "unknown-stale-source"}]
+        self.settings.update(card_gap_grace_seconds=0, card_gap_main_after_seconds=60)
+        self.coverage["homes"][0]["observation"]["status"] = "stale"
+        self.run_at(0)
+        self.coverage = make_coverage(self.start, coverage="partial")
+        self.run_at(1)
+        self.assertFalse(self.state["incidents"])
+        self.coverage = make_coverage(self.start)
+        self.run_at(2)
+        self.run_at(3)
+        self.assertEqual((len(self.notes), len(self.bridge)), (1, 1))
+
+    def test_paused_worker_still_executing_then_waiting(self):
+        worker = self.link("executing", "paused")
+        self.run_at(0)
+        self.assertFalse(self.state["incidents"])
+        worker["activity"] = "waiting"
+        self.run_at(1)
+        self.run_at(21)
+        self.assertIn("step is waiting for a go", self.notes[0][1])
+        self.card["findings"] = [{"kind": "legitimate-wait-planned"}]
+        self.run_at(60)
+        self.assertFalse(self.state["incidents"])
+
+    def test_unknown_worker_only_suppresses_its_own_card(self):
+        refs = [{"pageId": "gap"}]
+        self.workers = [make_worker("worker", "step", activity="unknown", refs=refs)]
+        self.run_at(0)
+        self.assertFalse(self.state["incidents"])
+        refs[0]["pageId"] = "other"
+        self.run_at(1)
+        self.assertIn("card_gap:gap", self.state["incidents"])
+
+    def test_once_per_destination_from_first_sighting(self):
+        self.link("waiting", "paused")
+        self.card["links"][0]["identity"] = {"fm_home": "/srv/other"}
+        self.coverage["homes"].append({**self.coverage["homes"][0], "source": {"home": "/srv/other", "label": "other"}})
+        self.run_at(0)
+        self.run_at(19)
+        self.assertFalse(self.notes or self.bridge)
+        self.run_at(20)
+        self.assertIn("Example", self.notes[0][1])
+        self.assertIn("20 minutes", self.notes[0][1])
+        self.assertEqual(self.notes[0][2][:3], ["remote", "inbox", "note"])
+        self.card.update(links=[], workers=[])
+        self.workers = []
+        for minute in (21, 40, 59):
+            self.run_at(minute)
+        self.assertFalse(self.bridge)
+        self.run_at(60)
+        self.assertIn("60 minutes", self.bridge[0]["body"])
+        self.assertIn("step is waiting for a go", self.bridge[0]["body"])
+        self.assertNotIn("worker_homes", self.bridge[0])
+        self.run_at(90)
+        self.assertEqual((len(self.notes), len(self.bridge)), (1, 1))
+
+    def test_gap_closes_before_grace_or_escalation(self):
+        self.run_at(0)
+        self.link("executing", "working")
+        self.run_at(19)
+        self.workers[0]["activity"] = "waiting"
+        self.run_at(20)
+        self.assertFalse(self.notes)
+        self.run_at(40)
+        self.workers[0]["activity"] = "executing"
+        self.run_at(79)
+        self.run_at(80)
+        self.assertEqual((len(self.notes), len(self.bridge)), (1, 0))
+
+    def test_unconfirmed_owner_retries_then_falls_back(self):
+        self.saved = False
+        for minute in (0, 20, 59):
+            self.run_at(minute)
+        self.assertEqual(len(self.notes), 2)
+        self.assertEqual(self.notes[0][0], self.notes[1][0])
+        self.assertFalse(self.bridge)
+        self.run_at(60)
+        self.run_at(70)
+        self.assertEqual((len(self.notes), len(self.bridge)), (2, 1))
+
+    def test_missing_command_uses_bridge_once(self):
+        del self.settings["home_inbox_commands"]
+        for minute in (0, 20, 60):
+            self.run_at(minute)
+        self.assertEqual((len(self.notes), len(self.bridge)), (0, 1))
+
+    def test_main_owner_only_gets_one_local_note(self):
+        self.settings.update(local_home=self.home, home_inbox_commands={})
+        self.coverage["homes"][0]["source"]["label"] = "Main"
+        self.settings["owner_home_map"] = {"mate-a": self.home}
+        for minute in (0, 20, 60):
+            self.run_at(minute)
+        self.assertEqual((len(self.notes), len(self.bridge)), (1, 0))
+
+    def test_existing_save_is_not_repeated(self):
+        self.state = {"incidents": {"card_gap:gap": {"first_seen_at": self.start,
+                      "finding_delivered_at": self.start, "operator_home": self.home}}}
+        self.run_at(20)
+        self.run_at(60)
+        self.assertEqual((len(self.notes), len(self.bridge)), (0, 1))
+
+
 class ReconciliationAndNoFalseAlertsTests(unittest.TestCase):
     def test_home_routes_use_worker_then_owner_and_retry_only_unsaved_findings(self):
         now = 1_796_084_000.0
@@ -565,6 +758,7 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
         unknown_keys = {f["key"] for f in res if f["status"] == "unknown"}
         self.assertEqual(fail_keys, {
             "card_gap:c-native-gap",
+            "card_gap:c-unknown-runtime",
             "hidden_request_wait:c-wait",
             "hidden_decision_question:c-review-dec",
             "answered_decision_stuck:c-ans-dec",
@@ -936,7 +1130,8 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
             make_card("idle1", "WORK-10", "Backlog", open_decisions="D1"),
             make_card("idle2", "WORK-11", "To Do"),
             make_card("idle3", "WORK-12", "Queued"),
-            make_card("long1", "WORK-13", "In Progress", synthetic=False, workers=[worker], links=[claim]),
+            make_card("long1", "WORK-13", "In Progress", synthetic=False, workers=[worker], links=[claim],
+                      findings=[{"kind": "legitimate-wait-planned"}]),
             make_card("wait1", "WORK-14", "Waiting For", waiting_for=None, findings=[{"kind": "legitimate-wait-planned"}]),
             make_card("unk1", "WORK-15", "In Progress", findings=[{"kind": "unknown-stale-source"}]),
         ]
