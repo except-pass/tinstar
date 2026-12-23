@@ -215,6 +215,8 @@ body,button,dialog{overflow-wrap:anywhere}
 .reading .choices.numbered{flex-wrap:wrap}
 .reading .choices.numbered button{flex:1 1 58px;min-width:0;white-space:nowrap}
 .reading .chapters{flex-wrap:wrap}
+.reading .picture-nav{flex-wrap:nowrap;margin:0 0 8px;background:#212730;border-radius:11px;font-size:.84rem}
+.reading .picture-nav span{white-space:nowrap;font-variant-numeric:tabular-nums}
 .reading .chapters button{flex:1 1 80px}
 .queue-loading{padding-block:32px;color:var(--dim)}
 .queue-loading progress{display:block;height:4px;width:100%;margin-top:14px;accent-color:var(--mint);opacity:.65}

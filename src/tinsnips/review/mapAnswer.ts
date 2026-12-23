@@ -186,11 +186,11 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     ? null : supplied(verdict?.recommendation.remaining_question))
   // A reported finding can still be the Inspector's assessment of a claim.
   // Only attribute a worker's own comment to the tester.
-  const testerSaw = packet.evidence
-    .filter(item => item.source.kind === 'jira_comment' && item.basis === 'reported' && item.role === 'worker'
-      && !item.reported_by.startsWith('inspector:') && item.access.status === 'available')
-    .map(item => supplied(item.observation))
-    .find(text => text && text !== reason && text !== question)
+  const submission = packet.evidence.find(item => item.evidence_id === packet.submission_evidence_id &&
+    item.source.kind === 'jira_comment' && item.basis === 'reported' && item.role === 'worker' &&
+    !item.reported_by.startsWith('inspector:') && item.access.status === 'available')
+  const workerText = supplied(submission?.observation)
+  const testerSaw = workerText !== reason && workerText !== question ? workerText : null
   const requestNote = answer.evidence_requests
     .filter(item => item.state !== 'answered' && item.review_cycle_id === packet.review_cycle_id)
     .sort((a, b) => b.requested_at.localeCompare(a.requested_at))

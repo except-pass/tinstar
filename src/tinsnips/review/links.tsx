@@ -43,3 +43,19 @@ export function sourceStateLabel(state: 'available' | 'missing' | 'stale' | 'clo
   if (state === 'closed') return 'This source is closed.'
   return null
 }
+
+/** Keep the destination intact and leave punctuation outside the link. */
+export function LinkedText({ text, onLeave }: { text: string; onLeave?: () => void }) {
+  return text.split(/(https?:\/\/[^\s<>"']+)/gi).map((part, index) => {
+    if (index % 2 === 0) return part
+    const url = part.replace(/[.,!?;:)\]}]+$/, '')
+    if (!isSafeHttpUrl(url)) return part
+    const parsed = new URL(url)
+    const pull = parsed.pathname.match(/^\/[^/]+\/[^/]+\/pull\/(\d+)(?:\/|$)/)
+    return <span key={index}>
+      <a href={url} onClick={onLeave} target="_blank" rel="noopener noreferrer">
+        {pull ? `Pull request ${pull[1]}` : parsed.hostname}
+      </a>{part.slice(url.length)}
+    </span>
+  })
+}

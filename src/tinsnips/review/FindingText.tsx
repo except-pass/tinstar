@@ -1,6 +1,7 @@
+import { LinkedText } from './links'
 import { useLayoutEffect, useRef, useState } from 'react'
 
-export function FindingText({ text, tester = false }: { text: string; tester?: boolean }) {
+export function FindingText({ text, tester = false, onLeave }: { text: string; tester?: boolean; onLeave?: () => void }) {
   const [expanded, setExpanded] = useState(false)
   const [clipped, setClipped] = useState(false)
   const content = useRef<HTMLDivElement>(null)
@@ -27,7 +28,7 @@ export function FindingText({ text, tester = false }: { text: string; tester?: b
           const label = !tester && /^([\p{L}][\p{L} -]{0,30}):\s+/u.exec(part)
           return <p key={index}>
             {label && <small>{label[1]}</small>}
-            {label ? part.slice(label[0].length) : part}
+            <LinkedText text={label ? part.slice(label[0].length) : part} onLeave={onLeave} />
           </p>
         })}
       </div>

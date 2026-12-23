@@ -115,6 +115,7 @@ it('attributes only worker comments to the tester, even with a reported Inspecto
   Object.assign(item, { basis: 'reported', role: 'worker', reported_by: 'inspector:demo',
     observation: 'Reviewer notes.', source: { kind: 'jira_comment', id: 'comment', url: null } })
   expect(mapCardAnswer(raw).card.finding).toMatchObject({ observation: '', unverifiedNote: 'The recording ended early.' })
+  raw.packet.submission_evidence_id = item.evidence_id
   item.reported_by = 'worker:demo'
   item.observation = 'I saw the green button.'
   expect(mapCardAnswer(raw).card.finding.observation).toBe(item.observation)

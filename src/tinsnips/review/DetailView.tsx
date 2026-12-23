@@ -4,7 +4,7 @@ import { FindingText } from './FindingText'
 import { FormatStage } from './FormatStage'
 import { readSwipe, swipeAllowed } from './gestures'
 import { Icon } from './icons'
-import { ContextAnchor, isSafeHttpUrl, sameOriginMediaUrl, sourceStateLabel } from './links'
+import { ContextAnchor, LinkedText, isSafeHttpUrl, sameOriginMediaUrl, sourceStateLabel } from './links'
 import type { CardDetail, ChapterView } from './types'
 
 export interface PlaybackSnapshot {
@@ -139,7 +139,8 @@ export function DetailView({
   const noClip = activeChapter?.fallbackText
   const chapterNotes = card.chapterNotes.filter(note => note !== subtitle && note !== card.media.sourceNote &&
     !formatBlocks.some(block => block.summary === note) && note !== card.finding.remainingQuestion)
-  const mediaLabel = playback === 'clip' && clipSrc ? clipLabel
+  const mediaLabel = pictures.length > 6 && card.media.kind === 'image' ? null
+    : playback === 'clip' && clipSrc ? clipLabel
     : recordings.length > 1 ? 'Recording'
     : pictures.length > 1 && card.media.kind === 'image' ? 'Picture' : card.media.label
   const shot = pictures[picture] ?? pictures[0]
@@ -222,6 +223,7 @@ export function DetailView({
     onSkip()
   }
 
+  const prose = (text: string) => <LinkedText text={text} onLeave={leaveForEvidence} />
   const formats = (
     <FormatStage
       blocks={formatBlocks}
@@ -310,14 +312,14 @@ export function DetailView({
         <h2 id="title">{card.title}</h2>
         {(showProblem || showRequest || card.fromCard) && (
           <div className="story">
-            {card.fromCard && <div><strong>From the card</strong><p>{card.fromCard}</p></div>}
+            {card.fromCard && <div><strong>From the card</strong><p>{prose(card.fromCard)}</p></div>}
             {showProblem && <div>
               <strong>The problem</strong>
-              <p>{card.problem}</p>
+              <p>{prose(card.problem)}</p>
             </div>}
             {showRequest && <div>
               <strong>What we asked for</strong>
-              <p>{card.askedFor}</p>
+              <p>{prose(card.askedFor)}</p>
             </div>}
           </div>
         )}
@@ -330,10 +332,10 @@ export function DetailView({
                   onClick={leaveForEvidence}>Open original</a></>}
               </p>
             ) : <>
-            <div className="ehead">
-              <span>{mediaLabel}</span>
+            {(mediaLabel || card.environment) && <div className="ehead">
+              {mediaLabel && <span>{mediaLabel}</span>}
               {card.environment && <span>{card.environment}</span>}
-            </div>
+            </div>}
             {card.voiceNotice && card.media.kind === 'video' && mediaSrc ? <p className="source-state">{card.voiceNotice}</p> : null}
             {card.media.kind === 'video' && mediaSrc ? (
               <>
@@ -402,7 +404,13 @@ export function DetailView({
             ) : null}
             {shot && shotSrc && card.media.sourceState === 'available' ? (
               <>
-                {pictures.length > 1 && <div className="choices numbered">
+                {pictures.length > 6 ? (
+                  <div className="chapters picture-nav">
+                    <button type="button" disabled={picture === 0} onClick={() => setPicture(picture - 1)}>Previous</button>
+                    <span aria-live="polite">Picture {picture + 1} of {pictures.length}</span>
+                    <button type="button" disabled={picture === pictures.length - 1} onClick={() => setPicture(picture + 1)}>Next</button>
+                  </div>
+                ) : pictures.length > 1 && <div className="choices numbered">
                   {pictures.map((item, i) => (
                     <button key={item.src} type="button" aria-pressed={i === picture}
                       className={i === picture ? 'active' : ''} onClick={() => setPicture(i)}>
@@ -424,7 +432,7 @@ export function DetailView({
             {subtitle ? <div className="subtitle">{subtitle}</div> : null}
             {card.media.sourceNote && card.media.sourceNote !== subtitle && !sourceNotice && card.media.kind !== 'none' ? <div className="subtitle">{card.media.sourceNote}</div> : null}
             {formats}
-            {chapterNotes.map(note => <p className="subtitle" key={note}>{note}</p>)}
+            {chapterNotes.map(note => <p className="subtitle" key={note}>{prose(note)}</p>)}
             </>}
           </figure>
           <aside className="finding">
@@ -434,36 +442,36 @@ export function DetailView({
                 <h3>
                   Inspector <span className={card.finding.tone}>· {card.finding.recommendation}</span>
                 </h3>
-                {card.finding.observation && <FindingText text={card.finding.observation} />}
+                {card.finding.observation && <FindingText onLeave={leaveForEvidence} text={card.finding.observation} />}
               </>
             ) : (
               <>
                 {card.finding.observation && <>
                   <h3>What the tester saw</h3>
-                  <FindingText tester text={card.finding.observation} />
+                  <FindingText onLeave={leaveForEvidence} tester text={card.finding.observation} />
                 </>}
                 <div className="review-note">
                   <h3>
                     Inspector <span className="gold">· Unverified</span>
                   </h3>
-                  {card.finding.unverifiedNote && <FindingText text={card.finding.unverifiedNote} />}
+                  {card.finding.unverifiedNote && <FindingText onLeave={leaveForEvidence} text={card.finding.unverifiedNote} />}
                 </div>
               </>
             )}
             {card.finding.remainingQuestion ? (
               <div className="question">
                 <h3 className="gold">Your decision</h3>
-                <p>{card.finding.remainingQuestion}</p>
+                <p>{prose(card.finding.remainingQuestion)}</p>
               </div>
             ) : null}
-            {card.finding.requestNote ? <p className="subtitle">Evidence requested · {card.finding.requestNote}</p> : null}
-            {card.finding.nextStep && <FindingText text={card.finding.nextStep} />}
+            {card.finding.requestNote ? <p className="subtitle">Evidence requested · {prose(card.finding.requestNote)}</p> : null}
+            {card.finding.nextStep && <FindingText onLeave={leaveForEvidence} text={card.finding.nextStep} />}
             {card.finding.testGap ? (
               <div className="testnote">
                 <h3>
                   Test gap <span>· Non-blocking</span>
                 </h3>
-                <p>{card.finding.testGap}</p>
+                <p>{prose(card.finding.testGap)}</p>
               </div>
             ) : null}
           </aside>
@@ -481,15 +489,15 @@ export function DetailView({
             <div className="check" key={item.id}>
               <small>{item.id}</small>
               <div>
-                <b>{item.expected}</b>
+                <b>{prose(item.expected)}</b>
                 {item.workerReport && item.independentResult ? (
                   <>
-                    <p><small>Worker report</small><br />{item.workerReport}</p>
-                    <p><small>Independent result</small><br />{item.independentResult}</p>
+                    <p><small>Worker report</small><br />{prose(item.workerReport)}</p>
+                    <p><small>Independent result</small><br />{prose(item.independentResult)}</p>
                   </>
-                ) : <p>{item.workerReport || item.independentResult || 'No result is recorded.'}</p>}
+                ) : <p>{prose(item.workerReport || item.independentResult || 'No result is recorded.')}</p>}
                 <small className={item.statusLabel === 'Verified' ? 'mint' : 'gold'}>{item.statusLabel}</small>
-                {item.gap && item.gap !== item.workerReport && item.gap !== item.independentResult ? <p>{item.gap}</p> : null}
+                {item.gap && item.gap !== item.workerReport && item.gap !== item.independentResult ? <p>{prose(item.gap)}</p> : null}
                 {sourceStateLabel(item.sourceState) ? (
                   <p className="source-state">{sourceStateLabel(item.sourceState)}</p>
                 ) : null}
@@ -528,7 +536,7 @@ export function DetailView({
         <details>
           <summary>Original design and background</summary>
           {card.background.map((line, index) => (
-            <p key={`${index}-${line}`}>{line}</p>
+            <p key={`${index}-${line}`}>{prose(line)}</p>
           ))}
           <div className="cite">
             {card.related.map((link, index) => (
@@ -546,7 +554,7 @@ export function DetailView({
               {card.history.map(entry => (
                 <section key={entry.id}>
                   <b>{entry.title}</b>
-                  {entry.description && <p>{entry.description}</p>}
+                  {entry.description && <p>{prose(entry.description)}</p>}
                   {entry.links.map((link, index) => (
                     <ContextAnchor key={index} link={link} onLeave={leaveForEvidence} />
                   ))}

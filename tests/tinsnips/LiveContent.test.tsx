@@ -227,3 +227,49 @@ it('shows no artificial decision or internal criterion id for an unchecked card'
   expect(within(dialog).getByText('Not checked yet.')).toBeVisible()
   expect(dialog).not.toHaveTextContent(/no-criteria|Your decision|What the tester saw/)
 })
+
+it('shows the queue title and loading line before the detail response arrives', async () => {
+  const client = new SampleTinSnipsClient()
+  vi.spyOn(client, 'loadCard').mockReturnValue(new Promise(() => {}))
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Spot-check'))
+  const pending = within(screen.getByRole('dialog'))
+  expect(pending.getByRole('heading')).toHaveTextContent('Keep sample export jobs idempotent')
+  expect(pending.getByRole('status')).toHaveTextContent('Loading the card')
+  expect(pending.queryByText('Approve')).toBeNull()
+})
+
+it('uses previous and next for long picture sets and stops at both ends', async () => {
+  const client = new SampleTinSnipsClient()
+  const answer = await client.loadCard('DEMO-202')
+  answer.card.chapters = []
+  answer.card.pictures = Array.from({ length: 7 }, (_, i) => ({ src: '/image-' + i, label: 'Frame ' + i }))
+  Object.assign(answer.card.media, { kind: 'image', originalSrc: '/image-0', clipSrc: null })
+  vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Spot-check'))
+  const dialog = await screen.findByRole('dialog', { name: answer.card.title })
+  const previous = within(dialog).getByRole('button', { name: 'Previous' })
+  const next = within(dialog).getByRole('button', { name: 'Next' })
+  expect(previous).toBeDisabled()
+  expect(within(dialog).getByText('Picture 1 of 7')).toBeVisible()
+  for (let i = 1; i < 7; i++) fireEvent.click(next)
+  expect(next).toBeDisabled()
+  expect(dialog.querySelector('.viewer img')).toHaveAttribute('src', '/image-6')
+  fireEvent.click(previous)
+  expect(within(dialog).getByText('Picture 6 of 7')).toBeVisible()
+  expect(dialog.querySelector('.viewer img')).toHaveAttribute('src', '/image-5')
+})
+
+it('labels links in findings without losing the destination or surrounding punctuation', () => {
+  const leave = vi.fn()
+  const pull = 'https://code.example/demo/app/pull/17'
+  const log = 'https://reports.example/builds/123/test?view=full'
+  const view = render(<FindingText text={`See ${pull} and (${log}).`} onLeave={leave} />)
+  expect(view.container).toHaveTextContent('See Pull request 17 and (reports.example).')
+  expect(screen.getByRole('link', { name: 'Pull request 17' })).toHaveAttribute('href', pull)
+  const link = screen.getByRole('link', { name: 'reports.example' })
+  expect(link).toHaveAttribute('href', log)
+  fireEvent.click(link)
+  expect(leave).toHaveBeenCalledOnce()
+})

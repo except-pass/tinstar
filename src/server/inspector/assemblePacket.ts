@@ -428,22 +428,29 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
   })
 }
 
-function resolveReviewCycleId(input: AssembleReviewPacketInput, fallbackTimestamp: string): string {
+function resolveReviewCycle(input: AssembleReviewPacketInput, fallbackTimestamp: string) {
   const reviewEntries = (input.status_history ?? [])
     .filter(change => change.to === 'Ready for Review' || change.to === 'Review')
     .sort((a, b) => Date.parse(a.occurred_at) - Date.parse(b.occurred_at))
   const latest = reviewEntries.at(-1)
   if (latest) {
     const suffix = latest.entry_id ? latest.entry_id : normalizeIsoDateTime(latest.occurred_at, fallbackTimestamp)
-    return clampLabel(`rc-${input.card.key}-${suffix}`)
+    return {
+      id: clampLabel(`rc-${input.card.key}-${suffix}`),
+      submitted: Date.parse(latest.occurred_at),
+      previous: reviewEntries.length > 1 ? Date.parse(reviewEntries.at(-2)!.occurred_at) : -Infinity,
+    }
   }
-  const submitComment = [...input.comments.items]
-    .reverse()
-    .find(comment => /\bSubmit for Review\b/i.test(comment.body))
+  const submissions = input.comments.items.filter(comment => /\bSubmit for Review\b/i.test(comment.body))
+  const submitComment = submissions.at(-1)
   if (submitComment) {
-    return clampLabel(`rc-${input.card.key}-c${submitComment.id}`)
+    return {
+      id: clampLabel(`rc-${input.card.key}-c${submitComment.id}`),
+      submitted: Date.parse(submitComment.created_at),
+      previous: submissions.length > 1 ? Date.parse(submissions.at(-2)!.created_at) : -Infinity,
+    }
   }
-  return clampLabel(`rc-${input.card.key}-current`)
+  return { id: clampLabel(`rc-${input.card.key}-current`), submitted: null }
 }
 
 function resolveBuild(
@@ -549,7 +556,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
   const extractCriterionIds = criterionMatcher(validCriteria)
   const singleCriterionId = validCriteria.size === 1 ? plan[0]!.criterion_id : null
   const build = resolveBuild(input)
-  const reviewCycleId = resolveReviewCycleId(input, fallbackTime)
+  const cycle = resolveReviewCycle(input, fallbackTime)
+  let submissionEvidenceId: string | undefined
 
   const relatedMap = new Map<string, RelatedCard>()
   for (const link of input.card.links ?? []) {
@@ -626,6 +634,17 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
     }
 
     const evidenceId = clampLabel(`comment-${comment.id}`)
+    // Comments are chronological. A later progress note or PR link alone
+    // must not displace the worker's last result for this submission.
+    const at = Date.parse(capturedAt)
+    if (cycle.submitted !== null && at <= cycle.submitted && at > cycle.previous
+      && role === 'worker' && !isIndependentComment(comment) && !accessInaccessible && comment.body.trim()
+      && !/^inspector:/i.test(reportedBy)
+      && (attachment || media.some(item => item.url && /\.(?:mp4|webm|mov|png|jpe?g|pdf|log)(?:[?#]|$)/i.test(item.url)) || comment.outcome
+        || verdict === 'pass' || verdict === 'fail'
+        || /\b(?:passed|failed|verified|observed|tested|results?\s*:|proof\s*:|evidence\s*:)/i.test(comment.body))) {
+      submissionEvidenceId = evidenceId
+    }
     const cardUrl = safeHttpOrRelativeUrl(input.card.url)
     pushEvidence({
       evidence_id: evidenceId,
@@ -981,7 +1000,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
     schema: REVIEW_PACKET_SCHEMA,
     card_key: clampLabel(input.card.key),
     card_title: input.card.title.trim() || input.card.key,
-    review_cycle_id: reviewCycleId,
+    review_cycle_id: cycle.id,
+    ...(submissionEvidenceId && { submission_evidence_id: submissionEvidenceId }),
     contract_version: input.contract?.hash ?? input.contract?.version ?? null,
     build,
     packet_version: 'pkt-pending',

@@ -426,15 +426,15 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               </span>
             </div>
           </nav>
-          {cardError && (
-            <section className="wrap body">
-              <h2>{current.title}</h2>
+          <section className="wrap body">
+            <h2>{current.title}</h2>
+            {cardError ? <>
               <p role="alert">{current.readReason ?? cardError}</p>
               <div className="cite">
                 <ContextAnchor link={{ label: 'Open in Jira', url: current.cardUrl, unavailableReason: 'Link unavailable' }} />
               </div>
-            </section>
-          )}
+            </> : <p className="subtitle" role="status">Loading the card</p>}
+          </section>
           {cardError && <footer><div className="wrap">
             <button type="button" className="btn" onClick={advance}>
               {pos + 1 < flow.length ? 'Next card' : 'Back to queue'}

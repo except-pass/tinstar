@@ -200,8 +200,9 @@ describe('TinSnips action honesty', () => {
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     expect(screen.queryByRole('dialog', { name: 'Keep sample export jobs idempotent' })).not.toBeInTheDocument()
     expect(client.approveCalls).toHaveLength(1)
+    await waitFor(() => expect(releaseSecond).toBeDefined())
     releaseSecond?.()
-    expect(await screen.findByText('Hold sample checkout until production verification')).toBeInTheDocument()
+    expect(await screen.findByRole('dialog', { name: 'Hold sample checkout until production verification' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled()
   })
 

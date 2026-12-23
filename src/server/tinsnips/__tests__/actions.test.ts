@@ -161,3 +161,25 @@ it('shows a pending evidence request and permits only one review at a time', asy
     await first
   }
 })
+
+it('uses the last worker result within the submission, excluding plans and later comments', () => {
+  const at = (hour: number) => `2026-01-01T0${hour}:00:00Z`
+  const comment = (hour: number, body: string) => ({ id: String(hour), body, created_at: at(hour) })
+  const assemble = (items: ReturnType<typeof comment>[]) => assembleReviewPacket({
+    card: { id: '1', key: 'DEMO-1', title: 'Sample', status: 'Ready for Review', updated_at: at(9) },
+    status_history: [2, 7].map(hour => ({ from: 'Working', to: 'Ready for Review', occurred_at: at(hour) })),
+    comments: { complete: true, items },
+    attachments: { status: 'available', items: [] },
+  }, { trustIndependentComments: false })
+  const notes = [
+    comment(1, 'All tests passed.'),
+    comment(3, 'Planning the verification run.'),
+    comment(6, 'In final validation. https://code.example/demo/example/pull/17'),
+    comment(8, 'All checks failed after submission.'),
+  ]
+  expect(assemble(notes).submission_evidence_id).toBeUndefined()
+  expect(assemble([...notes, comment(4, 'Tests passed.'), comment(5, 'Verified the last row.')]).submission_evidence_id)
+    .toBe('comment-5')
+  expect(assemble([...notes, comment(7, 'Proof: https://reports.example/test.png')]).submission_evidence_id)
+    .toBe('comment-7')
+})
