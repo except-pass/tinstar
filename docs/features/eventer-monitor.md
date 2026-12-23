@@ -2,6 +2,12 @@
 
 Read-only continuous wall monitor for the `tinstar.eventer.v1` event subscription feed. Implemented in [EventerMonitor.tsx](../../src/eventer/EventerMonitor.tsx), backed by a pure state store in [store.ts](../../src/eventer/store.ts) and a GET-only SSE/history reader in [client.ts](../../src/eventer/client.ts).
 
+## Background refresh
+
+While Eventer is open and **Review Ready** is closed, the browser polls the fleet, fleet messages, quota meters, desk and review queues, and releases every five minutes. This interval applies even when a queue or release response reports `refreshing: true`. The event feed stays live and Discuss continues checking for requests every five seconds.
+
+Opening **Review Ready** or leaving Eventer immediately resumes normal polling. Reads already in progress finish on their own. [Workflow saves](reconciliation-queue.md#progressive-display-and-refresh) still refresh both queues immediately.
+
 ## Layout & Stages
 
 The monitor shows four stages in a fixed order from left to right above the event log.

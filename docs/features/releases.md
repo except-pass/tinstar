@@ -54,8 +54,9 @@ range remains unknown; equal-source consecutive tags have an empty range. GitHub
 The list HTTP path serves known catalog data immediately, independently of slow
 Notion associations, Actions reads or per-commit PR enrichment. The catalog is
 published first; component details and membership fill in as their reads finish.
-A `refreshing` response makes the browser poll after one second; settled views
-poll every 20 seconds. Canonical operational reads still await full enrichment.
+Outside [Eventer’s slower background refresh](eventer-monitor.md#background-refresh),
+the browser polls after one second for a `refreshing` response and every 20 seconds
+for settled views. Canonical operational reads still await full enrichment.
 
 Machine clients can use `GET /api/releases?awaitCatalog=1` to wait for the
 shared GitHub catalog when it needs refreshing. This path returns catalog
