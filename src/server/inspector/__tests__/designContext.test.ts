@@ -51,6 +51,11 @@ it('AC2 reads the unchanged original and each approved revision and expires only
     await contracts.write(card.id, contract, {}, async () => {})
     return contract
   }
+  const readVersion = async (revision?: string) => {
+    const result = await contracts.read(card.id, { revision, offset: 0, limit: 20 })
+    if (!('chunks' in result)) throw new Error('Expected a completed contract')
+    return result
+  }
   const first = await save(example.handoff)
   expect(extractVerificationPlan(first.text, first.manifest)).toEqual(first.plan)
   const { revision_id, ...changes } = example.revision
@@ -58,8 +63,7 @@ it('AC2 reads the unchanged original and each approved revision and expires only
     ...example.handoff, revision_id, expected_contract_hash: first.manifest.hash,
     design_context: { ...example.handoff.design_context, ...changes },
   })
-  const read = await contracts.read(card.id, { offset: 0, limit: 1 })
-  if (read.outcome !== 'available' || !('design_context' in read)) throw new Error('No design history')
+  const read = await readVersion()
   const packet = assembleReviewPacket({ ...input, contract: { ...read, hash: amended.manifest.hash },
     comments: { items: [pass], complete: true } })
   const history = packet.design_context!
@@ -84,14 +88,14 @@ it('AC2 reads the unchanged original and each approved revision and expires only
     verification_plan: { ...first.plan, criteria: first.plan!.criteria.map(c =>
       c.criterion_id === 'AC-02' ? { ...c, proof_required: 'Both filters and the response' } : c) },
   })
-  const current = await contracts.read(card.id, { offset: 0, limit: 1 })
+  const current = await readVersion()
   expect(current.design_context).toMatchObject({
     original: history.original, effective_revision: third.manifest.hash,
     amendments: [history.amendments[0], { criteria_affected: ['AC-02'] }],
   })
   expect(current.criterion_changed_at).toEqual({ 'AC-01': card.updated_at, 'AC-02': card.updated_at })
-  const original = await contracts.read(card.id, { revision: first.manifest.version, offset: 0, limit: 20 })
-  expect(original.chunks?.map(c => c.text).join('')).toBe(first.text)
+  const original = await readVersion(first.manifest.version)
+  expect(original.chunks.map(c => c.text).join('')).toBe(first.text)
   expect(original).toMatchObject({ design_context: { original: history.original, amendments: [] } })
 })
 

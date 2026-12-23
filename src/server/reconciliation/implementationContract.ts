@@ -210,10 +210,12 @@ export class ImplementationContracts {
     return { outcome: 'available', manifest, verified: true, encoding: 'UTF-8', normalization: 'none',
       chunks: page, next_offset: options.offset + page.length < chunks.length ? options.offset + page.length : null,
       complete_response: options.offset === 0 && page.length === chunks.length,
-      design_context: {
-        ...designHistory(design.revision, amendments.reverse()),
-        ...(current.previous_hash ? { history_incomplete: true } : {}),
-      },
+      ...(options.offset === 0 ? {
+        design_context: {
+          ...designHistory(design.revision, amendments.reverse()),
+          ...(current.previous_hash ? { history_incomplete: true } : {}),
+        },
+      } : {}),
       ...(verificationPlan ? { verification_plan: verificationPlan } : {}),
       ...(manifest.previous_hash && (verificationPlan || changedAt.size)
         ? { changed_criterion_ids: changedCriterionIds, criterion_changed_at: Object.fromEntries(changedAt) } : {}),

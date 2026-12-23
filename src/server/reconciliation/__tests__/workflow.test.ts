@@ -227,6 +227,7 @@ describe('one-call approved implementation handoff', () => {
     for (;;) {
       const read: any = await f.workflow.readImplementationContract(cardId, { offset, limit: 3 })
       expect(read).toMatchObject({ outcome: 'available', verified: true, manifest: { hash: expected.manifest.hash, length: expected.text.length } })
+      expect(Object.hasOwn(read, 'design_context')).toBe(offset === 0)
       reconstructed += read.chunks.map((chunk: any) => chunk.text).join(''); pages++
       if (read.next_offset === null) break
       expect(read.complete_response).toBe(false); offset = read.next_offset

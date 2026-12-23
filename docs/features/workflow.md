@@ -825,7 +825,8 @@ current `expected_contract_hash`. In the example, merge the remaining fields of
 `revision` into `handoff.design_context`. Set `original_design_intent` to the
 wording approved for that revision. Its `amendment` records the author, date,
 reason, approval source, summary and affected IDs. The [review packet](review-packet.md#design-history)
-keeps the first wording and each subsequent change.
+keeps the first wording and each subsequent change. For paged contract reads,
+retain `design_context` from the first page (`offset: 0`). Later pages omit it.
 
 To agree on proof before work starts, include an optional `verification_plan`
 alongside `acceptance_criteria`. Approve it with the scope in the same handoff.
