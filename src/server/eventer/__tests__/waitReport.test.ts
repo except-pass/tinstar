@@ -231,6 +231,16 @@ describe('Eventer read-only waiting card comparison report', () => {
       return store.armCardWaitListener(operation).listener
     }
 
+    // Stored before revision checks were introduced, with no typed marker on the card.
+    const token = 'a'.repeat(64)
+    const legacyWorkflow = register('workflow', 'workflow', 'armed', {
+      type: 'current_state', topic: `tinstar.coordinator.workflow.${token}.${token}.${token}`,
+      filters: [{ field: 'revision', op: 'eq', value: 'b'.repeat(40) }],
+    })!
+    const legacyRelease = register('release', 'release', 'armed', {
+      type: 'current_state', topic: 'tinstar.state.release.cmsandbox.prod',
+      filters: [{ field: 'publishedRevision', op: 'eq', value: 'b'.repeat(40) }],
+    })!
     const old = register('replaced', 'previous')!
     const current = register('replaced', 'current')!
     expect(store.getListener(old.listener_id)?.status).toBe('cancelled')
@@ -258,6 +268,7 @@ describe('Eventer read-only waiting card comparison report', () => {
 
     const marker = 'tinstar-wait-v1 {"field":"online","equals":true}'
     const waiting = [
+      card('workflow'), card('release'),
       card('replaced'), card('ended'), card('manual'), card('paused', { waitId: 'bench-events' }), card('pending'), card('failed'),
       card('proposal', { waitText: waitLine({ type: 'Event', id: topic, dependency: topic, unblocks_when: marker }) }),
       card('changed', { waitText: 'A different wait on the same device' }),
@@ -330,7 +341,7 @@ describe('Eventer read-only waiting card comparison report', () => {
     expect(report.cards.map(c => c.wait.card_id).sort()).toEqual(waiting.map(c => c.id).sort())
     expect(report.summary).toEqual({
       total_waiting_cards: waiting.length, registered_count: 1, manual_exception_count: 1,
-      paused_count: 1, pending_count: 1, failed_count: 1, unregistered_count: 7,
+      paused_count: 1, pending_count: 1, failed_count: 3, unregistered_count: 7,
       needs_person_count: waiting.length - 1, with_proposal_count: 1,
     })
     const byKey = new Map(report.cards.map(c => [c.wait.card_key, c]))
@@ -338,6 +349,15 @@ describe('Eventer read-only waiting card comparison report', () => {
       if (entry.wait.card_key === 'replaced') continue
       expect(entry.proof_of_registration).toBeNull()
       expect(entry.needs_person_reason).toBeTruthy()
+    }
+    for (const [key, listener, reason] of [
+      ['workflow', legacyWorkflow, /workflow.*token/], ['release', legacyRelease, /release.*status/],
+    ] as const) {
+      expect(byKey.get(key)).toMatchObject({
+        registration_state: 'failed_registration', proof_of_registration: null,
+        needs_person_reason: expect.stringMatching(reason),
+      })
+      expect(store.getListener(listener.listener_id)).toEqual(listener)
     }
     expect(byKey.get('replaced')).toMatchObject({
       type: 'Event', owner, wait: { wait_generation: 'generation-current' },
@@ -408,6 +428,14 @@ describe('Eventer read-only waiting card comparison report', () => {
         source_id: 'guardian:bench', freshness: 'stale', health: 'stale', reason: 'The source has not reported in time',
       }])
     }
+    // A future sample preserves the last source deadline. Refresh it first
+    // so this case isolates clock skew from the expired source above.
+    store.ingestState({
+      kind: 'state', event_id: 'refresh', source_id: 'guardian:bench', environment: 'fixture',
+      family: 'guardian', topic, subject: { type: 'resource', id: 'bench' }, observed_at: iso(T0 + 35_000),
+      fresh_until: iso(T0 + 60_000), revision: null, freshness: 'fresh', state: { online: false },
+      summary: 'Offline', evidence_pointer: null,
+    })
     store.ingestState({
       kind: 'state', event_id: 'future', source_id: 'guardian:bench', environment: 'fixture',
       family: 'guardian', topic, subject: { type: 'resource', id: 'bench' }, observed_at: iso(T0 + 50_000),

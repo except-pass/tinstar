@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { workflowToken } from '../../../../event-publisher/ownerRouting.js'
 import { fixtureQueue, fixtureScene, fixtureSources } from '../../../../test-fixtures/reconciliation/scenes'
 import { CardLeases } from '../../reconciliation/cardLeases'
 import { loadReconciliationConfig, type JiraWorkConfig } from '../../reconciliation/config'
@@ -530,6 +531,104 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
       summary: 'PR 71 merged', evidence_pointer: id, fields: { pr_number: 71 },
     }, s.getNow())
   }
+
+  const sha = 'Ab'.repeat(20)
+  const token = workflowToken(sha.toLowerCase())
+  const workflow = `tinstar.coordinator.workflow.${token}.${token}.${token}`
+  const release = 'tinstar.state.release.cmsandbox.prod'
+  const eq = (field: string, value: string) => ({ field, op: 'eq', value })
+  const stateWait = (topic: string, ...filters: ReturnType<typeof eq>[]) => ({ type: 'current_state', topic, filters })
+  const observe = (s: Awaited<ReturnType<typeof setupStack>>, topic: string, state: Record<string, string>) => {
+    s.advanceMs(100)
+    s.eventer.store.ingestState({
+      kind: 'state', event_id: String(s.getNow()), source_id: 'fixture', environment: 'fixture',
+      family: topic === workflow ? 'ci' : 'release', topic, subject: { type: 'resource', id: topic },
+      observed_at: new Date(s.getNow()).toISOString(), fresh_until: new Date(s.getNow() + 60_000).toISOString(),
+      revision: null, freshness: 'fresh', state, summary: 'Revision observed', evidence_pointer: null,
+    }, s.getNow())
+  }
+
+  it('arms the published workflow token on Block, retries consistently and wakes on the published state', async () => {
+    const s = await setupStack()
+    const client = await s.connect(s.alphaAuth)
+    const args = {
+      ...block(s.cardId(s.jiraFixture.addIssue().id), 'workflow'),
+      listener: { condition: stateWait(workflow, eq('state.revision', sha)) },
+    }
+    const run = async () => parse(await client.callTool({ name: 'transition_work', arguments: args }))
+    const saved = await run()
+    expect(saved).toMatchObject({ status: 'armed', condition: stateWait(workflow, eq('state.revision', token)) })
+    expect(await run()).toMatchObject({ code: 'already-saved', listener_id: saved.listener_id })
+    observe(s, workflow, { revision: token })
+    await s.eventer.dispatcher.drainDue(s.getNow())
+    expect(s.eventer.store.getListener(saved.listener_id)?.status).toBe('matched')
+    expect(s.eventer.store.listDeliveriesForListener(saved.listener_id)[0]?.status).toBe('accepted')
+  })
+
+  it('completes a published release wait and only wakes on matching publication proof', async () => {
+    const s = await setupStack()
+    const client = await s.connect(s.alphaAuth)
+    const revision = sha.toLowerCase()
+    const saved = parse(await client.callTool({ name: 'transition_work', arguments: {
+      ...block(s.cardId(s.jiraFixture.addIssue().id), 'release'),
+      listener: { condition: stateWait(release, eq('publishedRevision', revision)) },
+    } }))
+    expect(saved.condition.filters).toEqual(expect.arrayContaining([
+      eq('publishedRevision', revision), eq('status', 'published'), eq('revision', revision),
+    ]))
+    observe(s, release, { status: 'tagged', revision, publishedRevision: revision })
+    observe(s, release, { status: 'published', revision: 'b'.repeat(40), publishedRevision: revision })
+    expect(s.eventer.store.getListener(saved.listener_id)?.status).toBe('armed')
+    observe(s, release, { status: 'published', revision, publishedRevision: revision })
+    await s.eventer.dispatcher.drainDue(s.getNow())
+    expect(s.eventer.store.listDeliveriesForListener(saved.listener_id)[0]?.status).toBe('accepted')
+  })
+
+  it.each([
+    ['short commit', stateWait(workflow, eq('revision', 'abc1234')), /40.*token/],
+    ['different commits', stateWait(workflow, eq('revision', sha), eq('state.revision', 'b'.repeat(64))), /agree/],
+    ['ambiguous tag', stateWait(release, eq('revision', sha.toLowerCase())), /status/],
+    ['unknown publication topic', stateWait('tinstar.state.release.other', eq('publishedRevision', sha.toLowerCase())), /status/],
+    ['conflicting status', stateWait(release, eq('publishedRevision', sha.toLowerCase()), eq('state.status', 'tagged')), /status/],
+  ] as const)('refuses %s before either registration writes anything', async (_case, condition, reason) => {
+    const s = await setupStack()
+    const client = await s.connect(s.alphaAuth)
+    const issue = s.jiraFixture.addIssue()
+    const before = structuredClone(issue)
+    const snapshot = s.eventer.store.getSnapshot()
+    const args = { ...block(s.cardId(issue.id), 'refused'), listener: { condition } }
+    const result = parse(await client.callTool({ name: 'transition_work', arguments: args }))
+    expect(result).toMatchObject({ outcome: 'not-saved', status: 'failed_to_arm', message: expect.stringMatching(reason) })
+    const direct = parse(await client.callTool({ name: 'subscriptions', arguments: {
+      action: 'create', operation_id: 'direct', label: 'Revision', condition,
+      lifetime: { kind: 'once' }, watch_action: { kind: 'wake_me', message: 'Ready' },
+    } }))
+    expect(direct).toMatchObject({ ok: false, outcome: 'refused', message: result.message })
+    expect(issue).toEqual(before)
+    expect(s.jiraFixture.requests.filter(r => r.method !== 'GET')).toEqual([])
+    expect(s.eventer.store.getCardWaitIntent(args.operation_id)).toBeNull()
+    expect(s.eventer.store.listListeners()).toEqual([])
+    expect(s.eventer.store.getSnapshot()).toEqual(snapshot)
+  })
+
+  it('normalizes standalone current truth parts and leaves published workflow tokens intact', async () => {
+    const s = await setupStack()
+    const client = await s.connect(s.alphaAuth)
+    const part = (part_id: string, topic: string, ...filters: ReturnType<typeof eq>[]) =>
+      ({ kind: 'current_truth', part_id, topic, filters })
+    const revision = sha.toLowerCase()
+    const result = parse(await client.callTool({ name: 'subscriptions', arguments: {
+      action: 'create', operation_id: 'composite', label: 'Revision',
+      condition: { type: 'all_of', parts: [
+        part('raw', workflow, eq('revision', sha)), part('token', workflow, eq('revision', token)),
+        part('release', release, eq('state.publishedRevision', revision)),
+      ] },
+      lifetime: { kind: 'once' }, watch_action: { kind: 'wake_me', message: 'Ready' },
+    } }))
+    expect(result.condition.parts[0].filters).toEqual([eq('revision', token)])
+    expect(result.condition.parts[1].filters).toEqual([eq('revision', token)])
+    expect(result.condition.parts[2].filters).toContainEqual(eq('status', 'published'))
+  })
 
   it('serializes recovery and retries and preserves an armed intent against stale failures', async () => {
     const s = await setupStack({

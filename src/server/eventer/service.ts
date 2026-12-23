@@ -23,6 +23,7 @@ import type { Observation } from '../reconciliation/observation'
 import type { JiraRemoval } from '../reconciliation/jiraWork'
 import type { WorkData } from '../reconciliation/workReader'
 import { EventerDeliveryDispatcher, type DeliveryDispatcherOptions, type InboxBrokerHandle } from './delivery'
+import { checkListenerCondition } from './predicates'
 import { eventsToolSchema, subscriptionsToolSchema, type EventsToolInput, type SubscriptionsToolInput } from './schemas'
 import {
   EventerAuthorizationError,
@@ -367,6 +368,11 @@ export class EventerService {
 
     try {
       validateCardWaitBlockInput(input, this.now())
+      if (input.listener) {
+        const condition = checkListenerCondition(input.listener.condition, 'register')
+        if (typeof condition === 'string') throw new EventerValidationError(condition)
+        input = { ...input, listener: { ...input.listener, condition } }
+      }
     } catch (error) {
       const msg = error instanceof JiraWorkInputError || error instanceof Error ? error.message : 'Invalid card wait input'
       return {
@@ -1296,11 +1302,13 @@ export class EventerService {
       }
 
       try {
+        const condition = checkListenerCondition(input.condition, 'register')
+        if (typeof condition === 'string') throw new EventerValidationError(condition)
         const reg = this.store.registerWatch({
           operation_id: input.operation_id,
           label: input.label,
           family: input.family,
-          condition: input.condition,
+          condition,
           lifetime: input.lifetime,
           action: normalizedAction,
           caller: callerRecord,
