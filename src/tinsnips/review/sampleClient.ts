@@ -1,0 +1,69 @@
+import { TINSNIPS_API_FIXTURE_V1 } from '../../shared/tinsnipsApi.fixture'
+import type { TinsnipsCardAnswer, TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
+import { mapCardAnswer, mapQueueAnswer } from './mapAnswer'
+import type { SkipInput, TinSnipsClient } from './client'
+import type { CardAnswer, CardReceipt, QueueAnswer } from './types'
+
+function cloneQueue(): TinsnipsQueueAnswer {
+  return structuredClone(TINSNIPS_API_FIXTURE_V1.queue)
+}
+
+function cloneCards(): TinsnipsCardAnswer[] {
+  return structuredClone(TINSNIPS_API_FIXTURE_V1.cards)
+}
+
+export class SampleTinSnipsClient implements TinSnipsClient {
+  readonly sample = true
+  private queue = cloneQueue()
+  private cards = cloneCards()
+
+  async loadQueue(): Promise<QueueAnswer> {
+    return mapQueueAnswer(this.queue, true)
+  }
+
+  async loadCard(cardId: string): Promise<CardAnswer> {
+    const card = this.cards.find((item) => item.packet.card_key === cardId)
+    if (!card) throw new Error(`Sample card ${cardId} is not in this fixture.`)
+    return mapCardAnswer(card, true)
+  }
+
+  async refreshEvidence(cardId: string): Promise<CardAnswer> {
+    return this.loadCard(cardId)
+  }
+
+  async skip(input: SkipInput): Promise<void> {
+    this.queue.cards = this.queue.cards.map((card) =>
+      card.card_key === input.cardId
+        ? { ...card, skip_path: input.path, hold: input.path === 'later' ? 'Review later' : card.hold, bucket: 'needs_input', eligible: false }
+        : card,
+    )
+    this.recount()
+  }
+
+  async approve(cardIds: string[], _snapshotId: string): Promise<CardReceipt[]> {
+    const receipts = cardIds.map((id) => {
+      const card = this.queue.cards.find((item) => item.card_key === id)
+      return {
+        id,
+        title: card?.card_title ?? id,
+        destination: card?.destination ?? 'Done',
+        result: 'Sample approval recorded',
+      }
+    })
+    const gone = new Set(cardIds)
+    this.queue.cards = this.queue.cards.filter((card) => !gone.has(card.card_key))
+    this.cards = this.cards.filter((card) => !gone.has(card.packet.card_key))
+    this.recount()
+    return receipts
+  }
+
+  private recount(): void {
+    this.queue.counts = {
+      needs_input: this.queue.cards.filter((card) => card.bucket === 'needs_input').length,
+      recommended: this.queue.cards.filter((card) => card.bucket === 'recommended').length,
+      gathering: this.queue.cards.filter((card) => card.bucket === 'gathering').length,
+    }
+  }
+}
+
+export const SAMPLE_QUEUE: QueueAnswer = mapQueueAnswer(TINSNIPS_API_FIXTURE_V1.queue, true)

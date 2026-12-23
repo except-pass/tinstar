@@ -1,5 +1,4 @@
 export type QueueGroup = 'needs_input' | 'recommended' | 'gathering'
-export type ReviewDestination = 'Done' | 'Waiting for Prod Release'
 export type QueueFilter = 'all' | 'needs' | 'recommended'
 export type SourceState = 'available' | 'missing' | 'stale' | 'closed'
 
@@ -9,16 +8,24 @@ export interface QueueCard {
   title: string
   group: QueueGroup
   held: boolean
-  destination: ReviewDestination
+  destination: string
   batchEligible: boolean
   hasPlayableMedia: boolean
   thumbLabel: string
+  packetVersion: string | null
+  reviewCycleId: string | null
 }
 
 export interface QueueAnswer {
   snapshotId: string
   sample: boolean
   liveActionsEnabled: boolean
+  liveActionsNotice: string | null
+  counts: {
+    needs: number
+    recommended: number
+    gathering: number
+  }
   cards: QueueCard[]
 }
 
@@ -74,7 +81,7 @@ export interface CardDetail {
   area: string
   title: string
   revision: string
-  destination: ReviewDestination
+  destination: string
   group: QueueGroup
   batchEligible: boolean
   workItem: ContextLink | null
@@ -90,6 +97,8 @@ export interface CardDetail {
   background: string[]
   sources: ContextLink[]
   sourceLine: string
+  packetVersion: string
+  reviewCycleId: string
 }
 
 export interface CardAnswer {
@@ -97,4 +106,11 @@ export interface CardAnswer {
   sample: boolean
   liveActionsEnabled: boolean
   card: CardDetail
+}
+
+export interface CardReceipt {
+  id: string
+  title: string
+  destination: string
+  result: string
 }

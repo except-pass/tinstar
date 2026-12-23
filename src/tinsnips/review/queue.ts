@@ -1,15 +1,15 @@
 import type { QueueAnswer, QueueCard, QueueFilter } from './types'
 
 export function needsInput(cards: QueueCard[]): QueueCard[] {
-  return cards.filter((card) => card.group === 'needs_input' || card.held)
+  return cards.filter((card) => card.group === 'needs_input')
 }
 
 export function recommended(cards: QueueCard[]): QueueCard[] {
-  return cards.filter((card) => card.group === 'recommended' && card.batchEligible && !card.held)
+  return cards.filter((card) => card.group === 'recommended' && card.batchEligible)
 }
 
-export function gatheringCount(cards: QueueCard[]): number {
-  return cards.filter((card) => card.group === 'gathering' && !card.held).length
+export function gatheringCount(answer: QueueAnswer): number {
+  return answer.counts.gathering
 }
 
 export function matchesSearch(card: QueueCard, term: string): boolean {
@@ -34,9 +34,5 @@ export function queueCounts(answer: QueueAnswer): {
   recommended: number
   gathering: number
 } {
-  return {
-    needs: needsInput(answer.cards).length,
-    recommended: recommended(answer.cards).length,
-    gathering: gatheringCount(answer.cards),
-  }
+  return answer.counts
 }

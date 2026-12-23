@@ -1,13 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { Icon } from './icons'
-import type { QueueCard } from './types'
-
-export interface CardReceipt {
-  id: string
-  title: string
-  destination: string
-  result: string
-}
+import type { CardReceipt, QueueCard } from './types'
 
 interface BatchDialogProps {
   cards: QueueCard[]

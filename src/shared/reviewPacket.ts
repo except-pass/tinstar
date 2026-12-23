@@ -558,3 +558,137 @@ export function isPacketEligibleForBatch(packet: ReviewPacket): boolean {
   return packet.owner_choice === null ||
     (packet.owner_choice.kind === 'ship' && packet.owner_choice.destination === recommendation.destination)
 }
+
+export const reviewQueueBuckets = ['needs_input', 'recommended', 'gathering'] as const
+export const reviewQueueBucketSchema = z.enum(reviewQueueBuckets)
+export type ReviewQueueBucket = z.infer<typeof reviewQueueBucketSchema>
+
+export const skipPaths = ['later', 'more_evidence', 'request_changes'] as const
+export const skipPathSchema = z.enum(skipPaths)
+export type SkipPath = z.infer<typeof skipPathSchema>
+
+export const reviewRecordKinds = ['live', 'isolated'] as const
+export const reviewRecordKindSchema = z.enum(reviewRecordKinds)
+export type ReviewRecordKind = z.infer<typeof reviewRecordKindSchema>
+
+export const reviewerVerdictCurrencies = ['current', 'stale', 'missing'] as const
+export const reviewerVerdictCurrencySchema = z.enum(reviewerVerdictCurrencies)
+export type ReviewerVerdictCurrency = z.infer<typeof reviewerVerdictCurrencySchema>
+
+export const reviewerVerdictRefSchema = z.object({
+  review_cycle_id: shortLabel,
+  packet_version: shortLabel,
+  recommendation: reviewRecommendationSchema,
+  logged_at: isoDateTime,
+}).passthrough()
+export type ReviewerVerdictRef = z.infer<typeof reviewerVerdictRefSchema>
+
+export function reviewerVerdictCurrency(
+  packet: Pick<ReviewPacket, 'review_cycle_id' | 'packet_version'>,
+  verdict: Pick<ReviewerVerdictRef, 'review_cycle_id' | 'packet_version'> | null,
+): ReviewerVerdictCurrency {
+  if (!verdict) return 'missing'
+  if (verdict.review_cycle_id !== packet.review_cycle_id) return 'stale'
+  if (verdict.packet_version !== packet.packet_version) return 'stale'
+  return 'current'
+}
+
+const gatheringFindingStates = new Set<FindingState>([
+  'missing',
+  'not_generated',
+  'inaccessible',
+  'stale',
+  'blocked',
+  'unknown',
+])
+
+function packetNeedsOwnerInput(packet: ReviewPacket): boolean {
+  if (packet.recommendation.action === 'needs_owner' || packet.recommendation.action === 'return') {
+    return true
+  }
+  if (packet.plan.some(criterion => criterion.owner_reserved !== null)) return true
+  if (packet.findings.some(finding => finding.state === 'waived' || finding.state === 'substitute' || finding.state === 'fail')) {
+    return true
+  }
+  if (packet.evidence_requests.some(request => request.state === 'blocked')) return true
+  if (packet.owner_choice && packet.owner_choice.kind !== 'ship') return true
+  return false
+}
+
+function packetIsGathering(packet: ReviewPacket): boolean {
+  if (packet.recommendation.action === 'gathering') return true
+  if (packet.evidence_requests.some(request => request.state === 'open')) return true
+  if (packet.findings.some(finding => gatheringFindingStates.has(finding.state))) return true
+  if (packet.findings.some(finding => finding.state === 'pass' && finding.basis === 'reported')) return true
+  return unmetCriteria(packet).length > 0 && !packetNeedsOwnerInput(packet)
+}
+
+/**
+ * One ranking rule for list, counts and eligibility. A worker pass never
+ * qualifies. A verdict for another review cycle or packet version is stale
+ * and cannot land in recommended.
+ */
+export function rankReviewQueueCard(input: {
+  packet: ReviewPacket | null
+  readStatus: QueueReportCard['read_status']
+  verdict: ReviewerVerdictRef | null
+  hold?: string | null
+}): {
+  bucket: ReviewQueueBucket
+  eligible: boolean
+  destination: string | null
+  verdict_currency: ReviewerVerdictCurrency
+} {
+  const hold = input.hold?.trim() || null
+  if (!input.packet || input.readStatus !== 'found') {
+    return {
+      bucket: input.readStatus === 'incomplete' || input.readStatus === 'stale' ? 'gathering' : 'needs_input',
+      eligible: false,
+      destination: null,
+      verdict_currency: 'missing',
+    }
+  }
+
+  const packet = input.packet
+  const currency = reviewerVerdictCurrency(packet, input.verdict)
+  const currentPositive = currency === 'current'
+    && input.verdict?.recommendation.action === 'accept'
+    && input.verdict.recommendation.eligible === true
+    && Boolean(input.verdict.recommendation.destination)
+
+  if (hold || packetNeedsOwnerInput(packet)) {
+    return {
+      bucket: 'needs_input',
+      eligible: false,
+      destination: packet.recommendation.destination,
+      verdict_currency: currency,
+    }
+  }
+
+  if (currency !== 'current' || packetIsGathering(packet) || !currentPositive) {
+    const gathering = currency !== 'current' || packetIsGathering(packet) || packet.recommendation.action === 'gathering'
+    return {
+      bucket: gathering ? 'gathering' : 'needs_input',
+      eligible: false,
+      destination: packet.recommendation.destination,
+      verdict_currency: currency,
+    }
+  }
+
+  const eligible = isPacketEligibleForBatch(packet) && currentPositive
+  if (!eligible) {
+    return {
+      bucket: packetIsGathering(packet) ? 'gathering' : 'needs_input',
+      eligible: false,
+      destination: packet.recommendation.destination,
+      verdict_currency: currency,
+    }
+  }
+
+  return {
+    bucket: 'recommended',
+    eligible: true,
+    destination: packet.recommendation.destination,
+    verdict_currency: currency,
+  }
+}

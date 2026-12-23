@@ -48,7 +48,7 @@ export function QueueView({
         </div>
       </header>
       {!answer.liveActionsEnabled ? (
-        <p className="notice">Live actions are switched off.</p>
+        <p className="notice">{answer.liveActionsNotice ?? 'Live actions are switched off.'}</p>
       ) : null}
       <section className="summary" aria-label="Review options">
         <div className="line">

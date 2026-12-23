@@ -1,22 +1,23 @@
 import { useEffect, useMemo, useState } from 'react'
-import { BatchDialog, type CardReceipt } from './BatchDialog'
+import { BatchDialog } from './BatchDialog'
+import type { TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
 import { QueueView } from './QueueView'
 import { needsInput, recommended } from './queue'
 import { clearReturnState, loadReturnState, saveReturnState } from './returnState'
-import { sampleCard } from './sampleDetails'
-import { SAMPLE_QUEUE } from './sampleQueue'
 import { SkipSheet } from './SkipSheet'
-import type { CardDetail, QueueAnswer, QueueCard, QueueFilter } from './types'
+import type { CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter } from './types'
 import './tinsnips.css'
 
-export function TinSnipsApp({ answer = SAMPLE_QUEUE }: { answer?: QueueAnswer }) {
-  const [queue, setQueue] = useState<QueueAnswer>(answer)
+export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
+  const [queue, setQueue] = useState<QueueAnswer | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const [filter, setFilter] = useState<QueueFilter>('all')
   const [searchOpen, setSearchOpen] = useState(false)
   const [search, setSearch] = useState('')
   const [flow, setFlow] = useState<QueueCard[]>([])
   const [pos, setPos] = useState(0)
+  const [detail, setDetail] = useState<CardDetail | null>(null)
   const [skipOpen, setSkipOpen] = useState(false)
   const [batchCards, setBatchCards] = useState<QueueCard[] | null>(null)
   const [receipts, setReceipts] = useState<CardReceipt[] | null>(null)
@@ -24,27 +25,57 @@ export function TinSnipsApp({ answer = SAMPLE_QUEUE }: { answer?: QueueAnswer })
   const [restore, setRestore] = useState<PlaybackSnapshot | null>(null)
   const [changedMeanwhile, setChangedMeanwhile] = useState(false)
   const current = flow[pos] ?? null
-  const detail: CardDetail | null = current ? sampleCard(current.id)?.card ?? null : null
   const liveQueue = useMemo(() => queue, [queue])
 
+  const reloadQueue = async () => {
+    const next = await client.loadQueue()
+    setQueue(next)
+    return next
+  }
+
   useEffect(() => {
+    void reloadQueue().catch((err: unknown) => {
+      setError(err instanceof Error ? err.message : 'Could not load the review queue.')
+    })
+  }, [client])
+
+  useEffect(() => {
+    if (!queue) return
     const saved = loadReturnState()
     if (!saved) return
     const card = queue.cards.find((item) => item.id === saved.cardId)
-    const answer = sampleCard(saved.cardId)
-    if (!card || !answer) return
+    if (!card) return
     const items = needsInput(queue.cards).some((item) => item.id === card.id)
       ? needsInput(queue.cards)
       : recommended(queue.cards)
     setFlow(items)
     setPos(Math.max(0, items.findIndex((item) => item.id === card.id)))
     setRestore({ chapterId: saved.chapterId, timeS: saved.timeS, playing: saved.playing })
-    setChangedMeanwhile(answer.card.revision !== saved.revision)
     if (saved.selectedIds.length) {
       setBatchCards(queue.cards.filter((item) => saved.selectedIds.includes(item.id)))
     }
+    void client.loadCard(card.id).then((answer) => {
+      setDetail(answer.card)
+      setChangedMeanwhile(answer.card.revision !== saved.revision)
+    })
     clearReturnState()
-  }, [queue.cards])
+  }, [client, queue])
+
+  useEffect(() => {
+    if (!current) {
+      setDetail(null)
+      return
+    }
+    let cancelled = false
+    void client.loadCard(current.id).then((answer) => {
+      if (!cancelled) setDetail(answer.card)
+    }).catch((err: unknown) => {
+      if (!cancelled) setError(err instanceof Error ? err.message : 'Could not load this card.')
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [client, current])
 
   const openFlow = (cards: QueueCard[], index = 0) => {
     if (cards.length === 0) return
@@ -59,6 +90,7 @@ export function TinSnipsApp({ answer = SAMPLE_QUEUE }: { answer?: QueueAnswer })
     setStagedApproval(false)
     setFlow([])
     setPos(0)
+    setDetail(null)
   }
 
   const advance = () => {
@@ -71,16 +103,20 @@ export function TinSnipsApp({ answer = SAMPLE_QUEUE }: { answer?: QueueAnswer })
     setPos(pos + 1)
   }
 
-  const holdCard = (id: string) => {
-    setQueue((prev) => ({
-      ...prev,
-      cards: prev.cards.map((card) => (card.id === id ? { ...card, held: true, group: 'needs_input', batchEligible: false } : card)),
-    }))
+  if (error) {
+    return (
+      <main>
+        <p className="empty">{error}</p>
+      </main>
+    )
   }
 
-  const removeCards = (ids: string[]) => {
-    const gone = new Set(ids)
-    setQueue((prev) => ({ ...prev, cards: prev.cards.filter((card) => !gone.has(card.id)) }))
+  if (!liveQueue) {
+    return (
+      <main>
+        <p className="empty">Loading review queue.</p>
+      </main>
+    )
   }
 
   return (
@@ -126,10 +162,14 @@ export function TinSnipsApp({ answer = SAMPLE_QUEUE }: { answer?: QueueAnswer })
           onStageApproval={() => setStagedApproval(true)}
           onApprove={() => {
             if (!liveQueue.sample && !liveQueue.liveActionsEnabled) return
-            removeCards([detail.id])
-            advance()
+            void client.approve([detail.id], liveQueue.snapshotId).then(async () => {
+              await reloadQueue()
+              advance()
+            })
           }}
-          onRefreshEvidence={() => undefined}
+          onRefreshEvidence={() => {
+            void client.refreshEvidence(detail.id).then((answer) => setDetail(answer.card))
+          }}
           onLeaveForEvidence={(snapshot) => {
             saveReturnState({
               cardId: detail.id,
@@ -147,12 +187,28 @@ export function TinSnipsApp({ answer = SAMPLE_QUEUE }: { answer?: QueueAnswer })
           cardId={detail.id}
           onCancel={() => setSkipOpen(false)}
           onLater={() => {
-            holdCard(detail.id)
-            advance()
+            void client.skip({
+              cardId: detail.id,
+              reviewCycleId: detail.reviewCycleId,
+              packetVersion: detail.packetVersion,
+              path: 'later',
+              note: null,
+            }).then(async () => {
+              await reloadQueue()
+              advance()
+            })
           }}
-          onNote={() => {
-            holdCard(detail.id)
-            advance()
+          onNote={(path, note) => {
+            void client.skip({
+              cardId: detail.id,
+              reviewCycleId: detail.reviewCycleId,
+              packetVersion: detail.packetVersion,
+              path,
+              note,
+            }).then(async () => {
+              await reloadQueue()
+              advance()
+            })
           }}
         />
       ) : null}
@@ -168,14 +224,10 @@ export function TinSnipsApp({ answer = SAMPLE_QUEUE }: { answer?: QueueAnswer })
           onConfirm={() => {
             if (!batchCards.length) return
             if (!liveQueue.sample && !liveQueue.liveActionsEnabled) return
-            const nextReceipts = batchCards.map((card) => ({
-              id: card.id,
-              title: card.title,
-              destination: card.destination,
-              result: liveQueue.sample ? 'Sample approval recorded' : 'Approved',
-            }))
-            removeCards(batchCards.map((card) => card.id))
-            setReceipts(nextReceipts)
+            void client.approve(batchCards.map((card) => card.id), liveQueue.snapshotId).then(async (nextReceipts) => {
+              setReceipts(nextReceipts)
+              await reloadQueue()
+            })
           }}
           onCloseReceipts={() => {
             setBatchCards(null)
