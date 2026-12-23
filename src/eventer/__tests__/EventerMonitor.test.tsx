@@ -114,11 +114,14 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     feed.stop()
   })
 
-  it('backs off progressively when streams close at once', async () => {
+  it.each([
+    { chunks: [] },
+    { chunks: [': keepalive\n\n'] },
+  ])('backs off progressively when streams close at once after $chunks', async ({ chunks }) => {
     vi.mocked(apiFetch)
       .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
-      .mockResolvedValueOnce(sseResponse([]))
-      .mockResolvedValueOnce(sseResponse([]))
+      .mockResolvedValueOnce(sseResponse(chunks))
+      .mockResolvedValueOnce(sseResponse(chunks))
     const feed = new EventerFeedController()
     feed.start()
     await vi.advanceTimersByTimeAsync(1999)
@@ -129,6 +132,54 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     feed.stop()
     await vi.advanceTimersByTimeAsync(30000)
     expect(apiFetch).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([
+    ['heartbeat', ': keepalive\n\n'],
+    ['delta', `event: delta\ndata: ${JSON.stringify(bundle.deltas[0])}\n\n`],
+  ])('resets backoff after a sustained stream with only an initial %s', async (_, frame) => {
+    let close!: () => void
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(frame))
+        close = () => controller.close()
+      },
+    })
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
+      .mockResolvedValueOnce(sseResponse([]))
+      .mockResolvedValueOnce(new Response(stream))
+      .mockResolvedValueOnce(sseResponse([], true))
+    const feed = new EventerFeedController()
+    feed.start()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(feed.getState().status).toBe('live')
+    await vi.advanceTimersByTimeAsync(2000)
+    close()
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(apiFetch).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(apiFetch).toHaveBeenCalledTimes(4)
+    feed.stop()
+  })
+
+  it('keeps a stopped stream from resetting backoff on restart', async () => {
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
+      .mockResolvedValueOnce(sseResponse([]))
+      .mockResolvedValueOnce(sseResponse([': keepalive\n\n'], true))
+      .mockResolvedValueOnce(sseResponse([]))
+      .mockResolvedValueOnce(sseResponse([], true))
+    const feed = new EventerFeedController()
+    feed.start()
+    await vi.advanceTimersByTimeAsync(4000)
+    feed.stop()
+    feed.start()
+    await vi.advanceTimersByTimeAsync(3999)
+    expect(apiFetch).toHaveBeenCalledTimes(4)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(apiFetch).toHaveBeenCalledTimes(5)
+    feed.stop()
   })
 
   it('applies the full delta even when a resume frame includes its event row', async () => {

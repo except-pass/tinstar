@@ -259,6 +259,7 @@ export class EventerFeedController {
       }
 
       const openedAt = Date.now()
+      let hadHealthyFrame = false
       const reader = res.body.getReader()
       const onAbort = () => {
         void reader.cancel().catch(() => {})
@@ -283,12 +284,10 @@ export class EventerFeedController {
           buffer = parsed.rest
           const nowMs = Date.now()
 
-          if (nowMs - openedAt >= BASE_RECONNECT_MS && parsed.frames.length) this.reconnectAttempt = 0
-
           for (const frame of parsed.frames) {
             if (controller.signal.aborted) return 'offline'
             if (frame.isCommentOnly || frame.event === 'heartbeat') {
-              this.reconnectAttempt = 0
+              hadHealthyFrame = true
               this.setState(recordHeartbeat(this.state, nowMs))
               continue
             }
@@ -299,6 +298,7 @@ export class EventerFeedController {
                 continue
               }
               const resDelta = applyDelta(this.state, payload, nowMs)
+              if (resDelta.action === 'applied' || resDelta.action === 'noop') hadHealthyFrame = true
               this.setState(resDelta.state)
               if (resDelta.action === 'reconnect') {
                 this.setState(markOffline(this.state, 'Event stream out of order; reconnecting from the last update.'))
@@ -321,6 +321,9 @@ export class EventerFeedController {
           }
         }
       } finally {
+        if (this.abortController === controller && hadHealthyFrame && Date.now() - openedAt >= BASE_RECONNECT_MS) {
+          this.reconnectAttempt = 0
+        }
         controller.signal.removeEventListener('abort', onAbort)
         if (!controller.signal.aborted) onAbort()
       }
