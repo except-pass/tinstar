@@ -576,6 +576,8 @@ export const reviewerVerdictCurrencySchema = z.enum(reviewerVerdictCurrencies)
 export type ReviewerVerdictCurrency = z.infer<typeof reviewerVerdictCurrencySchema>
 
 export const reviewerVerdictRefSchema = z.object({
+  problem: z.string().trim().min(1).optional(),
+  asked_for: z.string().trim().min(1).optional(),
   review_cycle_id: shortLabel,
   packet_version: shortLabel,
   recommendation: reviewRecommendationSchema,

@@ -371,6 +371,7 @@ export const cardContextSchema = z
     background: nonEmptyText,
     background_inferred: z.boolean().optional().default(false),
     background_source: nullableText.optional().default(null),
+    from_card: nonEmptyText.optional(),
     problem: nonEmptyText,
     original_design_intent: nonEmptyText,
     amendments: z.array(cardAmendmentSchema).default([]),

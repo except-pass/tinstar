@@ -16,6 +16,7 @@ import {
   type TinsnipsReviewRun, type TinsnipsOperationAnswer,
 } from '../../shared/tinsnipsApi'
 import { runWithConcurrency } from '../inspector/reader'
+import { findHold } from './chapters/written'
 import { approvalDestination } from './hold'
 import { TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
@@ -23,6 +24,12 @@ import type { CardSource, CardFacts } from './source'
 import type { TinsnipsStore } from './store'
 import type { ChapterService } from './chapters/service'
 import { cardVoiceState } from './voice'
+
+export function cardHold(packet: ReviewPacket, own?: TinsnipsHold | null): TinsnipsHold | null {
+  if (own) return own
+  const comment = findHold(packet)
+  return comment ? { kind: 'blocker', text: comment.text } : null
+}
 
 export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0]) {
   const rank = rankReviewQueueCard(input)
@@ -121,7 +128,7 @@ export async function buildQueueAnswer(input: {
         hold = previous.hold
       } else {
         packet = await input.source.readPacket(target)
-        hold = await input.source.readHold?.(target) ?? null
+        hold = cardHold(packet, await input.source.readHold?.(target))
         facts = await input.source.readFacts?.(target).catch(() => null) ?? null
       }
       if (target.lastEdited && hold?.kind !== 'unreadable')
@@ -210,7 +217,7 @@ export async function buildCardAnswer(input: {
   const raw = input.packet ?? await input.source.readPacket(target)
   const verdict = input.store.latestVerdict(target.key, target.id)
   const packet = { ...reviewedPacket(raw, verdict) }
-  const hold = input.source.readHold ? await input.source.readHold(target) : null
+  const hold = cardHold(raw, await input.source.readHold?.(target))
   const facts = input.source.readFacts ? await input.source.readFacts(target) : null
   const ranked = rankCard({
     packet,

@@ -1,3 +1,5 @@
+import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
+import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import type { TinSnipsClient } from '../../src/tinsnips/review/client'
@@ -141,4 +143,32 @@ it.each([true, false])('marks only isolated records on the queue and opened card
   await screen.findByRole('button', { name: 'Skip' })
   const dialog = within(screen.getByRole('dialog'))
   expect(dialog.queryAllByText('TEST RECORDS')).toHaveLength(isolated ? 1 : 0)
+})
+
+it('shows one plain card introduction and chapter notes without placeholders or a synthetic tester report', async () => {
+  const client = new SampleTinSnipsClient()
+  const raw = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-201')!)
+  const context = raw.presentation!.context
+  const missing = 'The card states no criteria.'
+  const summary = 'These rows overlap. The timer is unrelated.'
+  Object.assign(context, { from_card: summary, problem: 'Not recorded', original_design_intent: 'Not recorded',
+    background: summary, broader_objective: 'Not recorded', site_or_env: 'Not recorded', date_label: 'Not recorded',
+    takeaway_observed: 'Independent review is missing.', sources_history: [], takeaway_primary_links: [] })
+  raw.packet.plan = [{ ...raw.packet.plan[0]!, criterion_id: 'no-criteria' }]
+  raw.packet.findings = [{ ...raw.packet.findings[0]!, criterion_id: 'no-criteria', note: missing, basis: 'reported' }]
+  raw.packet.evidence = []
+  raw.verdict = null
+  raw.chapters = []
+  raw.media = []
+  raw.chapter_notes = ['No clip was supplied.', 'No clip was supplied.']
+  vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(raw))
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Review'))
+  const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
+  expect(dialog).not.toHaveTextContent(/Not recorded|no-criteria|What the tester saw|The problem|What we asked for/)
+  expect(within(dialog).getByText('From the card')).toBeVisible()
+  expect(within(dialog).getByText(summary)).toBeVisible()
+  expect(within(dialog).getByText('No clip was supplied.')).toBeVisible()
+  expect(within(dialog).getAllByText(missing)).toHaveLength(1)
+  expect(dialog.querySelector('video')).toBeNull()
 })

@@ -40,6 +40,9 @@ input{padding:9px 12px;border-radius:10px;background:var(--card);border:1px soli
 .row:last-of-type{border-bottom:0}
 .row:hover{background:#ffffff04}
 .row .meta{font-weight:500;margin-bottom:5px;font-size:.79rem;color:var(--dim);gap:7px;line-height:1.22}
+.area{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .meta{white-space:nowrap;overflow:hidden}
+.row .dim{color:var(--dim)}
 .meta span{font-variant-numeric:tabular-nums}
 .thumb{position:relative;border-radius:9px;overflow:hidden;box-shadow:0 0 0 1px #ffffff18}
 .art{width:100%;height:auto;display:block}
@@ -100,7 +103,7 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading nav .wrap{min-height:57px}
 .reading footer .wrap{padding-block:13px}
 .reading nav button{font-size:.9rem;color:#d5dce6;padding:0 5px}
-.reading .crumb{font-size:.89rem;color:#adb8c9;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.reading .crumb{font-size:.89rem;color:#adb8c9;display:flex;gap:8px;align-items:center}
 .reading a{color:var(--mint);text-decoration:none}
 .reading a:hover{text-decoration:underline}
 .reading .body{margin-block:0;padding-block:23px 24px}

@@ -118,6 +118,8 @@ export interface CardDetail {
   workItem: ContextLink | null
   cardLink: ContextLink
   related: ContextLink[]
+  gathering: boolean
+  fromCard: string | null
   problem: string
   askedFor: string
   environment: string | null

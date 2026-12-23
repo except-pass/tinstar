@@ -11,7 +11,7 @@ it('prefers labeled sections and accepts punctuation and headings on their own l
 
 it('keeps complete prose without copying commands, file names, or unfinished fragments', () => {
   expect(descriptionSummary('Attached proof.png (120 bytes).\n~~~\nRun this command.\n~~~\nShow the receipt. The order number is missing. More'))
-    .toEqual({ request: 'Show the receipt.', problem: 'The order number is missing.' })
+    .toEqual({ request: null, problem: null, fromCard: 'Show the receipt. The order number is missing.' })
   expect(descriptionSummary('Needed: /tmp/sample.txt\n' + 'Very '.repeat(80) + 'long.\nA partial line'))
     .toEqual({ request: null, problem: null })
 })
@@ -19,4 +19,13 @@ it('keeps complete prose without copying commands, file names, or unfinished fra
 it('ignores file and machine metadata ahead of prose', () => {
   expect(descriptionSummary('Build: Example hidden.\nFile: report.csv\nstatus_code: Something hidden.\nWhat - Display the balance.\nWhy? It is missing.'))
     .toEqual({ request: 'Display the balance.', problem: 'It is missing.' })
+})
+
+it('keeps unlabelled prose in order without inferring a problem or a request', () => {
+  expect(descriptionSummary('The counter flickers. Not caused by the timer. The screen is small.'))
+    .toEqual({ problem: null, request: null, fromCard: 'The counter flickers. Not caused by the timer.' })
+  expect(descriptionSummary('The problem. Rows overlap.\nWhat we asked for. Space them out.'))
+    .toEqual({ problem: 'Rows overlap.', request: 'Space them out.' })
+  expect(descriptionSummary('Why did the alarm sound? It sounded twice.'))
+    .toEqual({ problem: null, request: null, fromCard: 'Why did the alarm sound? It sounded twice.' })
 })

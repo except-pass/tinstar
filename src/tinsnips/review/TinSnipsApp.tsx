@@ -403,7 +403,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           setBatchCards(selected)
         }}
         onOpenCard={(card) => {
-          const items = needsInput(liveQueue.cards).some((item) => item.id === card.id)
+          if (card.group === 'gathering') return openFlow([card])
+          const items = card.group === 'needs_input'
             ? needsInput(liveQueue.cards)
             : recommended(liveQueue.cards)
           openFlow(items, Math.max(0, items.findIndex((item) => item.id === card.id)))
@@ -444,6 +445,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           key={`detail-${detail.id}-${detail.packetVersion}`}
           card={detail}
           sample={liveQueue.sample}
+          gathering={current?.group === 'gathering' || detail.gathering}
           actionsEnabled={actionsEnabled}
           position={pos + 1}
           total={flow.length}

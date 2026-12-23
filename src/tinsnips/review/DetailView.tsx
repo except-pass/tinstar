@@ -17,6 +17,7 @@ export interface PlaybackSnapshot {
 
 interface DetailViewProps {
   card: CardDetail
+  gathering: boolean
   sample: boolean
   actionsEnabled: boolean
   position: number
@@ -54,8 +55,9 @@ function runLabel(card: CardDetail, busy: boolean): string | null {
 
 export function DetailView({
   card,
+  gathering,
   sample,
-  actionsEnabled,
+  actionsEnabled: enabled,
   position,
   total,
   changedMeanwhile,
@@ -75,6 +77,7 @@ export function DetailView({
   remainingApprovals,
   onApproveRest,
 }: DetailViewProps) {
+  const actionsEnabled = enabled && !gathering
   const showArea = card.area && card.area !== 'Not recorded' &&
     card.area.trim().toLowerCase() !== card.workItem?.label.trim().toLowerCase()
   const showProblem = card.problem && card.problem !== 'Not recorded'
@@ -133,9 +136,10 @@ export function DetailView({
 
   const pictures = card.pictures.filter(item => sameOriginMediaUrl(item.src))
   const clipLabel = activeChapter?.narrated ? 'Narrated clip' : 'Clip'
-  const filename = recordings[recordingIndex]?.label
-  const noClip = activeChapter?.fallbackText ?? (!clipSrc && filename
-    ? card.chapterNotes.find(note => note.includes(filename)) ?? card.chapterNotes[0] : null)
+  const noClip = activeChapter?.fallbackText
+  const chapterNotes = [...new Set([...card.chapterNotes, noClip])]
+    .filter((note): note is string => Boolean(note && note !== subtitle && note !== card.media.sourceNote &&
+      !formatBlocks.some(block => block.summary === note) && note !== card.finding.remainingQuestion))
   const mediaLabel = failed ? 'No media'
     : playback === 'clip' && clipSrc ? clipLabel
     : recordings.length > 1 ? 'Recording'
@@ -262,19 +266,20 @@ export function DetailView({
         ) : null}
         {actionError ? <p className="action-error">{actionError}</p> : null}
         <div className="crumb">
-          {showArea && card.area}
+          {showArea && <span className="area">{card.area}</span>}
           {card.workItem ? (
             <>
               {showArea && <span> / </span>}
-              <ContextAnchor link={card.workItem} onLeave={leaveForEvidence} />
+              <span className="area"><ContextAnchor link={card.workItem} onLeave={leaveForEvidence} /></span>
             </>
           ) : null}
           {(showArea || card.workItem) && <span> · </span>}
           <span className="card-key"><ContextAnchor link={card.cardLink} onLeave={leaveForEvidence} /></span>
         </div>
         <h2 id="title">{card.title}</h2>
-        {(showProblem || showRequest) && (
+        {(showProblem || showRequest || card.fromCard) && (
           <div className="story">
+            {card.fromCard && <div><strong>From the card</strong><p>{card.fromCard}</p></div>}
             {showProblem && <div>
               <strong>The problem</strong>
               <p>{card.problem}</p>
@@ -292,7 +297,6 @@ export function DetailView({
               {card.environment && <span>{card.environment}</span>}
             </div>
             {runLabel(card, refreshing) ? <p className="source-state">{runLabel(card, refreshing)}</p> : null}
-            {noClip && <p className="source-state">{noClip}</p>}
             {card.voiceNotice && card.media.kind === 'video' && mediaSrc && !failed && !noClip ? <p className="source-state">{card.voiceNotice}</p> : null}
             {card.media.kind === 'video' && mediaSrc ? (
               <>
@@ -386,11 +390,11 @@ export function DetailView({
                 </div>
               </>
             ) : null}
-            {card.media.kind === 'none' || sourceNotice ? (
+            {sourceNotice || (card.media.kind === 'none' && !formatBlocks.length && !chapterNotes.length) ? (
               <p className="source-state">{sourceNotice ?? card.media.sourceNote ?? 'No media is available for this card.'}</p>
             ) : null}
             {subtitle && !failed ? <div className="subtitle">{subtitle}</div> : null}
-            {card.media.sourceNote && !sourceNotice && !noClip ? <div className="subtitle">{card.media.sourceNote}</div> : null}
+            {card.media.sourceNote && card.media.sourceNote !== subtitle && !sourceNotice && card.media.kind !== 'none' ? <div className="subtitle">{card.media.sourceNote}</div> : null}
             <FormatStage
               blocks={formatBlocks}
               currentTime={localTime}
@@ -416,6 +420,7 @@ export function DetailView({
                 if (safe) setEnlarge({ src: safe, label })
               }}
             />
+            {chapterNotes.map(note => <p className="subtitle" key={note}>{note}</p>)}
           </figure>
           <aside className="finding">
             {card.finding.form === 'recommend' ? (
@@ -423,12 +428,14 @@ export function DetailView({
                 <h3>
                   Inspector <span className={card.finding.tone}>· {card.finding.recommendation}</span>
                 </h3>
-                <FindingText text={card.finding.observation} />
+                {card.finding.observation && <FindingText text={card.finding.observation} />}
               </>
             ) : (
               <>
-                <h3>What the tester saw</h3>
-                <FindingText tester text={card.finding.observation} />
+                {card.finding.observation && <>
+                  <h3>What the tester saw</h3>
+                  <FindingText tester text={card.finding.observation} />
+                </>}
                 <div className="review-note">
                   <h3>
                     Inspector <span className="gold">· Unverified</span>
@@ -459,10 +466,10 @@ export function DetailView({
           <summary>
             Acceptance criteria and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
           </summary>
-          <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={busy || refreshing || card.reviewRun.state === 'running'}>
+          {!gathering && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={busy || refreshing || card.reviewRun.state === 'running'}>
             Refresh evidence
-          </button>
-          <p>{card.criteriaIntro}</p>
+          </button>}
+          <p>{card.criteria.length ? card.criteriaIntro : 'The card states no criteria.'}</p>
           {card.criteria.map((item) => (
             <div className="check" key={item.id}>
               <small>{item.id}</small>
@@ -503,7 +510,7 @@ export function DetailView({
                   ) : (
                     <span>
                       {item.sourceLabel}
-                      {item.sourceUnavailableReason ? ` · ${item.sourceUnavailableReason}` : ''}
+                      {item.sourceUnavailableReason && (item.sourceLabel ? ' · ' : '') + item.sourceUnavailableReason}
                     </span>
                   )}
                 </div>
@@ -525,15 +532,14 @@ export function DetailView({
         </details>
         <details>
           <summary>Implementation and sources</summary>
-          <p>{card.sourceLine}</p>
-          {card.chapterNotes.filter(note => note !== noClip).map(note => <p key={note}>{note}</p>)}
+          {card.sourceLine && <p>{card.sourceLine}</p>}
           {card.history.length > 0 && (
             <details className="source-history">
               <summary>Show all <small>Source history</small></summary>
               {card.history.map(entry => (
                 <section key={entry.id}>
                   <b>{entry.title}</b>
-                  <p>{entry.description}</p>
+                  {entry.description && <p>{entry.description}</p>}
                   {entry.links.map((link, index) => (
                     <ContextAnchor key={index} link={link} onLeave={leaveForEvidence} />
                   ))}
@@ -551,7 +557,7 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            {!actionsEnabled ? 'Read only. Live actions are off.' : card.destination ? (
+            {gathering ? 'Still gathering evidence' : !actionsEnabled ? 'Read only. Live actions are off.' : card.destination ? (
               <>
                 Approval moves this card to <b>{card.destination}</b>
               </>

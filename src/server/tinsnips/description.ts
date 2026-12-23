@@ -25,9 +25,9 @@ export function descriptionSummary(description?: string | null, intent?: string 
     if (/^\s*(?:\x60{3}|~~~)/.test(raw)) { fenced = !fenced; continue }
     if (fenced || !raw.trim()) continue
     const line = raw.trim().replace(/^[#>*•\s-]+/, '').replace(/\*\*/g, '')
-    const heading = /^(what|goal|problem|why|needed|done when|request|objective|purpose)\b(?:\s+[^:：–—.!?-]{1,36}?(?=\s*[:：–—.!?]|$))?\s*(?:[:：–—.!?]|\s-\s|$)\s*(.*)$/i.exec(line)
+    const heading = /^(what we asked for|what|goal|the problem|problem|why|needed|done when|request|objective|purpose)\s*(?:[:：–—.!?]|\s-\s|$)\s*(.*)$/i.exec(line)
     if (heading) {
-      pending = /^(problem|why)$/i.test(heading[1]!) ? 'problem' : 'request'
+      pending = /^(the problem|problem|why)$/i.test(heading[1]!) ? 'problem' : 'request'
       if (!heading[2]) continue
     }
     const body = heading?.[2] ?? line
@@ -43,7 +43,8 @@ export function descriptionSummary(description?: string | null, intent?: string 
       }
     }
   }
-  request ??= sentences.find(text => text !== problem) ?? null
-  problem ??= sentences.find(text => text !== request) ?? null
+  if (!request && !problem && sentences.length) {
+    return { request, problem, fromCard: sentences.slice(0, 2).join(' ') }
+  }
   return { request, problem }
 }

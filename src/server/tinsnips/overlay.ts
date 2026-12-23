@@ -76,9 +76,7 @@ export function buildPresentationOverlay(input: {
 
   const parent = input.parent
   const description = input.description?.trim() || design?.background
-  const { request, problem } = descriptionSummary(description,
-    design?.original_design_intent ?? (typeof packet.intent === 'string' ? packet.intent : null),
-    design?.problem ?? (typeof packet.problem === 'string' ? packet.problem : null))
+  const { request, problem, fromCard } = descriptionSummary(description, input.verdict?.asked_for, input.verdict?.problem)
   const background = design?.background && description && design.background.trim() !== description.trim()
     ? design.background + '\n\n' + description : description
   return {
@@ -113,6 +111,7 @@ export function buildPresentationOverlay(input: {
       background: contextText('Background', background),
       background_inferred: design?.inferred ?? false,
       background_source: design?.source ?? null,
+      from_card: fromCard,
       problem: recordedText(problem),
       original_design_intent: recordedText(request),
       amendments: packet.design_context?.amendments.map(item => ({

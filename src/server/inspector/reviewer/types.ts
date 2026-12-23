@@ -329,6 +329,8 @@ export const exceptionRecordSchema = z.object({
 export type ExceptionRecord = z.infer<typeof exceptionRecordSchema>
 
 export const inspectorVerdictSchema = z.object({
+  problem: z.string().trim().min(1).optional(),
+  asked_for: z.string().trim().min(1).optional(),
   schema: z.literal(INSPECTOR_VERDICT_SCHEMA),
   card_key: z.string().trim().min(1).max(128),
   review_cycle_id: z.string().trim().min(1).max(128),

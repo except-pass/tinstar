@@ -53,6 +53,7 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
     await writeFile(join(root, 'cards', key + '.json'), JSON.stringify(copy))
     const verdict = { schema: INSPECTOR_VERDICT_SCHEMA, card_key: key, review_cycle_id: packet.review_cycle_id,
       recommendation: packet.recommendation, proposed_verb: 'Gather Evidence', proposed_next_status: card.status,
+      problem: 'The timer disappears.', asked_for: 'Keep the timer visible.',
       short_reason: 'More proof needed.', exact_consequence: 'Stays open.', findings: packet.findings,
       proof_links: [], falsifying_tests: [], effort_saved_estimate: 'None',
       exception_record: { needed: false, key_question: null, proposed_next_action: null },
@@ -61,6 +62,7 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
     const reads = vi.spyOn(source, 'readPacket')
     const lists = vi.spyOn(source, 'listReviewCards')
     expect(await importVerdicts(root, store)).toMatchObject({ imported: 1 })
+    expect(store.latestVerdict(key)).toMatchObject({ problem: verdict.problem, asked_for: verdict.asked_for })
     expect(store.latestVerdict(key, 'another-record')).toBeNull()
     expect(await importVerdicts(root, store)).toMatchObject({ unchanged: 1 })
     expect(lists).not.toHaveBeenCalled()

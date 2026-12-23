@@ -124,21 +124,22 @@ export function QueueView({
         ) : (
           visible.map((card) => {
             const ask = needs.includes(card)
-            const tone = ask ? 'gold' : 'mint'
+            const gathering = card.group === 'gathering'
+            const tone = gathering ? 'dim' : ask ? 'gold' : 'mint'
             return (
               <button key={card.id} className="row" type="button" onClick={() => onOpenCard(card)}>
                 <CardThumb card={card} sample={answer.sample} />
                 <span>
                   <span className="meta">
                     <span className={`card-key ${tone}`}>{card.id}</span>
-                    {card.area && card.area !== 'Not recorded' && ` · ${card.area}`}
+                    {card.area && card.area !== 'Not recorded' && <span className="area">· {card.area}</span>}
                     {card.evidenceRequested ? ' · Evidence requested' : card.held ? ' · Held' : ''}
                   </span>
                   <h3>{card.title}</h3>
                 </span>
                 <span className={`status ${tone}`}>
-                  <Icon id={ask ? 'ask' : 'yes'} size={16} />
-                  {ask ? 'Needs input' : 'Recommended'}
+                  <Icon id={gathering ? 'clock' : ask ? 'ask' : 'yes'} size={16} />
+                  {gathering ? 'Still gathering evidence' : ask ? 'Needs input' : 'Recommended'}
                 </span>
               </button>
             )

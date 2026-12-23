@@ -50,3 +50,23 @@ describe('TinSnips queue screen', () => {
     expect(within(dialog).getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
   })
 })
+
+it('finds a gathering card by exact key or number under every filter, with read-only detail', async () => {
+  render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Search cards' }))
+  const search = screen.getByLabelText('Search by title or card ID')
+  fireEvent.change(search, { target: { value: 'DEMO-20' } })
+  expect(screen.queryByText('DEMO-204')).toBeNull()
+  for (const filter of ['All', 'Needs input', 'Recommended']) {
+    fireEvent.click(screen.getByRole('button', { name: filter }))
+    fireEvent.change(search, { target: { value: filter === 'All' ? 'demo-204' : '204' } })
+    expect(screen.getByRole('button', { name: /Collect missing sample reconnect proof/ })).toBeVisible()
+    expect(screen.getByRole('button', { name: /Approve 2/ })).toBeEnabled()
+  }
+  fireEvent.click(screen.getByRole('button', { name: /Collect missing sample reconnect proof/ }))
+  const dialog = within(await screen.findByRole('dialog', { name: 'Collect missing sample reconnect proof' }))
+  expect(dialog.getByText('Still gathering evidence')).toBeVisible()
+  expect(dialog.getByRole('button', { name: 'Skip' })).toBeDisabled()
+  expect(dialog.getByRole('button', { name: 'Approve' })).toBeDisabled()
+  expect(dialog.queryByText('Refresh evidence')).toBeNull()
+})

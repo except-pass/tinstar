@@ -1,3 +1,4 @@
+import { demoComment } from '../chapters/__tests__/demo'
 import { createServer, type Server } from 'node:http'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -289,4 +290,34 @@ it('resumes only current saved reviews and remembers versions with no clip to pr
   await api.resumeClips()
   expect(make).toHaveBeenCalledTimes(1)
   expect(api.clips.service.madeFor('DEMO-202', 'changed')).toBe(false)
+})
+
+it('honours a blocker comment in queue and detail without overriding the card’s own hold', async () => {
+  const { source, base, liveStore } = await startApi()
+  const card = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-202')!)
+  const text = 'Blocked by DEMO-99.'
+  card.packet.evidence.push(demoComment('7', text))
+  source.replace([card.packet])
+  liveStore.saveVerdict(card.packet.card_key, card.verdict!)
+  const read = async (path: string) => (await (await fetch(base + '/api/tinsnips/' + path, { headers: ownerHeaders })).json()).data
+  const expected = { hold: { kind: 'blocker', text }, eligible: false, destination: null, bucket: 'needs_input' }
+  expect((await read('queue')).cards[0]).toMatchObject(expected)
+  expect(await read('card/DEMO-202')).toMatchObject(expected)
+  vi.spyOn(source, 'readHold').mockResolvedValue({ kind: 'decision', text: 'Which colour?' })
+  expect((await read('card/DEMO-202')).hold.kind).toBe('decision')
+})
+
+it('uses only labelled context or the saved review for the two story headings', async () => {
+  const { source, base, liveStore } = await startApi()
+  const card = TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-202')!
+  vi.spyOn(source, 'readFacts').mockResolvedValue({
+    description: 'These rows overlap. The timer is unrelated.', area: null, card_url: null, parent: null,
+  })
+  const context = async () => tinsnipsCardOkSchema.parse(await (await fetch(
+    base + '/api/tinsnips/card/DEMO-202', { headers: ownerHeaders },
+  )).json()).data.presentation!.context
+  expect(await context()).toMatchObject({ from_card: 'These rows overlap. The timer is unrelated.', problem: 'Not recorded' })
+  liveStore.saveVerdict(card.packet.card_key, { ...card.verdict!, problem: 'Rows overlap.', asked_for: 'Increase row spacing.' })
+  expect(await context()).toMatchObject({ problem: 'Rows overlap.', original_design_intent: 'Increase row spacing.' })
+  expect((await context()).from_card).toBeUndefined()
 })

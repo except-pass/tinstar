@@ -12,7 +12,7 @@ import type { JiraTransition } from '../reconciliation/jiraWorkRules'
 import { loadTinsnipsConfig, TINSNIPS_OWNER_PATH } from './config'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
 import { approvalDestination } from './hold'
-import { rankCard, resolveCardTarget, reviewedPacket } from './queue'
+import { cardHold, rankCard, resolveCardTarget, reviewedPacket } from './queue'
 import { Reviews, type Reviewer } from './review'
 import { IsolatedSource } from './isolated'
 import type { CardSource } from './source'
@@ -176,7 +176,7 @@ export class Actions {
         const target = await resolveCardTarget(scope.source, frozen.card_key)
         if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
         const raw = await scope.source.readPacket(target)
-        const hold = await scope.source.readHold?.(target)
+        const hold = cardHold(raw, await scope.source.readHold?.(target))
         const verdict = scope.store.latestVerdict(target.key, target.id)
         const packet = reviewedPacket(raw, verdict)
         const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text })
