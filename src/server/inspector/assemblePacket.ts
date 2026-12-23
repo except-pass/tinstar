@@ -233,10 +233,12 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   for (const line of lines) {
     const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
     const ids = heading ? matchIds(line) : []
-    if (depth && heading > depth && (ids.length >= active.length || !ids.every(id => active.includes(id)))) {
-      ids.length = 0
+    if (depth && heading > depth) {
+      const subset = ids.length < active.length && ids.every(id => active.includes(id))
+      const repeated = active.length === 1 && line.replace(/^\s*#+\s+/, '').trim() === active[0]
+      if (!subset && !repeated) ids.length = 0
     }
-    if (!heading && !depth) {
+    if (!heading && (!depth || active.length > 1)) {
       const label = (WAIVER_PATTERN.exec(line)?.[1] ?? line)
         .replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?[`*\[]*/i, '')
       let rest = label
@@ -258,25 +260,22 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
       active = []
       depth = 0
     }
-    if (!active.length) outside.push(line)
-    for (const id of active) sections.get(id)?.push(line)
+    let targets = active
+    if (!targets.length) {
+      const verdict = textVerdict(line)
+      if (grantedWaiver(line) || (verdict !== 'info' && verdict !== 'pass')) targets = matchIds(line)
+      if (!targets.length) outside.push(line)
+    }
+    for (const id of targets) sections.get(id)?.push(line)
     // An inline result applies to its own line. A heading owns its following lines.
     if (ids.length && !heading && (WAIVER_PATTERN.test(line) || textVerdict(line) !== 'info')) active = []
   }
 
+  if (outside.length === lines.length) return [{ criterionIds, text }]
   const shared = outside.filter(line => !grantedWaiver(line)).join('\n')
-  const verdict = textVerdict(shared)
-  const common = verdict === 'pass' ? outside.filter(grantedWaiver) : outside
-  const sharedIds = matchIds(common.filter(line => {
-    if (grantedWaiver(line)) return true
-    const result = textVerdict(line)
-    return result !== 'info' && result !== 'pass'
-  }).join('\n'))
-  if (outside.length === lines.length) {
-    return [{ criterionIds: explicit || !sharedIds.length ? criterionIds : sharedIds, text }]
-  }
+  const common = textVerdict(shared) === 'pass' ? outside.filter(grantedWaiver) : outside
   return [...sections]
-    .filter(([id, lines]) => explicit || lines.length || sharedIds.includes(id))
+    .filter(([, lines]) => explicit || lines.length)
     .map(([id, lines]) => ({ criterionIds: [id], text: [...common, ...lines].join('\n') }))
 }
 

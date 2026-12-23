@@ -760,6 +760,10 @@ describe('Inspector assembler', () => {
     ['## AC-01\nOK\n## AC-02\nObserved B (1 failed)', 'pass', 'fail'],
     ['## AC-01\nOK\n## AC-02\nObserved B (not ok 1 - row order)', 'pass', 'fail'],
     ['## AC-01\nOK\n## AC-02\nObserved B ("check failed")', 'pass', 'fail'],
+    ['Proof not generated: AC-02 harness skipped\nFAIL: AC-01 crashed', 'fail', 'not_generated'],
+    ['## AC-01\nPASS\n## AC-02\nObserved B\n## Summary\nFAIL: AC-02 crashed', 'pass', 'fail'],
+    ['## Results for AC-01 and AC-02\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
+    ['# Regression check for AC-01\n## AC-01\nPASS\n## AC-02\nFAIL: wrong order', 'pass', 'fail'],
     ['## Results for AC-01 and AC-02\n### AC-01\nPASS\n### AC-02\nFAIL: wrong order', 'pass', 'fail'],
     ['AC-01\nAC-02 fixture was loaded first.\nFAIL: wrong order\nAC-02\nPASS', 'fail', 'pass'],
     ['## Check AC-01\nPASS\n## Check AC-02\nFAIL', 'pass', 'fail'],
@@ -789,6 +793,20 @@ describe('Inspector assembler', () => {
     }
   })
 
+  it('keeps a recovery local to its list item or titled section', () => {
+    const plan = { ...basePlan, criteria: ['load', 'sort'].map(criterion_id =>
+      ({ ...basePlan.criteria[0]!, criterion_id })) }
+    const result = 'Order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.'
+    for (const text of [
+      '# Verification (load, sort)\n1. load: Opened dataset.\n2. sort: ' + result,
+      '# Regression check after load fix\n## load\nOpened dataset.\n## sort\n' + result,
+    ]) {
+      for (const packet of [commentPacket(text, plan), logPacket(text, plan)]) {
+        expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'pass'])
+      }
+    }
+  })
+
   it.each([
     ['Proof not generated: AC-02 harness skipped', 'not_generated'],
     ['Proof missing: AC-02 harness skipped', 'missing'],
@@ -803,6 +821,7 @@ describe('Inspector assembler', () => {
       ] },
       attachments: { status: 'available', items: [] },
     })
+    expect(packet.findings[0]?.state).toBe('pass')
     expect(packet.findings[1]).toMatchObject({ state, evidence_ids: ['comment-current'] })
     expect(packet.evidence.find(item => item.evidence_id === 'comment-current')?.criterion_ids).toContain('AC-02')
   })
@@ -868,10 +887,10 @@ describe('Inspector assembler', () => {
     }
   })
 
-  it('applies a shared failure to a criterion named outside the section', () => {
+  it('limits a named failure outside a section to its criterion', () => {
     const text = 'FAIL: setup for AC-02\n## AC-01\nPASS'
     for (const packet of [commentPacket(text), logPacket(text)]) {
-      expect(packet.findings.map(f => f.state)).toEqual(['fail', 'fail'])
+      expect(packet.findings.map(f => f.state)).toEqual(['pass', 'fail'])
     }
   })
 
