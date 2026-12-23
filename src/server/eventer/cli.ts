@@ -53,6 +53,10 @@ export async function runEventerCli(
       after: { type: 'string' },
       limit: { type: 'string' },
       'event-id': { type: 'string' },
+      'card-id': { type: 'string' },
+      'wait-type': { type: 'string' },
+      owner: { type: 'string' },
+      'registration-state': { type: 'string' },
       'operation-id': { type: 'string' },
       label: { type: 'string' },
       condition: { type: 'string' },
@@ -71,7 +75,7 @@ export async function runEventerCli(
 
   if (parsed.values.help || !parsed.positionals[0]) {
     stdout(tool === 'events'
-      ? 'Usage: tinstar events <discover|sources|history|inspect> [event-id] [--family F] [--event-type T] [--after C] [--limit N] [--input JSON] [--config-root DIR]\nOutput is always JSON.'
+      ? 'Usage: tinstar events <discover|sources|history|inspect|wait_report> [event-id] [--family F] [--event-type T] [--after C] [--limit N] [--card-id ID] [--wait-type Actor|Event|Work] [--owner O] [--registration-state S] [--input JSON] [--config-root DIR]\nOutput is always JSON.'
       : 'Usage: tinstar subscriptions <create|list|inspect|pause|resume|cancel|redeliver> [id] [--operation-id ID] [--label L] [--condition JSON] [--lifetime JSON] [--watch-action JSON] [--input JSON] [--config-root DIR]\nOutput is always JSON.')
     return 0
   }
@@ -81,22 +85,25 @@ export async function runEventerCli(
   const root = parsed.values['config-root'] ?? options.root ?? getConfigRoot()
   let ownedService = false
   let service = options.service
-  if (!service) {
-    assertLocalConfigOwnership(root)
-    const config = loadReconciliationConfig(root)
-    if (!config.eventer) {
-      stdout(JSON.stringify({
-        ok: false,
-        code: 'not_configured',
-        message: 'Eventer service is not configured in config.json (reconciliation.eventer).',
-      }, null, 2))
-      return 1
-    }
-    service = new EventerService(config.eventer, { configRoot: root })
-    ownedService = true
-  }
-
   try {
+    if (!service) {
+      assertLocalConfigOwnership(root)
+      const config = loadReconciliationConfig(root)
+      if (!config.eventer) {
+        stdout(JSON.stringify({
+          ok: false,
+          code: 'not_configured',
+          message: 'Eventer service is not configured in config.json (reconciliation.eventer).',
+        }, null, 2))
+        return 1
+      }
+      service = new EventerService(config.eventer, {
+        configRoot: root,
+        readOnly: tool === 'events' && action === 'wait_report',
+      })
+      ownedService = true
+    }
+
     const baseInput: Record<string, unknown> = parsed.values.input
       ? JSON.parse(parsed.values.input) as Record<string, unknown>
       : {}
@@ -111,6 +118,10 @@ export async function runEventerCli(
       if (parsed.values['event-id'] ?? (action === 'inspect' ? idArg : undefined)) {
         payload.event_id = parsed.values['event-id'] ?? idArg
       }
+      if (parsed.values['card-id']) payload.card_id = parsed.values['card-id']
+      if (parsed.values['wait-type']) payload.wait_type = parsed.values['wait-type']
+      if (parsed.values.owner) payload.owner = parsed.values.owner
+      if (parsed.values['registration-state']) payload.registration_state = parsed.values['registration-state']
       const res = service.eventsTool(payload)
       stdout(JSON.stringify(res, null, 2))
       return res.ok ? 0 : 1
@@ -159,6 +170,6 @@ export async function runEventerCli(
     }, null, 2))
     return 1
   } finally {
-    if (ownedService) service.stop()
+    if (ownedService) service?.stop()
   }
 }

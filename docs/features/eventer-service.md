@@ -81,8 +81,9 @@ Example configuration using invented stand-in targets:
 
 Both the MCP tools (`events`, `subscriptions`) and the CLI (`tinstar events ...`, `tinstar subscriptions ...`) share the same service layer:
 
-- `events`: `discover`, `sources`, `history`, `inspect`
+- `events`: `discover`, `sources`, `history`, `inspect`, `wait_report`
   - When `history` is called with filters (`family`, `event_type`, `kind`), a page can contain fewer entries than `limit`; `next_cursor` always advances past all scanned entries in the page.
+  - `wait_report` compares currently synced waiting board cards against active registrations, manual exceptions, and pending intents without making extra card reads or changing state. Every waiting card appears once with its wait, type, condition, owner, and either registration proof or the reason it needs a person. A structured `tinstar-wait-v1` marker can yield a proposed listener. Free text is never guessed. Each entry distinguishes board freshness (`source`) from observed event freshness (`event_sources`). State waits use their topic and event waits list sources for the matching family. The CLI opens the existing Eventer database read-only and reports an error if it is missing or needs migration.
 - `subscriptions`: `create`, `list`, `inspect`, `pause`, `resume`, `cancel`, `redeliver`
 
 For `create`, supply `operation_id`, `label`, `condition`, `lifetime` and `watch_action`. The CLI accepts the same JSON object via `--input`. It runs locally as `cli` and checks ownership of the configuration directory and file on Unix. For CLI `wake_me`, configure a mate named `cli` or a fallback target with ID `target:cli`. The running backend handles ongoing evaluation and retries.
@@ -94,6 +95,7 @@ While the watch is retained, repeating the same `create` request returns the exi
 Authenticated via `Authorization: Bearer <mcp-token>` or an authorized owner session (`Tailscale-User-Login`):
 
 - `GET /api/reconciliation/eventer/snapshot`: returns `EventerSnapshot` in `{ ok: true, data }`.
+- `GET /api/reconciliation/eventer/wait-report`: returns `EventerWaitComparisonReport` in `{ ok: true, data }` (supports optional `card_id`, `wait_type`, `owner`, and `registration_state` query filters).
 - `GET /api/reconciliation/eventer/stream?after=<cursor>`: SSE stream (`Last-Event-ID` wins over `after`) emitting `event: delta` (`EventerDelta`, `replay_side_effects: false`) or `event: resume` (`EventerHistoryResume`) before closing, plus `: keepalive` comments every 15 seconds.
 - `GET /api/reconciliation/eventer/history?after=<cursor>&limit=<1..500>`: returns `EventerHistoryResume` with entries oldest first. Omit `after` to start at the oldest retained entry.
 

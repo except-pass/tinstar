@@ -50,6 +50,7 @@ interface BlockCardWaitInput {
 }
 
 export interface EventerServiceOptions {
+  readOnly?: boolean
   configRoot?: string
   now?: () => number
   dispatcherOptions?: DeliveryDispatcherOptions
@@ -191,6 +192,7 @@ export class EventerService {
     this.onCardWaitStep = options.onCardWaitStep
     this.store = new EventerStore({
       dbPath: config.dbPath,
+      readOnly: options.readOnly,
       configRoot: this.configRoot,
       maxEvents: config.retention.maxEvents,
       maxDeltas: config.retention.maxDeltas,
@@ -202,7 +204,7 @@ export class EventerService {
     for (const t of config.targets) {
       const bound = toRecipientTarget(t)
       this.targetsById.set(bound.recipient.target_id, bound)
-      this.store.upsertTarget(bound.recipient)
+      if (!options.readOnly) this.store.upsertTarget(bound.recipient)
     }
     this.dispatcher = new EventerDeliveryDispatcher(this.store, {
       maxAttempts: config.delivery.maxAttempts,
@@ -980,6 +982,10 @@ export class EventerService {
     return { ok: true, binding: derived }
   }
 
+  waitComparisonReport(filters: Pick<EventsToolInput, 'card_id' | 'wait_type' | 'owner' | 'registration_state'> = {}) {
+    return this.store.getWaitComparisonReport(this.now(), filters)
+  }
+
   eventsTool(rawInput: unknown) {
     const parsed = eventsToolSchema.safeParse(rawInput)
     if (!parsed.success) {
@@ -990,6 +996,9 @@ export class EventerService {
       }
     }
     const input: EventsToolInput = parsed.data
+    if (input.action === 'wait_report') {
+      return { ok: true as const, ...this.waitComparisonReport(input) }
+    }
     this.refreshJournalIfConfigured()
     const nowMs = this.now()
     const nowIso = new Date(nowMs).toISOString()
@@ -1399,6 +1408,7 @@ export class EventerService {
     const pathname = url.pathname
     if (![
       '/api/reconciliation/eventer/snapshot',
+      '/api/reconciliation/eventer/wait-report',
       '/api/reconciliation/eventer/stream',
       '/api/reconciliation/eventer/history',
     ].includes(pathname)) {
@@ -1439,6 +1449,20 @@ export class EventerService {
     const nowMs = this.now()
     if (pathname === '/api/reconciliation/eventer/snapshot') {
       return ok(res, this.store.getSnapshot(nowMs), { headers })
+    }
+
+    if (pathname === '/api/reconciliation/eventer/wait-report') {
+      const queryInput = eventsToolSchema.safeParse({
+        action: 'wait_report',
+        card_id: url.searchParams.get('card_id') ?? undefined,
+        wait_type: url.searchParams.get('wait_type') ?? undefined,
+        owner: url.searchParams.get('owner') ?? undefined,
+        registration_state: url.searchParams.get('registration_state') ?? undefined,
+      })
+      if (!queryInput.success) {
+        return fail(res, 'BAD_REQUEST', queryInput.error.issues.map(i => `${i.path.join('.') || 'query'}: ${i.message}`).join('; '), { headers })
+      }
+      return ok(res, this.waitComparisonReport(queryInput.data), { headers })
     }
 
     if (pathname === '/api/reconciliation/eventer/history') {

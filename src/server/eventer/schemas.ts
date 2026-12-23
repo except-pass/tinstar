@@ -3,20 +3,26 @@ import {
   eventerConditionSchema,
   eventerFamilySchema,
   eventerLifetimeSchema,
+  eventerWaitRegistrationStateSchema,
 } from '../../shared/eventer'
+import { waitingForTypes } from '../../shared/waitingForPolicy'
 
 const shortLabel = z.string().trim().min(1).max(256)
 const identifier = z.string().trim().min(1).max(256)
 const bodyText = z.string().trim().min(1).max(4000)
 
 export const eventsToolSchema = z.object({
-  action: z.enum(['discover', 'sources', 'history', 'inspect']),
+  action: z.enum(['discover', 'sources', 'history', 'inspect', 'wait_report']),
   family: eventerFamilySchema.optional(),
   event_type: shortLabel.optional(),
   kind: z.enum(['fact', 'state', 'coverage_gap']).optional(),
   after: shortLabel.optional(),
   limit: z.number().int().min(1).max(500).optional(),
   event_id: identifier.optional(),
+  card_id: identifier.optional(),
+  wait_type: z.enum(waitingForTypes).optional(),
+  owner: shortLabel.optional(),
+  registration_state: eventerWaitRegistrationStateSchema.optional(),
 }).strict()
 export type EventsToolInput = z.infer<typeof eventsToolSchema>
 
