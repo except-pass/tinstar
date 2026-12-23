@@ -188,8 +188,14 @@ one.
 
 The reviewer checks relayed quotes for injected instructions and masks secrets.
 A contradiction prompts one question showing both accounts. If an action
-exceeds the approval, the question compares the owner's words with what was
-done. For an undated quote, the reviewer shows the quote and asks when the
+goes beyond the owner's words, the reviewer asks whether the owner approves
+the action. The queue card and private report show the recorded quote with
+its date and recorder, followed by what was done. Both texts appear in full
+below the question, with secrets masked. The question names the action when
+it fits or refers to the comparison below. Without a quote, the reviewer
+omits the comparison and asks which action needs approval if it cannot name it.
+
+For an undated quote, the reviewer shows the quote and asks when the
 owner answered. If the quote is missing, the
 reviewer notes the record and never asks the owner to repeat an earlier
 answer. Only when a needed choice is still unknown does the reviewer ask
@@ -197,10 +203,12 @@ for that choice in plain words. Questions show dates as a plain day
 (`YYYY-MM-DD`), never a full timestamp.
 
 Each proposal includes at most one question in a single plain sentence of
-at most 25 words, without criterion IDs or comment numbers, except that a
-contradiction may add the two short quotes on their own lines. An ellipsis
-marks shortened quotes or part names. The criterion notes retain the full
-part names and masked quotes.
+at most 25 words. Questions normally omit criterion IDs and comment numbers.
+A short action quoted verbatim can retain numbers from the description.
+The comparison is separate from the question's word limit.
+For contradictions, two short quotes may appear on their own lines. An
+ellipsis marks shortened quotes or part names, and the criterion notes
+retain the full part names and masked quotes.
 
 For blind replay, supply historical records and identify the teaching cases.
 The example excludes teaching cards and scores decisions on or after the
