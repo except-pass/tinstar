@@ -763,6 +763,8 @@ describe('Inspector assembler', () => {
     ['Proof not generated: AC-02 harness skipped\nFAIL: AC-01 crashed', 'fail', 'not_generated'],
     ['## AC-01\nPASS\n## AC-02\nObserved B\n## Summary\nFAIL: AC-02 crashed', 'pass', 'fail'],
     ['## Results for AC-01 and AC-02\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
+    ['# Verification for AC-02\n## AC-01\nFAIL: crash\n## AC-02\nPASS', 'fail', 'pass'],
+    ['# Regression check for AC-01\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
     ['# Regression check for AC-01\n## AC-01\nPASS\n## AC-02\nFAIL: wrong order', 'pass', 'fail'],
     ['## Results for AC-01 and AC-02\n### AC-01\nPASS\n### AC-02\nFAIL: wrong order', 'pass', 'fail'],
     ['AC-01\nAC-02 fixture was loaded first.\nFAIL: wrong order\nAC-02\nPASS', 'fail', 'pass'],
@@ -799,6 +801,7 @@ describe('Inspector assembler', () => {
     const result = 'Order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.'
     for (const text of [
       '# Verification (load, sort)\n1. load: Opened dataset.\n2. sort: ' + result,
+      '# Regression check after load fix\n## 1. load\nOpened dataset.\n## 2. sort\n' + result,
       '# Regression check after load fix\n## load\nOpened dataset.\n## sort\n' + result,
     ]) {
       for (const packet of [commentPacket(text, plan), logPacket(text, plan)]) {
@@ -886,6 +889,16 @@ describe('Inspector assembler', () => {
       expect(packet.evidence[0]?.criterion_ids).toEqual([owner])
     }
   })
+
+  it.each(['Waiver: skipped AC-02 on Safari', 'Proof not generated: AC-02 harness skipped'])(
+    'keeps the shared setup failure visible alongside %s', exception => {
+      const text = `Checked AC-01 and AC-02 on staging.\nFAIL: setup crashed\n${exception}`
+      for (const packet of [commentPacket(text), logPacket(text)]) {
+        expect(packet.findings[0]).toMatchObject({ state: 'fail', note: 'FAIL: setup crashed' })
+        expect(packet.recommendation.action).toBe('return')
+      }
+    },
+  )
 
   it('limits a named failure outside a section to its criterion', () => {
     const text = 'FAIL: setup for AC-02\n## AC-01\nPASS'

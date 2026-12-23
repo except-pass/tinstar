@@ -232,14 +232,13 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   const lines = text.split(/\r?\n/)
   for (const line of lines) {
     const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
-    const ids = heading ? matchIds(line) : []
+    const ids = heading > 1 ? matchIds(line) : []
     if (depth && heading > depth) {
       const subset = ids.length < active.length && ids.every(id => active.includes(id))
-      const repeated = active.length === 1 && line.replace(/^\s*#+\s+/, '').trim() === active[0]
-      if (!subset && !repeated) ids.length = 0
+      if (!subset) ids.length = 0
     }
-    if (!heading && (!depth || active.length > 1)) {
-      const label = (WAIVER_PATTERN.exec(line)?.[1] ?? line)
+    if (heading === 1 || (!heading && (!depth || active.length > 1))) {
+      const label = (WAIVER_PATTERN.exec(line)?.[1] ?? line.replace(/^\s*#\s+/, ''))
         .replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?[`*\[]*/i, '')
       let rest = label
       for (const id of matchIds(label)) {
@@ -273,9 +272,11 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
 
   if (outside.length === lines.length) return [{ criterionIds, text }]
   const shared = outside.filter(line => !grantedWaiver(line)).join('\n')
-  const common = textVerdict(shared) === 'pass' ? outside.filter(grantedWaiver) : outside
+  const verdict = textVerdict(shared)
+  const common = verdict === 'pass' ? outside.filter(grantedWaiver) : outside
+  const sharedIds = verdict === 'fail' ? matchIds(shared) : []
   return [...sections]
-    .filter(([, lines]) => explicit || lines.length)
+    .filter(([id, lines]) => explicit || lines.length || sharedIds.includes(id))
     .map(([id, lines]) => ({ criterionIds: [id], text: [...common, ...lines].join('\n') }))
 }
 
