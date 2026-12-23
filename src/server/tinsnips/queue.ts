@@ -96,6 +96,7 @@ export async function buildQueueAnswer(input: {
   liveActions: boolean
   snapshotId?: string
   now?: () => string
+  clips?: ChapterService
   onListed?: (count: number) => void
   copies?: Map<string, QueueCopy>
   previous?: Map<string, QueueCopy>
@@ -130,6 +131,13 @@ export async function buildQueueAnswer(input: {
       readStatus = 'failed'
       readReason = 'This card could not be read.'
     }
+    const revision = packet?.build.revision
+    const picture = packet?.evidence.find(item => item.source.kind === 'jira_attachment'
+      && item.access.status === 'available' && item.media.some(media => media.kind === 'image')
+      && (item.build_revision === 'unreported' || revision === 'unreported' || item.build_revision === revision))
+    const poster = picture
+      ? `/api/tinsnips/media/${encodeURIComponent(target.key)}/${encodeURIComponent(picture.source.id)}?poster=1`
+      : packet && input.clips?.chapters(target.key, packet.packet_version).find(item => item.current && item.poster_url)?.poster_url
     const verdict = input.store.latestVerdict(target.key, target.id)
     if (packet) packet = reviewedPacket(packet, verdict)
     const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null })
@@ -141,7 +149,8 @@ export async function buildQueueAnswer(input: {
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
       verdict_at: verdict?.logged_at ?? null,
-      area: cardArea(facts?.area),
+      area: facts?.area ? cardArea(facts.area) : '',
+      poster_url: input.source.kind === 'live' ? poster ?? null : null,
       card_url: facts?.card_url ?? null,
       review_cycle_id: packet?.review_cycle_id ?? null,
       packet_version: packet?.packet_version ?? null,
@@ -234,7 +243,9 @@ export async function buildCardAnswer(input: {
     record_kind: input.source.kind,
     record_label: input.source.label,
     packet,
+    area: facts?.area ? cardArea(facts.area) : '',
     presentation: buildPresentationOverlay({
+      description: facts?.description,
       packet,
       verdict: ranked.verdict_currency === 'current' ? verdict : null,
       chapters: storedChapters,

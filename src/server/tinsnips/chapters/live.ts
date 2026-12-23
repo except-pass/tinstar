@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { reviewerVerdictCurrency } from '../../../shared/reviewPacket'
+import { reviewerVerdictCurrency, type ReviewPacket } from '../../../shared/reviewPacket'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import type { InspectorCardTarget } from '../../inspector/reader'
 import { resolveCardTarget, reviewedPacket } from '../queue'
@@ -31,23 +31,24 @@ export class LiveClips {
   }
 
   /** Call after a new verdict. Unchanged clips are kept. Resolves when the queue is empty again. */
-  request(cardKey: string): Promise<void> {
+  request(cardKey: string, startupPacket?: ReviewPacket): Promise<void> {
     if (!this.waiting.has(cardKey)) {
       this.waiting.add(cardKey)
       this.work = this.work.then(async () => {
         this.waiting.delete(cardKey)
-        await this.make(cardKey).catch(error => console.error('Clips were not made for', cardKey, error instanceof Error ? error.message : error))
+        await this.make(cardKey, startupPacket).catch(error => console.error('Clips were not made for', cardKey, error instanceof Error ? error.message : error))
       })
     }
     return this.work
   }
 
-  private async make(cardKey: string) {
+  private async make(cardKey: string, startupPacket?: ReviewPacket) {
     const target = await resolveCardTarget(this.source, cardKey)
     if (!target || !this.source.openMedia) return
-    const raw = await this.source.readPacket(target)
+    const raw = startupPacket ?? await this.source.readPacket(target)
     const saved = this.store.latestVerdict(cardKey, target.id)
     const verdict = saved && reviewerVerdictCurrency(raw, saved) === 'current' ? saved : null
+    if (startupPacket && (!verdict || this.service.madeFor(cardKey, raw.packet_version))) return
     const targets = new Map([[cardKey, target]])
     const related_media: TinsnipsMediaDescriptor[] = []
     for (const { key } of raw.related_cards) {

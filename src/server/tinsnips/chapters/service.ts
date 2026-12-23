@@ -44,6 +44,7 @@ interface StoredRow {
 interface StoredCard {
   /** False until the card was planned once. A planned card may need no clip. */
   made: boolean
+  packet_version?: string
   card_key: string
   notes: string[]
   probes: Record<string, RecordingProbe & { size_bytes: number | null }>
@@ -119,6 +120,13 @@ export class ChapterService {
 
   plan(context: CardContext): ChapterPlan {
     return planChapters(context)
+  }
+
+  madeFor(cardKey: string, version: string) {
+    const stored = this.load(cardKey)
+    // Older records only kept the version on each chapter.
+    return stored.made && (stored.packet_version ?? stored.rows[0]?.chapter.packet_version) === version
+      && stored.rows.every(row => !row.clip_path || existsSync(row.clip_path))
   }
 
   /** Same call as the review store: chapters for a card at the packet version the page shows. */
@@ -391,7 +399,7 @@ export class ChapterService {
         }
       }
 
-      const next: StoredCard = { made: true, card_key: packet.card_key, notes: plan.notes, probes: stored.probes, rows: rows.filter((row): row is StoredRow => row !== null) }
+      const next: StoredCard = { made: true, packet_version: packet.packet_version, card_key: packet.card_key, notes: plan.notes, probes: stored.probes, rows: rows.filter((row): row is StoredRow => row !== null) }
       writeFileAtomic(this.cardPath(packet.card_key), JSON.stringify(next, null, 2))
       const inUse = new Set(next.rows.flatMap(row => row.files))
       for (const path of stored.rows.flatMap(row => row.files)) if (!inUse.has(path)) rmSync(path, { force: true })

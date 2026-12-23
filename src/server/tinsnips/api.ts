@@ -18,6 +18,7 @@ import { readBody } from '../api/readBody'
 import type { Reviewer } from './review'
 import { Actions, Conflict, Refused } from './actions'
 import { mediaResponseHeaders } from './mediaHeaders'
+import { Posters } from './poster'
 import { LiveClips } from './chapters/live'
 
 const BASE = '/api/tinsnips'
@@ -26,6 +27,7 @@ export class TinsnipsApi {
   private readonly snapshots: Record<'live' | 'isolated', SnapshotKeeper>
   private readonly actions: Actions
   readonly clips: LiveClips
+  private readonly posters: Posters
 
   constructor(
     private readonly liveSource: CardSource,
@@ -37,16 +39,26 @@ export class TinsnipsApi {
   ) {
     if (liveSource.kind !== 'live' || isolatedSource.kind !== 'isolated' || isolatedStore === store)
       throw new Error('Isolated review data must have its own source and store')
+    this.posters = new Posters(store)
+    this.clips = new LiveClips(liveSource, store, root ?? getConfigRoot())
     this.snapshots = {
-      live: new SnapshotKeeper(store, async () => Boolean(liveSource.jiraTarget) && (await loadTinsnipsConfig(this.root)).liveActions),
+      live: new SnapshotKeeper(store, async () => Boolean(liveSource.jiraTarget) && (await loadTinsnipsConfig(this.root)).liveActions, this.clips.service),
       isolated: new SnapshotKeeper(isolatedStore, () => Boolean(isolatedSource.jiraTarget)),
     }
-    this.clips = new LiveClips(liveSource, store, root ?? getConfigRoot())
     this.actions = new Actions({
       live: { source: liveSource, store, target: liveSource.jiraTarget, invalidate: keys => this.snapshots.live.invalidate('live', keys),
         verdictSaved: key => void this.clips.request(key) },
       isolated: { source: isolatedSource, store: isolatedStore, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.snapshots.isolated.invalidate('isolated', keys) },
     }, root, reviewer)
+  }
+
+  /** Share the first live read with the page, even if startup was interrupted last time. */
+  async resumeClips() {
+    const { answer, packets } = await this.snapshots.live.queue(this.liveSource)
+    for (const row of answer.cards) {
+      const packet = packets.get(row.card_key)
+      if (packet && row.verdict_currency === 'current') await this.clips.request(row.card_key, packet)
+    }
   }
 
   private sourceFor(scope: 'live' | 'isolated'): CardSource {
@@ -142,7 +154,10 @@ export class TinsnipsApi {
         try {
           const range = typeof req.headers.range === 'string' ? req.headers.range : undefined
           // The clip service checks the clip's original against the attachments read just now.
-          const opened = isClip
+          const poster = scope === 'live' && url.searchParams.get('poster') === '1'
+          const opened = poster && descriptor
+            ? await this.posters.open(target.id, descriptor, () => source.openMedia!(target, mediaId, undefined, abort.signal), range)
+            : isClip
             ? this.clips.service.openMedia(cardKey, mediaId,
               (this.snapshots.live.packet('live', cardKey) ?? await source.readPacket(target)).packet_version, { range, media: descriptors })
             : await source.openMedia(target, mediaId, range, abort.signal)

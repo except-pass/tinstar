@@ -7,7 +7,7 @@ import type { TinsnipsStore } from './store'
 import { evidenceItemSchema } from '../../shared/reviewPacket'
 
 /** Preserve the version of the saved input, including when the current card has changed. */
-export async function importVerdicts(folder: string, store: TinsnipsStore, saved?: (cardKey: string) => void) {
+export async function importVerdicts(folder: string, store: TinsnipsStore) {
   const entries = await readLoggedRecommendations(join(folder, 'results.jsonl'))
   const counts = { imported: 0, unchanged: 0, unreadable: 0 }
   for (const entry of entries) {
@@ -30,7 +30,6 @@ export async function importVerdicts(folder: string, store: TinsnipsStore, saved
       }
       store.saveVerdict(key, { ...verdict, packet_version, opened_evidence, saved_card_id: copy.card.id })
       counts.imported++
-      saved?.(key)
     } catch { counts.unreadable++ }
   }
   return counts

@@ -83,7 +83,8 @@ export type TinsnipsMediaStatus = z.infer<typeof tinsnipsMediaStatusSchema>
 export const tinsnipsQueueCardSchema = z.object({
   card_key: shortLabel,
   card_title: nonEmptyText,
-  area: shortLabel,
+  area: z.string().trim().max(256),
+  poster_url: nullableText.optional(),
   card_url: nullableText,
   review_cycle_id: shortLabel.nullable(),
   packet_version: shortLabel.nullable(),
@@ -281,6 +282,7 @@ export const tinsnipsReviewRunSchema = z.object({
 export type TinsnipsReviewRun = z.infer<typeof tinsnipsReviewRunSchema>
 
 export const tinsnipsCardAnswerSchema = z.object({
+  area: z.string().trim().max(256).optional(),
   schema: z.literal(TINSNIPS_API_SCHEMA),
   snapshot_id: shortLabel,
   record_kind: reviewRecordKindSchema,

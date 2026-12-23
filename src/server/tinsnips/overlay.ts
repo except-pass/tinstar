@@ -1,6 +1,7 @@
 import type { PacketPresentationOverlay, PresentationBlock } from '../../tinsnips/presentation'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { TinsnipsChapter, TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
+import { descriptionSummary } from './description'
 
 const NOT_RECORDED = 'Not recorded'
 
@@ -25,6 +26,7 @@ export function buildPresentationOverlay(input: {
   verdict?: ReviewerVerdictRef | null
   chapters: TinsnipsChapter[]
   media: TinsnipsMediaDescriptor[]
+  description?: string | null
   area?: string | null
   cardUrl?: string | null
   parent?: { label: string; key: string; url: string | null } | null
@@ -73,6 +75,12 @@ export function buildPresentationOverlay(input: {
   }
 
   const parent = input.parent
+  const description = input.description?.trim() || design?.background
+  const { request, problem } = descriptionSummary(description,
+    design?.original_design_intent ?? (typeof packet.intent === 'string' ? packet.intent : null),
+    design?.problem ?? (typeof packet.problem === 'string' ? packet.problem : null))
+  const background = design?.background && description && design.background.trim() !== description.trim()
+    ? design.background + '\n\n' + description : description
   return {
     card_key: packet.card_key,
     packet_version: packet.packet_version,
@@ -102,11 +110,11 @@ export function buildPresentationOverlay(input: {
         note: NOT_RECORDED,
       },
       broader_objective: contextText('Broader objective', design?.broader_objective),
-      background: contextText('Background', design?.background),
+      background: contextText('Background', background),
       background_inferred: design?.inferred ?? false,
       background_source: design?.source ?? null,
-      problem: contextText('Problem', design?.problem ?? (typeof packet.problem === 'string' ? packet.problem : null)),
-      original_design_intent: contextText('Original design intent', design?.original_design_intent ?? (typeof packet.intent === 'string' ? packet.intent : null)),
+      problem: recordedText(problem),
+      original_design_intent: recordedText(request),
       amendments: packet.design_context?.amendments.map(item => ({
         amendment_id: item.amendment_id,
         author: item.author,

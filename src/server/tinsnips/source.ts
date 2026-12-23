@@ -26,6 +26,7 @@ export interface CardListResult {
 }
 
 export interface CardFacts {
+  description?: string | null
   area: string | null
   card_url: string | null
   parent: { label: string; key: string; url: string | null } | null
@@ -61,7 +62,7 @@ export interface CardSource {
 }
 
 // Older attachment endpoints return the whole bounded file even when the player seeks.
-function bufferedMedia(bytes: Buffer, mime: string, range?: string): OpenedMedia {
+export function bufferedMedia(bytes: Buffer, mime: string, range?: string): OpenedMedia {
   const headers = { 'Content-Type': mime, 'Content-Length': String(bytes.length), 'Accept-Ranges': 'bytes' }
   if (!range) return { status: 200, headers, body: bytes, closedReason: null }
   const match = /^bytes=(\d*)-(\d*)$/.exec(range)
@@ -197,7 +198,7 @@ export class JiraCardSource implements CardSource {
   async readFacts(target: InspectorCardTarget): Promise<CardFacts> {
     const result = await this.jiraTarget.get(target.id, false)
     if (result.outcome !== 'available' || !result.card) return { area: null, card_url: null, parent: null }
-    return parentFacts(result.card)
+    return { ...parentFacts(result.card), description: result.card.description }
   }
 
   playbackMedia(target: InspectorCardTarget) { return this.listMedia(target) }
@@ -349,7 +350,7 @@ export class RemoteTinStarSource implements CardSource {
 
   async readFacts(target: InspectorCardTarget): Promise<CardFacts> {
     const card = this.copies.get(target.id)?.card
-    return parentFacts(card)
+    return { ...parentFacts(card), description: card?.description }
   }
 
   private async attachments(target: InspectorCardTarget) {

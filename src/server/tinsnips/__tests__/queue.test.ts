@@ -56,7 +56,7 @@ async function startApi() {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const port = (server.address() as { port: number }).port
   seedOriginAllowlist(port)
-  return { base: `http://127.0.0.1:${port}`, root, store, source }
+  return { base: `http://127.0.0.1:${port}`, root, store, source, api, liveStore }
 }
 
 const ownerHeaders = {
@@ -238,4 +238,55 @@ it('returns the count before six concurrent reads finish and shares them with GE
   expect((await fetch(url, { headers: ownerHeaders })).status).toBe(200)
   expect(list).toHaveBeenCalledTimes(1)
   expect(reads).toHaveBeenCalledTimes(TINSNIPS_API_FIXTURE_V1.cards.length)
+})
+
+it('keeps picture bytes out of the queue, sizes a private poster once and checks access on every read', async () => {
+  const { default: sharp } = await import('sharp')
+  const { source, base } = await startApi()
+  const picture = await sharp({ create: { width: 800, height: 400, channels: 3, background: 'blue' } }).png().toBuffer()
+  const read = source.readPacket.bind(source)
+  source.readPacket = async target => {
+    const packet = await read(target)
+    if (target.key === 'DEMO-202') {
+      const evidence = packet.evidence[0]!
+      evidence.source = { kind: 'jira_attachment', id: '42', url: null }
+      evidence.media[0]!.kind = 'image'
+    }
+    return packet
+  }
+  const open = vi.spyOn(source, 'openMedia').mockResolvedValue({ status: 200, body: picture, headers: {}, closedReason: null })
+  const descriptor = { media_id: '42', filename: 'sample.png', card_key: 'DEMO-202', mime_type: 'image/png',
+    current: true, access: 'available' as const, access_reason: null, size_bytes: picture.length, duration_s: null, media_url: '/picture' }
+  source.listMedia = async () => [descriptor]
+  const queue = tinsnipsQueueOkSchema.parse(await (await fetch(base + '/api/tinsnips/queue', { headers: ownerHeaders })).json())
+  const row = queue.data.cards.find(item => item.card_key === 'DEMO-202')!
+  expect(row.area).toBe('')
+  expect(row.poster_url).toBe('/api/tinsnips/media/DEMO-202/42?poster=1')
+  expect(open).not.toHaveBeenCalled()
+  const get = () => fetch(base + row.poster_url, { headers: ownerHeaders })
+  const poster = await get()
+  expect(poster.headers.get('cache-control')).toBe('no-store')
+  expect(await sharp(Buffer.from(await poster.arrayBuffer())).metadata()).toMatchObject({ width: 320, height: 160 })
+  expect((await get()).status).toBe(200)
+  expect(open).toHaveBeenCalledTimes(1)
+  descriptor.size_bytes++
+  expect((await get()).status).toBe(200)
+  expect(open).toHaveBeenCalledTimes(2)
+  descriptor.current = false
+  expect((await get()).status).toBe(403)
+})
+
+it('resumes only current saved reviews and remembers versions with no clip to produce', async () => {
+  const { api, liveStore, source } = await startApi()
+  const card = TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-202')!
+  liveStore.saveVerdict(card.packet.card_key, card.verdict!)
+  liveStore.saveVerdict('DEMO-201', { ...card.verdict!, packet_version: 'old' })
+  source.listMedia = async () => []
+  const make = vi.spyOn(api.clips.service, 'make')
+  await api.resumeClips()
+  expect(make).toHaveBeenCalledTimes(1)
+  expect(make.mock.calls[0]![0].packet.card_key).toBe('DEMO-202')
+  await api.resumeClips()
+  expect(make).toHaveBeenCalledTimes(1)
+  expect(api.clips.service.madeFor('DEMO-202', 'changed')).toBe(false)
 })

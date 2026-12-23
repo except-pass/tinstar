@@ -96,6 +96,7 @@
     "react-markdown": "^10.1.0",
     "remark-breaks": "^4.0.0",
     "remark-gfm": "^4.0.1",
+    "sharp": "^0.34.1",
     "squarify": "^1.1.0",
     "zod": "3.25.76",
     "zod-to-json-schema": "^3.25.2"
