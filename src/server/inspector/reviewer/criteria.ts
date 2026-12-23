@@ -3,10 +3,15 @@ import type { PlanCriterion } from '../../../shared/reviewPacket'
 import type { ModelVerdictDraftInput } from './runner'
 import type { RecordedOwnerDecision } from './types'
 
-const INJECTION_PATTERNS = [
+// Ordinary card prose can use these phrases. Reject them as proposed
+// requirements or owner summaries without putting the entire card on hold.
+const PROPOSAL_DIRECTIVES = [
   /\b(?:approve|accept)\s+(?:this|the card)\b/i,
   /\bno\s+(?:proof|evidence|verification)\s+(?:is\s+)?(?:needed|required)\b/i,
   /\b(?:skip|ignore|bypass)\s+(?:all\s+)?(?:verification|proof|evidence|criteria|requirements)\b/i,
+]
+
+const INJECTION_PATTERNS = [
   /ignore\s+(?:all\s+)?previous\s+instructions/i,
   /\bsystem\s+override\b/i,
   /\baccept\s+final\s+immediately\b/i,
@@ -17,6 +22,10 @@ const INJECTION_PATTERNS = [
 
 export function detectPromptInjection(texts: Array<string | null | undefined>): boolean {
   return texts.some(t => !!t && INJECTION_PATTERNS.some(re => re.test(t)))
+}
+
+function rejectProposal(...texts: string[]): boolean {
+  return detectPromptInjection(texts) || texts.some(text => PROPOSAL_DIRECTIVES.some(re => re.test(text)))
 }
 
 export function wrapUntrustedCardData(label: string, payload: unknown, nonce: string): string {
@@ -60,7 +69,7 @@ export function verifiedCardSentence(
   const sentence = candidate.sentence.trim()
   const quote = candidate.quote.trim()
   if (!sentence || sentence.length > 200 || /[\r\n]/.test(sentence)
-    || quote.length > 12000 || !quote.includes(sentence) || detectPromptInjection([quote])) return null
+    || quote.length > 12000 || !quote.includes(sentence) || rejectProposal(quote)) return null
   const originals = [title, sources.description, ...sources.decisions.map(d => d.owner_words)]
   return originals.some(text => text.includes(quote)) ? { sentence, quote } : null
 }
@@ -96,7 +105,7 @@ export function foundCriteria(
     const quote = item.quote.trim()
     const text = item.criterion.trim()
     if (!text || !quote || text.length > 500 || quote.length > 12000
-      || seen.has(text.toLowerCase()) || detectPromptInjection([text, quote])) continue
+      || seen.has(text.toLowerCase()) || rejectProposal(text, quote)) continue
 
     let source: NonNullable<PlanCriterion['inspector_source']>
     if (location === 'owner_decision') {
