@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
+import { deskPreferencesKey } from '../../ask/deskPreferences'
 import App from '../../App'
 import { workflowSaved } from '../../reconciliation/workflowSaved'
 
@@ -12,6 +13,7 @@ vi.mock('../../reconciliation/Overview', () => ({ Overview: () => null }))
 
 afterEach(() => {
   cleanup()
+  localStorage.removeItem(deskPreferencesKey)
   vi.useRealTimers()
   vi.unstubAllGlobals()
   window.history.replaceState(null, '', '/')
@@ -19,6 +21,7 @@ afterEach(() => {
 
 function mount(refreshing = true, pending?: Promise<void>) {
   vi.useFakeTimers()
+  localStorage.setItem(deskPreferencesKey, JSON.stringify({ collapsed: true }))
   window.history.replaceState(null, '', '/?view=eventer')
   const reads: Record<string, number> = {}
   const signals: AbortSignal[] = []
@@ -45,13 +48,14 @@ function mount(refreshing = true, pending?: Promise<void>) {
   })
   vi.stubGlobal('fetch', fetch)
   render(<App />)
-  function expectBackground(queue: number, fleet = queue) {
+  function expectBackground(queue: number, fleet = queue, ask = fleet) {
     expect(reads).toMatchObject({
       '/api/reconciliation/queue': queue,
       '/api/reconciliation/queue?view=reviews': queue,
       '/api/releases': queue,
       '/api/quota': fleet,
       '/api/fleet': fleet,
+      '/api/ask/requests': ask,
       '/api/fleet/messages': fleet,
     })
   }
@@ -62,14 +66,13 @@ async function advance(ms: number) {
   await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
 }
 
-it('reads each background list every five minutes on Eventer even while refreshing', async () => {
+it('reads background lists every five minutes on Eventer with Discuss closed even while refreshing', async () => {
   const { reads, expectBackground } = mount()
   expectBackground(1)
   await advance(30 * 60_000)
   expectBackground(7)
-  expect(reads['/api/ask/requests']).toBe(361)
   for (const [url, count] of Object.entries(reads)) {
-    if (url !== '/api/ask/requests') expect(count, url).toBeLessThanOrEqual(7)
+    expect(count, url).toBeLessThanOrEqual(7)
   }
   fireEvent.click(screen.getByText('Open card'))
   expectBackground(8)
@@ -77,7 +80,7 @@ it('reads each background list every five minutes on Eventer even while refreshi
   expectBackground(13, 9)
   fireEvent.click(screen.getByTitle('Eventer'))
   await advance(299_999)
-  expectBackground(13, 9)
+  expectBackground(13, 9, 10)
 })
 
 it('resumes ordinary polling while the review panel is open', async () => {
@@ -105,9 +108,24 @@ it('keeps running reads across navigation and schedules their successors at the 
   let finish!: () => void
   const { expectBackground, signals } = mount(true, new Promise<void>(resolve => { finish = resolve }))
   fireEvent.click(screen.getByTitle('Overview'))
-  expectBackground(1)
+  expectBackground(1, 1, 2)
   expect(signals.map(signal => signal.aborted)).toEqual([false, false, false])
   finish()
   await advance(1000)
-  expectBackground(2, 1)
+  expectBackground(2, 1, 2)
+})
+
+it('refreshes Discuss immediately when opened and slows again when closed', async () => {
+  const { reads } = mount()
+  await advance(0)
+  fireEvent.click(screen.getByLabelText(/^Open Discuss/))
+  expect(reads['/api/ask/requests']).toBe(2)
+  await advance(5000)
+  expect(reads['/api/ask/requests']).toBe(3)
+  fireEvent.click(screen.getByLabelText('Collapse Discuss'))
+  expect(reads['/api/ask/requests']).toBe(4)
+  await advance(299_999)
+  expect(reads['/api/ask/requests']).toBe(4)
+  await advance(1)
+  expect(reads['/api/ask/requests']).toBe(5)
 })

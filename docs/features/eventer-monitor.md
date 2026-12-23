@@ -4,7 +4,9 @@ Read-only continuous wall monitor for the `tinstar.eventer.v1` event subscriptio
 
 ## Background refresh
 
-While Eventer is open and **Review Ready** is closed, the browser polls the fleet, fleet messages, quota meters, desk and review queues, and releases every five minutes. This interval applies even when a queue or release response reports `refreshing: true`. The event feed stays live and Discuss continues checking for requests every five seconds.
+While Eventer is open and **Review Ready** is closed, the browser polls the fleet, fleet messages, quota meters, desk and review queues, and releases every five minutes. This interval applies even when a queue or release response reports `refreshing: true`. The event feed stays live.
+
+With **Review Ready** closed on Eventer, the browser fetches Discuss requests every five minutes while Discuss is closed and every five seconds while it is open. Whenever that interval changes, the browser fetches the list immediately and restarts the timer.
 
 Opening **Review Ready** or leaving Eventer immediately resumes normal polling. Reads already in progress finish on their own. [Workflow saves](reconciliation-queue.md#progressive-display-and-refresh) still refresh both queues immediately.
 
