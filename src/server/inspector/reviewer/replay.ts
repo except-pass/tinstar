@@ -489,6 +489,7 @@ export async function runBlindReplay(
         {
           packet,
           cardId: episode.cardId,
+          cardOwner: episode.asOfInput.cardOwner,
           cardDescription: episode.asOfInput.description,
           cardUrl: episode.sourceUrl,
           contractIncomplete: episode.asOfInput.contractIncomplete,

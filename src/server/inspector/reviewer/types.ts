@@ -127,6 +127,7 @@ export type EpisodeInterpretation =
   | 'unknown'
 
 export interface EpisodeAsOfInput {
+  cardOwner?: string | null
   cardKey: string
   cardTitle: string
   productScope: string
@@ -340,6 +341,8 @@ export const inspectorVerdictSchema = z.object({
     criterion_id: z.string().trim().min(1).max(256),
     number: z.string().trim().min(1).max(64),
     date: z.string().trim().min(1).max(128),
+    recorded_by: z.string().trim().min(1).max(256).optional(),
+    quote: z.string().trim().min(1).max(2000).optional(),
   })).default([]).optional(),
   conflicting_comments: z.array(conflictingCommentSchema).default([]),
   unavailable_sources: z.array(unavailableSourceSchema).default([]),
@@ -397,15 +400,32 @@ export interface RecordedOwnerDecision {
 }
 
 export interface RelayedOwnerAnswer {
+  quote_index?: number
   comment_id: string
   date: string
   recorder: string
   raw_quote: string
+  decision_id?: string | null
+  decision_card?: string | null
+  chosen_option?: string | null
+  source_kind?: 'answer_decision' | 'comment'
+  withdrawn?: boolean
+  overtaken?: boolean
+  comment_date?: string
+  raw_note?: string
 }
+
+export type RelayedAnswerEvaluation =
+  | { status: 'counts'; laterNotes?: Array<{ date: string | null; recorder: string; text: string }> }
+  | { status: 'replaced'; replacedByDate: string; replacedByNumber?: string | null }
+  | { status: 'contradicted'; otherText: string; otherDate?: string | null; otherRecorder?: string | null; otherCommentId?: string | null }
+  | { status: 'no_quote' }
+  | { status: 'no_date' }
 
 export interface ReviewerPacketContext {
   packet: ReviewPacket
   cardId?: string | null
+  cardOwner?: string | null
   cardUrl?: string | null
   cardLinks?: RawCardLink[]
   cardDescription?: string | null
@@ -526,7 +546,13 @@ export interface QueueAuditCardLine {
   unavailable_sources: UnavailableSourceNotice[]
   background_context?: Array<{ criterion_id: string; reason: string }>
   limits_named_by_reviewer?: Array<{ criterion_id: string; sentences: string[] }>
-  relied_owner_decisions?: Array<{ criterion_id: string; number: string; date: string }>
+  relied_owner_decisions?: Array<{
+    criterion_id: string
+    number: string
+    date: string
+    recorded_by?: string
+    quote?: string
+  }>
 }
 
 export interface QueueAuditReport {
