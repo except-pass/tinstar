@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Ajv2020 } from 'ajv/dist/2020'
 import addFormats from 'ajv-formats'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
-import { createServer, type Server } from 'node:http'
+import { readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { createServer, type IncomingMessage, type RequestListener, type ServerResponse, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -38,7 +38,7 @@ afterEach(async () => {
 
 const parse = (res: unknown) => JSON.parse((res as { content: Array<{ text: string }> }).content[0]!.text)
 
-async function setupStack(options: { withEventer?: boolean; withKey?: boolean; maxEvents?: number; maxDeltas?: number } = {}) {
+async function setupStack(options: { publish?: object; withEventer?: boolean; withKey?: boolean; maxEvents?: number; maxDeltas?: number } = {}) {
   const { withEventer = true, withKey = true, maxEvents = 100, maxDeltas } = options
   const root = mkdtempSync(join(tmpdir(), 'eventer-e2e-'))
   dirs.push(root)
@@ -54,6 +54,7 @@ async function setupStack(options: { withEventer?: boolean; withKey?: boolean; m
     writeFileSync(join(home, 'bin', 'fm-inbox.sh'), `#!/bin/sh
 set -eu
 cat >/dev/null
+echo wake >> "$0.receipts"
 printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-1","saved":true,"announced":true}\\n' "$3"
 `, { mode: 0o700 })
   }
@@ -72,6 +73,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-1","saved":tru
   if (withEventer) {
     configObj.reconciliation = {
       eventer: {
+        publish: options.publish,
         journalPath,
         relayName: 'demo-relay',
         retention: {
@@ -82,7 +84,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-1","saved":tru
           closedWatchRetentionMs: null,
         },
         targets: [
-          { target_id: 'target:mate:mate-alpha', kind: 'mate', mate: 'mate-alpha', home: mateAlphaHome },
+          { target_id: 'target:mate:mate-alpha', kind: 'mate', mate: 'mate-alpha', home: mateAlphaHome, local: Boolean(options.publish) },
           { target_id: 'target:mate:mate-beta', kind: 'mate', mate: 'mate-beta', home: mateBetaHome },
         ],
       },
@@ -92,7 +94,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-1","saved":tru
 
   const loaded = loadReconciliationConfig(root)
   let nowMs = Date.parse('2026-10-15T14:00:00Z')
-  const eventer = loaded.eventer ? new EventerService(loaded.eventer, { configRoot: root, now: () => nowMs }) : undefined
+  const eventer = loaded.eventer ? new EventerService(loaded.eventer, { configRoot: root, now: () => nowMs, tickIntervalMs: 15 }) : undefined
   const mcp = new ReconciliationMcp({
     scene: async () => fixtureScene(),
     card: async () => ({ outcome: 'available' }),
@@ -130,6 +132,8 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-1","saved":tru
     baseUrl,
     eventer,
     connectMcp,
+    now: () => nowMs,
+    receipts: join(mateAlphaHome, 'bin', 'fm-inbox.sh.receipts'),
     advanceMs: (ms: number) => { nowMs += ms },
     setNowMs: (ms: number) => { nowMs = ms },
   }
@@ -689,4 +693,196 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
 
     service.stop()
   })
+})
+
+const definition = { name: 'mate.mate-alpha.sample', version: 1 }
+const register = { action: 'register', operation_id: 'register', ...definition, family: 'team', fields: { ready: 'boolean' } }
+const create = { action: 'create', operation_id: 'observe', ...definition, environment: 'fixture', source: 'sample', interval_ms: 2000 }
+
+async function publisherStack(handler?: RequestListener, count = 1) {
+  const sources = []
+  if (handler) {
+    const server = createServer(handler)
+    servers.push(server)
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    for (let i = 0; i < count; i++) {
+      sources.push({
+        name: i ? 'sample' + i : 'sample', url: `http://127.0.0.1:${port}/${i}`,
+        environments: ['fixture'], fields: ['ready', 'level'], minIntervalMs: 2000,
+      })
+    }
+  }
+  const stack = await setupStack({ publish: { enabled: true, environments: ['fixture'], sources } })
+  const client = await stack.connectMcp({ 'X-Tinstar-Caller': 'mate-alpha', 'X-Tinstar-Caller-Authorization': 'Bearer ' + stack.alphaToken })
+  const publish = async (input: Record<string, unknown>) => parse(await client.callTool({ name: 'publish', arguments: input }))
+  return { ...stack, service: stack.eventer!, client, publish }
+}
+
+describe('Self-service publishers', () => {
+  it('disables an invalid source configuration without disabling existing watches', async () => {
+    const stack = await setupStack({ publish: { enabled: true, sources: [{ url: 'invalid' }] } })
+    expect(stack.eventer?.config.publish).toBeUndefined()
+    expect(stack.eventer?.eventsTool({ action: 'sources' })).toMatchObject({ ok: true, publishing: { enabled: false } })
+    expect(loadReconciliationConfig(stack.root).warnings).toContainEqual(expect.stringContaining('Publishing disabled'))
+    stack.eventer?.stop()
+  })
+
+  it('requires opt-in and a proven mate, and confines typed records to the caller and allowed environment', async () => {
+    const off = await setupStack()
+    const keyed = await off.connectMcp({ 'X-Tinstar-Caller': 'mate-alpha', 'X-Tinstar-Caller-Authorization': 'Bearer ' + off.alphaToken })
+    expect((await keyed.listTools()).tools.map(t => t.name)).not.toContain('publish')
+    off.eventer!.stop()
+
+    const { service, client, connectMcp, publish, alphaTokenFile, root, advanceMs, now } = await publisherStack()
+    try {
+      const unkeyed = await connectMcp({ 'X-Tinstar-Caller': 'mate-alpha' })
+      expect((await unkeyed.listTools()).tools.map(t => t.name)).not.toContain('publish')
+      expect(await unkeyed.callTool({ name: 'publish', arguments: register })).toMatchObject({ isError: true })
+      expect(service.publishTool(register, { id: 'mate-alpha', kind: 'operator', verification: 'proven' })).toMatchObject({ ok: false })
+      const tools = (await client.listTools()).tools
+      expect(tools.map(t => t.name).sort()).toEqual(['events', 'publish', 'subscriptions'])
+      expect(new Ajv2020({ strict: false }).validateSchema(tools.find(t => t.name === 'publish')!.inputSchema)).toBe(true)
+      for (const change of [{ name: 'mate.other.sample' }, { name: 'pr.merged' }, { family: 'github' }, { fields: { token: 'string' } }]) {
+        expect(await publish({ ...register, ...change })).toMatchObject({ ok: false })
+      }
+      expect(await publish(register)).toMatchObject({ ok: true, type: { event_type: definition.name + '.v1' } })
+      expect(await publish({ ...register, fields: { ready: 'number' }, operation_id: 'change' })).toMatchObject({ ok: false })
+      expect(await publish(create)).toMatchObject({ ok: false })
+      const fact = { ...definition, action: 'fact', environment: 'fixture', operation_id: 'emit', values: { ready: true } }
+      for (const change of [{ values: { ready: 1 } }, { values: { ready: true, unknown: 0 } }, { environment: 'prod' }]) {
+        expect(await publish({ ...fact, ...change })).toMatchObject({ ok: false })
+      }
+      const cli = ['publish', 'fact', '--input', JSON.stringify(fact), '--caller-id', 'mate-alpha']
+      const output: string[] = []
+      const options = { root, stdout: (line: string) => output.push(line) }
+      expect(await runEventerCli(cli, options)).toBe(1)
+      expect(await runEventerCli([...cli, '--caller-token-file', alphaTokenFile], options)).toBe(0)
+      const emitted = JSON.parse(output.at(-1)!)
+      expect(await publish(fact)).toMatchObject({ ...emitted, duplicate_operation: true })
+      expect(await publish({ ...fact, values: { ready: false } })).toMatchObject({ ok: false })
+      const state = { ...fact, action: 'state', ttl_ms: 2000 }
+      for (const id of ['first', 'repeat']) expect(await publish({ ...state, operation_id: id })).toMatchObject({ ok: true })
+      service.store.syncJournalAccounting([], 0)
+      const snapshot = eventerSnapshotSchema.parse(service.store.getSnapshot())
+      expect(snapshot.coverage.status).toBe('complete')
+      expect(snapshot.recent_history.map(row => row.kind)).toEqual(['fact', 'state'])
+      expect(snapshot.recent_history[0]?.event).toMatchObject({ event_id: emitted.event_id, fields: fact.values, family: 'team' })
+      const absence = parse(await client.callTool({ name: 'subscriptions', arguments: {
+        action: 'create', operation_id: 'missing', label: 'Missing update', family: 'team',
+        condition: { type: 'missing_expected_event', family: 'team', event_type: emitted.event_type, filters: [],
+          window_ms: 3000, deadline_at: new Date(now() + 3000).toISOString(), require_complete_coverage: true },
+        lifetime: { kind: 'once' }, watch_action: { kind: 'wake_me', message: 'Missing update' },
+      } }))
+      expect(absence.ok).toBe(true)
+      advanceMs(3000)
+      service.store.processTicks(now())
+      expect(service.store.getSnapshot().deliveries).toHaveLength(0)
+      expect(service.store.getSnapshot().coverage.sources.some(s => s.health === 'stale')).toBe(true)
+      writeFileSync(alphaTokenFile, 'Bearer ' + randomBytes(32).toString('hex'))
+      expect((await client.listTools()).tools.map(t => t.name)).not.toContain('publish')
+    } finally { service.stop() }
+  }, 30_000)
+
+  it('shares a bounded GET, wakes the local receiver once and retains schedule, health and receipts through restart', async () => {
+    const requests: IncomingMessage[] = []
+    let mode = 'ok'
+    const stack = await publisherStack((req, res) => {
+      requests.push(req)
+      if (mode === 'invalid') return res.end('{"ready":true,"level":1e999}')
+      if (mode === 'redirect') return res.writeHead(302, { location: '/unlisted' }).end()
+      if (mode === 'oversize') return res.end(JSON.stringify({ ready: true, level: 1, extra: 'x'.repeat(65536) }))
+      res.end(JSON.stringify({ ready: true, level: 1, extra: 'omitted' }))
+    })
+    const { client, publish, advanceMs, root, baseUrl, mcpToken } = stack
+    let service = stack.service
+    try {
+      expect((await publish({ ...register, fields: { ready: 'boolean', level: 'number' } })).ok).toBe(true)
+      expect((await publish({ ...register, version: 2, operation_id: 'new', fields: { other: 'string' } })).ok).toBe(true)
+      expect(await publish({ ...create, version: 2 })).toMatchObject({ ok: false })
+      for (const change of [{ source: baseUrl }, { environment: 'prod' }, { interval_ms: 1000 }]) {
+        expect(await publish({ ...create, ...change })).toMatchObject({ ok: false })
+      }
+      expect(await client.callTool({ name: 'publish', arguments: { ...create, url: baseUrl } })).toMatchObject({ isError: true })
+      const { observer } = await publish(create)
+      const { observer_id, topic } = observer
+      expect(await publish(create)).toMatchObject({ duplicate_operation: true, observer: { observer_id } })
+      const second = (await publish({ ...create, operation_id: 'second' })).observer
+      const condition = { type: 'current_state', topic, filters: [{ field: 'ready', op: 'eq', value: true }] }
+      const watch = parse(await client.callTool({ name: 'subscriptions', arguments: {
+        action: 'create', operation_id: 'watch', family: 'team', label: 'ready', condition,
+        lifetime: { kind: 'until_cancelled' }, watch_action: { kind: 'wake_me', message: 'Ready' },
+      } }))
+      expect(watch.ok).toBe(true)
+      service.start()
+      await vi.waitFor(() => expect(service.store.getSnapshot().deliveries[0]?.status).toBe('accepted'))
+      expect(requests).toHaveLength(1)
+      expect(requests[0]?.headers.authorization).toBeUndefined()
+      expect(requests[0]?.headers['x-tinstar-caller-authorization']).toBeUndefined()
+      const response = await fetch(baseUrl + '/api/reconciliation/eventer/snapshot', { headers: { Authorization: 'Bearer ' + mcpToken } })
+      const snapshot = eventerSnapshotSchema.parse((await response.json()).data)
+      expect(snapshot.current_states).toHaveLength(2)
+      expect(JSON.stringify(snapshot)).not.toContain('omitted')
+      expect(snapshot.coverage.sources[0]).toMatchObject({ health: 'ok', journal_accounting: { forwarded: 1 } })
+      const control = (action: string) => publish({ action, operation_id: action, observer_id })
+      expect((await publish({ action: 'cancel', operation_id: 'remove', observer_id: second.observer_id })).observer.status).toBe('cancelled')
+      advanceMs(2000)
+      await vi.waitFor(() => expect(service.store.getSnapshot().current_states.find(s => s.topic === topic)?.revision).toBe(2))
+      const good = service.store.getSnapshot().current_states.find(s => s.topic === topic)!.observed_at
+      for (const [index, failure] of ['redirect', 'oversize', 'invalid'].entries()) {
+        mode = failure
+        advanceMs(2000)
+        await vi.waitFor(() => expect(service.store.observers().find(o => o.observer_id === observer_id)?.errors).toBe(index + 1))
+      }
+      expect(requests).toHaveLength(5)
+      expect((await publish({ action: 'list' })).observers).toContainEqual(expect.objectContaining({ observer_id, status: 'paused', reason: expect.stringContaining('three') }))
+      const catalog = parse(await client.callTool({ name: 'events', arguments: { action: 'sources' } }))
+      expect(catalog.coverage.sources).toContainEqual(expect.objectContaining({ health: 'stale', last_success_at: good }))
+      expect(catalog.inventory.filter((item: { status: string }) => item.status === 'unsupported')).toHaveLength(3)
+      expect(JSON.stringify(catalog)).not.toContain(requests[0]!.headers.host!)
+      mode = 'ok'
+      expect((await control('resume')).observer.status).toBe('active')
+      advanceMs(2000)
+      await vi.waitFor(() => expect(service.store.getSnapshot().current_states.find(s => s.topic === topic)?.revision).toBe(3))
+      expect((await control('pause')).observer.status).toBe('paused')
+      service.stop()
+      service = new EventerService(service.config, { configRoot: root, now: stack.now, tickIntervalMs: 15 })
+      const caller = { id: 'mate-alpha', kind: 'mate' as const, verification: 'proven' as const }
+      expect(service.publishTool(create, caller)).toMatchObject({ duplicate_operation: true, observer: { observer_id } })
+      expect(service.publishTool({ action: 'resume', operation_id: 'resume', observer_id }, caller)).toMatchObject({ duplicate_operation: true })
+      expect(service.store.observers().find(o => o.observer_id === observer_id)?.status).toBe('paused')
+      expect(service.publishTool({ action: 'resume', operation_id: 'again', observer_id }, caller)).toMatchObject({ ok: true })
+      advanceMs(2000)
+      service.start()
+      await vi.waitFor(() => expect(service.store.getSnapshot().current_states.find(s => s.topic === topic)?.revision).toBe(4))
+      expect(service.store.getSnapshot().deliveries).toHaveLength(1)
+      expect(readFileSync(stack.receipts, 'utf8')).toBe('wake\n')
+      expect(requests).toHaveLength(7)
+    } finally { service.stop() }
+  })
+
+  it('bounds in-flight reads and time, and discards a response after cancellation', async () => {
+    const pending = new Map<string, ServerResponse>()
+    const { service, publish } = await publisherStack((req, res) => { pending.set(req.url!, res) }, 5)
+    try {
+      await publish(register)
+      const ids = []
+      for (let i = 0; i < 5; i++) {
+        const result = await publish({ ...create, operation_id: 'read' + i, source: i ? 'sample' + i : 'sample' })
+        ids.push(result.observer.observer_id)
+      }
+      service.start()
+      await vi.waitFor(() => expect(pending.size).toBe(4))
+      const path = pending.keys().next().value!
+      const observer_id = ids[Number(path.slice(1))]
+      const cancel = { action: 'cancel', operation_id: 'cancel', observer_id }
+      expect(service.publishTool(cancel, { id: 'other', kind: 'mate', verification: 'proven' })).toMatchObject({ ok: false })
+      expect(await publish(cancel)).toMatchObject({ ok: true })
+      pending.get(path)!.end('{"ready":true}')
+      await vi.waitFor(() => expect(pending.size).toBe(5))
+      expect(service.store.getSnapshot().current_states).toHaveLength(0)
+      await vi.waitFor(() => expect(service.store.observers().filter(o => o.errors === 1)).toHaveLength(4), { timeout: 8000 })
+      expect(service.store.getSnapshot().current_states).toHaveLength(0)
+    } finally { service.stop() }
+  }, 15_000)
 })

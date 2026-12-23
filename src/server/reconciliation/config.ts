@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
+import { eventerEnvironmentSchema } from '../../shared/eventer'
 import { loadOwnerRouting, mateToken } from '../../../event-publisher/ownerRouting.js'
 import { natsName } from '../../../event-publisher/jetstream.js'
 import { getConfigRoot } from '../configRoot'
@@ -129,7 +130,23 @@ const eventerTargetSchema = z.discriminatedUnion('kind', [
   }).strict(),
 ])
 
+const observerSource = z.object({
+  name: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,47}$/),
+  // A scheduled request may never carry a URL token or follow a caller-supplied destination.
+  url: credentialFreeHttpUrl.refine(value => !/[?#]/.test(value)).transform(value => new URL(value).href),
+  fields: z.array(z.string()).min(1),
+  environments: z.array(eventerEnvironmentSchema).min(1),
+  minIntervalMs: z.number().int().min(1000).max(86_400_000),
+}).strict()
+
 const eventerSchema = z.object({
+  publish: z.object({
+    enabled: z.boolean().default(false),
+    environments: z.array(eventerEnvironmentSchema).default([]),
+    sources: z.array(observerSource).default([]).refine(sources =>
+      new Set(sources.map(s => s.name)).size === sources.length &&
+      new Set(sources.map(s => s.url)).size === sources.length, 'Use one name per address to share reads and enforce cadence'),
+  }).strict().optional(),
   dbPath: absolutePath.optional(),
   journalPath: absolutePath.optional(),
   relayName: z.string().trim().min(1).max(256).optional(),
@@ -187,7 +204,12 @@ export function loadReconciliationConfig(root = getConfigRoot()): Reconciliation
     const parsedWork = jiraWorkSchema.optional().safeParse(workMode ? credentials : undefined)
     const parsedWaits = workWaitSchema.optional().safeParse(raw.reconciliation?.workWaits)
     const parsedTend = tswTendSchema.optional().safeParse(raw.reconciliation?.tswTend)
-    const parsedEventer = eventerSchema.optional().safeParse(raw.reconciliation?.eventer)
+    let parsedEventer = eventerSchema.optional().safeParse(raw.reconciliation?.eventer)
+    // A bad observer policy must fail closed without disabling existing watches.
+    if (!parsedEventer.success && parsedEventer.error.issues.some(i => i.path[0] === 'publish')) {
+      warnings.push('Publishing disabled because the Eventer publish settings are invalid')
+      parsedEventer = eventerSchema.safeParse({ ...raw.reconciliation.eventer, publish: undefined })
+    }
     if (!parsedJira.success) warnings.push('Invalid Jira pilot settings; configure the authorized TSSPIKE site/project and credentials')
     if (!parsedWork.success) warnings.push('Invalid Jira work settings; check cloud/project, native field and issue type IDs, and the service token')
     if (!parsedWaits.success) warnings.push('Invalid work wait settings; check the broker and exact mate routes')

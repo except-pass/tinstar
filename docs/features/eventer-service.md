@@ -1,8 +1,6 @@
-# Eventer Service (`events`, `subscriptions`, and Read-Only Feed)
+# Eventer Service (`events`, `publish`, `subscriptions`, and Read-Only Feed)
 
-Service PR 1 implements the durable subscription, evaluation, outbox delivery, cutover guard, and read-only feed backend on top of the shared [tinstar.eventer.v1](eventer-contract.md) contract.
-
-Self-service `publish`, scheduled observers, and the full external source catalog are deferred to a follow-up PR.
+Eventer provides the durable subscription, evaluation, outbox delivery, cutover guard, and read-only feed backend on top of the shared [tinstar.eventer.v1](eventer-contract.md) contract.
 
 ## Configuration ("no configuration, nothing to do")
 
@@ -11,7 +9,7 @@ The standalone backend starts Eventer only when `reconciliation.eventer` is conf
 - Without `reconciliation.eventer`:
   - No SQLite store is opened.
   - No JetStream consumers or timers start.
-  - The `events` and `subscriptions` MCP tools are not registered.
+  - The `events`, `publish` and `subscriptions` MCP tools are not registered.
   - `GET /api/reconciliation/eventer/*` returns HTTP `404`.
 
 Example configuration using invented stand-in targets:
@@ -79,7 +77,7 @@ Example configuration using invented stand-in targets:
 
 ## Tools and CLI Parity
 
-Both the MCP tools (`events`, `subscriptions`) and the CLI (`tinstar events ...`, `tinstar subscriptions ...`) share the same service layer:
+The MCP tools and CLI share the same service layer.
 
 - `events`: `discover`, `sources`, `history`, `inspect`, `wait_report`
   - When `history` is called with filters (`family`, `event_type`, `kind`), a page can contain fewer entries than `limit`; `next_cursor` always advances past all scanned entries in the page.
@@ -100,6 +98,32 @@ For new `subscriptions create` and [Jira Block](jira-work.md#eventer-card-waits)
 - On a [workflow branch topic](../../event-publisher/state-publishers.md#find-a-workflow-topic), compare `revision` with the published token, the 64-character lowercase hexadecimal SHA-256 digest of the lowercase commit SHA text. A refusal for a 40-character SHA gives the exact token to use. Use `eq`, `neq`, `in` or `exists`. All filters must allow at least one common token.
 - On `tinstar.state.release.cmsandbox.prod`, use `eq` for `status`, `revision` and `publishedRevision`. To wait for publication of a specific commit, set `status` to `published` and both revision fields to the same SHA (40–64 lowercase hexadecimal characters). A refusal lists missing filters and their values. For a tag, use `status` equal to `tagged` and omit `publishedRevision`.
 - On other `tinstar.state.release.*` topics, any filter on either revision field requires a `status` equality that satisfies every other status filter.
+
+### Publishing and scheduled observations
+
+Check `events sources` for existing feeds first. `inventory` distinguishes supported families from waits without an integration. `publishing` lists registered versions and permitted source names, fields, environments and minimum intervals. The three example waits for CSIP admission, target snapshots and utility cancellation have no built-in connector.
+
+Publishing defaults to off. To allow manual fixture events, set `reconciliation.eventer.publish` to `{"enabled":true,"environments":["fixture"]}` and restart the service. Only a mate with an existing caller grant can publish. The direct mate MCP catalog checks the key on each request. For local CLI commands supply `--caller-id` and `--caller-token-file` using the same grant. The ChatGPT connection does not expose this tool.
+
+Run `publish list` to get your namespace and observers. For a namespace of `mate.demo.`, use these inputs via MCP or pass each JSON object to `tinstar publish <action> --input` along with the caller options.
+
+```json
+{"action":"register","name":"mate.demo.sample","version":1,"family":"team","fields":{"ready":"boolean"},"operation_id":"schema"}
+{"action":"fact","name":"mate.demo.sample","version":1,"environment":"fixture","values":{"ready":true},"operation_id":"sample"}
+{"action":"state","name":"mate.demo.sample","version":1,"environment":"fixture","values":{"ready":true},"ttl_ms":60000,"operation_id":"status"}
+```
+
+Registration returns the versioned event type `mate.demo.sample.v1`. Facts return an event ID and source ID. States also return a topic for `current_state` watches. Use a new version for schema changes and a new operation ID for each mutation. A retry returns the recorded result with `duplicate_operation`. Custom families are `team` and `partner`. Declare 1–32 public string, boolean or number fields. Every observation must supply all declared fields. Keep secrets out of names, IDs and values.
+
+The optional `publish.sources` array defaults to empty. Each entry needs a unique `name`, an exact credential-free HTTPS `url` (loopback HTTP is allowed for tests), `fields` and `environments` arrays, and `minIntervalMs`. Only configure public JSON fields suitable for the shared feed. The service reads a flat JSON object and projects the declared fields. It sends no caller headers and follows no redirects.
+
+For an approved source named `sample`, this request returns an `observer_id` and a state `topic` inside `observer`.
+
+```json
+{"action":"create","name":"mate.demo.sample","version":1,"environment":"fixture","source":"sample","interval_ms":60000,"operation_id":"schedule"}
+```
+
+Use `pause`, `resume` or `cancel` with the observer ID and a new operation ID. The running backend shares each due read across observers, limits concurrency to four reads, and caps each read at five seconds and 64 KiB. Intervals and manual state lifetimes range from one second to one day. Observations expire after two intervals. A failure marks the source unavailable or stale immediately. Three consecutive failures pause the observer until resumed. Check `events sources` or the monitor status badge for the last successful observation.
 
 ## Read-Only Feed Routes
 

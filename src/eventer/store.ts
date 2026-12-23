@@ -112,6 +112,7 @@ const SOURCE_NAME_RULES: ReadonlyArray<{
   match: (sourceId: string) => boolean
   label: (sourceId: string) => string
 }> = [
+  { match: id => id.startsWith('publish:'), label: id => id.split(':').slice(1, 3).join(' · ') },
   { match: id => id.startsWith('board:'), label: () => 'Tin Star board' },
   {
     match: id =>

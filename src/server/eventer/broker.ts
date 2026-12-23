@@ -16,6 +16,7 @@ export interface EventerBrokerOptions {
   seed?: string
   now?: () => number
   tickIntervalMs?: number
+  observe?: (signal: AbortSignal) => void
   targetResolver?: (targetId: string) => { recipient: EventerRecipientTarget; webhookTokenFile?: string } | undefined
   onInboxBroker?: (handle: InboxBrokerHandle | undefined) => void
 }
@@ -420,6 +421,7 @@ export function startEventerRuntime(
         ? { streams: new Map(streamCatchup), graceMs: config.broker.catchupGraceMs }
         : undefined
       store.processTicks(nowMs, options.targetResolver, catchupContext)
+      options.observe?.(signal)
       await dispatcher.drainDue(nowMs)
     } catch (error) {
       if (!signal.aborted) {

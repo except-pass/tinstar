@@ -1302,6 +1302,15 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     expect(detail).toHaveTextContent(longCardTitle)
   })
 
+  it('shows publisher health and last success on the existing feed badge', () => {
+    const source = { ...bundle.snapshot.coverage.sources[0]!, source_id: 'publish:mate.demo.sample.v1:fixture',
+      family: 'team' as const, health: 'ok' as const, last_success_at: bundle.snapshot.server_time }
+    const snapshot = { ...bundle.snapshot, coverage: { ...bundle.snapshot.coverage, sources: [source] } }
+    const { state } = applySnapshot(createInitialMonitorState(), snapshot, Date.now())
+    render(<MonitorFromState state={state} />)
+    expect(screen.getByTitle(`mate.demo.sample.v1 · fixture · ok · last success ${snapshot.server_time}`)).toBeInTheDocument()
+  })
+
   it('keeps healthy and quiet sources green after the first delta', () => {
     const sources = bundle.snapshot.coverage.sources.slice(0, 2).map((source, index) => ({
       ...source, health: index ? 'unknown' as const : 'ok' as const, last_success_at: null, journal_accounting: null,
