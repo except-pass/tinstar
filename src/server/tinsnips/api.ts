@@ -1,4 +1,5 @@
-import { once } from 'node:events'
+import { pipeline } from 'node:stream/promises'
+import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ZodError } from 'zod'
 import { ok, fail } from '../api/envelope'
@@ -13,33 +14,6 @@ import { loadTinsnipsConfig } from './config'
 import { mediaResponseHeaders } from './mediaHeaders'
 
 const BASE = '/api/tinsnips'
-
-async function writeBody(
-  req: IncomingMessage,
-  res: ServerResponse,
-  body: ReadableStream<Uint8Array> | Buffer,
-): Promise<void> {
-  if (Buffer.isBuffer(body)) {
-    if (!res.write(body)) await once(res, 'drain')
-    res.end()
-    return
-  }
-  const reader = body.getReader()
-  const abort = () => { void reader.cancel().catch(() => {}) }
-  req.on('close', abort)
-  try {
-    for (;;) {
-      if (req.destroyed || res.writableEnded) break
-      const { done, value } = await reader.read()
-      if (done) break
-      if (!res.write(Buffer.from(value))) await once(res, 'drain')
-    }
-  } finally {
-    req.off('close', abort)
-    await reader.cancel().catch(() => {})
-  }
-  if (!res.writableEnded) res.end()
-}
 
 export class TinsnipsApi {
   private readonly snapshots: SnapshotKeeper
@@ -106,12 +80,13 @@ export class TinsnipsApi {
         const packet = this.snapshots.packet(scope, target.key) ?? await source.readPacket(target)
         const descriptors = source.listMedia ? await source.listMedia(target, packet) : []
         const descriptor = descriptors.find(item => item.media_id === mediaId)
-        if (descriptor && (descriptor.access !== 'available' || !descriptor.current)) {
+        if (!descriptor) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
+        if ((descriptor.access !== 'available' || !descriptor.current)) {
           return fail(res, 'FORBIDDEN', descriptor.access_reason ?? 'This source cannot be opened', { headers })
         }
         const abort = new AbortController()
         const onClose = () => abort.abort()
-        req.on('close', onClose)
+        res.on('close', onClose)
         try {
           const opened = await source.openMedia(
             target,
@@ -133,10 +108,11 @@ export class TinsnipsApi {
             res.end()
             return true
           }
-          await writeBody(req, res, opened.body)
+          if (Buffer.isBuffer(opened.body)) res.end(opened.body)
+          else await pipeline(Readable.fromWeb(opened.body as import('node:stream/web').ReadableStream<Uint8Array>), res, { signal: abort.signal })
           return true
         } finally {
-          req.off('close', onClose)
+          res.off('close', onClose)
         }
       }
 

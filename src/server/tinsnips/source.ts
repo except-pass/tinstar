@@ -217,7 +217,7 @@ export class JiraCardSource implements CardSource {
         return { status: 403, headers: {}, body: null, closedReason: 'This source cannot be opened' }
       }
       if (status === 404) return { status: 404, headers: {}, body: null, closedReason: 'Media not found' }
-      return { status: 502, headers: {}, body: null, closedReason: error instanceof Error ? error.message : 'Media read failed' }
+      return { status: 502, headers: {}, body: null, closedReason: 'Media read failed' }
     }
   }
 
@@ -284,6 +284,7 @@ export class RemoteTinStarSource implements CardSource {
       expected ??= typeof search.total === 'number' ? search.total : records.length
       const coverage = search.coverage as { intentions?: { status?: string; coverage?: string; sources?: Array<{ source?: string; status?: string; coverage?: string; hasMore?: boolean }> } } | undefined
       const board = coverage?.intentions
+      if (!board) gaps.push('Board search coverage is unavailable')
       if (board && (board.status !== 'fresh' || board.coverage !== 'complete')) {
         gaps.push(`Board search ${board.status ?? 'unknown'}, coverage ${board.coverage ?? 'unknown'}`)
       }
@@ -304,6 +305,7 @@ export class RemoteTinStarSource implements CardSource {
       }
       const next = typeof search.next_offset === 'number' ? search.next_offset : null
       if (next === null || next >= (expected ?? 0) || records.length === 0) break
+      if (next <= offset) { gaps.push('Queue paging was interrupted'); break }
       offset = next
     }
     return {

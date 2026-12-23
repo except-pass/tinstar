@@ -21,6 +21,16 @@ import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
 import { cardVoiceState } from './voice'
 
+export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0]) {
+  const rank = rankReviewQueueCard(input)
+  const failed = input.packet?.findings.some(finding => finding.state === 'fail')
+  const destination = failed || input.hold ? null : approvalDestination(rank.destination)
+  if (rank.eligible && (!destination || destination !== input.verdict?.recommendation.destination)) {
+    return { ...rank, destination: null, eligible: false, bucket: 'needs_input' as const }
+  }
+  return { ...rank, destination }
+}
+
 function mediaStatus(packet: ReviewPacket): TinsnipsQueueCard['media_status'] {
   if (packet.evidence.some(item => item.access.status === 'inaccessible')) return 'inaccessible'
   if (packet.findings.some(item => item.state === 'stale')) return 'stale'
@@ -56,7 +66,9 @@ export async function buildQueueAnswer(input: {
   packets?: Map<string, ReviewPacket>
 }): Promise<TinsnipsQueueAnswer> {
   const now = input.now ?? (() => new Date().toISOString())
-  const listed = await input.source.listReviewCards()
+  const listed = await input.source.listReviewCards().catch(() => ({
+    targets: [], complete: false, expected: null, reason: 'Queue search failed',
+  }))
   const cards: TinsnipsQueueCard[] = []
   for (const target of listed.targets) {
     let packet: ReviewPacket | null = null
@@ -73,7 +85,7 @@ export async function buildQueueAnswer(input: {
     }
     const facts = input.source.readFacts ? await input.source.readFacts(target).catch(() => null) : null
     const verdict = input.store.latestVerdict(target.key)
-    const ranked = rankReviewQueueCard({ packet, readStatus, verdict, hold: hold?.text ?? null })
+    const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null })
     const skip = input.store.skip(target.key) as { path?: TinsnipsQueueCard['skip_path'] } | null
     const later = skip?.path === 'later'
     cards.push({
@@ -98,6 +110,8 @@ export async function buildQueueAnswer(input: {
     })
   }
 
+  const read = cards.filter(card => card.read_status === 'found').length
+  const complete = listed.complete && read === cards.length && (listed.expected === null || read === listed.expected)
   const takenAt = now()
   const answer: TinsnipsQueueAnswer = {
     schema: TINSNIPS_API_SCHEMA,
@@ -105,10 +119,10 @@ export async function buildQueueAnswer(input: {
     taken_at: takenAt,
     scope: input.source.kind,
     coverage: {
-      complete: listed.complete,
+      complete,
       expected: listed.expected,
-      read: cards.length,
-      reason: listed.complete ? null : (listed.reason ?? 'Queue coverage is incomplete'),
+      read,
+      reason: complete ? null : (listed.reason ?? 'Queue coverage is incomplete'),
     },
     counts: {
       needs_input: cards.filter(card => card.bucket === 'needs_input').length,
@@ -136,7 +150,7 @@ export async function buildCardAnswer(input: {
   const hold = input.source.readHold ? await input.source.readHold(target) : null
   const facts = input.source.readFacts ? await input.source.readFacts(target) : null
   const verdict = input.store.latestVerdict(target.key)
-  const ranked = rankReviewQueueCard({
+  const ranked = rankCard({
     packet,
     readStatus: 'found',
     verdict,

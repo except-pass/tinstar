@@ -6,17 +6,6 @@ export function approvalDestination(value: string | null | undefined): string | 
   return value && APPROVAL_DESTINATIONS.has(value) ? value : null
 }
 
-function openDecisionQuestions(value: unknown): boolean {
-  if (!value) return false
-  if (Array.isArray(value)) return value.length > 0
-  if (typeof value === 'object') {
-    const record = value as { open?: unknown; unanswered?: unknown }
-    if (Array.isArray(record.open) && record.open.length > 0) return true
-    if (Array.isArray(record.unanswered) && record.unanswered.length > 0) return true
-  }
-  return false
-}
-
 export function holdFromCard(card: {
   status?: string | null
   decision_questions?: unknown
@@ -25,7 +14,10 @@ export function holdFromCard(card: {
   prerequisite?: { state?: string | null } | null
 } | null | undefined): TinsnipsHold | null {
   if (!card) return { kind: 'unreadable', text: 'Card hold could not be read' }
-  if (card.status === 'Decision' || openDecisionQuestions(card.decision_questions)) {
+  const questions = card.decision_questions
+  const open = Array.isArray(questions) && questions.find(item => item?.answer === undefined)
+  if (open) return { kind: 'decision', text: open.question || 'Card is waiting on a decision' }
+  if (card.status === 'Decision') {
     return { kind: 'decision', text: 'Card is waiting on a decision' }
   }
   if (card.status === 'Waiting For') {
@@ -34,7 +26,7 @@ export function holdFromCard(card: {
   if (card.follow_on_hold) {
     return { kind: 'waiting', text: card.follow_on_hold }
   }
-  if (Object.prototype.hasOwnProperty.call(card, 'blocker') && card.blocker === undefined) {
+  if (card.blocker === undefined) {
     return { kind: 'unreadable', text: 'Card blocker could not be read' }
   }
   if (card.blocker) {
