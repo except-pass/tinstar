@@ -57,6 +57,50 @@ export class TinsnipsApi {
         }, { headers })
       }
 
+      const mediaMatch = url.pathname.match(/^\/api\/tinsnips\/media\/([^/]+)\/([^/]+)$/)
+      if (req.method === 'GET' && mediaMatch) {
+        const scope = (url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live') as 'live' | 'isolated'
+        const source = this.sourceFor(scope)
+        const cardKey = decodeURIComponent(mediaMatch[1]!)
+        const mediaId = decodeURIComponent(mediaMatch[2]!)
+        const listed = await source.listReviewCards()
+        const target = listed.targets.find(item => item.key === cardKey)
+        if (!target || !source.openMedia) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
+        const packet = await source.readPacket(target)
+        const descriptors = source.listMedia ? await source.listMedia(target, packet) : []
+        const descriptor = descriptors.find(item => item.media_id === mediaId)
+        if (descriptor && (descriptor.access !== 'available' || !descriptor.current)) {
+          return fail(res, 'FORBIDDEN', descriptor.access_reason ?? 'This source cannot be opened', { headers })
+        }
+        const opened = await source.openMedia(target, mediaId, typeof req.headers.range === 'string' ? req.headers.range : undefined)
+        if (opened.closedReason || !opened.body) {
+          return fail(res, opened.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN', opened.closedReason ?? 'This source cannot be opened', { headers, status: opened.status === 416 ? 416 : undefined })
+        }
+        const mediaHeaders = {
+          ...headers,
+          ...opened.headers,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        }
+        res.writeHead(opened.status, mediaHeaders)
+        if (Buffer.isBuffer(opened.body)) {
+          res.end(opened.body)
+        } else {
+          const reader = opened.body.getReader()
+          try {
+            for (;;) {
+              const { done, value } = await reader.read()
+              if (done) break
+              res.write(Buffer.from(value))
+            }
+          } finally {
+            await reader.cancel().catch(() => {})
+          }
+          res.end()
+        }
+        return true
+      }
+
       const cardMatch = url.pathname.match(/^\/api\/tinsnips\/card\/([^/]+)$/)
       if (req.method === 'GET' && cardMatch) {
         const scope = (url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live') as 'live' | 'isolated'

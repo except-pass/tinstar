@@ -132,18 +132,20 @@ export async function buildCardAnswer(input: {
     verdict,
     verdict_currency: ranked.verdict_currency,
     chapters: storedChapters as TinsnipsCardAnswer['chapters'],
-    media: packet.evidence.flatMap(item => item.media.map((media, index) => ({
-      media_id: `${item.evidence_id}-${index + 1}`,
-      card_key: packet.card_key,
-      filename: media.caption.slice(0, 256) || item.evidence_id,
-      mime_type: media.kind === 'video' ? 'video/mp4' : media.kind === 'image' ? 'image/png' : 'application/octet-stream',
-      size_bytes: null,
-      duration_s: null,
-      access: item.access.status,
-      access_reason: item.access.reason,
-      current: item.build_revision === packet.build.revision,
-      media_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(`${item.evidence_id}-${index + 1}`)}`,
-    }))),
+    media: input.source.listMedia
+      ? await input.source.listMedia(target, packet)
+      : packet.evidence.flatMap(item => item.media.map((media, index) => ({
+        media_id: `${item.evidence_id}-${index + 1}`,
+        card_key: packet.card_key,
+        filename: media.caption.slice(0, 256) || item.evidence_id,
+        mime_type: media.kind === 'video' ? 'video/mp4' : media.kind === 'image' ? 'image/png' : 'application/octet-stream',
+        size_bytes: null,
+        duration_s: null,
+        access: item.access.status,
+        access_reason: item.access.reason,
+        current: item.build_revision === packet.build.revision,
+        media_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(`${item.evidence_id}-${index + 1}`)}`,
+      }))),
     history: [{
       entry_id: `assembled-${packet.packet_version}`,
       at: packet.assembled_at,

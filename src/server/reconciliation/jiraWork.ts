@@ -19,7 +19,7 @@ import { FIRST_MATE_TASKS, readWorkerLinks, type WorkerLinks } from './workerLin
 import { record } from './values'
 import {
   checkJiraTransition, decisionHeadingPattern, normalizedDecisionLines, decisionTrailingBlankLines, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
-  hasLeadingDecisionFormatChars, isOwnerReviewActor, leadingDecisionFormatChars, jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
+  hasLeadingDecisionFormatChars, isOwnerReviewActor, leadingDecisionFormatChars, jiraAttachmentMaxBytes, tinsnipsMediaMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
   jiraWorkIdentity, JiraWorkInputError, ownerOnlyAcceptRefusal, planDecisionOpenMarkerRepair, readJiraDecisions, unmonitoredEventWaitNotice, validateEventBlockerEditInput, verifyDecisionOpenMarkerRepair,
   type AnswerDecisionToolInput, type JiraAttach, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
   type JiraWaitManualException, type ReturnToMateInput,
@@ -3223,6 +3223,43 @@ export class JiraWork extends JiraClient {
       await reader.cancel().catch(() => {})
     }
     return { attachment, content: Buffer.concat(chunks) }
+  }
+
+  /**
+   * Owner-only streamed attachment read for TinSnips playback.
+   * Separate from the 10 MB buffered read so long recordings can play with Range requests.
+   */
+  async streamAttachmentContent(
+    cardId: string,
+    attachmentId: string,
+    options: { range?: string; maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<{ attachment: JiraAttachmentSummary; status: number; headers: Record<string, string>; body: ReadableStream<Uint8Array> | null }> {
+    const id = this.id(cardId)
+    if (!nativeId(attachmentId)) throw new JiraWorkInputError('Invalid Jira attachment ID')
+    const limit = options.maxBytes ?? tinsnipsMediaMaxBytes
+    const attachments = await this.readAttachmentInventory(id, options.signal)
+    const attachment = attachments.find(item => item.id === attachmentId)
+    if (!attachment) throw new JiraAttachmentNotFoundError('Attachment does not belong to this Jira card')
+    if (attachment.size > limit) {
+      throw new JiraAttachmentTooLargeError(`Attachment exceeds the ${limit} byte playback limit (${attachment.size} bytes)`)
+    }
+    const headers: Record<string, string> = { Accept: '*/*' }
+    if (options.range) headers.Range = options.range
+    const response = await this.response(
+      `attachment/content/${attachmentId}?redirect=false`,
+      { method: 'GET', signal: options.signal, headers },
+      undefined,
+      300_000,
+    )
+    const out: Record<string, string> = {
+      'Accept-Ranges': 'bytes',
+      'Content-Type': attachment.mime_type || 'application/octet-stream',
+    }
+    const length = response.headers.get('content-length')
+    const contentRange = response.headers.get('content-range')
+    if (length) out['Content-Length'] = length
+    if (contentRange) out['Content-Range'] = contentRange
+    return { attachment, status: response.status, headers: out, body: response.body }
   }
 
   async allNotes(cardId: string, maxPages = 50, signal?: AbortSignal): Promise<{

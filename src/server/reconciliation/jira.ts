@@ -131,8 +131,8 @@ type JiraFetcher = (input: string, init?: RequestInit) => Promise<Response>
 /** Jira's bounded REST transport is shared by the pilot and the native work project. */
 export class JiraClient {
   constructor(private baseUrl: string, private authorization: string, protected fetcher: JiraFetcher = fetch) {}
-  protected async response(path: string, init: RequestInit = {}, fetcher = this.fetcher) {
-    const deadline = AbortSignal.timeout(20_000)
+  protected async response(path: string, init: RequestInit = {}, fetcher = this.fetcher, timeoutMs = 20_000) {
+    const deadline = AbortSignal.timeout(timeoutMs)
     const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline
     signal.throwIfAborted()
     if (init.method && init.method !== 'GET' && path !== 'search/jql') sourceWriteDispatched()

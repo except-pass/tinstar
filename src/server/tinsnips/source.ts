@@ -1,8 +1,17 @@
 import { readFile } from 'node:fs/promises'
 import type { ReviewPacket } from '../../shared/reviewPacket'
+import type { TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
 import { InspectorReader, type InspectorCardTarget, type InspectorContractReader } from '../inspector/reader'
 import type { JiraWork } from '../reconciliation/jiraWork'
+import { tinsnipsMediaMaxBytes } from '../reconciliation/jiraWorkRules'
 import type { LoadedTinsnipsConfig } from './config'
+
+export interface OpenedMedia {
+  status: number
+  headers: Record<string, string>
+  body: ReadableStream<Uint8Array> | Buffer | null
+  closedReason: string | null
+}
 
 export interface CardListResult {
   targets: InspectorCardTarget[]
@@ -17,6 +26,8 @@ export interface CardSource {
   listReviewCards(): Promise<CardListResult>
   readPacket(target: InspectorCardTarget): Promise<ReviewPacket>
   readHold?(target: InspectorCardTarget): Promise<string | null>
+  listMedia?(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]>
+  openMedia?(target: InspectorCardTarget, mediaId: string, range?: string): Promise<OpenedMedia>
 }
 
 export class MemoryCardSource implements CardSource {
@@ -25,6 +36,7 @@ export class MemoryCardSource implements CardSource {
     private packets: ReviewPacket[],
     readonly label: string | null = kind === 'isolated' ? 'Isolated review record' : null,
     private holds: Record<string, string> = {},
+    private mediaBytes: Record<string, Buffer> = {},
   ) {}
 
   replace(packets: ReviewPacket[]) {
@@ -53,6 +65,61 @@ export class MemoryCardSource implements CardSource {
   async readHold(target: InspectorCardTarget): Promise<string | null> {
     return this.holds[target.key] ?? null
   }
+
+  async listMedia(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]> {
+    return packet.evidence.flatMap(item => {
+      const media = item.media.length ? item.media : [{ kind: 'video', url: null, caption: item.evidence_id }]
+      return media.map((entry, index) => ({
+        media_id: `${item.evidence_id}-${index + 1}`,
+        card_key: packet.card_key,
+        filename: entry.caption.slice(0, 256) || item.evidence_id,
+        mime_type: entry.kind === 'video' ? 'video/mp4' : entry.kind === 'image' ? 'image/png' : 'application/octet-stream',
+        size_bytes: this.mediaBytes[`${target.key}:${item.evidence_id}-${index + 1}`]?.byteLength ?? 64,
+        duration_s: entry.kind === 'video' ? 42 : null,
+        access: item.access.status,
+        access_reason: item.access.reason,
+        current: item.build_revision === packet.build.revision && item.access.status === 'available',
+        media_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(`${item.evidence_id}-${index + 1}`)}`,
+      }))
+    })
+  }
+
+  async openMedia(target: InspectorCardTarget, mediaId: string, range?: string): Promise<OpenedMedia> {
+    const packet = await this.readPacket(target)
+    const descriptor = (await this.listMedia(target, packet)).find(item => item.media_id === mediaId)
+    if (!descriptor) return { status: 404, headers: {}, body: null, closedReason: 'Media is not on this card' }
+    if (descriptor.access !== 'available' || !descriptor.current) {
+      return { status: 403, headers: {}, body: null, closedReason: descriptor.access_reason ?? 'This source cannot be opened' }
+    }
+    const bytes = this.mediaBytes[`${target.key}:${mediaId}`] ?? Buffer.alloc(descriptor.size_bytes ?? 64, 1)
+    if (!range) {
+      return {
+        status: 200,
+        headers: { 'Content-Type': descriptor.mime_type, 'Content-Length': String(bytes.byteLength), 'Accept-Ranges': 'bytes' },
+        body: bytes,
+        closedReason: null,
+      }
+    }
+    const match = /^bytes=(\d+)-(\d+)?$/.exec(range)
+    if (!match) return { status: 416, headers: { 'Content-Range': `bytes */${bytes.byteLength}` }, body: null, closedReason: 'Invalid range' }
+    const start = Number(match[1])
+    const end = match[2] ? Number(match[2]) : bytes.byteLength - 1
+    if (start >= bytes.byteLength || end < start) {
+      return { status: 416, headers: { 'Content-Range': `bytes */${bytes.byteLength}` }, body: null, closedReason: 'Range not satisfiable' }
+    }
+    const slice = bytes.subarray(start, Math.min(end, bytes.byteLength - 1) + 1)
+    return {
+      status: 206,
+      headers: {
+        'Content-Type': descriptor.mime_type,
+        'Content-Length': String(slice.byteLength),
+        'Content-Range': `bytes ${start}-${start + slice.byteLength - 1}/${bytes.byteLength}`,
+        'Accept-Ranges': 'bytes',
+      },
+      body: slice,
+      closedReason: null,
+    }
+  }
 }
 
 export class JiraCardSource implements CardSource {
@@ -74,6 +141,38 @@ export class JiraCardSource implements CardSource {
 
   async readPacket(target: InspectorCardTarget): Promise<ReviewPacket> {
     return this.reader.readCard(target.id, { readAttachmentPreviews: true })
+  }
+
+  async listMedia(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]> {
+    const attachments = await this.jira.listAttachments(target.id)
+    return attachments
+      .filter(item => !/^tinstar-contract-[a-f0-9-]+\.json$/i.test(item.filename))
+      .map(item => ({
+        media_id: item.id,
+        card_key: packet.card_key,
+        filename: item.filename,
+        mime_type: item.mime_type,
+        size_bytes: item.size,
+        duration_s: null,
+        access: 'available' as const,
+        access_reason: null,
+        current: true,
+        media_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(item.id)}`,
+      }))
+  }
+
+  async openMedia(target: InspectorCardTarget, mediaId: string, range?: string): Promise<OpenedMedia> {
+    try {
+      const opened = await this.jira.streamAttachmentContent(target.id, mediaId, { range, maxBytes: tinsnipsMediaMaxBytes })
+      return { status: opened.status, headers: opened.headers, body: opened.body, closedReason: null }
+    } catch (error) {
+      const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 0
+      if (status === 401 || status === 403) {
+        return { status: 403, headers: {}, body: null, closedReason: 'This source cannot be opened' }
+      }
+      if (status === 404) return { status: 404, headers: {}, body: null, closedReason: 'Media not found' }
+      return { status: 502, headers: {}, body: null, closedReason: error instanceof Error ? error.message : 'Media read failed' }
+    }
   }
 
   async readHold(target: InspectorCardTarget): Promise<string | null> {
@@ -116,6 +215,8 @@ export class RemoteTinStarSource implements CardSource {
   readonly label = null
 
   constructor(private readonly remote: NonNullable<LoadedTinsnipsConfig['remote']>) {}
+  private readonly lastRecords = new Map<string, Record<string, unknown>>()
+  private readonly ids = new Map<string, string>()
 
   private async token() {
     return (await readFile(this.remote.tokenFile, 'utf8')).trim()
@@ -142,6 +243,7 @@ export class RemoteTinStarSource implements CardSource {
           gaps.push('A review card was missing its identity')
           continue
         }
+        this.ids.set(key, id)
         targets.push({ id, key, title: String(row.card?.properties?.Name?.value ?? key) })
       }
       const next = typeof search.next_offset === 'number' ? search.next_offset : null
@@ -166,6 +268,7 @@ export class RemoteTinStarSource implements CardSource {
     const card = record.card as { id?: string; key?: string; name?: string; status?: string; url?: string; last_edited_time?: string; description?: string } | undefined
     if (!card?.id) throw new Error(`Card ${target.key} unavailable`)
     const comments = Array.isArray(record.comments) ? record.comments as Array<{ id?: string; body?: string; created_at?: string; author_id?: string }> : []
+    this.lastRecords.set(target.key, record)
     return assembleReviewPacket({
       card: {
         id: card.id,
@@ -190,5 +293,34 @@ export class RemoteTinStarSource implements CardSource {
       attachments: { status: 'available', items: [] },
       status_history: [],
     })
+  }
+
+  async openMedia(target: InspectorCardTarget, mediaId: string, range?: string): Promise<OpenedMedia> {
+    const token = await this.token()
+    const cardId = this.ids.get(target.key) ?? target.id
+    const url = `${this.remote.address.replace(/\/+$/, '')}/api/reconciliation/attachments?card_id=${encodeURIComponent(cardId)}&attachment_id=${encodeURIComponent(mediaId)}`
+    const response = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Tinstar-Caller': this.remote.callerName,
+        ...(range ? { Range: range } : {}),
+      },
+    })
+    if (response.status === 413) {
+      return { status: 403, headers: {}, body: null, closedReason: 'This recording is larger than the current Tin Star read and stays closed until the streamed owner read is available' }
+    }
+    if (!response.ok) {
+      return { status: response.status === 404 ? 404 : 403, headers: {}, body: null, closedReason: 'This source cannot be opened' }
+    }
+    return {
+      status: response.status,
+      headers: {
+        'Content-Type': response.headers.get('content-type') ?? 'application/octet-stream',
+        'Accept-Ranges': 'bytes',
+        ...(response.headers.get('content-length') ? { 'Content-Length': response.headers.get('content-length')! } : {}),
+      },
+      body: response.body,
+      closedReason: null,
+    }
   }
 }
