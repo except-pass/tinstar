@@ -21,10 +21,10 @@ export function sameOriginMediaUrl(url: string | null): string | null {
   }
 }
 
-export function ContextAnchor({ link }: { link: ContextLink }) {
+export function ContextAnchor({ link, onLeave }: { link: ContextLink; onLeave?: () => void }) {
   if (link.url && isSafeHttpUrl(link.url)) {
     return (
-      <a rel="noopener noreferrer" target="_blank" href={link.url}>
+      <a rel="noopener noreferrer" target="_blank" href={link.url} onClick={onLeave}>
         {link.label}
       </a>
     )

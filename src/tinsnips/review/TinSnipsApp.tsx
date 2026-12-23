@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { BatchDialog, type CardReceipt } from './BatchDialog'
-import { DetailView } from './DetailView'
+import { DetailView, type PlaybackSnapshot } from './DetailView'
 import { QueueView } from './QueueView'
 import { needsInput, recommended } from './queue'
+import { clearReturnState, loadReturnState, saveReturnState } from './returnState'
 import { sampleCard } from './sampleDetails'
 import { SAMPLE_QUEUE } from './sampleQueue'
 import { SkipSheet } from './SkipSheet'
@@ -19,24 +20,50 @@ export function TinSnipsApp({ answer = SAMPLE_QUEUE }: { answer?: QueueAnswer })
   const [skipOpen, setSkipOpen] = useState(false)
   const [batchCards, setBatchCards] = useState<QueueCard[] | null>(null)
   const [receipts, setReceipts] = useState<CardReceipt[] | null>(null)
+  const [stagedApproval, setStagedApproval] = useState(false)
+  const [restore, setRestore] = useState<PlaybackSnapshot | null>(null)
+  const [changedMeanwhile, setChangedMeanwhile] = useState(false)
   const current = flow[pos] ?? null
   const detail: CardDetail | null = current ? sampleCard(current.id)?.card ?? null : null
   const liveQueue = useMemo(() => queue, [queue])
+
+  useEffect(() => {
+    const saved = loadReturnState()
+    if (!saved) return
+    const card = queue.cards.find((item) => item.id === saved.cardId)
+    const answer = sampleCard(saved.cardId)
+    if (!card || !answer) return
+    const items = needsInput(queue.cards).some((item) => item.id === card.id)
+      ? needsInput(queue.cards)
+      : recommended(queue.cards)
+    setFlow(items)
+    setPos(Math.max(0, items.findIndex((item) => item.id === card.id)))
+    setRestore({ chapterId: saved.chapterId, timeS: saved.timeS, playing: saved.playing })
+    setChangedMeanwhile(answer.card.revision !== saved.revision)
+    if (saved.selectedIds.length) {
+      setBatchCards(queue.cards.filter((item) => saved.selectedIds.includes(item.id)))
+    }
+    clearReturnState()
+  }, [queue.cards])
 
   const openFlow = (cards: QueueCard[], index = 0) => {
     if (cards.length === 0) return
     setFlow(cards)
     setPos(Math.min(Math.max(index, 0), cards.length - 1))
+    setStagedApproval(false)
+    setChangedMeanwhile(false)
   }
 
   const closeDetail = () => {
     setSkipOpen(false)
+    setStagedApproval(false)
     setFlow([])
     setPos(0)
   }
 
   const advance = () => {
     setSkipOpen(false)
+    setStagedApproval(false)
     if (pos + 1 >= flow.length) {
       closeDetail()
       return
@@ -91,15 +118,28 @@ export function TinSnipsApp({ answer = SAMPLE_QUEUE }: { answer?: QueueAnswer })
           liveActionsEnabled={liveQueue.liveActionsEnabled}
           position={pos + 1}
           total={flow.length}
-          changedMeanwhile={false}
+          changedMeanwhile={changedMeanwhile}
+          stagedApproval={stagedApproval}
+          restore={restore}
           onClose={closeDetail}
           onSkip={() => setSkipOpen(true)}
+          onStageApproval={() => setStagedApproval(true)}
           onApprove={() => {
             if (!liveQueue.sample && !liveQueue.liveActionsEnabled) return
             removeCards([detail.id])
             advance()
           }}
           onRefreshEvidence={() => undefined}
+          onLeaveForEvidence={(snapshot) => {
+            saveReturnState({
+              cardId: detail.id,
+              chapterId: snapshot.chapterId,
+              timeS: snapshot.timeS,
+              playing: snapshot.playing,
+              selectedIds: batchCards?.map((card) => card.id) ?? [],
+              revision: detail.revision,
+            })
+          }}
         />
       ) : null}
       {skipOpen && detail ? (
