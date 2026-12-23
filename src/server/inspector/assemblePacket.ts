@@ -1049,10 +1049,18 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
   })
   draftPacket.packet_version = `pkt-${createHash('sha256').update(digestInput).digest('hex').slice(0, 12)}`
 
+  // Outside the version: a new comment makes a result outdated, not the packet a different one.
+  // Notes written for an owner action in TinSnips are not new information.
+  const comment_marks = input.comments.items
+    .filter(comment => !/^(?:Accept Final|Accept Review|Reject Review) via Tin Star \(tinsnips-owner:/.test(comment.body))
+    .map(comment => ({ id: comment.id, at: comment.created_at,
+      hash: createHash('sha256').update(comment.body.replace(/[\s*_`]+/g, '')).digest('hex').slice(0, 12) }))
+
   // Annotate non-schema diagnostic coverage so downstream readers and reports
   // can tell why attachments or comments were incomplete without changing ReviewPacket.
   const enriched = {
     ...draftPacket,
+    comment_marks,
     coverage_notes: {
       comments_complete: input.comments.complete,
       ...(input.comments.truncated_reason ? { comments_reason: input.comments.truncated_reason } : {}),

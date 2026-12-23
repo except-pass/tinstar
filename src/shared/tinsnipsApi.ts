@@ -99,6 +99,8 @@ export const tinsnipsQueueCardSchema = z.object({
   record_kind: reviewRecordKindSchema,
   record_label: nullableText,
   verdict_currency: reviewerVerdictCurrencySchema,
+  /** Why the result is outdated, when the card version itself did not change. */
+  verdict_stale_reason: nullableText.optional(),
   read_status: z.enum(['found', 'inaccessible', 'incomplete', 'stale', 'failed']),
 }).passthrough().superRefine((card, ctx) => {
   if (card.eligible && card.bucket !== 'recommended') {
@@ -291,6 +293,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   presentation: packetPresentationOverlaySchema.nullable(),
   verdict: reviewerVerdictRefSchema.nullable(),
   verdict_currency: reviewerVerdictCurrencySchema,
+  verdict_stale_reason: nullableText.optional(),
   bucket: reviewQueueBucketSchema,
   eligible: z.boolean(),
   destination: nullableText,
