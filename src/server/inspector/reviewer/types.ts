@@ -330,6 +330,11 @@ export type ExceptionRecord = z.infer<typeof exceptionRecordSchema>
 
 export const inspectorVerdictSchema = z.object({
   schema: z.literal(INSPECTOR_VERDICT_SCHEMA),
+  // Earlier saved verdicts predate the judged plan and per-card accounting.
+  plan: z.array(planCriterionSchema).optional(),
+  judging_passes: z.union([z.literal(1), z.literal(2)]).optional(),
+  model_calls: z.number().int().positive().optional(),
+  elapsed_seconds: z.number().nonnegative().optional(),
   card_key: z.string().trim().min(1).max(128),
   review_cycle_id: z.string().trim().min(1).max(128),
   recommendation: reviewRecommendationSchema,
@@ -535,7 +540,7 @@ export interface BlindReplayReport {
   cases: BlindReplayCaseResult[]
 }
 
-export interface QueueAuditCardLine {
+export interface QueueAuditCardLine extends Pick<InspectorVerdict, 'plan' | 'model_calls' | 'elapsed_seconds' | 'judging_passes'> {
   card_key: string
   card_title: string
   source_url: string

@@ -3,6 +3,7 @@ import { designHistory, unassignedParent } from '../reconciliation/designContext
 import { jiraWorkReadback, redactJiraText } from '../reconciliation/workReadback'
 import { createHash } from 'node:crypto'
 import {
+  NO_CRITERIA_ID,
   REVIEW_PACKET_SCHEMA,
   isEvidenceStaleForBuild,
   isPacketEligibleForBatch,
@@ -364,6 +365,7 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
   if (contract?.verification_plan) {
     return contract.verification_plan.criteria.map(criterion => ({
       criterion_id: criterion.criterion_id,
+      source_kind: 'contract',
       outcome: criterion.outcome,
       method: criterion.method,
       setup: {
@@ -390,7 +392,7 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
   const reserved = new Set<string>()
   const parsed = rawCriteria.map(text => {
     const idMatch = /^(AC-\d+)\b[:\s-]*(.*)$/i.exec(text)
-    const id = lines.length ? idMatch?.[1]?.toUpperCase() : 'no-criteria'
+    const id = lines.length ? idMatch?.[1]?.toUpperCase() : NO_CRITERIA_ID
     const body = (idMatch?.[2]?.trim() || text).slice(0, 12000)
     if (!id || reserved.has(id)) return { id: null, body }
     reserved.add(id)
@@ -406,6 +408,7 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
     }
     return {
       criterion_id: criterionId,
+      source_kind: lines.length ? 'listed' : 'placeholder',
       outcome: {
         given: `Card ${card.key} was submitted for review without a structured prepro verification plan`,
         when: `The reviewer checks inferred requirement ${criterionId}`,
@@ -545,7 +548,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
   }
   const importKind = input.contract?.verification_plan ? 'live' : 'inferred'
   const plan = inferPlanFromCard(input.card, input.contract)
-  const validCriteria = new Set(plan.filter(c => importKind === 'live' || c.criterion_id !== 'no-criteria').map(c => c.criterion_id))
+  const validCriteria = new Set(plan.filter(c => importKind === 'live' || c.criterion_id !== NO_CRITERIA_ID).map(c => c.criterion_id))
   const extractCriterionIds = criterionMatcher(validCriteria)
   const singleCriterionId = validCriteria.size === 1 ? plan[0]!.criterion_id : null
   const build = resolveBuild(input)

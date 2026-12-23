@@ -42,7 +42,17 @@ export const criterionSetupSchema = z.object({
 }).passthrough()
 export type CriterionSetup = z.infer<typeof criterionSetupSchema>
 
+export const NO_CRITERIA_ID = 'no-criteria'
+
 export const planCriterionSchema = z.object({
+  source_kind: z.enum(['contract', 'listed', 'title', 'free_text', 'placeholder', 'inspector_found']).optional(),
+  inspector_source: z.discriminatedUnion('location', [
+    z.object({ location: z.literal('description'), quote: nonEmptyText }),
+    z.object({
+      location: z.literal('owner_decision'), quote: nonEmptyText,
+      decision_number: shortLabel, comment_id: shortLabel,
+    }),
+  ]).optional(),
   criterion_id: shortLabel,
   outcome: criterionOutcomeSchema,
   method: shortLabel,

@@ -301,6 +301,10 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       }))
 
     cards.push({
+      plan: verdict.plan,
+      judging_passes: verdict.judging_passes,
+      model_calls: verdict.model_calls,
+      elapsed_seconds: verdict.elapsed_seconds,
       card_key: verdict.card_key,
       card_title: meta?.card_title ?? verdict.card_key,
       source_url: meta?.source_url ?? verdict.proof_links[0]?.url ?? '',
@@ -462,12 +466,13 @@ export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
           ? ` [CONFLICT CANCELLED: ${cancellingConflict.comment_id}]`
           : ` [CONFLICT HOLD: ${cancellingConflict.comment_id}]`)
       : ''
+    const cost = card.model_calls === undefined ? '' : ` | calls=${card.model_calls} judgments=${card.judging_passes} elapsed=${card.elapsed_seconds}s`
     const shortTag = card.awaiting_short ? ' [awaiting short]' : ''
     const bgTag = card.background_context?.length
       ? ` [read as background, not judged: ${card.background_context.map(b => b.criterion_id).join(', ')}]`
       : ''
     lines.push(
-      `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate} | ${card.short_reason}${conflictTag}${shortTag}${bgTag} | ${link}`,
+      `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate}${cost} | ${card.short_reason}${conflictTag}${shortTag}${bgTag} | ${link}`,
     )
   }
 
