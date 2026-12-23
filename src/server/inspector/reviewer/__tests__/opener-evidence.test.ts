@@ -5838,7 +5838,13 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     }
   })
 
-  it.each(['pass', 'waived', 'substitute'] as const)('holds %s against the cited owner decision and masks the action', async state => {
+  it.each([
+    { state: 'pass', relays: 0 },
+    { state: 'pass', relays: 1 },
+    { state: 'pass', relays: 2 },
+    { state: 'waived', relays: 1 },
+    { state: 'substitute', relays: 1 },
+  ] as const)('holds $state against the cited owner decision with $relays unrelated records and masks the action', async ({ state, relays }) => {
     const verdict = await reviewSinglePacket({
       packet: makePacket({
         evidence: [{
@@ -5851,7 +5857,8 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
       recentComments: [
         { id: '1', created_at: '2026-01-05', body: 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nOwner words: Skip mobile check.' },
         { id: '2', created_at: '2026-01-06', author_id: 'Sam', body: 'Owner answer to D2: "Use sandbox endpoint."' },
-      ],
+        { id: '3', created_at: '2026-01-07', author_id: 'Kim', body: 'Owner answer to D3: "Use staging log."' },
+      ].slice(0, relays + 1),
     }, {
       invokeModel: async () => makeDraft({
         falsifying_tests: [{ ...makeDraft().falsifying_tests[0]!, result: 'confirmed_true', evidence_ids: ['run'] }],
@@ -5866,11 +5873,12 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     expect(verdict.open_question).toContain('Skip mobile check')
     expect(verdict.open_question).toContain('Skipped desktop too')
     expect(verdict.open_question).not.toContain('sandbox')
+    expect(verdict.open_question).not.toContain('staging log')
     expect(JSON.stringify(verdict)).not.toContain('npm_123456789012345')
   })
 
   it('clears only explicit confirmation holds and bounds the relied record', async () => {
-    const review = (question_kind: 'confirms_earlier_answer' | null) => reviewSinglePacket({
+    const review = (question_kind: 'confirms_earlier_answer' | null, short_reason = 'Timing unclear.') => reviewSinglePacket({
       packet: makePacket(),
       recentComments: [{
         id: '1', created_at: '2026-01-05', author_id: 'Sam'.repeat(100),
@@ -5880,10 +5888,17 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
       invokeModel: async () => makeDraft({
         findings: [{ ...makeDraft().findings[0]!, state: 'substitute', owner_decision_ref: '1' }],
         proposed_action: 'needs_owner', question_for: 'owner', question_kind,
-        short_reason: 'Timing unclear.', open_question: 'Should we wait?',
+        short_reason, open_question: 'Should we wait?', proposed_next_action: 'Wait for owner input',
       }),
     })
-    expect((await review(null)).recommendation.eligible).toBe(false)
+    const unmarked = await review(null)
+    expect(unmarked.recommendation.eligible).toBe(false)
+    expect(unmarked.proposed_verb).toBe('Hold / Needs Owner')
+    expect(unmarked.open_question).toBe('Should we wait?')
+    expect(unmarked.exception_record.proposed_next_action).toBe('Wait for owner input')
+    const missingReason = await review('confirms_earlier_answer', '')
+    expect(missingReason.proposed_verb).toBe('Hold / Needs Owner')
+    expect(missingReason.open_question).toBe('Should we wait?')
     const cleared = await review('confirms_earlier_answer')
     expect(cleared.recommendation.eligible).toBe(true)
     expect(cleared.short_reason).not.toContain('Timing unclear')
@@ -5892,6 +5907,31 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     expect(relied?.number).toHaveLength(64)
     expect(relied?.recorded_by).toHaveLength(256)
     expect(relied?.quote?.length).toBeLessThanOrEqual(2000)
+  })
+
+  it.each([false, true])('keeps an unmarked choice for an unquoted decision with a separate counting record: %s', async withQuote => {
+    const packet = makePacket()
+    if (withQuote) packet.plan.push({ ...packet.plan[0]!, criterion_id: 'AC-02' })
+    const finding = makeDraft().findings[0]!
+    const verdict = await reviewSinglePacket({
+      packet,
+      recentComments: [
+        { id: '1', created_at: '2026-01-05', body: 'Answer Decision (D1) via Tin Star (worker-alex)\nChosen option: Use staging log' },
+        ...(withQuote ? [{ id: '2', created_at: '2026-01-06', author_id: 'Sam', body: 'Owner answer to D2: "Skip mobile check."' }] : []),
+      ],
+    }, {
+      invokeModel: async () => makeDraft({
+        findings: [
+          { ...finding, state: 'substitute', owner_decision_ref: 'D1' },
+          ...(withQuote ? [{ ...finding, criterion_id: 'AC-02', state: 'substitute' as const, owner_decision_ref: 'D2' }] : []),
+        ],
+        proposed_action: 'needs_owner', question_for: 'owner', question_kind: null,
+        open_question: 'Which log should we use?', short_reason: 'Log choice needed.',
+      }),
+    })
+    expect(verdict.proposed_verb).toBe('Hold / Needs Owner')
+    expect(verdict.open_question).toBe('Which log should we use?')
+    expect(verdict.findings[0]?.note).toContain('Recorded without the words of the owner')
   })
 
   it('drops confirms_earlier_answer and unmarked relayed-record questions unless code found contradiction, missing date, or beyond-words', async () => {

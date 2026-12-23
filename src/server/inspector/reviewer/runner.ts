@@ -1623,21 +1623,13 @@ export async function reviewSinglePacket(
 
   const rawQuestionFor = (draft as { question_for?: unknown }).question_for
   const effectiveQuestionFor: 'owner' | 'worker' = rawQuestionFor === 'worker' ? 'worker' : 'owner'
-  const rawQuestionKind = (draft as { question_kind?: unknown }).question_kind
+  const rawQuestionKind = draft.question_kind
   const modelRequestsOwner = draft.proposed_action === 'needs_owner'
     || (draft.proposed_action === 'accept' && hasModelDoubt)
-  const modelHoldRoutedToWorker = modelRequestsOwner && effectiveQuestionFor === 'worker'
-  const modelHasOwnerQuestion = modelRequestsOwner && !modelHoldRoutedToWorker
-  const reliesOnRelayedRecord = matchedRelayedByCriterion.size > 0
-    || reliedOwnerDecisions.some(d => Boolean(d.recorded_by))
-  const effectiveQuestionKind: 'new_decision' | 'confirms_earlier_answer' =
-    rawQuestionKind === 'confirms_earlier_answer'
-      ? 'confirms_earlier_answer'
-      : rawQuestionKind === 'new_decision'
-        ? 'new_decision'
-        : reliesOnRelayedRecord
-          ? 'confirms_earlier_answer'
-          : 'new_decision'
+  const modelHasOwnerQuestion = modelRequestsOwner && effectiveQuestionFor === 'owner'
+  const reliesOnRelayedRecord = [...matchedRelayedByCriterion.values()].some(({ injected, evaluation }) =>
+    !injected && (evaluation.status === 'counts' || evaluation.status === 'replaced'),
+  )
   const contradictedRelayed = problematicRelayedIssues.find(i => i.evaluation.status === 'contradicted')
     ?? evaluatedRelayed.find(i => i.evaluation.status === 'contradicted' && Boolean(i.record.decision_id))
     ?? null
@@ -1672,31 +1664,30 @@ export async function reviewSinglePacket(
 
   const codeSetHold = hasConflict || hasOwnerReserved || hasWaiver || ownerHold || promptInjectionDetected || contradictedRelayed !== null
   const hasCodeRelayedException = contradictedRelayed !== null || missingDateRelayed !== null || exceededApproval !== null
+  const missingQuoteRelayed = problematicRelayedIssues.find(i =>
+    !i.record.withdrawn
+    && !i.record.overtaken
+    && i.evaluation.status === 'no_quote'
+    && unmetIds.includes(i.criterionId),
+  ) ?? null
+  const inferredConfirmation = rawQuestionKind === null && unmetIds.length > 0
+    && reliesOnRelayedRecord && !missingQuoteRelayed
   const dropConfirmsQuestion = modelHasOwnerQuestion
-    && effectiveQuestionKind === 'confirms_earlier_answer'
+    && (rawQuestionKind === 'confirms_earlier_answer' || inferredConfirmation)
+    && (unmetIds.length > 0 || draft.short_reason !== null)
     && !hasCodeRelayedException
     && !codeSetHold
-
-  const missingQuoteRelayed = dropConfirmsQuestion
-    ? null
-    : (problematicRelayedIssues.find(i =>
-        !i.record.withdrawn
-        && !i.record.overtaken
-        && i.evaluation.status === 'no_quote'
-        && unmetIds.includes(i.criterionId),
-      ) ?? null)
-  const missingDetailRelayed = missingDateRelayed ?? missingQuoteRelayed
+  const missingDetailRelayed = missingDateRelayed ?? (dropConfirmsQuestion ? null : missingQuoteRelayed)
 
   const needsOwner = codeSetHold
     || (!hasDefect && allUnprovenOnlyUntested)
     || (!hasDefect && (exceededApproval !== null || missingDetailRelayed !== null))
-    || (!hasDefect && !hasMixedUntestedAndMissingProof && modelRequestsOwner && !modelHoldRoutedToWorker && !dropConfirmsQuestion)
+    || (!hasDefect && !hasMixedUntestedAndMissingProof && modelHasOwnerQuestion && !dropConfirmsQuestion)
   const effectiveModelDoubt = hasModelDoubt && !(
     dropConfirmsQuestion
     && rawQuestionKind === 'confirms_earlier_answer'
     && draft.short_reason !== null
     && !hasDefect
-    && !codeSetHold
   )
   const canAccept = packet.plan.length > 0 && unmetIds.length === 0 && !freeTextOverflow
     && omittedCriteriaCaught.size === 0 && !hasDefect && !needsOwner && !hasOpenOrBlockedRequest && !effectiveModelDoubt
