@@ -148,7 +148,7 @@ export class TinsnipsStore {
     return rows.map(row => {
       const chapter = JSON.parse(row.payload) as TinsnipsChapter
       return row.packet_version === version ? chapter : {
-        ...chapter, current: false, media_url: null, original_url: null, fallback_reason: 'stale_build' as const,
+        ...chapter, blocks: undefined, voice_available: false, current: false, media_url: null, original_url: null, fallback_reason: 'stale_build' as const,
       }
     })
   }

@@ -177,10 +177,16 @@ export async function buildCardAnswer(input: {
   })
   const skip = input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
   const skipped = Boolean(skip)
-  const storedChapters = input.store.chapters(target.key, packet.packet_version)
   const media = input.source.listMedia
     ? await input.source.listMedia(target, packet)
     : packetMediaFallback(packet)
+  const storedChapters = input.store.chapters(target.key, packet.packet_version).map(chapter => {
+    if (!chapter.current || !chapter.original_url) return chapter
+    const original = media.find(item => item.media_url === chapter.original_url)
+    if (original?.current && original.access === 'available') return chapter
+    return { ...chapter, current: false, voice_available: false, blocks: undefined,
+      original_url: null, media_url: null, fallback_reason: 'access_denied' as const }
+  })
   const voice = cardVoiceState(storedChapters)
   return tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,

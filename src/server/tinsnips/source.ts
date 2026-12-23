@@ -50,7 +50,7 @@ export class MemoryCardSource implements CardSource {
     private packets: ReviewPacket[],
     readonly label: string | null = kind === 'isolated' ? 'Isolated review record' : null,
     private holds: Record<string, string> = {},
-    private mediaBytes: Record<string, Buffer> = {},
+    protected mediaBytes: Record<string, Buffer> = {},
     private mediaMimes: Record<string, string> = {},
     private coverage: { complete: boolean; reason: string | null } | null = null,
   ) {}
@@ -83,7 +83,7 @@ export class MemoryCardSource implements CardSource {
     return structuredClone(packet)
   }
 
-  async readFacts(): Promise<CardFacts> {
+  async readFacts(_target: InspectorCardTarget): Promise<CardFacts> {
     return { area: null, card_url: null, parent: null }
   }
 

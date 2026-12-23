@@ -13,6 +13,7 @@ import { loadTinsnipsConfig, TINSNIPS_OWNER_PATH } from './config'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
 import { approvalDestination } from './hold'
 import { rankCard, resolveCardTarget, reviewedPacket } from './queue'
+import { IsolatedSource } from './isolated'
 import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
 import { TinsnipsNotFoundError } from './errors'
@@ -128,6 +129,7 @@ export class Actions {
       answer.selection_id = selection.selection_id
       scope.store.saveSelection(selection.selection_id, selection)
       this.save(scope, entry)
+      if (scope.source instanceof IsolatedSource) scope.source.afterSelection?.(items.map(item => item.card_key))
       return selection
     }
     if (kind === 'skip') {

@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import type { ReviewPacket } from '../../shared/reviewPacket'
 import { JiraWork } from '../reconciliation/jiraWork'
 import { jiraTransitions } from '../reconciliation/jiraWorkRules'
+import type { InspectorCardTarget } from '../inspector/reader'
 import { MemoryCardSource } from './source'
 import type { TinsnipsStore } from './store'
 
@@ -14,6 +15,18 @@ const moves = (['Accept Final', 'Accept Review', 'Reject Review'] as const).flat
 
 // Every Jira request terminates here. There is no network fallback or live credential.
 export class IsolatedSource extends MemoryCardSource {
+  afterSelection?: (keys: string[]) => void
+
+  override async readFacts(target: InspectorCardTarget) {
+    return { area: 'Sample storefront', card_url: '/tinsnips.html?scope=isolated#' + target.key,
+      parent: { key: 'DEMO-100', label: 'Review the checkout journey', url: '/tinsnips.html?scope=isolated' } }
+  }
+
+  override async listMedia(target: InspectorCardTarget, packet: ReviewPacket) {
+    return (await super.listMedia(target, packet)).filter(item => this.mediaBytes[target.key + ':' + item.media_id])
+      .map(item => ({ ...item, media_url: item.media_url + '?scope=isolated', duration_s: item.mime_type === 'video/mp4' ? 24 : null }))
+  }
+
   readonly jiraTarget: JiraWork
   readonly failures = new Set<string>()
   readonly loseReadback = new Set<string>()

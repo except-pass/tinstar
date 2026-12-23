@@ -3,7 +3,7 @@ import { existsSync, createReadStream } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { TINSNIPS_API_FIXTURE_V1 } from '../../shared/tinsnipsApi.fixture'
+import { createSamples } from './samples'
 import { seedOriginAllowlist } from '../api/originAllowlist'
 import { decideStaticServe } from '../staticServe'
 import { getConfigRoot } from '../configRoot'
@@ -12,7 +12,6 @@ import { TinsnipsApi } from './api'
 import { loadTinsnipsConfig } from './config'
 import { TinsnipsStore, tinsnipsStorePath } from './store'
 import { RemoteTinStarSource, MemoryCardSource } from './source'
-import { IsolatedSource } from './isolated'
 import { importVerdicts } from './import'
 
 export async function startPilot(page: string, port: number, results?: string, root = getConfigRoot()) {
@@ -22,10 +21,7 @@ export async function startPilot(page: string, port: number, results?: string, r
   const live = new TinsnipsStore(tinsnipsStorePath(root))
   const isolated = new TinsnipsStore(join(root, 'tinsnips', 'isolated.sqlite'))
   const source = config.remote ? new RemoteTinStarSource(config.remote) : new MemoryCardSource('live', [])
-  const cards = TINSNIPS_API_FIXTURE_V1.cards
-  for (const card of cards) if (card.verdict && !isolated.latestVerdict(card.packet.card_key))
-    isolated.saveVerdict(card.packet.card_key, card.verdict)
-  const sample = new IsolatedSource(root, isolated, cards.map(card => card.packet))
+  const sample = await createSamples(root, isolated)
   if (results && config.remote) console.info('Saved reviews', await importVerdicts(results, source, live))
   const api = new TinsnipsApi(source, sample, live, root, isolated)
   const server = createServer(async (req, res) => {

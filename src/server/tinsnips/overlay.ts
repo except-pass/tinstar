@@ -1,4 +1,4 @@
-import type { PacketPresentationOverlay } from '../../tinsnips/presentation'
+import type { PacketPresentationOverlay, PresentationBlock } from '../../tinsnips/presentation'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { TinsnipsChapter, TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
 
@@ -29,6 +29,9 @@ export function buildPresentationOverlay(input: {
     const finding = packet.findings.find(item => item.criterion_id === criterion.criterion_id)
     const evidence = packet.evidence.find(item => item.criterion_ids.includes(criterion.criterion_id))
     const mediaItem = evidence?.media[0]
+    const chapter = input.chapters.find(item => item.current && item.criterion_ids.includes(criterion.criterion_id))
+    const source = input.media.find(item => item.current && item.access === 'available'
+      && (item.media_id === evidence?.source.id || item.media_url === mediaItem?.url))
     checkDetails[criterion.criterion_id] = {
       worker_observation: recordedText(evidence?.observation),
       inspector_result: recordedText(input.verdict && finding?.basis === 'independent' ? finding.note : null),
@@ -38,8 +41,8 @@ export function buildPresentationOverlay(input: {
       source_unavailable_reason: evidence?.access.status === 'inaccessible'
         ? recordedText(evidence.access.reason)
         : evidence ? null : NOT_RECORDED,
-      cited_media_url: mediaItem?.url ?? input.media[0]?.media_url ?? null,
-      cited_time_s: null,
+      cited_media_url: chapter?.original_url ?? source?.media_url ?? null,
+      cited_time_s: chapter?.original_start_s ?? null,
     }
   }
 
@@ -76,8 +79,8 @@ export function buildPresentationOverlay(input: {
       background: recordedText(design?.background),
       background_inferred: design?.inferred ?? false,
       background_source: design?.source ?? null,
-      problem: recordedText(design?.problem ?? packet.recommendation.remaining_question),
-      original_design_intent: recordedText(design?.original_design_intent ?? packet.recommendation.intent),
+      problem: recordedText(design?.problem ?? (typeof packet.problem === 'string' ? packet.problem : null)),
+      original_design_intent: recordedText(design?.original_design_intent ?? (typeof packet.intent === 'string' ? packet.intent : null)),
       amendments: packet.design_context?.amendments.map(item => ({
         amendment_id: item.amendment_id,
         author: item.author,
@@ -120,7 +123,7 @@ export function buildPresentationOverlay(input: {
       chapter_id: chapterValue.chapter_id,
       card_key: chapterValue.card_key,
       criterion_ids: chapterValue.criterion_ids,
-      blocks: [chapterValue.current && chapterValue.media_url
+      blocks: chapterValue.current && Array.isArray(chapterValue.blocks) ? chapterValue.blocks as PresentationBlock[] : [chapterValue.current && chapterValue.media_url
         ? {
           block_id: `blk-${chapterValue.chapter_id}`,
           format: 'demonstration' as const,

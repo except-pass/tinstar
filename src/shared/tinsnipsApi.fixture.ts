@@ -138,7 +138,7 @@ function chapter(cardKey: string, current: boolean, fallback: TinsnipsChapter['f
     duration_s: 24,
     criterion_ids: ['AC-01'],
     open_question: current ? null : 'The sample clip could not be produced.',
-    proposed_action: 'Approve after a spot-check of the original recording.',
+    proposed_action: 'Review the available proof and outstanding checks.',
     request: 'Show the requested checkout change on the sample screen.',
     decisive_moment: 'The updated control appears at 0:08.',
     media_url: current ? `/api/tinsnips/media/${cardKey}/clip` : null,
