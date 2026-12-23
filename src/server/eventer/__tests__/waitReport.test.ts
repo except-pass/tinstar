@@ -417,7 +417,8 @@ describe('Eventer read-only waiting card comparison report', () => {
     const future = eventer.waitComparisonReport()
     for (const key of ['proposal', 'paused']) {
       expect(future.cards.find(c => c.wait.card_key === key)?.event_sources).toMatchObject([{
-        freshness: 'unknown', health: 'unknown', reason: expect.stringMatching(/future/),
+        freshness: key === 'paused' ? 'stale' : 'unknown',
+        health: 'stale', reason: 'The source has not reported in time',
       }])
     }
     harness.advanceMs(115_000)
@@ -442,6 +443,26 @@ describe('Eventer read-only waiting card comparison report', () => {
     }
 
     harness.eventer.stop()
+  })
+
+  it('reports a future reading as unknown while the source is still healthy', async () => {
+    const { eventer } = await setupHarness()
+    const topic = 'tinstar.state.guardian.clock'
+    eventer.syncBoardObservation(boardObservation([jiraCard({
+      issueId: 'clock', key: 'clock', waitId: topic, waitText: 'tinstar-wait-v1 {"field":"online","equals":true}',
+    })]))
+    for (const offset of [0, 10_000]) {
+      eventer.store.ingestState({
+        kind: 'state', event_id: `clock-${offset}`, source_id: 'guardian:clock', environment: 'fixture',
+        family: 'guardian', topic, subject: { type: 'resource', id: 'clock' }, observed_at: iso(T0 + offset),
+        fresh_until: iso(T0 + 30_000), revision: null, freshness: 'fresh', state: { online: false },
+        summary: 'Offline', evidence_pointer: null,
+      })
+    }
+    expect(eventer.waitComparisonReport().cards[0]!.event_sources).toMatchObject([{
+      freshness: 'unknown', health: 'unknown', reason: expect.stringMatching(/future/),
+    }])
+    eventer.stop()
   })
 
   it('keeps special revision markers visible without proposing literal comparisons', async () => {
