@@ -359,6 +359,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       const unresolvedReference = referenceStatuses.includes('unknown')
       const confirmedEvidence = available && !unresolvedReference
       const conflict = duplicatePrimary || spawnEvidence || dispatchConflict
+      const absent = !conflict && available && !execution && !historical
       const verification = conflict ? 'conflicting' : confirmedEvidence && execution ? 'confirmed' : 'unverified'
       const state = historical ? 'historical' : confirmedEvidence && execution ? 'current' : 'last-known'
       const corroboration = execution?.source.cardReferences.filter(ref => ref.pageId === card.id).map(ref => ref.source) ?? []
@@ -368,7 +369,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
         observedAt: source.observedAt, firstObservedAt: source.observedAt, endedAt: null, state, verification,
         accountability: { home: link.fm_home, parentHome: home?.source.parentHome ?? null, owner: word(card.source, 'Owner') } })
       add(conflict ? 'unverified-conflicting' : !confirmedEvidence ? 'unknown-stale-source' : execution ? 'confirmed-link' : historical ? 'outside-coverage' : 'unverified-conflicting',
-        [card.id], execution ? [id] : [], conflict
+        [card.id], execution || absent ? [id] : [], conflict
           ? `${[duplicatePrimary && 'Same home/task declared on multiple primary cards', spawnEvidence && 'Observed spawn evidence differs from the declaration or contains multiple attempts', dispatchConflict && 'Coordinator dispatch contradicts the Jira declaration'].filter(Boolean).join('; ')}; First Mate must investigate continuity or ID reuse; never auto-switch`
           : unresolvedReference ? 'An explicit competing card reference could not be verified'
             : orphan ? 'In-flight task has no local worker metadata'
@@ -379,7 +380,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
                 : 'Declared worker not observed in a complete fresh home; First Mate must investigate', [link.fm_home], [
           ...(duplicatePrimary ? ['duplicate-primary' as const] : []),
           ...(spawnEvidence ? ['spawn-evidence' as const] : []),
-          ...(!conflict && available && !execution && !historical ? ['declared-absent' as const] : []),
+          ...(absent ? ['declared-absent' as const] : []),
           ...(historical ? ['historical-link' as const] : []),
         ])
     }

@@ -1569,22 +1569,24 @@ def check_card_worker_reconciliation(
             gap_key = f"card_gap:{card_id}"
             confirmed_ids = {link.get("executionId") for link in links
                              if link.get("verification") == "confirmed" and link.get("state") == "current"}
-            linked = {link["executionId"]: observed_workers[link["executionId"]] for link in links
-                      if link.get("executionId") in observed_workers}
-            linked.update({w["id"]: w for w in rec.get("workers") or [] if w.get("kind") != "secondmate"})
-            running = any(w["id"] in confirmed_ids and w.get("activity") == "executing" for w in linked.values())
+            linked = [observed_workers[link["executionId"]] for link in links
+                      if link.get("executionId") in observed_workers]
+            linked.extend(w for w in rec.get("workers") or [] if w.get("kind") != "secondmate")
+            running = any(w["id"] in confirmed_ids and w.get("activity") == "executing" for w in linked)
             external = rec.get("external_workers") or []
             running = running or any(report.get("freshness") == "current-report" for report in external)
             if not running and card_key not in (remote_cards or ()):
                 homes = _resolve_accountable_homes(owner, links, owner_home_map, home_by_id, home_by_label)
-                stopped = bool(linked) and all(w.get("activity") != "executing" and _worker_status(w) in _STOPPED
-                                               for w in linked.values())
+                observed_ids = {w["id"] for w in linked}
+                stopped = (bool(linked)
+                           and all(link.get("executionId") in observed_ids for link in links if link.get("state") != "historical")
+                           and all(w.get("activity") != "executing" and _worker_status(w) in _STOPPED for w in linked))
                 uncertain = (
                     bool(external) or (rec.get("card") or {}).get("orphanInFlight")
                     or "unverified-conflicting" in kinds or ("unknown-stale-source" in kinds and not stopped)
                     or card_id in uncertain_refs or card_key in uncertain_refs
-                    or any(w.get("activity") == "unknown" and _worker_status(w) not in _STOPPED for w in linked.values())
-                    or any(w.get("home") not in covered_homes for w in linked.values())
+                    or any(w.get("activity") == "unknown" and _worker_status(w) not in _STOPPED for w in linked)
+                    or any(w.get("home") not in covered_homes for w in linked)
                     or not all(_is_home_entry_covered(h, now, home_max_age) for h in homes)
                     or (not homes and not stopped and "task-execution-gap" not in kinds)
                     or not covered_homes

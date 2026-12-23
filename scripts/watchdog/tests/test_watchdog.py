@@ -493,6 +493,33 @@ class CardGapTests(unittest.TestCase):
         self.run_at(22)
         self.assertEqual(len(self.notes), 1)
 
+    def test_stopped_worker_cannot_cover_a_missing_declaration(self):
+        self.link("inactive", "done")
+        missing = {"executionId": "missing", "state": "last-known", "verification": "unverified",
+                   "identity": {"fm_home": "/fixture/unavailable"}}
+        self.card["links"].append(missing)
+        self.card["findings"] = [{"kind": "unknown-stale-source"}]
+        self.run_at(0)
+        self.assertNotIn("card_gap:gap", self.state["incidents"])
+        missing["state"] = "historical"
+        self.run_at(1)
+        self.assertIn("card_gap:gap", self.state["incidents"])
+
+    def test_running_copy_on_either_search_page_prevents_gap(self):
+        for embedded, listed in (("waiting", "executing"), ("executing", "waiting"), ("waiting", "waiting")):
+            with self.subTest(embedded=embedded, listed=listed):
+                worker = self.link(embedded, "paused")
+                workers = [make_worker(str(i), str(i)) for i in range(50)] + [{**worker, "activity": listed}]
+
+                def page(url, token, tool, args, **kwargs):
+                    offset = args["offset"]
+                    return 200, {"coverage": self.coverage, "records": [] if offset else [self.card], "total": 1,
+                                 "workers": workers[offset:offset + 50], "worker_total": len(workers),
+                                 "next_offset": None if offset else 50}
+
+                results = wd.check_card_worker_reconciliation(self.settings, self.start, mcp_fn=page)
+                self.assertEqual(any(f["key"] == "card_gap:gap" for f in results), embedded == listed)
+
     def test_finished_last_known_worker_and_stale_scene(self):
         worker = self.link("unknown", "working", "last-known")
         self.card["findings"] = [{"kind": "unknown-stale-source"}]
