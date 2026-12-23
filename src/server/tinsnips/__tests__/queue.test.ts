@@ -2,12 +2,12 @@ import { createServer, type Server } from 'node:http'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../../shared/tinsnipsApi.fixture'
 import { tinsnipsCardOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
 import { seedOriginAllowlist } from '../../api/originAllowlist'
 import { TinsnipsApi } from '../api'
-import { MemoryCardSource } from '../source'
+import { MemoryCardSource, packetFromCopy } from '../source'
 import { TinsnipsStore } from '../store'
 
 const roots: string[] = []
@@ -36,12 +36,16 @@ async function startApi() {
   for (const card of TINSNIPS_API_FIXTURE_V1.cards) {
     if (card.verdict) store.saveVerdict(card.packet.card_key, card.verdict)
   }
+  const liveStore = new TinsnipsStore(join(root, 'live.sqlite'))
+  stores.push(liveStore)
   const livePackets = TINSNIPS_API_FIXTURE_V1.cards.map(card => card.packet)
+  const source = new MemoryCardSource('live', livePackets)
   const api = new TinsnipsApi(
-    new MemoryCardSource('live', livePackets),
+    source,
     new MemoryCardSource('isolated', livePackets),
-    store,
+    liveStore,
     root,
+    store,
   )
   const server = createServer((req, res) => {
     void api.handle(req, res).then(handled => {
@@ -52,7 +56,7 @@ async function startApi() {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const port = (server.address() as { port: number }).port
   seedOriginAllowlist(port)
-  return { base: `http://127.0.0.1:${port}`, root, store }
+  return { base: `http://127.0.0.1:${port}`, root, store, source }
 }
 
 const ownerHeaders = {
@@ -131,7 +135,8 @@ describe('TinSnips queue and card source', () => {
 
   it('moves a later skip out of recommended and keeps counts aligned', async () => {
     const { base, store } = await startApi()
-    store.saveSkip('DEMO-202', { path: 'later' })
+    store.saveSkip('DEMO-202', { path: 'later', card_key: 'DEMO-202', scope: 'isolated', operation_id: 'later',
+      packet_version: 'pkt-demo-202-1', review_cycle_id: 'rc-demo-202', reason: null, request_text: null })
     const body = tinsnipsQueueOkSchema.parse(await (await fetch(`${base}/api/tinsnips/queue?scope=isolated`, { headers: ownerHeaders })).json())
     const card = body.data.cards.find(item => item.card_key === 'DEMO-202')
     expect(card).toMatchObject({ bucket: 'needs_input', eligible: false, skip_path: 'later', hold: null })
@@ -153,4 +158,84 @@ describe('TinSnips queue and card source', () => {
     expect((await fetch(`${base}/api/tinsnips/queue`, { headers: { 'Tailscale-User-Login': 'demo-owner' } })).status).toBe(403)
     expect((await fetch(`${base}/api/tinsnips/queue`, { headers: { 'X-Tinstar-UI': '1', 'Tailscale-User-Login': 'other' } })).status).toBe(403)
   })
+})
+
+it('reuses unchanged card copies across searches while refreshing edited cards', async () => {
+  const { SnapshotKeeper } = await import('../snapshot')
+  const store = new TinsnipsStore(':memory:')
+  stores.push(store)
+  const packets = TINSNIPS_API_FIXTURE_V1.cards.slice(0, 2).map(row => row.packet)
+  const source = new MemoryCardSource('live', packets)
+  const listed = await source.listReviewCards()
+  const targets = listed.targets.map(target => ({ ...target, lastEdited: 'first' }))
+  source.listReviewCards = async () => ({ ...listed, targets })
+  const reads: string[] = []
+  const read = source.readPacket.bind(source)
+  source.readPacket = target => { reads.push(target.key); return read(target) }
+  const keeper = new SnapshotKeeper(store, () => false)
+  await keeper.queue(source)
+  targets[1]!.lastEdited = 'edited'
+  await keeper.queue(source, { fresh: true })
+  expect(reads).toEqual([targets[0]!.key, targets[1]!.key, targets[1]!.key])
+})
+
+it('preserves a long description and linked comment through the card handler', async () => {
+  const { base, source } = await startApi()
+  const description = 'a'.repeat(20000)
+  const comment = 'Sample comment '.repeat(200).trimEnd() + '.'
+  const read = source.readPacket.bind(source)
+  source.readPacket = async target => {
+    const packet = await read(target)
+    if (target.key === 'DEMO-202') {
+      packet.design_context = packetFromCopy({ card: {
+        key: target.key, id: target.id, name: 'Example', status: 'Ready for Review', description,
+        updated_at: packet.assembled_at,
+      } }).design_context
+      packet.evidence[0]!.media[0]!.caption = comment
+    }
+    return packet
+  }
+  const response = await fetch(base + '/api/tinsnips/card/DEMO-202', { headers: ownerHeaders })
+  expect(response.status).toBe(200)
+  const { data } = tinsnipsCardOkSchema.parse(await response.json())
+  const context = data.presentation!.context
+  expect(context.background).toContain('Full text')
+  expect(context.sources_history.filter(row => row.title.startsWith('Background')).map(row => row.description).join('')).toBe(description)
+  const entry = context.sources_history.find(row => row.description.includes(comment))
+  expect(entry?.links[0]?.label).toMatch(/^Sample( comment Sample)*?( comment)?…$/)
+  expect(entry!.links[0]!.label.length).toBeLessThanOrEqual(80)
+})
+
+it('reports a malformed server answer with only the key and field path', async () => {
+  const { base, source } = await startApi()
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    const media = source.listMedia.bind(source)
+    source.listMedia = async (target, packet) => (await media(target, packet)).map(item => ({ ...item, card_key: '' }))
+    const response = await fetch(base + '/api/tinsnips/card/DEMO-202', { headers: ownerHeaders })
+    expect(response.status).toBe(500)
+    expect((await response.json()).error.code).toBe('INTERNAL')
+    expect(log).toHaveBeenCalledWith('DEMO-202', 'media.0.card_key')
+  } finally { log.mockRestore() }
+})
+
+it('returns the count before six concurrent reads finish and shares them with GET', async () => {
+  const { base, source } = await startApi()
+  const read = source.readPacket.bind(source)
+  const list = vi.spyOn(source, 'listReviewCards')
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const reads = vi.spyOn(source, 'readPacket').mockImplementation(async target => {
+    await pending
+    return read(target)
+  })
+  const url = base + '/api/tinsnips/queue?scope=live'
+  try {
+    const progress = await fetch(url + '&progress=1', { method: 'HEAD', headers: ownerHeaders, signal: AbortSignal.timeout(5000) })
+    expect(Number(progress.headers.get('X-TinSnips-Count'))).toBe(TINSNIPS_API_FIXTURE_V1.cards.length)
+    expect(reads).toHaveBeenCalledTimes(6)
+  } finally { release() }
+  expect((await fetch(url, { headers: ownerHeaders })).status).toBe(200)
+  expect(list).toHaveBeenCalledTimes(1)
+  expect(reads).toHaveBeenCalledTimes(TINSNIPS_API_FIXTURE_V1.cards.length)
 })

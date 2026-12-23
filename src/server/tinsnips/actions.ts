@@ -1,0 +1,269 @@
+import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import type { IncomingMessage } from 'node:http'
+import {
+  tinsnipsReviewRequestSchema, tinsnipsReviewAnswerSchema, LIVE_ACTIONS_OFF_MESSAGE, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
+  tinsnipsQueueAnswerSchema, tinsnipsSelectionAnswerSchema, tinsnipsSelectionRequestSchema,
+  tinsnipsSkipRequestSchema, type TinsnipsOperationAnswer, type TinsnipsScope,
+  type TinsnipsSelectionAnswer, type TinsnipsSkipRequest,
+} from '../../shared/tinsnipsApi'
+import { tinsnipsOwnerGrant, type JiraWork } from '../reconciliation/jiraWork'
+import type { JiraTransition } from '../reconciliation/jiraWorkRules'
+import { loadTinsnipsConfig, TINSNIPS_OWNER_PATH } from './config'
+import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
+import { approvalDestination } from './hold'
+import { rankCard, resolveCardTarget, reviewedPacket } from './queue'
+import { Reviews, type Reviewer } from './review'
+import { IsolatedSource } from './isolated'
+import type { CardSource } from './source'
+import type { TinsnipsStore } from './store'
+import { TinsnipsNotFoundError } from './errors'
+
+export class Conflict extends Error {}
+export class Refused extends Error {}
+export interface Scope {
+  source: CardSource
+  store: TinsnipsStore
+  target?: JiraWork
+  invalidate(keys: string[]): void
+}
+type Operation = TinsnipsOperationAnswer
+type Item = Operation['items'][number]
+type Selection = TinsnipsSelectionAnswer & { owner: string; purpose: 'single' | 'batch' }
+type RecordEntry = { request: unknown; login: string; answer: Operation; writes: Record<string, JiraTransition> }
+const now = () => new Date().toISOString()
+const changed = 'The card changed or is no longer eligible. Review it again.'
+
+export function operation(id: string, kind: Operation['kind'], login: string): Operation {
+  return { operation_id: id, kind, selection_id: null, approved_by: login, recommended_by: 'Inspector',
+    recorded_at: now(), reconciled: true, live_write: false, approval: null, skip: null, review: null, items: [] }
+}
+
+export class Actions {
+  private readonly running = new Map<string, Promise<unknown>>()
+  private readonly reviews: Reviews
+  constructor(readonly scopes: Record<TinsnipsScope, Scope>, private root?: string, reviewer?: Reviewer) {
+    this.reviews = new Reviews(reviewer, root)
+  }
+
+  private lookup(id: string) {
+    for (const scope of Object.values(this.scopes)) {
+      const entry = scope.store.operation(id) as RecordEntry | null
+      if (entry) return { entry, scope }
+    }
+    return null
+  }
+
+  private async authorize(scope: Scope, req: IncomingMessage, login: string) {
+    if (!originAllowed(req) || !hasUiHandshake(req) || (await authorizeTinsnipsOwner(req, this.root))?.login !== login)
+      throw new Refused('Owner access changed.')
+    if (scope.source.kind === 'live' && (!(await loadTinsnipsConfig(this.root)).liveActions || !scope.target))
+      throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+  }
+
+  async read(id: string, login: string, req: IncomingMessage) {
+    const found = this.lookup(id)
+    if (!found || found.entry.login !== login) throw new TinsnipsNotFoundError('Operation not found')
+    const { scope, entry } = found
+    if (!entry.answer.reconciled && !this.running.has(id)) {
+      await this.authorize(scope, req, login)
+      for (const item of entry.answer.items) {
+        if (item.result !== 'uncertain') continue
+        const write = entry.writes[item.card_key]
+        if (write) await this.move(scope, entry, item, write, async () => {
+          // A lost response may be reconciled, but a GET must never dispatch a new transition.
+          throw new Conflict('No dispatched transition was found.')
+        })
+      }
+      this.save(scope, entry)
+    }
+    return tinsnipsOperationAnswerSchema.parse(entry.answer)
+  }
+
+  async submit(kind: Operation['kind'], body: unknown, login: string, req: IncomingMessage, cardKey?: string) {
+    const input = kind === 'review' ? { ...tinsnipsReviewRequestSchema.parse(body), card_key: cardKey }
+      : kind === 'selection' ? tinsnipsSelectionRequestSchema.parse(body)
+      : kind === 'skip' ? tinsnipsSkipRequestSchema.parse(body) : tinsnipsApproveRequestSchema.parse(body)
+    const id = input.operation_id
+    const pending = this.running.get(id)
+    if (pending) await pending.catch(() => {})
+    const previous = this.lookup(id)
+    if (previous) {
+      if (previous.entry.login !== login || previous.entry.answer.kind !== kind || !isDeepStrictEqual(previous.entry.request, input))
+        throw new Conflict('This operation ID was already used for a different request.')
+      if (kind === 'review') return previous.entry.answer.review
+      return kind === 'selection' ? previous.scope.store.selection(previous.entry.answer.selection_id!)
+        : this.read(id, login, req)
+    }
+    const run = this.execute(kind, input, login, req)
+    this.running.set(id, run)
+    try { return await run } finally { this.running.delete(id) }
+  }
+
+  private save(scope: Scope, entry: RecordEntry) {
+    const answer = entry.answer
+    answer.reconciled = answer.items.every(item => item.result !== 'uncertain')
+    if (answer.approval) answer.approval.items = answer.approval.items.map((base, i) => ({ ...base, ...answer.items[i], destination: base.destination }))
+    if (answer.skip) Object.assign(answer.skip, answer.items[0])
+    scope.store.saveOperation(answer.operation_id, entry)
+    scope.invalidate(answer.review ? [answer.review.review_run.card_key] : answer.items.map(item => item.card_key))
+  }
+
+  private async execute(kind: Operation['kind'], input: { operation_id: string }, login: string, req: IncomingMessage) {
+    const answer = operation(input.operation_id, kind, login)
+    const entry: RecordEntry = { request: input, answer, login, writes: {} }
+    if (kind === 'review') {
+      const request = tinsnipsReviewRequestSchema.parse(input)
+      const scope = this.scopes[request.scope]
+      const target = await resolveCardTarget(scope.source, String(request.card_key))
+      if (!target) throw new TinsnipsNotFoundError('Card not in review.')
+      const packet = await scope.source.readPacket(target)
+      answer.approved_by = null
+      answer.review = this.reviewAnswer(request.operation_id, target.key, request.kind, packet.packet_version)
+      await this.reviews.run(scope, target, packet, answer.review, null, () => this.save(scope, entry))
+      return tinsnipsReviewAnswerSchema.parse(answer.review)
+    }
+    if (kind === 'selection') {
+      const request = tinsnipsSelectionRequestSchema.parse(input)
+      const scope = this.scopes[request.scope]
+      await this.authorize(scope, req, login)
+      const snapshot = tinsnipsQueueAnswerSchema.safeParse(scope.store.snapshot(request.snapshot_id))
+      if (!snapshot.success || snapshot.data.scope !== request.scope) throw new Conflict('Reload the queue before selecting cards.')
+      const items = request.items.map(ref => {
+        const row = snapshot.data.cards.find(row => row.card_key === ref.card_key)
+        const destination = approvalDestination(row?.destination)
+        if (!row || row.packet_version !== ref.packet_version || !destination || row.hold || row.read_status !== 'found'
+          || (!row.eligible && (request.purpose === 'batch' || row.bucket !== 'needs_input'))) throw new Conflict(changed)
+        return { card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
+          review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
+          build_revision: row.build_revision, destination, skip_path: row.skip_path,
+          verb: destination === 'Done' ? 'Accept Final' : 'Accept Review' }
+      })
+      const selection = tinsnipsSelectionAnswerSchema.parse({
+        selection_id: randomUUID(), snapshot_id: request.snapshot_id, scope: request.scope, owner: login,
+        purpose: request.purpose, filter: request.filter, items, destinations: items.map(({ card_key, verb, destination }) => ({ card_key, verb, destination })),
+      })
+      answer.selection_id = selection.selection_id
+      scope.store.saveSelection(selection.selection_id, selection)
+      this.save(scope, entry)
+      if (scope.source instanceof IsolatedSource) scope.source.afterSelection?.(items.map(item => item.card_key))
+      return selection
+    }
+    if (kind === 'skip') {
+      const request = tinsnipsSkipRequestSchema.parse(input)
+      const scope = this.scopes[request.scope]
+      await this.authorize(scope, req, login)
+      return this.skip(scope, request, entry, req)
+    }
+    const request = tinsnipsApproveRequestSchema.parse(input)
+    const selection = Object.values(this.scopes).map(scope => scope.store.selection(request.selection_id)).find(Boolean) as Selection | undefined
+    if (!selection && !(await loadTinsnipsConfig(this.root)).liveActions) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+    if (!selection || selection.owner !== login) throw new Conflict('Selection unavailable for this owner.')
+    const scope = this.scopes[selection.scope]
+    await this.authorize(scope, req, login)
+    if (scope.store.claim(selection.selection_id, request.operation_id) === false) throw new Conflict('Selection already submitted.')
+    answer.selection_id = selection.selection_id
+    answer.items = selection.items.map(item => ({ card_key: item.card_key, card_title: String(item.card_title),
+      result: 'skipped', reason: 'Submission was interrupted before this card.', receipt: null, destination: item.destination, read_back_at: null }))
+    answer.approval = { operation_id: request.operation_id, selection_id: selection.selection_id, approved_by: login,
+      recommended_by: 'Inspector', approved_at: now(), items: selection.items.map((item, index) => ({ ...answer.items[index]!, ...item })) }
+    this.save(scope, entry)
+    for (const [index, frozen] of selection.items.entries()) {
+      const item = answer.items[index]!
+      const check = async () => {
+        const target = await resolveCardTarget(scope.source, frozen.card_key)
+        if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
+        const raw = await scope.source.readPacket(target)
+        const hold = await scope.source.readHold?.(target)
+        const verdict = scope.store.latestVerdict(target.key, target.id)
+        const packet = reviewedPacket(raw, verdict)
+        const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text })
+        const skip = scope.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
+        if (packet.card_key !== frozen.card_key || packet.review_cycle_id !== frozen.review_cycle_id
+          || packet.contract_version !== frozen.contract_version || packet.packet_version !== frozen.packet_version
+          || packet.build.revision !== frozen.build_revision || (verdict?.logged_at ?? null) !== frozen.verdict_at
+          || hold || rank.destination !== frozen.destination || (skip?.path ?? null) !== frozen.skip_path
+          || (selection.purpose === 'batch' ? !rank.eligible || skip : rank.bucket === 'gathering')) throw new Conflict(changed)
+        await this.authorize(scope, req, login)
+      }
+      try {
+        await check()
+        await this.move(scope, entry, item, { card_id: String(frozen.target_id), operation_id: randomUUID(),
+          verb: frozen.verb, evidence: `Owner confirmed ${frozen.packet_version} for ${frozen.destination}.` }, check)
+      } catch {
+        item.result = 'skipped'
+        item.reason = changed
+      }
+      this.save(scope, entry)
+    }
+    return tinsnipsOperationAnswerSchema.parse(answer)
+  }
+
+  private reviewAnswer(operation_id: string, card_key: string, kind: 'start' | 'refresh', packet_version: string) {
+    return tinsnipsReviewAnswerSchema.parse({ operation_id, packet_version, review_run: {
+      card_key, kind, packet_version, state: 'running', started_at: now(), finished_at: null, message: 'Inspector is checking this card.',
+    } })
+  }
+
+  private async skip(scope: Scope, request: TinsnipsSkipRequest, entry: RecordEntry, req: IncomingMessage) {
+    const { answer } = entry
+    const target = await resolveCardTarget(scope.source, request.card_key)
+    if (!target) throw new Conflict(changed)
+    const check = async () => {
+      const packet = await scope.source.readPacket(target)
+      if (packet.packet_version !== request.packet_version || packet.review_cycle_id !== request.review_cycle_id
+        || packet.card_key !== request.card_key) throw new Conflict(changed)
+      await this.authorize(scope, req, entry.login)
+      return packet
+    }
+    const packet = await check()
+    const item: Item = { card_key: target.key, card_title: packet.card_title, result: 'skipped',
+      reason: request.reason ?? request.path, receipt: request.operation_id, destination: null, read_back_at: now() }
+    answer.items = [item]
+    answer.skip = { ...item, path: request.path, evidence_request: request.path !== 'more_evidence' ? null : {
+      request_id: request.operation_id, card_key: target.key, review_cycle_id: packet.review_cycle_id,
+      text: request.request_text ?? packet.recommendation.remaining_question ?? 'Check the missing evidence.',
+      requested_at: now(), state: 'open', result: null,
+    } }
+    if (request.path === 'request_changes') {
+      item.destination = 'Queued'
+      await this.move(scope, entry, item, { card_id: target.id, operation_id: randomUUID(),
+        verb: 'Reject Review', to: 'Queued', reason: request.reason! }, async () => { await check() })
+    }
+    if (item.result !== 'failed' && item.reason !== changed) scope.store.saveSkip(target.key, request)
+    if (answer.skip.evidence_request) {
+      answer.review = this.reviewAnswer(request.operation_id, target.key, 'refresh', packet.packet_version)
+      await this.reviews.run(scope, target, packet, answer.review, answer.skip.evidence_request, () => this.save(scope, entry))
+      item.reason = answer.skip.evidence_request.result?.blocker ?? 'Inspector returned the requested evidence.'
+    }
+    this.save(scope, entry)
+    return tinsnipsOperationAnswerSchema.parse(answer)
+  }
+
+  private async move(scope: Scope, entry: RecordEntry, item: Item, write: JiraTransition, check: () => Promise<void>) {
+    if (!scope.target) throw new Refused('No transition target is configured.')
+    entry.writes[item.card_key] = write
+    item.receipt = write.operation_id
+    item.result = 'uncertain'
+    item.reason = 'Waiting for confirmation from the review workflow.'
+    entry.answer.live_write = scope.source.kind === 'live'
+    this.save(scope, entry)
+    let stale = false
+    try {
+      const result = await scope.target.transition(write, `${TINSNIPS_OWNER_PATH}:${entry.login}`, async current => {
+        try {
+          if (current.key !== item.card_key || current.status !== 'Ready for Review') throw new Conflict(changed)
+          await check()
+        } catch (error) { stale = true; throw error }
+      }, false, undefined, undefined, { ownerGrant: tinsnipsOwnerGrant })
+      if (result.outcome === 'saved') {
+        item.result = write.verb === 'Reject Review' ? 'skipped' : 'accepted'
+        item.reason = write.reason ?? null
+        item.read_back_at = now()
+      } else if (result.outcome === 'not-saved') {
+        item.result = stale ? 'skipped' : 'failed'
+        item.reason = stale ? changed : 'The review workflow refused this change.'
+      }
+    } catch { /* Keep the durable uncertain receipt for read-back. */ }
+  }
+}

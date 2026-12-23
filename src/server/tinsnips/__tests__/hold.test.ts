@@ -9,9 +9,10 @@ it('only holds unanswered decisions and shows the actual question', () => {
 })
 
 it('keeps unreadable blockers closed across JSON and clears resolved links', () => {
-  const card = { blocker: undefined }
+  expect(holdFromCard({ blocker: null })?.kind).toBe('unreadable')
+  const card = { decision_questions: [], blocker: undefined }
   expect(holdFromCard(card)?.kind).toBe('unreadable')
   expect(holdFromCard(JSON.parse(JSON.stringify(card)))?.kind).toBe('unreadable')
-  expect(holdFromCard({ blocker: { type: 'Jira' }, prerequisite: { state: 'satisfied' } })).toBeNull()
-  expect(holdFromCard({ blocker: { type: 'Jira' } })?.kind).toBe('blocker')
+  expect(holdFromCard({ decision_questions: [], blocker: { type: 'Jira' }, prerequisite: { state: 'satisfied' } })).toBeNull()
+  expect(holdFromCard({ decision_questions: [], blocker: { type: 'Jira' } })?.kind).toBe('blocker')
 })

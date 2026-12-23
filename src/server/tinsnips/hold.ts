@@ -15,7 +15,8 @@ export function holdFromCard(card: {
 } | null | undefined): TinsnipsHold | null {
   if (!card) return { kind: 'unreadable', text: 'Card hold could not be read' }
   const questions = card.decision_questions
-  const open = Array.isArray(questions) && questions.find(item => item?.answer === undefined)
+  if (!Array.isArray(questions)) return { kind: 'unreadable', text: 'Card decisions could not be read' }
+  const open = questions.find(item => item?.answer === undefined)
   if (open) return { kind: 'decision', text: open.question || 'Card is waiting on a decision' }
   if (card.status === 'Decision') {
     return { kind: 'decision', text: 'Card is waiting on a decision' }

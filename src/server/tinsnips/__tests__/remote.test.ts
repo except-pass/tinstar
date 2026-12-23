@@ -1,0 +1,84 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it, vi } from 'vitest'
+import { buildQueueAnswer } from '../queue'
+import { INSPECTOR_VERDICT_SCHEMA } from '../../inspector/reviewer/types'
+import { importVerdicts } from '../import'
+import { packetFromCopy, RemoteTinStarSource } from '../source'
+import { TinsnipsStore } from '../store'
+
+it('reads remote contract and media, handles ignored Range, and keeps an edited report stale', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'review-copy-'))
+  const store = new TinsnipsStore(join(root, 'test.sqlite'))
+  const tokenFile = join(root, 'token')
+  const at = '2026-01-01T00:00:00Z'
+  const key = 'DEMO-51'
+  const card = { projectName: 'Board', key, id: 'record', name: 'Timer', updated_at: at, status: 'Ready for Review',
+    blocker: null, decision_questions: [], description: 'AC-01: Display the timer' }
+  const record = { card, comments: [{ id: '1', body: 'Independent check: PASS AC-01 Build: abc. All rows.', created_at: at }],
+    implementation_contract: { outcome: 'available', manifest: { version: '1', hash: 'original-contract' } } }
+  const attachments = [{ id: '21', filename: 'timer.mp4', mime_type: 'video/mp4', size: 10, created_at: at, author: null }]
+  const rpc = (data: unknown) => Response.json({ result: { content: [{ text: JSON.stringify(data) }] } })
+  vi.stubGlobal('fetch', async (address: string | URL, init: RequestInit) => {
+    expect(new Headers(init.headers).get('authorization')).toBe('Bearer demo-token')
+    const url = new URL(address)
+    if (url.pathname.endsWith('/attachments')) return url.searchParams.has('attachment_id')
+      ? new Response('0123456789', { headers: { 'Content-Type': 'video/mp4' } }) : Response.json({ data: { attachments } })
+    const { params } = JSON.parse(String(init.body))
+    if (params.name === 'search_work') return rpc({ total: 1, next_offset: null,
+      coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
+      records: [{ card: { id: card.id, source: { last_edited_time: at, source: { displayKey: key } } } }] })
+    expect(params.name).toBe('get_work')
+    expect(params.arguments.implementation_contract).toEqual({ offset: 0, limit: 20 })
+    return rpc(record)
+  })
+  try {
+    await writeFile(tokenFile, 'demo-token')
+    const source = new RemoteTinStarSource({ address: 'https://demo.invalid', tokenFile, callerName: 'sample' })
+    const target = (await source.listReviewCards()).targets[0]!
+    expect(target.lastEdited).toBe(at)
+    const packet = await source.readPacket(target)
+    expect((await source.readFacts(target)).area).toBeNull()
+    expect(packet.contract_version).toBe('original-contract')
+    expect(packet.read_gaps).toContain('Status history unavailable')
+    expect(await source.readHold(target)).toBeNull()
+    expect((await source.listMedia(target))[0]?.media_id).toBe('21')
+    const opened = await source.openMedia(target, '21', 'bytes=4-6')
+    expect(opened.status).toBe(206)
+    expect(opened.body?.toString()).toBe('456')
+    const copy = { ...record, attachments }
+    expect(packetFromCopy(copy).packet_version).toBe(packet.packet_version)
+    await mkdir(join(root, 'cards'))
+    await writeFile(join(root, 'cards', key + '.json'), JSON.stringify(copy))
+    const verdict = { schema: INSPECTOR_VERDICT_SCHEMA, card_key: key, review_cycle_id: packet.review_cycle_id,
+      recommendation: packet.recommendation, proposed_verb: 'Gather Evidence', proposed_next_status: card.status,
+      short_reason: 'More proof needed.', exact_consequence: 'Stays open.', findings: packet.findings,
+      proof_links: [], falsifying_tests: [], effort_saved_estimate: 'None',
+      exception_record: { needed: false, key_question: null, proposed_next_action: null },
+      logged_at: at, model: 'sample', sandbox: 'read-only' }
+    await writeFile(join(root, 'results.jsonl'), JSON.stringify({ ...verdict, verdict, build_revision: packet.build.revision }))
+    const reads = vi.spyOn(source, 'readPacket')
+    const lists = vi.spyOn(source, 'listReviewCards')
+    expect(await importVerdicts(root, store)).toMatchObject({ imported: 1 })
+    expect(store.latestVerdict(key, 'another-record')).toBeNull()
+    expect(await importVerdicts(root, store)).toMatchObject({ unchanged: 1 })
+    expect(lists).not.toHaveBeenCalled()
+    expect(reads).not.toHaveBeenCalled()
+    const queue = () => buildQueueAnswer({ source, store, liveActions: false })
+    expect((await queue()).cards[0]?.verdict_currency).toBe('current')
+    expect(reads).toHaveBeenCalledTimes(1)
+    record.comments[0]!.body += ' Correction: only one row.'
+    expect((await queue()).cards[0]?.verdict_currency).toBe('stale')
+    expect(reads).toHaveBeenCalledTimes(2)
+    const parent = { state: 'assigned', title: 'Checkout', key: 'DEMO-11', url: null, note: 'Sample' }
+    Object.assign(card, { initiative: parent })
+    expect((await queue()).cards[0]?.area).toBe('Checkout')
+    Object.assign(card, { epic: { ...parent, title: 'Order timer', key: 'DEMO-12' } })
+    expect((await queue()).cards[0]?.area).toBe('Order timer')
+  } finally {
+    vi.unstubAllGlobals()
+    store.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})

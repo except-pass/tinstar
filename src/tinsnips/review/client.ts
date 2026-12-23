@@ -1,0 +1,41 @@
+import type { CardAnswer, CardReceipt, QueueAnswer } from './types'
+
+export interface SkipInput {
+  cardId: string
+  reviewCycleId: string
+  packetVersion: string
+  path: 'later' | 'more_evidence' | 'request_changes'
+  note: string | null
+  operationId: string
+}
+
+export interface ApproveIntent {
+  selectionOperationId: string
+  approveOperationId: string
+}
+
+export interface ApproveItem {
+  destination: string | null
+  id: string
+  packetVersion: string
+}
+
+export interface TinSnipsClient {
+  readonly sample: boolean
+  loadQueue(): Promise<QueueAnswer>
+  loadCard(cardId: string): Promise<CardAnswer>
+  refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer>
+  skip(input: SkipInput): Promise<CardReceipt>
+  approve(
+    items: ApproveItem[],
+    snapshotId: string,
+    intent: ApproveIntent,
+    purpose: 'single' | 'batch',
+  ): Promise<CardReceipt[]>
+}
+
+export class SelectionChanged extends Error {
+  constructor() {
+    super('The selection changed. Check the cards and destinations again before approving.')
+  }
+}

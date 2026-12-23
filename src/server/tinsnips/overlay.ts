@@ -1,5 +1,5 @@
-import type { PacketPresentationOverlay } from '../../tinsnips/presentation'
-import type { ReviewPacket } from '../../shared/reviewPacket'
+import type { PacketPresentationOverlay, PresentationBlock } from '../../tinsnips/presentation'
+import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { TinsnipsChapter, TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
 
 const NOT_RECORDED = 'Not recorded'
@@ -9,12 +9,20 @@ function recordedText(value: string | null | undefined): string {
   return text ? text : NOT_RECORDED
 }
 
+function label(value: string | null | undefined, limit = 80) {
+  const text = recordedText(value).replace(/\s+/g, ' ')
+  if (text.length <= limit) return text
+  const end = text.lastIndexOf(' ', limit - 1)
+  return text.slice(0, end > 0 ? end : limit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…'
+}
+
 export function cardArea(area: string | null | undefined): string {
-  return recordedText(area)
+  return label(area, 256)
 }
 
 export function buildPresentationOverlay(input: {
   packet: ReviewPacket
+  verdict?: ReviewerVerdictRef | null
   chapters: TinsnipsChapter[]
   media: TinsnipsMediaDescriptor[]
   area?: string | null
@@ -28,18 +36,40 @@ export function buildPresentationOverlay(input: {
     const finding = packet.findings.find(item => item.criterion_id === criterion.criterion_id)
     const evidence = packet.evidence.find(item => item.criterion_ids.includes(criterion.criterion_id))
     const mediaItem = evidence?.media[0]
+    const chapter = input.chapters.find(item => item.current && item.criterion_ids.includes(criterion.criterion_id))
+    const source = input.media.find(item => item.current && item.access === 'available'
+      && (item.media_id === evidence?.source.id || item.media_url === mediaItem?.url))
     checkDetails[criterion.criterion_id] = {
       worker_observation: recordedText(evidence?.observation),
-      inspector_result: recordedText(finding?.note),
+      inspector_result: recordedText(input.verdict && finding?.basis === 'independent' ? finding.note : null),
       gap: finding && finding.state !== 'pass' ? recordedText(finding.note) : null,
       source_label: recordedText(evidence?.source.id ?? mediaItem?.caption),
       source_url: evidence?.source.url ?? mediaItem?.url ?? null,
       source_unavailable_reason: evidence?.access.status === 'inaccessible'
         ? recordedText(evidence.access.reason)
         : evidence ? null : NOT_RECORDED,
-      cited_media_url: mediaItem?.url ?? input.media[0]?.media_url ?? null,
-      cited_time_s: null,
+      cited_media_url: chapter?.original_url ?? source?.media_url ?? null,
+      cited_time_s: chapter?.original_start_s ?? null,
     }
+  }
+
+  const history: PacketPresentationOverlay['context']['sources_history'] = []
+  // Design wording has no size limit. Keep complete, ordered parts in history
+  // when the context field cannot hold the entire original.
+  function contextText(title: string, value?: string | null) {
+    const text = recordedText(value)
+    if (text.length <= 12000) return text
+    for (let start = 0, part = 1; start < text.length; part++) {
+      let end = Math.min(start + 12000, text.length)
+      if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end--
+      const description = text.slice(start, end)
+      if (description.trim()) history.push({
+        entry_id: 'context-' + history.length, title: title + ' · ' + part, description,
+        superseded: false, inferred: design?.inferred ?? false, links: [],
+      })
+      start = end
+    }
+    return label(text, 600) + ' Full text in source history under “' + title + '”.'
   }
 
   const parent = input.parent
@@ -50,7 +80,7 @@ export function buildPresentationOverlay(input: {
       card_key: packet.card_key,
       area: cardArea(input.area),
       work_item: parent
-        ? { label: parent.label, key: parent.key, url: parent.url }
+        ? { label: label(parent.label, 256), key: label(parent.key, 256), url: parent.url }
         : { label: NOT_RECORDED, key: 'not-recorded', url: null },
       card_url: input.cardUrl ?? null,
       status_label: NOT_RECORDED,
@@ -71,12 +101,12 @@ export function buildPresentationOverlay(input: {
         url: null,
         note: NOT_RECORDED,
       },
-      broader_objective: recordedText(design?.broader_objective),
-      background: recordedText(design?.background),
+      broader_objective: contextText('Broader objective', design?.broader_objective),
+      background: contextText('Background', design?.background),
       background_inferred: design?.inferred ?? false,
       background_source: design?.source ?? null,
-      problem: recordedText(design?.problem ?? packet.recommendation.remaining_question),
-      original_design_intent: recordedText(design?.original_design_intent ?? packet.recommendation.intent),
+      problem: contextText('Problem', design?.problem ?? (typeof packet.problem === 'string' ? packet.problem : null)),
+      original_design_intent: contextText('Original design intent', design?.original_design_intent ?? (typeof packet.intent === 'string' ? packet.intent : null)),
       amendments: packet.design_context?.amendments.map(item => ({
         amendment_id: item.amendment_id,
         author: item.author,
@@ -93,25 +123,34 @@ export function buildPresentationOverlay(input: {
         relationship: item.reason,
       })),
       related_cards: packet.related_cards,
-      takeaway_observed: recordedText(packet.findings[0]?.note),
+      takeaway_observed: contextText('Review summary', typeof input.verdict?.short_reason === 'string' ? input.verdict.short_reason : input.verdict?.recommendation.intent),
       takeaway_primary_links: input.media[0]
         ? [{
-          label: input.media[0].filename,
+          label: label(input.media[0].filename),
           url: input.media[0].access === 'available' ? input.media[0].media_url : null,
           unavailable_reason: input.media[0].access === 'available' ? null : recordedText(input.media[0].access_reason),
         }]
         : [{ label: NOT_RECORDED, url: null, unavailable_reason: NOT_RECORDED }],
       unresolved_summary: recordedText(packet.recommendation.remaining_question),
-      sources_history: packet.evidence.map(item => ({
-        entry_id: item.evidence_id,
-        title: recordedText(item.source.id),
-        description: recordedText(item.observation),
-        superseded: item.build_revision !== packet.build.revision,
-        inferred: false,
-        links: item.media[0]?.url
-          ? [{ label: recordedText(item.media[0].caption), url: item.media[0].url, unavailable_reason: null }]
-          : [],
-      })),
+      sources_history: [...history, ...packet.evidence.flatMap(item => {
+        const caption = item.media[0]?.caption.trim()
+        const description = recordedText(item.observation)
+        const extra = caption && !description.includes(caption) ? caption : null
+        const entry = {
+          entry_id: item.evidence_id,
+          title: recordedText(item.source.id),
+          description,
+          superseded: item.build_revision !== packet.build.revision,
+          inferred: false,
+          links: item.media[0]?.url
+            ? [{ label: label(caption), url: item.media[0].url, unavailable_reason: null }]
+            : [],
+        }
+        if (!extra) return [entry]
+        const combined = description + '\n\n' + extra
+        if (combined.length <= 12000) return [{ ...entry, description: combined }]
+        return [entry, { ...entry, entry_id: 'caption-' + item.evidence_id.slice(0, 248), description: extra }]
+      })],
       check_details: checkDetails,
       is_real_footage_simulated_review: false,
     },
@@ -119,7 +158,7 @@ export function buildPresentationOverlay(input: {
       chapter_id: chapterValue.chapter_id,
       card_key: chapterValue.card_key,
       criterion_ids: chapterValue.criterion_ids,
-      blocks: [chapterValue.current && chapterValue.media_url
+      blocks: chapterValue.current && Array.isArray(chapterValue.blocks) ? chapterValue.blocks as PresentationBlock[] : [chapterValue.current && chapterValue.media_url
         ? {
           block_id: `blk-${chapterValue.chapter_id}`,
           format: 'demonstration' as const,

@@ -1,10 +1,14 @@
+import { assembleReviewPacket, type AssembleReviewPacketInput } from '../inspector/assemblePacket'
+import type { ReviewerInput } from './review'
+import type { RawWorkCardRecord } from '../inspector/reviewer/types'
+
 import { readFile } from 'node:fs/promises'
 import type { ReviewPacket } from '../../shared/reviewPacket'
 import type { TinsnipsHold, TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
 import { holdFromCard, holdFromText } from './hold'
-import { InspectorReader, type InspectorCardTarget, type InspectorContractReader } from '../inspector/reader'
-import type { JiraWork } from '../reconciliation/jiraWork'
-import { tinsnipsMediaMaxBytes } from '../reconciliation/jiraWorkRules'
+import { InspectorReader, parseContractReadback, type InspectorCardTarget, type InspectorContractReader } from '../inspector/reader'
+import type { JiraAttachmentSummary, JiraWork } from '../reconciliation/jiraWork'
+import { jiraAttachmentMaxBytes, tinsnipsMediaMaxBytes } from '../reconciliation/jiraWorkRules'
 import type { LoadedTinsnipsConfig } from './config'
 
 export interface OpenedMedia {
@@ -15,7 +19,7 @@ export interface OpenedMedia {
 }
 
 export interface CardListResult {
-  targets: InspectorCardTarget[]
+  targets: Array<InspectorCardTarget & { lastEdited?: string | null }>
   expected: number | null
   complete: boolean
   reason: string | null
@@ -27,16 +31,49 @@ export interface CardFacts {
   parent: { label: string; key: string; url: string | null } | null
 }
 
+function parentFacts(card?: { url?: string; epic?: unknown; initiative?: unknown }): CardFacts {
+  for (const ref of [card?.epic, card?.initiative]) {
+    if (!ref || typeof ref !== 'object') continue
+    const { title, key, url } = ref as Record<string, unknown>
+    if (typeof title !== 'string' || !title.trim()) continue
+    return {
+      area: title.trim(),
+      card_url: card?.url ?? null,
+      parent: typeof key === 'string' && key ? { key, label: title, url: typeof url === 'string' ? url : null } : null,
+    }
+  }
+  return { area: null, card_url: card?.url ?? null, parent: null }
+}
+
 export interface CardSource {
   readonly kind: 'live' | 'isolated'
   readonly label: string | null
+  readonly jiraTarget?: JiraWork
   listReviewCards(): Promise<CardListResult>
+  reviewerInput?(target: InspectorCardTarget): Promise<ReviewerInput>
   readPacket(target: InspectorCardTarget): Promise<ReviewPacket>
   resolveCard?(cardKey: string): Promise<InspectorCardTarget | null>
   readFacts?(target: InspectorCardTarget): Promise<CardFacts>
   readHold?(target: InspectorCardTarget): Promise<TinsnipsHold | null>
   listMedia?(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]>
+  playbackMedia?(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]>
   openMedia?(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia>
+}
+
+// Older attachment endpoints return the whole bounded file even when the player seeks.
+function bufferedMedia(bytes: Buffer, mime: string, range?: string): OpenedMedia {
+  const headers = { 'Content-Type': mime, 'Content-Length': String(bytes.length), 'Accept-Ranges': 'bytes' }
+  if (!range) return { status: 200, headers, body: bytes, closedReason: null }
+  const match = /^bytes=(\d*)-(\d*)$/.exec(range)
+  const start = match?.[1] ? Number(match[1]) : Math.max(0, bytes.length - Number(match?.[2]))
+  const end = match?.[1] && match[2] ? Math.min(bytes.length - 1, Number(match[2])) : bytes.length - 1
+  if (!Number.isSafeInteger(start) || start > end) {
+    return { status: 416, headers: { 'Content-Range': `bytes */${bytes.length}` }, body: null, closedReason: 'Range not satisfiable' }
+  }
+  const body = bytes.subarray(start, end + 1)
+  return { status: 206, body, closedReason: null, headers: {
+    ...headers, 'Content-Length': String(body.length), 'Content-Range': `bytes ${start}-${end}/${bytes.length}`,
+  } }
 }
 
 export class MemoryCardSource implements CardSource {
@@ -45,7 +82,7 @@ export class MemoryCardSource implements CardSource {
     private packets: ReviewPacket[],
     readonly label: string | null = kind === 'isolated' ? 'Isolated review record' : null,
     private holds: Record<string, string> = {},
-    private mediaBytes: Record<string, Buffer> = {},
+    protected mediaBytes: Record<string, Buffer> = {},
     private mediaMimes: Record<string, string> = {},
     private coverage: { complete: boolean; reason: string | null } | null = null,
   ) {}
@@ -78,7 +115,7 @@ export class MemoryCardSource implements CardSource {
     return structuredClone(packet)
   }
 
-  async readFacts(): Promise<CardFacts> {
+  async readFacts(_target: InspectorCardTarget): Promise<CardFacts> {
     return { area: null, card_url: null, parent: null }
   }
 
@@ -112,33 +149,7 @@ export class MemoryCardSource implements CardSource {
       return { status: 403, headers: {}, body: null, closedReason: descriptor.access_reason ?? 'This source cannot be opened' }
     }
     const bytes = this.mediaBytes[`${target.key}:${mediaId}`] ?? Buffer.alloc(descriptor.size_bytes ?? 64, 1)
-    if (!range) {
-      return {
-        status: 200,
-        headers: { 'Content-Type': descriptor.mime_type, 'Content-Length': String(bytes.byteLength), 'Accept-Ranges': 'bytes' },
-        body: bytes,
-        closedReason: null,
-      }
-    }
-    const match = /^bytes=(\d+)-(\d+)?$/.exec(range)
-    if (!match) return { status: 416, headers: { 'Content-Range': `bytes */${bytes.byteLength}` }, body: null, closedReason: 'Invalid range' }
-    const start = Number(match[1])
-    const end = match[2] ? Number(match[2]) : bytes.byteLength - 1
-    if (start >= bytes.byteLength || end < start) {
-      return { status: 416, headers: { 'Content-Range': `bytes */${bytes.byteLength}` }, body: null, closedReason: 'Range not satisfiable' }
-    }
-    const slice = bytes.subarray(start, Math.min(end, bytes.byteLength - 1) + 1)
-    return {
-      status: 206,
-      headers: {
-        'Content-Type': descriptor.mime_type,
-        'Content-Length': String(slice.byteLength),
-        'Content-Range': `bytes ${start}-${start + slice.byteLength - 1}/${bytes.byteLength}`,
-        'Accept-Ranges': 'bytes',
-      },
-      body: slice,
-      closedReason: null,
-    }
+    return bufferedMedia(bytes, descriptor.mime_type, range)
   }
 }
 
@@ -146,56 +157,58 @@ export class JiraCardSource implements CardSource {
   readonly kind = 'live' as const
   readonly label = null
   private readonly reader: InspectorReader
+  private readonly targets = new Map<string, InspectorCardTarget>()
 
   constructor(
-    private readonly jira: JiraWork,
+    readonly jiraTarget: JiraWork,
     private readonly listTargets: () => Promise<CardListResult>,
     contracts?: InspectorContractReader,
   ) {
-    this.reader = new InspectorReader(jira, contracts)
+    this.reader = new InspectorReader(jiraTarget, contracts)
   }
 
-  listReviewCards(): Promise<CardListResult> {
-    return this.listTargets()
+  async listReviewCards(): Promise<CardListResult> {
+    const list = await this.listTargets()
+    for (const target of list.targets) this.targets.set(target.key, target)
+    return list
   }
 
   async resolveCard(cardKey: string): Promise<InspectorCardTarget | null> {
-    const result = await this.jira.get(cardKey, false)
-    if (result.outcome !== 'available' || !result.card) return null
-    const card = result.card as { id?: string; key?: string; name?: string }
-    if (!card.id) return null
-    return { id: card.id, key: card.key ?? cardKey, title: card.name ?? cardKey }
+    return this.targets.get(cardKey) ?? (await this.listReviewCards()).targets.find(row => row.key === cardKey) ?? null
+  }
+
+  async reviewerInput(target: InspectorCardTarget): Promise<ReviewerInput> {
+    const record = await this.jiraTarget.get(target.id, true)
+    if (!record.card || record.card.key !== target.key || record.card.status !== 'Ready for Review') throw new Error('Review unavailable')
+    const notes = await this.jiraTarget.allNotes(target.id)
+    return { record: { ...record, comments: notes.comments, more_comments: !notes.complete } as RawWorkCardRecord,
+      deps: { attachmentReader: {
+        list: id => this.jiraTarget.listAttachments(id),
+        download: async (id, attachment, limit) => (await this.jiraTarget.readAttachmentContent(id, attachment, limit)).content,
+      } } }
   }
 
   async readPacket(target: InspectorCardTarget): Promise<ReviewPacket> {
-    return this.reader.readCard(target.id, { readAttachmentPreviews: true })
+    const packet = await this.reader.readCard(target.id, { readAttachmentPreviews: true, trustIndependentComments: false })
+    if (packet.card_key !== target.key) throw new Error('Card identity changed')
+    return packet
   }
 
   async readFacts(target: InspectorCardTarget): Promise<CardFacts> {
-    const result = await this.jira.get(target.id, false)
+    const result = await this.jiraTarget.get(target.id, false)
     if (result.outcome !== 'available' || !result.card) return { area: null, card_url: null, parent: null }
-    const card = result.card as {
-      url?: string
-      projectName?: string | null
-      epic?: { key?: string | null; title?: string | null; url?: string | null }
-    }
-    const parent = card.epic?.key && card.epic.title
-      ? { label: card.epic.title, key: card.epic.key, url: card.epic.url ?? null }
-      : null
-    return {
-      area: card.projectName ?? null,
-      card_url: card.url ?? null,
-      parent,
-    }
+    return parentFacts(result.card)
   }
 
-  async listMedia(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]> {
-    const attachments = await this.jira.listAttachments(target.id)
+  playbackMedia(target: InspectorCardTarget) { return this.listMedia(target) }
+
+  async listMedia(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]> {
+    const attachments = await this.jiraTarget.listAttachments(target.id).catch(() => [])
     return attachments
       .filter(item => !/^tinstar-contract-[a-f0-9-]+\.json$/i.test(item.filename))
       .map(item => ({
         media_id: item.id,
-        card_key: packet.card_key,
+        card_key: target.key,
         filename: item.filename,
         mime_type: item.mime_type || 'application/octet-stream',
         size_bytes: item.size,
@@ -203,27 +216,29 @@ export class JiraCardSource implements CardSource {
         access: 'available' as const,
         access_reason: null,
         current: true,
-        media_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(item.id)}`,
+        media_url: `/api/tinsnips/media/${encodeURIComponent(target.key)}/${encodeURIComponent(item.id)}`,
       }))
   }
 
   async openMedia(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia> {
     try {
-      const opened = await this.jira.streamAttachmentContent(target.id, mediaId, { range, maxBytes: tinsnipsMediaMaxBytes, signal })
+      const opened = await this.jiraTarget.streamAttachmentContent(target.id, mediaId, { range, maxBytes: tinsnipsMediaMaxBytes, signal })
       return { status: opened.status, headers: opened.headers, body: opened.body, closedReason: null }
     } catch (error) {
       const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 0
       if (status === 401 || status === 403) {
         return { status: 403, headers: {}, body: null, closedReason: 'This source cannot be opened' }
       }
+      if (status === 416) return { status, headers: {}, body: null, closedReason: 'Range not satisfiable' }
       if (status === 404) return { status: 404, headers: {}, body: null, closedReason: 'Media not found' }
       return { status: 502, headers: {}, body: null, closedReason: 'Media read failed' }
     }
   }
 
   async readHold(target: InspectorCardTarget): Promise<TinsnipsHold | null> {
-    const result = await this.jira.get(target.id, false)
+    const result = await this.jiraTarget.get(target.id, false)
     if (result.outcome !== 'available' || !result.card) return { kind: 'unreadable', text: 'Card hold could not be read' }
+    if (result.card.status !== 'Ready for Review') return { kind: 'other', text: 'Card left review' }
     return holdFromCard(result.card as {
       status?: string
       decision_questions?: unknown
@@ -238,6 +253,7 @@ async function mcpCall(address: string, token: string, callerName: string, name:
   const response = await fetch(`${address.replace(/\/+$/, '')}/api/reconciliation/mcp`, {
     method: 'POST',
     headers: {
+      Accept: 'application/json, text/event-stream',
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
       'X-Tinstar-Caller': callerName,
@@ -252,6 +268,7 @@ async function mcpCall(address: string, token: string, callerName: string, name:
   if (!response.ok) throw new Error(`Tin Star read failed (${response.status})`)
   const body = await response.json() as { result?: { content?: Array<{ text?: string }>; isError?: boolean }; error?: { message?: string } }
   if (body.error?.message) throw new Error(body.error.message)
+  if (body.result?.isError) throw new Error('Read tool failed')
   const text = body.result?.content?.[0]?.text
   if (!text) throw new Error('Tin Star read returned no content')
   return JSON.parse(text) as Record<string, unknown>
@@ -263,6 +280,7 @@ export class RemoteTinStarSource implements CardSource {
 
   constructor(private readonly remote: NonNullable<LoadedTinsnipsConfig['remote']>) {}
   private readonly ids = new Map<string, string>()
+  private readonly copies = new Map<string, RawWorkCardRecord>()
 
   private async token() {
     return (await readFile(this.remote.tokenFile, 'utf8')).trim()
@@ -270,7 +288,7 @@ export class RemoteTinStarSource implements CardSource {
 
   async listReviewCards(): Promise<CardListResult> {
     const token = await this.token()
-    const targets: InspectorCardTarget[] = []
+    const targets: CardListResult['targets'] = []
     let offset = 0
     let expected: number | null = null
     const gaps: string[] = []
@@ -280,7 +298,7 @@ export class RemoteTinStarSource implements CardSource {
         limit: 100,
         offset,
       })
-      const records = Array.isArray(search.records) ? search.records as Array<{ card?: { id?: string; source?: { source?: { displayKey?: string } }; properties?: { Name?: { value?: string } } } }> : []
+      const records = Array.isArray(search.records) ? search.records as Array<{ card?: { id?: string; source?: { last_edited_time?: string; source?: { displayKey?: string }; properties?: { Name?: { value?: string } } } } }> : []
       expected ??= typeof search.total === 'number' ? search.total : records.length
       const coverage = search.coverage as { intentions?: { status?: string; coverage?: string; sources?: Array<{ source?: string; status?: string; coverage?: string; hasMore?: boolean }> } } | undefined
       const board = coverage?.intentions
@@ -301,7 +319,7 @@ export class RemoteTinStarSource implements CardSource {
           continue
         }
         this.ids.set(key, id)
-        targets.push({ id, key, title: String(row.card?.properties?.Name?.value ?? key) })
+        targets.push({ id, key, lastEdited: row.card?.source?.last_edited_time, title: String(row.card?.source?.properties?.Name?.value ?? key) })
       }
       const next = typeof search.next_offset === 'number' ? search.next_offset : null
       if (next === null || next >= (expected ?? 0) || records.length === 0) break
@@ -317,90 +335,63 @@ export class RemoteTinStarSource implements CardSource {
   }
 
   async resolveCard(cardKey: string): Promise<InspectorCardTarget | null> {
+    const id = this.ids.get(cardKey)
+    if (id) return { id, key: cardKey, title: cardKey }
     const listed = await this.listReviewCards()
     return listed.targets.find(item => item.key === cardKey || item.id === cardKey) ?? null
   }
 
   async readHold(target: InspectorCardTarget): Promise<TinsnipsHold | null> {
-    const token = await this.token()
-    const record = await mcpCall(this.remote.address, token, this.remote.callerName, 'get_work', {
-      card_id: this.ids.get(target.key) ?? target.id,
-      details: true,
-    })
-    return holdFromCard((record.card ?? null) as {
-      status?: string
-      decision_questions?: unknown
-      blocker?: unknown
-      follow_on_hold?: string | null
-      prerequisite?: { state?: string | null } | null
-    } | null)
+    const card = this.copies.get(target.id)?.card
+    if (card?.status !== 'Ready for Review') return { kind: 'other', text: 'Card left review' }
+    return holdFromCard(card)
   }
 
   async readFacts(target: InspectorCardTarget): Promise<CardFacts> {
-    const token = await this.token()
-    const record = await mcpCall(this.remote.address, token, this.remote.callerName, 'get_work', {
-      card_id: target.id,
-      details: true,
-    })
-    const card = record.card as { url?: string; area?: string; parent?: { key?: string; name?: string; url?: string } } | undefined
-    const parent = card?.parent?.key && card.parent.name
-      ? { label: card.parent.name, key: card.parent.key, url: card.parent.url ?? null }
-      : null
-    return { area: card?.area ?? null, card_url: card?.url ?? null, parent }
+    const card = this.copies.get(target.id)?.card
+    return parentFacts(card)
   }
 
-  async listMedia(_target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]> {
-    return packet.evidence.flatMap(item => {
-      const media = item.media.length ? item.media : [{ kind: 'file', url: null, caption: item.evidence_id }]
-      return media.map((entry, index) => ({
-        media_id: `${item.evidence_id}-${index + 1}`,
-        card_key: packet.card_key,
-        filename: entry.caption.slice(0, 256) || item.evidence_id,
-        mime_type: 'application/octet-stream',
-        size_bytes: null,
-        duration_s: null,
-        access: item.access.status,
-        access_reason: item.access.reason,
-        current: item.build_revision === packet.build.revision && item.access.status === 'available',
-        media_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(`${item.evidence_id}-${index + 1}`)}`,
-      }))
-    })
+  private async attachments(target: InspectorCardTarget) {
+    const url = new URL(this.remote.address.replace(/\/+$/, '') + '/api/reconciliation/attachments')
+    url.searchParams.set('card_id', target.id)
+    const response = await fetch(url, { headers: { Authorization: `Bearer ${await this.token()}`, 'X-Tinstar-Caller': this.remote.callerName } })
+    if (!response.ok) throw new Error('Attachment inventory unavailable')
+    const result = await response.json() as { data: { attachments: JiraAttachmentSummary[] } }
+    return result.data.attachments.filter(item => !/^tinstar-contract-[a-f0-9-]+\.json$/i.test(item.filename))
+  }
+
+  playbackMedia(target: InspectorCardTarget) { return this.listMedia(target) }
+
+  async listMedia(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]> {
+    return (await this.attachments(target).catch(() => [])).map(item => ({
+      media_id: item.id, card_key: target.key, filename: item.filename, mime_type: item.mime_type,
+      size_bytes: item.size, duration_s: null, access: 'available', access_reason: null, current: true,
+      media_url: `/api/tinsnips/media/${encodeURIComponent(target.key)}/${item.id}`,
+    }))
+  }
+
+  async reviewerInput(target: InspectorCardTarget): Promise<ReviewerInput> {
+    const record = this.copies.get(target.id)
+    if (record?.card.status !== 'Ready for Review') throw new Error('Review unavailable')
+    return { record, deps: { serverUrl: this.remote.address, serverToken: await this.token(),
+      jiraReader: async key => {
+        const id = this.ids.get(key)
+        if (!id) return null
+        const read = await mcpCall(this.remote.address, await this.token(), this.remote.callerName, 'get_work', { card_id: id, details: true })
+        return read as unknown as RawWorkCardRecord
+      } } }
   }
 
   async readPacket(target: InspectorCardTarget): Promise<ReviewPacket> {
-    const token = await this.token()
-    const record = await mcpCall(this.remote.address, token, this.remote.callerName, 'get_work', {
-      card_id: target.id,
-      details: true,
+    const record = await mcpCall(this.remote.address, await this.token(), this.remote.callerName, 'get_work', {
+      card_id: target.id, details: true, implementation_contract: { offset: 0, limit: 20 },
     })
-    const { assembleReviewPacket } = await import('../inspector/assemblePacket')
-    const card = record.card as { id?: string; key?: string; name?: string; status?: string; url?: string; last_edited_time?: string; description?: string } | undefined
-    if (!card?.id) throw new Error(`Card ${target.key} unavailable`)
-    const comments = Array.isArray(record.comments) ? record.comments as Array<{ id?: string; body?: string; created_at?: string; author_id?: string }> : []
-    return assembleReviewPacket({
-      card: {
-        id: card.id,
-        key: card.key ?? target.key,
-        title: card.name ?? target.title,
-        status: card.status ?? 'Ready for Review',
-        url: card.url ?? null,
-        updated_at: card.last_edited_time ?? new Date().toISOString(),
-        description: card.description ?? null,
-      },
-      contract: null,
-      comments: {
-        items: comments.map(comment => ({
-          id: String(comment.id ?? ''),
-          body: comment.body ?? '',
-          created_at: comment.created_at ?? new Date().toISOString(),
-          author_id: comment.author_id ?? null,
-        })),
-        complete: record.more_comments !== true,
-        truncated_reason: record.more_comments === true ? 'Comment history was truncated' : null,
-      },
-      attachments: { status: 'available', items: [] },
-      status_history: [],
-    })
+    const attachments = await this.attachments(target).catch(() => null)
+    const copy = record as unknown as RawWorkCardRecord
+    if (copy.card?.key !== target.key || copy.card.id !== target.id) throw new Error('Card identity changed')
+    this.copies.set(target.id, copy)
+    return packetFromCopy({ ...record, attachments })
   }
 
   async openMedia(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia> {
@@ -415,6 +406,17 @@ export class RemoteTinStarSource implements CardSource {
       },
       signal,
     })
+    if (response.status === 200 && range && response.body) {
+      const chunks: Buffer[] = []
+      let total = 0
+      for await (const chunk of response.body as import('node:stream/web').ReadableStream<Uint8Array>) {
+        total += chunk.byteLength
+        if (total > jiraAttachmentMaxBytes) return { status: 403, headers: {}, body: null, closedReason: 'Attachment exceeds the buffered read limit.' }
+        chunks.push(Buffer.from(chunk))
+      }
+      return bufferedMedia(Buffer.concat(chunks), response.headers.get('content-type') ?? 'application/octet-stream', range)
+    }
+    if (!response.ok) await response.body?.cancel()
     if (response.status === 413) {
       return { status: 403, headers: {}, body: null, closedReason: 'This recording is larger than the current Tin Star read and stays closed until the streamed owner read is available' }
     }
@@ -425,11 +427,43 @@ export class RemoteTinStarSource implements CardSource {
       status: response.status,
       headers: {
         'Content-Type': response.headers.get('content-type') ?? 'application/octet-stream',
-        'Accept-Ranges': 'bytes',
+        ...(response.headers.get('content-range') ? { 'Content-Range': response.headers.get('content-range')! } : {}),
+        ...(response.headers.get('accept-ranges') ? { 'Accept-Ranges': response.headers.get('accept-ranges')! } : {}),
         ...(response.headers.get('content-length') ? { 'Content-Length': response.headers.get('content-length')! } : {}),
       },
       body: response.body,
       closedReason: null,
     }
   }
+}
+
+export function packetFromCopy(copy: Record<string, unknown>) {
+  const record = copy as unknown as RawWorkCardRecord
+  const card = record.card
+  if (!card?.id || !card.key || !card.status) throw new Error('Card identity unavailable')
+  const attachments = (copy.attachments as JiraAttachmentSummary[] | null)?.filter(item => !/^tinstar-contract-[a-f0-9-]+\.json$/i.test(item.filename))
+  const updated = String(card.updated_at ?? card.last_edited_time ?? '')
+  const gaps: string[] = []
+  if (!record.changelog) gaps.push('Status history unavailable')
+  if (!record.comments || record.more_comments) gaps.push('Comment history incomplete')
+  if (!attachments) gaps.push('Attachment list unavailable')
+  let contract = null
+  try { contract = parseContractReadback(record.implementation_contract) }
+  catch { gaps.push('Contract unavailable') }
+  const input: AssembleReviewPacketInput = {
+    card: { id: card.id, key: card.key, title: card.name ?? card.key, status: card.status, url: card.url,
+      updated_at: updated, owner: card.owner, description: card.description,
+      epic: card.epic as AssembleReviewPacketInput['card']['epic'],
+      initiative: card.initiative as AssembleReviewPacketInput['card']['initiative'],
+      links: card.links as AssembleReviewPacketInput['card']['links'] },
+    contract,
+    comments: { items: (record.comments ?? []).map(item => ({ ...item, body: item.body ?? '' })),
+      complete: Boolean(record.comments) && !record.more_comments, truncated_reason: record.more_comments ? 'Comment history truncated' : null },
+    attachments: attachments ? { status: 'available', items: attachments.map(item => ({ ...item, access: 'available' })) }
+      : { status: 'unavailable', reason: 'Attachment list unavailable' },
+    status_history: record.changelog?.filter(item => item.field === 'status').map(item => ({
+      entry_id: item.id, from: item.from, to: item.to, occurred_at: item.created_at,
+    })),
+  }
+  return { ...assembleReviewPacket(input, { trustIndependentComments: false }), read_gaps: gaps }
 }

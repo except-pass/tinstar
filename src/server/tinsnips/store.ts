@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import { getConfigRoot } from '../configRoot'
 import type { ReviewerVerdictRef } from '../../shared/reviewPacket'
-import type { TinsnipsReviewRun } from '../../shared/tinsnipsApi'
+import type { TinsnipsReviewRun, TinsnipsChapter, TinsnipsSkipRequest } from '../../shared/tinsnipsApi'
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 
@@ -35,6 +35,7 @@ export class TinsnipsStore {
         card_key TEXT PRIMARY KEY,
         payload TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS submissions (selection_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS selections (
         selection_id TEXT PRIMARY KEY,
         payload TEXT NOT NULL
@@ -73,11 +74,15 @@ export class TinsnipsStore {
     `).run(cardKey, verdict.review_cycle_id, verdict.packet_version, verdict.logged_at, JSON.stringify(verdict))
   }
 
-  latestVerdict(cardKey: string): ReviewerVerdictRef | null {
+  latestVerdict(cardKey: string, cardId?: string): ReviewerVerdictRef | null {
     const row = this.db.prepare(`
       SELECT payload FROM verdicts WHERE card_key = ? ORDER BY logged_at DESC LIMIT 1
     `).get(cardKey) as { payload: string } | undefined
-    return row ? JSON.parse(row.payload) as ReviewerVerdictRef : null
+    if (!row) return null
+    const verdict = JSON.parse(row.payload) as ReviewerVerdictRef
+    // A key reused for another record must not inherit the saved review.
+    if (cardId && verdict.saved_card_id && verdict.saved_card_id !== cardId) return null
+    return verdict
   }
 
   saveReviewRun(run: TinsnipsReviewRun) {
@@ -92,16 +97,21 @@ export class TinsnipsStore {
     return row ? JSON.parse(row.payload) as TinsnipsReviewRun : null
   }
 
-  saveSkip(cardKey: string, payload: unknown) {
+  saveSkip(cardKey: string, payload: TinsnipsSkipRequest) {
     this.db.prepare(`
       INSERT INTO skips (card_key, payload) VALUES (?, ?)
       ON CONFLICT(card_key) DO UPDATE SET payload = excluded.payload
     `).run(cardKey, JSON.stringify(payload))
   }
 
-  skip(cardKey: string): unknown | null {
+  skip(cardKey: string, cycle: string, version: string): TinsnipsSkipRequest | null {
     const row = this.db.prepare('SELECT payload FROM skips WHERE card_key = ?').get(cardKey) as { payload: string } | undefined
-    return row ? JSON.parse(row.payload) : null
+    const skip = row ? JSON.parse(row.payload) as TinsnipsSkipRequest : null
+    return skip?.review_cycle_id === cycle && skip.packet_version === version ? skip : null
+  }
+
+  claim(selectionId: string, operationId: string) {
+    return this.db.prepare('INSERT OR IGNORE INTO submissions VALUES (?, ?)').run(selectionId, operationId).changes === 1
   }
 
   saveSelection(selectionId: string, payload: unknown) {
@@ -137,9 +147,14 @@ export class TinsnipsStore {
     `).run(cardKey, chapterId, packetVersion, JSON.stringify(payload))
   }
 
-  chapters(cardKey: string): unknown[] {
-    const rows = this.db.prepare('SELECT payload FROM chapters WHERE card_key = ?').all(cardKey) as Array<{ payload: string }>
-    return rows.map(row => JSON.parse(row.payload))
+  chapters(cardKey: string, version: string): TinsnipsChapter[] {
+    const rows = this.db.prepare('SELECT payload, packet_version FROM chapters WHERE card_key = ?').all(cardKey) as Array<{ payload: string; packet_version: string }>
+    return rows.map(row => {
+      const chapter = JSON.parse(row.payload) as TinsnipsChapter
+      return row.packet_version === version ? chapter : {
+        ...chapter, blocks: undefined, voice_available: false, current: false, media_url: null, original_url: null, fallback_reason: 'stale_build' as const,
+      }
+    })
   }
 
   saveSnapshot(snapshotId: string, scope: string, payload: unknown) {

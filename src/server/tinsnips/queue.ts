@@ -1,5 +1,5 @@
 import {
-  rankReviewQueueCard,
+  rankReviewQueueCard, reviewFindingSchema, reviewerVerdictCurrency, evidenceItemSchema,
   type ReviewPacket,
   type ReviewerVerdictRef,
 } from '../../shared/reviewPacket'
@@ -12,23 +12,47 @@ import {
   type TinsnipsHold,
   type TinsnipsQueueAnswer,
   type TinsnipsQueueCard,
-  type TinsnipsReviewRun,
+  type TinsnipsReviewRun, type TinsnipsOperationAnswer,
 } from '../../shared/tinsnipsApi'
+import { runWithConcurrency } from '../inspector/reader'
 import { approvalDestination } from './hold'
 import { TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
-import type { CardSource } from './source'
+import type { CardSource, CardFacts } from './source'
 import type { TinsnipsStore } from './store'
 import { cardVoiceState } from './voice'
 
 export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0]) {
   const rank = rankReviewQueueCard(input)
-  const failed = input.packet?.findings.some(finding => finding.state === 'fail')
+  // A new owner question takes priority even when the worker packet still says gathering.
+  if (rank.verdict_currency === 'current' && ['needs_owner', 'return'].includes(input.verdict!.recommendation.action)) {
+    rank.bucket = 'needs_input'
+    rank.eligible = false
+  }
+  const failed = input.packet?.findings.some(finding => finding.state === 'fail') ||
+    (rank.verdict_currency === 'current' && input.verdict?.recommendation.action === 'return')
   const destination = failed || input.hold ? null : approvalDestination(rank.destination)
+  if (rank.eligible && (input.verdict?.open_question || input.verdict?.doubt || input.verdict?.recommendation.remaining_question)) {
+    return { ...rank, destination, eligible: false, bucket: 'needs_input' as const }
+  }
   if (rank.eligible && (!destination || destination !== input.verdict?.recommendation.destination)) {
     return { ...rank, destination: null, eligible: false, bucket: 'needs_input' as const }
   }
   return { ...rank, destination }
+}
+
+export function reviewedPacket(raw: ReviewPacket, verdict: ReviewerVerdictRef | null): ReviewPacket {
+  if (!verdict || reviewerVerdictCurrency(raw, verdict) !== 'current' || !Array.isArray(verdict.findings)) return raw
+  const findings = raw.findings.map(original => {
+    const result = reviewFindingSchema.safeParse((verdict.findings as ReviewPacket['findings']).find(item => item.criterion_id === original.criterion_id))
+    if (!result.success || original.state === 'fail' || original.state === 'waived') return original
+    return result.data
+  })
+  const evidence = new Map(raw.evidence.map(item => [item.evidence_id, item]))
+  for (const item of evidenceItemSchema.array().parse(verdict.opened_evidence ?? [])) {
+    if (item.reported_by.startsWith('inspector:') && !evidence.has(item.evidence_id)) evidence.set(item.evidence_id, item)
+  }
+  return { ...raw, findings, evidence: [...evidence.values()], recommendation: verdict.recommendation }
 }
 
 function mediaStatus(packet: ReviewPacket): TinsnipsQueueCard['media_status'] {
@@ -57,47 +81,71 @@ export async function resolveCardTarget(source: CardSource, cardKey: string) {
   return listed.targets.find(item => item.key === cardKey) ?? null
 }
 
+export interface QueueCopy {
+  lastEdited: string
+  packet: ReviewPacket
+  facts: CardFacts | null
+  hold: TinsnipsHold | null
+}
+
 export async function buildQueueAnswer(input: {
   source: CardSource
   store: TinsnipsStore
   liveActions: boolean
   snapshotId?: string
   now?: () => string
+  onListed?: (count: number) => void
+  copies?: Map<string, QueueCopy>
+  previous?: Map<string, QueueCopy>
   packets?: Map<string, ReviewPacket>
 }): Promise<TinsnipsQueueAnswer> {
   const now = input.now ?? (() => new Date().toISOString())
   const listed = await input.source.listReviewCards().catch(() => ({
     targets: [], complete: false, expected: null, reason: 'Queue search failed',
   }))
-  const cards: TinsnipsQueueCard[] = []
-  for (const target of listed.targets) {
+  input.onListed?.(listed.targets.length)
+  const cards = await runWithConcurrency(listed.targets, 6, async (target): Promise<TinsnipsQueueCard> => {
     let packet: ReviewPacket | null = null
     let readStatus: TinsnipsQueueCard['read_status'] = 'found'
     let hold: TinsnipsHold | null = null
     let readReason: string | null = null
+    let facts: CardFacts | null = null
+    const previous = input.previous?.get(target.id)
     try {
-      packet = await input.source.readPacket(target)
+      if (listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited && previous.packet.card_key === target.key) {
+        packet = previous.packet
+        facts = previous.facts
+        hold = previous.hold
+      } else {
+        packet = await input.source.readPacket(target)
+        hold = await input.source.readHold?.(target) ?? null
+        facts = await input.source.readFacts?.(target).catch(() => null) ?? null
+      }
+      if (target.lastEdited && hold?.kind !== 'unreadable')
+        input.copies?.set(target.id, { lastEdited: target.lastEdited, packet, facts, hold })
       input.packets?.set(target.key, packet)
-      hold = input.source.readHold ? await input.source.readHold(target) : null
     } catch {
       readStatus = 'failed'
       readReason = 'This card could not be read.'
     }
-    const facts = input.source.readFacts ? await input.source.readFacts(target).catch(() => null) : null
-    const verdict = input.store.latestVerdict(target.key)
+    const verdict = input.store.latestVerdict(target.key, target.id)
+    if (packet) packet = reviewedPacket(packet, verdict)
     const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null })
-    const skip = input.store.skip(target.key) as { path?: TinsnipsQueueCard['skip_path'] } | null
-    const later = skip?.path === 'later'
-    cards.push({
+    const skip = packet && input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
+    const skipped = Boolean(skip)
+    return {
       card_key: target.key,
       card_title: packet?.card_title ?? target.title,
+      contract_version: packet?.contract_version ?? null,
+      target_id: target.id,
+      verdict_at: verdict?.logged_at ?? null,
       area: cardArea(facts?.area),
       card_url: facts?.card_url ?? null,
       review_cycle_id: packet?.review_cycle_id ?? null,
       packet_version: packet?.packet_version ?? null,
       build_revision: packet?.build.revision ?? null,
-      bucket: later ? 'needs_input' : ranked.bucket,
-      eligible: later ? false : ranked.eligible,
+      bucket: skipped ? 'needs_input' : ranked.bucket,
+      eligible: skipped ? false : ranked.eligible,
       destination: approvalDestination(ranked.destination),
       remaining_question: packet?.recommendation.remaining_question ?? readReason,
       hold,
@@ -107,8 +155,8 @@ export async function buildQueueAnswer(input: {
       record_label: input.source.label,
       verdict_currency: ranked.verdict_currency,
       read_status: readStatus,
-    })
-  }
+    }
+  })
 
   const read = cards.filter(card => card.read_status === 'found').length
   const complete = listed.complete && read === cards.length && (listed.expected === null || read === listed.expected)
@@ -146,22 +194,33 @@ export async function buildCardAnswer(input: {
 }): Promise<TinsnipsCardAnswer> {
   const target = await resolveCardTarget(input.source, input.cardKey)
   if (!target) throw new TinsnipsNotFoundError(`Card ${input.cardKey} is not in the current queue`)
-  const packet = input.packet ?? await input.source.readPacket(target)
+  const raw = input.packet ?? await input.source.readPacket(target)
+  const verdict = input.store.latestVerdict(target.key, target.id)
+  const packet = { ...reviewedPacket(raw, verdict) }
   const hold = input.source.readHold ? await input.source.readHold(target) : null
   const facts = input.source.readFacts ? await input.source.readFacts(target) : null
-  const verdict = input.store.latestVerdict(target.key)
   const ranked = rankCard({
     packet,
     readStatus: 'found',
     verdict,
     hold: hold?.text ?? null,
   })
-  const skip = input.store.skip(target.key) as { path?: TinsnipsCardAnswer['skip_path'] } | null
-  const later = skip?.path === 'later'
-  const storedChapters = input.store.chapters(target.key) as TinsnipsCardAnswer['chapters']
+  const skip = input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
+  const skipped = Boolean(skip)
   const media = input.source.listMedia
     ? await input.source.listMedia(target, packet)
     : packetMediaFallback(packet)
+  const saved = skip ? input.store.operation(skip.operation_id) as { answer: TinsnipsOperationAnswer } | null : null
+  const request = saved?.answer.skip?.evidence_request
+  if (request) packet.evidence_requests = [...packet.evidence_requests.filter(item => item.request_id !== request.request_id), request]
+  const run = input.store.reviewRun(target.key)
+  const storedChapters = input.store.chapters(target.key, packet.packet_version).map(chapter => {
+    if (!chapter.current || !chapter.original_url) return chapter
+    const original = media.find(item => item.media_url === chapter.original_url)
+    if (original?.current && original.access === 'available') return chapter
+    return { ...chapter, current: false, voice_available: false, blocks: undefined,
+      original_url: null, media_url: null, fallback_reason: 'access_denied' as const }
+  })
   const voice = cardVoiceState(storedChapters)
   return tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,
@@ -171,6 +230,7 @@ export async function buildCardAnswer(input: {
     packet,
     presentation: buildPresentationOverlay({
       packet,
+      verdict: ranked.verdict_currency === 'current' ? verdict : null,
       chapters: storedChapters,
       media,
       area: facts?.area,
@@ -179,11 +239,13 @@ export async function buildCardAnswer(input: {
     }),
     verdict,
     verdict_currency: ranked.verdict_currency,
-    bucket: later ? 'needs_input' : ranked.bucket,
-    eligible: later ? false : ranked.eligible,
+    bucket: skipped ? 'needs_input' : ranked.bucket,
+    eligible: skipped ? false : ranked.eligible,
     destination: approvalDestination(ranked.destination),
     hold,
-    coverage: { complete: true, expected: 1, read: 1, reason: null },
+    coverage: Array.isArray(packet.read_gaps) && packet.read_gaps.length
+      ? { complete: false, expected: 1, read: 1, reason: packet.read_gaps.join('; ') }
+      : { complete: true, expected: 1, read: 1, reason: null },
     chapters: storedChapters,
     media,
     history: [{
@@ -191,8 +253,9 @@ export async function buildCardAnswer(input: {
       at: packet.assembled_at,
       kind: 'assembled',
       summary: `Packet ${packet.packet_version} assembled for review cycle ${packet.review_cycle_id}.`,
-    }],
-    review_run: input.store.reviewRun(target.key) ?? idleRun(target.key, packet.packet_version),
+    }, ...(run?.finished_at ? [{ entry_id: String(run.revision_id ?? run.finished_at), at: run.finished_at,
+      kind: 'reviewed', summary: run.message ?? 'Review finished.' }] : [])],
+    review_run: run?.packet_version === packet.packet_version ? run : idleRun(target.key, packet.packet_version),
     evidence_requests: packet.evidence_requests,
     skip_path: skip?.path ?? null,
     live_actions_enabled: input.liveActions,

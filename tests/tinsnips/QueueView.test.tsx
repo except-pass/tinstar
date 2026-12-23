@@ -1,0 +1,52 @@
+import { fireEvent, render, screen, within } from '@testing-library/react'
+import { describe, expect, it } from 'vitest'
+import { SampleTinSnipsClient } from '../../src/tinsnips/review/sampleClient'
+import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
+
+describe('TinSnips queue screen', () => {
+  it('shows two summary rows, search, filters and a quiet gathering count', async () => {
+    render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+    expect(await screen.findByText('Need your input')).toBeInTheDocument()
+    const options = screen.getByRole('region', { name: 'Review options' })
+    expect(within(options).getByRole('button', { name: 'Review' })).toBeEnabled()
+    expect(screen.getByText('Recommended for approval')).toBeInTheDocument()
+    expect(within(options).getByRole('button', { name: 'Spot-check' })).toBeEnabled()
+    expect(within(options).getByRole('button', { name: /Approve 2/ })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'All' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Needs input' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Recommended' })).toBeInTheDocument()
+    expect(screen.getByText('4 cards still gathering evidence')).toBeInTheDocument()
+    expect(screen.getByText('Sample')).toBeInTheDocument()
+    expect(screen.queryByText('Live actions are switched off.')).not.toBeInTheDocument()
+    expect(screen.queryByText('Prototype')).not.toBeInTheDocument()
+    expect(screen.queryByText('Reset')).not.toBeInTheDocument()
+  })
+
+  it('filters the compact rows and hides gathering cards from the list', async () => {
+    render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+    expect(await screen.findByText('Confirm sample cart footer spacing')).toBeInTheDocument()
+    expect(screen.queryByText('Collect missing sample reconnect proof')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Needs input' }))
+    expect(screen.getByText('Confirm sample cart footer spacing')).toBeInTheDocument()
+    expect(screen.queryByText('Keep sample export jobs idempotent')).not.toBeInTheDocument()
+    expect(screen.queryByText('4 cards still gathering evidence')).not.toBeInTheDocument()
+  })
+
+  it('searches by title or card id', async () => {
+    render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+    expect(await screen.findByText('Confirm sample cart footer spacing')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Search cards' }))
+    fireEvent.change(screen.getByLabelText('Search by title or card ID'), { target: { value: 'DEMO-202' } })
+    expect(screen.getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
+    expect(screen.queryByText('Confirm sample cart footer spacing')).not.toBeInTheDocument()
+  })
+
+  it('does not approve from the first bulk button', async () => {
+    render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+    expect(await screen.findByRole('button', { name: /Approve 2/ })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Approve 2/ }))
+    const dialog = screen.getByRole('dialog', { name: 'Approve 2 cards?' })
+    expect(dialog).toBeInTheDocument()
+    expect(within(dialog).getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
+  })
+})
