@@ -217,7 +217,8 @@ export function jiraCatchupObserver(config, token, secret, { request = fetch, no
     try {
       const state = await retryBusy(() => journal.jiraCatchupState(sourceId, started - config.catchupLookbackMinutes * minute))
       const since = Math.max(state.floor, state.through - 5 * minute)
-      const scan = state.resume ?? { until: Math.min(started - 2 * minute, state.through + 60 * minute) }
+      // Keep the cutoff fixed across passes: edits to completed issues belong to the next scan.
+      const scan = state.resume ?? { until: started - 2 * minute }
       if (scan.until < state.through) return true
       try {
         await compare({ config, token, secret, redact, journal, retryBusy, reads, started, since, now, log }, scan)

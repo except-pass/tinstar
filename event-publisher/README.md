@@ -379,8 +379,8 @@ Jira can only return the current body and visibility of a comment that still exi
 
 The first run starts `jira.catchupLookbackMinutes` minutes in the past (default
 60, range 1–10080). The journal saves this starting point before the first read.
-Each pass compares up to one hour of elapsed time, overlaps the previous five
-minutes for indexing lag and leaves the newest two minutes for webhooks.
+Each scan covers all missed time through two minutes before it starts to allow
+for webhooks, with five minutes of overlap for indexing lag.
 A search with no matching issues costs one request. The limit is **80 Jira
 requests per pass**, including search pages, comment pages, changelog counts
 and pages, and any routing lookups. A busy pass saves its position for the
