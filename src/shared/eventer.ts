@@ -866,7 +866,7 @@ export const eventerWaitComparisonExceptionSchema = z.object({
   condition: bodyText,
   reason: bodyText,
   owner: shortLabel,
-  next_check_in: isoDateTime,
+  next_check_in: z.union([z.string().date(), isoDateTime]),
   recorded_by: shortLabel,
   recorded_at: isoDateTime,
 }).strict()

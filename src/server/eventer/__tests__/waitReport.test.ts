@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { eventerWaitComparisonReportSchema } from '../../../shared/eventer'
+import { eventerWaitComparisonReportSchema, type EventerCondition } from '../../../shared/eventer'
 import { waitLine } from '../../../shared/waitingForPolicy'
 import { fixtureQueue, fixtureScene, fixtureSources } from '../../../../test-fixtures/reconciliation/scenes'
 import { loadReconciliationConfig } from '../../reconciliation/config'
@@ -207,12 +207,14 @@ describe('Eventer read-only waiting card comparison report', () => {
     const blocker = { type: 'Event' as const, target: topic, unblocks_when: 'Device online' }
     const card = (key: string, options: Partial<Parameters<typeof jiraCard>[0]> = {}) =>
       jiraCard({ issueId: key, key, waitId: topic, waitText: blocker.unblocks_when, nextCheckIn: nextCheck, ...options })
-    const register = (key: string, operation: string, stage = 'armed') => {
+    const register = (key: string, operation: string, stage = 'armed', condition: EventerCondition = {
+      type: 'current_state', topic, filters: [{ field: 'online', op: 'eq', value: true }],
+    }) => {
       store.writeCardWaitIntent({
         operation_id: operation, jira_actor: owner, card_id: card(key).id, issue_id: key, card_key: key,
         expected_from_status: 'In Progress', expected_owner: owner, pre_wait_generation: null,
-        blocker, next_check_in: nextCheck, label: 'Bench wait',
-        condition: { type: 'current_state', topic, filters: [{ field: 'online', op: 'eq', value: true }] },
+        blocker: { ...blocker, target: key === 'paused' ? 'bench-events' : topic }, next_check_in: nextCheck, label: 'Bench wait',
+        condition,
         lifetime: { kind: 'once_with_deadline', deadline_at: nextCheck, notify_on_timeout: true },
         action: { kind: 'wake_me', target_id: targetId, message: 'Device online' },
         caller: { id: owner, kind: 'mate', verification: 'proven' },
@@ -221,7 +223,6 @@ describe('Eventer read-only waiting card comparison report', () => {
       })
       if (stage === 'pending') return
       store.registerPendingCardWaitListener(operation)
-      if (stage === 'paused') return
       if (stage === 'failed') {
         store.failCardWaitIntent(operation, 'Card changed before arming')
         return
@@ -233,23 +234,31 @@ describe('Eventer read-only waiting card comparison report', () => {
     const old = register('replaced', 'previous')!
     const current = register('replaced', 'current')!
     expect(store.getListener(old.listener_id)?.status).toBe('cancelled')
-    const ended = register('ended', 'ended')!
+    register('ended', 'earlier-failure', 'failed')
+    harness.advanceMs(1)
+    const unobserved = { type: 'current_state' as const, topic: 'tinstar.state.guardian.other',
+      filters: [{ field: 'online', op: 'eq' as const, value: true }] }
+    const ended = register('ended', 'ended', 'armed', unobserved)!
     store.retireCardWaitListeners(card('ended').id, 'Wait ended')
     expect(store.getListener(ended.listener_id)?.status).toBe('cancelled')
     register('changed', 'changed')
-    register('paused', 'paused', 'paused')
+    const paused = register('paused', 'paused', 'armed', { type: 'next_occurrence', family: 'guardian', filters: [] })!
+    store.pauseListener(paused.listener_id, paused.caller)
     register('pending', 'pending', 'pending')
-    register('failed', 'failed', 'failed')
+    register('failed', 'earlier-success')
+    store.retireCardWaitListeners(card('failed').id, 'Wait ended')
+    harness.advanceMs(1)
+    register('failed', 'failed', 'failed', unobserved)
     store.recordManualWaitException({
       operation_id: 'manual', card_id: card('manual').id, card_key: 'manual',
       wait_generation: 'manual-generation', blocker, condition: 'Device online',
-      reason: 'Manual check required', owner, next_check_in: nextCheck,
+      reason: 'Manual check required', owner, next_check_in: '2026-10-18',
       recorded_by: owner, recorded_at: iso(T0), active: true,
     })
 
     const marker = 'tinstar-wait-v1 {"field":"online","equals":true}'
     const waiting = [
-      card('replaced'), card('ended'), card('manual'), card('paused'), card('pending'), card('failed'),
+      card('replaced'), card('ended'), card('manual'), card('paused', { waitId: 'bench-events' }), card('pending'), card('failed'),
       card('proposal', { waitText: waitLine({ type: 'Event', id: topic, dependency: topic, unblocks_when: marker }) }),
       card('changed', { waitText: 'A different wait on the same device' }),
       card('unregistered', { waitText: 'Wait for approval' }),
@@ -301,7 +310,7 @@ describe('Eventer read-only waiting card comparison report', () => {
       stdout: line => cliLines.push(line),
     })).toBe(0)
     const cliReport = JSON.parse(cliLines.join('\n'))
-    const httpRes = await fetch(`${harness.baseUrl}/api/reconciliation/eventer/wait-report`, {
+    const httpRes = await fetch(`${harness.baseUrl}/api/reconciliation/eventer/wait-report?owner=mate-beta`, {
       headers: { Authorization: `Bearer ${harness.mcpToken}` },
     })
     expect(httpRes.status).toBe(200)
@@ -340,7 +349,7 @@ describe('Eventer read-only waiting card comparison report', () => {
     })
     expect(byKey.get('manual')).toMatchObject({
       registration_state: 'manual_exception',
-      manual_exception: { operation_id: 'manual', reason: 'Manual check required', owner },
+      manual_exception: { operation_id: 'manual', reason: 'Manual check required', owner, next_check_in: '2026-10-18' },
     })
     for (const key of ['paused', 'pending', 'failed']) {
       expect(byKey.get(key)?.registration_state).toBe(key + '_registration')
@@ -366,23 +375,65 @@ describe('Eventer read-only waiting card comparison report', () => {
     expect(byKey.get('work')).toMatchObject({ type: 'Work', proposed_listener: null })
     expect(report.board_coverage.status).toBe('complete')
 
-    const filteredMcp = JSON.parse((await mcpClient.callTool({
-      name: 'events',
-      arguments: { action: 'wait_report', wait_type: 'Actor', owner: 'mate-beta' },
-    }) as { content: Array<{ text: string }> }).content[0]!.text)
-    expect(filteredMcp.cards.map((c: { wait: { card_key: string } }) => c.wait.card_key)).toEqual(['actor'])
+    for (const key of ['ended', 'failed']) {
+      expect(byKey.get(key)?.event_sources).toMatchObject([{ source_id: unobserved.topic, freshness: 'missing' }])
+    }
+    for (const filter of [{ card_id: 'actor' }, { wait_type: 'Actor' }, { owner: 'mate-beta' }, { registration_state: 'registered' }]) {
+      expect(eventer.eventsTool({ action: 'wait_report', ...filter }).ok).toBe(false)
+    }
 
     // Aging past fresh_until updates reported source health and card freshness without mutating SQLite.
     harness.advanceMs(35_000)
-    const proposal = eventer.waitComparisonReport({ card_id: 'proposal' }).cards[0]!
-    expect(proposal.source.freshness).toBe('fresh')
-    expect(proposal.event_sources).toMatchObject([{ source_id: 'guardian:bench', freshness: 'stale' }])
+    const stale = eventer.waitComparisonReport()
+    for (const key of ['proposal', 'paused']) {
+      const entry = stale.cards.find(c => c.wait.card_key === key)!
+      expect(entry.source.freshness).toBe('fresh')
+      expect(entry.event_sources).toMatchObject([{
+        source_id: 'guardian:bench', freshness: 'stale', health: 'stale', reason: expect.stringMatching(/expired/),
+      }])
+    }
+    store.ingestState({
+      kind: 'state', event_id: 'future', source_id: 'guardian:bench', environment: 'fixture',
+      family: 'guardian', topic, subject: { type: 'resource', id: 'bench' }, observed_at: iso(T0 + 50_000),
+      fresh_until: iso(T0 + 60_000), revision: null, freshness: 'fresh', state: { online: false },
+      summary: 'Offline', evidence_pointer: null,
+    })
+    const future = eventer.waitComparisonReport()
+    for (const key of ['proposal', 'paused']) {
+      expect(future.cards.find(c => c.wait.card_key === key)?.event_sources).toMatchObject([{
+        freshness: 'unknown', health: 'unknown', reason: expect.stringMatching(/future/),
+      }])
+    }
     harness.advanceMs(115_000)
     const agedReport = harness.eventer.waitComparisonReport()
     expect(agedReport.board_coverage.status).toBe('unknown')
     expect(agedReport.cards[0]!.source).toMatchObject({ health: 'stale', freshness: 'stale' })
 
     harness.eventer.stop()
+  })
+
+  it('keeps special revision markers visible without proposing literal comparisons', async () => {
+    const { eventer } = await setupHarness()
+    const token = 'a'.repeat(64)
+    const marker = (key: string, waitId: string, field: string) => jiraCard({
+      issueId: key, key, waitId, waitText: 'tinstar-wait-v1 ' + JSON.stringify({ field, equals: 'b'.repeat(40) }),
+    })
+    eventer.syncBoardObservation(boardObservation([
+      marker('workflow', `tinstar.coordinator.workflow.${token}.${token}.${token}`, 'revision'),
+      marker('release', 'tinstar.state.release.cmsandbox.prod', 'publishedRevision'),
+      marker('metadata', 'tinstar.state.guardian.bench', 'topic'),
+    ]))
+    const report = eventer.waitComparisonReport()
+    for (const key of ['workflow', 'release']) {
+      const entry = report.cards.find(c => c.wait.card_key === key)!
+      expect(entry.condition.typed).toBeTruthy()
+      expect(entry.proposed_listener).toBeNull()
+      expect(entry.needs_person_reason).toContain(key)
+      expect(entry.event_sources).toMatchObject([{ source_id: entry.condition.target_id, freshness: 'missing' }])
+    }
+    expect(report.cards.find(c => c.wait.card_key === 'metadata')?.proposed_listener?.condition)
+      .toMatchObject({ filters: [{ field: 'state.topic' }] })
+    eventer.stop()
   })
 
   it('does not create a missing database or migrate an older schema from the CLI', async () => {

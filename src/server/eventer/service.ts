@@ -982,8 +982,8 @@ export class EventerService {
     return { ok: true, binding: derived }
   }
 
-  waitComparisonReport(filters: Pick<EventsToolInput, 'card_id' | 'wait_type' | 'owner' | 'registration_state'> = {}) {
-    return this.store.getWaitComparisonReport(this.now(), filters)
+  waitComparisonReport() {
+    return this.store.getWaitComparisonReport(this.now())
   }
 
   eventsTool(rawInput: unknown) {
@@ -997,7 +997,7 @@ export class EventerService {
     }
     const input: EventsToolInput = parsed.data
     if (input.action === 'wait_report') {
-      return { ok: true as const, ...this.waitComparisonReport(input) }
+      return { ok: true as const, ...this.waitComparisonReport() }
     }
     this.refreshJournalIfConfigured()
     const nowMs = this.now()
@@ -1452,17 +1452,7 @@ export class EventerService {
     }
 
     if (pathname === '/api/reconciliation/eventer/wait-report') {
-      const queryInput = eventsToolSchema.safeParse({
-        action: 'wait_report',
-        card_id: url.searchParams.get('card_id') ?? undefined,
-        wait_type: url.searchParams.get('wait_type') ?? undefined,
-        owner: url.searchParams.get('owner') ?? undefined,
-        registration_state: url.searchParams.get('registration_state') ?? undefined,
-      })
-      if (!queryInput.success) {
-        return fail(res, 'BAD_REQUEST', queryInput.error.issues.map(i => `${i.path.join('.') || 'query'}: ${i.message}`).join('; '), { headers })
-      }
-      return ok(res, this.waitComparisonReport(queryInput.data), { headers })
+      return ok(res, this.waitComparisonReport(), { headers })
     }
 
     if (pathname === '/api/reconciliation/eventer/history') {

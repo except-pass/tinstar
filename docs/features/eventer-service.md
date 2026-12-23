@@ -95,7 +95,7 @@ While the watch is retained, repeating the same `create` request returns the exi
 Authenticated via `Authorization: Bearer <mcp-token>` or an authorized owner session (`Tailscale-User-Login`):
 
 - `GET /api/reconciliation/eventer/snapshot`: returns `EventerSnapshot` in `{ ok: true, data }`.
-- `GET /api/reconciliation/eventer/wait-report`: returns `EventerWaitComparisonReport` in `{ ok: true, data }` (supports optional `card_id`, `wait_type`, `owner`, and `registration_state` query filters).
+- `GET /api/reconciliation/eventer/wait-report`: returns `EventerWaitComparisonReport` in `{ ok: true, data }`.
 - `GET /api/reconciliation/eventer/stream?after=<cursor>`: SSE stream (`Last-Event-ID` wins over `after`) emitting `event: delta` (`EventerDelta`, `replay_side_effects: false`) or `event: resume` (`EventerHistoryResume`) before closing, plus `: keepalive` comments every 15 seconds.
 - `GET /api/reconciliation/eventer/history?after=<cursor>&limit=<1..500>`: returns `EventerHistoryResume` with entries oldest first. Omit `after` to start at the oldest retained entry.
 

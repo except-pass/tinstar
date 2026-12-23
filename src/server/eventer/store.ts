@@ -44,7 +44,8 @@ import {
   type EventerWaitRegistrationState,
   type EventerWaitingOn,
 } from '../../shared/eventer'
-import { parseWaitLine, type WaitingForType } from '../../shared/waitingForPolicy'
+import { workflowBranchTopic } from '../../../event-publisher/ownerRouting.js'
+import { parseWaitLine } from '../../shared/waitingForPolicy'
 import type { JiraRemoval } from '../reconciliation/jiraWork'
 import { parseWaitCondition, type WaitCondition } from '../reconciliation/waitProtocol'
 import type { BoardSourceSync } from './boardCards'
@@ -3415,10 +3416,12 @@ export class EventerStore {
 
   private buildProposedListener(card: EventerCardWait, typed: WaitCondition | null): EventerWaitComparisonProposal | null {
     if (!typed) return null
+    const field = ['environment', 'source_id', 'family', 'event_type', 'topic'].includes(typed.field)
+      ? `state.${typed.field}` : typed.field
     const condition: EventerCondition = {
       type: 'current_state',
       topic: typed.topic,
-      filters: [{ field: typed.field, op: 'eq', value: typed.equals }],
+      filters: [{ field, op: 'eq', value: typed.equals }],
     }
     const family = inferFamily(condition)
     const lifetime: EventerLifetime = card.next_check_in
@@ -3437,26 +3440,18 @@ export class EventerStore {
   }
 
   // Keep cards, registrations and source health on one snapshot without taking a write lock.
-  getWaitComparisonReport(
-    nowMs = this.now(),
-    filters: {
-      card_id?: string
-      wait_type?: WaitingForType
-      owner?: string
-      registration_state?: EventerWaitRegistrationState
-    } = {},
-  ): EventerWaitComparisonReport {
-    return this.inTx(() => this.readWaitComparison(nowMs, filters), 'DEFERRED')
+  getWaitComparisonReport(nowMs = this.now()): EventerWaitComparisonReport {
+    return this.inTx(() => this.readWaitComparison(nowMs), 'DEFERRED')
   }
 
-  private readWaitComparison(nowMs: number, filters: Parameters<EventerStore['getWaitComparisonReport']>[1] = {}) {
+  private readWaitComparison(nowMs: number) {
     const states = this.readStatesMap()
     const nowIso = new Date(nowMs).toISOString()
     const effectiveSources = this.readSourcesMap(nowMs)
     const cardRows = this.db.prepare('SELECT source_id, card_json FROM eventer_cards ORDER BY card_key ASC, card_id ASC')
       .all() as Array<{ source_id: string; card_json: string }>
 
-    const listenersByCard = new Map<string, EventerListener[]>()
+    const listenersByCard = new Map<string, (EventerListener & { updated_at: string })[]>()
     const addByCard = <T>(map: Map<string, T[]>, ref: string, value: T) => {
       let list = map.get(ref)
       if (!list) {
@@ -3474,7 +3469,7 @@ export class EventerStore {
     for (const row of listenerRows) {
       const listener = this.rowToStoredWatch(row).listener
       if (!listener.card_binding) continue
-      addByCard(listenersByCard, listener.card_binding.card_id, listener)
+      addByCard(listenersByCard, listener.card_binding.card_id, { ...listener, updated_at: String(row.updated_at) })
     }
 
     const exceptionsByCard = new Map<string, { exception: EventerWaitComparisonException; blocker: CardWaitBlocker }[]>()
@@ -3544,18 +3539,26 @@ export class EventerStore {
       const pausedListeners = matchingListeners.filter(l => l.status === 'paused')
       const pendingIntents = matchingIntents.filter(i =>
         i.phase === 'intent_written' || i.phase === 'listener_pending' || i.phase === 'card_written')
-      const ended = matchingListeners.find(l => ['matched', 'timed_out', 'expired', 'cancelled'].includes(l.status))
-      const failedIntent = matchingIntents.find(i => i.phase === 'failed')
-      const failedListener = matchingListeners.find(l => l.status === 'failed_to_arm')
+      const ended = matchingListeners.filter(l => ['matched', 'timed_out', 'expired', 'cancelled'].includes(l.status))
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0]
+      const failed = [
+        ...matchingIntents.filter(i => i.phase === 'failed'),
+        ...matchingListeners.filter(l => l.status === 'failed_to_arm'),
+      ].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0]
 
       const { targetId, typed, parseError } = this.deriveWaitCondition(card)
-      const derivedProposal = this.buildProposedListener(card, typed)
+      const proposalIssue = typed?.field === 'revision' && workflowBranchTopic.test(typed.topic)
+        ? 'workflow revisions require a hashed revision token instead of literal equality'
+        : typed?.field === 'publishedRevision' && typed.topic === 'tinstar.state.release.cmsandbox.prod'
+          ? 'release publication requires published status and matching valid revisions'
+          : null
 
       let registrationState: EventerWaitRegistrationState = 'unregistered'
       let proofOfRegistration: EventerWaitComparisonEntry['proof_of_registration'] = null
-      let proposedListener: EventerWaitComparisonProposal | null = derivedProposal
+      let proposedListener = proposalIssue ? null : this.buildProposedListener(card, typed)
       let needsPersonReason: string | null = null
       let waitGeneration = card.wait_generation
+      const conditions = armedListeners.map(l => l.condition)
 
       const intentIsNewerThanException = (intent: CardWaitIntent | undefined) =>
         Boolean(intent && (!activeException || intent.created_at >= activeException.recorded_at))
@@ -3589,11 +3592,13 @@ export class EventerStore {
         waitGeneration = waitGeneration ?? armedListeners[0]!.card_binding?.wait_generation ?? null
       } else if (pausedListeners.length > 0 && (!activeException || intentIsNewerThanException(pausedIntent))) {
         const paused = pausedListeners[0]!
+        conditions.push(paused.condition)
         registrationState = 'paused_registration'
         needsPersonReason = `needs a person, because listener ${paused.listener_id} is paused (${paused.status_reason ?? 'incomplete registration or manually paused'}) and not actively armed`
         waitGeneration = waitGeneration ?? paused.card_binding?.wait_generation ?? null
       } else if (pendingIntents.length > 0 && (!activeException || intentIsNewerThanException(pendingIntents[0]))) {
         const pending = pendingIntents[0]!
+        conditions.push(pending.condition)
         registrationState = 'pending_registration'
         needsPersonReason = `needs a person, because wait registration ${pending.operation_id} is pending in phase ${pending.phase}${pending.status_reason ? ` (${pending.status_reason})` : ''}; repeat the operation to complete or repair it`
         waitGeneration = waitGeneration ?? pending.wait_generation
@@ -3601,14 +3606,16 @@ export class EventerStore {
         registrationState = 'manual_exception'
         needsPersonReason = `needs a person, because explicit manual exception is active (${activeException.reason}); owner ${activeException.owner}, next check-in ${activeException.next_check_in}`
         waitGeneration = waitGeneration ?? activeException.wait_generation
-      } else if (ended && !failedIntent && !failedListener) {
+      } else if (ended && (!failed || ended.updated_at >= failed.updated_at)) {
         registrationState = 'unregistered'
+        conditions.push(ended.condition)
         needsPersonReason = `needs a person, because listener ${ended.listener_id} already reached status ${ended.status} while the card remains in ${card.status}; clear the wait or register the next wait`
-      } else if (failedIntent || failedListener) {
+      } else if (failed) {
+        conditions.push(failed.condition)
         registrationState = 'failed_registration'
-        const detail = failedIntent?.status_reason ?? failedListener?.status_reason ?? 'failed to arm'
+        const detail = failed.status_reason ?? 'failed to arm'
         needsPersonReason = `needs a person, because wait registration failed (${detail}); inspect and register a new wait`
-        waitGeneration = waitGeneration ?? failedIntent?.wait_generation ?? failedListener?.card_binding?.wait_generation ?? null
+        waitGeneration = waitGeneration ?? ('wait_generation' in failed ? failed.wait_generation : failed.card_binding?.wait_generation) ?? null
       } else {
         registrationState = 'unregistered'
         if (card.wait_type === 'Actor') {
@@ -3617,6 +3624,8 @@ export class EventerStore {
           needsPersonReason = 'needs a person, because this wait depends on other Work and has no Eventer listener registered'
         } else if (proposedListener) {
           needsPersonReason = 'needs a person, because no active Eventer listener is registered for this Event wait; review the proposed listener and register it or record a manual exception'
+        } else if (proposalIssue) {
+          needsPersonReason = 'needs a person to define an equivalent listener'
         } else if (parseError) {
           needsPersonReason = `needs a person, because no typed condition could be derived from the malformed wait marker (${parseError})`
         } else {
@@ -3624,8 +3633,17 @@ export class EventerStore {
         }
       }
 
-      const condition = proofOfRegistration?.condition ?? proposedListener?.condition ?? pendingIntents[0]?.condition
+      if (proposalIssue && needsPersonReason) needsPersonReason = `${proposalIssue}. ${needsPersonReason}`
       const eventSources = new Map<string, EventerWaitComparisonSource>()
+      const ageSource = (source: EventerWaitComparisonSource): EventerWaitComparisonSource => {
+        if (source.last_observed_at && Date.parse(source.last_observed_at) > nowMs) {
+          return { ...source, health: 'unknown', freshness: 'unknown', reason: 'Observation timestamp is in the future' }
+        }
+        if (source.fresh_until && Date.parse(source.fresh_until) <= nowMs) {
+          return { ...source, health: 'stale', freshness: 'stale', reason: 'Observation freshness expired' }
+        }
+        return source
+      }
       const addTopic = (topic: string) => {
         const state = states.get(topic)
         if (!state) {
@@ -3636,30 +3654,30 @@ export class EventerStore {
           return
         }
         const source = effectiveSources.get(state.source_id)
-        const freshness = Date.parse(state.observed_at) > nowMs ? 'unknown'
-          : state.freshness === 'fresh' && Date.parse(state.fresh_until) <= nowMs ? 'stale' : state.freshness
-        eventSources.set(topic, {
+        eventSources.set(topic, ageSource({
           source_id: state.source_id, provider: source?.provider ?? state.family,
-          health: source?.health ?? 'unknown', freshness, reason: source?.reason ?? null,
+          health: source?.health ?? 'unknown', freshness: state.freshness, reason: source?.reason ?? null,
           last_observed_at: state.observed_at, last_success_at: source?.last_success_at ?? null,
           fresh_until: state.fresh_until,
-        })
+        }))
       }
       const addFamily = (family: EventerFamily | undefined) => {
         for (const source of effectiveSources.values()) {
           if (isBoardSource(source) || (family && source.family !== family)) continue
-          const expired = source.fresh_until !== null && Date.parse(source.fresh_until) <= nowMs
-          eventSources.set(source.source_id, this.toReportSource(source.source_id, source, expired ? 'stale' : undefined))
+          eventSources.set(source.source_id, ageSource(this.toReportSource(source.source_id, source)))
         }
       }
-      if (condition?.type === 'current_state') addTopic(condition.topic)
-      else if (condition?.type === 'all_of' || condition?.type === 'any_of') {
-        for (const part of condition.parts) {
-          if (part.kind === 'current_truth') addTopic(part.topic)
-          else addFamily(part.family)
-        }
-      } else if (condition && 'filters' in condition) addFamily(condition.family)
-      else if (card.wait_type === 'Event' && targetId && states.has(targetId)) addTopic(targetId)
+      for (const condition of conditions) {
+        if (condition.type === 'current_state') addTopic(condition.topic)
+        else if (condition.type === 'all_of' || condition.type === 'any_of') {
+          for (const part of condition.parts) {
+            if (part.kind === 'current_truth') addTopic(part.topic)
+            else addFamily(part.family)
+          }
+        } else if ('filters' in condition) addFamily(condition.family)
+      }
+      if (!conditions.length && typed) addTopic(typed.topic)
+      else if (!conditions.length && card.wait_type === 'Event' && targetId && states.has(targetId)) addTopic(targetId)
 
       const entry: EventerWaitComparisonEntry = {
         wait: {
@@ -3690,10 +3708,6 @@ export class EventerStore {
         needs_person_reason: needsPersonReason?.slice(0, 4000) ?? null,
       }
 
-      if (filters.card_id && entry.wait.card_id !== filters.card_id && entry.wait.card_key !== filters.card_id) continue
-      if (filters.wait_type && entry.type !== filters.wait_type) continue
-      if (filters.owner && entry.owner !== filters.owner) continue
-      if (filters.registration_state && entry.registration_state !== filters.registration_state) continue
       entries.push(entry)
     }
 
