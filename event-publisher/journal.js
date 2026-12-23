@@ -95,6 +95,14 @@ CREATE TABLE IF NOT EXISTS worker_samples (
   PRIMARY KEY (source_id, entity_id)
 );
 CREATE INDEX IF NOT EXISTS worker_samples_inventory ON worker_samples (source_id, snapshot_id, entity_id);
+CREATE TABLE IF NOT EXISTS jira_catchup (
+  source_id TEXT PRIMARY KEY REFERENCES sources(source_id),
+  floor INTEGER NOT NULL,
+  through INTEGER NOT NULL,
+  resume TEXT,
+  failed INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS jira_deliveries (
   source_id TEXT NOT NULL REFERENCES sources(source_id),
   delivery_id TEXT NOT NULL,
@@ -590,6 +598,33 @@ export class Journal {
       ORDER BY sequence
     `)
     for (const row of rows.iterate(migrationSourceId)) yield readEvent(row)
+  }
+
+  jiraCatchupState(sourceId, floor) {
+    // Pin the initial lower bound even if the very first search fails.
+    this.db.prepare(`
+      INSERT INTO jira_catchup (source_id, floor, through) VALUES (?, ?, ?)
+      ON CONFLICT DO NOTHING
+    `).run(sourceId, floor, floor)
+    const row = this.db.prepare('SELECT * FROM jira_catchup WHERE source_id = ?').get(sourceId)
+    return { ...row, resume: JSON.parse(row.resume) }
+  }
+
+  saveJiraCatchup(state, through, resume = null) {
+    // An overlapping pass may already have finished this window.
+    this.db.prepare(`
+      UPDATE jira_catchup SET through = ?, resume = ?, failed = 0, revision = revision + 1
+      WHERE source_id = ? AND revision = ?
+    `).run(through, resume && JSON.stringify(resume), state.source_id, state.revision)
+  }
+
+  markJiraCatchupFailure(state) {
+    // Log an outage once across restarts, ignoring stale failures from an
+    // overlapping pass that already completed successfully.
+    return this.db.prepare(`
+      UPDATE jira_catchup SET failed = 1
+      WHERE source_id = ? AND revision = ? AND failed = 0
+    `).run(state.source_id, state.revision).changes
   }
 
   hasJiraDelivery(sourceId, deliveryId, native) {

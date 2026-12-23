@@ -36,7 +36,7 @@ requires a `main` destination and an explicit `null` entry.
 }
 ```
 
-Only homes in `enabledHomes` receive signed Jira notices directly. An explicit
+Only homes in `enabledHomes` receive Jira notices directly. An explicit
 `null` opts out of Owner delivery. Blank and unmapped Owners trigger a service
 alert and increment `unrouted` in `events sources`. Monitor new increments
 during and after rollout, even when fallback delivery succeeds. Optional
@@ -54,7 +54,7 @@ A ticket with a non-blank Actor target triggers an Actor notice when it enters
 its Actor target while waiting. The publisher journals `ticket.actor.waiting`
 for the enabled Actor home independently of Owner delivery. A typical notice reads
 `<card> (<Owner>) is waiting on you: <Unblocks When>`. The publisher omits
-the Owner or condition when unavailable. If the publisher cannot fetch
+the Owner or condition when unavailable. If the webhook handler cannot fetch
 missing wait details, it logs a warning and skips the Actor notice. Unmapped
 targets increment `unmapped_actors` in `events sources` without degrading source
 health. Omit `actors` to disable Actor notices and counting.
@@ -66,7 +66,9 @@ Jira work waits follow the separate [work wait routing rules](work-waits.md#set-
 Run one separate relay instance per home against the same journal. Each
 `jira-owner` relay selects events solely by its recorded `jiraOwnerRoute`
 destination rather than by `event_type`, so status, comment, Owner, dependency,
-and Actor-waiting notices all deliver through the same per-home relay. Each notice body also carries `key`, the card's `owner`, its current `status`, and a Jira browse `url`, recorded when the publisher routes the event.
+and Actor-waiting notices all deliver through the same per-home relay. Each notice body also carries `key`, the card's `owner`, its `status`, and a Jira browse `url`, recorded when the publisher routes the event.
+For recovered events, the publisher works backward through the changelog
+to reconstruct the card's routing fields at the time of the event.
 
 ```json
 {
@@ -114,7 +116,9 @@ The publisher journals one `ticket.dependency.changed` notice per
 matching ticket with an enabled Owner route. For example, the notice reads
 `WORK-1, which WORK-2 waits on, moved to Done. Recheck WORK-2.`
 The publisher waits for the search before committing the delivery. If the
-search fails, it logs a warning and continues with the primary event.
+search fails, the webhook handler logs a warning and continues with the primary
+event. For routing lookup failures during recovery, see
+[Optional Jira catch-up](README.md#optional-jira-catch-up).
 
 Keep the bridge receipt journals and publisher journal through an upgrade or rollback.
 
@@ -144,7 +148,10 @@ poller runs under another supervisor, record its equivalent restore command.
    workflow delivery, complete a real deploy or release
    run with matching active waits. Record its repo, run ID and attempt,
    matching cards, and one wake receipt for each eligible card.
-4. Before switching polling off, trigger the bridge-health alert check and
+4. Keep existing wake-ups enabled until Jira catch-up is live and has recovered
+   a deliberately dropped test webhook. Verify a single journal event with
+   observation method `catch-up` for the test comment's Jira ID.
+   Before switching polling off, trigger the bridge-health alert check and
    record the alert and recovery in the rollout card. Verify the relay,
    bridge and polling state for this home. Disable only that home's polling.
    If polling is a dedicated systemd timer, the rollback is
