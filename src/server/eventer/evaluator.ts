@@ -324,7 +324,7 @@ function makeOutcome(
   }
 }
 
-function buildPartialState(
+export function buildPartialState(
   condition: EventerCondition,
   progress: WatchProgress,
   nowMs: number,
@@ -372,6 +372,14 @@ function buildPartialState(
     }
   }
   return null
+}
+
+export function stateTopics(condition: EventerCondition): string[] {
+  if (condition.type === 'current_state') return [condition.topic]
+  if (condition.type === 'all_of' || condition.type === 'any_of') {
+    return condition.parts.flatMap(part => part.kind === 'current_truth' ? [part.topic] : [])
+  }
+  return []
 }
 
 function isSourceHealthyFor(
@@ -423,6 +431,12 @@ export function absenceCoverageFailure(
 ): string | null {
   const { condition } = watch.listener
   if (condition.type !== 'missing_expected_event') return null
+  for (const filter of condition.filters) {
+    if (filter.field !== 'source_id' || (filter.op !== 'eq' && filter.op !== 'in')) continue
+    for (const id of Array.isArray(filter.value) ? filter.value : [filter.value]) {
+      if (typeof id === 'string' && !sources.has(id)) return `Source ${id} is unavailable`
+    }
+  }
   const start = Math.min(watch.armed_at_ms, Date.parse(condition.deadline_at) - condition.window_ms)
   const gap = gaps.find(g => {
     const detected = Date.parse(g.detected_at)
@@ -562,6 +576,10 @@ export function evaluateWatch(
     nextStatusReason: string | null = listener.status === 'armed' ? null : listener.status_reason,
   ): EvaluationDecision => {
     const partialState = buildPartialState(condition, progress, nowMs, input.currentStates)
+    if (nextStatus === 'armed' && !nextStatusReason) {
+      const missing = stateTopics(condition).find(topic => topic.startsWith('mate.') && !input.currentStates.has(topic))
+      if (missing) nextStatusReason = `Source for ${missing} is unavailable`
+    }
     return {
       progress,
       nextStatus,

@@ -51,7 +51,7 @@ import { parseWaitCondition, type WaitCondition } from '../reconciliation/waitPr
 import type { Observer, PublisherType } from './publish'
 import type { BoardSourceSync } from './boardCards'
 import { checkListenerCondition } from './predicates'
-import { absenceCoverageFailure, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone } from './evaluator'
+import { absenceCoverageFailure, buildPartialState, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone, stateTopics } from './evaluator'
 import {
   createInitialProgress,
   type CardWaitBlocker,
@@ -656,6 +656,29 @@ export class EventerStore {
   publisherHealth(id: string): EventerSourceHealth | undefined {
     const row = this.db.prepare('SELECT health_json FROM eventer_sources WHERE source_id = ?').get(id)
     return row && JSON.parse(String(row.health_json)) as EventerSourceHealth
+  }
+
+  removeObservation(topic: string, nowMs: number): void {
+    const source_id = 'publish:' + topic
+    const nowIso = new Date(nowMs).toISOString()
+    this.latchExpiredSource(this.publisherHealth(source_id), nowMs)
+    this.db.prepare('DELETE FROM eventer_states WHERE topic = ?').run(topic)
+    this.db.prepare('DELETE FROM eventer_sources WHERE source_id = ?').run(source_id)
+    this.latchAbsenceGaps(nowMs)
+    const changes: EventerChange[] = [{ kind: 'source_removed', source_id, coverage: this.getCoverageSummary(nowMs) }]
+    const states = this.readStatesMap()
+    for (const row of this.db.prepare("SELECT * FROM eventer_listeners WHERE status = 'armed'").all()) {
+      const { listener, progress } = this.rowToStoredWatch(row)
+      const condition = listener.condition
+      if (!stateTopics(condition).includes(topic)) continue
+      listener.status_reason = `Source for ${topic} is unavailable`
+      listener.partial_state = buildPartialState(condition, progress, nowMs, states)
+      this.db.prepare('UPDATE eventer_listeners SET status_reason = ?, partial_state_json = ?, updated_at = ? WHERE listener_id = ?')
+        .run(listener.status_reason, listener.partial_state && JSON.stringify(listener.partial_state), nowIso, listener.listener_id)
+      changes.push({ kind: 'listener_changed', listener })
+    }
+    this.emitDeltas([this.appendDelta(changes, nowIso, nowMs)])
+    this.pruneRetention(nowMs)
   }
 
   invalidateObservation(topic: string, nowMs: number): void {
@@ -2324,6 +2347,7 @@ export class EventerStore {
           )
           if (
             updatedListener.status !== watch.listener.status ||
+            updatedListener.status_reason !== watch.listener.status_reason ||
             JSON.stringify(updatedListener.partial_state) !== JSON.stringify(watch.listener.partial_state)
           ) {
             extraChanges.push({ kind: 'listener_changed', listener: updatedListener })
@@ -2473,6 +2497,7 @@ export class EventerStore {
           )
           if (
             updatedListener.status !== watch.listener.status ||
+            updatedListener.status_reason !== watch.listener.status_reason ||
             JSON.stringify(updatedListener.partial_state) !== JSON.stringify(watch.listener.partial_state)
           ) {
             extraChanges.push({ kind: 'listener_changed', listener: updatedListener })

@@ -22,6 +22,7 @@ import { buildWorkerLinkReport } from '../../reconciliation/workerLinkReport'
 import { runEventerCli } from '../cli'
 import { EventerService } from '../service'
 import { EventerStore } from '../store'
+import { applyDelta, applySnapshot, createInitialMonitorState } from '../../../eventer/store'
 
 const dirs: string[] = []
 const servers: Server[] = []
@@ -858,6 +859,103 @@ describe('Self-service publishers', () => {
       expect(service.store.getSnapshot().deliveries).toHaveLength(1)
       expect(readFileSync(stack.receipts, 'utf8')).toBe('wake\n')
       expect(requests).toHaveLength(7)
+    } finally { service.stop() }
+  })
+
+  it('shares staggered and resumed reads and advances each observer from the shared read', async () => {
+    let reads = 0
+    const { service, publish, advanceMs, now } = await publisherStack((_req, res) => {
+      reads++
+      res.end(JSON.stringify({ ready: true }))
+    })
+    try {
+      await publish(register)
+      const input = { ...create, interval_ms: 60_000 }
+      const { observer: first } = await publish(input)
+      service.start()
+      const check = async (count: number, revisions: number[]) => {
+        await vi.waitFor(() => expect(service.store.getSnapshot().current_states.map(s => s.revision).sort()).toEqual(revisions))
+        expect(reads).toBe(count)
+        expect(service.store.observers().every(o => o.next_ms === now() + input.interval_ms)).toBe(true)
+      }
+      await check(1, [1])
+      advanceMs(10_000)
+      await publish({ ...input, operation_id: 'second' })
+      await check(2, [1, 2])
+      advanceMs(60_000)
+      await check(3, [2, 3])
+      await publish({ action: 'pause', observer_id: first.observer_id, operation_id: 'pause' })
+      advanceMs(10_000)
+      await publish({ action: 'resume', observer_id: first.observer_id, operation_id: 'resume' })
+      await check(4, [3, 4])
+      advanceMs(60_000)
+      await check(5, [4, 5])
+      expect(service.store.getSnapshot().recent_history.filter(entry => entry.event?.kind === 'state')).toHaveLength(2)
+    } finally { service.stop() }
+  })
+
+  it('retires cancelled state from live and fresh monitors without proving absence for that source', async () => {
+    const { service, publish, now, root } = await publisherStack((_req, res) => res.end('{"ready":true}'))
+    const { store } = service
+    try {
+      await publish(register)
+      store.syncJournalAccounting([], 0)
+      const baseline = store.getCoverageSummary()
+      const { observer: { observer_id, topic } } = await publish(create)
+      const source_id = 'publish:' + topic
+      service.start()
+      await vi.waitFor(() => expect(store.getSnapshot().current_states).toHaveLength(1))
+      const watch = {
+        label: 'Ready', lifetime: { kind: 'once' } as const,
+        action: { kind: 'wake_me' as const, target_id: 'target:mate:mate-alpha', message: 'Ready' },
+        caller: { id: 'mate-alpha', kind: 'mate' as const, verification: 'proven' as const },
+        target: { recipient: { target_id: 'target:mate:mate-alpha', kind: 'mate' as const, mate: 'mate-alpha', home: root, display_name: 'mate-alpha' } },
+      }
+      const { listener } = store.registerWatch({ ...watch, operation_id: 'state-watch',
+        condition: { type: 'current_state', topic, filters: [{ field: 'ready', op: 'eq', value: false }] } })
+      await publish({ action: 'pause', operation_id: 'pause', observer_id })
+      expect(store.publisherHealth(source_id)).toMatchObject({ health: 'stale', reason: 'Observer paused.' })
+      const before = applySnapshot(createInitialMonitorState(), store.getSnapshot(), now()).state
+      expect(before.sources).toHaveLength(1)
+      expect(before.gaps).toHaveLength(1)
+      let live = before
+      const removed: string[] = []
+      const unsubscribe = store.subscribeDeltas(delta => {
+        for (const change of delta.changes) if (change.kind === 'source_removed') removed.push(change.source_id)
+        live = applyDelta(live, delta, now()).state
+      })
+      const cancel = { action: 'cancel', operation_id: 'cancel', observer_id }
+      await publish(cancel)
+      expect(await publish(cancel)).toMatchObject({ duplicate_operation: true })
+      unsubscribe()
+      expect(removed).toEqual([source_id])
+      expect((await publish({ action: 'list' })).observers).toMatchObject([{ observer_id, status: 'cancelled' }])
+      expect(store.getListener(listener.listener_id)?.status_reason).toContain('unavailable')
+      const snapshot = store.getSnapshot()
+      expect(snapshot.current_states).toEqual([])
+      expect(snapshot.coverage).toEqual(baseline)
+      const fresh = applySnapshot(createInitialMonitorState(), snapshot, now()).state
+      const rebuilt = applySnapshot({ ...before, cursor: null }, snapshot, now()).state
+      for (const page of [live, rebuilt]) {
+        expect(page.sources).toEqual(fresh.sources)
+        expect(page.coverage).toEqual(fresh.coverage)
+        expect(page.gaps).toEqual(fresh.gaps)
+      }
+      store.syncJournalAccounting([{
+        source_id: 'team:other', family: 'team', provider: 'team', health: 'ok', reason: null,
+        last_observed_at: new Date(now()).toISOString(), last_success_at: new Date(now()).toISOString(),
+        fresh_until: new Date(now() + 20_000).toISOString(),
+        journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
+      }], 1)
+      const missing = (operation_id: string, ids?: string[]) => store.registerWatch({ ...watch, operation_id,
+        condition: { type: 'missing_expected_event', family: 'team', event_type: 'heartbeat',
+          filters: ids ? [{ field: 'source_id', op: 'in', value: ids }] : [],
+          window_ms: 10_000, deadline_at: new Date(now() + 10_000).toISOString(), require_complete_coverage: true },
+      }).listener
+      const family = missing('family')
+      const specific = missing('specific', [source_id])
+      expect(store.processTicks(now() + 10_000).deliveries.map(d => d.listener_id)).toEqual([family.listener_id])
+      expect(store.getListener(specific.listener_id)?.status_reason).toContain('unavailable')
     } finally { service.stop() }
   })
 

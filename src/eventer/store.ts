@@ -1,6 +1,7 @@
 import {
   hasIncompleteCoverage,
   isBoardSource,
+  sourceHealthGapId,
   eventerDeltaSchema,
   eventerHistoryResumeSchema,
   eventerSnapshotSchema,
@@ -602,7 +603,8 @@ export function applySnapshot(
   }
 
   const historicalListeners = pruneHistoricalListeners(history, listeners, state.historicalListeners)
-  const gaps = mergeGaps(rebuilding ? state.gaps : [], snap.coverage.gaps)
+  const gaps = mergeGaps(rebuilding ? state.gaps.filter(gap => !gap.source_id?.startsWith('publish:') ||
+    gap.gap_id !== sourceHealthGapId(gap.source_id)) : [], snap.coverage.gaps)
   const latest = history[history.length - 1]
 
   return {
@@ -681,7 +683,7 @@ export function applyDelta(
   const cards = [...state.cards]
   const targets = [...state.targets]
   const deliveries = { ...state.deliveries }
-  const sources = [...state.sources]
+  let sources = [...state.sources]
   let gaps = [...state.gaps]
   let coverage = state.coverage
   const historicalListeners = { ...state.historicalListeners }
@@ -734,6 +736,12 @@ export function applyDelta(
         else targets.push(nextDelivery.recipient)
         break
       }
+      case 'source_removed': {
+        coverage = change.coverage
+        sources = [...coverage.sources]
+        gaps = mergeGaps([], coverage.gaps)
+        break
+      }
       case 'source_health_changed': {
         const idx = sources.findIndex(s => s.source_id === change.source.source_id)
         if (idx >= 0) sources[idx] = change.source
@@ -749,7 +757,7 @@ export function applyDelta(
 
   const { history, evictedDelta, addedCount, addedRows } = upsertHistoryEntries(state.history, incomingEntries)
 
-  if (coverage) {
+  if (coverage && !delta.changes.some(change => change.kind === 'source_removed')) {
     const nextStatus = gaps.length > 0
       ? 'coverage_gap'
       : sources.some(hasIncompleteCoverage)

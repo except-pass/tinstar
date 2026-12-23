@@ -184,12 +184,13 @@ export class Publisher {
     o.attempt = null
     this.store.saveObserver(o)
     const source_id = 'publish:' + o.topic
-    const previous = this.store.publisherHealth(source_id)
     const now = this.now()
+    if (status === 'cancelled') return this.store.removeObservation(o.topic, now)
+    const previous = this.store.publisherHealth(source_id)
     this.store.invalidateObservation(o.topic, now)
     this.store.upsertSourceHealth({
       source_id, provider: 'publish', family: o.type.family, reason,
-      health: status === 'cancelled' ? 'unconnected' : previous?.last_success_at ? 'stale' : 'unavailable',
+      health: status === 'paused' || previous?.last_success_at ? 'stale' : 'unavailable',
       last_observed_at: previous?.last_observed_at ?? null, last_success_at: previous?.last_success_at ?? null,
       fresh_until: null, journal_accounting: previous?.journal_accounting ?? null,
     }, now)
@@ -239,15 +240,18 @@ export class Publisher {
           this.setStatus(o, 'paused', 'Observer paused because the source policy changed.')
           continue
         }
-        if (o.next_ms > now || now - (last.get(o.source) ?? -Infinity) < source.minIntervalMs) continue
-        if (!groups.has(source) && groups.size + this.reading.size >= 4) continue
+        let group = groups.get(source)
+        if (!group) {
+          if (o.next_ms > now || groups.size + this.reading.size >= 4 ||
+              now - (last.get(o.source) ?? -Infinity) < source.minIntervalMs) continue
+          group = []
+          groups.set(source, group)
+        }
         o.attempt = randomUUID()
         o.last_read_ms = now
         o.next_ms = now + o.interval_ms
         this.store.saveObserver(o)
-        const group = groups.get(source) ?? []
         group.push(o)
-        groups.set(source, group)
       }
       return groups
     })

@@ -643,6 +643,7 @@ export const eventerChangeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('card_removed'), card_id: identifier }).strict(),
   z.object({ kind: z.literal('card_wait_changed'), card: eventerCardWaitSchema }).strict(),
   z.object({ kind: z.literal('delivery_updated'), delivery: eventerDeliverySchema }).strict(),
+  z.object({ kind: z.literal('source_removed'), source_id: identifier, coverage: eventerCoverageSummarySchema }).strict(),
   z.object({ kind: z.literal('source_health_changed'), source: eventerSourceHealthSchema }).strict(),
   z.object({ kind: z.literal('coverage_gap_recorded'), gap: eventerCoverageGapSchema }).strict(),
 ])
