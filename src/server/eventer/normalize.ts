@@ -147,6 +147,39 @@ function shortRepoName(repo: string | null): string | null {
   return parts.length > 0 ? parts[parts.length - 1]! : repo
 }
 
+const CONCLUSION_PHRASES: Record<string, { singular: string; plural?: string }> = {
+  success: { singular: 'passed' },
+  succeeded: { singular: 'passed' },
+  failure: { singular: 'failed' },
+  failed: { singular: 'failed' },
+  error: { singular: 'failed' },
+  partial_failure: { singular: 'partially failed' },
+  cancelled: { singular: 'was cancelled', plural: 'were cancelled' },
+  canceled: { singular: 'was cancelled', plural: 'were cancelled' },
+  timed_out: { singular: 'timed out' },
+  action_required: { singular: 'needs action', plural: 'need action' },
+  skipped: { singular: 'was skipped', plural: 'were skipped' },
+  startup_failure: { singular: 'failed to start' },
+  neutral: { singular: 'finished' },
+  stale: { singular: 'went stale' },
+}
+
+function hasKnownConclusion(raw: string): boolean {
+  return Object.hasOwn(CONCLUSION_PHRASES, raw.trim().toLowerCase())
+}
+
+function humanizeConclusion(raw: string, plural = false): string {
+  const key = raw.trim().toLowerCase()
+  const entry = Object.hasOwn(CONCLUSION_PHRASES, key) ? CONCLUSION_PHRASES[key] : undefined
+  if (!entry) return raw.replaceAll('_', ' ')
+  return (plural ? entry.plural : undefined) ?? entry.singular
+}
+
+function extractTopicRunNumber(topic: string): string | null {
+  const lastSegment = topic.split('.').pop()?.trim() ?? ''
+  return /^\d+$/.test(lastSegment) ? lastSegment : null
+}
+
 function humanizeReason(reason: string): string {
   const known: Record<string, string> = {
     missing_unblock_condition: 'Waiting card needs unblock condition',
@@ -235,7 +268,9 @@ function summarizeState(input: {
     if (unavailable) return 'Release status unavailable'
     const tag = nonEmptyString(rawState.tag) ?? nonEmptyString(rawState.version) ?? nonEmptyString(evidenceRef?.tag)
     const status = nonEmptyString(rawState.status)
-    if (tag && status) return `Release ${tag} is ${status}`
+    if (tag && status) {
+      return hasKnownConclusion(status) ? `Release ${tag} ${humanizeConclusion(status)}` : `Release ${tag} is ${status}`
+    }
     if (tag) return `Release ${tag} active`
     return 'Release status updated'
   }
@@ -247,11 +282,16 @@ function summarizeState(input: {
     sourceId === 'github:workflow-completion'
   ) {
     const workflow = nonEmptyString(evidenceRef?.workflow) ?? nonEmptyString(evidenceRef?.workflow_name)
-    if (unavailable) return workflow ? `Workflow ${workflow} status unavailable` : 'Workflow status unavailable'
-    const conclusion = nonEmptyString(rawState.conclusion)?.replaceAll('_', ' ')
-    if (conclusion) return workflow ? `Workflow ${workflow} ${conclusion}` : `Workflow run ${conclusion}`
-    if (nonEmptyString(rawState.revision)) return workflow ? `Workflow ${workflow} updated` : 'Workflow deployment updated'
-    return 'Workflow status updated'
+    const runNumber = extractTopicRunNumber(topic)
+    const runLabel = runNumber ? `CI run ${runNumber}` : 'CI run'
+    if (unavailable) return workflow ? `CI: ${workflow} status unavailable` : `${runLabel} status unavailable`
+    const rawConclusion = nonEmptyString(rawState.conclusion)
+    if (rawConclusion) {
+      const phrase = humanizeConclusion(rawConclusion)
+      return workflow ? `CI: ${workflow} ${phrase}` : `${runLabel} ${phrase}`
+    }
+    if (nonEmptyString(rawState.revision)) return workflow ? `CI: ${workflow} updated` : 'Workflow deployment updated'
+    return workflow ? `CI: ${workflow} status updated` : `${runLabel} status updated`
   }
 
   if (topic.startsWith('tinstar.state.deployment.') || rawSubject?.type === 'deployment') {
@@ -335,7 +375,11 @@ function summarizeFact(input: {
     const evidence = asRecord(raw.evidence)
     const outcome = nonEmptyString(after?.outcome) ?? nonEmptyString(evidence?.action)
     if (outcome === 'partial_failure') return tag ? `Release ${tag} deployment partially failed` : 'Release deployment partially failed'
-    if (outcome === 'failed') return tag ? `Release ${tag} deploy failed` : 'Release deploy failed'
+    if (outcome === 'failed' || outcome === 'failure') return tag ? `Release ${tag} deploy failed` : 'Release deploy failed'
+    if (outcome && hasKnownConclusion(outcome) && !['success', 'succeeded'].includes(outcome.toLowerCase())) {
+      const phrase = humanizeConclusion(outcome)
+      return tag ? `Release ${tag} deploy ${phrase}` : `Release deploy ${phrase}`
+    }
     return tag ? `Release ${tag} deployed` : 'Release deployed'
   }
 
@@ -354,9 +398,9 @@ function summarizeFact(input: {
     if (eventType === 'pr.merged') return `${prLabel} merged`
     if (eventType === 'pr.opened') return `${prLabel} opened`
     if (eventType === 'pr.closed') return `${prLabel} closed`
-    if (eventType === 'pr.checks.observed') {
-      const stateStr = nonEmptyString(after?.state)
-      return stateStr ? `${prLabel} checks ${stateStr}` : `${prLabel} checks updated`
+    if (eventType === 'pr.checks.observed' || eventType === 'pr.checks.completed') {
+      const stateStr = nonEmptyString(after?.conclusion) ?? nonEmptyString(after?.state)
+      return stateStr ? `${prLabel} checks ${humanizeConclusion(stateStr, true)}` : `${prLabel} checks updated`
     }
     return `${prLabel} updated`
   }
@@ -378,9 +422,9 @@ function summarizeFact(input: {
     const label = eventType.startsWith('worker.') ? 'Worker' : 'Task'
     const status = nonEmptyString(after?.state) ??
       (change?.field === 'state' || change?.field === 'status' ? nonEmptyString(change.after) : null)
-    return status && !looksInternalOrHash(status)
-      ? `${label} is ${status.replaceAll('_', ' ')}`
-      : `${label} status updated`
+    if (!status || looksInternalOrHash(status)) return `${label} status updated`
+    if (hasKnownConclusion(status)) return `${label} ${humanizeConclusion(status)}`
+    return `${label} is ${status.replaceAll('_', ' ')}`
   }
 
   const category = familyCategoryName(family)

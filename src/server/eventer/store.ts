@@ -174,6 +174,7 @@ function canonicalSourceSignature(source: EventerSourceHealth): string {
     provider: source.provider,
     family: source.family,
     health: source.health,
+    hasSucceeded: source.health === 'unknown' && source.last_success_at !== null,
     reason: source.reason,
     fresh_until: source.fresh_until,
     journal_accounting: source.journal_accounting,

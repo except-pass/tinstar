@@ -44,7 +44,7 @@ When Jira denies project access or Tin Star evicts a Jira issue, Eventer replace
 2. On reconnect, resume after the last processed cursor. Apply a delta only when `previous_cursor` matches that cursor. Advance to the delta’s `cursor` after applying its changes (`replay_side_effects: false`).
 3. Replay history without triggering deliveries. Handle each response by status.
    - For `status: 'ok'`, apply `entries` in sequence order and save the last applied entry’s cursor. An empty page leaves the cursor unchanged. While `has_more` is true, request the next page using `next_cursor`.
-   - For `status: 'history_gap'`, display the response’s `gap` and fetch a fresh snapshot when `rebuild_required` is true. The monitor reflects the gap through the snapshot’s `coverage.status === 'coverage_gap'`.
+   - For `status: 'history_gap'`, display the response’s `gap` and fetch a fresh snapshot when `rebuild_required` is true. See [monitor gap reporting](eventer-monitor.md#feed-health-reconnect--bounded-memory).
    - `status: 'expired_cursor'`: The cursor precedes `retention.oldest_cursor`. Discard incremental resume, show the retention boundary notice, and fetch a fresh `EventerSnapshot` from the server.
    - `status: 'unknown'`: Surface an explicit stale/offline banner with the last reliable server timestamp until a healthy response arrives.
 

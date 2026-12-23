@@ -1,5 +1,6 @@
 import {
   hasIncompleteCoverage,
+  isBoardSource,
   eventerDeltaSchema,
   eventerHistoryResumeSchema,
   eventerSnapshotSchema,
@@ -89,6 +90,116 @@ export const TOPIC_GROUPS: readonly TopicGroupDef[] = [
     families: ['timer'],
   },
 ] as const
+
+const FAMILY_DISPLAY_NAMES: Record<EventerFamily, string> = {
+  jira: 'Jira',
+  firstmate: 'First Mate',
+  github: 'GitHub',
+  ci: 'CI',
+  release: 'Release',
+  deployment: 'Deployment',
+  guardian: 'Gateway',
+  resource: 'Resource',
+  timer: 'Timer',
+  team: 'Team',
+  partner: 'Partner',
+  routing: 'Routing',
+}
+
+const GUARDIAN_ENV_SEGMENTS = new Set(['prod', 'staging', 'dev', 'lab'])
+
+const SOURCE_NAME_RULES: ReadonlyArray<{
+  match: (sourceId: string) => boolean
+  label: (sourceId: string) => string
+}> = [
+  { match: id => id.startsWith('board:'), label: () => 'Tin Star board' },
+  {
+    match: id =>
+      id.startsWith('jira:ticket:') ||
+      (id.startsWith('jira:') && id.endsWith(':state')) ||
+      id.startsWith('tinstar.state.jira.ticket.'),
+    label: () => 'Jira status',
+  },
+  { match: id => id.startsWith('jira:'), label: () => 'Jira' },
+  {
+    match: id =>
+      id === 'github:workflow-completion' ||
+      id.startsWith('github:workflow:') ||
+      id.startsWith('tinstar.state.github.workflow.') ||
+      id.startsWith('tinstar.coordinator.workflow.'),
+    label: () => 'CI runs',
+  },
+  {
+    match: id =>
+      id === 'github:workflow-deployment' ||
+      id.startsWith('deployment:') ||
+      id.startsWith('tinstar.state.deployment.'),
+    label: () => 'Deployments',
+  },
+  {
+    match: id =>
+      (id.startsWith('github:') && id.endsWith('-release-state')) ||
+      id.startsWith('release:') ||
+      id.startsWith('tinstar.state.release.'),
+    label: () => 'Release status',
+  },
+  {
+    match: id => id.startsWith('github:') && id.endsWith('-tags'),
+    label: () => 'Version tags',
+  },
+  {
+    match: id => id.startsWith('guardian:') || id.startsWith('tinstar.state.guardian.'),
+    label: id => {
+      const serial = id.startsWith('tinstar.state.guardian.')
+        ? id.slice('tinstar.state.guardian.'.length).trim()
+        : id.split(':').pop()?.trim()
+      return serial &&
+        !serial.includes(':') &&
+        !GUARDIAN_ENV_SEGMENTS.has(serial) &&
+        !/^[a-f0-9]{20,}$/i.test(serial)
+        ? `Gateway ${serial}`
+        : 'Gateway'
+    },
+  },
+]
+
+/** Maps a source id to a plain wall-friendly name, falling back to the family display name. */
+export function formatSourceName(source: Pick<EventerSourceHealth, 'source_id' | 'family'>): string {
+  const rule = SOURCE_NAME_RULES.find(entry => entry.match(source.source_id))
+  return rule ? rule.label(source.source_id) : FAMILY_DISPLAY_NAMES[source.family]
+}
+
+export function classifySourceHealth(sources: readonly EventerSourceHealth[]) {
+  const alarmSources: EventerSourceHealth[] = []
+  const nonReportingSources: EventerSourceHealth[] = []
+  for (const source of sources) {
+    if (source.health === 'ok') continue
+    if (source.health === 'unknown' && source.last_success_at === null && !isBoardSource(source)) {
+      nonReportingSources.push(source)
+    } else {
+      alarmSources.push(source)
+    }
+  }
+  return { alarmSources, nonReportingSources }
+}
+
+export function formatAlarmSourceSummary(
+  source: Pick<EventerSourceHealth, 'source_id' | 'family' | 'health' | 'last_success_at' | 'last_observed_at'>,
+  referenceNowMs: number,
+): string {
+  const name = formatSourceName(source)
+  const stateText = {
+    ok: 'is healthy',
+    unavailable: 'is not available',
+    stale: 'is stale',
+    partial: 'is partial',
+    unconnected: 'is not connected',
+    unknown: 'has unknown coverage',
+  }[source.health]
+  const sinceIso = source.last_success_at ?? source.last_observed_at
+  if (!sinceIso) return `${name} ${stateText}`
+  return `${name} ${stateText} since ${formatMonitorTime(sinceIso, referenceNowMs)} ${formatTimeZoneLabel(sinceIso, referenceNowMs)}`
+}
 
 const FAMILY_TO_GROUP = new Map<EventerFamily, TopicGroupDef>(
   TOPIC_GROUPS.flatMap(group => group.families.map(family => [family, group] as const)),
@@ -189,8 +300,58 @@ export function isListenerEnded(status: EventerListener['status']): boolean {
   return status !== 'armed' && status !== 'paused'
 }
 
+/** Display helper: failed_to_arm stays visible as an actionable error rather than a finished listener. */
+export function isListenerFinished(status: EventerListener['status']): boolean {
+  return isListenerEnded(status) && status !== 'failed_to_arm'
+}
+
 export function isCardEnded(status: string): boolean {
   return status !== 'Waiting For'
+}
+
+export interface PartitionedGroupItems<T> {
+  visibleActive: T[]
+  hiddenActiveCount: number
+  visibleFinished: T[]
+  collapsibleFinishedCount: number
+  totalFinishedCount: number
+}
+
+/**
+ * Splits a group's items into active-first rows (capped at maxActiveVisible unless expanded)
+ * and finished rows (collapsed unless expanded or pinned by light/selection).
+ */
+export function partitionGroupItems<T>(
+  items: readonly T[],
+  options: {
+    isFinished: (item: T) => boolean
+    isPinned: (item: T) => boolean
+    activeExpanded: boolean
+    finishedExpanded: boolean
+    maxActiveVisible?: number
+  },
+): PartitionedGroupItems<T> {
+  const maxActive = options.maxActiveVisible ?? MAX_GROUP_VISIBLE_ITEMS
+  const active: T[] = []
+  const finished: T[] = []
+  for (const item of items) {
+    if (options.isFinished(item)) finished.push(item)
+    else active.push(item)
+  }
+  const hiddenActiveCount = Math.max(0, active.length - maxActive)
+  const visibleActive = options.activeExpanded ? active : active.slice(0, maxActive)
+  const collapsibleFinishedCount = finished.reduce(
+    (count, item) => (options.isPinned(item) ? count : count + 1),
+    0,
+  )
+  const visibleFinished = options.finishedExpanded ? finished : finished.filter(options.isPinned)
+  return {
+    visibleActive,
+    hiddenActiveCount,
+    visibleFinished,
+    collapsibleFinishedCount,
+    totalFinishedCount: finished.length,
+  }
 }
 
 export function cardFreshness(card: Pick<EventerCardWait, 'freshness'>): EventerFreshness {
