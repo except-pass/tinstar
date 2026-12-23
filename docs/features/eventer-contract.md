@@ -41,7 +41,7 @@ When Jira denies project access or Tin Star evicts a Jira issue, Eventer replace
 - A non-board source with health `ok` becomes `stale` once its `fresh_until` deadline has passed. The exception is `github:workflow-completion`, which reports only when a CI run finishes. Its health becomes `unknown` after the deadline because silence alone cannot establish a failure. Sources without a deadline do not age automatically. A fresh report can restore health and emit `source_health_changed` even when the state value is unchanged.
 - When `source_health_changed` or a recovery snapshot reports a source as `ok` with journal accounting, clear only the gap identified by `sourceHealthGapId(source_id)`. Board sources need only `ok` health. Keep other gaps, including count discrepancies for the same source.
 - If a relevant source loses coverage while a `missing_expected_event` listener is armed, an event still missing at the deadline yields `unknown` even if the source recovered before then.
-- A matching journal total alone cannot establish complete coverage. See [`reconcileJournalAccounting`](../../src/shared/eventer.ts) for how source health and checkpoints affect the result.
+- When journal accounting is enabled, Eventer reconciles local `publish:` sources separately so their observations never change the counts in an upstream journal mismatch. A matching journal total alone cannot establish complete coverage. See [`reconcileJournalAccounting`](../../src/shared/eventer.ts) for how source health and checkpoints affect the result.
 
 ## Catching up after a disconnect
 
