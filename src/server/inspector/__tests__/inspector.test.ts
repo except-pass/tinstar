@@ -645,7 +645,7 @@ describe('Inspector assembler', () => {
     ['FAILED "PASSED"', 'fail'],
     ['"FAILED" (FAIL) `FAILED` PASS', 'fail'],
     ['FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`)', 'pass'],
-    ['- New unit test (`failed purge waits 30s after each failure`): FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`) on PR #12; 3/3 live scenarios passed in PR #12.', 'pass'],
+    ['- New unit test (`failed purge waits 30s after each failure`): FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`) on PR #12; 3/3 live disposable-database scenarios passed in PR #12.', 'pass'],
     ['- New unit test (`failed purge waits 30s after each failure`): FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`) on PR #12; 2 checks failed.', 'fail'],
     ['FAILED before fix, PASSED; 0/0 live scenarios passed.', 'fail'],
     ['FAILED before fix, PASSED; 0/3 live scenarios passed.', 'fail'],
