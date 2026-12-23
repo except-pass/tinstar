@@ -6,6 +6,8 @@ import type { Observation } from '../observation'
 import { reconcileScene, SceneReconciler } from '../scene'
 import { executionWarnings } from '../workflowViews'
 import { cardReferences } from '../references'
+import { parseDispatchProvenance } from '../dispatchProvenance'
+import { tswProjectId } from '../tswIdentity'
 
 type FleetData = NonNullable<SourceSnapshot['fleet'][number]['observation']['data']>
 type NotionData = NonNullable<SourceSnapshot['intentions']['data']>
@@ -75,6 +77,40 @@ it.each([true, false])('limits missing in-flight metadata to its own card (decla
   expect(executionWarnings(scene, now).find(warning => warning.cardId === a)?.state).toBe('unknown')
   expect(workHealth(scene, a, now).patterns.unstaffed.outcome).toBe('unavailable')
   expect(workHealth(scene, b, now).patterns.unstaffed.outcome).toBe('match')
+})
+
+it('resolves standalone dispatch keys for missing workers, backlog waits and conflicting references', () => {
+  const native = card(`jira:example.atlassian.net:${tswProjectId}:987654321`)
+  const displayKey = 'TSW-987654321'
+  native.source = { provider: 'jira', instanceId: 'https://example.atlassian.net', collectionId: tswProjectId,
+    itemId: '987654321', displayKey, synthetic: false }
+  const source = snapshot([], [native, card(b)])
+  delete native.properties['First Mate tasks']
+  const data = source.fleet[0]!.observation.data!
+  const row = { ...expectedBacklog(), id: 'dispatch-only', cardReferences: [], dispatchProvenance: parseDispatchProvenance([`card: ${displayKey}`]) }
+  data.backlog = [row]
+  data.main_inventory.orphan_in_flight = [row.id]
+  expect(reconcileScene(source, now).cards.filter(card => card.orphanInFlight).map(card => card.id)).toEqual([native.id])
+  data.main_inventory.orphan_in_flight = []
+  for (const plan of [{ state: 'queued' }, { hold_reason: 'Review pending' }]) {
+    data.backlog = [{ ...row, ...plan }]
+    expect(findings(source, 'legitimate-wait-planned').map(f => [f.cardIds, f.workerWaitOnly])).toEqual([[[native.id], undefined]])
+  }
+  data.backlog = [{ ...row, state: 'queued', cardReferences: expectedBacklog(b).cardReferences }]
+  expect(findings(source, 'unverified-conflicting').flatMap(f => f.cardIds).sort()).toEqual([b, native.id].sort())
+  expect(findings(source, 'legitimate-wait-planned')).toHaveLength(0)
+})
+
+it('uses canonical dispatch IDs for accountability and published holds alongside waiting workers', () => {
+  const row = { ...expectedBacklog(), cardReferences: [], dispatchProvenance: parseDispatchProvenance([`card: ${a}`]) }
+  const source = snapshot()
+  source.fleet[0]!.observation.data!.backlog = [row]
+  expect(findings(source, 'task-execution-gap').map(f => f.cardIds)).toEqual([[a]])
+  const waiting = snapshot([task('waiting', a, { current_state: { state: 'blocked' } })])
+  waiting.fleet[0]!.observation.data!.backlog = [{ ...row, blocked_by: 'review' }]
+  const planned = findings(waiting, 'legitimate-wait-planned')
+  expect(planned).toHaveLength(1)
+  expect(planned[0]?.workerWaitOnly).toBeUndefined()
 })
 
 it('uses legacy declaration coverage independently of native Jira rows and read failures', () => {

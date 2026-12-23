@@ -207,9 +207,13 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const explicitReferencesByWorker = new Map<string, Set<string>>()
   const orphanTasks = new Set(fleet.flatMap(home =>
     (home.observation.data?.main_inventory.orphan_in_flight ?? []).map(id => key(home.source.home, id))))
-  const backlog = fleet.flatMap(home => (home.observation.data?.backlog ?? []).map(row => ({
-    id: key(home.source.home, row.id), home: home.source.home, source: row, observation: metadata(home.observation),
-  })))
+  const backlog = fleet.flatMap(home => (home.observation.data?.backlog ?? []).map(row => {
+    const dispatch = row.dispatchProvenance
+    const card = dispatch?.status === 'card' ? byCard.get(dispatch.cardId) ?? tswCards.get(dispatch.cardId) : undefined
+    const source = card ? { ...row, cardReferences: [...row.cardReferences,
+      { pageId: card.id, basis: 'explicit' as const, source: 'backlog.body_lines' }] } : row
+    return { id: key(home.source.home, row.id), home: home.source.home, source, observation: metadata(home.observation) }
+  }))
   for (const entry of backlog) {
     if (!orphanTasks.has(entry.id)) continue
     for (const ref of entry.source.cardReferences) {

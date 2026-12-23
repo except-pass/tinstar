@@ -704,11 +704,6 @@ def _watchdog_owner_home(cfg: dict, f: dict, homes: list[dict]) -> str | None:
     return owner_home
 
 
-def _is_main_label(label: str) -> bool:
-    # Match the bridge's main home aliases in shared/waitingOnMain.ts.
-    return label.strip().lower() in {"main", "first mate", "first mate (main)", "main firstmate"}
-
-
 def _watchdog_finding_body(f: dict, body: str) -> str:
     card = f.get("routing_card")
     if card and not f["key"].startswith("card_gap:"):
@@ -869,6 +864,8 @@ def _paginate_search_work(
             else:
                 worst = _merge_worst_observation(prev_entry.get("observation"), home_entry.get("observation"))
                 merged_homes_by_key[hkey] = {**home_entry, "observation": worst}
+                if prev_entry.get("orphanIds"):
+                    merged_homes_by_key[hkey]["orphanIds"] = sorted(set(prev_entry["orphanIds"]).union(home_entry.get("orphanIds") or ()))
 
         expected_next = offset + limit if offset + limit < max(totals) else None
         nxt = page.get("next_offset")
@@ -1357,12 +1354,14 @@ def _checkin_status(card_rec: dict, props: dict, now: float) -> tuple[str, str]:
     return ("overdue", start) if ts < now else ("future", "")
 
 
-def _execution_home(worker_id: str) -> str | None:
+def _execution_identity(worker_id: str) -> tuple[str | None, str | None]:
     try:
         parts = json.loads(worker_id)
     except ValueError:
-        return None
-    return parts[0] if isinstance(parts, list) and len(parts) == 3 and isinstance(parts[0], str) else None
+        return None, None
+    if isinstance(parts, list) and len(parts) == 3 and isinstance(parts[0], str):
+        return parts[0], parts[1]
+    return None, None
 
 
 def _is_home_entry_covered(home_entry: dict, now: float, max_age: float | None) -> bool:
@@ -1403,23 +1402,7 @@ def _worker_status(worker: dict) -> str:
     return verb.group(1).lower() if verb else str(event.get("state") or "")
 
 
-_STOPPED = {"done": "finished", "failed": "failed", "paused": "is waiting for a go",
-            "needs-decision": "needs a decision", "blocked": "is blocked"}
-
-
-def _last_worker_summary(linked) -> str:
-    if not linked:
-        return ""
-
-    def age(worker):
-        seconds = ((worker.get("source") or {}).get("last_event") or {}).get("age_seconds")
-        return seconds if isinstance(seconds, (int, float)) else float("inf")
-
-    last = min(linked, key=age)
-    task = (last.get("identity") or {}).get("task_id") or last["id"]
-    status = _worker_status(last)
-    word = _STOPPED.get(status, "is waiting" if last.get("activity") == "waiting" else f"last reported {status or 'unknown'}")
-    return f"last worker {task} {word}"
+_STOPPED = {"done", "failed", "paused", "needs-decision", "blocked"}
 
 
 def check_card_worker_reconciliation(
@@ -1541,8 +1524,9 @@ def check_card_worker_reconciliation(
         kind, _, wid = key.partition(":")
         if kind not in WORKER_INCIDENT_TYPES:
             continue
-        home = _execution_home(wid) if wid not in observed_workers else None
-        if wid in uncertain_workers or home is not None and home not in covered_homes:
+        home, task = _execution_identity(wid) if wid not in observed_workers else (None, None)
+        if wid in uncertain_workers or home is not None and (
+                home not in covered_homes or task in (home_by_id[home].get("orphanIds") or ())):
             worker_incidents.append(key)
     if worker_incidents:
         results.append(finding("card_reconciliation:worker_coverage", "unknown", "Worker evidence unavailable",
@@ -1613,7 +1597,7 @@ def check_card_worker_reconciliation(
                 elif card_source.get("synthetic") is False or "task-execution-gap" in kinds or linked:
                     results.append(finding(
                         gap_key, "fail", f"In Progress card {card_key} has no running worker",
-                        check=check, evidence=_last_worker_summary(linked.values()),
+                        check=check,
                         routing_owner=owner.strip(), routing_card=(str(card_key), card_url),
                     ))
 
@@ -2339,6 +2323,7 @@ def evaluate_once(
     alert_cfg = config.get("alert") or {}
     delivery_cfg = checks_cfg.get("card_worker_reconciliation") or {}
     inbox_configured = delivery_cfg.get("enabled", True) and bool(delivery_cfg.get("mcp_url"))
+    coordinator = next((row["home"] for row in routing_homes if row.get("coordinator")), None)
     incidents = state.setdefault("incidents", {})
     incident_keys: dict[str, str] = {}
     incident_scopes: dict[str, list[tuple[str, str]]] = {}
@@ -2454,8 +2439,6 @@ def evaluate_once(
         card_gap = key.startswith("card_gap:")
         escalate = False
         if card_gap:
-            if f.get("evidence"):
-                rec["last_worker"] = f["evidence"]
             required_age = float(delivery_cfg.get("card_gap_grace_seconds", 1200))
             escalation_start = rec.get("finding_delivered_at")
             if escalation_start is None:
@@ -2465,9 +2448,7 @@ def evaluate_once(
             if escalate:
                 sent_at = "main_delivered_at"
                 # Older incidents only recorded the destination of the first confirmed save.
-                if rec.get("finding_delivered_at") is not None and any(
-                        row["home"] == rec.get("operator_home") and _is_main_label(row["label"])
-                        for row in routing_homes):
+                if coordinator and rec.get("finding_delivered_at") is not None and rec.get("operator_home") == coordinator:
                     continue
         is_ext_stalled = key.startswith("waiting_external_actor_stalled:")
         ext_card_id = key.split(":", 1)[1] if is_ext_stalled else ""
@@ -2511,14 +2492,13 @@ def evaluate_once(
                     card, url = f["routing_card"]
                     subject = f"{subject_prefix}In Progress card {card}"
                     reference = f"{card} ({url})" if url else card
-                    last_worker = rec.get("last_worker", "no worker is known")
-                    body = (f"Nobody has worked on {reference} for {int(age // 60)} minutes "
-                            f"({last_worker}), so start the next step or move the card.")
+                    body = f"No running work seen for {reference} since {first_seen}"
                     prefix = (delivery_cfg.get("home_inbox_commands") or {}).get(home)
                     if not isinstance(prefix, list) or not all(isinstance(arg, str) for arg in prefix):
                         prefix = None
-                direct = home and (home == local_home or prefix)
-                if direct and not escalate and not rec.get("coordinator_pending"):
+                direct = (home and (home == local_home or prefix) and not rec.get("coordinator_pending")
+                          and not escalate and (not card_gap or home != coordinator))
+                if direct:
                     label = next(row["label"] for row in reversed(routing_homes) if row["home"] == home)
                     if card_gap and not dry_run_alert:
                         rec.setdefault("owner_first_attempt_at", now)
@@ -2526,14 +2506,12 @@ def evaluate_once(
                         home, label, f, delivery_identity_ts, subject, body, prefix=prefix,
                         cmd_fn=cmd_fn, deadline=alert_deadline, dry_run=dry_run_alert,
                     )
-                    to_main = card_gap and _is_main_label(label)
                 else:
-                    to_main = True
                     delivery = deliver_watchdog_finding(
                         delivery_cfg, f, delivery_identity_ts, subject, body, mcp_fn=mcp_fn,
                         token_fn=lambda spec: read_credential(spec, alert_deadline), deadline=alert_deadline, dry_run=dry_run_alert,
                     )
-                if delivery.pop("pending", False):
+                if delivery.pop("pending", False) or (card_gap and not direct and not delivery["sent"]):
                     rec["coordinator_pending"] = True
                 home = delivery.pop("home", None)
                 if home:
@@ -2544,7 +2522,7 @@ def evaluate_once(
 
             if delivery["sent"] and not dry_run_alert:
                 rec[sent_at] = now
-                if card_gap and to_main:
+                if card_gap and not direct:
                     rec["main_delivered_at"] = now
                     rec.setdefault("finding_delivered_at", now)
                 if is_ext_stalled and ext_biz_date is not None:

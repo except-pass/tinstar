@@ -391,6 +391,8 @@ class CardGapTests(unittest.TestCase):
         self.workers = []
         self.notes = []
         self.bridge = []
+        self.coordinator = "/srv/main"
+        self.bridge_saved = True
         self.saved = True
         self.jobs = []
 
@@ -400,10 +402,13 @@ class CardGapTests(unittest.TestCase):
         def mcp(url, token, tool, args, **kwargs):
             if tool == "deliver_watchdog_finding":
                 self.bridge.append(args)
-                return 200, {"saved": True, "home": "/srv/main"}
+                if not self.bridge_saved:
+                    raise TimeoutError()
+                return 200, {"saved": True, "home": self.coordinator}
             return 200, {"coverage": self.coverage, "records": [self.card], "total": 1,
                          "workers": self.workers, "worker_total": len(self.workers), "next_offset": None,
-                         "routing_homes": [h["source"] for h in self.coverage["homes"]]}
+                         "routing_homes": [{**h["source"], "coordinator": h["source"]["home"] == self.coordinator}
+                                           for h in self.coverage["homes"]]}
 
         def command(argv, timeout, **kwargs):
             if argv == ["jobs"]:
@@ -420,6 +425,9 @@ class CardGapTests(unittest.TestCase):
         self.state = json.loads(json.dumps(self.state))
         return wd.evaluate_once({"checks": {"card_worker_reconciliation": self.settings}}, self.state,
                                 now, cmd_fn=command, mcp_fn=mcp)
+
+    def gap_body(self, minute):
+        return f"No running work seen for Example ({self.card['card']['source']['url']}) since {wd.iso_utc(self.start + minute * 60)}"
 
     def link(self, activity, word, state="current"):
         link = {"executionId": "worker", "verification": "confirmed", "state": state, "cardId": "gap"}
@@ -493,7 +501,7 @@ class CardGapTests(unittest.TestCase):
         worker["source"]["lastEventText"] = "done [at=100]: complete"
         self.run_at(1)
         self.run_at(21)
-        self.assertIn("step finished", self.notes[0][1])
+        self.assertEqual(self.notes[0][1].split("\n\n")[-1], self.gap_body(1))
 
     def test_stale_home_warns_coordinator_once_until_fresh(self):
         observation = self.coverage["homes"][0]["observation"]
@@ -533,7 +541,7 @@ class CardGapTests(unittest.TestCase):
         self.card["findings"] = [{"kind": "legitimate-wait-planned", "workerWaitOnly": True}]
         self.run_at(1)
         self.run_at(21)
-        self.assertIn("step is waiting for a go", self.notes[0][1])
+        self.assertEqual(self.notes[0][1].split("\n\n")[-1], self.gap_body(1))
         self.card["findings"] = [{"kind": "legitimate-wait-planned"}]
         self.run_at(60)
         self.assertFalse(self.state["incidents"])
@@ -556,7 +564,7 @@ class CardGapTests(unittest.TestCase):
         self.assertFalse(self.notes or self.bridge)
         self.run_at(20)
         self.assertIn("Example", self.notes[0][1])
-        self.assertIn("20 minutes", self.notes[0][1])
+        self.assertEqual(self.notes[0][1].split("\n\n")[-1], self.gap_body(0))
         self.assertEqual(self.notes[0][2][:3], ["remote", "inbox", "note"])
         self.card.update(links=[], workers=[])
         self.workers = []
@@ -564,8 +572,7 @@ class CardGapTests(unittest.TestCase):
             self.run_at(minute)
         self.assertFalse(self.bridge)
         self.run_at(80)
-        self.assertIn("80 minutes", self.bridge[0]["body"])
-        self.assertIn("step is waiting for a go", self.bridge[0]["body"])
+        self.assertEqual(self.bridge[0]["body"], self.gap_body(0))
         self.assertNotIn("worker_homes", self.bridge[0])
         self.run_at(90)
         self.assertEqual((len(self.notes), len(self.bridge)), (1, 1))
@@ -612,13 +619,32 @@ class CardGapTests(unittest.TestCase):
             self.run_at(minute)
         self.assertEqual((len(self.notes), len(self.bridge)), (0, 1))
 
-    def test_main_owner_only_gets_one_local_note(self):
-        self.settings.update(local_home=self.home, home_inbox_commands={})
-        self.coverage["homes"][0]["source"]["label"] = "Main"
+    def test_coordinator_owner_retries_only_through_bridge_after_lost_receipt(self):
+        self.settings["local_home"] = self.home
+        self.coordinator = self.home
+        self.bridge_saved = False
+        self.run_at(0)
+        self.run_at(20)
+        self.coordinator = "/srv/main"
+        self.run_at(79)
+        self.bridge_saved = True
+        for minute in (80, 140):
+            self.run_at(minute)
+        self.assertFalse(self.notes)
+        self.assertEqual(len(self.bridge), 3)
+        self.assertEqual(self.bridge, [self.bridge[0]] * 3)
+        self.assertEqual(self.bridge[0]["body"], self.gap_body(0))
+
+    def test_inferred_main_owner_still_escalates_to_explicit_coordinator(self):
+        self.coverage["homes"][0]["source"]["label"] = "main"
+        self.coverage["homes"].append({**self.coverage["homes"][0],
+                                       "source": {"home": self.coordinator, "label": "Main"}})
         self.settings["owner_home_map"] = {"mate-a": self.home}
-        for minute in (0, 20, 80):
+        for minute in (0, 20, 79):
             self.run_at(minute)
         self.assertEqual((len(self.notes), len(self.bridge)), (1, 0))
+        self.run_at(80)
+        self.assertEqual((len(self.notes), len(self.bridge)), (1, 1))
 
     def test_existing_save_is_not_repeated(self):
         self.state = {"incidents": {"card_gap:gap": {"first_seen_at": self.start,
@@ -861,19 +887,22 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
         unknown_id = '["/healthy","unknown","1"]'
         missing_id = '["/stale","missing","1"]'
         clean_id = '["/healthy","clean","1"]'
+        orphan_id = '["/healthy","orphan","1"]'
         workers = [
             make_worker(stale_id, "task", home="/stale"),
             make_worker(unknown_id, "unknown", home="/healthy", activity="unknown"),
             make_worker(clean_id, "clean", home="/healthy"),
         ]
         cov = make_coverage(now, homes=[
-            {"source": {"home": "/healthy"}, "observation": healthy},
+            {"source": {"home": "/healthy"}, "observation": healthy, "orphanIds": ["orphan"]},
+            {"source": {"home": "/other"}, "observation": healthy},
             {"source": {"home": "/stale"}, "observation": {**healthy, "status": "stale"}},
         ])
         cfg = {"checks": {check: {"mcp_url": "fixture"}}}
         kinds = ("worker_blocked", "worker_failed", "worker_stalled", "orphan_worker")
-        keep = {f"{kind}:{wid}" for kind in kinds for wid in (stale_id, unknown_id, missing_id)}
-        clear = {f"{kind}:{clean_id}" for kind in kinds} | {'worker_failed:["/healthy","missing","1"]'}
+        keep = {f"{kind}:{wid}" for kind in kinds for wid in (stale_id, unknown_id, missing_id, orphan_id)}
+        clear = {f"{kind}:{wid}" for kind in kinds for wid in (
+            clean_id, '["/healthy","missing","1"]', '["/other","orphan","1"]')}
         state = {"incidents": {key: {"check": check} for key in keep | clear}}
         wd.evaluate_once(cfg, state, now, mcp_fn=lambda *a, **k: (200, {
             "coverage": cov, "records": [], "total": 0, "workers": workers,
@@ -1212,7 +1241,12 @@ print(json.dumps({'request_id': request, 'id': 'local-note', 'saved': True}))
                 "mcp", None, {"limit": 1}, mcp_fn=lambda url, token, tool, args, **kw: (200, pages[args["offset"]]),
             )
 
+        first["coverage"] = make_coverage(100)
+        last["coverage"] = make_coverage(101)
+        first["coverage"]["homes"][0]["orphanIds"] = ["first"]
+        last["coverage"]["homes"][0]["orphanIds"] = ["second"]
         result = paginate(first, last)
+        self.assertEqual(result["coverage"]["homes"][0]["orphanIds"], ["first", "second"])
         self.assertTrue(result["complete"])
         self.assertEqual(result["records"], [card])
         self.assertEqual(result["workers"], workers)
