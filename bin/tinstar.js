@@ -19,7 +19,7 @@ async function main() {
       console.log('Commands: doctor, status, reach, ask-puller, install-service, uninstall-service, start, stop, restart, logs')
       console.log('Ask: tinstar ask-puller install|uninstall|enable|disable|status|restart')
       console.log('Voice: tinstar voice install|status')
-      console.log('Eventer: tinstar events <discover|sources|history|inspect> ... | tinstar subscriptions <create|list|inspect|pause|resume|cancel|redeliver> ...')
+      console.log('Eventer: tinstar events --help | tinstar subscriptions --help')
       console.log('Ask journal: tinstar ask-puller journal retire|resume --origin URL --reason TEXT')
       return
     }
