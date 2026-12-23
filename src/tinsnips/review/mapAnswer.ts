@@ -1,0 +1,273 @@
+import type { FindingState, ReviewFinding, ReviewPacket } from '../../shared/reviewPacket'
+import type {
+  TinsnipsCardAnswer,
+  TinsnipsMediaStatus,
+  TinsnipsQueueAnswer,
+  TinsnipsQueueCard,
+} from '../../shared/tinsnipsApi'
+import type { CheckDetailOverlay, PacketPresentationOverlay } from '../presentation'
+import type {
+  CardAnswer,
+  CardDetail,
+  CriterionView,
+  QueueAnswer,
+  QueueCard,
+  SourceState,
+} from './types'
+
+function mediaState(status: TinsnipsMediaStatus | undefined, access?: 'available' | 'inaccessible'): SourceState {
+  if (status === 'missing' || status === 'failed') return 'missing'
+  if (status === 'stale') return 'stale'
+  if (status === 'inaccessible' || access === 'inaccessible') return 'closed'
+  return 'available'
+}
+
+function recorded(value: string | null | undefined, fallback: string): string {
+  return value && value.trim() ? value : fallback
+}
+
+function approvalDestination(value: string | null) {
+  return value === 'Done' || value === 'Waiting for Prod Release' ? value : null
+}
+
+export function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
+  return {
+    id: card.card_key,
+    area: card.area,
+    title: card.card_title,
+    group: card.bucket,
+    evidenceRequested: card.skip_path === 'more_evidence',
+    held: Boolean(card.hold) || card.skip_path === 'later',
+    destination: approvalDestination(card.destination),
+    batchEligible: card.eligible && !card.hold && Boolean(approvalDestination(card.destination)),
+    hasEvidence: card.media_status === 'available',
+    thumbLabel: card.card_key,
+    packetVersion: card.packet_version,
+    reviewCycleId: card.review_cycle_id,
+  }
+}
+
+export function mapQueueAnswer(answer: TinsnipsQueueAnswer, sample: boolean): QueueAnswer {
+  return {
+    snapshotId: answer.snapshot_id,
+    sample: sample || answer.scope === 'isolated',
+    liveActionsEnabled: answer.live_actions_enabled,
+    liveActionsNotice: answer.live_actions_notice,
+    coverageReason: answer.coverage.complete ? null : answer.coverage.reason,
+    counts: {
+      needs: answer.counts.needs_input,
+      recommended: answer.counts.recommended,
+      gathering: answer.counts.gathering,
+    },
+    cards: answer.cards.map(mapQueueCard),
+  }
+}
+
+function findingFor(packet: ReviewPacket, criterionId: string, basis: ReviewFinding['basis']): ReviewFinding | undefined {
+  return packet.findings.find((finding) => finding.criterion_id === criterionId && finding.basis === basis)
+}
+
+function sourceStateFor(packet: ReviewPacket, finding: ReviewFinding | undefined): SourceState {
+  if (!finding) return 'missing'
+  if (finding.state === 'missing' || finding.state === 'not_generated') return 'missing'
+  if (finding.state === 'stale') return 'stale'
+  if (finding.state === 'inaccessible') return 'closed'
+  const evidence = packet.evidence.find((item) => finding.evidence_ids.includes(item.evidence_id))
+  if (evidence?.access.status === 'inaccessible') return 'closed'
+  return 'available'
+}
+
+function recommendationLabel(answer: TinsnipsCardAnswer): { text: string; tone: 'mint' | 'gold' } {
+  if (answer.bucket === 'recommended' && !answer.hold) {
+    return { text: 'Recommend approval', tone: 'mint' }
+  }
+  if (answer.bucket === 'gathering') return { text: 'Still gathering evidence', tone: 'gold' }
+  return { text: 'Needs your input', tone: 'gold' }
+}
+
+const labels: Record<FindingState, string> = {
+  pass: 'Verified', fail: 'Failed', missing: 'Missing proof', not_generated: 'Not generated',
+  inaccessible: 'Cannot be opened', stale: 'Stale', blocked: 'Blocked',
+  substitute: 'Substitute evidence', waived: 'Waived', unknown: 'Not checked',
+}
+
+function criterionFromDetail(
+  packet: ReviewPacket,
+  answer: TinsnipsCardAnswer,
+  criterionId: string,
+  expected: string,
+  detail: CheckDetailOverlay | undefined,
+): CriterionView {
+  const worker = findingFor(packet, criterionId, 'reported')
+  const inspector = answer.verdict_currency === 'current' ? findingFor(packet, criterionId, 'independent') : undefined
+  const evidence = packet.evidence.find((item) => item.criterion_ids.includes(criterionId))
+  const citing = answer.chapters.find((item) => item.criterion_ids.includes(criterionId))
+  const state = sourceStateFor(packet, inspector ?? worker)
+  return {
+    id: criterionId,
+    expected,
+    workerReport: worker?.note || (detail?.worker_observation !== 'Not recorded' && detail?.worker_observation) || evidence?.observation || '',
+    independentResult: inspector?.note ?? '',
+    statusLabel: !inspector && worker?.state === 'pass' ? 'Reported pass' : labels[(inspector ?? worker)?.state ?? 'unknown'],
+    gap: !inspector && worker?.state === 'pass' ? 'Not checked independently.' :
+      detail?.gap ?? ((inspector ?? worker)?.state === 'pass' ? null : (inspector ?? worker)?.note ?? 'Proof is missing.'),
+    sourceLabel: detail?.source_label ?? evidence?.source.kind ?? 'Source',
+    sourceUrl: detail?.source_url ?? evidence?.source.url ?? evidence?.media[0]?.url ?? null,
+    sourceState: state,
+    sourceUnavailableReason:
+      detail?.source_unavailable_reason ??
+      (evidence?.access.status === 'inaccessible' ? evidence.access.reason : state === 'available' ? null : 'This source is not available.'),
+    citedTimeS: detail?.cited_time_s ?? citing?.original_start_s ?? null,
+  }
+}
+
+export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): CardAnswer {
+  const packet = answer.packet
+  const presentation: PacketPresentationOverlay | null = answer.presentation
+  const context = presentation?.context
+  const chapter = answer.chapters[0]
+  const media = ['video/', 'image/'].map(prefix =>
+    answer.media.find(item => item.current && item.access === 'available' && item.mime_type.startsWith(prefix)),
+  ).find(Boolean) ?? answer.media.find(item => /^(video|image)\//.test(item.mime_type))
+  const rec = recommendationLabel(answer)
+  const independent = packet.findings.filter((finding) => finding.basis === 'independent')
+  const reported = packet.findings.filter((finding) => finding.basis === 'reported')
+  const observation = independent[0]?.note ?? answer.verdict?.recommendation.intent ?? ''
+  const nonBlockingGap =
+    answer.eligible
+      ? packet.findings.find((finding) => finding.state !== 'pass')?.note ?? null
+      : null
+  const sourceState = mediaState(
+    media?.access === 'inaccessible' || chapter?.fallback_reason === 'access_denied' ? 'inaccessible' : chapter?.fallback_reason === 'stale_build' || (!chapter && media?.current === false) ? 'stale' : chapter?.current === false ? 'missing' : 'available',
+    media?.access,
+  )
+
+  const criteria: CriterionView[] = packet.plan.map((criterion) =>
+    criterionFromDetail(
+      packet,
+      answer,
+      criterion.criterion_id,
+      criterion.outcome.expect,
+      context?.check_details[criterion.criterion_id],
+    ),
+  )
+
+  const independentCurrent = answer.verdict_currency === 'current' && Boolean(answer.verdict) && independent.length > 0
+  const question = answer.hold?.text ?? answer.verdict?.recommendation.remaining_question ?? packet.recommendation.remaining_question
+  const testerSaw = reported.map(finding => finding.note).filter(note => note && note !== question).join(' ') ||
+    packet.evidence[0]?.observation || 'No worker report is recorded.'
+  const requestNote = answer.evidence_requests
+    .filter(item => item.state === 'open' && item.review_cycle_id === packet.review_cycle_id)
+    .sort((a, b) => b.requested_at.localeCompare(a.requested_at))[0]?.text ?? null
+  const unchecked = criteria.filter(item => !item.independentResult).map(item => item.expected)
+  const originalSrc = sourceState === 'available' ? chapter ? chapter.original_url : media?.media_url ?? null : null
+  const clipSrc = sourceState === 'available' && chapter?.voice_available && answer.voice_available ? chapter?.media_url ?? null : null
+  const workItem = context?.work_item
+  const parentAssigned = Boolean(workItem && workItem.key !== 'not-recorded' && workItem.label !== 'Not recorded')
+
+  const detail: CardDetail = {
+    id: packet.card_key,
+    area: recorded(context?.area, 'Not recorded'),
+    title: packet.card_title,
+    revision: packet.packet_version,
+    destination: approvalDestination(answer.destination),
+    hold: answer.hold?.text ?? null,
+    group: answer.bucket,
+    batchEligible: answer.eligible,
+    workItem: parentAssigned && workItem
+      ? { label: workItem.label, url: workItem.url, unavailableReason: workItem.url ? null : 'No parent link is recorded.' }
+      : null,
+    cardLink: {
+      label: packet.card_key,
+      url: context?.card_url ?? null,
+      unavailableReason: null,
+    },
+    related: (context?.related_work ?? []).map((item) => ({
+      label: item.label,
+      url: item.url,
+      unavailableReason: item.url ? null : item.relationship,
+    })),
+    problem: context?.problem === question ? 'Not recorded' : recorded(context?.problem, 'Not recorded'),
+    askedFor: recorded(context?.original_design_intent, 'The request is not recorded.'),
+    environment: context?.site_or_env ?? null,
+    pictures: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('image/'))
+      .map(item => ({ src: item.media_url, label: item.filename })),
+    media: {
+      kind: !originalSrc && !clipSrc ? 'none' : !chapter && media?.mime_type.startsWith('image/') ? 'image' : 'video',
+      src: originalSrc ?? clipSrc,
+      originalSrc,
+      clipSrc,
+      poster: null,
+      label: !originalSrc && !clipSrc ? 'No media' : chapter?.original_url ? 'Full recording · Original audio' : media?.filename ?? chapter?.title ?? 'Evidence',
+      caption: chapter?.decisive_moment ?? media?.access_reason ?? null,
+      sourceState,
+      sourceNote: media?.access_reason ?? (chapter?.fallback_reason === 'render_failed' ? 'The clip could not be generated.' : null),
+    },
+    chapters: answer.chapters.map((item) => ({
+      id: item.chapter_id,
+      originalSrc: item.current ? item.original_url : null,
+      clipSrc: item.current && item.voice_available && answer.voice_available ? item.media_url : null,
+      durationS: item.duration_s,
+      decisiveMoment: item.decisive_moment,
+      title: item.title,
+      startS: item.start_s,
+      originalStartS: item.original_start_s,
+      criterionIds: item.criterion_ids,
+      captions: item.captions.map((caption) => ({ startS: caption.start_s, endS: caption.end_s, text: caption.text })),
+      narrationCues: item.narration_cues.map((cue) => ({ startS: cue.start_s, endS: cue.end_s, text: cue.text })),
+      silentStretches: item.silent_stretches.map((stretch) => ({
+        startS: stretch.start_s,
+        endS: stretch.end_s,
+        reason: stretch.reason,
+      })),
+      blocks: presentation?.chapters.find((chapterOverlay) => chapterOverlay.chapter_id === item.chapter_id)?.blocks ?? [],
+    })),
+    finding: {
+      form: independentCurrent ? 'recommend' : 'unverified',
+      recommendation: independentCurrent ? rec.text : 'Unverified',
+      tone: independentCurrent ? rec.tone : 'gold',
+      observation: independentCurrent ? observation : testerSaw,
+      testerSaw: independentCurrent ? null : testerSaw,
+      unverifiedNote: independentCurrent
+        ? null
+        : answer.verdict_currency === 'stale' ? 'The independent check belongs to an older version of this card.'
+        : unchecked.length ? `Not checked independently: ${unchecked.join(' ')}` : 'Independent review is missing.',
+      remainingQuestion: question,
+      nextStep: independentCurrent && !answer.hold && answer.verdict?.recommendation.action === 'accept' &&
+        answer.bucket === 'recommended' && answer.verdict.recommendation.intent !== observation
+        ? answer.verdict.recommendation.intent : null,
+      testGap: nonBlockingGap,
+      requestNote,
+    },
+    reviewRun: {
+      state: answer.review_run.state,
+      message: answer.review_run.message,
+    },
+    voiceNotice: answer.voice_notice,
+    criteriaIntro: independentCurrent
+      ? 'Each check lists the reported evidence and the independent result where available.'
+      : answer.verdict_currency === 'stale' ? 'The independent check belongs to an older version.'
+      : 'These are the tester’s results. Inspector hasn’t independently verified them.',
+    criteria,
+    background: [...new Set([
+      context?.broader_objective,
+      context?.background,
+      packet.build.revision ? `Build ${packet.build.revision}` : null,
+    ].filter((line): line is string => Boolean(line)))],
+    sources: (context?.takeaway_primary_links ?? []).map((item) => ({
+      label: item.label,
+      url: item.url,
+      unavailableReason: item.unavailable_reason ?? (item.url ? null : 'No source URL is recorded.'),
+    })),
+    sourceLine: [context?.site_or_env, context?.date_label, packet.build.revision, answer.record_label].filter(Boolean).join(' · '),
+    packetVersion: packet.packet_version,
+    reviewCycleId: packet.review_cycle_id,
+  }
+
+  return {
+    snapshotId: answer.snapshot_id,
+    sample: sample || answer.record_kind === 'isolated',
+    liveActionsEnabled: answer.live_actions_enabled,
+    card: detail,
+  }
+}

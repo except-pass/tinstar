@@ -114,6 +114,7 @@ export type SilentStretch = z.infer<typeof silentStretchSchema>
 
 const presentationBlockBaseSchema = z.object({
   block_id: shortLabel,
+  tab_label: nullableText.optional(),
   title: nonEmptyText,
   summary: nonEmptyText,
   source_evidence_ids: z.array(shortLabel),
@@ -230,7 +231,9 @@ export const sequenceStepSchema = z
     observation: nonEmptyText,
     decisive: z.boolean(),
     source_evidence_id: nullableText,
-  })
+    media_url: nullableText.optional().default(null),
+    poster_url: nullableText.optional().default(null),
+    media_caption: nullableText.optional().default(null),  })
   .passthrough()
 export type SequenceStep = z.infer<typeof sequenceStepSchema>
 
@@ -333,6 +336,7 @@ export type SourceHistoryEntry = z.infer<typeof sourceHistoryEntrySchema>
 
 export const checkDetailOverlaySchema = z
   .object({
+    status_label: nullableText.optional(),
     worker_observation: nonEmptyText,
     inspector_result: nonEmptyText,
     gap: nullableText,
@@ -1148,6 +1152,154 @@ export const PRESENTATION_FIXTURE_V1: PresentationFixtureBundle =
                 ],
                 reconstruction_disclaimer:
                   'Summary generated from available warm-resume packet; missing AC-03 video is not simulated as proof.',
+              },
+            ],
+          },
+        ],
+      },
+      {
+        card_key: 'DEMO-14',
+        packet_version: 'pkt-demo14-v1',
+        context: {
+          card_key: 'DEMO-14',
+          area: 'Auth',
+          work_item: {
+            label: 'Session Timeout',
+            key: 'DEMO-140',
+            url: null,
+          },
+          card_url: null,
+          status_label: 'Ready for review',
+          basis_summary: 'Stale build clip + scoped waiver · Demo Lab A',
+          site_or_env: 'Demo Lab A',
+          date_label: 'Dec 22, 2026',
+          initiative: {
+            state: 'unassigned',
+            key: null,
+            title: null,
+            url: null,
+            note: 'No initiative assigned.',
+          },
+          epic: {
+            state: 'unassigned',
+            key: null,
+            title: null,
+            url: null,
+            note: 'No epic assigned.',
+          },
+          broader_objective:
+            'Warn idle mobile users 45 seconds before session expiry so unsaved edits are protected.',
+          background: 'Build v2.4.18 landed after the v2.4.15 modal capture.',
+          background_inferred: false,
+          background_source: null,
+          problem: 'Existing capture is from replaced build v2.4.15; v2.4.18 clip render failed.',
+          original_design_intent:
+            'Show a 45-second countdown modal before expiring an idle mobile session.',
+          amendments: [],
+          related_work: [],
+          related_cards: [],
+          takeaway_observed:
+            'v2.4.15 modal passed earlier, but v2.4.18 clip render failed and AC-02 relies on a scoped waiver.',
+          takeaway_primary_links: [],
+          unresolved_summary:
+            'Build v2.4.18 replaced v2.4.15 after capture — ship as-is or get re-verified proof?',
+          sources_history: [
+            {
+              entry_id: 'src-demo14-1',
+              title: 'Superseded build v2.4.15 recording',
+              description: 'Replaced by v2.4.18.',
+              superseded: true,
+              inferred: false,
+              links: [],
+            },
+          ],
+          check_details: {
+            'AC-01': {
+              worker_observation: 'Captured on superseded build v2.4.15.',
+              inspector_result: 'Marked stale against build v2.4.18.',
+              gap: 'Re-capture on v2.4.18 required for fresh pass.',
+              source_label: 'Superseded clip snip-05',
+              source_url: './clips/snip-05.mp4',
+              source_unavailable_reason: null,
+              cited_media_url: './clips/snip-05.mp4',
+              cited_time_s: 2,
+            },
+            'AC-02': {
+              worker_observation: 'Waiver applied for legacy Safari 15 viewport.',
+              inspector_result: 'Waived (never standing pass); source & scope recorded.',
+              gap: 'Scoped waiver does not prove current build.',
+              source_label: 'Owner waiver #DEMO-W1',
+              source_url: null,
+              source_unavailable_reason: 'Recorded inline in sample fixture.',
+              cited_media_url: null,
+              cited_time_s: null,
+            },
+          },
+          is_real_footage_simulated_review: false,
+        },
+        chapters: [
+          {
+            chapter_id: 'ch-demo14-1',
+            card_key: 'DEMO-14',
+            criterion_ids: ['AC-01', 'AC-02'],
+            blocks: [
+              {
+                block_id: 'blk-demo14-renderfail',
+                format: 'evidence_summary',
+                title: 'v2.4.18 render unavailable — stale & waived summary',
+                summary: 'Generation failed for v2.4.18 clip; stale build and scoped waiver shown honestly.',
+                source_evidence_ids: ['ev-demo-14-1'],
+                criterion_ids: ['AC-01', 'AC-02'],
+                original_time_range: null,
+                timed_captions: [],
+                narration_cues: [],
+                silent_stretches: [],
+                evidence_categories: ['functional'],
+                fallback_reason: 'render_failed',
+                supported_claims: [],
+                unresolved_checks: [
+                  {
+                    criterion_id: 'AC-01',
+                    state: 'stale',
+                    gap: 'Build v2.4.18 replaced v2.4.15 after capture.',
+                  },
+                  {
+                    criterion_id: 'AC-02',
+                    state: 'waived',
+                    gap: 'Waived for Legacy Safari 15 only (#DEMO-W1).',
+                  },
+                ],
+                sources: [
+                  {
+                    evidence_id: 'ev-demo-14-1',
+                    label: 'Superseded v2.4.15 recording',
+                    url: './clips/snip-05.mp4',
+                    access_note: 'Stale build v2.4.15',
+                  },
+                ],
+                reconstruction_disclaimer:
+                  'Renderer failed for v2.4.18; superseded v2.4.15 clip and waiver are shown distinctly from passes.',
+              },
+              {
+                block_id: 'blk-demo14-stale-demo',
+                format: 'demonstration',
+                title: 'Superseded v2.4.15 capture (stale reference)',
+                summary: 'Captured on older build v2.4.15 prior to v2.4.18.',
+                source_evidence_ids: ['ev-demo-14-1'],
+                criterion_ids: ['AC-01'],
+                original_time_range: { start_s: 0, end_s: 7 },
+                timed_captions: [
+                  { start_s: 0, end_s: 7, text: 'Recorded on superseded build v2.4.15.' },
+                ],
+                narration_cues: [],
+                silent_stretches: [],
+                evidence_categories: ['visual'],
+                media_url: './clips/snip-05.mp4',
+                poster_url: './clips/snip-05-poster.png',
+                has_original_audio: false,
+                focus_area: null,
+                jump_to_original_url: './clips/snip-05.mp4',
+                jump_to_original_s: 0,
               },
             ],
           },
