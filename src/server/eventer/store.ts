@@ -256,7 +256,7 @@ function stateSourceHealth(
     journal_accounting: existingSource?.journal_accounting ?? null,
   }
   if (!isFutureObservation && state.source_id === 'github:workflow-completion' &&
-      sourceHealthValue === 'stale') {
+      sourceHealthValue === 'stale' && nowMs >= freshUntilMs) {
     if (existingSource && existingSource.health !== 'ok' && existingSource.health !== 'unknown') {
       return effectiveSourceHealth(existingSource, nowMs)
     }
