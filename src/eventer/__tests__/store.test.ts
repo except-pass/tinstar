@@ -185,9 +185,38 @@ describe('EventerMonitor pure store', () => {
     expect(applySnapshot(pending, snap, T0)).toEqual(fresh)
   })
 
-  it('keeps the expiry notice across the required snapshot rebuild', () => {
-    const expired = applyHistoryResume(initial, bundle.resume_examples[2], T0).state
-    expect(applySnapshot(expired, bundle.snapshot, T0).state.retentionNotice).toContain('retention floor')
+  it('extends expiry through the next snapshot only and combines successive interruptions', () => {
+    const refusal = bundle.resume_examples[2]!
+    const expired = applyHistoryResume(initial, refusal, T0).state
+    expect(expired.retentionNotice).toMatchObject({ from: initial.lastReliableAt, to: refusal.server_time })
+    expect(applySnapshot(expired, bundle.snapshot, T0).state.retentionNotice?.to).toBe(bundle.snapshot.server_time)
+    const snapshot = { ...bundle.snapshot, server_time: '2026-10-25T14:07:00Z' }
+    const rebuilt = applySnapshot(expired, snapshot, T0).state
+    expect(rebuilt.retentionNotice).toMatchObject({ from: initial.lastReliableAt, to: snapshot.server_time })
+    const resumed = applyHistoryResume(rebuilt, bundle.resume_examples[0], T0).state
+    const later = applySnapshot(resumed, { ...snapshot, server_time: '2026-10-25T14:08:00Z' }, T0).state
+    expect(later.retentionNotice).toEqual(rebuilt.retentionNotice)
+    const second = applyHistoryResume(later, { ...refusal, server_time: '2026-10-25T14:09:00Z' }, T0).state
+    const to = '2026-10-25T14:10:00Z'
+    expect(applySnapshot(second, { ...snapshot, server_time: to }, T0).state.retentionNotice)
+      .toMatchObject({ from: initial.lastReliableAt, to })
+  })
+
+  it('clears the notice only after eviction moves the oldest event past the gap', () => {
+    const expired = applyHistoryResume({ ...initial, lastReliableAt: null }, {
+      ...bundle.resume_examples[2], server_time: makeEntry(2).recorded_at,
+    }, T0).state
+    const history = Array.from({ length: MAX_RETAINED_EVENTS }, (_, i) => makeEntry(i + 1))
+    const last = history.at(-1)!
+    let state = applySnapshot({ ...expired, history: [] }, {
+      ...bundle.snapshot, recent_history: history, server_time: makeEntry(2).recorded_at,
+      snapshot_watermark: { ...bundle.snapshot.snapshot_watermark, sequence: last.sequence, cursor: last.cursor },
+    }, T0).state
+    expect(state.retentionNotice?.from).toBeNull()
+    state = advance(state, [{ kind: 'event_evaluated', entry: makeEntry(last.sequence + 1) }])
+    expect(state.retentionNotice?.to).toBe(makeEntry(2).recorded_at)
+    state = advance(state, [{ kind: 'event_evaluated', entry: makeEntry(last.sequence + 2) }])
+    expect(state.retentionNotice).toBeNull()
   })
 
   it.each([
@@ -497,7 +526,7 @@ describe('EventerMonitor pure store', () => {
     // Expired cursor resume records retention notice and triggers rebuild_snapshot
     const expiredResume = applyHistoryResume(s1, bundle.resume_examples[2], T0 + 4000)
     expect(expiredResume.action).toBe('rebuild_snapshot')
-    expect(expiredResume.state.retentionNotice).toContain('retention floor')
+    expect(expiredResume.state.retentionNotice?.reason).toContain('retention floor')
     expect(expiredResume.state.cursor).toBeNull()
   })
 

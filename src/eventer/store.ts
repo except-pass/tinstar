@@ -248,7 +248,13 @@ export interface EventerMonitorState {
   cursor: string | null
   sequence: number | null
   retention: EventerRetention | null
-  retentionNotice: string | null
+  retentionNotice: {
+    from: string | null
+    to: string
+    reason: string
+    // Present only while waiting for a snapshot to replace the provisional refusal time.
+    previousTo?: string | null
+  } | null
   retentionEvictedCount: number
   coverage: EventerCoverageSummary | null
   gaps: EventerCoverageGap[]
@@ -480,7 +486,11 @@ function retainMonitorItems(state: EventerMonitorState): EventerMonitorState {
     (selected.kind === 'listener' && !listeners.some(item => item.listener.listener_id === selected.listenerId)) ||
     (selected.kind === 'card' && !resolveCardByKeyOrId(cards, selected.cardId)) ||
     (selected.kind === 'target' && !targets.some(target => target.target_id === selected.targetId))
-  return { ...state, history, listeners, cards, deliveries, targets, selection: missing ? { kind: 'none' } : selected }
+  // Compare server recording times in log order. A late fact can have an earlier occurrence time.
+  const notice = state.retentionNotice
+  const oldest = notice && state.retentionEvictedCount > 0 && history.find(entry => entry.event)
+  const retentionNotice = oldest && Date.parse(oldest.recorded_at) > Date.parse(notice.to) ? null : notice
+  return { ...state, retentionNotice, history, listeners, cards, deliveries, targets, selection: missing ? { kind: 'none' } : selected }
 }
 
 function upsertHistoryEntries(
@@ -585,6 +595,7 @@ export function applySnapshot(
   }
 
   const snap = parsed.data
+  const notice = state.retentionNotice
   if (state.hasSnapshot && (state.sequence === null || snap.snapshot_watermark.sequence < state.sequence)) {
     state = createInitialMonitorState()
   }
@@ -632,6 +643,9 @@ export function applySnapshot(
       cursor: snap.snapshot_watermark.cursor,
       sequence: snap.snapshot_watermark.sequence,
       retention: snap.retention,
+      retentionNotice: notice?.previousTo !== undefined
+        ? { from: notice.from, to: laterTime(notice.previousTo, snap.server_time), reason: notice.reason }
+        : notice,
       retentionEvictedCount: (rebuilding ? state.retentionEvictedCount : 0) + evictedDelta,
       newSincePause: rebuilding && !state.followingLatest ? state.newSincePause + addedCount : state.newSincePause,
       visibleLogLimit: rebuilding && !state.followingLatest
@@ -815,6 +829,10 @@ export function applyDelta(
   }
 }
 
+function laterTime(a: string | null, b: string): string {
+  return a && Date.parse(a) > Date.parse(b) ? a : b
+}
+
 export type HistoryResumeAction = 'connect_stream' | 'rebuild_snapshot' | 'warn'
 
 export function applyHistoryResume(
@@ -852,12 +870,18 @@ export function applyHistoryResume(
   }
 
   if (resume.status === 'expired_cursor') {
+    const notice = state.retentionNotice
     return {
       action: 'rebuild_snapshot',
       state: {
         ...state,
         retention: resume.retention,
-        retentionNotice: resume.reason,
+        retentionNotice: {
+          from: notice ? notice.from : state.lastReliableAt,
+          to: laterTime(notice?.to ?? null, resume.server_time),
+          reason: resume.reason,
+          previousTo: notice?.to ?? null,
+        },
         serverTime: resume.server_time,
         cursor: null,
         pulses: [],
