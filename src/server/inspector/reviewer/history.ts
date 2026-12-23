@@ -666,26 +666,23 @@ export interface ExtractRelayedOptions {
   cardKey?: string | null
 }
 
+function decisionRefPattern(decision: string): RegExp {
+  return new RegExp(`(?:\\b([A-Z][A-Z0-9_]*-[1-9]\\d*)\\s+(?:decision\\s+)?)?\\b(${decision})\\b(?:\\s+(?:on|of|for)\\s+([A-Z][A-Z0-9_]*-[1-9]\\d*)\\b)?`, 'gi')
+}
+
+function decisionCardQualifier(match: RegExpExecArray): string | null {
+  return [match[1], match[3]].find(card => card && card === card.toUpperCase()) ?? null
+}
+
 function extractDecisionRefFromText(text: string): { decisionCard: string | null; decisionId: string | null } {
-  const cardBefore = /\b(?<card>[A-Z][A-Z0-9_]*-[1-9]\d*)\s+(?:decision\s+)?(?<dec>D[1-9]\d*)\b/i.exec(text)
-  if (cardBefore?.groups) {
-    return {
-      decisionCard: cardBefore.groups.card!.toUpperCase(),
-      decisionId: cardBefore.groups.dec!.toUpperCase(),
-    }
+  let bareId: string | null = null
+  for (const match of text.matchAll(decisionRefPattern('D[1-9]\\d*'))) {
+    const decisionId = match[2]!.toUpperCase()
+    const decisionCard = decisionCardQualifier(match)
+    if (decisionCard) return { decisionCard, decisionId }
+    bareId ??= decisionId
   }
-  const cardAfter = /\b(?<dec>D[1-9]\d*)\s+(?:on|of|for)\s+(?<card>[A-Z][A-Z0-9_]*-[1-9]\d*)\b/i.exec(text)
-  if (cardAfter?.groups) {
-    return {
-      decisionCard: cardAfter.groups.card!.toUpperCase(),
-      decisionId: cardAfter.groups.dec!.toUpperCase(),
-    }
-  }
-  const bare = /\b(D[1-9]\d*)\b/i.exec(text)
-  return {
-    decisionCard: null,
-    decisionId: bare ? bare[1]!.toUpperCase() : null,
-  }
+  return { decisionCard: null, decisionId: bareId }
 }
 
 function resolveDecisionCard(explicitCard: string | null | undefined, contextCardKey?: string | null): string {
@@ -698,11 +695,10 @@ function textNamesDecisionOnCard(
   recordCard: string,
   defaultCard: string,
 ): boolean | null {
-  const decEsc = escapeRegExp(decisionId)
-  const re = new RegExp(`(?:\\b([A-Z][A-Z0-9_]*-[1-9]\\d*)\\s+(?:decision\\s+)?)?\\b${decEsc}\\b(?:\\s+(?:on|of|for)\\s+([A-Z][A-Z0-9_]*-[1-9]\\d*)\\b)?`, 'gi')
+  const re = decisionRefPattern(escapeRegExp(decisionId))
   let namedElsewhere = false
   for (const match of text.matchAll(re)) {
-    const matchedCard = resolveDecisionCard(match[1] ?? match[2], defaultCard)
+    const matchedCard = decisionCardQualifier(match) ?? defaultCard
     if (matchedCard === recordCard) return true
     namedElsewhere = true
   }
@@ -1057,8 +1053,8 @@ export function evaluateRelayedOwnerAnswer(
   const defaultCard = resolveDecisionCard(null, options.cardKey)
   const normalizedQuote = normalizeComparableText(quote)
   const normalizedOption = normalizeComparableText(record.chosen_option)
-  const cardKey = options.cardKey?.trim() || null
-  const cardKeyRe = cardKey ? new RegExp(`\\b${escapeRegExp(cardKey)}\\b`, 'i') : null
+  const cardKey = record.decision_card ?? options.cardKey?.trim()
+  const cardKeyRe = cardKey ? new RegExp(`\\b${escapeRegExp(cardKey)}\\b`) : null
   const laterNotes: Array<{ date: string | null; recorder: string; text: string }> = []
 
   const checkStatementAgainstRecord = (params: {
@@ -1120,10 +1116,7 @@ export function evaluateRelayedOwnerAnswer(
       return null
     }
 
-    const namesCard = Boolean(
-      (record.decision_card ? new RegExp(`\\b${escapeRegExp(record.decision_card)}\\b`, 'i').test(laterFullText) : false)
-      || (!record.decision_card && cardKeyRe && cardKeyRe.test(laterFullText)),
-    )
+    const namesCard = cardKeyRe?.test(laterFullText)
     const namesAction = (recordCard === defaultCard) && sharesActionOrCriterion(quote, laterText, options.criterionText)
 
     if (sameDecision || (withdrawOrLimit && (namesDecision || (namesCard && (namesAction || !recordDecisionId)) || namesAction))) {

@@ -325,7 +325,7 @@ describe('history reconstruction and exclusions', () => {
     }]).status).toBe('replaced')
   })
 
-  it.each(['D1 on DEMO-1', 'D1 of DEMO-1', 'D1 for demo-1', 'DEMO-1 decision D1'])(
+  it.each(['D1 on DEMO-1', 'D1 of DEMO-1', 'd1 FoR DEMO-1', 'DEMO-1 DeCiSiOn d1', 'stage-1 d1 ON DEMO-1'])(
     'scopes owner replacements and withdrawals to %s', ref => {
       const options = { cardKey: 'DEMO-2' }
       const read = (name: string) => extractRelayedOwnerAnswers([{
@@ -342,6 +342,25 @@ describe('history reconstruction and exclusions', () => {
         expect(evaluateRelayedOwnerAnswer(local, [comment], options).status).toBe('counts')
         expect(evaluateRelayedOwnerAnswer(external, [comment], options).status).toBe(comment === owner ? 'replaced' : 'contradicted')
       }
+    },
+  )
+
+  it.each(['D1 for phase-2', 'stage-1 d1', 'd1 ON stage-2', 'D1 of tier-1', 'pr-42 decision D1', 'D1 for demo-1'])(
+    'keeps %s on the current card during extraction, withdrawal and replacement', ref => {
+      const options = { cardKey: 'DEMO-2' }
+      const original = { id: '1', created_at: '2026-01-05', author_id: 'Alex', body: `Owner answer to ${ref}: "Accept staging proxy log."` }
+      const [record] = extractRelayedOwnerAnswers([original], options)
+      expect(record).toMatchObject({ decision_id: 'D1', decision_card: null })
+      const evaluate = (body: string) => evaluateRelayedOwnerAnswer(record!, [
+        original, { id: '2', created_at: '2026-01-06', author_id: 'Sam', body },
+      ], options)
+      const withdrawal = `${ref} withdrawn: require live check instead.`
+      expect(evaluate(`Owner answer to D2: "Keep CSV header."\n${withdrawal}`)).toMatchObject({
+        status: 'contradicted', otherText: withdrawal,
+      })
+      expect(evaluate(`Owner answer to D2: "Withdraw ${ref}."`).status).toBe('contradicted')
+      expect(evaluate(`Answer Decision (D2) via Tin Star (owner-chatgpt)\nOwner words: For ${ref}, require live check.`).status).toBe('replaced')
+      expect(evaluate('Owner answer to DEMO-2 D1: "Require live check."').status).toBe('contradicted')
     },
   )
 

@@ -1067,8 +1067,8 @@ export async function reviewSinglePacket(
     if (!trimmed) return null
     const cleanId = trimmed.replace(/^(?:comment\s*:?\s*|relayed\s*:?\s*|#)/i, '').trim().toLowerCase()
     const byComment = evaluatedRelayed.filter(item => item.record.comment_id.toLowerCase() === cleanId)
-    const cardDecMatch = /^([A-Z][A-Z0-9_]*-[1-9]\d*)\s+(D[1-9]\d*)$/i.exec(trimmed)
-    const targetCard = cardDecMatch ? cardDecMatch[1]!.toUpperCase() : null
+    const cardDecMatch = /^([A-Z][A-Z0-9_]*-[1-9]\d*)\s+([Dd][1-9]\d*)$/.exec(trimmed)
+    const targetCard = cardDecMatch?.[1] ?? null
     const targetDec = cardDecMatch ? cardDecMatch[2]!.toUpperCase() : trimmed.toUpperCase()
     const byDecision = evaluatedRelayed.filter(item => {
       if (item.record.decision_id?.trim().toUpperCase() !== targetDec) return false
