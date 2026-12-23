@@ -97,7 +97,13 @@ describe('TinSnips chapter times', () => {
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByText('Spot-check'))
     const dialog = await screen.findByRole('dialog', { name: answer.packet.card_title })
-    expect(dialog.querySelector('video')?.getAttribute('src')).toContain('/original')
+    if (failed) {
+      expect(dialog.querySelector('video')).toBeNull()
+      expect(screen.getByRole('link', { name: 'Open original' })).toHaveAttribute('href', expect.stringContaining('/original'))
+      expect(dialog.querySelector('#visual')?.children).toHaveLength(1)
+    } else {
+      expect(dialog.querySelector('video')?.getAttribute('src')).toContain('/original')
+    }
     expect(screen.getByText(reason)).toBeVisible()
     expect(screen.queryByRole('button', { name: 'Narrated clip' })).toBeNull()
   })

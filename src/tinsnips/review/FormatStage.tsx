@@ -2,7 +2,6 @@ import { useState } from 'react'
 import { sameOriginMediaUrl } from './links'
 import { BeforeAfterView } from '../player/formats/BeforeAfterView'
 import { DemonstrationView } from '../player/formats/DemonstrationView'
-import { EvidenceSummaryView } from '../player/formats/EvidenceSummaryView'
 import { MeasurementView } from '../player/formats/MeasurementView'
 import { ReferenceActualView } from '../player/formats/ReferenceActualView'
 import { SequenceView } from '../player/formats/SequenceView'
@@ -106,13 +105,6 @@ export function FormatStage({
                 block={block}
                 currentTime={currentTime}
                 onSeek={onTimeUpdate}
-                onOpenOriginal={onOpenOriginal}
-              />
-            ) : null}
-            {block.format === 'evidence_summary' ? (
-              <EvidenceSummaryView
-                block={block}
-                accessAllowed
                 onOpenOriginal={onOpenOriginal}
               />
             ) : null}

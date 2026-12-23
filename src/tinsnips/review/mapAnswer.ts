@@ -24,7 +24,7 @@ function mediaState(status: TinsnipsMediaStatus | undefined, access?: 'available
 
 // Missing fields in older packets can carry a literal placeholder.
 function supplied(value?: string | null): string | null {
-  const text = value?.trim()
+  const text = value?.replace(/\bno-criteria\b/gi, 'unstated criteria').trim()
   return text && !/^(?:Not recorded(?: · Not recorded)*|The card states no criteria\.?)$/i.test(text) ? text : null
 }
 
@@ -154,11 +154,11 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   ).find(Boolean) ?? answer.media.find(item => /^(video|image)\//.test(item.mime_type))
   const rec = recommendationLabel(answer)
   const independent = packet.findings.filter((finding) => finding.basis === 'independent')
-  const reported = packet.findings.filter((finding) => finding.basis === 'reported')
-  const observation = context?.takeaway_observed && context.takeaway_observed !== 'Not recorded'
-    ? context.takeaway_observed : independent[0]?.note ?? answer.verdict?.recommendation.intent ?? ''
+  const verdict = answer.verdict_currency === 'current' ? answer.verdict : null
+  const reason = supplied(typeof verdict?.short_reason === 'string' ? verdict.short_reason : null)
+    ?? supplied(verdict?.recommendation.intent)
   const nonBlockingGap =
-    answer.eligible
+    verdict && answer.eligible
       ? packet.findings.find((finding) => finding.state !== 'pass')?.note ?? null
       : null
   const originalMedia = chapter?.original_url
@@ -181,49 +181,28 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     ),
   )
 
-  const independentCurrent = answer.verdict_currency === 'current' && Boolean(answer.verdict) && independent.length > 0
-  const question = supplied(answer.hold?.text) ?? supplied(answer.verdict?.recommendation.remaining_question)
-    ?? supplied(packet.recommendation.remaining_question)
-  const unchecked = criteria.filter(item => !item.independentResult).map(item => item.expected)
-  const unverifiedNote = answer.verdict_currency === 'stale' ? 'The independent check belongs to an older version of this card.'
-    : unchecked.length ? `Not checked independently: ${unchecked.join(' ')}` : 'Independent review is missing.'
-  const testerStatement = (text?: string | null) => {
-    const note = supplied(text)
-    return note && note !== question && note !== observation && note !== unverifiedNote && note !== answer.verdict?.short_reason
-  }
-  const testerSaw = [...new Set(reported.filter(item => item.criterion_id !== 'no-criteria')
-    .map(item => item.note).filter(testerStatement))].join(' ') ||
-    packet.evidence.find(item => item.basis === 'reported' && testerStatement(item.observation))?.observation || ''
+  const independentCurrent = Boolean(verdict) && independent.length > 0
+  const question = supplied(answer.hold?.text) ?? (verdict?.recommendation.action === 'gathering'
+    ? null : supplied(verdict?.recommendation.remaining_question))
+  // A reported finding can still be the Inspector's assessment of a claim.
+  // Only attribute a worker's own comment to the tester.
+  const testerSaw = packet.evidence
+    .filter(item => item.source.kind === 'jira_comment' && item.basis === 'reported' && item.role === 'worker'
+      && !item.reported_by.startsWith('inspector:') && item.access.status === 'available')
+    .map(item => supplied(item.observation))
+    .find(text => text && text !== reason && text !== question)
   const requestNote = answer.evidence_requests
-    .filter(item => item.state === 'open' && item.review_cycle_id === packet.review_cycle_id)
-    .sort((a, b) => b.requested_at.localeCompare(a.requested_at))[0]?.text ?? null
+    .filter(item => item.state !== 'answered' && item.review_cycle_id === packet.review_cycle_id)
+    .sort((a, b) => b.requested_at.localeCompare(a.requested_at))
+    .map(item => item.state === 'blocked' ? `${item.text} · Blocked · ${item.result?.blocker}` : item.text)
+    .join(' · ') || null
   const originalSrc = sourceState === 'available' ? chapter ? chapter.original_url : media?.media_url ?? null : null
   const clipSrc = sourceState === 'available' && chapter?.current ? chapter.media_url : null
   const workItem = context?.work_item
   const parentAssigned = Boolean(workItem && workItem.key !== 'not-recorded' && workItem.label !== 'Not recorded')
 
-  const chapterNotes = [...new Set((answer.chapter_notes ?? []).filter(note => supplied(note)))]
-  const observationText = independentCurrent ? supplied(observation) ?? '' : testerSaw
-  // Written chapters can cite the same question, hold and untested paths that
-  // already have their own places in the card.
-  const blocksFor = (id: string) => {
-    const blocks = presentation?.chapters.find(chapter => chapter.chapter_id === id)?.blocks ?? []
-    const shown = new Set([question, observationText, ...chapterNotes])
-    const unique = (line: string) => {
-      if (!supplied(line) || shown.has(line)) return false
-      shown.add(line)
-      return true
-    }
-    return blocks.map(block => block.format !== 'evidence_summary' ? block : {
-      ...block,
-      summary: unique(block.summary) ? block.summary : '',
-      supported_claims: block.supported_claims.filter(item => unique(item.text)),
-      unresolved_checks: block.unresolved_checks.filter(item => item.criterion_id !== 'no-criteria' && unique(item.gap)),
-      reconstruction_disclaimer: block.reconstruction_disclaimer && unique(block.reconstruction_disclaimer)
-        ? block.reconstruction_disclaimer : null,
-    })
-  }
-
+  const chapterNotes = [...new Set((answer.chapter_notes ?? []).map(supplied).filter((note): note is string => Boolean(note)))]
+  const observationText = independentCurrent ? reason : testerSaw
   const detail: CardDetail = {
     id: packet.card_key,
     gathering: answer.bucket === 'gathering',
@@ -246,7 +225,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       url: item.url,
       unavailableReason: item.url ? null : item.relationship,
     })),
-    problem: context?.problem === question ? 'Not recorded' : recorded(context?.problem, 'Not recorded'),
+    problem: context?.problem === question || context?.problem === packet.recommendation.remaining_question ? 'Not recorded' : recorded(context?.problem, 'Not recorded'),
     askedFor: recorded(context?.original_design_intent, 'Not recorded'),
     environment: context?.site_or_env?.trim().toLowerCase() === 'unspecified' ? null : supplied(context?.site_or_env),
     recordings: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('video/'))
@@ -271,15 +250,16 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       clipSrc: item.current ? item.media_url : null,
       narrated: item.voice_available,
       poster: item.poster_url ?? null,
-      fallbackText: supplied(item.fallback_text),
+      fallbackText: item.fallback_reason === 'missing_media' ? null : supplied(item.fallback_text)
+        ?? (item.fallback_reason === 'render_failed' ? 'Clip generation failed.' : null),
       originalOffsetS: item.original_offset_s ?? item.start_s,
       originalEndS: item.original_end_s ?? null,
       durationS: item.duration_s,
       decisiveMoment: supplied(item.decisive_moment),
-      title: item.title,
+      title: supplied(item.title) ?? 'Chapter',
       startS: item.start_s,
       originalStartS: item.original_start_s,
-      criterionIds: item.criterion_ids,
+      criterionIds: item.criterion_ids.filter(id => id !== 'no-criteria'),
       captions: item.captions.map((caption) => ({ startS: caption.start_s, endS: caption.end_s, text: caption.text })),
       narrationCues: item.narration_cues.map((cue) => ({ startS: cue.start_s, endS: cue.end_s, text: cue.text })),
       silentStretches: item.silent_stretches.map((stretch) => ({
@@ -287,18 +267,19 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
         endS: stretch.end_s,
         reason: stretch.reason,
       })),
-      blocks: blocksFor(item.chapter_id),
+      blocks: presentation?.chapters.find(block => block.chapter_id === item.chapter_id)?.blocks
+        .filter(block => block.format !== 'evidence_summary') ?? [],
     })),
     finding: {
       form: independentCurrent ? 'recommend' : 'unverified',
       recommendation: independentCurrent ? rec.text : 'Unverified',
       tone: independentCurrent ? rec.tone : 'gold',
-      observation: observationText,
-      unverifiedNote: independentCurrent ? null : unverifiedNote,
+      observation: observationText ?? '',
+      unverifiedNote: independentCurrent ? null : reason ?? 'Not checked yet.',
       remainingQuestion: question,
       nextStep: independentCurrent && !answer.hold && answer.verdict?.recommendation.action === 'accept' &&
-        answer.bucket === 'recommended' && answer.verdict.recommendation.intent !== observation
-        ? answer.verdict.recommendation.intent : null,
+        answer.bucket === 'recommended' && answer.verdict.recommendation.intent !== reason
+        ? supplied(answer.verdict.recommendation.intent) : null,
       testGap: nonBlockingGap === observationText ? null : supplied(nonBlockingGap),
       requestNote,
     },

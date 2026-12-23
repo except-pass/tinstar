@@ -302,6 +302,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         await refreshQueue()
         return
       }
+      if (item?.result === 'failed' || item?.result === 'skipped') approveIntent.current = null
       setCardError(item?.reason ?? `Approval result: ${item?.result ?? 'uncertain'}.`)
     } catch (err: unknown) {
       if (err instanceof SelectionChanged) {
@@ -331,6 +332,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         operationId,
       })
       if (receipt.result === 'failed' || receipt.result === 'uncertain') {
+        if (receipt.result === 'failed') skipIntent.current = null
         setSkipError(receipt.reason ?? `Skip result: ${receipt.result}.`)
         return
       }
@@ -556,8 +558,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             void client.approve(
               items, liveQueue.snapshotId, intent, 'batch',
             ).then(async (nextReceipts) => {
-              markHandled(nextReceipts.filter(item => item.result === 'accepted').map(item => item.id))
-              setSelection(null)
+              const accepted = nextReceipts.filter(item => item.result === 'accepted').map(item => item.id)
+              markHandled(accepted)
+              setSelection(versions(selected.filter(card => !accepted.includes(card.id))))
               setReceipts(nextReceipts)
               closeDetail()
               await refreshQueue()

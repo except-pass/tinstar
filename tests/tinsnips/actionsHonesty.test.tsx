@@ -350,3 +350,50 @@ describe('TinSnips action honesty', () => {
     }
   })
 })
+
+it('keeps removed cards out of the selection after closing batch receipts', async () => {
+  const queue = liveQueue()
+  const client = new FakeClient(queue, detailsFromQueue(queue))
+  client.approveImpl = async items => {
+    expect(items.map(item => item.id)).toEqual(['DEMO-203'])
+    client.queue = { ...queue, cards: queue.cards.filter(card => card.id !== 'DEMO-203') }
+    return [receipt('DEMO-203', 'accepted')]
+  }
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve 2' }))
+  const dialog = within(screen.getByRole('dialog'))
+  fireEvent.click(dialog.getByText(/View selected/))
+  fireEvent.click(dialog.getAllByText('Remove')[0]!)
+  fireEvent.click(dialog.getByRole('button', { name: 'Approve 1' }))
+  await dialog.findByText('1 accepted')
+  fireEvent.click(dialog.getByText('Close'))
+  expect(await screen.findByRole('button', { name: 'Approve 0' })).toBeDisabled()
+  expect(screen.getByText('Select all 1 recommended cards')).toBeInTheDocument()
+})
+
+it('retries definite refusals with new ids and uncertain approvals and skips with the same ids', async () => {
+  const queue = liveQueue()
+  const client = new FakeClient(queue, detailsFromQueue(queue))
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Spot-check'))
+  const approve = await screen.findByRole('button', { name: 'Approve' })
+  for (const result of ['failed', 'skipped', 'uncertain', 'failed'] as const) {
+    client.approveImpl = async items => [receipt(items[0]!.id, result, 'Approval ' + result)]
+    fireEvent.click(approve)
+    await screen.findByText('Approval ' + result)
+  }
+  const [first, second, third, fourth] = client.approveCalls
+  expect(second).not.toEqual(first)
+  expect(third).not.toEqual(second)
+  expect(fourth).toEqual(third)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Skip' }))
+  for (const result of ['failed', 'uncertain', 'failed'] as const) {
+    client.skipImpl = async input => receipt(input.cardId, result, 'Skip ' + result)
+    fireEvent.click(screen.getByText('Review later'))
+    await screen.findByText('Skip ' + result)
+  }
+  const ids = client.skipCalls.map(input => input.operationId)
+  expect(ids[1]).not.toEqual(ids[0])
+  expect(ids[2]).toEqual(ids[1])
+})

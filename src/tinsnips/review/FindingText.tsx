@@ -5,7 +5,7 @@ export function FindingText({ text, tester = false }: { text: string; tester?: b
   const [clipped, setClipped] = useState(false)
   const content = useRef<HTMLDivElement>(null)
   const sentences = text.split(/(?<=[.!?])\s+/)
-  const shorten = tester && sentences.length > 2
+  const shorten = sentences.length > 2
   const preview = shorten ? sentences.slice(0, 2).join(' ') : text
   const visible = expanded ? text : preview
 

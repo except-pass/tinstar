@@ -29,3 +29,15 @@ it('keeps unlabelled prose in order without inferring a problem or a request', (
   expect(descriptionSummary('Why did the alarm sound? It sounded twice.'))
     .toEqual({ problem: null, request: null, fromCard: 'Why did the alarm sound? It sounded twice.' })
 })
+
+it('skips whole decision, answer and dated status lines before the description', () => {
+  const text = [
+    'D3 ANSWERED 15 May: Keep the small size. It was agreed.',
+    'Answer: Use blue. The old colour was brighter.',
+    '✓ Keep the current icon.',
+    'Status 2026-05-15 10:30Z: Work started.',
+    '2026-05-16: The build passed.',
+    'Show the active timer. Its label should stay visible.',
+  ].join('\n')
+  expect(descriptionSummary(text).fromCard).toBe('Show the active timer. Its label should stay visible.')
+})

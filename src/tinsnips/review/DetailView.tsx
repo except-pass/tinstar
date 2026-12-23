@@ -137,15 +137,19 @@ export function DetailView({
   const pictures = card.pictures.filter(item => sameOriginMediaUrl(item.src))
   const clipLabel = activeChapter?.narrated ? 'Narrated clip' : 'Clip'
   const noClip = activeChapter?.fallbackText
-  const chapterNotes = [...new Set([...card.chapterNotes, noClip])]
-    .filter((note): note is string => Boolean(note && note !== subtitle && note !== card.media.sourceNote &&
-      !formatBlocks.some(block => block.summary === note) && note !== card.finding.remainingQuestion))
-  const mediaLabel = failed ? 'No media'
-    : playback === 'clip' && clipSrc ? clipLabel
+  const chapterNotes = card.chapterNotes.filter(note => note !== subtitle && note !== card.media.sourceNote &&
+    !formatBlocks.some(block => block.summary === note) && note !== card.finding.remainingQuestion)
+  const mediaLabel = playback === 'clip' && clipSrc ? clipLabel
     : recordings.length > 1 ? 'Recording'
     : pictures.length > 1 && card.media.kind === 'image' ? 'Picture' : card.media.label
   const shot = pictures[picture] ?? pictures[0]
   const shotSrc = sameOriginMediaUrl(shot?.src ?? null)
+  const hasVisual = mediaSrc || shotSrc || formatBlocks.some(block =>
+    block.format !== 'measurement' && block.format !== 'sequence')
+  const missing = 'No recording or picture on this card.'
+  const mediaMessage = failed ?? noClip ?? (sourceNotice || !hasVisual
+    ? card.media.sourceNote ?? (card.media.sourceState === 'missing' ? missing : sourceNotice ?? missing)
+    : null)
   const leaveForEvidence = () => {
     const video = videoRef.current
     onLeaveForEvidence({
@@ -217,6 +221,33 @@ export function DetailView({
     videoRef.current?.pause()
     onSkip()
   }
+
+  const formats = (
+    <FormatStage
+      blocks={formatBlocks}
+      currentTime={localTime}
+      paused={paused}
+      onTimeUpdate={(next) => {
+        const origin = activeChapter ? chapterTime(activeChapter) : 0
+        jump(origin + next, activeChapter?.id ?? '')
+      }}
+      onOpenOriginal={block => {
+        const source = block.format === 'measurement' ? block.rows.find(row => row.source_url)?.source_url :
+          block.format === 'before_after' ? block.after.media_url :
+          block.format === 'reference_actual' ? block.actual.media_url :
+          block.format === 'demonstration' ? block.jump_to_original_url : null
+        if (source && isSafeHttpUrl(source)) {
+          leaveForEvidence()
+          window.open(source, '_blank', 'noopener,noreferrer')
+        } else if (originalSrc) switchFile('original')
+        else dialogRef.current?.querySelector('details')?.setAttribute('open', '')
+      }}
+      onEnlarge={(src, label) => {
+        const safe = sameOriginMediaUrl(src)
+        if (safe) setEnlarge({ src: safe, label })
+      }}
+    />
+  )
 
   return (
     <dialog
@@ -292,12 +323,18 @@ export function DetailView({
         )}
         <div className="demo">
           <figure className="jump" id="visual">
+            {mediaMessage ? (
+              <p className="subtitle" role={failed ? 'alert' : undefined}>
+                {mediaMessage}
+                {!sourceNotice && originalSrc && <> <a href={originalSrc} target="_blank" rel="noopener noreferrer"
+                  onClick={leaveForEvidence}>Open original</a></>}
+              </p>
+            ) : <>
             <div className="ehead">
               <span>{mediaLabel}</span>
               {card.environment && <span>{card.environment}</span>}
             </div>
-            {runLabel(card, refreshing) ? <p className="source-state">{runLabel(card, refreshing)}</p> : null}
-            {card.voiceNotice && card.media.kind === 'video' && mediaSrc && !failed && !noClip ? <p className="source-state">{card.voiceNotice}</p> : null}
+            {card.voiceNotice && card.media.kind === 'video' && mediaSrc ? <p className="source-state">{card.voiceNotice}</p> : null}
             {card.media.kind === 'video' && mediaSrc ? (
               <>
                 {recordings.length > 1 && (
@@ -324,13 +361,7 @@ export function DetailView({
                     ))}
                   </div>
                 ) : null}
-                {failed ? (
-                  <p className="source-state" role="alert">
-                    {failed}{' '}
-                    {originalSrc && <a href={originalSrc} target="_blank" rel="noopener noreferrer"
-                      onClick={leaveForEvidence}>Open original</a>}
-                  </p>
-                ) : <div className="viewer">
+                <div className="viewer">
                   <video
                     onError={event => {
                       const code = event.currentTarget.error?.code
@@ -349,7 +380,7 @@ export function DetailView({
                     onPlay={() => { setPaused(false); setPlayHint(false) }}
                     onPause={() => setPaused(true)}
                   />
-                </div>}
+                </div>
                 {recordings.length > 1 && recordingIndex >= 0 && <div className="subtitle">{recordings[recordingIndex]?.label}</div>}
                 {card.chapters.length > 0 ? (
                   <div className="chapters">
@@ -390,39 +421,14 @@ export function DetailView({
                 </div>
               </>
             ) : null}
-            {sourceNotice || (card.media.kind === 'none' && !formatBlocks.length && !chapterNotes.length) ? (
-              <p className="source-state">{sourceNotice ?? card.media.sourceNote ?? 'No media is available for this card.'}</p>
-            ) : null}
-            {subtitle && !failed ? <div className="subtitle">{subtitle}</div> : null}
+            {subtitle ? <div className="subtitle">{subtitle}</div> : null}
             {card.media.sourceNote && card.media.sourceNote !== subtitle && !sourceNotice && card.media.kind !== 'none' ? <div className="subtitle">{card.media.sourceNote}</div> : null}
-            <FormatStage
-              blocks={formatBlocks}
-              currentTime={localTime}
-              paused={paused}
-              onTimeUpdate={(next) => {
-                const origin = activeChapter ? chapterTime(activeChapter) : 0
-                jump(origin + next, activeChapter?.id ?? '')
-              }}
-              onOpenOriginal={block => {
-                const source = block.format === 'evidence_summary' ? block.sources[0]?.url :
-                  block.format === 'measurement' ? block.rows.find(row => row.source_url)?.source_url :
-                  block.format === 'before_after' ? block.after.media_url :
-                  block.format === 'reference_actual' ? block.actual.media_url :
-                  block.format === 'demonstration' ? block.jump_to_original_url : null
-                if (source && isSafeHttpUrl(source)) {
-                  leaveForEvidence()
-                  window.open(source, '_blank', 'noopener,noreferrer')
-                } else if (originalSrc) switchFile('original')
-                else dialogRef.current?.querySelector('details')?.setAttribute('open', '')
-              }}
-              onEnlarge={(src, label) => {
-                const safe = sameOriginMediaUrl(src)
-                if (safe) setEnlarge({ src: safe, label })
-              }}
-            />
+            {formats}
             {chapterNotes.map(note => <p className="subtitle" key={note}>{note}</p>)}
+            </>}
           </figure>
           <aside className="finding">
+            {runLabel(card, refreshing) && <p className="source-state">{runLabel(card, refreshing)}</p>}
             {card.finding.form === 'recommend' ? (
               <>
                 <h3>
@@ -469,6 +475,7 @@ export function DetailView({
           {!gathering && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={busy || refreshing || card.reviewRun.state === 'running'}>
             Refresh evidence
           </button>}
+          {!hasVisual && !sourceNotice && formats}
           <p>{card.criteria.length ? card.criteriaIntro : 'The card states no criteria.'}</p>
           {card.criteria.map((item) => (
             <div className="check" key={item.id}>

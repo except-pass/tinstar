@@ -168,7 +168,62 @@ it('shows one plain card introduction and chapter notes without placeholders or 
   expect(dialog).not.toHaveTextContent(/Not recorded|no-criteria|What the tester saw|The problem|What we asked for/)
   expect(within(dialog).getByText('From the card')).toBeVisible()
   expect(within(dialog).getByText(summary)).toBeVisible()
-  expect(within(dialog).getByText('No clip was supplied.')).toBeVisible()
+  expect(dialog.querySelector('#visual')?.textContent).toBe('No recording or picture on this card.')
   expect(within(dialog).getAllByText(missing)).toHaveLength(1)
   expect(dialog.querySelector('video')).toBeNull()
+})
+
+it.each([
+  ['missing_media', 'No recording or picture on this card.'],
+  ['access_denied', 'The recording is private.'],
+  ['render_failed', 'The clip could not be created.'],
+] as const)('shows one quiet line for %s, without a second set of checks', async (fallback, message) => {
+  const client = new SampleTinSnipsClient()
+  const raw = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[0]!)
+  raw.media = []
+  raw.chapter_notes = ['Additional checking notes.']
+  Object.assign(raw.chapters[0]!, {
+    current: false, media_url: null, original_url: null, fallback_reason: fallback,
+    fallback_text: fallback === 'missing_media' ? undefined : message,
+  })
+  raw.presentation!.chapters[0]!.blocks = [{ ...raw.presentation!.chapters[0]!.blocks[0]!,
+    format: 'evidence_summary', fallback_reason: 'missing_media', supported_claims: [], unresolved_checks: [],
+    sources: [], reconstruction_disclaimer: null }]
+  vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(raw))
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Review'))
+  const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
+  expect(dialog.querySelector('#visual')?.textContent).toBe(message)
+  expect(dialog.querySelector('#visual video')).toBeNull()
+  expect(within(dialog).getByText(/Acceptance criteria and evidence/)).toBeVisible()
+})
+
+it('shows only the first two sentences of the Inspector short reason until expanded', async () => {
+  const client = new SampleTinSnipsClient()
+  const raw = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
+  raw.verdict!.short_reason = 'The export finished. It ran once. The log confirms it.'
+  vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(raw))
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Spot-check'))
+  const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
+  const finding = within(dialog.querySelector<HTMLElement>('.finding')!)
+  expect(finding.getByText('The export finished. It ran once.')).toBeVisible()
+  expect(finding.queryByText(/The log confirms it/)).toBeNull()
+  fireEvent.click(finding.getByText('Show all'))
+  expect(finding.getByText(/The log confirms it/)).toBeVisible()
+})
+
+it('shows no artificial decision or internal criterion id for an unchecked card', async () => {
+  const client = new SampleTinSnipsClient()
+  const raw = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[0]!)
+  raw.verdict = null
+  raw.verdict_currency = 'missing'
+  raw.packet.recommendation.remaining_question = 'Collect proof for no-criteria.'
+  raw.packet.plan[0]!.criterion_id = 'no-criteria'
+  vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(raw))
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Review'))
+  const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
+  expect(within(dialog).getByText('Not checked yet.')).toBeVisible()
+  expect(dialog).not.toHaveTextContent(/no-criteria|Your decision|What the tester saw/)
 })

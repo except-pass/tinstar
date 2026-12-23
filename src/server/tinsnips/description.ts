@@ -25,6 +25,8 @@ export function descriptionSummary(description?: string | null, intent?: string 
     if (/^\s*(?:\x60{3}|~~~)/.test(raw)) { fenced = !fenced; continue }
     if (fenced || !raw.trim()) continue
     const line = raw.trim().replace(/^[#>*•\s-]+/, '').replace(/\*\*/g, '')
+    // Skip the whole log entry, including any later sentences on the same line.
+    if (/^(?:D\s*[-#]?\d+\b|\[?(?:answer(?:ed)?|resolved)\b|[✓✔✅]|(?:status\s*[:–—-]?\s*)?\d{4}-\d{2}-\d{2}\b|status\s+\d{1,2}\s+[a-z]{3,}\b)/i.test(line)) continue
     const heading = /^(what we asked for|what|goal|the problem|problem|why|needed|done when|request|objective|purpose)\s*(?:[:：–—.!?]|\s-\s|$)\s*(.*)$/i.exec(line)
     if (heading) {
       pending = /^(the problem|problem|why)$/i.test(heading[1]!) ? 'problem' : 'request'

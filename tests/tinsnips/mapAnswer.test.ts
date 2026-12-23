@@ -90,3 +90,32 @@ it('uses queue posters and preserves an explicitly empty area on a card', () => 
   answer.area = ''
   expect(mapCardAnswer(answer).card.area).toBe('')
 })
+
+it('keeps blocked evidence requests and their reasons on the current review cycle', () => {
+  const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[0]!)
+  const request = {
+    request_id: 'request-a', card_key: answer.packet.card_key, review_cycle_id: answer.packet.review_cycle_id,
+    text: 'Show the retry.', requested_at: '2026-01-01T00:00:00Z', state: 'blocked' as const,
+    result: { evidence_ids: [], blocker: 'The recording was deleted.' },
+  }
+  answer.evidence_requests = [
+    request,
+    { ...request, request_id: 'request-b', review_cycle_id: 'previous', text: 'Older request.' },
+    { ...request, request_id: 'request-c', state: 'answered', result: { evidence_ids: ['proof'], blocker: null } },
+  ]
+  expect(mapCardAnswer(answer).card.finding.requestNote).toBe('Show the retry. · Blocked · The recording was deleted.')
+})
+
+it('attributes only worker comments to the tester, even with a reported Inspector finding', () => {
+  const raw = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[0]!)
+  raw.packet.findings[0]!.basis = 'reported'
+  raw.packet.findings[0]!.note = 'The evidence was inconclusive.'
+  raw.verdict!.short_reason = 'The recording ended early.'
+  const item = raw.packet.evidence[0]!
+  Object.assign(item, { basis: 'reported', role: 'worker', reported_by: 'inspector:demo',
+    observation: 'Reviewer notes.', source: { kind: 'jira_comment', id: 'comment', url: null } })
+  expect(mapCardAnswer(raw).card.finding).toMatchObject({ observation: '', unverifiedNote: 'The recording ended early.' })
+  item.reported_by = 'worker:demo'
+  item.observation = 'I saw the green button.'
+  expect(mapCardAnswer(raw).card.finding.observation).toBe(item.observation)
+})
