@@ -24,8 +24,17 @@ import { cardVoiceState } from './voice'
 
 export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0]) {
   const rank = rankReviewQueueCard(input)
-  const failed = input.packet?.findings.some(finding => finding.state === 'fail')
+  // A new owner question takes priority even when the worker packet still says gathering.
+  if (rank.verdict_currency === 'current' && ['needs_owner', 'return'].includes(input.verdict!.recommendation.action)) {
+    rank.bucket = 'needs_input'
+    rank.eligible = false
+  }
+  const failed = input.packet?.findings.some(finding => finding.state === 'fail') ||
+    (rank.verdict_currency === 'current' && input.verdict?.recommendation.action === 'return')
   const destination = failed || input.hold ? null : approvalDestination(rank.destination)
+  if (rank.eligible && (input.verdict?.open_question || input.verdict?.doubt || input.verdict?.recommendation.remaining_question)) {
+    return { ...rank, destination, eligible: false, bucket: 'needs_input' as const }
+  }
   if (rank.eligible && (!destination || destination !== input.verdict?.recommendation.destination)) {
     return { ...rank, destination: null, eligible: false, bucket: 'needs_input' as const }
   }

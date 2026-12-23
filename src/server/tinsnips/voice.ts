@@ -15,7 +15,7 @@ export function cardVoiceState(chapters: TinsnipsChapter[]): {
   voice_notice: string | null
 } {
   const tool = voiceToolAvailable()
-  const chaptersWantVoice = chapters.length === 0 || chapters.some(chapter => chapter.voice_available)
+  const chaptersWantVoice = chapters.some(chapter => chapter.current && chapter.voice_available)
   const voice_available = tool && chaptersWantVoice
   return {
     voice_available,

@@ -157,6 +157,7 @@ export class Actions {
     }
     const request = tinsnipsApproveRequestSchema.parse(input)
     const selection = Object.values(this.scopes).map(scope => scope.store.selection(request.selection_id)).find(Boolean) as Selection | undefined
+    if (!selection && !(await loadTinsnipsConfig(this.root)).liveActions) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
     if (!selection || selection.owner !== login) throw new Conflict('Selection unavailable for this owner.')
     const scope = this.scopes[selection.scope]
     await this.authorize(scope, req, login)
@@ -229,7 +230,7 @@ export class Actions {
       await this.move(scope, entry, item, { card_id: target.id, operation_id: randomUUID(),
         verb: 'Reject Review', to: 'Queued', reason: request.reason! }, async () => { await check() })
     }
-    if (item.result !== 'failed') scope.store.saveSkip(target.key, request)
+    if (item.result !== 'failed' && item.reason !== changed) scope.store.saveSkip(target.key, request)
     if (answer.skip.evidence_request) {
       answer.review = this.reviewAnswer(request.operation_id, target.key, 'refresh', packet.packet_version)
       await this.reviews.run(scope, target, packet, answer.review, answer.skip.evidence_request, () => this.save(scope, entry))

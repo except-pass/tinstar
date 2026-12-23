@@ -8,7 +8,7 @@ import type { TinsnipsHold, TinsnipsMediaDescriptor } from '../../shared/tinsnip
 import { holdFromCard, holdFromText } from './hold'
 import { InspectorReader, parseContractReadback, type InspectorCardTarget, type InspectorContractReader } from '../inspector/reader'
 import type { JiraAttachmentSummary, JiraWork } from '../reconciliation/jiraWork'
-import { tinsnipsMediaMaxBytes } from '../reconciliation/jiraWorkRules'
+import { jiraAttachmentMaxBytes, tinsnipsMediaMaxBytes } from '../reconciliation/jiraWorkRules'
 import type { LoadedTinsnipsConfig } from './config'
 
 export interface OpenedMedia {
@@ -44,6 +44,22 @@ export interface CardSource {
   listMedia?(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]>
   playbackMedia?(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]>
   openMedia?(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia>
+}
+
+// Older attachment endpoints return the whole bounded file even when the player seeks.
+function bufferedMedia(bytes: Buffer, mime: string, range?: string): OpenedMedia {
+  const headers = { 'Content-Type': mime, 'Content-Length': String(bytes.length), 'Accept-Ranges': 'bytes' }
+  if (!range) return { status: 200, headers, body: bytes, closedReason: null }
+  const match = /^bytes=(\d*)-(\d*)$/.exec(range)
+  const start = match?.[1] ? Number(match[1]) : Math.max(0, bytes.length - Number(match?.[2]))
+  const end = match?.[1] && match[2] ? Math.min(bytes.length - 1, Number(match[2])) : bytes.length - 1
+  if (!Number.isSafeInteger(start) || start > end) {
+    return { status: 416, headers: { 'Content-Range': `bytes */${bytes.length}` }, body: null, closedReason: 'Range not satisfiable' }
+  }
+  const body = bytes.subarray(start, end + 1)
+  return { status: 206, body, closedReason: null, headers: {
+    ...headers, 'Content-Length': String(body.length), 'Content-Range': `bytes ${start}-${end}/${bytes.length}`,
+  } }
 }
 
 export class MemoryCardSource implements CardSource {
@@ -119,33 +135,7 @@ export class MemoryCardSource implements CardSource {
       return { status: 403, headers: {}, body: null, closedReason: descriptor.access_reason ?? 'This source cannot be opened' }
     }
     const bytes = this.mediaBytes[`${target.key}:${mediaId}`] ?? Buffer.alloc(descriptor.size_bytes ?? 64, 1)
-    if (!range) {
-      return {
-        status: 200,
-        headers: { 'Content-Type': descriptor.mime_type, 'Content-Length': String(bytes.byteLength), 'Accept-Ranges': 'bytes' },
-        body: bytes,
-        closedReason: null,
-      }
-    }
-    const match = /^bytes=(\d+)-(\d+)?$/.exec(range)
-    if (!match) return { status: 416, headers: { 'Content-Range': `bytes */${bytes.byteLength}` }, body: null, closedReason: 'Invalid range' }
-    const start = Number(match[1])
-    const end = match[2] ? Number(match[2]) : bytes.byteLength - 1
-    if (start >= bytes.byteLength || end < start) {
-      return { status: 416, headers: { 'Content-Range': `bytes */${bytes.byteLength}` }, body: null, closedReason: 'Range not satisfiable' }
-    }
-    const slice = bytes.subarray(start, Math.min(end, bytes.byteLength - 1) + 1)
-    return {
-      status: 206,
-      headers: {
-        'Content-Type': descriptor.mime_type,
-        'Content-Length': String(slice.byteLength),
-        'Content-Range': `bytes ${start}-${start + slice.byteLength - 1}/${bytes.byteLength}`,
-        'Accept-Ranges': 'bytes',
-      },
-      body: slice,
-      closedReason: null,
-    }
+    return bufferedMedia(bytes, descriptor.mime_type, range)
   }
 }
 
@@ -211,7 +201,7 @@ export class JiraCardSource implements CardSource {
   playbackMedia(target: InspectorCardTarget) { return this.listMedia(target) }
 
   async listMedia(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]> {
-    const attachments = await this.jiraTarget.listAttachments(target.id)
+    const attachments = await this.jiraTarget.listAttachments(target.id).catch(() => [])
     return attachments
       .filter(item => !/^tinstar-contract-[a-f0-9-]+\.json$/i.test(item.filename))
       .map(item => ({
@@ -237,6 +227,7 @@ export class JiraCardSource implements CardSource {
       if (status === 401 || status === 403) {
         return { status: 403, headers: {}, body: null, closedReason: 'This source cannot be opened' }
       }
+      if (status === 416) return { status, headers: {}, body: null, closedReason: 'Range not satisfiable' }
       if (status === 404) return { status: 404, headers: {}, body: null, closedReason: 'Media not found' }
       return { status: 502, headers: {}, body: null, closedReason: 'Media read failed' }
     }
@@ -365,7 +356,7 @@ export class RemoteTinStarSource implements CardSource {
   }
 
   private async attachments(target: InspectorCardTarget) {
-    const url = new URL('/api/reconciliation/attachments', this.remote.address)
+    const url = new URL(this.remote.address.replace(/\/+$/, '') + '/api/reconciliation/attachments')
     url.searchParams.set('card_id', target.id)
     const response = await fetch(url, { headers: { Authorization: `Bearer ${await this.token()}`, 'X-Tinstar-Caller': this.remote.callerName } })
     if (!response.ok) throw new Error('Attachment inventory unavailable')
@@ -376,7 +367,7 @@ export class RemoteTinStarSource implements CardSource {
   playbackMedia(target: InspectorCardTarget) { return this.listMedia(target) }
 
   async listMedia(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]> {
-    return (await this.attachments(target)).map(item => ({
+    return (await this.attachments(target).catch(() => [])).map(item => ({
       media_id: item.id, card_key: target.key, filename: item.filename, mime_type: item.mime_type,
       size_bytes: item.size, duration_s: null, access: 'available', access_reason: null, current: true,
       media_url: `/api/tinsnips/media/${encodeURIComponent(target.key)}/${item.id}`,
@@ -418,6 +409,17 @@ export class RemoteTinStarSource implements CardSource {
       },
       signal,
     })
+    if (response.status === 200 && range && response.body) {
+      const chunks: Buffer[] = []
+      let total = 0
+      for await (const chunk of response.body as import('node:stream/web').ReadableStream<Uint8Array>) {
+        total += chunk.byteLength
+        if (total > jiraAttachmentMaxBytes) return { status: 403, headers: {}, body: null, closedReason: 'Attachment exceeds the buffered read limit.' }
+        chunks.push(Buffer.from(chunk))
+      }
+      return bufferedMedia(Buffer.concat(chunks), response.headers.get('content-type') ?? 'application/octet-stream', range)
+    }
+    if (!response.ok) await response.body?.cancel()
     if (response.status === 413) {
       return { status: 403, headers: {}, body: null, closedReason: 'This recording is larger than the current Tin Star read and stays closed until the streamed owner read is available' }
     }
@@ -442,7 +444,7 @@ export function packetFromCopy(copy: Record<string, unknown>) {
   const record = copy as unknown as RawWorkCardRecord
   const card = record.card
   if (!card?.id || !card.key || !card.status) throw new Error('Card identity unavailable')
-  const attachments = copy.attachments as JiraAttachmentSummary[] | null
+  const attachments = (copy.attachments as JiraAttachmentSummary[] | null)?.filter(item => !/^tinstar-contract-[a-f0-9-]+\.json$/i.test(item.filename))
   const updated = String(card.updated_at ?? card.last_edited_time ?? '')
   const gaps: string[] = []
   if (!record.changelog) gaps.push('Status history unavailable')

@@ -136,3 +136,28 @@ it('reports model allowance refusal without exposing internal error text', async
   expect(answer.review_run.state).toBe('quota_exhausted')
   expect(answer.review_run.message).toMatch(/allowance/)
 })
+
+it('shows a pending evidence request and permits only one review at a time', async () => {
+  let release!: () => void
+  let started!: () => void
+  const reviewing = new Promise<void>(resolve => { started = resolve })
+  const finish = new Promise<void>(resolve => { release = resolve })
+  const { call } = await setup(async (_source, _target, packet) => {
+    started()
+    await finish
+    return { packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id,
+      logged_at: new Date().toISOString(), recommendation: packet.recommendation }
+  })
+  const first = call('skip', fixture.requests.skip_more_evidence)
+  await reviewing
+  try {
+    const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
+    expect(card.review_run.state).toBe('running')
+    expect(card.evidence_requests.at(-1)?.state).toBe('open')
+    const second = tinsnipsReviewOkSchema.parse(await call('review/DEMO-202', fixture.requests.review))
+    expect(second.data.review_run.message).toMatch(/already checking/)
+  } finally {
+    release()
+    await first
+  }
+})

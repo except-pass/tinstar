@@ -96,7 +96,11 @@ export class TinsnipsApi {
         return ok(res, {
           ...snapshot.answer,
           cards,
-          counts: snapshot.answer.counts,
+          counts: {
+            recommended: cards.filter(card => card.bucket === 'recommended').length,
+            gathering: cards.filter(card => card.bucket === 'gathering').length,
+            needs_input: cards.filter(card => card.bucket === 'needs_input').length,
+          },
         }, { headers })
       }
 
@@ -125,7 +129,7 @@ export class TinsnipsApi {
             abort.signal,
           )
           if (opened.closedReason || !opened.body) {
-            return fail(res, opened.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN', opened.closedReason ?? 'This source cannot be opened', { headers, status: opened.status === 416 ? 416 : undefined })
+            return fail(res, opened.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN', opened.closedReason ?? 'This source cannot be opened', { headers: { ...headers, ...opened.headers }, status: opened.status === 416 ? 416 : undefined })
           }
           const mediaHeaders = {
             ...headers,
