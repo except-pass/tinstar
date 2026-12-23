@@ -36,7 +36,7 @@ When Jira denies project access or Tin Star evicts a Jira issue, Eventer replace
 - The event summary `no_match` is valid only when `evaluation_status === 'complete'` and every recorded listener result is `no_match` or `reset`.
 - `not_evaluated`, `source_stale`, `source_missing`, `partial_coverage`, and `unknown` each carry distinct status values.
 - A `stale` observation may retain its last known value. For `expired`, `missing`, or `unknown` observations, `state` must be `null`.
-- A non-board source with health `ok` becomes `stale` once its `fresh_until` deadline has passed. Sources without a deadline do not age automatically. A fresh report can restore health and emit `source_health_changed` even when the state value is unchanged.
+- A non-board source with health `ok` becomes `stale` once its `fresh_until` deadline has passed. The exception is `github:workflow-completion`, which reports only when a CI run finishes. Its health becomes `unknown` after the deadline because silence alone cannot establish a failure. Sources without a deadline do not age automatically. A fresh report can restore health and emit `source_health_changed` even when the state value is unchanged.
 - If a relevant source loses coverage while a `missing_expected_event` listener is armed, an event still missing at the deadline yields `unknown` even if the source recovered before then.
 - A matching journal total alone cannot establish complete coverage. See [`reconcileJournalAccounting`](../../src/shared/eventer.ts) for how source health and checkpoints affect the result.
 
