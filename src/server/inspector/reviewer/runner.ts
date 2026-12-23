@@ -710,27 +710,20 @@ function formatContradictionQuestion(
 function formatBeyondWordsQuestion(
   record: RecordedOwnerDecision | RelayedOwnerAnswer | null,
   action: string,
-  technicalIds: ReadonlySet<string>,
-  comments: ReviewerPacketContext['recentComments'],
 ): { question: string; comparison?: ExceptionRecord['comparison'] } {
   const named = `Do you approve “${action}”?`
   const fits = action.length <= 140 && countQuestionWords(named) <= MAX_QUESTION_WORDS
-    && !/[\r\n\u2028\u2029!?;…]|\.\.|\.[\s,]|[,:]$/.test(action)
-    && !/\b(?:D\d+|[A-Z][A-Z0-9_]*-\d+|(?:comments?|attachments?|att|decisions?)[\s_-]*(?:id\s*)?[:=#-]?\s*#?\d+)\b|#\d+/i.test(action)
-    && !action.split(/[^\p{L}\p{N}_-]+/u).some(token => technicalIds.has(token.toLowerCase()))
-  const question = fits ? named : 'Do you approve the action shown below?'
+    && !/^\s|\s$|[\r\n\t\u2028\u2029]/.test(action)
+    && !/\b(?:[A-Z][A-Z0-9_]*-\d+|[Dd]\d+)\b/.test(action)
+    && !/(?=[a-f\d]*\d)[a-f\d]{7,}/i.test(action)
   const quote = record && ('raw_quote' in record ? record.raw_quote : record.owner_words)
   if (!record || !quote) return { question: fits ? named : 'Which action needs your approval?' }
 
-  const receipt = 'owner_words' in record || record.source_kind === 'answer_decision'
-    ? comments?.find(comment => comment.id === record.comment_id)?.body
-    : null
-  const words = receipt?.match(/^Owner words:[ \t]*([\s\S]+)/im)?.[1] ?? quote
   return {
-    question,
+    question: fits ? named : 'Do you approve the action shown below?',
     comparison: {
       owner: {
-        text: maskLogSecrets(words),
+        text: maskLogSecrets(quote),
         day: formatPlainDay(record.date) ?? 'unknown date',
         recorder: 'recorder' in record ? maskLogSecrets(sanitizeRecorderName(record.recorder)) : 'owner',
       },
@@ -1051,12 +1044,6 @@ export async function reviewSinglePacket(
   }> = []
   const problematicRelayedIssues: Array<EvaluatedRelayed & { criterionId: string }> = []
   const planIdList = packet.plan.map(c => c.criterion_id)
-  const technicalIds = new Set([
-    ...planIdList,
-    ...(context.recentComments ?? []).map(comment => comment.id),
-    ...attachedImages.map(image => image.attachmentId),
-    ...attachedTextFiles.map(file => file.attachmentId),
-  ].map(id => id.toLowerCase()))
   let exceededApproval: ReturnType<typeof formatBeyondWordsQuestion> | null = null
   const matchedRelayedByCriterion = new Map<string, EvaluatedRelayed>()
   let browserUnavailableHit = false
@@ -1352,9 +1339,7 @@ export async function reviewSinglePacket(
         state = 'unknown'
         basis = 'reported'
       }
-      exceededApproval ??= formatBeyondWordsQuestion(
-        matched ?? countingRelayed, actionBeyondWords, technicalIds, context.recentComments,
-      )
+      exceededApproval ??= formatBeyondWordsQuestion(matched ?? countingRelayed, actionBeyondWords)
       note = [note, actionBeyondWords].filter(Boolean).join(' | ')
     }
 

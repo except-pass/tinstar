@@ -5027,16 +5027,17 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     expect(beyondWords.proposed_verb).toBe('Hold / Needs Owner')
     expect(beyondWords.open_question).toBe('Do you approve “Skipped desktop check too”?')
     expect(beyondWords.exception_record.comparison).toEqual({
-      owner: { text: 'Skip mobile screenshot check.\nKeep desktop.', day: '2026-01-05', recorder: 'worker-d1' },
+      owner: { text: 'Skip mobile screenshot check.', day: '2026-01-05', recorder: 'worker-d1' },
       what_was_done: 'Skipped desktop check too',
     })
   })
 
-  function reviewExtraAction(words: string, action: string, question: string | null = null, id = '87654') {
+  function reviewExtraAction(words: string, action: string, question: string | null = null) {
     return reviewSinglePacket({
       packet: makePacket({ build: { kind: 'app', revision: 'demo', url: 'https://example.org/build' } }),
+      submittedAt: '2026-02-03T16:00:00Z',
       recentComments: [{
-        id, created_at: '2026-02-03T15:00:00Z',
+        id: '87654', created_at: '2026-02-03T15:00:00Z',
         body: `Answer Decision (D7) via Tin Star (owner-chatgpt)\nOwner words: ${words}`,
       }],
     }, {
@@ -5087,10 +5088,10 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
   })
 
   it('keeps quantities, numbered choices, postal codes, dates and line breaks intact', async () => {
-    const words = 'Approved batch sizes 5000, 10000, 25000.\nApprove option #2 only.'
+    const words = 'Approved batch sizes 5000, 10000, 25000. Approve option #2 only.'
     const action = 'Ship PR #42 only on 2026-03-01.\r\nTested postal codes 94107, 10001.'
-    const verdict = await reviewExtraAction(words, action, null, '2026')
-    expect(verdict.exception_record.comparison?.owner?.text).toBe(words)
+    const verdict = await reviewExtraAction(words, action)
+    expect(verdict.exception_record.comparison?.owner.text).toBe(words)
     expect(verdict.exception_record.comparison?.what_was_done).toBe(action)
     expect(verdict.open_question).toBe('Do you approve the action shown below?')
   })
@@ -5107,10 +5108,12 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     expect(verdict.proposed_verb).toBe('Hold / Needs Owner')
   })
 
-  it('accepts older exception records without a comparison', () => {
-    expect(exceptionRecordSchema.parse({
+  it('accepts older exception records but requires both texts in a comparison', () => {
+    const record = exceptionRecordSchema.parse({
       needed: true, key_question: 'Approve X?', relevant_evidence: [], proposed_next_action: null,
-    }).key_question).toBe('Approve X?')
+    })
+    expect(record.comparison).toBeUndefined()
+    expect(exceptionRecordSchema.safeParse({ ...record, comparison: { what_was_done: 'Published X' } }).success).toBe(false)
   })
 
   it.each([
@@ -5126,20 +5129,37 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     'Status: deploy failed on staging.', 'Deploy failed yesterday.', 'Ship date moved to Friday.',
     'Yes, I approve staging only.', 'OK, approved for staging.', 'Staging is ok.',
     'Confirmed for staging.', 'Did we finish staging? Go ahead with staging.',
-    'The bench is online\nApprove staging only', 'For D9, skip mobile check.',
+    'For D9, skip mobile check.',
     'Per decision D7, ship staging only.', 'Approved per D7.', 'Approved X., 87654. Then deployed Y.',
   ])('preserves the recorded words and asks neutrally for %s', async words => {
     const verdict = await reviewExtraAction(words, 'Deploying to production.', 'Do you also approve deploying to production?')
-    expect(verdict.exception_record.comparison?.owner?.text).toBe(words)
+    expect(verdict.exception_record.comparison?.owner.text).toBe(words)
     expect(verdict.open_question).toBe('Do you approve “Deploying to production.”?')
     expect(verdict.proposed_verb).toBe('Hold / Needs Owner')
     expect(verdict.recommendation.eligible).toBe(false)
   })
 
+  it.each(['The bench is online\nApprove staging only', 'The bench is online\nChosen option: A'])(
+    'uses only the words returned by the receipt reader for %s', async words => {
+      const verdict = await reviewExtraAction(words, 'Deploying to staging')
+      expect(verdict.exception_record.comparison?.owner.text).toBe('The bench is online')
+    },
+  )
+
   it.each([
-    'D7: comment #98765', 'For D9, skip mobile check.', 'Printing from attachment 12345',
-    'Testing AC-01', 'Printing copies (87654)', 'Ship PR #42 only', 'Approved X., 87654.',
-    'Deployed to staging\nDeployed to prod', 'Printing posters. Mailing posters.',
+    'Deploying to stage-2', 'Running phase-2 migration', 'Switching to tier-2 plan',
+    'Upgrading node-20 runtime', 'Printing copies (87654)', 'Ship PR #42 only',
+    'Printing from attachment 12345', 'Using abcdefa', 'Using a1bcde',
+  ])('names the short action verbatim for %s', async action => {
+    const verdict = await reviewExtraAction('The printer is online.', action)
+    expect(verdict.open_question).toBe(`Do you approve “${action}”?`)
+    expect(verdict.exception_record.comparison?.what_was_done).toBe(action)
+  })
+
+  it.each([
+    'D7: comment #98765', 'For D9, skip mobile check.', 'Testing AC-01', 'Deploying ABC-12',
+    'Using abcdef1', 'Using 1ABCDEF', 'Using 1234567', 'Using abcdefab1234',
+    'Deployed to staging\nDeployed to prod', ' Deploying to production ', 'Deploying\tto staging',
     'Sending ' + 'a '.repeat(22) + 'copy', 'Publishing ' + 'x'.repeat(130),
   ])('keeps the complete action below the question for %s', async action => {
     const verdict = await reviewExtraAction('The printer is online.', action)
@@ -5987,7 +6007,7 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
       }),
     })
     expect(verdict.proposed_verb).toBe('Hold / Needs Owner')
-    expect(verdict.exception_record.comparison?.owner?.text).toBe('Skip mobile check.')
+    expect(verdict.exception_record.comparison?.owner.text).toBe('Skip mobile check.')
     expect(verdict.open_question).toContain('Skipped desktop too')
     expect(verdict.open_question).not.toContain('sandbox')
     expect(verdict.open_question).not.toContain('staging log')

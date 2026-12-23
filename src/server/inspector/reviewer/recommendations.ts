@@ -107,10 +107,11 @@ function formatExceptionQuestion(verdict: InspectorVerdict): string | null {
   const { key_question, comparison } = verdict.exception_record
   if (!key_question || !comparison) return key_question
   const { owner, what_was_done } = comparison
-  const lines = [key_question]
-  if (owner) lines.push(`What the owner said (${owner.day}, recorded by ${owner.recorder}): ${owner.text}`)
-  lines.push(`What was done: ${what_was_done}`)
-  return lines.join('\n')
+  return [
+    key_question,
+    `What the owner said (${owner.day}, recorded by ${owner.recorder}): ${owner.text}`,
+    `What was done: ${what_was_done}`,
+  ].join('\n')
 }
 
 export interface LoggedRecommendationEntry {

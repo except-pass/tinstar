@@ -320,7 +320,7 @@ export const exceptionRecordSchema = z.object({
       text: z.string().min(1),
       day: z.string().min(1),
       recorder: z.string().min(1),
-    }).optional(),
+    }),
     what_was_done: z.string().min(1),
   }).optional(),
   relevant_evidence: z.array(z.string().trim().min(1).max(500)).default([]),
