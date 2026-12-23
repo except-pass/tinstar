@@ -1,7 +1,7 @@
 # Event Publisher
 
-A standalone publisher for First Mate task and worker observations, signed
-Jira ticket changes, GitHub pull requests and cmsandbox tags, the revision
+A standalone publisher for First Mate task and worker observations,
+[Jira ticket changes](#receive-jira-ticket-changes), GitHub pull requests and cmsandbox tags, the revision
 answering at the deployment endpoint, operator-recorded mate migrations, and
 [manual resource availability](state-publishers.md#manual-operator-state).
 All sources share one SQLite journal and terminal reader.
@@ -372,7 +372,8 @@ Jira can retry, and the publisher warns at startup.
 ### Optional Jira catch-up
 
 Set `jira.catchup` to `true` to add a five-minute comparison to `events serve`.
-It starts alongside the webhook listener and uses `EVENTS_JIRA_READ_TOKEN`.
+It requires the webhook listener (`jira.webhook` defaults to `true`) and
+`EVENTS_JIRA_READ_TOKEN`.
 The account must be able to see the issues, comments and history to recover.
 Jira can only return the current body and visibility of a comment that still exists.
 
@@ -383,13 +384,16 @@ minutes for indexing lag and leaves the newest two minutes for webhooks.
 A search with no matching issues costs one request. The limit is **80 Jira
 requests per pass**, including search pages, comment pages, changelog counts
 and pages, and any routing lookups. A busy pass saves its position for the
-next run. A failed read leaves the comparison time unchanged and warns once
+next run. A failed read, including a routing lookup, leaves the comparison
+time unchanged and warns once
 until a successful comparison. No network read holds a journal transaction.
 
 Recovered comments and tracked changes use the webhook event types and routes.
 Their observation method is `catch-up`. The publisher logs the issue key, event
 type and Jira comment or changelog ID for each event it adds. Webhooks and
-catch-up share the same durable native receipts.
+catch-up share the same durable native receipts. With catch-up enabled,
+`events sources` shows the last accepted observation from either path.
+A quiet comparison does not update that timestamp.
 
 ### Webhook verification and identity
 
