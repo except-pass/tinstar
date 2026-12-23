@@ -274,9 +274,12 @@ describe('review routing without new accepts', () => {
     }
   })
 
-  it.each(['unopened', 'reported_fixed', 'unclear'] as const)('includes an unmet %s follow-up alongside a repair', async status => {
+  it.each([
+    ['unopened', 'gathering'], ['reported_fixed', 'gathering'], ['unclear', 'gathering'],
+    ['unfixed', 'gathering'], ['unfixed', 'return'],
+  ] as const)('includes an unmet %s follow-up alongside a repair for %s', async (status, action) => {
     const { packet, draft } = twoCriteria()
-    draft.proposed_action = 'gathering'
+    draft.proposed_action = action
     Object.assign(draft.findings[0]!, { state: 'fail', disclosed: 'defect', follow_up_card: 'DEMO-11', follow_up_status: 'unfixed' })
     Object.assign(draft.findings[1]!, { follow_up_card: 'DEMO-12', follow_up_status: status === 'unopened' ? 'unclear' : status })
     if (status !== 'unopened') {
@@ -288,7 +291,8 @@ describe('review routing without new accepts', () => {
     expect(result.recommendation).toMatchObject({ action: 'gathering', eligible: false })
     for (const text of [result.short_reason, result.open_question, result.exception_record.proposed_next_action]) {
       expect(text).toMatch(/wait for DEMO-11/i)
-      expect(text).toMatch(status === 'unopened' ? /open.*DEMO-12\b/i : /proof.*DEMO-12\b/i)
+      if (status === 'unfixed') expect(text).toMatch(/wait for DEMO-11, DEMO-12/i)
+      else expect(text).toMatch(status === 'unopened' ? /open.*DEMO-12\b/i : /proof.*DEMO-12\b/i)
     }
   })
 
@@ -361,13 +365,68 @@ describe('review routing without new accepts', () => {
     expect(result.short_reason).toBe(draft.short_reason)
   })
 
+  it('keeps the omitted owner choice beside a tracked plan failure', async () => {
+    const { packet } = twoCriteria()
+    const draft = omittedDraft('needs_owner')
+    Object.assign(draft.findings[0]!, { state: 'fail', disclosed: 'defect', follow_up_card: 'DEMO-11', follow_up_status: 'unfixed' })
+    draft.findings[1]!.action_beyond_owner_words = null
+    draft.open_question = 'AC-01'
+    draft.key_question = 'May the extra copy remain?'
+    draft.proposed_next_action = 'Review the extra copy.'
+    const result = await reviewSinglePacket({ packet }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'needs_owner', eligible: false, remaining_question: draft.key_question })
+    expect(result.short_reason).toBe(draft.short_reason)
+    expect(result.exception_record.proposed_next_action).toBe(draft.proposed_next_action)
+  })
+
+  it('gathers mixed missing proof when the only omission is tracked', async () => {
+    const { packet, draft } = twoCriteria()
+    Object.assign(draft, { proposed_action: 'needs_owner', question_for: 'owner', open_question: 'Should the sample remain?' })
+    draft.findings[0]!.disclosed = 'untested'
+    draft.findings.push({
+      ...omittedDraft('needs_owner').findings[1]!, action_beyond_owner_words: null,
+      follow_up_card: 'DEMO-11', follow_up_status: 'unfixed',
+    })
+    const result = await reviewSinglePacket({ packet }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'gathering', eligible: false })
+    expect(result.open_question).toContain('DEMO-11')
+  })
+
+  it.each([null, 'AC-01'])('requires a usable owner question or exceeded approval for %s', async question => {
+    const draft = omittedDraft('needs_owner')
+    draft.open_question = question
+    draft.proposed_next_action = 'Ask about the extra copy.'
+    const held = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+    expect(held.recommendation).toMatchObject({ action: 'needs_owner', eligible: false })
+    expect(held.open_question).toContain('Saved a second copy')
+    draft.findings[1]!.action_beyond_owner_words = null
+    const returned = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+    expect(returned.recommendation).toMatchObject({ action: 'return', eligible: false })
+    expect(returned.open_question).toBe('Correct the reported violation: Keep only one copy.')
+    expect(returned.exception_record.proposed_next_action).toBe('Reject Review')
+  })
+
+  it.each([['omitted-02', 'OMITTED-02'], ['OMITTED-02', 'omitted-02']])('matches %s to the description for %s', async (id, label) => {
+    const draft = omittedDraft('return')
+    draft.findings[1]!.criterion_id = id
+    draft.omitted_criteria_caught = [label + ': Keep only one copy.']
+    draft.short_reason = ''
+    const result = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'return', eligible: false })
+    expect(result.omitted_criteria_caught).toEqual(draft.omitted_criteria_caught)
+    expect(result.short_reason).toBe('Keep only one copy.')
+    expect(result.open_question).toBe('Correct the reported violation: Keep only one copy.')
+  })
+
   it.each(['open_question', 'key_question', 'fallback'] as const)('explains an omitted return using %s', async field => {
     const draft = omittedDraft('return')
+    draft.proposed_next_action = 'Remove the extra copy and repeat the check.'
     if (field !== 'fallback') draft[field] = 'AC-01: Can you remove the extra copy?'
     const result = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
     expect(result.recommendation).toMatchObject({ action: 'return', eligible: false })
     expect(result.open_question).toBe(field === 'fallback' ? 'Correct the reported violation: Keep only one copy.' : 'Can you remove the extra copy?')
     expect(result.short_reason).toBe(draft.short_reason)
+    expect(result.exception_record.proposed_next_action).toBe(draft.proposed_next_action)
   })
 
   it('returns an untracked plan failure alongside an omitted owner choice', async () => {
