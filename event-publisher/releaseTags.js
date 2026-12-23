@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { GitHubReadError, githubReader } from './github.js'
+import { retryJournalBusy } from './journal.js'
 import { recordStatePoll } from './state.js'
 
 export const tagRepository = 'fortresspower/cmsandbox'
@@ -318,7 +319,8 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
 
   async function observeReleaseDeployment(target, journal, signal, productionPages) {
     if (!target || signal?.aborted) return
-    if (journal.hasEvent(releaseDeployedEventId(tagRepository, target.tag))) {
+    const retryBusy = fn => retryJournalBusy(fn, { signal, tracker: journal?.busyTracker })
+    if (await retryBusy(() => journal.hasEvent(releaseDeployedEventId(tagRepository, target.tag)))) {
       deploymentCaches.delete(target.tag)
       return
     }
@@ -381,13 +383,13 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
       const outcome = workflows.every(workflow => workflow.conclusion === 'success')
         ? 'succeeded'
         : deployRuns.some(({ run }) => run.conclusion === 'success') ? 'partial_failure' : 'failed'
-      journal.recordReleaseDeployed({
+      await retryBusy(() => journal.recordReleaseDeployed({
         tag: target.tag,
         sha: target.sha,
         outcome,
         workflows,
         observedAt: now().toISOString(),
-      })
+      }))
       deploymentCaches.delete(target.tag)
     } catch (error) {
       if (signal?.aborted || error instanceof GitHubReadError || error instanceof SyntaxError || error?.name === 'AbortError') return
@@ -435,26 +437,27 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     let latest = null, candidateKey, disputed
     let stateStartedAt = inventoryAt
     let invalidated = false
+    const retryBusy = fn => retryJournalBusy(fn, { signal, tracker: journal?.busyTracker })
     const stateObservedAt = () =>
       new Date(Math.max(now().getTime(), Date.parse(stateStartedAt) + Number(invalidated))).toISOString()
-    function recordConflict({ tag, sha }, conflictingSha, workflowRunId) {
+    async function recordConflict({ tag, sha }, conflictingSha, workflowRunId) {
       const observedAt = stateObservedAt()
-      journal.recordReleaseTagConflict({ tag, sha, conflictingSha, workflowRunId, observedAt }, () => {
+      await retryBusy(() => journal.recordReleaseTagConflict({ tag, sha, conflictingSha, workflowRunId, observedAt }, () => {
         const prior = journal.providerFields(releaseStateSource.source_id, releaseId)?.state
         if (prior?.tag !== tag || prior.status !== 'published') return
         recordReleaseState(journal, { startedAt: observedAt, observedAt, latest: null,
           reason: 'tag moved; exact release publication cannot be verified' }, { inTransaction: true })
         stateStartedAt = observedAt
         invalidated = true
-      })
+      }))
     }
-    function recordCatalogConflicts(data) {
+    async function recordCatalogConflicts(data) {
       for (const { version: tag, sourceSha } of catalogRefs(data)) {
         const sha = tags.get(tag)
-        if (sha && sourceSha !== sha) recordConflict({ tag, sha }, sourceSha)
+        if (sha && sourceSha !== sha) await recordConflict({ tag, sha }, sourceSha)
       }
     }
-    const accepted = journal.recordReleaseTags({ startedAt, observedAt: inventoryAt, tags, reason },
+    const accepted = await retryBusy(() => journal.recordReleaseTags({ startedAt, observedAt: inventoryAt, tags, reason },
       candidate => {
         latest = candidate?.missing === 0 ? candidate : null
         candidateKey = latest && `${latest.tag}/${latest.sha}`
@@ -467,41 +470,41 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
           'no current release version could be verified' : 'latest version tag changed')
         recordReleaseState(journal, { startedAt: inventoryAt, observedAt: inventoryAt, latest: null, reason: why }, { inTransaction: true })
         invalidated = true
-      })
-    const target = journal.nextReleaseTagEvidence(now().toISOString())
+      }))
+    const target = await retryBusy(() => journal.nextReleaseTagEvidence(now().toISOString()))
     let healthy = accepted && !publishState
     let data
     if (publishState && latest) {
       data = await readRelease(latest.tag, signal, true)
-      recordCatalogConflicts(data)
+      await recordCatalogConflicts(data)
       if (signal?.aborted) return
       if (conflictsWithInventory(data, latest)) {
         if (!disputed) {
           const observedAt = stateObservedAt()
-          journal.markReleaseTagConflict(candidateKey, () => recordReleaseState(journal, {
+          await retryBusy(() => journal.markReleaseTagConflict(candidateKey, () => recordReleaseState(journal, {
             startedAt: stateStartedAt, observedAt, latest: null, reason: releaseTagConflictReason,
-          }, { inTransaction: true }))
+          }, { inTransaction: true })))
           stateStartedAt = observedAt
           invalidated = true
           disputed = true
         }
         if (Date.parse(data.releaseSource.observedAt) < Date.parse(inventoryAt)) {
           data = await readRelease(latest.tag, signal, true, true)
-          recordCatalogConflicts(data)
+          await recordCatalogConflicts(data)
         }
       }
       if (signal?.aborted) return
       if (disputed && exactRelease(data, latest)?.tagFreshness === 'fresh' &&
           !conflictsWithInventory(data, latest)) {
-        journal.clearReleaseTagConflict(candidateKey)
+        await retryBusy(() => journal.clearReleaseTagConflict(candidateKey))
         disputed = false
       }
     }
     const enrichment = target ? await readRelease(target.tag, signal) : null
-    if (accepted && target) recordCatalogConflicts(enrichment)
+    if (accepted && target) await recordCatalogConflicts(enrichment)
     if (signal?.aborted) return
     if (publishState && latest && !disputed) {
-      const movedInJournal = journal.hasReleaseTagMoved(latest.tag)
+      const movedInJournal = await retryBusy(() => journal.hasReleaseTagMoved(latest.tag))
       const precheckAt = stateObservedAt()
       let publishRuns = null, publishRunError = null
       if (!catalogPublicationError(latest, data, precheckAt, movedInJournal)) {
@@ -518,18 +521,19 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
           publishRunError = error instanceof GitHubReadError ? error.message : 'publish-time workflow verification is unavailable'
         }
         const conflictingRun = publishRuns?.find(run => run.sha !== latest.sha)
-        if (conflictingRun) recordConflict(latest, conflictingRun.sha, conflictingRun.id)
+        if (conflictingRun) await recordConflict(latest, conflictingRun.sha, conflictingRun.id)
         if (signal?.aborted) return
       }
       const observedAt = stateObservedAt()
-      const publication = verifyPublishedRevision(latest, data, observedAt, journal.hasReleaseTagMoved(latest.tag), publishRuns, publishRunError)
-      healthy = recordReleaseState(journal, { startedAt: stateStartedAt, observedAt, latest, publication })
+      const movedAfter = await retryBusy(() => journal.hasReleaseTagMoved(latest.tag))
+      const publication = verifyPublishedRevision(latest, data, observedAt, movedAfter, publishRuns, publishRunError)
+      healthy = await retryBusy(() => recordReleaseState(journal, { startedAt: stateStartedAt, observedAt, latest, publication }))
     }
     if (accepted) {
-      const deploymentTargets = journal.pendingReleaseDeployments(inventoryAt)
+      const deploymentTargets = await retryBusy(() => journal.pendingReleaseDeployments(inventoryAt))
       if (latest && !disputed &&
-          !journal.hasReleaseTagMoved(latest.tag) &&
-          !journal.hasEvent(releaseDeployedEventId(tagRepository, latest.tag)) &&
+          !await retryBusy(() => journal.hasReleaseTagMoved(latest.tag)) &&
+          !await retryBusy(() => journal.hasEvent(releaseDeployedEventId(tagRepository, latest.tag))) &&
           !deploymentTargets.some(entry => entry.tag === latest.tag)) {
         deploymentTargets.push(latest)
       }
@@ -548,14 +552,15 @@ export function releaseTagObserver({ reader = githubReader(), fetchEndpoint = fe
     return finishEvidence(target, enrichment, signal, journal, healthy)
   }
 
-  function finishEvidence(target, data, signal, journal, healthy) {
+  async function finishEvidence(target, data, signal, journal, healthy) {
     if (signal?.aborted) return
     const detail = releaseEvidence(data, target)
     const complete = detail && Object.values(detail).every(group => group.coverage === 'complete') &&
       detail.runs.items.length > 0 && detail.runs.items.every(run => run.status === 'completed')
     const observedAt = now()
-    journal.recordReleaseTagEvidence(target, detail, observedAt.toISOString(),
-      new Date(observedAt.getTime() + (complete ? 3600 : tagInterval) * 1000).toISOString())
+    await retryJournalBusy(() => journal.recordReleaseTagEvidence(target, detail, observedAt.toISOString(),
+      new Date(observedAt.getTime() + (complete ? 3600 : tagInterval) * 1000).toISOString()),
+    { signal, tracker: journal?.busyTracker })
     return healthy
   }
 }

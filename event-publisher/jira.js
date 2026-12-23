@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
+import { describeJournalFault, isJournalBusyError, retryJournalBusy } from './journal.js'
 import { normalizeActorTarget, resolveOwnerRoute, workflowCompletionTopic } from './ownerRouting.js'
 import { recordStatePoll, subjectToken } from './state.js'
 
@@ -804,9 +805,12 @@ export function jiraStateObserver(config, issueIds, token, { fetchIssue = fetch,
       }))
       if (signal?.aborted) return
       const observedAt = now().toISOString()
-      const accepted = recordStatePoll(journal, source, { startedAt, observedAt, samples: batch,
-        maxAgeMs: 3 * jiraStateInterval * 1000, reason: token ? null : 'Jira state read token is not configured' },
-      { previousBatchAt })
+      const accepted = await retryJournalBusy(
+        () => recordStatePoll(journal, source, { startedAt, observedAt, samples: batch,
+          maxAgeMs: 3 * jiraStateInterval * 1000, reason: token ? null : 'Jira state read token is not configured' },
+        { previousBatchAt }),
+        { signal, tracker: journal?.busyTracker },
+      )
       previousBatchAt = observedAt
       healthy = healthy && accepted
     }
@@ -830,24 +834,31 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     const hidden = projector(secret)(value)
     return token.length >= 12 && typeof hidden === 'string' ? projector(token)(hidden) : hidden
   }
+  const webhookBusyWaitMs = 2000
+  const shutdown = new AbortController()
+  const withBusyRetry = fn => retryJournalBusy(fn, {
+    signal: shutdown.signal,
+    tracker: journal?.busyTracker,
+    maxWaitMs: webhookBusyWaitMs,
+  })
   const readIssue = issueId => readJiraIssue(config, token, issueId)
   const acceptLink = async (delivery, body) => {
     const style = body.issueLink?.issueLinkType?.style
-    if (style === 'jira_subtask' || style === 'jira_gh_epic_story') return { status: 204 }
+    if (style === 'jira_subtask' || style === 'jira_gh_epic_story') return { status: 204, reason: `unsupported link style ${style}` }
     const link = parseLink(body)
-    if (!link) return { status: 400 }
+    if (!link) return { status: 400, reason: 'malformed issue link' }
     const action = body.webhookEvent === 'issuelink_deleted' ? 'deleted' : 'created'
     const native = `issuelink:${action}:${link.id}`
-    if (journal.hasJiraDelivery(config.source.source_id, delivery, native)) return { status: 204 }
-    if (!token) return { status: 503 }
+    if (await withBusyRetry(() => journal.hasJiraDelivery(config.source.source_id, delivery, native))) return { status: 204, reason: 'duplicate delivery' }
+    if (!token) return { status: 503, reason: 'link lookup token unavailable' }
     const [sourceSide, destinationSide] = await Promise.all([readIssue(link.sourceId), readIssue(link.destinationId)])
-    if (sourceSide.kind === 'transient' || destinationSide.kind === 'transient') return { status: 503 }
+    if (sourceSide.kind === 'transient' || destinationSide.kind === 'transient') return { status: 503, reason: 'link lookup unavailable' }
     const participants = []
     if (sourceSide.kind === 'tsw') participants.push({ subject: sourceSide, other: destinationSide, name: link.outward })
     if (destinationSide.kind === 'tsw' && destinationSide.id !== sourceSide.id) {
       participants.push({ subject: destinationSide, other: sourceSide, name: link.inward })
     }
-    if (!participants.length) return { status: 204 }
+    if (!participants.length) return { status: 204, reason: 'no link participants in configured project' }
     const observedAt = new Date().toISOString()
     const phrase = (name, other) => {
       const label = name?.trim().replace(/\s+/g, ' ')
@@ -884,6 +895,8 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     res.writeHead(status, status >= 400 ? { Connection: 'close' } : {})
     res.end()
   }
+  const safeDeliveryLabel = id => validDeliveryId(id, secret) ? id : '[invalid-or-missing]'
+  const safeEventLabel = name => typeof name === 'string' && /^[a-zA-Z0-9:._-]{1,64}$/.test(name) ? name : '[invalid]'
   const receive = async (req, res) => {
     // Jira's signed admin webhook posts /webhooks/jira?triggeredByUser=<account id>.
     const requestPath = (req.url ?? '').split('?')[0]
@@ -903,34 +916,62 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     }
     if (!timingSafeEqual(hash.digest(), Buffer.from(signature[1], 'hex'))) return respond(res, 401)
 
+    const deliveryId = req.headers['x-atlassian-webhook-identifier']
+    const safeId = safeDeliveryLabel(deliveryId)
+    req._safeDeliveryId = safeId
     let body
     try {
       body = JSON.parse(decoder.decode(Buffer.concat(chunks)))
     } catch {
+      console.error(`events: Jira webhook delivery ${safeId} refused (400): invalid JSON body`)
       return respond(res, 400)
     }
-    const deliveryId = req.headers['x-atlassian-webhook-identifier']
+    const store = async notice => {
+      const accepted = await withBusyRetry(() => journal.recordJiraDelivery(config.source.source_id, deliveryId, notice))
+      const ignored = !accepted ? 'duplicate delivery' : !notice.events.length ? notice.reason ?? 'no tracked changes' : null
+      if (ignored) console.error(`events: Jira webhook delivery ${safeId} ignored (204): ${ignored}`)
+    }
     if (linkEvents.has(body?.webhookEvent)) {
-      if (!validDeliveryId(deliveryId, secret)) return respond(res, 400)
+      if (!validDeliveryId(deliveryId, secret)) {
+        console.error('events: Jira webhook delivery [invalid-or-missing] refused (400): invalid delivery identifier')
+        return respond(res, 400)
+      }
       const outcome = await acceptLink(deliveryId, body)
-      if (outcome.notice) journal.recordJiraDelivery(config.source.source_id, deliveryId, outcome.notice)
+      if (outcome.notice) await store(outcome.notice)
+      else {
+        const action = outcome.status >= 400 ? 'refused' : 'ignored'
+        console.error(`events: Jira webhook delivery ${safeId} ${action} (${outcome.status}): ${outcome.reason}`)
+      }
       return respond(res, outcome.status)
     }
-    if (!acceptedEvents.has(body?.webhookEvent)) return respond(res, 204)
+    if (!acceptedEvents.has(body?.webhookEvent)) {
+      console.error(`events: Jira webhook delivery ${safeId} ignored (204): unhandled webhookEvent ${safeEventLabel(body?.webhookEvent)}`)
+      return respond(res, 204)
+    }
     const issue = scopedIssue(config, body.issue)
-    if (!issue) return respond(res, 403)
+    if (!issue) {
+      console.error(`events: Jira webhook delivery ${safeId} refused (403): issue outside configured project or site`)
+      return respond(res, 403)
+    }
     // Jira uses this tenant-scoped identifier unchanged on retry.
-    if (!validDeliveryId(deliveryId, secret)) return respond(res, 400)
+    if (!validDeliveryId(deliveryId, secret)) {
+      console.error('events: Jira webhook delivery [invalid-or-missing] refused (400): invalid delivery identifier')
+      return respond(res, 400)
+    }
     const notice = normalize(config, body, issue, deliveryId, new Date().toISOString(), secret)
     const routed = await journalOwnerRoute(config, token, issue, body, deliveryId, notice.observedAt, notice.events, redact)
     notice.events = routed.events
     notice.unrouted = routed.unrouted
     notice.unmappedActors = routed.unmappedActors
-    journal.recordJiraDelivery(config.source.source_id, deliveryId, notice)
+    await store(notice)
     respond(res, 204)
   }
   const server = createServer({ headersTimeout: 5000, requestTimeout: 10000 }, (req, res) => {
-    void receive(req, res).catch(() => {
+    void receive(req, res).catch(error => {
+      const reason = isJournalBusyError(error) ? 'journal is busy or locked'
+        : error.name === 'AbortError' ? 'webhook shutting down'
+        : describeJournalFault(error) ?? (error?.message === 'Jira Owner read unavailable' ? 'Jira Owner read unavailable' : 'webhook processing failed')
+      console.error(`events: Jira webhook delivery ${req._safeDeliveryId ?? '[unknown]'} refused (503): ${reason}`)
       if (!res.destroyed && !res.headersSent) respond(res, 503)
     })
   })
@@ -947,6 +988,7 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
   return {
     url: `http://${host}:${server.address().port}${webhookPath}`,
     close: () => new Promise(resolve => {
+      shutdown.abort()
       server.close(resolve)
       server.closeAllConnections()
     }),

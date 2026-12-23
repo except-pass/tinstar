@@ -57,10 +57,23 @@ events serve --interval 20
 The First Mate and deployment endpoint polling interval defaults to 20 seconds
 and accepts whole seconds from 15 through 3600. GitHub has its own cadence.
 
+On restart, `events serve` checks each GitHub source independently, including
+linked PRs, release tags, workflow runs and each `latestOnBranch` source.
+To conserve API quota while the ETag cache is empty, it waits until ten minutes
+after that source's last recorded pass (`last_attempt_at`), even if the pass
+was partial or deferred. New sources and those already due start without
+this delay. Normal polling intervals apply after the first pass.
+
 Leave one polling collector running per journal. In a second terminal, add the
 `event-publisher` directory to `PATH` and export the same `EVENTS_DB` before
 starting the tail. Ctrl-C stops either process. The collector finishes
-an in-progress bounded read before exiting.
+an in-progress bounded read before exiting. When the shared SQLite journal is
+temporarily busy or locked, `serve`, `relay`, and `subscribe` retry the affected
+journal step with short capped backoff without repeating network reads.
+If retries continue for at least a second, the process logs once and then
+reports whether the lock cleared when retries end. If a poll, relay or
+subscriber encounters another journal fault, such as a missing path, denied
+access, a corrupt file or a full disk, the process exits and reports the cause.
 
 ```sh
 events sources
@@ -101,8 +114,8 @@ Keep any other keys already in `github`. This source can run on its own or
 alongside other sources. The observer uses the service account's existing
 authenticated `gh` CLI with read access to `fortresspower/cmsandbox`. It reads
 all pages of GitHub's tag catalog and keeps refs named `vMAJOR.MINOR.PATCH`.
-With tag-only observation, it polls on startup and every 90 seconds after a
-pass, independently of fleet reads. It uses conditional GETs and shares the
+With tag-only observation, it waits 90 seconds after each pass,
+independently of fleet reads. It uses conditional GETs and shares the
 linked-PR observer's quota reserve and backoff. See
 [release state setup](state-publishers.md#release-and-deployment) to also
 publish the current release state.
@@ -354,8 +367,13 @@ the token. New issue-link deliveries that require lookups return HTTP 503 so
 Jira can retry, and the publisher warns at startup.
 [Atlassian admin webhook registration and signing](https://developer.atlassian.com/cloud/jira/platform/webhooks/#secure-admin-webhooks)
 
-The receiver verifies SHA-256 HMAC over the raw body before JSON decoding. A
-delivery must identify a ticket in the configured project. For issue and comment
+The receiver verifies SHA-256 HMAC over the raw body before JSON decoding.
+For each signed delivery it ignores or refuses, it logs one line with the
+sanitized delivery ID (or a placeholder), HTTP status and reason. Each
+journal operation has a two-second busy retry budget. If the journal remains
+locked, the receiver returns HTTP 503 so Jira can retry.
+
+A delivery must identify a ticket in the configured project. For issue and comment
 webhooks, the payload supplies the project and any issue self URL must use the
 configured site. Jira retries use the same delivery
 ID. The journal commits the delivery receipt and its event group together, with
@@ -493,7 +511,8 @@ Stop the publisher, run `events observe`, and check `events sources` before
 restarting it. This performs one pass of the configured polling sources and
 updates the journal. The one-pass command requires a configured First Mate home
 or `"deployment": true` and exits with status 1 if a read fails or has incomplete
-coverage. It still uses the GitHub batch limit. Use `events serve` for Jira
+coverage. It skips the restart delay but still uses the GitHub batch limit.
+Each journal operation has a 30-second busy retry budget. Use `events serve` for Jira
 webhooks and scheduled retries of polling sources.
 
 - If GitHub reports unavailable, verify `gh auth status --hostname github.com`

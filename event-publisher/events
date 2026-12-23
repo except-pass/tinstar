@@ -10,7 +10,7 @@ import { deploymentLifecycleSource, deploymentSource, observeDeploymentEndpoint 
 import { observeHome, sourcesFor } from './firstmate.js'
 import { guardianConfig, guardianInterval, guardianObserver, guardianSource } from './guardian.js'
 import { githubInterval, githubObserver, githubReader, githubSource, repositoryPattern } from './github.js'
-import { Journal, JournalConfigurationError, RelayCheckpointError, SubscriberJournalError } from './journal.js'
+import { BusyTracker, describeJournalFault, isJournalBusyError, Journal, JournalConfigurationError, RelayCheckpointError, retryJournalBusy, SubscriberJournalError } from './journal.js'
 import { jiraConfig, jiraWorkflowWaits, jiraStateInterval, jiraStateIssueIds, jiraStateObserver, jiraStateSource, JiraWebhookConfigurationError, startJiraWebhook } from './jira.js'
 import { readRelayConfig, RelayConfigurationError, runRelay } from './jetstream.js'
 import { lifecycleConfig, lifecycleInterval, lifecycleObserver, lifecycleSources } from './lifecycle.js'
@@ -172,13 +172,13 @@ function signalController() {
   }
 }
 
-async function collect(journal, { homes, jira, jiraStateIds, guardian, production, lifecycle, repositories, deployment, tags, releaseState, workflows }, interval, { secret, readToken, guardianToken }) {
-  const controller = signalController()
+async function collect(journal, { homes, jira, jiraStateIds, guardian, production, lifecycle, repositories, deployment, tags, releaseState, workflows }, interval, { secret, readToken, guardianToken }, controller = signalController()) {
   const jobs = []
-  let providerError
+  let providerError, healthy = false
   let scratch, listener
-  const startProvider = (observe, seconds, fromStart = false) => {
-    jobs.push(pollProvider(observe, journal, interval ? seconds : null, controller.signal, { fromStart }).catch(error => {
+  const githubRestartCooldownMs = 10 * 60_000
+  const startProvider = (observe, seconds, options) => {
+    jobs.push(pollProvider(observe, journal, interval ? seconds : null, controller.signal, options).catch(error => {
       providerError ??= error
       controller.abort()
     }))
@@ -199,15 +199,43 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
     sources.push(...workflows.flatMap(workflowRunSources))
     if (deployment) sources.push(deploymentSource)
     const taskCaches = new Map(homes.map(home => [home.id, {}]))
-    journal.registerSources(sources, { reconcile: true })
+    await retryJournalBusy(
+      () => journal.registerSources(sources, { reconcile: true }),
+      { signal: controller.signal, tracker: journal.busyTracker },
+    )
+    const resumeAt = new Map()
+    if (interval && (tags || workflows.length || observeGitHub)) {
+      const registered = await retryJournalBusy(() => journal.sources(), { signal: controller.signal, tracker: journal.busyTracker })
+      for (const source of registered) {
+        const last = Date.parse(source.last_attempt_at)
+        if (Number.isFinite(last)) resumeAt.set(source.source_id, last + githubRestartCooldownMs)
+      }
+    }
+    const initialDelay = source => Math.max(0, (resumeAt.get(source.source_id) ?? 0) - Date.now())
     if (deployment && !controller.signal.aborted) startProvider(observeDeploymentEndpoint, interval)
     if (production && !controller.signal.aborted) startProvider(productionObserver(production), productionInterval)
-    if (tags && !controller.signal.aborted) startProvider(releaseTagObserver({ reader, publishState: releaseState }), releaseState ? releaseStateInterval : tagInterval, releaseState)
+    if (tags && !controller.signal.aborted) {
+      const initialDelayMs = initialDelay(tagSource)
+      startProvider(releaseTagObserver({ reader, publishState: releaseState }), releaseState ? releaseStateInterval : tagInterval,
+        { fromStart: releaseState, initialDelayMs })
+    }
     if (workflows.length && !controller.signal.aborted) {
-      startProvider(workflowRunObserver(workflows, reader, { activeWaits: signal => jiraWorkflowWaits(jira, readToken.trim(), signal) }), workflowInterval)
+      const workflowIds = workflows.flatMap(workflowRunSources).map(source => source.source_id)
+      const pending = new Map(workflowIds.map(id => [id, resumeAt.get(id) ?? 0]))
+      let regularPass = Infinity
+      const nextDelay = () => Math.max(0, Math.min(regularPass, ...pending.values()) - Date.now())
+      const observe = workflowRunObserver(workflows, reader, { activeWaits: signal => jiraWorkflowWaits(jira, readToken.trim(), signal) })
+      startProvider(async (journal, signal) => {
+        const now = Date.now()
+        const ready = new Set(workflowIds.filter(id => (pending.get(id) ?? regularPass) <= now))
+        const result = await observe(journal, signal, ready)
+        for (const id of ready) pending.delete(id)
+        if (regularPass === Infinity || now >= regularPass || !pending.size) regularPass = Date.now() + workflowInterval * 1000
+        return result
+      }, workflowInterval, { initialDelayMs: nextDelay(), wait: (_, signal) => pause(nextDelay(), signal) })
     }
     if (jiraStateIds.length && !controller.signal.aborted) {
-      startProvider(jiraStateObserver(jira, jiraStateIds, readToken?.trim()), jiraStateInterval, true)
+      startProvider(jiraStateObserver(jira, jiraStateIds, readToken?.trim()), jiraStateInterval, { fromStart: true })
     }
     if (guardian && !controller.signal.aborted) startProvider(guardianObserver(guardian, guardianToken), guardianInterval)
     for (const home of lifecycle?.homes ?? []) {
@@ -229,9 +257,13 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
         const path = await realpath(home.configuredPath).catch(() => null)
         if (!path || homes.some(other => other.path === path)) continue
         try {
-          journal.registerSources(sourcesFor({ ...home, path }))
+          await retryJournalBusy(
+            () => journal.registerSources(sourcesFor({ ...home, path })),
+            { signal: controller.signal, tracker: journal.busyTracker },
+          )
           home.path = path
         } catch (error) {
+          if (controller.signal.aborted && (error.name === 'AbortError' || isJournalBusyError(error))) break
           if (!(error instanceof JournalConfigurationError)) throw error
           home.unavailableReason = 'resolved FM_HOME conflicts with the journal binding'
         }
@@ -239,12 +271,23 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
       for (const home of homes) {
         if (controller.signal.aborted) break
         const observations = await observeHome(home, scratch, { taskCache: taskCaches.get(home.id) })
-        if (!journal.recordAttempts(observations).every(result => result.complete)) complete = false
+        if (controller.signal.aborted) break
+        try {
+          const results = await retryJournalBusy(
+            () => journal.recordAttempts(observations),
+            { signal: controller.signal, tracker: journal.busyTracker },
+          )
+          if (!results.every(result => result.complete)) complete = false
+        } catch (error) {
+          if (controller.signal.aborted && (error.name === 'AbortError' || isJournalBusyError(error))) break
+          throw error
+        }
       }
       // The first forge pass uses accepted task links. Later network reads run
       // on their own cadence so timeouts never delay First Mate or block Jira.
       if (observeGitHub && !controller.signal.aborted) {
-        startProvider(observeGitHub, githubInterval)
+        const initialDelayMs = initialDelay(githubSource)
+        startProvider(observeGitHub, githubInterval, { initialDelayMs })
         observeGitHub = null
       }
       // Always pause after a slow pass as well. Never overlap collector passes.
@@ -252,10 +295,10 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
     } while (interval && !controller.signal.aborted)
     if (!interval) {
       const providerResults = await Promise.all(jobs)
-      if (providerError) throw providerError
-      return !controller.signal.aborted && complete && providerResults.every(Boolean)
+      healthy = !controller.signal.aborted && complete && providerResults.every(Boolean)
     }
-    if (providerError) throw providerError
+  } catch (error) {
+    if (!controller.signal.aborted || (error.name !== 'AbortError' && !isJournalBusyError(error))) throw error
   } finally {
     controller.abort()
     await Promise.all(jobs)
@@ -263,6 +306,8 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
     controller.close()
     if (scratch) await rmdir(scratch)
   }
+  if (providerError) throw providerError
+  return healthy
 }
 
 function age(timestamp) {
@@ -611,19 +656,28 @@ async function main() {
     console.log(JSON.stringify(receipt, null, 2))
     return
   }
-  const journal = new Journal(path, { readOnly: !collector && !migration && !relay && !subscriber })
+  const daemonController = (collector || relay || subscriber) ? signalController() : null
+  const busyTracker = new BusyTracker({ maxWaitMs: command === 'observe' ? 30_000 : Infinity })
+  const readOnly = !collector && !migration && !relay && !subscriber
+  let journal
   try {
+    const open = () => new Journal(path, { readOnly, busyTracker, busyTimeoutMs: interval || relay || subscriber ? 100 : undefined })
+    journal = daemonController
+      ? await retryJournalBusy(open, {
+          signal: daemonController.signal,
+          tracker: busyTracker,
+        }).catch(error => {
+          if (daemonController.signal.aborted && (error.name === 'AbortError' || isJournalBusyError(error))) return null
+          throw error
+        })
+      : open()
+    if (!journal) return
     if (collector) {
-      const healthy = await collect(journal, config, interval, { secret, readToken, guardianToken })
+      const healthy = await collect(journal, config, interval, { secret, readToken, guardianToken }, daemonController)
       if (command === 'observe' && !healthy) process.exitCode = 1
     } else if (relay || subscriber) {
-      const controller = signalController()
-      try {
-        if (relay) await runRelay(journal, relayConfig, seed, controller.signal)
-        else await runSubscriber(journal, subscriber, seed, webhookToken, controller.signal)
-      } finally {
-        controller.close()
-      }
+      if (relay) await runRelay(journal, relayConfig, seed, daemonController.signal)
+      else await runSubscriber(journal, subscriber, seed, webhookToken, daemonController.signal)
     } else if (migration) {
       console.log(JSON.stringify(journal.recordMigration(migration)))
     } else if (readState) {
@@ -667,7 +721,8 @@ async function main() {
       await showThrough(journal, cursor, through, filters, values.json, true, statuses)
     }
   } finally {
-    journal.close()
+    journal?.close()
+    daemonController?.close()
   }
   if (command === 'watch') process.exit(0)
 }
@@ -683,10 +738,11 @@ try {
 } catch (error) {
   const usageError = error instanceof UsageError || error instanceof MigrationReceiptError || error instanceof ManualStateError ||
     error instanceof RelayConfigurationError || error instanceof SubscriberConfigurationError || error instanceof OwnerRoutingConfigurationError
-  const message = usageError || error instanceof JournalConfigurationError || error instanceof JiraWebhookConfigurationError ||
-    error instanceof RelayCheckpointError || error instanceof SubscriberJournalError ? error.message
-    : error.code === 'ERR_SQLITE_ERROR' ? 'cannot access the journal; check its path, permissions and writer'
-    : 'publisher failed; check the journal path and permissions'
+  const fault = describeJournalFault(error)
+  const message = usageError || error instanceof JournalConfigurationError || error instanceof JiraWebhookConfigurationError ? error.message
+    : error instanceof RelayCheckpointError || error instanceof SubscriberJournalError
+      ? (fault ? `${error.message} (${fault})` : error.message)
+    : fault ?? 'publisher failed; check the journal path and permissions'
   console.error(`events: ${message}`)
   process.exitCode = usageError ? 2 : 1
 }

@@ -327,7 +327,9 @@ the procedure below.
 
 `events sources --db <path>` reports the last recorded relay state, the processed
 sequence, the last broker acknowledgment and the failing sequence during
-retries. If a checkpoint write fails, the relay exits with the attempted
+retries. If the journal is busy or locked after a broker acknowledgment,
+the relay retries the checkpoint write without publishing the event again.
+If a non-busy checkpoint write fails, the relay exits with the attempted
 sequence and state in supervisor output. The status command continues to show
 the last successful write. A failure to initialize or reload the checkpoint
 identifies the relay in supervisor output. Compare the saved sequence with

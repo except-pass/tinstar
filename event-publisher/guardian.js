@@ -1,3 +1,4 @@
+import { retryJournalBusy } from './journal.js'
 import { recordStatePoll } from './state.js'
 
 export const guardianInterval = 600
@@ -74,12 +75,12 @@ export function guardianObserver(config, token, { fetchEndpoint = fetch, now = (
     if (signal?.aborted) return
     const measuredAt = latest ? new Date(latest.instant).toISOString() : undefined
     const id = `guardian:lab:${serial}`
-    return recordStatePoll(journal, source, { startedAt: started.toISOString(), observedAt: now().toISOString(), maxAgeMs: freshnessMs,
+    return retryJournalBusy(() => recordStatePoll(journal, source, { startedAt: started.toISOString(), observedAt: now().toISOString(), maxAgeMs: freshnessMs,
       reason: reason ?? (latest ? null : 'no unambiguous recent reading for the exact Guardian'),
       samples: [{ id, topic: `tinstar.state.guardian.${serial}`, state: latest ? { online: latest.online } : null,
         revision: latest?.instant, measuredAt,
         evidence: { source_reference: { site_id: siteId, serial, measured_at: measuredAt, model: latest?.model, point: latest?.point },
           confidence_basis: latest?.model === -1 ? 'gateway lifecycle connectivity event' : latest ? 'recent exact gateway telemetry' : 'unknown' } }],
-    })
+    }), { signal, tracker: journal?.busyTracker })
   }
 }

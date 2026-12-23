@@ -3,6 +3,7 @@ import { readFile, readdir, realpath } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { entityId, fleetInventory } from './firstmate.js'
 import { readJiraIssue } from './jira.js'
+import { retryJournalBusy } from './journal.js'
 import { preserveStateRevision, subjectToken } from './state.js'
 
 export const lifecycleInterval = 20
@@ -167,8 +168,8 @@ function recoverLegacyOutcome(journal, sourceId, id, spawn, previous, reference,
     ? { type, at, witness: witness ?? String(at), cancellation: !witness } : null
 }
 
-function commit(journal, source, startedAt, observedAt, generatedAt, entries, partial) {
-  return journal.recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries,
+function commit(journal, source, startedAt, observedAt, generatedAt, entries, partial, signal) {
+  return retryJournalBusy(() => journal.recordProviderPoll(source, { startedAt, observedAt, generatedAt, entries,
     health: partial ? 'partial' : 'ok', reason: partial ?? null,
     counts: { observed: entries.length, unverified: partial ? 1 : 0 },
   }, (before, fields, { entry }) => {
@@ -183,7 +184,7 @@ function commit(journal, source, startedAt, observedAt, generatedAt, entries, pa
       before = { ...before, knownState: fields.state, conflict: false }
     }
     return { changes: entry.facts, ...preserveStateRevision(before, fields, entry.stateObservation) }
-  })
+  }), { signal, tracker: journal?.busyTracker })
 }
 
 export function lifecycleObserver(home, mainMate, jira, token, { now = () => new Date(), readIssue = readJiraIssue } = {}) {
@@ -192,7 +193,10 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
   let lastLookup = ''
   return async (journal, signal) => {
     const startedAt = now().toISOString()
+    const retryBusy = fn => retryJournalBusy(fn, { signal, tracker: journal?.busyTracker })
     const wall = Date.parse(startedAt)
+    const lastFleet = (await retryBusy(() => journal.sources())).filter(source => [workerSource.source_id, taskSource.source_id].includes(source.source_id))
+      .map(source => source.last_generated_at).filter(Boolean).sort().at(-1)
     let fleet, partial
     try {
       fleet = fleetInventory(await readText(home.snapshotFile), home.path)
@@ -202,8 +206,6 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       const backlogIds = new Set(fleet.backlog.records.map(row => row.id))
       if (taskIds.size !== fleet.tasks.length || backlogIds.size !== fleet.backlog.records.length ||
           [...taskIds, ...backlogIds].some(id => !recordName.test(id ?? ''))) throw new Error('ambiguous fleet inventory')
-      const lastFleet = journal.sources().filter(source => [workerSource.source_id, taskSource.source_id].includes(source.source_id))
-        .map(source => source.last_generated_at).filter(Boolean).sort().at(-1)
       if (lastFleet && new Date(fleet.generated).toISOString() < lastFleet) throw new Error('regressed fleet inventory')
     } catch {
       fleet = null
@@ -242,11 +244,11 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
     for (const key of outcomes.keys()) {
       if (excluded.has(key) || workers.has(key)) continue
       const [task, spawn] = key.split('/')
-      const previous = journal.providerFields(workerSource.source_id, entityId('worker', home.id, task, spawn))
+      const previous = await retryBusy(() => journal.providerFields(workerSource.source_id, entityId('worker', home.id, task, spawn)))
       if (previous) workers.set(key, { task, spawn, started: epoch(spawnPattern.exec(spawn)[1]), previous })
       else unresolvedEligibility = true
     }
-    for (const { reference, previous } of journal.recentTerminalWorkers(workerSource.source_id, wall - freshnessMs, wall)) {
+    for (const { reference, previous } of await retryBusy(() => journal.recentTerminalWorkers(workerSource.source_id, wall - freshnessMs, wall))) {
       const { task_id: task, spawn_gen: spawn } = reference ?? {}
       if (!recordName.test(task ?? '') || !spawnPattern.test(spawn ?? '')) continue
       const key = `${task}/${spawn}`
@@ -254,7 +256,7 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       const started = epoch(spawnPattern.exec(spawn)?.[1])
       const id = entityId('worker', home.id, task, spawn)
       const outcome = previous.terminalOutcome ??
-        recoverLegacyOutcome(journal, workerSource.source_id, id, spawn, previous, reference, started, wall)
+        await retryBusy(() => recoverLegacyOutcome(journal, workerSource.source_id, id, spawn, previous, reference, started, wall))
       if (!outcome) partial ??= 'some legacy worker outcomes could not be verified'
       if (outcome?.at > wall - freshnessMs) workers.set(key, {
         task, spawn, started, previous, reference, retainedOutcome: outcome, retainedUntil: outcome.at + freshnessMs,
@@ -263,7 +265,7 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
     const issueReads = new Map()
     for (const item of workers.values()) {
       const { row, spawn, task } = item
-      item.previous ??= journal.providerFields(workerSource.source_id, entityId('worker', home.id, task, spawn))
+      item.previous ??= await retryBusy(() => journal.providerFields(workerSource.source_id, entityId('worker', home.id, task, spawn)))
       const saved = item.previous?.nativeBinding
       item.binding = saved?.cloudId === cloudId && saved?.projectId === projectId ? saved : null
       const live = row && exportAvailable ? await readLiveRecords(home, task, spawn) : {}
@@ -306,7 +308,7 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       const candidateId = issue?.kind === 'tsw' ? `jira:ticket:${cloudId}:${issue.id}` : null
       const savedBinding = previous?.nativeBinding
       const legacyEvidence = previous && (!savedBinding?.cloudId || previous.terminalRevision !== undefined && !previous.terminalOutcome)
-        ? item.reference ?? journal.providerEvidence(workerSource.source_id, id)?.source_reference : null
+        ? item.reference ?? await retryBusy(() => journal.providerEvidence(workerSource.source_id, id)?.source_reference) : null
       const savedId = savedBinding?.cloudId ? `jira:ticket:${savedBinding.cloudId}:${savedBinding.issueId}`
         : previous?.legacyJiraIssue ?? previous?.knownState?.jiraIssue ?? previous?.state?.jiraIssue ?? legacyEvidence?.jira_issue_id
       const cardId = candidateId && (!savedId || savedId === candidateId) &&
@@ -333,7 +335,7 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
         a.witness.localeCompare(b.witness))[0] ?? recordedCancellation : null
       const previousType = previousTerminalType(previous)
       const terminalOutcome = previous?.terminalOutcome ?? item.retainedOutcome ??
-        recoverLegacyOutcome(journal, workerSource.source_id, id, spawn, previous, legacyEvidence, started, wall) ??
+        await retryBusy(() => recoverLegacyOutcome(journal, workerSource.source_id, id, spawn, previous, legacyEvidence, started, wall)) ??
         (observedOutcome && (!previousType || previousType === observedOutcome.type)
           ? { ...observedOutcome, cancellation: observedOutcome === recordedCancellation } : null)
       const terminalType = terminalOutcome?.type
@@ -405,8 +407,8 @@ export function lifecycleObserver(home, mainMate, jira, token, { now = () => new
       ? [partial, 'terminal receipts with unverified worker eligibility'].filter(Boolean).join(', ') : partial
     // The fleet generation orders task snapshots. Archive generations and
     // terminal receipts have their own independent native ordering.
-    const workerOk = commit(journal, workerSource, startedAt, observedAt, null, entries, workerPartial)
-    const taskOk = commit(journal, taskSource, startedAt, observedAt, generatedAt, tasks, partial)
+    const workerOk = await commit(journal, workerSource, startedAt, observedAt, null, entries, workerPartial, signal)
+    const taskOk = await commit(journal, taskSource, startedAt, observedAt, generatedAt, tasks, partial, signal)
     return workerOk && taskOk
   }
 }

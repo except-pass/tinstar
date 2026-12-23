@@ -1,4 +1,5 @@
 import { GitHubReadError, repositoryPattern } from './github.js'
+import { retryJournalBusy } from './journal.js'
 import { workflowCompletionTopic, workflowToken, workflowSubjectPrefix } from './ownerRouting.js'
 import { recordStatePoll } from './state.js'
 
@@ -146,7 +147,10 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
     reason = error instanceof GitHubReadError ? error.message : 'workflow run read unavailable'
   }
   if (signal?.aborted) return false
-  const prior = journal.providerEvidence(deployment.source.source_id, deployment.source.source_id)?.source_reference
+  const prior = await retryJournalBusy(
+    () => journal.providerEvidence(deployment.source.source_id, deployment.source.source_id)?.source_reference,
+    { signal, tracker: journal?.busyTracker },
+  )
   if (latest && prior && Number.isFinite(Date.parse(prior.updated_at)) &&
       Number.isSafeInteger(prior.workflow_run_id) && Number.isSafeInteger(prior.workflow_run_attempt) &&
       compareRuns(latest, { updatedAt: prior.updated_at, id: prior.workflow_run_id, attempt: prior.workflow_run_attempt }) < 0) {
@@ -176,7 +180,7 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
       confidence_basis: 'latest successful GitHub Actions workflow run on the configured branch',
     },
   }] : []
-  return recordStatePoll(journal, deployment.source, {
+  return retryJournalBusy(() => recordStatePoll(journal, deployment.source, {
     startedAt,
     observedAt: now().toISOString(),
     maxAgeMs: 3 * workflowInterval * 1000,
@@ -184,12 +188,11 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
     reason,
     partial: reason !== null,
     emptyHealthy: true,
-  })
+  }), { signal, tracker: journal?.busyTracker })
 }
 
 export function workflowRunObserver(workflows, reader, { now = () => new Date(), activeWaits } = {}) {
   const configured = new Map()
-  const repositories = new Map()
   for (const workflow of uniqueWorkflows(workflows)) {
     const source = workflowRunSource(workflow)
     const deployment = workflow.latestOnBranch ? {
@@ -198,10 +201,15 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
       cache: [],
     } : null
     configured.set(source.source_id, { ...workflow, source, deployment })
-    repositories.set(workflowToken(workflow.repository), workflow.repository)
   }
 
-  return async (journal, signal) => {
+  return async (journal, signal, ready) => {
+    const retryBusy = fn => retryJournalBusy(fn, { signal, tracker: journal?.busyTracker })
+    const isReady = source => !ready || ready.has(source.source_id)
+    const repositories = new Map()
+    for (const { source, repository } of configured.values()) {
+      if (isReady(source)) repositories.set(workflowToken(repository), repository)
+    }
     const startedAt = now().toISOString()
     const attempts = new Map()
     const active = new Map()
@@ -222,7 +230,7 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
 
     let activeReason = null
     try {
-      for (const topic of new Set(await activeWaits(signal))) {
+      for (const topic of new Set(repositories.size ? await activeWaits(signal) : [])) {
         const match = workflowCompletionTopic.exec(topic)
         const repository = match && repositories.get(match[1])
         if (!repository) continue
@@ -241,29 +249,27 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
       activeReason = 'Jira workflow wait census unavailable'
     }
 
-    let healthy = true
-    for (const workflow of configured.values()) {
-      const { repository, path, source, deployment } = workflow
-      if (signal?.aborted) return false
+    const observeRuns = async ({ repository, path, source }) => {
       const sourceId = source.source_id
-      const scan = journal.workflowScan(sourceId, startedAt)
-      const watermark = journal.providerWatermark(sourceId)
+      const scan = await retryBusy(() => journal.workflowScan(sourceId, startedAt))
+      const watermark = await retryBusy(() => journal.providerWatermark(sourceId))
       const samples = active.get(sourceId) ?? new Map()
-      const add = sample => {
+      const add = async sample => {
         if (!sample || Date.parse(sample.evidence.updatedAt) < Date.parse(scan.since) - 1000) return
-        const seen = journal.providerEvidence(sourceId, sample.id)
-        if (seen?.updatedAt === sample.evidence.updatedAt) return
-        samples.set(sample.id, sample)
+        const seen = await retryBusy(() => journal.providerEvidence(sourceId, sample.id))
+        if (seen?.updatedAt !== sample.evidence.updatedAt) samples.set(sample.id, sample)
+        return seen
       }
 
       let { page } = scan
       const scanStarted = page === 1 ? startedAt : scan.started_at
       let caughtUp = false
       let reason = activeReason
-      try {
-        const filename = path.split('/').at(-1)
-        for (let count = 0; count < pagesPerTick; count++, page++) {
-          const { value: runs } = await reader.sample(
+      const filename = path.split('/').at(-1)
+      for (let count = 0; count < pagesPerTick; count++, page++) {
+        let runs
+        try {
+          const response = await reader.sample(
             `${endpoint(repository)}/workflows/${filename}/runs?per_page=${pageSize}&page=${page}`, undefined, body => {
               if (!Array.isArray(body?.workflow_runs) || body.workflow_runs.length > pageSize) {
                 throw new GitHubReadError('unreadable workflow run page')
@@ -274,46 +280,55 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
                 return { ref, sample: completion(run, ref, repository) }
               })
             }, signal)
-          for (const { ref, sample } of runs) {
-            add(sample)
-            if (ref.attempt > 1 && Date.parse(ref.updatedAt) >= Date.parse(scan.since) - 1000 &&
-                (Date.parse(ref.updatedAt) >= Date.parse(watermark ?? scan.since) - 1000 ||
-                  !sample || !journal.providerEvidence(sourceId, sample.id))) {
-              journal.queueWorkflowAttempts(sourceId, ref.id, ref.attempt - 1)
-            }
-          }
-          if (runs.length < pageSize) {
-            caughtUp = true
-            break
+          runs = response.value
+        } catch (error) {
+          reason ??= error instanceof GitHubReadError ? error.message : 'workflow run read unavailable'
+          break
+        }
+        for (const { ref, sample } of runs) {
+          const seen = await add(sample)
+          if (ref.attempt > 1 && Date.parse(ref.updatedAt) >= Date.parse(scan.since) - 1000 &&
+              (Date.parse(ref.updatedAt) >= Date.parse(watermark ?? scan.since) - 1000 || !seen)) {
+            await retryBusy(() => journal.queueWorkflowAttempts(sourceId, ref.id, ref.attempt - 1))
           }
         }
-      } catch (error) {
-        reason ??= error instanceof GitHubReadError ? error.message : 'workflow run read unavailable'
+        if (runs.length < pageSize) {
+          caughtUp = true
+          break
+        }
       }
 
       const checked = []
-      for (const { run_id: id, next_attempt: attempt } of journal.pendingWorkflowAttempts(sourceId, attemptsPerTick)) {
+      for (const { run_id: id, next_attempt: attempt } of await retryBusy(() => journal.pendingWorkflowAttempts(sourceId, attemptsPerTick))) {
         if (signal?.aborted) return false
-        let resolved = Boolean(journal.providerEvidence(sourceId, `${repository}:${id}:${attempt}`))
+        let resolved = Boolean(await retryBusy(() => journal.providerEvidence(sourceId, `${repository}:${id}:${attempt}`)))
         if (!resolved) {
+          let result
           try {
-            const { ref, sample } = await readAttempt(repository, id, attempt)
-            resolved = ref.path === path && sample !== null
-            if (resolved) add(sample)
+            result = await readAttempt(repository, id, attempt)
           } catch {
             reason ??= 'a historical workflow attempt could not be verified'
           }
+          resolved = result?.ref.path === path && result.sample !== null
+          if (resolved) await add(result.sample)
         }
         checked.push({ id, attempt, resolved })
       }
       if (signal?.aborted) return false
-      const accepted = recordStatePoll(journal, source, { startedAt, observedAt: now().toISOString(),
-        generatedAt: caughtUp ? scanStarted : undefined, maxAgeMs: 3 * workflowInterval * 1000,
-        samples: [...samples.values()], reason, partial: reason !== null, emptyHealthy: true })
-      for (const { id, attempt, resolved } of checked) journal.updateWorkflowAttempt(sourceId, id, attempt, startedAt, resolved)
-      journal.saveWorkflowScan(sourceId, scanStarted, caughtUp ? 1 : page)
-      healthy = accepted && healthy
-      if (deployment) {
+      const accepted = await retryBusy(() => recordStatePoll(journal, source, {
+        startedAt, observedAt: now().toISOString(), generatedAt: caughtUp ? scanStarted : undefined,
+        maxAgeMs: 3 * workflowInterval * 1000, samples: [...samples.values()], reason, partial: reason !== null, emptyHealthy: true,
+      }))
+      await retryBusy(() => journal.completeWorkflowScan(sourceId, scanStarted, caughtUp ? 1 : page, checked, startedAt))
+      return accepted
+    }
+
+    let healthy = true
+    for (const workflow of configured.values()) {
+      if (signal?.aborted) return false
+      if (isReady(workflow.source)) healthy = await observeRuns(workflow) && healthy
+      const { deployment } = workflow
+      if (deployment && isReady(deployment.source)) {
         if (signal?.aborted) return false
         const deployAccepted = await observeLatestOnBranch({ workflow, deployment, reader, journal, startedAt, now, signal })
         healthy = deployAccepted && healthy
