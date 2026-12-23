@@ -143,6 +143,11 @@ const eventerSchema = z.object({
   publish: z.object({
     enabled: z.boolean().default(false),
     environments: z.array(eventerEnvironmentSchema).default([]),
+    limits: z.object({
+      perTenMinutes: z.number().int().positive().default(20),
+      perDay: z.number().int().positive().default(100),
+      stopMs: z.number().int().positive().default(86_400_000),
+    }).strict().default({}),
     sources: z.array(observerSource).default([]).refine(sources =>
       new Set(sources.map(s => s.name)).size === sources.length &&
       new Set(sources.map(s => s.url)).size === sources.length, 'Use one name per address to share reads and enforce cadence'),

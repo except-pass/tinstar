@@ -48,7 +48,7 @@ import { workflowBranchTopic } from '../../../event-publisher/ownerRouting.js'
 import { parseWaitLine } from '../../shared/waitingForPolicy'
 import type { JiraRemoval } from '../reconciliation/jiraWork'
 import { parseWaitCondition, type WaitCondition } from '../reconciliation/waitProtocol'
-import type { Observer, PublisherType } from './publish'
+import type { Observer, PublisherType, PublishLimits, PublishMutation } from './publish'
 import type { BoardSourceSync } from './boardCards'
 import { checkListenerCondition } from './predicates'
 import { absenceCoverageFailure, buildPartialState, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone, stateTopics } from './evaluator'
@@ -66,6 +66,10 @@ import {
 } from './types'
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
+
+export class PublishStop {
+  constructor(readonly limit: string, readonly untilMs: number, readonly started: boolean) {}
+}
 
 export class EventerOperationConflictError extends Error {}
 export class EventerValidationError extends Error {}
@@ -388,7 +392,11 @@ export class EventerStore {
       );
       CREATE TABLE IF NOT EXISTS eventer_publish_operations (
         owner TEXT NOT NULL, operation_id TEXT NOT NULL, input TEXT NOT NULL, result TEXT NOT NULL,
+        posted_ms INTEGER,
         PRIMARY KEY (owner, operation_id)
+      );
+      CREATE TABLE IF NOT EXISTS eventer_publish_stops (
+        owner TEXT PRIMARY KEY, reason TEXT NOT NULL, until_ms INTEGER NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS eventer_listeners (
@@ -559,6 +567,14 @@ export class EventerStore {
         active INTEGER NOT NULL DEFAULT 1
       );
     `)
+    // Serialize the column check with ALTER when the CLI and server open an old file together.
+    this.inTx(() => {
+      if (!this.db.prepare('PRAGMA table_info(eventer_publish_operations)').all().some(c => c.name === 'posted_ms')) {
+        this.db.exec('ALTER TABLE eventer_publish_operations ADD COLUMN posted_ms INTEGER')
+      }
+      this.db.exec(`CREATE INDEX IF NOT EXISTS eventer_publish_posts
+        ON eventer_publish_operations(owner, posted_ms) WHERE posted_ms IS NOT NULL`)
+    })
     if (!this.db.prepare('PRAGMA table_info(eventer_card_wait_intents)').all().some(column => column.name === 'jira_actor')) {
       this.db.exec('ALTER TABLE eventer_card_wait_intents ADD COLUMN jira_actor TEXT')
     }
@@ -619,19 +635,47 @@ export class EventerStore {
     return result
   }
 
-  publishOnce(owner: string, operationId: string, input: unknown, write: () => object) {
+  publishOnce(owner: string, input: PublishMutation, write: (now: number) => object) {
     return this.publishTransaction(() => {
       const row = this.db.prepare('SELECT input, result FROM eventer_publish_operations WHERE owner = ? AND operation_id = ?')
-        .get(owner, operationId) as { input: string; result: string } | undefined
+        .get(owner, input.operation_id) as { input: string; result: string } | undefined
       if (row) {
         if (!isDeepStrictEqual(JSON.parse(row.input), input)) throw new EventerOperationConflictError('Use a new operation ID for a different publication.')
         return { ...JSON.parse(row.result) as object, duplicate_operation: true }
       }
-      const result = write()
-      this.db.prepare('INSERT INTO eventer_publish_operations VALUES (?, ?, ?, ?)')
-        .run(owner, operationId, JSON.stringify(input), JSON.stringify(result))
+      const now = this.now()
+      if (input.action !== 'pause' && input.action !== 'cancel') {
+        const stop = this.db.prepare('SELECT reason, until_ms FROM eventer_publish_stops WHERE owner = ? AND until_ms > ?')
+          .get(owner, now)
+        if (stop) return new PublishStop(String(stop.reason), Number(stop.until_ms), false)
+      }
+      const result = write(now)
+      // Commit the stop without recording a successful operation or consuming the refused ID.
+      if (result instanceof PublishStop) return result
+      const posted = input.action === 'fact' || input.action === 'state'
+      this.db.prepare(`INSERT INTO eventer_publish_operations (owner, operation_id, input, result, posted_ms)
+        VALUES (?, ?, ?, ?, ?)`)
+        .run(owner, input.operation_id, JSON.stringify(input), JSON.stringify(result), posted ? now : null)
       return result
     })
+  }
+
+  // Called after validation, inside publishOnce's immediate transaction. Only accepted
+  // manual posts have timestamps, so retries, old receipts and scheduled reads are excluded.
+  checkPostLimit(owner: string, now: number, limits: PublishLimits): PublishStop | undefined {
+    const counts = this.db.prepare(`
+      SELECT COUNT(*) FILTER (WHERE posted_ms > ?) AS recent, COUNT(*) AS daily
+      FROM eventer_publish_operations WHERE owner = ? AND posted_ms > ?
+    `).get(now - 600_000, owner, now - 86_400_000) as { recent: number; daily: number }
+    const posts = (count: number) => count === 1 ? '1 post' : count + ' posts'
+    const limit = counts.recent >= limits.perTenMinutes ? `${posts(limits.perTenMinutes)} in 10 minutes`
+      : counts.daily >= limits.perDay ? `${posts(limits.perDay)} in 24 hours` : undefined
+    if (!limit) return
+    const until = now + limits.stopMs
+    this.db.prepare(`INSERT INTO eventer_publish_stops (owner, reason, until_ms) VALUES (?, ?, ?)
+      ON CONFLICT(owner) DO UPDATE SET reason = excluded.reason, until_ms = excluded.until_ms`)
+      .run(owner, limit, until)
+    return new PublishStop(limit, until, true)
   }
 
   publisherTypes(): PublisherType[] {
