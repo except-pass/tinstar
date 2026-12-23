@@ -677,6 +677,54 @@ describe('Inspector assembler', () => {
   }
 
   it.each([
+    'FAIL src/app.test.ts\nTests: 1 failed, 12 passed, 13 total',
+    '1 failed, 12 passed',
+    '1 failed, 12 tests passed',
+    'FAIL: step 2 passed invalid token',
+    'FAIL: 3 passed to handler',
+    'FAIL: test passed null to handler',
+    'FAIL: check passed to the handler',
+  ])('keeps a failed run despite counts or prose in %s', result => {
+    const text = `## AC-01\n${result}`
+    for (const packet of [commentPacket(text), logPacket(text)]) {
+      expect(packet.findings[0]?.state).toBe('fail')
+      expect(packet.recommendation.action).toBe('return')
+    }
+  })
+
+  it.each(['(1 failed)', '(not ok 1 - row order)', '("check failed")'])(
+    'retains a standalone OK when another section contains %s', example => {
+      const packet = commentPacket(`## AC-01\nOK\n## AC-02\nObserved B ${example}`)
+      expect(packet.findings.map(f => f.state)).toEqual(['pass', 'unknown'])
+    },
+  )
+
+  it.each([
+    ['Waiver: AC-01 — skipped on Safari\nPASS on Firefox\nFAIL: crashed on Chrome', 'missing'],
+    ['Waiver: legacy Safari skipped\n## AC-01\nPASS on Firefox\nFAIL: crashed on Chrome\n## AC-02\nObserved B', 'waived'],
+    ['Waiver: AC-01 — skipped on Safari\nAC-01: PASS (2 tests failed)', 'missing'],
+    ['PASS on Firefox\nFAIL: crashed on Chrome\nWaiver: legacy Safari skipped\n## AC-01\nObserved A\n## AC-02\nObserved B', 'unknown'],
+  ])('keeps mixed results unresolved alongside a waiver in %s', (text, second) => {
+    const packet = commentPacket(text)
+    expect(packet.findings.map(f => f.state)).toEqual(['unknown', second])
+    expect(packet.findings[0]?.waiver).toBeUndefined()
+  })
+
+  it('keeps mixed results unresolved alongside a structured waiver', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [{
+        id: 'check', created_at: recent, build_revision: 'rev-2', kind: 'waiver',
+        body: 'AC-01: PASS on Firefox\nFAIL: crashed on Chrome',
+        waiver: { source: 'owner', scope: 'Safari only' },
+      }] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings[0]?.state).toBe('unknown')
+    expect(packet.findings[0]?.waiver).toBeUndefined()
+  })
+
+  it.each([
     ['AC-01: PASS (simulation only)', 'substitute'],
     ['AC-01: PASS (substitute evidence)', 'substitute'],
     ['AC-01 (simulation only)', 'substitute'],

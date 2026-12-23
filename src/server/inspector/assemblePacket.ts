@@ -230,13 +230,13 @@ function textVerdict(text: string) {
   const raw = withoutZeroFailures(text)
   if (failures.length) {
     const prose = results.replace(/\bPASS(?:ED)?\b/g, '')
-    const ambiguousPass = /\b(?:tests?|checks?|verification|result|status|outcome|[1-9]\d*)\s*[:=-]?\s+passed\b/i.test(prose)
+    const ambiguousPass = /(?<!\d[ \t]+)\b(?:tests?|checks?|verification|result|status|outcome)[ \t]*[:=-]?[ \t]+passed[ \t]*(?:[.,;!]|$)/im.test(prose)
       || /\bpassed (?:before|after) (?:it|(?:the )?(?:fix|change|patch))\b|(?:^|[,;:])\s*(?:now )?passed\s*(?:[.,;!]|$)/im.test(prose)
     if (!passes.length && !verified && !ambiguousPass) return 'fail'
     if (failures.length !== 1 || passes.length !== 1 || verified || ambiguousPass || visible !== results
-      || raw.match(/\b(?:fail(?:ed)?|not ok)\b/gi)?.length !== 1 || !recovered(failures[0]!)) return 'info'
+      || raw.match(/\b(?:fail(?:ed)?|not ok)\b/gi)?.length !== 1 || !recovered(failures[0]!)) return 'mixed'
   } else if ((passes.length || verified) && raw.split(/\r?\n/).some(hasFailure)) {
-    return 'info'
+    return 'mixed'
   }
   if (/\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(text)) return 'substitute'
   return passes.length || verified ? 'pass' : 'info'
@@ -280,7 +280,10 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
     if (!active.length) outside.push(line)
     for (const id of active) sections.get(id)?.push(line)
     // An inline result applies to its own line. A heading owns its following lines.
-    if (ids.length && !heading && (WAIVER_PATTERN.test(line) || textVerdict(line) !== 'info')) active = []
+    if (ids.length && !heading) {
+      const verdict = textVerdict(line)
+      if (WAIVER_PATTERN.test(line) || (verdict !== 'info' && verdict !== 'mixed')) active = []
+    }
   }
 
   if (outside.length === lines.length) return [{ criterionIds, text }]
@@ -493,7 +496,6 @@ function isProofBearingComment(comment: InspectorComment, verdict: ReturnType<ty
   if (comment.outcome || comment.access_status === 'inaccessible' || (comment.kind && comment.kind !== 'note')) return true
   if (isRoutineStatusComment(comment.body)) return false
   if (ATTACHED_COMMENT_PATTERN.test(comment.body) || WAIVER_PATTERN.test(comment.body) || verdict !== 'info') return true
-  if (comment.body.split(/\r?\n/).some(line => hasFailure(resultText(line)))) return true
   if (/\b(?:Submit for Review|Verification|Verified|Test(?:s)?\s+pass|Tests?\s+fail|FAIL(?:ED)?|PASS(?:ED)?|waive[dr]?|screenshot|evidence|proof)\b/i.test(comment.body)) {
     return true
   }
@@ -672,7 +674,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         } else if (!attachedMatch || attachment?.access === 'available') {
           outcome = 'pass'
         }
-      } else if (comment.kind === 'waiver' && comment.waiver) {
+      } else if (bodyVerdict !== 'mixed' && comment.kind === 'waiver' && comment.waiver) {
         outcome = 'waived'
         waiver = comment.waiver
       } else if (comment.kind === 'blocker') {
@@ -683,7 +685,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         outcome = bodyVerdict
       } else if (bodyVerdict === 'fail') {
         outcome = 'fail'
-      } else if (scopes.length) {
+      } else if (bodyVerdict !== 'mixed' && scopes.length) {
         outcome = 'waived'
         waiver = { source: clampLabel(`${reportedBy} (comment ${comment.id})`), scope: scopes.join('\n').slice(0, 1000) }
       } else if (bodyVerdict === 'substitute') {
@@ -763,7 +765,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         ? `Attachment ${att.filename} (${att.size} bytes) available.`
         : `Attachment ${att.filename} inaccessible: ${att.access_reason ?? 'unavailable'}.`
       for (const part of parts) {
-        const outcome = isAvailable ? att.outcome ?? textVerdict(part.text) : 'inaccessible'
+        const verdict = isAvailable ? att.outcome ?? textVerdict(part.text) : 'inaccessible'
+        const outcome = verdict === 'mixed' ? 'info' : verdict
         signals.push({
           hasProof: isAvailable,
           evidenceId,
