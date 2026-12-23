@@ -215,7 +215,6 @@ export class RemoteTinStarSource implements CardSource {
   readonly label = null
 
   constructor(private readonly remote: NonNullable<LoadedTinsnipsConfig['remote']>) {}
-  private readonly lastRecords = new Map<string, Record<string, unknown>>()
   private readonly ids = new Map<string, string>()
 
   private async token() {
@@ -268,7 +267,6 @@ export class RemoteTinStarSource implements CardSource {
     const card = record.card as { id?: string; key?: string; name?: string; status?: string; url?: string; last_edited_time?: string; description?: string } | undefined
     if (!card?.id) throw new Error(`Card ${target.key} unavailable`)
     const comments = Array.isArray(record.comments) ? record.comments as Array<{ id?: string; body?: string; created_at?: string; author_id?: string }> : []
-    this.lastRecords.set(target.key, record)
     return assembleReviewPacket({
       card: {
         id: card.id,
