@@ -580,6 +580,96 @@ describe('Inspector assembler', () => {
   const recent = '2026-12-22T13:00:00Z'
   const attachment = { id: '11', filename: 'proof.png', size: 12, mime_type: 'image/png', created_at: old, author: null, access: 'available' as const }
 
+  function logPacket(content: string, plan = basePlan) {
+    return assembleReviewPacket({
+      card, contract: { verification_plan: plan },
+      comments: { complete: true, items: [] },
+      attachments: { status: 'available', items: [{
+        ...attachment, filename: 'checks.log', mime_type: 'text/plain', build_revision: 'rev-2', content_text: content,
+      }] },
+    })
+  }
+
+  it('keeps a recovered regression local to its section and leaves descriptions undecided', () => {
+    const plan = { ...basePlan, criteria: ['load', 'edit', 'sort', 'undo', 'save'].map(criterion_id =>
+      ({ ...basePlan.criteria[0]!, criterion_id })) }
+    const packet = logPacket([
+      '## load', 'Opened the sample dataset.',
+      '## edit', 'Changed a label.',
+      '## sort', 'Order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.',
+      '## undo', 'Restored the label.',
+      '## save', 'Wrote the updated dataset.',
+    ].join('\n'), plan)
+    expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'unknown', 'pass', 'unknown', 'unknown'])
+    expect(packet.recommendation.action).toBe('gathering')
+    expect(packet.evidence).toHaveLength(1)
+  })
+
+  it('quotes the masked failing line only for the affected section', () => {
+    const packet = logPacket('## AC-01\nPASS\n## AC-02\nChecking rows\nFAIL row count token=sample-value\nFinished')
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'fail'])
+    expect(packet.findings[1]?.note).toContain('FAIL row count token=[credential omitted]')
+    expect(packet.findings[1]?.note).not.toContain('Finished')
+    expect(JSON.stringify(packet)).not.toContain('sample-value')
+  })
+
+  it.each([
+    ['FAILED on the original, PASSED after the fix', 'pass'],
+    ['Baseline: FAILED, now PASSED', 'pass'],
+    ['FAILED before fix, passed after fix', 'unknown'],
+    ['FAILED before fix, did not PASS', 'fail'],
+    ['FAILED before fix, waiting for a first pass review', 'fail'],
+    ['FAILED before fix', 'fail'],
+    ['PASSED before fix, FAILED after fix', 'fail'],
+    ['PASSED before fix, failed after fix', 'fail'],
+    ['FAILED after fix, baseline PASSED', 'fail'],
+    ['FAILED, baseline PASSED', 'fail'],
+    ['FAILED before fix, PASSED after fix, then FAILED again', 'fail'],
+    ['FAILED before fix\nPASSED', 'fail'],
+    ['not ok 3 - row order', 'fail'],
+  ])('reads the current result of %s without changing the other criterion', (line, state) => {
+    const packet = logPacket(`AC-01\n${line}\nAC-02: unchanged`)
+    expect(packet.findings.map(f => f.state)).toEqual([state, 'unknown'])
+    if (state === 'fail') expect(packet.findings[0]?.note).toContain(line.split('\n')[0])
+  })
+
+  it.each([
+    'FAIL setup\n## AC-01\nPASS\n## AC-02\nNo observations',
+    '## AC-01\nPASS\n## AC-02\nNo observations\n## Summary\nFAIL setup',
+    'AC-01: PASS\nAC-02: PASS\nFAIL setup',
+    'AC-01\nPASS\nAC-02\nNo observations\n## Summary\nFAIL setup',
+  ])('applies a failure outside criterion sections to all named criteria in %s', text => {
+    const packet = logPacket(text)
+    expect(packet.findings.map(f => f.state)).toEqual(['fail', 'fail'])
+    for (const finding of packet.findings) expect(finding.note).toContain('FAIL setup')
+  })
+
+  it('does not promote descriptions from a general pass or a recovery without a build', () => {
+    const text = 'PASS\n## AC-01\nRead the file.\n## AC-02\nRead the rows.'
+    expect(logPacket(text).findings.map(f => f.state)).toEqual(['unknown', 'unknown'])
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [] },
+      attachments: { status: 'available', items: [{
+        ...attachment, content_text: 'AC-01: FAILED before fix, PASSED after fix\nAC-02: observed',
+      }] },
+    })
+    expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'unknown'])
+  })
+
+  it('scopes inline results in both notes and logs, including a shared result', () => {
+    const text = 'AC-01, AC-02: PASS\nAC-02: not ok 4 - missing row'
+    const note = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [{ id: 'check', created_at: recent, body: text, build_revision: 'rev-2' }] },
+      attachments: { status: 'available', items: [] },
+    })
+    for (const packet of [note, logPacket(text)]) {
+      expect(packet.findings.map(f => f.state)).toEqual(['pass', 'fail'])
+      expect(packet.findings[1]?.note).toContain('not ok 4 - missing row')
+    }
+  })
+
   it.each([
     ['PASS', 'pass', 'accept'],
     ['FAIL', 'fail', 'return'],
