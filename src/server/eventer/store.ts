@@ -242,9 +242,9 @@ function stateSourceHealth(
   existingSource: EventerSourceHealth | undefined,
   nowMs: number,
 ): EventerSourceHealth {
-  // A run describes one attempt and cannot renew or recover the scan.
-  if (existingSource?.workflow_scan) return effectiveSourceHealth(existingSource, nowMs)
   const isFutureObservation = Date.parse(state.observed_at) > nowMs
+  // A run describes one attempt and cannot renew or recover the scan.
+  if (existingSource?.workflow_scan) return isFutureObservation ? existingSource : effectiveSourceHealth(existingSource, nowMs)
   const freshUntilMs = Date.parse(state.fresh_until)
   const sourceHealthValue: EventerSourceHealth['health'] =
     isFutureObservation
@@ -1294,7 +1294,7 @@ export class EventerStore {
     }
   }
 
-  private latchAbsenceGaps(nowMs: number, lateFailure?: EventerSourceHealth): void {
+  private latchAbsenceGaps(nowMs: number, lateFailure?: EventerSourceHealth & { untilMs: number }): void {
     const rows = this.db.prepare(`
       SELECT * FROM eventer_listeners WHERE status = 'armed'
         AND json_extract(condition_json, '$.type') = 'missing_expected_event'
@@ -1310,7 +1310,8 @@ export class EventerStore {
         if (condition.type !== 'missing_expected_event' || (condition.family && condition.family !== lateFailure.family) ||
             condition.filters.some(f => f.field === 'source_id' && !matchesValue(f, lateFailure.source_id))) continue
         const deadline = Date.parse(condition.deadline_at)
-        if (nowMs < Math.max(watch.armed_at_ms, deadline - condition.window_ms) || nowMs > deadline) continue
+        const start = Math.max(watch.armed_at_ms, deadline - condition.window_ms)
+        if (nowMs > deadline || (nowMs < start && lateFailure.untilMs <= start)) continue
       }
       const reason = lateFailure ? lateFailure.reason : absenceCoverageFailure(watch, sources, gaps, nowMs)
       if (!reason) continue
@@ -1323,11 +1324,15 @@ export class EventerStore {
 
   private scanReport(report: EventerSourceHealth, prev: EventerSourceHealth | undefined, nowMs: number) {
     const observed = Date.parse(report.last_observed_at ?? '')
-    if (!(observed <= nowMs + workflowInterval * 1000 && Date.parse(report.fresh_until ?? '') > observed)) return null
+    const freshUntil = Date.parse(report.fresh_until ?? '')
+    if (!(observed <= nowMs + workflowInterval * 1000 && freshUntil > observed)) return null
     const reason = eventerSourceHealthSchema.shape.reason.safeParse(report.reason)
     const scan = { ...report, reason: report.health === 'ok' ? null : reason.data ?? 'Could not read all CI runs' }
-    if (prev?.workflow_scan && prev.last_observed_at && Date.parse(prev.last_observed_at) >= observed) {
-      if (scan.health === 'partial' || scan.health === 'unavailable') this.latchAbsenceGaps(observed, scan)
+    const latest = prev?.workflow_scan && prev.last_observed_at ? Date.parse(prev.last_observed_at) : null
+    if (latest !== null && latest >= observed) {
+      if (scan.health === 'partial' || scan.health === 'unavailable') {
+        this.latchAbsenceGaps(observed, { ...scan, untilMs: Math.min(latest, freshUntil) })
+      }
       return null
     }
     return scan

@@ -453,7 +453,27 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.close()
   })
 
-  it.each(['run only', 'ok', 'partial', 'unavailable', 'expired', 'late failure'])('requires scan coverage for missing CI events (%s)', mode => {
+  it.each([180_002, 190_000])('streams CI scan expiry once with a future run at tick %i', tick => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    store.ingestState(scanFrame(T0, 'ok'), T0)
+    const deltas: EventerDelta[] = []
+    store.subscribeDeltas(delta => deltas.push(eventerDeltaSchema.parse(delta)))
+    const topic = `tinstar.coordinator.workflow.${'a'.repeat(64)}.42.1`
+    const run = normalizeIncomingEvent(topic, {
+      schema: 'tinstar.state.v1', topic, event_id: 'future-run', source_id: 'github:workflow-completion',
+      observed_at: iso(T0 + 190_000), fresh_until: iso(T0 + 370_000), state: { conclusion: 'success' },
+    }, iso(T0 + 180_001))
+    if (run?.kind !== 'state') throw new Error('Expected workflow run')
+    store.ingestState(run, T0 + 180_001)
+    store.processTicks(T0 + tick)
+    store.processTicks(T0 + 190_001)
+    expect(deltas.flatMap(d => d.changes).filter(c => c.kind === 'source_health_changed')).toMatchObject([
+      { source: { source_id: 'github:workflow-completion', health: 'stale' } },
+    ])
+    store.close()
+  })
+
+  it.each(['run only', 'ok', 'partial', 'unavailable', 'expired', 'late failure', 'overlap', 'recovered', 'expired before window'])('requires scan coverage for missing CI events (%s)', mode => {
     const store = new EventerStore({ dbPath: ':memory:' })
     const source_id = 'github:workflow-completion'
     const send = (topic: string, at: number, state: Record<string, string>, ttl = 180_000) => {
@@ -484,16 +504,20 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       action: { kind: 'wake_me', target_id: 'target:mate:alpha', message: 'Absent' },
       caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
       target: targetMate('alpha'),
-    }, T0 + 1)
-    if (mode === 'late failure') {
-      store.ingestState(scanFrame(T0 + 4000, 'ok'), T0 + 4000)
-      const late = scanFrame(T0 + 2000, 'unavailable')
+    }, T0 + 1000)
+    const gap = mode === 'late failure' || mode === 'overlap'
+    const covered = mode === 'ok' || mode === 'recovered' || mode === 'expired before window'
+    if (gap || mode === 'recovered' || mode === 'expired before window') {
+      const recovery = mode === 'recovered' ? T0 + 1000 : T0 + 4000
+      store.ingestState(scanFrame(recovery, 'ok'), recovery)
+      const late = scanFrame(T0 + (mode === 'late failure' ? 2000 : 500), 'unavailable')
+      if (mode === 'expired before window') late.fresh_until = iso(T0 + 1000)
       expect(store.ingestState(late, T0 + 5000).duplicate).toBe(false)
       expect(store.ingestState(late, T0 + 6000).duplicate).toBe(true)
-      expect(health(T0 + 6000)).toMatchObject({ health: 'ok', last_observed_at: iso(T0 + 4000) })
+      expect(health(T0 + 6000)).toMatchObject({ health: 'ok', last_observed_at: iso(recovery) })
     }
-    expect(store.processTicks(T0 + 11_000).deliveries).toHaveLength(mode === 'ok' ? 1 : 0)
-    if (mode === 'late failure') expect(store.getListener(listener.listener_id)?.status_reason).toMatch(/^Unknown because/)
+    expect(store.processTicks(T0 + 11_000).deliveries).toHaveLength(covered ? 1 : 0)
+    if (gap) expect(store.getListener(listener.listener_id)?.status_reason).toMatch(/^Unknown because/)
     expect(health(T0 + 185_000)?.health).toBe(failure ? mode : mode === 'run only' ? 'unknown' : 'stale')
     store.close()
   })

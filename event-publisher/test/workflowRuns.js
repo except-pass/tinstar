@@ -364,6 +364,27 @@ test('latestOnBranch publishes the newest successful rerun on page two across po
   deepEqual(revisions, [rerun.head_sha, rerun.head_sha])
 })
 
+test('checks completed in the same millisecond publish distinct scan reports', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-collision-'))
+  const journal = new Journal(join(dir, 'journal.sqlite'))
+  t.after(async () => {
+    journal.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+  journal.registerSources([workflowScanSource])
+  const at = '2026-01-02T12:00:00.000Z'
+  const topic = 'tinstar.coordinator.workflow.scan'
+  for (const health of ['ok', 'ok', 'unavailable']) {
+    journal.recordWorkflowHealth(workflowScanSource, topic, at, health, health === 'ok' ? null : 'Read failed')
+  }
+  const relay = { name: 'scan', stream: 'TINSTAR_WORKFLOW_STATES', kind: 'workflow-state' }
+  const frames = []
+  await publishPage(journal, relay, { publish: async (_, bytes) => frames.push(JSON.parse(bytes)) },
+    journal.registerRelay(relay), new AbortController().signal)
+  equal(new Set(frames.map(frame => frame.event_id)).size, 3)
+  deepEqual(frames.map(frame => [frame.observed_at, frame.state.health]), [[at, 'ok'], [at, 'ok'], [at, 'unavailable']])
+})
+
 test('quiet scans renew health, report failures and respect GitHub backoff without extra reads', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'workflow-health-'))
   const journal = new Journal(join(dir, 'journal.sqlite'))
