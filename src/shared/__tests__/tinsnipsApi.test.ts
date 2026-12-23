@@ -98,10 +98,25 @@ describe('tinsnips API types and invented fixture', () => {
     }).success).toBe(false)
     expect(tinsnipsSelectionRequestSchema.parse({
       operation_id: 'op-demo-select-single',
+      scope: 'isolated',
       snapshot_id: 'snap-demo-1',
       purpose: 'single',
       items: [{ card_key: 'DEMO-201', packet_version: 'pkt-demo-201-1' }],
     }).items).toHaveLength(1)
+    expect(tinsnipsSelectionRequestSchema.safeParse({
+      ...fixture.requests.selection,
+      scope: undefined,
+    }).success).toBe(false)
+  })
+
+  it('puts hold, group and coverage on the card answer and requires scope on writes', () => {
+    expect(card('DEMO-202').bucket).toBe('recommended')
+    expect(card('DEMO-202').hold).toBeNull()
+    expect(card('DEMO-201').coverage.complete).toBe(true)
+    expect(fixture.queue.coverage.complete).toBe(true)
+    expect(fixture.requests.review.scope).toBe('isolated')
+    expect(fixture.requests.skip_later.scope).toBe('isolated')
+    expect(fixture.selection.scope).toBe('isolated')
   })
 
   it('requires explicit approve confirmation and a reason for request changes', () => {
