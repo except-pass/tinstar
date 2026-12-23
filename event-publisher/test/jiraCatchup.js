@@ -36,16 +36,17 @@ function fixture(t, options = {}) {
   const config = jiraConfig({ ...raw, dependencyNotices: false, catchup: true, ...options }, routing)
   const f = {
     file, config, clock: epoch, issues: [card()], comments: [], changes: [], calls: [], logs: [],
-    restart() {
+    restart(nextConfig = f.config) {
+      f.config = nextConfig
       f.journal?.close()
       f.journal = new Journal(file)
-      f.journal.registerSources([config.source])
-      f.pass = jiraCatchupObserver(config, token, secret, {
+      f.journal.registerSources([f.config.source])
+      f.pass = jiraCatchupObserver(f.config, token, secret, {
         request: (url, options) => f.request(new URL(url), options),
         now: () => f.clock, log: line => f.logs.push(line),
       })
     },
-    state: () => f.journal.jiraCatchupState(config.source.source_id, 0),
+    state: () => f.journal.jiraCatchupState(f.config.source.source_id, 0),
     async request(url, options) {
       equal(options.headers.Authorization, `Bearer ${token}`)
       equal(options.redirect, 'error')
@@ -53,7 +54,7 @@ function fixture(t, options = {}) {
       const body = options.body && JSON.parse(options.body)
       const startAt = Number(url.searchParams.get('startAt'))
       const count = Number(url.searchParams.get('maxResults'))
-      f.calls.push({ kind, startAt, body })
+      f.calls.push({ kind, startAt, body, path: url.pathname })
       const override = await f.intercept?.(kind, body)
       if (override) return override
       if (kind === 'jql') {
@@ -120,6 +121,45 @@ test('missed comment and multi-field change use webhook projections, routes and 
   }
   deepEqual(f.logs, events.map((e, i) => `Jira catch-up ${card().key} ${e.event_type} ${i ? 2 : 1}`))
   equal(f.journal.hasJiraDelivery(f.config.source.source_id, null, 'changelog:1:3'), false)
+})
+
+test('plain-text comment pages preserve multiline webhook text, self suppression and owner routing', async t => {
+  const live = fixture(t)
+  const post = await webhook(t, live)
+  const recovered = fixture(t)
+  for (const [id, caller] of [[1, 'Group'], [2, 'Other']]) {
+    const note = { ...comment(id), body: `First line\nSecond line\n\nRecorded via Tin Star (${caller})` }
+    await post('live-' + id, { webhookEvent: 'comment_created', comment: note })
+    recovered.comments.push(note)
+  }
+  equal(await recovered.pass(recovered.journal), true)
+  deepEqual(recovered.calls.map(call => call.path.split('/rest/api/')[1]), [
+    '3/search/jql', '2/issue/1/comment', '3/issue/1/changelog',
+  ])
+  const projection = event => ({
+    text: event.change.after, route: event.jiraOwnerRoute, topic: jiraOwnerInbox(event)?.topic,
+  })
+  const events = recovered.journal.events()
+  deepEqual(events.map(projection), live.journal.events().map(projection))
+  deepEqual(events.map(event => event.change.after), recovered.comments.map(note => note.body))
+  equal(jiraOwnerInbox(events[0]), null)
+  equal(jiraOwnerInbox(events[1]).topic, 'inbox.mate.main')
+})
+
+test('a structured comment is still projected once across repeated reads and a late webhook', async t => {
+  const f = fixture(t)
+  const paragraph = text => ({ type: 'paragraph', content: [{ type: 'text', text }] })
+  const note = { ...comment(1), body: { type: 'doc', version: 1, content: [paragraph('First'), paragraph('Second')] } }
+  f.comments = [note]
+  equal(await f.pass(f.journal), true)
+  equal(await f.pass(f.journal), true)
+  const post = await webhook(t, f)
+  await post('late', { webhookEvent: 'comment_created', comment: { ...note, body: 'First\nSecond' } })
+  const events = f.journal.events()
+  equal(events.length, 1)
+  equal(events[0].observation.method, 'catch-up')
+  equal(events[0].change.after, 'First\nSecond')
+  equal(f.logs.length, 1)
 })
 
 test('restricted and self-authored comments cannot trigger owner delivery', async t => {
@@ -195,6 +235,23 @@ test('overlapping passes share atomic native claims and cannot rewind comparison
   equal(f.state().through, epoch - minute)
   equal(f.journal.events().length, 1)
   equal(f.logs.length, 1)
+})
+
+test('enabling catch-up on an old journal upgrades the missing table and starts at the configured lookback', async t => {
+  const f = fixture(t, { catchup: false })
+  const sourceId = f.config.source.source_id
+  f.journal.recordJiraDelivery(sourceId, 'existing', {
+    native: 'changelog:1:9', observedAt: ago(90 * 24 * 60), events: [],
+  })
+  // Simulate the previous schema with every other table and index intact.
+  f.journal.db.exec('DROP TABLE jira_catchup')
+  f.restart(jiraConfig({ ...raw, catchup: true, catchupLookbackMinutes: 12, dependencyNotices: false }, routing))
+  f.comments = [comment(1, 12), comment(2, 13)]
+  f.changes = [change(3, 13), change(4, 11)]
+  equal(await f.pass(f.journal), true)
+  equal(f.state().floor, epoch - 12 * minute)
+  equal(f.journal.hasJiraDelivery(sourceId, 'existing', 'changelog:1:9'), true)
+  deepEqual(f.journal.events().map(event => event.occurred_at), [ago(11), ago(12)])
 })
 
 test('first search failure pins the lookback, warns once through throttling and recovers', async t => {

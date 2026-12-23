@@ -7,7 +7,9 @@ const pageSize = 25
 const decoder = new TextDecoder('utf-8', { fatal: true })
 
 async function readPage({ config, token, reads }, issue, kind, start, count) {
-  const url = new URL(`${jiraRestBase(config)}/issue/${issue.id}/${kind}`)
+  // Version 2 returns the same plain comment text used by webhook audit lines.
+  const base = jiraRestBase(config, kind === 'comment' ? 2 : 3)
+  const url = new URL(`${base}/issue/${issue.id}/${kind}`)
   url.searchParams.set('startAt', start)
   url.searchParams.set('maxResults', count)
   if (kind === 'comment') url.searchParams.set('orderBy', '-created')

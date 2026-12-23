@@ -659,7 +659,7 @@ export async function readBounded(response) {
   }
 }
 
-export const jiraRestBase = config => `https://api.atlassian.com/ex/jira/${config.source.cloud_id}/rest/api/3`
+export const jiraRestBase = (config, version = 3) => `https://api.atlassian.com/ex/jira/${config.source.cloud_id}/rest/api/${version}`
 
 export async function readJiraIssue(config, token, identifier, { includeStatus = false, includeOwner = false, includeWaitFields = false, fetchIssue = fetch, signal } = {}) {
   const requestedId = nativeId(identifier)
