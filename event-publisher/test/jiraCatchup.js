@@ -8,7 +8,8 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { Journal } from '../journal.js'
+import { BusyTracker, Journal } from '../journal.js'
+import { pollProvider } from '../polling.js'
 import { jiraConfig, jiraOwnerInbox, jiraRestBase, startJiraWebhook } from '../jira.js'
 import { jiraCatchupInterval, jiraCatchupObserver, jiraCatchupReadLimit } from '../jiraCatchup.js'
 
@@ -210,6 +211,35 @@ test('issue creation has one identity, updates without change IDs stay distinct 
   }
   for (const webhookEvent of ['comment_updated', 'comment_deleted']) await post(webhookEvent, { webhookEvent, comment: comment(1) })
   deepEqual(f.journal.events().map(e => e.event_type), ['ticket.created', 'ticket.status.changed', 'ticket.status.changed'])
+})
+
+test('a busy journal retries only the recovered delivery while the publisher keeps running', async t => {
+  const f = fixture(t)
+  f.comments = [comment(1)]
+  const locker = new Journal(f.file)
+  t.after(() => locker.close())
+  f.journal.db.exec('PRAGMA busy_timeout = 0')
+  const messages = []
+  f.journal.busyTracker = new BusyTracker({
+    logAfterMs: 0, maxWaitMs: 3000,
+    log(message) {
+      messages.push(message)
+      // Release on the next turn only after SQLite has reported contention.
+      if (messages.length === 1) setImmediate(() => locker.db.exec('ROLLBACK'))
+    },
+  })
+  f.intercept = kind => {
+    if (kind === 'changelog') locker.db.exec('BEGIN IMMEDIATE')
+  }
+  const controller = new AbortController()
+  equal(await pollProvider(f.pass, f.journal, null, controller.signal), true)
+  equal(controller.signal.aborted, false)
+  equal(messages.length, 2)
+  match(messages[1], /available again/)
+  deepEqual(f.calls.map(call => call.kind), ['jql', 'comment', 'changelog'])
+  equal(f.journal.events().length, 1)
+  equal(f.logs.length, 1)
+  equal(f.state().through, epoch - 2 * minute)
 })
 
 test('overlapping passes share atomic native claims and cannot rewind comparison time', async t => {

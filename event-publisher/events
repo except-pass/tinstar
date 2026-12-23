@@ -247,7 +247,7 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
       listener = await startJiraWebhook(journal, jira, secret, readToken)
       console.error(`Jira webhook listening on ${listener.url}`)
       if (jira.catchup && !controller.signal.aborted) {
-        startProvider(jiraCatchupObserver(jira, readToken.trim(), secret), jiraCatchupInterval, true)
+        startProvider(jiraCatchupObserver(jira, readToken.trim(), secret), jiraCatchupInterval, { fromStart: true })
       }
     }
     if (interval && homes.length) console.error(`Observing ${homes.length} configured home(s) every ${interval} seconds`)

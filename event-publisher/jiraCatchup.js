@@ -1,4 +1,5 @@
 import { jiraRestBase, nativeId, prepareJiraDelivery, readBounded, routingProjector, scopedIssue, searchJiraJql } from './jira.js'
+import { retryJournalBusy } from './journal.js'
 
 const minute = 60_000
 export const jiraCatchupInterval = 300
@@ -87,7 +88,7 @@ async function* changesSince(pass, issue, cursor) {
   }
 }
 
-async function recover({ config, token, secret, journal, reads, now, log }, issue, { kind, row, timestamp }) {
+async function recover({ config, token, secret, journal, retryBusy, reads, now, log }, issue, { kind, row, timestamp }) {
   const id = nativeId(row.id)
   if (!id || (kind === 'changelog' && !Array.isArray(row.items))) throw new Error('Incomplete Jira entry')
   const body = {
@@ -103,7 +104,7 @@ async function recover({ config, token, secret, journal, reads, now, log }, issu
     event.evidence.source_reference.interface = 'Jira Cloud REST API'
     event.evidence.confidence_basis = 'authenticated Jira read'
   }
-  if (journal.recordJiraDelivery(config.source.source_id, delivery, notice)) {
+  if (await retryBusy(() => journal.recordJiraDelivery(config.source.source_id, delivery, notice))) {
     for (const event of notice.events) log(`Jira catch-up ${issue.key} ${event.event_type} ${id}`)
   }
 }
@@ -171,13 +172,16 @@ export function jiraCatchupObserver(config, token, secret, { request = fetch, no
   const redact = routingProjector(secret, token)
   let journalUnavailable = false
   return async (journal, signal) => {
+    // Retry each journal operation in place, keeping already fetched pages
+    // and the prepared delivery intact while another writer has the lock.
+    const retryBusy = fn => retryJournalBusy(fn, { signal, tracker: journal.busyTracker })
     const started = now()
     let remaining = jiraCatchupReadLimit
     let exhausted = false
     let status
     const reads = {
       signal,
-      hasDelivery: native => journal.hasJiraDelivery(sourceId, null, native),
+      hasDelivery: native => retryBusy(() => journal.hasJiraDelivery(sourceId, null, native)),
       async request(url, options) {
         if (!remaining) {
           exhausted = true
@@ -190,23 +194,22 @@ export function jiraCatchupObserver(config, token, secret, { request = fetch, no
       },
     }
     try {
-      const state = journal.jiraCatchupState(sourceId, started - config.catchupLookbackMinutes * minute)
+      const state = await retryBusy(() => journal.jiraCatchupState(sourceId, started - config.catchupLookbackMinutes * minute))
       const since = Math.max(state.floor, state.through - 5 * minute)
       const scan = state.resume ?? { until: Math.min(started - 2 * minute, state.through + 60 * minute) }
       if (scan.until < state.through) return true
       try {
-        await compare({ config, token, secret, redact, journal, reads, started, since, now, log }, scan)
+        await compare({ config, token, secret, redact, journal, retryBusy, reads, started, since, now, log }, scan)
       } catch {
         if (signal?.aborted) return false
         if (!exhausted) {
-          if (journal.markJiraCatchupFailure(state)) {
+          if (await retryBusy(() => journal.markJiraCatchupFailure(state))) {
             log(`Jira catch-up failed${status ? ` (HTTP ${status})` : ''}, retrying from the last comparison`)
           }
           return false
         }
       }
-      if (exhausted) journal.saveJiraCatchup(state, state.through, scan)
-      else journal.saveJiraCatchup(state, scan.until)
+      await retryBusy(() => journal.saveJiraCatchup(state, exhausted ? state.through : scan.until, exhausted ? scan : null))
       journalUnavailable = false
       return true
     } catch {
