@@ -263,7 +263,14 @@ export class ChapterService {
     return join(this.dir, 'cards', `${encodeURIComponent(cardKey)}.json`)
   }
 
+  /** A chapter from an earlier version does not name its originals, so their access cannot be checked. It counts as not made. */
   private load(cardKey: string): StoredCard {
+    const stored = this.loadAll(cardKey)
+    const rows = stored.rows.filter(row => Array.isArray(row.chapter.source_media_ids))
+    return { ...stored, made: stored.made && rows.length === stored.rows.length, rows }
+  }
+
+  private loadAll(cardKey: string): StoredCard {
     const path = this.cardPath(cardKey)
     if (!existsSync(path)) return { made: false, card_key: cardKey, notes: [], probes: {}, rows: [] }
     return JSON.parse(readFileSync(path, 'utf8')) as StoredCard
@@ -285,7 +292,8 @@ export class ChapterService {
 
   private async makeNow(context: CardContext, fetchMedia: FetchMedia): Promise<CardChapters> {
     const { packet } = context
-    const stored = this.load(packet.card_key)
+    // Older chapters are included, so that their finished clips are used again or removed.
+    const stored = this.loadAll(packet.card_key)
     const fetched = new Map<string, FetchedMedia>()
     const problems = new Map<string, { kind: ChapterFallback; reason: string }>()
 

@@ -7,6 +7,7 @@ import {
   LIVE_ACTIONS_OFF_MESSAGE,
   TINSNIPS_API_SCHEMA,
   tinsnipsCardAnswerSchema,
+  tinsnipsChapterSchema,
   tinsnipsQueueAnswerSchema,
   type TinsnipsCardAnswer,
   type TinsnipsChapter,
@@ -18,12 +19,21 @@ import {
 import { runWithConcurrency } from '../inspector/reader'
 import { findHold } from './chapters/written'
 import { approvalDestination } from './hold'
-import { TinsnipsNotFoundError } from './errors'
+import { faultLine, TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
 import type { CardSource, CardFacts } from './source'
 import type { TinsnipsStore } from './store'
 import type { ChapterService } from './chapters/service'
 import { cardVoiceState } from './voice'
+
+/** Clips help to read a card. Without them the card stays open. */
+function readClips<T>(cardKey: string, read: () => T): T | undefined {
+  try {
+    return read()
+  } catch (error) {
+    console.error('Clips could not be read for', cardKey, faultLine(error))
+  }
+}
 
 export function cardHold(packet: ReviewPacket, own?: TinsnipsHold | null): TinsnipsHold | null {
   if (own) return own
@@ -144,7 +154,8 @@ export async function buildQueueAnswer(input: {
       && (item.build_revision === 'unreported' || revision === 'unreported' || item.build_revision === revision))
     const poster = picture
       ? `/api/tinsnips/media/${encodeURIComponent(target.key)}/${encodeURIComponent(picture.source.id)}?poster=1`
-      : packet && input.clips?.chapters(target.key, packet.packet_version).find(item => item.current && item.poster_url)?.poster_url
+      : packet && readClips(target.key, () => input.clips?.chapters(target.key, packet!.packet_version))
+        ?.find(item => item.current && item.poster_url)?.poster_url
     const verdict = input.store.latestVerdict(target.key, target.id)
     if (packet) packet = reviewedPacket(packet, verdict)
     const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null })
@@ -234,7 +245,11 @@ export async function buildCardAnswer(input: {
   const request = saved?.answer.skip?.evidence_request
   if (request) packet.evidence_requests = [...packet.evidence_requests.filter(item => item.request_id !== request.request_id), request]
   const run = input.store.reviewRun(target.key)
-  const clips = input.clips?.read(target.key, packet.packet_version, media)
+  const clips = input.clips && (readClips(target.key, () => {
+    const made = input.clips!.read(target.key, packet.packet_version, media)
+    tinsnipsChapterSchema.array().parse(made.chapters)
+    return made
+  }) ?? { chapters: [], notes: [] })
   // The clip service has already checked its originals, including those of related cards.
   const storedChapters: TinsnipsChapter[] = clips?.chapters ?? input.store.chapters(target.key, packet.packet_version).map(chapter => {
     if (!chapter.current || !chapter.original_url) return chapter

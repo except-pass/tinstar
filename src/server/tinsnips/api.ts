@@ -5,7 +5,7 @@ import { ZodError } from 'zod'
 import { ok, fail } from '../api/envelope'
 import { tinsnipsQueueQuerySchema } from '../../shared/tinsnipsApi'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
-import { TinsnipsNotFoundError, TinsnipsReadError } from './errors'
+import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
 import { buildCardAnswer, resolveCardTarget } from './queue'
 import type { CardSource } from './source'
 import { IsolatedSource } from './isolated'
@@ -227,6 +227,8 @@ export class TinsnipsApi {
       if (error instanceof TinsnipsReadError) {
         return fail(res, 'BACKEND_UNAVAILABLE', error.message, { headers })
       }
+      // A viewer who closes or moves a video ends the response. That is not a fault.
+      if (!res.destroyed) console.error('TinSnips could not answer', responseKey ?? url.pathname, faultLine(error))
       return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read.', { headers })
     }
   }
