@@ -237,8 +237,8 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
     const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
     let inline: string[] | undefined
     if (heading || /^\s*Summary:\s*$/i.test(line)) {
-      inSummary = /^\s*(?:#+\s+)?Summary\b/i.test(line)
       const ids = matchIds(line)
+      inSummary = !ids.length && /^\s*(?:#+\s+)?Summary\b/i.test(line)
       if (inSummary || ids.length || !depth || heading <= depth) {
         active = ids
         depth = ids.length ? heading : 0
@@ -257,10 +257,11 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
       }
       if (ids.length && /^\s*:?\s*$/.test(rest)) {
         active = ids
+        inSummary = false
         depth = 0
-      } else if (ids.length && /^\s*(?:[:–—(\[-]|(?:pass(?:ed)?|fail(?:ed)?|(?:not )?ok)\b)/i.test(rest)) {
+      } else if (ids.length && (/^\s*(?:[:–—(\[-]|(?:PASS(?:ED)?|OK)\b)/.test(rest) || /^\s*(?:fail(?:ed)?|not ok)\b/i.test(rest))) {
         inline = ids
-        if (!depth || (active.length > 1 && /^\s*(?:[-*+]|\d+[.)])\s+/.test(line))) {
+        if (!depth || active.length > 1) {
           active = []
           depth = 0
         }

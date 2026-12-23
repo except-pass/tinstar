@@ -805,6 +805,12 @@ describe('Inspector assembler', () => {
   })
 
   it.each([
+    ['Summary:\nRun complete.\nAC-01\nPASS\nAC-02 supplied the input. FAIL: count mismatch\nAC-02\nPASS', 'fail', 'pass'],
+    ['## Summary for AC-01\nPASS\nAC-02 supplied the input. FAIL: count mismatch\n## AC-02\nPASS', 'fail', 'pass'],
+    ['## AC-01\nPASS\nAC-02 passed an empty payload. FAIL: returned 200\n## AC-02\nPASS', 'fail', 'pass'],
+    ['## AC-01\nAC-02 passed the sample input. PASS\n## AC-02\nObserved B', 'unknown', 'unknown'],
+    ...['', '[x] ', 'Criterion: ', '- ', '1. '].map(prefix =>
+      ['## AC-01 and AC-02\n' + prefix + 'AC-01: PASS\n' + prefix + 'AC-02: queued\nOverall run: PASS', 'pass', 'unknown']),
     ['## AC-01\nAC-02 supplied the input. FAIL: count mismatch\n## AC-02\nPASS', 'fail', 'pass'],
     ['## AC-01 and AC-02\n- AC-01: recorded\n- AC-02: recorded\nOverall run: PASS', 'unknown', 'unknown'],
     ['## AC-01\nPASS\n## AC-02\nPending\n## Summary\nFAIL while saving AC-02', 'pass', 'fail'],
@@ -820,6 +826,9 @@ describe('Inspector assembler', () => {
   })
 
   it.each([
+    '## AC-01\nPASS\nAC-02 passed the sample input. PASS\n## AC-02\nObserved B',
+    '## AC-01 and AC-02\nAC-01: PASS\nAC-02: queued\nOverall run: PASS',
+    '## AC-01 and AC-02\n[x] AC-01: PASS\n[ ] AC-02: queued\nOverall run: PASS',
     '## AC-01\nAC-02 sample had a PASS badge.\n## AC-02\nPASS',
     'AC-01 sample had a PASS badge.\nAC-02 sample was blank.',
     'AC-01\nAC-02 supplied the input.\nPASS\nAC-02\nPASS',

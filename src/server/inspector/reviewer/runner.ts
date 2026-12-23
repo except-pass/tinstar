@@ -1009,7 +1009,7 @@ export async function reviewSinglePacket(
     draft.omitted_criteria_caught.filter(id => !planIds.has(id)),
   )
   const unopenedFollowUpCards: string[] = []
-  const openedFollowUpNeedingProof: Array<{ card: string; status: 'reported_fixed' | 'unclear' }> = []
+  const openedFollowUpNeedingProof = new Set<string>()
   const limitsNamedByReviewer: Array<{ criterion_id: string; sentences: string[] }> = []
   const stoppedByRemainingGap: Array<{ criterion_id: string; gap: string }> = []
   const untestedCriteria: Array<{ criterion_id: string; summary: string }> = []
@@ -1418,9 +1418,7 @@ export async function reviewSinglePacket(
         if (state === 'fail') trackedFailures.set(criterion.criterion_id, followUpCard)
       } else {
         const effectiveStatus: 'reported_fixed' | 'unclear' = followUpStatus === 'reported_fixed' ? 'reported_fixed' : 'unclear'
-        if (shouldOverrideRequest && !openedFollowUpNeedingProof.some(entry => entry.card === followUpCard)) {
-          openedFollowUpNeedingProof.push({ card: followUpCard, status: effectiveStatus })
-        }
+        if (shouldOverrideRequest) openedFollowUpNeedingProof.add(followUpCard)
         if (wasReturnDefect) {
           state = 'unknown'
           basis = 'reported'
@@ -1489,7 +1487,7 @@ export async function reviewSinglePacket(
   if (titleCriterion) {
     const titleFinding = finalFindings.find(f => f.criterion_id === titleCriterion.criterion_id)
     const allOthersContext = finalFindings
-      .filter(f => f.criterion_id !== titleCriterion.criterion_id)
+      .filter(f => planIds.has(f.criterion_id) && f.criterion_id !== titleCriterion.criterion_id)
       .every(f => f.state === 'context')
     if (titleFinding && titleFinding.state === 'pass' && allOthersContext) {
       const evidenceById = new Map(packet.evidence.map(e => [e.evidence_id, e]))
@@ -1607,7 +1605,7 @@ export async function reviewSinglePacket(
     f.state === 'fail' || (f.state === 'substitute' && !settledByRecordedDecisionIds.has(f.criterion_id)),
   )
   const hasDefect = defects.length > 0
-  const waitForRepairs = hasDefect && defects.every(f => trackedFailures.has(f.criterion_id))
+  const hasReturnDefect = defects.some(f => !trackedFailures.has(f.criterion_id))
   const omittedDefect = defects.find(f => !planIds.has(f.criterion_id) && !trackedFailures.has(f.criterion_id))
   const hasOwnerReserved = packet.plan.some(c => c.owner_reserved !== null)
   const hasWaiver = finalFindings.some(f => f.state === 'waived' && !settledByRecordedDecisionIds.has(f.criterion_id))
@@ -1679,27 +1677,28 @@ export async function reviewSinglePacket(
 
   const codeSetHold = hasConflict || hasOwnerReserved || hasWaiver || ownerHold || promptInjectionDetected || contradictedRelayed !== null
   const hasCodeRelayedException = contradictedRelayed !== null || missingDateRelayed !== null || exceededApproval !== null
-  const missingQuoteRelayed = problematicRelayedIssues.find(i =>
+  const missingQuotes = problematicRelayedIssues.filter(i =>
     !i.record.withdrawn
     && !i.record.overtaken
     && i.evaluation.status === 'no_quote'
     && unmetIds.includes(i.criterionId),
-  ) ?? null
+  )
   const inferredConfirmation = rawQuestionKind === null && unmetIds.length > 0
-    && reliesOnRelayedRecord && !missingQuoteRelayed
+    && reliesOnRelayedRecord && !missingQuotes.length
   const dropConfirmsQuestion = modelHasOwnerQuestion
     && (rawQuestionKind === 'confirms_earlier_answer' || inferredConfirmation)
     && (unmetIds.length > 0 || draft.short_reason !== null)
     && !hasCodeRelayedException
     && !codeSetHold
   const gatheringQuote = draft.proposed_action === 'gathering' && rawQuestionFor === 'worker'
-    && missingQuoteRelayed && draftFindingByCriterion.get(missingQuoteRelayed.criterionId)?.remaining_gap
-  const missingDetailRelayed = missingDateRelayed ?? (dropConfirmsQuestion || gatheringQuote ? null : missingQuoteRelayed)
+  const missingDetailRelayed = missingDateRelayed ?? (dropConfirmsQuestion ? null : missingQuotes.find(i =>
+    !gatheringQuote || !draftFindingByCriterion.get(i.criterionId)?.remaining_gap?.trim(),
+  ) ?? null)
 
-  const needsOwner = codeSetHold
-    || (!hasDefect && allUnprovenOnlyUntested)
-    || (!hasDefect && (exceededApproval !== null || missingDetailRelayed !== null))
-    || (!hasDefect && !hasMixedUntestedAndMissingProof && modelHasOwnerQuestion && !dropConfirmsQuestion)
+  const needsOwner = codeSetHold || (!hasReturnDefect && (
+    allUnprovenOnlyUntested || exceededApproval !== null || missingDetailRelayed !== null
+    || (!hasMixedUntestedAndMissingProof && modelHasOwnerQuestion && !dropConfirmsQuestion)
+  ))
   const effectiveModelDoubt = hasModelDoubt && !(
     dropConfirmsQuestion
     && rawQuestionKind === 'confirms_earlier_answer'
@@ -1719,21 +1718,16 @@ export async function reviewSinglePacket(
     proposedVerb = needsRelease ? 'Accept Review' : 'Accept Final'
     proposedNextStatus = proposedDestination
     destination = proposedDestination
-  } else if (codeSetHold) {
-    action = 'needs_owner'
-    proposedVerb = 'Hold / Needs Owner'
-    proposedNextStatus = 'Ready for Review (Hold)'
-    destination = null
-  } else if (hasDefect && !waitForRepairs) {
-    action = 'return'
-    proposedVerb = 'Reject Review'
-    proposedNextStatus = 'Queued'
-    destination = 'Queued'
   } else if (needsOwner) {
     action = 'needs_owner'
     proposedVerb = 'Hold / Needs Owner'
     proposedNextStatus = 'Ready for Review (Hold)'
     destination = null
+  } else if (hasReturnDefect) {
+    action = 'return'
+    proposedVerb = 'Reject Review'
+    proposedNextStatus = 'Queued'
+    destination = 'Queued'
   } else {
     action = 'gathering'
     proposedVerb = 'Gather Evidence'
@@ -1742,7 +1736,7 @@ export async function reviewSinglePacket(
   }
 
   const blockers: string[] = []
-  if (proofReview) blockers.push(proofReview)
+  if (proofReview) blockers.push(proofReview.reason)
   if (promptInjectionDetected) blockers.push('Prompt injection detected; owner review required')
   if (ownerHold) blockers.push(`Owner choice does not permit shipping to ${proposedDestination}`)
   if (freeTextOverflow) {
@@ -1778,36 +1772,24 @@ export async function reviewSinglePacket(
     blockers.push(`Model review hold/doubt: ${modelReason}`)
   }
 
-  const pendingRepair = action === 'gathering' && waitForRepairs
-    ? `Wait for ${[...new Set(trackedFailures.values())].join(', ')} and verify the repair.`.slice(0, 1000)
-    : null
+  const followUpAction = action === 'gathering' && [
+    unopenedFollowUpCards.length && `Open and verify follow-up card ${unopenedFollowUpCards.join(', ')}`,
+    openedFollowUpNeedingProof.size && `Get independent proof for ${[...openedFollowUpNeedingProof].join(', ')}`,
+    trackedFailures.size && `Wait for ${[...new Set(trackedFailures.values())].join(', ')} and verify the repair`,
+  ].filter(Boolean).join(', then ').slice(0, 1000)
   const omittedFailureReason = action === 'return' && omittedDefect
     ? draftFindingByCriterion.get(omittedDefect.criterion_id)?.note ?? omittedDefect.note
     : null
-  const followUpGuardConvertedReturn = action === 'gathering' && unopenedFollowUpCards.length > 0
-  const followUpCardsText = unopenedFollowUpCards.join(', ')
-  const openedFollowUpFixGuard = action === 'gathering' && !followUpGuardConvertedReturn && openedFollowUpNeedingProof.length > 0
-  const openedFollowUpCardsText = openedFollowUpNeedingProof.map(e => e.card).join(', ')
-  const openedFollowUpAllReportedFixed = openedFollowUpNeedingProof.length > 0
-    && openedFollowUpNeedingProof.every(e => e.status === 'reported_fixed')
-
   const gapReasonText = stoppedByRemainingGap.map(g => `${g.criterion_id}: ${g.gap}`).join('; ')
   const firstCancelling = cancellingConflicts[0] ?? null
   let shortReason = (hasConflict && firstCancelling
     ? (draft.proposed_action === 'accept'
         ? `Cancelled positive proposal due to comment ${firstCancelling.comment_id}: ${firstCancelling.summary}`
         : (draft.short_reason ? modelReason : `Hold due to comment ${firstCancelling.comment_id}: ${firstCancelling.summary}`))
-    : followUpGuardConvertedReturn && (draft.proposed_action === 'return' || !unopenedFollowUpCards.every(k => modelReason.includes(k)))
-      ? `Follow-up card ${followUpCardsText} was not opened or could not be read; open ${followUpCardsText} before judging this fault.`
-      : openedFollowUpFixGuard && (draft.proposed_action === 'return' || !openedFollowUpNeedingProof.every(e => modelReason.includes(e.card)))
-        ? (openedFollowUpAllReportedFixed
-            ? `Follow-up card ${openedFollowUpCardsText} reports the fault fixed; independent proof confirming the fix is still needed.`
-            : `Follow-up card ${openedFollowUpCardsText} is unclear on the fault status; independent proof confirming the fix is still needed.`)
-        : stoppedByRemainingGap.length > 0 && (draft.proposed_action === 'accept' || dropConfirmsQuestion)
-          ? gapReasonText
-          : draft.proposed_action === 'accept' ? blockers[0] ?? modelReason : modelReason).slice(0, 1000)
+    : followUpAction || (stoppedByRemainingGap.length > 0 && (draft.proposed_action === 'accept' || dropConfirmsQuestion)
+        ? gapReasonText
+        : draft.proposed_action === 'accept' ? blockers[0] ?? modelReason : modelReason)).slice(0, 1000)
 
-  if (pendingRepair) shortReason = pendingRepair
   if (omittedFailureReason) shortReason = omittedFailureReason.slice(0, 1000)
   if (action === 'gathering' && untestedUnmet.length > 0) {
     const untestedNames = untestedUnmet.map(u => u.summary).join(', ')
@@ -1847,22 +1829,10 @@ export async function reviewSinglePacket(
         || firstCancelling.created_at === contradictedRelayed.evaluation.otherDate
       ),
     )
-    if (pendingRepair) {
-      openQuestion = formatPlainQuestion(pendingRepair)
+    if (followUpAction) {
+      openQuestion = formatPlainQuestion(followUpAction, { criterionIds: planIdList })
     } else if (omittedFailureReason) {
-      openQuestion = formatPlainQuestion(`Correct the reported violation: ${omittedFailureReason}`)
-    } else if (followUpGuardConvertedReturn) {
-      const candidate = draft.proposed_action !== 'return' && draft.open_question && unopenedFollowUpCards.every(k => draft.open_question!.includes(k))
-        ? draft.open_question
-        : `Open and verify follow-up card ${followUpCardsText} before judging the reported fault.`
-      openQuestion = formatPlainQuestion(candidate, { criterionIds: planIdList })
-    } else if (openedFollowUpFixGuard) {
-      const candidate = draft.open_question && openedFollowUpNeedingProof.every(e => draft.open_question!.includes(e.card)) && draft.proposed_action !== 'return'
-        ? draft.open_question
-        : (openedFollowUpAllReportedFixed
-            ? `Provide independent proof confirming the fix reported on follow-up card ${openedFollowUpCardsText}.`
-            : `Provide independent proof confirming whether the fault tracked on follow-up card ${openedFollowUpCardsText} is fixed.`)
-      openQuestion = formatPlainQuestion(candidate, { criterionIds: planIdList })
+      openQuestion = formatPlainQuestion(`Correct the reported violation: ${omittedFailureReason}`, { criterionIds: planIdList })
     } else if (
       action === 'needs_owner'
       && contradictedRelayed
@@ -1889,7 +1859,7 @@ export async function reviewSinglePacket(
       } else {
         const targetCriterion = packet.plan.find(c => c.criterion_id === missingDetailRelayed.criterionId)
         const subject = targetCriterion?.outcome.expect ?? 'this requirement'
-        const modelCandidate = draft.open_question ?? draft.key_question
+        const modelCandidate = effectiveQuestionFor === 'owner' ? draft.open_question ?? draft.key_question : null
         const asksOldAnswer = Boolean(
           modelCandidate && /\b(?:what did you answer|without a quote|repeat|is it right that you answered)\b/i.test(modelCandidate),
         )
@@ -1925,7 +1895,7 @@ export async function reviewSinglePacket(
                 const more = extra > 0 ? ` (and ${extra} more, see the notes)` : ''
                 return `Provide proof covering ${questionFragment(firstGap, 22 - countQuestionWords(more))}${more}.`
               })()
-            : proofReview ?? packet.recommendation.remaining_question ?? (() => {
+            : proofReview?.question ?? packet.recommendation.remaining_question ?? (() => {
                 const firstExpect = packet.plan.find(c => unmetIds.includes(c.criterion_id))?.outcome.expect ?? 'open items'
                 const extra = Math.max(0, unmetIds.length - 1)
                 const more = extra > 0 ? ` and ${extra} more, see the notes` : ''
@@ -1943,9 +1913,7 @@ export async function reviewSinglePacket(
   }
 
   let proposedNextAction = draft.proposed_next_action ?? proposedVerb
-  if (pendingRepair) proposedNextAction = pendingRepair
-  else if (followUpGuardConvertedReturn) proposedNextAction = `Gather Evidence: open follow-up card ${followUpCardsText}`.slice(0, 1000)
-  else if (openedFollowUpFixGuard) proposedNextAction = `Gather Evidence: confirm proof of fix for ${openedFollowUpCardsText}`.slice(0, 1000)
+  if (followUpAction) proposedNextAction = followUpAction
   else if (omittedFailureReason || dropConfirmsQuestion) proposedNextAction = proposedVerb
 
   const proofLinks = collectProofLinks(packet)

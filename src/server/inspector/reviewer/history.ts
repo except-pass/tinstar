@@ -1279,7 +1279,7 @@ export function assessLaterComments(
   flagged = false,
   submitterAuthorId?: string | null,
 ) {
-  let proofReview: string | undefined
+  let proofReview: { reason: string; question: string } | undefined
   const proofMs = proofTimestampIso ? Date.parse(proofTimestampIso) : -Infinity
   const findings: ConflictingCommentFinding[] = []
 
@@ -1301,12 +1301,12 @@ export function assessLaterComments(
     if (/^Submit for Review\s+via Tin Star/i.test(body)) continue
 
     const receipt = ATTACHMENT_RECEIPT_RE.exec(body)
-    const caption = receipt ? body.slice(receipt[0].length) : ''
+    const caption = receipt ? body.slice(receipt[0].length).replace(/\b(?:cancelled|withdrawn)\s+(?:tabs?|entries|items?)\b/gi, '') : ''
     // A cancelled item in a screenshot describes the evidence. A withdrawal of
     // the proof itself, or a separate fault in the comment, still cancels.
-    const invalidProof = /\b(?:proof|evidence|claim)\b[^.!?\n]*\b(?:invalid|withdrawn|retracted)\b/i.test(caption)
-      || /\b(?:invalid|withdraw(?:n|ing)?|retract(?:ed|ing)?)\b[^.!?\n]*\b(?:proof|evidence|claim)\b/i.test(caption)
-    const statement = (receipt ? caption.replace(/\b(?:cancelled|withdrawn|retracted)\b/gi, '') : body)
+    const invalidProof = /\b(?:proof|evidence|claim|sign[- ]?off)\b[^.!?\n]*\b(?:invalid|cancelled|withdrawn|retracted)\b/i.test(caption)
+      || /\b(?:invalid|cancel(?:led|ling)?|withdraw(?:n|ing)?|retract(?:ed|ing)?)\b[^.!?\n]*\b(?:proof|evidence|claim|sign[- ]?off)\b/i.test(caption)
+    const statement = (receipt ? caption.replace(/\b(?:cancelled|withdrawn)\b/gi, '') : body)
       .replace(REGRESSION_CHECK_RE, '')
       .replace(CLOSED_QUESTION_RE, '$1')
     const alwaysMatch = invalidProof ? { label: 'withdrawn claim' }
@@ -1316,7 +1316,10 @@ export function assessLaterComments(
       ALWAYS_CANCEL_CONFLICT_PATTERNS.some(pattern => pattern.re.test(body))
       || NARROWING_OR_CORRECTION_PATTERNS.some(pattern => pattern.re.test(body))
     )) {
-      proofReview ??= `Review the evidence against later comment ${comment.id} before accepting.`
+      proofReview ??= {
+        reason: 'Review the evidence against later comment ' + comment.id + ' before accepting.',
+        question: 'Review the evidence against the later comment before accepting.',
+      }
     }
     const narrowingMatch = NARROWING_OR_CORRECTION_PATTERNS.find(pattern => pattern.re.test(statement))
     const decision = body.match(ANSWER_DECISION_RE)

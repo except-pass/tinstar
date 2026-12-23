@@ -187,20 +187,20 @@ export function applyConflictingComments(
   ]
   const cancelling = combined.filter(c => c.cancels_recommendation)
   if (!cancelling.length && proofReview && verdict.recommendation.action === 'accept') {
-    const reason = proofReview
+    const { reason, question } = proofReview
     return {
       ...verdict,
       recommendation: {
         ...verdict.recommendation, action: 'gathering', destination: null, eligible: false,
-        blockers: [reason], remaining_question: reason, intent: reason,
+        blockers: [reason], remaining_question: question, intent: reason,
       },
       proposed_verb: 'Gather Evidence',
       proposed_next_status: 'Ready for Review (Open)',
       short_reason: reason,
-      open_question: reason,
+      open_question: question,
       exact_consequence: `Dry-run: ${verdict.card_key} stays out of batch acceptance pending verification.`,
       conflicting_comments: combined,
-      exception_record: { ...verdict.exception_record, needed: true, key_question: reason, proposed_next_action: reason },
+      exception_record: { ...verdict.exception_record, needed: true, key_question: question, proposed_next_action: question },
     }
   }
   if (cancelling.length === 0) {
