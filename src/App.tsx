@@ -1,3 +1,4 @@
+import { useQuotaPolling } from './hooks/useQuotaMeters'
 import { NeedsYouPanel } from './cockpit/shell/NeedsYouPanel'
 import { useReviewQueue } from './reconciliation/useDeskQueue'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -46,9 +47,6 @@ function displayTime(value: string | null): string {
 }
 
 export default function App() {
-  const reviewQueue = useReviewQueue()
-  const reviews = reviewQueue.queue?.reviews ?? { items: [], complete: false, observedAt: null, warning: 'Review coverage is loading; an empty list does not establish that nothing needs review.' }
-  const releases = useReleases()
   const [fleet, setFleet] = useState<FleetData>({ ready: false, workers: [], attention: [], errors: [] })
   const [detailOpen, setDetailOpen] = useState(false)
   const [composerOpen, setComposerOpen] = useState(true)
@@ -60,6 +58,11 @@ export default function App() {
   const views = useWorkspaceHistory(overviewLocation.worker ? null : overviewLocation.page ?? 'overview')
   const [drawer, setDrawer] = useState(isDrawerLayout)
   const [panelMode, setPanelMode] = useState<ContextPanelMode>(null)
+  const slowMs = overviewLocation.page === 'eventer' && panelMode !== 'needs' ? 5 * 60_000 : undefined
+  useQuotaPolling(slowMs)
+  const reviewQueue = useReviewQueue(slowMs)
+  const reviews = reviewQueue.queue?.reviews ?? { items: [], complete: false, observedAt: null, warning: 'Review coverage is loading; an empty list does not establish that nothing needs review.' }
+  const releases = useReleases(slowMs)
   const drawerRef = useRef(drawer)
   drawerRef.current = drawer
   const [jumpText, setJumpText] = useState('')
@@ -69,12 +72,14 @@ export default function App() {
   const [directError, setDirectError] = useState<string | null>(null)
   const [directBusy, setDirectBusy] = useState<Record<string, boolean>>({})
   const pendingDirect = useRef(new Map<string, { direct: boolean; after: number | null }>())
+  const fleetInFlight = useRef(0)
   const fleetRequests = useRef(0)
   const focusTerminal = useRef(false)
   const messagesInFlight = useRef(false)
   const overviewRef = useRef(overviewLocation)
   overviewRef.current = overviewLocation
   const refresh = useCallback(async () => {
+    fleetInFlight.current++
     const started = ++fleetRequests.current
     try {
       const res = await apiFetch('/api/fleet')
@@ -98,7 +103,7 @@ export default function App() {
       else throw new Error('Fleet service did not return workers')
     } catch (err) {
       setFleet(previous => ({ ...previous, errors: [(err as Error).message] }))
-    }
+    } finally { fleetInFlight.current-- }
   }, [])
 
   const refreshMessages = useCallback(async () => {
@@ -149,11 +154,13 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    void refresh()
-    void refreshMessages()
-    const timer = window.setInterval(() => { void refresh(); void refreshMessages() }, 5_000)
+    if (!fleetRequests.current || !slowMs) {
+      if (!fleetInFlight.current) void refresh()
+      void refreshMessages()
+    }
+    const timer = window.setInterval(() => { void refresh(); void refreshMessages() }, slowMs ?? 5_000)
     return () => window.clearInterval(timer)
-  }, [refresh, refreshMessages])
+  }, [refresh, refreshMessages, slowMs])
 
   const workers = fleet.workers
   const attention = fleet.attention ?? []
@@ -320,7 +327,7 @@ export default function App() {
         onCardOpen={card => { setPanelMode(null); applyOverviewLocation({ worker: null, home: null, key: null, q: overviewRef.current.q, card }, 'push') }} />}
       <div hidden={panelMode !== 'workers'}><WorkerSwitcherPanel workers={workers} currentKey={current?.key ?? null} query={jumpText} onQuery={setJumpText} onOpen={openWorker} /></div>
     </ContextPanel>
-    <DeskWorkspace views={views} onClearOrigin={() => { if (overviewRef.current.origin) applyOverviewLocation({ ...overviewRef.current, origin: undefined }, 'replace') }} origin={overviewLocation.origin} onNavigate={origin => {
+    <DeskWorkspace slowMs={slowMs} views={views} onClearOrigin={() => { if (overviewRef.current.origin) applyOverviewLocation({ ...overviewRef.current, origin: undefined }, 'replace') }} origin={overviewLocation.origin} onNavigate={origin => {
       const source = origin.view?.worker
       const matches = source && origin.target.kind === 'execution' ? workers.filter(worker => worker.home === source.home && worker.id === source.task_id) : []
       const worker = matches.length === 1 ? matches[0] : undefined
