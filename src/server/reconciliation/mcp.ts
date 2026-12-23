@@ -30,7 +30,7 @@ import { buildStartWorkSchema, cardIdSchema, waitSchema, searchWorkSchema, getWo
 import type { WorkerLinkReport } from './workerLinkReport'
 import { registerDomainReadTools, type DomainReadTools } from './domainReads'
 import { authorizePrReadGrant } from './prReadGrant'
-import { resolveEventerCaller } from './callerGrants'
+import { resolveEventerCaller, type EventerCallerIdentity } from './callerGrants'
 import { createJiraCardWaitAdapter, type TendHoldPolicy } from './cardWaitBridge'
 import { loadReconciliationConfig } from './config'
 import type { EventerService } from '../eventer/service'
@@ -346,7 +346,7 @@ export class ReconciliationMcp {
       return result(jiraWorkReadback(await jira.attach({ ...input, note }, actor)))
     })
   }
-  private registerEventerTools(catalog: ReturnType<typeof createToolCatalog>, actor: string, request?: IncomingMessage) {
+  private registerEventerTools(catalog: ReturnType<typeof createToolCatalog>, actor: string, request?: IncomingMessage, publisher?: EventerCallerIdentity) {
     const eventer = this.eventer
     if (!eventer) return
     catalog.registerTool('events', {
@@ -366,8 +366,15 @@ export class ReconciliationMcp {
       })
       return result(await eventer.subscriptionsTool(input, caller))
     })
+    if (publisher?.kind === 'mate' && publisher.verification === 'proven') {
+      catalog.registerTool('publish', {
+        description: 'List your namespace and observers. Register a team or partner name and version, emit a typed fact or state, or create, pause, resume or cancel scheduled observations. Reuse operation_id on retries. Check events sources for existing feeds and permitted inputs first.',
+        inputSchema: publishToolSchema,
+        annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
+      }, async input => result(eventer.publishTool(input, publisher)))
+    }
   }
-  private async createMateServer(actor: string, jira?: JiraWork, request?: IncomingMessage) {
+  private createMateServer(actor: string, jira?: JiraWork, request?: IncomingMessage, publisher?: EventerCallerIdentity) {
     const server = new McpServer({ name: 'tinstar-mate', version: '6.0.0' })
     const catalog = createToolCatalog(server)
     if (jira) {
@@ -394,23 +401,11 @@ export class ReconciliationMcp {
       this.registerAttachWork(catalog, actor, jira, true)
     }
     this.registerManualStateTools(server, catalog, actor, this.operatorLabels.includes(actor))
-    this.registerEventerTools(catalog, actor, request)
-    const eventer = this.eventer
-    if (eventer?.config.publish?.enabled) {
-      // Build this catalog per request so a rotated or revoked key loses discovery and use together.
-      const caller = await resolveEventerCaller(request, actor, { root: this.root })
-      if (caller.verification === 'proven' && caller.kind === 'mate') {
-        catalog.registerTool('publish', {
-          description: 'List your namespace and observers. Register a team or partner name and version, emit a typed fact or state, or create, pause, resume or cancel scheduled observations. Reuse operation_id on retries. Check events sources for existing feeds and permitted inputs first.',
-          inputSchema: publishToolSchema,
-          annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
-        }, async input => result(eventer.publishTool(input, caller)))
-      }
-    }
+    this.registerEventerTools(catalog, actor, request, publisher)
     catalog.publish()
     return server
   }
-  createServer(actor = mcpDefaultActor, request?: IncomingMessage) {
+  createServer(actor = mcpDefaultActor, request?: IncomingMessage, publisher?: EventerCallerIdentity) {
     const server = new McpServer({ name: 'tinstar-overview', version: '6.0.0' })
     const catalog = createToolCatalog(server)
     const jira = this.readers.jiraWork
@@ -655,7 +650,7 @@ export class ReconciliationMcp {
     registerDomainReadTools(catalog, this.domainReads, request)
     const operatorCaller = Boolean(request && request.headers['x-tinstar-caller'] === actor && this.operatorLabels.includes(actor))
     this.registerManualStateTools(server, catalog, actor, operatorCaller)
-    this.registerEventerTools(catalog, actor, request)
+    this.registerEventerTools(catalog, actor, request, publisher)
     catalog.publish()
     return server
   }
@@ -818,7 +813,11 @@ export class ReconciliationMcp {
       const mate = forwarded.success && this.mateLabels.includes(actor)
       const jira = this.readers.jiraWork
       if (mate && !jira && !this.manualState && !this.eventer) return fail(res, 'CONFIG_UNAVAILABLE', 'Tin Star mate work tools require a configured work project', { headers })
-      const server = mate ? await this.createMateServer(actor, jira, req) : this.createServer(actor, req)
+      // Resolve on every request so key rotation revokes discovery and use together in either catalog.
+      const publisher = this.eventer?.config.publish?.enabled
+        ? await resolveEventerCaller(req, actor, { root: this.root })
+        : undefined
+      const server = mate ? this.createMateServer(actor, jira, req, publisher) : this.createServer(actor, req, publisher)
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
       for (const [key, value] of Object.entries(headers)) res.setHeader(key, value)
       res.on('close', () => { void transport.close(); void server.close() })

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Ajv2020 } from 'ajv/dist/2020'
 import addFormats from 'ajv-formats'
 import { randomBytes } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { createServer, type IncomingMessage, type RequestListener, type ServerResponse, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -19,6 +20,7 @@ import { fixtureScene, fixtureQueue, fixtureSources } from '../../../../test-fix
 import { loadReconciliationConfig } from '../../reconciliation/config'
 import { ReconciliationMcp, installToken } from '../../reconciliation/mcp'
 import { buildWorkerLinkReport } from '../../reconciliation/workerLinkReport'
+import { log } from '../../logger'
 import { runEventerCli } from '../cli'
 import { EventerService } from '../service'
 import { EventerStore } from '../store'
@@ -39,7 +41,7 @@ afterEach(async () => {
 
 const parse = (res: unknown) => JSON.parse((res as { content: Array<{ text: string }> }).content[0]!.text)
 
-async function setupStack(options: { publish?: object; withEventer?: boolean; withKey?: boolean; maxEvents?: number; maxDeltas?: number } = {}) {
+async function setupStack(options: { withMateLabels?: boolean; publish?: object; withEventer?: boolean; withKey?: boolean; maxEvents?: number; maxDeltas?: number } = {}) {
   const { withEventer = true, withKey = true, maxEvents = 100, maxDeltas } = options
   const root = mkdtempSync(join(tmpdir(), 'eventer-e2e-'))
   dirs.push(root)
@@ -64,7 +66,7 @@ printf '{"schema":"fm-inbox-note.v1","request_id":"%s","id":"note-1","saved":tru
   const configObj: Record<string, unknown> = {
     ask: { ownerLogins: ['owner@example.test'], bridgeToken: randomBytes(32).toString('hex') },
     mcp: {
-      mateLabels: ['mate-alpha', 'mate-beta'],
+      mateLabels: options.withMateLabels === false ? undefined : ['mate-alpha', 'mate-beta'],
       operatorLabels: ['operator-main'],
       callerGrants: withKey
         ? [{ callerId: 'mate-alpha', callerTokenFile: alphaTokenFile, kind: 'mate', mate: 'mate-alpha', home: mateAlphaHome }]
@@ -698,6 +700,8 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
 
 const definition = { name: 'mate.mate-alpha.sample', version: 1 }
 const register = { action: 'register', operation_id: 'register', ...definition, family: 'team', fields: { ready: 'boolean' } }
+const alpha = { id: 'mate-alpha', kind: 'mate', verification: 'proven' } as const
+const post = { ...definition, action: 'fact', environment: 'fixture', operation_id: 'post', values: { ready: true } }
 const create = { action: 'create', operation_id: 'observe', ...definition, environment: 'fixture', source: 'sample', interval_ms: 2000 }
 
 async function publisherStack(handler?: RequestListener, count = 1) {
@@ -721,6 +725,159 @@ async function publisherStack(handler?: RequestListener, count = 1) {
 }
 
 describe('Self-service publishers', () => {
+  it.each([false, true])('adds publish only for a proven mate over HTTP (mateLabels=%s)', async withMateLabels => {
+    const off = await setupStack({ withMateLabels })
+    const on = await setupStack({ withMateLabels, publish: { enabled: true, environments: ['fixture'] } })
+    const list = { name: 'publish', arguments: { action: 'list' } }
+    try {
+      const operatorToken = randomBytes(32).toString('hex')
+      const ownerToken = randomBytes(32).toString('hex')
+      for (const stack of [off, on]) {
+        const operatorFile = join(stack.root, 'operator.key')
+        const ownerFile = join(stack.root, 'owner.key')
+        writeFileSync(operatorFile, 'Bearer ' + operatorToken, { mode: 0o600 })
+        writeFileSync(ownerFile, 'Bearer ' + ownerToken, { mode: 0o600 })
+        const path = join(stack.root, 'config.json')
+        const config = JSON.parse(readFileSync(path, 'utf8'))
+        config.mcp.callerGrants.push({ callerId: 'operator-main', kind: 'operator', callerTokenFile: operatorFile })
+        config.mcp.prReadGrants = [{ callerId: 'owner-chatgpt', callerTokenFile: ownerFile, ownerLogin: 'owner@example.test' }]
+        writeFileSync(path, JSON.stringify(config))
+      }
+      for (const [id, proof] of [
+        ['mate-alpha', undefined], ['mate-alpha', 'wrong'], ['operator-main', operatorToken],
+        ['owner-chatgpt', ownerToken], ['mate-alpha', 'mate-key'],
+      ] as const) {
+        const connect = (stack: typeof on) => stack.connectMcp({
+          'X-Tinstar-Caller': id,
+          ...(proof && { 'X-Tinstar-Caller-Authorization': 'Bearer ' + (proof === 'mate-key' ? stack.alphaToken : proof) }),
+        })
+        const baseline = await connect(off)
+        const client = await connect(on)
+        const tools = (await client.listTools()).tools
+        expect(tools.filter(tool => tool.name !== 'publish')).toEqual((await baseline.listTools()).tools)
+        expect(await baseline.callTool(list)).toMatchObject({ isError: true })
+        if (proof === 'mate-key') {
+          expect(tools.filter(tool => tool.name === 'publish')).toHaveLength(1)
+          expect(parse(await client.callTool(list))).toMatchObject({ ok: true, namespace: 'mate.mate-alpha.' })
+        } else {
+          expect(tools.map(tool => tool.name)).not.toContain('publish')
+          expect(await client.callTool(list)).toMatchObject({ isError: true })
+        }
+      }
+    } finally {
+      off.eventer!.stop()
+      on.eventer!.stop()
+    }
+  }, 30_000)
+
+  it('stops only the over-limit publisher across restarts and still delivers its wake-up', async () => {
+    const stack = await publisherStack((_req, res) => res.end('{"ready":true}'))
+    const { root, now, advanceMs, publish, client } = stack
+    let service = stack.service
+    const restart = () => {
+      service.stop()
+      service = new EventerService(service.config, { configRoot: root, now, tickIntervalMs: 15 })
+    }
+    const send = (input: object) => service.publishTool(input, alpha)
+    const stopLog = vi.spyOn(log, 'error').mockImplementation(() => {})
+    try {
+      expect((await publish(register)).ok).toBe(true)
+      const { observer: { observer_id } } = await publish(create)
+      service.start()
+      await vi.waitFor(() => expect(service.store.getSnapshot().current_states).toHaveLength(1))
+      const other = { ...alpha, id: 'mate-beta' }
+      const name = 'mate.mate-beta.sample'
+      const watch = parse(await client.callTool({ name: 'subscriptions', arguments: {
+        action: 'create', operation_id: 'watch', family: 'team', label: 'Ready',
+        condition: { type: 'next_occurrence', family: 'team', event_type: name + '.v1', filters: [] },
+        lifetime: { kind: 'once' }, watch_action: { kind: 'wake_me', message: 'Ready' },
+      } }))
+      expect(watch.ok).toBe(true)
+      const first = await publish(post)
+      expect(first.ok).toBe(true)
+      expect(await publish(post)).toMatchObject({ ...first, duplicate_operation: true })
+      const state = { ...post, action: 'state', ttl_ms: 2000 }
+      for (let i = 1; i < 20; i++) {
+        expect(send({ ...(i % 2 ? post : state), operation_id: String(i) })).toMatchObject({ ok: true })
+      }
+      restart()
+      const next = { ...post, operation_id: 'next' }
+      expect(send({ ...next, values: { ready: 1 } })).toMatchObject({ ok: false, message: expect.stringContaining('declared fields') })
+      const until = new Date(now() + 86_400_000).toISOString()
+      const limit = '20 posts in 10 minutes'
+      const refusal = { ok: false, message: `Publishing stopped until ${until} after reaching the limit of ${limit}.` }
+      const before = service.store.getSnapshot().snapshot_watermark.cursor
+      expect(send(next)).toEqual(refusal)
+      expect(service.store.getSnapshot().snapshot_watermark.cursor).toEqual(before)
+      restart()
+      expect(send(post)).toMatchObject({ ...first, duplicate_operation: true })
+      expect(send({ action: 'list' })).toMatchObject({ ok: true, observers: [{ observer_id, status: 'active' }] })
+      expect(send({ action: 'pause', observer_id, operation_id: 'pause' })).toMatchObject({ ok: true })
+      for (const input of [register, post, state, create, { action: 'resume', observer_id }]) {
+        expect(send({ ...input, operation_id: 'blocked-' + input.action })).toEqual(refusal)
+      }
+      expect(send({ action: 'cancel', observer_id, operation_id: 'cancel' })).toMatchObject({ ok: true })
+      expect(service.publishTool({ ...register, name }, other)).toMatchObject({ ok: true })
+      expect(service.publishTool({ ...post, name }, other)).toMatchObject({ ok: true })
+      service.start()
+      await vi.waitFor(() => expect(service.store.getSnapshot().deliveries[0]?.status).toBe('accepted'))
+      expect(readFileSync(stack.receipts, 'utf8')).toBe('wake\n')
+      advanceMs(86_400_000 - 1)
+      expect(send(next)).toEqual(refusal)
+      expect(stopLog.mock.calls.filter(([, message]) => message === 'Publishing stopped')).toEqual([
+        ['eventer', 'Publishing stopped', { caller: alpha.id, limit, until }],
+      ])
+      advanceMs(1)
+      expect(send(next)).toMatchObject({ ok: true })
+    } finally {
+      stopLog.mockRestore()
+      service.stop()
+    }
+  })
+
+  it('refuses the 101st post in a rolling day even outside the ten-minute window', async () => {
+    const { service, advanceMs } = await publisherStack()
+    try {
+      expect(service.publishTool(register, alpha)).toMatchObject({ ok: true })
+      for (let i = 0; i < 100; i++) {
+        expect(service.publishTool({ ...post, operation_id: String(i) }, alpha)).toMatchObject({ ok: true })
+        if ((i + 1) % 20 === 0) advanceMs(600_000)
+      }
+      expect(service.publishTool(post, alpha)).toMatchObject({ ok: false, message: expect.stringContaining('100 posts in 24 hours') })
+    } finally { service.stop() }
+  })
+
+  it('preserves types, observers and replay results on upgrade and counts only new posts', async () => {
+    const { service, root, publish, now } = await publisherStack((_req, res) => res.end('{}'))
+    const { dbPath } = service.store
+    const type = (await publish(register)).type
+    const observer = (await publish(create)).observer
+    const first = await publish(post)
+    service.stop()
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
+    const db = new DatabaseSync(dbPath)
+    try {
+      // Restore the previous four-column receipts schema on a populated database.
+      db.exec(`
+        DROP TABLE eventer_publish_stops;
+        DROP INDEX eventer_publish_posts;
+        ALTER TABLE eventer_publish_operations DROP COLUMN posted_ms;
+      `)
+    } finally { db.close() }
+    const reopened = new EventerService(loadReconciliationConfig(root).eventer!, { configRoot: root, now })
+    try {
+      expect(reopened.store.publisherTypes()).toEqual([type])
+      expect(reopened.store.observers()).toEqual([observer])
+      expect(reopened.publishTool(post, alpha)).toMatchObject({ ...first, duplicate_operation: true })
+      for (let i = 0; i < 20; i++) {
+        expect(reopened.publishTool({ ...post, operation_id: String(i) }, alpha)).toMatchObject({ ok: true })
+      }
+      expect(reopened.publishTool({ ...post, operation_id: 'over' }, alpha)).toEqual({
+        ok: false, message: `Publishing stopped until ${new Date(now() + 86_400_000).toISOString()} after reaching the limit of 20 posts in 10 minutes.`,
+      })
+    } finally { reopened.stop() }
+  })
+
   it('disables an invalid source configuration without disabling existing watches', async () => {
     const stack = await setupStack({ publish: { enabled: true, sources: [{ url: 'invalid' }] } })
     expect(stack.eventer?.config.publish).toBeUndefined()

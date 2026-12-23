@@ -104,7 +104,7 @@ For new `subscriptions create` and [Jira Block](jira-work.md#eventer-card-waits)
 
 Check `events sources` for existing feeds first. `inventory` distinguishes supported families from waits without an integration. `publishing` lists registered versions and permitted source names, fields, environments and minimum intervals. The three example waits for CSIP admission, target snapshots and utility cancellation have no built-in connector.
 
-Publishing defaults to off. To allow manual fixture events, set `reconciliation.eventer.publish` to `{"enabled":true,"environments":["fixture"]}` and restart the service. Only a mate with an existing [caller grant](#caller-identity-option-a) can publish. The direct mate MCP catalog checks the key on each request. For local CLI commands supply `--caller-id` and `--caller-token-file` using the same grant. The ChatGPT connection does not expose this tool.
+Publishing defaults to off. To allow manual fixture events, set `reconciliation.eventer.publish` to `{"enabled":true,"environments":["fixture"]}` and restart the service. Only a mate with an existing [caller grant](#caller-identity-option-a) can publish. Both direct MCP catalogs verify the key on each request. A mate can publish without an entry in `mcp.mateLabels`. For local CLI commands supply `--caller-id` and `--caller-token-file` using the same grant. The ChatGPT connection does not expose this tool.
 
 Run `publish list` to get your namespace and observers. For a namespace of `mate.demo.`, use these inputs via MCP or pass each JSON object to `tinstar publish <action> --input` along with the caller options.
 
@@ -115,6 +115,10 @@ Run `publish list` to get your namespace and observers. For a namespace of `mate
 ```
 
 Registration returns the versioned event type `mate.demo.sample.v1`. Facts return an event ID and source ID. States also return a topic for `current_state` watches. Use a new version for schema changes and a new operation ID for each mutation. A retry returns the recorded result with `duplicate_operation`. Custom families are `team` and `partner`. Declare 1–32 public string, boolean or number fields. Every observation must supply all declared fields. Keep secrets out of names, IDs and values.
+
+Each mate can post up to 20 facts or states in a rolling 10 minutes and 100 in a rolling 24 hours. The next post over either limit is refused and stops that mate’s publishing for 24 hours. The refusal gives the limit and end time. The counts and stop survive restarts. Retries with a stored result and scheduled observations do not count.
+
+During a stop, `list`, `pause` and `cancel` remain available. Eventer refuses new `register`, `fact`, `state`, `create` and `resume` operations until the stop expires. Listeners and wake-ups continue.
 
 The optional `publish.sources` array defaults to empty. Each entry needs a unique `name`, a unique credential-free HTTPS `url` without a query or fragment (loopback HTTP is allowed for tests), `fields` and `environments` arrays, and `minIntervalMs`. The source’s own `environments` list controls scheduled reads. The top-level `publish.environments` controls manual facts and states. Invalid publish settings disable publishing while leaving otherwise valid Eventer settings in effect.
 

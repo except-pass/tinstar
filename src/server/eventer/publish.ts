@@ -5,13 +5,13 @@ import type { EventerCallerIdentity } from '../reconciliation/callerGrants'
 import type { EventerConfig } from '../reconciliation/config'
 import { log } from '../logger'
 import { publishToolSchema, type PublishToolInput } from './schemas'
-import { EventerOperationConflictError, EventerValidationError, type EventerStore } from './store'
+import { EventerOperationConflictError, EventerValidationError, PublishStop, type EventerStore } from './store'
 
 type Policy = NonNullable<EventerConfig['publish']>
 type Source = Policy['sources'][number]
-type Mutation = Exclude<PublishToolInput, { action: 'list' }>
-type Values = Extract<Mutation, { action: 'fact' }>['values']
-export type PublisherType = Pick<Extract<Mutation, { action: 'register' }>, 'name' | 'version' | 'family' | 'fields'> & {
+export type PublishMutation = Exclude<PublishToolInput, { action: 'list' }>
+type Values = Extract<PublishMutation, { action: 'fact' }>['values']
+export type PublisherType = Pick<Extract<PublishMutation, { action: 'register' }>, 'name' | 'version' | 'family' | 'fields'> & {
   event_type: string
 }
 
@@ -103,7 +103,13 @@ export class Publisher {
       return { ok: true, namespace: namespace(caller.id), observers }
     }
     try {
-      const result = this.store.publishOnce(caller.id, input.operation_id, input, () => this.mutate(input, caller.id))
+      const result = this.store.publishOnce(caller.id, input, now => this.mutate(input, caller.id, now))
+      if (result instanceof PublishStop) {
+        const until = new Date(result.untilMs).toISOString()
+        // The CLI also uses this path. Keep the stop notice on stderr so stdout stays valid JSON.
+        if (result.started) log.error('eventer', 'Publishing stopped', { caller: caller.id, limit: result.limit, until })
+        return { ok: false, message: `Publishing stopped until ${until} after reaching the limit of ${result.limit}.` }
+      }
       return { ok: true, ...result }
     } catch (error) {
       if (error instanceof EventerValidationError || error instanceof EventerOperationConflictError) {
@@ -113,8 +119,7 @@ export class Publisher {
     }
   }
 
-  private mutate(input: Mutation, owner: string) {
-    const now = this.now()
+  private mutate(input: PublishMutation, owner: string, now: number) {
     if ('observer_id' in input) {
       const o = this.store.observers().find(o => o.owner === owner && o.observer_id === input.observer_id)
       if (!o || o.status === 'cancelled') throw new EventerValidationError('Choose one of your non-cancelled observers.')
@@ -166,7 +171,7 @@ export class Publisher {
     }
     if (!this.policy.environments.includes(environment)) throw new EventerValidationError('Choose an enabled publishing environment.')
     const topic = `${event_type}:${environment}`
-    return this.emit(type, environment, input.values, topic, input.action === 'state' ? input.ttl_ms : null)
+    return this.emit(type, environment, input.values, topic, input.action === 'state' ? input.ttl_ms : null, { owner, now })
   }
 
   private authorize(o: Observer) {
@@ -196,9 +201,14 @@ export class Publisher {
     }, now)
   }
 
-  private emit(type: PublisherType, environment: EventerEnvironment, values: Values, topic: string, ttl: number | null) {
+  private emit(type: PublisherType, environment: EventerEnvironment, values: Values, topic: string, ttl: number | null,
+    manual?: { owner: string; now: number }) {
     validateValues(type, values)
-    const now = this.now()
+    const now = manual?.now ?? this.now()
+    if (manual) {
+      const stop = this.store.checkPostLimit(manual.owner, now)
+      if (stop) return stop
+    }
     const observed_at = new Date(now).toISOString()
     const source_id = 'publish:' + topic + (ttl === null ? ':facts' : '')
     const count = (this.store.publisherHealth(source_id)?.journal_accounting?.journal_position ?? 0) + 1
