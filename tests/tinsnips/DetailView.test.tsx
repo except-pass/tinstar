@@ -10,9 +10,9 @@ describe('TinSnips detail screen', () => {
     expect(screen.getByRole('button', { name: /Queue/ })).toBeInTheDocument()
     expect(screen.getByText('The problem')).toBeInTheDocument()
     expect(screen.getByText('What we asked for')).toBeInTheDocument()
-    expect(screen.getByText('Inspector')).toBeInTheDocument()
+    expect(screen.getByText(/Inspector/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Skip' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Approve/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
 
     fireEvent.click(screen.getByRole('button', { name: /Review/ }))
