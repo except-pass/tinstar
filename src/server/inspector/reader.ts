@@ -90,7 +90,7 @@ export async function runWithConcurrency<T, R>(
   limit: number,
   fn: (item: T) => Promise<R>,
 ): Promise<R[]> {
-  const concurrency = Math.max(1, Math.min(4, Math.floor(limit)))
+  const concurrency = Math.max(1, Math.floor(limit))
   const results: R[] = new Array(items.length)
   let nextIndex = 0
   const worker = async () => {
@@ -243,7 +243,7 @@ export class InspectorReader {
     coverage: { expected: number | null; paging_complete: boolean; paging_reason?: string | null },
     options: InspectorQueueReadOptions,
   ): Promise<{ report: QueueReport; packets: ReviewPacket[] }> {
-    const results = await runWithConcurrency(targets, options.concurrency ?? 4, async target => {
+    const results = await runWithConcurrency(targets, Math.min(4, options.concurrency ?? 4), async target => {
       try {
         const packet = await this.readCard(target.id, {
           readAttachmentPreviews: options.read_attachment_previews,

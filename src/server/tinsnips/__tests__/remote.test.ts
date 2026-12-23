@@ -14,7 +14,7 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
   const tokenFile = join(root, 'token')
   const at = '2026-01-01T00:00:00Z'
   const key = 'DEMO-51'
-  const card = { key, id: 'record', name: 'Timer', updated_at: at, status: 'Ready for Review',
+  const card = { projectName: 'Board', key, id: 'record', name: 'Timer', updated_at: at, status: 'Ready for Review',
     blocker: null, decision_questions: [], description: 'AC-01: Display the timer' }
   const record = { card, comments: [{ id: '1', body: 'Independent check: PASS AC-01 Build: abc. All rows.', created_at: at }],
     implementation_contract: { outcome: 'available', manifest: { version: '1', hash: 'original-contract' } } }
@@ -39,6 +39,7 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
     const target = (await source.listReviewCards()).targets[0]!
     expect(target.lastEdited).toBe(at)
     const packet = await source.readPacket(target)
+    expect((await source.readFacts(target)).area).toBeNull()
     expect(packet.contract_version).toBe('original-contract')
     expect(packet.read_gaps).toContain('Status history unavailable')
     expect(await source.readHold(target)).toBeNull()
@@ -70,6 +71,11 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
     record.comments[0]!.body += ' Correction: only one row.'
     expect((await queue()).cards[0]?.verdict_currency).toBe('stale')
     expect(reads).toHaveBeenCalledTimes(2)
+    const parent = { state: 'assigned', title: 'Checkout', key: 'DEMO-11', url: null, note: 'Sample' }
+    Object.assign(card, { initiative: parent })
+    expect((await queue()).cards[0]?.area).toBe('Checkout')
+    Object.assign(card, { epic: { ...parent, title: 'Order timer', key: 'DEMO-12' } })
+    expect((await queue()).cards[0]?.area).toBe('Order timer')
   } finally {
     vi.unstubAllGlobals()
     store.close()
