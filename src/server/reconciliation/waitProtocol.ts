@@ -84,8 +84,8 @@ export function newerWaitState(previous: WaitState | undefined, next: WaitState)
   return next.revision === undefined && watermark !== undefined ? { ...next, revisionWatermark: watermark } : next
 }
 
-const releaseTopic = 'tinstar.state.release.cmsandbox.prod'
-const shaPattern = /^[a-f0-9]{40,64}$/
+export const releaseTopic = 'tinstar.state.release.cmsandbox.prod'
+export const shaPattern = /^[a-f0-9]{40,64}$/
 
 export function isWorkflowWait(topic: string) {
   return workflowCompletionTopic.test(topic) || workflowBranchTopic.test(topic)
