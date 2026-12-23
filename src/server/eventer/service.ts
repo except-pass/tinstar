@@ -23,6 +23,7 @@ import type { Observation } from '../reconciliation/observation'
 import type { JiraRemoval } from '../reconciliation/jiraWork'
 import type { WorkData } from '../reconciliation/workReader'
 import { EventerDeliveryDispatcher, type DeliveryDispatcherOptions, type InboxBrokerHandle } from './delivery'
+import { Publisher } from './publish'
 import { eventsToolSchema, subscriptionsToolSchema, type EventsToolInput, type SubscriptionsToolInput } from './schemas'
 import {
   EventerAuthorizationError,
@@ -182,6 +183,7 @@ export class EventerService {
   private readonly onCardWaitStep?: (step: CardWaitFaultStep, operationId: string) => void | Promise<void>
   private cardWaitAdapter?: CardWaitAdapter
   private inboxBroker?: InboxBrokerHandle
+  private readonly publisher?: Publisher
   private stopRuntime?: () => void
 
   constructor(readonly config: EventerConfig, options: EventerServiceOptions = {}) {
@@ -201,6 +203,9 @@ export class EventerService {
       closedWatchRetentionMs: config.retention.closedWatchRetentionMs,
       now: this.now,
     })
+    if (config.publish?.enabled && !options.readOnly) {
+      this.publisher = new Publisher(config.publish, this.store, this.now, id => this.resolveTarget(id))
+    }
     for (const t of config.targets) {
       const bound = toRecipientTarget(t)
       this.targetsById.set(bound.recipient.target_id, bound)
@@ -244,6 +249,7 @@ export class EventerService {
       seed: brokerSeed,
       now: this.now,
       tickIntervalMs: this.tickIntervalMs,
+      observe: signal => this.publisher?.tick(signal),
       targetResolver: id => this.resolveTarget(id),
       onInboxBroker: handle => { this.inboxBroker = handle },
     })
@@ -986,6 +992,26 @@ export class EventerService {
     return this.store.getWaitComparisonReport(this.now())
   }
 
+  publishTool(rawInput: unknown, caller: EventerCallerIdentity) {
+    return this.publisher?.tool(rawInput, caller) ?? { ok: false, message: 'Publishing is disabled on this server.' }
+  }
+
+  private inventory(sources: EventerSourceHealth[]) {
+    return {
+      publishing: this.publisher?.catalog() ?? { enabled: false },
+      inventory: [
+        ...eventerFamilies.map(family => {
+          const reports = sources.filter(s => s.family === family)
+          const status = family === 'timer' || reports.some(s => s.health === 'ok') ? 'available'
+            : reports.some(s => s.health === 'stale') ? 'stale' : 'needs_operator'
+          return { family, status }
+        }),
+        ...['CSIP event admission', 'Target snapshot creation', 'Utility cancellation'].map(name =>
+          ({ name, status: 'unsupported', reason: 'No connected feed or approved observer.' })),
+      ],
+    }
+  }
+
   eventsTool(rawInput: unknown) {
     const parsed = eventsToolSchema.safeParse(rawInput)
     if (!parsed.success) {
@@ -1056,7 +1082,7 @@ export class EventerService {
         current_states: snapshot.current_states.filter(s => !input.family || s.family === input.family),
         sources,
         coverage_status: snapshot.coverage.status,
-        note: 'Self-service publish, scheduled observers, and the full external source catalog are deferred to a follow-up PR.',
+        ...this.inventory(snapshot.coverage.sources),
       }
     }
 
@@ -1070,6 +1096,7 @@ export class EventerService {
         schema: EVENTER_CONTRACT_SCHEMA,
         server_time: nowIso,
         coverage: { ...coverage, sources },
+        ...this.inventory(coverage.sources),
       }
     }
 

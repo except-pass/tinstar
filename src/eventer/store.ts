@@ -1,6 +1,7 @@
 import {
   hasIncompleteCoverage,
   isBoardSource,
+  sourceHealthGapId,
   eventerDeltaSchema,
   eventerHistoryResumeSchema,
   eventerSnapshotSchema,
@@ -112,6 +113,7 @@ const SOURCE_NAME_RULES: ReadonlyArray<{
   match: (sourceId: string) => boolean
   label: (sourceId: string) => string
 }> = [
+  { match: id => id.startsWith('publish:'), label: id => id.split(':').slice(1, 3).join(' · ') },
   { match: id => id.startsWith('board:'), label: () => 'Tin Star board' },
   {
     match: id =>
@@ -384,6 +386,19 @@ function mergeGaps(
   return values.length > MAX_RETAINED_GAPS ? values.slice(values.length - MAX_RETAINED_GAPS) : values
 }
 
+function mergeCoverageGaps(existing: EventerCoverageGap[], coverage: EventerCoverageSummary, removedId?: string) {
+  const cleared = new Set(coverage.sources.filter(source => !hasIncompleteCoverage(source))
+    .map(source => sourceHealthGapId(source.source_id)))
+  if (removedId) {
+    cleared.add(sourceHealthGapId(removedId))
+  } else {
+    for (const gap of existing) {
+      if (gap.source_id?.startsWith('publish:')) cleared.add(sourceHealthGapId(gap.source_id))
+    }
+  }
+  return mergeGaps(existing.filter(gap => !cleared.has(gap.gap_id)), coverage.gaps)
+}
+
 function pruneHistoricalListeners(
   history: readonly EventerHistoryEntry[],
   currentListeners: readonly StoredListener[],
@@ -601,7 +616,7 @@ export function applySnapshot(
   }
 
   const historicalListeners = pruneHistoricalListeners(history, listeners, state.historicalListeners)
-  const gaps = mergeGaps(rebuilding ? state.gaps : [], snap.coverage.gaps)
+  const gaps = mergeCoverageGaps(rebuilding ? state.gaps : [], snap.coverage)
   const latest = history[history.length - 1]
 
   return {
@@ -680,7 +695,7 @@ export function applyDelta(
   const cards = [...state.cards]
   const targets = [...state.targets]
   const deliveries = { ...state.deliveries }
-  const sources = [...state.sources]
+  let sources = [...state.sources]
   let gaps = [...state.gaps]
   let coverage = state.coverage
   const historicalListeners = { ...state.historicalListeners }
@@ -733,10 +748,20 @@ export function applyDelta(
         else targets.push(nextDelivery.recipient)
         break
       }
+      case 'source_removed': {
+        coverage = change.coverage
+        sources = [...coverage.sources]
+        gaps = mergeCoverageGaps(gaps, coverage, change.source_id)
+        break
+      }
       case 'source_health_changed': {
         const idx = sources.findIndex(s => s.source_id === change.source.source_id)
         if (idx >= 0) sources[idx] = change.source
         else sources.push(change.source)
+        if (!hasIncompleteCoverage(change.source)) {
+          const recovered = sourceHealthGapId(change.source.source_id)
+          gaps = gaps.filter(gap => gap.gap_id !== recovered)
+        }
         break
       }
       case 'coverage_gap_recorded': {
@@ -751,11 +776,9 @@ export function applyDelta(
   if (coverage) {
     const nextStatus = gaps.length > 0
       ? 'coverage_gap'
-      : sources.some(hasIncompleteCoverage)
-        ? 'partial'
-        : sources.length && delta.changes.some(change => change.kind === 'source_health_changed')
-          ? 'complete'
-          : coverage.status
+      : delta.changes.some(change => change.kind === 'source_health_changed')
+        ? sources.some(hasIncompleteCoverage) ? 'partial' : 'complete'
+        : coverage.status
     coverage = { ...coverage, status: nextStatus, gaps, sources }
   }
 

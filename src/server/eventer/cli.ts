@@ -2,7 +2,8 @@ import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { getConfigRoot } from '../configRoot'
-import type { EventerCallerIdentity } from '../reconciliation/callerGrants'
+import { resolveEventerCaller, type EventerCallerIdentity } from '../reconciliation/callerGrants'
+import { privateCredential } from '../reconciliation/credentials'
 import { loadReconciliationConfig } from '../reconciliation/config'
 import { EventerService } from './service'
 
@@ -37,8 +38,8 @@ export async function runEventerCli(
   const stderr = options.stderr ?? (line => { process.stderr.write(line + '\n') })
 
   const [tool] = argv
-  if (tool !== 'events' && tool !== 'subscriptions') {
-    stderr('Usage: tinstar <events|subscriptions> <subcommand> [options]')
+  if (tool !== 'events' && tool !== 'publish' && tool !== 'subscriptions') {
+    stderr('Usage: tinstar <events|publish|subscriptions> <subcommand> [options]')
     return 2
   }
   const parsed = parseArgs({
@@ -64,12 +65,17 @@ export async function runEventerCli(
       'delivery-id': { type: 'string' },
       reason: { type: 'string' },
       status: { type: 'string' },
+      'caller-token-file': { type: 'string' },
       'caller-id': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   })
 
   if (parsed.values.help || !parsed.positionals[0]) {
+    if (tool === 'publish') {
+      stdout('Usage: tinstar publish <register|fact|state|create|list|pause|resume|cancel> [observer-id] --caller-id NAME --caller-token-file FILE [--operation-id ID] [--input JSON] [--config-root DIR]')
+      return 0
+    }
     stdout(tool === 'events'
       ? 'Usage: tinstar events <discover|sources|history|inspect|wait_report> [event-id] [--family F] [--event-type T] [--after C] [--limit N] [--input JSON] [--config-root DIR]\nOutput is always JSON.'
       : 'Usage: tinstar subscriptions <create|list|inspect|pause|resume|cancel|redeliver> [id] [--operation-id ID] [--label L] [--condition JSON] [--lifetime JSON] [--watch-action JSON] [--input JSON] [--config-root DIR]\nOutput is always JSON.')
@@ -120,6 +126,20 @@ export async function runEventerCli(
     }
 
     if (parsed.values['operation-id']) payload.operation_id = parsed.values['operation-id']
+    if (tool === 'publish') {
+      const id = parsed.values['caller-id']
+      const file = parsed.values['caller-token-file']
+      if (!id || !file) throw new Error('Publishing requires a mate caller ID and caller token file.')
+      const caller = await resolveEventerCaller({ headers: {
+        authorization: 'Bearer ' + privateCredential(join(root, 'mcp-token')),
+        'x-tinstar-caller': id,
+        'x-tinstar-caller-authorization': 'Bearer ' + privateCredential(file, true),
+      } }, id, { root })
+      if (idArg) payload.observer_id = idArg
+      const res = service.publishTool(payload, caller)
+      stdout(JSON.stringify(res, null, 2))
+      return res.ok ? 0 : 1
+    }
     if (parsed.values.label) payload.label = parsed.values.label
     if (parsed.values.family) payload.family = parsed.values.family
     if (parsed.values.condition) payload.condition = JSON.parse(parsed.values.condition)

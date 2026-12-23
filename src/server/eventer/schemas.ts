@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import {
   eventerConditionSchema,
+  eventerEnvironmentSchema,
   eventerFamilySchema,
   eventerLifetimeSchema,
 } from '../../shared/eventer'
@@ -43,3 +44,23 @@ export const subscriptionsToolSchema = z.object({
   limit: z.number().int().min(1).max(500).optional(),
 }).strict()
 export type SubscriptionsToolInput = z.infer<typeof subscriptionsToolSchema>
+
+const field = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,47}$/)
+const scalar = z.union([z.boolean(), z.number().finite(), z.string().max(512)])
+const operation = { operation_id: z.string().trim().min(1).max(128) }
+const version = { ...operation, name: shortLabel.max(160), version: z.number().int().positive().max(999999) }
+const emission = { ...version, environment: eventerEnvironmentSchema, values: z.record(field, scalar) }
+const control = { ...operation, observer_id: identifier }
+export const publishToolSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('register'), ...version, family: eventerFamilySchema,
+    fields: z.record(field, z.enum(['string', 'number', 'boolean'])) }).strict(),
+  z.object({ action: z.literal('fact'), ...emission }).strict(),
+  z.object({ action: z.literal('state'), ...emission, ttl_ms: z.number().int().min(1000).max(86_400_000) }).strict(),
+  z.object({ action: z.literal('create'), ...version, environment: eventerEnvironmentSchema,
+    source: shortLabel, interval_ms: z.number().int().min(1000).max(86_400_000) }).strict(),
+  z.object({ action: z.literal('list') }).strict(),
+  z.object({ action: z.literal('pause'), ...control }).strict(),
+  z.object({ action: z.literal('resume'), ...control }).strict(),
+  z.object({ action: z.literal('cancel'), ...control }).strict(),
+])
+export type PublishToolInput = z.infer<typeof publishToolSchema>

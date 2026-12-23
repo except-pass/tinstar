@@ -48,9 +48,10 @@ import { workflowBranchTopic } from '../../../event-publisher/ownerRouting.js'
 import { parseWaitLine } from '../../shared/waitingForPolicy'
 import type { JiraRemoval } from '../reconciliation/jiraWork'
 import { parseWaitCondition, type WaitCondition } from '../reconciliation/waitProtocol'
+import type { Observer, PublisherType } from './publish'
 import type { BoardSourceSync } from './boardCards'
 import { checkListenerCondition } from './predicates'
-import { absenceCoverageFailure, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone } from './evaluator'
+import { absenceCoverageFailure, buildPartialState, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone, stateTopics } from './evaluator'
 import {
   createInitialProgress,
   type CardWaitBlocker,
@@ -379,6 +380,17 @@ export class EventerStore {
       VALUES (1, 0, 0, 0, NULL, 0)
       ON CONFLICT(id) DO NOTHING;
 
+      CREATE TABLE IF NOT EXISTS eventer_publish_types (
+        event_type TEXT PRIMARY KEY, definition TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS eventer_observers (
+        observer_id TEXT PRIMARY KEY, record TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS eventer_publish_operations (
+        owner TEXT NOT NULL, operation_id TEXT NOT NULL, input TEXT NOT NULL, result TEXT NOT NULL,
+        PRIMARY KEY (owner, operation_id)
+      );
+
       CREATE TABLE IF NOT EXISTS eventer_listeners (
         listener_id TEXT PRIMARY KEY,
         revision INTEGER NOT NULL DEFAULT 1,
@@ -593,7 +605,97 @@ export class EventerStore {
     return () => { this.listeners.delete(listener) }
   }
 
+  // Publishing, intake, reservations and the replay receipt must commit together.
+  // Hold stream notifications until the outer write succeeds.
+  private publishDeltas?: EventerDelta[]
+
+  publishTransaction<T>(write: () => T): T {
+    const pending: EventerDelta[] = []
+    const result = this.inTx(() => {
+      this.publishDeltas = pending
+      try { return write() } finally { this.publishDeltas = undefined }
+    })
+    this.emitDeltas(pending)
+    return result
+  }
+
+  publishOnce(owner: string, operationId: string, input: unknown, write: () => object) {
+    return this.publishTransaction(() => {
+      const row = this.db.prepare('SELECT input, result FROM eventer_publish_operations WHERE owner = ? AND operation_id = ?')
+        .get(owner, operationId) as { input: string; result: string } | undefined
+      if (row) {
+        if (!isDeepStrictEqual(JSON.parse(row.input), input)) throw new EventerOperationConflictError('Use a new operation ID for a different publication.')
+        return { ...JSON.parse(row.result) as object, duplicate_operation: true }
+      }
+      const result = write()
+      this.db.prepare('INSERT INTO eventer_publish_operations VALUES (?, ?, ?, ?)')
+        .run(owner, operationId, JSON.stringify(input), JSON.stringify(result))
+      return result
+    })
+  }
+
+  publisherTypes(): PublisherType[] {
+    return this.db.prepare('SELECT definition FROM eventer_publish_types').all()
+      .map(row => JSON.parse(String(row.definition)) as PublisherType)
+  }
+
+  registerPublisher(type: PublisherType): void {
+    this.db.prepare('INSERT INTO eventer_publish_types VALUES (?, ?)').run(type.event_type, JSON.stringify(type))
+  }
+
+  observers(): Observer[] {
+    return this.db.prepare('SELECT record FROM eventer_observers').all()
+      .map(row => JSON.parse(String(row.record)) as Observer)
+  }
+
+  saveObserver(observer: Observer): void {
+    this.db.prepare('INSERT INTO eventer_observers VALUES (?, ?) ON CONFLICT(observer_id) DO UPDATE SET record = excluded.record')
+      .run(observer.observer_id, JSON.stringify(observer))
+  }
+
+  publisherHealth(id: string): EventerSourceHealth | undefined {
+    const row = this.db.prepare('SELECT health_json FROM eventer_sources WHERE source_id = ?').get(id)
+    return row && JSON.parse(String(row.health_json)) as EventerSourceHealth
+  }
+
+  removeObservation(topic: string, nowMs: number): void {
+    const source_id = 'publish:' + topic
+    const nowIso = new Date(nowMs).toISOString()
+    this.latchExpiredSource(this.publisherHealth(source_id), nowMs)
+    this.db.prepare('DELETE FROM eventer_states WHERE topic = ?').run(topic)
+    this.db.prepare('DELETE FROM eventer_sources WHERE source_id = ?').run(source_id)
+    this.latchAbsenceGaps(nowMs)
+    const changes: EventerChange[] = [{ kind: 'source_removed', source_id, coverage: this.getCoverageSummary(nowMs) }]
+    const states = this.readStatesMap()
+    for (const row of this.db.prepare("SELECT * FROM eventer_listeners WHERE status = 'armed'").all()) {
+      const { listener, progress } = this.rowToStoredWatch(row)
+      const condition = listener.condition
+      if (!stateTopics(condition).includes(topic)) continue
+      listener.status_reason = `Source for ${topic} is unavailable`
+      listener.partial_state = buildPartialState(condition, progress, nowMs, states)
+      this.db.prepare('UPDATE eventer_listeners SET status_reason = ?, partial_state_json = ?, updated_at = ? WHERE listener_id = ?')
+        .run(listener.status_reason, listener.partial_state && JSON.stringify(listener.partial_state), nowIso, listener.listener_id)
+      changes.push({ kind: 'listener_changed', listener })
+    }
+    this.emitDeltas([this.appendDelta(changes, nowIso, nowMs)])
+    this.pruneRetention(nowMs)
+  }
+
+  invalidateObservation(topic: string, nowMs: number): void {
+    const row = this.db.prepare('SELECT state_json FROM eventer_states WHERE topic = ?').get(topic)
+    if (!row) return
+    const state = JSON.parse(String(row.state_json)) as EventerStateObservation
+    if (state.freshness === 'stale') return
+    state.freshness = 'stale'
+    this.db.prepare('UPDATE eventer_states SET state_json = ? WHERE topic = ?').run(JSON.stringify(state), topic)
+    this.emitDeltas([this.appendDelta([{ kind: 'state_updated', state }], new Date(nowMs).toISOString(), nowMs)])
+  }
+
   private emitDeltas(deltas: readonly EventerDelta[]): void {
+    if (this.publishDeltas) {
+      this.publishDeltas.push(...deltas)
+      return
+    }
     for (const delta of deltas) {
       for (const listener of this.listeners) {
         try { listener(delta) } catch { /* stream subscriber error does not stop store */ }
@@ -602,6 +704,7 @@ export class EventerStore {
   }
 
   private inTx<T>(fn: () => T, mode: 'IMMEDIATE' | 'DEFERRED' = 'IMMEDIATE'): T {
+    if (this.publishDeltas) return fn()
     this.db.exec('BEGIN ' + mode)
     try {
       const result = fn()
@@ -2244,6 +2347,7 @@ export class EventerStore {
           )
           if (
             updatedListener.status !== watch.listener.status ||
+            updatedListener.status_reason !== watch.listener.status_reason ||
             JSON.stringify(updatedListener.partial_state) !== JSON.stringify(watch.listener.partial_state)
           ) {
             extraChanges.push({ kind: 'listener_changed', listener: updatedListener })
@@ -2393,6 +2497,7 @@ export class EventerStore {
           )
           if (
             updatedListener.status !== watch.listener.status ||
+            updatedListener.status_reason !== watch.listener.status_reason ||
             JSON.stringify(updatedListener.partial_state) !== JSON.stringify(watch.listener.partial_state)
           ) {
             extraChanges.push({ kind: 'listener_changed', listener: updatedListener })
@@ -3206,16 +3311,22 @@ export class EventerStore {
   getCoverageSummary(nowMs = this.now()): EventerCoverageSummary {
     const nowIso = new Date(nowMs).toISOString()
     const sources = [...this.readSourcesMap(nowMs).values()]
-    const gaps = this.readGaps()
+    const allGaps = this.readGaps()
     const meta = this.db.prepare('SELECT expected_journal_total FROM eventer_feed_meta WHERE id = 1').get() as {
       expected_journal_total: number | null
     }
-    let allGaps = [...gaps]
     if (meta.expected_journal_total !== null) {
-      const reconciled = reconcileJournalAccounting(sources, meta.expected_journal_total, nowIso)
+      // The upstream journal checkpoint excludes the service's own intake.
+      const upstream = sources.filter(source => !source.source_id.startsWith('publish:'))
+      const local = sources.filter(source => source.source_id.startsWith('publish:'))
+      const localTotal = local.reduce((n, source) => n + (source.journal_accounting?.journal_position ?? 0), 0)
+      const journal = reconcileJournalAccounting(upstream, meta.expected_journal_total, nowIso)
+      const published = reconcileJournalAccounting(local, localTotal, nowIso)
       const existingIds = new Set(allGaps.map(g => g.gap_id))
-      for (const g of reconciled.gaps) {
-        if (!existingIds.has(g.gap_id)) allGaps.push(g)
+      for (const g of [...journal.gaps, ...published.gaps]) {
+        if (existingIds.has(g.gap_id)) continue
+        existingIds.add(g.gap_id)
+        allGaps.push(g)
       }
     }
     let status: EventerCoverageSummary['status'] = 'complete'

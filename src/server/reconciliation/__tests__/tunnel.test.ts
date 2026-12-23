@@ -41,6 +41,7 @@ async function setup(allowView = true, withEventer = false) {
   const updateWork = vi.fn(async () => ({ outcome: 'saved' }))
   const eventer = withEventer ? new EventerService({
     requireWaitRegistration: false,
+    publish: { enabled: true, environments: ['fixture'], sources: [] },
     retention: { maxEvents: 50, maxDeltas: 250, maxAgeMs: null, processedRetentionMs: null, closedWatchRetentionMs: null },
     targets: [{ target_id: 'target:mate:alpha', kind: 'mate', mate: 'alpha', home: join(root, 'mates', 'alpha') }],
     delivery: { maxAttempts: 5, initialBackoffMs: 1000, maxBackoffMs: 60_000, timeoutMs: 15_000 },
@@ -425,6 +426,8 @@ it('excludes unapproved event-service tools from the facade while keeping them o
   }))
   const directNames = (await direct.listTools()).tools.map(tool => tool.name)
   const eventerOnlyTools = directNames.filter(name => !baselineDirectNames.has(name))
+  expect(directNames).not.toContain('publish')
+  expect(approvedTools).not.toContain('publish')
   expect(eventerOnlyTools.sort()).toEqual(['events', 'subscriptions'])
   expect(parse(await direct.callTool({ name: 'events', arguments: { action: 'discover' } }))).toMatchObject({ ok: true })
   expect(parse(await direct.callTool({ name: 'subscriptions', arguments: { action: 'list' } }))).toMatchObject({ ok: true })
@@ -441,7 +444,7 @@ it('excludes unapproved event-service tools from the facade while keeping them o
   expect((await configured.client.listTools()).tools.map(tool => tool.name).sort()).toEqual(approvedTools)
   const unforwardedRefusal = await configured.client.callTool({ name: 'echo', arguments: {} })
   expect(unforwardedRefusal).toMatchObject({ isError: true })
-  for (const [name, args] of [['events', { action: 'discover' }], ['subscriptions', { action: 'list' }]] as const) {
+  for (const [name, args] of [['events', { action: 'discover' }], ['subscriptions', { action: 'list' }], ['publish', { action: 'list' }]] as const) {
     expect(await configured.client.callTool({ name, arguments: args })).toEqual(unforwardedRefusal)
     const modernRefusal = await (await post(configured.url, 'tools/call', '2026-07-28', { name, arguments: args })).json()
     expect(modernRefusal.result).toMatchObject({ isError: true, content: [{ type: 'text', text: 'Tool outside configured caller scope' }] })
@@ -451,5 +454,6 @@ it('excludes unapproved event-service tools from the facade while keeping them o
   const readOnlyNames = (await readOnly.client.listTools()).tools.map(tool => tool.name)
   expect(readOnlyNames).not.toContain('events')
   expect(readOnlyNames).not.toContain('subscriptions')
+  expect(readOnlyNames).not.toContain('publish')
   expect(readOnlyNames).toHaveLength(31)
 }, 20_000)

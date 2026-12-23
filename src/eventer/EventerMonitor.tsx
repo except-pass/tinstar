@@ -751,6 +751,8 @@ export function EventerMonitor({
   const eventWaitCount = state.cards.filter(c => c.card.wait_type === 'Event').length
   const actorWaitCount = state.cards.filter(c => c.card.wait_type === 'Actor').length
   const workWaitCount = state.cards.filter(c => c.card.wait_type === 'Work').length
+  const publisherHealth = state.sources.filter(s => s.source_id.startsWith('publish:'))
+    .map(s => `${formatSourceName(s)} · ${s.health} · last success ${s.last_success_at ?? 'never'}`).join('\n')
   const nonReportingNames = nonReportingSources.map(formatSourceName).join(', ')
   const nonReportingLabel = `${nonReportingSources.length} ${
     nonReportingSources.length === 1 ? 'source does' : 'sources do'
@@ -806,7 +808,7 @@ export function EventerMonitor({
             Eventer <span>Waiting For · {state.hasSnapshot ? state.cards.length : '—'}</span>
           </div>
           <div className="ev-controls">
-            <span className={`ev-status-pill ${badge.cls}`}>{badge.text}</span>
+            <span className={`ev-status-pill ${badge.cls}`} title={publisherHealth || undefined}>{badge.text}</span>
             {state.hasSnapshot && nonReportingSources.length > 0 && (
               <span
                 className="ev-stamp"

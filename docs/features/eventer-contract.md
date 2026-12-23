@@ -23,6 +23,8 @@ Predicate filters may address `environment`, `subject.type`, `subject.id`, `sour
 
 Eventer records the first observation for a topic and each change to its state values. A newer observation with unchanged values refreshes the current state and still goes through listener evaluation. It produces no history row or `event_evaluated` change unless it matches a listener. If registration, resume or deferred evaluation later matches an unrecorded observation, Eventer records it then so the delivery’s `match_event_id` points to its history entry.
 
+On `source_removed`, use the supplied source list and discard current state for the removed `source_id`. Clear health gaps for the removed source and recovered sources, then merge the supplied gaps with retained gaps. Keep historical observations and history gaps. Coverage remains `coverage_gap` while any gap remains. A listener that requires the removed source treats it as unavailable. Removal cannot prove that an expected event failed to occur.
+
 ## Board waits
 
 The snapshot includes last known `Waiting For` cards even when no listener is bound. A `card_wait_changed` delta adds or updates a wait by `card_id`. A status other than `Waiting For` ends the wait and subsequent snapshots omit it. Absence alone ends a wait only after a fresh, complete read of its source. Treat omitted card `freshness` as unknown.
@@ -37,8 +39,9 @@ When Jira denies project access or Tin Star evicts a Jira issue, Eventer replace
 - `not_evaluated`, `source_stale`, `source_missing`, `partial_coverage`, and `unknown` each carry distinct status values.
 - A `stale` observation may retain its last known value. For `expired`, `missing`, or `unknown` observations, `state` must be `null`.
 - A non-board source with health `ok` becomes `stale` once its `fresh_until` deadline has passed. The exception is `github:workflow-completion`, which reports only when a CI run finishes. Its health becomes `unknown` after the deadline because silence alone cannot establish a failure. Sources without a deadline do not age automatically. A fresh report can restore health and emit `source_health_changed` even when the state value is unchanged.
+- When `source_health_changed` or a recovery snapshot reports a source as `ok` with journal accounting, clear only the gap identified by `sourceHealthGapId(source_id)`. Board sources need only `ok` health. Keep other gaps, including count discrepancies for the same source.
 - If a relevant source loses coverage while a `missing_expected_event` listener is armed, an event still missing at the deadline yields `unknown` even if the source recovered before then.
-- A matching journal total alone cannot establish complete coverage. See [`reconcileJournalAccounting`](../../src/shared/eventer.ts) for how source health and checkpoints affect the result.
+- When journal accounting is enabled, Eventer reconciles local `publish:` sources separately so their observations never change the counts in an upstream journal mismatch. A matching journal total alone cannot establish complete coverage. See [`reconcileJournalAccounting`](../../src/shared/eventer.ts) for how source health and checkpoints affect the result.
 
 ## Catching up after a disconnect
 

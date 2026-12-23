@@ -44,7 +44,7 @@ export type CallerGrantVerification<T extends { callerId: string; callerTokenFil
  * immediately without restarting the server.
  */
 export async function verifyCallerGrant<T extends { callerId: string; callerTokenFile: string }>(
-  req: IncomingMessage | undefined,
+  req: Pick<IncomingMessage, 'headers'> | undefined,
   root: string,
   selectGrants: (rawConfig: Record<string, unknown>) => readonly T[],
   extraFilter?: (grant: T, rawConfig: Record<string, unknown>) => boolean,
@@ -98,7 +98,7 @@ export interface EventerCallerIdentity {
  * leaking key values or file contents in messages or errors.
  */
 export async function resolveEventerCaller(
-  req: IncomingMessage | undefined,
+  req: Pick<IncomingMessage, 'headers'> | undefined,
   actor: string,
   options: { root?: string; mateLabels?: readonly string[]; operatorLabels?: readonly string[] } = {},
 ): Promise<EventerCallerIdentity> {
