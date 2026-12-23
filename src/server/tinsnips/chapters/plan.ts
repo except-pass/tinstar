@@ -1,12 +1,12 @@
 import type { EvidenceItem, ReviewPacket } from '../../../shared/reviewPacket'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import { formatTime, mentionsMedia, scanCitations, type TimeCitation } from './citations'
-import type { CardContext, ChapterPlan, ChapterVerdict, PlannedChapter, PlayWindow } from './types'
+import { actionSentence, momentSentence, ownerQuestion, requestSentence } from './narration'
+import type { CardContext, ChapterFallback, ChapterPlan, ChapterVerdict, PlannedChapter, PlayWindow } from './types'
 
 const LEAD_S = 8
 const TAIL_S = 10
 const MAX_PLAY_S = 24
-const UNCITED_PLAY_S = 18
 const MAX_PICTURES = 4
 
 const RECORDING_FILE = /\.(?:mp4|webm|mov|m4v|mkv|m4a|mp3|wav|ogg)$/i
@@ -62,15 +62,18 @@ export function usableVerdict(packet: ReviewPacket, input: ChapterVerdict | null
   return input.verdict
 }
 
-function requestText(packet: ReviewPacket, criterionIds: string[]): string {
+/** Every recorded wording of the request, the most specific first. */
+function requestTexts(packet: ReviewPacket, criterionIds: string[]): string[] {
   const criterion = packet.plan.find(item => criterionIds.includes(item.criterion_id) && item.criterion_id !== 'no-criteria')
     ?? (packet.plan.length === 1 && packet.plan[0]!.criterion_id !== 'no-criteria' ? packet.plan[0] : undefined)
   const history = packet.design_context
-  return (criterion?.outcome.expect
-    ?? history?.effective_design_intent
-    ?? history?.original.original_design_intent
-    ?? history?.original.problem
-    ?? packet.card_title).trim()
+  return [
+    criterion?.outcome.expect,
+    history?.effective_design_intent,
+    history?.original.original_design_intent,
+    history?.original.problem,
+    packet.card_title,
+  ].map(item => item?.trim()).filter((item): item is string => Boolean(item))
 }
 
 function proposedAction(packet: ReviewPacket, verdict: ChapterVerdict['verdict'] | null): string {
@@ -86,7 +89,7 @@ function proposedAction(packet: ReviewPacket, verdict: ChapterVerdict['verdict']
 }
 
 interface RankedCitation extends TimeCitation {
-  origin: Exclude<PlannedChapter['decisive_origin'], 'none'>
+  origin: 'inspector' | 'independent' | 'worker'
   criterion_ids: string[]
 }
 
@@ -126,6 +129,19 @@ function windows(times: number[], duration: number | null): Array<{ times: numbe
   }))
 }
 
+/** Pictures that show the same view before and after, matched by their file names. */
+export function beforeAfterPairs(pictures: TinsnipsMediaDescriptor[]): Array<[TinsnipsMediaDescriptor, TinsnipsMediaDescriptor]> {
+  const key = (name: string, word: string) => {
+    const pattern = new RegExp(`(?<![a-z])${word}(?![a-z])`, 'i')
+    return pattern.test(name) ? name.toLowerCase().replace(pattern, '*') : null
+  }
+  return pictures.flatMap(before => {
+    const wanted = key(before.filename, 'before')
+    const after = wanted && pictures.find(item => key(item.filename, 'after') === wanted)
+    return after ? [[before, after] as [TinsnipsMediaDescriptor, TinsnipsMediaDescriptor]] : []
+  })
+}
+
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`
 
 /**
@@ -156,10 +172,13 @@ export function planChapters(
     if (twin && twin.media_id !== item.media_id) notes.push(`${item.filename} is attached more than once. One copy is used.`)
   }
 
+  const open_question = verdict ? (verdict.open_question ?? verdict.recommendation.remaining_question) : packet.recommendation.remaining_question
+  const proposed_action = proposedAction(packet, verdict)
+  const spokenEnd = { question: ownerQuestion(open_question), action: actionSentence(proposed_action) }
   const base = {
     card_key: packet.card_key,
-    open_question: verdict ? (verdict.open_question ?? verdict.recommendation.remaining_question) : packet.recommendation.remaining_question,
-    proposed_action: proposedAction(packet, verdict),
+    open_question,
+    proposed_action,
     build_revision: packet.build.revision,
     review_cycle_id: packet.review_cycle_id,
     packet_version: packet.packet_version,
@@ -192,9 +211,13 @@ export function planChapters(
 
   const fromRecording = (
     media: TinsnipsMediaDescriptor,
-    moment: Pick<PlannedChapter, 'decisive_moment' | 'decisive_origin' | 'criterion_ids' | 'cited_times_s'>,
-    play: PlayWindow,
+    moment: Pick<PlannedChapter, 'decisive_moment' | 'decisive_origin' | 'decisive_source' | 'criterion_ids' | 'cited_times_s'>
+      & { label: string | null; say: string | null },
+    play: PlayWindow | null,
   ): PlannedChapter => {
+    const { label, say, ...facts } = moment
+    const at = moment.cited_times_s.length ? formatTime(moment.cited_times_s[0]!) : null
+    const requests = requestTexts(packet, moment.criterion_ids)
     const build = sourceBuild(packet, media)
     const evidence = evidenceFor(packet, media)
     const accessReason = media.access === 'inaccessible' ? media.access_reason ?? 'This recording cannot be opened.'
@@ -202,15 +225,15 @@ export function planChapters(
     const older = buildRelation(build, packet.build.revision) === 'different' || !media.current
     return {
       ...base,
-      ...moment,
+      ...facts,
       chapter_id: `rec-${media.media_id.replace(/[^\w-]+/g, '_')}-${Math.floor(moment.cited_times_s[0] ?? 0)}s`,
       kind: 'recording',
-      title: moment.cited_times_s.length
-        ? `${media.filename.replace(/\.\w+$/, '')} at ${formatTime(moment.cited_times_s[0]!)}`
-        : `Start of ${media.filename.replace(/\.\w+$/, '')}`,
-      request: requestText(packet, moment.criterion_ids),
+      title: label ?? (at ? `At ${at}` : 'Recording'),
+      request: requests[0]!,
+      spoken: { request: requestSentence(requests), moment: momentSentence({ text: say, label, at }, [media.filename]), ...spokenEnd },
       recording: media,
       pictures: [],
+      picture_labels: [],
       play,
       source_build_revision: build,
       fallback: accessReason ? { kind: 'access_denied', reason: accessReason }
@@ -220,42 +243,66 @@ export function planChapters(
   }
 
   const chapters: PlannedChapter[] = []
+  for (const id of Object.keys(context.moments ?? {})) {
+    if (!recordings.some(item => item.media_id === id)) notes.push(`The moments file names attachment ${id}, which is not a recording of this card.`)
+  }
   for (const media of recordings) {
+    const duration = durations.get(media.media_id) ?? media.duration_s
     const own = cited.filter(item => item.media.media_id === media.media_id)
-    for (const { times, play } of windows(own.map(item => item.time_s), durations.get(media.media_id) ?? media.duration_s)) {
-      const inside = own.filter(item => times.includes(item.time_s))
+    const given = [...context.moments?.[media.media_id] ?? []].sort((a, b) => a.at_s - b.at_s).filter(item => {
+      if (duration === null || item.at_s < duration) return true
+      notes.push(`${item.label} at ${formatTime(item.at_s)} is after the end of ${media.filename} (${formatTime(duration)}) and was not used.`)
+      return false
+    })
+    const givenWindows = given.map(item => windows([item.at_s], duration)[0]!.play)
+    given.forEach((moment, index) => {
+      const same = own.find(item => Math.abs(item.time_s - moment.at_s) <= 1)
+      const say = same?.clause ?? null
+      chapters.push(fromRecording(media, {
+        label: moment.label,
+        say,
+        decisive_moment: say ?? moment.label,
+        decisive_origin: 'moments_file',
+        decisive_source: moment.source,
+        criterion_ids: same?.criterion_ids ?? [],
+        cited_times_s: [moment.at_s],
+      }, givenWindows[index]!))
+    })
+
+    const others = own.filter(item => !givenWindows.some(play => item.time_s >= play.start_s && item.time_s <= play.end_s))
+    for (const { times, play } of windows(others.map(item => item.time_s), duration)) {
+      const inside = others.filter(item => times.includes(item.time_s))
       // The most trusted source names the moment. `cited` is already in that order.
       const lead = inside[0]!
       const clauses = [...new Set(inside.filter(item => item.origin === lead.origin)
         .sort((a, b) => a.time_s - b.time_s).map(item => item.clause))]
       chapters.push(fromRecording(media, {
+        label: null,
+        say: clauses[0]!,
         decisive_moment: clauses.join('. '),
         decisive_origin: lead.origin,
+        decisive_source: null,
         criterion_ids: [...new Set(inside.flatMap(item => item.criterion_ids))],
         cited_times_s: times,
       }, play))
     }
   }
 
-  if (!chapters.length && recordings.length) {
-    const media = recordings.find(item => item.access === 'available' && item.current) ?? recordings[0]!
-    const duration = durations.get(media.media_id) ?? media.duration_s
-    chapters.push(fromRecording(media, {
-      decisive_moment: 'No time is cited for this recording. It is shown from the beginning.',
-      decisive_origin: 'none',
-      criterion_ids: (evidenceFor(packet, media)?.criterion_ids ?? []).filter(id => id !== 'no-criteria'),
-      cited_times_s: [],
-    }, { start_s: 0, end_s: Math.min(duration ?? Infinity, UNCITED_PLAY_S) }))
-  }
-  for (const media of recordings) {
-    if (!chapters.some(item => item.recording?.media_id === media.media_id)) {
-      notes.push(`No time is cited for ${media.filename}. No clip was made from it; the full recording is available.`)
-    }
+  // A clip from the start of a recording shows nothing in particular, so none is made without a cited time.
+  for (const media of recordings.filter(item => !chapters.some(chapter => chapter.recording?.media_id === item.media_id))) {
+    const state = fromRecording(media, {
+      label: null, say: null, decisive_moment: 'No time is cited for this recording.', decisive_origin: 'none',
+      decisive_source: null, criterion_ids: [], cited_times_s: [],
+    }, null)
+    if (state.fallback) notes.push(`${media.filename}: ${state.fallback.reason}`)
+    else notes.push(`No time is cited for ${media.filename}. No clip was made from it; the full recording is shown.`)
+    // With every recording closed or outdated, the card needs the reason in place of the player.
+    if (state.fallback && recordings.length === 1) chapters.push({ ...state, decisive_moment: state.fallback.reason })
   }
 
   const missing = [...new Set(allText.match(NAMED_RECORDING) ?? [])]
     .filter(name => ![...context.media, ...(context.related_media ?? [])].some(item => item.filename.toLowerCase().endsWith(name.toLowerCase())))
-  if (chapters.length) {
+  if (recordings.length) {
     for (const name of missing) notes.push(`The card names ${name}, but this recording is not attached.`)
     return { card_key: packet.card_key, chapters, notes: [...new Set(notes)] }
   }
@@ -266,43 +313,51 @@ export function planChapters(
       && buildRelation(sourceBuild(packet, item), packet.build.revision) !== 'different')
     .sort((a, b) => Number(important.has(evidenceFor(packet, b)?.evidence_id ?? '')) - Number(important.has(evidenceFor(packet, a)?.evidence_id ?? '')))
   const closed = packet.evidence.find(item => item.access.status === 'inaccessible')
-  const request = requestText(packet, [])
-  const judged = [request, base.open_question, ...packet.plan.map(item => `${item.outcome.expect}\n${item.proof_required}`)].join('\n')
-  const misleading = NEEDS_MOTION_OR_SOUND.test(judged)
-  const still = { ...base, criterion_ids: [], request, decisive_origin: 'none' as const, recording: null, cited_times_s: [], play: null }
+  const requests = requestTexts(packet, [])
+  const judged = [requests[0], open_question, ...packet.plan.map(item => `${item.outcome.expect}\n${item.proof_required}`)].join('\n')
+  const still = {
+    ...base, criterion_ids: [], request: requests[0]!, decisive_origin: 'none' as const, decisive_source: null,
+    recording: null, cited_times_s: [], play: null,
+  }
+  const explain = (kind: ChapterFallback, reason: string) => chapters.push({
+    ...still,
+    chapter_id: 'no-recording',
+    kind: 'explanation',
+    title: 'No recording',
+    decisive_moment: reason,
+    spoken: { request: null, moment: null, question: null, action: null },
+    pictures: [],
+    picture_labels: [],
+    source_build_revision: null,
+    fallback: { kind, reason },
+  })
 
-  if (pictures.length && !misleading && !missing.length) {
-    const readable = pictures.filter(item => !unreadable.has(item.media_id))
+  const readable = pictures.filter(item => !unreadable.has(item.media_id))
+  const pairs = beforeAfterPairs(readable.length ? readable : pictures)
+  if (missing.length) explain('missing_media', `The card names ${missing.join(', ')}, but no such recording is attached.`)
+  else if (!pictures.length) {
+    if (closed?.access.reason) explain('access_denied', closed.access.reason)
+    else explain('missing_media', 'No recording and no picture is attached to this card.')
+  } else if (!pairs.length && !spokenEnd.question) {
+    notes.push('There is no recording and no open question for the owner. The pictures are shown as they are.')
+  } else if (!pairs.length && NEEDS_MOTION_OR_SOUND.test(judged)) {
+    explain('missing_media', `No recording is attached. The question is about sound, motion or time, which the ${plural(pictures.length, 'picture')} cannot show.`)
+  } else {
     // With no readable picture the first ones stay planned, so that their problem is named.
-    const shown = (readable.length ? readable : pictures).slice(0, MAX_PICTURES)
+    const shown = pairs.length ? pairs.flat().slice(0, MAX_PICTURES) : (readable.length ? readable : pictures).slice(0, MAX_PICTURES)
     const builds = [...new Set(shown.map(item => sourceBuild(packet, item)).filter((item): item is string => Boolean(item)))]
     chapters.push({
       ...still,
       chapter_id: 'pictures',
       kind: 'pictures',
-      title: 'Pictures from the card',
+      title: pairs.length ? 'Before and after' : 'Pictures',
       criterion_ids: [...new Set(shown.flatMap(item => evidenceFor(packet, item)?.criterion_ids ?? []))].filter(id => id !== 'no-criteria'),
-      decisive_moment: shown.length < pictures.length
-        ? `There is no recording. ${shown.length} of ${pictures.length} attached pictures are shown.`
-        : `There is no recording. ${plural(shown.length, 'attached picture')} ${shown.length === 1 ? 'is' : 'are'} shown.`,
+      decisive_moment: `There is no recording. ${shown.length} of ${plural(pictures.length, 'attached picture')} ${shown.length === 1 ? 'is' : 'are'} shown.`,
+      spoken: { request: requestSentence(requests), moment: pairs.length ? 'Compare the view before and after.' : null, ...spokenEnd },
       pictures: shown,
+      picture_labels: shown.map((_, index) => pairs.length ? (index % 2 ? 'After' : 'Before') : `Picture ${index + 1} of ${shown.length}`),
       source_build_revision: builds[0] ?? null,
       fallback: null,
-    })
-  } else {
-    const reason = closed?.access.reason && !pictures.length ? closed.access.reason
-      : missing.length ? `The card names ${missing.join(', ')}, but no such recording is attached.`
-        : pictures.length ? `No recording is attached. The question is about sound, motion or time, which the ${plural(pictures.length, 'picture')} cannot show.`
-          : 'No recording and no picture is attached to this card.'
-    chapters.push({
-      ...still,
-      chapter_id: 'no-recording',
-      kind: 'explanation',
-      title: 'No recording',
-      decisive_moment: reason,
-      pictures: [],
-      source_build_revision: null,
-      fallback: { kind: closed?.access.reason && !pictures.length ? 'access_denied' : 'missing_media', reason },
     })
   }
   return { card_key: packet.card_key, chapters, notes: [...new Set(notes)] }

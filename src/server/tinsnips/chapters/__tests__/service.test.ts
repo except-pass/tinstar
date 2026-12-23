@@ -169,7 +169,7 @@ describe('chapter service', () => {
     const media = [1, 2].map(id => demoMedia(String(id), `step-${id}.png`))
     const [chapter] = (await make().make({ packet: demoPacket(), verdict: demoVerdict(), media }, fetchMedia)).chapters
     expect(chapter).toMatchObject({ current: true, chapter_id: 'pictures', silent_stretches: [], original_start_s: null })
-    expect(chapter!.captions.map(item => item.text).join(' ')).toContain('There is no recording. 2 attached pictures are shown.')
+    expect(chapter!.captions.map(item => item.text)).toContain('Does the lamp dim too long?')
   })
 
   it('shows the remaining pictures when one cannot be read, and names the lost one', async () => {

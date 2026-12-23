@@ -74,10 +74,23 @@ describe('chapter plan', () => {
     }
   })
 
-  it('says when no time is cited and starts at the beginning', () => {
+  it('makes no clip when no time is cited, and says that the full recording is shown', () => {
     const plan = planChapters(demoContext({ packet: demoPacket() }))
-    expect(plan.chapters[0]).toMatchObject({ decisive_origin: 'none', cited_times_s: [], play: { start_s: 0, end_s: 18 } })
-    expect(plan.chapters[0]!.decisive_moment).toContain('No time is cited')
+    expect(plan.chapters).toEqual([])
+    expect(plan.notes).toContain('No time is cited for lamp.mp4. No clip was made from it; the full recording is shown.')
+  })
+
+  it('makes one chapter for each named moment, with its label and source', () => {
+    const moments = { 5001: [
+      { at_s: 95, label: 'Menu', source: 'contract' }, { at_s: 70, label: 'Lamp', source: 'contract' }, { at_s: 400, label: 'Late', source: 'contract' },
+    ] }
+    const plan = planChapters(demoContext({ packet: demoPacket(), moments }), new Map([['5001', 120]]))
+    expect(plan.chapters.map(item => [item.title, item.play!.start_s, item.cited_times_s, item.decisive_origin, item.decisive_source])).toEqual([
+      ['Lamp', 62, [70], 'moments_file', 'contract'], ['Menu', 87, [95], 'moments_file', 'contract'],
+    ])
+    expect(new Set(plan.chapters.map(item => item.chapter_id)).size).toBe(2)
+    expect(plan.chapters[0]!.spoken.moment).toBe('Watch for the lamp.')
+    expect(plan.notes.join(' ')).toContain('Late at 6:40 is after the end')
   })
 
   it('names recordings that got no clip and uses one copy of a duplicate', () => {
@@ -106,6 +119,16 @@ describe('chapter plan', () => {
     expect(planChapters(demoContext({ media: [] })).chapters[0]).toMatchObject({
       kind: 'explanation', fallback: { kind: 'missing_media', reason: expect.stringContaining('lamp.mp4') },
     })
+  })
+
+  it('leaves pictures in the card unless there is a real question or a before and after pair', () => {
+    const quiet = demoPacket({ recommendation: { ...demoPacket().recommendation, remaining_question: null } })
+    const plain = planChapters({ packet: quiet, media: [demoMedia('1', 'step-1.png'), demoMedia('2', 'step-2.png')] })
+    expect(plain.chapters).toEqual([])
+    expect(plain.notes.join(' ')).toContain('The pictures are shown as they are.')
+    const pair = planChapters({ packet: quiet, media: [demoMedia('1', 'menu-after.png'), demoMedia('2', 'other.png'), demoMedia('3', 'menu-before.png')] })
+    expect(pair.chapters[0]).toMatchObject({ kind: 'pictures', title: 'Before and after', picture_labels: ['Before', 'After'] })
+    expect(pair.chapters[0]!.pictures.map(item => item.media_id)).toEqual(['3', '1'])
   })
 
   it('shows pictures only when stills can answer the question', () => {

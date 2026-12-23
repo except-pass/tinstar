@@ -3,9 +3,10 @@
  * It makes no request to any server and changes no card.
  *
  *   npx tsx src/server/tinsnips/chapters/pilot.ts --packets <dir> --media <dir> --out <dir>
- *     [--verdicts <file.jsonl>]... [--cards <dir>] [--card <KEY>]... [--date YYYY-MM-DD]
+ *     [--moments <file.json>] [--verdicts <file.jsonl>]... [--cards <dir>] [--card <KEY>]... [--date YYYY-MM-DD]
  *
  * packets  <KEY>.json review packets
+ * moments  card key -> attachment id -> [{ at_s, label, source }]
  * verdicts Inspector log lines; the newest line of a card counts
  * cards    <KEY>.json card copies; they name attachments the packet could not open
  * media    <KEY>/<attachment id>.<ext>, <KEY>/<attachment id>-<name> or <KEY>/<name>
@@ -14,11 +15,12 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
+import { z } from 'zod'
 import { reviewPacketSchema, type ReviewPacket } from '../../../shared/reviewPacket'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import { writeFileAtomic } from '../../inspector/producer'
 import { ChapterService, type ChapterServiceOptions } from './service'
-import type { CardChapters, ChapterVerdict, FetchMedia } from './types'
+import type { CardChapters, CardMoments, ChapterVerdict, FetchMedia } from './types'
 
 const TYPES: Record<string, string> = {
   mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska',
@@ -66,10 +68,20 @@ function localMedia(root: string): FetchMedia {
   }
 }
 
+const momentsFileSchema = z.record(z.string(), z.record(z.string(), z.array(z.object({
+  at_s: z.number().nonnegative(), label: z.string().trim().min(1), source: z.string().trim().min(1),
+}))))
+
+/** Reads the private moments file. */
+export function readMoments(path: string): Record<string, CardMoments> {
+  return momentsFileSchema.parse(readJson(path))
+}
+
 export interface PilotInput {
   packets: string
   media: string
   out: string
+  moments?: string
   verdicts?: string[]
   cards?: string
   only?: string[]
@@ -85,6 +97,7 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
       verdicts.set(entry.card_key, entry)
     }
   }
+  const moments = input.moments ? readMoments(input.moments) : {}
   const problems: Array<{ card_key: string; reason: string }> = []
   const cards: Array<{ packet: ReviewPacket; media: TinsnipsMediaDescriptor[] }> = []
   for (const file of readdirSync(input.packets).filter(name => name.endsWith('.json')).sort()) {
@@ -116,6 +129,7 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
       packet,
       verdict: verdicts.get(packet.card_key) ?? null,
       media,
+      moments: moments[packet.card_key],
       related_media: cards.filter(item => related.has(item.packet.card_key)).flatMap(item => item.media),
     }, fetchMedia)
     const files = made.chapters.flatMap(chapter => {
@@ -123,6 +137,7 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
       return file ? [{ chapter_id: chapter.chapter_id, file, bytes: statSync(file).size }] : []
     })
     results.push({ ...made, files })
+    if (!made.chapters.length) log(`${packet.card_key}  no clip  ${made.notes.join(' ')}`)
     for (const chapter of made.chapters) {
       log(`${packet.card_key}  ${chapter.media_url ? `clip ${chapter.duration_s.toFixed(1)} s` : chapter.fallback_reason}  ${chapter.title}  ${chapter.fallback_text ?? ''}`.trimEnd())
     }
@@ -138,12 +153,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const { values } = parseArgs({
     options: {
       packets: { type: 'string' }, media: { type: 'string' }, out: { type: 'string' }, cards: { type: 'string' },
-      verdicts: { type: 'string', multiple: true }, card: { type: 'string', multiple: true }, date: { type: 'string' },
+      moments: { type: 'string' }, verdicts: { type: 'string', multiple: true }, card: { type: 'string', multiple: true }, date: { type: 'string' },
     },
   })
   if (!values.packets || !values.media || !values.out) {
-    console.error('Usage: pilot.ts --packets <dir> --media <dir> --out <dir> [--verdicts <file>]... [--cards <dir>] [--card <KEY>]... [--date YYYY-MM-DD]')
+    console.error('Usage: pilot.ts --packets <dir> --media <dir> --out <dir> [--moments <file>] [--verdicts <file>]... [--cards <dir>] [--card <KEY>]... [--date YYYY-MM-DD]')
     process.exit(2)
   }
-  await runPilot({ packets: values.packets, media: values.media, out: values.out, cards: values.cards, verdicts: values.verdicts, only: values.card, date: values.date }, line => console.log(line))
+  await runPilot({ packets: values.packets, media: values.media, out: values.out, cards: values.cards, moments: values.moments, verdicts: values.verdicts, only: values.card, date: values.date }, line => console.log(line))
 }

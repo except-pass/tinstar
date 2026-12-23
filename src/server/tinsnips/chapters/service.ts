@@ -42,6 +42,8 @@ interface StoredRow {
 }
 
 interface StoredCard {
+  /** False until the card was planned once. A planned card may need no clip. */
+  made: boolean
   card_key: string
   notes: string[]
   probes: Record<string, RecordingProbe & { size_bytes: number | null }>
@@ -58,7 +60,7 @@ export interface ReelCard {
 export type DailyReelAnswer = TinsnipsReelAnswer & {
   chapters: CardChapter[]
   /** Cards or chapters without a playable clip, each with the reason. */
-  gaps: Array<{ card_key: string; chapter_id: string | null; kind: ChapterFallback | 'not_made'; reason: string }>
+  gaps: Array<{ card_key: string; chapter_id: string | null; kind: ChapterFallback | 'not_made' | 'no_clip'; reason: string }>
 }
 
 export interface ChapterServiceOptions {
@@ -131,7 +133,7 @@ export class ChapterService {
     const voice_available = playable.length > 0 && playable.every(item => item.voice_available)
     return {
       card_key: cardKey,
-      state: card.rows.length ? 'made' : 'not_made',
+      state: card.made ? 'made' : 'not_made',
       chapters,
       notes: card.notes,
       voice_available,
@@ -193,7 +195,12 @@ export class ChapterService {
     const gaps: DailyReelAnswer['gaps'] = []
     for (const card of new Map(cards.map(item => [item.card_key, item])).values()) {
       const own = this.chapters(card.card_key, card.packet_version, card.media)
-      if (!own.length) gaps.push({ card_key: card.card_key, chapter_id: null, kind: 'not_made', reason: 'No clip has been made for this card yet.' })
+      if (!own.length) {
+        const { made, notes } = this.load(card.card_key)
+        gaps.push(made
+          ? { card_key: card.card_key, chapter_id: null, kind: 'no_clip', reason: notes.join(' ') || 'This card needs no clip.' }
+          : { card_key: card.card_key, chapter_id: null, kind: 'not_made', reason: 'No clip has been made for this card yet.' })
+      }
       for (const chapter of own) {
         if (chapter.current && chapter.media_url) chapters.push(chapter)
         else gaps.push({ card_key: card.card_key, chapter_id: chapter.chapter_id, kind: chapter.fallback_reason ?? 'missing_media', reason: chapter.fallback_text ?? 'No clip is available.' })
@@ -227,7 +234,7 @@ export class ChapterService {
 
   private load(cardKey: string): StoredCard {
     const path = this.cardPath(cardKey)
-    if (!existsSync(path)) return { card_key: cardKey, notes: [], probes: {}, rows: [] }
+    if (!existsSync(path)) return { made: false, card_key: cardKey, notes: [], probes: {}, rows: [] }
     return JSON.parse(readFileSync(path, 'utf8')) as StoredCard
   }
 
@@ -384,7 +391,7 @@ export class ChapterService {
         }
       }
 
-      const next: StoredCard = { card_key: packet.card_key, notes: plan.notes, probes: stored.probes, rows: rows.filter((row): row is StoredRow => row !== null) }
+      const next: StoredCard = { made: true, card_key: packet.card_key, notes: plan.notes, probes: stored.probes, rows: rows.filter((row): row is StoredRow => row !== null) }
       writeFileAtomic(this.cardPath(packet.card_key), JSON.stringify(next, null, 2))
       const inUse = new Set(next.rows.flatMap(row => row.files))
       for (const path of stored.rows.flatMap(row => row.files)) if (!inUse.has(path)) rmSync(path, { force: true })
@@ -460,6 +467,7 @@ export class ChapterService {
       request: planned.request,
       decisive_moment: planned.decisive_moment,
       decisive_origin: planned.decisive_origin,
+      decisive_source: planned.decisive_source,
       decisive_s: planned.cited_times_s[0] ?? null,
       source_media_id: source?.media_id ?? null,
       source_card_key: source?.card_key ?? null,

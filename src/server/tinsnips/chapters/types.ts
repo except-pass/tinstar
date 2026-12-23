@@ -12,6 +12,24 @@ export interface ChapterVerdict {
   packet_version?: string | null
 }
 
+/** A moment named by a person or a contract, kept in a private file: card key -> attachment id -> moments. */
+export interface Moment {
+  at_s: number
+  /** One or two words for the jump button. */
+  label: string
+  /** Where the moment is named. */
+  source: string
+}
+export type CardMoments = Record<string, Moment[]>
+
+/** What the narrator says. Null means the narrator says nothing about it. */
+export interface SpokenLines {
+  request: string | null
+  moment: string | null
+  question: string | null
+  action: string | null
+}
+
 export interface CardContext {
   packet: ReviewPacket
   verdict?: ChapterVerdict | null
@@ -19,6 +37,7 @@ export interface CardContext {
   media: TinsnipsMediaDescriptor[]
   /** Attachments of related cards. Used only when this card names one of them. */
   related_media?: TinsnipsMediaDescriptor[]
+  moments?: CardMoments
 }
 
 export interface PlayWindow {
@@ -30,16 +49,21 @@ export interface PlannedChapter {
   chapter_id: string
   card_key: string
   kind: 'recording' | 'pictures' | 'explanation'
+  /** Short enough for a jump button. */
   title: string
   criterion_ids: string[]
   request: string
   decisive_moment: string
-  /** Who named the decisive moment. `none` means nobody cited a time. */
-  decisive_origin: 'inspector' | 'independent' | 'worker' | 'none'
+  /** Who named the decisive moment. `none` is used only where there is no moment to name. */
+  decisive_origin: 'moments_file' | 'inspector' | 'independent' | 'worker' | 'none'
+  decisive_source: string | null
+  spoken: SpokenLines
   open_question: string | null
   proposed_action: string | null
   recording: TinsnipsMediaDescriptor | null
   pictures: TinsnipsMediaDescriptor[]
+  /** Burned-in name of each picture, such as Before and After. */
+  picture_labels: string[]
   cited_times_s: number[]
   play: PlayWindow | null
   build_revision: string
@@ -53,6 +77,7 @@ export interface PlannedChapter {
 
 export interface ChapterPlan {
   card_key: string
+  /** Empty when the card is best shown as it is. The notes say why. */
   chapters: PlannedChapter[]
   /** Plain sentences about anything left out: recordings without a time, duplicates, unusable citations. */
   notes: string[]
@@ -78,6 +103,7 @@ export type CardChapter = TinsnipsChapter & {
   original_end_s: number | null
   decisive_s: number | null
   decisive_origin: PlannedChapter['decisive_origin']
+  decisive_source: string | null
   fallback_text: string | null
   /** Equal for chapters of different cards that play the same seconds of the same recording. */
   moment_id: string | null
