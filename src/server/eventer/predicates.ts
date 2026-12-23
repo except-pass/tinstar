@@ -1,6 +1,93 @@
-import type { EventerFact, EventerFamily, EventerPredicateFilter, EventerStateObservation } from '../../shared/eventer'
+import { workflowBranchTopic, workflowToken } from '../../../event-publisher/ownerRouting.js'
+import { releaseTopic, shaPattern } from '../reconciliation/waitProtocol'
+import type { EventerCondition, EventerFact, EventerFamily, EventerPredicateFilter, EventerStateObservation } from '../../shared/eventer'
 
 export type ScalarValue = boolean | number | string
+
+function stateField(field: string) {
+  return field.startsWith('state.') ? field.slice('state.'.length) : field
+}
+
+function checkStateFilters(topic: string, filters: EventerPredicateFilter[]): string | null {
+  if (workflowBranchTopic.test(topic)) {
+    const revisions = filters.filter(f => stateField(f.field) === 'revision')
+    for (const filter of revisions) {
+      if (filter.op === 'exists') continue
+      if (filter.op !== 'eq' && filter.op !== 'neq' && filter.op !== 'in') {
+        return 'A workflow revision is an opaque token and cannot be compared by order or substring.'
+      }
+      const values = Array.isArray(filter.value) ? filter.value : [filter.value]
+      for (const value of values) {
+        if (typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value)) {
+          return `For workflow revision ${value}, use the published token ${workflowToken(value.toLowerCase())}.`
+        }
+        if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) {
+          return 'A workflow revision requires the published 64-character lowercase hexadecimal token.'
+        }
+      }
+    }
+    const exact = revisions.find(f => f.op === 'eq' || f.op === 'in')
+    if (exact) {
+      const candidates = Array.isArray(exact.value) ? exact.value : [exact.value]
+      if (!candidates.some(value => revisions.every(f => matchesValue(f, value)))) {
+        return 'Provide workflow revision filters that agree on at least one published token.'
+      }
+    }
+    return null
+  }
+
+  if (!topic.startsWith('tinstar.state.release.')) return null
+  if (topic !== releaseTopic) {
+    if (!filters.some(f => ['revision', 'publishedRevision'].includes(stateField(f.field)))) return null
+    const statuses = filters.filter(f => stateField(f.field) === 'status')
+    const status = statuses.find(f => f.op === 'eq')?.value
+    if (status === undefined || Array.isArray(status) || !statuses.every(f => matchesValue(f, status))) {
+      return 'Specify one exact release status with an equality filter that agrees with all status filters.'
+    }
+    return null
+  }
+
+  const values = new Map<string, string>()
+  for (const filter of filters) {
+    const field = stateField(filter.field)
+    if (!['revision', 'publishedRevision', 'status'].includes(field)) continue
+    if (filter.op !== 'eq') return `Use an equality filter for release ${field}.`
+    const value = filter.value
+    if (field === 'status') {
+      if (value !== 'published' && value !== 'tagged') return 'Set release status to published or tagged.'
+    } else if (typeof value !== 'string' || !shaPattern.test(value)) {
+      return `Set release ${field} to 40 to 64 lowercase hexadecimal characters.`
+    }
+    if (values.has(field) && values.get(field) !== value) return `Conflicting release ${field} filters must agree.`
+    values.set(field, value)
+  }
+  const status = values.get('status')
+  const revision = values.get('revision')
+  const published = values.get('publishedRevision')
+  if (status === 'tagged') {
+    return published ? 'A tagged release has no publishedRevision. Set status to published for a publication wait.' : null
+  }
+  const sha = published ?? revision
+  if (!sha) return null
+  if (revision && published && revision !== published) return 'Release revision and publishedRevision must agree.'
+  const missing = []
+  if (!status) missing.push('status = published')
+  if (!revision) missing.push(`revision = ${sha}`)
+  if (!published) missing.push(`publishedRevision = ${sha}`)
+  return missing.length ? `For a published release, add equality filters for ${missing.join(', ')}.` : null
+}
+
+export function checkListenerCondition(condition: EventerCondition): string | null {
+  if (condition.type === 'current_state') return checkStateFilters(condition.topic, condition.filters)
+  if (condition.type === 'all_of' || condition.type === 'any_of') {
+    for (const part of condition.parts) {
+      if (part.kind !== 'current_truth') continue
+      const issue = checkStateFilters(part.topic, part.filters)
+      if (issue) return issue
+    }
+  }
+  return null
+}
 
 /**
  * Resolves an allowlisted field path on a canonical fact or state observation.
@@ -31,7 +118,7 @@ export function readPredicateField(
         if (event.fields && Object.hasOwn(event.fields, key)) return event.fields[key]
         return undefined
       }
-      const key = field.startsWith('state.') ? field.slice('state.'.length) : field
+      const key = stateField(field)
       if (event.state && Object.hasOwn(event.state, key)) return event.state[key]
       return undefined
     }
@@ -42,7 +129,10 @@ export function matchesFilter(
   filter: EventerPredicateFilter,
   event: EventerFact | EventerStateObservation,
 ): boolean {
-  const actual = readPredicateField(event, filter.field)
+  return matchesValue(filter, readPredicateField(event, filter.field))
+}
+
+function matchesValue(filter: EventerPredicateFilter, actual: ScalarValue | undefined): boolean {
   switch (filter.op) {
     case 'exists':
       return actual !== undefined

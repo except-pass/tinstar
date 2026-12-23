@@ -49,6 +49,7 @@ import { parseWaitLine } from '../../shared/waitingForPolicy'
 import type { JiraRemoval } from '../reconciliation/jiraWork'
 import { parseWaitCondition, type WaitCondition } from '../reconciliation/waitProtocol'
 import type { BoardSourceSync } from './boardCards'
+import { checkListenerCondition } from './predicates'
 import { absenceCoverageFailure, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone } from './evaluator'
 import {
   createInitialProgress,
@@ -1203,6 +1204,8 @@ export class EventerStore {
   }
 
   private validateConditionAndLifetime(condition: EventerCondition, lifetime: EventerLifetime, nowMs: number): void {
+    const issue = checkListenerCondition(condition)
+    if (issue) throw new EventerValidationError(issue)
     if (
       (condition.type === 'missing_expected_event' || condition.type === 'date_time') &&
       (lifetime.kind === 'until_date' || lifetime.kind === 'until_cancelled')
@@ -3580,15 +3583,14 @@ export class EventerStore {
       ].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0]
 
       const { targetId, typed, parseError } = this.deriveWaitCondition(card)
+      let proposedListener = this.buildProposedListener(card, typed)
       const proposalIssue = typed?.field === 'revision' && workflowBranchTopic.test(typed.topic)
-        ? 'workflow revisions require a hashed revision token instead of literal equality'
-        : typed?.field === 'publishedRevision' && typed.topic === 'tinstar.state.release.cmsandbox.prod'
-          ? 'release publication requires published status and matching valid revisions'
-          : null
+        ? 'A workflow revision marker names a commit. Use its hashed revision token in a listener.'
+        : proposedListener && checkListenerCondition(proposedListener.condition)
+      if (proposalIssue) proposedListener = null
 
       let registrationState: EventerWaitRegistrationState = 'unregistered'
       let proofOfRegistration: EventerWaitComparisonEntry['proof_of_registration'] = null
-      let proposedListener = proposalIssue ? null : this.buildProposedListener(card, typed)
       let needsPersonReason: string | null = null
       let waitGeneration = card.wait_generation
       const conditions = armedListeners.map(l => l.condition)
@@ -3599,8 +3601,14 @@ export class EventerStore {
         ? matchingIntents.find(i => i.listener_id === pausedListeners[0]!.listener_id)
         : undefined
 
-      if (armedListeners.length === 1) {
-        const armed = armedListeners[0]!
+      const armed = armedListeners.length === 1 ? armedListeners[0] : undefined
+      const checked = armed && checkListenerCondition(armed.condition)
+      if (armed && checked) {
+        registrationState = 'failed_registration'
+        needsPersonReason = `Armed listener ${armed.listener_id} needs a person to replace its condition. ${checked}`
+        proposedListener = null
+        waitGeneration = waitGeneration ?? armed.card_binding!.wait_generation
+      } else if (armed) {
         const binding = armed.card_binding!
         registrationState = 'registered'
         proofOfRegistration = {
@@ -3666,7 +3674,7 @@ export class EventerStore {
         }
       }
 
-      if (proposalIssue && needsPersonReason) needsPersonReason = `${proposalIssue}. ${needsPersonReason}`
+      if (!armed && proposalIssue && needsPersonReason) needsPersonReason = `${proposalIssue} ${needsPersonReason}`
       const eventSources = new Map<string, EventerWaitComparisonSource>()
       const ageSource = (source: EventerWaitComparisonSource): EventerWaitComparisonSource => {
         const future = source.last_observed_at !== null && Date.parse(source.last_observed_at) > nowMs

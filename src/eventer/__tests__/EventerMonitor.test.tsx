@@ -1390,10 +1390,15 @@ describe('EventerMonitor UI and feed lifecycle', () => {
       />,
     )
     const banner = third.container.querySelector('.ev-banner') as HTMLElement
-    expect(banner).toHaveTextContent('Release status is not available since 14:01:00 UTC')
+    const localTime = new Date(alarmSource.last_success_at).toLocaleTimeString('en-US', {
+      hourCycle: 'h23',
+      timeZoneName: 'short',
+    })
+    const expectedSummary = `Release status is not available since ${localTime}`
+    expect(banner).toHaveTextContent(expectedSummary)
     expect(banner.textContent).not.toContain('github:demo-release-state')
     expect(banner.textContent).not.toContain('ECONNREFUSED release host')
-    expect(within(banner).getByText(/Release status is not available since 14:01:00 UTC/)).toHaveAttribute(
+    expect(within(banner).getByText(expectedSummary)).toHaveAttribute(
       'title',
       'ECONNREFUSED release host',
     )
