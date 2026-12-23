@@ -21,6 +21,7 @@ export const INSPECTOR_VERDICT_SCHEMA = 'tinstar.inspector-verdict.v1' as const
 export const INSPECTOR_PLAYBOOK_SCHEMA = 'tinstar.inspector-playbook.v1' as const
 
 export interface RawWorkComment {
+  criterion_ids?: string[]
   id: string
   body?: string
   created_at: string
@@ -38,6 +39,7 @@ export interface RawStatusChange {
 }
 
 export interface RawCardLink {
+  criterion_ids?: string[]
   id?: string
   type_id?: string
   type?: string

@@ -8,6 +8,7 @@ import { reviewPacketSchema, type ReviewPacket } from '../../../shared/reviewPac
 import {
   cardProjects,
   extractRecordedOwnerDecisions,
+  extractRelayedOwnerAnswers,
   inferCardKey,
   reconstructReviewEpisodes,
 } from './history'
@@ -441,13 +442,15 @@ export async function runInspectorCli(
       const packet = supplied ?? buildPacketFromEpisode(openEp)
       const { submittedAt, priorComments, buildRevision, contractText, contractIncomplete, verificationPlan } = openEp.asOfInput
       const { revision } = packet.build
+      const relayed = extractRelayedOwnerAnswers(priorComments, { ownerName: record.card.owner, cardKey: key })
       const requirementsHash = (supplied || (buildRevision?.trim() && submittedAt))
         && !/^(?:unknown|unidentified|asof-\d{4}-\d{2}-\d{2})$/i.test(revision)
         && !contractIncomplete && !record.more_comments
         && typeof record.card.description === 'string'
         ? createHash('sha256').update(JSON.stringify([
             packet.card_title, title, record.card.description, packet.plan, packet.design_context, verificationPlan, contractText,
-            extractRecordedOwnerDecisions(priorComments), buildRevision, submittedAt,
+            extractRecordedOwnerDecisions(priorComments), record.card.owner, relayed.length ? priorComments : null,
+            buildRevision, submittedAt,
           ])).digest('hex')
         : undefined
       inputsByKey.set(key, { revision, requirementsHash })
@@ -455,6 +458,11 @@ export async function runInspectorCli(
       if (existing && requirementsHash && existing.requirements_hash === requirementsHash
         && existing.build_revision === revision && existing.review_cycle_id === packet.review_cycle_id
         && existing.verdict?.review_cycle_id === packet.review_cycle_id && existing.verdict.card_key === key
+        && (existing.verdict.recommendation.action !== 'accept' || (
+          !/^https?:\/\/[^/]+\/[^/]+\/[^/]+\/pull\/\d+\b/i.test(revision)
+          && packet.review_cycle_id !== `rc-${key}-current`
+          && (packet.review_cycle_id !== `${key}:open` || !!submittedAt)
+        ))
         && !packet.owner_choice && !packet.evidence_requests.some(request => request.state !== 'answered')) {
         resumedVerdicts.push(applyConflictingComments(
           existing.verdict, priorComments, latestAvailableProofTime(packet, submittedAt), record.card.flagged,

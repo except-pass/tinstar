@@ -42,6 +42,13 @@ export const criterionSetupSchema = z.object({
 }).passthrough()
 export type CriterionSetup = z.infer<typeof criterionSetupSchema>
 
+export function criterionMatcher(validIds: ReadonlySet<string>) {
+  const alternatives = [...validIds].sort((a, b) => b.length - a.length)
+    .map(id => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const pattern = new RegExp(`(?<![\\w-])(?:${alternatives.join('|')})(?![\\w-])`, 'g')
+  return (text: string) => validIds.size ? [...new Set(text.match(pattern) ?? [])] : []
+}
+
 export const NO_CRITERIA_ID = 'no-criteria'
 
 export const planCriterionSchema = z.object({

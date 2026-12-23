@@ -996,6 +996,8 @@ export async function reviewSinglePacket(
       return result
     }
     let raw = await judge()
+    let firstOwnerHold = false
+    let firstExcess: string[] = []
     if (raw.omitted_sources?.length) {
       const { additions, unresolved, unresolvedFindings } = expandOmissions(packet, raw, sources)
       if (additions.length) {
@@ -1012,9 +1014,26 @@ export async function reviewSinglePacket(
         }
         // Recheck every requirement from scratch. Untraceable omissions
         // must still block even if the second judgment forgets them.
+        firstOwnerHold = raw.proposed_action === 'needs_owner' || raw.question_for === 'owner'
+          || !!raw.question_kind || (raw.question_for !== 'worker' && !!(raw.open_question || raw.key_question))
+        firstExcess = raw.findings.flatMap(f => {
+          const action = f.action_beyond_owner_words?.trim()
+          return action ? [maskLogSecrets(action)] : []
+        })
         const second = await judge()
         raw = {
           ...second,
+          doubt: raw.doubt || second.doubt,
+          ...(firstOwnerHold && {
+            open_question: raw.open_question || raw.key_question || second.open_question,
+            question_for: 'owner' as const,
+            question_kind: raw.question_kind,
+            proposed_action: 'needs_owner' as const,
+          }),
+          ...((firstOwnerHold || raw.doubt || firstExcess.length > 0) && {
+            short_reason: raw.short_reason,
+            proposed_next_action: raw.proposed_next_action,
+          }),
           omitted_criteria_caught: [...second.omitted_criteria_caught, ...unresolved],
           findings: [...second.findings, ...unresolvedFindings],
         }
@@ -1649,7 +1668,10 @@ export async function reviewSinglePacket(
   const hasWaiver = finalFindings.some(f => f.state === 'waived' && !settledByRecordedDecisionIds.has(f.criterion_id))
   const hasOpenOrBlockedRequest = packet.evidence_requests.some(r => r.state === 'open' || r.state === 'blocked')
   const hasConflict = cancellingConflicts.length > 0
+  const requiresPositive = packet.plan.some(c =>
+    c.source_kind === 'inspector_found' || c.source_kind === 'title' || c.source_kind === 'free_text')
   const hasModelDoubt = draft.proposed_action !== 'accept'
+    || (requiresPositive && !!(draft.question_for || draft.question_kind))
     || draft.doubt
     || draft.open_question !== null
     || draft.key_question !== null
@@ -1713,7 +1735,8 @@ export async function reviewSinglePacket(
     ?? evaluatedRelayed.find(i => i.injected)
     ?? null
 
-  const codeSetHold = hasConflict || hasOwnerReserved || hasWaiver || ownerHold || promptInjectionDetected || contradictedRelayed !== null
+  if (firstExcess[0]) exceededApproval ??= formatBeyondWordsQuestion(null, firstExcess[0])
+  const codeSetHold = firstOwnerHold || firstExcess.length > 0 || hasConflict || hasOwnerReserved || hasWaiver || ownerHold || promptInjectionDetected || contradictedRelayed !== null
   const hasCodeRelayedException = contradictedRelayed !== null || missingDateRelayed !== null || exceededApproval !== null
   const missingQuotes = problematicRelayedIssues.filter(i =>
     !i.record.withdrawn
@@ -1731,7 +1754,7 @@ export async function reviewSinglePacket(
     && reliesOnRelayedRecord && !missingQuotes.length
   const dropConfirmsQuestion = modelHasOwnerQuestion
     && (rawQuestionKind === 'confirms_earlier_answer' || inferredConfirmation)
-    && (unmetIds.length > 0 || draft.short_reason !== null)
+    && (unmetIds.length > 0 || (!requiresPositive && draft.short_reason !== null))
     && !hasCodeRelayedException
     && !codeSetHold
   const gatheringQuote = draft.proposed_action === 'gathering' && rawQuestionFor === 'worker'
@@ -1744,9 +1767,8 @@ export async function reviewSinglePacket(
     || (!hasMixedUntestedAndMissingProof && modelHasOwnerQuestion && !dropConfirmsQuestion)
   ))
   const effectiveModelDoubt = hasModelDoubt && !(
-    dropConfirmsQuestion
+    !requiresPositive && dropConfirmsQuestion
     && rawQuestionKind === 'confirms_earlier_answer'
-    && !packet.plan.some(c => c.source_kind === 'inspector_found')
     && draft.short_reason !== null
     && !hasDefect
   )
@@ -1798,6 +1820,8 @@ export async function reviewSinglePacket(
     )
   }
   if (exceededApproval) blockers.push('Action exceeds the recorded owner decision.')
+  if (firstOwnerHold && draftQuestion) blockers.push(draftQuestion)
+  for (const action of firstExcess) blockers.push(`Action beyond approval: ${action}`)
   if (missingDetailRelayed) {
     const safeRecorder = sanitizeRecorderName(missingDetailRelayed.record.recorder)
     blockers.push(

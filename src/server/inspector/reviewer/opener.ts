@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
+import { criterionMatcher, evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
 import { redactSourceText } from '../../../shared/searchDocuments'
 import { cardProjects, normalizeCommentsChronological, reconstructReviewEpisodes } from './history'
 import type { IndependentCheckHandler } from './runner'
@@ -291,6 +291,7 @@ export interface CommitRunsReadback {
 }
 
 export interface AttachmentMeta {
+  criterion_ids?: string[]
   id: string
   filename: string
   mime_type?: string
@@ -797,48 +798,34 @@ export const defaultCommitRunsReader: CommitRunsReader = async (repo, commitRef)
 }
 
 type EvidenceScope = string[] | 'card'
+type LinkOrigin = { body: string; created_at: string; scope: EvidenceScope }
 
 function collectOrderedPullUrls(
-  packet: ReviewPacket,
-  recentComments: RawWorkComment[],
-  cardDescription?: string | null,
-  contractText?: string | null,
-  request?: string,
+  origins: LinkOrigin[],
+  request?: LinkOrigin,
 ): Array<{ repo: string; number: string; url: string; criterionIds: EvidenceScope }> {
   const found: Array<{ repo: string; number: string; url: string; criterionIds: EvidenceScope }> = []
-  const seen = new Set<string>()
-  const addFromText = (text: string, criterionIds: EvidenceScope) => {
+  const addFromText = (text: string, criterionIds: EvidenceScope, onlyExisting = false) => {
     for (const match of text.matchAll(PR_URL_RE)) {
       const repo = match[1]!
       const number = match[2]!
-      const key = `${repo}#${number}`
-      if (seen.has(key)) continue
-      seen.add(key)
+      const existing = found.find(pr => pr.repo === repo && pr.number === number)
+      if (existing) {
+        if (existing.criterionIds === 'card') existing.criterionIds = criterionIds
+        continue
+      }
+      if (onlyExisting || (!request && found.length >= MAX_PRS_PER_CARD)) continue
       found.push({
         repo,
         number,
         url: `https://github.com/${repo}/pull/${number}`,
         criterionIds,
       })
-      if (!request && found.length >= MAX_PRS_PER_CARD) return
     }
   }
 
-  // Prefer evidence URLs first, then recent comments, description, contract
-  if (request) {
-    addFromText(request, 'card')
-    return found
-  }
-  for (const item of packet.evidence) {
-    if (item.source.url) addFromText(item.source.url, item.criterion_ids.length ? item.criterion_ids : 'card')
-    if (found.length >= MAX_PRS_PER_CARD) return found
-  }
-  for (const c of recentComments) {
-    if (c.body) addFromText(c.body, 'card')
-    if (found.length >= MAX_PRS_PER_CARD) return found
-  }
-  if (cardDescription) addFromText(cardDescription, 'card')
-  if (found.length < MAX_PRS_PER_CARD && contractText) addFromText(contractText, 'card')
+  if (request) addFromText(request.body, request.scope)
+  for (const origin of origins) addFromText(origin.body, origin.scope, !!request)
   return found
 }
 
@@ -851,15 +838,12 @@ interface OrderedRunTarget {
 }
 
 function collectOrderedRunUrls(
-  packet: ReviewPacket,
-  recentComments: RawWorkComment[],
-  cardDescription?: string | null,
-  contractText?: string | null,
-  request?: string,
+  origins: LinkOrigin[],
+  request?: LinkOrigin,
 ): OrderedRunTarget[] {
   const found: OrderedRunTarget[] = []
   const byKey = new Map<string, OrderedRunTarget>()
-  const addFromText = (text: string, criterionIds: EvidenceScope) => {
+  const addFromText = (text: string, criterionIds: EvidenceScope, onlyExisting = false) => {
     for (const match of text.matchAll(RUN_URL_RE)) {
       const repo = match[1]!
       const runId = match[2]!
@@ -868,9 +852,10 @@ function collectOrderedRunUrls(
       const existing = byKey.get(key)
       if (existing) {
         if (existing.criterionIds === 'card') existing.criterionIds = criterionIds
-        if (jobId && !existing.jobIds.includes(jobId)) existing.jobIds.push(jobId)
+        if (!onlyExisting && jobId && !existing.jobIds.includes(jobId)) existing.jobIds.push(jobId)
         continue
       }
+      if (onlyExisting) continue
       const entry: OrderedRunTarget = {
         repo,
         runId,
@@ -883,36 +868,8 @@ function collectOrderedRunUrls(
     }
   }
 
-  if (request) {
-    addFromText(request, 'card')
-    return found
-  }
-  // Collect newest cited runs first: comments newest-first, then evidence newest-first, then description/contract.
-  const newestComments = [...recentComments].sort((a, b) => {
-    const ta = Date.parse(a.created_at)
-    const tb = Date.parse(b.created_at)
-    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
-    return 0
-  })
-  for (const c of newestComments) {
-    if (c.body) addFromText(c.body, 'card')
-  }
-  const newestEvidence = [...packet.evidence].sort((a, b) => {
-    const ta = Date.parse(a.captured_at)
-    const tb = Date.parse(b.captured_at)
-    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
-    return 0
-  })
-  for (const item of newestEvidence) {
-    const cIds = item.criterion_ids.length ? item.criterion_ids : 'card'
-    if (item.source.url) addFromText(item.source.url, cIds)
-    for (const media of item.media) {
-      if (media.url) addFromText(media.url, cIds)
-      if (media.caption) addFromText(media.caption, cIds)
-    }
-  }
-  if (cardDescription) addFromText(cardDescription, 'card')
-  if (contractText) addFromText(contractText, 'card')
+  if (request) addFromText(request.body, request.scope)
+  for (const origin of origins) addFromText(origin.body, origin.scope, !!request)
   return found
 }
 
@@ -932,12 +889,11 @@ interface CommitTarget {
 }
 
 function extractCommitTargets(
-  recentComments: RawWorkComment[],
+  recentComments: LinkOrigin[],
   openedPrs: OpenedPull[],
-  request?: string,
+  request?: LinkOrigin,
 ): CommitTarget[] {
   const targets: CommitTarget[] = []
-  const seen = new Set<string>()
   const defaultRepos = [...new Set(openedPrs.map(p => p.repo))]
   const mergedAtByRepo = new Map<string, string | null>()
   for (const pr of openedPrs) {
@@ -946,13 +902,11 @@ function extractCommitTargets(
 
   const addCommit = (repo: string, rawSha: string, mergedAt: string | null, source: 'pr_merge' | 'comment', criterionIds: EvidenceScope) => {
     const sha = rawSha.toLowerCase()
-    const prefixKey = `${repo}@${sha}`
-    if (seen.has(prefixKey)) return
-    // Deduplicate short hashes that are prefixes of an already added full SHA in the same repo
-    if ([...seen].some(existing => existing.startsWith(`${repo}@`) && (existing.slice(repo.length + 1).startsWith(sha) || sha.startsWith(existing.slice(repo.length + 1))))) {
+    const existing = targets.find(t => t.repo === repo && (t.sha.startsWith(sha) || sha.startsWith(t.sha)))
+    if (existing) {
+      if (existing.criterionIds === 'card') existing.criterionIds = criterionIds
       return
     }
-    seen.add(prefixKey)
     targets.push({ repo, sha, mergedAt, source, criterionIds })
   }
 
@@ -964,10 +918,10 @@ function extractCommitTargets(
   }
 
   // 2. Commits named in comments (newest comments first) and request
-  const scanText = (text: string) => {
+  const scanText = ({ body: text, scope }: LinkOrigin) => {
     for (const match of text.matchAll(COMMIT_URL_RE)) {
       const repo = match[1]!
-      addCommit(repo, match[2]!, mergedAtByRepo.get(repo) ?? null, 'comment', 'card')
+      addCommit(repo, match[2]!, mergedAtByRepo.get(repo) ?? null, 'comment', scope)
     }
     if (defaultRepos.length === 0) return
     const stripped = text.replace(COMMIT_URL_RE, '').replace(PR_URL_RE, '').replace(RUN_URL_RE, '')
@@ -975,7 +929,7 @@ function extractCommitTargets(
       for (const match of stripped.matchAll(re)) {
         const sha = match[1]!
         for (const repo of defaultRepos) {
-          addCommit(repo, sha, mergedAtByRepo.get(repo) ?? null, 'comment', 'card')
+          addCommit(repo, sha, mergedAtByRepo.get(repo) ?? null, 'comment', scope)
         }
       }
     }
@@ -989,7 +943,7 @@ function extractCommitTargets(
     return 0
   })
   for (const c of newestComments) {
-    if (c.body) scanText(c.body)
+    if (c.body) scanText(c)
   }
 
   return targets.slice(0, MAX_COMMITS_PER_CARD)
@@ -1069,19 +1023,21 @@ function extractKeysInOrder(
 
 function collectLinkedCardKeys(
   packet: ReviewPacket,
-  recentComments: RawWorkComment[],
+  recentComments: LinkOrigin[],
   allowedProjects: ReadonlySet<string>,
+  evidenceOrigins: LinkOrigin[],
+  prose: LinkOrigin[],
   cardLinks?: RawCardLink[],
-  cardDescription?: string | null,
-  contractText?: string | null,
   request?: string,
-): { keys: string[]; allNamedKeys: string[]; citedCommentIds: Set<string> } {
+) {
+  const cardScopes = new Map<string, EvidenceScope>()
   const ordered: string[] = []
   const seen = new Set<string>(request ? [] : [packet.card_key])
   const citedCommentIds = new Set<string>()
 
-  const pushKeys = (text: string, excludeCardKey = packet.card_key) => {
+  const pushKeys = (text: string, scope: EvidenceScope, excludeCardKey = packet.card_key) => {
     for (const key of extractKeysInOrder(excludeCardKey, text, allowedProjects)) {
+      if (scope !== 'card') cardScopes.set(key, scope)
       if (!seen.has(key)) {
         seen.add(key)
         ordered.push(key)
@@ -1097,10 +1053,10 @@ function collectLinkedCardKeys(
 
   if (request) {
     const cleanRequest = request.replace(PR_URL_RE, '').replace(RUN_URL_RE, '')
-    pushKeys(cleanRequest, '')
+    pushKeys(cleanRequest, 'card', '')
     scanComments(cleanRequest)
     if (!ordered.length && citedCommentIds.size) ordered.push(packet.card_key)
-    return { keys: ordered, allNamedKeys: ordered, citedCommentIds }
+    return { keys: ordered, allNamedKeys: ordered, citedCommentIds, cardScopes }
   }
 
   // Tier 1a: Text naming where a fault, gap, or remaining part went (newest statement first)
@@ -1116,31 +1072,29 @@ function collectLinkedCardKeys(
     const statements = splitStatements(comment.body).reverse()
     for (const stmt of statements) {
       if (FOLLOW_UP_STATEMENT_RE.test(stmt)) {
-        pushKeys(stmt)
+        pushKeys(stmt, comment.scope)
       }
     }
   }
 
-  const undatedTexts: Array<string | null | undefined> = [
-    ...packet.findings.map(f => f.note),
-    ...packet.evidence.flatMap(item => [item.source.url, ...item.media.flatMap(m => [m.caption, m.url])]),
-    cardDescription,
-    contractText,
+  const undatedTexts = [
+    ...packet.findings.map(f => ({ body: f.note, scope: [f.criterion_id] })),
+    ...evidenceOrigins, ...prose,
   ]
-  for (const text of undatedTexts) {
+  for (const { body: text, scope } of undatedTexts) {
     if (!text) continue
     scanComments(text)
     const statements = splitStatements(text).reverse()
     for (const stmt of statements) {
       if (FOLLOW_UP_STATEMENT_RE.test(stmt)) {
-        pushKeys(stmt)
+        pushKeys(stmt, scope)
       }
     }
   }
 
   // Tier 1b: Jira's own links when present
   for (const link of cardLinks ?? []) {
-    if (link.target_key) pushKeys(link.target_key)
+    if (link.target_key) pushKeys(link.target_key, link.criterion_ids?.length ? link.criterion_ids : 'card')
   }
 
   // Tier 2: Cards named in any criterion
@@ -1154,30 +1108,19 @@ function collectLinkedCardKeys(
       criterion.setup.data,
       ...criterion.setup.steps,
     ].join(' ')
-    pushKeys(criterionText)
+    pushKeys(criterionText, [criterion.criterion_id])
     scanComments(criterionText)
   }
 
   // Tier 3: The rest (evidence, related_cards, remaining comments, description, contract)
-  for (const item of packet.evidence) {
-    if (item.source.url) pushKeys(item.source.url)
-    for (const media of item.media) {
-      if (media.caption) pushKeys(media.caption)
-      if (media.url) pushKeys(media.url)
-    }
-  }
-  for (const rel of packet.related_cards) {
-    pushKeys(rel.key)
-  }
-  for (const comment of recentComments) {
-    if (comment.body) pushKeys(comment.body)
-  }
-  if (cardDescription) pushKeys(cardDescription)
-  if (contractText) pushKeys(contractText)
+  for (const origin of evidenceOrigins) pushKeys(origin.body, origin.scope)
+  for (const rel of packet.related_cards) pushKeys(rel.key, Array.isArray(rel.criterion_ids) && rel.criterion_ids.length ? rel.criterion_ids : 'card')
+  for (const origin of [...recentComments, ...prose]) pushKeys(origin.body, origin.scope)
 
   return {
     keys: ordered.slice(0, MAX_LINKED_CARDS),
     allNamedKeys: ordered,
+    cardScopes,
     citedCommentIds,
   }
 }
@@ -1284,9 +1227,23 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     const openedTextFiles: OpenedTextAttachment[] = []
     const openedCardKeys = new Set<string>()
     const allCriteria = packet.plan.map(c => c.criterion_id)
-    const evidenceScope = (scope: EvidenceScope) => scope === 'card'
-      ? { criterion_ids: allCriteria, card_wide: true }
-      : { criterion_ids: scope }
+    const matchIds = criterionMatcher(new Set(allCriteria))
+    const originScope = (text: string, ids?: unknown): EvidenceScope => {
+      const targets = Array.isArray(ids) && ids.length ? ids.filter(id => typeof id === 'string') : matchIds(text)
+      return targets.length ? targets : 'card'
+    }
+    const requestScope = originScope(request ?? '', openEvidenceRequest?.criterion_ids)
+    const requestOrigin = request ? { body: request, scope: requestScope, created_at: '' } : undefined
+    const evidenceScope = (scope: EvidenceScope) => {
+      if (requestScope !== 'card') {
+        return { criterion_ids: scope === 'card' ? requestScope : scope.filter(id => requestScope.includes(id)) }
+      }
+      return scope === 'card' ? { criterion_ids: allCriteria, card_wide: true } : { criterion_ids: scope }
+    }
+    const attachmentScope = (att: AttachmentMeta, text = '') => {
+      const item = packet.evidence.find(e => e.source.kind === 'jira_attachment' && e.source.id === att.id)
+      return originScope(att.filename + '\n' + text, item?.criterion_ids.length ? item.criterion_ids : att.criterion_ids)
+    }
     let videoRecordingCount = 0
     let pictureSelectionSummary: string | null = null
 
@@ -1315,7 +1272,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       }
     }
 
-    const textAttachmentComments: RawWorkComment[] = []
+    const textAttachmentComments: LinkOrigin[] = []
     const shouldFetchTextFiles = Boolean(sortedAttachments && cardId)
       && (!openEvidenceRequest || wantsTextFile || linkedEvidence)
     if (shouldFetchTextFiles && sortedAttachments && attachmentReader && cardId) {
@@ -1382,12 +1339,8 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             ? `${serverUrl.replace(/\/+$/, '')}/api/reconciliation/attachments?card_id=${encodeURIComponent(cardId)}&attachment_id=${encodeURIComponent(att.id)}`
             : null
 
-          textAttachmentComments.push({
-            id: `text-attachment-${att.id}`,
-            created_at: att.created_at ?? '',
-            author_id: att.author ?? undefined,
-            body: masked,
-          })
+          const scope = attachmentScope(att, masked)
+          textAttachmentComments.push({ created_at: att.created_at ?? '', body: masked, scope })
           openedTextFiles.push({
             attachmentId: att.id,
             number: fileNumber,
@@ -1406,7 +1359,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           const fullCaption = `${labelHeader}\n${shownContent}${truncatedNotice ? `\n[${truncatedNotice}]` : ''}`
           newEvidence.push(evidenceItemSchema.parse({
             evidence_id: evidenceId,
-            ...evidenceScope('card'),
+            ...evidenceScope(scope),
             source: {
               kind: 'text_attachment_readback',
               id: `attachment:${att.id}`,
@@ -1437,29 +1390,43 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       }
     }
 
-    const linkSearchComments = [...comments, ...textAttachmentComments]
-    const prs = collectOrderedPullUrls(packet, linkSearchComments, cardDescription, contractText, request)
-    const runs = collectOrderedRunUrls(packet, linkSearchComments, cardDescription, contractText, request)
+    const linkSearchComments: LinkOrigin[] = comments.map(c => {
+      const item = packet.evidence.find(e => e.source.kind === 'jira_comment' && e.source.id === c.id)
+      const body = c.body ?? ''
+      return { body, created_at: c.created_at, scope: originScope(body, item?.criterion_ids.length ? item.criterion_ids : c.criterion_ids) }
+    }).concat(textAttachmentComments)
+    const evidenceOrigins = packet.evidence.map(item => {
+      const body = [item.source.url, ...item.media.flatMap(m => [m.url, m.caption])].join('\n')
+      return { body, created_at: item.captured_at, scope: originScope(body, item.criterion_ids) }
+    })
+    const prose = [cardDescription, contractText].flatMap(body =>
+      body ? [{ body, created_at: '', scope: originScope(body) }] : [])
+    const pullOrigins = [...evidenceOrigins, ...linkSearchComments, ...prose]
+    const newestFirst = (a: LinkOrigin, b: LinkOrigin) => Date.parse(b.created_at) - Date.parse(a.created_at)
+    const runOrigins = [...linkSearchComments].sort(newestFirst).concat([...evidenceOrigins].sort(newestFirst), prose)
+    const prs = collectOrderedPullUrls(pullOrigins, requestOrigin)
+    const runs = collectOrderedRunUrls(runOrigins, requestOrigin)
     const projects = new Set([
       ...cardProjects([packet.card_key]),
       ...(deps.allowedProjects ?? []),
       ...cardProjects((cardLinks ?? []).map(l => l.target_key ?? '').filter(Boolean)),
     ])
-    const {
-      keys: selectedKeys,
-      allNamedKeys,
-      citedCommentIds,
-    } = collectLinkedCardKeys(packet, linkSearchComments, projects, cardLinks, cardDescription, contractText, request)
+    const collectCards = (text?: string) => collectLinkedCardKeys(
+      packet, linkSearchComments, projects, evidenceOrigins, prose, cardLinks, text,
+    )
+    const linkedCards = collectCards()
+    const { cardScopes } = linkedCards
+    const { keys: selectedKeys, allNamedKeys, citedCommentIds } = request ? collectCards(request) : linkedCards
     const keys = [...selectedKeys]
 
     if (!prs.length && (wantsPull || linkedEvidence)) {
-      prs.push(...collectOrderedPullUrls(packet, linkSearchComments, cardDescription, contractText))
+      prs.push(...collectOrderedPullUrls(pullOrigins))
     }
     if (!runs.length && (wantsRun || linkedEvidence)) {
-      runs.push(...collectOrderedRunUrls(packet, linkSearchComments, cardDescription, contractText))
+      runs.push(...collectOrderedRunUrls(runOrigins))
     }
     if (!keys.length && (wantsCard || linkedEvidence)) {
-      keys.push(...collectLinkedCardKeys(packet, linkSearchComments, projects, cardLinks, cardDescription, contractText).keys)
+      keys.push(...linkedCards.keys)
     }
     const missingTarget = (wantsPull && !prs.length) || (wantsRun && !runs.length) || (wantsCard && !keys.length)
     const noTarget = openEvidenceRequest
@@ -1469,9 +1436,9 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       && !(wantsPicture && attachmentReader && cardId)
       && !(wantsTextFile && attachmentReader && cardId)
     if (noTarget && missingCriterionIds.length) {
-      prs.push(...collectOrderedPullUrls(packet, linkSearchComments, cardDescription, contractText))
-      runs.push(...collectOrderedRunUrls(packet, linkSearchComments, cardDescription, contractText))
-      keys.push(...collectLinkedCardKeys(packet, linkSearchComments, projects, cardLinks, cardDescription, contractText).keys)
+      prs.push(...collectOrderedPullUrls(pullOrigins))
+      runs.push(...collectOrderedRunUrls(runOrigins))
+      keys.push(...linkedCards.keys)
     }
 
     // 1. Open up to MAX_PRS_PER_CARD pull requests
@@ -1614,7 +1581,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
 
     const shouldFollowCommits = Boolean(commitRunsReader) && (!openEvidenceRequest || wantsRun || linkedEvidence)
     if (shouldFollowCommits && commitRunsReader) {
-      const commitTargets = extractCommitTargets(linkSearchComments, openedPrMeta, request)
+      const commitTargets = extractCommitTargets([...linkSearchComments, ...evidenceOrigins], openedPrMeta, requestOrigin)
       const resolvedSeen = new Set<string>()
       for (const target of commitTargets) {
         try {
@@ -1711,6 +1678,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       const key = `${cRun.repo}#${cRun.runId}`
       const existing = runCandidates.get(key)
       if (existing) {
+        if (existing.criterionIds === 'card') existing.criterionIds = cRun.criterionIds
         existing.workflowName ??= cRun.workflowName
         existing.displayTitle ??= cRun.displayTitle
         existing.startedAt ??= cRun.startedAt
@@ -2185,7 +2153,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
 
         newEvidence.push(evidenceItemSchema.parse({
           evidence_id: `opened-card-${linkedKey}`,
-          ...evidenceScope('card'),
+          ...evidenceScope(cardScopes.get(linkedKey) ?? 'card'),
           source: {
             kind: 'jira_card_readback',
             id: linkedKey,
@@ -2316,7 +2284,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           })
           newEvidence.push(evidenceItemSchema.parse({
             evidence_id: evidenceId,
-            ...evidenceScope('card'),
+            ...evidenceScope(attachmentScope(att)),
             source: {
               kind: 'image_attachment_readback',
               id: `attachment:${att.id}`,

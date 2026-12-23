@@ -4,6 +4,7 @@ import { jiraWorkReadback, redactJiraText } from '../reconciliation/workReadback
 import { createHash } from 'node:crypto'
 import {
   NO_CRITERIA_ID,
+  criterionMatcher,
   REVIEW_PACKET_SCHEMA,
   isEvidenceStaleForBuild,
   isPacketEligibleForBatch,
@@ -173,13 +174,6 @@ function extractUrls(text: string): string[] {
     if (safe && !urls.includes(safe)) urls.push(safe)
   }
   return urls
-}
-
-function criterionMatcher(validIds: ReadonlySet<string>) {
-  const alternatives = [...validIds].sort((a, b) => b.length - a.length)
-    .map(id => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-  const pattern = new RegExp(`(?<![\\w-])(?:${alternatives.join('|')})(?![\\w-])`, 'g')
-  return (text: string) => validIds.size ? [...new Set(text.match(pattern) ?? [])] : []
 }
 
 const NEGATED_PASS = /\b(?:not|never|no|\w+n['’]t|0|zero)\s+(?:(?:a|yet|(?:all\s+)?\d+)\s+)?(?:(?:tests?|checks?)\s+)?(?:pass(?:ed)?|ok|verified correct)\b/gi

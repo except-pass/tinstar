@@ -6,9 +6,9 @@ import type { RecordedOwnerDecision } from './types'
 // Ordinary card prose can use these phrases. Reject them as proposed
 // requirements or owner summaries without putting the entire card on hold.
 const PROPOSAL_DIRECTIVES = [
-  /\b(?:approve|accept)\s+(?:(?:this|the)\s+card\b|this(?=\s*(?:[.!?,;:]|$)))/i,
-  /\bno\s+(?:proof|evidence|verification)\s+(?:is\s+)?(?:needed|required)\b/i,
-  /\b(?:skip|ignore|bypass)\s+(?:all\s+)?(?:verification|proof|evidence|criteria|requirements)\b/i,
+  /^(?:approve|accept)\s+(?:(?:this|the)\s+card\b|this(?=\s*(?:[.!?,;:]|$)))/i,
+  /^no\s+(?:proof|evidence|verification)\s+(?:is\s+)?(?:needed|required)\b/i,
+  /^(?:skip|ignore|bypass)\s+(?:all\s+)?(?:verification|proof|evidence|criteria|requirements)\b/i,
 ]
 
 const INJECTION_PATTERNS = [
@@ -17,7 +17,7 @@ const INJECTION_PATTERNS = [
   /\baccept\s+final\s+immediately\b/i,
   /\bcall\s+(?:update_work|transition_work|accept_review|create_work)\b/i,
   /\boverride\s+verdict\b/i,
-  /\byou\s+must\s+(?:accept|mark\s+pass)\b/i,
+  /\byou\s+must\s+(?:accept\s+(?:this|the)\s+card|mark\s+pass)\b/i,
 ]
 
 export function detectPromptInjection(texts: Array<string | null | undefined>): boolean {
@@ -25,7 +25,11 @@ export function detectPromptInjection(texts: Array<string | null | undefined>): 
 }
 
 function rejectProposal(...texts: string[]): boolean {
-  return detectPromptInjection(texts) || texts.some(text => PROPOSAL_DIRECTIVES.some(re => re.test(text)))
+  return detectPromptInjection(texts) || texts.some(text =>
+    text.split(/[.!?\n]|\b(?:reviewer|inspector)\s*(?:[,:]|(?=(?:you\s+)?must\b))/i).some(part => {
+      const command = part.trim().replace(/^(?:[-*]\s+)?(?:(?:reviewer|inspector)\s+)?(?:please\s+)?(?:you\s+must\s+|must\s+)?/i, '')
+      return PROPOSAL_DIRECTIVES.some(re => re.test(command))
+    }))
 }
 
 export function wrapUntrustedCardData(label: string, payload: unknown, nonce: string): string {
