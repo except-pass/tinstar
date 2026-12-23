@@ -8,7 +8,9 @@ const ACTION_WORDS = 15
 const KIND_PREFIX = /^(?:bug|fix|hotfix|feature|task|story|chore|spike|epic|improvement|request)\s*(?:[:–—]|-\s)\s*/i
 /** "Product name — do this": at most four words before a spaced dash. */
 const PRODUCT_PREFIX = /^(?:[\p{L}\d./&+]+\s+){1,4}[–—-]\s+(?=\S)/u
-const LINK_OR_COMMIT = /https?:\/\/|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/i
+/** Card numbers, links and commit ids are for reading, not for listening. */
+const CARD_PREFIX = /^[A-Z][A-Z0-9_]*-\d+\s*[:–—-]?\s+/
+const NOT_SPOKEN = /\b[A-Z][A-Z0-9_]+-\d+\b|https?:\/\/|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/i
 const LIST_REMAINDER = /\bsee the notes\b|\band \d+ more\b|\b(?:\w+|\d+) more items\b/i
 /** Sentences the review tools fill in by themselves. They ask the owner nothing. */
 const MACHINE_TEXT = /^(?:collect|gather|obtain|get|request|wait|open and verify)\b|\bindependent proof\b|\bmissing evidence\b|\bcriterion\b/i
@@ -18,13 +20,13 @@ const ASKS_FOR_EVIDENCE = /^(?:can|could|will|would) (?:you|the worker) (?:pleas
 const words = (text: string) => text.split(/\s+/).filter(Boolean).length
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
-/** The first complete sentence, or null when it is too long to say or holds a link or commit id. Never cuts a sentence. */
+/** The first complete sentence, or null when it is too long to say or holds a card number, link or commit id. Never cuts a sentence. */
 export function oneSentence(text: string | null | undefined, maxWords: number, filenames: string[] = []): string | null {
   let line = text?.split(/\r?\n/).map(item => item.trim()).find(Boolean) ?? ''
   for (const name of filenames) line = line.split(name).join('the recording')
   line = stripTechnicalIdsFromQuestion(line, ['no-criteria'])
   const sentence = line.split(/(?<=[.!?])\s+(?=[\p{Lu}\d'"“])/u)[0]!.replace(/[\s,;:–—-]+$/, '').trim()
-  if (!sentence || words(sentence) > maxWords || /…|\.\.\./.test(sentence) || LINK_OR_COMMIT.test(sentence)) return null
+  if (!sentence || words(sentence) > maxWords || /…|\.\.\./.test(sentence) || NOT_SPOKEN.test(sentence)) return null
   return capital(/[.!?]$/.test(sentence) ? sentence : `${sentence}.`)
 }
 
@@ -34,7 +36,7 @@ export function requestSentence(candidates: Array<string | null | undefined>): s
     let text = candidate?.trim() ?? ''
     for (let before = ''; before !== text;) {
       before = text
-      text = text.replace(KIND_PREFIX, '').replace(PRODUCT_PREFIX, '')
+      text = text.replace(CARD_PREFIX, '').replace(KIND_PREFIX, '').replace(PRODUCT_PREFIX, '')
     }
     const sentence = oneSentence(text.replace(/\s*\([^()]*\)\s*$/, ''), REQUEST_WORDS)
     if (sentence) return sentence

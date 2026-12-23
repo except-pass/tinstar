@@ -26,6 +26,8 @@ export interface Scope {
   store: TinsnipsStore
   target?: JiraWork
   invalidate(keys: string[]): void
+  /** Starts new clips in the background. Never awaited by a review. */
+  verdictSaved?(cardKey: string): void
 }
 type Operation = TinsnipsOperationAnswer
 type Item = Operation['items'][number]

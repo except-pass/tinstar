@@ -2,25 +2,26 @@
  * Private pilot: makes chapters and the daily reel from folders on disk.
  * It makes no request to any server and changes no card.
  *
- *   npx tsx src/server/tinsnips/chapters/pilot.ts --packets <dir> --media <dir> --out <dir>
+ *   npx tsx src/server/tinsnips/chapters/pilot.ts --media <dir> --out <dir> [--packets <dir>]
  *     [--moments <file.json>] [--verdicts <file.jsonl>]... [--cards <dir>] [--card <KEY>]... [--date YYYY-MM-DD]
  *
- * packets  <KEY>.json review packets
+ * packets  <KEY>.json review packets; optional when --cards holds complete card copies
  * moments  card key -> attachment id -> [{ at_s, label, source }]
  * verdicts Inspector log lines; the newest line of a card counts
- * cards    <KEY>.json card copies; they name attachments the packet could not open
+ * cards    <KEY>.json card copies; a card without a packet gets one from its copy
  * media    <KEY>/<attachment id>.<ext>, <KEY>/<attachment id>-<name> or <KEY>/<name>
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { z } from 'zod'
 import { reviewPacketSchema, type ReviewPacket } from '../../../shared/reviewPacket'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import { writeFileAtomic } from '../../inspector/producer'
+import { readMoments } from './moments'
 import { ChapterService, type ChapterServiceOptions } from './service'
-import type { CardChapters, CardMoments, ChapterVerdict, FetchMedia } from './types'
+import { packetFromCopy } from '../source'
+import type { CardChapters, ChapterVerdict, FetchMedia } from './types'
 
 const TYPES: Record<string, string> = {
   mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska',
@@ -68,17 +69,8 @@ function localMedia(root: string): FetchMedia {
   }
 }
 
-const momentsFileSchema = z.record(z.string(), z.record(z.string(), z.array(z.object({
-  at_s: z.number().nonnegative(), label: z.string().trim().min(1), source: z.string().trim().min(1),
-}))))
-
-/** Reads the private moments file. */
-export function readMoments(path: string): Record<string, CardMoments> {
-  return momentsFileSchema.parse(readJson(path))
-}
-
 export interface PilotInput {
-  packets: string
+  packets?: string
   media: string
   out: string
   moments?: string
@@ -100,23 +92,18 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
   const moments = input.moments ? readMoments(input.moments) : {}
   const problems: Array<{ card_key: string; reason: string }> = []
   const cards: Array<{ packet: ReviewPacket; media: TinsnipsMediaDescriptor[] }> = []
-  for (const file of readdirSync(input.packets).filter(name => name.endsWith('.json')).sort()) {
+  const list = (dir?: string) => dir ? readdirSync(dir).filter(name => name.endsWith('.json')) : []
+  for (const file of [...new Set([...list(input.packets), ...list(input.cards)])].sort()) {
     const card_key = file.slice(0, -5)
     if (input.only?.length && !input.only.includes(card_key)) continue
     try {
-      const packet = reviewPacketSchema.parse(readJson(join(input.packets, file)))
-      const copy = input.cards ? join(input.cards, file) : null
-      cards.push({ packet, media: mediaFromPacket(packet, copy && existsSync(copy) ? readJson(copy) as { comments?: Array<{ body?: string }> } : undefined) })
+      const path = input.packets && join(input.packets, file)
+      const copyPath = input.cards && join(input.cards, file)
+      const copy = copyPath && existsSync(copyPath) ? readJson(copyPath) as Record<string, unknown> : undefined
+      const packet = path && existsSync(path) ? reviewPacketSchema.parse(readJson(path)) : packetFromCopy(copy!)
+      cards.push({ packet, media: mediaFromPacket(packet, copy as { comments?: Array<{ body?: string }> } | undefined) })
     } catch (error) {
-      problems.push({ card_key, reason: `The packet could not be read. ${error instanceof Error ? error.message.slice(0, 300) : ''}` })
-    }
-  }
-  if (input.cards) {
-    for (const file of readdirSync(input.cards).filter(name => name.endsWith('.json')).sort()) {
-      const card_key = file.slice(0, -5)
-      if ((!input.only?.length || input.only.includes(card_key)) && !existsSync(join(input.packets, file))) {
-        problems.push({ card_key, reason: 'There is a card copy but no review packet.' })
-      }
+      problems.push({ card_key, reason: `The card could not be read. ${error instanceof Error ? error.message.slice(0, 300) : ''}` })
     }
   }
 
@@ -156,8 +143,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       moments: { type: 'string' }, verdicts: { type: 'string', multiple: true }, card: { type: 'string', multiple: true }, date: { type: 'string' },
     },
   })
-  if (!values.packets || !values.media || !values.out) {
-    console.error('Usage: pilot.ts --packets <dir> --media <dir> --out <dir> [--moments <file>] [--verdicts <file>]... [--cards <dir>] [--card <KEY>]... [--date YYYY-MM-DD]')
+  if (!(values.packets || values.cards) || !values.media || !values.out) {
+    console.error('Usage: pilot.ts --media <dir> --out <dir> [--packets <dir>] [--moments <file>] [--verdicts <file>]... [--cards <dir>] [--card <KEY>]... [--date YYYY-MM-DD]')
     process.exit(2)
   }
   await runPilot({ packets: values.packets, media: values.media, out: values.out, cards: values.cards, moments: values.moments, verdicts: values.verdicts, only: values.card, date: values.date }, line => console.log(line))

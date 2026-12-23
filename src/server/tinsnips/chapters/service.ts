@@ -443,6 +443,9 @@ export class ChapterService {
           observation: evidenceFor(context.packet, item)?.observation?.slice(0, 500) || item.filename,
           decisive: false,
           source_evidence_id: item.media_id,
+          media_url: item.media_url,
+          poster_url: null,
+          media_caption: item.filename,
         }))
         : undefined,
       review_cycle_id: planned.review_cycle_id,

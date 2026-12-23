@@ -7,6 +7,9 @@ import type { CardContext, ChapterFallback, ChapterPlan, ChapterVerdict, Planned
 const LEAD_S = 8
 const TAIL_S = 10
 const MAX_PLAY_S = 24
+const NAMED_MIN_S = 10
+/** With at most 20 s of speech the clip stays within 45 s. */
+const NAMED_MAX_S = 25
 const MAX_PICTURES = 4
 
 const RECORDING_FILE = /\.(?:mp4|webm|mov|m4v|mkv|m4a|mp3|wav|ogg)$/i
@@ -254,7 +257,12 @@ export function planChapters(
       notes.push(`${item.label} at ${formatTime(item.at_s)} is after the end of ${media.filename} (${formatTime(duration)}) and was not used.`)
       return false
     })
-    const givenWindows = given.map(item => windows([item.at_s], duration)[0]!.play)
+    // A named moment is where to start, and it runs on to the next one. Moments close together overlap.
+    const givenWindows = given.map((item, index): PlayWindow => {
+      const next = given[index + 1]?.at_s ?? Infinity
+      const until = next - item.at_s < NAMED_MIN_S ? item.at_s + NAMED_MIN_S : next
+      return { start_s: item.at_s, end_s: Math.min(until, item.at_s + NAMED_MAX_S, duration ?? Infinity) }
+    })
     given.forEach((moment, index) => {
       const same = own.find(item => Math.abs(item.time_s - moment.at_s) <= 1)
       const say = same?.clause ?? null

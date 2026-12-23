@@ -85,8 +85,8 @@ describe('chapter plan', () => {
       { at_s: 95, label: 'Menu', source: 'contract' }, { at_s: 70, label: 'Lamp', source: 'contract' }, { at_s: 400, label: 'Late', source: 'contract' },
     ] }
     const plan = planChapters(demoContext({ packet: demoPacket(), moments }), new Map([['5001', 120]]))
-    expect(plan.chapters.map(item => [item.title, item.play!.start_s, item.cited_times_s, item.decisive_origin, item.decisive_source])).toEqual([
-      ['Lamp', 62, [70], 'moments_file', 'contract'], ['Menu', 87, [95], 'moments_file', 'contract'],
+    expect(plan.chapters.map(item => [item.title, item.play, item.cited_times_s, item.decisive_origin, item.decisive_source])).toEqual([
+      ['Lamp', { start_s: 70, end_s: 95 }, [70], 'moments_file', 'contract'], ['Menu', { start_s: 95, end_s: 120 }, [95], 'moments_file', 'contract'],
     ])
     expect(new Set(plan.chapters.map(item => item.chapter_id)).size).toBe(2)
     expect(plan.chapters[0]!.spoken.moment).toBe('Watch for the lamp.')

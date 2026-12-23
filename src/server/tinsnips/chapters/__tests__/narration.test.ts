@@ -7,6 +7,8 @@ describe('what the narrator says', () => {
     expect(requestSentence(['Lamp — Keep the colour when the menu opens'])).toBe('Keep the colour when the menu opens.')
     expect(requestSentence([Array(20).fill('word').join(' '), 'Keep the colour'])).toBe('Keep the colour.')
     expect(requestSentence([Array(20).fill('word').join(' ')])).toBeNull()
+    expect(requestSentence(['DEMO-12: Keep the colour'])).toBe('Keep the colour.')
+    expect(requestSentence(['Finish what DEMO-12 left open'])).toBeNull()
   })
 
   it('never cuts a sentence', () => {

@@ -55,9 +55,12 @@ export async function startPilot(page: string, port: number, results?: string, r
   })
   // Serve the page immediately. Only API requests need the local records to be ready.
   ready = (async () => {
-    if (results && config.remote) console.info('Saved reviews', await importVerdicts(results, live))
+    const imported: string[] = []
+    if (results && config.remote) console.info('Saved reviews', await importVerdicts(results, live, key => imported.push(key)))
     const sample = await createSamples(root, isolated)
-    return new TinsnipsApi(source, sample, live, root, isolated)
+    const api = new TinsnipsApi(source, sample, live, root, isolated)
+    for (const key of imported) void api.clips.request(key)
+    return api
   })()
   try {
     await ready

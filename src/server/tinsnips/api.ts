@@ -18,12 +18,14 @@ import { readBody } from '../api/readBody'
 import type { Reviewer } from './review'
 import { Actions, Conflict, Refused } from './actions'
 import { mediaResponseHeaders } from './mediaHeaders'
+import { LiveClips } from './chapters/live'
 
 const BASE = '/api/tinsnips'
 
 export class TinsnipsApi {
   private readonly snapshots: Record<'live' | 'isolated', SnapshotKeeper>
   private readonly actions: Actions
+  readonly clips: LiveClips
 
   constructor(
     private readonly liveSource: CardSource,
@@ -39,8 +41,10 @@ export class TinsnipsApi {
       live: new SnapshotKeeper(store, async () => Boolean(liveSource.jiraTarget) && (await loadTinsnipsConfig(this.root)).liveActions),
       isolated: new SnapshotKeeper(isolatedStore, () => Boolean(isolatedSource.jiraTarget)),
     }
+    this.clips = new LiveClips(liveSource, store, root ?? getConfigRoot())
     this.actions = new Actions({
-      live: { source: liveSource, store, target: liveSource.jiraTarget, invalidate: keys => this.snapshots.live.invalidate('live', keys) },
+      live: { source: liveSource, store, target: liveSource.jiraTarget, invalidate: keys => this.snapshots.live.invalidate('live', keys),
+        verdictSaved: key => void this.clips.request(key) },
       isolated: { source: isolatedSource, store: isolatedStore, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.snapshots.isolated.invalidate('isolated', keys) },
     }, root, reviewer)
   }
@@ -126,21 +130,22 @@ export class TinsnipsApi {
         if (!target || !source.openMedia) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
         const descriptors = source.playbackMedia ? await source.playbackMedia(target)
           : await source.listMedia?.(target, await source.readPacket(target)) ?? []
+        const isClip = scope === 'live' && mediaId.startsWith('clip-')
         const descriptor = descriptors.find(item => item.media_id === mediaId)
-        if (!descriptor) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
-        if (descriptor.access !== 'available' || !descriptor.current) {
+        if (!isClip && !descriptor) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
+        if (descriptor && (descriptor.access !== 'available' || !descriptor.current)) {
           return fail(res, 'FORBIDDEN', descriptor.access_reason ?? 'This source cannot be opened', { headers })
         }
         const abort = new AbortController()
         const onClose = () => abort.abort()
         res.on('close', onClose)
         try {
-          const opened = await source.openMedia(
-            target,
-            mediaId,
-            typeof req.headers.range === 'string' ? req.headers.range : undefined,
-            abort.signal,
-          )
+          const range = typeof req.headers.range === 'string' ? req.headers.range : undefined
+          // The clip service checks the clip's original against the attachments read just now.
+          const opened = isClip
+            ? this.clips.service.openMedia(cardKey, mediaId,
+              (this.snapshots.live.packet('live', cardKey) ?? await source.readPacket(target)).packet_version, { range, media: descriptors })
+            : await source.openMedia(target, mediaId, range, abort.signal)
           if (opened.closedReason || !opened.body) {
             return fail(res, opened.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN', opened.closedReason ?? 'This source cannot be opened', { headers: { ...headers, ...opened.headers }, status: opened.status === 416 ? 416 : undefined })
           }
@@ -180,6 +185,7 @@ export class TinsnipsApi {
           cardKey,
           snapshotId,
           packet: this.snapshots[scope].packet(scope, cardKey),
+          clips: scope === 'live' ? this.clips.service : undefined,
         })
         if (req.method === 'HEAD') {
           res.writeHead(200, { ...headers, 'Content-Type': 'application/json' })
