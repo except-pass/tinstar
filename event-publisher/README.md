@@ -332,6 +332,8 @@ the three Waiting For fields.
       "blockerTarget": "customfield_12004",
       "blockerCondition": "customfield_12005"
     },
+    "catchup": false,
+    "catchupLookbackMinutes": 60,
     "dependencyNotices": true,
     "suppressSelfComments": true
   }
@@ -366,6 +368,30 @@ In the baseline webhook setup, issue and comment deliveries work without
 the token. New issue-link deliveries that require lookups return HTTP 503 so
 Jira can retry, and the publisher warns at startup.
 [Atlassian admin webhook registration and signing](https://developer.atlassian.com/cloud/jira/platform/webhooks/#secure-admin-webhooks)
+
+### Optional Jira catch-up
+
+Set `jira.catchup` to `true` to add a five-minute comparison to `events serve`.
+It starts alongside the webhook listener and uses `EVENTS_JIRA_READ_TOKEN`.
+The account must be able to see the issues, comments and history to recover.
+Jira can only return the current body and visibility of a comment that still exists.
+
+The first run starts `jira.catchupLookbackMinutes` minutes in the past (default
+60, range 1–10080). The journal saves this starting point before the first read.
+Each pass compares up to one hour of elapsed time, overlaps the previous five
+minutes for indexing lag and leaves the newest two minutes for webhooks.
+A search with no matching issues costs one request. The limit is **80 Jira
+requests per pass**, including search pages, comment pages, changelog counts
+and pages, and any routing lookups. A busy pass saves its position for the
+next run. A failed read leaves the comparison time unchanged and warns once
+until a successful comparison. No network read holds a journal transaction.
+
+Recovered comments and tracked changes use the webhook event types and routes.
+Their observation method is `catch-up`. The publisher logs the issue key, event
+type and Jira comment or changelog ID for each event it adds. Webhooks and
+catch-up share the same durable native receipts.
+
+### Webhook verification and identity
 
 The receiver verifies SHA-256 HMAC over the raw body before JSON decoding.
 For each signed delivery it ignores or refuses, it logs one line with the
@@ -405,7 +431,7 @@ without writing to the journal. If either lookup fails with HTTP 401, 403, 408, 
 5xx, a redirect, or a network error or timeout, the publisher returns HTTP 503 without
 writing to the journal. Link removals caused by deleting a TSW issue are
 outside the scope of link activity coverage.
-A missing changelog is reported as partial coverage. Custom field changes are identified by their configured Jira field IDs. Hulk journal readers inherit the owner's TSW visibility and may receive restricted comment IDs, times, actions and author account IDs. Restricted comment bodies are omitted. If an unrestricted comment contains unsupported rich content, its available prose is preserved and the delivery reports partial coverage. The source shows signed Jira observations. Runtime-specific
+A missing changelog is reported as partial coverage. Custom field changes are identified by their configured Jira field IDs. Hulk journal readers inherit the owner's TSW visibility and may receive restricted comment IDs, times, actions and author account IDs. Restricted comment bodies are omitted. If an unrestricted comment contains unsupported rich content, its available prose is preserved and the delivery reports partial coverage. The source includes signed deliveries and any recovered observations. Runtime-specific
 MCP and UI proof must be correlated with the actual ticket changes.
 
 ```sh

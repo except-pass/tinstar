@@ -20,7 +20,7 @@ const builtInFields = new Map([
 const projectFields = new Set(['owner', 'decisions', 'blockerType', 'blockerTarget', 'blockerCondition'])
 const decoder = new TextDecoder('utf-8', { fatal: true })
 const has = (value, key) => value != null && Object.hasOwn(value, key)
-const nativeId = value => {
+export const nativeId = value => {
   if (typeof value === 'number' && !Number.isSafeInteger(value)) return undefined
   return (typeof value === 'string' || typeof value === 'number') && /^[1-9]\d{0,29}$/.test(String(value)) ? String(value) : undefined
 }
@@ -36,6 +36,14 @@ export function jiraConfig(raw, ownerRouting) {
     throw new JiraWebhookConfigurationError('Jira configuration needs a Cloud site URL, cloud ID, immutable project ID')
   }
   if (typeof webhook !== 'boolean') throw new JiraWebhookConfigurationError('jira.webhook must be true or false')
+  const { catchup = false, catchupLookbackMinutes = 60 } = raw
+  if (typeof catchup !== 'boolean' || (catchup && !webhook)) {
+    throw new JiraWebhookConfigurationError('jira.catchup must be a boolean and requires the webhook listener when enabled')
+  }
+  // Bound accidental first-run scans to one week even if the unit is mistaken.
+  if (!Number.isSafeInteger(catchupLookbackMinutes) || catchupLookbackMinutes < 1 || catchupLookbackMinutes > 10080) {
+    throw new JiraWebhookConfigurationError('jira.catchupLookbackMinutes must be between 1 and 10080')
+  }
   if (dependencyNotices !== undefined && typeof dependencyNotices !== 'boolean') {
     throw new JiraWebhookConfigurationError('jira.dependencyNotices must be true or false')
   }
@@ -54,12 +62,13 @@ export function jiraConfig(raw, ownerRouting) {
   }
   const normalizedCloud = cloudId.toLowerCase()
   return {
-    fields, webhook, ownerRouting,
+    fields, webhook, ownerRouting, catchup, catchupLookbackMinutes,
     dependencyNotices: dependencyNotices ?? hasBlockerTarget,
     suppressSelfComments,
     source: {
       source_id: `jira:cloud:${normalizedCloud}:project:${projectId}`, provider: 'jira', cloud_id: normalizedCloud,
       site, project_id: String(projectId), home_path: null, type: 'ticket', coverage: 'signed-project-webhooks',
+      ...(catchup ? { catchup } : {}),
     },
   }
 }
@@ -151,7 +160,7 @@ function projector(secret) {
   }
 }
 
-function scopedIssue(engine, issue) {
+export function scopedIssue(engine, issue) {
   const id = nativeId(issue?.id)
   if (!id || typeof issue?.key !== 'string' || !issueKey.test(issue.key)) return undefined
   const { source } = engine
@@ -262,7 +271,7 @@ function fieldText(value, redact) {
   return typeof projected === 'string' ? projected : undefined
 }
 
-async function actorWaitingNotice(config, token, issue, body, items, ownerValue, redact) {
+async function actorWaitingNotice(config, token, issue, body, items, ownerValue, redact, reads) {
   const actors = config.ownerRouting?.actors
   if (!actors || body?.webhookEvent !== 'jira:issue_updated' || !Array.isArray(items)) return { unmappedActors: 0 }
   const { fields } = config
@@ -299,8 +308,9 @@ async function actorWaitingNotice(config, token, issue, body, items, ownerValue,
   let owner = ownerValue
   if ((status === undefined || blockerType === undefined || blockerTarget === undefined ||
       blockerCondition === undefined || owner === undefined) && token) {
-    const read = await readJiraIssue(config, token, issue.id, { includeWaitFields: true })
+    const read = await readJiraIssue(config, token, issue.id, { includeWaitFields: true, fetchIssue: reads?.request, signal: reads?.signal })
     if (read.kind !== 'tsw') {
+      if (reads) throw new Error('Jira Actor wait lookup unavailable')
       console.error('Jira Actor wait lookup unavailable; continuing without Actor notice')
       return { unmappedActors: 0 }
     }
@@ -361,7 +371,7 @@ async function actorWaitingNotice(config, token, issue, body, items, ownerValue,
   }
 }
 
-async function journalOwnerRoute(config, token, issue, body, deliveryId, observedAt, events, redact) {
+async function journalOwnerRoute(config, token, issue, body, deliveryId, observedAt, events, redact, reads) {
   if (!config.ownerRouting) return { events, unrouted: 0, unmappedActors: 0 }
   const items = body.changelog?.items
   const routable = entry => ownerRoutedTypes.has(entry.event_type) && !restrictedComment(entry)
@@ -373,6 +383,7 @@ async function journalOwnerRoute(config, token, issue, body, deliveryId, observe
   let issueStatus = typeof issue.fields?.status?.name === 'string' ? issue.fields.status.name : undefined
   if (hasRoutable && ((ownerValue === undefined && !has(issue.fields, config.fields.owner)) || (hasComment && issueStatus === undefined)) && token) {
     const read = await readJiraIssue(config, token, issue.id, {
+      fetchIssue: reads?.request, signal: reads?.signal,
       includeOwner: ownerValue === undefined,
       includeStatus: hasComment && issueStatus === undefined,
     })
@@ -414,7 +425,7 @@ async function journalOwnerRoute(config, token, issue, body, deliveryId, observe
   const statusEvent = routedEvents.find(entry => entry.event_type === 'ticket.status.changed' && typeof entry.change?.after === 'string' && entry.change.after)
   if (statusEvent && config.dependencyNotices && config.fields?.blockerTarget && token) {
     try {
-      const waiting = await jiraWaitingDependencies(config, token, issue.key, issue.id)
+      const waiting = await jiraWaitingDependencies(config, token, issue.key, issue.id, reads)
       for (const card of waiting) {
         const { route, unrouted: cardUnrouted } = resolveOwnerRoute(config.ownerRouting, card.owner)
         if (cardUnrouted) unrouted += 1
@@ -452,12 +463,13 @@ async function journalOwnerRoute(config, token, issue, body, deliveryId, observe
             status: 'Waiting For' },
         })
       }
-    } catch {
+    } catch (error) {
+      if (reads) throw error
       console.error('Jira dependency notice lookup failed; continuing')
     }
   }
 
-  const actorResult = await actorWaitingNotice(config, token, issue, { ...body, _deliveryId: deliveryId, _observedAt: observedAt }, items, ownerValue, redact)
+  const actorResult = await actorWaitingNotice(config, token, issue, { ...body, _deliveryId: deliveryId, _observedAt: observedAt }, items, ownerValue, redact, reads)
   if (actorResult.event) routedEvents.push(actorResult.event)
   return { events: routedEvents, unrouted, unmappedActors: actorResult.unmappedActors }
 }
@@ -580,6 +592,23 @@ function normalize(config, body, issue, delivery, observedAt, secret) {
   return { events, native, observedAt, reason }
 }
 
+export function routingProjector(secret, token) {
+  return value => {
+    const hidden = projector(secret)(value)
+    return token.length >= 12 && typeof hidden === 'string' ? projector(token)(hidden) : hidden
+  }
+}
+
+export async function prepareJiraDelivery(config, token, issue, body, deliveryId, observedAt, secret, reads) {
+  const notice = normalize(config, body, issue, deliveryId, observedAt, secret)
+  // Avoid routing reads for receipts already committed by either observer.
+  // The journal still decides the winner atomically after all network I/O.
+  if (reads && (!notice.events.length || await reads.hasDelivery(notice.native))) return null
+  const routed = await journalOwnerRoute(config, token, issue, body, deliveryId, observedAt,
+    notice.events, routingProjector(secret, token), reads)
+  return { ...notice, ...routed }
+}
+
 const acceptedEvents = new Set(['jira:issue_created', 'jira:issue_updated', 'comment_created'])
 const linkEvents = new Set(['issuelink_created', 'issuelink_deleted'])
 
@@ -606,7 +635,7 @@ function parseLink(body) {
   }
 }
 
-async function readBounded(response) {
+export async function readBounded(response) {
   const reader = response.body?.getReader()
   if (!reader) return undefined
   const chunks = []
@@ -630,6 +659,8 @@ async function readBounded(response) {
   }
 }
 
+export const jiraRestBase = config => `https://api.atlassian.com/ex/jira/${config.source.cloud_id}/rest/api/3`
+
 export async function readJiraIssue(config, token, identifier, { includeStatus = false, includeOwner = false, includeWaitFields = false, fetchIssue = fetch, signal } = {}) {
   const requestedId = nativeId(identifier)
   if (!requestedId && (typeof identifier !== 'string' || !issueKey.test(identifier))) return { kind: 'unreadable' }
@@ -639,7 +670,7 @@ export async function readJiraIssue(config, token, identifier, { includeStatus =
     : includeOwner && includeStatus ? `project,key,status,${config.fields.owner}`
     : includeOwner ? `project,key,${config.fields.owner}`
     : includeStatus ? 'project,key,status,updated' : 'project,key'
-  const url = `https://api.atlassian.com/ex/jira/${config.source.cloud_id}/rest/api/3/issue/${encodeURIComponent(identifier)}?fields=${fields}`
+  const url = `${jiraRestBase(config)}/issue/${encodeURIComponent(identifier)}?fields=${fields}`
   let response
   try {
     // Stop a stalled read before the webhook socket is destroyed, and refuse
@@ -707,8 +738,8 @@ export async function readJiraIssue(config, token, identifier, { includeStatus =
   }
 }
 
-async function* searchJiraJql(config, token, { jql, fields, errorContext, signal, request = fetch }) {
-  const url = `https://api.atlassian.com/ex/jira/${config.source.cloud_id}/rest/api/3/search/jql`
+export async function* searchJiraJql(config, token, { jql, fields, errorContext, signal, request = fetch }) {
+  const url = `${jiraRestBase(config)}/search/jql`
   const cursors = new Set()
   let nextPageToken
   do {
@@ -830,10 +861,7 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
     console.error('Jira issue-link events need EVENTS_JIRA_READ_TOKEN; new issue-link deliveries that require lookups will receive HTTP 503 until the token is configured')
   }
   const key = Buffer.from(secret, 'utf8')
-  const redact = value => {
-    const hidden = projector(secret)(value)
-    return token.length >= 12 && typeof hidden === 'string' ? projector(token)(hidden) : hidden
-  }
+  const redact = routingProjector(secret, token)
   const webhookBusyWaitMs = 2000
   const shutdown = new AbortController()
   const withBusyRetry = fn => retryJournalBusy(fn, {
@@ -958,11 +986,7 @@ export async function startJiraWebhook(journal, config, secret, readToken) {
       console.error('events: Jira webhook delivery [invalid-or-missing] refused (400): invalid delivery identifier')
       return respond(res, 400)
     }
-    const notice = normalize(config, body, issue, deliveryId, new Date().toISOString(), secret)
-    const routed = await journalOwnerRoute(config, token, issue, body, deliveryId, notice.observedAt, notice.events, redact)
-    notice.events = routed.events
-    notice.unrouted = routed.unrouted
-    notice.unmappedActors = routed.unmappedActors
+    const notice = await prepareJiraDelivery(config, token, issue, body, deliveryId, new Date().toISOString(), secret)
     await store(notice)
     respond(res, 204)
   }

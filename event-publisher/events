@@ -12,6 +12,7 @@ import { guardianConfig, guardianInterval, guardianObserver, guardianSource } fr
 import { githubInterval, githubObserver, githubReader, githubSource, repositoryPattern } from './github.js'
 import { BusyTracker, describeJournalFault, isJournalBusyError, Journal, JournalConfigurationError, RelayCheckpointError, retryJournalBusy, SubscriberJournalError } from './journal.js'
 import { jiraConfig, jiraWorkflowWaits, jiraStateInterval, jiraStateIssueIds, jiraStateObserver, jiraStateSource, JiraWebhookConfigurationError, startJiraWebhook } from './jira.js'
+import { jiraCatchupInterval, jiraCatchupObserver } from './jiraCatchup.js'
 import { readRelayConfig, RelayConfigurationError, runRelay } from './jetstream.js'
 import { lifecycleConfig, lifecycleInterval, lifecycleObserver, lifecycleSources } from './lifecycle.js'
 import { ManualStateAuthorizationError, ManualStateConfigurationError, ManualStateError, manualStateConfig, publishManualState, readManualState, readManualStateReceipt } from './manualState.js'
@@ -245,6 +246,9 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
     if (jira?.webhook && interval) {
       listener = await startJiraWebhook(journal, jira, secret, readToken)
       console.error(`Jira webhook listening on ${listener.url}`)
+      if (jira.catchup && !controller.signal.aborted) {
+        startProvider(jiraCatchupObserver(jira, readToken.trim(), secret), jiraCatchupInterval, true)
+      }
     }
     if (interval && homes.length) console.error(`Observing ${homes.length} configured home(s) every ${interval} seconds`)
     let complete
@@ -627,6 +631,9 @@ async function main() {
   if (config?.workflows.length && (!config.jira?.fields || !readToken?.trim())) {
     throw new UsageError('workflow observers require Jira fields and EVENTS_JIRA_READ_TOKEN for active wait reads')
   }
+  if (config?.jira?.catchup && command === 'serve' && !readToken?.trim()) {
+    throw new UsageError('Jira catch-up requires EVENTS_JIRA_READ_TOKEN')
+  }
   if (config?.jira?.webhook && command === 'serve' && !secret?.trim()) {
     throw new UsageError('set EVENTS_JIRA_WEBHOOK_SECRET from the Jira admin webhook secret')
   }
@@ -699,7 +706,7 @@ async function main() {
       console.log(JSON.stringify(event, null, 2))
     } else if (command === 'sources') {
       for (const source of publishedSources(journal)) {
-        const last = source.provider === 'jira' && !source.source_id.endsWith(':state') ? 'last signed delivery' : source.provider === 'routing'
+        const last = source.provider === 'jira' && !source.catchup && !source.source_id.endsWith(':state') ? 'last signed delivery' : source.provider === 'routing'
           ? 'last recorded migration' : ['github', 'deployment', 'guardian', 'jira', 'manual'].includes(source.provider)
             ? 'last accepted observation' : 'last accepted inventory'
         console.log(`${healthText(source)} · last attempt ${age(source.last_attempt_at)} · ${last} ${age(source.last_success_at)}`)
