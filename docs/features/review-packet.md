@@ -79,7 +79,10 @@ When one comment or log covers several criteria, give each result a heading
 like `## AC-01` or put the ID and result on one line like `AC-02: PASS`.
 Inspector reads these results separately while linking them to the same source.
 A general `PASS` outside the sections leaves description-only checks undecided.
-A shared failure outside the sections can affect every named criterion.
+Mentioning another ID in prose does not start a new section. A separate
+`## Summary` or `Summary:` ends the previous section. A summary failure
+that names just one criterion applies to that criterion. A shared failure
+outside the sections can affect every named criterion.
 
 For a regression check, keep both results on one line, for example
 ``FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`)``. Inspector reads this
@@ -130,9 +133,13 @@ jobs, compares reruns with the first attempt when available, and reads up to
 
 Linked Jira card reads prioritize follow-up and moved-to cards (newest statement
 first) and native Jira links before criterion-named and other cards (up to 6
-cards). A fault tracked on a follow-up card warrants a return only if the
-reviewer opens that card and confirms the fault remains unfixed. A reported
-fix still needs independent proof. Configure a trusted MCP executable with
+cards). If an opened follow-up confirms a fault is still unfixed, the
+reviewer keeps the failure visible and proposes `Gather Evidence` to wait
+for the repair and verify it. An unread follow-up needs to be opened.
+A reported fix or unclear status needs independent proof. A tracked fault
+still blocks acceptance and does not override a separate defect or owner hold.
+
+Configure a trusted MCP executable with
 `--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL` to fetch missing linked cards and complete
 partial or missing contracts in the export or sibling `cards/` cache. When a contract is
 present, the reviewer receives its full text up to 40,000 characters (with a
@@ -156,19 +163,28 @@ queue mode. Check the logged verdict's `evidence_request_resolution` for new
 evidence IDs or a blocker. The review stays open. Refresh the export to include
 later comments. A correction from the same worker that only narrows what was
 tested is shown to the reviewer but does not by itself trigger a hold.
+Mentioning a regression test, withdrawing a numbered question or describing
+cancelled items in an attachment caption can prompt `Gather Evidence` before
+acceptance. An actual regression or withdrawal of proof still triggers a hold.
 
 For free-text descriptions, the reviewer considers the title and up to 40
 sentences. Overflow blocks acceptance. The report explains which sentences
 count as background and distinguishes cautions from gaps in required proof.
 
+Missing evidence or attribution calls for proof from the worker. A fix
+verified only on a test system still needs proof for the required release.
 When the worker reports that a part was not tested, the finding stays
 `unknown` with `reported` basis and blocks acceptance. If only untested parts
 remain unproven, the reviewer proposes `Hold / Needs Owner` and asks
 `Should <what> be tested first, or do you accept without it?`
 If other proof is also missing, it normally proposes
-`Gather Evidence` and names the untested parts. A named defect takes
-precedence over untested parts and leads to `Reject Review` unless a
-mandatory hold or the follow-up rule above applies.
+`Gather Evidence` and names the untested parts.
+
+A requirement omitted from the plan blocks acceptance. An untracked
+failure takes precedence over untested parts and normally leads to
+`Reject Review`. If all untracked failures concern omitted requirements,
+the reviewer can instead ask the owner whether to approve a departure
+that already happened.
 
 The reviewer asks the owner for a choice, acceptance of scope or risk, or
 confirmation of an answer. If only the worker can supply missing proof, the
