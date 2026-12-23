@@ -185,33 +185,32 @@ function withoutNegatedPasses(text: string): string {
   return text.replace(/\b(?:not|never|no|\w+n['’]t|0|zero)\s+(?:(?:a|yet|(?:all\s+)?\d+)\s+)?(?:(?:tests?|checks?)\s+)?(?:pass(?:ed)?|ok|verified correct)\b/gi, '')
 }
 
-function hasFailure(line: string): boolean {
-  const results = line.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?fail(?:ed)?\b/gi, '')
-  if (/(?:^|[:–—-])\s*not ok\b|\bnot ok\s+\d+\b/i.test(results)) return true
-  if (!/\bFAIL(?:ED)?\b/.test(results)
-    && !/\b(?:tests?|checks?|verification|result|status|outcome|\d+)\s*[:=-]?\s+fail(?:ed)?\b|^\s*fail(?:ed)?\b|\bfailed with\b/i.test(results)
-    && !/\bfailed (?:before|after) (?:the )?fix\b/i.test(results)) return false
-
-  // Only discount a historical failure paired with a later pass on this line.
-  // A second failure or a negated pass must not clear it.
-  const [before = '', after, ...otherFailures] = withoutNegatedPasses(results).split(/\bfail(?:ed)?\b/i)
-  if (!after || otherFailures.length) return true
-  const pass = /\b(?:PASS(?:ED)?|[Pp]assed)\b/.exec(after)
-  if (!pass) return true
-  const between = after.slice(0, pass.index)
-  const [detail = ''] = between.split(/[,;]/, 1)
-  if (/\bafter (?:the )?fix\b/i.test(detail)) return true
-  if (/\bbefore (?:the )?(?:fix|change|patch)\b|\bon (?:the )?original\b/i.test(before + ' ' + between)) return false
-  // In "FAILED, baseline PASSED" the baseline qualifies the pass.
-  return !/\bbaseline\b|\bbefore\s*(?:$|[,;:–—-]|and\b)/i.test(before + ' ' + detail)
+function resultText(line: string) {
+  let result = line.replace(/`[^`]*`|"[^"]*"|(?<!\w)'[^']*'|“[^”]*”|‘[^’]*’/g, ' ')
+  while (/\([^()]*\)/.test(result)) result = result.replace(/\([^()]*\)/g, ' ')
+  return result.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?fail(?:ed)?\b/gi, '')
 }
 
-function failureLine(text: string) {
-  return text.split(/\r?\n/).find(hasFailure)
+function hasFailure(line: string): boolean {
+  return /(?:^|[:–—-])\s*not ok\b|\bnot ok\s+\d+\b/i.test(line)
+    || /\bFAIL(?:ED)?\b/.test(line)
+    || /\b(?:tests?|checks?|verification|result|status|outcome|\d+)\s*[:=-]?\s+fail(?:ed)?\b|(?:^|[,;:])\s*fail(?:ed)?\b|\bfailed with\b/i.test(line)
+    || /\bfailed (?:before|after) (?:the )?(?:fix|change|patch)\b/i.test(line)
+}
+
+function recovered(line: string) {
+  const clauses = line.trim().replace(/\s+/g, ' ').split(/\s*[,;]\s*/)
+  const pass = clauses.pop() ?? ''
+  const failure = clauses.pop() ?? ''
+  if (!/^(?:now )?PASS(?:ED)?(?: after (?:it|(?:the )?(?:fix|change|patch)))?[.!]?$/.test(pass)) return false
+  if ((line.match(/\b(?:fail(?:ed)?|not ok)\b/gi) ?? []).length !== 1) return false
+  if (/\b(?:not|after (?:the )?(?:fix|change|patch))\b/i.test(failure)) return false
+  return /\bFAIL(?:ED)? (?:before (?:the )?(?:fix|change|patch)|on (?:the )?original(?: code)?)$/i.test(failure)
+    || /^(?:baseline|original code|before (?:the )?(?:fix|change|patch))[: ]+fail(?:ed)?$/i.test(failure)
 }
 
 function failureNote(text: string, fallback: string) {
-  const line = failureLine(text)
+  const line = text.split(/\r?\n/).find(line => hasFailure(resultText(line)))
   return line ? clampLabel(redactJiraText(line)) : fallback
 }
 
@@ -219,12 +218,18 @@ function textVerdict(text: string) {
   // An explicit capture gap can quote a passing check in its explanation.
   if (/^\s*(?:>\s*)?Proof not generated:/im.test(text)) return 'not_generated'
   if (/^\s*(?:>\s*)?Proof missing:/im.test(text)) return 'missing'
-  if (failureLine(text)) return 'fail'
-  if (/\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(text)) return 'substitute'
-  const results = withoutNegatedPasses(text)
-  if (/\bPASS(?:ED)?\b|^\s*OK\s*$/m.test(results)
-    || /\b(?:verified correct|all [1-9]\d* (?:tests?|checks?) pass(?:ed)?)\b/i.test(results)) return 'pass'
-  return 'info'
+  const lines = text.split(/\r?\n/).map(resultText)
+  const failures = lines.filter(hasFailure)
+  const results = withoutNegatedPasses(lines.join('\n'))
+  const passes = results.match(/\bPASS(?:ED)?\b|^\s*OK\s*$/gm) ?? []
+  const verified = /\b(?:verified correct|all [1-9]\d* (?:tests?|checks?) pass(?:ed)?)\b/i.test(results)
+  if (failures.length) {
+    if (!passes.length && !verified && !/\bpassed\b/i.test(results)) return 'fail'
+    if (failures.length !== 1 || passes.length !== 1 || verified
+      || (results.match(/\bpass(?:ed)?\b/gi) ?? []).length !== 1 || !recovered(failures[0]!)) return 'info'
+  }
+  if (/\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(results)) return 'substitute'
+  return passes.length || verified ? 'pass' : 'info'
 }
 
 function criterionParts(text: string, criterionIds: string[], matchIds: ReturnType<typeof criterionMatcher>) {
@@ -236,13 +241,26 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   let depth = 0
   const lines = text.split(/\r?\n/)
   for (const line of lines) {
-    const ids = matchIds(line)
     const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
+    const label = (WAIVER_PATTERN.exec(line)?.[1] ?? line)
+      .replace(/^\s*(?:#+\s+|[-*+]\s+)?(?:criterion\s*:?\s+)?[`*\[]*/i, '')
+    const ids: string[] = []
+    if (heading || !depth) {
+      let rest = label
+      for (const id of matchIds(label)) {
+        if (!rest.startsWith(id)) break
+        ids.push(id)
+        const separator = /^[`*\]]*\s*(?:,|&|and\b)\s*[`*\[]*/i.exec(rest.slice(id.length))
+        if (!separator) break
+        rest = rest.slice(id.length + separator[0].length)
+      }
+    }
     if (ids.length) {
       active = ids
       depth = heading
     } else if (heading && (!depth || heading <= depth)) {
       active = []
+      depth = 0
     }
     if (!active.length) outside.push(line)
     for (const id of active) sections.get(id)?.push(line)
@@ -253,7 +271,7 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   if (outside.length === lines.length) return [{ criterionIds, text }]
   const shared = outside.join('\n')
   // Unscoped failures still count everywhere. A general pass cannot prove a section.
-  const common = textVerdict(shared) === 'pass' ? '' : shared
+  const common = textVerdict(shared) === 'pass' ? outside.filter(line => WAIVER_PATTERN.test(line)).join('\n') : shared
   return [...sections].map(([id, lines]) => ({ criterionIds: [id], text: [common, ...lines].join('\n') }))
 }
 

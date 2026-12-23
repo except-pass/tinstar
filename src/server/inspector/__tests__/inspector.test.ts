@@ -620,12 +620,29 @@ describe('Inspector assembler', () => {
     ['FAILED before fix, did not PASS', 'fail'],
     ['FAILED before fix, waiting for a first pass review', 'fail'],
     ['FAILED before fix', 'fail'],
-    ['PASSED before fix, FAILED after fix', 'fail'],
-    ['PASSED before fix, failed after fix', 'fail'],
-    ['FAILED after fix, baseline PASSED', 'fail'],
-    ['FAILED, baseline PASSED', 'fail'],
-    ['FAILED before fix, PASSED after fix, then FAILED again', 'fail'],
-    ['FAILED before fix\nPASSED', 'fail'],
+    ['PASSED before fix, FAILED after fix', 'unknown'],
+    ['PASSED before fix, failed after fix', 'unknown'],
+    ['FAILED after fix, baseline PASSED', 'unknown'],
+    ['FAILED, baseline PASSED', 'unknown'],
+    ['FAILED before fix, PASSED after fix, then FAILED again', 'unknown'],
+    ['FAILED before fix\nPASSED', 'unknown'],
+    ['FAILED, before fix PASSED', 'unknown'],
+    ['FAILED; before the change PASSED', 'unknown'],
+    ['FAILED, on the original PASSED', 'unknown'],
+    ['Baseline: FAILED (expected 1, got 2) after fix, PASSED', 'unknown'],
+    ['FAILED (`[1, 2] !== [2, 1]`) before fix, PASSED', 'pass'],
+    ['PASSED before the change, failed after the change', 'unknown'],
+    ['Baseline: FAILED after the patch, PASSED', 'unknown'],
+    ['FAILED before the patch; PASSED after the patch', 'pass'],
+    ['FAILED before the change, PASSED', 'pass'],
+    ['Original code: FAILED, PASSED', 'pass'],
+    ['FAILED "before fix", PASSED', 'unknown'],
+    ['FAILED `before fix`, PASSED', 'unknown'],
+    ['FAILED (before fix), PASSED', 'unknown'],
+    ['FAILED before fix, PASSED, PASSED', 'unknown'],
+    ['FAILED "PASSED"', 'fail'],
+    ['"FAILED" (FAIL) `FAILED` PASS', 'pass'],
+    ['FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`)', 'pass'],
     ['not ok 3 - row order', 'fail'],
   ])('reads the current result of %s without changing the other criterion', (line, state) => {
     const packet = logPacket(`AC-01\n${line}\nAC-02: unchanged`)
@@ -634,14 +651,50 @@ describe('Inspector assembler', () => {
   })
 
   it.each([
-    'FAIL setup\n## AC-01\nPASS\n## AC-02\nNo observations',
-    '## AC-01\nPASS\n## AC-02\nNo observations\n## Summary\nFAIL setup',
-    'AC-01: PASS\nAC-02: PASS\nFAIL setup',
-    'AC-01\nPASS\nAC-02\nNo observations\n## Summary\nFAIL setup',
-  ])('applies a failure outside criterion sections to all named criteria in %s', text => {
+    ['FAIL setup\n## AC-01\nPASS\n## AC-02\nNo observations', 'fail'],
+    ['## AC-01\nPASS\n## AC-02\nNo observations\n## Summary\nFAIL setup', 'fail'],
+    ['AC-01: PASS\nAC-02: PASS\nFAIL setup', 'unknown'],
+    ['AC-01\nPASS\nAC-02\nNo observations\n## Summary\nFAIL setup', 'fail'],
+  ])('combines an unscoped failure with each criterion in %s', (text, second) => {
     const packet = logPacket(text)
-    expect(packet.findings.map(f => f.state)).toEqual(['fail', 'fail'])
-    for (const finding of packet.findings) expect(finding.note).toContain('FAIL setup')
+    expect(packet.findings.map(f => f.state)).toEqual(['unknown', second])
+    if (second === 'fail') expect(packet.findings[1]?.note).toContain('FAIL setup')
+  })
+
+  function commentPacket(body: string, plan = basePlan) {
+    return assembleReviewPacket({
+      card, contract: { verification_plan: plan },
+      comments: { complete: true, items: [{ id: 'check', created_at: recent, body, build_revision: 'rev-2' }] },
+      attachments: { status: 'available', items: [] },
+    })
+  }
+
+  it('keeps a recovery with its heading when the introduction names another criterion', () => {
+    const plan = { ...basePlan, criteria: ['load', 'sort'].map(criterion_id =>
+      ({ ...basePlan.criteria[0]!, criterion_id })) }
+    const text = '## sort\nAfter load, order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.'
+    for (const packet of [commentPacket(text, plan), logPacket(text, plan)]) {
+      expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'pass'])
+    }
+  })
+
+  it.each([
+    '## AC-01\nVerified against AC-02 fixture.\nFAIL: wrong order\n## AC-02\nPASS',
+    '## AC-01\nVerified against AC-02 fixture.\n### Verification\nFAIL: wrong order\n## AC-02\nPASS',
+    '## AC-01\nAC-02 fixture used.\nFAIL: wrong order\n### AC-02\nPASS',
+    'AC-01\nVerified against AC-02 fixture.\nFAIL: wrong order\nAC-02\nPASS',
+    'Criterion: AC-01\nVerified against AC-02 fixture.\nFAIL: wrong order\nCriterion: AC-02\nPASS',
+  ])('keeps body references with the owning criterion in %s', text => {
+    for (const packet of [commentPacket(text), logPacket(text)]) {
+      expect(packet.findings.map(f => f.state)).toEqual(['fail', 'pass'])
+      expect(packet.findings[0]?.note).toContain('FAIL: wrong order')
+    }
+  })
+
+  it('retains an unscoped waiver when suppressing a general pass', () => {
+    const packet = commentPacket('Overall run: PASS\nWaiver: legacy Safari skipped\n## AC-01\nObserved A\n## AC-02\nObserved B')
+    expect(packet.findings.map(f => f.state)).toEqual(['waived', 'waived'])
+    for (const finding of packet.findings) expect(finding.waiver?.scope).toBe('legacy Safari skipped')
   })
 
   it('does not promote descriptions from a general pass or a recovery without a build', () => {
@@ -659,14 +712,8 @@ describe('Inspector assembler', () => {
 
   it('scopes inline results in both notes and logs, including a shared result', () => {
     const text = 'AC-01, AC-02: PASS\nAC-02: not ok 4 - missing row'
-    const note = assembleReviewPacket({
-      card, contract: { verification_plan: basePlan },
-      comments: { complete: true, items: [{ id: 'check', created_at: recent, body: text, build_revision: 'rev-2' }] },
-      attachments: { status: 'available', items: [] },
-    })
-    for (const packet of [note, logPacket(text)]) {
-      expect(packet.findings.map(f => f.state)).toEqual(['pass', 'fail'])
-      expect(packet.findings[1]?.note).toContain('not ok 4 - missing row')
+    for (const packet of [commentPacket(text), logPacket(text)]) {
+      expect(packet.findings.map(f => f.state)).toEqual(['pass', 'unknown'])
     }
   })
 
