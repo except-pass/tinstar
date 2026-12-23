@@ -1022,9 +1022,8 @@ export interface EvaluateRelayedOptions {
 }
 
 /**
- * Single decision point for relayed owner records: evaluates a relayed record
- * against later comments on the card and returns `counts`, `contradicted` (with
- * the other text), `no_quote`, or `no_date`.
+ * Keep scanning after a contradiction because a later owner-channel decision
+ * can resolve it by replacing the relayed answer.
  */
 export function evaluateRelayedOwnerAnswer(
   record: RelayedOwnerAnswer,

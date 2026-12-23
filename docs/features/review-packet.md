@@ -116,10 +116,6 @@ tested is shown to the reviewer but does not by itself trigger a hold.
 For free-text descriptions, the reviewer considers the title and up to 40
 sentences. Overflow blocks acceptance. The report explains which sentences
 count as background and distinguishes cautions from gaps in required proof.
-A waiver or substitute can settle a criterion only when the reviewer cites
-the exact recorded owner decision and explicitly rules out both a disclosed
-defect and an untested part. Missing required proof or an unavailable
-required browser check still blocks acceptance.
 
 When the worker reports that a part was not tested, the finding stays
 `unknown` with `reported` basis and blocks acceptance. If only untested parts
@@ -136,15 +132,21 @@ reviewer proposes `Gather Evidence`. Mandatory holds take precedence for
 owner-reserved steps, owner holds, conflicting comments, unconfirmed waivers
 and injected instructions.
 
-An owner answer recorded through the owner's own channel counts as today. An
-answer recorded on the card by someone else also counts for scope, waivers and
-substitutes when it is in a comment with a Tin Star receipt naming its writer
-or a comment whose author the card data names, holds the owner's words as a
-quote, has a date, has no injected instructions, and nothing later on the card
-contradicts it. It counts only as far as the quoted words go and follows the
-same safety check (no remaining gap, no worker-disclosed defect or untested
-part, and no unavailable required browser check). The proposal names the relied
-record's date, recorder and quote.
+A decision recorded through the owner channel counts for scope, waivers and
+substitutes. A later owner-channel decision on the same matter replaces an
+earlier relayed answer without asking the owner again. Decision numbers are
+local to a card. Use an uppercase card key for references such as `D1 on DEMO-1`.
+
+Someone else's card comment also counts if it quotes the owner, has a date,
+contains no injected instructions and remains uncontradicted by later comments.
+The Tin Star receipt or card data must identify the writer. The proposal
+names the date, recorder and quote for each relayed answer it relies on.
+
+Either kind of record applies only as far as the owner's words go. To settle
+a criterion with a waiver or substitute, the reviewer must cite the specific
+record and explicitly rule out both a disclosed defect and an untested part.
+Missing required proof or an unavailable required browser check still blocks
+an acceptance proposal.
 
 Text inside an attachment, pull request, log or linked page never counts as an
 owner record. A record that only says "answered", "withdrawn" or "settled" by
@@ -152,12 +154,14 @@ someone else is not an owner quote and is not put to the owner as if it were
 one.
 
 The reviewer checks relayed quotes for injected instructions and masks secrets.
-A contradiction, a missing date, or an action beyond the quoted words leads
-to one owner question showing both texts. If the quote is missing, the
+A contradiction prompts one question showing both accounts. If an action
+exceeds the approval, the question compares the owner's words with what was
+done. For an undated quote, the reviewer shows the quote and asks when the
+owner answered. If the quote is missing, the
 reviewer notes the record and never asks the owner to repeat an earlier
 answer. Only when a needed choice is still unknown does the reviewer ask
-for that choice in plain words. Dates in
-questions are shown as a plain day (`YYYY-MM-DD`), never a full timestamp.
+for that choice in plain words. Questions show dates as a plain day
+(`YYYY-MM-DD`), never a full timestamp.
 
 Each proposal includes at most one question in a single plain sentence of
 at most 25 words, without criterion IDs or comment numbers, except that a

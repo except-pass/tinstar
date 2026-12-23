@@ -1024,6 +1024,7 @@ export async function reviewSinglePacket(
     recordedOwnerDecisions.map(d => [d.number.toUpperCase(), d]),
   )
   type EvaluatedRelayed = {
+    criterionId?: string
     record: RelayedOwnerAnswer
     evaluation: RelayedAnswerEvaluation
     injected: boolean
