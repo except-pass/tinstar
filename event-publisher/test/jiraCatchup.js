@@ -36,7 +36,7 @@ function fixture(t, options = {}) {
   const file = join(dir, 'journal.sqlite')
   const config = jiraConfig({ ...raw, dependencyNotices: false, catchup: true, ...options }, routing)
   const f = {
-    file, config, clock: epoch, issues: [card()], comments: [], changes: [], calls: [], logs: [],
+    file, config, clock: epoch, issues: [card()], comments: [], changes: [], histories: new Map(), calls: [], logs: [],
     restart(nextConfig = f.config) {
       f.config = nextConfig
       f.journal?.close()
@@ -60,16 +60,20 @@ function fixture(t, options = {}) {
       if (override) return override
       if (kind === 'jql') {
         if (body.jql.includes('status =')) return Response.json({ isLast: true, issues: [] })
-        match(body.jql, /^project = 1 AND updated >= "-\d+m"/)
-        const after = Number(body.jql.match(/id > (\d+)/)?.[1] ?? 0)
-        const candidates = f.issues.filter(issue => Number(issue.id) > after)
+        const query = body.jql.match(/^project = 1 AND updated >= "-(\d+)m"(?: AND id > (\d+))? ORDER BY id ASC$/)
+        ok(query)
+        const since = f.clock - Number(query[1]) * minute
+        const after = Number(query[2] ?? 0)
+        const candidates = f.issues.filter(issue => Number(issue.id) > after &&
+          (!issue.fields.updated || Date.parse(issue.fields.updated) >= since))
         const offset = Number(body.nextPageToken ?? 0)
         const end = offset + (f.searchSize ?? 100)
         return Response.json({ issues: candidates.slice(offset, end), isLast: end >= candidates.length, nextPageToken: String(end) })
       }
       ok(['comment', 'changelog'].includes(kind))
       if (kind === 'comment') equal(url.searchParams.get('orderBy'), '-created')
-      const rows = kind === 'comment' ? f.comments : f.changes
+      const history = f.histories.get(url.pathname.split('/').at(-2)) ?? f
+      const rows = kind === 'comment' ? history.comments : history.changes
       return Response.json({ startAt, total: rows.length, maxResults: count,
         [kind === 'comment' ? 'comments' : 'values']: rows.slice(startAt, startAt + count) })
     },
@@ -325,7 +329,7 @@ test('restart after a partial write retries the window and a failed dependency l
   equal(f.logs.filter(line => line.includes('ticket.comment.created')).length, 1)
 })
 
-test('quiet passes, delayed indexing, the webhook grace period and hour-sized recovery windows', async t => {
+test('quiet passes, delayed indexing and the webhook grace period', async t => {
   const f = fixture(t)
   f.issues = []
   equal(await f.pass(f.journal), true)
@@ -340,14 +344,93 @@ test('quiet passes, delayed indexing, the webhook grace period and hour-sized re
   f.clock += jiraCatchupInterval * 1000
   equal(await f.pass(f.journal), true)
   equal(f.journal.events().length, 2)
-  f.restart()
-  f.clock += 180 * minute
-  f.comments = [comment(3, -125)]
-  for (const elapsed of [68, 128, 188]) {
-    equal(await f.pass(f.journal), true)
-    equal(f.state().through, epoch + elapsed * minute)
+})
+
+test('eight hours of missed updates take one scan of 230 tickets', async t => {
+  const f = fixture(t)
+  f.issues = []
+  f.clock -= 8 * 60 * minute
+  equal(await f.pass(f.journal), true)
+  f.clock = epoch
+  f.calls.length = 0
+  f.issues = Array.from({ length: 230 }, (_, i) => card(i + 1))
+  // Every ticket was touched again in the final hour, so every search sees it.
+  for (const [i, issue] of f.issues.entries()) {
+    issue.fields.updated = ago(3)
+    f.histories.set(issue.id, { comments: [], changes: [change(1, 480 - 2 * i), change(2, 3)] })
   }
-  equal(f.journal.events().length, 3)
+  const target = epoch - 2 * minute
+  let passes = 0
+  while (f.state().through < target) {
+    const before = f.calls.length
+    equal(await f.pass(f.journal), true)
+    ok(f.calls.length - before <= jiraCatchupReadLimit)
+    f.clock += jiraCatchupInterval * 1000
+    passes++
+    ok(passes <= 100, 'catch-up did not reach the original cutoff')
+  }
+  t.diagnostic(`${f.calls.length} reads in ${passes} passes`)
+  const recovered = f.journal.events({ limit: 1000 }).map(({ evidence: { source_reference: ref } }) =>
+    [ref.issue_id, ref.changelog_id])
+  deepEqual(recovered.sort(), f.issues.flatMap(({ id }) => [[id, '1'], [id, '2']]).sort())
+  equal(f.state().through, target)
+  // One comment page, changelog probe and changelog page per issue, plus a search per pass.
+  ok(f.calls.length <= 3 * f.issues.length + passes)
+  ok(passes <= 9)
+})
+
+test('an old one-hour checkpoint finishes before a fresh scan covers the remaining outage', async t => {
+  const f = fixture(t)
+  const through = epoch - 480 * minute
+  const state = f.journal.jiraCatchupState(f.config.source.source_id, through)
+  const until = through + 60 * minute
+  // The previous reader finished the first ticket and found no comments on the second.
+  f.journal.saveJiraCatchup(state, through, { until, after: '1', cursor: { id: '2', start: null } })
+  f.restart()
+  f.issues.push(card(2))
+  f.changes = [change(1, 120)]
+  f.histories.set('2', { comments: [], changes: [change(2, 450)] })
+  equal(await f.pass(f.journal), true)
+  equal(f.state().through, until)
+  deepEqual(f.calls.map(call => call.kind), ['jql', 'changelog'])
+  deepEqual(f.journal.events().map(e => e.occurred_at), [ago(450)])
+  f.clock += jiraCatchupInterval * 1000
+  equal(await f.pass(f.journal), true)
+  equal(f.state().through, f.clock - 2 * minute)
+  deepEqual(f.journal.events().map(e => e.occurred_at), [ago(450), ago(120)])
+})
+
+test('edits on both sides of a paused scan and a new ticket are recovered by the next scan', async t => {
+  const f = fixture(t, { catchupLookbackMinutes: 480 })
+  f.issues = Array.from({ length: 42 }, (_, i) => card(i + 1))
+  for (const issue of f.issues) issue.fields.updated = ago(350)
+  const addComment = (issue, id, age) => {
+    issue.fields.updated = ago(age)
+    const history = f.histories.get(issue.id) ?? { comments: [], changes: [] }
+    history.comments.unshift(comment(id, age))
+    f.histories.set(issue.id, history)
+  }
+  const first = f.issues[0]
+  const last = f.issues.at(-1)
+  addComment(first, 1, 300)
+  addComment(last, 2, 200)
+  addComment(last, 3, 1)
+  equal(await f.pass(f.journal), true)
+  equal(f.state().resume.after, '39')
+  f.restart()
+  f.clock += jiraCatchupInterval * 1000
+  addComment(first, 4, -1)
+  addComment(last, 5, -2)
+  f.issues.push(card(43))
+  addComment(f.issues.at(-1), 6, -3)
+  addComment(f.issues[1], 7, 6) // Indexed late, within the five-minute overlap.
+  const recovered = () => f.journal.events().map(e => e.evidence.source_reference.comment_id).sort()
+  equal(await f.pass(f.journal), true)
+  equal(f.state().through, epoch - 2 * minute)
+  deepEqual(recovered(), ['1', '2'])
+  f.clock += jiraCatchupInterval * 1000
+  equal(await f.pass(f.journal), true)
+  deepEqual(recovered(), ['1', '2', '3', '4', '5', '6', '7'])
 })
 
 test('paged searches and histories stop at the first old page and skip the middle of old changelogs', async t => {

@@ -379,14 +379,16 @@ Jira can only return the current body and visibility of a comment that still exi
 
 The first run starts `jira.catchupLookbackMinutes` minutes in the past (default
 60, range 1–10080). The journal saves this starting point before the first read.
-Each pass compares up to one hour of elapsed time, overlaps the previous five
-minutes for indexing lag and leaves the newest two minutes for webhooks.
+Each new scan covers the entire backlog up to two minutes before the scan
+starts, allowing time for webhooks. It overlaps the previous scan by up to
+five minutes for indexing lag.
 A search with no matching issues costs one request. The limit is **80 Jira
 requests per pass**, including search pages, comment pages, changelog counts
-and pages, and any routing lookups. A busy pass saves its position for the
-next run. A failed read, including a routing lookup, leaves the comparison
-time unchanged and warns once
-until a successful comparison. No network read holds a journal transaction.
+and pages, and any routing lookups. If a scan needs more requests, the
+next pass resumes from the saved position with the same cutoff. The following
+scan picks up later changes. A failed read, including a routing lookup,
+leaves the comparison time unchanged and warns once until a successful
+comparison. No network read holds a journal transaction.
 
 Recovered comments and tracked changes use the webhook event types and routes.
 Their observation method is `catch-up`. The publisher logs the issue key, event
