@@ -81,10 +81,16 @@ function identity(run, repository) {
       typeof run.status !== 'string' || !Number.isFinite(Date.parse(updatedAt))) {
     throw new GitHubReadError('unverified workflow run response')
   }
-  return { id, attempt, updatedAt, path: run.path.split('@')[0] }
+  const path = run.path.split('@')[0]
+  // GitHub can return a workflow path as the name. Keep paths, refs and commit IDs out of display labels.
+  const name = typeof run.name === 'string' ? run.name.trim() : ''
+  const workflow = name && name !== run.head_branch && !/[/\\\p{Cc}]|[a-f0-9]{40}/iu.test(name)
+    ? name
+    : path.split('/').at(-1).replace(/\.ya?ml$/, '')
+  return { id, attempt, updatedAt, path, workflow }
 }
 
-function completion(run, { id, attempt, updatedAt }, repository) {
+function completion(run, { id, attempt, updatedAt, workflow }, repository) {
   if (run.status !== 'completed') return null
   if (typeof run.conclusion !== 'string' || !conclusionPattern.test(run.conclusion)) {
     throw new GitHubReadError('unverified workflow run response')
@@ -93,7 +99,7 @@ function completion(run, { id, attempt, updatedAt }, repository) {
     id: `${repository}:${id}:${attempt}`,
     topic: `${workflowSubjectPrefix}.${workflowToken(repository)}.${id}.${attempt}`,
     state: { conclusion: run.conclusion },
-    evidence: { updatedAt },
+    evidence: { updatedAt, source_reference: { workflow, repository } },
   }
 }
 
@@ -170,6 +176,7 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
     evidence: {
       source_reference: {
         repository,
+        workflow: latest.workflow,
         path,
         branch: latestOnBranch,
         workflow_run_id: latest.id,

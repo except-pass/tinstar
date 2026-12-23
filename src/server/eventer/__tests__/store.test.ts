@@ -274,14 +274,91 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.close()
   })
 
-  it.each(['pause', 'stale', 'unavailable', 'accounting', 'late gap', 'healthy'])('checks absence coverage through %s', mode => {
+  it.each([
+    ['github:workflow-completion', 60_000, 180_000],
+    ['guardian:lab:sample', 600_000, 720_000],
+  ] as const)('ages %s across restart and streams expiry and repeat recovery once', (source_id, interval, lifetime) => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-freshness-'))
+    dirs.push(dir)
+    const dbPath = join(dir, 'events.sqlite')
+    let store = new EventerStore({ dbPath })
+    const report = (at: number) => store.ingestState({
+      kind: 'state', event_id: iso(at), source_id, environment: 'lab', family: source_id.startsWith('github') ? 'github' : 'guardian',
+      topic: 'tinstar.state.lab.sample', subject: { type: 'sample', id: 'sample' },
+      observed_at: iso(at), fresh_until: iso(at + lifetime), freshness: 'fresh', revision: null,
+      state: { online: true }, summary: 'The sample is online', evidence_pointer: null,
+    }, at)
+    report(T0)
+    const deltas: EventerDelta[] = []
+    const listen = () => store.subscribeDeltas(delta => deltas.push(eventerDeltaSchema.parse(delta)))
+    listen()
+    store.processTicks(T0 + interval)
+    expect(deltas).toEqual([])
+    expect(report(T0 + interval).entry).toBeNull()
+    store.processTicks(T0 + lifetime + 1)
+    expect(store.getCoverageSummary(T0 + lifetime + 1).sources[0]?.health).toBe('ok')
+    store.close()
+    const expired = T0 + interval + lifetime + 1
+    store = new EventerStore({ dbPath })
+    listen()
+    const stale = { source_id, health: 'stale', reason: 'The source has not reported in time' }
+    expect(store.getSnapshot(expired).coverage.sources[0]).toMatchObject(stale)
+    store.processTicks(expired)
+    store.processTicks(expired + 1)
+    store.close()
+    store = new EventerStore({ dbPath })
+    listen()
+    expect(store.getCoverageSummary(expired + 2).sources[0]).toMatchObject(stale)
+    expect(report(expired + 3).entry).toBeNull()
+    expect(store.getSnapshot(expired + 3).coverage.sources[0]).toMatchObject({ health: 'ok', reason: null })
+    expect(deltas.flatMap(d => d.changes).filter(c => c.kind === 'source_health_changed')).toMatchObject([
+      { source: { health: 'ok', fresh_until: iso(T0 + interval + lifetime) } },
+      { source: stale },
+      { source: { health: 'ok', reason: null } },
+    ])
+    store.close()
+  })
+
+  it('keeps the state deadline when journal accounting repeats the same successful poll', () => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const report = {
+      source_id: 'guardian:lab:sample', provider: 'guardian', family: 'guardian', health: 'ok', reason: null,
+      last_observed_at: iso(T0), last_success_at: iso(T0), fresh_until: null,
+      journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
+    } as const
+    store.upsertSourceHealth({ ...report, fresh_until: iso(T0 + 1000) }, T0)
+    store.syncJournalAccounting([report], 1, T0 + 500)
+    store.processTicks(T0 + 1001)
+    expect(store.syncJournalAccounting([report], 1, T0 + 2000)).toMatchObject({
+      status: 'coverage_gap', gaps: [{ source_id: report.source_id, reason: 'source_stale' }],
+    })
+    expect(store.getCoverageSummary(T0 + 2000).sources[0]).toMatchObject({ health: 'stale', fresh_until: iso(T0 + 1000) })
+    store.close()
+  })
+
+  it('leaves never-reporting sources and sources without a deadline alone', () => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const quiet = {
+      source_id: 'ci:quiet', provider: 'ci', family: 'ci', health: 'unknown', reason: null,
+      last_observed_at: null, last_success_at: null, fresh_until: iso(T0), journal_accounting: null,
+    } as const
+    const untimed = { ...quiet, source_id: 'ci:untimed', health: 'ok', fresh_until: null } as const
+    store.upsertSourceHealth(quiet, T0)
+    store.upsertSourceHealth(untimed, T0)
+    store.processTicks(T0 + 1)
+    expect(store.getCoverageSummary(T0 + 1).sources).toEqual([quiet, untimed])
+    store.close()
+  })
+
+  it.each(['pause', 'stale', 'unavailable', 'accounting', 'late gap', 'expired', 'recovery with tick', 'recovery without tick', 'boundary', 'healthy'])('checks absence coverage through %s', mode => {
     const store = new EventerStore({ dbPath: ':memory:' })
     const source = {
       source_id: 'ci:runner', provider: 'ci', family: 'ci' as const, health: 'ok' as const,
-      reason: null, last_observed_at: iso(T0), last_success_at: iso(T0), fresh_until: iso(T0 + 20_000),
+      reason: null, last_observed_at: iso(T0), last_success_at: iso(T0), fresh_until: iso(T0 + (mode === 'expired' ? 11_999 : mode === 'boundary' ? 12_000 : 20_000)),
       journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
     }
-    store.syncJournalAccounting([source], 1, T0)
+    const recovers = mode === 'recovery with tick' || mode === 'recovery without tick'
+    store.syncJournalAccounting([recovers ? { ...source, fresh_until: iso(T0 + 1000) } : source], 1, T0)
     const { listener } = store.registerWatch({
       operation_id: 'absence', label: 'Missing heartbeat',
       condition: { type: 'missing_expected_event', family: 'ci', event_type: 'heartbeat', filters: [], window_ms: 10_000, deadline_at: iso(T0 + 10_000), require_complete_coverage: true },
@@ -290,6 +367,7 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
       target: targetMate('alpha'),
     }, T0)
+    if (mode === 'recovery with tick') store.processTicks(T0 + 2000)
     if (mode === 'pause') {
       store.pauseListener(listener.listener_id, listener.caller, undefined, T0 + 1000)
       store.resumeListener(listener.listener_id, listener.caller, T0 + 2000)
@@ -302,7 +380,8 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       gap_id: 'gap:late', source_id: null, reason: 'dropped_events', expected_count: 1, accounted_count: 0,
       missing_count: 1, from_cursor: null, to_cursor: null, detected_at: iso(T0 + 11_000), detail: 'Gap during catch-up',
     }, T0 + 11_000)
-    expect(store.processTicks(T0 + 12_000).deliveries).toHaveLength(mode === 'healthy' ? 1 : 0)
+    expect(store.processTicks(T0 + 12_000).deliveries).toHaveLength(mode === 'healthy' || mode === 'boundary' ? 1 : 0)
+    if (recovers || mode === 'expired') expect(store.getListener(listener.listener_id)?.status_reason).toMatch(/^Unknown because/)
     store.close()
   })
 
@@ -1334,14 +1413,37 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     expect(event?.summary).toBe(summary)
   })
 
-  it('humanizes workflow and check conclusions with and without a workflow name or topic run number', () => {
+  it('names workflow runs and deployments without treating the attempt or default provider environment as a label', () => {
+    const prefix = `tinstar.coordinator.workflow.${'a'.repeat(64)}`
+    const topic = `${prefix}.42.2`
+    const run = {
+      schema: 'tinstar.state.v1', topic, event_id: 'run', source_id: 'github:workflow-completion',
+      observed_at: iso(T0), fresh_until: iso(T0 + 180_000), state: { conclusion: 'success' },
+    }
+    const ref = { workflow: 'Evening checks', repository: 'application' }
+    expect(normalizeIncomingEvent(topic, run, iso(T0))?.summary).toBe('A CI run passed')
+    expect(normalizeIncomingEvent(topic, { ...run, evidence: { source_reference: ref } }, iso(T0)))
+      .toMatchObject({ summary: 'CI: Evening checks passed (application)', topic, state: run.state, revision: null })
+    const deploy = {
+      ...run, topic: `${prefix}.${'b'.repeat(64)}.${'c'.repeat(64)}`, source_id: 'github:workflow-deployment',
+      state: { revision: 'd'.repeat(64) },
+    }
+    const rollout = { ...ref, workflow: 'Preview rollout' }
+    expect(normalizeIncomingEvent(deploy.topic, { ...deploy, evidence: { source_reference: rollout } }, iso(T0)))
+      .toMatchObject({ summary: 'application deployed (Preview rollout)', state: deploy.state })
+    expect(normalizeIncomingEvent(deploy.topic, {
+      ...deploy, evidence: { source_reference: { ...rollout, environment: 'staging' } },
+    }, iso(T0))?.summary).toBe('application deployed to staging')
+  })
+
+  it('humanizes workflow and check conclusions with and without a workflow name', () => {
     const genericTopic = 'tinstar.state.github.workflow.run'
     const numberedTopic = 'tinstar.state.github.workflow.1234567890'
     const baseState = {
       schema: 'tinstar.state.v1', topic: genericTopic, event_id: 'run', source_id: 'github:workflow-completion',
       observed_at: iso(T0), fresh_until: iso(T0 + 1000), state: { conclusion: 'timed_out' },
     }
-    expect(normalizeIncomingEvent(genericTopic, baseState, iso(T0))?.summary).toBe('CI run timed out')
+    expect(normalizeIncomingEvent(genericTopic, baseState, iso(T0))?.summary).toBe('A CI run timed out')
     expect(normalizeIncomingEvent(genericTopic, {
       ...baseState, evidence: { source_reference: { workflow: 'Build' } },
     }, iso(T0))?.summary).toBe('CI: Build timed out')
@@ -1358,7 +1460,7 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
         ...baseState,
         topic: numberedTopic,
         state: { conclusion },
-      }, iso(T0))?.summary).toBe(`CI run 1234567890 ${expected}`)
+      }, iso(T0))?.summary).toBe(`A CI run ${expected}`)
       expect(normalizeIncomingEvent(numberedTopic, {
         ...baseState,
         topic: numberedTopic,
@@ -1514,7 +1616,7 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       },
       {
         subject: wfTopic,
-        expectedSummary: 'Workflow deployment updated',
+        expectedSummary: 'A deployment succeeded',
         payload: {
           schema: 'tinstar.state.v1',
           kind: 'state',

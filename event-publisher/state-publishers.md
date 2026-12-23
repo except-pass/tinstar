@@ -290,8 +290,9 @@ subjects. Give read and consumer access only to the work wait coordinator
 and the administering identity. Keep the workflow prefix out of shared
 streams, cross-account exports, and home credentials. Exact-attempt subjects carry the
 repository token, run ID and attempt, with the conclusion in the state.
-Both frame types omit repository names, workflow paths, branch names,
-plaintext commit SHAs and raw provider evidence.
+Both frame types carry only the workflow display name and short repository
+name in `evidence.source_reference`. They omit the repository owner, workflow
+path, branch, plaintext commit SHA and raw provider evidence.
 See the [work wait routing rules](work-waits.md#set-up-the-coordinator)
 for inbox delivery.
 

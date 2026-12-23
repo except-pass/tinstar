@@ -175,11 +175,6 @@ function humanizeConclusion(raw: string, plural = false): string {
   return (plural ? entry.plural : undefined) ?? entry.singular
 }
 
-function extractTopicRunNumber(topic: string): string | null {
-  const lastSegment = topic.split('.').pop()?.trim() ?? ''
-  return /^\d+$/.test(lastSegment) ? lastSegment : null
-}
-
 function humanizeReason(reason: string): string {
   const known: Record<string, string> = {
     missing_unblock_condition: 'Waiting card needs unblock condition',
@@ -282,16 +277,18 @@ function summarizeState(input: {
     sourceId === 'github:workflow-completion'
   ) {
     const workflow = nonEmptyString(evidenceRef?.workflow) ?? nonEmptyString(evidenceRef?.workflow_name)
-    const runNumber = extractTopicRunNumber(topic)
-    const runLabel = runNumber ? `CI run ${runNumber}` : 'CI run'
-    if (unavailable) return workflow ? `CI: ${workflow} status unavailable` : `${runLabel} status unavailable`
-    const rawConclusion = nonEmptyString(rawState.conclusion)
-    if (rawConclusion) {
-      const phrase = humanizeConclusion(rawConclusion)
-      return workflow ? `CI: ${workflow} ${phrase}` : `${runLabel} ${phrase}`
+    const repository = shortRepoName(nonEmptyString(evidenceRef?.repository))
+    const label = workflow ? `CI: ${workflow}` : 'A CI run'
+    const suffix = repository ? ` (${repository})` : ''
+    if (unavailable) return `${label} status is unavailable${suffix}`
+    const conclusion = nonEmptyString(rawState.conclusion)
+    if (nonEmptyString(rawState.revision) && (!conclusion || conclusion === 'success')) {
+      // GitHub's default provider environment does not identify the deployment target.
+      const target = nonEmptyString(evidenceRef?.environment)
+      const detail = target ? ` to ${target}` : workflow ? ` (${workflow})` : ''
+      return repository ? `${repository} deployed${detail}` : `A deployment succeeded${detail}`
     }
-    if (nonEmptyString(rawState.revision)) return workflow ? `CI: ${workflow} updated` : 'Workflow deployment updated'
-    return workflow ? `CI: ${workflow} status updated` : `${runLabel} status updated`
+    return `${label} ${conclusion ? humanizeConclusion(conclusion) : 'was updated'}${suffix}`
   }
 
   if (topic.startsWith('tinstar.state.deployment.') || rawSubject?.type === 'deployment') {
