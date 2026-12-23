@@ -147,8 +147,6 @@ Authenticated via `Authorization: Bearer <mcp-token>` or an authorized owner ses
 
 Reading or replaying the feed never sends, retries, or acknowledges deliveries.
 
-The Eventer page automatically reloads after a release if two checks a minute apart confirm the new build, its HTML and main script load successfully, and there has been no input for five minutes.
-
 ## Cutover Guards and Storage
 
 Set `journalPath` to the local publisher journal and `relayName` to the matching relay to show [relay accounting](../../event-publisher/jetstream.md#facts-and-recovery) in `tinstar events sources`. Configure `broker` to consume incoming facts and states.

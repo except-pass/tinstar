@@ -8,6 +8,10 @@ While Eventer is open and **Review Ready** is closed, the browser polls the flee
 
 Opening **Review Ready** or leaving Eventer immediately resumes normal polling. Reads already in progress finish on their own. [Workflow saves](reconciliation-queue.md#progressive-display-and-refresh) still refresh both queues immediately.
 
+While Eventer is open, it checks for a new deployment every minute if the page has a build SHA and the API shares its origin. The page reloads automatically only after two consecutive checks report the same SHA that differs from the open page’s SHA and the browser successfully downloads the HTML and main script.
+
+Opening Eventer starts a five-minute wait before a reload. Each pointer press, wheel event or key press restarts that wait. To prevent loops, the tab records the target build in session storage before reloading. It skips the last attempted build, waits at least ten minutes between automatic reloads and leaves the page open if it cannot verify the record.
+
 ## Layout & Stages
 
 The monitor shows four stages in a fixed order from left to right above the event log.
