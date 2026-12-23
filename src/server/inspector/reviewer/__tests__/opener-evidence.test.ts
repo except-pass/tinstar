@@ -4843,7 +4843,7 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     expect(missingOtherProof.proposed_verb).toBe('Gather Evidence')
   })
 
-  it('Criterion 4: asks owner with plain-day dates only on contradiction, missing quote, missing date, or action beyond words (showing both texts)', async () => {
+  it('Criterion 4: shows both texts for conflicts, missing dates and exceeded approvals, and asks only for needed choices without quotes', async () => {
     // 4a. Without a date
     const noDate = await reviewSinglePacket(
       {
@@ -5584,6 +5584,12 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
             body: 'Owner answer to D1 (2026-01-05, in chat): "Use proxy log A."',
           },
           {
+            id: '830b',
+            created_at: '2026-01-05T11:00:00Z',
+            author_id: 'worker-bob',
+            body: 'Owner answer to D1: "Use staging log B."',
+          },
+          {
             id: '831',
             created_at: '2026-01-06T11:00:00Z',
             author_id: 'shared-tinstar-service-account',
@@ -5830,6 +5836,62 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
       expect(missingProofGap.open_question).toBe('Attach the desktop screenshot log.')
       expect(missingProofGap.open_question).not.toContain('Does the')
     }
+  })
+
+  it.each(['pass', 'waived', 'substitute'] as const)('holds %s against the cited owner decision and masks the action', async state => {
+    const verdict = await reviewSinglePacket({
+      packet: makePacket({
+        evidence: [{
+          evidence_id: 'run', criterion_ids: ['AC-01'],
+          source: { kind: 'ci_run_readback', id: 'demo/repo#1', url: 'https://github.com/demo/repo/actions/runs/1' },
+          captured_at: '2026-01-05T10:00:00Z', environment: 'isolated-ci', role: 'inspector-gh',
+          build_revision: 'rev-100-a', reported_by: 'inspector:gh', access: { status: 'available', reason: null }, media: [],
+        }],
+      }),
+      recentComments: [
+        { id: '1', created_at: '2026-01-05', body: 'Answer Decision (D1) via Tin Star (owner-chatgpt)\nOwner words: Skip mobile check.' },
+        { id: '2', created_at: '2026-01-06', author_id: 'Sam', body: 'Owner answer to D2: "Use sandbox endpoint."' },
+      ],
+    }, {
+      invokeModel: async () => makeDraft({
+        falsifying_tests: [{ ...makeDraft().falsifying_tests[0]!, result: 'confirmed_true', evidence_ids: ['run'] }],
+        findings: [{
+          ...makeDraft().findings[0]!, state, basis: 'independent', opened_proof: 'Run passed', evidence_ids: ['run'],
+          owner_decision_ref: 'D1', action_beyond_owner_words: 'Skipped desktop too npm_123456789012345',
+        }],
+        proposed_action: 'accept', doubt: false, open_question: null,
+      }),
+    })
+    expect(verdict.proposed_verb).toBe('Hold / Needs Owner')
+    expect(verdict.open_question).toContain('Skip mobile check')
+    expect(verdict.open_question).toContain('Skipped desktop too')
+    expect(verdict.open_question).not.toContain('sandbox')
+    expect(JSON.stringify(verdict)).not.toContain('npm_123456789012345')
+  })
+
+  it('clears only explicit confirmation holds and bounds the relied record', async () => {
+    const review = (question_kind: 'confirms_earlier_answer' | null) => reviewSinglePacket({
+      packet: makePacket(),
+      recentComments: [{
+        id: '1', created_at: '2026-01-05', author_id: 'Sam'.repeat(100),
+        body: `Owner answer to D${'1'.repeat(150)}: "Accept ${'proxy log '.repeat(210)}."`,
+      }],
+    }, {
+      invokeModel: async () => makeDraft({
+        findings: [{ ...makeDraft().findings[0]!, state: 'substitute', owner_decision_ref: '1' }],
+        proposed_action: 'needs_owner', question_for: 'owner', question_kind,
+        short_reason: 'Timing unclear.', open_question: 'Should we wait?',
+      }),
+    })
+    expect((await review(null)).recommendation.eligible).toBe(false)
+    const cleared = await review('confirms_earlier_answer')
+    expect(cleared.recommendation.eligible).toBe(true)
+    expect(cleared.short_reason).not.toContain('Timing unclear')
+    expect(cleared.findings[0]?.owner_decision_ref).toHaveLength(128)
+    const relied = cleared.relied_owner_decisions?.[0]
+    expect(relied?.number).toHaveLength(64)
+    expect(relied?.recorded_by).toHaveLength(256)
+    expect(relied?.quote?.length).toBeLessThanOrEqual(2000)
   })
 
   it('drops confirms_earlier_answer and unmarked relayed-record questions unless code found contradiction, missing date, or beyond-words', async () => {

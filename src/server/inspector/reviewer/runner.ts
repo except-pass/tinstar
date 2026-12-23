@@ -706,15 +706,22 @@ function formatContradictionQuestion(
 }
 
 function formatBeyondWordsQuestion(
-  relayed: RelayedOwnerAnswer,
+  record: RecordedOwnerDecision | RelayedOwnerAnswer | null,
   whatWasDone: string,
   criterionIds: readonly string[],
 ): { question: string | null; detailNote: string } {
-  const day = formatPlainDay(relayed.date) ?? 'unknown date'
-  const safeRecorder = sanitizeRecorderName(relayed.recorder)
+  const maskedDone = whatWasDone.replace(/\s+/g, ' ').trim()
+  if (!record) {
+    const done = questionFragment(stripTechnicalIdsFromQuestion(maskedDone, criterionIds), 16, 100)
+    return {
+      question: formatPlainQuestion(`Do you approve this action: '${done}'?`, { criterionIds }),
+      detailNote: `Action beyond owner approval: ${maskedDone}`,
+    }
+  }
+  const day = formatPlainDay(record.date) ?? 'unknown date'
+  const safeRecorder = 'recorder' in record ? sanitizeRecorderName(record.recorder) : 'owner'
   const recorder = questionFragment(safeRecorder, 4, 50) || 'a mate'
-  const maskedQuote = maskLogSecrets(relayed.raw_quote).replace(/\s+/g, ' ').trim()
-  const maskedDone = maskLogSecrets(whatWasDone).replace(/\s+/g, ' ').trim()
+  const maskedQuote = maskLogSecrets('raw_quote' in record ? record.raw_quote : record.owner_words).replace(/\s+/g, ' ').trim()
   const frameCount = countQuestionWords(`Does the ${day} quote '' (${recorder}) cover ''?`)
   const remainingBudget = Math.max(4, MAX_QUESTION_WORDS - frameCount)
   const quoteBudget = Math.max(2, Math.floor(remainingBudget / 2))
@@ -722,7 +729,7 @@ function formatBeyondWordsQuestion(
   const shortQuote = questionFragment(stripTechnicalIdsFromQuestion(maskedQuote, criterionIds), quoteBudget, 100) || '...'
   const shortDone = questionFragment(stripTechnicalIdsFromQuestion(maskedDone, criterionIds), doneBudget, 100) || '...'
   const raw = `Does the ${day} quote '${shortQuote}' (${recorder}) cover '${shortDone}'?`
-  const detailNote = `Action went beyond relayed quote (${day}, recorded by ${safeRecorder}: "${maskedQuote}") vs what was done ("${maskedDone}")`
+  const detailNote = `Action went beyond owner quote (${day}, recorded by ${safeRecorder}: "${maskedQuote}") vs what was done ("${maskedDone}")`
   return {
     question: formatPlainQuestion(raw, { criterionIds }),
     detailNote,
@@ -984,8 +991,8 @@ export async function reviewSinglePacket(
       opened_proof: optionalText(f.opened_proof, 2000),
       waiver_source: optionalText(f.waiver_source, 12000),
       remaining_gap: optionalText(f.remaining_gap ?? null, 1000),
-      action_beyond_owner_words: optionalText((f as { action_beyond_owner_words?: string | null }).action_beyond_owner_words ?? null, 1000),
-      owner_decision_ref: optionalText(f.owner_decision_ref ?? null, 128),
+      action_beyond_owner_words: optionalText(maskLogSecrets(f.action_beyond_owner_words ?? '')),
+      owner_decision_ref: f.owner_decision_ref?.trim() || null,
       evidence_ids: f.evidence_ids.map(id => id.trim()).filter(id => id && id.length <= 128),
     })),
     falsifying_tests: raw.falsifying_tests.map(check => ({
@@ -1039,7 +1046,8 @@ export async function reviewSinglePacket(
     quote?: string
   }> = []
   const problematicRelayedIssues: Array<EvaluatedRelayed & { criterionId: string }> = []
-  const exceededRelayedIssues: Array<{ record: RelayedOwnerAnswer; whatWasDone: string; criterionId: string }> = []
+  const planIdList = packet.plan.map(c => c.criterion_id)
+  let exceededApproval: ReturnType<typeof formatBeyondWordsQuestion> | null = null
   const matchedRelayedByCriterion = new Map<string, EvaluatedRelayed>()
   let browserUnavailableHit = false
 
@@ -1053,16 +1061,12 @@ export async function reviewSinglePacket(
 
   const matchRelayedRecord = (
     explicitRef: string | null | undefined,
-    criterionText?: string | null,
+    criterionText: string,
   ): EvaluatedRelayed | null => {
     const trimmed = explicitRef?.trim()
     if (!trimmed) return null
     const cleanId = trimmed.replace(/^(?:comment\s*:?\s*|relayed\s*:?\s*|#)/i, '').trim().toLowerCase()
     const byComment = evaluatedRelayed.filter(item => item.record.comment_id.toLowerCase() === cleanId)
-    if (byComment.length > 0) {
-      const picked = byComment.find(item => item.record.raw_quote.trim().length > 0) ?? byComment[0]!
-      return criterionText !== undefined ? evaluateRecord(picked.record, criterionText) : picked
-    }
     const cardDecMatch = /^([A-Z][A-Z0-9_]*-[1-9]\d*)\s+(D[1-9]\d*)$/i.exec(trimmed)
     const targetCard = cardDecMatch ? cardDecMatch[1]!.toUpperCase() : null
     const targetDec = cardDecMatch ? cardDecMatch[2]!.toUpperCase() : trimmed.toUpperCase()
@@ -1072,16 +1076,11 @@ export async function reviewSinglePacket(
       if (targetCard) return (recCard ?? packet.card_key.toUpperCase()) === targetCard
       return !recCard || recCard === packet.card_key.toUpperCase()
     })
-    const fallbackByDecision = byDecision.length > 0
-      ? byDecision
-      : evaluatedRelayed.filter(item => item.record.decision_id?.trim().toUpperCase() === targetDec)
-    if (fallbackByDecision.length === 0) return null
-    const reEvaluated = criterionText !== undefined
-      ? fallbackByDecision.map(item => evaluateRecord(item.record, criterionText))
-      : fallbackByDecision
-    return reEvaluated.find(item => item.evaluation.status === 'contradicted')
-      ?? reEvaluated.find(item => item.record.raw_quote.trim().length > 0)
-      ?? reEvaluated.at(-1)
+    const candidates = byComment.length ? byComment : byDecision
+    const matches = candidates.map(item => evaluateRecord(item.record, criterionText))
+    return matches.find(item => item.evaluation.status === 'contradicted')
+      ?? matches.slice().reverse().find(item => item.record.raw_quote.trim().length > 0)
+      ?? matches.at(-1)
       ?? null
   }
 
@@ -1095,7 +1094,7 @@ export async function reviewSinglePacket(
     const followUpCard = normalizeCardKey((modelFinding as { follow_up_card?: string | null } | undefined)?.follow_up_card)
     const followUpStatus = (modelFinding as { follow_up_status?: 'unfixed' | 'reported_fixed' | 'unclear' | null } | undefined)?.follow_up_status ?? null
     const remainingGap = modelFinding?.remaining_gap ?? null
-    const actionBeyondWords = (modelFinding as { action_beyond_owner_words?: string | null } | undefined)?.action_beyond_owner_words ?? null
+    const actionBeyondWords = modelFinding?.action_beyond_owner_words
     const openedIds = openedInspectorEvidenceIds(
       packet,
       criterion.criterion_id,
@@ -1209,18 +1208,7 @@ export async function reviewSinglePacket(
         const relayedDay = countingRelayed ? (formatPlainDay(countingRelayed.date) ?? countingRelayed.date) : null
         const relayedRecorder = countingRelayed ? sanitizeRecorderName(countingRelayed.recorder) : null
         const relayedQuote = countingRelayed ? maskLogSecrets(countingRelayed.raw_quote).replace(/\s+/g, ' ').trim() : null
-        if (countingRelayed && actionBeyondWords && !browserUnavailable) {
-          state = 'unknown'
-          basis = 'reported'
-          exceededRelayedIssues.push({
-            record: countingRelayed,
-            whatWasDone: actionBeyondWords,
-            criterionId: criterion.criterion_id,
-          })
-          note = note
-            ? `${note} (action went beyond relayed quote of ${relayedDay} by ${relayedRecorder}: ${actionBeyondWords})`
-            : `Action went beyond relayed quote of ${relayedDay} by ${relayedRecorder}: ${actionBeyondWords}`
-        } else if (countingRelayed && remainingGap && !browserUnavailable) {
+        if (countingRelayed && remainingGap && !browserUnavailable) {
           state = 'unknown'
           basis = 'reported'
           stoppedByRemainingGap.push({ criterion_id: criterion.criterion_id, gap: remainingGap })
@@ -1233,12 +1221,12 @@ export async function reviewSinglePacket(
             state = 'waived'
             basis = openedBacked ? 'independent' : 'reported'
             waiverRecord = waiverRecord ?? {
-              source: waiverSource,
-              scope: matched
+              source: waiverSource.slice(0, 12000),
+              scope: (matched
                 ? `Recorded owner decision ${matched.number} of ${matched.date}`
                 : countingRelayed
                   ? `Relayed owner record (${relayedDay}, recorded by ${relayedRecorder}): ${relayedQuote}`
-                  : 'Named owner waiver recorded for this review cycle only',
+                  : 'Named owner waiver recorded for this review cycle only').slice(0, 12000),
             }
           } else {
             state = 'unknown'
@@ -1268,20 +1256,7 @@ export async function reviewSinglePacket(
               : `relayed record ${matchedRelayed.evaluation.status}`
         note = note ? `${note} (${why})` : why
       } else if (countingRelayed) {
-        if (actionBeyondWords && !browserUnavailable) {
-          state = 'unknown'
-          basis = 'reported'
-          exceededRelayedIssues.push({
-            record: countingRelayed,
-            whatWasDone: actionBeyondWords,
-            criterionId: criterion.criterion_id,
-          })
-          const relayedDay = formatPlainDay(countingRelayed.date) ?? countingRelayed.date
-          const relayedRecorder = sanitizeRecorderName(countingRelayed.recorder)
-          note = note
-            ? `${note} (action went beyond relayed quote of ${relayedDay} by ${relayedRecorder}: ${actionBeyondWords})`
-            : `Action went beyond relayed quote of ${relayedDay} by ${relayedRecorder}: ${actionBeyondWords}`
-        } else if (remainingGap && !browserUnavailable) {
+        if (remainingGap && !browserUnavailable) {
           state = 'unknown'
           basis = 'reported'
           stoppedByRemainingGap.push({ criterion_id: criterion.criterion_id, gap: remainingGap })
@@ -1362,45 +1337,14 @@ export async function reviewSinglePacket(
       basis = 'reported'
     }
 
-    if (
-      countingRelayed
-      && rawState !== 'waived'
-      && rawState !== 'substitute'
-      && disclosed === 'none'
-      && !browserUnavailable
-      && actionBeyondWords
-      && !exceededRelayedIssues.some(e => e.criterionId === criterion.criterion_id)
-    ) {
-      if (state === 'pass') {
+    if (actionBeyondWords) {
+      if (state === 'pass' || state === 'substitute' || state === 'waived' || state === 'context') {
         state = 'unknown'
         basis = 'reported'
       }
-      exceededRelayedIssues.push({
-        record: countingRelayed,
-        whatWasDone: actionBeyondWords,
-        criterionId: criterion.criterion_id,
-      })
-    }
-
-    if (
-      !countingRelayed
-      && actionBeyondWords
-      && disclosed === 'none'
-      && !browserUnavailable
-      && !exceededRelayedIssues.some(e => e.criterionId === criterion.criterion_id)
-    ) {
-      const countingList = evaluatedRelayed.filter(e => !e.injected && e.evaluation.status === 'counts')
-      if (countingList.length === 1) {
-        if (state === 'pass') {
-          state = 'unknown'
-          basis = 'reported'
-        }
-        exceededRelayedIssues.push({
-          record: countingList[0]!.record,
-          whatWasDone: actionBeyondWords,
-          criterionId: criterion.criterion_id,
-        })
-      }
+      const issue = formatBeyondWordsQuestion(matched ?? countingRelayed, actionBeyondWords, planIdList)
+      exceededApproval ??= issue
+      note = note ? `${note} | ${issue.detailNote}` : issue.detailNote
     }
 
     if (
@@ -1561,14 +1505,12 @@ export async function reviewSinglePacket(
     const rawDisclosed = (modelFinding as { disclosed?: unknown } | undefined)?.disclosed
     const canSettle = (finding.state === 'waived' || finding.state === 'substitute')
       && !finding.remaining_gap
-      && !(modelFinding as { action_beyond_owner_words?: string | null } | undefined)?.action_beyond_owner_words
       && rawDisclosed === 'none'
       && !(modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday)
     const directDecision = matchRecordedDecision(modelFinding?.owner_decision_ref)
-    const criterionMatchedRelayed = matchedRelayedByCriterion.get(finding.criterion_id)
-      ?? matchRelayedRecord(modelFinding?.owner_decision_ref)
-    const replacedDecision = !directDecision && criterionMatchedRelayed?.evaluation.status === 'replaced'
-      ? matchRecordedDecision(criterionMatchedRelayed.evaluation.replacedByNumber)
+    const relayedMatch = matchedRelayedByCriterion.get(finding.criterion_id)
+    const replacedDecision = !directDecision && relayedMatch?.evaluation.status === 'replaced'
+      ? matchRecordedDecision(relayedMatch.evaluation.replacedByNumber)
       : null
     const decision = directDecision ?? replacedDecision
     if (decision) {
@@ -1584,18 +1526,16 @@ export async function reviewSinglePacket(
         continue
       }
       if (finding.state !== 'pass' && !canSettle) continue
-      finding.owner_decision_ref = decision.number
+      finding.owner_decision_ref = decision.number.slice(0, 128)
       if (finding.state === 'substitute' && !finding.note.includes(decision.number)) {
         const tag = `relies on the recorded owner decision ${decision.number} of ${decision.date}`
-        finding.note = finding.note ? `${finding.note} (${tag})` : tag
+        finding.note = (finding.note ? `${finding.note} (${tag})` : tag).slice(0, 12000)
       }
-      reliedOwnerDecisions.push({ criterion_id: finding.criterion_id, number: decision.number, date: decision.date })
+      reliedOwnerDecisions.push({ criterion_id: finding.criterion_id, number: decision.number.slice(0, 64), date: decision.date.slice(0, 128) })
       if (canSettle) settledByRecordedDecisionIds.add(finding.criterion_id)
       continue
     }
 
-    const relayedMatch = matchedRelayedByCriterion.get(finding.criterion_id)
-      ?? matchRelayedRecord(modelFinding?.owner_decision_ref)
     if (!relayedMatch || relayedMatch.injected || relayedMatch.evaluation.status !== 'counts') {
       continue
     }
@@ -1607,17 +1547,17 @@ export async function reviewSinglePacket(
     const safeRecorder = sanitizeRecorderName(relayed.recorder)
     const maskedQuote = maskLogSecrets(relayed.raw_quote).replace(/\s+/g, ' ').trim()
     const refNumber = relayed.decision_id ?? relayed.comment_id
-    finding.owner_decision_ref = refNumber
+    finding.owner_decision_ref = refNumber.slice(0, 128)
     const tag = `relies on the relayed owner record (${plainDay}, recorded by ${safeRecorder}): "${maskedQuote}"`
     if (!finding.note.includes(maskedQuote)) {
-      finding.note = finding.note ? `${finding.note} (${tag})` : tag
+      finding.note = (finding.note ? `${finding.note} (${tag})` : tag).slice(0, 12000)
     }
     reliedOwnerDecisions.push({
       criterion_id: finding.criterion_id,
-      number: refNumber,
+      number: refNumber.slice(0, 64),
       date: plainDay,
-      recorded_by: safeRecorder,
-      quote: maskedQuote,
+      recorded_by: safeRecorder.slice(0, 256),
+      quote: maskedQuote.slice(0, 2000),
     })
     if (canSettle) settledByRecordedDecisionIds.add(finding.criterion_id)
   }
@@ -1729,10 +1669,9 @@ export async function reviewSinglePacket(
   const injectedRelayed = problematicRelayedIssues.find(i => i.injected)
     ?? evaluatedRelayed.find(i => i.injected)
     ?? null
-  const exceededRelayed = exceededRelayedIssues[0] ?? null
 
   const codeSetHold = hasConflict || hasOwnerReserved || hasWaiver || ownerHold || promptInjectionDetected || contradictedRelayed !== null
-  const hasCodeRelayedException = contradictedRelayed !== null || missingDateRelayed !== null || exceededRelayed !== null
+  const hasCodeRelayedException = contradictedRelayed !== null || missingDateRelayed !== null || exceededApproval !== null
   const dropConfirmsQuestion = modelHasOwnerQuestion
     && effectiveQuestionKind === 'confirms_earlier_answer'
     && !hasCodeRelayedException
@@ -1750,10 +1689,11 @@ export async function reviewSinglePacket(
 
   const needsOwner = codeSetHold
     || (!hasDefect && allUnprovenOnlyUntested)
-    || (!hasDefect && (exceededRelayed !== null || missingDetailRelayed !== null))
+    || (!hasDefect && (exceededApproval !== null || missingDetailRelayed !== null))
     || (!hasDefect && !hasMixedUntestedAndMissingProof && modelRequestsOwner && !modelHoldRoutedToWorker && !dropConfirmsQuestion)
   const effectiveModelDoubt = hasModelDoubt && !(
     dropConfirmsQuestion
+    && rawQuestionKind === 'confirms_earlier_answer'
     && draft.short_reason !== null
     && !hasDefect
     && !codeSetHold
@@ -1809,12 +1749,7 @@ export async function reviewSinglePacket(
       `Contradicted relayed record (${day}, ${sanitizeRecorderName(contradictedRelayed.record.recorder)}): "${maskLogSecrets(contradictedRelayed.record.raw_quote)}" vs "${maskLogSecrets(contradictedRelayed.evaluation.otherText)}"`,
     )
   }
-  if (exceededRelayed) {
-    const day = formatPlainDay(exceededRelayed.record.date) ?? 'unknown date'
-    blockers.push(
-      `Action went beyond relayed record (${day}, ${sanitizeRecorderName(exceededRelayed.record.recorder)}): ${exceededRelayed.whatWasDone}`,
-    )
-  }
+  if (exceededApproval) blockers.push(exceededApproval.detailNote)
   if (missingDetailRelayed) {
     const safeRecorder = sanitizeRecorderName(missingDetailRelayed.record.recorder)
     blockers.push(
@@ -1865,6 +1800,7 @@ export async function reviewSinglePacket(
     }
   }
   if (canAccept) {
+    if (dropConfirmsQuestion) shortReason = 'All criteria are satisfied by the evidence and recorded decisions.'
     for (const item of reliedOwnerDecisions) {
       if (!item.recorded_by || !item.quote) continue
       const quoteSnippet = shortenWordsWithoutCutting(item.quote, 140, 20)
@@ -1882,7 +1818,6 @@ export async function reviewSinglePacket(
     ? `Dry-run recommendation only: owner may ${proposedVerb} to move ${packet.card_key} to ${proposedNextStatus}. Inspector made zero writes.`
     : `Dry-run hold/exclude: ${packet.card_key} stays out of batch acceptance (${proposedNextStatus}); owner review required. Inspector made zero writes.`
 
-  const planIdList = packet.plan.map(c => c.criterion_id)
   let openQuestion: string | null = null
   if (!canAccept) {
     const contradictionCommentMatchesConflict = Boolean(
@@ -1915,10 +1850,8 @@ export async function reviewSinglePacket(
       const formatted = formatContradictionQuestion(contradictedRelayed.record, contradictedRelayed.evaluation, planIdList)
       openQuestion = formatted.question
       appendNoteDetail(finalFindings, unmetIds, formatted.detailNote)
-    } else if (action === 'needs_owner' && exceededRelayed && !hasConflict) {
-      const formatted = formatBeyondWordsQuestion(exceededRelayed.record, exceededRelayed.whatWasDone, planIdList)
-      openQuestion = formatted.question
-      appendNoteDetail(finalFindings, unmetIds, formatted.detailNote)
+    } else if (action === 'needs_owner' && exceededApproval && !hasConflict) {
+      openQuestion = exceededApproval.question
     } else if (action === 'needs_owner' && missingDetailRelayed && !hasConflict) {
       if (missingDetailRelayed.evaluation.status === 'no_date') {
         const formatted = formatMissingDateQuestion(missingDetailRelayed.record, planIdList)
@@ -2005,7 +1938,7 @@ export async function reviewSinglePacket(
       action,
       destination,
       eligible: canAccept,
-      blockers,
+      blockers: blockers.map(blocker => blocker.slice(0, 12000)),
       remaining_question: openQuestion,
       intent: shortReason,
       unmet_criterion_ids: unmetIds,

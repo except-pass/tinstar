@@ -152,9 +152,11 @@ someone else is not an owner quote and is not put to the owner as if it were
 one.
 
 The reviewer checks relayed quotes for injected instructions and masks secrets.
-A question goes to the owner only when a relayed record is contradicted, is
-missing its quote or date, or when an action went beyond the quoted words,
-showing the record alongside what contradicts it or what was done. Dates in
+A contradiction, a missing date, or an action beyond the quoted words leads
+to one owner question showing both texts. If the quote is missing, the
+reviewer notes the record and never asks the owner to repeat an earlier
+answer. Only when a needed choice is still unknown does the reviewer ask
+for that choice in plain words. Dates in
 questions are shown as a plain day (`YYYY-MM-DD`), never a full timestamp.
 
 Each proposal includes at most one question in a single plain sentence of

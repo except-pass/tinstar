@@ -63,6 +63,7 @@ describe('history reconstruction and exclusions', () => {
     })
     const [owner, relay] = reconstructReviewEpisodes(record)
     expect(owner?.asOfInput.priorComments.map(c => c.id)).toEqual(['2'])
+    expect(owner?.asOfInput.cardOwner).toBe('owner:demo-owner')
     expect(owner?.reconstructable).toBe(true)
     expect(relay).toMatchObject({ excluded: true, reconstructable: false })
   })
@@ -258,6 +259,15 @@ describe('history reconstruction and exclusions', () => {
       replacedByNumber: 'D1',
     })
 
+    const tied = [dated, { ...laterMateContradiction, id: '12b', created_at: dated.created_at }]
+    const [first, second] = extractRelayedOwnerAnswers(tied)
+    expect(evaluateRelayedOwnerAnswer(first!, tied).status).toBe('contradicted')
+    expect(evaluateRelayedOwnerAnswer(second!, tied).status).toBe('counts')
+    const resolved = [...tied, { ...laterOwnerReplacement, id: '13b' }]
+    for (const item of extractRelayedOwnerAnswers(resolved)) {
+      expect(evaluateRelayedOwnerAnswer(item, resolved).status).toBe('replaced')
+    }
+
     const noDate = { ...dated, id: '13', created_at: '' }
     const [noDateRec] = extractRelayedOwnerAnswers([noDate])
     expect(evaluateRelayedOwnerAnswer(noDateRec!, [])).toEqual({ status: 'no_date' })
@@ -325,6 +335,11 @@ describe('history reconstruction and exclusions', () => {
       { quote: 'finish all the other sites.', decision: 'D9', date: '2026-01-08' },
     ])
 
+    expect(evaluateRelayedOwnerAnswer(records[0]!, [multiReceipt])).toMatchObject({
+      status: 'contradicted', otherText: 'finish all the other sites.',
+    })
+    expect(evaluateRelayedOwnerAnswer(records.at(-1)!, [multiReceipt]).status).toBe('counts')
+
     // Custom owner name from card input and curly quotes
     const custom = extractRelayedOwnerAnswers([{
       id: '21',
@@ -350,6 +365,21 @@ describe('history reconstruction and exclusions', () => {
       ].join('\n'),
     }])
     expect(negatives).toEqual([])
+  })
+
+  it('takes dates and decision references from attribution and ignores trailing bullets', () => {
+    const read = (body: string, author_id = 'Wolfgang', created_at = '') =>
+      extractRelayedOwnerAnswers([{ id: '1', body, author_id, created_at }])[0]!
+    const receipt = 'Answer Decision (D1) via Tin Star (worker-sam)\nOwner words: Keep waiver until 2026-06-30.'
+    expect(evaluateRelayedOwnerAnswer(read(receipt), []).status).toBe('no_date')
+    expect(read(receipt, 'Sam', '2026-01-02').date).toBe('2026-01-02')
+    expect(read('Owner said (2026-01-05): Accept proxy log').date).toBe('2026-01-05')
+    expect(read('Owner answered (DEMO-1 D1): Accept proxy log')).toMatchObject({ decision_card: 'DEMO-1', decision_id: 'D1' })
+    expect(read('The owner said "dev only is ok" in chat on 2026-01-05.').date).toBe('2026-01-05')
+    const line = 'Owner answered: "Accept staging log" for D1.\n- Passed'
+    expect(read(line)).toMatchObject({ decision_id: 'D1', recorder: 'Wolfgang' })
+    expect(read(line, 'worker01').recorder).toBe('worker01')
+    expect(read(line, 'U12345678').recorder).toBe('a mate')
   })
 
   it('never exposes raw account ids as recorder and falls back to mate name from text or "a mate"', () => {

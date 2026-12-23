@@ -127,6 +127,7 @@ export type EpisodeInterpretation =
   | 'unknown'
 
 export interface EpisodeAsOfInput {
+  cardOwner?: string | null
   cardKey: string
   cardTitle: string
   productScope: string
@@ -399,6 +400,7 @@ export interface RecordedOwnerDecision {
 }
 
 export interface RelayedOwnerAnswer {
+  quote_index?: number
   comment_id: string
   date: string
   recorder: string
