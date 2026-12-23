@@ -31,6 +31,20 @@ export interface CardFacts {
   parent: { label: string; key: string; url: string | null } | null
 }
 
+function parentFacts(card?: { url?: string; epic?: unknown; initiative?: unknown }): CardFacts {
+  for (const ref of [card?.epic, card?.initiative]) {
+    if (!ref || typeof ref !== 'object') continue
+    const { title, key, url } = ref as Record<string, unknown>
+    if (typeof title !== 'string' || !title.trim()) continue
+    return {
+      area: title.trim(),
+      card_url: card?.url ?? null,
+      parent: typeof key === 'string' && key ? { key, label: title, url: typeof url === 'string' ? url : null } : null,
+    }
+  }
+  return { area: null, card_url: card?.url ?? null, parent: null }
+}
+
 export interface CardSource {
   readonly kind: 'live' | 'isolated'
   readonly label: string | null
@@ -183,19 +197,7 @@ export class JiraCardSource implements CardSource {
   async readFacts(target: InspectorCardTarget): Promise<CardFacts> {
     const result = await this.jiraTarget.get(target.id, false)
     if (result.outcome !== 'available' || !result.card) return { area: null, card_url: null, parent: null }
-    const card = result.card as {
-      url?: string
-      projectName?: string | null
-      epic?: { key?: string | null; title?: string | null; url?: string | null }
-    }
-    const parent = card.epic?.key && card.epic.title
-      ? { label: card.epic.title, key: card.epic.key, url: card.epic.url ?? null }
-      : null
-    return {
-      area: card.projectName ?? null,
-      card_url: card.url ?? null,
-      parent,
-    }
+    return parentFacts(result.card)
   }
 
   playbackMedia(target: InspectorCardTarget) { return this.listMedia(target) }
@@ -347,12 +349,7 @@ export class RemoteTinStarSource implements CardSource {
 
   async readFacts(target: InspectorCardTarget): Promise<CardFacts> {
     const card = this.copies.get(target.id)?.card
-    const parent = (card?.epic ?? card?.initiative) as { key?: string; title?: string; url?: string } | undefined
-    return {
-      area: card?.area ?? (typeof card?.projectName === 'string' ? card.projectName : null),
-      card_url: card?.url ?? null,
-      parent: parent?.key && parent.title ? { key: parent.key, label: parent.title, url: parent.url ?? null } : null,
-    }
+    return parentFacts(card)
   }
 
   private async attachments(target: InspectorCardTarget) {

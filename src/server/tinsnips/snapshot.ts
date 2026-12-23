@@ -22,7 +22,7 @@ export class SnapshotKeeper {
     private readonly liveActions: () => Promise<boolean> | boolean,
   ) {}
 
-  async queue(source: CardSource, options: { fresh?: boolean } = {}): Promise<CachedSnapshot> {
+  async queue(source: CardSource, options: { fresh?: boolean; onListed?: (count: number) => void } = {}): Promise<CachedSnapshot> {
     const scope = source.kind
     if (!options.fresh) {
       const cached = this.memory.get(scope)
@@ -30,7 +30,7 @@ export class SnapshotKeeper {
       const running = this.inflight.get(scope)
       if (running) return running
     }
-    const pending = this.read(source).then(snapshot => {
+    const pending = this.read(source, options.onListed).then(snapshot => {
       if (this.inflight.get(scope) === pending) this.memory.set(scope, snapshot)
       return snapshot
     }).finally(() => {
@@ -59,12 +59,12 @@ export class SnapshotKeeper {
     return this.memory.get(scope)?.answer.snapshot_id ?? this.store.latestSnapshot(scope)?.snapshot_id ?? null
   }
 
-  private async read(source: CardSource): Promise<CachedSnapshot> {
+  private async read(source: CardSource, onListed?: (count: number) => void): Promise<CachedSnapshot> {
     const liveActions = await this.liveActions()
     const packets = new Map<string, ReviewPacket>()
     const copies = new Map<string, QueueCopy>()
     const answer = await buildQueueAnswer({
-      copies, previous: this.memory.get(source.kind)?.copies,
+      onListed, copies, previous: this.memory.get(source.kind)?.copies,
       source,
       store: this.store,
       liveActions,

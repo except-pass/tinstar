@@ -3,7 +3,7 @@ import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ZodError } from 'zod'
 import { ok, fail } from '../api/envelope'
-import { tinsnipsCardAnswerSchema, tinsnipsQueueQuerySchema } from '../../shared/tinsnipsApi'
+import { tinsnipsQueueQuerySchema } from '../../shared/tinsnipsApi'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
 import { TinsnipsNotFoundError, TinsnipsReadError } from './errors'
 import { buildCardAnswer, resolveCardTarget } from './queue'
@@ -62,6 +62,7 @@ export class TinsnipsApi {
     if (!mediaRead && !hasUiHandshake(req)) return fail(res, 'FORBIDDEN', 'UI handshake required', { headers })
 
     const config = await loadTinsnipsConfig(this.root)
+    let responseKey: string | undefined
     try {
       const route = url.pathname.slice(BASE.length + 1)
       if (req.method === 'POST' && /^review\/[^/]+$/.test(route)) {
@@ -81,6 +82,18 @@ export class TinsnipsApi {
           search: url.searchParams.get('search') ?? undefined,
           filter: url.searchParams.get('filter') ?? 'all',
         })
+        responseKey = 'queue'
+        // A single HEAD can show the size before the following GET joins the same read.
+        if (req.method === 'HEAD' && url.searchParams.get('progress') === '1') {
+          const count = await new Promise<number>((resolve, reject) => {
+            this.snapshots[query.scope].queue(this.sourceFor(query.scope), { onListed: resolve })
+              .then(snapshot => resolve(snapshot.answer.cards.length), reject)
+          })
+          res.writeHead(200, { ...headers, 'X-TinSnips-Count': String(count),
+            'Access-Control-Expose-Headers': 'X-TinSnips-Count' })
+          res.end()
+          return true
+        }
         const snapshot = await this.snapshots[query.scope].queue(this.sourceFor(query.scope))
         const search = query.search?.trim().toLowerCase()
         const cards = snapshot.answer.cards.filter(card => {
@@ -154,19 +167,20 @@ export class TinsnipsApi {
       if ((req.method === 'GET' || req.method === 'HEAD') && cardMatch) {
         const scope = (url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live') as 'live' | 'isolated'
         const source = this.sourceFor(scope)
+        const cardKey = decodeURIComponent(cardMatch[1]!)
+        responseKey = /^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(cardKey) ? cardKey : 'card'
         let snapshotId = this.snapshots[scope].latestId(scope)
         if (!snapshotId || !this.actions.scopes[scope].store.snapshot(snapshotId)) {
           snapshotId = (await this.snapshots[scope].queue(source)).answer.snapshot_id
         }
-        const cardKey = decodeURIComponent(cardMatch[1]!)
-        const card = tinsnipsCardAnswerSchema.parse(await buildCardAnswer({
+        const card = await buildCardAnswer({
           source,
           store: this.actions.scopes[scope].store,
           liveActions: Boolean(source.jiraTarget) && (scope === 'isolated' || config.liveActions),
           cardKey,
           snapshotId,
           packet: this.snapshots[scope].packet(scope, cardKey),
-        }))
+        })
         if (req.method === 'HEAD') {
           res.writeHead(200, { ...headers, 'Content-Type': 'application/json' })
           res.end()
@@ -179,6 +193,10 @@ export class TinsnipsApi {
     } catch (error) {
       if (error instanceof Conflict) return fail(res, 'CONFLICT', error.message, { headers })
       if (error instanceof Refused) return fail(res, 'FORBIDDEN', error.message, { headers })
+      if (responseKey && error instanceof ZodError) {
+        for (const issue of error.issues) console.error(responseKey, issue.path.join('.'))
+        return fail(res, 'INTERNAL', 'TinSnips could not prepare a valid review response.', { headers })
+      }
       if (error instanceof ZodError || error instanceof SyntaxError) {
         return fail(res, 'BAD_REQUEST', 'The request is not valid', { headers })
       }

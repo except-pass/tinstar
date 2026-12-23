@@ -94,6 +94,7 @@ export async function buildQueueAnswer(input: {
   liveActions: boolean
   snapshotId?: string
   now?: () => string
+  onListed?: (count: number) => void
   copies?: Map<string, QueueCopy>
   previous?: Map<string, QueueCopy>
   packets?: Map<string, ReviewPacket>
@@ -102,7 +103,8 @@ export async function buildQueueAnswer(input: {
   const listed = await input.source.listReviewCards().catch(() => ({
     targets: [], complete: false, expected: null, reason: 'Queue search failed',
   }))
-  const cards = await runWithConcurrency(listed.targets, 3, async (target): Promise<TinsnipsQueueCard> => {
+  input.onListed?.(listed.targets.length)
+  const cards = await runWithConcurrency(listed.targets, 6, async (target): Promise<TinsnipsQueueCard> => {
     let packet: ReviewPacket | null = null
     let readStatus: TinsnipsQueueCard['read_status'] = 'found'
     let hold: TinsnipsHold | null = null
