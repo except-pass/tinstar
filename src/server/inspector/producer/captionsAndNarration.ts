@@ -83,6 +83,12 @@ export function computeChapterDurationS(
   direction: ProducerChapterDirection,
   targetDurationS?: number,
 ): number {
+  if (direction.narrated) {
+    const { hold_before_s, hold_after_s, stills } = direction.narrated
+    const range = direction.original_time_range
+    const play = range ? range.end_s - range.start_s : (stills ?? []).reduce((sum, item) => sum + item.duration_s, 0)
+    return Number((hold_before_s + play + hold_after_s).toFixed(2))
+  }
   if (direction.original_time_range) {
     const span = direction.original_time_range.end_s - direction.original_time_range.start_s
     if (span > 0) return Math.min(60, Math.max(1, Number(span.toFixed(2))))

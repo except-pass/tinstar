@@ -1,0 +1,190 @@
+import { mkdirSync, rmSync } from 'node:fs'
+import { dirname } from 'node:path'
+import {
+  MAX_CLIP_THREADS,
+  MAX_OUTPUT_CLIP_DURATION_S,
+  createMemoryLimitedFfmpegExecutor,
+  runAtomicFfmpegOutputJob,
+  writeFileAtomic,
+  type ClipJobRunOptions,
+} from './ffmpegRunner'
+import type { NarratedClipSpec } from './types'
+
+const LONG_SIDE = 1280
+const FPS = 30
+
+export interface RecordingProbe {
+  duration_s: number
+  width: number | null
+  height: number | null
+  has_audio: boolean
+  mono: boolean
+}
+
+/** Largest even frame inside 1280 pixels on the long side, never enlarged. */
+export function clipFrame(width: number, height: number): { width: number; height: number } {
+  const scale = Math.min(1, LONG_SIDE / Math.max(width, height))
+  const even = (value: number) => Math.max(2, Math.round((value * scale) / 2) * 2)
+  return { width: even(width), height: even(height) }
+}
+
+function seconds(match: RegExpExecArray | null | undefined): number | null {
+  return match ? Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]) : null
+}
+
+/** Reads length, frame size and sound of a recording. Browser recordings often carry no length, so they are read through. */
+export async function probeRecording(path: string, options: ClipJobRunOptions & { still?: boolean } = {}): Promise<RecordingProbe> {
+  const exec = options.ffmpegExec ?? createMemoryLimitedFfmpegExecutor({
+    detectLimiter: options.detectMemoryLimiter,
+    detectFlock: options.detectFlock,
+    lockFilePath: options.lockFilePath,
+    lockMode: options.lockMode,
+    lockWaitTimeoutMs: options.lockWaitTimeoutMs,
+  })
+  const header = await exec(['-hide_banner', '-i', path], { timeoutMs: options.jobTimeoutMs })
+  if (header.busy) throw new Error('Another clip job is running.')
+  const video = /Stream #[^\n]*Video:(?![^\n]*attached pic)[^\n]*?\b(\d{2,5})x(\d{2,5})\b/.exec(header.stderr)
+  const has_audio = /Stream #[^\n]*Audio:/.test(header.stderr)
+  if (!video && !has_audio) throw new Error('The file holds no readable picture or sound.')
+  const mono = /Stream #[^\n]*Audio:[^\n]*\bmono\b/.test(header.stderr)
+  let duration = seconds(/Duration: (\d+):(\d+):([\d.]+)/.exec(header.stderr))
+  if (options.still) duration = 0
+  else if (!duration) {
+    const read = await exec(['-hide_banner', '-nostats', '-stats_period', '30', '-progress', 'pipe:2', '-i', path, '-map', '0', '-c', 'copy', '-f', 'null', '-'], { timeoutMs: options.jobTimeoutMs })
+    // stderr is kept from its start only, so take the last time that was recorded.
+    duration = seconds([...read.stderr.matchAll(/out_time=(\d+):(\d+):([\d.]+)/g)].at(-1) as RegExpExecArray | undefined)
+  }
+  if (duration === null || (!duration && !options.still)) throw new Error('The length of the recording could not be read.')
+  const turned = /rotation of -?(?:90|270)(?:\.0+)? degrees/.test(header.stderr)
+  const width = video ? Number(video[turned ? 2 : 1]) : null
+  const height = video ? Number(video[turned ? 1 : 2]) : null
+  return { duration_s: duration, width, height, has_audio, mono }
+}
+
+function assTime(value: number): string {
+  const cs = Math.round(Math.max(0, value) * 100)
+  const two = (part: number) => String(part).padStart(2, '0')
+  return `${Math.floor(cs / 360000)}:${two(Math.floor(cs / 6000) % 60)}:${two(Math.floor(cs / 100) % 60)}.${two(cs % 100)}`
+}
+
+/** Burned-in state labels, sized so they stay readable when the clip is 390 pixels wide. */
+export function labelsAsAss(spec: Pick<NarratedClipSpec, 'labels' | 'frame'>): string {
+  const { width, height } = spec.frame
+  const size = Math.round(width * 0.05)
+  const edge = Math.round(width * 0.025)
+  return [
+    '[Script Info]', 'ScriptType: v4.00+', `PlayResX: ${width}`, `PlayResY: ${height}`, 'WrapStyle: 0', '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV',
+    `Style: State,DejaVu Sans,${size},&H00FFFFFF,&H00231A10,&H00231A10,1,3,${Math.round(size * 0.25)},0,7,${edge},${edge},${edge}`, '',
+    '[Events]', 'Format: Layer, Start, End, Style, Text',
+    ...spec.labels.map(label => `Dialogue: 0,${assTime(label.start_s)},${assTime(label.end_s)},State,${label.text.replace(/[{}\\\r\n]/g, ' ')}`),
+    '',
+  ].join('\n')
+}
+
+/** Escapes a path once for the filter option and once for the filter graph. */
+function filterPath(path: string): string {
+  return path.replace(/[\\':]/g, '\\$&').replace(/[\\'[\],;]/g, '\\$&')
+}
+
+/**
+ * One MP4: the opening picture is held while the narrator speaks, then the
+ * original plays untouched at its own speed and level, then the last picture
+ * is held. Voice and original sound are never mixed over each other.
+ */
+export async function makeNarratedClip(params: {
+  spec: NarratedClipSpec
+  /** The recording and its excerpt, or null when the clip is made of still pictures. */
+  source: { path: string; startS: number; endS: number } | null
+  stills: Array<{ path: string; durationS: number }>
+  outputPath: string
+} & ClipJobRunOptions): Promise<void> {
+  const { spec, source, stills } = params
+  const playS = source ? source.endS - source.startS : stills.reduce((sum, item) => sum + item.durationS, 0)
+  const totalS = spec.hold_before_s + playS + spec.hold_after_s
+  if (!(playS > 0) || totalS > MAX_OUTPUT_CLIP_DURATION_S) {
+    throw new Error(`Clip duration ${totalS.toFixed(2)}s must be above 0 and at most ${MAX_OUTPUT_CLIP_DURATION_S}s.`)
+  }
+  const { width, height } = spec.frame
+  const inputs: string[] = []
+  const graph: string[] = []
+  const total = totalS.toFixed(3)
+
+  if (source) {
+    inputs.push('-ss', source.startS.toFixed(3), '-t', playS.toFixed(3), '-i', source.path)
+    graph.push(spec.has_video === false
+      ? `color=c=0x101a23:s=${width}x${height}:r=${FPS}:d=${total}[pic]`
+      : `[0:v:0]fps=${FPS}:start_time=0,scale=${width}:${height},setsar=1,`
+        + `tpad=start_mode=clone:start_duration=${spec.hold_before_s.toFixed(3)}:stop_mode=clone:stop_duration=${(spec.hold_after_s + 2).toFixed(3)}[pic]`)
+  } else {
+    // Each picture is decoded once and held, so large pictures stay inside the memory limit.
+    stills.forEach((still, index) => {
+      const length = still.durationS.toFixed(3)
+      inputs.push('-i', still.path)
+      graph.push(`[${index}:v:0]scale=${width}:${height}:force_original_aspect_ratio=decrease,`
+        + `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=0x101a23,setsar=1,format=yuv420p,fps=${FPS},`
+        + `tpad=stop_mode=clone:stop_duration=${length},trim=0:${length}[s${index}]`)
+    })
+    graph.push(`${stills.map((_, index) => `[s${index}]`).join('')}concat=n=${stills.length}:v=1:a=0[pic]`)
+  }
+
+  const labels = `${params.outputPath}.ass`
+  const sound = `${params.outputPath}.wav`
+  mkdirSync(dirname(params.outputPath), { recursive: true })
+  try {
+    // Sound is mixed first. In one graph ffmpeg queues decoded video while it
+    // waits for the later voice lines, and a long clip then exceeds 2 GB.
+    await runAtomicFfmpegOutputJob({
+      outputPath: sound,
+      failureLabel: 'Sound mix',
+      options: params,
+      buildArgs: tempPath => ['-hide_banner', '-nostats', ...soundArgs(spec, source, playS, totalS), '-y', tempPath],
+    })
+    writeFileAtomic(labels, labelsAsAss(spec))
+    graph.push(`[pic]subtitles=filename=${filterPath(labels)},format=yuv420p[vid]`)
+    await runAtomicFfmpegOutputJob({
+      outputPath: params.outputPath,
+      failureLabel: 'Narrated clip',
+      options: params,
+      buildArgs: tempPath => [
+        '-hide_banner', '-nostats', '-threads', String(MAX_CLIP_THREADS), '-filter_complex_threads', String(MAX_CLIP_THREADS),
+        ...inputs, '-i', sound,
+        '-filter_complex', graph.join(';'), '-map', '[vid]', '-map', `${source ? 1 : stills.length}:a:0`, '-t', total,
+        '-threads', String(MAX_CLIP_THREADS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24',
+        '-c:a', 'aac', '-b:a', '160k', '-map_metadata', '-1', '-movflags', '+faststart', '-y', tempPath,
+      ],
+    })
+  } finally {
+    rmSync(labels, { force: true })
+    rmSync(sound, { force: true })
+  }
+}
+
+function soundArgs(
+  spec: NarratedClipSpec,
+  source: { path: string; startS: number } | null,
+  playS: number,
+  totalS: number,
+): string[] {
+  const inputs: string[] = []
+  const plain = 'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo'
+  // One channel spread over two loses 3 dB. This gives it its own level back.
+  const fullLevel = 'volume=3.0103dB'
+  const delay = (value: number) => `adelay=${Math.round(value * 1000)}:all=1`
+  const total = totalS.toFixed(3)
+  const original = source && spec.has_audio
+  if (original) inputs.push('-ss', source.startS.toFixed(3), '-t', playS.toFixed(3), '-i', source.path)
+  // Every track ends with the clip. An endless one makes ffmpeg stall.
+  const graph = [original
+    ? `[0:a:0]aresample=48000:async=1:first_pts=0,${plain},${spec.mono_audio ? `${fullLevel},` : ''}atrim=0:${playS.toFixed(3)},${delay(spec.hold_before_s)},apad=whole_dur=${total}[base]`
+    : `anullsrc=r=48000:cl=stereo:d=${total}[base]`]
+  spec.voice.forEach((track, index) => {
+    inputs.push('-i', track.path)
+    graph.push(`[${index + (original ? 1 : 0)}:a:0]aresample=48000,${plain},${fullLevel},${delay(track.start_s)}[v${index}]`)
+  })
+  graph.push(spec.voice.length
+    ? `[base]${spec.voice.map((_, index) => `[v${index}]`).join('')}amix=inputs=${spec.voice.length + 1}:normalize=0:duration=first[snd]`
+    : '[base]anull[snd]')
+  return [...inputs, '-filter_complex', graph.join(';'), '-map', '[snd]', '-t', total, '-c:a', 'pcm_s16le']
+}
