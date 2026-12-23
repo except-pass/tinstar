@@ -1,5 +1,5 @@
 import { createServer } from 'node:http'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -114,4 +114,53 @@ it('asks for new clips only when a verdict was saved', async () => {
   expect(verdictSaved).not.toHaveBeenCalled()
   await new Reviews(async () => verdict(null), root).run(scope, target, packet, answer(), null, () => {})
   expect(verdictSaved).toHaveBeenCalledWith('DEMO-1')
+})
+
+it('keeps a card open when its clips were stored by an earlier version, and makes them again', async () => {
+  const live = source()
+  store.saveVerdict('DEMO-1', verdict(null))
+  const clips = new LiveClips(live, store, root, { speak, clipJobs: { ffmpegExec } })
+  await clips.request('DEMO-1')
+  const file = join(root, 'tinsnips', 'chapters', 'cards', 'DEMO-1.json')
+  const old = JSON.parse(readFileSync(file, 'utf8'))
+  const [clip] = old.rows
+  for (const row of old.rows) delete row.chapter.source_media_ids
+  writeFileSync(file, JSON.stringify(old))
+
+  const api = new TinsnipsApi(live, new MemoryCardSource('isolated', []), store, root, new TinsnipsStore(join(root, 'isolated.sqlite')))
+  const server = createServer((req, res) => void api.handle(req, res))
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const read = async (key = 'DEMO-1') => {
+      const response = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/api/tinsnips/card/${key}`,
+        { headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1' } })
+      return { status: response.status, body: await response.json() }
+    }
+    const card = async () => tinsnipsCardOkSchema.parse((await read()).body).data
+    expect((await card()).chapters).toEqual([])
+    expect(clips.service.madeFor('DEMO-1', packet.packet_version)).toBe(false)
+    expect(log).not.toHaveBeenCalled()
+
+    await clips.request('DEMO-1', packet)
+    const { chapters } = await card()
+    expect(chapters).toHaveLength(old.rows.length)
+    expect(chapters[0]).toMatchObject({ current: true, media_id: clip.chapter.media_id, source_media_ids: ['5001'] })
+    expect(existsSync(clip.clip_path)).toBe(true)
+
+    // A damaged record is a fault of the clips only. The log names it without quoting the record.
+    writeFileSync(file, 'Private words')
+    expect(await card()).toMatchObject({ chapters: [], packet: { card_key: 'DEMO-1' } })
+    expect(log.mock.calls.flat().join(' ')).toMatch(/Clips could not be read for DEMO-1 SyntaxError at /)
+
+    // Any other fault still answers 503, and the log says where it happened.
+    live.listMedia = async () => { throw new TypeError('Private words') }
+    expect((await read()).status).toBe(503)
+    expect(log.mock.calls.at(-1)!.join(' ')).toMatch(/TinSnips could not answer DEMO-1 TypeError at /)
+    expect(log.mock.calls.flat().join(' ')).not.toContain('Private')
+  } finally {
+    log.mockRestore()
+    server.closeAllConnections()
+    server.close()
+  }
 })
