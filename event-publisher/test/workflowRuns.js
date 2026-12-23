@@ -11,7 +11,7 @@ import { Journal } from '../journal.js'
 import {
   workflowDeploymentSource,
   workflowDeploymentTopic,
-  workflowRunObserver,
+  workflowRunObserver, workflowScanSource,
   workflowRunsConfig,
   workflowRunSource,
   workflowRunSources,
@@ -38,7 +38,7 @@ test('workflow catch-up resumes bounded pages and retries attempts independently
   const workflows = workflowRunsConfig([{ repository, path }, { repository, path: release }], [repository])
   const sources = workflows.map(workflowRunSource)
   const [source] = sources
-  journal.registerSources(sources)
+  journal.registerSources([...sources, workflowScanSource])
   const initial = '2026-01-02T03:00:00.000Z'
   const updated = '2026-01-02T03:04:05.000Z'
   const old = { ...completed(39, '2026-01-01T00:00:00Z'), name: 'Evening checks' }
@@ -107,7 +107,7 @@ test('workflow catch-up resumes bounded pages and retries attempts independently
   }
   await publish(shared, { publish: async () => { throw new Error('workflow state reached the shared relay') } })
   await publish(relay, { publish: async (topic, bytes) => frames.set(topic, JSON.parse(bytes)) })
-  equal(frames.size, 207)
+  equal(frames.size, 208)
   const topic = prefix + '.39.1'
   const frame = frames.get(topic)
   deepEqual(frame, {
@@ -182,7 +182,7 @@ test('latestOnBranch relays only the latest successful revision through the priv
   const deploySource = workflowDeploymentSource(workflows[0])
   const expectedTopic = workflowDeploymentTopic(workflows[0])
   equal(expectedTopic, [prefix, digest(servicePath), digest('main')].join('.'))
-  journal.registerSources(sources)
+  journal.registerSources([...sources, workflowScanSource])
 
   const sha1 = '1'.repeat(40)
   const sha2 = '2'.repeat(40)
@@ -313,8 +313,9 @@ test('latestOnBranch relays only the latest successful revision through the priv
   await publishAll(stateRelay, stateFrames)
   await publishAll(workflowRelay, workflowFrames)
   deepEqual(stateFrames, [])
-  equal(workflowFrames.length, 1)
-  const [{ topic, frame }] = workflowFrames
+  const deployments = workflowFrames.filter(({ topic }) => topic === expectedTopic)
+  equal(deployments.length, 1)
+  const [{ topic, frame }] = deployments
   equal(topic, expectedTopic)
   deepEqual(frame, {
     schema: 'tinstar.state.v1', kind: 'state', event_id: journal.events({ type: 'workflow' }).at(-1).event_id,
@@ -335,7 +336,7 @@ test('latestOnBranch publishes the newest successful rerun on page two across po
     await rm(dir, { recursive: true, force: true })
   })
   const workflow = { repository, path, latestOnBranch: 'trunk' }
-  journal.registerSources(workflowRunSources(workflow))
+  journal.registerSources([...workflowRunSources(workflow), workflowScanSource])
   const runs = Array.from({ length: 100 }, (_, index) => ({
     ...completed(101 - index, '2026-01-02T11:00:00Z'), head_branch: 'trunk',
   }))
@@ -361,4 +362,57 @@ test('latestOnBranch publishes the newest successful rerun on page two across po
     now = new Date(now.getTime() + 60000)
   }
   deepEqual(revisions, [rerun.head_sha, rerun.head_sha])
+})
+
+test('quiet scans renew health, report failures and respect GitHub backoff without extra reads', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-health-'))
+  const journal = new Journal(join(dir, 'journal.sqlite'))
+  t.after(async () => {
+    journal.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const workflows = [{ repository, path }, { repository: 'example/another', path }]
+  journal.registerSources([...workflows.map(workflowRunSource), workflowScanSource])
+  let time = Date.parse('2026-01-02T12:00:00Z')
+  const now = () => new Date(time)
+  let calls = 0
+  let status = 200
+  const reader = githubReader({ now, get: async endpoint => {
+    calls++
+    if (status === 503 && endpoint.includes('another')) throw new Error('private details')
+    return { status: status === 429 ? 429 : 200,
+      headers: new Map([['x-ratelimit-remaining', '4000'], ['retry-after', status === 429 ? '180' : '0']]),
+      body: '{"workflow_runs":[]}' }
+  } })
+  const observe = workflowRunObserver(workflows, reader, { now, activeWaits: async () => [] })
+  const signal = new AbortController().signal
+  const poll = async () => {
+    await observe(journal, signal)
+    time += 60_000
+  }
+  await poll()
+  await poll()
+  equal(journal.tail(), 1)
+  await poll()
+  equal(journal.tail(), 2)
+  status = 503
+  await poll()
+  status = 429
+  await poll()
+  await poll()
+  equal(calls, 9)
+  const relay = { name: 'scan', stream: 'TINSTAR_WORKFLOW_STATES', kind: 'workflow-state' }
+  const frames = []
+  await publishPage(journal, relay, { publish: async (_, bytes) => frames.push(JSON.parse(bytes)) },
+    journal.registerRelay(relay), signal)
+  deepEqual(frames.map(frame => frame.state), [
+    { health: 'ok' }, { health: 'ok' },
+    { health: 'partial', reason: 'Could not read all CI runs' },
+    { health: 'unavailable', reason: 'GitHub rate limit delayed CI checks' },
+  ])
+  equal(frames[0].topic, 'tinstar.coordinator.workflow.scan')
+  equal(frames[0].source_id, 'github:workflow-completion')
+  equal(frames[0].observed_at, '2026-01-02T12:00:00.000Z')
+  equal(frames[0].fresh_until, '2026-01-02T12:03:00.000Z')
+  equal(frames[1].observed_at, '2026-01-02T12:02:00.000Z')
 })

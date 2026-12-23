@@ -5,6 +5,7 @@ import { isAbsolute } from 'node:path'
 export const mateToken = /^[a-zA-Z0-9_-]+$/
 export const workflowStateStream = 'TINSTAR_WORKFLOW_STATES'
 export const workflowSubjectPrefix = 'tinstar.coordinator.workflow'
+export const workflowScanTopic = workflowSubjectPrefix + '.scan'
 export const workflowCompletionTopic = /^tinstar\.coordinator\.workflow\.([a-f0-9]{64})\.([1-9]\d*)\.([1-9]\d*)$/
 
 export const workflowBranchTopic = /^tinstar\.coordinator\.workflow\.[a-f0-9]{64}\.[a-f0-9]{64}\.[a-f0-9]{64}$/

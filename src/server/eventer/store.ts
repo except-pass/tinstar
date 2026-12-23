@@ -1,3 +1,4 @@
+import { workflowScanTopic } from '../../../event-publisher/ownerRouting.js'
 import { isDeepStrictEqual } from 'node:util'
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync } from 'node:fs'
@@ -200,6 +201,7 @@ function canonicalSourceSignature(source: EventerSourceHealth): string {
     provider: source.provider,
     family: source.family,
     health: source.health,
+    workflow_scan: source.workflow_scan,
     hasSucceeded: source.health === 'unknown' && source.last_success_at !== null,
     reason: source.reason,
     fresh_until: source.fresh_until,
@@ -238,6 +240,8 @@ function stateSourceHealth(
   existingSource: EventerSourceHealth | undefined,
   nowMs: number,
 ): EventerSourceHealth {
+  // A run describes one attempt and cannot renew or recover the scan.
+  if (existingSource?.workflow_scan) return effectiveSourceHealth(existingSource, nowMs)
   const isFutureObservation = Date.parse(state.observed_at) > nowMs
   const freshUntilMs = Date.parse(state.fresh_until)
   const sourceHealthValue: EventerSourceHealth['health'] =
@@ -272,7 +276,7 @@ function stateSourceHealth(
 
 function effectiveSourceHealth(source: EventerSourceHealth, nowMs: number): EventerSourceHealth {
   if (source.fresh_until === null) return source
-  if (source.health === 'stale' && source.source_id === 'github:workflow-completion' &&
+  if (source.health === 'stale' && !source.workflow_scan && source.source_id === 'github:workflow-completion' &&
       Date.parse(source.fresh_until) <= nowMs &&
       (source.reason === sourceTimeoutReason || /^State \S+ is (fresh|stale)$/.test(source.reason ?? ''))) {
     return quietCiSource(source)
@@ -282,7 +286,7 @@ function effectiveSourceHealth(source: EventerSourceHealth, nowMs: number): Even
   const deadline = Date.parse(source.fresh_until)
   // Absence listeners count coverage through the deadline itself. Boards expire at the boundary.
   if (deadline < nowMs || (board && deadline === nowMs)) {
-    if (source.source_id === 'github:workflow-completion') {
+    if (!source.workflow_scan && source.source_id === 'github:workflow-completion') {
       return quietCiSource(source)
     }
     return {
@@ -2435,6 +2439,26 @@ export class EventerStore {
     nowMs = this.now(),
     targetResolver?: (targetId: string) => { recipient: EventerRecipientTarget; webhookTokenFile?: string } | undefined,
   ): { duplicate: boolean; entry: EventerHistoryEntry | null; deliveries: EventerDelivery[] } {
+    if (state.topic === workflowScanTopic && state.source_id === 'github:workflow-completion') {
+      const previous = this.readSourcesMap().get(state.source_id)
+      const observed = Date.parse(state.observed_at)
+      const health = state.state?.health
+      const duplicate = Boolean(previous?.workflow_scan && previous.last_observed_at &&
+        Date.parse(previous.last_observed_at) >= observed)
+      if (!duplicate && observed <= nowMs && Date.parse(state.fresh_until) > observed &&
+          (health === 'ok' || health === 'partial' || health === 'unavailable')) {
+        this.upsertSourceHealth({
+          source_id: state.source_id, provider: 'github', family: state.family, workflow_scan: true,
+          health, reason: health === 'ok' ? null : typeof state.state?.reason === 'string'
+            ? state.state.reason : 'Could not read all CI runs',
+          last_observed_at: state.observed_at,
+          last_success_at: health === 'ok' ? state.observed_at
+            : previous?.workflow_scan ? previous.last_success_at : null,
+          fresh_until: state.fresh_until, journal_accounting: previous?.journal_accounting ?? null,
+        }, nowMs)
+      }
+      return { duplicate, entry: null, deliveries: [] }
+    }
     const nowIso = new Date(nowMs).toISOString()
     let emitDelta: EventerDelta | null = null
 

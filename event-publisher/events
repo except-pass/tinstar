@@ -22,7 +22,7 @@ import { releaseStateInterval, releaseStateSource, releaseTagObserver, tagInterv
 import { migrationReceipt, MigrationReceiptError, routingReplayCheck } from './routing.js'
 import { readSubscriberConfig, runSubscriber, SubscriberConfigurationError } from './subscriber.js'
 import { loadOwnerRouting, OwnerRoutingConfigurationError } from './ownerRouting.js'
-import { workflowInterval, workflowRunObserver, workflowRunsConfig, workflowRunSources } from './workflowRuns.js'
+import { workflowInterval, workflowRunObserver, workflowRunsConfig, workflowRunSources, workflowScanSource } from './workflowRuns.js'
 
 const usage = `Usage
   events serve --config <file> [--interval <seconds>]
@@ -197,7 +197,7 @@ async function collect(journal, { homes, jira, jiraStateIds, guardian, productio
     if (observeGitHub) sources.push(githubSource)
     if (tags) sources.push(tagSource)
     if (releaseState) sources.push(releaseStateSource)
-    sources.push(...workflows.flatMap(workflowRunSources))
+    if (workflows.length) sources.push(workflowScanSource, ...workflows.flatMap(workflowRunSources))
     if (deployment) sources.push(deploymentSource)
     const taskCaches = new Map(homes.map(home => [home.id, {}]))
     await retryJournalBusy(

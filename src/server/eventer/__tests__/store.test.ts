@@ -422,6 +422,43 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.close()
   })
 
+  it.each(['run only', 'ok', 'partial', 'unavailable', 'expired'])('requires scan coverage for missing CI events (%s)', mode => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const source_id = 'github:workflow-completion'
+    const send = (topic: string, at: number, state: Record<string, string>, ttl = 180_000) => {
+      const frame = normalizeIncomingEvent(topic, {
+        schema: 'tinstar.state.v1', topic, event_id: topic + at, source_id,
+        observed_at: iso(at), fresh_until: iso(at + ttl), state,
+      }, iso(at))
+      if (frame?.kind !== 'state') throw new Error('Expected workflow state')
+      return store.ingestState(frame, at)
+    }
+    const scan = 'tinstar.coordinator.workflow.scan'
+    const run = `tinstar.coordinator.workflow.${'a'.repeat(64)}.42.1`
+    const failure = mode === 'partial' || mode === 'unavailable'
+    if (mode !== 'run only') {
+      expect(send(scan, T0, failure ? { health: mode, reason: 'Read failed' } : { health: 'ok' },
+        mode === 'expired' ? 5000 : 180_000).entry).toBeNull()
+    }
+    send(run, T0 + 1, { conclusion: 'success' })
+    const health = (at: number) => store.getCoverageSummary(at).sources[0]
+    if (failure) expect(health(T0 + 1)).toMatchObject({ health: mode, reason: 'Read failed' })
+    else expect(health(T0 + 1)?.health).toBe('ok')
+    store.registerWatch({
+      operation_id: 'absence', label: 'Missing CI event',
+      condition: { type: 'missing_expected_event', family: 'github', event_type: 'heartbeat',
+        filters: [{ field: 'source_id', op: 'eq', value: source_id }], window_ms: 9000,
+        deadline_at: iso(T0 + 10_000), require_complete_coverage: true },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:alpha', message: 'Absent' },
+      caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('alpha'),
+    }, T0 + 1)
+    expect(store.processTicks(T0 + 11_000).deliveries).toHaveLength(mode === 'ok' ? 1 : 0)
+    expect(health(T0 + 181_000)?.health).toBe(failure ? mode : mode === 'run only' ? 'unknown' : 'stale')
+    store.close()
+  })
+
   it.each(['pause', 'stale', 'unavailable', 'accounting', 'late gap', 'expired', 'recovery with tick', 'recovery without tick', 'quiet CI recovery', 'boundary', 'healthy'])('checks absence coverage through %s', mode => {
     const store = new EventerStore({ dbPath: ':memory:' })
     const source = {

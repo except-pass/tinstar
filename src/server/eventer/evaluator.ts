@@ -389,6 +389,9 @@ function isSourceHealthyFor(
   requireFreshThroughMs?: number,
 ): { ok: boolean; status: EventerEvaluationStatus; reason: string | null } {
   const checkOne = (s: EventerSourceHealth): { ok: boolean; status: EventerEvaluationStatus; reason: string | null } | null => {
+    if (s.source_id === 'github:workflow-completion' && (!s.workflow_scan || !s.fresh_until)) {
+      return { ok: false, status: 'unknown', reason: 'No CI scan report covers this window' }
+    }
     if (s.health === 'stale' || (s.fresh_until !== null && Date.parse(s.fresh_until) < nowMs)) {
       return { ok: false, status: 'source_stale', reason: s.reason ?? `Source ${s.source_id} is stale` }
     }
