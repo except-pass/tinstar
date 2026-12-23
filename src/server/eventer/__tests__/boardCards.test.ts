@@ -140,6 +140,7 @@ function makeBoardObservation(
 function makeService(dir: string, now = () => T0) {
   return new EventerService({
     dbPath: join(dir, 'eventer.sqlite'),
+    requireWaitRegistration: false,
     retention: { maxEvents: 100, maxDeltas: 500, maxAgeMs: 86_400_000, processedRetentionMs: 86_400_000, closedWatchRetentionMs: 86_400_000 },
     targets: [],
     delivery: { maxAttempts: 3, initialBackoffMs: 100, maxBackoffMs: 1000, timeoutMs: 1000 },
