@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import fixtureBundle from '../../shared/eventer.fixture.json'
 import {
   eventerReplayFixtureBundleSchema,
+  reconcileJournalAccounting,
   type EventerDelta,
   type EventerHistoryEntry,
   type EventerSnapshot,
@@ -290,6 +291,27 @@ describe('EventerMonitor pure store', () => {
     const stale = advance(initial, [{ kind: 'source_health_changed', source: { ...source, health: 'stale' } }])
     expect(stale.coverage?.status).toBe('partial')
     expect(advance(stale, [{ kind: 'source_health_changed', source }]).coverage?.status).toBe('complete')
+  })
+
+  it('clears only the recovered source health gap from live and rebuilt coverage', () => {
+    const publisher = { ...initial.sources[0]!, source_id: 'publish:mate.alpha.sample.v1:fixture:one', provider: 'publish', family: 'team' as const }
+    const other = initial.sources[0]!
+    const sources = [publisher, other].map(source => ({ ...source, health: 'stale' as const, journal_accounting: null }))
+    const { gaps, status } = reconcileJournalAccounting(sources, 0, bundle.snapshot.server_time)
+    const snapshot = { ...bundle.snapshot, coverage: { sources, gaps, status, lag_ms: null } }
+    const start = applySnapshot(createInitialMonitorState(), snapshot, T0).state
+    expect(start.gaps).toHaveLength(2)
+    const pending = advance(start, [{ kind: 'source_health_changed', source: { ...publisher, journal_accounting: null } }])
+    expect(pending.gaps).toEqual(start.gaps)
+    const live = advance(pending, [{ kind: 'source_health_changed', source: publisher }])
+    expect(live.gaps).toEqual([gaps[1]])
+    expect(live.coverage).toMatchObject({ status: 'coverage_gap', gaps: live.gaps })
+    const recovered = advance(live, [{ kind: 'source_health_changed', source: other }])
+    expect(recovered.gaps).toEqual([])
+    expect(recovered.coverage).toMatchObject({ status: 'complete', gaps: [] })
+    const rebuilt = applySnapshot({ ...start, cursor: null }, { ...snapshot, coverage: recovered.coverage! }, T0)
+    expect(rebuilt.state.gaps).toEqual([])
+    expect(rebuilt.state.coverage).toEqual(recovered.coverage)
   })
 
   it.each(['source_missing', 'source_stale', 'partial_coverage'] as const)('shows %s on uncertain paths', status => {

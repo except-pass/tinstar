@@ -603,8 +603,10 @@ export function applySnapshot(
   }
 
   const historicalListeners = pruneHistoricalListeners(history, listeners, state.historicalListeners)
-  const gaps = mergeGaps(rebuilding ? state.gaps.filter(gap => !gap.source_id?.startsWith('publish:') ||
-    gap.gap_id !== sourceHealthGapId(gap.source_id)) : [], snap.coverage.gaps)
+  const recovered = new Set(snap.coverage.sources.filter(source => !hasIncompleteCoverage(source))
+    .map(source => sourceHealthGapId(source.source_id)))
+  const gaps = mergeGaps(rebuilding ? state.gaps.filter(gap => !recovered.has(gap.gap_id) &&
+    (!gap.source_id?.startsWith('publish:') || gap.gap_id !== sourceHealthGapId(gap.source_id))) : [], snap.coverage.gaps)
   const latest = history[history.length - 1]
 
   return {
@@ -746,6 +748,10 @@ export function applyDelta(
         const idx = sources.findIndex(s => s.source_id === change.source.source_id)
         if (idx >= 0) sources[idx] = change.source
         else sources.push(change.source)
+        if (!hasIncompleteCoverage(change.source)) {
+          const recovered = sourceHealthGapId(change.source.source_id)
+          gaps = gaps.filter(gap => gap.gap_id !== recovered)
+        }
         break
       }
       case 'coverage_gap_recorded': {
