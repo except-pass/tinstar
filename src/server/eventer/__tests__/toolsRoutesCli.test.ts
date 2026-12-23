@@ -847,7 +847,7 @@ describe('Self-service publishers', () => {
     } finally { service.stop() }
   })
 
-  it('upgrades untimed receipts without losing types, observers or replay results, and applies configured limits', async () => {
+  it('preserves types, observers and replay results on upgrade and counts only new posts', async () => {
     const { service, root, publish, now } = await publisherStack((_req, res) => res.end('{}'))
     const { dbPath } = service.store
     const type = (await publish(register)).type
@@ -864,18 +864,16 @@ describe('Self-service publishers', () => {
         ALTER TABLE eventer_publish_operations DROP COLUMN posted_ms;
       `)
     } finally { db.close() }
-    const path = join(root, 'config.json')
-    const config = JSON.parse(readFileSync(path, 'utf8'))
-    config.reconciliation.eventer.publish.limits = { perTenMinutes: 1, stopMs: 120_000 }
-    writeFileSync(path, JSON.stringify(config))
     const reopened = new EventerService(loadReconciliationConfig(root).eventer!, { configRoot: root, now })
     try {
       expect(reopened.store.publisherTypes()).toEqual([type])
       expect(reopened.store.observers()).toEqual([observer])
       expect(reopened.publishTool(post, alpha)).toMatchObject({ ...first, duplicate_operation: true })
-      expect(reopened.publishTool({ ...post, operation_id: 'new' }, alpha)).toMatchObject({ ok: true })
+      for (let i = 0; i < 20; i++) {
+        expect(reopened.publishTool({ ...post, operation_id: String(i) }, alpha)).toMatchObject({ ok: true })
+      }
       expect(reopened.publishTool({ ...post, operation_id: 'over' }, alpha)).toEqual({
-        ok: false, message: `Publishing stopped until ${new Date(now() + 120_000).toISOString()} after reaching the limit of 1 post in 10 minutes.`,
+        ok: false, message: `Publishing stopped until ${new Date(now() + 86_400_000).toISOString()} after reaching the limit of 20 posts in 10 minutes.`,
       })
     } finally { reopened.stop() }
   })

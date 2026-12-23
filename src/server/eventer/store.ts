@@ -48,7 +48,7 @@ import { workflowBranchTopic } from '../../../event-publisher/ownerRouting.js'
 import { parseWaitLine } from '../../shared/waitingForPolicy'
 import type { JiraRemoval } from '../reconciliation/jiraWork'
 import { parseWaitCondition, type WaitCondition } from '../reconciliation/waitProtocol'
-import type { Observer, PublisherType, PublishLimits, PublishMutation } from './publish'
+import type { Observer, PublisherType, PublishMutation } from './publish'
 import type { BoardSourceSync } from './boardCards'
 import { checkListenerCondition } from './predicates'
 import { absenceCoverageFailure, buildPartialState, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone, stateTopics } from './evaluator'
@@ -662,16 +662,18 @@ export class EventerStore {
 
   // Called after validation, inside publishOnce's immediate transaction. Only accepted
   // manual posts have timestamps, so retries, old receipts and scheduled reads are excluded.
-  checkPostLimit(owner: string, now: number, limits: PublishLimits): PublishStop | undefined {
+  checkPostLimit(owner: string, now: number): PublishStop | undefined {
+    const perTenMinutes = 20
+    const perDay = 100
+    const dayMs = 86_400_000
     const counts = this.db.prepare(`
       SELECT COUNT(*) FILTER (WHERE posted_ms > ?) AS recent, COUNT(*) AS daily
       FROM eventer_publish_operations WHERE owner = ? AND posted_ms > ?
-    `).get(now - 600_000, owner, now - 86_400_000) as { recent: number; daily: number }
-    const posts = (count: number) => count === 1 ? '1 post' : count + ' posts'
-    const limit = counts.recent >= limits.perTenMinutes ? `${posts(limits.perTenMinutes)} in 10 minutes`
-      : counts.daily >= limits.perDay ? `${posts(limits.perDay)} in 24 hours` : undefined
+    `).get(now - 600_000, owner, now - dayMs) as { recent: number; daily: number }
+    const limit = counts.recent >= perTenMinutes ? `${perTenMinutes} posts in 10 minutes`
+      : counts.daily >= perDay ? `${perDay} posts in 24 hours` : undefined
     if (!limit) return
-    const until = now + limits.stopMs
+    const until = now + dayMs
     this.db.prepare(`INSERT INTO eventer_publish_stops (owner, reason, until_ms) VALUES (?, ?, ?)
       ON CONFLICT(owner) DO UPDATE SET reason = excluded.reason, until_ms = excluded.until_ms`)
       .run(owner, limit, until)

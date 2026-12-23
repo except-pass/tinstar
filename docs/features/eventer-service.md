@@ -118,7 +118,7 @@ Registration returns the versioned event type `mate.demo.sample.v1`. Facts retur
 
 Each mate can post up to 20 facts or states in a rolling 10 minutes and 100 in a rolling 24 hours. The next post over either limit is refused and stops that mate’s publishing for 24 hours. The refusal gives the limit and end time. The counts and stop survive restarts. Retries with a stored result and scheduled observations do not count.
 
-During a stop, `list`, `pause` and `cancel` remain available. Eventer refuses new `register`, `fact`, `state`, `create` and `resume` operations until the stop expires. Listeners and wake-ups continue. To adjust the defaults, set `publish.limits` with any of `perTenMinutes` (20), `perDay` (100) and `stopMs` (86400000).
+During a stop, `list`, `pause` and `cancel` remain available. Eventer refuses new `register`, `fact`, `state`, `create` and `resume` operations until the stop expires. Listeners and wake-ups continue.
 
 The optional `publish.sources` array defaults to empty. Each entry needs a unique `name`, a unique credential-free HTTPS `url` without a query or fragment (loopback HTTP is allowed for tests), `fields` and `environments` arrays, and `minIntervalMs`. The source’s own `environments` list controls scheduled reads. The top-level `publish.environments` controls manual facts and states. Invalid publish settings disable publishing while leaving otherwise valid Eventer settings in effect.
 

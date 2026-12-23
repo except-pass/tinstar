@@ -9,7 +9,6 @@ import { EventerOperationConflictError, EventerValidationError, PublishStop, typ
 
 type Policy = NonNullable<EventerConfig['publish']>
 type Source = Policy['sources'][number]
-export type PublishLimits = Policy['limits']
 export type PublishMutation = Exclude<PublishToolInput, { action: 'list' }>
 type Values = Extract<PublishMutation, { action: 'fact' }>['values']
 export type PublisherType = Pick<Extract<PublishMutation, { action: 'register' }>, 'name' | 'version' | 'family' | 'fields'> & {
@@ -207,7 +206,7 @@ export class Publisher {
     validateValues(type, values)
     const now = manual?.now ?? this.now()
     if (manual) {
-      const stop = this.store.checkPostLimit(manual.owner, now, this.policy.limits)
+      const stop = this.store.checkPostLimit(manual.owner, now)
       if (stop) return stop
     }
     const observed_at = new Date(now).toISOString()
