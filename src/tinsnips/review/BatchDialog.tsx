@@ -15,8 +15,11 @@ interface BatchDialogProps {
   onCloseReceipts: () => void
 }
 
-function countResult(receipts: CardReceipt[], result: CardReceipt['result']): number {
-  return receipts.filter((receipt) => receipt.result === result).length
+function receiptSummary(receipts: CardReceipt[]) {
+  return (['accepted', 'skipped', 'failed', 'uncertain'] as const).flatMap(result => {
+    const count = receipts.filter(item => item.result === result).length
+    return count ? [`${count} ${result}`] : []
+  }).join(', ') || 'No receipts received'
 }
 
 export function BatchDialog({
@@ -65,10 +68,7 @@ export function BatchDialog({
               <Icon id="close" />
             </button>
           </div>
-          <h2 id="batch-title">
-            {countResult(receipts, 'accepted')} accepted, {countResult(receipts, 'skipped')} skipped,{' '}
-            {countResult(receipts, 'failed')} failed, {countResult(receipts, 'uncertain')} uncertain
-          </h2>
+          <h2 id="batch-title">{receiptSummary(receipts)}</h2>
           {receipts.map((receipt) => (
             <div className="receipt" key={receipt.id}>
               <strong>{titles.get(receipt.id) ?? receipt.title}</strong>

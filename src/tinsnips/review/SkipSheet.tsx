@@ -66,6 +66,7 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
       ) : (
         <>
           <textarea
+            autoFocus
             rows={4}
             aria-label="Review note"
             placeholder="Add a note for this card"

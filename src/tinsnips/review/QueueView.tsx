@@ -6,6 +6,8 @@ import type { QueueAnswer, QueueCard, QueueFilter } from './types'
 
 interface QueueViewProps {
   client: TinSnipsClient
+  selectedCount: number
+  onResetSelection: () => void
   answer: QueueAnswer
   filter: QueueFilter
   searchOpen: boolean
@@ -22,6 +24,8 @@ interface QueueViewProps {
 export function QueueView({
   client,
   answer,
+  selectedCount,
+  onResetSelection,
   filter,
   searchOpen,
   search,
@@ -72,13 +76,16 @@ export function QueueView({
               <Icon id="play" size={17} />
               Spot-check
             </button>
-            <button className="btn green" type="button" onClick={onApproveBatch} disabled={rec.length === 0}>
+            <button className="btn green" type="button" onClick={onApproveBatch} disabled={selectedCount === 0}>
               <Icon id="yes" size={17} />
-              Approve {rec.length}
+              Approve {selectedCount}
             </button>
           </div>
         </div>
       </section>
+      {selectedCount < rec.length && <button className="mint" type="button" onClick={onResetSelection}>
+        Select all {rec.length} recommended cards
+      </button>}
       <div className="headline">
         <h1>Review queue</h1>
         <button className="icon" type="button" aria-label="Search cards" onClick={onToggleSearch}>
@@ -127,7 +134,7 @@ export function QueueView({
                 <span>
                   <span className="meta">
                     <span className={tone}>{card.id}</span> · {card.area}
-                    {card.held ? ' · Held' : ''}
+                    {card.evidenceRequested ? ' · Evidence requested' : card.held ? ' · Held' : ''}
                   </span>
                   <h3>{card.title}</h3>
                 </span>

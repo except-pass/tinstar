@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
 import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { SAMPLE_QUEUE } from '../../src/tinsnips/review/sampleClient'
@@ -172,7 +172,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(screen.getByRole('button', { name: /Approve 2/ }))
     const confirm = screen.getAllByRole('button', { name: /Approve 2/ }).at(-1)!
     fireEvent.click(confirm)
-    expect(await screen.findByText('1 accepted, 1 skipped, 0 failed, 0 uncertain')).toBeInTheDocument()
+    expect(await screen.findByText('1 accepted, 1 skipped')).toBeInTheDocument()
     const receipts = screen.getByRole('dialog', { name: /accepted, 1 skipped/ })
     expect(within(receipts).getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
     expect(within(receipts).getByText('Hold sample checkout until production verification')).toBeInTheDocument()
@@ -242,6 +242,9 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     expect(await screen.findByRole('button', { name: 'Approve' })).toBeDisabled()
     const detail = screen.getByRole('dialog', { name: 'Keep sample export jobs idempotent' })
+    fireEvent.pointerDown(detail, { pointerType: 'touch', clientX: 200, clientY: 100 })
+    fireEvent.pointerUp(detail, { pointerType: 'touch', clientX: 10, clientY: 100 })
+    expect(screen.queryByText('Skip DEMO-202?')).not.toBeInTheDocument()
     expect(within(detail).getByText(/Live actions are switched off/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
     fireEvent.click(screen.getByRole('button', { name: /Approve 2/ }))
@@ -304,5 +307,46 @@ describe('TinSnips action honesty', () => {
     await waitFor(() => expect(client.skipCalls).toHaveLength(2))
     expect(client.skipCalls[1]?.note).toBe('Fix the button')
     expect(client.skipCalls[1]?.operationId).not.toBe(client.skipCalls[0]?.operationId)
+  })
+
+  it('leaves the accepted card and shows the receipt even if queue refresh fails', async () => {
+    const queue = liveQueue()
+    const client = new FakeClient(queue, detailsFromQueue(queue))
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByText('Hold sample checkout until production verification'))
+    client.loadQueue = async () => { throw new Error('Queue offline') }
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    await screen.findByText(/Queue offline/)
+    expect(screen.getByRole('status')).toHaveTextContent('DEMO-203 · Approved · Waiting for Prod Release')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('keeps checking a running review until it completes and stops on close', async () => {
+    const queue = liveQueue()
+    const details = detailsFromQueue(queue)
+    const client = new FakeClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByText('Keep sample export jobs idempotent'))
+    const refresh = await screen.findByText('Refresh evidence')
+    let reads = 0
+    client.loadCardImpl = async id => {
+      reads++
+      const answer = client.cardAnswer(id)
+      answer.card = { ...answer.card, reviewRun: reads < 4
+        ? { state: 'running', message: null }
+        : { state: 'succeeded', message: 'Check finished' } }
+      return answer
+    }
+    vi.useFakeTimers()
+    try {
+      await act(async () => { fireEvent.click(refresh) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
+      expect(screen.getByText('Check finished')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Queue' }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+      expect(reads).toBe(4)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -24,6 +24,8 @@ interface DetailViewProps {
   restore: PlaybackSnapshot | null
   busy: boolean
   actionError: string | null
+  receiptMessage: string | null
+  refreshing: boolean
   onClose: () => void
   onSkip: () => void
   onApprove: () => void
@@ -60,6 +62,8 @@ export function DetailView({
   restore,
   busy,
   actionError,
+  receiptMessage,
+  refreshing,
   onClose,
   onSkip,
   onApprove,
@@ -76,7 +80,12 @@ export function DetailView({
   const swipeStart = useRef<{ x: number; y: number } | null>(null)
   const [chapterId, setChapterId] = useState(restore?.chapterId ?? card.chapters[0]?.id ?? null)
   const [playback, setPlayback] = useState<'original' | 'clip'>(restore?.playback ?? (card.media.originalSrc ? 'original' : 'clip'))
-  const [timeS, setTimeS] = useState(restore?.timeS ?? 0)
+  const initialTime = restore?.timeS ?? card.chapters[0]?.originalStartS ?? card.chapters[0]?.startS ?? 0
+  const [timeS, setTimeS] = useState(initialTime)
+  const [seek, setSeek] = useState<{ time: number; play: boolean } | null>(
+    restore ? null : { time: initialTime, play: false },
+  )
+  const [playHint, setPlayHint] = useState(false)
   const [zoomed, setZoomed] = useState(false)
   const [enlarge, setEnlarge] = useState<{ src: string; label: string } | null>(null)
   const [picture, setPicture] = useState(0)
@@ -97,7 +106,8 @@ export function DetailView({
   const silent = activeChapter?.silentStretches.find(atTime)
   const caption = activeChapter?.captions.find(atTime)?.text
   const cue = !silent ? activeChapter?.narrationCues.find(atTime)?.text : null
-  const subtitle = cue ?? caption ?? silent?.reason ?? activeChapter?.decisiveMoment ?? card.media.caption
+  const inChapter = activeChapter && clipTime >= activeChapter.startS && clipTime < activeChapter.startS + activeChapter.durationS
+  const subtitle = playHint ? 'Press Play to listen.' : !inChapter && activeChapter ? null : cue ?? caption ?? silent?.reason ?? activeChapter?.decisiveMoment ?? card.media.caption
   const formatBlocks = (activeChapter?.blocks ?? []).filter(
     (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
   )
@@ -106,14 +116,15 @@ export function DetailView({
   const pictures = card.pictures.filter(item => sameOriginMediaUrl(item.src))
   const shot = pictures[picture] ?? pictures[0]
   const shotSrc = sameOriginMediaUrl(shot?.src ?? null)
-  const snapshot = (): PlaybackSnapshot => {
+  const leaveForEvidence = () => {
     const video = videoRef.current
-    return {
+    onLeaveForEvidence({
       chapterId,
       playback,
       timeS: video?.currentTime ?? timeS,
       playing: video ? !video.paused : Boolean(restore?.playing),
-    }
+    })
+    video?.pause()
   }
 
   useEffect(() => {
@@ -122,15 +133,23 @@ export function DetailView({
       if (typeof dialog.showModal === 'function') dialog.showModal()
       else dialog.setAttribute('open', '')
     }
-    if (restore) onRestoreUsed()
+    if (restore) {
+      setChapterId(restore.chapterId ?? card.chapters[0]?.id ?? null)
+      setPlayback(restore.playback ?? (card.media.originalSrc ? 'original' : 'clip'))
+      setTimeS(restore.timeS)
+      setSeek({ time: restore.timeS, play: restore.playing })
+      onRestoreUsed()
+    }
   }, [restore, onRestoreUsed])
 
-  const [seek, setSeek] = useState(restore ? { time: restore.timeS, play: restore.playing } : null)
   useEffect(() => {
     const video = videoRef.current
     if (!video || !seek) return
     video.currentTime = seek.time
-    if (seek.play) void video.play()?.catch(() => undefined)
+    if (seek.play) {
+      video.closest('figure')?.scrollIntoView?.({ block: 'nearest' })
+      void video.play()?.catch(() => setPlayHint(true))
+    }
     setSeek(null)
   }, [seek, mediaSrc])
 
@@ -157,6 +176,12 @@ export function DetailView({
     jump(origin + localTime, activeChapter.id, file, !paused)
   }
 
+  const skip = () => {
+    if (!actionsEnabled || busy) return
+    videoRef.current?.pause()
+    onSkip()
+  }
+
   return (
     <dialog
       ref={dialogRef}
@@ -179,13 +204,14 @@ export function DetailView({
         if (!start) return
         if (!swipeAllowed(event.target, event.pointerType)) return
         const swipe = readSwipe(start.x, start.y, event.clientX, event.clientY)
-        if (swipe === 'left') onSkip()
-        if (swipe === 'right') onStageApproval()
+        if (swipe === 'left') skip()
+        if (swipe === 'right' && canApprove) onStageApproval()
       }}
       onPointerCancel={() => {
         swipeStart.current = null
       }}
     >
+      {receiptMessage && <div className="toast" role="status">{receiptMessage}</div>}
       <nav>
         <div className="wrap">
           <button type="button" disabled={busy} onClick={onClose}>
@@ -207,11 +233,11 @@ export function DetailView({
           {card.workItem ? (
             <>
               <span> / </span>
-              <ContextAnchor link={card.workItem} onLeave={() => onLeaveForEvidence(snapshot())} />
+              <ContextAnchor link={card.workItem} onLeave={leaveForEvidence} />
             </>
           ) : null}
           <span> · </span>
-          <ContextAnchor link={card.cardLink} onLeave={() => onLeaveForEvidence(snapshot())} />
+          <ContextAnchor link={card.cardLink} onLeave={leaveForEvidence} />
         </div>
         <h2 id="title">{card.title}</h2>
         <div className="story">
@@ -230,7 +256,7 @@ export function DetailView({
               <span>{failed ? 'No media' : playback === 'clip' && clipSrc ? 'Narrated clip' : card.media.label}</span>
               <span>{card.environment}</span>
             </div>
-            {runLabel(card, busy) ? <p className="source-state">{runLabel(card, busy)}</p> : null}
+            {runLabel(card, refreshing) ? <p className="source-state">{runLabel(card, refreshing)}</p> : null}
             {card.voiceNotice ? <p className="source-state">{card.voiceNotice}</p> : null}
             {card.media.kind === 'video' && mediaSrc ? (
               <>
@@ -256,7 +282,7 @@ export function DetailView({
                   <p className="source-state" role="alert">
                     {failed}{' '}
                     {originalSrc && <a href={originalSrc} target="_blank" rel="noopener noreferrer"
-                      onClick={() => onLeaveForEvidence(snapshot())}>Open original</a>}
+                      onClick={leaveForEvidence}>Open original</a>}
                   </p>
                 ) : <div className="viewer">
                   <video
@@ -274,7 +300,7 @@ export function DetailView({
                     poster={sameOriginMediaUrl(card.media.poster) ?? undefined}
                     aria-label={card.media.label}
                     onTimeUpdate={event => sync(event.currentTarget.currentTime)}
-                    onPlay={() => setPaused(false)}
+                    onPlay={() => { setPaused(false); setPlayHint(false) }}
                     onPause={() => setPaused(true)}
                   />
                 </div>}
@@ -284,7 +310,7 @@ export function DetailView({
                       <button
                         key={chapter.id}
                         type="button"
-                        className={chapter.id === chapterId ? 'active' : ''}
+                        className={inChapter && chapter.id === chapterId ? 'active' : ''}
                         disabled={!chapter.originalSrc && !chapter.clipSrc}
                         onClick={() => jump(chapterTime(chapter), chapter.id, fileFor(chapter))}
                       >
@@ -346,7 +372,7 @@ export function DetailView({
                   block.format === 'reference_actual' ? block.actual.media_url :
                   block.format === 'demonstration' ? block.jump_to_original_url : null
                 if (source && isSafeHttpUrl(source)) {
-                  onLeaveForEvidence(snapshot())
+                  leaveForEvidence()
                   window.open(source, '_blank', 'noopener,noreferrer')
                 } else if (originalSrc) switchFile('original')
                 else dialogRef.current?.querySelector('details')?.setAttribute('open', '')
@@ -378,14 +404,12 @@ export function DetailView({
               </>
             )}
             {card.finding.remainingQuestion ? (
-              <div className="review-note">
-                <div className="question">
-                  <h3 className="gold">Your decision</h3>
-                  <p>{card.finding.remainingQuestion}</p>
-                </div>
+              <div className="question">
+                <h3 className="gold">Your decision</h3>
+                <p>{card.finding.remainingQuestion}</p>
               </div>
             ) : null}
-            {card.finding.requestNote ? <p className="subtitle">{card.finding.requestNote}</p> : null}
+            {card.finding.requestNote ? <p className="subtitle">Evidence requested · {card.finding.requestNote}</p> : null}
             {card.finding.nextStep ? <p>{card.finding.nextStep}</p> : null}
             {card.finding.testGap ? (
               <div className="testnote">
@@ -401,7 +425,7 @@ export function DetailView({
           <summary>
             Acceptance criteria and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
           </summary>
-          <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={busy || card.reviewRun.state === 'running'}>
+          <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={busy || refreshing || card.reviewRun.state === 'running'}>
             Refresh evidence
           </button>
           <p>{card.criteriaIntro}</p>
@@ -410,18 +434,14 @@ export function DetailView({
               <small>{item.id}</small>
               <div>
                 <b>{item.expected}</b>
-                <p>
-                  <small>Worker report</small>
-                  <br />
-                  {item.workerReport}
-                </p>
-                <p>
-                  <small>Independent result</small>
-                  <br />
-                  {item.independentResult}
-                </p>
-                <small className={item.gap ? 'gold' : 'mint'}>{item.statusLabel}</small>
-                {item.gap ? <p>{item.gap}</p> : null}
+                {item.workerReport && item.independentResult ? (
+                  <>
+                    <p><small>Worker report</small><br />{item.workerReport}</p>
+                    <p><small>Independent result</small><br />{item.independentResult}</p>
+                  </>
+                ) : <p>{item.workerReport || item.independentResult || 'No result is recorded.'}</p>}
+                <small className={item.statusLabel === 'Verified' ? 'mint' : 'gold'}>{item.statusLabel}</small>
+                {item.gap && item.gap !== item.workerReport && item.gap !== item.independentResult ? <p>{item.gap}</p> : null}
                 {sourceStateLabel(item.sourceState) ? (
                   <p className="source-state">{sourceStateLabel(item.sourceState)}</p>
                 ) : null}
@@ -442,7 +462,7 @@ export function DetailView({
                       rel="noopener noreferrer"
                       target="_blank"
                       href={item.sourceUrl}
-                      onClick={() => onLeaveForEvidence(snapshot())}
+                      onClick={leaveForEvidence}
                     >
                       View source
                     </a>
@@ -464,9 +484,9 @@ export function DetailView({
           ))}
           <div className="cite">
             {card.related.map((link, index) => (
-              <ContextAnchor key={`${index}-${link.label}-${link.url ?? ''}`} link={link} onLeave={() => onLeaveForEvidence(snapshot())} />
+              <ContextAnchor key={`${index}-${link.label}-${link.url ?? ''}`} link={link} onLeave={leaveForEvidence} />
             ))}
-            <ContextAnchor link={card.cardLink} onLeave={() => onLeaveForEvidence(snapshot())} />
+            <ContextAnchor link={card.cardLink} onLeave={leaveForEvidence} />
           </div>
         </details>
         <details>
@@ -474,7 +494,7 @@ export function DetailView({
           <p>{card.sourceLine}</p>
           <div className="cite">
             {card.sources.map((link, index) => (
-              <ContextAnchor key={`${index}-${link.label}-${link.url ?? ''}`} link={link} onLeave={() => onLeaveForEvidence(snapshot())} />
+              <ContextAnchor key={`${index}-${link.label}-${link.url ?? ''}`} link={link} onLeave={leaveForEvidence} />
             ))}
           </div>
         </details>
@@ -498,7 +518,7 @@ export function DetailView({
                 Approve all {remainingApprovals}
               </button>
             ) : null}
-            <button className="btn" type="button" onClick={onSkip} disabled={busy || !actionsEnabled}>
+            <button className="btn" type="button" onClick={skip} disabled={busy || !actionsEnabled}>
               Skip
             </button>
             <button className="btn green" type="button" onClick={onApprove} disabled={!canApprove}>

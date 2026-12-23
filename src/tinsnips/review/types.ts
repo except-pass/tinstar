@@ -11,6 +11,7 @@ export interface QueueCard {
   title: string
   group: QueueGroup
   held: boolean
+  evidenceRequested: boolean
   destination: string | null
   batchEligible: boolean
   hasEvidence?: boolean

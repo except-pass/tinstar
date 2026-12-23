@@ -37,6 +37,18 @@ export class SampleTinSnipsClient implements TinSnipsClient {
         ? { ...card, skip_path: input.path, bucket: 'needs_input', eligible: false }
         : card,
     )
+    const detail = this.cards.find(item => item.packet.card_key === input.cardId)
+    if (detail) {
+      detail.skip_path = input.path
+      detail.bucket = 'needs_input'
+      detail.eligible = false
+      if (input.path === 'more_evidence' && input.note) {
+        detail.evidence_requests.push({
+          request_id: input.operationId, card_key: input.cardId, review_cycle_id: input.reviewCycleId,
+          text: input.note, requested_at: new Date().toISOString(), state: 'open', result: null,
+        })
+      }
+    }
     this.recount()
     return {
       id: input.cardId,

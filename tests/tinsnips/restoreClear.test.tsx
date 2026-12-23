@@ -17,9 +17,11 @@ describe('TinSnips playback restore', () => {
     saveReturnState({
       cardId: 'DEMO-202',
       chapterId: null,
+      playback: 'clip',
       timeS: 12,
       playing: false,
-      selectedIds: [],
+      selectedIds: ['DEMO-202'],
+      selectedVersions: { 'DEMO-202': 'pkt-demo-202-1' },
       revision: 'pkt-demo-202-1',
     })
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
@@ -27,12 +29,14 @@ describe('TinSnips playback restore', () => {
     const firstVideo = first.querySelector('video')
     expect(firstVideo).toBeTruthy()
     expect(firstVideo!.currentTime).toBe(12)
+    expect(firstVideo!.getAttribute('src')).toContain('/clip')
+    expect(screen.getByRole('button', { name: 'Approve 1' })).toBeInTheDocument()
     expect(loadReturnState()).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     const second = await screen.findByRole('dialog', { name: 'Hold sample checkout until production verification' }, { timeout: 5000 })
     const secondVideo = second.querySelector('video')
     expect(secondVideo).toBeTruthy()
-    expect(secondVideo!.currentTime).toBe(0)
+    expect(secondVideo!.currentTime).toBe(8)
   })
 })

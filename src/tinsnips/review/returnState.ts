@@ -5,6 +5,9 @@ export interface PlaybackReturn {
   timeS: number
   playing: boolean
   selectedIds: string[]
+  selectedVersions?: Record<string, string | null>
+  sample?: boolean
+  flowIds?: string[]
   revision: string
 }
 
