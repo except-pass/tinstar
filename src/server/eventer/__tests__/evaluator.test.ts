@@ -859,4 +859,86 @@ describe('Eventer pure evaluator truth table', () => {
     expect(unrelatedGap.nextStatus).toBe('matched')
     expect(unrelatedGap.reservation?.cause).toBe('match')
   })
+
+  it('7. unchanged state repeats produce identical evaluator matches across next_occurrence, current_state, all_of, count, and missing_expected_event', () => {
+    const makeNamedWatch = (id: string, condition: EventerCondition, lifetime: EventerLifetime = { kind: 'once' }): StoredWatch => {
+      const base = makeWatch(condition, lifetime)
+      return { ...base, listener: { ...base.listener, listener_id: id } }
+    }
+    const runScenario = (includeRepeats: boolean) => {
+      const watches: StoredWatch[] = [
+        makeNamedWatch('w-next', { type: 'next_occurrence', family: 'github', event_type: 'pr.merged', filters: [{ field: 'base_branch', op: 'eq', value: 'main' }] }),
+        makeNamedWatch('w-state', { type: 'current_state', topic: 'tinstar.state.lab.bench-north', filters: [{ field: 'calibrated', op: 'eq', value: true }] }, { kind: 'until_cancelled' }),
+        makeNamedWatch('w-all', {
+          type: 'all_of',
+          parts: [
+            { kind: 'event_in_window', part_id: 'p-evt', window_ms: 60_000, family: 'ci', event_type: 'build.completed', filters: [{ field: 'passed', op: 'eq', value: true }] },
+            { kind: 'current_truth', part_id: 'p-st', topic: 'tinstar.state.lab.bench-north', filters: [{ field: 'calibrated', op: 'eq', value: true }] },
+          ],
+        }),
+        makeNamedWatch('w-count', { type: 'count', mode: 'consecutive', family: 'ci', event_type: 'build.completed', filters: [{ field: 'passed', op: 'eq', value: true }], target_count: 2 }),
+        makeNamedWatch('w-missing', { type: 'missing_expected_event', family: 'ci', event_type: 'heartbeat', filters: [], window_ms: 60_000, deadline_at: iso(T0 + 60_000), require_complete_coverage: true }),
+      ]
+
+      const states = new Map<string, EventerStateObservation>()
+      const matches: Array<{ listenerId: string; matchEventId: string | null }> = []
+      let seq = 10
+
+      const stepState = (st: EventerStateObservation, atMs: number) => {
+        states.set(st.topic, st)
+        const src = okSource(st.source_id, st.family, st.fresh_until)
+        for (let i = 0; i < watches.length; i++) {
+          const d = evaluateWatch(watches[i]!, { kind: 'state', state: st, sequence: ++seq, currentStates: states, sourceHealth: src }, atMs)
+          watches[i] = { ...watches[i]!, listener: { ...watches[i]!.listener, status: d.nextStatus }, progress: d.progress }
+          if (d.reservation?.cause === 'match') matches.push({ listenerId: watches[i]!.listener.listener_id, matchEventId: d.reservation.matchEventId })
+        }
+      }
+
+      const stepFact = (ev: EventerFact, atMs: number) => {
+        const src = okSource(ev.source_id, ev.family, iso(atMs + 3600_000))
+        for (let i = 0; i < watches.length; i++) {
+          const d = evaluateWatch(watches[i]!, { kind: 'fact', event: ev, sequence: ++seq, currentStates: states, sourceHealth: src }, atMs)
+          watches[i] = { ...watches[i]!, listener: { ...watches[i]!.listener, status: d.nextStatus }, progress: d.progress }
+          if (d.reservation?.cause === 'match') matches.push({ listenerId: watches[i]!.listener.listener_id, matchEventId: d.reservation.matchEventId })
+        }
+      }
+
+      const stepTick = (atMs: number) => {
+        const srcMap = new Map([['ci:runner', okSource('ci:runner', 'ci', iso(atMs + 60_000))]])
+        for (let i = 0; i < watches.length; i++) {
+          const d = evaluateWatch(watches[i]!, { kind: 'tick', currentStates: states, sourceHealth: srcMap, coverageGaps: [] }, atMs)
+          watches[i] = { ...watches[i]!, listener: { ...watches[i]!.listener, status: d.nextStatus }, progress: d.progress }
+          if (d.reservation?.cause === 'match') matches.push({ listenerId: watches[i]!.listener.listener_id, matchEventId: d.reservation.matchEventId })
+        }
+      }
+
+      // Initial false state + optional repeats
+      stepState(makeState({ event_id: 's-init', revision: 1, observed_at: iso(T0 + 1000), fresh_until: iso(T0 + 30_000), state: { calibrated: false } }), T0 + 1000)
+      if (includeRepeats) {
+        stepState(makeState({ event_id: 's-rep-1', revision: 2, observed_at: iso(T0 + 2000), fresh_until: iso(T0 + 35_000), state: { calibrated: false } }), T0 + 2000)
+        stepState(makeState({ event_id: 's-rep-2', revision: 3, observed_at: iso(T0 + 3000), fresh_until: iso(T0 + 40_000), state: { calibrated: false } }), T0 + 3000)
+      }
+
+      // Build 1 + PR merged + Build 2
+      stepFact(makeFact({ event_id: 'f-build-1', occurred_at: iso(T0 + 10_000), observed_at: iso(T0 + 10_000) }), T0 + 10_000)
+      stepFact(makeFact({ event_id: 'f-pr', family: 'github', event_type: 'pr.merged', occurred_at: iso(T0 + 15_000), observed_at: iso(T0 + 15_000), fields: { base_branch: 'main' } }), T0 + 15_000)
+      stepFact(makeFact({ event_id: 'f-build-2', occurred_at: iso(T0 + 20_000), observed_at: iso(T0 + 20_000) }), T0 + 20_000)
+
+      // State turns true -> matches w-state and w-all + optional unchanged repeats
+      stepState(makeState({ event_id: 's-true', revision: 4, observed_at: iso(T0 + 25_000), fresh_until: iso(T0 + 90_000), state: { calibrated: true } }), T0 + 25_000)
+      if (includeRepeats) {
+        stepState(makeState({ event_id: 's-true-rep-1', revision: 5, observed_at: iso(T0 + 30_000), fresh_until: iso(T0 + 95_000), state: { calibrated: true } }), T0 + 30_000)
+        stepState(makeState({ event_id: 's-true-rep-2', revision: 6, observed_at: iso(T0 + 35_000), fresh_until: iso(T0 + 100_000), state: { calibrated: true } }), T0 + 35_000)
+      }
+
+      // Missing expected event deadline tick
+      stepTick(T0 + 60_000)
+      return matches
+    }
+
+    const withoutRepeats = runScenario(false)
+    const withRepeats = runScenario(true)
+    expect(withRepeats).toEqual(withoutRepeats)
+    expect(withRepeats.map(m => m.listenerId)).toEqual(['w-next', 'w-count', 'w-state', 'w-all', 'w-missing'])
+  })
 })

@@ -9,6 +9,7 @@ import type {
   RawWorkCardRecord,
   RawWorkComment,
   RecordedOwnerDecision,
+  RelayedOwnerAnswer,
   ReviewEpisode,
 } from './types'
 
@@ -227,6 +228,103 @@ export function extractRecordedOwnerDecisions(
     }
   }
   return [...byNumber.values()]
+}
+
+const RELAYED_VIA_HEADER_RE = /^[^(\r\n]+?\s+via Tin Star\s*\((?<actor>[^)]+)\)(?:\r?\n(?<rest>[\s\S]*))?$/i
+const RELAYED_OWNER_QUOTE_RE =
+  /^(?:Owner\s+(?:said|answered|replied|confirmed|wrote|approved|decided|told\s+us)|(?:Relayed|Quoted)\s+owner\s+(?:answer|words|reply|decision))(?:\s*\((?:recorded\s+by\s+)?(?<recorder>[^)]+)\))?\s*[:\-]\s*(?<quote>.+)$/im
+const RELAYED_OWNER_QUOTED_SPEECH_RE =
+  /^Owner\s+(?:said|answered|replied|confirmed|wrote)\s*["'“](?<quote>[^"'”]+)["'”](?:\s*\((?:recorded\s+by\s+)?(?<recorder>[^)]+)\))?/im
+const RELAYED_BY_LINE_RE =
+  /^(?:Recorded|Relayed|Noted)\s+by\s+(?<recorder>[^:\n]+?)\s*:\s*Owner\s+(?:said|answered|words|replied|confirmed)\s*[:\-]\s*(?<quote>.+)$/im
+const RECORDED_BY_TAG_RE = /\(\s*recorded\s+by\s+([^)]+)\)/i
+const RECORDED_BY_FIELD_RE = /^Recorded\s+by\s*:\s*(.+)$/im
+
+function extractQuoteFromDecisionRest(rest: string): string {
+  const ownerWords = rest.match(/^Owner words:\s*(.+)$/im)?.[1]?.trim()
+  if (ownerWords) return ownerWords
+  const answerLine = rest.match(/^(?:Answer|Decision|Chosen option|Reason):\s*(.+)$/im)?.[1]?.trim()
+  if (answerLine) return answerLine
+  const bodyLines = rest
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => l && !/^(?:At|Operation):\s*/i.test(l))
+  return bodyLines.join(' ').trim()
+}
+
+function resolveRecorderName(
+  body: string,
+  viaActor: string | null,
+  authorId: string | undefined,
+): string {
+  const inlineRecorder = body.match(RECORDED_BY_TAG_RE)?.[1]?.trim()
+    ?? body.match(RECORDED_BY_FIELD_RE)?.[1]?.trim()
+  if (inlineRecorder) return inlineRecorder
+  if (viaActor?.trim()) return viaActor.trim()
+  if (authorId?.trim()) return authorId.trim()
+  return 'someone else'
+}
+
+/**
+ * Extract owner answers quoted or recorded through someone else (such as an
+ * `Answer Decision` recorded by a worker/relay, or a card comment quoting
+ * the owner's words). These are NEVER treated as owner authority.
+ */
+export function extractRelayedOwnerAnswers(comments: RawWorkComment[]): RelayedOwnerAnswer[] {
+  const relayed: RelayedOwnerAnswer[] = []
+  for (const comment of normalizeCommentsChronological(comments)) {
+    const body = comment.body?.trim()
+    if (!body) continue
+
+    const receipt = OWNER_RECEIPT_RE.exec(body)
+    if (receipt && classifyOwnerSource(receipt[2]!, body) === 'owner-chatgpt') {
+      continue
+    }
+
+    const decision = ANSWER_DECISION_RE.exec(body)
+    if (decision) {
+      const actor = (decision.groups?.actor ?? '').trim()
+      if (classifyOwnerSource(actor, body) === 'owner-chatgpt') continue
+      const quote = extractQuoteFromDecisionRest(decision.groups?.rest ?? '')
+      if (!quote) continue
+      relayed.push({
+        comment_id: comment.id,
+        date: comment.created_at,
+        recorder: resolveRecorderName(body, actor, comment.author_id),
+        raw_quote: quote,
+      })
+      continue
+    }
+
+    const viaHeader = RELAYED_VIA_HEADER_RE.exec(body)
+    const viaActor = viaHeader?.groups?.actor?.trim() ?? null
+    if (viaActor && classifyOwnerSource(viaActor, body) === 'owner-chatgpt') {
+      continue
+    }
+
+    const ownerWords = body.match(/^Owner words:\s*(.+)$/im)?.[1]?.trim()
+    const byLine = body.match(RELAYED_BY_LINE_RE)
+    const quoteMatch = body.match(RELAYED_OWNER_QUOTE_RE) ?? body.match(RELAYED_OWNER_QUOTED_SPEECH_RE)
+
+    const rawQuote = ownerWords
+      ?? byLine?.groups?.quote?.trim()
+      ?? quoteMatch?.groups?.quote?.trim()
+      ?? ''
+    if (!rawQuote) continue
+
+    const explicitRecorder = byLine?.groups?.recorder?.trim()
+      ?? quoteMatch?.groups?.recorder?.trim()
+      ?? null
+    const recorder = explicitRecorder || resolveRecorderName(body, viaActor, comment.author_id)
+
+    relayed.push({
+      comment_id: comment.id,
+      date: comment.created_at,
+      recorder,
+      raw_quote: rawQuote,
+    })
+  }
+  return relayed
 }
 
 /**

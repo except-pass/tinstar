@@ -1,4 +1,5 @@
 import {
+  hasIncompleteCoverage,
   eventerDeltaSchema,
   eventerHistoryResumeSchema,
   eventerSnapshotSchema,
@@ -7,6 +8,7 @@ import {
   type EventerCoverageSummary,
   type EventerDelivery,
   type EventerFamily,
+  type EventerFreshness,
   type EventerHistoryEntry,
   type EventerListener,
   type EventerRecipientTarget,
@@ -189,6 +191,15 @@ export function isListenerEnded(status: EventerListener['status']): boolean {
 
 export function isCardEnded(status: string): boolean {
   return status !== 'Waiting For'
+}
+
+export function cardFreshness(card: Pick<EventerCardWait, 'freshness'>): EventerFreshness {
+  return card.freshness ?? 'unknown'
+}
+
+export function isCardOld(card: Pick<EventerCardWait, 'freshness'>): boolean {
+  const freshness = cardFreshness(card)
+  return freshness === 'stale' || freshness === 'expired' || freshness === 'missing'
 }
 
 function listenerRevisionKey(listenerId: string, revision: number): string {
@@ -524,6 +535,11 @@ export function applyDelta(
         else listeners.push(stored)
         break
       }
+      case 'card_removed': {
+        const idx = cards.findIndex(item => item.card.card_id === change.card_id)
+        if (idx >= 0) cards.splice(idx, 1)
+        break
+      }
       case 'card_wait_changed': {
         const nextCard = change.card
         const idx = cards.findIndex(item => item.card.card_id === nextCard.card_id)
@@ -562,7 +578,7 @@ export function applyDelta(
   if (coverage) {
     const nextStatus = gaps.length > 0
       ? 'coverage_gap'
-      : sources.some(s => s.health !== 'ok' || !s.journal_accounting)
+      : sources.some(hasIncompleteCoverage)
         ? 'partial'
         : sources.length && delta.changes.some(change => change.kind === 'source_health_changed')
           ? 'complete'
@@ -689,7 +705,7 @@ export function applyHistoryResume(
   const gaps = mergeGaps(state.gaps, resume.coverage.gaps)
   const sources = resume.coverage.sources.length ? resume.coverage.sources : state.sources
   const status = gaps.length ? 'coverage_gap'
-    : sources.some(source => source.health !== 'ok' || !source.journal_accounting) ? 'partial'
+    : sources.some(hasIncompleteCoverage) ? 'partial'
     : resume.coverage.status
   const pulses = recordPulses(state.pulses, resume.entries, nowMs)
 
@@ -978,9 +994,11 @@ export function formatSelectionOutcomeLabel(subject: SelectionTargetSummary): st
     }
     case 'card': {
       const base = WAITING_ON_LABELS[subject.card.waiting_on.kind]
-      if (subject.partialOnly) return `${base} · partial gate`
-      const wiring = WIRING_STATUS_LABELS[subject.card.wiring_status]
-      return wiring ? `${base} · ${wiring}` : base
+      const wiring = subject.partialOnly ? 'partial gate' : WIRING_STATUS_LABELS[subject.card.wiring_status]
+      const parts = [base]
+      if (wiring) parts.push(wiring)
+      if (isCardOld(subject.card)) parts.push('old')
+      return parts.join(' · ')
     }
     case 'target':
       return TARGET_KIND_LABELS[subject.target.kind]
@@ -1018,6 +1036,63 @@ export function formatTimeZoneLabel(referenceIso: string | null, fallbackNowMs =
     // Fall back when Intl timezone name formatting is unavailable.
   }
   return 'local'
+}
+
+/** Returns the timestamp of when an entry actually happened (`occurred_at` fallback `observed_at` for facts, `observed_at` for states). */
+export function entryDisplayTime(entry: EventerHistoryEntry): string {
+  if (entry.event) {
+    if (entry.event.kind === 'fact') {
+      return entry.event.occurred_at ?? entry.event.observed_at
+    }
+    return entry.event.observed_at
+  }
+  return entry.gap?.detected_at ?? entry.recorded_at
+}
+
+/** Formats one or more coverage gaps into a plain-language missing-events summary with count and start time. */
+export function formatCoverageGapsSummary(
+  gaps: readonly EventerCoverageGap[],
+  referenceNowMs: number,
+): string {
+  if (gaps.length === 0) return 'No missing events'
+  let earliestMs = Infinity
+  let earliestIso = gaps[0]!.detected_at
+  let knownMissing = 0
+  let hasUnknownCount = false
+
+  for (const gap of gaps) {
+    const ms = Date.parse(gap.detected_at)
+    if (Number.isFinite(ms) && ms < earliestMs) {
+      earliestMs = ms
+      earliestIso = gap.detected_at
+    }
+    const missing = gap.missing_count ?? (
+      gap.expected_count !== null && gap.accounted_count !== null
+        ? gap.expected_count - gap.accounted_count : 0
+    )
+    if (missing > 0) {
+      knownMissing += missing
+    } else {
+      hasUnknownCount = true
+    }
+  }
+
+  const since = formatMonitorTime(earliestIso, referenceNowMs)
+  if (knownMissing > 0 && !hasUnknownCount) {
+    return `${knownMissing} ${knownMissing === 1 ? 'event' : 'events'} missing since ${since}`
+  }
+  if (knownMissing > 0 && hasUnknownCount) {
+    return `At least ${knownMissing} ${knownMissing === 1 ? 'event' : 'events'} missing since ${since}`
+  }
+  return `Some events may be missing since ${since}`
+}
+
+export function formatCoverageGapEntrySummary(
+  gap: EventerCoverageGap | null | undefined,
+  referenceNowMs: number,
+): string {
+  if (!gap) return 'Some events may be missing'
+  return formatCoverageGapsSummary([gap], referenceNowMs)
 }
 
 /** Formats timestamps in 24-hour HH:MM:SS, prefixing `Mon D` only when the local date differs from today. */
@@ -1453,8 +1528,8 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
       activeEdges: [],
       missGroupId: null,
       missUncertain: true,
-      headline: selectedEvent.gap?.detail ?? 'Coverage gap recorded',
-      outcomeLabel: 'Coverage gap',
+      headline: formatCoverageGapEntrySummary(selectedEvent.gap, state.lastReceivedAtMs ?? Date.now()),
+      outcomeLabel: 'Missing events',
       outcomeTone: 'err',
     }
   }

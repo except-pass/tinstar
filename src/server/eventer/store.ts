@@ -6,8 +6,12 @@ import { dirname, join } from 'node:path'
 import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import {
   EVENTER_CONTRACT_SCHEMA,
+  eventerCardWaitSchema,
+  hasIncompleteCoverage,
+  isBoardSource,
   reconcileJournalAccounting,
   type EventerCaller,
+  type EventerCardWait,
   type EventerChange,
   type EventerCondition,
   type EventerCoverageGap,
@@ -32,6 +36,8 @@ import {
   type EventerStateObservation,
   type EventerWaitingOn,
 } from '../../shared/eventer'
+import type { JiraRemoval } from '../reconciliation/jiraWork'
+import type { BoardSourceSync } from './boardCards'
 import { absenceCoverageFailure, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone } from './evaluator'
 import {
   createInitialProgress,
@@ -140,6 +146,21 @@ function summaryFromOutcomes(
   return 'no_match'
 }
 
+function stateValuesEqual(
+  a: EventerStateObservation['state'],
+  b: EventerStateObservation['state'],
+): boolean {
+  if (a === b) return true
+  if (a === null || b === null) return false
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (const key of keysA) {
+    if (!Object.hasOwn(b, key) || !Object.is(a[key], b[key])) return false
+  }
+  return true
+}
+
 function canonicalConditionSignature(input: WatchRegistrationInput): string {
   return JSON.stringify({
     label: input.label,
@@ -165,6 +186,48 @@ function canonicalSourceSignature(source: EventerSourceHealth): string {
     fresh_until: source.fresh_until,
     journal_accounting: source.journal_accounting,
   })
+}
+
+function canonicalCardSignature(card: EventerCardWait): string {
+  return JSON.stringify({
+    card_id: card.card_id,
+    card_key: card.card_key,
+    title: card.title,
+    url: card.url,
+    project: card.project,
+    status: card.status,
+    wait_type: card.wait_type,
+    wait_generation: card.wait_generation,
+    wait_text: card.wait_text,
+    owner: card.owner,
+    waiting_on: card.waiting_on,
+    wiring_status: card.wiring_status,
+    listener_ids: card.listener_ids,
+    next_check_in: card.next_check_in,
+    freshness: card.freshness ?? null,
+  })
+}
+
+function effectiveBoardSourceHealth(source: EventerSourceHealth, nowMs: number): EventerSourceHealth {
+  if (
+    isBoardSource(source) &&
+    source.health === 'ok' &&
+    source.fresh_until !== null &&
+    Date.parse(source.fresh_until) <= nowMs
+  ) {
+    return {
+      ...source,
+      health: 'stale',
+      reason: 'Board data is older than its freshness window',
+    }
+  }
+  return source
+}
+
+function effectiveBoardCard(card: EventerCardWait, source: EventerSourceHealth | undefined): EventerCardWait {
+  return source && source.health !== 'ok' && card.freshness === 'fresh'
+    ? { ...card, freshness: 'stale' }
+    : card
 }
 
 function canonicalGapSignature(gap: EventerCoverageGap): string {
@@ -361,6 +424,14 @@ export class EventerStore {
         delta_json TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS eventer_cards (
+        card_id TEXT PRIMARY KEY,
+        card_key TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        card_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS eventer_card_wait_intents (
         operation_id TEXT PRIMARY KEY,
         jira_actor TEXT,
@@ -495,6 +566,31 @@ export class EventerStore {
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(seq, cursor, prevCursor, nowIso, nowMs, JSON.stringify(delta))
     return delta
+  }
+
+  private appendMatchDelta(
+    eventId: string | null,
+    outcomes: EventerListenerOutcome[],
+    changes: EventerChange[],
+    nowIso: string,
+    nowMs: number,
+  ): EventerDelta {
+    const row = eventId && this.db.prepare(`
+      SELECT state_json FROM eventer_states WHERE event_id = ?
+      AND NOT EXISTS (SELECT 1 FROM eventer_history WHERE event_id = ?)
+    `).get(eventId, eventId) as { state_json: string } | undefined
+    if (!row) return this.appendDelta(changes, nowIso, nowMs)
+    return this.appendHistoryAndDelta({
+      recorded_at: nowIso,
+      kind: 'state',
+      event: JSON.parse(row.state_json) as EventerStateObservation,
+      evaluation_status: 'complete',
+      outcome_summary: 'matched',
+      outcomes,
+      affected_card_keys: [...new Set(outcomes.flatMap(o => o.card_key ? [o.card_key] : []))],
+      delivery_ids: outcomes.flatMap(o => o.delivery_id ? [o.delivery_id] : []),
+      gap: null,
+    }, changes, nowIso, nowMs).delta
   }
 
   private appendHistoryAndDelta(
@@ -758,9 +854,34 @@ export class EventerStore {
     return new Map(rows.map(r => [r.topic, JSON.parse(r.state_json) as EventerStateObservation]))
   }
 
-  private readSourcesMap(): Map<string, EventerSourceHealth> {
+  private readSourcesMap(nowMs?: number): Map<string, EventerSourceHealth> {
     const rows = this.db.prepare('SELECT source_id, health_json FROM eventer_sources').all() as Array<{ source_id: string; health_json: string }>
-    return new Map(rows.map(r => [r.source_id, JSON.parse(r.health_json) as EventerSourceHealth]))
+    return new Map(rows.map(r => {
+      const parsed = JSON.parse(r.health_json) as EventerSourceHealth
+      return [r.source_id, nowMs === undefined ? parsed : effectiveBoardSourceHealth(parsed, nowMs)]
+    }))
+  }
+
+  private boundListenersByCard(): Map<string, string[]> {
+    const rows = this.db.prepare(`
+      SELECT listener_id, card_binding_json FROM eventer_listeners
+      WHERE card_binding_json IS NOT NULL AND status IN ('armed', 'paused', 'matched')
+    `).all() as Array<{ listener_id: string; card_binding_json: string }>
+    const byRef = new Map<string, Set<string>>()
+    const add = (ref: string, listenerId: string) => {
+      let set = byRef.get(ref)
+      if (!set) {
+        set = new Set()
+        byRef.set(ref, set)
+      }
+      set.add(listenerId)
+    }
+    for (const row of rows) {
+      const binding = JSON.parse(row.card_binding_json) as NonNullable<EventerListener['card_binding']>
+      add(binding.card_id, row.listener_id)
+      add(binding.card_key, row.listener_id)
+    }
+    return new Map([...byRef.entries()].map(([ref, ids]) => [ref, [...ids].sort()]))
   }
 
   private readGaps(owner?: 'stream' | 'accounting' | 'system'): EventerCoverageGap[] {
@@ -1195,7 +1316,11 @@ export class EventerStore {
         delivery = this.insertDeliveryForReservation(listener, decision.reservation, input.target, nowIso, nowMs)
         if (delivery) changes.push({ kind: 'delivery_updated', delivery })
       }
-      emitDelta = this.appendDelta(changes, nowIso, nowMs)
+      emitDelta = this.appendMatchDelta(
+        delivery?.match_event_id ?? null,
+        delivery && decision.outcome ? [{ ...decision.outcome, delivery_id: delivery.delivery_id }] : [],
+        changes, nowIso, nowMs,
+      )
       this.pruneRetention(nowMs)
 
       return { duplicate: false, listener, delivery, target: input.target.recipient }
@@ -2083,6 +2208,10 @@ export class EventerStore {
       const observedMs = Date.parse(state.observed_at)
       const freshUntilMs = Date.parse(state.fresh_until)
       const existingStateRow = this.db.prepare('SELECT * FROM eventer_states WHERE topic = ?').get(state.topic) as Record<string, unknown> | undefined
+      const prevState = existingStateRow
+        ? JSON.parse(String(existingStateRow.state_json)) as EventerStateObservation
+        : null
+      const isUnchangedRepeat = prevState !== null && stateValuesEqual(prevState.state, state.state)
       const isNewerState = !existingStateRow || (
         (state.revision === null || existingStateRow.revision === null || state.revision >= Number(existingStateRow.revision)) &&
         observedMs >= Number(existingStateRow.observed_at_ms)
@@ -2205,6 +2334,15 @@ export class EventerStore {
         }
       }
 
+      const hasMatch = deliveries.length > 0 || outcomes.some(o => o.result === 'matched')
+      if (isUnchangedRepeat && !hasMatch) {
+        if (extraChanges.length > 0) {
+          emitDelta = this.appendDelta(extraChanges, nowIso, nowMs)
+        }
+        this.pruneRetention(nowMs)
+        return { duplicate: false, entry: null, deliveries }
+      }
+
       const affectedCardKeys = [...new Set(outcomes.map(o => o.card_key).filter((k): k is string => k !== null))]
       const deliveryIds = deliveries.map(d => d.delivery_id)
       const built = this.appendHistoryAndDelta({
@@ -2233,7 +2371,7 @@ export class EventerStore {
     catchup?: TickCatchupContext,
   ): { updatedListeners: EventerListener[]; deliveries: EventerDelivery[] } {
     const nowIso = new Date(nowMs).toISOString()
-    let emitDelta: EventerDelta | null = null
+    const deltas: EventerDelta[] = []
 
     const result = this.inTx(() => {
       const dueFutureStateRows = this.db.prepare(
@@ -2272,6 +2410,7 @@ export class EventerStore {
             ON CONFLICT(source_id) DO UPDATE SET health_json = excluded.health_json, updated_at = excluded.updated_at
           `).run(sourceHealth.source_id, JSON.stringify(sourceHealth), nowIso)
 
+          const outcomes: EventerListenerOutcome[] = []
           const armedRows = this.db.prepare(
             "SELECT * FROM eventer_listeners WHERE status = 'armed' ORDER BY armed_at_ms ASC, listener_id ASC",
           ).all() as Array<Record<string, unknown>>
@@ -2295,6 +2434,7 @@ export class EventerStore {
               const createdDelivery = this.insertDeliveryForReservation(updatedListener, decision.reservation, target, nowIso, nowMs)
               if (createdDelivery) {
                 deliveries.push(createdDelivery)
+                if (decision.outcome) outcomes.push({ ...decision.outcome, delivery_id: createdDelivery.delivery_id })
                 changes.push({ kind: 'delivery_updated', delivery: createdDelivery })
               }
             }
@@ -2328,6 +2468,9 @@ export class EventerStore {
               }
             }
           }
+          if (outcomes.length) {
+            deltas.push(this.appendMatchDelta(state.event_id, outcomes, changes.splice(0), nowIso, nowMs))
+          }
           this.db.prepare('UPDATE eventer_states SET pending_future_eval = 0 WHERE topic = ?').run(stateRow.topic)
         }
       }
@@ -2335,12 +2478,32 @@ export class EventerStore {
       const dueRows = this.db.prepare(
         "SELECT * FROM eventer_listeners WHERE status = 'armed' AND (due_at_ms IS NOT NULL AND due_at_ms <= ?) ORDER BY due_at_ms ASC, listener_id ASC",
       ).all(nowMs) as Array<Record<string, unknown>>
-      if (!dueRows.length && !changes.length) {
+
+      const rawSources = this.readSourcesMap()
+      for (const [sourceId, source] of rawSources) {
+        const effective = effectiveBoardSourceHealth(source, nowMs)
+        if (effective.health === source.health) continue
+        this.db.prepare('UPDATE eventer_sources SET health_json = ?, updated_at = ? WHERE source_id = ?')
+          .run(JSON.stringify(effective), nowIso, sourceId)
+        changes.push({ kind: 'source_health_changed', source: effective })
+        const cardRows = this.db.prepare('SELECT card_id, card_json FROM eventer_cards WHERE source_id = ? ORDER BY card_key ASC, card_id ASC')
+          .all(sourceId) as Array<{ card_id: string; card_json: string }>
+        for (const cardRow of cardRows) {
+          const parsed = JSON.parse(cardRow.card_json) as EventerCardWait
+          if (parsed.freshness === 'stale') continue
+          const agedCard: EventerCardWait = { ...parsed, freshness: 'stale' }
+          this.db.prepare('UPDATE eventer_cards SET card_json = ?, updated_at = ? WHERE card_id = ?')
+            .run(JSON.stringify(agedCard), nowIso, cardRow.card_id)
+          changes.push({ kind: 'card_wait_changed', card: agedCard })
+        }
+      }
+
+      if (!dueRows.length && !changes.length && !deltas.length) {
         return { updatedListeners: [] as EventerListener[], deliveries: [] as EventerDelivery[] }
       }
 
       const currentStates = this.readStatesMap()
-      const sourceHealth = this.readSourcesMap()
+      const sourceHealth = this.readSourcesMap(nowMs)
       const coverageGaps = this.readGaps()
 
       for (const row of dueRows) {
@@ -2395,14 +2558,12 @@ export class EventerStore {
         }
       }
 
-      if (changes.length) {
-        emitDelta = this.appendDelta(changes, nowIso, nowMs)
-        this.pruneRetention(nowMs)
-      }
+      if (changes.length) deltas.push(this.appendDelta(changes, nowIso, nowMs))
+      if (deltas.length) this.pruneRetention(nowMs)
       return { updatedListeners, deliveries }
     })
 
-    if (emitDelta) this.emitDeltas([emitDelta])
+    this.emitDeltas(deltas)
     return result
   }
 
@@ -2515,7 +2676,11 @@ export class EventerStore {
         delivery = this.insertDeliveryForReservation(next, decision.reservation, target, nowIso, nowMs)
         if (delivery) changes.push({ kind: 'delivery_updated', delivery })
       }
-      emitDelta = this.appendDelta(changes, nowIso, nowMs)
+      emitDelta = this.appendMatchDelta(
+        delivery?.match_event_id ?? null,
+        delivery && decision.outcome ? [{ ...decision.outcome, delivery_id: delivery.delivery_id }] : [],
+        changes, nowIso, nowMs,
+      )
       return { listener: next, delivery }
     })
     if (emitDelta) this.emitDeltas([emitDelta])
@@ -2814,9 +2979,162 @@ export class EventerStore {
     }
   }
 
+  removeJiraCards(removed: JiraRemoval, nowMs = this.now()) {
+    const pattern = 'cardId' in removed ? removed.cardId : `${removed.projectPrefix}*`
+    const delta = this.inTx(() => {
+      const rows = this.db.prepare(`
+        DELETE FROM eventer_cards WHERE source_id = 'board:jira' AND card_id GLOB ?
+        RETURNING card_id
+      `).all(pattern) as Array<{ card_id: string }>
+      const retained = this.db.prepare(`
+        SELECT d.sequence, c.key, json_extract(c.value, '$.card.card_id') AS card_id
+        FROM eventer_deltas d, json_each(d.delta_json, '$.changes') c
+        WHERE json_extract(c.value, '$.kind') = 'card_wait_changed'
+          AND json_extract(c.value, '$.card.card_id') GLOB ?
+      `).all(pattern) as Array<{ sequence: number; key: number; card_id: string }>
+      const ids = new Set(rows.map(row => row.card_id))
+      if ('cardId' in removed) ids.add(removed.cardId)
+      const redact = this.db.prepare(`
+        UPDATE eventer_deltas SET delta_json = json_set(delta_json, ?, json_object('kind', 'card_removed', 'card_id', ?))
+        WHERE sequence = ?
+      `)
+      for (const row of retained) {
+        ids.add(row.card_id)
+        redact.run(`$.changes[${row.key}]`, row.card_id, row.sequence)
+      }
+      if (!ids.size) return null
+      const changes: EventerChange[] = Array.from(ids, card_id => ({ kind: 'card_removed', card_id }))
+      const built = this.appendDelta(changes, new Date(nowMs).toISOString(), nowMs)
+      this.pruneRetention(nowMs)
+      return built
+    })
+    if (delta) this.emitDeltas([delta])
+  }
+
+  syncBoardCards(
+    sources: readonly BoardSourceSync[],
+    nowMs = this.now(),
+  ): { delta: EventerDelta | null; changedCards: number } {
+    const nowIso = new Date(nowMs).toISOString()
+    let changedCards = 0
+    const delta = this.inTx(() => {
+      const existingSources = this.readSourcesMap()
+      const listenersByCard = this.boundListenersByCard()
+      const existingRows = this.db.prepare('SELECT card_id, source_id, card_json FROM eventer_cards').all() as Array<{
+        card_id: string
+        source_id: string
+        card_json: string
+      }>
+      const existingCards = new Map(existingRows.map(r => [
+        r.card_id,
+        { source_id: r.source_id, card: JSON.parse(r.card_json) as EventerCardWait },
+      ]))
+      const changes: EventerChange[] = []
+
+      for (const src of sources) {
+        const prevSource = existingSources.get(src.source_id)
+        const effectiveSource = prevSource && effectiveBoardSourceHealth(prevSource, nowMs)
+        const sourceHealth: EventerSourceHealth = {
+          source_id: src.source_id,
+          provider: src.provider,
+          family: 'jira',
+          health: src.health,
+          reason: src.reason,
+          last_observed_at: src.last_observed_at,
+          last_success_at: src.last_success_at ?? prevSource?.last_success_at ?? null,
+          fresh_until: src.fresh_until,
+          journal_accounting: null,
+        }
+        const sourceChanged = !prevSource ||
+          prevSource.health !== sourceHealth.health ||
+          effectiveSource?.health !== sourceHealth.health ||
+          prevSource.reason !== sourceHealth.reason ||
+          JSON.stringify(prevSource.journal_accounting) !== JSON.stringify(sourceHealth.journal_accounting)
+        if (
+          sourceChanged ||
+          prevSource.fresh_until !== sourceHealth.fresh_until ||
+          prevSource.last_observed_at !== sourceHealth.last_observed_at ||
+          prevSource.last_success_at !== sourceHealth.last_success_at
+        ) {
+          this.db.prepare(`
+            INSERT INTO eventer_sources (source_id, health_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(source_id) DO UPDATE SET health_json = excluded.health_json, updated_at = excluded.updated_at
+          `).run(sourceHealth.source_id, JSON.stringify(sourceHealth), nowIso)
+        }
+        if (sourceChanged) {
+          changes.push({ kind: 'source_health_changed', source: sourceHealth })
+        }
+
+        const seenIds = new Set<string>()
+        for (const rawCard of src.cards) {
+          seenIds.add(rawCard.card_id)
+          const matchedListeners = [...new Set([
+            ...(listenersByCard.get(rawCard.card_id) ?? []),
+            ...(listenersByCard.get(rawCard.card_key) ?? []),
+          ])].sort()
+          const nextCard = eventerCardWaitSchema.parse({
+            ...rawCard,
+            wiring_status: matchedListeners.length > 0 ? 'wired' : 'unwired',
+            listener_ids: matchedListeners,
+          })
+          const prev = existingCards.get(nextCard.card_id)
+          if (!prev || prev.source_id !== src.source_id ||
+            effectiveBoardCard(prev.card, effectiveSource).freshness !== nextCard.freshness ||
+            canonicalCardSignature(prev.card) !== canonicalCardSignature(nextCard)) {
+            this.db.prepare(`
+              INSERT INTO eventer_cards (card_id, card_key, source_id, card_json, updated_at)
+              VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT(card_id) DO UPDATE SET
+                card_key = excluded.card_key,
+                source_id = excluded.source_id,
+                card_json = excluded.card_json,
+                updated_at = excluded.updated_at
+            `).run(nextCard.card_id, nextCard.card_key, src.source_id, JSON.stringify(nextCard), nowIso)
+            changes.push({ kind: 'card_wait_changed', card: nextCard })
+            changedCards++
+          }
+        }
+
+        for (const [cardId, existing] of existingCards) {
+          if (existing.source_id !== src.source_id || seenIds.has(cardId)) continue
+          const nonWaitingStatus = src.nonWaitingStatuses.get(cardId)
+          if (nonWaitingStatus !== undefined || src.complete) {
+            const stoppedCard = eventerCardWaitSchema.parse({
+              ...existing.card,
+              status: nonWaitingStatus || 'No longer waiting',
+              ...(src.complete ? { freshness: 'fresh' as const } : { freshness: 'stale' as const }),
+            })
+            this.db.prepare('DELETE FROM eventer_cards WHERE card_id = ?').run(cardId)
+            changes.push({ kind: 'card_wait_changed', card: stoppedCard })
+            changedCards++
+          } else {
+            const oldCard = eventerCardWaitSchema.parse({
+              ...existing.card,
+              freshness: 'stale' as const,
+            })
+            if (canonicalCardSignature(existing.card) !== canonicalCardSignature(oldCard)) {
+              this.db.prepare('UPDATE eventer_cards SET card_json = ?, updated_at = ? WHERE card_id = ?')
+                .run(JSON.stringify(oldCard), nowIso, cardId)
+              changes.push({ kind: 'card_wait_changed', card: oldCard })
+              changedCards++
+            }
+          }
+        }
+      }
+
+      if (!changes.length) return null
+      const built = this.appendDelta(changes, nowIso, nowMs)
+      this.pruneRetention(nowMs)
+      return built
+    })
+    if (delta) this.emitDeltas([delta])
+    return { delta, changedCards }
+  }
+
   getCoverageSummary(nowMs = this.now()): EventerCoverageSummary {
     const nowIso = new Date(nowMs).toISOString()
-    const sources = [...this.readSourcesMap().values()]
+    const sources = [...this.readSourcesMap(nowMs).values()]
     const gaps = this.readGaps()
     const meta = this.db.prepare('SELECT expected_journal_total FROM eventer_feed_meta WHERE id = 1').get() as {
       expected_journal_total: number | null
@@ -2832,7 +3150,7 @@ export class EventerStore {
     let status: EventerCoverageSummary['status'] = 'complete'
     if (allGaps.length > 0) status = 'coverage_gap'
     else if (sources.some(s => s.health === 'partial')) status = 'partial'
-    else if (sources.some(s => s.health !== 'ok' || s.journal_accounting === null)) status = 'unknown'
+    else if (sources.some(hasIncompleteCoverage)) status = 'unknown'
 
     const latestObservedMs = sources
       .map(s => s.last_observed_at ? Date.parse(s.last_observed_at) : NaN)
@@ -2850,8 +3168,11 @@ export class EventerStore {
   getSnapshot(nowMs = this.now(), historyLimit = 100): EventerSnapshot {
     const nowIso = new Date(nowMs).toISOString()
     const meta = this.db.prepare('SELECT last_seq FROM eventer_feed_meta WHERE id = 1').get() as { last_seq: number }
+    const effectiveSources = this.readSourcesMap(nowMs)
     const listeners = (this.db.prepare('SELECT * FROM eventer_listeners ORDER BY armed_at_ms ASC, listener_id ASC').all() as Array<Record<string, unknown>>)
       .map(r => this.rowToStoredWatch(r).listener)
+    const cards = (this.db.prepare('SELECT source_id, card_json FROM eventer_cards ORDER BY card_key ASC, card_id ASC').all() as Array<{ source_id: string; card_json: string }>)
+      .map(r => effectiveBoardCard(JSON.parse(r.card_json) as EventerCardWait, effectiveSources.get(r.source_id)))
     const targets = (this.db.prepare('SELECT recipient_json FROM eventer_targets ORDER BY target_id ASC').all() as Array<{ recipient_json: string }>)
       .map(r => JSON.parse(r.recipient_json) as EventerRecipientTarget)
     const currentStates = (this.db.prepare('SELECT state_json FROM eventer_states ORDER BY topic ASC').all() as Array<{ state_json: string }>)
@@ -2873,7 +3194,7 @@ export class EventerStore {
       retention: this.getRetention(),
       coverage: this.getCoverageSummary(nowMs),
       listeners,
-      cards: [],
+      cards,
       targets,
       current_states: currentStates,
       recent_history: recentHistory,

@@ -9,17 +9,22 @@ import type {
 import { useEventerFeed, type EventerFeedHook } from './client'
 import './eventerMonitor.css'
 import {
+  cardFreshness,
   cardNodeKey,
   deliveryCardRef,
   deriveActivePath,
   deriveActivePathAtProgress,
   deriveBackgroundEdges,
   deriveSummaryCounts,
+  entryDisplayTime,
   eventNodeKey,
   findLinkedCardKeyForWorker,
+  formatCoverageGapEntrySummary,
+  formatCoverageGapsSummary,
   formatEntryVerdict,
   formatMonitorTime,
   formatTimeZoneLabel,
+  isCardOld,
   listenerNodeKey,
   LOG_PAGE_SIZE,
   entryDeliveriesFor,
@@ -92,7 +97,7 @@ function safeHttpUrl(value: string | null | undefined): string | null {
 }
 
 function shortCardNumber(cardKey: string): string {
-  const match = /^[A-Z][A-Z0-9]*-(\d+)$/.exec(cardKey)
+  const match = /^[A-Z][A-Z0-9_]*-(\d+)$/.exec(cardKey)
   return match ? match[1]! : cardKey
 }
 
@@ -169,6 +174,9 @@ function statusBadgeInfo(state: EventerMonitorState): { text: string; cls: strin
   }
   if (state.coverage?.status === 'partial') {
     return { text: 'Live · partial coverage', cls: 'is-warn' }
+  }
+  if (state.coverage?.status === 'unknown') {
+    return { text: 'Live · coverage unknown', cls: 'is-warn' }
   }
   return { text: 'Live', cls: 'is-live' }
 }
@@ -259,12 +267,14 @@ function CardDetailBlock({
   onOpenCard?: (cardId: string) => void
 }) {
   const sourceUrl = safeHttpUrl(card.url)
+  const freshness = cardFreshness(card)
+  const old = isCardOld(card)
   return (
     <div className="ev-case">
       <div className="ev-casehead">
         <b>{card.card_key} · {card.title}</b>
         <span>
-          {card.wait_type} wait · {card.wiring_status} · owner {card.owner ?? 'unassigned'} · waiting on{' '}
+          {card.wait_type} wait · {card.wiring_status}{old ? ' · old' : ''} · owner {card.owner ?? 'unassigned'} · waiting on{' '}
           {card.waiting_on.label}
         </span>
       </div>
@@ -294,6 +304,10 @@ function CardDetailBlock({
           <dd>
             {card.wait_generation ?? 'none'} · next check-in {formatMonitorTime(card.next_check_in, referenceNowMs)}
           </dd>
+        </div>
+        <div>
+          <dt>Board freshness</dt>
+          <dd>{old ? `Old (${freshness})` : freshness}</dd>
         </div>
       </dl>
       {listeners.map(listener => (
@@ -339,6 +353,7 @@ export function EventerMonitor({
   const fieldInnerRef = useRef<HTMLDivElement>(null)
   const logRef = useRef<HTMLDivElement>(null)
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
+  const [gapDetailsOpen, setGapDetailsOpen] = useState(false)
   const [stageHidden, setStageHidden] = useState<{ above: number; below: number }>({ above: 0, below: 0 })
 
   const activePath = useMemo(() => deriveActivePath(state), [state])
@@ -664,6 +679,7 @@ export function EventerMonitor({
   const eventWaitCount = state.cards.filter(c => c.card.wait_type === 'Event').length
   const actorWaitCount = state.cards.filter(c => c.card.wait_type === 'Actor').length
   const workWaitCount = state.cards.filter(c => c.card.wait_type === 'Work').length
+  const unhealthySources = state.sources.filter(s => s.health !== 'ok')
 
   const showDetailPanel = state.selection.kind !== 'none'
   const selectedCursor = state.selection.kind === 'event' ? state.selection.cursor : null
@@ -748,15 +764,53 @@ export function EventerMonitor({
 
         {(state.gaps.length > 0 || state.retentionNotice) && (
           <div className="ev-banner is-warn" role="status">
-            <span>
-              {state.retentionNotice && <strong>Retention boundary: </strong>}
-              {state.retentionNotice}{' '}
+            <div className="ev-banner-row">
+              <span>
+                {state.retentionNotice && (
+                  <>
+                    <strong>Retention boundary: </strong>
+                    {state.retentionNotice}{' '}
+                  </>
+                )}
+                {state.gaps.length > 0 && (
+                  <>
+                    <strong>Missing events: </strong>
+                    {formatCoverageGapsSummary(state.gaps, referenceNowMs)}
+                  </>
+                )}
+              </span>
               {state.gaps.length > 0 && (
-                <>
-                  <strong>Coverage gap ({state.gaps.length}): </strong>
-                  {state.gaps[state.gaps.length - 1]!.detail}
-                </>
+                <button
+                  type="button"
+                  aria-expanded={gapDetailsOpen}
+                  onClick={() => setGapDetailsOpen(open => !open)}
+                >
+                  {gapDetailsOpen ? 'Hide details' : 'Technical details'}
+                </button>
               )}
+            </div>
+            {gapDetailsOpen && state.gaps.length > 0 && (
+              <div className="ev-banner-details">
+                {state.gaps.map(gap => (
+                  <div key={gap.gap_id} className="ev-gap-detail">
+                    <code>{gap.reason}</code>
+                    {gap.source_id && <> · <code>{gap.source_id}</code></>}
+                    {gap.missing_count !== null && <> · missing {gap.missing_count}</>}
+                    {(gap.from_cursor || gap.to_cursor) && <> · {gap.from_cursor ?? '?'}..{gap.to_cursor ?? '?'}</>}
+                    <> · {formatMonitorTime(gap.detected_at, referenceNowMs)}</>
+                    <> — {gap.detail}</>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {state.hasSnapshot && unhealthySources.length > 0 && (
+          <div className="ev-banner is-warn" role="status">
+            <span>
+              <strong>Board or source coverage {unhealthySources.some(s => s.health === 'unavailable') ? 'unavailable' : 'degraded'}:</strong>{' '}
+              {unhealthySources.map(s => `${s.source_id} (${s.health}${s.reason ? `: ${s.reason}` : ''})`).join(' · ')}
             </span>
           </div>
         )}
@@ -775,14 +829,27 @@ export function EventerMonitor({
           <div className="ev-live">
             {activePath.isReplay && activePath.entry && (
               <span className="ev-replay-badge">
-                Replay · {formatMonitorTime(activePath.entry.recorded_at, referenceNowMs)}
+                Replay · {formatMonitorTime(entryDisplayTime(activePath.entry), referenceNowMs)}
               </span>
             )}
-            <span>
-              {state.status === 'unavailable' && !state.hasSnapshot
+            {(() => {
+              const headlineText = state.status === 'unavailable' && !state.hasSnapshot
                 ? 'Event feed not available'
-                : activePath.headline}
-            </span>
+                : activePath.headline
+              return activePath.entry ? (
+                <button
+                  type="button"
+                  className="ev-headline-btn"
+                  onClick={() => select({ kind: 'event', cursor: activePath.entry!.cursor, replay: true })}
+                >
+                  <span className="ev-headline-text" title={headlineText}>{headlineText}</span>
+                </button>
+              ) : (
+                <span className="ev-headline-text" title={headlineText}>
+                  {headlineText}
+                </span>
+              )
+            })()}
             {!activePath.isReplay && latestBurstPulse && latestBurstPulse.coalescedCount > 1 && (
               <span className="ev-stamp">({latestBurstPulse.coalescedCount} events in burst)</span>
             )}
@@ -1084,6 +1151,7 @@ export function EventerMonitor({
                       {visibleItems.map(({ card, ended }) => {
                         const key = cardNodeKey(card.card_id)
                         const nodeState = nodeStates.get(key)
+                        const old = isCardOld(card)
                         return (
                           <button
                             key={card.card_id}
@@ -1091,13 +1159,14 @@ export function EventerMonitor({
                             className={`ev-item${ended ? ' is-ended' : ''}`}
                             data-node-key={key}
                             data-state={nodeState}
-                            title={`${card.card_key} · ${card.title} (${card.wiring_status})`}
-                            aria-label={`${card.card_key} ${card.title} (${card.wiring_status})`}
+                            title={`${card.card_key} · ${card.title} (${card.wiring_status}${old ? ', old' : ''})`}
+                            aria-label={`${card.card_key} ${card.title} (${card.wiring_status}${old ? ', old' : ''})`}
                             onClick={() => select({ kind: 'card', cardId: card.card_id })}
                           >
                             <span className="ev-id">{shortCardNumber(card.card_key)}</span>
                             <span className="ev-long">{card.title}</span>
                             <span className="ev-short">{shortLabelText(card.title, 12)}</span>
+                            {old && <span className="ev-tag ev-tag-warn">Old</span>}
                             {card.wiring_status === 'unwired' && <span className="ev-tag ev-tag-warn">Not wired</span>}
                             {card.wiring_status === 'manual' && <span className="ev-tag">Manual</span>}
                             {card.wiring_status === 'exception' && <span className="ev-tag ev-tag-warn">Exception</span>}
@@ -1305,17 +1374,18 @@ export function EventerMonitor({
             )}
             {visibleLogEntries.map(entry => {
               const verdict = formatEntryVerdict(entry, state)
-              const familyText = entry.event ? topicGroupForFamily(entry.event.family).logLabel : 'Coverage gap'
-              const whatText = entry.event?.summary ?? entry.gap?.detail ?? 'Coverage gap'
+              const familyText = entry.event ? topicGroupForFamily(entry.event.family).logLabel : 'Missing events'
+              const whatText = entry.event?.summary ?? formatCoverageGapEntrySummary(entry.gap, referenceNowMs)
               return (
                 <button
                   key={entry.cursor}
                   type="button"
                   className="ev-entry"
+                  title={`${whatText} · ${verdict.text}`}
                   aria-pressed={selectedCursor === entry.cursor}
                   onClick={() => select({ kind: 'event', cursor: entry.cursor, replay: true })}
                 >
-                  <span className="ev-when">{formatMonitorTime(entry.recorded_at, referenceNowMs)}</span>
+                  <span className="ev-when">{formatMonitorTime(entryDisplayTime(entry), referenceNowMs)}</span>
                   <span className="ev-family">{familyText}</span>
                   <span className="ev-what">{whatText}</span>
                   <span className={`ev-verdict ${verdict.tone}`}>{verdict.text}</span>
@@ -1344,13 +1414,46 @@ export function EventerMonitor({
                 <>
                   <div className="ev-detail-head">
                     <div>
-                      <span className="ev-replay-badge">Replay · {formatMonitorTime(entry.recorded_at, referenceNowMs)}</span>{' '}
-                      <strong>{entry.event?.summary ?? entry.gap?.detail ?? 'Coverage gap'}</strong>
+                      <span className="ev-replay-badge">Replay · {formatMonitorTime(entryDisplayTime(entry), referenceNowMs)}</span>{' '}
+                      <strong>{entry.event?.summary ?? formatCoverageGapEntrySummary(entry.gap, referenceNowMs)}</strong>
                     </div>
                     <button type="button" className="ev-detail-btn" onClick={() => select({ kind: 'none' })}>
                       Close details
                     </button>
                   </div>
+                  {entry.kind === 'coverage_gap' && entry.gap && (
+                    <dl className="ev-facts">
+                      <div>
+                        <dt>Summary</dt>
+                        <dd>{formatCoverageGapEntrySummary(entry.gap, referenceNowMs)}</dd>
+                      </div>
+                      <div>
+                        <dt>Reason &amp; source</dt>
+                        <dd>
+                          {entry.gap.reason}
+                          {entry.gap.source_id ? ` · ${entry.gap.source_id}` : ''}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Missing count</dt>
+                        <dd>
+                          {entry.gap.missing_count ?? 'unknown'}
+                          {entry.gap.expected_count !== null
+                            ? ` (expected ${entry.gap.expected_count}, accounted ${entry.gap.accounted_count ?? '?'})`
+                            : ''}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Technical detail</dt>
+                        <dd>
+                          {entry.gap.detail}
+                          {(entry.gap.from_cursor || entry.gap.to_cursor)
+                            ? ` · cursors ${entry.gap.from_cursor ?? '?'}..${entry.gap.to_cursor ?? '?'}`
+                            : ''}
+                        </dd>
+                      </div>
+                    </dl>
+                  )}
                   {entry.event && (
                     <dl className="ev-facts">
                       <div>

@@ -193,7 +193,7 @@ function tendIssueLinks(value: unknown): TendLink[] {
   return issueLinkEntries(value).map(({ link, targetStatus }) => targetStatus ? { ...link, target_status: targetStatus } : link)
 }
 type Issue = {
-  id: string; issue_id: string; key: string; url: string; project_id: string; issue_type: string; status: string; name: string;
+  id: string; issue_id: string; key: string; url: string; project_id: string; projectName?: string | null; issue_type: string; status: string; name: string;
   description: string; instructionText: string; owner: string | null; decisions: string; decisionDocument: any; updated_at: string; due_date: string | null; next_check_in_at: string | null; labels?: string[]; links: Link[];
   blockerConditionText: string;
   malformedBlockerFields?: boolean;
@@ -299,6 +299,8 @@ function offeredTransition(offers: TransitionOffer[] | undefined, verb: JiraTran
   return candidates?.length === 1 && nativeId(candidates[0]?.id) ? candidates[0].id : null
 }
 
+export type JiraRemoval = { projectPrefix: string } | { cardId: string }
+
 /** Native Jira work records share Tin Star's MCP and Jira transport. This
  * adapter only calls issue APIs and has no dispatch or Jira admin capability. */
 export class JiraWork extends JiraClient {
@@ -310,6 +312,7 @@ export class JiraWork extends JiraClient {
   private readonly confirmed = new Map<string, { card: WorkCard; until: number }>()
   accessRevision = 0
   issueEvictionRevision = 0
+  onObservationChanged?: (removed?: JiraRemoval) => void
   private onWaitChanged?: (event: { cardId: string; reason: string }) => void
   requireWaitRegistration = false
 
@@ -408,7 +411,10 @@ export class JiraWork extends JiraClient {
     const labels = Array.isArray(fields.labels)
       ? fields.labels.filter((label: unknown): label is string => typeof label === 'string')
       : []
-    const card = { issue_id: raw.id, key: raw.key, name: fields.summary as string, status: fields.status.name as string, updated_at: fields.updated as string,
+    const projectName = nonempty(fields?.project?.name)
+      ? fields.project.name.trim()
+      : nonempty(fields?.project?.key) ? fields.project.key.trim() : null
+    const card = { issue_id: raw.id, key: raw.key, projectName, name: fields.summary as string, status: fields.status.name as string, updated_at: fields.updated as string,
       owner: fields[owner]?.value as string ?? null, due_date: fields.duedate as string | null, next_check_in_at: rawNextCheckInAt as string | null, labels,
       decisionSummary, decisionDocument: fields[decisions],
       firstMateTasks, delegatedTo, lastTouchedBy }
@@ -426,7 +432,7 @@ export class JiraWork extends JiraClient {
     }
   }
 
-  private async projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'next_check_in_at' | 'labels' | 'externalBlocker' | 'blockerConditionText' | 'decisionSummary' | 'decisionDocument' | 'malformedBlockerFields' | 'firstMateTasks' | 'delegatedTo' | 'lastTouchedBy'>, signal = AbortSignal.timeout(12_000), includeDecisions = true) {
+  private async projectCard(issue: Pick<Issue, 'issue_id' | 'key' | 'projectName' | 'name' | 'status' | 'updated_at' | 'owner' | 'due_date' | 'next_check_in_at' | 'labels' | 'externalBlocker' | 'blockerConditionText' | 'decisionSummary' | 'decisionDocument' | 'malformedBlockerFields' | 'firstMateTasks' | 'delegatedTo' | 'lastTouchedBy'>, signal = AbortSignal.timeout(12_000), includeDecisions = true) {
     const { status, due_date, next_check_in_at, externalBlocker, decisionSummary } = issue
     const checkInValue = effectiveCheckIn(next_check_in_at, due_date)
     const checkInField = next_check_in_at ? this.config.fields.nextCheckInAt! : 'duedate'
@@ -448,6 +454,7 @@ export class JiraWork extends JiraClient {
       source: { provider: 'jira', instanceId: this.config.url, collectionId: this.config.projectId, itemId: issue.issue_id, displayKey: issue.key, synthetic: false },
       properties: {
         Name: property('summary', 'title', issue.name), Status: property('status', 'status', issue.status),
+        ...(issue.projectName ? { Project: property('project', 'select', issue.projectName) } : {}),
         Owner: property(this.config.fields.owner, 'select', issue.owner),
         Labels: property('labels', 'multi_select', issue.labels ?? []),
         'Waiting For': property(this.config.fields.blockerTarget, 'rich_text', wait),
@@ -556,6 +563,7 @@ export class JiraWork extends JiraClient {
     this.ownerRequests.discard()
     for (const { observation } of this.scoped.values()) observation.discard()
     this.onAccessDenied?.()
+    this.onObservationChanged?.({ projectPrefix: this.qualified('') })
   }
 
   readonly observation = this.observeProject()
@@ -702,6 +710,7 @@ export class JiraWork extends JiraClient {
     for (const { observation } of this.scoped.values()) observation.updateData(remove)
     this.ownerRequests.updateData(issues => issues.filter(issue => issue.id !== cardId))
     this.onIssueEvicted?.()
+    this.onObservationChanged?.({ cardId })
   }
 
   issueEvictedSince(cardId: string, revision: number) {
@@ -2779,6 +2788,7 @@ export class JiraWork extends JiraClient {
     for (const { scope, observation } of this.scoped.values()) {
       update(observation, scopeMatches(card, scope) ? card : undefined)
     }
+    this.onObservationChanged?.()
   }
 
   private async confirmSavedIssue(issue: Issue, evictionRevision: number) {

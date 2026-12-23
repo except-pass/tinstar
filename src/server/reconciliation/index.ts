@@ -193,6 +193,8 @@ export class ReconciliationSources {
   get tswTendSettings() { return this.config.tswTend }
   get tswTendPolicySettings() { return this.config.tswTendPolicy }
   get eventerSettings() { return this.config.eventer }
+  get onBoardObservation() { return this.workReader.onBoardObservation }
+  set onBoardObservation(cb: WorkReader['onBoardObservation']) { this.workReader.onBoardObservation = cb }
 
   createEventerCardWaitAdapter(options: {
     mateLabels?: readonly string[]

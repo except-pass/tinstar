@@ -18,6 +18,10 @@ import { validateCardWaitBlockInput, JiraWorkInputError, type JiraWaitListener, 
 import { privatePeer } from '../reconciliation/mcp'
 import { secretEquals } from '../reconciliation/sessions'
 import { startEventerRuntime, syncFromLocalJournal } from './broker'
+import { boardObservationToSync } from './boardCards'
+import type { Observation } from '../reconciliation/observation'
+import type { JiraRemoval } from '../reconciliation/jiraWork'
+import type { WorkData } from '../reconciliation/workReader'
 import { EventerDeliveryDispatcher, type DeliveryDispatcherOptions, type InboxBrokerHandle } from './delivery'
 import { eventsToolSchema, subscriptionsToolSchema, type EventsToolInput, type SubscriptionsToolInput } from './schemas'
 import {
@@ -252,6 +256,12 @@ export class EventerService {
 
   isCardWaitClaimed(cardId: string, generation: string): boolean {
     return this.store.isCardWaitClaimed(cardId, generation)
+  }
+
+  syncBoardObservation(observation: Observation<WorkData>, removed?: JiraRemoval): void {
+    const nowMs = this.now()
+    if (removed !== undefined) this.store.removeJiraCards(removed, nowMs)
+    this.store.syncBoardCards(boardObservationToSync(observation, nowMs), nowMs)
   }
 
   retireCardWait(cardId: string, reason: string, options: { exceptListenerId?: string; cancelMatchedPending?: boolean } = {}): string[] {

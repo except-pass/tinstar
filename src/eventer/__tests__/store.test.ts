@@ -10,6 +10,7 @@ import {
   applyDelta,
   applyHistoryResume,
   applySnapshot,
+  cardFreshness,
   cardNodeKey,
   checkStaleness,
   createInitialMonitorState,
@@ -17,12 +18,16 @@ import {
   deriveActivePathAtProgress,
   deriveBackgroundEdges,
   deriveSummaryCounts,
+  entryDisplayTime,
   eventNodeKey,
   findLinkedCardKeyForWorker,
+  formatCoverageGapEntrySummary,
+  formatCoverageGapsSummary,
   formatEntryVerdict,
   formatMonitorTime,
   formatSelectionOutcomeLabel,
   formatTimeZoneLabel,
+  isCardOld,
   listenerNodeKey,
   MAX_ACTIVE_ANIMATIONS,
   MAX_ENDED_ITEMS,
@@ -609,5 +614,111 @@ describe('EventerMonitor pure store', () => {
     const verdict = formatEntryVerdict(bundle.snapshot.recent_history[1]!, state)
     expect(verdict.routePart).toBe('DEMO-101 → demo-task-401 (mate-alpha)')
     expect(verdict.statusPart).toBe('· carried out')
+  })
+
+  it('uses event happened time rather than recorded_at and formats missing-event notices plainly', () => {
+    const refNow = new Date(2026, 9, 15, 14, 5, 0).getTime()
+    const yesterday = new Date(2026, 9, 14, 9, 30, 0).toISOString()
+    const earlierToday = new Date(2026, 9, 15, 11, 20, 0).toISOString()
+    const receivedNow = new Date(2026, 9, 15, 14, 5, 0).toISOString()
+
+    const baseFact = makeEntry(1)
+    expect(baseFact.kind).toBe('fact')
+    if (baseFact.kind !== 'fact' || !baseFact.event || baseFact.event.kind !== 'fact') throw new Error('Expected fact')
+
+    const factWithOccurred = {
+      ...baseFact,
+      recorded_at: receivedNow,
+      event: { ...baseFact.event, occurred_at: yesterday, observed_at: earlierToday },
+    }
+    expect(entryDisplayTime(factWithOccurred)).toBe(yesterday)
+    expect(formatMonitorTime(entryDisplayTime(factWithOccurred), refNow)).toBe('Oct 14 09:30:00')
+
+    const factObservedOnly = {
+      ...baseFact,
+      recorded_at: receivedNow,
+      event: { ...baseFact.event, occurred_at: null, timing_honesty: 'observed_only' as const, observed_at: earlierToday },
+    }
+    expect(entryDisplayTime(factObservedOnly)).toBe(earlierToday)
+    expect(formatMonitorTime(entryDisplayTime(factObservedOnly), refNow)).toBe('11:20:00')
+
+    const stateEntry = {
+      ...makeEntry(2),
+      kind: 'state' as const,
+      recorded_at: receivedNow,
+      event: { ...bundle.snapshot.current_states[0]!, observed_at: yesterday },
+    }
+    expect(entryDisplayTime(stateEntry)).toBe(yesterday)
+
+    const gap1 = {
+      gap_id: 'gap-1',
+      source_id: null,
+      reason: 'dropped_events' as const,
+      expected_count: 1,
+      accounted_count: 0,
+      missing_count: 1,
+      from_cursor: '1',
+      to_cursor: '1',
+      detected_at: earlierToday,
+      detail: 'Technical stream detail 1',
+    }
+    const gap2 = {
+      ...gap1,
+      gap_id: 'gap-2',
+      missing_count: 4,
+      detected_at: yesterday,
+      detail: 'Technical stream detail 2',
+    }
+    const gapUnknown = {
+      ...gap1,
+      gap_id: 'gap-3',
+      reason: 'unobserved_window' as const,
+      expected_count: null,
+      accounted_count: null,
+      missing_count: null,
+      detected_at: yesterday,
+      detail: 'not observed before yesterday',
+    }
+
+    const zero = { ...gap1, missing_count: 0 }
+    const balanced = { ...gap2, missing_count: null, accounted_count: 1 }
+    expect(formatCoverageGapEntrySummary(zero, refNow)).toBe('Some events may be missing since 11:20:00')
+    expect(formatCoverageGapsSummary([balanced, gapUnknown], refNow)).toBe('Some events may be missing since Oct 14 09:30:00')
+    expect(formatCoverageGapsSummary([gap1, balanced], refNow)).toBe('At least 1 event missing since Oct 14 09:30:00')
+    expect(formatCoverageGapEntrySummary(gap1, refNow)).toBe('1 event missing since 11:20:00')
+    expect(formatCoverageGapsSummary([gap1, gap2], refNow)).toBe('5 events missing since Oct 14 09:30:00')
+    expect(formatCoverageGapsSummary([gapUnknown], refNow)).toBe('Some events may be missing since Oct 14 09:30:00')
+    expect(formatCoverageGapsSummary([gap1, gapUnknown], refNow)).toBe('At least 1 event missing since Oct 14 09:30:00')
+  })
+
+  it('treats missing card freshness as unknown (never fresh) and updates unwired cards across deltas', () => {
+    const baseCard = bundle.snapshot.cards[0]!
+    expect(cardFreshness({ freshness: undefined })).toBe('unknown')
+    expect(isCardOld({ freshness: undefined })).toBe(false)
+    expect(isCardOld({ freshness: 'fresh' })).toBe(false)
+    expect(isCardOld({ freshness: 'stale' })).toBe(true)
+
+    const unwiredCard = {
+      ...baseCard,
+      card_id: 'jira:demo.atlassian.invalid:10001:90999',
+      card_key: 'DEMO-999',
+      wiring_status: 'unwired' as const,
+      listener_ids: [],
+      freshness: 'fresh' as const,
+    }
+    let state = applySnapshot(createInitialMonitorState(), { ...bundle.snapshot, cards: [unwiredCard] }, T0).state
+    expect(state.cards[0]?.ended).toBe(false)
+
+    state = advance(state, [{ kind: 'card_wait_changed', card: { ...unwiredCard, freshness: 'stale' } }], T0 + 10_000)
+    expect(isCardOld(state.cards[0]!.card)).toBe(true)
+
+    state = advance(state, [{ kind: 'card_wait_changed', card: { ...unwiredCard, status: 'Done', freshness: 'fresh' } }], T0 + 20_000)
+    expect(state.cards[0]?.ended).toBe(true)
+    state = selectMonitorItem(state, { kind: 'card', cardId: unwiredCard.card_id })
+    state = advance(state, [{ kind: 'card_removed', card_id: 'another-card' }], T0 + 25_000)
+    expect(state.selection).toEqual({ kind: 'card', cardId: unwiredCard.card_id })
+    state = advance(state, [{ kind: 'card_removed', card_id: unwiredCard.card_id }], T0 + 30_000)
+    expect(state.cards).toEqual([])
+    expect(state.selection).toEqual({ kind: 'none' })
   })
 })

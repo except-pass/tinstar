@@ -41,9 +41,12 @@ function inferFamily(provider: unknown, eventType: unknown, topic: unknown): Eve
  * 3. Canonical topic segment (`.lab.`, `.staging.`, `.dev.`, `.prod.`).
  * 4. Single-instance real providers (`jira`, `github`, `firstmate`) with mode
  *    `'live'` or absent -> `'prod'`.
- * 5. `deployment` events whose fields report `environment: 'floor'`, OR
+ * 5. For states, a deployment environment from step 3 after the provider in
+ *    a colon-separated `source_id` (e.g. `guardian:lab:<serial>`). With three
+ *    or more parts, skip the last part because it can be an entity ID.
+ * 6. `deployment` events whose fields report `environment: 'floor'`, OR
  *    `deployment.revision.changed` / state from the `/api/deployment` endpoint -> `'prod'`.
- * 6. Anything else (e.g. `guardian`, other deployments, unknown providers) -> `null`.
+ * 7. Anything else (e.g. `guardian` without known environment, unknown providers) -> `null`.
  */
 function inferEnvironment(input: {
   raw: Record<string, unknown>
@@ -51,10 +54,11 @@ function inferEnvironment(input: {
   evidenceRef: Record<string, unknown> | undefined
   stateObj: Record<string, unknown> | null
   topic: string
+  sourceId: string
   provider: unknown
   eventType: unknown
 }): EventerEnvironment | null {
-  const { raw, source, evidenceRef, stateObj, topic, provider, eventType } = input
+  const { raw, source, evidenceRef, stateObj, topic, sourceId, provider, eventType } = input
   const statePayload = stateObj?.state && typeof stateObj.state === 'object' && !Array.isArray(stateObj.state)
     ? stateObj.state as Record<string, unknown>
     : undefined
@@ -65,8 +69,13 @@ function inferEnvironment(input: {
     stateObj?.environment,
     statePayload?.environment,
   ]) {
-    if (typeof candidate === 'string' && validEnvironments.has(candidate as EventerEnvironment)) {
-      return candidate as EventerEnvironment
+    if (typeof candidate === 'string') {
+      if (validEnvironments.has(candidate as EventerEnvironment)) {
+        return candidate as EventerEnvironment
+      }
+      if (candidate.trim() !== '' && candidate !== 'floor') {
+        return null
+      }
     }
   }
 
@@ -86,6 +95,13 @@ function inferEnvironment(input: {
     (mode === 'live' || mode === undefined || mode === null)
   ) {
     return 'prod'
+  }
+
+  if (stateObj !== null && sourceId) {
+    const parts = sourceId.split(':')
+    for (const part of parts.slice(1, parts.length >= 3 ? -1 : undefined)) {
+      if (part === 'prod' || part === 'staging' || part === 'dev' || part === 'lab') return part
+    }
   }
 
   const isDeployment = provider === 'deployment' ||
@@ -111,6 +127,264 @@ function inferEnvironment(input: {
   }
 
   return null
+}
+
+function asRecord(val: unknown): Record<string, unknown> | undefined {
+  return val && typeof val === 'object' && !Array.isArray(val) ? val as Record<string, unknown> : undefined
+}
+
+function nonEmptyString(val: unknown): string | null {
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null
+}
+
+function looksInternalOrHash(val: string): boolean {
+  return /^[a-f0-9]{20,}$/i.test(val) || val.includes(':') || val.startsWith('tinstar.')
+}
+
+function shortRepoName(repo: string | null): string | null {
+  if (!repo) return null
+  const parts = repo.split('/').filter(Boolean)
+  return parts.length > 0 ? parts[parts.length - 1]! : repo
+}
+
+function humanizeReason(reason: string): string {
+  const known: Record<string, string> = {
+    missing_unblock_condition: 'Waiting card needs unblock condition',
+    missing_owner: 'Waiting card needs owner',
+    missing_waiting_on: 'Waiting card needs target',
+    overdue: 'Waiting check-in overdue',
+    check_in_due: 'Waiting check-in due',
+  }
+  if (Object.hasOwn(known, reason)) return known[reason]!
+  const clean = reason.replace(/[_-]+/g, ' ').trim()
+  if (!clean) return 'Check triggered'
+  return clean.charAt(0).toUpperCase() + clean.slice(1)
+}
+
+function familyCategoryName(family: EventerFamily): string {
+  switch (family) {
+    case 'jira': return 'Ticket'
+    case 'github': return 'Repository'
+    case 'ci': return 'CI'
+    case 'release': return 'Release'
+    case 'deployment': return 'Deployment'
+    case 'guardian': return 'Gateway'
+    case 'firstmate': return 'Worker'
+    case 'timer': return 'Schedule'
+    case 'team': return 'Team'
+    case 'partner': return 'Partner'
+    case 'routing': return 'Routing'
+    case 'resource': return 'System'
+  }
+}
+
+function extractGuardianSerial(
+  evidenceRef: Record<string, unknown> | undefined,
+  rawSubject: { id?: unknown } | undefined,
+  sourceId: string,
+  topic: string,
+): string | null {
+  const fromRef = nonEmptyString(evidenceRef?.serial)
+  if (fromRef && !looksInternalOrHash(fromRef)) return fromRef
+  if (typeof rawSubject?.id === 'string') {
+    const seg = rawSubject.id.split(':').pop()?.trim()
+    if (seg && !looksInternalOrHash(seg)) return seg
+  }
+  if (sourceId.includes(':')) {
+    const seg = sourceId.split(':').pop()?.trim()
+    if (seg && !looksInternalOrHash(seg)) return seg
+  }
+  if (topic.startsWith('tinstar.state.guardian.')) {
+    const seg = topic.slice('tinstar.state.guardian.'.length).trim()
+    if (seg && !looksInternalOrHash(seg)) return seg
+  }
+  return null
+}
+
+function summarizeState(input: {
+  topic: string
+  family: EventerFamily
+  sourceId: string
+  rawSubject: { type?: unknown; id?: unknown } | undefined
+  evidenceRef: Record<string, unknown> | undefined
+  rawState: Record<string, boolean | number | string> | null
+  freshness: EventerStateObservation['freshness']
+}): string {
+  const { topic, family, sourceId, rawSubject, evidenceRef, rawState, freshness } = input
+  const unavailable = rawState === null || freshness === 'missing' || freshness === 'expired'
+
+  if (topic.startsWith('tinstar.state.guardian.') || rawSubject?.type === 'guardian') {
+    const serial = extractGuardianSerial(evidenceRef, rawSubject, sourceId, topic)
+    const label = serial ? `Gateway ${serial}` : 'Gateway'
+    if (unavailable) return `${label} status unavailable`
+    if (typeof rawState.online === 'boolean') {
+      return `${label} is ${rawState.online ? 'online' : 'offline'}`
+    }
+    return `${label} status updated`
+  }
+
+  if (topic.startsWith('tinstar.state.jira.ticket.') || rawSubject?.type === 'ticket') {
+    const issueKey = nonEmptyString(evidenceRef?.issue_key)
+    const ticket = issueKey && !looksInternalOrHash(issueKey) ? issueKey : 'Ticket'
+    if (unavailable) return `${ticket} status unavailable`
+    const status = nonEmptyString(rawState.status)
+    return status ? `${ticket} is ${status}` : `${ticket} status updated`
+  }
+
+  if (topic.startsWith('tinstar.state.release.') || rawSubject?.type === 'release') {
+    if (unavailable) return 'Release status unavailable'
+    const tag = nonEmptyString(rawState.tag) ?? nonEmptyString(rawState.version) ?? nonEmptyString(evidenceRef?.tag)
+    const status = nonEmptyString(rawState.status)
+    if (tag && status) return `Release ${tag} is ${status}`
+    if (tag) return `Release ${tag} active`
+    return 'Release status updated'
+  }
+
+  if (
+    topic.startsWith('tinstar.coordinator.workflow.') ||
+    topic.startsWith('tinstar.state.github.workflow.') ||
+    sourceId === 'github:workflow-deployment' ||
+    sourceId === 'github:workflow-completion'
+  ) {
+    const workflow = nonEmptyString(evidenceRef?.workflow) ?? nonEmptyString(evidenceRef?.workflow_name)
+    if (unavailable) return workflow ? `Workflow ${workflow} status unavailable` : 'Workflow status unavailable'
+    const conclusion = nonEmptyString(rawState.conclusion)?.replaceAll('_', ' ')
+    if (conclusion) return workflow ? `Workflow ${workflow} ${conclusion}` : `Workflow run ${conclusion}`
+    if (nonEmptyString(rawState.revision)) return workflow ? `Workflow ${workflow} updated` : 'Workflow deployment updated'
+    return 'Workflow status updated'
+  }
+
+  if (topic.startsWith('tinstar.state.deployment.') || rawSubject?.type === 'deployment') {
+    if (unavailable) return 'Deployment status unavailable'
+    const comp = topic.startsWith('tinstar.state.deployment.') ? topic.split('.').pop()?.trim() : undefined
+    if (comp && !looksInternalOrHash(comp) && !validEnvironments.has(comp as EventerEnvironment)) {
+      return `Service ${comp} deployed`
+    }
+    return 'Deployment status updated'
+  }
+
+  if (topic.startsWith('tinstar.state.firstmate.')) {
+    const subjectLabel = topic.includes('.worker.') ? 'Worker' : topic.includes('.task.') ? 'Task' : 'Agent'
+    return unavailable ? `${subjectLabel} status unavailable` : `${subjectLabel} status updated`
+  }
+
+  if (topic.startsWith('tinstar.state.lab.')) {
+    if (unavailable) return 'Lab status unavailable'
+    if (typeof rawState.calibrated === 'boolean') {
+      return rawState.calibrated ? 'Lab bench is calibrated' : 'Lab bench is not calibrated'
+    }
+    return 'Lab status updated'
+  }
+
+  const category = familyCategoryName(family)
+  return unavailable ? `${category} status unavailable` : `${category} status updated`
+}
+
+function summarizeFact(input: {
+  raw: Record<string, unknown>
+  family: EventerFamily
+  eventType: string
+  environment: EventerEnvironment
+  ref: Record<string, unknown> | undefined
+  isRestricted: boolean
+}): string {
+  const { raw, family, eventType, ref, isRestricted } = input
+  const change = asRecord(raw.change)
+  const after = asRecord(change?.after)
+  const rawIssueKey = nonEmptyString(ref?.issue_key) ?? nonEmptyString(after?.key)
+  const issueKey = rawIssueKey && !looksInternalOrHash(rawIssueKey) ? rawIssueKey : null
+
+  if (eventType === 'ticket.status.changed') {
+    const ticket = issueKey ?? 'Ticket'
+    const before = nonEmptyString(change?.before)
+    const afterStatus = nonEmptyString(change?.after)
+    if (before && afterStatus) return `${ticket}: ${before} to ${afterStatus}`
+    if (afterStatus) return `${ticket}: Status set to ${afterStatus}`
+    return `${ticket}: Status changed`
+  }
+
+  if (eventType === 'ticket.blockerCondition.changed') {
+    return `${issueKey ?? 'Ticket'}: Blocker updated`
+  }
+
+  if (eventType === 'ticket.tend.wake') {
+    const ticket = issueKey ?? 'Ticket'
+    const reason = nonEmptyString(after?.reason)
+    if (reason) return `${ticket}: ${humanizeReason(reason)}`
+    const toStatus = nonEmptyString(after?.to_status)
+    if (toStatus) return `${ticket}: Check-in on ${toStatus}`
+    return `${ticket}: Waiting check triggered`
+  }
+
+  if (eventType === 'ticket.comment.created') {
+    const ticket = issueKey ?? 'Ticket'
+    return isRestricted ? `${ticket}: Restricted comment added` : `${ticket}: Comment added`
+  }
+
+  if (eventType === 'ticket.created') return `${issueKey ?? 'Ticket'}: Ticket created`
+  if (eventType === 'ticket.owner.changed') {
+    const afterOwner = nonEmptyString(change?.after)
+    return afterOwner ? `${issueKey ?? 'Ticket'}: Owner set to ${afterOwner}` : `${issueKey ?? 'Ticket'}: Owner changed`
+  }
+  if (eventType === 'ticket.dependency.changed') return `${issueKey ?? 'Ticket'}: Dependencies updated`
+  if (eventType === 'ticket.actor.waiting') return `${issueKey ?? 'Ticket'}: Waiting on actor`
+  if (eventType.startsWith('ticket.')) return `${issueKey ?? 'Ticket'}: Ticket updated`
+
+  if (eventType === 'cmsandbox.release.deployed' || eventType.endsWith('.release.deployed') || eventType === 'release.deployed') {
+    const tag = nonEmptyString(after?.tag) ?? nonEmptyString(ref?.tag)
+    const evidence = asRecord(raw.evidence)
+    const outcome = nonEmptyString(after?.outcome) ?? nonEmptyString(evidence?.action)
+    if (outcome === 'partial_failure') return tag ? `Release ${tag} deployment partially failed` : 'Release deployment partially failed'
+    if (outcome === 'failed') return tag ? `Release ${tag} deploy failed` : 'Release deploy failed'
+    return tag ? `Release ${tag} deployed` : 'Release deployed'
+  }
+
+  if (eventType === 'tag.pushed') {
+    const tag = nonEmptyString(ref?.tag)
+    const repo = shortRepoName(nonEmptyString(ref?.repo) ?? nonEmptyString(ref?.repository))
+    if (tag && repo) return `Tag ${tag} pushed to ${repo}`
+    if (tag) return `Tag ${tag} pushed`
+    return 'Git tag pushed'
+  }
+
+  if (eventType.startsWith('pr.')) {
+    const num = typeof ref?.number === 'number' ? `#${ref.number}` : null
+    const repo = shortRepoName(nonEmptyString(ref?.repo) ?? nonEmptyString(ref?.repository))
+    const prLabel = num ? (repo ? `${repo} PR ${num}` : `PR ${num}`) : (repo ? `${repo} pull request` : 'Pull request')
+    if (eventType === 'pr.merged') return `${prLabel} merged`
+    if (eventType === 'pr.opened') return `${prLabel} opened`
+    if (eventType === 'pr.closed') return `${prLabel} closed`
+    if (eventType === 'pr.checks.observed') {
+      const stateStr = nonEmptyString(after?.state)
+      return stateStr ? `${prLabel} checks ${stateStr}` : `${prLabel} checks updated`
+    }
+    return `${prLabel} updated`
+  }
+
+  if (eventType.startsWith('deployment.')) {
+    const fields = asRecord(raw.fields)
+    const env = nonEmptyString(fields?.environment) ?? nonEmptyString(after?.environment)
+      ?? input.environment
+    const envLabel = env === 'prod' ? 'Production' : env.charAt(0).toUpperCase() + env.slice(1)
+    if (eventType === 'deployment.revision.changed') return `${envLabel} deployment updated`
+    if (eventType === 'deployment.started') return `${envLabel} deployment started`
+    if (eventType === 'deployment.smoke_passed') return `${envLabel} smoke check passed`
+    if (eventType === 'deployment.gate_failed') return `${envLabel} deployment check failed`
+    if (eventType === 'deployment.running.observed') return `${envLabel} deployment running`
+    return `${envLabel} deployment updated`
+  }
+
+  if (eventType.startsWith('worker.') || eventType.startsWith('task.')) {
+    const label = eventType.startsWith('worker.') ? 'Worker' : 'Task'
+    const status = nonEmptyString(after?.state) ??
+      (change?.field === 'state' || change?.field === 'status' ? nonEmptyString(change.after) : null)
+    return status && !looksInternalOrHash(status)
+      ? `${label} is ${status.replaceAll('_', ' ')}`
+      : `${label} status updated`
+  }
+
+  const category = familyCategoryName(family)
+  return `${category} event recorded`
 }
 
 function scalarFieldsFrom(raw: Record<string, unknown>): Record<string, boolean | number | string> {
@@ -193,6 +467,7 @@ export function normalizeIncomingEvent(
       evidenceRef,
       stateObj,
       topic,
+      sourceId,
       provider,
       eventType: raw.event_type,
     })
@@ -207,12 +482,13 @@ export function normalizeIncomingEvent(
     const freshness: EventerStateObservation['freshness'] = rawState === null
       ? (Number.isFinite(freshUntilMs) && nowMs >= freshUntilMs ? 'expired' : 'missing')
       : (Number.isFinite(freshUntilMs) && nowMs >= freshUntilMs ? 'stale' : 'fresh')
+    const family = inferFamily(provider, raw.event_type, topic)
     const normalized: EventerStateObservation = {
       kind: 'state',
       event_id: typeof stateObj.event_id === 'string' ? stateObj.event_id : String(raw.event_id ?? ''),
       source_id: sourceId,
       environment: env,
-      family: inferFamily(provider, raw.event_type, topic),
+      family,
       topic,
       subject: {
         type: typeof rawSubject?.type === 'string' && rawSubject.type ? rawSubject.type : 'state',
@@ -225,7 +501,15 @@ export function normalizeIncomingEvent(
         : null,
       freshness,
       state: freshness === 'expired' || freshness === 'missing' ? null : rawState,
-      summary: `State ${topic} (${freshness})`,
+      summary: summarizeState({
+        topic,
+        family,
+        sourceId,
+        rawSubject,
+        evidenceRef,
+        rawState,
+        freshness,
+      }),
       evidence_pointer: typeof stateObj.event_id === 'string' ? stateObj.event_id : null,
     }
     const checked = eventerStateObservationSchema.safeParse(normalized)
@@ -239,12 +523,16 @@ export function normalizeIncomingEvent(
     if (!subj || typeof subj.type !== 'string' || typeof subj.id !== 'string') return null
 
     const ref = (raw.evidence as Record<string, unknown> | undefined)?.source_reference as Record<string, unknown> | undefined
+    const sourceId = typeof source?.source_id === 'string' && source.source_id
+      ? source.source_id
+      : `${String(source?.provider ?? 'event')}:${subj.type}`
     const env = inferEnvironment({
       raw,
       source,
       evidenceRef: ref,
       stateObj: null,
       topic: subject,
+      sourceId,
       provider: source?.provider,
       eventType: raw.event_type,
     })
@@ -253,20 +541,26 @@ export function normalizeIncomingEvent(
     const observedAt = typeof raw.observed_at === 'string' ? raw.observed_at : nowIso
     const occurredAt = typeof raw.occurred_at === 'string' ? raw.occurred_at : null
     const fields = isRestricted ? {} : scalarFieldsFrom(raw)
+    const family = inferFamily(source?.provider, raw.event_type, subject)
     const normalized: EventerFact = {
       kind: 'fact',
       event_id: raw.event_id,
-      source_id: typeof source?.source_id === 'string' && source.source_id ? source.source_id : `${String(source?.provider ?? 'event')}:${subj.type}`,
+      source_id: sourceId,
       environment: env,
-      family: inferFamily(source?.provider, raw.event_type, subject),
+      family,
       event_type: raw.event_type,
       subject: { type: subj.type, id: subj.id },
       observed_at: observedAt,
       occurred_at: occurredAt,
       timing_honesty: occurredAt ? 'source_occurred' : 'observed_only',
-      summary: isRestricted
-        ? `${raw.event_type} on ${subj.type} ${subj.id} (restricted content omitted)`
-        : `${raw.event_type} on ${subj.type} ${subj.id}`,
+      summary: summarizeFact({
+        raw,
+        family,
+        eventType: raw.event_type,
+        environment: env,
+        ref,
+        isRestricted,
+      }),
       evidence_pointer: typeof raw.event_id === 'string' ? raw.event_id : null,
       ...(Object.keys(fields).length ? { fields } : {}),
     }

@@ -356,6 +356,7 @@ export const eventerCardWaitSchema = z.object({
   wiring_status: z.enum(['wired', 'manual', 'unwired', 'exception', 'unknown']),
   listener_ids: z.array(identifier),
   next_check_in: isoDateTime.nullable(),
+  freshness: eventerFreshnessSchema.optional(),
 }).strict()
 export type EventerCardWait = z.infer<typeof eventerCardWaitSchema>
 
@@ -513,6 +514,10 @@ export const eventerSourceHealthSchema = z.object({
 }).strict()
 export type EventerSourceHealth = z.infer<typeof eventerSourceHealthSchema>
 
+export const isBoardSource = (source: { source_id: string | null }) => source.source_id?.startsWith('board:') === true
+export const hasIncompleteCoverage = (source: EventerSourceHealth) =>
+  source.health !== 'ok' || (!isBoardSource(source) && !source.journal_accounting)
+
 export const eventerCoverageGapSchema = z.object({
   gap_id: identifier,
   source_id: identifier.nullable(),
@@ -605,7 +610,7 @@ export const eventerCoverageSummarySchema = z.object({
   if ((status === 'coverage_gap') !== (gaps.length > 0)) {
     ctx.addIssue({ code: 'custom', path: ['gaps'], message: 'Coverage status must agree with reported gaps' })
   }
-  if (status === 'complete' && sources.some(source => source.health !== 'ok' || !source.journal_accounting)) {
+  if (status === 'complete' && sources.some(hasIncompleteCoverage)) {
     ctx.addIssue({ code: 'custom', path: ['sources'], message: 'Complete coverage requires healthy sources with accounting' })
   }
 })
@@ -634,6 +639,7 @@ export const eventerChangeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('event_evaluated'), entry: eventerHistoryEntrySchema }).strict(),
   z.object({ kind: z.literal('state_updated'), state: eventerStateObservationSchema }).strict(),
   z.object({ kind: z.literal('listener_changed'), listener: eventerListenerSchema }).strict(),
+  z.object({ kind: z.literal('card_removed'), card_id: identifier }).strict(),
   z.object({ kind: z.literal('card_wait_changed'), card: eventerCardWaitSchema }).strict(),
   z.object({ kind: z.literal('delivery_updated'), delivery: eventerDeliverySchema }).strict(),
   z.object({ kind: z.literal('source_health_changed'), source: eventerSourceHealthSchema }).strict(),
@@ -715,7 +721,7 @@ export const eventerReplayFixtureBundleSchema = z.object({
 export type EventerReplayFixtureBundle = z.infer<typeof eventerReplayFixtureBundleSchema>
 
 /**
- * Reconciles per-source journal accounting totals (`forwarded + not_selected + restricted`)
+ * Reconciles event stream totals (`forwarded + not_selected + restricted`)
  * against the expected journal event total without reading restricted payloads.
  * A retained checkpoint still contributes counts even when source health prevents
  * complete coverage. Missing checkpoints and totals above or below the expected
@@ -739,6 +745,7 @@ export function reconcileJournalAccounting(
   const gaps: EventerCoverageGap[] = []
 
   for (const source of sources) {
+    if (isBoardSource(source)) continue
     const acc = source.journal_accounting
     if (!acc || source.health !== 'ok') {
       gaps.push({

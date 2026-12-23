@@ -176,13 +176,36 @@
 .eventer-monitor .ev-banner {
   flex: none;
   display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: clamp(5px, calc(1vh - 3px), 8px) 1.8cqw;
+  border-top: 1px solid var(--grid);
+  font-size: 13px;
+}
+
+.eventer-monitor .ev-banner-row {
+  display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
   flex-wrap: wrap;
-  padding: clamp(5px, calc(1vh - 3px), 8px) 1.8cqw;
-  border-top: 1px solid var(--grid);
-  font-size: 13px;
+}
+
+.eventer-monitor .ev-banner-details {
+  max-height: 25vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--mid) 28%, transparent);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.eventer-monitor .ev-gap-detail {
+  line-height: 1.35;
 }
 
 .eventer-monitor .ev-banner.is-warn {
@@ -216,6 +239,27 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  flex: 1 1 260px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.eventer-monitor .ev-headline-btn {
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 4px;
+}
+
+.eventer-monitor .ev-headline-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .eventer-monitor .ev-replay-badge {
@@ -425,6 +469,7 @@
   padding: calc(2px + 5px * var(--ev-fit, 1)) 8px;
   font-weight: 610;
   font-size: calc(11.5px + (clamp(12px, 1.42cqw, 16px) - 11.5px) * var(--ev-fit, 1));
+  overflow: hidden;
 }
 
 .eventer-monitor .ev-ev .ev-group,
@@ -482,6 +527,7 @@
   color: var(--dim);
   margin-top: calc(1px + 2px * var(--ev-fit, 1));
   min-width: 0;
+  overflow: hidden;
 }
 
 .eventer-monitor .ev-ev .ev-ev-route {
@@ -642,6 +688,17 @@
   color: var(--dim);
   font: 500 12px/1.3 ui-monospace, Menlo, monospace;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.eventer-monitor .ev-entry .ev-what,
+.eventer-monitor .ev-entry .ev-verdict {
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .eventer-monitor .ev-entry .ev-verdict {
@@ -697,6 +754,11 @@
   margin-bottom: 10px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--grid);
+}
+
+.eventer-monitor .ev-detail-head > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .eventer-monitor .ev-casehead {
@@ -817,7 +879,7 @@
     overflow: visible;
   }
   .eventer-monitor .ev-entry {
-    grid-template-columns: 63px 1fr;
+    grid-template-columns: minmax(63px, auto) minmax(0, 1fr);
     gap: 3px 7px;
     padding: 8px 9px;
   }

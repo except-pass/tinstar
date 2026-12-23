@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fixtureBundle from '../../shared/eventer.fixture.json'
@@ -609,5 +610,217 @@ describe('EventerMonitor UI and feed lifecycle', () => {
       if (scrollHeightDesc) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', scrollHeightDesc)
       else delete (HTMLElement.prototype as { scrollHeight?: number }).scrollHeight
     }
+  })
+
+  it('keeps a long list of technical details in a scrollable panel', () => {
+    const resume = bundle.resume_examples[1]!
+    if (resume.status !== 'history_gap') throw new Error('Expected gap fixture')
+    const gaps = Array.from({ length: 100 }, (_, i) => ({ ...resume.gap, gap_id: `gap-${i}`, detail: `Gap number ${i}` }))
+    const snapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      coverage: { ...bundle.snapshot.coverage, status: 'coverage_gap', gaps },
+    }
+    const monitorStyles = readFileSync('src/eventer/eventerMonitor.css', 'utf8')
+    const { container } = render(<><style>{monitorStyles}</style><StaticEventerMonitor snapshot={snapshot} /></>)
+    fireEvent.click(screen.getByRole('button', { name: 'Technical details' }))
+    const panel = container.querySelector('.ev-banner-details')!
+    expect(panel).toHaveTextContent('Gap number 99')
+    const style = getComputedStyle(panel)
+    expect(style.maxHeight).toBe('25vh')
+    expect(style.overflowY).toBe('auto')
+  })
+
+  it('shows event happened time in arrival order, clamps long texts with on-demand full text, and shows plain missing-event notices with on-demand technical detail', () => {
+    const todayMorning = new Date(2026, 9, 15, 9, 15, 0).toISOString()
+    const yesterday = new Date(2026, 9, 14, 18, 45, 30).toISOString()
+    const receivedNow = new Date(2026, 9, 15, 14, 5, 0).toISOString()
+    const longSummary = 'Very long event description ' + 'token_'.repeat(30) + 'end'
+
+    const baseFactEntry = bundle.snapshot.recent_history[0]!
+    const baseStateEntry = bundle.snapshot.recent_history[2]!
+    const gapResume = bundle.resume_examples[1]!
+    if (gapResume.status !== 'history_gap') throw new Error('Expected gap fixture')
+
+    const customGap = {
+      ...gapResume.gap,
+      gap_id: 'gap:test:1',
+      missing_count: 3,
+      detected_at: yesterday,
+      detail: 'Rejected unnormalizable event on stream TINSTAR_STATES sequence 9001',
+    }
+
+    const snapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      server_time: receivedNow,
+      coverage: {
+        ...bundle.snapshot.coverage,
+        status: 'coverage_gap',
+        gaps: [customGap],
+      },
+      recent_history: [
+        {
+          ...baseFactEntry,
+          cursor: 'ev:seq:1',
+          sequence: 1,
+          recorded_at: receivedNow,
+          event: {
+            ...baseFactEntry.event!,
+            kind: 'fact',
+            event_id: 'evt-today-morning',
+            observed_at: todayMorning,
+            occurred_at: todayMorning,
+            timing_honesty: 'source_occurred',
+            summary: 'Morning event',
+          } as EventerSnapshot['recent_history'][number]['event'],
+        },
+        {
+          ...baseStateEntry,
+          cursor: 'ev:seq:2',
+          sequence: 2,
+          recorded_at: receivedNow,
+          event: {
+            ...baseStateEntry.event!,
+            kind: 'state',
+            event_id: 'evt-yesterday-state',
+            observed_at: yesterday,
+            summary: longSummary,
+          } as EventerSnapshot['recent_history'][number]['event'],
+        },
+        {
+          cursor: 'ev:seq:3',
+          sequence: 3,
+          recorded_at: receivedNow,
+          kind: 'coverage_gap',
+          event: null,
+          evaluation_status: 'partial_coverage',
+          outcome_summary: 'coverage_gap',
+          outcomes: [],
+          affected_card_keys: [],
+          delivery_ids: [],
+          gap: customGap,
+        },
+      ],
+    }
+
+    const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+
+    // Criterion 4: Log shows happened time (with day when not today) and keeps arrival order
+    const logRows = [...container.querySelectorAll<HTMLElement>('.ev-log .ev-entry')]
+    expect(logRows).toHaveLength(3)
+    expect(logRows[0]!.querySelector('.ev-when')?.textContent).toBe('09:15:00')
+    expect(logRows[1]!.querySelector('.ev-when')?.textContent).toBe('Oct 14 18:45:30')
+    expect(logRows[2]!.querySelector('.ev-when')?.textContent).toBe('Oct 14 18:45:30')
+
+    // Criterion 6: Gap banner says how many and since when in plain words; technical detail is on demand
+    const banner = container.querySelector('.ev-banner') as HTMLElement
+    expect(banner.textContent).toContain('3 events missing since Oct 14 18:45:30')
+    expect(banner.textContent).not.toContain('TINSTAR_STATES sequence 9001')
+    expect(logRows[2]!.querySelector('.ev-what')?.textContent).toBe('3 events missing since Oct 14 18:45:30')
+
+    const detailsToggle = within(banner).getByRole('button', { name: 'Technical details' })
+    fireEvent.click(detailsToggle)
+    expect(banner.textContent).toContain('Rejected unnormalizable event on stream TINSTAR_STATES sequence 9001')
+    fireEvent.click(within(banner).getByRole('button', { name: 'Hide details' }))
+    expect(banner.textContent).not.toContain('TINSTAR_STATES sequence 9001')
+
+    // Clicking the gap log row reveals technical detail in detail panel
+    fireEvent.click(logRows[2]!)
+    const gapDetail = screen.getByRole('region', { name: 'Selected item details' })
+    expect(gapDetail.textContent).toContain('Rejected unnormalizable event on stream TINSTAR_STATES sequence 9001')
+
+    // Criterion 5: Headline, event box, and log row expose full text on demand via title and detail panel
+    fireEvent.click(logRows[1]!)
+    const headlineSpan = container.querySelector('.ev-ticker .ev-headline-text') as HTMLElement
+    expect(headlineSpan).toHaveAttribute('title', longSummary)
+    const eventBoxTitle = [...container.querySelectorAll('.ev-ev .ev-ev-title')].find(el => el.textContent === longSummary)
+    expect(eventBoxTitle).toBeTruthy()
+    expect(logRows[1]).toHaveAttribute('title', expect.stringContaining(longSummary))
+    expect(screen.getByRole('region', { name: 'Selected item details' }).textContent).toContain(longSummary)
+  })
+
+  it('shows the Old mark for cards from an old board reading, omits it for fresh cards, and renders Not wired', async () => {
+    const freshCard: EventerCardWait = {
+      ...bundle.snapshot.cards[0]!,
+      card_id: 'jira:demo.atlassian.invalid:10001:90501',
+      card_key: 'DEMO-501',
+      title: 'Fresh unwired card',
+      wiring_status: 'unwired',
+      listener_ids: [],
+      freshness: 'fresh',
+    }
+    const oldCard: EventerCardWait = {
+      ...bundle.snapshot.cards[1]!,
+      card_id: 'jira:demo.atlassian.invalid:10001:90502',
+      card_key: 'DEMO-502',
+      title: 'Old unwired card',
+      wiring_status: 'unwired',
+      listener_ids: [],
+      freshness: 'stale',
+    }
+
+    const { container } = render(
+      <StaticEventerMonitor
+        snapshot={{
+          ...bundle.snapshot,
+          coverage: {
+            ...bundle.snapshot.coverage,
+            status: 'partial',
+            sources: [
+              ...bundle.snapshot.coverage.sources,
+              {
+                source_id: 'board:jira',
+                provider: 'jira',
+                family: 'jira',
+                health: 'stale',
+                reason: 'Board data is stale',
+                last_observed_at: '2026-10-15T14:00:00Z',
+                last_success_at: '2026-10-15T14:00:00Z',
+                fresh_until: '2026-10-15T14:02:00Z',
+                journal_accounting: null,
+              },
+            ],
+          },
+          cards: [freshCard, oldCard],
+        }}
+      />,
+    )
+
+    const freshBtn = container.querySelector('[data-node-key="card:jira:demo.atlassian.invalid:10001:90501"]') as HTMLElement
+    const oldBtn = container.querySelector('[data-node-key="card:jira:demo.atlassian.invalid:10001:90502"]') as HTMLElement
+    expect(within(freshBtn).getByText('Not wired')).toBeInTheDocument()
+    expect(within(freshBtn).queryByText('Old')).not.toBeInTheDocument()
+    expect(within(oldBtn).getByText('Not wired')).toBeInTheDocument()
+    expect(within(oldBtn).getByText('Old')).toBeInTheDocument()
+    expect(screen.getByText(/Board or source coverage degraded/i)).toBeInTheDocument()
+  })
+
+  it('updates an unwired card from waiting to stopped via live delta without reload', async () => {
+    const unwiredCard: EventerCardWait = {
+      ...bundle.snapshot.cards[0]!,
+      card_id: 'jira:demo.atlassian.invalid:10001:90601',
+      card_key: 'DEMO-601',
+      title: 'Live delta card',
+      wiring_status: 'unwired',
+      listener_ids: [],
+      freshness: 'fresh',
+    }
+    const stopDelta: EventerDelta = {
+      ...bundle.deltas[0]!,
+      previous_cursor: bundle.snapshot.snapshot_watermark.cursor,
+      cursor: 'ev:seq:7',
+      sequence: 7,
+      changes: [{ kind: 'card_wait_changed', card: { ...unwiredCard, status: 'Done' } }],
+    }
+
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(jsonResponse({ ...bundle.snapshot, cards: [unwiredCard] }))
+      .mockResolvedValueOnce(sseResponse([`event: delta\nid: ev:seq:7\ndata: ${JSON.stringify(stopDelta)}\n\n`], true))
+
+    const { container } = render(<EventerMonitor />)
+    await flushMicrotasks()
+
+    const btn = container.querySelector('[data-node-key="card:jira:demo.atlassian.invalid:10001:90601"]') as HTMLElement
+    expect(btn).toHaveClass('is-ended')
+    expect(within(btn).getByText('Not wired')).toBeInTheDocument()
   })
 })

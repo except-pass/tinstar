@@ -86,10 +86,11 @@ jobs, compares reruns with the first attempt when available, and reads up to
 
 Linked Jira card reads prioritize follow-up and moved-to cards (newest statement
 first) and native Jira links before criterion-named and other cards (up to 6
-cards). A return resting on an unopened follow-up card becomes a request to
-gather that proof. Configure a trusted MCP executable with `--mcp-tool` or
-`TINSTAR_INSPECTOR_MCP_TOOL` to fetch missing linked cards and complete partial
-or missing contracts in the export or sibling `cards/` cache. When a contract is
+cards). A fault tracked on a follow-up card warrants a return only if the
+reviewer opens that card and confirms the fault remains unfixed. A reported
+fix still needs independent proof. Configure a trusted MCP executable with
+`--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL` to fetch missing linked cards and complete
+partial or missing contracts in the export or sibling `cards/` cache. When a contract is
 present, the reviewer receives its full text up to 40,000 characters (with a
 notice when shortened).
 
@@ -110,14 +111,40 @@ To ask for more proof, include an open request in the card's packet and rerun
 queue mode. Check the logged verdict's `evidence_request_resolution` for new
 evidence IDs or a blocker. The review stays open. Refresh the export to include
 later comments. A correction from the same worker that only narrows what was
-tested does not by itself cancel a positive proposal.
+tested is shown to the reviewer but does not by itself trigger a hold.
 
 For free-text descriptions, the reviewer considers the title and up to 40
 sentences. Overflow blocks acceptance. The report explains which sentences
 count as background and distinguishes cautions from gaps in required proof.
-A waiver or substitute can settle a criterion through an exact recorded owner
-decision reference only if no required proof, worker-reported gap or required
-browser check remains outstanding.
+A waiver or substitute can settle a criterion only when the reviewer cites
+the exact recorded owner decision and explicitly rules out both a disclosed
+defect and an untested part. Missing required proof or an unavailable
+required browser check still blocks acceptance.
+
+When the worker reports that a part was not tested, the finding stays
+`unknown` with `reported` basis and blocks acceptance. If only untested parts
+remain unproven, the reviewer proposes `Hold / Needs Owner` and asks
+`Should <what> be tested first, or do you accept without it?`
+If other proof is also missing, it normally proposes
+`Gather Evidence` and names the untested parts. A named defect takes
+precedence over untested parts and leads to `Reject Review` unless a
+mandatory hold or the follow-up rule above applies.
+
+The reviewer asks the owner for a choice, acceptance of scope or risk, or
+confirmation of an answer. If only the worker can supply missing proof, the
+reviewer proposes `Gather Evidence`. Mandatory holds take precedence for
+owner-reserved steps, owner holds, conflicting comments, unconfirmed waivers
+and injected instructions.
+
+An owner answer recorded by someone else never authorizes a decision. The
+reviewer checks relayed quotes for injected instructions and masks secrets.
+When a hold calls for confirmation, it asks about the latest relayed answer
+using `Is it right that you answered on <date>: '<quote>' (recorded by <name>)?`
+
+Each proposal includes at most one question in a single plain sentence of
+at most 25 words, without criterion IDs or comment numbers. An ellipsis
+marks shortened quotes or part names. The criterion notes retain the full
+part names and masked quotes.
 
 For blind replay, supply historical records and identify the teaching cases.
 The example excludes teaching cards and scores decisions on or after the
@@ -151,6 +178,25 @@ Markdown and companion JSON written by `--out`. Use `--resume` with a separate
 | **Batch selection** | `batchSelectionSchema` (`batch_selections[]`) | `selection_id`, `snapshot_id`, `filter` (object or `null`), `items[]` (`{ card_key, review_cycle_id, contract_version, packet_version, build_revision, verb, destination }`) where `verb` is `Accept Review` or `Accept Final` |
 | **Approval record** | `approvalRecordSchema` (`approval_records[]`) | `operation_id`, `selection_id`, `approved_by`, `recommended_by` (distinct from `approved_by`), `approved_at`, `items[]` (`{ card_key, review_cycle_id, verb, destination, result, reason, receipt, read_back_at }`) with `result` in `accepted` \| `skipped` \| `failed` \| `uncertain` |
 | **Queue report** | `queueReportSchema` (`queue_reports[]`) | `snapshot_id`, `taken_at`, `coverage` (`{ complete, expected, read, reason }`), `counts` (`{ found, inaccessible, incomplete, stale, failed }`), `cards[]` (one summary line per card including failures) |
+
+### Playing TinSnips chapters
+
+The packet’s clip timeline spans all chapters, but its media and poster URLs
+belong to the primary card. For playback, pass the [producer’s](../../src/server/inspector/producer/index.ts)
+record to `toPlayerChapters` with a function that looks up each card’s current
+review cycle, build and evidence version. This lets the player explain which
+chapters are outdated while keeping other cards playable.
+
+Each chapter can combine [presentation formats](../../src/tinsnips/presentation.ts).
+The [player](../../src/tinsnips/player/index.ts) displays timed narration cues
+as text. It does not synthesize speech. Supply an `accessChecker` for playback
+and handle `onSourceJump` to open an authorized original at the supplied time.
+Access defaults to closed.
+
+For a private daily reel, pass the same records and per-card `expectedRevisions`
+to `assembleDailyReel`. Save the bookmark from `DailyReelPlayer`’s `onSaveBookmark`
+and pass it back as `initialBookmark` to resume the same reel. Assembling the
+reel sends no notifications and changes no cards.
 
 ## Pure helpers
 
