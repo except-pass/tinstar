@@ -1063,6 +1063,12 @@ export class EventerStore {
     return { recorded }
   }
 
+  private latchExpiredSource(source: EventerSourceHealth | undefined, nowMs: number): void {
+    if (source && !isBoardSource(source) && effectiveSourceHealth(source, nowMs).health === 'stale') {
+      this.latchAbsenceGaps(nowMs)
+    }
+  }
+
   private latchAbsenceGaps(nowMs: number): void {
     const rows = this.db.prepare(`
       SELECT * FROM eventer_listeners WHERE status = 'armed'
@@ -1090,13 +1096,21 @@ export class EventerStore {
     deconfigured: readonly { source_id: string; expected: number; accounted: number }[] = [],
   ): ReturnType<typeof reconcileJournalAccounting> {
     const nowIso = new Date(nowMs).toISOString()
-    const reconciliation = reconcileJournalAccounting(sources, expectedJournalTotal, nowIso)
     const deltas: EventerDelta[] = []
-    this.inTx(() => {
+    const reconciliation = this.inTx(() => {
       const existingSources = this.readSourcesMap()
+      const effectiveSources = sources.map(report => {
+        const prev = existingSources.get(report.source_id)
+        // Journal accounting can repeat the same poll without the state frame's deadline.
+        const samePoll = report.health === 'ok' && report.fresh_until === null && prev?.fresh_until &&
+          report.last_success_at === prev.last_success_at
+        return effectiveSourceHealth(samePoll ? { ...report, fresh_until: prev.fresh_until } : report, nowMs)
+      })
+      const reconciliation = reconcileJournalAccounting(effectiveSources, expectedJournalTotal, nowIso)
       let removed = false
       for (const { source_id, expected, accounted } of deconfigured) {
         if (existingSources.has(source_id)) {
+          this.latchExpiredSource(existingSources.get(source_id), nowMs)
           this.db.prepare('DELETE FROM eventer_sources WHERE source_id = ?').run(source_id)
           removed = true
         }
@@ -1117,12 +1131,8 @@ export class EventerStore {
       }
 
       const changes: EventerChange[] = []
-      for (const report of sources) {
-        const prev = existingSources.get(report.source_id)
-        // Journal accounting can repeat the same poll without the state frame's deadline.
-        const samePoll = report.health === 'ok' && report.fresh_until === null && prev?.fresh_until &&
-          report.last_success_at === prev.last_success_at
-        const source = effectiveSourceHealth(samePoll ? { ...report, fresh_until: prev.fresh_until } : report, nowMs)
+      for (const source of effectiveSources) {
+        const prev = existingSources.get(source.source_id)
         const changed = !prev || canonicalSourceSignature(prev) !== canonicalSourceSignature(source)
         if (changed) {
           changes.push({ kind: 'source_health_changed', source })
@@ -1133,6 +1143,7 @@ export class EventerStore {
           prev?.last_observed_at !== source.last_observed_at ||
           prev?.last_success_at !== source.last_success_at
         ) {
+          this.latchExpiredSource(prev, nowMs)
           this.db.prepare(`
             INSERT INTO eventer_sources (source_id, health_json, updated_at)
             VALUES (?, ?, ?)
@@ -1168,6 +1179,7 @@ export class EventerStore {
         deltas.push(this.appendDelta(changes, nowIso, nowMs))
         this.pruneRetention(nowMs)
       }
+      return reconciliation
     })
     this.emitDeltas(deltas)
     return reconciliation
@@ -2236,6 +2248,7 @@ export class EventerStore {
       }
 
       const existingSource = this.readSourcesMap().get(state.source_id)
+      this.latchExpiredSource(existingSource, nowMs)
       const sourceHealthValue: EventerSourceHealth['health'] =
         isFutureObservation
           ? (existingSource?.health ?? 'unknown')
@@ -2396,6 +2409,7 @@ export class EventerStore {
         for (const stateRow of dueFutureStateRows) {
           const state = JSON.parse(stateRow.state_json) as EventerStateObservation
           const existingSource = this.readSourcesMap().get(state.source_id)
+          this.latchExpiredSource(existingSource, nowMs)
           const sourceHealthValue: EventerSourceHealth['health'] =
             state.freshness === 'fresh' && nowMs < stateRow.fresh_until_ms ? 'ok'
               : state.freshness === 'stale' || (state.freshness === 'fresh' && nowMs >= stateRow.fresh_until_ms) ? 'stale'
@@ -2485,10 +2499,7 @@ export class EventerStore {
         }
       }
 
-      const dueRows = this.db.prepare(
-        "SELECT * FROM eventer_listeners WHERE status = 'armed' AND (due_at_ms IS NOT NULL AND due_at_ms <= ?) ORDER BY due_at_ms ASC, listener_id ASC",
-      ).all(nowMs) as Array<Record<string, unknown>>
-
+      let agedNonBoardSource = false
       const rawSources = this.readSourcesMap()
       for (const [sourceId, source] of rawSources) {
         const effective = effectiveSourceHealth(source, nowMs)
@@ -2496,7 +2507,10 @@ export class EventerStore {
         this.db.prepare('UPDATE eventer_sources SET health_json = ?, updated_at = ? WHERE source_id = ?')
           .run(JSON.stringify(effective), nowIso, sourceId)
         changes.push({ kind: 'source_health_changed', source: effective })
-        if (!isBoardSource(source)) continue
+        if (!isBoardSource(source)) {
+          agedNonBoardSource = true
+          continue
+        }
         const cardRows = this.db.prepare('SELECT card_id, card_json FROM eventer_cards WHERE source_id = ? ORDER BY card_key ASC, card_id ASC')
           .all(sourceId) as Array<{ card_id: string; card_json: string }>
         for (const cardRow of cardRows) {
@@ -2508,6 +2522,11 @@ export class EventerStore {
           changes.push({ kind: 'card_wait_changed', card: agedCard })
         }
       }
+
+      if (agedNonBoardSource) this.latchAbsenceGaps(nowMs)
+      const dueRows = this.db.prepare(
+        "SELECT * FROM eventer_listeners WHERE status = 'armed' AND (due_at_ms IS NOT NULL AND due_at_ms <= ?) ORDER BY due_at_ms ASC, listener_id ASC",
+      ).all(nowMs) as Array<Record<string, unknown>>
 
       if (!dueRows.length && !changes.length && !deltas.length) {
         return { updatedListeners: [] as EventerListener[], deliveries: [] as EventerDelivery[] }
@@ -2927,6 +2946,7 @@ export class EventerStore {
     this.inTx(() => {
       const prev = this.readSourcesMap().get(source.source_id)
       const changed = !prev || canonicalSourceSignature(prev) !== canonicalSourceSignature(source)
+      this.latchExpiredSource(prev, nowMs)
       this.db.prepare(`
         INSERT INTO eventer_sources (source_id, health_json, updated_at)
         VALUES (?, ?, ?)
@@ -2946,6 +2966,7 @@ export class EventerStore {
     const delta = this.inTx(() => {
       const prev = this.readSourcesMap().get(sourceId)
       if (!prev) return
+      this.latchExpiredSource(prev, nowMs)
       this.db.prepare('DELETE FROM eventer_sources WHERE source_id = ?').run(sourceId)
       const source: EventerSourceHealth = {
         ...prev, health: 'ok', reason: null, last_observed_at: nowIso, last_success_at: nowIso,

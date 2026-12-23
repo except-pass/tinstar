@@ -329,7 +329,9 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.upsertSourceHealth({ ...report, fresh_until: iso(T0 + 1000) }, T0)
     store.syncJournalAccounting([report], 1, T0 + 500)
     store.processTicks(T0 + 1001)
-    store.syncJournalAccounting([report], 1, T0 + 2000)
+    expect(store.syncJournalAccounting([report], 1, T0 + 2000)).toMatchObject({
+      status: 'coverage_gap', gaps: [{ source_id: report.source_id, reason: 'source_stale' }],
+    })
     expect(store.getCoverageSummary(T0 + 2000).sources[0]).toMatchObject({ health: 'stale', fresh_until: iso(T0 + 1000) })
     store.close()
   })
@@ -348,14 +350,15 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.close()
   })
 
-  it.each(['pause', 'stale', 'unavailable', 'accounting', 'late gap', 'expired', 'boundary', 'healthy'])('checks absence coverage through %s', mode => {
+  it.each(['pause', 'stale', 'unavailable', 'accounting', 'late gap', 'expired', 'recovery with tick', 'recovery without tick', 'boundary', 'healthy'])('checks absence coverage through %s', mode => {
     const store = new EventerStore({ dbPath: ':memory:' })
     const source = {
       source_id: 'ci:runner', provider: 'ci', family: 'ci' as const, health: 'ok' as const,
       reason: null, last_observed_at: iso(T0), last_success_at: iso(T0), fresh_until: iso(T0 + (mode === 'expired' ? 11_999 : mode === 'boundary' ? 12_000 : 20_000)),
       journal_accounting: { from_position: 0, journal_position: 1, forwarded: 1, not_selected: 0, restricted: 0 },
     }
-    store.syncJournalAccounting([source], 1, T0)
+    const recovers = mode === 'recovery with tick' || mode === 'recovery without tick'
+    store.syncJournalAccounting([recovers ? { ...source, fresh_until: iso(T0 + 1000) } : source], 1, T0)
     const { listener } = store.registerWatch({
       operation_id: 'absence', label: 'Missing heartbeat',
       condition: { type: 'missing_expected_event', family: 'ci', event_type: 'heartbeat', filters: [], window_ms: 10_000, deadline_at: iso(T0 + 10_000), require_complete_coverage: true },
@@ -364,6 +367,7 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       caller: { id: 'alpha', kind: 'mate', verification: 'proven' },
       target: targetMate('alpha'),
     }, T0)
+    if (mode === 'recovery with tick') store.processTicks(T0 + 2000)
     if (mode === 'pause') {
       store.pauseListener(listener.listener_id, listener.caller, undefined, T0 + 1000)
       store.resumeListener(listener.listener_id, listener.caller, T0 + 2000)
@@ -377,7 +381,7 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       missing_count: 1, from_cursor: null, to_cursor: null, detected_at: iso(T0 + 11_000), detail: 'Gap during catch-up',
     }, T0 + 11_000)
     expect(store.processTicks(T0 + 12_000).deliveries).toHaveLength(mode === 'healthy' || mode === 'boundary' ? 1 : 0)
-    if (mode === 'expired') expect(store.getListener(listener.listener_id)?.status_reason).toMatch(/^Unknown because/)
+    if (recovers || mode === 'expired') expect(store.getListener(listener.listener_id)?.status_reason).toMatch(/^Unknown because/)
     store.close()
   })
 
