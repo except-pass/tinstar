@@ -363,6 +363,7 @@ export function EventerMonitor({
   const backgroundEdges = useMemo(() => deriveBackgroundEdges(state), [state])
   const counts = useMemo(() => deriveSummaryCounts(state), [state])
   const { alarmSources, nonReportingSources } = classifySourceHealth(state.sources)
+  const notice = state.retentionNotice
   const gaps = state.gaps.filter(gap =>
     gap.source_id === null || gap.missing_count !== null || gap.gap_id !== sourceHealthGapId(gap.source_id),
   )
@@ -850,22 +851,20 @@ export function EventerMonitor({
           </div>
         )}
 
-        {(gaps.length > 0 || state.retentionNotice) && (
+        {(gaps.length > 0 || notice) && (
           <div className="ev-banner is-warn" role="status">
             <div className="ev-banner-row">
               <span>
-                {state.retentionNotice && (
-                  <>
-                    <strong>Retention boundary: </strong>
-                    {state.retentionNotice}{' '}
-                  </>
-                )}
-                {gaps.length > 0 && (
-                  <>
-                    <strong>Missing events: </strong>
-                    {formatCoverageGapsSummary(gaps, referenceNowMs)}
-                  </>
-                )}
+                <span title={notice?.reason}>
+                  <strong>Missing events: </strong>
+                  {notice && (
+                    <>
+                      {notice.from ? `between ${formatMonitorTime(notice.from, referenceNowMs)} and` : 'before'}{' '}
+                      {formatMonitorTime(notice.to, referenceNowMs)} events may be missing. They are no longer stored.
+                    </>
+                  )}
+                </span>
+                {gaps.length > 0 && <> {formatCoverageGapsSummary(gaps, referenceNowMs)}</>}
               </span>
               {gaps.length > 0 && (
                 <button

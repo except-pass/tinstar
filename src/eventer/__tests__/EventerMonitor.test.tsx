@@ -14,6 +14,8 @@ import { EventerMonitor } from '../EventerMonitor'
 import { EventerFeedController, parseSseBuffer, useEventerFeed } from '../client'
 import {
   applyDelta,
+  applyHistoryResume,
+  formatMonitorTime,
   applySnapshot,
   createInitialMonitorState,
   type EventerMonitorState,
@@ -395,7 +397,20 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     }
   })
 
+  it('shows an unknown start and a coverage gap under one heading', () => {
+    const now = Date.now()
+    const gap = applyHistoryResume(createInitialMonitorState(), bundle.resume_examples[1], now).state
+    const state = applyHistoryResume({ ...gap, lastReliableAt: null }, bundle.resume_examples[2], now).state
+    render(<MonitorFromState state={state} />)
+    const notice = screen.getByTitle(/retention floor/)
+    const to = formatMonitorTime(bundle.resume_examples[2]!.server_time, now)
+    expect(notice).toHaveTextContent(`Missing events: before ${to} events may be missing. They are no longer stored.`)
+    expect(notice.parentElement).toHaveTextContent(/stored\. .*missing since/)
+    expect(screen.getAllByText('Missing events:')).toHaveLength(1)
+  })
+
   it('retries the stream on delta cursor mismatch, rebuilds on expired_cursor, and recovers from stale 45s timeout', async () => {
+    const rebuilt = { ...bundle.snapshot, server_time: '2026-10-25T14:07:00Z' }
     const outOfOrderDelta: EventerDelta = {
       ...bundle.deltas[0]!,
       previous_cursor: 'ev:seq:999',
@@ -406,7 +421,7 @@ describe('EventerMonitor UI and feed lifecycle', () => {
       .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
       .mockResolvedValueOnce(sseResponse([`event: delta\ndata: ${JSON.stringify(outOfOrderDelta)}\n\n`]))
       .mockResolvedValueOnce(sseResponse([`event: resume\ndata: ${JSON.stringify(bundle.resume_examples[2])}\n\n`]))
-      .mockResolvedValueOnce(jsonResponse(bundle.snapshot))
+      .mockResolvedValueOnce(jsonResponse(rebuilt))
       .mockResolvedValueOnce(sseResponse([], true))
       .mockResolvedValueOnce(sseResponse([`event: delta\ndata: ${JSON.stringify(bundle.deltas[0])}\n\n`], true))
 
@@ -418,7 +433,12 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     // Expired cursor retention notice was applied and fresh snapshot rebuilt
     expect(screen.getByText('6 events · 2 unmatched')).toBeInTheDocument()
 
-    expect(screen.getByText(/retention floor/)).toBeInTheDocument()
+    const from = formatMonitorTime(bundle.snapshot.server_time, Date.now())
+    const to = formatMonitorTime(rebuilt.server_time, Date.now())
+    expect(screen.getByTitle(/retention floor/)).toHaveTextContent(
+      `Missing events: between ${from} and ${to} events may be missing. They are no longer stored.`,
+    )
+    expect(screen.queryByText(/retention floor/)).not.toBeInTheDocument()
 
     // Advance 45s without heartbeat -> feed marks itself stale and stops animating
     await act(async () => {
