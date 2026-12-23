@@ -813,6 +813,20 @@ downloaded or independently verified: the response states this limitation. Do
 not label temporary/unsaved media durable; replace it with a durable reference
 before submission.
 
+Include [design context](../../src/shared/fixtures/designContext.v1.json) in the
+same scope approval. Record the initiative and epic, background, broader
+objective, problem, design intent, rationale and each design reference with its
+version. Use an empty reference list when none apply. The optional
+`design_context` section uses `tinstar.design-context.v1`. The contract takes
+the criteria and plan from the rest of the handoff.
+
+For a revision, submit the complete updated handoff with `revision_id` and the
+current `expected_contract_hash`. In the example, merge the remaining fields of
+`revision` into `handoff.design_context`. Set `original_design_intent` to the
+wording approved for that revision. Its `amendment` records the author, date,
+reason, approval source, summary and affected IDs. The [review packet](review-packet.md#design-history)
+keeps the first wording and each subsequent change.
+
 To agree on proof before work starts, include an optional `verification_plan`
 alongside `acceptance_criteria`. Approve it with the scope in the same handoff.
 This requires no separate owner approval and leaves final review open.

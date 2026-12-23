@@ -12,6 +12,31 @@ The `build` identifies any deliverable. Its `kind` says what it is, for example 
 Build, evidence, clip and poster URLs allow up to 2,048 characters and must be
 credential-free HTTP(S) URLs or same-origin relative paths.
 
+## Design history
+
+Open the [amended example](../../src/shared/fixtures/designPacket.v1.json)
+beside its [handoff](../../src/shared/fixtures/designContext.v1.json). Read
+`design_context.original` before results. Each `amendments[]` entry carries the
+next full `revision` in approval order. Show `effective_design_intent` beside the
+original intent. `effective_revision` identifies the current contract hash.
+The last amendment supplies the effective snapshot, or use the original when
+there are no amendments. The retry window changes AC-01 in the example, so
+its proof expires while the same source still supports AC-02.
+
+An older packet may omit `design_context`. If `history_incomplete` is true, label
+the earliest readable revision as such because an earlier link is unavailable.
+For reconstructed history,
+`inferred` and `source` identify the source card or contract. Unknown prose
+is null. Parents have distinct assigned, unassigned, unknown and inferred
+states. Related links alone never establish parentage.
+
+Match `plan[].criterion_id` to `findings[].criterion_id`, then follow
+`evidence_ids` to the original `evidence[].source`. Use `criterion_ids` on the
+evidence to find earlier observations and corrections. A comment line beginning
+with `Proof not generated:` records a capture failure. Include its criterion ID,
+build and reason. Use `Proof missing:` for absent proof. Both leave the check
+open, as do failed, inaccessible, stale and waived findings.
+
 ## Inspect the Jira review queue
 
 With [Jira work configured](jira-work.md#private-server-configuration), run
@@ -169,8 +194,8 @@ Markdown and companion JSON written by `--out`. Use `--resume` with a separate
 | --- | --- | --- |
 | **Packet identity** | `reviewPacketSchema` | `schema` (`tinstar.review-packet.v1`), `card_key`, `card_title`, `review_cycle_id`, `contract_version` (hash or `null`), `build` (`{ kind, revision, url }`), `packet_version`, `assembled_at`, `import_kind` (`live` \| `inferred`), `related_cards[]` (`{ key, reason }`) |
 | **Verification plan** | `planCriterionSchema` (`packet.plan[]`) | `criterion_id` (immutable, e.g. `AC-01`), `outcome` (`{ given, when, expect, fails_if }`), `method`, `setup` (`{ environment, role, data, equipment, steps[] }`), `proof_required`, `reviewer`, `owner_reserved` (text or `null`), `release_checks[]` |
-| **Evidence items** | `evidenceItemSchema` (`packet.evidence[]`) | `evidence_id`, `criterion_ids[]`, `source` (`{ kind, id, url }`), `captured_at`, `environment`, `role`, `build_revision`, `reported_by`, `access` (`{ status: 'available' \| 'inaccessible', reason }`), `media[]` (`{ kind, url, caption }`) |
-| **Criterion findings** | `reviewFindingSchema` (`packet.findings[]`) | `criterion_id`, `state` (`pass` \| `fail` \| `missing` \| `inaccessible` \| `stale` \| `blocked` \| `substitute` \| `waived` \| `unknown`), `basis` (`reported` \| `independent`), `verifier`, `checked_at`, `evidence_ids[]`, `note`, `waiver` (`{ source, scope }`, required and allowed only when `state === 'waived'`) |
+| **Evidence items** | `evidenceItemSchema` (`packet.evidence[]`) | `evidence_id`, `criterion_ids[]`, `source` (`{ kind, id, url }`), `captured_at`, `environment`, `role`, `build_revision`, `reported_by`, optional `basis` and `observation`, `access` (`{ status: 'available' \| 'inaccessible', reason }`), `media[]` (`{ kind, url, caption }`) |
+| **Criterion findings** | `reviewFindingSchema` (`packet.findings[]`) | `criterion_id`, `state` (`pass` \| `fail` \| `missing` \| `not_generated` \| `inaccessible` \| `stale` \| `blocked` \| `substitute` \| `waived` \| `unknown`), `basis` (`reported` \| `independent`), `verifier`, `checked_at`, `evidence_ids[]`, `note`, `waiver` (`{ source, scope }`, required and allowed only when `state === 'waived'`) |
 | **Recommendation** | `reviewRecommendationSchema` (`packet.recommendation`) | `action` (`accept` \| `return` \| `needs_owner` \| `gathering`), `destination` (exact target status or `null`), `eligible`, `blockers[]`, `remaining_question`, `intent`, `unmet_criterion_ids[]` |
 | **TinSnip clip** | `tinSnipSchema` (`packet.tin_snip`, `clips[]`) | `snip_id`, `source_packet_version`, `media_url`, `poster_url`, `duration_s`, `captions[]` (`{ start_s, end_s, text }`), `chapters[]` (`{ chapter_id, card_key, title, start_s, end_s, criterion_ids[], open_question }`) |
 | **Owner staged choice** | `ownerChoiceSchema` (`packet.owner_choice`) | `kind`: `ship` (`{ destination }`), `later`, `more_evidence` (`{ request_text, prefilled_from, confirmed_at }`), `request_changes` (`{ reason, confirmed_at }`), with resume time stored only in `packet.playback_position_s` |

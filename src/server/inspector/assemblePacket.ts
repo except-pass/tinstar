@@ -1,3 +1,5 @@
+import { DESIGN_CONTEXT_SCHEMA, type HierarchyRef } from '../../shared/designContext'
+import { designHistory, unassignedParent } from '../reconciliation/designContext'
 import { jiraWorkReadback } from '../reconciliation/workReadback'
 import { createHash } from 'node:crypto'
 import {
@@ -7,6 +9,7 @@ import {
   queueReportSchema,
   reviewPacketSchema,
   unmetCriteria,
+  type DesignHistory,
   type EvidenceItem,
   type EvidenceMedia,
   type EvidenceRequest,
@@ -41,7 +44,7 @@ export interface InspectorComment {
   kind?: 'worker_report' | 'independent_check' | 'waiver' | 'blocker' | 'substitute' | 'note'
   /** Optional structured evidence override for deterministic replay/fixtures. */
   criterion_ids?: string[]
-  outcome?: 'pass' | 'fail' | 'blocked' | 'substitute'
+  outcome?: 'pass' | 'fail' | 'blocked' | 'substitute' | 'missing' | 'not_generated'
   environment?: string
   role?: string
   build_revision?: string
@@ -87,6 +90,7 @@ export interface InspectorContractInput {
   version?: string | null
   revision_id?: string | null
   hash?: string | null
+  design_context?: DesignHistory
   verification_plan?: VerificationPlan | null
   criterion_changed_at?: Record<string, string | null>
 }
@@ -102,6 +106,8 @@ export interface AssembleReviewPacketInput {
     owner?: string | null
     assignee?: string | null
     description?: string | null
+    initiative?: HierarchyRef
+    epic?: HierarchyRef
     links?: InspectorCardLink[]
   }
   contract?: InspectorContractInput | null
@@ -181,6 +187,9 @@ function hasFailure(text: string): boolean {
 }
 
 function textVerdict(text: string) {
+  // An explicit capture gap can quote a passing check in its explanation.
+  if (/^\s*Proof not generated:/im.test(text)) return 'not_generated'
+  if (/^\s*Proof missing:/im.test(text)) return 'missing'
   if (hasFailure(text)) return 'fail'
   if (/\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(text)) return 'substitute'
   const results = text.replace(/\b(?:not|never|no|\w+n['’]t|0|zero)\s+(?:(?:a|yet|(?:all\s+)?\d+)\s+)?(?:(?:tests?|checks?)\s+)?(?:pass(?:ed)?|ok|verified correct)\b/gi, '')
@@ -232,6 +241,34 @@ function statedCriteria(description: string): string[] {
   return lines.filter(Boolean)
 }
 
+function packetDesign({ card, contract }: AssembleReviewPacketInput): DesignHistory {
+  const history = contract?.design_context
+  // The current card can supply missing details for a lone legacy import.
+  // Never backdate live fields into an approved or superseded snapshot.
+  if (history && (!history.original.inferred || history.amendments.length || history.history_incomplete)) return history
+  const description = card.description?.trim() ? card.description : null
+  const source = card.key + (description ? ' description' : ' card')
+  const original = history?.original
+  const background = original?.background ?? description
+  // Only copy explicitly labelled statements into more specific fields.
+  const statement = (pattern: RegExp) => description?.match(pattern)?.[1]?.trim() || null
+  return designHistory({
+    schema: DESIGN_CONTEXT_SCHEMA, source: original?.source ?? source, inferred: true,
+    initiative: card.initiative ?? original?.initiative ?? unassignedParent(),
+    epic: card.epic ?? original?.epic ?? unassignedParent(),
+    background, background_inferred: background !== null,
+    background_source: original?.background_source ?? (background ? source : null),
+    broader_objective: original?.broader_objective ?? statement(/^(?:broader objective|goal):[ \t]*(.+)$/im),
+    problem: original?.problem ?? statement(/^problem:[ \t]*(.+)$/im),
+    original_design_intent: original?.original_design_intent ?? statement(/^(?:original )?design intent:[ \t]*(.+)$/im),
+    rationale: original?.rationale ?? statement(/^rationale:[ \t]*(.+)$/im),
+    design_references: original?.design_references ?? [],
+    acceptance_criteria: original?.acceptance_criteria ?? statedCriteria(description ?? ''),
+    verification_plan: contract?.verification_plan ?? null,
+    contract_version: contract?.hash ?? contract?.version ?? null, revision_id: contract?.revision_id ?? null,
+  })
+}
+
 function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: InspectorContractInput | null): PlanCriterion[] {
   if (contract?.verification_plan) {
     return contract.verification_plan.criteria.map(criterion => ({
@@ -254,7 +291,9 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
     }))
   }
 
-  const lines = statedCriteria(card.description ?? '')
+  const history = contract?.design_context
+  const effective = history?.amendments.at(-1)?.revision ?? history?.original
+  const lines = effective?.acceptance_criteria.length ? effective.acceptance_criteria : statedCriteria(card.description ?? '')
   const rawCriteria = lines.length ? lines : ['The card states no criteria.']
   const reviewer = clampLabel(card.assignee ? `owner:${card.assignee}` : 'owner:review')
   const reserved = new Set<string>()
@@ -379,13 +418,17 @@ interface ParsedSignal {
   evidenceId: string
   criterionIds: string[]
   basis: FindingBasis
-  outcome: 'pass' | 'fail' | 'blocked' | 'substitute' | 'waived' | 'inaccessible' | 'missing' | 'info'
+  outcome: Exclude<FindingState, 'unknown' | 'stale'> | 'info'
   verifier: string
   capturedAt: string
   buildRevision: string
   note: string
   waiver?: FindingWaiver
   accessReason: string | null
+}
+
+function isGap(signal: ParsedSignal): signal is ParsedSignal & { outcome: 'missing' | 'inaccessible' | 'not_generated' } {
+  return signal.outcome === 'missing' || signal.outcome === 'inaccessible' || signal.outcome === 'not_generated'
 }
 
 /**
@@ -493,6 +536,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       role,
       build_revision: commentBuild,
       reported_by: reportedBy,
+      basis,
+      ...(accessInaccessible ? {} : { observation: comment.body.slice(0, 12000) }),
       access: accessInaccessible
         ? { status: 'inaccessible', reason: accessReason }
         : { status: 'available', reason: null },
@@ -510,6 +555,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     const bodyVerdict = outsideWaiverBody === comment.body ? verdict : textVerdict(outsideWaiverBody)
     if (accessInaccessible) {
       outcome = 'inaccessible'
+    } else if (comment.outcome === 'not_generated' || comment.outcome === 'missing') {
+      outcome = comment.outcome
     } else if (comment.outcome === 'fail') {
       outcome = 'fail'
     } else if (comment.outcome === 'blocked') {
@@ -529,6 +576,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       outcome = 'blocked'
     } else if (comment.kind === 'substitute') {
       outcome = 'substitute'
+    } else if (bodyVerdict === 'missing' || bodyVerdict === 'not_generated') {
+      outcome = bodyVerdict
     } else if (bodyVerdict === 'fail') {
       outcome = 'fail'
     } else if (scopes.length) {
@@ -589,6 +638,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         role,
         build_revision: attBuild,
         reported_by: reportedBy,
+        basis: att.basis ?? 'reported',
         access: isAvailable
           ? { status: 'available', reason: null }
           : { status: 'inaccessible', reason: att.access_reason ?? 'Attachment content could not be read' },
@@ -646,7 +696,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     const hasCurrentVerdict = activeSignals.some(s => s.outcome !== 'info'
       && (s.outcome !== 'pass' || s.buildRevision !== 'unreported'))
     const priorBuildResolved = staleSignals.some(s => s.buildRevision === build.revision
-      && (s.hasProof || !['info', 'missing', 'inaccessible'].includes(s.outcome)))
+      && (s.hasProof || (s.outcome !== 'info' && !isGap(s))))
     const hasNewProof = activeSignals.some(s => s.hasProof
       && (!hasOldBuild || priorBuildResolved || s.buildRevision === build.revision))
     if (latestStale && !hasCurrentVerdict && !hasNewProof) {
@@ -661,7 +711,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         note: unknown ? 'Contract revision time unavailable.' : `Evidence predates the criterion revision or targets a different build than ${build.revision}.`,
       }
     }
-    const available = activeSignals.filter(s => s.outcome !== 'inaccessible' && s.outcome !== 'missing')
+    const available = activeSignals.filter(s => !isGap(s))
     const latestCheck = [...available].reverse().find(s => s.basis === 'independent'
       && (s.outcome === 'fail' || (s.outcome === 'pass' && s.buildRevision !== 'unreported' && build.revision !== 'unidentified')))
     const currentAvailable = latestCheck ? available.slice(available.indexOf(latestCheck)) : available
@@ -717,18 +767,19 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       }
     }
 
-    const gaps = activeSignals.filter(s => (s.outcome === 'inaccessible' || s.outcome === 'missing')
-      && (criterion.owner_reserved !== null || !latestCheck || s.capturedAt >= latestCheck.capturedAt))
+    const gaps = activeSignals.filter(isGap).filter(s =>
+      criterion.owner_reserved !== null || !latestCheck || s.capturedAt >= latestCheck.capturedAt)
     if (gaps.length) {
       const latest = gaps.at(-1)!
       return {
         criterion_id: cid,
-        state: latest.outcome === 'missing' ? 'missing' : 'inaccessible',
-        basis: 'independent',
-        verifier: 'inspector:assembler',
-        checked_at: assembledAt,
+        state: latest.outcome,
+        basis: latest.basis,
+        verifier: latest.verifier,
+        checked_at: latest.capturedAt,
         evidence_ids: gaps.map(s => s.evidenceId),
-        note: latest.accessReason ?? 'Referenced attachment missing from inventory.',
+        note: latest.accessReason ?? (latest.outcome === 'missing' && ATTACHED_COMMENT_PATTERN.test(latest.note)
+          ? 'Referenced attachment missing from inventory.' : latest.note),
       }
     }
 
@@ -830,6 +881,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     packet_version: 'pkt-pending',
     assembled_at: assembledAt,
     import_kind: importKind,
+    design_context: packetDesign(input),
     related_cards: relatedCards,
     plan,
     evidence,
@@ -859,6 +911,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     card_key: draftPacket.card_key,
     review_cycle_id: draftPacket.review_cycle_id,
     contract_version: draftPacket.contract_version,
+    // A legacy card can change its requirements without a contract hash.
+    inferred_design: draftPacket.design_context?.original.inferred ? draftPacket.design_context : undefined,
     build_revision: draftPacket.build.revision,
     findings: draftPacket.findings.map(f => [f.criterion_id, f.state, f.basis, f.evidence_ids]),
     evidence: draftPacket.evidence.map(e => [e.evidence_id, e.access.status, e.build_revision]),
@@ -904,7 +958,7 @@ function computeRecommendation(
     }
   }
 
-  const gatheringStates = new Set<FindingState>(['missing', 'inaccessible', 'stale', 'blocked'])
+  const gatheringStates = new Set<FindingState>(['missing', 'not_generated', 'inaccessible', 'stale', 'blocked'])
   const gatheringFindings = packet.findings.filter(f => {
     if (gatheringStates.has(f.state)) return true
     if (f.state === 'pass' && f.basis === 'reported') return true
@@ -1012,7 +1066,7 @@ function classifyPacketReadStatus(packet: ReviewPacket) {
     || packet.findings.some(f => f.state === 'inaccessible')
   const stale = packet.findings.some(f => f.state === 'stale')
   const incomplete = (!found && !inaccessible && !stale) || gaps.length > 0 || packet.findings.some(f =>
-    ['missing', 'blocked', 'substitute', 'waived'].includes(f.state)
+    ['missing', 'not_generated', 'blocked', 'substitute', 'waived'].includes(f.state)
     || (f.state === 'pass' && f.basis === 'reported')
     || (f.state === 'unknown' && packet.plan.find(c => c.criterion_id === f.criterion_id)?.owner_reserved === null))
   const read_status: QueueReportCard['read_status'] = stale ? 'stale' : inaccessible ? 'inaccessible'

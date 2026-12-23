@@ -484,6 +484,7 @@ describe('Inspector assembler', () => {
             project: { id: '10001', key: 'DEMO' },
             issuetype: { id: '10100', name: 'Task' },
             summary: `Card ${issueId}`,
+            parent: { key: 'DEMO-10', fields: { issuetype: { name: 'Epic' }, summary: 'Reliable exports' } },
             status: { id: '10078', name: 'Ready for Review' },
             updated: '2026-12-22T14:00:00.000Z',
             duedate: null,
@@ -564,6 +565,7 @@ describe('Inspector assembler', () => {
     expect(ordinary.card?.description).toBe('Acceptance criteria\nAC-01: Must handle:\nGiven user signs in:\nOther information\nUnrelated text')
     expect(maxConcurrent).toBeLessThanOrEqual(4)
     expect(packets).toHaveLength(6)
+    expect(packets[0]?.design_context?.original.epic).toMatchObject({ state: 'assigned', key: 'DEMO-10', title: 'Reliable exports' })
     expect(report.counts.found).toBe(6)
     expect(report.counts.inaccessible).toBe(0)
     for (const id of ['att-502', 'att-503']) {

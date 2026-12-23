@@ -1,3 +1,5 @@
+import { contractAmendment, contractDesign, designHistory, renderDesignContext } from './designContext'
+import type { DesignHistory } from '../../shared/reviewPacket'
 import { createHash } from 'node:crypto'
 import { CardLeaseError, withSourceOperation } from './cardLeases'
 import { cardSourceUrl } from '../../shared/workIdentity'
@@ -107,7 +109,7 @@ export function implementationContract(input: SubmitHandoffInput, actor: string,
   const classification = jira ? `\n# Handoff classification\n${JSON.stringify({ area: input.area, initiative: input.initiative, epic: input.epic, priority: input.priority }, null, 2)}\n` : ''
   const plan = input.verification_plan ? verificationPlanSchema.parse(input.verification_plan) : undefined
   const planSection = plan ? `\n${renderVerificationPlan(plan)}` : ''
-  const text = prefix + input.spec_markdown + `\n\n# Acceptance criteria\n${list(input.acceptance_criteria)}\n` + planSection +
+  const text = prefix + input.spec_markdown + renderDesignContext(input, canonical) + `\n\n# Acceptance criteria\n${list(input.acceptance_criteria)}\n` + planSection +
     `\n# Approved decisions\n${list(input.decisions)}\n\n# Forbidden approaches\n${list(input.forbidden_approaches)}\n\n# Durable references\n${input.references.map(ref => `${ref.description}: ${ref.url}`).join('\n')}\n` +
     classification + (input.source_conversation ? `\nSource conversation: ${input.source_conversation}\n` : '') +
     (input.parent_card_id ? `\nParent card: ${cardSourceUrl(input.parent_card_id)}\n` : '') +
@@ -169,20 +171,37 @@ export class ImplementationContracts {
     let changedCriterionIds: string[] = []
     let current = manifest
     let plan = verificationPlan
+    let design = contractDesign(text, current, plan)
+    let checkingPlan = !!plan
+    const amendments: DesignHistory['amendments'] = []
     let index = inventory.versions.indexOf(current)
-    while (plan && current.previous_hash) {
+    while (current.previous_hash) {
       const previous = inventory.versions.slice(0, index).reverse().find(row => row.hash === current.previous_hash)
-      if (!previous || inventory.sections.filter(block => block.text === completeText(previous)).length !== 1) {
-        throw new ContractError('contract-incomplete', 'Previous contract revision unavailable')
+      // The legacy reader stopped at the first revision without a plan.
+      // A gap beyond that point must not make a readable contract unavailable.
+      let priorText: string
+      let prior: VerificationPlan | null
+      try {
+        if (!previous || inventory.sections.filter(block => block.text === completeText(previous)).length !== 1) {
+          throw new ContractError('contract-incomplete', 'Previous contract revision unavailable')
+        }
+        priorText = this.verify(inventory.sections, previous).text
+        prior = extractVerificationPlan(priorText, previous)
+      } catch (error) {
+        if (checkingPlan) throw error
+        break
       }
-      const prior = extractVerificationPlan(this.verify(inventory.sections, previous).text, previous)
+      checkingPlan &&= !!prior
       const changed = changedCriteriaBetweenPlans(prior, plan)
+      for (const id of design.amendment?.criteria_affected ?? []) changed.add(id)
       if (current === manifest) changedCriterionIds = [...changed]
       const completion = completeText(current)
       const timestamp = inventory.sections.find(block => block.text === completion)?.createdAt
       for (const id of changed) {
         if (!changedAt.has(id)) changedAt.set(id, timestamp ?? null)
       }
+      amendments.push(contractAmendment(design, current, timestamp, changed))
+      design = contractDesign(priorText, previous, prior)
       current = previous
       index = inventory.versions.indexOf(current)
       plan = prior
@@ -191,7 +210,13 @@ export class ImplementationContracts {
     return { outcome: 'available', manifest, verified: true, encoding: 'UTF-8', normalization: 'none',
       chunks: page, next_offset: options.offset + page.length < chunks.length ? options.offset + page.length : null,
       complete_response: options.offset === 0 && page.length === chunks.length,
-      ...(verificationPlan ? { verification_plan: verificationPlan, ...(manifest.previous_hash ? { changed_criterion_ids: changedCriterionIds, criterion_changed_at: Object.fromEntries(changedAt) } : {}) } : {}),
+      design_context: {
+        ...designHistory(design.revision, amendments.reverse()),
+        ...(current.previous_hash ? { history_incomplete: true } : {}),
+      },
+      ...(verificationPlan ? { verification_plan: verificationPlan } : {}),
+      ...(manifest.previous_hash && (verificationPlan || changedAt.size)
+        ? { changed_criterion_ids: changedCriterionIds, criterion_changed_at: Object.fromEntries(changedAt) } : {}),
       versions: inventory.versions.map(row => ({ version: row.version, revision_id: row.revision_id, hash: row.hash, block_id: row.block_id })) }
   }
   async write(id: string, contract: ReturnType<typeof implementationContract>, state: HandoffReceiptState, save: () => Promise<void>) {
