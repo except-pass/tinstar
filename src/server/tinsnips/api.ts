@@ -8,23 +8,39 @@ import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders 
 import { TinsnipsNotFoundError, TinsnipsReadError } from './errors'
 import { buildCardAnswer, resolveCardTarget } from './queue'
 import type { CardSource } from './source'
+import { IsolatedSource } from './isolated'
 import { SnapshotKeeper } from './snapshot'
-import type { TinsnipsStore } from './store'
+import { TinsnipsStore } from './store'
 import { loadTinsnipsConfig } from './config'
+import { join } from 'node:path'
+import { getConfigRoot } from '../configRoot'
+import { readBody } from '../api/readBody'
+import { Actions, Conflict, Refused } from './actions'
 import { mediaResponseHeaders } from './mediaHeaders'
 
 const BASE = '/api/tinsnips'
 
 export class TinsnipsApi {
-  private readonly snapshots: SnapshotKeeper
+  private readonly snapshots: Record<'live' | 'isolated', SnapshotKeeper>
+  private readonly actions: Actions
 
   constructor(
     private readonly liveSource: CardSource,
     private readonly isolatedSource: CardSource,
-    private readonly store: TinsnipsStore,
+    store: TinsnipsStore,
     private readonly root?: string,
+    isolatedStore = new TinsnipsStore(join(root ?? getConfigRoot(), 'tinsnips', 'isolated.sqlite')),
   ) {
-    this.snapshots = new SnapshotKeeper(store, async () => (await loadTinsnipsConfig(this.root)).liveActions)
+    if (liveSource.kind !== 'live' || isolatedSource.kind !== 'isolated' || isolatedStore === store)
+      throw new Error('Isolated review data must have its own source and store')
+    this.snapshots = {
+      live: new SnapshotKeeper(store, async () => Boolean(liveSource.jiraTarget) && (await loadTinsnipsConfig(this.root)).liveActions),
+      isolated: new SnapshotKeeper(isolatedStore, () => Boolean(isolatedSource.jiraTarget)),
+    }
+    this.actions = new Actions({
+      live: { source: liveSource, store, target: liveSource.jiraTarget, invalidate: () => this.snapshots.live.invalidate('live') },
+      isolated: { source: isolatedSource, store: isolatedStore, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: () => this.snapshots.isolated.invalidate('isolated') },
+    }, root)
   }
 
   private sourceFor(scope: 'live' | 'isolated'): CardSource {
@@ -45,13 +61,21 @@ export class TinsnipsApi {
 
     const config = await loadTinsnipsConfig(this.root)
     try {
+      const route = url.pathname.slice(BASE.length + 1)
+      if (req.method === 'POST' && (route === 'selection' || route === 'approve' || route === 'skip')) {
+        const body = JSON.parse(await readBody(req))
+        return ok(res, await this.actions.submit(route, body, owner.login, req), { headers })
+      }
+      if (req.method === 'GET' && route.startsWith('operation/')) {
+        return ok(res, await this.actions.read(decodeURIComponent(route.slice(10)), owner.login, req), { headers })
+      }
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === `${BASE}/queue`) {
         const query = tinsnipsQueueQuerySchema.parse({
           scope: url.searchParams.get('scope') ?? 'live',
           search: url.searchParams.get('search') ?? undefined,
           filter: url.searchParams.get('filter') ?? 'all',
         })
-        const snapshot = await this.snapshots.queue(this.sourceFor(query.scope))
+        const snapshot = await this.snapshots[query.scope].queue(this.sourceFor(query.scope))
         const search = query.search?.trim().toLowerCase()
         const cards = snapshot.answer.cards.filter(card => {
           if (query.filter !== 'all' && card.bucket !== query.filter) return false
@@ -77,11 +101,11 @@ export class TinsnipsApi {
         const mediaId = decodeURIComponent(mediaMatch[2]!)
         const target = await resolveCardTarget(source, cardKey)
         if (!target || !source.openMedia) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
-        const packet = this.snapshots.packet(scope, target.key) ?? await source.readPacket(target)
-        const descriptors = source.listMedia ? await source.listMedia(target, packet) : []
+        const descriptors = source.playbackMedia ? await source.playbackMedia(target)
+          : await source.listMedia?.(target, await source.readPacket(target)) ?? []
         const descriptor = descriptors.find(item => item.media_id === mediaId)
         if (!descriptor) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
-        if ((descriptor.access !== 'available' || !descriptor.current)) {
+        if (descriptor.access !== 'available' || !descriptor.current) {
           return fail(res, 'FORBIDDEN', descriptor.access_reason ?? 'This source cannot be opened', { headers })
         }
         const abort = new AbortController()
@@ -120,18 +144,18 @@ export class TinsnipsApi {
       if ((req.method === 'GET' || req.method === 'HEAD') && cardMatch) {
         const scope = (url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live') as 'live' | 'isolated'
         const source = this.sourceFor(scope)
-        let snapshotId = this.snapshots.latestId(scope)
-        if (!snapshotId || !this.store.snapshot(snapshotId)) {
-          snapshotId = (await this.snapshots.queue(source)).answer.snapshot_id
+        let snapshotId = this.snapshots[scope].latestId(scope)
+        if (!snapshotId || !this.actions.scopes[scope].store.snapshot(snapshotId)) {
+          snapshotId = (await this.snapshots[scope].queue(source)).answer.snapshot_id
         }
         const cardKey = decodeURIComponent(cardMatch[1]!)
         const card = tinsnipsCardAnswerSchema.parse(await buildCardAnswer({
           source,
-          store: this.store,
-          liveActions: config.liveActions,
+          store: this.actions.scopes[scope].store,
+          liveActions: Boolean(source.jiraTarget) && (scope === 'isolated' || config.liveActions),
           cardKey,
           snapshotId,
-          packet: this.snapshots.packet(scope, cardKey),
+          packet: this.snapshots[scope].packet(scope, cardKey),
         }))
         if (req.method === 'HEAD') {
           res.writeHead(200, { ...headers, 'Content-Type': 'application/json' })
@@ -143,7 +167,9 @@ export class TinsnipsApi {
 
       return fail(res, 'NOT_FOUND', 'Unknown TinSnips route', { headers })
     } catch (error) {
-      if (error instanceof ZodError) {
+      if (error instanceof Conflict) return fail(res, 'CONFLICT', error.message, { headers })
+      if (error instanceof Refused) return fail(res, 'FORBIDDEN', error.message, { headers })
+      if (error instanceof ZodError || error instanceof SyntaxError) {
         return fail(res, 'BAD_REQUEST', 'The request is not valid', { headers })
       }
       if (error instanceof TinsnipsNotFoundError) {

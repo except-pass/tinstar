@@ -527,7 +527,7 @@ function isGap(signal: ParsedSignal): signal is ParsedSignal & { outcome: 'missi
  * paginated comments, and attachments. Pure over already-read data; never mutates
  * cards or approves reviews.
  */
-export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPacket {
+export function assembleReviewPacket(input: AssembleReviewPacketInput, options: { trustIndependentComments?: boolean } = {}): ReviewPacket {
   const assembledAt = normalizeIsoDateTime(input.assembled_at, new Date().toISOString())
   const fallbackTime = normalizeIsoDateTime(input.card.updated_at, assembledAt)
   input = { ...input, comments: { ...input.comments, items: input.comments.items
@@ -589,7 +589,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
 
     const parts = criterionParts(comment.body, candidates, extractCriterionIds, comment.criterion_ids != null)
     const criterionIds = parts.flatMap(part => part.criterionIds)
-    const independent = isIndependentComment(comment)
+    const independent = options.trustIndependentComments !== false && isIndependentComment(comment)
     const basis: FindingBasis = independent ? 'independent' : 'reported'
     const urls = extractUrls(comment.body)
     const commentBuild = clampLabel(comment.build_revision ?? inferBuildFromText(comment.body).revision ?? 'unreported')
@@ -1020,8 +1020,12 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     // A legacy card can change its requirements without a contract hash.
     inferred_design: draftPacket.design_context?.original.inferred ? draftPacket.design_context : undefined,
     build_revision: draftPacket.build.revision,
-    findings: draftPacket.findings.map(f => [f.criterion_id, f.state, f.basis, f.evidence_ids]),
-    evidence: draftPacket.evidence.map(e => [e.evidence_id, e.access.status, e.build_revision]),
+    plan: draftPacket.plan,
+    status: input.card.status,
+    comments_complete: input.comments.complete,
+    attachment_status: input.attachments.status,
+    findings: draftPacket.findings.map(f => [f.criterion_id, f.state, f.basis, f.evidence_ids, f.note]),
+    evidence: draftPacket.evidence.map(e => [e.evidence_id, e.access.status, e.build_revision, e.observation, e.media]),
   })
   draftPacket.packet_version = `pkt-${createHash('sha256').update(digestInput).digest('hex').slice(0, 12)}`
 

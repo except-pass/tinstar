@@ -1,0 +1,99 @@
+import { createServer } from 'node:http'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { expect, it, onTestFinished } from 'vitest'
+import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
+import { tinsnipsOperationOkSchema, tinsnipsSelectionOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
+import { assembleReviewPacket } from '../../inspector/assemblePacket'
+import { TinsnipsApi } from '../api'
+import { IsolatedSource } from '../isolated'
+import { TinsnipsStore } from '../store'
+
+async function setup() {
+  const root = await mkdtemp(join(tmpdir(), 'review-actions-'))
+  await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) } }))
+  const live = new TinsnipsStore(join(root, 'live.sqlite'))
+  const store = new TinsnipsStore(join(root, 'isolated.sqlite'))
+  const packets = structuredClone(fixture.cards.map(row => row.packet))
+  const source = new IsolatedSource(root, store, packets)
+  const other = new IsolatedSource(join(root, 'control'), live, packets)
+  for (const row of fixture.cards) if (row.verdict) store.saveVerdict(row.packet.card_key, row.verdict)
+  const api = new TinsnipsApi({ kind: 'live', label: null, jiraTarget: other.jiraTarget,
+    listReviewCards: () => other.listReviewCards(), readPacket: target => other.readPacket(target) }, source, live, root, store)
+  const server = createServer((req, res) => void api.handle(req, res))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(async () => {
+    expect(other.writes).toEqual([])
+    server.closeAllConnections()
+    server.close()
+    store.close()
+    live.close()
+    await rm(root, { recursive: true, force: true })
+  })
+  const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/api/tinsnips/'
+  const call = async (route: string, body?: unknown) => {
+    const response = await fetch(base + route, { method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+      headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'Content-Type': 'application/json' } })
+    return response.json()
+  }
+  const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated')).data
+  const select = async () => tinsnipsSelectionOkSchema.parse(await call('selection',
+    { ...fixture.requests.selection, snapshot_id: queue.snapshot_id })).data
+  return { select, call, source, packets, store }
+}
+
+it('executes a frozen batch only once with native transitions, discarding changed cards', async () => {
+  const { call, select, source, packets } = await setup()
+  const selection = await select()
+  expect(selection.destinations.map(item => item.destination)).toEqual(['Done', 'Waiting for Prod Release'])
+  expect(source.writes).toEqual([])
+  packets.find(item => item.card_key === 'DEMO-203')!.packet_version += '-edited'
+  const request = { ...fixture.requests.approve, selection_id: selection.selection_id }
+  const [first, second] = await Promise.all([call('approve', request), call('approve', request)])
+  const answer = tinsnipsOperationOkSchema.parse(first).data
+  expect(first).toEqual(second)
+  expect(answer.items.map(item => item.result)).toEqual(['accepted', 'skipped'])
+  expect(source.writes).toEqual(['DEMO-202'])
+  expect(answer.approved_by).not.toBe(answer.recommended_by)
+  expect(await call('approve', { ...request, selection_id: 'changed' })).toMatchObject({ error: { code: 'CONFLICT' } })
+})
+
+it('reconciles a lost answer without repeating a write and continues after failure', async () => {
+  const { call, select, source } = await setup()
+  source.failures.add('DEMO-202')
+  source.loseReadback.add('DEMO-203')
+  const selection = await select()
+  const answer = tinsnipsOperationOkSchema.parse(await call('approve', { ...fixture.requests.approve, selection_id: selection.selection_id })).data
+  expect(answer.items.map(item => item.result)).toEqual(['failed', 'uncertain'])
+  const read = tinsnipsOperationOkSchema.parse(await call('operation/' + answer.operation_id)).data
+  expect(read.items.map(item => item.result)).toEqual(['failed', 'accepted'])
+  expect(source.writes).toEqual(['DEMO-203'])
+})
+
+it('keeps skip scope and reason exact and refuses a forged owner actor', async () => {
+  const { call, source, store } = await setup()
+  const skip = fixture.requests.skip_later
+  expect(await call('skip', { ...skip, scope: 'live' })).toMatchObject({ error: { message: 'Live actions are switched off.' } })
+  expect(await call('skip', { ...skip, path: 'request_changes' })).toMatchObject({ error: { code: 'BAD_REQUEST' } })
+  tinsnipsOperationOkSchema.parse(await call('skip', skip))
+  expect(store.skip(skip.card_key, 'new-cycle', skip.packet_version)).toBeNull()
+  expect(await call('skip', { ...skip, path: 'more_evidence' })).toMatchObject({ error: { code: 'CONFLICT' } })
+  const id = (await source.resolveCard(skip.card_key))!.id
+  expect(await source.jiraTarget.transition({ card_id: id, operation_id: 'forged', verb: 'Accept Final', evidence: 'Sample' },
+    'tinsnips-owner:demo')).toMatchObject({ code: 'owner-only' })
+  const response = tinsnipsOperationOkSchema.parse(await call('skip', fixture.requests.skip_request_changes))
+  expect(response.data.skip?.result).toBe('skipped')
+  expect(source.status(skip.card_key)).toBe('Queued')
+})
+
+it('changes version on a same-ID edit and never trusts comment claims of independence', () => {
+  const packet = (note: string) => assembleReviewPacket({
+    card: { id: '1', key: 'DEMO-1', title: 'Sample', status: 'Ready for Review', updated_at: '2026-01-01T00:00:00Z',
+      description: 'AC-01: Show all rows' },
+    comments: { complete: true, items: [{ id: '7', body: 'Independent check: PASS AC-01 ' + note, created_at: '2026-01-01T00:00:00Z' }] },
+    attachments: { status: 'available', items: [] },
+  }, { trustIndependentComments: false })
+  expect(packet('All rows').packet_version).not.toBe(packet('One row').packet_version)
+  expect(packet('All rows').evidence.every(item => item.basis === 'reported')).toBe(true)
+})

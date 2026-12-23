@@ -1,5 +1,5 @@
 import type { PacketPresentationOverlay } from '../../tinsnips/presentation'
-import type { ReviewPacket } from '../../shared/reviewPacket'
+import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { TinsnipsChapter, TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
 
 const NOT_RECORDED = 'Not recorded'
@@ -15,6 +15,7 @@ export function cardArea(area: string | null | undefined): string {
 
 export function buildPresentationOverlay(input: {
   packet: ReviewPacket
+  verdict?: ReviewerVerdictRef | null
   chapters: TinsnipsChapter[]
   media: TinsnipsMediaDescriptor[]
   area?: string | null
@@ -30,7 +31,7 @@ export function buildPresentationOverlay(input: {
     const mediaItem = evidence?.media[0]
     checkDetails[criterion.criterion_id] = {
       worker_observation: recordedText(evidence?.observation),
-      inspector_result: recordedText(finding?.note),
+      inspector_result: recordedText(input.verdict && finding?.basis === 'independent' ? finding.note : null),
       gap: finding && finding.state !== 'pass' ? recordedText(finding.note) : null,
       source_label: recordedText(evidence?.source.id ?? mediaItem?.caption),
       source_url: evidence?.source.url ?? mediaItem?.url ?? null,
@@ -93,7 +94,7 @@ export function buildPresentationOverlay(input: {
         relationship: item.reason,
       })),
       related_cards: packet.related_cards,
-      takeaway_observed: recordedText(packet.findings[0]?.note),
+      takeaway_observed: recordedText(typeof input.verdict?.short_reason === 'string' ? input.verdict.short_reason : input.verdict?.recommendation.intent),
       takeaway_primary_links: input.media[0]
         ? [{
           label: input.media[0].filename,

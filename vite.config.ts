@@ -68,6 +68,10 @@ export default defineConfig(({ command }) => ({
       '/api/': {
         target: `http://localhost:${backendPort}`,
         configure: proxy => proxy.on('proxyReq', (proxyReq, req) => {
+          // A forwarded identity would make a remote dev client look like the local owner.
+          for (const header of Object.keys(req.headers)) {
+            if (header.startsWith('tailscale-')) proxyReq.removeHeader(header)
+          }
           const { origin, host } = req.headers
           if (host && (origin === `http://${host}` || origin === `https://${host}`)) {
             proxyReq.setHeader('origin', `http://localhost:${backendPort}`)

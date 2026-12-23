@@ -36,12 +36,15 @@ async function startApi() {
   for (const card of TINSNIPS_API_FIXTURE_V1.cards) {
     if (card.verdict) store.saveVerdict(card.packet.card_key, card.verdict)
   }
+  const liveStore = new TinsnipsStore(join(root, 'live.sqlite'))
+  stores.push(liveStore)
   const livePackets = TINSNIPS_API_FIXTURE_V1.cards.map(card => card.packet)
   const api = new TinsnipsApi(
     new MemoryCardSource('live', livePackets),
     new MemoryCardSource('isolated', livePackets),
-    store,
+    liveStore,
     root,
+    store,
   )
   const server = createServer((req, res) => {
     void api.handle(req, res).then(handled => {
@@ -131,7 +134,8 @@ describe('TinSnips queue and card source', () => {
 
   it('moves a later skip out of recommended and keeps counts aligned', async () => {
     const { base, store } = await startApi()
-    store.saveSkip('DEMO-202', { path: 'later' })
+    store.saveSkip('DEMO-202', { path: 'later', card_key: 'DEMO-202', scope: 'isolated', operation_id: 'later',
+      packet_version: 'pkt-demo-202-1', review_cycle_id: 'rc-demo-202', reason: null, request_text: null })
     const body = tinsnipsQueueOkSchema.parse(await (await fetch(`${base}/api/tinsnips/queue?scope=isolated`, { headers: ownerHeaders })).json())
     const card = body.data.cards.find(item => item.card_key === 'DEMO-202')
     expect(card).toMatchObject({ bucket: 'needs_input', eligible: false, skip_path: 'later', hold: null })

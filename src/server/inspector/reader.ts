@@ -104,7 +104,7 @@ export async function runWithConcurrency<T, R>(
   return results
 }
 
-function parseContractReadback(raw: unknown): InspectorContractInput | null {
+export function parseContractReadback(raw: unknown): InspectorContractInput | null {
   if (!raw || typeof raw !== 'object') throw new Error('Invalid contract response')
   const obj = raw as Record<string, unknown>
   if (obj.outcome === 'unavailable' && obj.reason === 'No completed contract with that version'
@@ -134,6 +134,7 @@ export class InspectorReader {
   async readCard(
     cardId: string,
     options: {
+      trustIndependentComments?: boolean
       readAttachmentPreviews?: boolean
       now?: () => string
     } = {},
@@ -193,7 +194,7 @@ export class InspectorReader {
       status_history: statusHistory,
       assembled_at: options.now?.(),
     }
-    return assembleReviewPacket(jiraWorkReadback(input))
+    return assembleReviewPacket(jiraWorkReadback(input), options)
   }
 
   private async readAttachments(

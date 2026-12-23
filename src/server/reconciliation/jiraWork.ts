@@ -305,6 +305,9 @@ export type JiraRemoval = { projectPrefix: string } | { cardId: string }
 
 /** Native Jira work records share Tin Star's MCP and Jira transport. This
  * adapter only calls issue APIs and has no dispatch or Jira admin capability. */
+// A caller label or JSON argument cannot supply this in-process authorization.
+export const tinsnipsOwnerGrant = Symbol('tinsnips-owner')
+
 export class JiraWork extends JiraClient {
   private readonly receipts: CreationReceipts
   private readonly site: string
@@ -2582,11 +2585,12 @@ export class JiraWork extends JiraClient {
     return move.entryId
   }
 
-  transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }, options: { suppressWaitChangeHook?: boolean; blockSource?: string } = {}) {
+  transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }, options: { suppressWaitChangeHook?: boolean; blockSource?: string; ownerGrant?: typeof tinsnipsOwnerGrant } = {}) {
     // MCP review acceptance requires the owner-chatgpt caller name and the owner connection’s
     // credential proof. Without valid proof, MCP treats owner-chatgpt calls as unlabelled.
     // Other caller labels remain self-declared.
-    if ((input.verb === 'Accept Review' || input.verb === 'Accept Final') && !isOwnerReviewActor(actor)) {
+    if ((input.verb === 'Accept Review' || input.verb === 'Accept Final') && !isOwnerReviewActor(actor)
+      && !(options.ownerGrant === tinsnipsOwnerGrant && actor.startsWith('tinsnips-owner:'))) {
       return Promise.resolve(ownerOnlyAcceptRefusal(input.operation_id, input.card_id))
     }
     if (input.verb === 'Block' && (input.listener || input.manual_exception) && !options.suppressWaitChangeHook) {

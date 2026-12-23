@@ -29,11 +29,19 @@ export class SnapshotKeeper {
       const running = this.inflight.get(scope)
       if (running) return running
     }
-    const pending = this.read(source).finally(() => {
+    const pending = this.read(source).then(snapshot => {
+      if (this.inflight.get(scope) === pending) this.memory.set(scope, snapshot)
+      return snapshot
+    }).finally(() => {
       if (this.inflight.get(scope) === pending) this.inflight.delete(scope)
     })
     this.inflight.set(scope, pending)
     return pending
+  }
+
+  invalidate(scope: TinsnipsScope) {
+    this.memory.delete(scope)
+    this.inflight.delete(scope)
   }
 
   packet(scope: TinsnipsScope, cardKey: string): ReviewPacket | null {
@@ -57,7 +65,6 @@ export class SnapshotKeeper {
     })
     this.store.saveSnapshot(answer.snapshot_id, source.kind, answer)
     const cached = { expiresAt: Date.now() + SNAPSHOT_TTL_MS, answer, packets }
-    this.memory.set(source.kind, cached)
     return cached
   }
 }

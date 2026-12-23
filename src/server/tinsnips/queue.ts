@@ -1,5 +1,5 @@
 import {
-  rankReviewQueueCard,
+  rankReviewQueueCard, reviewFindingSchema, reviewerVerdictCurrency,
   type ReviewPacket,
   type ReviewerVerdictRef,
 } from '../../shared/reviewPacket'
@@ -14,6 +14,7 @@ import {
   type TinsnipsQueueCard,
   type TinsnipsReviewRun,
 } from '../../shared/tinsnipsApi'
+import { runWithConcurrency } from '../inspector/reader'
 import { approvalDestination } from './hold'
 import { TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
@@ -29,6 +30,16 @@ export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0]) {
     return { ...rank, destination: null, eligible: false, bucket: 'needs_input' as const }
   }
   return { ...rank, destination }
+}
+
+export function reviewedPacket(raw: ReviewPacket, verdict: ReviewerVerdictRef | null): ReviewPacket {
+  if (!verdict || reviewerVerdictCurrency(raw, verdict) !== 'current' || !Array.isArray(verdict.findings)) return raw
+  const findings = raw.findings.map(original => {
+    const result = reviewFindingSchema.safeParse((verdict.findings as ReviewPacket['findings']).find(item => item.criterion_id === original.criterion_id))
+    if (!result.success || original.state === 'fail' || original.state === 'waived') return original
+    return result.data
+  })
+  return { ...raw, findings, recommendation: verdict.recommendation }
 }
 
 function mediaStatus(packet: ReviewPacket): TinsnipsQueueCard['media_status'] {
@@ -69,8 +80,7 @@ export async function buildQueueAnswer(input: {
   const listed = await input.source.listReviewCards().catch(() => ({
     targets: [], complete: false, expected: null, reason: 'Queue search failed',
   }))
-  const cards: TinsnipsQueueCard[] = []
-  for (const target of listed.targets) {
+  const cards = await runWithConcurrency(listed.targets, 3, async (target): Promise<TinsnipsQueueCard> => {
     let packet: ReviewPacket | null = null
     let readStatus: TinsnipsQueueCard['read_status'] = 'found'
     let hold: TinsnipsHold | null = null
@@ -85,19 +95,23 @@ export async function buildQueueAnswer(input: {
     }
     const facts = input.source.readFacts ? await input.source.readFacts(target).catch(() => null) : null
     const verdict = input.store.latestVerdict(target.key)
+    if (packet) packet = reviewedPacket(packet, verdict)
     const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null })
-    const skip = input.store.skip(target.key) as { path?: TinsnipsQueueCard['skip_path'] } | null
-    const later = skip?.path === 'later'
-    cards.push({
+    const skip = packet && input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
+    const skipped = Boolean(skip)
+    return {
       card_key: target.key,
       card_title: packet?.card_title ?? target.title,
+      contract_version: packet?.contract_version ?? null,
+      target_id: target.id,
+      verdict_at: verdict?.logged_at ?? null,
       area: cardArea(facts?.area),
       card_url: facts?.card_url ?? null,
       review_cycle_id: packet?.review_cycle_id ?? null,
       packet_version: packet?.packet_version ?? null,
       build_revision: packet?.build.revision ?? null,
-      bucket: later ? 'needs_input' : ranked.bucket,
-      eligible: later ? false : ranked.eligible,
+      bucket: skipped ? 'needs_input' : ranked.bucket,
+      eligible: skipped ? false : ranked.eligible,
       destination: approvalDestination(ranked.destination),
       remaining_question: packet?.recommendation.remaining_question ?? readReason,
       hold,
@@ -107,8 +121,8 @@ export async function buildQueueAnswer(input: {
       record_label: input.source.label,
       verdict_currency: ranked.verdict_currency,
       read_status: readStatus,
-    })
-  }
+    }
+  })
 
   const read = cards.filter(card => card.read_status === 'found').length
   const complete = listed.complete && read === cards.length && (listed.expected === null || read === listed.expected)
@@ -146,7 +160,8 @@ export async function buildCardAnswer(input: {
 }): Promise<TinsnipsCardAnswer> {
   const target = await resolveCardTarget(input.source, input.cardKey)
   if (!target) throw new TinsnipsNotFoundError(`Card ${input.cardKey} is not in the current queue`)
-  const packet = input.packet ?? await input.source.readPacket(target)
+  const raw = input.packet ?? await input.source.readPacket(target)
+  const packet = reviewedPacket(raw, input.store.latestVerdict(target.key))
   const hold = input.source.readHold ? await input.source.readHold(target) : null
   const facts = input.source.readFacts ? await input.source.readFacts(target) : null
   const verdict = input.store.latestVerdict(target.key)
@@ -156,9 +171,9 @@ export async function buildCardAnswer(input: {
     verdict,
     hold: hold?.text ?? null,
   })
-  const skip = input.store.skip(target.key) as { path?: TinsnipsCardAnswer['skip_path'] } | null
-  const later = skip?.path === 'later'
-  const storedChapters = input.store.chapters(target.key) as TinsnipsCardAnswer['chapters']
+  const skip = input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
+  const skipped = Boolean(skip)
+  const storedChapters = input.store.chapters(target.key, packet.packet_version)
   const media = input.source.listMedia
     ? await input.source.listMedia(target, packet)
     : packetMediaFallback(packet)
@@ -171,6 +186,7 @@ export async function buildCardAnswer(input: {
     packet,
     presentation: buildPresentationOverlay({
       packet,
+      verdict: ranked.verdict_currency === 'current' ? verdict : null,
       chapters: storedChapters,
       media,
       area: facts?.area,
@@ -179,11 +195,13 @@ export async function buildCardAnswer(input: {
     }),
     verdict,
     verdict_currency: ranked.verdict_currency,
-    bucket: later ? 'needs_input' : ranked.bucket,
-    eligible: later ? false : ranked.eligible,
+    bucket: skipped ? 'needs_input' : ranked.bucket,
+    eligible: skipped ? false : ranked.eligible,
     destination: approvalDestination(ranked.destination),
     hold,
-    coverage: { complete: true, expected: 1, read: 1, reason: null },
+    coverage: Array.isArray(packet.read_gaps) && packet.read_gaps.length
+      ? { complete: false, expected: 1, read: 1, reason: packet.read_gaps.join('; ') }
+      : { complete: true, expected: 1, read: 1, reason: null },
     chapters: storedChapters,
     media,
     history: [{
