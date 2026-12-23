@@ -4993,8 +4993,8 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
         recentComments: [{
           id: '524',
           created_at: '2026-01-05T11:20:00Z',
-          author_id: 'worker-alex',
-          body: 'Answer Decision (D1) via Tin Star (worker-alex)\nOwner words: Skip mobile screenshot check.',
+          author_id: 'worker-demo',
+          body: 'Answer Decision (D1) via Tin Star (worker-demo)\nOwner words: Skip mobile screenshot check.',
         }],
       },
       {
@@ -5025,11 +5025,77 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     )
     expect(beyondWords.recommendation.eligible).toBe(false)
     expect(beyondWords.proposed_verb).toBe('Hold / Needs Owner')
-    expect(beyondWords.open_question).toContain('2026-01-05')
-    expect(beyondWords.open_question).not.toContain('2026-01-05T11:20:00Z')
-    expect(beyondWords.open_question).toContain('Skip mobile screenshot check')
-    expect(beyondWords.open_question).toContain('Skipped desktop check too')
-    expect(countQuestionWords(beyondWords.open_question!)).toBeLessThanOrEqual(25)
+    expect(beyondWords.open_question?.split('\n')[0]).toBe('Do you also approve “Skipped desktop check too”?')
+    expect(beyondWords.open_question).toContain('What the owner said (2026-01-05, recorded by worker-demo): Skip mobile screenshot check.')
+    expect(beyondWords.open_question).toContain('What was done: Skipped desktop check too')
+  })
+
+  function reviewExtraAction(words: string, action: string, question: string | null = null) {
+    return reviewSinglePacket({
+      packet: makePacket(),
+      recentComments: [{
+        id: '87654', created_at: '2026-02-03T15:00:00Z',
+        body: `Answer Decision (D7) via Tin Star (owner-chatgpt)\nOwner words: ${words}`,
+      }],
+    }, {
+      invokeModel: async () => makeDraft({
+        findings: [{ ...makeDraft().findings[0]!, owner_decision_ref: 'D7', action_beyond_owner_words: action }],
+        proposed_action: 'needs_owner', question_for: 'owner', question_kind: 'new_decision',
+        open_question: question,
+      }),
+    })
+  }
+
+  it('shows both full texts below a matching plain question on the queue card and in the report', async () => {
+    const quote = `I approve the draft for ${'the weekly newsletter and '.repeat(24)}the archive only.`
+    const action = `Publishing the newsletter to ${'the full mailing list and '.repeat(45)}the public website.`
+    const question = 'Do you also approve publishing the newsletter to the public website?'
+    const verdict = await reviewExtraAction(quote, action, question)
+    const report = buildQueueAuditReport({
+      snapshotId: 'comparison', takenAt: verdict.logged_at, verdicts: [verdict], cardMetaByKey: new Map(),
+    })
+    const comparison = [
+      question,
+      `What the owner said (2026-02-03, recorded by owner): ${quote}`,
+      `What was done: ${action}`,
+    ].join('\n')
+    expect(verdict.open_question).toBe(question)
+    expect(verdict.exception_record.key_question).toBe(question)
+    expect(report.cards[0]?.exception_question).toBe(comparison)
+    expect(formatPrivateReportMarkdown(report)).toContain(comparison)
+    expect(verdict.recommendation.eligible).toBe(false)
+  })
+
+  it('leaves reference numbers out of the comparison while keeping quantities and masking credentials', async () => {
+    const verdict = await reviewExtraAction(
+      'Approve the sample in attachment #45678 with npm_123456789012345.',
+      'D7: Printing 250 copies (87654), 76543, comment #98765.',
+    )
+    expect(verdict.open_question?.split('\n')).toEqual([
+      'Do you also approve “Printing 250 copies”?',
+      'What the owner said (2026-02-03, recorded by owner): Approve the sample with [credential omitted].',
+      'What was done: Printing 250 copies.',
+    ])
+  })
+
+  it.each(['Do you also approve changing the font?', 'Can you show the mailing list?', 'Do you approve publishing…?'])(
+    'points to the full comparison when the draft question is unsuitable (%s)', async question => {
+      const action = 'Publishing the newsletter on the public website. Sending a copy to every reader.'
+      const verdict = await reviewExtraAction('Use the newsletter draft.', action, question)
+      expect(verdict.open_question?.split('\n')).toEqual([
+        'Do you also approve the action shown below?',
+        'What the owner said (2026-02-03, recorded by owner): Use the newsletter draft.',
+        `What was done: ${action}`,
+      ])
+    },
+  )
+
+  it('asks for approval without comparing a status update as if it granted permission', async () => {
+    const verdict = await reviewExtraAction('The printer is back online.', 'Printing the posters.')
+    expect(verdict.proposed_verb).toBe('Hold / Needs Owner')
+    expect(verdict.recommendation.eligible).toBe(false)
+    expect(verdict.open_question).toBe('Do you approve “Printing the posters”?')
+    expect(verdict.recommendation.blockers.join(' ')).not.toContain('back online')
   })
 
   it('Criterion 5: treats "answered", "withdrawn", and "settled by" records as non-quotes and never asks the owner as if they were quotes', async () => {

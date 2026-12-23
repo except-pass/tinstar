@@ -991,7 +991,7 @@ function countSharedWords(a: ReadonlySet<string>, b: ReadonlySet<string>): numbe
   return count
 }
 
-function sharesActionOrCriterion(
+export function sharesActionOrCriterion(
   recordQuote: string,
   laterText: string,
   criterionText?: string | null,

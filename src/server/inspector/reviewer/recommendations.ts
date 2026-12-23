@@ -103,6 +103,27 @@ export function formatRelevantEvidence({ label, url }: ProofLink): string {
   return `${label.slice(0, 498 - url.length)}: ${url}`
 }
 
+// A comparison can exceed the 1,000-character question limit. Keep its text
+// after the proof links in the exception evidence and reassemble it on the card.
+export function comparisonEvidence(detail: string): string[] {
+  const parts: string[] = []
+  for (let start = 0; start < detail.length;) {
+    let end = Math.min(start + 500, detail.length)
+    // Evidence entries are trimmed by the schema. Keep whitespace inside a part.
+    while (end > start + 1 && end < detail.length && /\s/.test(detail[end - 1]! + detail[end]!)) end--
+    if (end === start + 1) end = Math.min(start + 500, detail.length)
+    parts.push(detail.slice(start, end))
+    start = end
+  }
+  return parts
+}
+
+function formatExceptionQuestion(verdict: InspectorVerdict): string | null {
+  const { key_question, relevant_evidence } = verdict.exception_record
+  const detail = relevant_evidence.slice(verdict.proof_links.length).join('')
+  return key_question && detail ? `${key_question}\n${detail}` : key_question
+}
+
 export interface LoggedRecommendationEntry {
   logged_at: string
   card_key: string
@@ -285,7 +306,7 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       proof_links: verdict.proof_links,
       effort_saved_estimate: verdict.effort_saved_estimate,
       awaiting_short: verdict.exception_record.needed,
-      exception_question: verdict.exception_record.key_question,
+      exception_question: formatExceptionQuestion(verdict),
       proposed_next_action: verdict.exception_record.proposed_next_action,
       conflicting_comments: verdict.conflicting_comments,
       unavailable_sources: verdict.unavailable_sources,
