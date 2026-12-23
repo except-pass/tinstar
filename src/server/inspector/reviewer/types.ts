@@ -315,6 +315,14 @@ export type ProposedVerb = z.infer<typeof proposedVerbSchema>
 export const exceptionRecordSchema = z.object({
   needed: z.boolean(),
   key_question: z.string().trim().min(1).max(1000).nullable(),
+  comparison: z.object({
+    owner: z.object({
+      text: z.string().min(1),
+      day: z.string().min(1),
+      recorder: z.string().min(1),
+    }),
+    what_was_done: z.string().min(1),
+  }).optional(),
   relevant_evidence: z.array(z.string().trim().min(1).max(500)).default([]),
   proposed_next_action: z.string().trim().min(1).max(1000).nullable(),
 })

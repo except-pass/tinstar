@@ -103,6 +103,17 @@ export function formatRelevantEvidence({ label, url }: ProofLink): string {
   return `${label.slice(0, 498 - url.length)}: ${url}`
 }
 
+function formatExceptionQuestion(verdict: InspectorVerdict): string | null {
+  const { key_question, comparison } = verdict.exception_record
+  if (!key_question || !comparison) return key_question
+  const { owner, what_was_done } = comparison
+  return [
+    key_question,
+    `What the owner said (${owner.day}, recorded by ${owner.recorder}): ${owner.text}`,
+    `What was done: ${what_was_done}`,
+  ].join('\n')
+}
+
 export interface LoggedRecommendationEntry {
   logged_at: string
   card_key: string
@@ -285,7 +296,7 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       proof_links: verdict.proof_links,
       effort_saved_estimate: verdict.effort_saved_estimate,
       awaiting_short: verdict.exception_record.needed,
-      exception_question: verdict.exception_record.key_question,
+      exception_question: formatExceptionQuestion(verdict),
       proposed_next_action: verdict.exception_record.proposed_next_action,
       conflicting_comments: verdict.conflicting_comments,
       unavailable_sources: verdict.unavailable_sources,
