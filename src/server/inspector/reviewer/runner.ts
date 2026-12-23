@@ -999,7 +999,7 @@ export async function reviewSinglePacket(
     let firstOwnerHold = false
     let firstExcess: string[] = []
     if (raw.omitted_sources?.length) {
-      const { additions, unresolved, unresolvedFindings } = expandOmissions(packet, raw, sources)
+      const { additions, unresolved, promoted } = expandOmissions(packet, raw, sources)
       if (additions.length) {
         const plan = stillPlaceholder ? additions : [...packet.plan, ...additions]
         const planIds = plan.map(c => c.criterion_id)
@@ -1021,6 +1021,23 @@ export async function reviewSinglePacket(
           return action ? [maskLogSecrets(action)] : []
         })
         const second = await judge()
+        const findings = new Map(second.findings.map(f => [f.criterion_id, f]))
+        const checks = new Map(second.falsifying_tests.map(check => [check.criterion_id, check]))
+        for (const finding of raw.findings) {
+          if (finding.state !== 'fail' && normalizeDisclosed(finding.disclosed, finding.note) !== 'defect') continue
+          const criterion_id = promoted.get(finding.criterion_id) ?? finding.criterion_id
+          const rechecked = findings.get(criterion_id)
+          findings.set(criterion_id, {
+            ...finding,
+            criterion_id,
+            action_beyond_owner_words: rechecked?.action_beyond_owner_words || finding.action_beyond_owner_words,
+          })
+        }
+        for (const check of raw.falsifying_tests) {
+          if (check.result !== 'falsified') continue
+          const criterion_id = promoted.get(check.criterion_id) ?? check.criterion_id
+          checks.set(criterion_id, { ...check, criterion_id })
+        }
         raw = {
           ...second,
           doubt: raw.doubt || second.doubt,
@@ -1035,7 +1052,8 @@ export async function reviewSinglePacket(
             proposed_next_action: raw.proposed_next_action,
           }),
           omitted_criteria_caught: [...second.omitted_criteria_caught, ...unresolved],
-          findings: [...second.findings, ...unresolvedFindings],
+          findings: [...findings.values()],
+          falsifying_tests: [...checks.values()],
         }
       }
     }

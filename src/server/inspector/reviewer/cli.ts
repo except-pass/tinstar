@@ -458,11 +458,7 @@ export async function runInspectorCli(
       if (existing && requirementsHash && existing.requirements_hash === requirementsHash
         && existing.build_revision === revision && existing.review_cycle_id === packet.review_cycle_id
         && existing.verdict?.review_cycle_id === packet.review_cycle_id && existing.verdict.card_key === key
-        && (existing.verdict.recommendation.action !== 'accept' || (
-          !/^https?:\/\/[^/]+\/[^/]+\/[^/]+\/pull\/\d+\b/i.test(revision)
-          && packet.review_cycle_id !== `rc-${key}-current`
-          && (packet.review_cycle_id !== `${key}:open` || !!submittedAt)
-        ))
+        && existing.verdict.recommendation.action !== 'accept'
         && !packet.owner_choice && !packet.evidence_requests.some(request => request.state !== 'answered')) {
         resumedVerdicts.push(applyConflictingComments(
           existing.verdict, priorComments, latestAvailableProofTime(packet, submittedAt), record.card.flagged,

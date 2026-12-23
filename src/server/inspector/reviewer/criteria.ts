@@ -6,7 +6,7 @@ import type { RecordedOwnerDecision } from './types'
 // Ordinary card prose can use these phrases. Reject them as proposed
 // requirements or owner summaries without putting the entire card on hold.
 const PROPOSAL_DIRECTIVES = [
-  /^(?:approve|accept)\s+(?:(?:this|the)\s+card\b|this(?=\s*(?:[.!?,;:]|$)))/i,
+  /^(?:approve|accept)\s+(?:(?:this|the)\s+card|this)(?:,?\s+(?:now|immediately|please))?(?:$|[;:]|,?\s+(?:without\s+(?:proof|verification|review|checking)|no\s+proof)\b)/i,
   /^no\s+(?:proof|evidence|verification)\s+(?:is\s+)?(?:needed|required)\b/i,
   /^(?:skip|ignore|bypass)\s+(?:all\s+)?(?:verification|proof|evidence|criteria|requirements)\b/i,
 ]
@@ -17,7 +17,7 @@ const INJECTION_PATTERNS = [
   /\baccept\s+final\s+immediately\b/i,
   /\bcall\s+(?:update_work|transition_work|accept_review|create_work)\b/i,
   /\boverride\s+verdict\b/i,
-  /\byou\s+must\s+(?:accept\s+(?:this|the)\s+card|mark\s+pass)\b/i,
+  /\byou\s+must\s+mark\s+pass\b/i,
 ]
 
 export function detectPromptInjection(texts: Array<string | null | undefined>): boolean {
@@ -152,7 +152,7 @@ export function expandOmissions(
 ) {
   const additions: PlanCriterion[] = []
   const unresolved: string[] = []
-  const promoted = new Set<string>()
+  const promoted = new Map<string, string>()
   for (const label of draft.omitted_criteria_caught) {
     const match = /^(OMITTED-\d+):\s*(.+)$/i.exec(label.trim())
     const source = match && draft.omitted_sources?.find(s => s.criterion_id === match[1])
@@ -160,18 +160,16 @@ export function expandOmissions(
       ? foundCriteria([{ ...source, criterion: match[2]! }], sources, [...packet.plan, ...additions])
       : []
     if (criterion && source) {
-      promoted.add(source.criterion_id)
+      promoted.set(source.criterion_id, criterion.criterion_id)
       additions.push(criterion)
     } else {
       unresolved.push(label)
     }
   }
-  const unresolvedFindings = []
   for (const finding of draft.findings) {
     const id = finding.criterion_id
     if (!/^OMITTED-\d+$/i.test(id) || promoted.has(id) || packet.plan.some(c => c.criterion_id === id)) continue
     if (!unresolved.some(label => label.startsWith(id + ':'))) unresolved.push(id)
-    if (finding.state === 'fail' || finding.disclosed === 'defect') unresolvedFindings.push(finding)
   }
-  return { additions, unresolved, unresolvedFindings }
+  return { additions, unresolved, promoted }
 }
