@@ -50,6 +50,12 @@ export class TinsnipsStore {
         payload TEXT NOT NULL,
         PRIMARY KEY (card_key, chapter_id)
       );
+      CREATE TABLE IF NOT EXISTS snapshots (
+        snapshot_id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        taken_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
     `)
   }
 
@@ -134,5 +140,30 @@ export class TinsnipsStore {
   chapters(cardKey: string): unknown[] {
     const rows = this.db.prepare('SELECT payload FROM chapters WHERE card_key = ?').all(cardKey) as Array<{ payload: string }>
     return rows.map(row => JSON.parse(row.payload))
+  }
+
+  saveSnapshot(snapshotId: string, scope: string, payload: unknown) {
+    const takenAt = typeof payload === 'object' && payload && 'taken_at' in payload
+      ? String((payload as { taken_at: string }).taken_at)
+      : new Date().toISOString()
+    this.db.prepare(`
+      INSERT INTO snapshots (snapshot_id, scope, taken_at, payload) VALUES (?, ?, ?, ?)
+      ON CONFLICT(snapshot_id) DO UPDATE SET
+        scope = excluded.scope,
+        taken_at = excluded.taken_at,
+        payload = excluded.payload
+    `).run(snapshotId, scope, takenAt, JSON.stringify(payload))
+  }
+
+  snapshot(snapshotId: string): unknown | null {
+    const row = this.db.prepare('SELECT payload FROM snapshots WHERE snapshot_id = ?').get(snapshotId) as { payload: string } | undefined
+    return row ? JSON.parse(row.payload) : null
+  }
+
+  latestSnapshot(scope: string): { snapshot_id: string; payload: unknown } | null {
+    const row = this.db.prepare(`
+      SELECT snapshot_id, payload FROM snapshots WHERE scope = ? ORDER BY taken_at DESC LIMIT 1
+    `).get(scope) as { snapshot_id: string; payload: string } | undefined
+    return row ? { snapshot_id: row.snapshot_id, payload: JSON.parse(row.payload) } : null
   }
 }

@@ -1,21 +1,56 @@
+import { once } from 'node:events'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { ZodError } from 'zod'
 import { ok, fail } from '../api/envelope'
 import { tinsnipsCardAnswerSchema, tinsnipsQueueQuerySchema } from '../../shared/tinsnipsApi'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
-import { buildCardAnswer, buildQueueAnswer } from './queue'
+import { TinsnipsNotFoundError, TinsnipsReadError } from './errors'
+import { buildCardAnswer, resolveCardTarget } from './queue'
 import type { CardSource } from './source'
+import { SnapshotKeeper } from './snapshot'
 import type { TinsnipsStore } from './store'
 import { loadTinsnipsConfig } from './config'
 
 const BASE = '/api/tinsnips'
 
+async function writeBody(
+  req: IncomingMessage,
+  res: ServerResponse,
+  body: ReadableStream<Uint8Array> | Buffer,
+): Promise<void> {
+  if (Buffer.isBuffer(body)) {
+    if (!res.write(body)) await once(res, 'drain')
+    res.end()
+    return
+  }
+  const reader = body.getReader()
+  const abort = () => { void reader.cancel().catch(() => {}) }
+  req.on('close', abort)
+  try {
+    for (;;) {
+      if (req.destroyed || res.writableEnded) break
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!res.write(Buffer.from(value))) await once(res, 'drain')
+    }
+  } finally {
+    req.off('close', abort)
+    await reader.cancel().catch(() => {})
+  }
+  if (!res.writableEnded) res.end()
+}
+
 export class TinsnipsApi {
+  private readonly snapshots: SnapshotKeeper
+
   constructor(
     private readonly liveSource: CardSource,
     private readonly isolatedSource: CardSource,
     private readonly store: TinsnipsStore,
     private readonly root?: string,
-  ) {}
+  ) {
+    this.snapshots = new SnapshotKeeper(store, async () => (await loadTinsnipsConfig(this.root)).liveActions)
+  }
 
   private sourceFor(scope: 'live' | 'isolated'): CardSource {
     return scope === 'isolated' ? this.isolatedSource : this.liveSource
@@ -33,92 +68,114 @@ export class TinsnipsApi {
 
     const config = await loadTinsnipsConfig(this.root)
     try {
-      if (req.method === 'GET' && url.pathname === `${BASE}/queue`) {
+      if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === `${BASE}/queue`) {
         const query = tinsnipsQueueQuerySchema.parse({
           scope: url.searchParams.get('scope') ?? 'live',
           search: url.searchParams.get('search') ?? undefined,
           filter: url.searchParams.get('filter') ?? 'all',
         })
-        const queue = await buildQueueAnswer({
-          source: this.sourceFor(query.scope),
-          store: this.store,
-          liveActions: config.liveActions,
-        })
+        const snapshot = await this.snapshots.queue(this.sourceFor(query.scope))
         const search = query.search?.trim().toLowerCase()
-        const cards = queue.cards.filter(card => {
+        const cards = snapshot.answer.cards.filter(card => {
           if (query.filter !== 'all' && card.bucket !== query.filter) return false
           if (!search) return true
           return `${card.card_key} ${card.card_title}`.toLowerCase().includes(search)
         })
+        if (req.method === 'HEAD') {
+          res.writeHead(200, { ...headers, 'Content-Type': 'application/json' })
+          res.end()
+          return true
+        }
         return ok(res, {
-          ...queue,
+          ...snapshot.answer,
           cards,
-          counts: queue.counts,
+          counts: snapshot.answer.counts,
         }, { headers })
       }
 
       const mediaMatch = url.pathname.match(/^\/api\/tinsnips\/media\/([^/]+)\/([^/]+)$/)
-      if (req.method === 'GET' && mediaMatch) {
+      if ((req.method === 'GET' || req.method === 'HEAD') && mediaMatch) {
         const scope = (url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live') as 'live' | 'isolated'
         const source = this.sourceFor(scope)
         const cardKey = decodeURIComponent(mediaMatch[1]!)
         const mediaId = decodeURIComponent(mediaMatch[2]!)
-        const listed = await source.listReviewCards()
-        const target = listed.targets.find(item => item.key === cardKey)
+        const target = await resolveCardTarget(source, cardKey)
         if (!target || !source.openMedia) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
-        const packet = await source.readPacket(target)
+        const packet = this.snapshots.packet(scope, target.key) ?? await source.readPacket(target)
         const descriptors = source.listMedia ? await source.listMedia(target, packet) : []
         const descriptor = descriptors.find(item => item.media_id === mediaId)
         if (descriptor && (descriptor.access !== 'available' || !descriptor.current)) {
           return fail(res, 'FORBIDDEN', descriptor.access_reason ?? 'This source cannot be opened', { headers })
         }
-        const opened = await source.openMedia(target, mediaId, typeof req.headers.range === 'string' ? req.headers.range : undefined)
-        if (opened.closedReason || !opened.body) {
-          return fail(res, opened.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN', opened.closedReason ?? 'This source cannot be opened', { headers, status: opened.status === 416 ? 416 : undefined })
-        }
-        const mediaHeaders = {
-          ...headers,
-          ...opened.headers,
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
-        }
-        res.writeHead(opened.status, mediaHeaders)
-        if (Buffer.isBuffer(opened.body)) {
-          res.end(opened.body)
-        } else {
-          const reader = opened.body.getReader()
-          try {
-            for (;;) {
-              const { done, value } = await reader.read()
-              if (done) break
-              res.write(Buffer.from(value))
-            }
-          } finally {
-            await reader.cancel().catch(() => {})
+        const abort = new AbortController()
+        const onClose = () => abort.abort()
+        req.on('close', onClose)
+        try {
+          const opened = await source.openMedia(
+            target,
+            mediaId,
+            typeof req.headers.range === 'string' ? req.headers.range : undefined,
+            abort.signal,
+          )
+          if (opened.closedReason || !opened.body) {
+            return fail(res, opened.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN', opened.closedReason ?? 'This source cannot be opened', { headers, status: opened.status === 416 ? 416 : undefined })
           }
-          res.end()
+          const mediaHeaders = {
+            ...headers,
+            ...opened.headers,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          }
+          res.writeHead(opened.status, mediaHeaders)
+          if (req.method === 'HEAD') {
+            if (!Buffer.isBuffer(opened.body)) await opened.body.cancel().catch(() => {})
+            res.end()
+            return true
+          }
+          await writeBody(req, res, opened.body)
+          return true
+        } finally {
+          req.off('close', onClose)
         }
-        return true
       }
 
       const cardMatch = url.pathname.match(/^\/api\/tinsnips\/card\/([^/]+)$/)
-      if (req.method === 'GET' && cardMatch) {
+      if ((req.method === 'GET' || req.method === 'HEAD') && cardMatch) {
         const scope = (url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live') as 'live' | 'isolated'
         const source = this.sourceFor(scope)
-        const queue = await buildQueueAnswer({ source, store: this.store, liveActions: config.liveActions })
+        let snapshotId = this.snapshots.latestId(scope)
+        if (!snapshotId || !this.store.snapshot(snapshotId)) {
+          snapshotId = (await this.snapshots.queue(source)).answer.snapshot_id
+        }
+        const cardKey = decodeURIComponent(cardMatch[1]!)
         const card = tinsnipsCardAnswerSchema.parse(await buildCardAnswer({
           source,
           store: this.store,
           liveActions: config.liveActions,
-          cardKey: decodeURIComponent(cardMatch[1]!),
-          snapshotId: queue.snapshot_id,
+          cardKey,
+          snapshotId,
+          packet: this.snapshots.packet(scope, cardKey),
         }))
+        if (req.method === 'HEAD') {
+          res.writeHead(200, { ...headers, 'Content-Type': 'application/json' })
+          res.end()
+          return true
+        }
         return ok(res, card, { headers })
       }
 
       return fail(res, 'NOT_FOUND', 'Unknown TinSnips route', { headers })
     } catch (error) {
-      return fail(res, 'BAD_REQUEST', error instanceof Error ? error.message : 'TinSnips request failed', { headers })
+      if (error instanceof ZodError) {
+        return fail(res, 'BAD_REQUEST', 'The request is not valid', { headers })
+      }
+      if (error instanceof TinsnipsNotFoundError) {
+        return fail(res, 'NOT_FOUND', error.message, { headers })
+      }
+      if (error instanceof TinsnipsReadError) {
+        return fail(res, 'BACKEND_UNAVAILABLE', error.message, { headers })
+      }
+      return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read.', { headers })
     }
   }
 }

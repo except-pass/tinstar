@@ -15,7 +15,10 @@ const servers: Server[] = []
 const stores: TinsnipsStore[] = []
 
 afterEach(async () => {
-  await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => server.close(() => resolve()))))
+  await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => {
+    server.closeAllConnections()
+    server.close(() => resolve())
+  })))
   for (const store of stores.splice(0)) store.close()
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
@@ -49,7 +52,7 @@ async function startApi() {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const port = (server.address() as { port: number }).port
   seedOriginAllowlist(port)
-  return { base: `http://127.0.0.1:${port}`, root }
+  return { base: `http://127.0.0.1:${port}`, root, store }
 }
 
 const ownerHeaders = {
@@ -88,6 +91,26 @@ describe('TinSnips queue and card source', () => {
     const body = tinsnipsCardOkSchema.parse(await response.json())
     expect(body.data.packet.card_key).toBe('DEMO-202')
     expect(body.data.verdict_currency).toBe('current')
+    expect(body.data.presentation?.card_key).toBe('DEMO-202')
+    expect(body.data.presentation?.context.area).toBe('Not recorded')
+  })
+
+  it('moves a later skip out of recommended and keeps counts aligned', async () => {
+    const { base, store } = await startApi()
+    store.saveSkip('DEMO-202', { path: 'later' })
+    const body = tinsnipsQueueOkSchema.parse(await (await fetch(`${base}/api/tinsnips/queue?scope=isolated`, { headers: ownerHeaders })).json())
+    const card = body.data.cards.find(item => item.card_key === 'DEMO-202')
+    expect(card).toMatchObject({ bucket: 'needs_input', eligible: false, skip_path: 'later', hold: null })
+    expect(body.data.counts.recommended).toBe(body.data.cards.filter(item => item.bucket === 'recommended').length)
+    expect(body.data.counts.needs_input).toBe(body.data.cards.filter(item => item.bucket === 'needs_input').length)
+  })
+
+  it('stores the snapshot id the queue returns', async () => {
+    const { base, store } = await startApi()
+    const body = tinsnipsQueueOkSchema.parse(await (await fetch(`${base}/api/tinsnips/queue?scope=isolated`, { headers: ownerHeaders })).json())
+    expect(store.snapshot(body.data.snapshot_id)).toBeTruthy()
+    const card = tinsnipsCardOkSchema.parse(await (await fetch(`${base}/api/tinsnips/card/DEMO-202?scope=isolated`, { headers: ownerHeaders })).json())
+    expect(card.data.snapshot_id).toBe(body.data.snapshot_id)
   })
 
   it('refuses callers without owner login or UI handshake', async () => {

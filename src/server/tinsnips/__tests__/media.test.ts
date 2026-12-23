@@ -15,7 +15,10 @@ const servers: Server[] = []
 const stores: TinsnipsStore[] = []
 
 afterEach(async () => {
-  await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => server.close(() => resolve()))))
+  await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => {
+    server.closeAllConnections()
+    server.close(() => resolve())
+  })))
   for (const store of stores.splice(0)) store.close()
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
@@ -71,6 +74,13 @@ describe('TinSnips media', () => {
     expect(ranged.status).toBe(206)
     expect(ranged.headers.get('content-range')).toMatch(/^bytes 0-7\//)
     expect((await ranged.arrayBuffer()).byteLength).toBe(8)
+    const head = await fetch(`${base}/api/tinsnips/media/DEMO-202/ev-202-1?scope=isolated`, {
+      method: 'HEAD',
+      headers: ownerHeaders,
+    })
+    expect(head.status).toBe(200)
+    expect(head.headers.get('cache-control')).toBe('no-store')
+    expect(await head.arrayBuffer()).toEqual(new ArrayBuffer(0))
   })
 
   it('keeps an inaccessible source closed', async () => {

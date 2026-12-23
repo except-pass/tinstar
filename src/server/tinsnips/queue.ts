@@ -2,19 +2,22 @@ import {
   rankReviewQueueCard,
   type ReviewPacket,
   type ReviewerVerdictRef,
-  type ReviewRecordKind,
 } from '../../shared/reviewPacket'
 import {
   LIVE_ACTIONS_OFF_MESSAGE,
   TINSNIPS_API_SCHEMA,
+  tinsnipsCardAnswerSchema,
   tinsnipsQueueAnswerSchema,
   type TinsnipsCardAnswer,
   type TinsnipsQueueAnswer,
   type TinsnipsQueueCard,
   type TinsnipsReviewRun,
 } from '../../shared/tinsnipsApi'
+import { TinsnipsNotFoundError } from './errors'
+import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
 import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
+import { cardVoiceState } from './voice'
 
 function mediaStatus(packet: ReviewPacket): TinsnipsQueueCard['media_status'] {
   if (packet.evidence.some(item => item.access.status === 'inaccessible')) return 'inaccessible'
@@ -36,12 +39,19 @@ function idleRun(cardKey: string, packetVersion: string | null): TinsnipsReviewR
   }
 }
 
+export async function resolveCardTarget(source: CardSource, cardKey: string) {
+  if (source.resolveCard) return source.resolveCard(cardKey)
+  const listed = await source.listReviewCards()
+  return listed.targets.find(item => item.key === cardKey) ?? null
+}
+
 export async function buildQueueAnswer(input: {
   source: CardSource
   store: TinsnipsStore
   liveActions: boolean
   snapshotId?: string
   now?: () => string
+  packets?: Map<string, ReviewPacket>
 }): Promise<TinsnipsQueueAnswer> {
   const now = input.now ?? (() => new Date().toISOString())
   const listed = await input.source.listReviewCards()
@@ -50,26 +60,32 @@ export async function buildQueueAnswer(input: {
     let packet: ReviewPacket | null = null
     let readStatus: TinsnipsQueueCard['read_status'] = 'found'
     let hold: string | null = null
+    let readReason: string | null = null
     try {
       packet = await input.source.readPacket(target)
+      input.packets?.set(target.key, packet)
       hold = input.source.readHold ? await input.source.readHold(target) : null
-    } catch (error) {
+    } catch {
       readStatus = 'failed'
-      hold = error instanceof Error ? error.message : 'Card read failed'
+      readReason = 'This card could not be read.'
     }
+    const facts = input.source.readFacts ? await input.source.readFacts(target).catch(() => null) : null
     const verdict = input.store.latestVerdict(target.key)
     const ranked = rankReviewQueueCard({ packet, readStatus, verdict, hold })
     const skip = input.store.skip(target.key) as { path?: TinsnipsQueueCard['skip_path'] } | null
+    const later = skip?.path === 'later'
     cards.push({
       card_key: target.key,
       card_title: packet?.card_title ?? target.title,
+      area: cardArea(facts?.area),
+      card_url: facts?.card_url ?? null,
       review_cycle_id: packet?.review_cycle_id ?? null,
       packet_version: packet?.packet_version ?? null,
       build_revision: packet?.build.revision ?? null,
-      bucket: ranked.bucket,
-      eligible: ranked.eligible && skip?.path !== 'later',
+      bucket: later ? 'needs_input' : ranked.bucket,
+      eligible: later ? false : ranked.eligible,
       destination: ranked.destination,
-      remaining_question: packet?.recommendation.remaining_question ?? hold,
+      remaining_question: packet?.recommendation.remaining_question ?? readReason,
       hold,
       skip_path: skip?.path ?? null,
       media_status: packet ? mediaStatus(packet) : 'missing',
@@ -80,10 +96,11 @@ export async function buildQueueAnswer(input: {
     })
   }
 
+  const takenAt = now()
   const answer: TinsnipsQueueAnswer = {
     schema: TINSNIPS_API_SCHEMA,
-    snapshot_id: input.snapshotId ?? `snap-${now().replace(/[:.]/g, '-')}`,
-    taken_at: now(),
+    snapshot_id: input.snapshotId ?? `snap-${input.source.kind}-${takenAt.replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}`,
+    taken_at: takenAt,
     scope: input.source.kind,
     coverage: {
       complete: listed.complete,
@@ -109,43 +126,44 @@ export async function buildCardAnswer(input: {
   liveActions: boolean
   cardKey: string
   snapshotId: string
+  packet?: ReviewPacket | null
 }): Promise<TinsnipsCardAnswer> {
-  const listed = await input.source.listReviewCards()
-  const target = listed.targets.find(item => item.key === input.cardKey)
-  if (!target) throw new Error(`Card ${input.cardKey} is not in the current queue`)
-  const packet = await input.source.readPacket(target)
+  const target = await resolveCardTarget(input.source, input.cardKey)
+  if (!target) throw new TinsnipsNotFoundError(`Card ${input.cardKey} is not in the current queue`)
+  const packet = input.packet ?? await input.source.readPacket(target)
+  const hold = input.source.readHold ? await input.source.readHold(target) : null
+  const facts = input.source.readFacts ? await input.source.readFacts(target) : null
   const verdict = input.store.latestVerdict(target.key)
   const ranked = rankReviewQueueCard({
     packet,
     readStatus: 'found',
     verdict,
-    hold: input.source.readHold ? await input.source.readHold(target) : null,
+    hold,
   })
   const skip = input.store.skip(target.key) as { path?: TinsnipsCardAnswer['skip_path'] } | null
-  const storedChapters = input.store.chapters(target.key)
-  return {
+  const storedChapters = input.store.chapters(target.key) as TinsnipsCardAnswer['chapters']
+  const media = input.source.listMedia
+    ? await input.source.listMedia(target, packet)
+    : packetMediaFallback(packet)
+  const voice = cardVoiceState(storedChapters)
+  return tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,
     snapshot_id: input.snapshotId,
     record_kind: input.source.kind,
     record_label: input.source.label,
     packet,
+    presentation: buildPresentationOverlay({
+      packet,
+      chapters: storedChapters,
+      media,
+      area: facts?.area,
+      cardUrl: facts?.card_url,
+      parent: facts?.parent ?? null,
+    }),
     verdict,
     verdict_currency: ranked.verdict_currency,
-    chapters: storedChapters as TinsnipsCardAnswer['chapters'],
-    media: input.source.listMedia
-      ? await input.source.listMedia(target, packet)
-      : packet.evidence.flatMap(item => item.media.map((media, index) => ({
-        media_id: `${item.evidence_id}-${index + 1}`,
-        card_key: packet.card_key,
-        filename: media.caption.slice(0, 256) || item.evidence_id,
-        mime_type: media.kind === 'video' ? 'video/mp4' : media.kind === 'image' ? 'image/png' : 'application/octet-stream',
-        size_bytes: null,
-        duration_s: null,
-        access: item.access.status,
-        access_reason: item.access.reason,
-        current: item.build_revision === packet.build.revision,
-        media_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(`${item.evidence_id}-${index + 1}`)}`,
-      }))),
+    chapters: storedChapters,
+    media,
     history: [{
       entry_id: `assembled-${packet.packet_version}`,
       at: packet.assembled_at,
@@ -156,9 +174,9 @@ export async function buildCardAnswer(input: {
     evidence_requests: packet.evidence_requests,
     skip_path: skip?.path ?? null,
     live_actions_enabled: input.liveActions,
-    voice_available: true,
-    voice_notice: null,
-  }
+    voice_available: voice.voice_available,
+    voice_notice: voice.voice_notice,
+  })
 }
 
 export type { ReviewerVerdictRef }

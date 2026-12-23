@@ -9,8 +9,9 @@ export function tinsnipsHeaders(req: IncomingMessage): Record<string, string> {
   return {
     ...resolveCorsHeaders({ origin, allowlist }),
     'Cache-Control': 'no-store',
+    Connection: 'close',
     Vary: 'Tailscale-User-Login, Origin',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, X-Tinstar-UI, Range',
   }
 }

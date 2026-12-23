@@ -1,0 +1,63 @@
+import type { ReviewPacket } from '../../shared/reviewPacket'
+import type { TinsnipsQueueAnswer, TinsnipsScope } from '../../shared/tinsnipsApi'
+import type { CardSource } from './source'
+import type { TinsnipsStore } from './store'
+import { buildQueueAnswer } from './queue'
+
+const SNAPSHOT_TTL_MS = 15_000
+
+interface CachedSnapshot {
+  expiresAt: number
+  answer: TinsnipsQueueAnswer
+  packets: Map<string, ReviewPacket>
+}
+
+export class SnapshotKeeper {
+  private readonly memory = new Map<TinsnipsScope, CachedSnapshot>()
+  private readonly inflight = new Map<TinsnipsScope, Promise<CachedSnapshot>>()
+
+  constructor(
+    private readonly store: TinsnipsStore,
+    private readonly liveActions: () => Promise<boolean> | boolean,
+  ) {}
+
+  async queue(source: CardSource, options: { fresh?: boolean } = {}): Promise<CachedSnapshot> {
+    const scope = source.kind
+    if (!options.fresh) {
+      const cached = this.memory.get(scope)
+      if (cached && cached.expiresAt > Date.now()) return cached
+      const running = this.inflight.get(scope)
+      if (running) return running
+    }
+    const pending = this.read(source).finally(() => {
+      if (this.inflight.get(scope) === pending) this.inflight.delete(scope)
+    })
+    this.inflight.set(scope, pending)
+    return pending
+  }
+
+  packet(scope: TinsnipsScope, cardKey: string): ReviewPacket | null {
+    const cached = this.memory.get(scope)
+    if (!cached || cached.expiresAt <= Date.now()) return null
+    return cached.packets.get(cardKey) ?? null
+  }
+
+  latestId(scope: TinsnipsScope): string | null {
+    return this.memory.get(scope)?.answer.snapshot_id ?? this.store.latestSnapshot(scope)?.snapshot_id ?? null
+  }
+
+  private async read(source: CardSource): Promise<CachedSnapshot> {
+    const liveActions = await this.liveActions()
+    const packets = new Map<string, ReviewPacket>()
+    const answer = await buildQueueAnswer({
+      source,
+      store: this.store,
+      liveActions,
+      packets,
+    })
+    this.store.saveSnapshot(answer.snapshot_id, source.kind, answer)
+    const cached = { expiresAt: Date.now() + SNAPSHOT_TTL_MS, answer, packets }
+    this.memory.set(source.kind, cached)
+    return cached
+  }
+}

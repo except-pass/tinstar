@@ -20,14 +20,22 @@ export interface CardListResult {
   reason: string | null
 }
 
+export interface CardFacts {
+  area: string | null
+  card_url: string | null
+  parent: { label: string; key: string; url: string | null } | null
+}
+
 export interface CardSource {
   readonly kind: 'live' | 'isolated'
   readonly label: string | null
   listReviewCards(): Promise<CardListResult>
   readPacket(target: InspectorCardTarget): Promise<ReviewPacket>
+  resolveCard?(cardKey: string): Promise<InspectorCardTarget | null>
+  readFacts?(target: InspectorCardTarget): Promise<CardFacts>
   readHold?(target: InspectorCardTarget): Promise<string | null>
   listMedia?(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]>
-  openMedia?(target: InspectorCardTarget, mediaId: string, range?: string): Promise<OpenedMedia>
+  openMedia?(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia>
 }
 
 export class MemoryCardSource implements CardSource {
@@ -56,10 +64,19 @@ export class MemoryCardSource implements CardSource {
     }
   }
 
+  async resolveCard(cardKey: string): Promise<InspectorCardTarget | null> {
+    const packet = this.packets.find(item => item.card_key === cardKey)
+    return packet ? { id: packet.card_key, key: packet.card_key, title: packet.card_title } : null
+  }
+
   async readPacket(target: InspectorCardTarget): Promise<ReviewPacket> {
     const packet = this.packets.find(item => item.card_key === target.key || item.card_key === target.id)
     if (!packet) throw new Error(`Card ${target.key} unavailable`)
     return structuredClone(packet)
+  }
+
+  async readFacts(): Promise<CardFacts> {
+    return { area: null, card_url: null, parent: null }
   }
 
   async readHold(target: InspectorCardTarget): Promise<string | null> {
@@ -73,7 +90,7 @@ export class MemoryCardSource implements CardSource {
         media_id: `${item.evidence_id}-${index + 1}`,
         card_key: packet.card_key,
         filename: entry.caption.slice(0, 256) || item.evidence_id,
-        mime_type: entry.kind === 'video' ? 'video/mp4' : entry.kind === 'image' ? 'image/png' : 'application/octet-stream',
+        mime_type: 'application/octet-stream',
         size_bytes: this.mediaBytes[`${target.key}:${item.evidence_id}-${index + 1}`]?.byteLength ?? 64,
         duration_s: entry.kind === 'video' ? 42 : null,
         access: item.access.status,
@@ -139,8 +156,34 @@ export class JiraCardSource implements CardSource {
     return this.listTargets()
   }
 
+  async resolveCard(cardKey: string): Promise<InspectorCardTarget | null> {
+    const result = await this.jira.get(cardKey, false)
+    if (result.outcome !== 'available' || !result.card) return null
+    const card = result.card as { id?: string; key?: string; name?: string }
+    if (!card.id) return null
+    return { id: card.id, key: card.key ?? cardKey, title: card.name ?? cardKey }
+  }
+
   async readPacket(target: InspectorCardTarget): Promise<ReviewPacket> {
     return this.reader.readCard(target.id, { readAttachmentPreviews: true })
+  }
+
+  async readFacts(target: InspectorCardTarget): Promise<CardFacts> {
+    const result = await this.jira.get(target.id, false)
+    if (result.outcome !== 'available' || !result.card) return { area: null, card_url: null, parent: null }
+    const card = result.card as {
+      url?: string
+      projectName?: string | null
+      epic?: { key?: string | null; title?: string | null; url?: string | null }
+    }
+    const parent = card.epic?.key && card.epic.title
+      ? { label: card.epic.title, key: card.epic.key, url: card.epic.url ?? null }
+      : null
+    return {
+      area: card.projectName ?? null,
+      card_url: card.url ?? null,
+      parent,
+    }
   }
 
   async listMedia(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]> {
@@ -151,7 +194,7 @@ export class JiraCardSource implements CardSource {
         media_id: item.id,
         card_key: packet.card_key,
         filename: item.filename,
-        mime_type: item.mime_type,
+        mime_type: item.mime_type || 'application/octet-stream',
         size_bytes: item.size,
         duration_s: null,
         access: 'available' as const,
@@ -161,9 +204,9 @@ export class JiraCardSource implements CardSource {
       }))
   }
 
-  async openMedia(target: InspectorCardTarget, mediaId: string, range?: string): Promise<OpenedMedia> {
+  async openMedia(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia> {
     try {
-      const opened = await this.jira.streamAttachmentContent(target.id, mediaId, { range, maxBytes: tinsnipsMediaMaxBytes })
+      const opened = await this.jira.streamAttachmentContent(target.id, mediaId, { range, maxBytes: tinsnipsMediaMaxBytes, signal })
       return { status: opened.status, headers: opened.headers, body: opened.body, closedReason: null }
     } catch (error) {
       const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 0
@@ -257,6 +300,42 @@ export class RemoteTinStarSource implements CardSource {
     }
   }
 
+  async resolveCard(cardKey: string): Promise<InspectorCardTarget | null> {
+    const listed = await this.listReviewCards()
+    return listed.targets.find(item => item.key === cardKey || item.id === cardKey) ?? null
+  }
+
+  async readFacts(target: InspectorCardTarget): Promise<CardFacts> {
+    const token = await this.token()
+    const record = await mcpCall(this.remote.address, token, this.remote.callerName, 'get_work', {
+      card_id: target.id,
+      details: true,
+    })
+    const card = record.card as { url?: string; area?: string; parent?: { key?: string; name?: string; url?: string } } | undefined
+    const parent = card?.parent?.key && card.parent.name
+      ? { label: card.parent.name, key: card.parent.key, url: card.parent.url ?? null }
+      : null
+    return { area: card?.area ?? null, card_url: card?.url ?? null, parent }
+  }
+
+  async listMedia(_target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]> {
+    return packet.evidence.flatMap(item => {
+      const media = item.media.length ? item.media : [{ kind: 'file', url: null, caption: item.evidence_id }]
+      return media.map((entry, index) => ({
+        media_id: `${item.evidence_id}-${index + 1}`,
+        card_key: packet.card_key,
+        filename: entry.caption.slice(0, 256) || item.evidence_id,
+        mime_type: 'application/octet-stream',
+        size_bytes: null,
+        duration_s: null,
+        access: item.access.status,
+        access_reason: item.access.reason,
+        current: item.build_revision === packet.build.revision && item.access.status === 'available',
+        media_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(`${item.evidence_id}-${index + 1}`)}`,
+      }))
+    })
+  }
+
   async readPacket(target: InspectorCardTarget): Promise<ReviewPacket> {
     const token = await this.token()
     const record = await mcpCall(this.remote.address, token, this.remote.callerName, 'get_work', {
@@ -293,7 +372,7 @@ export class RemoteTinStarSource implements CardSource {
     })
   }
 
-  async openMedia(target: InspectorCardTarget, mediaId: string, range?: string): Promise<OpenedMedia> {
+  async openMedia(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia> {
     const token = await this.token()
     const cardId = this.ids.get(target.key) ?? target.id
     const url = `${this.remote.address.replace(/\/+$/, '')}/api/reconciliation/attachments?card_id=${encodeURIComponent(cardId)}&attachment_id=${encodeURIComponent(mediaId)}`
@@ -303,6 +382,7 @@ export class RemoteTinStarSource implements CardSource {
         'X-Tinstar-Caller': this.remote.callerName,
         ...(range ? { Range: range } : {}),
       },
+      signal,
     })
     if (response.status === 413) {
       return { status: 403, headers: {}, body: null, closedReason: 'This recording is larger than the current Tin Star read and stays closed until the streamed owner read is available' }
