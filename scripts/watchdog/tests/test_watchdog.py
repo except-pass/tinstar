@@ -428,6 +428,33 @@ class CardGapTests(unittest.TestCase):
         self.workers = [worker]
         return worker
 
+    def test_external_reports_override_stopped_workers_and_empty_job_snapshots(self):
+        self.card["external_workers"] = [{"freshness": "current-report"}]
+        self.run_at(0)
+        self.assertFalse(self.state["incidents"])
+        self.card["external_workers"] = []
+        self.run_at(1)
+        self.link("inactive", "done")
+        self.card["findings"] = [{"kind": "unknown-stale-source"}]
+        self.card["external_workers"] = [{"freshness": "unknown"}]
+        self.run_at(21)
+        self.settings["remote_jobs_command"] = ["jobs"]
+        self.run_at(22)
+        self.assertIn("card_gap:gap", self.state["incidents"])
+        self.assertFalse(self.notes or self.bridge)
+        self.card["external_workers"].append({"freshness": "current-report"})
+        self.run_at(23)
+        self.assertNotIn("card_gap:gap", self.state["incidents"])
+
+    def test_orphan_metadata_blocks_gap_even_with_stopped_sibling(self):
+        self.link("inactive", "done")
+        self.card["card"]["orphanInFlight"] = True
+        self.run_at(0)
+        self.assertNotIn("card_gap:gap", self.state["incidents"])
+        del self.card["card"]["orphanInFlight"]
+        self.run_at(1)
+        self.assertIn("card_gap:gap", self.state["incidents"])
+
     def test_remote_running_then_finished(self):
         self.settings["remote_jobs_command"] = ["jobs"]
         self.jobs = [{"id": "job", "card_keys": ["Example"], "running": True}]
@@ -503,6 +530,7 @@ class CardGapTests(unittest.TestCase):
         self.run_at(0)
         self.assertFalse(self.state["incidents"])
         worker["activity"] = "waiting"
+        self.card["findings"] = [{"kind": "legitimate-wait-planned", "workerWaitOnly": True}]
         self.run_at(1)
         self.run_at(21)
         self.assertIn("step is waiting for a go", self.notes[0][1])
@@ -519,7 +547,7 @@ class CardGapTests(unittest.TestCase):
         self.run_at(1)
         self.assertIn("card_gap:gap", self.state["incidents"])
 
-    def test_once_per_destination_from_first_sighting(self):
+    def test_once_per_destination_from_owner_save(self):
         self.link("waiting", "paused")
         self.card["links"][0]["identity"] = {"fm_home": "/srv/other"}
         self.coverage["homes"].append({**self.coverage["homes"][0], "source": {"home": "/srv/other", "label": "other"}})
@@ -532,11 +560,11 @@ class CardGapTests(unittest.TestCase):
         self.assertEqual(self.notes[0][2][:3], ["remote", "inbox", "note"])
         self.card.update(links=[], workers=[])
         self.workers = []
-        for minute in (21, 40, 59):
+        for minute in (21, 40, 60, 79):
             self.run_at(minute)
         self.assertFalse(self.bridge)
-        self.run_at(60)
-        self.assertIn("60 minutes", self.bridge[0]["body"])
+        self.run_at(80)
+        self.assertIn("80 minutes", self.bridge[0]["body"])
         self.assertIn("step is waiting for a go", self.bridge[0]["body"])
         self.assertNotIn("worker_homes", self.bridge[0])
         self.run_at(90)
@@ -555,20 +583,32 @@ class CardGapTests(unittest.TestCase):
         self.run_at(80)
         self.assertEqual((len(self.notes), len(self.bridge)), (1, 0))
 
+    def test_late_first_attempt_then_confirmed_retry_resets_escalation_clock(self):
+        self.run_at(0)
+        self.saved = False
+        self.run_at(90)
+        self.assertEqual((len(self.notes), len(self.bridge)), (1, 0))
+        self.saved = True
+        self.run_at(100)
+        self.run_at(159)
+        self.assertEqual((len(self.notes), len(self.bridge)), (2, 0))
+        self.run_at(160)
+        self.assertEqual((len(self.notes), len(self.bridge)), (2, 1))
+
     def test_unconfirmed_owner_retries_then_falls_back(self):
         self.saved = False
-        for minute in (0, 20, 59):
+        for minute in (0, 20, 79):
             self.run_at(minute)
         self.assertEqual(len(self.notes), 2)
         self.assertEqual(self.notes[0][0], self.notes[1][0])
         self.assertFalse(self.bridge)
-        self.run_at(60)
-        self.run_at(70)
+        self.run_at(80)
+        self.run_at(90)
         self.assertEqual((len(self.notes), len(self.bridge)), (2, 1))
 
     def test_missing_command_uses_bridge_once(self):
         del self.settings["home_inbox_commands"]
-        for minute in (0, 20, 60):
+        for minute in (0, 20, 80):
             self.run_at(minute)
         self.assertEqual((len(self.notes), len(self.bridge)), (0, 1))
 
@@ -576,7 +616,7 @@ class CardGapTests(unittest.TestCase):
         self.settings.update(local_home=self.home, home_inbox_commands={})
         self.coverage["homes"][0]["source"]["label"] = "Main"
         self.settings["owner_home_map"] = {"mate-a": self.home}
-        for minute in (0, 20, 60):
+        for minute in (0, 20, 80):
             self.run_at(minute)
         self.assertEqual((len(self.notes), len(self.bridge)), (1, 0))
 

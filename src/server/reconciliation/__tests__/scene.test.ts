@@ -4,6 +4,7 @@ import { workHealth } from '../../../shared/workHealth'
 import type { SourceSnapshot } from '..'
 import type { Observation } from '../observation'
 import { reconcileScene, SceneReconciler } from '../scene'
+import { executionWarnings } from '../workflowViews'
 import { cardReferences } from '../references'
 
 type FleetData = NonNullable<SourceSnapshot['fleet'][number]['observation']['data']>
@@ -60,6 +61,21 @@ function expectedHome(source = snapshot()): SourceSnapshot {
   source.fleet[0]!.observation.data!.backlog = [expectedBacklog()]
   return source
 }
+
+it.each([true, false])('limits missing in-flight metadata to its own card (declared %s)', declared => {
+  const source = snapshot(declared ? [task('missing')] : [], [card(a), card(b)])
+  const data = source.fleet[0]!.observation.data!
+  data.tasks = []
+  data.main_inventory.orphan_in_flight = ['missing']
+  data.backlog = [{ ...expectedBacklog(), id: 'missing', cardReferences: declared ? [] : expectedBacklog().cardReferences }, expectedBacklog(b)]
+  const scene = new SceneReconciler().project(source, now)
+  expect(scene.findings.flatMap(f => f.workerLinkDetectors ?? [])).not.toContain('declared-absent')
+  expect(scene.findings.filter(f => f.kind === 'task-execution-gap').map(f => f.cardIds)).toEqual([[b]])
+  expect(scene.cards.find(card => card.id === a)?.orphanInFlight).toBe(true)
+  expect(executionWarnings(scene, now).find(warning => warning.cardId === a)?.state).toBe('unknown')
+  expect(workHealth(scene, a, now).patterns.unstaffed.outcome).toBe('unavailable')
+  expect(workHealth(scene, b, now).patterns.unstaffed.outcome).toBe('match')
+})
 
 it('uses legacy declaration coverage independently of native Jira rows and read failures', () => {
   const source = expectedHome()
@@ -304,7 +320,14 @@ describe('truthful reconciliation findings', () => {
     }
     expect(reconcileScene(snapshot([], [card(a, { 'Waiting For': 'Review by Will' })]), now).cards[0]?.nextAction).toBe('Review by Will')
     const waiting = task('worker', a, { current_state: { state: 'blocked', freshness: 'fresh', observed_at: at, detail: 'Waiting for read permission' } })
-    expect(findings(snapshot([waiting]), 'legitimate-wait-planned')).toHaveLength(1)
+    expect(findings(snapshot([waiting]), 'legitimate-wait-planned')).toMatchObject([{ workerWaitOnly: true }])
+    const held = snapshot([waiting])
+    held.fleet[0]!.observation.data!.backlog = [{ ...expectedBacklog(), hold_reason: 'Review pending' }]
+    for (const source of [held, snapshot([waiting], [card(a, { 'Waiting For': 'Review' })])]) {
+      const planned = findings(source, 'legitimate-wait-planned')
+      expect(planned).toHaveLength(1)
+      expect(planned[0]?.workerWaitOnly).toBeUndefined()
+    }
   })
 
   it('requires current confirmed claims for worker waits while retaining candidate activity', () => {

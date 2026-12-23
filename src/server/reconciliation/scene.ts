@@ -30,6 +30,7 @@ export interface Finding {
   workerLinkDetectors?: WorkerLinkDetector[]
   /** Advisory relationship evidence, retained in diagnostics rather than exception totals. */
   sourceHealth?: true
+  workerWaitOnly?: true
 }
 export interface Claim {
   id: string
@@ -60,6 +61,7 @@ export interface Execution {
   observation: Omit<Observation<unknown>, 'data'>
 }
 export interface SceneCard {
+  orphanInFlight?: true
   checkInRequest?: CheckInIndicator
   id: string
   source: SourceCard
@@ -137,8 +139,10 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const unknownRuntimeReason = 'Runtime state or execution identity is unknown; a fresh metadata snapshot alone is insufficient'
   const findings: Finding[] = []
   const add = (kind: FindingKind, cardIds: string[], executionIds: string[], reason: string, homeIds: string[] = [], workerLinkDetectors: WorkerLinkDetector[] = [], sourceHealth = false) => {
-    findings.push({ id: key(kind, cardIds, executionIds, homeIds, reason), kind, cardIds, executionIds, homeIds, reason,
-      ...(workerLinkDetectors.length ? { workerLinkDetectors } : {}), ...(sourceHealth ? { sourceHealth: true as const } : {}) })
+    const finding: Finding = { id: key(kind, cardIds, executionIds, homeIds, reason), kind, cardIds, executionIds, homeIds, reason,
+      ...(workerLinkDetectors.length ? { workerLinkDetectors } : {}), ...(sourceHealth ? { sourceHealth: true as const } : {}) }
+    findings.push(finding)
+    return finding
   }
   const legacy = ageObservation(legacyWorkObservation(intentions), now)
   const jiraSource = intentions.sources?.find(source => source.source === 'jira')
@@ -201,9 +205,18 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const claims: Claim[] = []
   const dispatchByExecution = new Map<string, ReturnType<typeof dispatchForTask>>()
   const explicitReferencesByWorker = new Map<string, Set<string>>()
+  const orphanTasks = new Set(fleet.flatMap(home =>
+    (home.observation.data?.main_inventory.orphan_in_flight ?? []).map(id => key(home.source.home, id))))
   const backlog = fleet.flatMap(home => (home.observation.data?.backlog ?? []).map(row => ({
     id: key(home.source.home, row.id), home: home.source.home, source: row, observation: metadata(home.observation),
   })))
+  for (const entry of backlog) {
+    if (!orphanTasks.has(entry.id)) continue
+    for (const ref of entry.source.cardReferences) {
+      const card = byCard.get(ref.pageId)
+      if (card) card.orphanInFlight = true
+    }
+  }
   for (const home of fleet) {
     const observation = home.observation
     if (!sufficient(observation)) add('unknown-stale-source', [], [], `Home ${home.source.home}: ${observation.status}/${observation.coverage}; absence conclusions suppressed`, [home.source.home])
@@ -315,7 +328,9 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       : dispatchSources || nativeJira ? sufficient(source) : fresh(legacy) && !legacy.data?.hasMore
     const homeAvailable = !!home && sufficient(home.observation)
     const homeObserved = !!home && fresh(home.observation)
-    const available = homeAvailable && sourceAvailable
+    const orphan = !matches.length && orphanTasks.has(key(link.fm_home, link.task_id))
+    if (orphan && !historical) card.orphanInFlight = true
+    const available = homeAvailable && sourceAvailable && !orphan
     const duplicatePrimary = !historical && fresh(source) && new Set(competing.map(d => d.card.id)).size > 1
     const spawnEvidence = !historical && fresh(source) && homeObserved &&
       (matches.length > 1 || matches.some(e => e.identity.spawn_gen && e.identity.spawn_gen !== link.first_observed_spawn_gen))
@@ -352,6 +367,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
         [card.id], execution ? [id] : [], conflict
           ? `${[duplicatePrimary && 'Same home/task declared on multiple primary cards', spawnEvidence && 'Observed spawn evidence differs from the declaration or contains multiple attempts', dispatchConflict && 'Coordinator dispatch contradicts the Jira declaration'].filter(Boolean).join('; ')}; First Mate must investigate continuity or ID reuse; never auto-switch`
           : unresolvedReference ? 'An explicit competing card reference could not be verified'
+            : orphan ? 'In-flight task has no local worker metadata'
             : !available ? `Declared relationship is last-known; ${provider} or worker home unavailable, stale or partial`
             : execution ? dispatchSources ? 'Coordinator dispatch line matches the observed Jira card and worker identity'
               : `${provider} First Mate tasks matches exact home, task ID and spawn evidence; this does not establish progress or delivery`
@@ -388,6 +404,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
     const native = card.source.source?.synthetic === false
     const live = linked.filter(execution => (execution.activity === 'executing' || execution.activity === 'waiting') &&
       (!native || related.some(claim => claim.executionId === execution.id && claim.verification === 'confirmed' && claim.state === 'current')))
+    const executing = live.some(execution => execution.activity === 'executing')
     const confirmedWaiting = linked.filter(execution => execution.activity === 'waiting' &&
       related.some(claim => claim.executionId === execution.id && claim.verification === 'confirmed' && claim.state === 'current'))
     // The configured set is not a census of the farm. A card with no known
@@ -401,7 +418,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       ...backlog.filter(entry => !conflictingBacklog.includes(entry) && entry.source.state === 'in_flight' &&
         entry.source.cardReferences.some(ref => ref.pageId === card.id && ref.basis === 'explicit')).map(entry => entry.home),
     ])]
-    const absenceCoveredForCard = absenceCovered && accountableHomes.length > 0 && !accountableHomes.some(home => unknownActivityHomes.has(home))
+    const absenceCoveredForCard = !card.orphanInFlight && absenceCovered && accountableHomes.length > 0 && !accountableHomes.some(home => unknownActivityHomes.has(home))
     const waits = backlog.filter(entry => !conflictingBacklog.includes(entry) && (entry.observation.status === 'fresh' || entry.observation.status === 'partial') &&
       entry.source.cardReferences.some(ref => ref.pageId === card.id) &&
       (entry.source.state === 'queued' || !!entry.source.hold_reason || !!entry.source.blocked_by || !!entry.source.hold_until))
@@ -409,9 +426,9 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
     if (card.expectation === 'outside') add('outside-coverage', [card.id], linked.map(e => e.id), card.expectationReason)
     else if (card.expectation === 'wait-planned') add('legitimate-wait-planned', [card.id], linked.map(e => e.id), card.expectationReason)
     else if (card.expectation === 'unknown') add('unverified-conflicting', [card.id], linked.map(e => e.id), card.expectationReason)
-    else if (!live.length && conflictingBacklog.length) {
+    else if (!executing && conflictingBacklog.length) {
       add('unverified-conflicting', [card.id], linked.map(e => e.id), 'Contradictory backlog card references; accountability, wait and execution-gap conclusions suppressed')
-    } else if (!live.length && waits.length) {
+    } else if (!executing && waits.length) {
       const explicit = waits.some(entry => entry.source.cardReferences.some(ref => ref.pageId === card.id && ref.basis === 'explicit'))
       add(explicit ? 'legitimate-wait-planned' : 'unverified-conflicting', [card.id], linked.map(e => e.id),
         explicit ? 'First Mate backlog accounts for queued/held work; retain hold reason, blocker and checkpoint in source data'
@@ -421,7 +438,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
         add('task-execution-gap', [card.id], linked.map(e => e.id), `${card.expectationReason}; explicit accountability in ${accountableHomes.join(', ')} and complete fresh configured coverage contain no execution or legitimate wait`, accountableHomes)
       } else if (!native || external.length) add('unknown-stale-source', [card.id], linked.map(e => e.id), 'Expected execution cannot be accounted for; insufficient coverage, unverified claims or missing explicit home accountability suppress an execution-gap conclusion')
     } else if (confirmedWaiting.length) {
-      add('legitimate-wait-planned', [card.id], confirmedWaiting.map(e => e.id), 'Observed worker wait; retain worker state/detail and card next action/checkpoint')
+      add('legitimate-wait-planned', [card.id], confirmedWaiting.map(e => e.id), 'Observed worker wait; retain worker state/detail and card next action/checkpoint').workerWaitOnly = true
     }
   }
   const displayCards = [...cards, ...(input.declarationIntentions

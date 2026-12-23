@@ -1564,7 +1564,8 @@ def check_card_worker_reconciliation(
         findings_list = rec.get("findings") or []
 
         # 1. Execution gaps and untracked-worker findings from Tin Star scene.
-        kinds = {f.get("kind") for f in findings_list}
+        kinds = {f.get("kind") for f in findings_list
+                 if not (f.get("kind") == "legitimate-wait-planned" and f.get("workerWaitOnly"))}
         for f in findings_list:
             if f.get("kind") == "untracked-worker":
                 for wid in f.get("executionIds") or []:
@@ -1588,12 +1589,15 @@ def check_card_worker_reconciliation(
                       if link.get("executionId") in observed_workers}
             linked.update({w["id"]: w for w in rec.get("workers") or [] if w.get("kind") != "secondmate"})
             running = any(w["id"] in confirmed_ids and w.get("activity") == "executing" for w in linked.values())
+            external = rec.get("external_workers") or []
+            running = running or any(report.get("freshness") == "current-report" for report in external)
             if not running and card_key not in (remote_cards or ()):
                 homes = _resolve_accountable_homes(owner, links, owner_home_map, home_by_id, home_by_label)
                 stopped = bool(linked) and all(w.get("activity") != "executing" and _worker_status(w) in _STOPPED
                                                for w in linked.values())
                 uncertain = (
-                    "unverified-conflicting" in kinds or ("unknown-stale-source" in kinds and not stopped)
+                    bool(external) or (rec.get("card") or {}).get("orphanInFlight")
+                    or "unverified-conflicting" in kinds or ("unknown-stale-source" in kinds and not stopped)
                     or card_id in uncertain_refs or card_key in uncertain_refs
                     or any(w.get("activity") == "unknown" and _worker_status(w) not in _STOPPED for w in linked.values())
                     or any(w.get("home") not in covered_homes for w in linked.values())
@@ -2453,7 +2457,11 @@ def evaluate_once(
             if f.get("evidence"):
                 rec["last_worker"] = f["evidence"]
             required_age = float(delivery_cfg.get("card_gap_grace_seconds", 1200))
-            escalate = age >= float(delivery_cfg.get("card_gap_main_after_seconds", 3600))
+            escalation_start = rec.get("finding_delivered_at")
+            if escalation_start is None:
+                escalation_start = rec.get("owner_first_attempt_at")
+            escalate = (escalation_start is not None and
+                        now - escalation_start >= float(delivery_cfg.get("card_gap_main_after_seconds", 3600)))
             if escalate:
                 sent_at = "main_delivered_at"
                 # Older incidents only recorded the destination of the first confirmed save.
@@ -2512,6 +2520,8 @@ def evaluate_once(
                 direct = home and (home == local_home or prefix)
                 if direct and not escalate and not rec.get("coordinator_pending"):
                     label = next(row["label"] for row in reversed(routing_homes) if row["home"] == home)
+                    if card_gap and not dry_run_alert:
+                        rec.setdefault("owner_first_attempt_at", now)
                     delivery = _deliver_local_watchdog_finding(
                         home, label, f, delivery_identity_ts, subject, body, prefix=prefix,
                         cmd_fn=cmd_fn, deadline=alert_deadline, dry_run=dry_run_alert,

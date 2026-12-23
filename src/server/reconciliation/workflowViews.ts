@@ -71,6 +71,10 @@ export function executionWarnings(
       else if (activity === 'unknown') { unknown = true; reasons.push(`Execution evidence unknown: ${link.fm_home}/${link.task_id}`) }
       else reasons.push(`Linked worker is ${activity}: ${link.fm_home}/${link.task_id}`)
     }
+    if (card.orphanInFlight && !unknown) {
+      unknown = true
+      reasons.push('In-flight task has no local worker metadata')
+    }
     // A positive current report suffices; stale siblings do not negate it.
     if (running && !conflicting && freshObservation(scene.coverage.intentions, now)) return []
     if (!reasons.length) reasons.push('Explicit worker declaration contains no running workers')
