@@ -1,3 +1,4 @@
+import { usePollTimer } from '../hooks/usePollTimer'
 import { useEffect, useState } from 'react'
 import { apiFetch } from '../apiClient'
 import { WORKFLOW_SAVED } from './workflowSaved'
@@ -5,15 +6,16 @@ import { retainReviewEvidence, type ReviewQueueRead } from '../shared/reviews'
 import type { DeskQueue } from '../shared/reconciliationQueue'
 
 export const useDeskQueue = () => useQueueRead<DeskQueue>(false)
-export const useReviewQueue = () => useQueueRead<ReviewQueueRead>(true)
+export const useReviewQueue = (slowMs?: number) => useQueueRead<ReviewQueueRead>(true, slowMs)
 
-function useQueueRead<T extends DeskQueue | ReviewQueueRead>(reviewsOnly: boolean) {
+function useQueueRead<T extends DeskQueue | ReviewQueueRead>(reviewsOnly: boolean, slowMs?: number) {
   const [queue, setQueue] = useState<T | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const poll = usePollTimer(slowMs)
   useEffect(() => {
-    let stopped = false, timer: ReturnType<typeof setTimeout>, pending: AbortController | null = null
+    let stopped = false, pending: AbortController | null = null
     async function read(force = false) {
-      clearTimeout(timer)
+      poll.cancel()
       pending?.abort()
       const controller = new AbortController()
       pending = controller
@@ -26,12 +28,12 @@ function useQueueRead<T extends DeskQueue | ReviewQueueRead>(reviewsOnly: boolea
         refreshing = body.data.refreshing === true
         if (!stopped && pending === controller) { setQueue(previous => reviewsOnly ? retainReviewEvidence(body.data, previous) as T : body.data); setError(null) }
       } catch { if (!stopped && pending === controller) setError('Queue source unavailable; retained items are last-known. Readiness requires verification.') }
-      finally { clearTimeout(deadline); if (!stopped && pending === controller) timer = setTimeout(() => void read(), refreshing ? 1000 : 20_000) }
+      finally { clearTimeout(deadline); if (!stopped && pending === controller) poll.schedule(read, refreshing) }
     }
     const refresh = () => { void read(true) }
     window.addEventListener(WORKFLOW_SAVED, refresh)
     void read()
-    return () => { window.removeEventListener(WORKFLOW_SAVED, refresh); stopped = true; clearTimeout(timer); pending?.abort() }
-  }, [reviewsOnly])
+    return () => { window.removeEventListener(WORKFLOW_SAVED, refresh); stopped = true; poll.cancel(); pending?.abort() }
+  }, [reviewsOnly, poll])
   return { queue, error }
 }
