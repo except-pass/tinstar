@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { IncomingMessage } from 'node:http'
 import {
-  LIVE_ACTIONS_OFF_MESSAGE, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
+  tinsnipsReviewRequestSchema, tinsnipsReviewAnswerSchema, LIVE_ACTIONS_OFF_MESSAGE, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
   tinsnipsQueueAnswerSchema, tinsnipsSelectionAnswerSchema, tinsnipsSelectionRequestSchema,
   tinsnipsSkipRequestSchema, type TinsnipsOperationAnswer, type TinsnipsScope,
   type TinsnipsSelectionAnswer, type TinsnipsSkipRequest,
@@ -13,6 +13,7 @@ import { loadTinsnipsConfig, TINSNIPS_OWNER_PATH } from './config'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
 import { approvalDestination } from './hold'
 import { rankCard, resolveCardTarget, reviewedPacket } from './queue'
+import { Reviews, type Reviewer } from './review'
 import { IsolatedSource } from './isolated'
 import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
@@ -24,7 +25,7 @@ export interface Scope {
   source: CardSource
   store: TinsnipsStore
   target?: JiraWork
-  invalidate(): void
+  invalidate(keys: string[]): void
 }
 type Operation = TinsnipsOperationAnswer
 type Item = Operation['items'][number]
@@ -40,7 +41,10 @@ export function operation(id: string, kind: Operation['kind'], login: string): O
 
 export class Actions {
   private readonly running = new Map<string, Promise<unknown>>()
-  constructor(readonly scopes: Record<TinsnipsScope, Scope>, private root?: string) {}
+  private readonly reviews: Reviews
+  constructor(readonly scopes: Record<TinsnipsScope, Scope>, private root?: string, reviewer?: Reviewer) {
+    this.reviews = new Reviews(reviewer, root)
+  }
 
   private lookup(id: string) {
     for (const scope of Object.values(this.scopes)) {
@@ -76,8 +80,9 @@ export class Actions {
     return tinsnipsOperationAnswerSchema.parse(entry.answer)
   }
 
-  async submit(kind: 'selection' | 'approve' | 'skip', body: unknown, login: string, req: IncomingMessage) {
-    const input = kind === 'selection' ? tinsnipsSelectionRequestSchema.parse(body)
+  async submit(kind: Operation['kind'], body: unknown, login: string, req: IncomingMessage, cardKey?: string) {
+    const input = kind === 'review' ? { ...tinsnipsReviewRequestSchema.parse(body), card_key: cardKey }
+      : kind === 'selection' ? tinsnipsSelectionRequestSchema.parse(body)
       : kind === 'skip' ? tinsnipsSkipRequestSchema.parse(body) : tinsnipsApproveRequestSchema.parse(body)
     const id = input.operation_id
     const pending = this.running.get(id)
@@ -86,6 +91,7 @@ export class Actions {
     if (previous) {
       if (previous.entry.login !== login || previous.entry.answer.kind !== kind || !isDeepStrictEqual(previous.entry.request, input))
         throw new Conflict('This operation ID was already used for a different request.')
+      if (kind === 'review') return previous.entry.answer.review
       return kind === 'selection' ? previous.scope.store.selection(previous.entry.answer.selection_id!)
         : this.read(id, login, req)
     }
@@ -100,12 +106,23 @@ export class Actions {
     if (answer.approval) answer.approval.items = answer.approval.items.map((base, i) => ({ ...base, ...answer.items[i], destination: base.destination }))
     if (answer.skip) Object.assign(answer.skip, answer.items[0])
     scope.store.saveOperation(answer.operation_id, entry)
-    scope.invalidate()
+    scope.invalidate(answer.review ? [answer.review.review_run.card_key] : answer.items.map(item => item.card_key))
   }
 
   private async execute(kind: Operation['kind'], input: { operation_id: string }, login: string, req: IncomingMessage) {
     const answer = operation(input.operation_id, kind, login)
     const entry: RecordEntry = { request: input, answer, login, writes: {} }
+    if (kind === 'review') {
+      const request = tinsnipsReviewRequestSchema.parse(input)
+      const scope = this.scopes[request.scope]
+      const target = await resolveCardTarget(scope.source, String(request.card_key))
+      if (!target) throw new TinsnipsNotFoundError('Card not in review.')
+      const packet = await scope.source.readPacket(target)
+      answer.approved_by = null
+      answer.review = this.reviewAnswer(request.operation_id, target.key, request.kind, packet.packet_version)
+      await this.reviews.run(scope, target, packet, answer.review, null, () => this.save(scope, entry))
+      return tinsnipsReviewAnswerSchema.parse(answer.review)
+    }
     if (kind === 'selection') {
       const request = tinsnipsSelectionRequestSchema.parse(input)
       const scope = this.scopes[request.scope]
@@ -181,6 +198,12 @@ export class Actions {
     return tinsnipsOperationAnswerSchema.parse(answer)
   }
 
+  private reviewAnswer(operation_id: string, card_key: string, kind: 'start' | 'refresh', packet_version: string) {
+    return tinsnipsReviewAnswerSchema.parse({ operation_id, packet_version, review_run: {
+      card_key, kind, packet_version, state: 'running', started_at: now(), finished_at: null, message: 'Inspector is checking this card.',
+    } })
+  }
+
   private async skip(scope: Scope, request: TinsnipsSkipRequest, entry: RecordEntry, req: IncomingMessage) {
     const { answer } = entry
     const target = await resolveCardTarget(scope.source, request.card_key)
@@ -207,6 +230,11 @@ export class Actions {
         verb: 'Reject Review', to: 'Queued', reason: request.reason! }, async () => { await check() })
     }
     if (item.result !== 'failed') scope.store.saveSkip(target.key, request)
+    if (answer.skip.evidence_request) {
+      answer.review = this.reviewAnswer(request.operation_id, target.key, 'refresh', packet.packet_version)
+      await this.reviews.run(scope, target, packet, answer.review, answer.skip.evidence_request, () => this.save(scope, entry))
+      item.reason = answer.skip.evidence_request.result?.blocker ?? 'Inspector returned the requested evidence.'
+    }
     this.save(scope, entry)
     return tinsnipsOperationAnswerSchema.parse(answer)
   }

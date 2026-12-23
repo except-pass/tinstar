@@ -12,13 +12,13 @@ import {
   type TinsnipsHold,
   type TinsnipsQueueAnswer,
   type TinsnipsQueueCard,
-  type TinsnipsReviewRun,
+  type TinsnipsReviewRun, type TinsnipsOperationAnswer,
 } from '../../shared/tinsnipsApi'
 import { runWithConcurrency } from '../inspector/reader'
 import { approvalDestination } from './hold'
 import { TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
-import type { CardSource } from './source'
+import type { CardSource, CardFacts } from './source'
 import type { TinsnipsStore } from './store'
 import { cardVoiceState } from './voice'
 
@@ -72,12 +72,21 @@ export async function resolveCardTarget(source: CardSource, cardKey: string) {
   return listed.targets.find(item => item.key === cardKey) ?? null
 }
 
+export interface QueueCopy {
+  lastEdited: string
+  packet: ReviewPacket
+  facts: CardFacts | null
+  hold: TinsnipsHold | null
+}
+
 export async function buildQueueAnswer(input: {
   source: CardSource
   store: TinsnipsStore
   liveActions: boolean
   snapshotId?: string
   now?: () => string
+  copies?: Map<string, QueueCopy>
+  previous?: Map<string, QueueCopy>
   packets?: Map<string, ReviewPacket>
 }): Promise<TinsnipsQueueAnswer> {
   const now = input.now ?? (() => new Date().toISOString())
@@ -89,15 +98,25 @@ export async function buildQueueAnswer(input: {
     let readStatus: TinsnipsQueueCard['read_status'] = 'found'
     let hold: TinsnipsHold | null = null
     let readReason: string | null = null
+    let facts: CardFacts | null = null
+    const previous = input.previous?.get(target.id)
     try {
-      packet = await input.source.readPacket(target)
+      if (listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited && previous.packet.card_key === target.key) {
+        packet = previous.packet
+        facts = previous.facts
+        hold = previous.hold
+      } else {
+        packet = await input.source.readPacket(target)
+        hold = await input.source.readHold?.(target) ?? null
+        facts = await input.source.readFacts?.(target).catch(() => null) ?? null
+      }
+      if (target.lastEdited && hold?.kind !== 'unreadable')
+        input.copies?.set(target.id, { lastEdited: target.lastEdited, packet, facts, hold })
       input.packets?.set(target.key, packet)
-      hold = input.source.readHold ? await input.source.readHold(target) : null
     } catch {
       readStatus = 'failed'
       readReason = 'This card could not be read.'
     }
-    const facts = input.source.readFacts ? await input.source.readFacts(target).catch(() => null) : null
     const verdict = input.store.latestVerdict(target.key)
     if (packet) packet = reviewedPacket(packet, verdict)
     const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null })
@@ -165,7 +184,7 @@ export async function buildCardAnswer(input: {
   const target = await resolveCardTarget(input.source, input.cardKey)
   if (!target) throw new TinsnipsNotFoundError(`Card ${input.cardKey} is not in the current queue`)
   const raw = input.packet ?? await input.source.readPacket(target)
-  const packet = reviewedPacket(raw, input.store.latestVerdict(target.key))
+  const packet = { ...reviewedPacket(raw, input.store.latestVerdict(target.key)) }
   const hold = input.source.readHold ? await input.source.readHold(target) : null
   const facts = input.source.readFacts ? await input.source.readFacts(target) : null
   const verdict = input.store.latestVerdict(target.key)
@@ -180,6 +199,10 @@ export async function buildCardAnswer(input: {
   const media = input.source.listMedia
     ? await input.source.listMedia(target, packet)
     : packetMediaFallback(packet)
+  const saved = skip ? input.store.operation(skip.operation_id) as { answer: TinsnipsOperationAnswer } | null : null
+  const request = saved?.answer.skip?.evidence_request
+  if (request) packet.evidence_requests = [...packet.evidence_requests.filter(item => item.request_id !== request.request_id), request]
+  const run = input.store.reviewRun(target.key)
   const storedChapters = input.store.chapters(target.key, packet.packet_version).map(chapter => {
     if (!chapter.current || !chapter.original_url) return chapter
     const original = media.find(item => item.media_url === chapter.original_url)
@@ -219,8 +242,9 @@ export async function buildCardAnswer(input: {
       at: packet.assembled_at,
       kind: 'assembled',
       summary: `Packet ${packet.packet_version} assembled for review cycle ${packet.review_cycle_id}.`,
-    }],
-    review_run: input.store.reviewRun(target.key) ?? idleRun(target.key, packet.packet_version),
+    }, ...(run?.finished_at ? [{ entry_id: String(run.revision_id ?? run.finished_at), at: run.finished_at,
+      kind: 'reviewed', summary: run.message ?? 'Review finished.' }] : [])],
+    review_run: run?.packet_version === packet.packet_version ? run : idleRun(target.key, packet.packet_version),
     evidence_requests: packet.evidence_requests,
     skip_path: skip?.path ?? null,
     live_actions_enabled: input.liveActions,

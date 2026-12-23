@@ -29,7 +29,7 @@ export async function listLiveReviewCards(sources: ReconciliationSources): Promi
           gaps.add(`Cannot read ${key ?? card.id} through configured Jira project`)
           continue
         }
-        targets.push({ id: card.id, key, title: String(card.source.properties.Name?.value ?? key) })
+        targets.push({ id: card.id, key, lastEdited: card.source.last_edited_time, title: String(card.source.properties.Name?.value ?? key) })
       }
       if (search.next_offset === null || search.next_offset >= search.total) break
       if (!search.records.length || search.next_offset <= offset) {
@@ -37,7 +37,7 @@ export async function listLiveReviewCards(sources: ReconciliationSources): Promi
         break
       }
       offset = search.next_offset
-    } catch (error) {
+    } catch {
       gaps.add('Queue search failed')
       break
     }

@@ -2,7 +2,7 @@ import type { ReviewPacket } from '../../shared/reviewPacket'
 import type { TinsnipsQueueAnswer, TinsnipsScope } from '../../shared/tinsnipsApi'
 import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
-import { buildQueueAnswer } from './queue'
+import { buildQueueAnswer, type QueueCopy } from './queue'
 
 const SNAPSHOT_TTL_MS = 15_000
 
@@ -10,6 +10,7 @@ interface CachedSnapshot {
   expiresAt: number
   answer: TinsnipsQueueAnswer
   packets: Map<string, ReviewPacket>
+  copies: Map<string, QueueCopy>
 }
 
 export class SnapshotKeeper {
@@ -39,8 +40,12 @@ export class SnapshotKeeper {
     return pending
   }
 
-  invalidate(scope: TinsnipsScope) {
-    this.memory.delete(scope)
+  invalidate(scope: TinsnipsScope, keys: string[] = []) {
+    const snapshot = this.memory.get(scope)
+    if (snapshot) {
+      snapshot.expiresAt = 0
+      for (const [id, copy] of snapshot.copies) if (keys.includes(copy.packet.card_key)) snapshot.copies.delete(id)
+    }
     this.inflight.delete(scope)
   }
 
@@ -57,14 +62,16 @@ export class SnapshotKeeper {
   private async read(source: CardSource): Promise<CachedSnapshot> {
     const liveActions = await this.liveActions()
     const packets = new Map<string, ReviewPacket>()
+    const copies = new Map<string, QueueCopy>()
     const answer = await buildQueueAnswer({
+      copies, previous: this.memory.get(source.kind)?.copies,
       source,
       store: this.store,
       liveActions,
       packets,
     })
     this.store.saveSnapshot(answer.snapshot_id, source.kind, answer)
-    const cached = { expiresAt: Date.now() + SNAPSHOT_TTL_MS, answer, packets }
+    const cached = { expiresAt: Date.now() + SNAPSHOT_TTL_MS, answer, packets, copies }
     return cached
   }
 }

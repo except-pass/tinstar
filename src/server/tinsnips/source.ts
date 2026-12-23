@@ -1,4 +1,5 @@
 import { assembleReviewPacket, type AssembleReviewPacketInput } from '../inspector/assemblePacket'
+import type { ReviewerInput } from './review'
 import type { RawWorkCardRecord } from '../inspector/reviewer/types'
 
 import { readFile } from 'node:fs/promises'
@@ -18,7 +19,7 @@ export interface OpenedMedia {
 }
 
 export interface CardListResult {
-  targets: InspectorCardTarget[]
+  targets: Array<InspectorCardTarget & { lastEdited?: string | null }>
   expected: number | null
   complete: boolean
   reason: string | null
@@ -35,6 +36,7 @@ export interface CardSource {
   readonly label: string | null
   readonly jiraTarget?: JiraWork
   listReviewCards(): Promise<CardListResult>
+  reviewerInput?(target: InspectorCardTarget): Promise<ReviewerInput>
   readPacket(target: InspectorCardTarget): Promise<ReviewPacket>
   resolveCard?(cardKey: string): Promise<InspectorCardTarget | null>
   readFacts?(target: InspectorCardTarget): Promise<CardFacts>
@@ -171,6 +173,17 @@ export class JiraCardSource implements CardSource {
     return this.targets.get(cardKey) ?? (await this.listReviewCards()).targets.find(row => row.key === cardKey) ?? null
   }
 
+  async reviewerInput(target: InspectorCardTarget): Promise<ReviewerInput> {
+    const record = await this.jiraTarget.get(target.id, true)
+    if (!record.card || record.card.key !== target.key || record.card.status !== 'Ready for Review') throw new Error('Review unavailable')
+    const notes = await this.jiraTarget.allNotes(target.id)
+    return { record: { ...record, comments: notes.comments, more_comments: !notes.complete } as RawWorkCardRecord,
+      deps: { attachmentReader: {
+        list: id => this.jiraTarget.listAttachments(id),
+        download: async (id, attachment, limit) => (await this.jiraTarget.readAttachmentContent(id, attachment, limit)).content,
+      } } }
+  }
+
   async readPacket(target: InspectorCardTarget): Promise<ReviewPacket> {
     const packet = await this.reader.readCard(target.id, { readAttachmentPreviews: true, trustIndependentComments: false })
     if (packet.card_key !== target.key) throw new Error('Card identity changed')
@@ -282,7 +295,7 @@ export class RemoteTinStarSource implements CardSource {
 
   async listReviewCards(): Promise<CardListResult> {
     const token = await this.token()
-    const targets: InspectorCardTarget[] = []
+    const targets: CardListResult['targets'] = []
     let offset = 0
     let expected: number | null = null
     const gaps: string[] = []
@@ -292,7 +305,7 @@ export class RemoteTinStarSource implements CardSource {
         limit: 100,
         offset,
       })
-      const records = Array.isArray(search.records) ? search.records as Array<{ card?: { id?: string; source?: { source?: { displayKey?: string }; properties?: { Name?: { value?: string } } } } }> : []
+      const records = Array.isArray(search.records) ? search.records as Array<{ card?: { id?: string; source?: { last_edited_time?: string; source?: { displayKey?: string }; properties?: { Name?: { value?: string } } } } }> : []
       expected ??= typeof search.total === 'number' ? search.total : records.length
       const coverage = search.coverage as { intentions?: { status?: string; coverage?: string; sources?: Array<{ source?: string; status?: string; coverage?: string; hasMore?: boolean }> } } | undefined
       const board = coverage?.intentions
@@ -313,7 +326,7 @@ export class RemoteTinStarSource implements CardSource {
           continue
         }
         this.ids.set(key, id)
-        targets.push({ id, key, title: String(row.card?.source?.properties?.Name?.value ?? key) })
+        targets.push({ id, key, lastEdited: row.card?.source?.last_edited_time, title: String(row.card?.source?.properties?.Name?.value ?? key) })
       }
       const next = typeof search.next_offset === 'number' ? search.next_offset : null
       if (next === null || next >= (expected ?? 0) || records.length === 0) break
@@ -368,6 +381,18 @@ export class RemoteTinStarSource implements CardSource {
       size_bytes: item.size, duration_s: null, access: 'available', access_reason: null, current: true,
       media_url: `/api/tinsnips/media/${encodeURIComponent(target.key)}/${item.id}`,
     }))
+  }
+
+  async reviewerInput(target: InspectorCardTarget): Promise<ReviewerInput> {
+    const record = this.copies.get(target.id)
+    if (record?.card.status !== 'Ready for Review') throw new Error('Review unavailable')
+    return { record, deps: { serverUrl: this.remote.address, serverToken: await this.token(),
+      jiraReader: async key => {
+        const id = this.ids.get(key)
+        if (!id) return null
+        const read = await mcpCall(this.remote.address, await this.token(), this.remote.callerName, 'get_work', { card_id: id, details: true })
+        return read as unknown as RawWorkCardRecord
+      } } }
   }
 
   async readPacket(target: InspectorCardTarget): Promise<ReviewPacket> {

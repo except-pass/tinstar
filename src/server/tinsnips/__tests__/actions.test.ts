@@ -4,13 +4,15 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { expect, it, onTestFinished } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
-import { tinsnipsOperationOkSchema, tinsnipsSelectionOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
+import { tinsnipsReviewOkSchema, tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsSelectionOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
 import { assembleReviewPacket } from '../../inspector/assemblePacket'
+import type { Reviewer } from '../review'
+import { QuotaRefusalError } from '../../inspector/reviewer/runner'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
 import { TinsnipsStore } from '../store'
 
-async function setup() {
+async function setup(reviewer?: Reviewer) {
   const root = await mkdtemp(join(tmpdir(), 'review-actions-'))
   await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) } }))
   const live = new TinsnipsStore(join(root, 'live.sqlite'))
@@ -20,7 +22,7 @@ async function setup() {
   const other = new IsolatedSource(join(root, 'control'), live, packets)
   for (const row of fixture.cards) if (row.verdict) store.saveVerdict(row.packet.card_key, row.verdict)
   const api = new TinsnipsApi({ kind: 'live', label: null, jiraTarget: other.jiraTarget,
-    listReviewCards: () => other.listReviewCards(), readPacket: target => other.readPacket(target) }, source, live, root, store)
+    listReviewCards: () => other.listReviewCards(), readPacket: target => other.readPacket(target) }, source, live, root, store, reviewer)
   const server = createServer((req, res) => void api.handle(req, res))
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   onTestFinished(async () => {
@@ -96,4 +98,41 @@ it('changes version on a same-ID edit and never trusts comment claims of indepen
   }, { trustIndependentComments: false })
   expect(packet('All rows').packet_version).not.toBe(packet('One row').packet_version)
   expect(packet('All rows').evidence.every(item => item.basis === 'reported')).toBe(true)
+})
+
+it('persists the requested revision with no automatic reviews or duplicate taps', async () => {
+  let checks = 0
+  const { call } = await setup(async (_source, _target, packet) => {
+    checks++
+    return { packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id,
+      logged_at: new Date().toISOString(), recommendation: packet.recommendation, short_reason: 'Fresh review' }
+  })
+  expect(checks).toBe(0)
+  const route = 'review/DEMO-202'
+  const result = tinsnipsReviewOkSchema.parse(await call(route, fixture.requests.review)).data
+  expect(result.review_run.state).toBe('succeeded')
+  expect(result.review_run.revision_id).toBeTruthy()
+  await call(route, fixture.requests.review)
+  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated')).data
+  expect(card.review_run).toEqual(result.review_run)
+  expect(card.presentation?.context.takeaway_observed).toBe('Fresh review')
+  expect(checks).toBe(1)
+})
+
+it('records an evidence blocker, leaves review open and keeps the card out of a batch', async () => {
+  const { call, source } = await setup()
+  const request = fixture.requests.skip_more_evidence
+  const result = tinsnipsOperationOkSchema.parse(await call('skip', request)).data
+  expect(result.skip?.evidence_request?.state).toBe('blocked')
+  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
+  expect(card.evidence_requests.at(-1)).toEqual(result.skip?.evidence_request)
+  expect(card.bucket).toBe('needs_input')
+  expect(source.writes).toEqual([])
+})
+
+it('reports model allowance refusal without exposing internal error text', async () => {
+  const { call } = await setup(async () => { throw new QuotaRefusalError('internal') })
+  const answer = tinsnipsReviewOkSchema.parse(await call('review/DEMO-202', fixture.requests.review)).data
+  expect(answer.review_run.state).toBe('quota_exhausted')
+  expect(answer.review_run.message).toMatch(/allowance/)
 })

@@ -158,3 +158,22 @@ describe('TinSnips queue and card source', () => {
     expect((await fetch(`${base}/api/tinsnips/queue`, { headers: { 'X-Tinstar-UI': '1', 'Tailscale-User-Login': 'other' } })).status).toBe(403)
   })
 })
+
+it('reuses unchanged card copies across searches while refreshing edited cards', async () => {
+  const { SnapshotKeeper } = await import('../snapshot')
+  const store = new TinsnipsStore(':memory:')
+  stores.push(store)
+  const packets = TINSNIPS_API_FIXTURE_V1.cards.slice(0, 2).map(row => row.packet)
+  const source = new MemoryCardSource('live', packets)
+  const listed = await source.listReviewCards()
+  const targets = listed.targets.map(target => ({ ...target, lastEdited: 'first' }))
+  source.listReviewCards = async () => ({ ...listed, targets })
+  const reads: string[] = []
+  const read = source.readPacket.bind(source)
+  source.readPacket = target => { reads.push(target.key); return read(target) }
+  const keeper = new SnapshotKeeper(store, () => false)
+  await keeper.queue(source)
+  targets[1]!.lastEdited = 'edited'
+  await keeper.queue(source, { fresh: true })
+  expect(reads).toEqual([targets[0]!.key, targets[1]!.key, targets[1]!.key])
+})

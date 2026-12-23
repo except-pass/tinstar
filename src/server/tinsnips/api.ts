@@ -15,6 +15,7 @@ import { loadTinsnipsConfig } from './config'
 import { join } from 'node:path'
 import { getConfigRoot } from '../configRoot'
 import { readBody } from '../api/readBody'
+import type { Reviewer } from './review'
 import { Actions, Conflict, Refused } from './actions'
 import { mediaResponseHeaders } from './mediaHeaders'
 
@@ -30,6 +31,7 @@ export class TinsnipsApi {
     store: TinsnipsStore,
     private readonly root?: string,
     isolatedStore = new TinsnipsStore(join(root ?? getConfigRoot(), 'tinsnips', 'isolated.sqlite')),
+    reviewer?: Reviewer,
   ) {
     if (liveSource.kind !== 'live' || isolatedSource.kind !== 'isolated' || isolatedStore === store)
       throw new Error('Isolated review data must have its own source and store')
@@ -38,9 +40,9 @@ export class TinsnipsApi {
       isolated: new SnapshotKeeper(isolatedStore, () => Boolean(isolatedSource.jiraTarget)),
     }
     this.actions = new Actions({
-      live: { source: liveSource, store, target: liveSource.jiraTarget, invalidate: () => this.snapshots.live.invalidate('live') },
-      isolated: { source: isolatedSource, store: isolatedStore, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: () => this.snapshots.isolated.invalidate('isolated') },
-    }, root)
+      live: { source: liveSource, store, target: liveSource.jiraTarget, invalidate: keys => this.snapshots.live.invalidate('live', keys) },
+      isolated: { source: isolatedSource, store: isolatedStore, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.snapshots.isolated.invalidate('isolated', keys) },
+    }, root, reviewer)
   }
 
   private sourceFor(scope: 'live' | 'isolated'): CardSource {
@@ -62,6 +64,10 @@ export class TinsnipsApi {
     const config = await loadTinsnipsConfig(this.root)
     try {
       const route = url.pathname.slice(BASE.length + 1)
+      if (req.method === 'POST' && /^review\/[^/]+$/.test(route)) {
+        const body = JSON.parse(await readBody(req))
+        return ok(res, await this.actions.submit('review', body, owner.login, req, decodeURIComponent(route.slice(7))), { headers })
+      }
       if (req.method === 'POST' && (route === 'selection' || route === 'approve' || route === 'skip')) {
         const body = JSON.parse(await readBody(req))
         return ok(res, await this.actions.submit(route, body, owner.login, req), { headers })
