@@ -243,7 +243,7 @@ export function buildPacketFromEpisode(episode: ReviewEpisode): ReviewPacket {
 
   const evidence = asOfInput.linkedUrls.map((url, idx) => ({
     evidence_id: `ev-${episode.cardKey}-${idx + 1}`,
-    criterion_ids: plan.map(p => p.criterion_id),
+    criterion_ids: [],
     source: {
       kind: 'linked_artifact',
       id: `link-${idx + 1}`,

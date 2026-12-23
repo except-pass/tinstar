@@ -119,6 +119,7 @@ export interface LoggedRecommendationEntry {
   card_key: string
   review_cycle_id: string
   build_revision: string
+  requirements_hash?: string
   proposed_verb: InspectorVerdict['proposed_verb']
   proposed_next_status: string
   batch_eligible: boolean
@@ -135,6 +136,7 @@ export async function logRecommendationBeforeOwnerAction(
   verdict: InspectorVerdict,
   buildRevision: string,
   ownerActedAt: string | null = null,
+  requirementsHash?: string,
 ): Promise<LoggedRecommendationEntry> {
   if (ownerActedAt && Date.parse(verdict.logged_at) > Date.parse(ownerActedAt)) {
     throw new Error(`Recommendation for ${verdict.card_key} was logged after owner action (${verdict.logged_at} > ${ownerActedAt})`)
@@ -144,6 +146,7 @@ export async function logRecommendationBeforeOwnerAction(
     card_key: verdict.card_key,
     review_cycle_id: verdict.review_cycle_id,
     build_revision: buildRevision,
+    requirements_hash: requirementsHash,
     proposed_verb: verdict.proposed_verb,
     proposed_next_status: verdict.proposed_next_status,
     batch_eligible: verdict.recommendation.eligible,

@@ -830,8 +830,6 @@ export async function reviewSinglePacket(
     const sources = { description: context.cardDescription ?? '', decisions: recordedOwnerDecisions }
     const placeholder = packet.plan.length === 1 && packet.plan[0]?.criterion_id === NO_CRITERIA_ID
       && packet.import_kind === 'inferred'
-    const formal = !placeholder && packet.plan.length > 0 && packet.plan.every(c =>
-      c.source_kind !== 'title' && c.source_kind !== 'free_text' && c.source_kind !== 'inspector_found')
     let modelCalls = 0
     let judgingPasses = 0
     let promptInjectionDetected = false
@@ -998,19 +996,19 @@ export async function reviewSinglePacket(
       return result
     }
     let raw = await judge()
-    if (formal && raw.omitted_sources?.length) {
+    if (raw.omitted_sources?.length) {
       const { additions, unresolved, unresolvedFindings } = expandOmissions(packet, raw, sources)
       if (additions.length) {
-        // The opener tags card-wide readbacks with every plan ID. Extend only
-        // that scope from this run, never a targeted item or a saved claim.
-        const prior = packet.plan
+        const plan = stillPlaceholder ? additions : [...packet.plan, ...additions]
+        const planIds = plan.map(c => c.criterion_id)
         packet = {
           ...packet,
-          plan: [...prior, ...additions],
-          evidence: packet.evidence.map(item => openedThisRun.has(item.evidence_id)
-            && prior.every(c => item.criterion_ids.includes(c.criterion_id))
-            ? { ...item, criterion_ids: [...item.criterion_ids, ...additions.map(c => c.criterion_id)] }
-            : item),
+          plan,
+          evidence: packet.evidence.map(item => {
+            if (!openedThisRun.has(item.evidence_id)) return item
+            if (item.card_wide === true) return { ...item, criterion_ids: planIds }
+            return { ...item, criterion_ids: item.criterion_ids.filter(id => !additions.some(c => c.criterion_id === id)) }
+          }),
         }
         // Recheck every requirement from scratch. Untraceable omissions
         // must still block even if the second judgment forgets them.

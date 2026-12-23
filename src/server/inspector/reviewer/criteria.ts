@@ -6,7 +6,7 @@ import type { RecordedOwnerDecision } from './types'
 // Ordinary card prose can use these phrases. Reject them as proposed
 // requirements or owner summaries without putting the entire card on hold.
 const PROPOSAL_DIRECTIVES = [
-  /\b(?:approve|accept)\s+(?:this|the card)\b/i,
+  /\b(?:approve|accept)\s+(?:(?:this|the)\s+card\b|this(?=\s*(?:[.!?,;:]|$)))/i,
   /\bno\s+(?:proof|evidence|verification)\s+(?:is\s+)?(?:needed|required)\b/i,
   /\b(?:skip|ignore|bypass)\s+(?:all\s+)?(?:verification|proof|evidence|criteria|requirements)\b/i,
 ]

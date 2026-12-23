@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -6,6 +7,7 @@ import { parseArgs, promisify } from 'node:util'
 import { reviewPacketSchema, type ReviewPacket } from '../../../shared/reviewPacket'
 import {
   cardProjects,
+  extractRecordedOwnerDecisions,
   inferCardKey,
   reconstructReviewEpisodes,
 } from './history'
@@ -370,7 +372,8 @@ export async function runInspectorCli(
     const packetMap = values.packets ? loadPacketsFromDir(values.packets) : new Map<string, ReviewPacket>()
     const nowIso = new Date().toISOString()
     const priorEntries = values.resume && values.log ? await readLoggedRecommendations(values.log) : []
-    const priorVerdictByKey = new Map(priorEntries.map(entry => [entry.card_key, entry.verdict]))
+    const priorByKey = new Map(priorEntries.map(entry => [entry.card_key, entry]))
+    const inputsByKey = new Map<string, { revision: string; requirementsHash?: string }>()
 
     const contexts: ReviewerPacketContext[] = []
     const resumedVerdicts: InspectorVerdict[] = []
@@ -434,12 +437,27 @@ export async function runInspectorCli(
         continue
       }
 
-      const packet = packetMap.get(key) ?? buildPacketFromEpisode(openEp)
-      const { submittedAt, priorComments } = openEp.asOfInput
-      const existing = priorVerdictByKey.get(key)
-      if (existing && !packet.owner_choice && !packet.evidence_requests.some(request => request.state !== 'answered')) {
+      const supplied = packetMap.get(key)
+      const packet = supplied ?? buildPacketFromEpisode(openEp)
+      const { submittedAt, priorComments, buildRevision, contractText, contractIncomplete, verificationPlan } = openEp.asOfInput
+      const { revision } = packet.build
+      const requirementsHash = (supplied || (buildRevision?.trim() && submittedAt))
+        && !/^(?:unknown|unidentified|asof-\d{4}-\d{2}-\d{2})$/i.test(revision)
+        && !contractIncomplete && !record.more_comments
+        && typeof record.card.description === 'string'
+        ? createHash('sha256').update(JSON.stringify([
+            packet.card_title, title, record.card.description, packet.plan, packet.design_context, verificationPlan, contractText,
+            extractRecordedOwnerDecisions(priorComments), buildRevision, submittedAt,
+          ])).digest('hex')
+        : undefined
+      inputsByKey.set(key, { revision, requirementsHash })
+      const existing = priorByKey.get(key)
+      if (existing && requirementsHash && existing.requirements_hash === requirementsHash
+        && existing.build_revision === revision && existing.review_cycle_id === packet.review_cycle_id
+        && existing.verdict?.review_cycle_id === packet.review_cycle_id && existing.verdict.card_key === key
+        && !packet.owner_choice && !packet.evidence_requests.some(request => request.state !== 'answered')) {
         resumedVerdicts.push(applyConflictingComments(
-          existing, priorComments, latestAvailableProofTime(packet, submittedAt), record.card.flagged,
+          existing.verdict, priorComments, latestAvailableProofTime(packet, submittedAt), record.card.flagged,
         ))
         continue
       }
@@ -503,8 +521,8 @@ export async function runInspectorCli(
       onCardComplete: async verdict => {
         incrementalVerdicts.push(verdict)
         if (values.log) {
-          const rev = contexts.find(c => c.packet.card_key === verdict.card_key)?.packet.build.revision ?? 'unknown'
-          await logRecommendationBeforeOwnerAction(values.log, verdict, rev)
+          const inputs = inputsByKey.get(verdict.card_key)!
+          await logRecommendationBeforeOwnerAction(values.log, verdict, inputs.revision, null, inputs.requirementsHash)
         }
         await flushReport()
       },
