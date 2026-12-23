@@ -1,5 +1,6 @@
 import { cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { _resetApiBaseForTests } from '../../apiClient'
 import type { OverviewLocation } from '../../cockpit/overviewQuery'
 import { useEventerReload } from '../useEventerReload'
 
@@ -46,6 +47,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
+  _resetApiBaseForTests()
   vi.useRealTimers()
   history.replaceState(null, '', '/')
 })
@@ -57,12 +60,20 @@ describe('Eventer release reload', () => {
     await advance(1)
     expect(read).toHaveBeenCalledTimes(1)
     expect(reload).not.toHaveBeenCalled()
-    await advance(1)
-    expect(read.mock.calls.map(([url]) => url)).toEqual(['/api/deployment', '/api/deployment', location.href, asset])
+    await advance(4)
+    expect(read.mock.calls.map(([url]) => url)).toEqual([...Array(5).fill('/api/deployment'), location.href, asset])
     for (const [, init] of read.mock.calls) expect(init.cache).toBe('no-store')
     expect(JSON.parse(storage.setItem.mock.calls[0]![1])).toEqual({ sha: next, at: Date.now() })
     expect(storage.setItem.mock.invocationCallOrder[0]).toBeLessThan(reload.mock.invocationCallOrder[0]!)
     expect(reload).toHaveBeenCalledOnce()
+  })
+
+  it('sends no requests when the API has a different origin', async () => {
+    vi.stubGlobal('__TINSTAR_API_BASE__', 'https://api.example.com')
+    const { mount, read } = fixture()
+    mount()
+    await advance(6)
+    expect(read).not.toHaveBeenCalled()
   })
 
   it('does nothing without a build or away from Eventer and stops on navigation', async () => {
@@ -112,7 +123,7 @@ describe('Eventer release reload', () => {
   ] as const)('restarts confirmation after %s', async (_, invalid) => {
     const { mount, read, reload } = fixture()
     mount()
-    await advance(1)
+    await advance(4)
     read.mockImplementationOnce(async () => invalid())
     await advance(2)
     expect(reload).not.toHaveBeenCalled()
@@ -132,7 +143,7 @@ describe('Eventer release reload', () => {
     const healthy = responses[part]
     responses[part] = unhealthy
     mount()
-    await advance(2)
+    await advance(5)
     responses[part] = healthy
     await advance(1)
     expect(reload).not.toHaveBeenCalled()
@@ -140,7 +151,7 @@ describe('Eventer release reload', () => {
     expect(reload).toHaveBeenCalledOnce()
   })
 
-  it.each(['pointermove', 'pointerdown', 'wheel', 'keydown'])('waits five minutes after %s', async event => {
+  it.each(['pointerdown', 'wheel', 'keydown'])('waits five minutes after %s', async event => {
     const { mount, reload } = fixture()
     mount()
     await advance(1)
@@ -151,10 +162,10 @@ describe('Eventer release reload', () => {
     expect(reload).toHaveBeenCalledOnce()
   })
 
-  it('counts the input that opens Eventer in the same document', async () => {
+  it('counts opening Eventer as input', async () => {
     const { mount, reload } = fixture()
     const view = mount(current, 'pulls')
-    document.dispatchEvent(new Event('pointerdown'))
+    await advance(5)
     view.rerender({ page: 'eventer' })
     await advance(4)
     expect(reload).not.toHaveBeenCalled()
@@ -170,7 +181,7 @@ describe('Eventer release reload', () => {
       return script()
     }
     mount()
-    await advance(2)
+    await advance(5)
     expect(reload).not.toHaveBeenCalled()
     responses.script = script
     await advance(5)
@@ -189,14 +200,15 @@ describe('Eventer release reload', () => {
     const { mount, storage, reload } = fixture()
     storage.setItem.mockImplementation(() => {})
     mount()
-    await advance(3)
+    await advance(5)
+    expect(storage.setItem).toHaveBeenCalledOnce()
     expect(reload).not.toHaveBeenCalled()
   })
 
   it('never retries the last target even if the tab loads the old bundle again', async () => {
     const { mount, reload, storage } = fixture()
     const view = mount()
-    await advance(2)
+    await advance(5)
     view.unmount()
     mount()
     await advance(15)
@@ -207,7 +219,7 @@ describe('Eventer release reload', () => {
   it('waits ten minutes for the next release and allows a rollback', async () => {
     const { mount, deploy, reload } = fixture()
     const first = mount()
-    await advance(2)
+    await advance(5)
     first.unmount()
     deploy(later)
     const second = mount(next)
@@ -230,23 +242,23 @@ describe('Eventer release reload', () => {
     mount()
     await advance(2)
     expect(read).toHaveBeenCalledOnce()
-    await advance(2)
+    await advance(3)
     expect(reload).toHaveBeenCalledOnce()
   })
 
   it('cancels an in-flight confirmation on exit', async () => {
     const { mount, read, reload } = fixture()
     const view = mount()
-    await advance(1)
+    await advance(4)
     let finish!: (response: Response) => void
     read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
     await advance(1)
-    expect(read.mock.calls[1]![1].signal?.aborted).toBe(false)
+    expect(read.mock.calls[4]![1].signal?.aborted).toBe(false)
     view.unmount()
-    expect(read.mock.calls[1]![1].signal?.aborted).toBe(true)
+    expect(read.mock.calls[4]![1].signal?.aborted).toBe(true)
     finish(deployment(next))
     await advance(3)
-    expect(read).toHaveBeenCalledTimes(2)
+    expect(read).toHaveBeenCalledTimes(5)
     expect(reload).not.toHaveBeenCalled()
   })
 })

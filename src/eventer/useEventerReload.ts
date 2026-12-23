@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect } from 'react'
 import { apiUrl } from '../apiClient'
 import type { OverviewLocation } from '../cockpit/overviewQuery'
 
@@ -6,7 +6,7 @@ declare const __TINSTAR_BUILD_SHA__: string | null
 
 const minute = 60_000
 const storageKey = 'tinstar.eventer.lastReload'
-const inputEvents = ['pointerdown', 'pointermove', 'pointerup', 'wheel', 'keydown', 'keyup']
+const inputEvents = ['pointerdown', 'wheel', 'keydown']
 const shaPattern = /^[a-f0-9]{40}$/i
 
 interface Environment {
@@ -46,20 +46,15 @@ async function pageReady(read: Environment['read'], init: RequestInit) {
 }
 
 export function useEventerReload(page: OverviewLocation['page'], env = browser) {
-  const lastInput = useRef(-Infinity)
-  // Include the input that opened Eventer during in-app navigation.
-  useEffect(() => {
-    if (!env.build) return
-    const onInput = () => { lastInput.current = env.now() }
-    for (const event of inputEvents) document.addEventListener(event, onInput, { capture: true, passive: true })
-    return () => {
-      for (const event of inputEvents) document.removeEventListener(event, onInput, true)
-    }
-  }, [env])
-
   useEffect(() => {
     if (page !== 'eventer' || !env.build) return
-    const idle = () => env.now() - lastInput.current >= 5 * minute
+    const deploymentUrl = apiUrl('/api/deployment')
+    if (new URL(deploymentUrl, location.href).origin !== location.origin) return
+
+    let lastInput = env.now()
+    const onInput = () => { lastInput = env.now() }
+    const idle = () => env.now() - lastInput >= 5 * minute
+    for (const event of inputEvents) document.addEventListener(event, onInput, { capture: true, passive: true })
 
     let candidate: string | null = null
     let stopped = false
@@ -75,7 +70,7 @@ export function useEventerReload(page: OverviewLocation['page'], env = browser) 
       const previous = candidate
       candidate = null
       try {
-        const response = await env.read(apiUrl('/api/deployment'), { ...init, credentials: 'include' })
+        const response = await env.read(deploymentUrl, { ...init, credentials: 'include' })
         if (response.status !== 200) return
         const body = await response.json()
         const sha = body?.data?.sha
@@ -110,6 +105,7 @@ export function useEventerReload(page: OverviewLocation['page'], env = browser) 
     }
 
     return () => {
+      for (const event of inputEvents) document.removeEventListener(event, onInput, true)
       stopped = true
       window.clearTimeout(timer)
       controller?.abort()
