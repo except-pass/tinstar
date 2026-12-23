@@ -1,3 +1,4 @@
+import type { PacketPresentationOverlay } from '../tinsnips/presentation'
 import {
   REVIEW_PACKET_SCHEMA,
   rankReviewQueueCard,
@@ -19,6 +20,7 @@ import {
 const ASSEMBLED = '2026-12-22T15:00:00Z'
 const CHECKED = '2026-12-22T14:50:00Z'
 const ISOLATED_LABEL = 'Isolated review record'
+const NOT_RECORDED = 'Not recorded'
 
 function criterion(id: string, ownerReserved: string | null = null) {
   return {
@@ -151,6 +153,179 @@ function chapter(cardKey: string, current: boolean, fallback: TinsnipsChapter['f
   }
 }
 
+function recordedText(value: string | null | undefined): string {
+  const text = value?.trim()
+  return text ? text : NOT_RECORDED
+}
+
+function presentationFor(
+  packetValue: ReviewPacket,
+  chapters: TinsnipsChapter[],
+  media: TinsnipsCardAnswer['media'],
+): PacketPresentationOverlay {
+  const design = packetValue.design_context?.original
+  const checkDetails: PacketPresentationOverlay['context']['check_details'] = {}
+  for (const criterion of packetValue.plan) {
+    const finding = packetValue.findings.find(item => item.criterion_id === criterion.criterion_id)
+    const evidence = packetValue.evidence.find(item => item.criterion_ids.includes(criterion.criterion_id))
+    const mediaItem = evidence?.media[0]
+    checkDetails[criterion.criterion_id] = {
+      worker_observation: recordedText(evidence?.observation),
+      inspector_result: recordedText(finding?.note),
+      gap: finding && finding.state !== 'pass' ? recordedText(finding.note) : null,
+      source_label: recordedText(evidence?.source.id ?? mediaItem?.caption),
+      source_url: evidence?.source.url ?? mediaItem?.url ?? null,
+      source_unavailable_reason: evidence?.access.status === 'inaccessible'
+        ? recordedText(evidence.access.reason)
+        : evidence ? null : NOT_RECORDED,
+      cited_media_url: mediaItem?.url ?? media[0]?.media_url ?? null,
+      cited_time_s: null,
+    }
+  }
+  return {
+    card_key: packetValue.card_key,
+    packet_version: packetValue.packet_version,
+    context: {
+      card_key: packetValue.card_key,
+      area: NOT_RECORDED,
+      work_item: {
+        label: NOT_RECORDED,
+        key: 'not-recorded',
+        url: null,
+      },
+      card_url: null,
+      status_label: NOT_RECORDED,
+      basis_summary: recordedText(packetValue.findings[0]?.basis === 'independent' ? 'Independent review' : null),
+      site_or_env: packetValue.evidence[0]?.environment ?? null,
+      date_label: null,
+      initiative: design?.initiative ?? {
+        state: 'unknown',
+        key: null,
+        title: null,
+        url: null,
+        note: NOT_RECORDED,
+      },
+      epic: design?.epic ?? {
+        state: 'unknown',
+        key: null,
+        title: null,
+        url: null,
+        note: NOT_RECORDED,
+      },
+      broader_objective: recordedText(design?.broader_objective),
+      background: recordedText(design?.background),
+      background_inferred: design?.inferred ?? false,
+      background_source: design?.source ?? null,
+      problem: recordedText(design?.problem ?? packetValue.recommendation.remaining_question),
+      original_design_intent: recordedText(design?.original_design_intent ?? packetValue.recommendation.intent),
+      amendments: packetValue.design_context?.amendments.map(item => ({
+        amendment_id: item.amendment_id,
+        author: item.author,
+        date: item.date,
+        reason: item.reason,
+        approval_source: item.approval_source,
+        criteria_affected: item.criteria_affected,
+        summary: item.summary,
+      })) ?? [],
+      related_work: packetValue.related_cards.map(item => ({
+        label: item.key,
+        key: item.key,
+        url: null,
+        relationship: item.reason,
+      })),
+      related_cards: packetValue.related_cards,
+      takeaway_observed: recordedText(packetValue.findings[0]?.note),
+      takeaway_primary_links: media[0]
+        ? [{
+          label: media[0].filename,
+          url: media[0].access === 'available' ? media[0].media_url : null,
+          unavailable_reason: media[0].access === 'available' ? null : recordedText(media[0].access_reason),
+        }]
+        : [{ label: NOT_RECORDED, url: null, unavailable_reason: NOT_RECORDED }],
+      unresolved_summary: recordedText(packetValue.recommendation.remaining_question),
+      sources_history: packetValue.evidence.map(item => ({
+        entry_id: item.evidence_id,
+        title: recordedText(item.source.id),
+        description: recordedText(item.observation),
+        superseded: item.build_revision !== packetValue.build.revision,
+        inferred: false,
+        links: item.media[0]?.url
+          ? [{ label: recordedText(item.media[0].caption), url: item.media[0].url, unavailable_reason: null }]
+          : [],
+      })),
+      check_details: checkDetails,
+      is_real_footage_simulated_review: false,
+    },
+    chapters: chapters.map(chapterValue => ({
+      chapter_id: chapterValue.chapter_id,
+      card_key: chapterValue.card_key,
+      criterion_ids: chapterValue.criterion_ids,
+      blocks: [chapterValue.current && chapterValue.media_url
+        ? {
+          block_id: `blk-${chapterValue.chapter_id}`,
+          format: 'demonstration' as const,
+          title: chapterValue.title,
+          summary: chapterValue.decisive_moment,
+          source_evidence_ids: packetValue.evidence.map(item => item.evidence_id),
+          criterion_ids: chapterValue.criterion_ids,
+          original_time_range: chapterValue.original_start_s === null
+            ? null
+            : { start_s: chapterValue.original_start_s, end_s: chapterValue.original_start_s + chapterValue.duration_s },
+          timed_captions: chapterValue.captions,
+          narration_cues: chapterValue.narration_cues,
+          silent_stretches: chapterValue.silent_stretches.filter(stretch => stretch.end_s > stretch.start_s),
+          evidence_categories: ['visual'],
+          media_url: chapterValue.media_url,
+          poster_url: null,
+          has_original_audio: chapterValue.silent_stretches.length > 0,
+          focus_area: null,
+          jump_to_original_url: chapterValue.original_url,
+          jump_to_original_s: chapterValue.original_start_s,
+        }
+        : {
+          block_id: `blk-${chapterValue.chapter_id}`,
+          format: 'evidence_summary' as const,
+          title: chapterValue.title,
+          summary: recordedText(chapterValue.open_question ?? chapterValue.decisive_moment),
+          source_evidence_ids: packetValue.evidence.map(item => item.evidence_id),
+          criterion_ids: chapterValue.criterion_ids,
+          original_time_range: null,
+          timed_captions: chapterValue.captions,
+          narration_cues: chapterValue.narration_cues,
+          silent_stretches: chapterValue.silent_stretches.filter(stretch => stretch.end_s > stretch.start_s),
+          evidence_categories: ['functional'],
+          fallback_reason: chapterValue.fallback_reason === 'render_failed'
+            ? 'render_failed' as const
+            : chapterValue.fallback_reason === 'access_denied'
+              ? 'blocked_capture' as const
+              : 'missing_media' as const,
+          supported_claims: packetValue.findings
+            .filter(item => item.state === 'pass')
+            .map((item, index) => ({
+              claim_id: `claim-${index + 1}`,
+              text: recordedText(item.note),
+              basis: item.basis,
+              evidence_ids: item.evidence_ids,
+            })),
+          unresolved_checks: packetValue.findings
+            .filter(item => item.state !== 'pass')
+            .map(item => ({
+              criterion_id: item.criterion_id,
+              state: item.state,
+              gap: recordedText(item.note),
+            })),
+          sources: packetValue.evidence.map(item => ({
+            evidence_id: item.evidence_id,
+            label: recordedText(item.source.id),
+            url: item.source.url,
+            access_note: item.access.reason,
+          })),
+          reconstruction_disclaimer: chapterValue.current ? null : recordedText(chapterValue.open_question),
+        }],
+    })),
+  }
+}
+
 function cardAnswer(packetValue: ReviewPacket, extras: Partial<TinsnipsCardAnswer> & {
   verdict: TinsnipsCardAnswer['verdict']
   mediaStatus?: TinsnipsCardAnswer['media'][number]['access']
@@ -161,27 +336,30 @@ function cardAnswer(packetValue: ReviewPacket, extras: Partial<TinsnipsCardAnswe
       : 'stale')
     : 'missing'
   const failedMedia = extras.mediaStatus === 'inaccessible' || extras.chapters?.some(item => item.fallback_reason === 'render_failed')
+  const chapters = extras.chapters ?? [chapter(packetValue.card_key, !failedMedia, failedMedia ? 'render_failed' : null)]
+  const media = extras.media ?? [{
+    media_id: 'original',
+    card_key: packetValue.card_key,
+    filename: 'sample.mp4',
+    mime_type: 'video/mp4',
+    size_bytes: 2048,
+    duration_s: 42,
+    access: extras.mediaStatus ?? 'available',
+    access_reason: extras.mediaStatus === 'inaccessible' ? 'The sample source refused this viewer.' : null,
+    current: extras.mediaStatus !== 'inaccessible',
+    media_url: `/api/tinsnips/media/${packetValue.card_key}/original`,
+  }]
   return {
     schema: TINSNIPS_API_SCHEMA,
     snapshot_id: 'snap-demo-1',
     record_kind: 'isolated',
     record_label: ISOLATED_LABEL,
     packet: packetValue,
+    presentation: extras.presentation === undefined ? presentationFor(packetValue, chapters, media) : extras.presentation,
     verdict: extras.verdict,
     verdict_currency: extras.verdict_currency ?? currency,
-    chapters: extras.chapters ?? [chapter(packetValue.card_key, !failedMedia, failedMedia ? 'render_failed' : null)],
-    media: extras.media ?? [{
-      media_id: 'original',
-      card_key: packetValue.card_key,
-      filename: 'sample.mp4',
-      mime_type: 'video/mp4',
-      size_bytes: 2048,
-      duration_s: 42,
-      access: extras.mediaStatus ?? 'available',
-      access_reason: extras.mediaStatus === 'inaccessible' ? 'The sample source refused this viewer.' : null,
-      current: extras.mediaStatus !== 'inaccessible',
-      media_url: `/api/tinsnips/media/${packetValue.card_key}/original`,
-    }],
+    chapters,
+    media,
     history: extras.history ?? [{
       entry_id: `hist-${packetValue.card_key.toLowerCase()}`,
       at: ASSEMBLED,
@@ -215,6 +393,8 @@ function queueCard(answer: TinsnipsCardAnswer, extras: Partial<TinsnipsQueueCard
   return {
     card_key: answer.packet.card_key,
     card_title: answer.packet.card_title,
+    area: answer.presentation?.context.area ?? NOT_RECORDED,
+    card_url: answer.presentation?.context.card_url ?? null,
     review_cycle_id: answer.packet.review_cycle_id,
     packet_version: answer.packet.packet_version,
     build_revision: answer.packet.build.revision,
@@ -535,16 +715,25 @@ export const TINSNIPS_API_FIXTURE_V1: TinsnipsApiFixture = tinsnipsApiFixtureSch
     skip: null,
     review: null,
     items: [
-      { card_key: 'DEMO-202', result: 'accepted', reason: null, receipt: 'rcpt-demo-202', destination: 'Done', read_back_at: ASSEMBLED },
-      { card_key: 'DEMO-203', result: 'skipped', reason: 'Card changed after selection', receipt: 'rcpt-demo-203', destination: 'Waiting for Prod Release', read_back_at: ASSEMBLED },
-      { card_key: 'DEMO-210', result: 'failed', reason: 'Sample transition timed out', receipt: 'rcpt-demo-210', destination: 'Done', read_back_at: ASSEMBLED },
-      { card_key: 'DEMO-211', result: 'uncertain', reason: 'Sample write answer was lost', receipt: null, destination: 'Waiting for Prod Release', read_back_at: null },
+      { card_key: 'DEMO-202', card_title: 'Keep sample export jobs idempotent', result: 'accepted', reason: null, receipt: 'rcpt-demo-202', destination: 'Done', read_back_at: ASSEMBLED },
+      { card_key: 'DEMO-203', card_title: 'Hold sample checkout until production verification', result: 'skipped', reason: 'Card changed after selection', receipt: 'rcpt-demo-203', destination: 'Waiting for Prod Release', read_back_at: ASSEMBLED },
+      { card_key: 'DEMO-210', card_title: 'Retry a sample transition that timed out', result: 'failed', reason: 'Sample transition timed out', receipt: 'rcpt-demo-210', destination: 'Done', read_back_at: ASSEMBLED },
+      { card_key: 'DEMO-211', card_title: 'Reconcile a sample write whose answer was lost', result: 'uncertain', reason: 'Sample write answer was lost', receipt: null, destination: 'Waiting for Prod Release', read_back_at: null },
     ],
   },
   requests: {
     queue: { scope: 'isolated', filter: 'all' },
     review: { operation_id: 'op-demo-review-1', kind: 'refresh' },
-    selection: { operation_id: 'op-demo-select-1', snapshot_id: 'snap-demo-1', card_keys: ['DEMO-202', 'DEMO-203'], filter: { filter: 'recommended' } },
+    selection: {
+      operation_id: 'op-demo-select-1',
+      snapshot_id: 'snap-demo-1',
+      purpose: 'batch',
+      items: [
+        { card_key: 'DEMO-202', packet_version: 'pkt-demo-202-1' },
+        { card_key: 'DEMO-203', packet_version: 'pkt-demo-203-1' },
+      ],
+      filter: { filter: 'recommended' },
+    },
     approve: { operation_id: 'op-demo-approve-1', selection_id: 'sel-demo-1', confirmed: true },
     skip_later: { operation_id: 'op-demo-skip-later', card_key: 'DEMO-201', review_cycle_id: 'rc-demo-201', packet_version: 'pkt-demo-201-1', path: 'later' },
     skip_more_evidence: { operation_id: 'op-demo-skip-more', card_key: 'DEMO-204', review_cycle_id: 'rc-demo-204', packet_version: 'pkt-demo-204-1', path: 'more_evidence', request_text: 'Capture the missing sample recording.' },

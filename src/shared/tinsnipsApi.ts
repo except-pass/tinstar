@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { packetPresentationOverlaySchema } from '../tinsnips/presentation'
 import {
   approvalItemResultSchema,
   approvalRecordSchema,
@@ -73,6 +74,8 @@ export type TinsnipsMediaStatus = z.infer<typeof tinsnipsMediaStatusSchema>
 export const tinsnipsQueueCardSchema = z.object({
   card_key: shortLabel,
   card_title: nonEmptyText,
+  area: shortLabel,
+  card_url: nullableText,
   review_cycle_id: shortLabel.nullable(),
   packet_version: shortLabel.nullable(),
   build_revision: shortLabel.nullable(),
@@ -128,7 +131,9 @@ export const tinsnipsQueueAnswerSchema = z.object({
   const needs = queue.cards.filter(card => card.bucket === 'needs_input').length
   const recommended = queue.cards.filter(card => card.bucket === 'recommended').length
   const gathering = queue.cards.filter(card => card.bucket === 'gathering').length
-  if (queue.counts.needs_input !== needs || queue.counts.recommended !== recommended || queue.counts.gathering !== gathering) {
+  const unfiltered = needs + recommended + gathering === queue.cards.length
+    && queue.counts.needs_input + queue.counts.recommended + queue.counts.gathering === queue.cards.length
+  if (unfiltered && (queue.counts.needs_input !== needs || queue.counts.recommended !== recommended || queue.counts.gathering !== gathering)) {
     ctx.addIssue({ code: 'custom', path: ['counts'], message: 'Queue counts must match the same card list' })
   }
   if (queue.cards.some(card => card.record_kind !== queue.scope)) {
@@ -254,6 +259,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   record_kind: reviewRecordKindSchema,
   record_label: nullableText,
   packet: reviewPacketSchema,
+  presentation: packetPresentationOverlaySchema.nullable(),
   verdict: reviewerVerdictRefSchema.nullable(),
   verdict_currency: reviewerVerdictCurrencySchema,
   chapters: z.array(tinsnipsChapterSchema),
@@ -295,12 +301,33 @@ export const tinsnipsReviewAnswerSchema = z.object({
 }).passthrough()
 export type TinsnipsReviewAnswer = z.infer<typeof tinsnipsReviewAnswerSchema>
 
+export const tinsnipsSelectionPurposeSchema = z.enum(['single', 'batch'])
+export type TinsnipsSelectionPurpose = z.infer<typeof tinsnipsSelectionPurposeSchema>
+
+export const tinsnipsSelectionItemRefSchema = z.object({
+  card_key: shortLabel,
+  packet_version: shortLabel,
+}).passthrough()
+export type TinsnipsSelectionItemRef = z.infer<typeof tinsnipsSelectionItemRefSchema>
+
 export const tinsnipsSelectionRequestSchema = z.object({
   operation_id: operationIdSchema,
   snapshot_id: shortLabel,
-  card_keys: z.array(shortLabel).min(1),
+  purpose: tinsnipsSelectionPurposeSchema,
+  items: z.array(tinsnipsSelectionItemRefSchema).min(1),
   filter: z.record(z.unknown()).nullable().default(null),
-}).passthrough()
+}).passthrough().superRefine((selection, ctx) => {
+  const keys = new Set<string>()
+  for (const [index, item] of selection.items.entries()) {
+    if (keys.has(item.card_key)) {
+      ctx.addIssue({ code: 'custom', path: ['items', index, 'card_key'], message: `Duplicate card_key: ${item.card_key}` })
+    }
+    keys.add(item.card_key)
+  }
+  if (selection.purpose === 'single' && selection.items.length !== 1) {
+    ctx.addIssue({ code: 'custom', path: ['items'], message: 'A single selection names exactly one card and the version the owner saw' })
+  }
+})
 export type TinsnipsSelectionRequest = z.infer<typeof tinsnipsSelectionRequestSchema>
 
 export const tinsnipsSelectionAnswerSchema = batchSelectionSchema.extend({
@@ -362,6 +389,7 @@ export const tinsnipsOperationAnswerSchema = z.object({
   review: tinsnipsReviewAnswerSchema.nullable(),
   items: z.array(z.object({
     card_key: shortLabel,
+    card_title: nonEmptyText,
     result: approvalItemResultSchema,
     reason: nullableText,
     receipt: nullableText,
@@ -423,4 +451,4 @@ export const tinsnipsApiFixtureSchema = z.object({
 export type TinsnipsApiFixture = z.infer<typeof tinsnipsApiFixtureSchema>
 
 export type { ApprovalRecord, BatchSelection, ReviewPacket }
-export { batchSelectionItemSchema }
+export { batchSelectionItemSchema, packetPresentationOverlaySchema }
