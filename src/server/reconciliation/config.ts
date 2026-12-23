@@ -98,6 +98,7 @@ const tswTendSchema = z.object({
   holdPhrases: z.array(z.string().trim().min(1)).default([]),
 })
 export type TswTendConfig = Omit<z.infer<typeof tswTendSchema>, 'server'> & { server: string }
+export type TswTendPolicyConfig = z.infer<typeof tswTendSchema>
 const eventerTargetSchema = z.discriminatedUnion('kind', [
   z.object({
     target_id: z.string().trim().min(1).max(256),
@@ -132,6 +133,7 @@ const eventerSchema = z.object({
   dbPath: absolutePath.optional(),
   journalPath: absolutePath.optional(),
   relayName: z.string().trim().min(1).max(256).optional(),
+  requireWaitRegistration: z.boolean().default(false),
   retention: z.object({
     maxEvents: z.number().int().min(1).max(100_000).default(1000),
     maxDeltas: z.number().int().min(1).max(500_000).default(5000),
@@ -160,7 +162,7 @@ const eventerSchema = z.object({
 }).strict()
 export type EventerConfig = z.infer<typeof eventerSchema>
 
-export interface ReconciliationConfig { fleet: FleetSource[]; notion?: z.infer<typeof notionSchema>; jira?: JiraConfig; jiraWork?: JiraWorkConfig; workWaits?: WorkWaitConfig; tswTend?: TswTendConfig; eventer?: EventerConfig; warnings: string[] }
+export interface ReconciliationConfig { fleet: FleetSource[]; notion?: z.infer<typeof notionSchema>; jira?: JiraConfig; jiraWork?: JiraWorkConfig; workWaits?: WorkWaitConfig; tswTend?: TswTendConfig; tswTendPolicy?: TswTendPolicyConfig; eventer?: EventerConfig; warnings: string[] }
 
 export function loadReconciliationConfig(root = getConfigRoot()): ReconciliationConfig {
   try {
@@ -206,13 +208,14 @@ export function loadReconciliationConfig(root = getConfigRoot()): Reconciliation
       }
     }
     let tswTend: TswTendConfig | undefined
+    const tswTendPolicy: TswTendPolicyConfig | undefined = parsedTend.success ? parsedTend.data : undefined
     if (parsedTend.success && parsedTend.data?.enabled) {
       const server = parsedTend.data.server ?? workWaits?.server
       if (!server) warnings.push('Invalid Jira tend settings; configure server or workWaits.server')
       else tswTend = { ...parsedTend.data, server }
     }
     return { fleet, notion: parsedNotion.success ? parsedNotion.data : undefined, jira: parsedJira.success ? parsedJira.data : undefined,
-      jiraWork: parsedWork.success ? parsedWork.data : undefined, workWaits, tswTend,
+      jiraWork: parsedWork.success ? parsedWork.data : undefined, workWaits, tswTend, tswTendPolicy,
       eventer: parsedEventer.success ? parsedEventer.data : undefined, warnings }
   } catch (error) {
     return { fleet: [], warnings: [(error as NodeJS.ErrnoException).code === 'ENOENT'

@@ -40,6 +40,7 @@ async function setup(allowView = true, withEventer = false) {
   scene.coverage.intentions.status = 'stale'
   const updateWork = vi.fn(async () => ({ outcome: 'saved' }))
   const eventer = withEventer ? new EventerService({
+    requireWaitRegistration: false,
     retention: { maxEvents: 50, maxDeltas: 250, maxAgeMs: null, processedRetentionMs: null, closedWatchRetentionMs: null },
     targets: [{ target_id: 'target:mate:alpha', kind: 'mate', mate: 'alpha', home: join(root, 'mates', 'alpha') }],
     delivery: { maxAttempts: 5, initialBackoffMs: 1000, maxBackoffMs: 60_000, timeoutMs: 15_000 },

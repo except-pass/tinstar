@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -33,12 +34,18 @@ import {
   type EventerSourceAccounting,
   type EventerSourceHealth,
   type EventerStateObservation,
+  type EventerWaitingOn,
 } from '../../shared/eventer'
 import type { JiraRemoval } from '../reconciliation/jiraWork'
 import type { BoardSourceSync } from './boardCards'
 import { absenceCoverageFailure, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone } from './evaluator'
 import {
   createInitialProgress,
+  type CardWaitBlocker,
+  type CardWaitIntent,
+  type CardWaitIntentPhase,
+  type ManualWaitExceptionRecord,
+  type ResolvedTargetBinding,
   type StoredWatch,
   type TickCatchupContext,
   type WatchProgress,
@@ -81,6 +88,7 @@ export interface StoredDeliveryRecord {
   webhook_token_file: string | null
   broker_receipt: BrokerInboxReceipt | null
   next_attempt_at_ms: number | null
+  resolve_stage: string | null
 }
 
 function cursorForSeq(seq: number): string {
@@ -240,6 +248,9 @@ function canonicalGapSignature(gap: EventerCoverageGap): string {
 function hasWakeClaim(alias: 'l' | 'newer'): string {
   return `(${alias}.status = 'matched' OR (${alias}.status = 'timed_out' AND EXISTS (
     SELECT 1 FROM eventer_reservations r WHERE r.listener_id = ${alias}.listener_id
+  )) OR (${alias}.status IN ('cancelled', 'expired') AND EXISTS (
+    SELECT 1 FROM eventer_deliveries d WHERE d.listener_id = ${alias}.listener_id
+      AND d.status IN ('pending', 'retrying', 'accepted')
   )))`
 }
 
@@ -350,6 +361,7 @@ export class EventerStore {
         message TEXT NOT NULL,
         webhook_token_file TEXT,
         broker_receipt_json TEXT,
+        resolve_stage TEXT,
         status TEXT NOT NULL,
         parked_reason TEXT,
         next_attempt_at_ms INTEGER,
@@ -420,10 +432,61 @@ export class EventerStore {
         card_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS eventer_card_wait_intents (
+        operation_id TEXT PRIMARY KEY,
+        jira_actor TEXT,
+        request_signature TEXT NOT NULL,
+        card_id TEXT NOT NULL,
+        issue_id TEXT NOT NULL,
+        card_key TEXT NOT NULL,
+        expected_from_status TEXT NOT NULL,
+        expected_owner TEXT,
+        pre_wait_generation TEXT,
+        wait_generation TEXT,
+        blocker_json TEXT NOT NULL,
+        next_check_in TEXT NOT NULL,
+        listener_id TEXT NOT NULL,
+        caller_json TEXT NOT NULL,
+        family TEXT NOT NULL,
+        label TEXT NOT NULL,
+        condition_json TEXT NOT NULL,
+        lifetime_json TEXT NOT NULL,
+        action_json TEXT NOT NULL,
+        target_json TEXT NOT NULL,
+        waiting_on_json TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        status_reason TEXT,
+        armed_after_seq INTEGER,
+        armed_at_ms INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS eventer_manual_wait_exceptions (
+        operation_id TEXT PRIMARY KEY,
+        card_id TEXT NOT NULL,
+        card_key TEXT NOT NULL,
+        wait_generation TEXT NOT NULL,
+        blocker_json TEXT NOT NULL,
+        condition_text TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        next_check_in TEXT NOT NULL,
+        recorded_by TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1
+      );
     `)
+    if (!this.db.prepare('PRAGMA table_info(eventer_card_wait_intents)').all().some(column => column.name === 'jira_actor')) {
+      this.db.exec('ALTER TABLE eventer_card_wait_intents ADD COLUMN jira_actor TEXT')
+    }
     const delCols = new Set(this.db.prepare('PRAGMA table_info(eventer_deliveries)').all().map(c => String(c.name)))
     if (!delCols.has('broker_receipt_json')) {
       this.db.exec('ALTER TABLE eventer_deliveries ADD COLUMN broker_receipt_json TEXT')
+    }
+    if (!delCols.has('resolve_stage')) {
+      this.db.exec('ALTER TABLE eventer_deliveries ADD COLUMN resolve_stage TEXT')
     }
     if (!delCols.has('cycle_attempts')) {
       this.db.exec('ALTER TABLE eventer_deliveries ADD COLUMN cycle_attempts INTEGER NOT NULL DEFAULT 0')
@@ -610,7 +673,12 @@ export class EventerStore {
       const closedCutoffIso = new Date(nowMs - this.closedWatchRetentionMs).toISOString()
       this.db.prepare(`
         DELETE FROM eventer_deliveries WHERE status IN ('accepted', 'obsolete') AND updated_at < ?
-          AND listener_id IN (SELECT listener_id FROM eventer_listeners l WHERE card_binding_json IS NOT NULL AND ${hasWakeClaim('l')})
+          AND EXISTS (
+            SELECT 1 FROM eventer_listeners l
+            WHERE l.listener_id = eventer_deliveries.listener_id
+              AND l.card_binding_json IS NOT NULL AND ${hasWakeClaim('l')}
+              AND (eventer_deliveries.status = 'obsolete' OR l.status NOT IN ('cancelled', 'expired'))
+          )
       `).run(closedCutoffIso)
       const prunable = this.db.prepare(`
         SELECT l.listener_id FROM eventer_listeners l
@@ -745,6 +813,40 @@ export class EventerStore {
       webhook_token_file: row.webhook_token_file === null ? null : String(row.webhook_token_file),
       next_attempt_at_ms: row.next_attempt_at_ms === null ? null : Number(row.next_attempt_at_ms),
       broker_receipt: row.broker_receipt_json ? JSON.parse(String(row.broker_receipt_json)) as BrokerInboxReceipt : null,
+      resolve_stage: row.resolve_stage === null || row.resolve_stage === undefined ? null : String(row.resolve_stage),
+    }
+  }
+
+  private rowToCardWaitIntent(row: Record<string, unknown>): CardWaitIntent {
+    const caller = JSON.parse(String(row.caller_json)) as EventerCaller
+    return {
+      operation_id: String(row.operation_id),
+      jira_actor: String(row.jira_actor ?? caller.id),
+      request_signature: String(row.request_signature),
+      card_id: String(row.card_id),
+      issue_id: String(row.issue_id),
+      card_key: String(row.card_key),
+      expected_from_status: String(row.expected_from_status),
+      expected_owner: row.expected_owner === null ? null : String(row.expected_owner),
+      pre_wait_generation: row.pre_wait_generation === null ? null : String(row.pre_wait_generation),
+      wait_generation: row.wait_generation === null ? null : String(row.wait_generation),
+      blocker: JSON.parse(String(row.blocker_json)) as CardWaitBlocker,
+      next_check_in: String(row.next_check_in),
+      listener_id: String(row.listener_id),
+      caller,
+      family: String(row.family) as EventerFamily,
+      label: String(row.label),
+      condition: JSON.parse(String(row.condition_json)) as EventerCondition,
+      lifetime: JSON.parse(String(row.lifetime_json)) as EventerLifetime,
+      action: JSON.parse(String(row.action_json)) as EventerListenerAction,
+      target: JSON.parse(String(row.target_json)) as ResolvedTargetBinding,
+      waiting_on: JSON.parse(String(row.waiting_on_json)) as EventerWaitingOn,
+      phase: String(row.phase) as CardWaitIntentPhase,
+      status_reason: row.status_reason === null ? null : String(row.status_reason),
+      armed_after_seq: row.armed_after_seq === null ? null : Number(row.armed_after_seq),
+      armed_at_ms: row.armed_at_ms === null ? null : Number(row.armed_at_ms),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
     }
   }
 
@@ -816,6 +918,10 @@ export class EventerStore {
     )
     if (res.changes === 0) return null
 
+    const intentRow = listener.card_binding
+      ? this.db.prepare('SELECT expected_owner, waiting_on_json FROM eventer_card_wait_intents WHERE listener_id = ? LIMIT 1')
+          .get(listener.listener_id) as { expected_owner: string | null; waiting_on_json: string } | undefined
+      : undefined
     const delivery: EventerDelivery = {
       delivery_id: deliveryId,
       action_id: actionId,
@@ -825,8 +931,8 @@ export class EventerStore {
       match_event_id: reservation.matchEventId,
       card_id: listener.card_binding?.card_id ?? null,
       card_key: listener.card_binding?.card_key ?? null,
-      owner: null,
-      waiting_on: null,
+      owner: intentRow?.expected_owner ?? null,
+      waiting_on: intentRow?.waiting_on_json ? JSON.parse(intentRow.waiting_on_json) as EventerWaitingOn : null,
       recipient: target.recipient,
       status: 'pending',
       parked_reason: null,
@@ -860,7 +966,7 @@ export class EventerStore {
       delivery.card_id,
       delivery.card_key,
       delivery.owner,
-      null,
+      delivery.waiting_on ? JSON.stringify(delivery.waiting_on) : null,
       JSON.stringify(delivery.recipient),
       listener.action.kind,
       message,
@@ -1064,6 +1170,34 @@ export class EventerStore {
     return reconciliation
   }
 
+  private validateConditionAndLifetime(condition: EventerCondition, lifetime: EventerLifetime, nowMs: number): void {
+    if (
+      (condition.type === 'missing_expected_event' || condition.type === 'date_time') &&
+      (lifetime.kind === 'until_date' || lifetime.kind === 'until_cancelled')
+    ) {
+      throw new EventerValidationError(
+        `Condition "${condition.type}" happens once and cannot use repeating lifetime "${lifetime.kind}"; use "once" or "once_with_deadline".`,
+      )
+    }
+    if (condition.type === 'date_time') {
+      if (!isValidIanaTimezone(condition.timezone)) {
+        throw new EventerValidationError(`Invalid IANA timezone: ${condition.timezone}`)
+      }
+      if (condition.mode === 'at' && Date.parse(condition.at) < nowMs) {
+        throw new EventerValidationError(`Target date_time ${condition.at} is in the past for mode "at"`)
+      }
+    }
+    if (condition.type === 'count' && condition.timezone && !isValidIanaTimezone(condition.timezone)) {
+      throw new EventerValidationError(`Invalid IANA timezone: ${condition.timezone}`)
+    }
+    if (lifetime.kind === 'once_with_deadline' && Date.parse(lifetime.deadline_at) <= nowMs) {
+      throw new EventerValidationError(`Deadline ${lifetime.deadline_at} must be in the future`)
+    }
+    if (lifetime.kind === 'until_date' && Date.parse(lifetime.expires_at) <= nowMs) {
+      throw new EventerValidationError(`Expiry ${lifetime.expires_at} must be in the future`)
+    }
+  }
+
   registerWatch(
     input: WatchRegistrationInput,
     nowMs = this.now(),
@@ -1079,6 +1213,12 @@ export class EventerStore {
 
     let emitDelta: EventerDelta | null = null
     const outcome = this.inTx(() => {
+      if (this.db.prepare('SELECT 1 FROM eventer_manual_wait_exceptions WHERE operation_id = ?').get(input.operation_id)) {
+        throw new EventerOperationConflictError('Operation ID was already used for a manual exception')
+      }
+      if (this.db.prepare('SELECT 1 FROM eventer_card_wait_intents WHERE operation_id = ?').get(input.operation_id)) {
+        throw new EventerOperationConflictError('Operation ID was already used for a card wait')
+      }
       const existing = this.db.prepare('SELECT * FROM eventer_listeners WHERE operation_id = ?').get(input.operation_id) as Record<string, unknown> | undefined
       if (existing) {
         if (String(existing.request_signature) !== signature) {
@@ -1095,31 +1235,7 @@ export class EventerStore {
         }
       }
 
-      if (
-        (input.condition.type === 'missing_expected_event' || input.condition.type === 'date_time') &&
-        (input.lifetime.kind === 'until_date' || input.lifetime.kind === 'until_cancelled')
-      ) {
-        throw new EventerValidationError(
-          `Condition "${input.condition.type}" happens once and cannot use repeating lifetime "${input.lifetime.kind}"; use "once" or "once_with_deadline".`,
-        )
-      }
-      if (input.condition.type === 'date_time') {
-        if (!isValidIanaTimezone(input.condition.timezone)) {
-          throw new EventerValidationError(`Invalid IANA timezone: ${input.condition.timezone}`)
-        }
-        if (input.condition.mode === 'at' && Date.parse(input.condition.at) < nowMs) {
-          throw new EventerValidationError(`Target date_time ${input.condition.at} is in the past for mode "at"`)
-        }
-      }
-      if (input.condition.type === 'count' && input.condition.timezone && !isValidIanaTimezone(input.condition.timezone)) {
-        throw new EventerValidationError(`Invalid IANA timezone: ${input.condition.timezone}`)
-      }
-      if (input.lifetime.kind === 'once_with_deadline' && Date.parse(input.lifetime.deadline_at) <= nowMs) {
-        throw new EventerValidationError(`Deadline ${input.lifetime.deadline_at} must be in the future`)
-      }
-      if (input.lifetime.kind === 'until_date' && Date.parse(input.lifetime.expires_at) <= nowMs) {
-        throw new EventerValidationError(`Expiry ${input.lifetime.expires_at} must be in the future`)
-      }
+      this.validateConditionAndLifetime(input.condition, input.lifetime, nowMs)
 
       const feedMeta = this.db.prepare('SELECT last_seq FROM eventer_feed_meta WHERE id = 1').get() as { last_seq: number }
       const listenerId = deterministicId('sub', input.operation_id)
@@ -1237,6 +1353,710 @@ export class EventerStore {
   setBrokerReceipt(deliveryId: string, receipt: BrokerInboxReceipt | null): void {
     this.db.prepare('UPDATE eventer_deliveries SET broker_receipt_json = ?, updated_at = ? WHERE delivery_id = ?')
       .run(receipt ? JSON.stringify(receipt) : null, new Date(this.now()).toISOString(), deliveryId)
+  }
+
+  markDeliveryResolveStage(deliveryId: string, stage: string, nowMs = this.now()): void {
+    this.db.prepare('UPDATE eventer_deliveries SET resolve_stage = ?, updated_at = ? WHERE delivery_id = ?')
+      .run(stage, new Date(nowMs).toISOString(), deliveryId)
+  }
+
+  private cancelCardWaitListenersInTx(
+    cardId: string,
+    reason: string,
+    nowIso: string,
+    options: { exceptListenerId?: string; cancelMatchedPending?: boolean } = {},
+  ): { changes: EventerChange[]; cancelledIds: string[] } {
+    const changes: EventerChange[] = []
+    const cancelledIds: string[] = []
+    const rows = this.db.prepare(`
+      SELECT * FROM eventer_listeners
+      WHERE json_extract(card_binding_json, '$.card_id') = ?
+        AND (? IS NULL OR listener_id != ?)
+        AND status IN ('armed', 'paused', 'matched', 'timed_out', 'expired')
+    `).all(cardId, options.exceptListenerId ?? null, options.exceptListenerId ?? null) as Array<Record<string, unknown>>
+
+    for (const row of rows) {
+      const listener = this.rowToStoredWatch(row).listener
+      const pendingDeliveries = this.db.prepare(`
+        SELECT * FROM eventer_deliveries
+        WHERE listener_id = ? AND status IN ('pending', 'retrying')
+      `).all(listener.listener_id) as Array<Record<string, unknown>>
+
+      if (['matched', 'timed_out', 'expired'].includes(listener.status) && (!options.cancelMatchedPending || pendingDeliveries.length === 0)) {
+        continue
+      }
+
+      const nextListener: EventerListener = {
+        ...listener,
+        status: 'cancelled',
+        status_reason: reason,
+        partial_state: null,
+      }
+      this.db.prepare('UPDATE eventer_listeners SET status = ?, status_reason = ?, partial_state_json = NULL, due_at_ms = NULL, updated_at = ? WHERE listener_id = ?')
+        .run('cancelled', reason, nowIso, listener.listener_id)
+      changes.push({ kind: 'listener_changed', listener: nextListener })
+      cancelledIds.push(listener.listener_id)
+
+      for (const delRow of pendingDeliveries) {
+        const currentDel = this.rowToDelivery(delRow).delivery
+        const nextDel: EventerDelivery = {
+          ...currentDel,
+          status: 'obsolete',
+          parked_reason: reason,
+        }
+        this.db.prepare('UPDATE eventer_deliveries SET status = ?, parked_reason = ?, next_attempt_at_ms = NULL, updated_at = ? WHERE delivery_id = ?')
+          .run('obsolete', reason, nowIso, currentDel.delivery_id)
+        changes.push({ kind: 'delivery_updated', delivery: nextDel })
+      }
+    }
+
+    this.db.prepare(`
+      UPDATE eventer_card_wait_intents
+      SET phase = 'cancelled', status_reason = ?, updated_at = ?
+      WHERE card_id = ?
+        AND (? IS NULL OR listener_id != ?)
+        AND phase IN ('intent_written', 'listener_pending', 'card_written')
+    `).run(reason, nowIso, cardId, options.exceptListenerId ?? null, options.exceptListenerId ?? null)
+
+    this.db.prepare(`
+      UPDATE eventer_manual_wait_exceptions
+      SET active = 0
+      WHERE card_id = ? AND active = 1
+    `).run(cardId)
+
+    return { changes, cancelledIds }
+  }
+
+  writeCardWaitIntent(
+    input: {
+      operation_id: string
+      jira_actor: string
+      card_id: string
+      issue_id: string
+      card_key: string
+      expected_from_status: string
+      expected_owner: string | null
+      pre_wait_generation: string | null
+      blocker: CardWaitBlocker
+      next_check_in: string
+      label: string
+      family?: EventerFamily
+      condition: EventerCondition
+      lifetime: EventerLifetime
+      action: EventerListenerAction
+      caller: EventerCaller
+      target: ResolvedTargetBinding
+      waiting_on: EventerWaitingOn
+    },
+    nowMs = this.now(),
+  ): {
+    duplicate: boolean
+    intent: CardWaitIntent
+    listener: EventerListener | null
+    delivery: EventerDelivery | null
+  } {
+    const family = input.family ?? inferFamily(input.condition)
+    const signature = JSON.stringify({
+      card_id: input.card_id,
+      blocker: input.blocker,
+      next_check_in: input.next_check_in,
+      label: input.label,
+      family,
+      condition: input.condition,
+      lifetime: input.lifetime,
+      action: {
+        kind: input.action.kind,
+        target_id: input.target.recipient.target_id,
+        message: input.action.message ?? null,
+      },
+      caller_id: input.caller.id,
+    })
+    const nowIso = new Date(nowMs).toISOString()
+
+    return this.inTx(() => {
+      if (this.db.prepare('SELECT 1 FROM eventer_manual_wait_exceptions WHERE operation_id = ?').get(input.operation_id)) {
+        throw new EventerOperationConflictError('Operation ID was already used for a manual exception')
+      }
+      const existingListener = this.db.prepare('SELECT * FROM eventer_listeners WHERE operation_id = ?')
+        .get(input.operation_id) as Record<string, unknown> | undefined
+      const existingIntentRow = this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?')
+        .get(input.operation_id) as Record<string, unknown> | undefined
+
+      if (existingIntentRow) {
+        const intent = this.rowToCardWaitIntent(existingIntentRow)
+        if (intent.request_signature !== signature || (intent.phase === 'intent_written' && existingListener)) {
+          throw new EventerOperationConflictError(`operation_id "${input.operation_id}" was already used for a different card wait`)
+        }
+        const listener = existingListener ? this.rowToStoredWatch(existingListener).listener : null
+        const delRow = listener
+          ? this.db.prepare('SELECT * FROM eventer_deliveries WHERE listener_id = ? AND listener_revision = ? LIMIT 1')
+              .get(listener.listener_id, listener.revision) as Record<string, unknown> | undefined
+          : undefined
+        return {
+          duplicate: true,
+          intent,
+          listener,
+          delivery: delRow ? this.rowToDelivery(delRow).delivery : null,
+        }
+      }
+
+      if (existingListener) {
+        throw new EventerOperationConflictError(`operation_id "${input.operation_id}" was already used for a non-card subscription`)
+      }
+
+      this.validateConditionAndLifetime(input.condition, input.lifetime, nowMs)
+
+      const listenerId = deterministicId('sub', input.operation_id)
+      const normalizedAction: EventerListenerAction = {
+        kind: input.action.kind,
+        target_id: input.target.recipient.target_id,
+        ...(input.action.message ? { message: input.action.message } : {}),
+      }
+
+      this.db.prepare(`
+        INSERT INTO eventer_card_wait_intents (
+          operation_id, jira_actor, request_signature, card_id, issue_id, card_key,
+          expected_from_status, expected_owner, pre_wait_generation, wait_generation,
+          blocker_json, next_check_in, listener_id, caller_json, family, label,
+          condition_json, lifetime_json, action_json, target_json, waiting_on_json,
+          phase, status_reason, armed_after_seq, armed_at_ms, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent_written', NULL, NULL, NULL, ?, ?)
+      `).run(
+        input.operation_id,
+        input.jira_actor,
+        signature,
+        input.card_id,
+        input.issue_id,
+        input.card_key,
+        input.expected_from_status,
+        input.expected_owner,
+        input.pre_wait_generation,
+        JSON.stringify(input.blocker),
+        input.next_check_in,
+        listenerId,
+        JSON.stringify(input.caller),
+        family,
+        input.label,
+        JSON.stringify(input.condition),
+        JSON.stringify(input.lifetime),
+        JSON.stringify(normalizedAction),
+        JSON.stringify(input.target),
+        JSON.stringify(input.waiting_on),
+        nowIso,
+        nowIso,
+      )
+
+      const inserted = this.rowToCardWaitIntent(
+        this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(input.operation_id) as Record<string, unknown>,
+      )
+      return { duplicate: false, intent: inserted, listener: null, delivery: null }
+    })
+  }
+
+  registerPendingCardWaitListener(
+    operationId: string,
+    nowMs = this.now(),
+  ): { intent: CardWaitIntent; listener: EventerListener } {
+    const nowIso = new Date(nowMs).toISOString()
+    let emitDelta: EventerDelta | null = null
+    const res = this.inTx(() => {
+      const intentRow = this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown> | undefined
+      if (!intentRow) throw new EventerNotFoundError(`Card wait intent "${operationId}" not found`)
+      const intent = this.rowToCardWaitIntent(intentRow)
+
+      const existingListenerRow = this.db.prepare('SELECT * FROM eventer_listeners WHERE listener_id = ?').get(intent.listener_id) as Record<string, unknown> | undefined
+      if (existingListenerRow || intent.phase !== 'intent_written') {
+        if (!existingListenerRow) {
+          throw new EventerStateTransitionError(`Card wait intent "${operationId}" is in phase ${intent.phase} without a listener`)
+        }
+        return { intent, listener: this.rowToStoredWatch(existingListenerRow).listener }
+      }
+
+      const feedMeta = this.db.prepare('SELECT last_seq FROM eventer_feed_meta WHERE id = 1').get() as { last_seq: number }
+      const initialProgress = createInitialProgress()
+      const pendingWaitGen = intent.pre_wait_generation ?? `pending:${operationId}`
+      const pendingReason = `Pending Jira Block card write (operation_id: ${operationId}); retry the same Block operation to complete arming`
+      const listener: EventerListener = {
+        listener_id: intent.listener_id,
+        revision: 1,
+        operation_id: intent.operation_id,
+        caller: intent.caller,
+        family: intent.family,
+        label: intent.label,
+        condition: intent.condition,
+        lifetime: intent.lifetime,
+        armed_at: nowIso,
+        status: 'paused',
+        status_reason: pendingReason,
+        action: intent.action,
+        card_binding: {
+          card_id: intent.card_id,
+          card_key: intent.card_key,
+          wait_generation: pendingWaitGen,
+        },
+        partial_state: null,
+      }
+
+      const signature = canonicalConditionSignature({
+        operation_id: intent.operation_id,
+        label: intent.label,
+        family: intent.family,
+        condition: intent.condition,
+        lifetime: intent.lifetime,
+        action: intent.action,
+        caller: intent.caller,
+        target: intent.target,
+      })
+
+      this.db.prepare(`
+        INSERT INTO eventer_listeners (
+          listener_id, revision, operation_id, request_signature, caller_json, family, label,
+          condition_json, lifetime_json, armed_at, armed_at_ms, armed_after_seq,
+          status, status_reason, action_json, card_binding_json, partial_state_json,
+          progress_json, due_at_ms, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)
+      `).run(
+        listener.listener_id,
+        listener.revision,
+        listener.operation_id,
+        signature,
+        JSON.stringify(listener.caller),
+        listener.family,
+        listener.label,
+        JSON.stringify(listener.condition),
+        JSON.stringify(listener.lifetime),
+        listener.armed_at,
+        nowMs,
+        feedMeta.last_seq,
+        listener.status,
+        listener.status_reason,
+        JSON.stringify(listener.action),
+        JSON.stringify(listener.card_binding),
+        JSON.stringify(initialProgress),
+        nowIso,
+      )
+      this.upsertTarget(intent.target.recipient)
+
+      this.db.prepare(`
+        UPDATE eventer_card_wait_intents
+        SET phase = 'listener_pending', status_reason = ?, armed_after_seq = ?, armed_at_ms = ?, updated_at = ?
+        WHERE operation_id = ?
+      `).run(pendingReason, feedMeta.last_seq, nowMs, nowIso, operationId)
+
+      emitDelta = this.appendDelta([{ kind: 'listener_changed', listener }], nowIso, nowMs)
+      this.pruneRetention(nowMs)
+      const updatedIntent = this.rowToCardWaitIntent(
+        this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown>,
+      )
+      return { intent: updatedIntent, listener }
+    })
+    if (emitDelta) this.emitDeltas([emitDelta])
+    return res
+  }
+
+  markCardWaitWritten(
+    operationId: string,
+    waitGeneration: string,
+    cardKey: string,
+    nowMs = this.now(),
+  ): { intent: CardWaitIntent; listener: EventerListener } {
+    const nowIso = new Date(nowMs).toISOString()
+    let emitDelta: EventerDelta | null = null
+    const res = this.inTx(() => {
+      const intentRow = this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown> | undefined
+      if (!intentRow) throw new EventerNotFoundError(`Card wait intent "${operationId}" not found`)
+      const intent = this.rowToCardWaitIntent(intentRow)
+      const listenerRow = this.db.prepare('SELECT * FROM eventer_listeners WHERE listener_id = ?').get(intent.listener_id) as Record<string, unknown> | undefined
+      if (!listenerRow) throw new EventerNotFoundError(`Pending listener "${intent.listener_id}" not found`)
+      const watch = this.rowToStoredWatch(listenerRow)
+
+      if (intent.phase !== 'listener_pending') {
+        return { intent, listener: watch.listener }
+      }
+
+      const binding = { card_id: intent.card_id, card_key: cardKey, wait_generation: waitGeneration }
+      const reason = `Jira card wait written (wait_generation: ${waitGeneration}); pending listener arm (operation_id: ${operationId})`
+      const nextListener: EventerListener = {
+        ...watch.listener,
+        status_reason: reason,
+        card_binding: binding,
+      }
+      this.db.prepare(`
+        UPDATE eventer_listeners
+        SET status_reason = ?, card_binding_json = ?, updated_at = ?
+        WHERE listener_id = ?
+      `).run(reason, JSON.stringify(binding), nowIso, intent.listener_id)
+
+      this.db.prepare(`
+        UPDATE eventer_card_wait_intents
+        SET phase = 'card_written', wait_generation = ?, card_key = ?, status_reason = ?, updated_at = ?
+        WHERE operation_id = ?
+      `).run(waitGeneration, cardKey, reason, nowIso, operationId)
+
+      emitDelta = this.appendDelta([{ kind: 'listener_changed', listener: nextListener }], nowIso, nowMs)
+      const updatedIntent = this.rowToCardWaitIntent(
+        this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown>,
+      )
+      return { intent: updatedIntent, listener: nextListener }
+    })
+    if (emitDelta) this.emitDeltas([emitDelta])
+    return res
+  }
+
+  armCardWaitListener(
+    operationId: string,
+    nowMs = this.now(),
+    targetResolver?: (targetId: string) => ResolvedTargetBinding | undefined,
+  ): { intent: CardWaitIntent; listener: EventerListener; deliveries: EventerDelivery[] } {
+    const nowIso = new Date(nowMs).toISOString()
+    let emitDelta: EventerDelta | null = null
+    const res = this.inTx(() => {
+      const intentRow = this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown> | undefined
+      if (!intentRow) throw new EventerNotFoundError(`Card wait intent "${operationId}" not found`)
+      const intent = this.rowToCardWaitIntent(intentRow)
+      const listenerRow = this.db.prepare('SELECT * FROM eventer_listeners WHERE listener_id = ?').get(intent.listener_id) as Record<string, unknown> | undefined
+      if (!listenerRow) throw new EventerNotFoundError(`Listener "${intent.listener_id}" not found`)
+      const stored = this.rowToStoredWatch(listenerRow)
+
+      if (intent.phase === 'armed' || intent.phase === 'failed' || intent.phase === 'cancelled' ||
+          stored.listener.status !== 'paused') {
+        return { intent, listener: stored.listener, deliveries: [] }
+      }
+      if (intent.phase !== 'card_written' || !intent.wait_generation) {
+        throw new EventerStateTransitionError(`Cannot arm listener "${intent.listener_id}" without verified wait_generation`)
+      }
+
+      // Criterion 5: end any previous active/paused/pending listeners on this card.
+      const retired = this.cancelCardWaitListenersInTx(
+        intent.card_id,
+        `Superseded by new card wait (operation_id: ${operationId})`,
+        nowIso,
+        { exceptListenerId: intent.listener_id, cancelMatchedPending: true },
+      )
+      const changes: EventerChange[] = [...retired.changes]
+
+      const binding = {
+        card_id: intent.card_id,
+        card_key: intent.card_key,
+        wait_generation: intent.wait_generation,
+      }
+      let watch: StoredWatch = {
+        ...stored,
+        listener: {
+          ...stored.listener,
+          status: 'armed',
+          status_reason: null,
+          card_binding: binding,
+        },
+        due_at_ms: computeNextDueAtMs(stored.listener.condition, stored.listener.lifetime, stored.progress, null),
+      }
+
+      const currentStates = this.readStatesMap()
+      const sourceHealth = this.readSourcesMap()
+
+      // Criterion 4 (part A): check current state / not_before timer already true at arming.
+      const deliveries: EventerDelivery[] = []
+      const target = targetResolver?.(watch.listener.action.target_id) ?? intent.target
+      const applyDecision = (decision: ReturnType<typeof evaluateWatch>) => {
+        watch = {
+          ...watch,
+          listener: {
+            ...watch.listener,
+            status: decision.nextStatus,
+            status_reason: decision.nextStatusReason,
+            partial_state: decision.nextPartialState,
+          },
+          progress: decision.progress,
+          due_at_ms: decision.nextDueAtMs,
+        }
+        if (!decision.reservation) return
+        const delivery = this.insertDeliveryForReservation(watch.listener, decision.reservation, target, nowIso, nowMs)
+        if (delivery) {
+          deliveries.push(delivery)
+          changes.push({ kind: 'delivery_updated', delivery })
+        }
+      }
+      applyDecision(evaluateWatch(watch, { kind: 'registration_check', currentStates, sourceHealth }, nowMs))
+
+      // Criterion 4 (part B): replay any facts that arrived between Step 2 (pending) and Step 5 (arm).
+      if (watch.listener.status === 'armed') {
+        const missedRows = this.db.prepare(`
+          SELECT sequence, entry_json FROM eventer_history
+          WHERE kind = 'fact' AND sequence > ?
+          ORDER BY sequence ASC
+        `).all(watch.armed_after_seq) as Array<{ sequence: number; entry_json: string }>
+        for (const row of missedRows) {
+          if (watch.listener.status !== 'armed') break
+          const entry = JSON.parse(row.entry_json) as EventerHistoryEntry
+          if (entry.kind !== 'fact' || !entry.event || entry.event.kind !== 'fact') continue
+          applyDecision(evaluateWatch(watch, {
+            kind: 'fact',
+            event: entry.event,
+            sequence: row.sequence,
+            currentStates,
+            sourceHealth: sourceHealth.get(entry.event.source_id),
+          }, nowMs))
+        }
+      }
+
+      // Check overdue timers/deadlines if still armed and due_at_ms <= nowMs.
+      if (watch.listener.status === 'armed' && watch.due_at_ms !== null && watch.due_at_ms <= nowMs) {
+        applyDecision(evaluateWatch(watch, {
+          kind: 'tick',
+          currentStates,
+          sourceHealth,
+          coverageGaps: this.readGaps(),
+        }, nowMs))
+      }
+
+      this.db.prepare(`
+        UPDATE eventer_listeners
+        SET status = ?, status_reason = ?, card_binding_json = ?, partial_state_json = ?, progress_json = ?, due_at_ms = ?, updated_at = ?
+        WHERE listener_id = ?
+      `).run(
+        watch.listener.status,
+        watch.listener.status_reason,
+        JSON.stringify(binding),
+        watch.listener.partial_state === null ? null : JSON.stringify(watch.listener.partial_state),
+        JSON.stringify(watch.progress),
+        watch.due_at_ms,
+        nowIso,
+        watch.listener.listener_id,
+      )
+
+      this.db.prepare(`
+        UPDATE eventer_card_wait_intents
+        SET phase = 'armed', status_reason = NULL, updated_at = ?
+        WHERE operation_id = ?
+      `).run(nowIso, operationId)
+
+      changes.push({ kind: 'listener_changed', listener: watch.listener })
+      emitDelta = this.appendDelta(changes, nowIso, nowMs)
+      this.pruneRetention(nowMs)
+      const updatedIntent = this.rowToCardWaitIntent(
+        this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown>,
+      )
+      return { intent: updatedIntent, listener: watch.listener, deliveries }
+    })
+    if (emitDelta) this.emitDeltas([emitDelta])
+    return res
+  }
+
+  recordCardWaitPendingError(operationId: string, reason: string, nowMs = this.now()): { intent: CardWaitIntent | null; listener: EventerListener | null } {
+    const nowIso = new Date(nowMs).toISOString()
+    let emitDelta: EventerDelta | null = null
+    const res = this.inTx(() => {
+      const intentRow = this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown> | undefined
+      if (!intentRow) return { intent: null, listener: null }
+      const intent = this.rowToCardWaitIntent(intentRow)
+      if (intent.phase === 'armed' || intent.phase === 'failed' || intent.phase === 'cancelled') {
+        const listener = this.getListener(intent.listener_id)
+        return { intent, listener }
+      }
+      this.db.prepare('UPDATE eventer_card_wait_intents SET status_reason = ?, updated_at = ? WHERE operation_id = ?')
+        .run(reason, nowIso, operationId)
+      const listenerRow = this.db.prepare('SELECT * FROM eventer_listeners WHERE listener_id = ?').get(intent.listener_id) as Record<string, unknown> | undefined
+      let listener: EventerListener | null = null
+      if (listenerRow) {
+        const current = this.rowToStoredWatch(listenerRow).listener
+        if (current.status === 'paused') {
+          listener = { ...current, status_reason: reason }
+          this.db.prepare('UPDATE eventer_listeners SET status_reason = ?, updated_at = ? WHERE listener_id = ?')
+            .run(reason, nowIso, current.listener_id)
+          emitDelta = this.appendDelta([{ kind: 'listener_changed', listener }], nowIso, nowMs)
+        } else {
+          listener = current
+        }
+      }
+      const updatedIntent = this.rowToCardWaitIntent(
+        this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown>,
+      )
+      return { intent: updatedIntent, listener }
+    })
+    if (emitDelta) this.emitDeltas([emitDelta])
+    return res
+  }
+
+  failCardWaitIntent(operationId: string, reason: string, nowMs = this.now()): { intent: CardWaitIntent | null; listener: EventerListener | null } {
+    const nowIso = new Date(nowMs).toISOString()
+    let emitDelta: EventerDelta | null = null
+    const res = this.inTx(() => {
+      const intentRow = this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown> | undefined
+      if (!intentRow) return { intent: null, listener: null }
+      const intent = this.rowToCardWaitIntent(intentRow)
+      let listener = this.getListener(intent.listener_id)
+      if (intent.phase === 'armed' || intent.phase === 'failed' || intent.phase === 'cancelled' ||
+          (listener && listener.status !== 'paused')) {
+        return { intent, listener }
+      }
+      this.db.prepare("UPDATE eventer_card_wait_intents SET phase = 'failed', status_reason = ?, updated_at = ? WHERE operation_id = ?")
+        .run(reason, nowIso, operationId)
+      if (listener) {
+        listener = { ...listener, status: 'failed_to_arm', status_reason: reason }
+        this.db.prepare('UPDATE eventer_listeners SET status = ?, status_reason = ?, due_at_ms = NULL, updated_at = ? WHERE listener_id = ?')
+          .run('failed_to_arm', reason, nowIso, listener.listener_id)
+        emitDelta = this.appendDelta([{ kind: 'listener_changed', listener }], nowIso, nowMs)
+      }
+      const updatedIntent = this.rowToCardWaitIntent(
+        this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown>,
+      )
+      return { intent: updatedIntent, listener }
+    })
+    if (emitDelta) this.emitDeltas([emitDelta])
+    return res
+  }
+
+  retireCardWaitListeners(
+    cardId: string,
+    reason: string,
+    options: { exceptListenerId?: string; cancelMatchedPending?: boolean } = {},
+    nowMs = this.now(),
+  ): string[] {
+    const nowIso = new Date(nowMs).toISOString()
+    let emitDelta: EventerDelta | null = null
+    const cancelledIds = this.inTx(() => {
+      const retired = this.cancelCardWaitListenersInTx(cardId, reason, nowIso, {
+        exceptListenerId: options.exceptListenerId,
+        cancelMatchedPending: options.cancelMatchedPending ?? true,
+      })
+      if (retired.changes.length) {
+        emitDelta = this.appendDelta(retired.changes, nowIso, nowMs)
+      }
+      return retired.cancelledIds
+    })
+    if (emitDelta) this.emitDeltas([emitDelta])
+    return cancelledIds
+  }
+
+  obsoleteCardWaitDeliveryAndCancelListener(deliveryId: string, reason: string, nowMs = this.now()): EventerDelivery | null {
+    const nowIso = new Date(nowMs).toISOString()
+    let emitDelta: EventerDelta | null = null
+    const updated = this.inTx(() => {
+      const delRow = this.db.prepare('SELECT * FROM eventer_deliveries WHERE delivery_id = ?').get(deliveryId) as Record<string, unknown> | undefined
+      if (!delRow) return null
+      const currentDel = this.rowToDelivery(delRow).delivery
+      const changes: EventerChange[] = []
+      const nextDel: EventerDelivery = {
+        ...currentDel,
+        status: 'obsolete',
+        parked_reason: reason,
+      }
+      this.db.prepare('UPDATE eventer_deliveries SET status = ?, parked_reason = ?, next_attempt_at_ms = NULL, updated_at = ? WHERE delivery_id = ?')
+        .run('obsolete', reason, nowIso, deliveryId)
+      changes.push({ kind: 'delivery_updated', delivery: nextDel })
+
+      const listenerRow = this.db.prepare('SELECT * FROM eventer_listeners WHERE listener_id = ?').get(currentDel.listener_id) as Record<string, unknown> | undefined
+      if (listenerRow) {
+        const currentListener = this.rowToStoredWatch(listenerRow).listener
+        if (currentListener.status !== 'cancelled') {
+          const nextListener: EventerListener = {
+            ...currentListener,
+            status: 'cancelled',
+            status_reason: reason,
+            partial_state: null,
+          }
+          this.db.prepare('UPDATE eventer_listeners SET status = ?, status_reason = ?, partial_state_json = NULL, due_at_ms = NULL, updated_at = ? WHERE listener_id = ?')
+            .run('cancelled', reason, nowIso, currentListener.listener_id)
+          changes.push({ kind: 'listener_changed', listener: nextListener })
+        }
+      }
+
+      emitDelta = this.appendDelta(changes, nowIso, nowMs)
+      return nextDel
+    })
+    if (emitDelta) this.emitDeltas([emitDelta])
+    return updated
+  }
+
+  hasOtherActiveCardWaits(cardId: string, excludeListenerId: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM eventer_listeners
+      WHERE json_extract(card_binding_json, '$.card_id') = ?
+        AND listener_id != ?
+        AND status IN ('armed', 'paused')
+      LIMIT 1
+    `).get(cardId, excludeListenerId))
+  }
+
+  listRecoverableCardWaitIntents(): CardWaitIntent[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM eventer_card_wait_intents
+      WHERE phase IN ('intent_written', 'listener_pending', 'card_written')
+      ORDER BY created_at ASC, operation_id ASC
+    `).all() as Array<Record<string, unknown>>
+    return rows.map(r => this.rowToCardWaitIntent(r))
+  }
+
+  getCardWaitIntent(operationId: string): CardWaitIntent | null {
+    const row = this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown> | undefined
+    return row ? this.rowToCardWaitIntent(row) : null
+  }
+
+  manualWaitConflict(input: {
+    operation_id: string
+    card_id: string
+    blocker?: CardWaitBlocker | null
+    next_check_in?: string
+    manual_exception?: { condition: string; reason: string; owner: string }
+  }, actor: string, generation?: string) {
+    const row = this.db.prepare('SELECT * FROM eventer_manual_wait_exceptions WHERE operation_id = ?')
+      .get(input.operation_id) as Record<string, unknown> | undefined
+    const exception = input.manual_exception
+    if (row ? !exception || !row.active || row.card_id !== input.card_id || row.recorded_by !== actor ||
+      row.condition_text !== exception.condition || row.reason !== exception.reason || row.owner !== exception.owner ||
+      row.next_check_in !== input.next_check_in || !isDeepStrictEqual(JSON.parse(String(row.blocker_json)), input.blocker) ||
+      (generation !== undefined && row.wait_generation !== generation)
+      : exception && (this.getCardWaitIntent(input.operation_id) ||
+        this.db.prepare('SELECT 1 FROM eventer_listeners WHERE operation_id = ?').get(input.operation_id))) {
+      return {
+        outcome: 'not-saved' as const, code: 'operation_conflict' as const,
+        operation_id: input.operation_id, card_id: input.card_id,
+        message: 'Operation ID was already used for another wait. Use a new operation_id.',
+      }
+    }
+  }
+
+  recordManualWaitException(record: ManualWaitExceptionRecord, nowMs = this.now()) {
+    const nowIso = new Date(nowMs).toISOString()
+    let emitDelta: EventerDelta | null = null
+    const saved = this.inTx(() => {
+      const conflict = this.manualWaitConflict({ ...record, manual_exception: record }, record.recorded_by, record.wait_generation)
+      if (conflict) return conflict
+      const existing = this.db.prepare('SELECT recorded_at FROM eventer_manual_wait_exceptions WHERE operation_id = ?')
+        .get(record.operation_id) as { recorded_at: string } | undefined
+      if (existing) return { ...record, recorded_at: existing.recorded_at }
+      const retired = this.cancelCardWaitListenersInTx(
+        record.card_id,
+        `Replaced by explicit manual wait exception (operation_id: ${record.operation_id})`,
+        nowIso,
+        { cancelMatchedPending: true },
+      )
+      this.db.prepare(`
+        INSERT INTO eventer_manual_wait_exceptions (
+          operation_id, card_id, card_key, wait_generation, blocker_json,
+          condition_text, reason, owner, next_check_in, recorded_by, recorded_at, active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        record.operation_id,
+        record.card_id,
+        record.card_key,
+        record.wait_generation,
+        JSON.stringify(record.blocker),
+        record.condition,
+        record.reason,
+        record.owner,
+        record.next_check_in,
+        record.recorded_by,
+        record.recorded_at,
+        record.active ? 1 : 0,
+      )
+      if (retired.changes.length) {
+        emitDelta = this.appendDelta(retired.changes, nowIso, nowMs)
+      }
+      return record
+    })
+    if (emitDelta) this.emitDeltas([emitDelta])
+    return saved
   }
 
   ingestFact(
@@ -1802,6 +2622,12 @@ export class EventerStore {
       if (watch.listener.status !== 'paused') {
         throw new EventerStateTransitionError(`Cannot resume subscription ${listenerId} in status ${watch.listener.status}`)
       }
+      const pendingIntent = this.db.prepare(
+        "SELECT phase FROM eventer_card_wait_intents WHERE listener_id = ? AND phase IN ('intent_written', 'listener_pending', 'card_written') LIMIT 1",
+      ).get(listenerId) as { phase: string } | undefined
+      if (pendingIntent) {
+        throw new EventerStateTransitionError(`Card wait listener ${listenerId} is pending Jira card write confirmation (${pendingIntent.phase}); retry the Block operation instead of resuming directly`)
+      }
       if (watch.listener.condition.type === 'missing_expected_event') {
         watch.progress.missing_had_gap = true
         watch.progress.missing_gap_reason = 'Watch was paused during the observation window'
@@ -1881,7 +2707,23 @@ export class EventerStore {
       }
       this.db.prepare('UPDATE eventer_listeners SET status = ?, status_reason = ?, due_at_ms = NULL, updated_at = ? WHERE listener_id = ?')
         .run(next.status, next.status_reason, nowIso, listenerId)
-      emitDelta = this.appendDelta([{ kind: 'listener_changed', listener: next }], nowIso, nowMs)
+      this.db.prepare(`
+        UPDATE eventer_card_wait_intents
+        SET phase = 'cancelled', status_reason = ?, updated_at = ?
+        WHERE listener_id = ? AND phase IN ('intent_written', 'listener_pending', 'card_written')
+      `).run(next.status_reason, nowIso, listenerId)
+      const pendingDeliveries = this.db.prepare(
+        "SELECT * FROM eventer_deliveries WHERE listener_id = ? AND status IN ('pending', 'retrying')",
+      ).all(listenerId) as Array<Record<string, unknown>>
+      const changes: EventerChange[] = [{ kind: 'listener_changed', listener: next }]
+      for (const delRow of pendingDeliveries) {
+        const del = this.rowToDelivery(delRow).delivery
+        const nextDel: EventerDelivery = { ...del, status: 'obsolete', parked_reason: next.status_reason }
+        this.db.prepare('UPDATE eventer_deliveries SET status = ?, parked_reason = ?, next_attempt_at_ms = NULL, updated_at = ? WHERE delivery_id = ?')
+          .run('obsolete', next.status_reason, nowIso, del.delivery_id)
+        changes.push({ kind: 'delivery_updated', delivery: nextDel })
+      }
+      emitDelta = this.appendDelta(changes, nowIso, nowMs)
       return next
     })
     if (emitDelta) this.emitDeltas([emitDelta])
@@ -1942,6 +2784,7 @@ export class EventerStore {
       nextStatus: EventerDelivery['status']
       parked_reason: string | null
       next_attempt_at_ms: number | null
+      execution?: EventerDelivery['execution']
     },
     nowMs = this.now(),
   ): EventerDelivery {
@@ -1979,10 +2822,11 @@ export class EventerStore {
               via: attemptResult.via ?? delivery.acceptance.via,
             }
           : delivery.acceptance,
+        execution: attemptResult.execution ?? delivery.execution,
       }
       this.db.prepare(`
         UPDATE eventer_deliveries
-        SET cycle_attempts = cycle_attempts + ?, status = ?, parked_reason = ?, next_attempt_at_ms = ?, attempts_json = ?, acceptance_json = ?, updated_at = ?
+        SET cycle_attempts = cycle_attempts + ?, status = ?, parked_reason = ?, next_attempt_at_ms = ?, attempts_json = ?, acceptance_json = ?, execution_json = ?, updated_at = ?
         WHERE delivery_id = ?
       `).run(
         attemptResult.waitingForReceiver ? 0 : 1,
@@ -1991,6 +2835,7 @@ export class EventerStore {
         attemptResult.next_attempt_at_ms,
         JSON.stringify(nextDelivery.attempts),
         JSON.stringify(nextDelivery.acceptance),
+        JSON.stringify(nextDelivery.execution),
         nowIso,
         deliveryId,
       )
@@ -2102,11 +2947,20 @@ export class EventerStore {
   }
 
   isCardWaitClaimed(cardId: string, generation: string): boolean {
-    return Boolean(this.db.prepare(`
+    if (this.db.prepare(`
       SELECT 1 FROM eventer_listeners l
       WHERE ${hasCardClaim('l')}
         AND json_extract(card_binding_json, '$.card_id') = ?
         AND json_extract(card_binding_json, '$.wait_generation') = ?
+      LIMIT 1
+    `).get(cardId, generation)) {
+      return true
+    }
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM eventer_card_wait_intents
+      WHERE card_id = ?
+        AND phase IN ('listener_pending', 'card_written')
+        AND (wait_generation = ? OR wait_generation IS NULL)
       LIMIT 1
     `).get(cardId, generation))
   }

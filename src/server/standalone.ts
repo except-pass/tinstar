@@ -89,12 +89,34 @@ export function startServer(opts: ServerOptions) {
   delete process.env.TINSTAR_WAIT_NKEY_SEED
   delete process.env.TINSTAR_TEND_NKEY_SEED
   delete process.env.TINSTAR_EVENTER_NKEY_SEED
+  let eventerCardWaitAdapter: ReturnType<ReconciliationSources['createEventerCardWaitAdapter']> | undefined
+  if (reconciliation.eventerSettings && reconciliation.jiraWork) {
+    let mateLabels: string[] = []
+    let callerGrantIds: Array<{ callerId: string; mate?: string; home?: string }> = []
+    try {
+      const rawCfg = JSON.parse(readFileSync(join(configDir, 'config.json'), 'utf8'))
+      if (Array.isArray(rawCfg.mcp?.mateLabels)) mateLabels = rawCfg.mcp.mateLabels.filter((x: unknown): x is string => typeof x === 'string')
+      if (Array.isArray(rawCfg.mcp?.callerGrants)) {
+        callerGrantIds = rawCfg.mcp.callerGrants
+          .filter((g: unknown): g is { callerId: string; mate?: string; home?: string } =>
+            Boolean(g && typeof g === 'object' && typeof (g as { callerId?: unknown }).callerId === 'string'))
+          .map((g: { callerId: string; mate?: string; home?: string }) => ({ callerId: g.callerId, mate: g.mate, home: g.home }))
+      }
+    } catch { /* config unavailable */ }
+    eventerCardWaitAdapter = reconciliation.createEventerCardWaitAdapter({ mateLabels, callerGrantIds })
+  }
   const eventer = reconciliation.eventerSettings
-    ? new EventerService(reconciliation.eventerSettings, { configRoot: configDir })
+    ? new EventerService(reconciliation.eventerSettings, { configRoot: configDir, cardWaitAdapter: eventerCardWaitAdapter })
     : undefined
   if (eventer) {
     reconciliation.isCardWaitClaimedByEventer = (cardId, generation) => eventer.isCardWaitClaimed(cardId, generation)
     reconciliation.onBoardObservation = (observation, removed) => eventer.syncBoardObservation(observation, removed)
+    if (reconciliation.jiraWork) {
+      reconciliation.jiraWork.requireWaitRegistration = eventer.requireWaitRegistration
+      reconciliation.jiraWork.setWaitChangeListener(({ cardId, reason }) => {
+        eventer.retireCardWait(cardId, reason)
+      })
+    }
     eventer.start(eventerBrokerSeed)
   }
   const stopWorkWaits = startWorkWaits(reconciliation, waitBrokerSeed)

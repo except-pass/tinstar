@@ -31,6 +31,8 @@ import type { WorkerLinkReport } from './workerLinkReport'
 import { registerDomainReadTools, type DomainReadTools } from './domainReads'
 import { authorizePrReadGrant } from './prReadGrant'
 import { resolveEventerCaller } from './callerGrants'
+import { createJiraCardWaitAdapter, type TendHoldPolicy } from './cardWaitBridge'
+import { loadReconciliationConfig } from './config'
 import type { EventerService } from '../eventer/service'
 import { eventsToolSchema, subscriptionsToolSchema } from '../eventer/schemas'
 import { createToolCatalog } from './toolCatalog'
@@ -112,9 +114,9 @@ type CardInput<T> = T extends unknown ? Omit<T, 'lease_token'> : never
 const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] })
 const callerLabel = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,99}$/)
 const mateWorkRead = getWorkSchema.pick({ details: true }).extend({ card_id: jiraWorkIdSchema }).strict()
-const mateWorkEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true })
+const mateWorkEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true, manual_exception: true })
   .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
-const mateWorkDateOnlyEdit = jiraEditDateOnlySchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true })
+const mateWorkDateOnlyEdit = jiraEditDateOnlySchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true, manual_exception: true })
   .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
 const renderedSchema = renderedObservationSchema
 const ackSchema = z.object({ command_id: z.string().max(128), scene_id: z.string().uuid(), outcome: z.enum(['applied', 'unknown-id', 'stale-revision', 'expired', 'queue-source-unavailable']), revision: z.number().int().nonnegative().optional(), applied_at: z.number().optional(), delivery: deliverySchema.optional(), state: stateSchema.optional() }).strict()
@@ -148,6 +150,7 @@ export class ReconciliationMcp {
     this.sessionProbe = new SessionProbe(root)
     let mateLabels: string[] = []
     let operatorLabels: string[] = []
+    let callerGrantIds: Array<{ callerId: string; mate?: string; home?: string }> = []
     let manualState: { journalPath: string; config: ManualStateConfig } | undefined
     try {
       const config = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'))
@@ -161,6 +164,13 @@ export class ReconciliationMcp {
       if (Array.isArray(operators)) operatorLabels = operators.filter((label): label is string => callerLabel.safeParse(label).success)
       if (!Array.isArray(operators) || operatorLabels.length !== operators.length) {
         console.warn('Tin Star ignored invalid entries in mcp.operatorLabels')
+      }
+      const grants: unknown = config.mcp?.callerGrants ?? []
+      if (Array.isArray(grants)) {
+        callerGrantIds = grants
+          .filter((g): g is { callerId: string; mate?: string; home?: string } =>
+            Boolean(g && typeof g === 'object' && typeof (g as { callerId?: unknown }).callerId === 'string'))
+          .map(g => ({ callerId: g.callerId, mate: g.mate, home: g.home }))
       }
       if (config.reconciliation?.manualState !== undefined) {
         const rawManual = config.reconciliation.manualState
@@ -187,8 +197,52 @@ export class ReconciliationMcp {
     this.mateLabels = mateLabels
     this.operatorLabels = operatorLabels
     this.manualState = manualState
+    if (this.eventer && this.readers.jiraWork) {
+      const jira = this.readers.jiraWork
+      jira.requireWaitRegistration = this.eventer.requireWaitRegistration
+      jira.setWaitChangeListener(({ cardId, reason }) => {
+        this.eventer?.retireCardWait(cardId, reason)
+      })
+      if (!this.eventer.getCardWaitAdapter()) {
+        const recConfig = loadReconciliationConfig(root)
+        const getTendPolicy = (): TendHoldPolicy | undefined => recConfig.tswTend ?? recConfig.tswTendPolicy
+        this.eventer.setCardWaitAdapter(createJiraCardWaitAdapter({
+          jiraWork: jira,
+          getTendPolicy,
+          ownerRouting: recConfig.workWaits?.ownerRouting,
+          fleet: recConfig.fleet,
+          mateLabels,
+          callerGrantIds,
+        }))
+      }
+    }
     // MCP config trouble degrades this interface only; source viewing still works.
     try { this.token = installToken(root) } catch { this.token = null }
+  }
+  private async recordEditManualException<T extends Record<string, unknown>>(res: T, input: Pick<JiraEdit, 'operation_id' | 'card_id' | 'blocker' | 'next_check_in' | 'manual_exception'>, actor: string) {
+    if (!this.eventer || res.outcome !== 'saved' || !input.manual_exception || !input.blocker || !input.next_check_in) return res
+    const card = await this.readers.jiraWork!.readBackCardWait(input.card_id, input.blocker, input.next_check_in)
+    if (card.status !== 'confirmed') {
+      return { outcome: 'partially-saved', code: 'unconfirmed', operation_id: input.operation_id, card_id: input.card_id,
+        message: card.reason, repair: 'Check Jira and retry the same operation_id to confirm the manual exception.' }
+    }
+    const nowMs = this.now().getTime()
+    const record = this.eventer.store.recordManualWaitException({
+      operation_id: input.operation_id,
+      card_id: input.card_id,
+      card_key: card.card_key,
+      wait_generation: card.wait_generation,
+      blocker: input.blocker,
+      condition: input.manual_exception.condition,
+      reason: input.manual_exception.reason,
+      owner: input.manual_exception.owner,
+      next_check_in: input.next_check_in,
+      recorded_by: actor,
+      recorded_at: new Date(nowMs).toISOString(),
+      active: true,
+    }, nowMs)
+    if ('outcome' in record) return record
+    return { ...res, manual_exception: record }
   }
   private registerManualStateTools(server: McpServer, catalog: ReturnType<typeof createToolCatalog>, actor: string, authorized: boolean) {
     const manualState = this.manualState
@@ -301,7 +355,7 @@ export class ReconciliationMcp {
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async input => result(eventer.eventsTool(input)))
     catalog.registerTool('subscriptions', {
-      description: 'Create, list, inspect, pause, resume, cancel, and redeliver Eventer watches. Repeat the same operation_id for idempotency. wake_me requires a proven caller identity (Option A caller key) and targets only that proven identity. resolve_wait is refused until card wait binding lands.',
+      description: 'Create, list, inspect, pause, resume, cancel, and redeliver Eventer watches. Repeat the same operation_id for idempotency. wake_me requires a proven caller identity (Option A caller key) and targets only that proven identity. Standalone subscriptions refuse card_binding and resolve_wait. For card waits, use transition_work with verb Block and a listener.',
       inputSchema: subscriptionsToolSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async input => {
@@ -332,7 +386,10 @@ export class ReconciliationMcp {
         // Jira readers recognize control lines such as "Will: merge". Keep every
         // line of a mate's free-form note visibly quoted as reported content.
         const note = input.note?.split('\n').map(line => `> ${line}`).join('\n')
-        return result(jiraWorkReadback(await jira.editAsMate({ ...input, note }, actor)))
+        const conflict = this.eventer?.store.manualWaitConflict(input, actor)
+        if (conflict) return result(conflict)
+        const saved = await jira.editAsMate({ ...input, note }, actor)
+        return result(jiraWorkReadback(await this.recordEditManualException(saved, input, actor)))
       })
       this.registerAttachWork(catalog, actor, jira, true)
     }
@@ -486,7 +543,12 @@ export class ReconciliationMcp {
       onChanged: (card: { id: string }) => this.readers.onWorkChange?.(card.id),
     }
     catalog.registerTool('update_work', { description: (jira ? `For native Jira use kind:jira_edit with an exact ticket ID and operation_id. Edit description, Owner or Assignee (assignable Jira display name), add D1-style questions, answer them by ID, repair one entry missing its [Open] marker with repair_open_marker (use alone, without a note, to save the exact prior field text in a comment before repair), set or clear one typed external blocker, set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while in Waiting For, or append a note. Use transition_work for status and link_work for Jira links. ` : '') + 'Shared workflow operation: submit_for_review requires deployed SHA/receipt, canonical PR/card links, live proof and scope; accept_review/request_review_changes explicitly record owner feedback. accept_review requires the owner-chatgpt caller name and the owner connection’s credential proof and returns not-saved (code: owner-only) for other callers. Without valid proof, Tin Star treats owner-chatgpt calls as unlabelled. Other caller labels remain self-declared. The browser review button uses the separate /api/reconciliation/workflow route. Review retries reconcile durable receipts and preserve feedback. Other operations: close_worker explicitly removes one exact First Mate home/task/spawn declaration with done/failed/absent/cancelled disposition and evidence, preserving siblings and card status; release_wait adds awaited PR URLs to a Waiting for Prod Release card without converting it to generic Waiting For. edit ordinary properties/brief/acceptance or note; assign/handoff; evidence-backed checkpoint (provisional or owner-confirmed); wait requires type (Actor/Event/Work), id, dependency, unblocks_when, follow_up_by and future next_check_in and rejects worker pickup, queue position and a check-in date alone. Supply replace_wait with the exact current entry to replace; withdraw_decision retires an exact open card-native request_id with a reason. supersede_decision also records replacement {request_id,question,requested_from,options?} with a fresh ID in the same audit note; request/answer a specific decision with declared next owner/status (source_request binds an exact First Mate home/task/id/kind; its answer is delivered through the existing receipt bridge and remains pending until acknowledgment plus source closure); complete/park with supported disposition. In Progress requires worker evidence, other asks/history survive. Returns exact saved fields and partial results. Retry identical operation_id/input; no scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: updateSchema, ...(updateDiscoverySchema ? { discoverySchema: updateDiscoverySchema } : {}), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } }, async (input: UpdateWorkInput | JiraEdit) => {
-      if (input.kind === 'jira_edit') return result(jiraWorkReadback(await jira?.edit(input, actor) ?? { outcome: 'not-saved', code: 'unavailable' }))
+      if (input.kind === 'jira_edit') {
+        const conflict = this.eventer?.store.manualWaitConflict(input, actor)
+        if (conflict) return result(conflict)
+        const saved = jira ? await jira.edit(input, actor) : { outcome: 'not-saved' as const, code: 'unavailable' as const }
+        return result(jiraWorkReadback(await this.recordEditManualException(saved, input, actor)))
+      }
       if (input.kind === 'accept_review' && !isOwnerReviewActor(actor)) {
         return result({ ...ownerOnlyAcceptRefusal(input.operation_id, input.card_id), saved_fields: [] })
       }
@@ -497,11 +559,30 @@ export class ReconciliationMcp {
       this.registerCheckWriteAccess(catalog, actor, jira)
       const writeAnnotations = { readOnlyHint: false, idempotentHint: true, openWorldHint: true }
       catalog.registerTool('transition_work', {
-        description: `Apply a named native Jira transition to one ticket. Use the requested destination for recovery and interrupt exits. Block requires blocker {type: Actor or Event, target, unblocks_when} and next_check_in (${allowDateTime ? 'YYYY-MM-DD Jira due date or ISO 8601 date-time with offset' : 'YYYY-MM-DD Jira due date'}). Supply outcome evidence, reasons or live-work disposition where applicable. Entry into Verify in Prod requires matching required and observed live revisions. Accept Review and Accept Final require the owner-chatgpt caller name and the owner connection’s credential proof and return not-saved (code: owner-only) for other callers. Without valid proof, Tin Star treats owner-chatgpt calls as unlabelled. Other caller labels remain self-declared. The browser review button uses the separate /api/reconciliation/workflow route. Retry the same operation ID and inputs.`,
+        description: `Apply a named native Jira transition to one ticket. Use the requested destination for recovery and interrupt exits. Block requires blocker {type: Actor or Event, target, unblocks_when} and next_check_in (${allowDateTime ? 'YYYY-MM-DD Jira due date or ISO 8601 date-time with offset' : 'YYYY-MM-DD Jira due date'}). For Event waits, supply either listener {condition, lifetime?, action? ('wake_me' default or 'resolve_wait'), label?, family?, message?} to register an Eventer listener in the same call, or manual_exception {condition, reason, owner} when the condition cannot be observed (never supply event-server subjects, credentials, or hand-written markers). Supply outcome evidence, reasons or live-work disposition where applicable. Entry into Verify in Prod requires matching required and observed live revisions. Accept Review and Accept Final require the owner-chatgpt caller name and the owner connection’s credential proof and return not-saved (code: owner-only) for other callers. Without valid proof, Tin Star treats owner-chatgpt calls as unlabelled. Other caller labels remain self-declared. The browser review button uses the separate /api/reconciliation/workflow route. Retry the same operation ID and inputs.`,
         inputSchema: jiraTransitionSchema,
         ...(allowDateTime ? {} : { discoverySchema: jiraTransitionDateOnlySchema }),
         annotations: { ...writeAnnotations, destructiveHint: false },
-      }, async input => result(jiraWorkReadback(await jira.transition(input, actor))))
+      }, async input => {
+        if (input.verb === 'Block' && (input.listener || input.manual_exception || (input.blocker.type === 'Event' && this.eventer?.requireWaitRegistration))) {
+          if (!this.eventer) {
+            return result({
+              outcome: 'not-saved',
+              code: 'invalid-work',
+              operation_id: input.operation_id,
+              card_id: input.card_id,
+              message: 'Eventer is not configured; listener registration and manual_exception require an eventer block.',
+            })
+          }
+          const caller = await resolveEventerCaller(request, actor, {
+            root: this.root,
+            mateLabels: this.mateLabels,
+            operatorLabels: this.operatorLabels,
+          })
+          return result(jiraWorkReadback(await this.eventer.blockCardWait({ ...input, actor }, caller)))
+        }
+        return result(jiraWorkReadback(await jira.transition(input, actor)))
+      })
       catalog.registerTool('link_work', {
         description: 'Add a native Jira issue link from the ticket to a visible target key, including across projects. Inward Blocks means this ticket is blocked by the target. Remove a link by the exact ID returned by get_work. Retry the same operation ID and inputs.',
         inputSchema: jiraLinkSchema, annotations: { ...writeAnnotations, destructiveHint: true },

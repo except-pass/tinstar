@@ -12,6 +12,7 @@ import type {
   EventerRecipientTarget,
   EventerSourceHealth,
   EventerStateObservation,
+  EventerWaitingOn,
 } from '../../shared/eventer'
 
 export interface PartProgress {
@@ -160,4 +161,177 @@ export interface WatchRegistrationInput {
   action: EventerListenerAction
   caller: EventerCaller
   target: ResolvedTargetBinding
+}
+
+export type CardWaitIntentPhase =
+  | 'intent_written'
+  | 'listener_pending'
+  | 'card_written'
+  | 'armed'
+  | 'failed'
+  | 'cancelled'
+
+export interface CardWaitBlocker {
+  type: 'Actor' | 'Event'
+  target: string
+  unblocks_when: string
+}
+
+export interface CardWaitIntent {
+  operation_id: string
+  jira_actor: string
+  request_signature: string
+  card_id: string
+  issue_id: string
+  card_key: string
+  expected_from_status: string
+  expected_owner: string | null
+  pre_wait_generation: string | null
+  wait_generation: string | null
+  blocker: CardWaitBlocker
+  next_check_in: string
+  listener_id: string
+  caller: EventerCaller
+  family: EventerFamily
+  label: string
+  condition: EventerCondition
+  lifetime: EventerLifetime
+  action: EventerListenerAction
+  target: ResolvedTargetBinding
+  waiting_on: EventerWaitingOn
+  phase: CardWaitIntentPhase
+  status_reason: string | null
+  armed_after_seq: number | null
+  armed_at_ms: number | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ManualWaitExceptionRecord {
+  operation_id: string
+  card_id: string
+  card_key: string
+  wait_generation: string
+  blocker: CardWaitBlocker
+  condition: string
+  reason: string
+  owner: string
+  next_check_in: string
+  recorded_by: string
+  recorded_at: string
+  active: boolean
+}
+
+export interface PreWaitCardSnapshot {
+  card_id: string
+  issue_id: string
+  card_key: string
+  status: string
+  owner: string | null
+  blocker: CardWaitBlocker | null
+  native_blocker_count: number
+  wait_generation: string | null
+  block_offered: boolean
+  matches_requested_wait: boolean
+  card_view: unknown
+}
+
+export type CardWaitWriteResult =
+  | {
+      outcome: 'saved'
+      code: 'confirmed' | 'already-saved'
+      wait_generation: string
+      card_key: string
+      owner: string | null
+      card: unknown
+    }
+  | {
+      outcome: 'partially-saved' | 'not-saved'
+      code: 'invalid-work' | 'unconfirmed' | 'jira-unavailable' | 'owner-only'
+      message: string
+    }
+
+export type CardWaitRecheckResult =
+  | {
+      status: 'matched'
+      card_key: string
+      owner: string | null
+      wait_generation: string
+      inward_blocks_open: boolean
+      has_second_wait: boolean
+      snapshot: unknown
+    }
+  | {
+      status: 'mismatch'
+      reason: string
+    }
+  | {
+      status: 'unavailable'
+      reason: string
+    }
+
+export type CardWaitResolveResult =
+  | {
+      status: 'resolved'
+      receipt_id: string
+      summary: string
+    }
+  | {
+      status: 'kept_waiting'
+      receipt_id: string
+      summary: string
+    }
+  | {
+      status: 'held'
+      reason: string
+    }
+  | {
+      status: 'mismatch'
+      reason: string
+    }
+  | {
+      status: 'unavailable'
+      reason: string
+    }
+
+export interface CardWaitAdapter {
+  readPreWaitCard(cardId: string, expectedBlocker?: CardWaitBlocker, expectedNextCheckIn?: string): Promise<PreWaitCardSnapshot>
+  isOwnerAnotherHome(cardOwner: string | null, caller: { id: string; kind: string; mate?: string; home?: string }): boolean
+  writeConditionalBlockWait(params: {
+    card_id: string
+    operation_id: string
+    actor: string
+    blocker: CardWaitBlocker
+    next_check_in: string
+    reason?: string
+    evidence?: string
+    expected_from_status: string
+    expected_owner: string | null
+    expected_pre_wait_generation: string | null
+  }): Promise<CardWaitWriteResult>
+  readBackCardWait(cardId: string, expectedBlocker: CardWaitBlocker, expectedNextCheckIn: string, pending?: CardWaitIntent): Promise<
+    | { status: 'confirmed'; wait_generation: string; card_key: string; owner: string | null; card: unknown }
+    | { status: 'not_waiting'; reason: string }
+    | { status: 'unavailable'; reason: string }
+  >
+  recheckCardWait(params: {
+    card_id: string
+    card_key: string
+    wait_generation: string
+    expected_owner: string | null
+    expected_blocker?: CardWaitBlocker
+    resolve_stage?: string | null
+    resolve_operation_id?: string
+  }): Promise<CardWaitRecheckResult>
+  resolveCardWait(params: {
+    card_id: string
+    card_key: string
+    delivery_id: string
+    listener_id: string
+    wait_generation: string
+    match_event_id: string | null
+    condition_summary: string
+    has_other_active_eventer_waits: boolean
+    snapshot: unknown
+  }): Promise<CardWaitResolveResult>
 }

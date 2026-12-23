@@ -1,8 +1,8 @@
-import type { EventerDelivery, EventerDeliveryAttempt, EventerRecipientTarget } from '../../shared/eventer'
+import type { EventerListener, EventerDelivery, EventerDeliveryAttempt, EventerRecipientTarget } from '../../shared/eventer'
 import { privateCredential } from '../reconciliation/credentials'
 import { deliverMate, DeliveryError } from '../../../event-publisher/subscriber-destinations.js'
 import type { BrokerInboxReceipt, EventerStore, StoredDeliveryRecord } from './store'
-import type { ResolvedTargetBinding } from './types'
+import type { CardWaitAdapter, ResolvedTargetBinding } from './types'
 
 export interface InboxBrokerHandle {
   publish(
@@ -42,6 +42,7 @@ export interface DeliveryDispatcherOptions {
   transport?: DeliveryTransport
   getInboxBroker?: () => InboxBrokerHandle | undefined
   targetResolver?: (targetId: string) => ResolvedTargetBinding | undefined
+  getCardWaitAdapter?: () => CardWaitAdapter | undefined
 }
 
 const nonRetryableHttpStatuses = new Set([400, 401, 403, 404, 405, 410, 422])
@@ -172,6 +173,7 @@ export class EventerDeliveryDispatcher {
   private readonly transport: DeliveryTransport
   private readonly getInboxBroker?: () => InboxBrokerHandle | undefined
   private readonly targetResolver?: (targetId: string) => ResolvedTargetBinding | undefined
+  private readonly getCardWaitAdapter?: () => CardWaitAdapter | undefined
   private readonly inFlight = new Set<string>()
 
   constructor(private readonly store: EventerStore, options: DeliveryDispatcherOptions = {}) {
@@ -182,6 +184,7 @@ export class EventerDeliveryDispatcher {
     this.transport = options.transport ?? createDefaultDeliveryTransport(options.timeoutMs ?? 15_000)
     this.getInboxBroker = options.getInboxBroker
     this.targetResolver = options.targetResolver
+    this.getCardWaitAdapter = options.getCardWaitAdapter
   }
 
   private async deliverViaInboxStream(
@@ -277,6 +280,28 @@ export class EventerDeliveryDispatcher {
     }
   }
 
+  private recordTransientCardWaitRetry(
+    deliveryId: string,
+    record: StoredDeliveryRecord,
+    reason: string,
+    via: string,
+  ): EventerDelivery {
+    const retryNow = this.now()
+    const priorAttempts = record.delivery.attempts.length - record.cycle_start
+    const backoffMs = Math.min(this.maxBackoffMs, this.initialBackoffMs * (2 ** priorAttempts))
+    return this.store.recordDeliveryAttempt(deliveryId, {
+      outcome: 'failed_transient',
+      http_status: null,
+      receipt_id: null,
+      error: reason,
+      via,
+      waitingForReceiver: true,
+      nextStatus: 'retrying',
+      parked_reason: null,
+      next_attempt_at_ms: retryNow + backoffMs,
+    }, retryNow)
+  }
+
   async deliverOne(deliveryId: string): Promise<EventerDelivery | null> {
     if (this.inFlight.has(deliveryId)) return null
     const record = this.store.getDelivery(deliveryId)
@@ -290,6 +315,118 @@ export class EventerDeliveryDispatcher {
       const resolvedBinding = this.targetResolver ? this.targetResolver(recipient.target_id) : undefined
       let result: DeliveryTransportResult
       let waitingForReceiver = false
+      let execution: EventerDelivery['execution'] | undefined
+
+      const listener = this.store.getListener(record.delivery.listener_id)
+      const cardBinding = listener?.card_binding ?? (record.delivery.card_id && record.delivery.card_key
+        ? { card_id: record.delivery.card_id, card_key: record.delivery.card_key, wait_generation: '' }
+        : null)
+
+      if (cardBinding) {
+        const inactive = (bound: EventerListener) => bound.status === 'cancelled' || bound.status === 'failed_to_arm' ||
+          (bound.status === 'paused' && this.store.getCardWaitIntent(bound.operation_id)?.phase !== 'armed')
+        if (!listener || inactive(listener)) {
+          return this.store.obsoleteCardWaitDeliveryAndCancelListener(
+            deliveryId,
+            listener ? `Bound card wait listener is ${listener.status}` : 'Bound card wait listener not found',
+            this.now(),
+          )
+        }
+        const adapter = this.getCardWaitAdapter?.()
+        const resolveVia = record.action_kind === 'resolve_wait' ? 'jira-resolve-wait' : 'tinstar-inbox'
+        if (!adapter) {
+          return this.recordTransientCardWaitRetry(deliveryId, record, 'Card wait reader unavailable; waiting to recheck card', resolveVia)
+        }
+
+        const intent = this.store.getCardWaitIntent(listener.operation_id)
+        const recheck = await adapter.recheckCardWait({
+          card_id: cardBinding.card_id,
+          card_key: cardBinding.card_key,
+          wait_generation: cardBinding.wait_generation,
+          expected_owner: record.delivery.owner ?? intent?.expected_owner ?? null,
+          expected_blocker: intent?.blocker,
+          resolve_stage: record.resolve_stage,
+          resolve_operation_id: `ev-res:${deliveryId}`,
+        })
+
+        if (recheck.status === 'unavailable') {
+          return this.recordTransientCardWaitRetry(deliveryId, record, recheck.reason, resolveVia)
+        }
+
+        if (recheck.status === 'mismatch') {
+          return this.store.obsoleteCardWaitDeliveryAndCancelListener(deliveryId, recheck.reason, this.now())
+        }
+
+        const latestDelivery = this.store.getDelivery(deliveryId)
+        const latestListener = this.store.getListener(listener.listener_id)
+        if (!latestDelivery || (latestDelivery.delivery.status !== 'pending' && latestDelivery.delivery.status !== 'retrying')) {
+          return latestDelivery?.delivery ?? null
+        }
+        if (!latestListener || inactive(latestListener)) {
+          return this.store.obsoleteCardWaitDeliveryAndCancelListener(
+            deliveryId,
+            latestListener ? `Bound card wait listener became ${latestListener.status}` : 'Bound card wait listener removed',
+            this.now(),
+          )
+        }
+
+        if (record.action_kind === 'resolve_wait' && record.delivery.cause === 'match') {
+          this.store.markDeliveryResolveStage(deliveryId, 'resolving', this.now())
+          const hasOtherEventer = this.store.hasOtherActiveCardWaits(cardBinding.card_id, listener.listener_id)
+          const resolved = await adapter.resolveCardWait({
+            card_id: cardBinding.card_id,
+            card_key: recheck.card_key,
+            delivery_id: deliveryId,
+            listener_id: listener.listener_id,
+            wait_generation: recheck.wait_generation,
+            match_event_id: record.delivery.match_event_id,
+            condition_summary: listener.status_reason ?? listener.label,
+            has_other_active_eventer_waits: hasOtherEventer,
+            snapshot: recheck.snapshot,
+          })
+          if (resolved.status === 'mismatch') {
+            return this.store.obsoleteCardWaitDeliveryAndCancelListener(deliveryId, resolved.reason, this.now())
+          }
+          if (resolved.status === 'unavailable') {
+            return this.recordTransientCardWaitRetry(deliveryId, record, resolved.reason, 'jira-resolve-wait')
+          }
+          if (resolved.status === 'held') {
+            const heldNow = this.now()
+            return this.store.recordDeliveryAttempt(deliveryId, {
+              outcome: 'rejected',
+              http_status: null,
+              receipt_id: null,
+              error: resolved.reason,
+              via: 'jira-resolve-wait',
+              nextStatus: 'parked',
+              parked_reason: resolved.reason,
+              next_attempt_at_ms: null,
+            }, heldNow)
+          }
+          const doneNow = this.now()
+          const accepted = this.store.recordDeliveryAttempt(deliveryId, {
+            outcome: 'accepted',
+            http_status: null,
+            receipt_id: resolved.receipt_id,
+            error: null,
+            via: 'jira-resolve-wait',
+            nextStatus: 'accepted',
+            parked_reason: null,
+            next_attempt_at_ms: null,
+            execution: {
+              status: 'carried_out',
+              observed_at: new Date(doneNow).toISOString(),
+              evidence_pointer: recheck.card_key,
+              summary: resolved.summary,
+            },
+          }, doneNow)
+          const current = this.store.getListener(listener.listener_id)
+          if (accepted.status === 'accepted' && (current?.status === 'armed' || current?.status === 'paused')) {
+            this.store.cancelListener(current.listener_id, current.caller, resolved.summary, doneNow)
+          }
+          return accepted
+        }
+      }
 
       if (this.targetResolver && !resolvedBinding) {
         result = {
@@ -384,6 +521,7 @@ export class EventerDeliveryDispatcher {
           nextStatus: 'accepted',
           parked_reason: null,
           next_attempt_at_ms: null,
+          execution,
         }, nowMs)
       }
       if (result.outcome === 'failed_terminal' || result.outcome === 'rejected' || (!waitingForReceiver && attemptCount >= this.maxAttempts)) {

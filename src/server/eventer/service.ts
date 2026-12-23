@@ -14,6 +14,7 @@ import { getConfigRoot } from '../configRoot'
 import type { EventerCallerIdentity } from '../reconciliation/callerGrants'
 import type { EventerConfig } from '../reconciliation/config'
 import { privateCredential } from '../reconciliation/credentials'
+import { validateCardWaitBlockInput, JiraWorkInputError, type JiraWaitListener, type JiraWaitManualException } from '../reconciliation/jiraWorkRules'
 import { privatePeer } from '../reconciliation/mcp'
 import { secretEquals } from '../reconciliation/sessions'
 import { startEventerRuntime, syncFromLocalJournal } from './broker'
@@ -32,13 +33,29 @@ import {
   EventerValidationError,
   type StoredDeliveryRecord,
 } from './store'
-import type { ResolvedTargetBinding } from './types'
+import type { CardWaitAdapter, CardWaitBlocker, CardWaitIntent, ResolvedTargetBinding } from './types'
+
+export type CardWaitFaultStep = 'after_intent' | 'after_pending' | 'after_card_write' | 'after_readback'
+
+interface BlockCardWaitInput {
+  card_id: string
+  operation_id: string
+  actor: string
+  blocker: CardWaitBlocker
+  next_check_in: string
+  reason?: string
+  evidence?: string
+  listener?: JiraWaitListener
+  manual_exception?: JiraWaitManualException
+}
 
 export interface EventerServiceOptions {
   configRoot?: string
   now?: () => number
   dispatcherOptions?: DeliveryDispatcherOptions
   tickIntervalMs?: number
+  cardWaitAdapter?: CardWaitAdapter
+  onCardWaitStep?: (step: CardWaitFaultStep, operationId: string) => void | Promise<void>
 }
 
 const builtinFamilyCatalog = [
@@ -159,7 +176,10 @@ export class EventerService {
   private readonly configRoot: string
   private readonly now: () => number
   private readonly tickIntervalMs: number
+  private readonly cardWaitOperations = new Map<string, Promise<unknown>>()
   private readonly targetsById = new Map<string, ResolvedTargetBinding>()
+  private readonly onCardWaitStep?: (step: CardWaitFaultStep, operationId: string) => void | Promise<void>
+  private cardWaitAdapter?: CardWaitAdapter
   private inboxBroker?: InboxBrokerHandle
   private stopRuntime?: () => void
 
@@ -167,6 +187,8 @@ export class EventerService {
     this.configRoot = options.configRoot ?? getConfigRoot()
     this.now = options.now ?? Date.now
     this.tickIntervalMs = options.tickIntervalMs ?? 1_000
+    this.cardWaitAdapter = options.cardWaitAdapter
+    this.onCardWaitStep = options.onCardWaitStep
     this.store = new EventerStore({
       dbPath: config.dbPath,
       configRoot: this.configRoot,
@@ -190,8 +212,21 @@ export class EventerService {
       now: this.now,
       getInboxBroker: () => this.inboxBroker,
       targetResolver: id => this.resolveTarget(id),
+      getCardWaitAdapter: () => this.cardWaitAdapter,
       ...options.dispatcherOptions,
     })
+  }
+
+  get requireWaitRegistration(): boolean {
+    return this.config.requireWaitRegistration
+  }
+
+  setCardWaitAdapter(adapter: CardWaitAdapter): void {
+    this.cardWaitAdapter = adapter
+  }
+
+  getCardWaitAdapter(): CardWaitAdapter | undefined {
+    return this.cardWaitAdapter
   }
 
   private resolveTarget(id: string): ResolvedTargetBinding | undefined {
@@ -210,6 +245,7 @@ export class EventerService {
       targetResolver: id => this.resolveTarget(id),
       onInboxBroker: handle => { this.inboxBroker = handle },
     })
+    void this.recoverPendingCardWaits().catch(() => {})
   }
 
   stop(): void {
@@ -226,6 +262,653 @@ export class EventerService {
     const nowMs = this.now()
     if (removed !== undefined) this.store.removeJiraCards(removed, nowMs)
     this.store.syncBoardCards(boardObservationToSync(observation, nowMs), nowMs)
+  }
+
+  retireCardWait(cardId: string, reason: string, options: { exceptListenerId?: string; cancelMatchedPending?: boolean } = {}): string[] {
+    return this.store.retireCardWaitListeners(cardId, reason, options, this.now())
+  }
+
+  private async armCardWait(operationId: string) {
+    const armed = this.store.armCardWaitListener(operationId, this.now(), id => this.resolveTarget(id))
+    for (const delivery of armed.deliveries) {
+      if (delivery.status === 'pending' || delivery.status === 'retrying') {
+        await this.dispatcher.deliverOne(delivery.delivery_id)
+      }
+    }
+    return armed
+  }
+
+  private stoppedCardWait(intent: CardWaitIntent) {
+    const cancelled = intent.phase === 'cancelled'
+    const reason = intent.status_reason ?? (cancelled ? 'Card wait operation was cancelled' : 'Card wait registration failed')
+    const listener = cancelled ? null : this.store.getListener(intent.listener_id)
+    return {
+      outcome: 'not-saved' as const, code: 'invalid-work' as const,
+      operation_id: intent.operation_id, card_id: intent.card_id,
+      status: cancelled ? 'cancelled' as const : 'failed_to_arm' as const,
+      status_reason: reason, message: reason,
+      ...(listener ? { listener } : {}),
+    }
+  }
+
+  private failChangedWait(intent: CardWaitIntent, reason: string) {
+    const failed = this.store.failCardWaitIntent(intent.operation_id, reason, this.now())
+    return {
+      outcome: 'not-saved' as const, code: 'invalid-work' as const,
+      operation_id: intent.operation_id, card_id: intent.card_id,
+      status: 'failed_to_arm' as const, status_reason: reason, message: reason,
+      ...(failed.listener ? { listener: failed.listener } : {}),
+      repair: 'Inspect the changed card before registering a new wait.',
+    }
+  }
+
+  private async withCardWaitOperation<T>(operationId: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.cardWaitOperations.get(operationId) ?? Promise.resolve()
+    const task = previous.then(run, run)
+    this.cardWaitOperations.set(operationId, task)
+    try {
+      return await task
+    } finally {
+      if (this.cardWaitOperations.get(operationId) === task) this.cardWaitOperations.delete(operationId)
+    }
+  }
+
+  async recoverPendingCardWaits(): Promise<void> {
+    const adapter = this.cardWaitAdapter
+    if (!adapter) return
+    for (const { operation_id } of this.store.listRecoverableCardWaitIntents()) {
+      await this.withCardWaitOperation(operation_id, async () => {
+        const intent = this.store.getCardWaitIntent(operation_id)
+        if (!intent || (intent.phase !== 'card_written' && intent.phase !== 'listener_pending')) return
+        const readBack = await adapter.readBackCardWait(intent.card_id, intent.blocker, intent.next_check_in,
+          intent.phase === 'listener_pending' ? intent : undefined)
+        if (readBack.status === 'unavailable') return
+        if (readBack.status === 'not_waiting') {
+          if (intent.phase === 'card_written') {
+            this.failChangedWait(intent, readBack.reason)
+          } else {
+            const pre = await adapter.readPreWaitCard(intent.card_id, intent.blocker, intent.next_check_in).catch(() => null)
+            if (pre && (pre.status !== intent.expected_from_status || pre.owner !== intent.expected_owner ||
+                (!pre.matches_requested_wait && pre.wait_generation !== intent.pre_wait_generation))) {
+              this.failChangedWait(intent, readBack.reason)
+            }
+          }
+          return
+        }
+        if (readBack.owner !== intent.expected_owner || (intent.phase === 'card_written' && readBack.wait_generation !== intent.wait_generation)) {
+          this.failChangedWait(intent, 'Card owner or wait generation changed before arming.')
+          return
+        }
+        if (intent.phase === 'listener_pending') {
+          this.store.markCardWaitWritten(intent.operation_id, readBack.wait_generation, readBack.card_key, this.now())
+        }
+        await this.armCardWait(intent.operation_id)
+      })
+    }
+  }
+
+  blockCardWait(input: BlockCardWaitInput, caller: EventerCallerIdentity) {
+    return this.withCardWaitOperation(input.operation_id, () => this.performBlockCardWait(input, caller))
+  }
+
+  private async performBlockCardWait(input: BlockCardWaitInput, caller: EventerCallerIdentity) {
+    const adapter = this.cardWaitAdapter
+    if (!adapter) {
+      return {
+        outcome: 'not-saved' as const,
+        code: 'jira-unavailable' as const,
+        operation_id: input.operation_id,
+        card_id: input.card_id,
+        message: 'Card wait integration is unavailable because Jira work mode is not configured.',
+      }
+    }
+
+    try {
+      validateCardWaitBlockInput(input, this.now())
+    } catch (error) {
+      const msg = error instanceof JiraWorkInputError || error instanceof Error ? error.message : 'Invalid card wait input'
+      return {
+        outcome: 'not-saved' as const,
+        code: 'invalid-work' as const,
+        operation_id: input.operation_id,
+        card_id: input.card_id,
+        status: 'failed_to_arm' as const,
+        status_reason: msg,
+        message: msg,
+      }
+    }
+
+    const conflict = this.store.manualWaitConflict(input, input.actor)
+    if (conflict) return conflict
+
+    // Explicit manual exception (no Eventer listener registered).
+    if (input.manual_exception) {
+      let pre
+      try {
+        pre = await adapter.readPreWaitCard(input.card_id, input.blocker, input.next_check_in)
+      } catch (error) {
+        return {
+          outcome: 'not-saved' as const,
+          code: 'jira-unavailable' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          message: error instanceof Error ? error.message : 'Unable to read card before Block.',
+        }
+      }
+      const auditReason = [
+        input.reason,
+        `Manual wait exception: condition="${input.manual_exception.condition}" | reason="${input.manual_exception.reason}" | accountable_owner="${input.manual_exception.owner}" | next_check_in="${input.next_check_in}"`,
+      ].filter(Boolean).join('\n')
+      const write = await adapter.writeConditionalBlockWait({
+        card_id: input.card_id,
+        operation_id: input.operation_id,
+        actor: input.actor,
+        blocker: input.blocker,
+        next_check_in: input.next_check_in,
+        reason: auditReason,
+        evidence: input.evidence,
+        expected_from_status: pre.status,
+        expected_owner: pre.owner,
+        expected_pre_wait_generation: pre.wait_generation,
+      })
+      if (write.outcome !== 'saved') return { ...write, operation_id: input.operation_id, card_id: input.card_id }
+      const nowIso = new Date(this.now()).toISOString()
+      const exceptionRecord = this.store.recordManualWaitException({
+        operation_id: input.operation_id,
+        card_id: input.card_id,
+        card_key: write.card_key,
+        wait_generation: write.wait_generation,
+        blocker: input.blocker,
+        condition: input.manual_exception.condition,
+        reason: input.manual_exception.reason,
+        owner: input.manual_exception.owner,
+        next_check_in: input.next_check_in,
+        recorded_by: input.actor,
+        recorded_at: nowIso,
+        active: true,
+      }, this.now())
+      if ('outcome' in exceptionRecord) return exceptionRecord
+      return {
+        outcome: 'saved' as const,
+        code: write.code,
+        card: write.card,
+        wait: {
+          card_id: input.card_id,
+          card_key: write.card_key,
+          wait_generation: write.wait_generation,
+          blocker: input.blocker,
+          next_check_in: input.next_check_in,
+          owner: write.owner,
+        },
+        manual_exception: exceptionRecord,
+      }
+    }
+
+    if (!input.listener) {
+      return {
+        outcome: 'not-saved' as const,
+        code: 'invalid-work' as const,
+        operation_id: input.operation_id,
+        card_id: input.card_id,
+        message: 'A new Event wait requires either listener registration fields or an explicit manual_exception.',
+      }
+    }
+
+    if (caller.verification !== 'proven') {
+      const reason = caller.failureReason ?? 'Caller identity is not proven.'
+      return {
+        outcome: 'not-saved' as const,
+        code: 'caller_not_proven' as const,
+        operation_id: input.operation_id,
+        card_id: input.card_id,
+        status: 'failed_to_arm' as const,
+        status_reason: reason,
+        message: reason,
+        what_to_do: 'Configure mcp.callerGrants with an owner-only callerTokenFile in config.json and send X-Tinstar-Caller-Authorization.',
+      }
+    }
+
+    const actionKind = input.listener.action ?? 'wake_me'
+    let targetBinding: ResolvedTargetBinding
+    const wakeTarget = this.resolveWakeTarget(caller)
+    if (wakeTarget.ok) {
+      targetBinding = wakeTarget.binding
+    } else if (actionKind === 'resolve_wait' && !(input.listener.lifetime?.kind === 'once_with_deadline' && input.listener.lifetime.notify_on_timeout)) {
+      targetBinding = {
+        recipient: {
+          target_id: `target:caller:${caller.id}`,
+          kind: 'bot',
+          bot_id: caller.id,
+          route: 'resolve_wait',
+          display_name: caller.id,
+        },
+      }
+    } else {
+      return {
+        outcome: 'not-saved' as const,
+        code: wakeTarget.code,
+        operation_id: input.operation_id,
+        card_id: input.card_id,
+        status: 'failed_to_arm' as const,
+        status_reason: wakeTarget.reason,
+        message: wakeTarget.reason,
+        what_to_do: wakeTarget.whatToDo,
+      }
+    }
+
+    const existingIntent = this.store.getCardWaitIntent(input.operation_id)
+    let intent: CardWaitIntent
+    let cardViewForResponse: unknown
+
+    if (!existingIntent) {
+      let pre
+      try {
+        pre = await adapter.readPreWaitCard(input.card_id, input.blocker, input.next_check_in)
+      } catch (error) {
+        return {
+          outcome: 'not-saved' as const,
+          code: 'jira-unavailable' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: 'failed_to_arm' as const,
+          status_reason: error instanceof Error ? error.message : 'Unable to read Jira card before Block.',
+          message: error instanceof Error ? error.message : 'Unable to read Jira card before Block.',
+        }
+      }
+
+      if (actionKind === 'wake_me' && adapter.isOwnerAnotherHome(pre.owner, caller)) {
+        const msg = `Card owner "${pre.owner ?? 'unassigned'}" belongs to another home; caller "${caller.id}" can only wake itself on its own card, and sending to third parties is refused.`
+        return {
+          outcome: 'not-saved' as const,
+          code: 'owner_another_home' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: 'failed_to_arm' as const,
+          status_reason: msg,
+          message: msg,
+        }
+      }
+      if (pre.status === 'Waiting For') {
+        const msg = 'Block is unavailable from Waiting For; resolve or clear the existing wait first.'
+        return {
+          outcome: 'not-saved' as const,
+          code: 'invalid-work' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: 'failed_to_arm' as const,
+          status_reason: msg,
+          message: msg,
+        }
+      }
+      if (!pre.owner) {
+        const msg = 'Choose an Owner before entering a work status.'
+        return {
+          outcome: 'not-saved' as const,
+          code: 'invalid-work' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: 'failed_to_arm' as const,
+          status_reason: msg,
+          message: msg,
+        }
+      }
+      if (pre.native_blocker_count > 0) {
+        const msg = 'Remove the native Jira blocker before choosing an external blocker.'
+        return {
+          outcome: 'not-saved' as const,
+          code: 'invalid-work' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: 'failed_to_arm' as const,
+          status_reason: msg,
+          message: msg,
+        }
+      }
+      if (!pre.block_offered) {
+        const msg = 'Jira does not offer the Block transition to Waiting For.'
+        return {
+          outcome: 'not-saved' as const,
+          code: 'invalid-work' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: 'failed_to_arm' as const,
+          status_reason: msg,
+          message: msg,
+        }
+      }
+
+      const lifetime = input.listener.lifetime ?? { kind: 'once' as const }
+      const label = input.listener.label ?? `${pre.card_key}: ${input.blocker.target}`
+      const actionMessage = actionKind === 'wake_me'
+        ? (input.listener.message ?? `Wait satisfied on ${pre.card_key}: ${input.blocker.unblocks_when}`).slice(0, 4000)
+        : input.listener.message
+      const callerRecord = { id: caller.id, kind: caller.kind, verification: caller.verification } as const
+
+      try {
+        // Step 1: write the intent durably.
+        const written = this.store.writeCardWaitIntent({
+          operation_id: input.operation_id,
+          jira_actor: input.actor,
+          card_id: input.card_id,
+          issue_id: pre.issue_id,
+          card_key: pre.card_key,
+          expected_from_status: pre.status,
+          expected_owner: pre.owner,
+          pre_wait_generation: pre.wait_generation,
+          blocker: input.blocker,
+          next_check_in: input.next_check_in,
+          label,
+          family: input.listener.family,
+          condition: input.listener.condition,
+          lifetime,
+          action: {
+            kind: actionKind,
+            target_id: targetBinding.recipient.target_id,
+            ...(actionMessage ? { message: actionMessage } : {}),
+          },
+          caller: callerRecord,
+          target: targetBinding,
+          waiting_on: {
+            kind: input.blocker.type === 'Event' ? 'event' : 'person',
+            label: input.blocker.target,
+            id: input.blocker.target,
+          },
+        }, this.now())
+        intent = written.intent
+        cardViewForResponse = pre.card_view
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Card wait intent could not be recorded'
+        const code = error instanceof EventerOperationConflictError ? 'operation_conflict' : 'invalid-work'
+        return {
+          outcome: 'not-saved' as const,
+          code,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: 'failed_to_arm' as const,
+          status_reason: message,
+          message,
+        }
+      }
+
+      try {
+        await this.onCardWaitStep?.('after_intent', input.operation_id)
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Interrupted after recording intent'
+        this.store.recordCardWaitPendingError(input.operation_id, msg, this.now())
+        return {
+          outcome: 'partially-saved' as const,
+          code: 'unconfirmed' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: 'paused' as const,
+          pending_phase: 'intent_written',
+          status_reason: msg,
+          message: msg,
+          repair: `Retry transition_work with the same operation_id "${input.operation_id}" and arguments to register the listener and finish Block.`,
+        }
+      }
+    } else {
+      // Validate same payload on retry (detect operation_id conflict).
+      const lifetime = input.listener.lifetime ?? { kind: 'once' as const }
+      const label = input.listener.label ?? `${existingIntent.card_key}: ${input.blocker.target}`
+      const actionMessage = actionKind === 'wake_me'
+        ? (input.listener.message ?? `Wait satisfied on ${existingIntent.card_key}: ${input.blocker.unblocks_when}`).slice(0, 4000)
+        : input.listener.message
+      const callerRecord = { id: caller.id, kind: caller.kind, verification: caller.verification } as const
+      try {
+        const checked = this.store.writeCardWaitIntent({
+          operation_id: input.operation_id,
+          jira_actor: existingIntent.jira_actor,
+          card_id: input.card_id,
+          issue_id: existingIntent.issue_id,
+          card_key: existingIntent.card_key,
+          expected_from_status: existingIntent.expected_from_status,
+          expected_owner: existingIntent.expected_owner,
+          pre_wait_generation: existingIntent.pre_wait_generation,
+          blocker: input.blocker,
+          next_check_in: input.next_check_in,
+          label,
+          family: input.listener.family,
+          condition: input.listener.condition,
+          lifetime,
+          action: {
+            kind: actionKind,
+            target_id: targetBinding.recipient.target_id,
+            ...(actionMessage ? { message: actionMessage } : {}),
+          },
+          caller: callerRecord,
+          target: targetBinding,
+          waiting_on: existingIntent.waiting_on,
+        }, this.now())
+        intent = checked.intent
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'operation_id conflict'
+        return {
+          outcome: 'not-saved' as const,
+          code: 'operation_conflict' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: 'failed_to_arm' as const,
+          status_reason: message,
+          message,
+        }
+      }
+
+      if (intent.phase === 'armed') {
+        const listener = this.store.getListener(intent.listener_id)!
+        const deliveries = this.store.listDeliveriesForListener(listener.listener_id)
+        const latestDelivery = deliveries[0]
+        const pre = await adapter.readPreWaitCard(input.card_id, input.blocker, input.next_check_in).catch(() => null)
+        return {
+          outcome: 'saved' as const,
+          code: 'already-saved' as const,
+          duplicate_operation: true,
+          ...(pre ? { card: pre.card_view } : {}),
+          wait: {
+            card_id: intent.card_id,
+            card_key: intent.card_key,
+            wait_generation: intent.wait_generation,
+            blocker: intent.blocker,
+            next_check_in: intent.next_check_in,
+            owner: intent.expected_owner,
+          },
+          listener_id: listener.listener_id,
+          revision: listener.revision,
+          status: listener.status,
+          status_reason: listener.status_reason,
+          condition: listener.condition,
+          target: intent.target.recipient,
+          lifetime: listener.lifetime,
+          armed_at: listener.armed_at,
+          start: listener.armed_at,
+          deadline_at: deadlineForLifetime(listener.lifetime),
+          listener,
+          ...(latestDelivery ? { delivery: latestDelivery } : {}),
+        }
+      }
+      if (intent.phase === 'failed' || intent.phase === 'cancelled') return this.stoppedCardWait(intent)
+    }
+
+    // Step 2: register the listener as pending with the wait identity.
+    if (intent.phase === 'intent_written') {
+      const pending = this.store.registerPendingCardWaitListener(input.operation_id, this.now())
+      intent = pending.intent
+      try {
+        await this.onCardWaitStep?.('after_pending', input.operation_id)
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Interrupted after registering pending listener'
+        this.store.recordCardWaitPendingError(input.operation_id, msg, this.now())
+        return {
+          outcome: 'partially-saved' as const,
+          code: 'unconfirmed' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          listener_id: pending.listener.listener_id,
+          status: pending.listener.status,
+          pending_phase: 'listener_pending',
+          status_reason: msg,
+          message: msg,
+          listener: pending.listener,
+          repair: `Retry transition_work with the same operation_id "${input.operation_id}" and arguments to write the card and arm the listener without creating a second registration.`,
+        }
+      }
+    }
+
+    // Step 3 & Step 4: write card conditionally, then read it back.
+    if (intent.phase === 'listener_pending') {
+      const pendingWrite = (message: string) => {
+        const pendingErr = this.store.recordCardWaitPendingError(input.operation_id, message, this.now())
+        return {
+          outcome: 'partially-saved' as const,
+          code: 'unconfirmed' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: pendingErr.listener?.status ?? 'paused',
+          pending_phase: 'listener_pending',
+          status_reason: message,
+          message,
+          ...(pendingErr.listener ? { listener: pendingErr.listener } : {}),
+          repair: `Retry transition_work with the same operation_id "${input.operation_id}" and arguments to confirm the card write and arm the listener without a second registration.`,
+        }
+      }
+      let preCheck
+      try {
+        preCheck = await adapter.readPreWaitCard(intent.card_id, intent.blocker, intent.next_check_in)
+      } catch (error) {
+        return pendingWrite(error instanceof Error ? error.message : 'Unable to confirm Jira card before Block.')
+      }
+      if (preCheck.owner !== intent.expected_owner) return this.failChangedWait(intent, 'Card owner changed before arming.')
+      const write = await adapter.writeConditionalBlockWait({
+        card_id: intent.card_id,
+        operation_id: input.operation_id,
+        actor: intent.jira_actor,
+        blocker: intent.blocker,
+        next_check_in: intent.next_check_in,
+        reason: input.reason,
+        evidence: input.evidence,
+        expected_from_status: intent.expected_from_status,
+        expected_owner: intent.expected_owner,
+        expected_pre_wait_generation: intent.pre_wait_generation,
+      })
+      if (write.outcome !== 'saved') {
+        if (write.code === 'invalid-work' || write.code === 'owner-only') {
+          const failed = this.store.failCardWaitIntent(input.operation_id, write.message, this.now())
+          return {
+            outcome: write.outcome,
+            code: write.code,
+            operation_id: input.operation_id,
+            card_id: input.card_id,
+            status: 'failed_to_arm' as const,
+            status_reason: write.message,
+            message: write.message,
+            ...(failed.listener ? { listener: failed.listener } : {}),
+            repair: 'Inspect the card and fix the precondition before retrying with a new operation_id.',
+          }
+        }
+        return pendingWrite(write.message)
+      }
+      if (write.owner !== intent.expected_owner) return this.failChangedWait(intent, 'Card owner changed before arming.')
+      cardViewForResponse = write.card
+
+      try {
+        await this.onCardWaitStep?.('after_card_write', input.operation_id)
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Interrupted after card write before readback'
+        const pendingErr = this.store.recordCardWaitPendingError(input.operation_id, msg, this.now())
+        return {
+          outcome: 'partially-saved' as const,
+          code: 'unconfirmed' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: pendingErr.listener?.status ?? 'paused',
+          pending_phase: 'listener_pending',
+          status_reason: msg,
+          message: msg,
+          ...(pendingErr.listener ? { listener: pendingErr.listener } : {}),
+          repair: `Retry transition_work with the same operation_id "${input.operation_id}" and arguments to read back the card and arm the listener without rewriting Jira.`,
+        }
+      }
+
+      const written = this.store.markCardWaitWritten(input.operation_id, write.wait_generation, write.card_key, this.now())
+      intent = written.intent
+
+      try {
+        await this.onCardWaitStep?.('after_readback', input.operation_id)
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Interrupted after readback before arming'
+        const pendingErr = this.store.recordCardWaitPendingError(input.operation_id, msg, this.now())
+        return {
+          outcome: 'partially-saved' as const,
+          code: 'unconfirmed' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: pendingErr.listener?.status ?? 'paused',
+          pending_phase: 'card_written',
+          status_reason: msg,
+          message: msg,
+          ...(pendingErr.listener ? { listener: pendingErr.listener } : {}),
+          repair: `Retry transition_work with the same operation_id "${input.operation_id}" and arguments to arm the listener without rewriting Jira.`,
+        }
+      }
+    } else if (intent.phase === 'card_written') {
+      const readBack = await adapter.readBackCardWait(intent.card_id, intent.blocker, intent.next_check_in)
+      if (readBack.status === 'unavailable') {
+        const pendingErr = this.store.recordCardWaitPendingError(input.operation_id, readBack.reason, this.now())
+        return {
+          outcome: 'partially-saved' as const,
+          code: 'unconfirmed' as const,
+          operation_id: input.operation_id,
+          card_id: input.card_id,
+          status: pendingErr.listener?.status ?? 'paused',
+          pending_phase: 'card_written',
+          status_reason: readBack.reason,
+          message: readBack.reason,
+          ...(pendingErr.listener ? { listener: pendingErr.listener } : {}),
+          repair: `Retry transition_work with the same operation_id "${input.operation_id}" and arguments to confirm readback and arm the listener.`,
+        }
+      }
+      if (readBack.status === 'not_waiting') return this.failChangedWait(intent, readBack.reason)
+      if (readBack.owner !== intent.expected_owner || readBack.wait_generation !== intent.wait_generation) {
+        return this.failChangedWait(intent, 'Card owner or wait generation changed before arming.')
+      }
+      cardViewForResponse = readBack.card
+    }
+
+    // Step 5: arm the listener (replays missed facts and checks current state).
+    const armed = await this.armCardWait(input.operation_id)
+    if (armed.intent.phase !== 'armed') return this.stoppedCardWait(armed.intent)
+    const listener = armed.deliveries.length
+      ? this.store.getListener(armed.listener.listener_id) ?? armed.listener
+      : armed.listener
+    const first = armed.deliveries[0]
+    const delivery = first && (this.store.getDelivery(first.delivery_id)?.delivery ?? first)
+
+    return {
+      outcome: 'saved' as const,
+      code: 'confirmed' as const,
+      duplicate_operation: false,
+      ...(cardViewForResponse ? { card: cardViewForResponse } : {}),
+      wait: {
+        card_id: armed.intent.card_id,
+        card_key: armed.intent.card_key,
+        wait_generation: armed.intent.wait_generation,
+        blocker: armed.intent.blocker,
+        next_check_in: armed.intent.next_check_in,
+        owner: armed.intent.expected_owner,
+      },
+      listener_id: listener.listener_id,
+      revision: listener.revision,
+      status: listener.status,
+      status_reason: listener.status_reason,
+      condition: listener.condition,
+      target: armed.intent.target.recipient,
+      lifetime: listener.lifetime,
+      armed_at: listener.armed_at,
+      start: listener.armed_at,
+      deadline_at: deadlineForLifetime(listener.lifetime),
+      listener,
+      ...(delivery ? { delivery } : {}),
+    }
   }
 
   private refreshJournalIfConfigured(): void {
@@ -357,7 +1040,8 @@ export class EventerService {
         lifetimes: ['once', 'once_with_deadline', 'until_date', 'until_cancelled'],
         actions: {
           enabled: ['wake_me', 'notify', 'webhook'],
-          disabled: [{ kind: 'resolve_wait', reason: 'Card wait binding is deferred to a later change' }],
+          restricted: [{ kind: 'resolve_wait', via: 'transition_work (verb: "Block")', reason: 'Allowed only through transition_work Block; refused on standalone subscriptions' }],
+          disabled: [{ kind: 'resolve_wait', reason: 'Disabled on standalone subscriptions; use transition_work Block' }],
         },
         targets: snapshot.targets,
         current_states: snapshot.current_states.filter(s => !input.family || s.family === input.family),
@@ -504,7 +1188,7 @@ export class EventerService {
         }
       }
       if (input.card_binding !== undefined && input.card_binding !== null) {
-        const reason = 'Claiming a Jira card wait is not enabled yet; card wait binding belongs to a later task.'
+        const reason = 'Standalone subscriptions refuse card_binding. For a Jira card wait, use transition_work with verb Block and a listener.'
         return {
           ok: false as const,
           outcome: 'refused' as const,
@@ -512,11 +1196,11 @@ export class EventerService {
           code: 'card_binding_disabled',
           status_reason: reason,
           message: reason,
-          what_to_do: 'Omit card_binding or wait for card-wait binding support.',
+          what_to_do: 'Omit card_binding for a standalone subscription.',
         }
       }
       if (input.watch_action.kind === 'resolve_wait') {
-        const reason = 'resolve_wait action is not enabled yet; card wait binding belongs to a later task.'
+        const reason = 'Standalone subscriptions refuse resolve_wait. To resolve a card wait, use transition_work with verb Block and listener.action set to resolve_wait.'
         return {
           ok: false as const,
           outcome: 'refused' as const,

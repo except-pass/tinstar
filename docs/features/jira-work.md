@@ -47,7 +47,7 @@ Inject the scoped Jira service-account token as `TINSTAR_JIRA_TOKEN` through the
 
 Owner is one Jira single select with approved names and no default. Decision Questions and Waiting For Condition are multiline fields. Waiting For Type is a single select with Actor and Event. Waiting For ID is a single-line field. For a Jira blocker, use one inward Blocks link from the blocked ticket. Jira's own project permissions and workflow rules apply to native UI edits.
 
-See [Jira work waits](../../event-publisher/work-waits.md) for Event blockers that request a Mate inbox wake, and [direct Jira Owner delivery](../../event-publisher/jetstream.md#direct-jira-owner-delivery) for Owner, dependency-change, and Actor-wait inbox notices.
+See [Eventer card waits](#eventer-card-waits) to register a listener during Block, [Jira work waits](../../event-publisher/work-waits.md) for legacy publisher markers, and [direct Jira Owner delivery](../../event-publisher/jetstream.md#direct-jira-owner-delivery) for Owner, dependency-change, and Actor-wait inbox notices.
 
 For [timed check-ins](#jira-check-in-edits), set `fields.nextCheckInAt` to the distinct ID of the optional **Next check-in at** date-time field. Verify that the service account can read and edit it on the applicable work types. Omit the mapping to keep the integration date-only. Without it, Tin Star rejects timestamp writes.
 
@@ -216,7 +216,7 @@ Direct Jira mutations use an `operation_id`. Retry with the same arguments and a
 
 For transitions with an audit note, the initial call verifies the move after the transition request, including when the response is lost. See [Answer Decision](#answer-decision) for its confirmation rules. Other transitions check the current destination status. Once Tin Star verifies the move and checks that the ticket still belongs to the configured project, the call posts the note once through the Jira comment endpoint. If Jira returns a usable comment ID, Tin Star reads that comment directly and verifies the ID, unrestricted visibility, text, and service-account author. If the response supplies no usable ID, including when it is lost, Tin Star compares up to 50 recent comments against the pre-POST snapshot and requires exactly one newly created, unedited match. If the snapshot is unavailable, the call can still post and confirm by returned ID. The initial call verifies the move again after confirming the note before reporting `saved`. A definitive audit comment rejection is recorded as `partially-saved` with code `unconfirmed`.
 
-On a dispatched transition retry, if Jira readback confirms the move but finds no matching audit note, Tin Star reports `saved` with a warning that the note may be missing.
+On a dispatched transition retry, if Jira readback confirms the move but finds no matching audit note, Tin Star reports `saved` with a warning that the note may be missing. For an [Eventer card wait](#eventer-card-waits), Tin Star verifies the same wait in Jira history and retries the missing audit note.
 
 Block requires removal of any inward Jira Blocks link before setting an external blocker. Tin Star verifies the blocker and check-in fields (`duedate`, plus `nextCheckInAt` when configured) before invoking Jira's screenless transition and rereads them after the move. After a successful Block, `get_work` returns the typed `blocker` and [check-in fields](#jira-check-in-edits). If staging may have changed the fields without confirming the move, the response reports partial progress. An undispatched retry with the same operation ID continues a matching staged wait and preserves conflicting Jira fields. A definite transition rejection includes the Jira error so the coordinator can replan within its existing attempt limit. Inspect the ticket and correct Jira's rejection before using a new operation ID. See [Jira provisioning](#jira-provisioning) for enforcement on native Jira transitions.
 
@@ -227,6 +227,20 @@ The main path is Backlog → To Do → Queued → In Progress. Review and releas
 See the [Desk queue](reconciliation-queue.md#source-limits-and-prerequisites) for Jira owner requests and the [admin-merge handoff](../pr-actions.md#send-selected-prs-to-clawson-for-admin-merge) for Pulls and Ask. Clawson can use `jira_edit` to comment and return Owner to Firstmate or the requesting mate.
 
 Before entering Queued, provide an owner, instructions and a clear success condition, with any primary blocker resolved. For manual Queue and Start through Tin Star, keep the native Blocks link in place when Jira confirms the prerequisite is Done. Start rechecks instructions and blockers, including blockers staged before Block. Return a Queued ticket to To Do before clearing its instructions. Tin Star checks the declared evidence and Jira readback. Jira remains the place to inspect the underlying work and its history.
+
+### Eventer card waits
+
+With [Eventer configured](eventer-service.md#configuration-no-configuration-nothing-to-do), use `transition_work` with `verb: "Block"` to register a listener as you enter Waiting For. Give the dependency in `blocker.target`, describe success in `blocker.unblocks_when`, and supply a future [check-in](#jira-check-in-edits). A date alone means 9 AM in New York. Keep credentials, broker subjects and hand-written wait markers out of the blocker. Both listener actions require a [proven caller](eventer-service.md#caller-identity-option-a).
+
+- To receive a notification, supply a [typed condition](eventer-contract.md) in `listener.condition`. The defaults are `action: "wake_me"` and `lifetime: {kind: "once"}`. The wake goes to the caller. Tin Star refuses a wake for a card owned by another home.
+- To let a match resolve the wait, explicitly set `listener.action` to `resolve_wait`. Tin Star checks holds, flags, never-queue rules, open decisions, other blockers and Jira permissions before moving to Queued. Another outstanding wait keeps the card in Waiting For. A repeating resolution listener ends after an accepted resolution, including when the card stays waiting. No work starts automatically.
+- For an unobservable Event, replace `listener` with `manual_exception` naming the `condition`, `reason` and accountable `owner`. The same future check-in is required. This records a human follow-up without a listener. Temporary registration failures never create an exception.
+
+By default, a bare Event blocker is allowed with a warning that no listener is registered. Set `reconciliation.eventer.requireWaitRegistration` to `true` to require a listener or manual exception for new Event waits. With enforcement enabled, setting or changing an Event blocker via `update_work` (`jira_edit`) requires a manual exception and future check-in. Only Block can register a listener.
+
+For a registered wait, check the returned `wait`, `listener_id`, `target`, `lifetime`, `start` and `status`. Eventer confirms the Jira wait before arming, checks current state and replays events received during the write. A match can already have a `delivery`. For a pending or failed operation, follow the returned repair instructions. Retry interrupted writes with the same `operation_id` and inputs so Tin Star can resume the existing registration and write.
+
+Before delivery, Eventer rechecks the card, owner and exact wait generation. Clearing or replacing the wait, leaving and re-entering Waiting For, cancelling the card or changing its owner invalidates the old binding.
 
 ### Answer Decision
 
@@ -431,7 +445,7 @@ Tend evaluates a return to a previous status if it observed the intervening stat
 
 - **Waiting For** with blank Unblocks When causes tend to add the label named by `missingUnblockLabel` (default `missing-unblock-condition`). Reserve this label for validation. Tend wakes the PM agent with `missing_unblock_condition` when it confirms the addition. New events for an already labelled card do not repeat that wake. Filling in Unblocks When or leaving Waiting For removes only this label without a validation wake.
 - **Done or Canceled** closes an open parent Epic with a summary comment when all its children are Done or Canceled.
-- **Done, Canceled, Ready for Review, Verify in Prod and Waiting for Prod Release** trigger a search for Waiting For cards referencing the issue or its pull requests. Tend leaves structured waits to WorkWaits. A native blocker must reach Done.
+- **Done, Canceled, Ready for Review, Verify in Prod and Waiting for Prod Release** trigger a search for Waiting For cards referencing the issue or its pull requests. Tend skips [waits claimed by Eventer](eventer-service.md#cutover-guards-and-storage) and leaves marker-based waits to WorkWaits. A native blocker must reach Done.
 
 Reserve the yellow Jira Flag for intentional holds. Set `fields.flagged` to the board’s Flag field ID so tend can detect them. Omitting it disables the Flag check while label validation continues. Tend never sets or clears the Flag and treats existing flags as holds regardless of why they were set.
 

@@ -1,5 +1,7 @@
 # Jira work waits
 
+For [Eventer card waits](../docs/features/jira-work.md#eventer-card-waits), register through Block. The marker instructions below apply only to the legacy WorkWaits coordinator.
+
 Use Jira's existing **Waiting For** status and **Event** blocker type. Put one exact
 publisher topic in the blocker target. In the blocker condition, put the typed
 equality on the first line and give the worker any context below it.
@@ -53,8 +55,8 @@ Publish `state: null` for a current observation whose state is unknown.
 The wake includes the source and exact event ID so the Mate can check the evidence.
 Wait on the real condition whenever a topic exists for it. If you use a stand-in
 such as a resource coming back online, recheck the actual blocker before proceeding.
-The coordinator leaves Actor blockers and Event blockers without the condition
-marker to the human-owned workflow. The publisher can separately send
+WorkWaits skips Actor blockers, Event blockers without the condition marker,
+and [waits claimed by Eventer](../docs/features/eventer-service.md#cutover-guards-and-storage). The publisher can separately send
 [Actor notices](jetstream.md#direct-jira-owner-delivery).
 
 The coordinator catches up with state before evaluating Jira waits, then checks

@@ -7,7 +7,7 @@ Read-only continuous wall monitor for the `tinstar.eventer.v1` event subscriptio
 The monitor shows four stages in a fixed order from left to right above the event log.
 
 1. **Events** — Facts and [state observations recorded in history](eventer-contract.md#state-observations-in-history) grouped into five topic lanes (`Jira & reviews`, `Code & CI`, `Lab & operations`, `Partner & team`, `Time & evidence`).
-2. **Listeners** — Registered subscriptions grouped by topic family show their status, lifetime and partial progress. A missing count appears as `?` when a target count is known. Direct routes have no card binding. A card’s written wait condition never creates a listener.
+2. **Listeners** — Registered subscriptions grouped by topic family show their status, lifetime and partial progress. A missing count appears as `?` when a target count is known. Direct routes have no card binding. Wait text alone creates no listener. See [Eventer card waits](jira-work.md#eventer-card-waits) for registration.
 3. **Cards** — Waiting cards (`EventerCardWait`) grouped by project/workstream, keeping unwired/manual/exception waits visible and clearly marked (`Not wired`, `Manual`, `Exception`, `Wiring ?`) without inventing listener wires.
 4. **Workers & Recipients** — Target destinations (`EventerRecipientTarget`) grouped into `First Mates`, `Linked workers` (with `link_status` and `liveness`), `Bots`, and `External destinations` (shown when webhook endpoints are present, allowing direct deliveries without an invented card).
 
