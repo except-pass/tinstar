@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import { eventerDeltaSchema, eventerSnapshotSchema } from '../../../shared/eventer'
 import { log } from '../../logger'
+import { ReconciliationSources } from '../../reconciliation'
 import { JiraWork } from '../../reconciliation/jiraWork'
 import { NotionApi } from '../../reconciliation/notionApi'
 import { CachedObservation, type Observation } from '../../reconciliation/observation'
@@ -149,6 +150,68 @@ function makeService(dir: string, now = () => T0) {
 
 const afterPublish = () => new Promise<void>(resolve => setImmediate(resolve))
 
+const jiraConfig = {
+  mode: 'work', url: 'https://sample.atlassian.net', cloudId: '5bac40b8-c168-4931-90d1-2c8dfe15c6ea',
+  projectId: '10001', token: 'fixture', issueTypes: { Task: '10100', Epic: '10101' },
+  fields: { owner: 'customfield_11001', decisions: 'customfield_11002', blockerType: 'customfield_11003',
+    blockerTarget: 'customfield_11004', blockerCondition: 'customfield_11005' }, blocksLinkTypeId: '10000',
+} as const
+
+describe('Eventer board refresh', () => {
+  function setup(enabled = true, project = true) {
+    vi.useFakeTimers({ now: T0 })
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-refresh-'))
+    dirs.push(dir)
+    const service = makeService(dir, Date.now)
+    const fetcher = vi.fn(async () => Response.json({ issues: [], isLast: true }))
+    const sources = new ReconciliationSources({
+      fleet: [], warnings: [], eventer: enabled ? service.config : undefined,
+      jiraWork: project ? jiraConfig : undefined,
+    }, fetcher, undefined, dir)
+    sources.onBoardObservation = obs => service.syncBoardObservation(obs)
+    const stop = sources.startEventerBoardRefresh()
+    const board = () => service.store.getSnapshot().coverage.sources.find(s => s.source_id === 'board:jira')
+    return { fetcher, board, stop, service }
+  }
+
+  afterEach(() => vi.useRealTimers())
+
+  it('keeps an idle board fresh for ten minutes using the shared cache and stops polling', async () => {
+    const { fetcher, board, stop, service } = setup()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(board()?.health).toBe('ok')
+    for (let tick = 0; tick < 20; tick++) {
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(board()?.health).toBe('ok')
+    }
+    expect(fetcher).toHaveBeenCalledTimes(11)
+    stop?.()
+    service.stop()
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(fetcher).toHaveBeenCalledTimes(11)
+  })
+
+  it('reports a failed Jira read until automatic recovery', async () => {
+    const { fetcher, board, stop, service } = setup()
+    await vi.advanceTimersByTimeAsync(1000)
+    fetcher.mockRejectedValueOnce(new Error('offline'))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(board()).toMatchObject({ health: 'stale', reason: expect.stringContaining('Jira') })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(board()?.health).toBe('ok')
+    stop?.()
+    service.stop()
+  })
+
+  it.each([[false, true], [true, false]])('skips polling with enabled=%s and project=%s', async (enabled, project) => {
+    const { fetcher, stop, service } = setup(enabled, project)
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(stop).toBeUndefined()
+    expect(fetcher).not.toHaveBeenCalled()
+    service.stop()
+  })
+})
+
 describe('EventerStore waiting cards sync & freshness', () => {
   it.each([
     { status: 401, ended: 0 },
@@ -163,12 +226,7 @@ describe('EventerStore waiting cards sync & freshness', () => {
     const dir = mkdtempSync(join(tmpdir(), 'eventer-access-'))
     dirs.push(dir)
     const service = makeService(dir)
-    const jira = new JiraWork({
-      mode: 'work', url: 'https://sample.atlassian.net', cloudId: '5bac40b8-c168-4931-90d1-2c8dfe15c6ea',
-      projectId: '10001', token: 'fixture', issueTypes: { Task: '10100', Epic: '10101' },
-      fields: { owner: 'customfield_11001', decisions: 'customfield_11002', blockerType: 'customfield_11003',
-        blockerTarget: 'customfield_11004', blockerCondition: 'customfield_11005' }, blocksLinkTypeId: '10000',
-    }, dir, async () => Response.json({ id: '90101', fields: { project: { id: '10002' } } }, { status }))
+    const jira = new JiraWork(jiraConfig, dir, async () => Response.json({ id: '90101', fields: { project: { id: '10002' } } }, { status }))
     const reader = new WorkReader(undefined, new NotionApi(fetch), undefined, jira)
     const cards = ['90101', '90102'].map(issueId => ({
       ...makeJiraWorkCard({ issueId }), id: `jira:sample.atlassian.net:10001:${issueId}`,

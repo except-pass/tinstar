@@ -119,6 +119,7 @@ export function startServer(opts: ServerOptions) {
     }
     eventer.start(eventerBrokerSeed)
   }
+  const stopBoardRefresh = reconciliation.startEventerBoardRefresh()
   const stopWorkWaits = startWorkWaits(reconciliation, waitBrokerSeed)
   const stopTswTend = startTswTend(reconciliation, tendBrokerSeed)
   const recoverSourceWrites = () => { void reconciliation.recoverSourceWrites().catch(() => log.warn('workflow', 'Source write recovery unavailable; reservations retained for the next pass')) }
@@ -193,6 +194,8 @@ export function startServer(opts: ServerOptions) {
     getDefaultUserEmail: () => process.env.TINSTAR_USER_EMAIL ?? '',
   })
   const shutdown = async () => {
+    stopBoardRefresh?.()
+    reconciliation.onBoardObservation = undefined
     eventer?.stop()
     stopWorkWaits()
     stopTswTend()
