@@ -202,3 +202,21 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#303740;border:1px solid #494e58;box-shadow:0 8px 32px #0006;padding:7px 16px;border-radius:13px;font-size:.94rem;width:max-content;max-width:92vw;z-index:10}
 .reading .toast{bottom:calc(130px + env(safe-area-inset-bottom))}
+body,button,dialog{overflow-wrap:anywhere}
+.reading .story>*,.reading .demo>*,.reading .check>*,.reading .ehead>*,.row>*,.batch-row>*{min-width:0}
+.reading .story>:only-child{grid-column:1/-1}
+.reading .finding-text{margin-top:10px;line-height:1.45;white-space:pre-line}
+.reading .finding-text.compact{max-height:5.8em;overflow:hidden}
+.reading .finding-text p{margin:0}
+.reading .finding-text p+p{margin-top:.5em}
+.reading .finding-text small{display:block}
+.reading .expand{font-size:.86rem;min-height:34px}
+.reading .choices.numbered{flex-wrap:wrap}
+.reading .choices.numbered button{flex:1 1 58px;min-width:0;white-space:nowrap}
+.reading .chapters{flex-wrap:wrap}
+.reading .chapters button{flex:1 1 80px}
+.queue-loading{padding-block:32px;color:var(--dim)}
+.queue-loading progress{display:block;height:4px;width:100%;margin-top:14px;accent-color:var(--mint);opacity:.65}
+.reading .source-history summary{color:var(--mint);font-size:.9rem}
+.reading .source-history section{margin-bottom:16px}
+.reading .source-history p{white-space:pre-wrap}

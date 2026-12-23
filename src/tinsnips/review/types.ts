@@ -10,6 +10,8 @@ export interface QueueCard {
   area: string
   title: string
   group: QueueGroup
+  cardUrl: string | null
+  readReason: string | null
   held: boolean
   evidenceRequested: boolean
   destination: string | null
@@ -123,6 +125,7 @@ export interface CardDetail {
   problem: string
   askedFor: string
   environment: string | null
+  recordings: Array<{ src: string; label: string }>
   pictures: Array<{ src: string; label: string }>
   media: MediaView
   chapters: ChapterView[]
@@ -132,6 +135,7 @@ export interface CardDetail {
   criteriaIntro: string
   criteria: CriterionView[]
   background: string[]
+  history: Array<{ id: string; title: string; description: string; links: ContextLink[] }>
   sources: ContextLink[]
   sourceLine: string
   packetVersion: string

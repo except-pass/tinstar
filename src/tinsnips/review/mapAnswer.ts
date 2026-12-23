@@ -33,6 +33,8 @@ function approvalDestination(value: string | null) {
 export function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
   return {
     id: card.card_key,
+    cardUrl: card.card_url,
+    readReason: card.read_status === 'found' ? null : card.remaining_question,
     area: card.area,
     title: card.card_title,
     group: card.bucket,
@@ -48,6 +50,20 @@ export function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
 }
 
 export function mapQueueAnswer(answer: TinsnipsQueueAnswer, sample: boolean): QueueAnswer {
+  const cards = answer.cards.map(mapQueueCard)
+  // Failed reads can lack card metadata. Reuse the queue's Jira browse path only
+  // when all recorded links point to one board, so keys never cross sites.
+  const paths = new Set<string>()
+  for (const card of cards) {
+    const suffix = '/browse/' + encodeURIComponent(card.id)
+    if (card.cardUrl?.endsWith(suffix)) paths.add(card.cardUrl.slice(0, -suffix.length))
+  }
+  if (answer.scope === 'live' && paths.size === 1) {
+    const [base] = paths
+    for (const card of cards) {
+      card.cardUrl ??= base + '/browse/' + encodeURIComponent(card.id)
+    }
+  }
   return {
     snapshotId: answer.snapshot_id,
     sample: sample || answer.scope === 'isolated',
@@ -59,7 +75,7 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer, sample: boolean): Qu
       recommended: answer.counts.recommended,
       gathering: answer.counts.gathering,
     },
-    cards: answer.cards.map(mapQueueCard),
+    cards,
   }
 }
 
@@ -132,7 +148,8 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
   const rec = recommendationLabel(answer)
   const independent = packet.findings.filter((finding) => finding.basis === 'independent')
   const reported = packet.findings.filter((finding) => finding.basis === 'reported')
-  const observation = independent[0]?.note ?? answer.verdict?.recommendation.intent ?? ''
+  const observation = context?.takeaway_observed && context.takeaway_observed !== 'Not recorded'
+    ? context.takeaway_observed : independent[0]?.note ?? answer.verdict?.recommendation.intent ?? ''
   const nonBlockingGap =
     answer.eligible
       ? packet.findings.find((finding) => finding.state !== 'pass')?.note ?? null
@@ -189,7 +206,9 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
     })),
     problem: context?.problem === question ? 'Not recorded' : recorded(context?.problem, 'Not recorded'),
     askedFor: recorded(context?.original_design_intent, 'The request is not recorded.'),
-    environment: context?.site_or_env ?? null,
+    environment: context?.site_or_env?.trim().toLowerCase() === 'unspecified' ? null : context?.site_or_env ?? null,
+    recordings: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('video/'))
+      .map(item => ({ src: item.media_url, label: item.filename })),
     pictures: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('image/'))
       .map(item => ({ src: item.media_url, label: item.filename })),
     media: {
@@ -254,6 +273,12 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
       context?.background,
       packet.build.revision ? `Build ${packet.build.revision}` : null,
     ].filter((line): line is string => Boolean(line)))],
+    history: (context?.sources_history ?? []).map(entry => ({
+      id: entry.entry_id,
+      title: [entry.title, entry.superseded && 'Superseded', entry.inferred && 'Inferred'].filter(Boolean).join(' · '),
+      description: entry.description,
+      links: entry.links.map(link => ({ label: link.label, url: link.url, unavailableReason: link.unavailable_reason })),
+    })),
     sources: (context?.takeaway_primary_links ?? []).map((item) => ({
       label: item.label,
       url: item.url,

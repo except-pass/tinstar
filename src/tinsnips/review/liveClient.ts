@@ -97,8 +97,15 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     return this.scope === 'isolated'
   }
 
-  async loadQueue(): Promise<QueueAnswer> {
-    const response = await fetch(`${TINSNIPS_API_BASE}/queue?scope=${this.scope}`, { headers: UI_HEADERS })
+  async loadQueue(onCount?: (count: number) => void): Promise<QueueAnswer> {
+    const url = `${TINSNIPS_API_BASE}/queue?scope=${this.scope}`
+    if (onCount) {
+      // Progress is optional. A proxy that drops HEAD must not prevent reading the queue.
+      const progress = await fetch(`${url}&progress=1`, { method: 'HEAD', headers: UI_HEADERS }).catch(() => null)
+      const count = progress?.ok && progress.headers.get('X-TinSnips-Count')
+      if (count && /^\d+$/.test(count)) onCount(Number(count))
+    }
+    const response = await fetch(url, { headers: UI_HEADERS })
     const parsed = await readOk(response, (value) => tinsnipsQueueOkSchema.parse(value))
     this.scope = parsed.data.scope
     return mapQueueAnswer(parsed.data, false)

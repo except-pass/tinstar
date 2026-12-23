@@ -3,6 +3,7 @@ import { BatchDialog } from './BatchDialog'
 import { SelectionChanged, type ApproveIntent, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
 import { errorMessage, newOperationId } from './operationId'
+import { ContextAnchor } from './links'
 import { QueueView } from './QueueView'
 import { needsInput, recommended } from './queue'
 import { clearReturnState, loadReturnState, saveReturnState } from './returnState'
@@ -27,6 +28,8 @@ function versionsDiffer(queueCard: QueueCard | null, detail: CardDetail | null):
 
 export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [queue, setQueue] = useState<QueueAnswer | null>(null)
+  const [readingCount, setReadingCount] = useState<number | null>(null)
+  const initialRead = useRef<TinSnipsClient | null>(null)
   const [queueError, setQueueError] = useState<string | null>(null)
   const [cardError, setCardError] = useState<string | null>(null)
   const [skipError, setSkipError] = useState<string | null>(null)
@@ -100,7 +103,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }
 
   useEffect(() => {
-    void reloadQueue().catch((err: unknown) => {
+    if (initialRead.current === client) return
+    initialRead.current = client
+    void client.loadQueue(setReadingCount).then(setQueue).catch((err: unknown) => {
       setQueueError(errorMessage(err, 'Could not load the review queue.'))
     })
   }, [client])
@@ -122,7 +127,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     setFlow(items)
     setPos(Math.max(0, items.findIndex(item => item.id === card.id)))
     if (card.packetVersion !== saved.revision) setChangedMeanwhile(true)
-    else setRestore({ playback: saved.playback, chapterId: saved.chapterId, timeS: saved.timeS, playing: saved.playing })
+    else setRestore(saved)
     if (saved.selectedVersions) setSelection(saved.selectedVersions)
     else if (saved.selectedIds.length) {
       setSelection(Object.fromEntries(queue.cards.filter(item => saved.selectedIds.includes(item.id)).map(item => [item.id, item.packetVersion])))
@@ -354,7 +359,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   if (!liveQueue) {
     return (
       <main>
-        <p className="empty">Loading review queue.</p>
+        <div className="queue-loading" role="status">
+          {readingCount === null ? 'Reading the review queue' : `Reading ${readingCount} ${readingCount === 1 ? 'card' : 'cards'}`}
+          <progress aria-label="Reading the review queue" />
+        </div>
       </main>
     )
   }
@@ -401,7 +409,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         }}
       />
       {current && !detailReady ? (
-        <dialog className="reading" open aria-label="Loading card">
+        <dialog className="reading" ref={node => { if (node && !node.open) node.showModal() }}
+          aria-label={cardError ? current.title : 'Loading card'} onCancel={closeDetail}>
           <nav>
             <div className="wrap">
               <button type="button" onClick={closeDetail}>
@@ -412,7 +421,20 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               </span>
             </div>
           </nav>
-          {cardError && <p role="alert">{cardError}</p>}
+          {cardError && (
+            <section className="wrap body">
+              <h2>{current.title}</h2>
+              <p role="alert">{current.readReason ?? cardError}</p>
+              <div className="cite">
+                <ContextAnchor link={{ label: 'Open in Jira', url: current.cardUrl, unavailableReason: 'Link unavailable' }} />
+              </div>
+            </section>
+          )}
+          {cardError && <footer><div className="wrap">
+            <button type="button" className="btn" onClick={advance}>
+              {pos + 1 < flow.length ? 'Next card' : 'Back to queue'}
+            </button>
+          </div></footer>}
         </dialog>
       ) : null}
       {detailReady && detail ? (
@@ -421,7 +443,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           card={detail}
           sample={liveQueue.sample}
           actionsEnabled={actionsEnabled}
-          liveActionsNotice={liveQueue.liveActionsNotice}
           position={pos + 1}
           total={flow.length}
           changedMeanwhile={changedMeanwhile}
@@ -458,6 +479,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           onLeaveForEvidence={(snapshot) => {
             saveReturnState({
               cardId: detail.id,
+              recording: snapshot.recording,
               playback: snapshot.playback,
               chapterId: snapshot.chapterId,
               timeS: snapshot.timeS,

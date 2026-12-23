@@ -74,4 +74,21 @@ describe('TinSnips live client', () => {
     )).rejects.toThrow('selection changed')
     expect(request).toHaveBeenCalledTimes(1)
   })
+
+  it('reads the count once before the initial scoped queue and skips HEAD on reload', async () => {
+    const count = vi.fn()
+    const request = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => init?.method === 'HEAD'
+      ? new Response(null, { headers: { 'X-TinSnips-Count': '12' } })
+      : Response.json({ ok: true, data: TINSNIPS_API_FIXTURE_V1.queue }))
+    vi.stubGlobal('fetch', request)
+    const client = new LiveTinSnipsClient('isolated')
+    await client.loadQueue(count)
+    await client.loadQueue()
+    expect(count).toHaveBeenCalledWith(12)
+    expect(request.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET'])).toEqual([
+      ['/api/tinsnips/queue?scope=isolated&progress=1', 'HEAD'],
+      ['/api/tinsnips/queue?scope=isolated', 'GET'],
+      ['/api/tinsnips/queue?scope=isolated', 'GET'],
+    ])
+  })
 })

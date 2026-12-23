@@ -1,0 +1,88 @@
+import { fireEvent, render, screen, within } from '@testing-library/react'
+import { expect, it, vi } from 'vitest'
+import type { TinSnipsClient } from '../../src/tinsnips/review/client'
+import { FindingText } from '../../src/tinsnips/review/FindingText'
+import { SampleTinSnipsClient } from '../../src/tinsnips/review/sampleClient'
+import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
+
+it('folds a 3000-character report and preserves a long identifier and labelled observations', () => {
+  const identifier = 'x'.repeat(200)
+  const text = ('First sentence. Second sentence. ' + identifier).padEnd(3000, 'y')
+  const view = render(<FindingText tester text={text} />)
+  expect(view.container).not.toHaveTextContent(identifier)
+  fireEvent.click(screen.getByText('Show all'))
+  expect(view.container).toHaveTextContent(text)
+  fireEvent.click(screen.getByText('Show less'))
+  view.rerender(<FindingText text={`Observed a change. | Proof: ${identifier} | Gap: No capture`} />)
+  expect(screen.getByText('Proof').tagName).toBe('SMALL')
+  expect(screen.getByText('Proof').parentElement).toHaveTextContent(identifier)
+  expect(view.container.querySelectorAll('p')).toHaveLength(3)
+})
+
+it('shows progress until the first queue arrives', () => {
+  const client = new SampleTinSnipsClient()
+  vi.spyOn(client, 'loadQueue').mockReturnValue(new Promise(() => {}))
+  render(<TinSnipsApp client={client} />)
+  expect(screen.getByRole('status')).toHaveTextContent('Reading the review queue')
+  expect(screen.getByRole('progressbar')).toBeInTheDocument()
+})
+
+it('offers a non-writing way past an unreadable card', async () => {
+  const client = new SampleTinSnipsClient()
+  const queue = await client.loadQueue()
+  const card = queue.cards.find(item => item.group === 'needs_input')!
+  card.cardUrl = '/browse/DEMO-201'
+  vi.spyOn(client, 'loadQueue').mockResolvedValue(queue)
+  vi.spyOn(client, 'loadCard').mockRejectedValueOnce(new Error('Source unavailable'))
+  const skip = vi.spyOn(client, 'skip')
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Review'))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Source unavailable')
+  expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent(card.title)
+  expect(screen.getByRole('link', { name: 'Open in Jira' })).toHaveAttribute('href', card.cardUrl)
+  fireEvent.click(screen.getByText('Next card'))
+  await screen.findByRole('button', { name: 'Skip' })
+  expect(skip).not.toHaveBeenCalled()
+})
+
+it.each(['pictures', 'recordings'] as const)('switches six %s by short labels and retains the filename', async kind => {
+  const client = new SampleTinSnipsClient()
+  const answer = await client.loadCard('DEMO-202')
+  const files = Array.from({ length: 6 }, (_, i) => ({ src: '/file-' + i, label: 'x'.repeat(200) + i }))
+  answer.card[kind] = files
+  answer.card.chapters = []
+  answer.card.media.kind = kind === 'pictures' ? 'image' : 'video'
+  answer.card.media.originalSrc = files[0]!.src
+  answer.card.media.clipSrc = null
+  vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Spot-check'))
+  const dialog = within(await screen.findByRole('dialog', { name: answer.card.title }))
+  fireEvent.click(dialog.getByRole('button', { name: '6 of 6' }))
+  expect(dialog.getByText(files[5]!.label)).toBeInTheDocument()
+  expect(document.querySelector(kind === 'pictures' ? '.viewer img' : '.viewer video')).toHaveAttribute('src', files[5]!.src)
+})
+
+it('shows the initial count and preserves full source history without an empty area separator', async () => {
+  const client = new SampleTinSnipsClient()
+  const queue = await client.loadQueue()
+  const answer = await client.loadCard('DEMO-202')
+  const description = 'a'.repeat(3000)
+  answer.card.history = [{ id: 'source', title: 'Test notes', description, links: [] }]
+  answer.card.area = 'Not recorded'
+  answer.card.workItem = null
+  vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
+  const source: TinSnipsClient = client
+  vi.spyOn(source, 'loadQueue').mockImplementation(async onCount => {
+    onCount?.(6)
+    return queue
+  })
+  render(<TinSnipsApp client={source} />)
+  expect(screen.getByRole('status')).toHaveTextContent('Reading 6 cards')
+  fireEvent.click(await screen.findByText('Spot-check'))
+  const dialog = await screen.findByRole('dialog', { name: answer.card.title })
+  expect(dialog.querySelector('.crumb')?.textContent?.trim()).toBe('DEMO-202')
+  fireEvent.click(screen.getByText('Implementation and sources'))
+  fireEvent.click(screen.getByText('Source history'))
+  expect(screen.getByText(description)).toBeVisible()
+})

@@ -10,7 +10,7 @@ describe('TinSnips detail screen', () => {
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
     const opened = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
     expect(within(opened).getByRole('button', { name: /Queue/ })).toBeInTheDocument()
-    expect(screen.getByText('The problem')).toBeInTheDocument()
+    expect(screen.queryByText('The problem')).not.toBeInTheDocument()
     expect(screen.getByText('What we asked for')).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: /Inspector/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Skip' })).toBeInTheDocument()

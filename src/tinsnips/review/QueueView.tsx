@@ -133,7 +133,8 @@ export function QueueView({
                 <CardThumb card={card} client={client} />
                 <span>
                   <span className="meta">
-                    <span className={tone}>{card.id}</span> · {card.area}
+                    <span className={tone}>{card.id}</span>
+                    {card.area && card.area !== 'Not recorded' && ` · ${card.area}`}
                     {card.evidenceRequested ? ' · Evidence requested' : card.held ? ' · Held' : ''}
                   </span>
                   <h3>{card.title}</h3>
