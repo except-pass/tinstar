@@ -181,39 +181,24 @@ function criterionMatcher(validIds: ReadonlySet<string>) {
   return (text: string) => validIds.size ? [...new Set(text.match(pattern) ?? [])] : []
 }
 
-function withoutNegatedPasses(text: string): string {
-  return text.replace(/\b(?:not|never|no|\w+n['’]t|0|zero)\s+(?:(?:a|yet|(?:all\s+)?\d+)\s+)?(?:(?:tests?|checks?)\s+)?(?:pass(?:ed)?|ok|verified correct)\b/gi, '')
-}
-
-function withoutZeroFailures(line: string) {
-  return line.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?fail(?:ed)?\b/gi, '')
-}
-
-function resultText(line: string) {
-  let result = line.replace(/`[^`]*`|"[^"]*"|(?<!\w)'[^']*'|“[^”]*”|‘[^’]*’/g, ' ')
-  while (/\([^()]*\)/.test(result)) result = result.replace(/\([^()]*\)/g, ' ')
-  return withoutZeroFailures(result)
-}
-
 function hasFailure(line: string): boolean {
-  return /(?:^|[:–—-])\s*not ok\b|\bnot ok\s+\d+\b/i.test(line)
-    || /\bFAIL(?:ED)?\b/.test(line)
-    || /\b(?:tests?|checks?|verification|result|status|outcome|\d+)\s*[:=-]?\s+fail(?:ed)?\b|(?:^|[,;:])\s*fail(?:ed)?\b|\bfailed with\b/i.test(line)
-    || /\bfailed (?:before|after) (?:the )?(?:fix|change|patch)\b/i.test(line)
+  const results = line.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?fail(?:ed)?\b/gi, '')
+  if (/(?:^|[:–—-])\s*not ok\b|\bnot ok\s+\d+\b/i.test(results)) return true
+  if (!/\bFAIL(?:ED)?\b/.test(results)) {
+    return /\b(?:tests?|checks?|verification|result|status|outcome|\d+)\s*[:=-]?\s+fail(?:ed)?\b|^\s*fail(?:ed)?\b|\bfailed with\b|\bfailed (?:before|after) (?:the )?(?:fix|change|patch)\b/i.test(results)
+  }
+
+  const recovery = /\bFAILED(?:\s+(?:\([^()]*\)|`[^`]*`))?\s+(?:before (?:the )?(?:fix|change|patch)|on the original code)\s*[,;]\s*PASSED(?:\s+(?:\([^()]*\)|`[^`]*`))?(?: after (?:it|(?:the )?(?:fix|change|patch)))?[.!]?\s*$/.test(results)
+  return !recovery || results.match(/\b(?:fail(?:ed)?|not ok)\b/gi)?.length !== 1
+    || /\b(?:not|never|\w+n['’]t|after (?:the )?(?:fix|change|patch))\b/i.test(results.slice(0, results.lastIndexOf('PASSED')))
 }
 
-function recovered(line: string) {
-  const clauses = line.trim().replace(/\s+/g, ' ').split(/\s*[,;]\s*/)
-  const pass = clauses.pop() ?? ''
-  const failure = clauses.at(-1) ?? ''
-  if (!/^(?:now )?PASS(?:ED)?(?: after (?:it|(?:the )?(?:fix|change|patch)))?[.!]?$/.test(pass)) return false
-  if (/\b(?:not|never|\w+n['’]t|after (?:the )?(?:fix|change|patch))\b/i.test(clauses.join(' '))) return false
-  return /\bFAIL(?:ED)? (?:before (?:the )?(?:fix|change|patch)|on (?:the )?original(?: code)?)$/i.test(failure)
-    || /^(?:baseline|original code|before (?:the )?(?:fix|change|patch))[: ]+fail(?:ed)?$/i.test(failure)
+function failureLine(text: string) {
+  return text.split(/\r?\n/).find(hasFailure)
 }
 
 function failureNote(text: string, fallback: string) {
-  const line = text.split(/\r?\n/).find(line => hasFailure(resultText(line)))
+  const line = failureLine(text)
   return line ? clampLabel(redactJiraText(line)) : fallback
 }
 
@@ -221,25 +206,12 @@ function textVerdict(text: string) {
   // An explicit capture gap can quote a passing check in its explanation.
   if (/^\s*(?:>\s*)?Proof not generated:/im.test(text)) return 'not_generated'
   if (/^\s*(?:>\s*)?Proof missing:/im.test(text)) return 'missing'
-  const lines = text.split(/\r?\n/).map(resultText)
-  const failures = lines.filter(hasFailure)
-  const visible = lines.join('\n')
-  const results = withoutNegatedPasses(visible)
-  const passes = results.match(/\bPASS(?:ED)?\b|^\s*OK\s*$/gm) ?? []
-  const verified = /\b(?:verified correct|all [1-9]\d* (?:tests?|checks?) pass(?:ed)?)\b/i.test(results)
-  const raw = withoutZeroFailures(text)
-  if (failures.length) {
-    const prose = results.replace(/\bPASS(?:ED)?\b/g, '')
-    const ambiguousPass = /(?<!\d[ \t]+)\b(?:tests?|checks?|verification|result|status|outcome)[ \t]*[:=-]?[ \t]+passed[ \t]*(?:[.,;!]|$)/im.test(prose)
-      || /\bpassed (?:before|after) (?:it|(?:the )?(?:fix|change|patch))\b|(?:^|[,;:])\s*(?:now )?passed\s*(?:[.,;!]|$)/im.test(prose)
-    if (!passes.length && !verified && !ambiguousPass) return 'fail'
-    if (failures.length !== 1 || passes.length !== 1 || verified || ambiguousPass || visible !== results
-      || raw.match(/\b(?:fail(?:ed)?|not ok)\b/gi)?.length !== 1 || !recovered(failures[0]!)) return 'mixed'
-  } else if ((passes.length || verified) && raw.split(/\r?\n/).some(hasFailure)) {
-    return 'mixed'
-  }
+  if (failureLine(text)) return 'fail'
   if (/\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(text)) return 'substitute'
-  return passes.length || verified ? 'pass' : 'info'
+  const results = text.replace(/\b(?:not|never|no|\w+n['’]t|0|zero)\s+(?:(?:a|yet|(?:all\s+)?\d+)\s+)?(?:(?:tests?|checks?)\s+)?(?:pass(?:ed)?|ok|verified correct)\b/gi, '')
+  if (/\bPASS(?:ED)?\b|^\s*OK\s*$/m.test(results)
+    || /\b(?:verified correct|all [1-9]\d* (?:tests?|checks?) pass(?:ed)?)\b/i.test(results)) return 'pass'
+  return 'info'
 }
 
 function grantedWaiver(line: string) {
@@ -257,7 +229,7 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   const lines = text.split(/\r?\n/)
   for (const line of lines) {
     const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
-    const ids = heading ? matchIds(line) : []
+    const ids = heading && (!depth || heading <= depth) ? matchIds(line) : []
     if (!heading && !depth) {
       const label = (WAIVER_PATTERN.exec(line)?.[1] ?? line)
         .replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?[`*\[]*/i, '')
@@ -280,18 +252,16 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
     if (!active.length) outside.push(line)
     for (const id of active) sections.get(id)?.push(line)
     // An inline result applies to its own line. A heading owns its following lines.
-    if (ids.length && !heading) {
-      const verdict = textVerdict(line)
-      if (WAIVER_PATTERN.test(line) || (verdict !== 'info' && verdict !== 'mixed')) active = []
-    }
+    if (ids.length && !heading && (WAIVER_PATTERN.test(line) || textVerdict(line) !== 'info')) active = []
   }
 
   if (outside.length === lines.length) return [{ criterionIds, text }]
   const shared = outside.filter(line => !grantedWaiver(line)).join('\n')
   const verdict = textVerdict(shared)
   const common = verdict === 'pass' ? outside.filter(grantedWaiver) : outside
+  const sharedIds = verdict === 'fail' ? matchIds(shared) : []
   return [...sections]
-    .filter(([, lines]) => explicit || lines.length || verdict === 'fail')
+    .filter(([id, lines]) => explicit || lines.length || sharedIds.includes(id))
     .map(([id, lines]) => ({ criterionIds: [id], text: [...common, ...lines].join('\n') }))
 }
 
@@ -674,7 +644,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         } else if (!attachedMatch || attachment?.access === 'available') {
           outcome = 'pass'
         }
-      } else if (bodyVerdict !== 'mixed' && comment.kind === 'waiver' && comment.waiver) {
+      } else if (comment.kind === 'waiver' && comment.waiver) {
         outcome = 'waived'
         waiver = comment.waiver
       } else if (comment.kind === 'blocker') {
@@ -685,7 +655,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         outcome = bodyVerdict
       } else if (bodyVerdict === 'fail') {
         outcome = 'fail'
-      } else if (bodyVerdict !== 'mixed' && scopes.length) {
+      } else if (scopes.length) {
         outcome = 'waived'
         waiver = { source: clampLabel(`${reportedBy} (comment ${comment.id})`), scope: scopes.join('\n').slice(0, 1000) }
       } else if (bodyVerdict === 'substitute') {
@@ -765,8 +735,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         ? `Attachment ${att.filename} (${att.size} bytes) available.`
         : `Attachment ${att.filename} inaccessible: ${att.access_reason ?? 'unavailable'}.`
       for (const part of parts) {
-        const verdict = isAvailable ? att.outcome ?? textVerdict(part.text) : 'inaccessible'
-        const outcome = verdict === 'mixed' ? 'info' : verdict
+        const outcome = isAvailable ? att.outcome ?? textVerdict(part.text) : 'inaccessible'
         signals.push({
           hasProof: isAvailable,
           evidenceId,
