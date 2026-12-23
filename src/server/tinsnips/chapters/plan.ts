@@ -131,9 +131,14 @@ const plural = (count: number, word: string) => `${count} ${word}${count === 1 ?
 /**
  * Plans the chapters of one card from its packet, verdict and attachments,
  * without a model call. Durations by media id may be left out; times are then
- * not yet checked against the end of the recording.
+ * not yet checked against the end of the recording. Unreadable pictures are
+ * counted but not shown.
  */
-export function planChapters(context: CardContext, durations: ReadonlyMap<string, number> = new Map()): ChapterPlan {
+export function planChapters(
+  context: CardContext,
+  durations: ReadonlyMap<string, number> = new Map(),
+  unreadable: ReadonlySet<string> = new Set(),
+): ChapterPlan {
   const { packet } = context
   const verdict = usableVerdict(packet, context.verdict)
   const notes: string[] = []
@@ -267,7 +272,9 @@ export function planChapters(context: CardContext, durations: ReadonlyMap<string
   const still = { ...base, criterion_ids: [], request, decisive_origin: 'none' as const, recording: null, cited_times_s: [], play: null }
 
   if (pictures.length && !misleading && !missing.length) {
-    const shown = pictures.slice(0, MAX_PICTURES)
+    const readable = pictures.filter(item => !unreadable.has(item.media_id))
+    // With no readable picture the first ones stay planned, so that their problem is named.
+    const shown = (readable.length ? readable : pictures).slice(0, MAX_PICTURES)
     const builds = [...new Set(shown.map(item => sourceBuild(packet, item)).filter((item): item is string => Boolean(item)))]
     chapters.push({
       ...still,

@@ -88,7 +88,7 @@ export function scanCitations(text: string, recordings: TinsnipsMediaDescriptor[
       const at = match.index
       const end = at + match[0].length
       const gap = line.slice(previousEnd, at)
-      const clock = match[4] === undefined && (CLOCK_AFTER.test(line.slice(end))
+      const clock: boolean = match[4] === undefined && (CLOCK_AFTER.test(line.slice(end))
         || DATE_BEFORE.test(line.slice(0, at)) || (previousClock && RANGE_JOIN.test(gap)))
       const seconds = match[4] !== undefined ? Number(match[4])
         : match[3] !== undefined ? Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3])
