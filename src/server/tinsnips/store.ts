@@ -3,8 +3,8 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import { getConfigRoot } from '../configRoot'
-import type { ReviewerVerdictRef } from '../../shared/reviewPacket'
-import type { TinsnipsReviewRun, TinsnipsChapter, TinsnipsSkipRequest } from '../../shared/tinsnipsApi'
+import type { EvidenceRequest, ReviewerVerdictRef } from '../../shared/reviewPacket'
+import type { TinsnipsReviewRun, TinsnipsChapter, TinsnipsOperationAnswer, TinsnipsSkipRequest } from '../../shared/tinsnipsApi'
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 
@@ -34,6 +34,12 @@ export class TinsnipsStore {
       );
       CREATE TABLE IF NOT EXISTS skips (
         card_key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS evidence_requests (
+        request_id TEXT PRIMARY KEY,
+        card_key TEXT NOT NULL,
+        review_cycle_id TEXT NOT NULL,
         payload TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS submissions (selection_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL);
@@ -80,7 +86,10 @@ export class TinsnipsStore {
       SELECT payload FROM verdicts WHERE card_key = ? ORDER BY logged_at DESC LIMIT 1
     `).get(cardKey) as { payload: string } | undefined
     if (!row) return null
-    const verdict = JSON.parse(row.payload) as ReviewerVerdictRef
+    // Inspector opens files through an internal address that the page cannot use.
+    const payload = row.payload.replace(/(?:https?:\/\/[^"\s\\]*?)?\/api\/reconciliation\/attachments\?card_id=[^"&\s\\]*&attachment_id=([\w%.-]+)/g,
+      (_, id: string) => `/api/tinsnips/media/${encodeURIComponent(cardKey)}/${id}`)
+    const verdict = JSON.parse(payload) as ReviewerVerdictRef
     // A key reused for another record must not inherit the saved review.
     if (cardId && verdict.saved_card_id && verdict.saved_card_id !== cardId) return null
     return verdict
@@ -109,6 +118,39 @@ export class TinsnipsStore {
     const row = this.db.prepare('SELECT payload FROM skips WHERE card_key = ?').get(cardKey) as { payload: string } | undefined
     const skip = row ? JSON.parse(row.payload) as TinsnipsSkipRequest : null
     return skip?.review_cycle_id === cycle && skip.packet_version === version ? skip : null
+  }
+
+  saveRequest(request: EvidenceRequest) {
+    // Replacing moves the row to the end, so requests are tried again in turn.
+    this.db.prepare('INSERT OR REPLACE INTO evidence_requests VALUES (?, ?, ?, ?)')
+      .run(request.request_id, request.card_key, request.review_cycle_id, JSON.stringify(request))
+  }
+
+  /** Requests of this review cycle, the one that waited longest first. */
+  requests(cardKey: string, cycle: string): EvidenceRequest[] {
+    const rows = this.db.prepare('SELECT payload FROM evidence_requests WHERE card_key = ? AND review_cycle_id = ? ORDER BY rowid')
+      .all(cardKey, cycle) as Array<{ payload: string }>
+    return rows.map(row => JSON.parse(row.payload) as EvidenceRequest)
+  }
+
+  /** A check cannot survive a restart. Without this it would look as if it never ends. */
+  interruptChecks() {
+    const message = 'The check was interrupted. Refresh the evidence to try again.'
+    const stop = (run: TinsnipsReviewRun) => Object.assign(run, { state: 'failed', message, finished_at: new Date().toISOString() })
+    const block = (request: EvidenceRequest) => Object.assign(request, { state: 'blocked', result: { evidence_ids: [], blocker: message } })
+    const read = <T>(sql: string) => (this.db.prepare(sql).all() as Array<{ payload: string }>).map(row => JSON.parse(row.payload) as T)
+    for (const run of read<TinsnipsReviewRun>("SELECT payload FROM review_runs WHERE json_extract(payload, '$.state') = 'running'")) this.saveReviewRun(stop(run))
+    for (const request of read<EvidenceRequest>("SELECT payload FROM evidence_requests WHERE json_extract(payload, '$.state') = 'open'")) this.saveRequest(block(request))
+    for (const entry of read<{ answer: TinsnipsOperationAnswer }>("SELECT payload FROM operations WHERE json_extract(payload, '$.answer.review.review_run.state') = 'running'")) {
+      const { answer } = entry
+      stop(answer.review!.review_run)
+      if (answer.skip?.evidence_request) {
+        block(answer.skip.evidence_request)
+        answer.skip.reason = message
+        for (const item of answer.items) item.reason = message
+      }
+      this.saveOperation(answer.operation_id, entry)
+    }
   }
 
   claim(selectionId: string, operationId: string) {

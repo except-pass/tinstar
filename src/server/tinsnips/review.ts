@@ -56,12 +56,17 @@ export const inspect: Reviewer = async (source, target, packet) => {
 }
 
 export class Reviews {
-  private busy = false
+  private active = 0
+  private last: Promise<void> = Promise.resolve()
   constructor(private readonly review: Reviewer = inspect, private readonly root = getConfigRoot()) {}
 
   async run(scope: Scope, target: InspectorCardTarget, packet: ReviewPacket, answer: TinsnipsReviewAnswer,
-    request: EvidenceRequest | null, persist: () => void) {
+    request: EvidenceRequest | null, save: () => void, wait = false) {
     const run = answer.review_run
+    const persist = () => {
+      if (request) scope.store.saveRequest(request)
+      save()
+    }
     const fail = (message: string, quota = false) => {
       run.state = quota ? 'quota_exhausted' : 'failed'
       run.message = message
@@ -75,20 +80,42 @@ export class Reviews {
       scope.store.saveReviewRun(run)
       persist()
     }
-    if (this.busy) {
-      fail('Inspector is already checking another card. Try again when it finishes.')
+    if (this.active && !wait) {
+      run.state = 'failed'
+      run.message = 'Inspector is already checking another card. Try again when it finishes.'
       run.finished_at = new Date().toISOString()
-      persist()
+      save()
       return
     }
-    this.busy = true
+    const waiting = this.active > 0
+    const before = this.last
+    let release!: () => void
+    this.last = new Promise(resolve => { release = resolve })
+    this.active++
     let unlock
     try {
+      if (request) {
+        request.state = 'open'
+        request.result = null
+      }
+      if (waiting) {
+        run.message = 'Waiting for another check to finish.'
+        scope.store.saveReviewRun(run)
+        persist()
+        await before
+        packet = await scope.source.readPacket(target)
+        if (packet.review_cycle_id !== request?.review_cycle_id) {
+          fail('The card changed while waiting. Refresh its evidence again.')
+          return
+        }
+        run.packet_version = answer.packet_version = packet.packet_version
+        run.message = 'Inspector is checking this card.'
+      }
       unlock = await acquireLock(join(this.root, 'tinsnips', 'review.lock'))
       run.revision_id = randomUUID()
       scope.store.saveReviewRun(run)
       persist()
-      const input = request ? { ...packet, evidence_requests: [request, ...packet.evidence_requests] } : packet
+      const input = request ? { ...packet, evidence_requests: [request, ...packet.evidence_requests.filter(item => item.request_id !== request.request_id)] } : packet
       const verdict = await this.review(scope.source, target, input)
       const current = await scope.source.readPacket(target)
       if (current.card_key !== packet.card_key || current.review_cycle_id !== packet.review_cycle_id ||
@@ -104,7 +131,7 @@ export class Reviews {
         request.result = answered ? { evidence_ids: resolution.evidence_ids, blocker: null }
           : { evidence_ids: [], blocker: resolution?.blocker || 'Inspector could not verify the requested evidence.' }
       }
-      scope.store.saveVerdict(target.key, { ...verdict, revision_id: run.revision_id })
+      scope.store.saveVerdict(target.key, { ...verdict, revision_id: run.revision_id, comments_read: packet.comment_marks })
       scope.verdictSaved?.(target.key)
       run.state = 'succeeded'
       run.message = request?.result?.blocker ?? 'Inspector finished the read-only review.'
@@ -112,9 +139,13 @@ export class Reviews {
       const quota = error instanceof QuotaRefusalError || isQuotaRefusalText(String(error))
       fail(quota ? REVIEWER_QUOTA_MESSAGE : 'Inspector could not complete this check. Reopen the sources and try again.', quota)
     } finally {
-      this.busy = false
-      await unlock?.()
-      finish()
+      try {
+        await unlock?.()
+        finish()
+      } finally {
+        this.active--
+        release()
+      }
     }
   }
 }

@@ -338,6 +338,10 @@ export const designHistorySchema = z.object({
 }).passthrough()
 export type DesignHistory = z.infer<typeof designHistorySchema>
 
+/** A comment as it was read. The text itself is not kept, only whether it changed. */
+export const commentMarkSchema = z.object({ id: z.string(), at: z.string(), hash: z.string() })
+export type CommentMark = z.infer<typeof commentMarkSchema>
+
 export const reviewPacketSchema = z.object({
   schema: z.literal(REVIEW_PACKET_SCHEMA),
   card_key: shortLabel,
@@ -358,6 +362,7 @@ export const reviewPacketSchema = z.object({
   owner_choice: ownerChoiceSchema.nullable().default(null),
   playback_position_s: nonNegSeconds.default(0),
   evidence_requests: z.array(evidenceRequestSchema).superRefine(uniqueBy('request_id')).default([]),
+  comment_marks: z.array(commentMarkSchema).optional(),
 }).passthrough().superRefine((packet, ctx) => {
   for (const [index, request] of packet.evidence_requests.entries()) {
     for (const key of ['card_key', 'review_cycle_id'] as const) {
@@ -575,7 +580,11 @@ export const reviewerVerdictCurrencies = ['current', 'stale', 'missing'] as cons
 export const reviewerVerdictCurrencySchema = z.enum(reviewerVerdictCurrencies)
 export type ReviewerVerdictCurrency = z.infer<typeof reviewerVerdictCurrencySchema>
 
+export const COMMENT_ADDED_MESSAGE = 'A comment was added after this check.'
+
 export const reviewerVerdictRefSchema = z.object({
+  /** The comments on the card when Inspector read it. */
+  comments_read: z.array(commentMarkSchema).optional(),
   problem: z.string().trim().min(1).optional(),
   asked_for: z.string().trim().min(1).optional(),
   review_cycle_id: shortLabel,
@@ -585,13 +594,30 @@ export const reviewerVerdictRefSchema = z.object({
 }).passthrough()
 export type ReviewerVerdictRef = z.infer<typeof reviewerVerdictRefSchema>
 
+type CommentedPacket = Pick<ReviewPacket, 'review_cycle_id' | 'packet_version' | 'comment_marks'>
+type CommentedVerdict = Pick<ReviewerVerdictRef, 'review_cycle_id' | 'packet_version' | 'comments_read'> & { logged_at?: string }
+
+/** Whether a comment was added or edited after Inspector read the card for this result. */
+export function commentAddedSince(packet: CommentedPacket, verdict: CommentedVerdict): boolean {
+  const comments = packet.comment_marks ?? []
+  const read = verdict.comments_read
+  // Results saved before comments were recorded only have their own time.
+  if (!read) return comments.some(comment => Date.parse(comment.at) > Date.parse(verdict.logged_at ?? ''))
+  const newest = Math.max(-Infinity, ...read.map(comment => Date.parse(comment.at)))
+  return comments.some(comment => {
+    const seen = read.find(item => item.id === comment.id)
+    // An unknown older comment was outside the part of the history that was read.
+    return seen ? seen.hash !== comment.hash : Date.parse(comment.at) > newest
+  })
+}
+
 export function reviewerVerdictCurrency(
-  packet: Pick<ReviewPacket, 'review_cycle_id' | 'packet_version'>,
-  verdict: Pick<ReviewerVerdictRef, 'review_cycle_id' | 'packet_version'> | null,
+  packet: CommentedPacket,
+  verdict: CommentedVerdict | null,
 ): ReviewerVerdictCurrency {
   if (!verdict) return 'missing'
   if (verdict.review_cycle_id !== packet.review_cycle_id) return 'stale'
-  if (verdict.packet_version !== packet.packet_version) return 'stale'
+  if (verdict.packet_version !== packet.packet_version || commentAddedSince(packet, verdict)) return 'stale'
   return 'current'
 }
 

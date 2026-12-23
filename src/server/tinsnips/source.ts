@@ -30,6 +30,8 @@ export interface CardFacts {
   area: string | null
   card_url: string | null
   parent: { label: string; key: string; url: string | null } | null
+  /** Another card or person can lift a blocker without this card being edited. */
+  has_blocker?: boolean
 }
 
 function parentFacts(card?: { url?: string; epic?: unknown; initiative?: unknown }): CardFacts {
@@ -198,7 +200,8 @@ export class JiraCardSource implements CardSource {
   async readFacts(target: InspectorCardTarget): Promise<CardFacts> {
     const result = await this.jiraTarget.get(target.id, false)
     if (result.outcome !== 'available' || !result.card) return { area: null, card_url: null, parent: null }
-    return { ...parentFacts(result.card), description: result.card.description }
+    return { ...parentFacts(result.card), description: result.card.description,
+      has_blocker: Boolean(result.card.blocker || (result.card as { prerequisite?: unknown }).prerequisite) }
   }
 
   playbackMedia(target: InspectorCardTarget) { return this.listMedia(target) }
@@ -293,6 +296,7 @@ export class RemoteTinStarSource implements CardSource {
     let offset = 0
     let expected: number | null = null
     const gaps: string[] = []
+    const seen = new Set<string>()
     for (;;) {
       const search = await mcpCall(this.remote.address, token, this.remote.callerName, 'search_work', {
         statuses: ['Ready for Review'],
@@ -319,6 +323,10 @@ export class RemoteTinStarSource implements CardSource {
           gaps.push('A review card was missing its identity')
           continue
         }
+        // The order can shift between pages. A repeated card means another one was missed,
+        // and the count then reports the queue as incomplete.
+        if (seen.has(id)) continue
+        seen.add(id)
         this.ids.set(key, id)
         targets.push({ id, key, lastEdited: row.card?.source?.last_edited_time, title: String(row.card?.source?.properties?.Name?.value ?? key) })
       }
@@ -350,7 +358,8 @@ export class RemoteTinStarSource implements CardSource {
 
   async readFacts(target: InspectorCardTarget): Promise<CardFacts> {
     const card = this.copies.get(target.id)?.card
-    return { ...parentFacts(card), description: card?.description }
+    return { ...parentFacts(card), description: card?.description,
+      has_blocker: Boolean(card?.blocker || (card as { prerequisite?: unknown } | undefined)?.prerequisite) }
   }
 
   private async attachments(target: InspectorCardTarget) {
@@ -466,5 +475,6 @@ export function packetFromCopy(copy: Record<string, unknown>) {
       entry_id: item.id, from: item.from, to: item.to, occurred_at: item.created_at,
     })),
   }
-  return { ...assembleReviewPacket(input, { trustIndependentComments: false }), read_gaps: gaps }
+  return { ...assembleReviewPacket(input, { trustIndependentComments: false }), read_gaps: gaps,
+    read_failed: !record.comments || !attachments || gaps.includes('Contract unavailable') }
 }

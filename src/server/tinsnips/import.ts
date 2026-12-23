@@ -23,12 +23,15 @@ export async function importVerdicts(folder: string, store: TinsnipsStore) {
         && verdict.review_cycle_id === packet.review_cycle_id
       const packet_version = sameInput ? packet.packet_version : 'older-' + packet.packet_version
       const opened_evidence = evidenceItemSchema.array().parse(copy.opened_evidence ?? [])
+      // The copy can be newer than the result. Later comments were not part of the check.
+      const comments_read = packet.comment_marks?.filter(item => Date.parse(item.at) <= Date.parse(verdict.logged_at))
       const previous = store.latestVerdict(key)
+      if (previous && previous.logged_at === verdict.logged_at && !previous.comments_read) store.saveVerdict(key, { ...previous, comments_read })
       if (previous && Date.parse(previous.logged_at) >= Date.parse(verdict.logged_at)) {
         counts.unchanged++
         continue
       }
-      store.saveVerdict(key, { ...verdict, packet_version, opened_evidence, saved_card_id: copy.card.id })
+      store.saveVerdict(key, { ...verdict, packet_version, comments_read, opened_evidence, saved_card_id: copy.card.id })
       counts.imported++
     } catch { counts.unreadable++ }
   }

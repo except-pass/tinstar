@@ -1,0 +1,153 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import { COMMENT_ADDED_MESSAGE, type ReviewPacket } from '../../../shared/reviewPacket'
+import { INSPECTOR_VERDICT_SCHEMA } from '../../inspector/reviewer/types'
+import { importVerdicts } from '../import'
+import { buildCardAnswer, buildQueueAnswer, type QueueCopy } from '../queue'
+import { packetFromCopy, RemoteTinStarSource } from '../source'
+import { TinsnipsStore } from '../store'
+
+const at = '2026-01-01T00:00:00Z'
+const checked = '2026-01-01T01:00:00Z'
+const later = '2026-01-02T00:00:00Z'
+
+async function setup() {
+  const root = await mkdtemp(join(tmpdir(), 'review-freshness-'))
+  const store = new TinsnipsStore(join(root, 'test.sqlite'))
+  const card: Record<string, unknown> = { projectName: 'Board', key: 'DEMO-51', id: '51', name: 'Timer', updated_at: at, status: 'Ready for Review',
+    blocker: null, decision_questions: [], description: '## Acceptance criteria\n- AC-01: Display the timer' }
+  const comments = [{ id: '1', body: 'PASS AC-01 Build: abc1234. All rows.', created_at: at }]
+  const record = { card, comments, implementation_contract: { outcome: 'available', manifest: { version: '1', hash: 'contract' } } }
+  const remote = { attachmentsFail: false, reads: 0, pages: null as null | ((offset: number) => string[]), total: 1 }
+  const rpc = (data: unknown) => Response.json({ result: { content: [{ text: JSON.stringify(data) }] } })
+  vi.stubGlobal('fetch', async (address: string | URL, init: RequestInit) => {
+    if (new URL(address).pathname.endsWith('/attachments'))
+      return remote.attachmentsFail ? new Response('', { status: 503 }) : Response.json({ data: { attachments: [] } })
+    const { params } = JSON.parse(String(init.body))
+    if (params.name === 'search_work') {
+      const { offset } = params.arguments
+      const ids = remote.pages?.(offset) ?? ['51']
+      return rpc({ total: remote.total, next_offset: offset + ids.length < remote.total ? offset + ids.length : null,
+        coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
+        records: ids.map(id => ({ card: { id, source: { last_edited_time: card.updated_at, source: { displayKey: 'DEMO-' + id } } } })) })
+    }
+    remote.reads++
+    const id = params.arguments.card_id
+    return rpc({ ...record, card: { ...card, id, key: 'DEMO-' + id } })
+  })
+  onTestFinished(async () => {
+    vi.unstubAllGlobals()
+    store.close()
+    await rm(root, { recursive: true, force: true })
+  })
+  await writeFile(join(root, 'token'), 'demo-token')
+  const source = new RemoteTinStarSource({ address: 'https://demo.invalid', tokenFile: join(root, 'token'), callerName: 'sample' })
+  let copies = new Map<string, QueueCopy>()
+  const queue = async () => {
+    const previous = copies
+    copies = new Map()
+    return buildQueueAnswer({ source, store, liveActions: false, previous, copies })
+  }
+  const packet = () => packetFromCopy({ ...record, attachments: [] })
+  return { root, store, source, card, comments, record, remote, queue, packet }
+}
+
+function positive(packet: ReviewPacket) {
+  const evidence = { evidence_id: 'opened', criterion_ids: ['AC-01'], source: { kind: 'recording', id: 'opened', url: null as string | null }, captured_at: at,
+    environment: 'lab', role: 'inspector', build_revision: packet.build.revision, reported_by: 'inspector:sample', basis: 'independent',
+    observation: 'All rows are visible.', access: { status: 'available', reason: null }, media: [] as unknown[] }
+  return { packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id, logged_at: checked, comments_read: packet.comment_marks,
+    opened_evidence: [evidence],
+    findings: [{ criterion_id: 'AC-01', state: 'pass', basis: 'independent', verifier: 'inspector:sample', checked_at: at, evidence_ids: ['opened'], note: 'All rows.', waiver: null }],
+    recommendation: { action: 'accept' as const, eligible: true, intent: 'Accept', destination: 'Done', blockers: [], remaining_question: null, unmet_criterion_ids: [] } }
+}
+
+it('treats a result as outdated after a comment is added or edited, but not after its own notes', async () => {
+  const { store, source, comments, queue, packet } = await setup()
+  comments.push({ id: '2', body: 'Tested on the phone.', created_at: at })
+  store.saveVerdict('DEMO-51', positive(packet()))
+  const version = packet().packet_version
+  expect((await queue()).cards[0]).toMatchObject({ bucket: 'recommended', eligible: true, verdict_stale_reason: null })
+
+  comments.push({ id: '3', body: 'Reject Review via Tin Star (tinsnips-owner:demo)\nReason: Sample', created_at: later })
+  expect((await buildQueueAnswer({ source, store, liveActions: false })).cards[0]?.eligible).toBe(true)
+
+  comments[2] = { id: '3', body: 'Please do not approve this yet.', created_at: later }
+  expect(packet().packet_version).toBe(version)
+  const stale = { verdict_currency: 'stale', eligible: false, verdict_stale_reason: COMMENT_ADDED_MESSAGE }
+  expect((await buildQueueAnswer({ source, store, liveActions: false })).cards[0]).toMatchObject(stale)
+  expect(await buildCardAnswer({ source, store, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })).toMatchObject(stale)
+
+  comments.pop()
+  comments[1]!.body = 'Tested on the phone. It froze.'
+  expect((await buildQueueAnswer({ source, store, liveActions: false })).cards[0]).toMatchObject(stale)
+})
+
+it('takes the comments that an imported result has seen from its saved copy', async () => {
+  const { root, store, comments, record, packet, queue } = await setup()
+  const { opened_evidence, comments_read: _read, ...result } = positive(packet())
+  const verdict = { schema: INSPECTOR_VERDICT_SCHEMA, card_key: 'DEMO-51', ...result, proposed_verb: 'Accept Final', proposed_next_status: 'Done',
+    short_reason: 'All rows.', exact_consequence: 'Done.', proof_links: [], falsifying_tests: [], effort_saved_estimate: 'None',
+    exception_record: { needed: false, key_question: null, proposed_next_action: null }, model: 'sample', sandbox: 'read-only' }
+  await mkdir(join(root, 'cards'))
+  const copy = () => writeFile(join(root, 'cards', 'DEMO-51.json'), JSON.stringify({ ...record, attachments: [], opened_evidence }))
+  await copy()
+  await writeFile(join(root, 'results.jsonl'), JSON.stringify({ ...verdict, verdict, build_revision: packet().build.revision }))
+  // A result saved before comments were recorded receives them on the next import.
+  store.saveVerdict('DEMO-51', { ...positive(packet()), comments_read: undefined })
+  expect(await importVerdicts(root, store)).toMatchObject({ unchanged: 1, unreadable: 0 })
+  expect(store.latestVerdict('DEMO-51')?.comments_read).toHaveLength(1)
+  expect((await queue()).cards[0]?.eligible).toBe(true)
+  comments[0]!.created_at = later
+  await copy()
+  store.db.exec('DELETE FROM verdicts')
+  await importVerdicts(root, store)
+  expect(store.latestVerdict('DEMO-51')?.comments_read).toEqual([])
+})
+
+it('reports a queue as incomplete when its order shifts between pages', async () => {
+  const { remote, queue } = await setup()
+  const ids = Array.from({ length: 150 }, (_, index) => String(index + 1))
+  remote.total = 150
+  remote.pages = offset => offset ? ['150', ...ids].slice(100, 150) : ids.slice(0, 100)
+  const answer = await queue()
+  expect(new Set(answer.cards.map(row => row.card_key)).size).toBe(answer.cards.length)
+  expect(answer.coverage).toMatchObject({ complete: false, expected: 150, read: 149 })
+})
+
+it('reads a card again after its attachments could not be read', async () => {
+  const { store, remote, queue, packet } = await setup()
+  store.saveVerdict('DEMO-51', positive(packet()))
+  remote.attachmentsFail = true
+  expect((await queue()).cards[0]?.verdict_currency).toBe('stale')
+  remote.attachmentsFail = false
+  expect((await queue()).cards[0]).toMatchObject({ verdict_currency: 'current', bucket: 'recommended' })
+  expect((await queue()).cards[0]?.bucket).toBe('recommended')
+  expect(remote.reads).toBe(2)
+})
+
+it('follows a blocker on another card although this card was not edited', async () => {
+  const { card, queue } = await setup()
+  card.blocker = { type: 'Work' }
+  card.prerequisite = { state: 'waiting' }
+  expect((await queue()).cards[0]?.hold?.kind).toBe('blocker')
+  card.prerequisite = { state: 'satisfied' }
+  expect((await queue()).cards[0]?.hold).toBeNull()
+  card.prerequisite = { state: 'waiting' }
+  expect((await queue()).cards[0]?.hold?.kind).toBe('blocker')
+})
+
+it('links opened files through TinSnips and keeps the internal address out of the answer', async () => {
+  const { store, source, packet } = await setup()
+  const verdict = positive(packet())
+  const url = 'http://backend.invalid:5273/api/reconciliation/attachments?card_id=jira%3A51&attachment_id=4'
+  verdict.opened_evidence[0]!.source.url = url
+  verdict.opened_evidence[0]!.media = [{ kind: 'text_attachment', url, caption: 'Log' }]
+  store.saveVerdict('DEMO-51', { ...verdict, proof_links: [{ label: 'Log', url, kind: 'attachment' },
+    { label: 'Log', url: new URL(url).pathname + new URL(url).search, kind: 'attachment' }] })
+  const answer = await buildCardAnswer({ source, store, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })
+  expect(JSON.stringify(answer)).not.toMatch(/backend\.invalid|api\/reconciliation/)
+  expect(answer.packet.evidence.find(item => item.evidence_id === 'opened')?.media[0]?.url).toBe('/api/tinsnips/media/DEMO-51/4')
+})
