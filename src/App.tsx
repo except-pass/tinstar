@@ -22,6 +22,7 @@ import { DeskWorkspace } from './ask/DeskWorkspace'
 import { useWorkspaceHistory } from './ask/workspaceHistory'
 import { Pulls } from './pulls/Pulls'
 import { EventerMonitor } from './eventer/EventerMonitor'
+import { useEventerReload } from './eventer/useEventerReload'
 import { useReleases } from './releases/useReleases'
 import { releaseQueueCount } from './releases/model'
 
@@ -58,6 +59,7 @@ export default function App() {
   const views = useWorkspaceHistory(overviewLocation.worker ? null : overviewLocation.page ?? 'overview')
   const [drawer, setDrawer] = useState(isDrawerLayout)
   const [panelMode, setPanelMode] = useState<ContextPanelMode>(null)
+  useEventerReload(overviewLocation.page)
   const slowMs = overviewLocation.page === 'eventer' && panelMode !== 'needs' ? 5 * 60_000 : undefined
   useQuotaPolling(slowMs)
   const reviewQueue = useReviewQueue(slowMs)
