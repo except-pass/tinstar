@@ -516,7 +516,7 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
     expect(unclear.findings[0]).toMatchObject({ state: 'unknown', basis: 'reported' })
     expect(unclear.open_question).toContain('DEMO-116')
 
-    // 3. Opened and unfixed -> still returned
+    // 3. Opened and unfixed -> wait for the tracked repair
     const unfixed = await reviewSinglePacket(
       { packet: makePacket({ card_key: 'DEMO-115' }) },
       {
@@ -542,8 +542,10 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
         }),
       },
     )
-    expect(unfixed.recommendation.action).toBe('return')
-    expect(unfixed.proposed_verb).toBe('Reject Review')
+    expect(unfixed.recommendation.action).toBe('gathering')
+    expect(unfixed.proposed_verb).toBe('Gather Evidence')
+    expect(unfixed.recommendation.eligible).toBe(false)
+    expect(unfixed.exception_record.proposed_next_action).toMatch(/wait.*DEMO-116/i)
     expect(unfixed.findings[0]?.state).toBe('fail')
 
     // 4. Opened and reported_fixed + second real failure -> still returned

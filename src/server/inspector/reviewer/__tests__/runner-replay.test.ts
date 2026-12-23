@@ -161,6 +161,387 @@ function makeDraft(overrides: Partial<ModelVerdictDraftInput> = {}): ModelVerdic
 
 const passModel: HeadlessModelInvoker = async () => makeDraft()
 
+describe('review routing without new accepts', () => {
+  const receipt = 'Attached cancelled.png (18 bytes) via Tin Star (worker) [Jira attachment 8]'
+  const note = (body: string) => ({ id: 'later', created_at: '2026-12-22T15:00:00Z', body })
+
+  it.each([
+    ...['test', 'suite', 'check', 'run', 'coverage'].map(kind => `Added regression ${kind} for printing.`),
+    receipt,
+    receipt + '\nProof of the withdrawn tab and cancelled entries.',
+    'Attached view.png (23 bytes) via Tin Star (worker)\nThe cancelled tab is visible.',
+    'D8 withdrawn (answered in D3).',
+    'Update: D8 withdrawn (superseded by D3).',
+    'Attached view.png (23 bytes) via Tin Star (worker)\nThe withdrawn tab shows cancelled entries.',
+  ])('keeps later evidence out of owner conflicts and batch acceptance: %s', async body => {
+    const context = { packet: makeBasePacket(), recentComments: [note(body)] }
+    const verdict = await reviewSinglePacket(context, { invokeModel: passModel })
+    const previous = await reviewSinglePacket({ packet: context.packet }, { invokeModel: passModel })
+    for (const result of [verdict, applyConflictingComments(previous, context.recentComments, null)]) {
+      expect(result.conflicting_comments).toEqual([])
+      expect(result.proposed_verb).toBe('Gather Evidence')
+      expect(result.recommendation.eligible).toBe(false)
+    }
+  })
+
+  it.each([
+    ...['a regression', 'regression in print', 'regression on save', 'regression after load', 'printing regressed']
+      .map(fault => `Regression test added. Found ${fault}.`),
+    'D8 withdrawn. The earlier claim is withdrawn too.',
+    receipt + '\nThe earlier proof was cancelled.',
+    receipt + '\nThe sign-off was retracted.',
+    receipt + '\nThe sign-off was withdrawn.',
+    receipt + '\nI cancelled the sign-off.',
+    'Proof for D8 withdrawn.',
+    `${receipt}\nI retract the earlier proof.`,
+    `${receipt}\nThe proof for printing has been withdrawn.`,
+    `${receipt}\nInvalid evidence. Ignore the image.`,
+    'D8 withdrawn (covered by D3).\nProduction hold.',
+    ...['withdrawn', 'retracted', 'invalid'].map(word => `${receipt}\n\nThe proof is ${word}.`),
+  ])('preserves a real hold: %s', async body => {
+    const result = await reviewSinglePacket({ packet: makeBasePacket(), recentComments: [note(body)] }, { invokeModel: passModel })
+    expect(result.proposed_verb).toBe('Hold / Needs Owner')
+    expect(result.recommendation.eligible).toBe(false)
+  })
+
+  it.each(['12345', 'note-id'])('keeps comment %s only in diagnostics', async id => {
+    const packet = makeBasePacket()
+    const recentComments = [{ ...note(receipt), id }]
+    const previous = await reviewSinglePacket({ packet }, { invokeModel: passModel })
+    const current = await reviewSinglePacket({ packet, recentComments }, { invokeModel: passModel })
+    for (const result of [current, applyConflictingComments(previous, recentComments, null)]) {
+      expect(result.short_reason).toContain(id)
+      expect(result.recommendation.blockers.join(' ')).toContain(id)
+      expect(result.open_question).toBe('Review the evidence against the later comment before accepting.')
+      expect(result.recommendation.remaining_question).toBe(result.open_question)
+      expect(result.exception_record.key_question).toBe(result.open_question)
+    }
+  })
+
+  function twoCriteria() {
+    const packet = makeBasePacket()
+    const draft = makeDraft()
+    packet.plan.push({ ...packet.plan[0]!, criterion_id: 'AC-02' })
+    draft.findings.push({ ...draft.findings[0]!, criterion_id: 'AC-02', state: 'unknown', basis: 'reported' })
+    packet.evidence.push({ ...packet.evidence[0]!, evidence_id: 'DEMO-11', source: { kind: 'jira_card_readback', id: 'DEMO-11', url: null } })
+    return { packet, draft }
+  }
+
+  it.each(['choice', 'approval', 'quote'])('preserves an owner %s alongside a tracked defect', async kind => {
+    const { packet, draft } = twoCriteria()
+    Object.assign(draft.findings[0]!, { state: 'fail', disclosed: 'defect', follow_up_card: 'DEMO-11', follow_up_status: 'unfixed' })
+    const question = 'Should the archive be retained?'
+    if (kind === 'choice') Object.assign(draft, { proposed_action: 'needs_owner', question_kind: 'new_decision', question_for: 'owner', open_question: question })
+    else draft.findings[1]!.owner_decision_ref = 'D3'
+    if (kind === 'approval') draft.findings[1]!.action_beyond_owner_words = 'Deleted the archive'
+    const recentComments = kind === 'choice' ? [] : [note('Answer Decision (D3) via Tin Star (worker)\nChosen option: B - Keep the archive'
+      + (kind === 'approval' ? '\nOwner words: Keep the archive.' : ''))]
+    const result = await reviewSinglePacket({ packet, recentComments }, { invokeModel: async () => draft })
+    expect(result.proposed_verb).toBe('Hold / Needs Owner')
+    expect(result.recommendation.eligible).toBe(false)
+    if (kind === 'choice') expect(result.open_question).toBe(question)
+    if (kind === 'approval') expect(result.exception_record.comparison?.what_was_done).toBe('Deleted the archive')
+    if (kind === 'quote') expect(result.open_question).toMatch(/which choice/i)
+  })
+
+  it.each([0, 1])('checks every unquoted decision when gathering for criterion %i', async index => {
+    const { packet, draft } = twoCriteria()
+    Object.assign(draft, { proposed_action: 'gathering', question_for: 'worker', open_question: 'Supply the quote.' })
+    const recentComments = draft.findings.map((finding, i) => {
+      const id = 'D' + (i + 3)
+      Object.assign(finding, { state: 'unknown', basis: 'reported', owner_decision_ref: id, remaining_gap: index === i ? 'Missing quote' : null })
+      return { ...note('Answer Decision (' + id + ') via Tin Star (worker)\nChosen option: B - Keep the archive'), id }
+    })
+    const result = await reviewSinglePacket({ packet, recentComments }, { invokeModel: async () => draft })
+    expect(result.proposed_verb).toBe('Hold / Needs Owner')
+    expect(result.open_question).toMatch(/which choice/i)
+  })
+
+  it('keeps every pending follow-up in the gathering request', async () => {
+    const { packet, draft } = twoCriteria()
+    draft.proposed_action = 'return'
+    draft.findings.push({ ...draft.findings[1]!, criterion_id: 'OMITTED-01' })
+    draft.findings.forEach((finding, i) => Object.assign(finding, {
+      state: 'fail', disclosed: 'defect', follow_up_card: 'DEMO-' + (11 + i), follow_up_status: i === 2 ? 'reported_fixed' : 'unfixed',
+    }))
+    packet.evidence.push({ ...packet.evidence[0]!, evidence_id: 'DEMO-13', source: { kind: 'jira_card_readback', id: 'DEMO-13', url: null } })
+    const result = await reviewSinglePacket({ packet }, { invokeModel: async () => draft })
+    expect(result.proposed_verb).toBe('Gather Evidence')
+    for (const text of [result.short_reason, result.open_question, result.exception_record.proposed_next_action]) {
+      expect(text).toMatch(/wait for DEMO-11/i)
+      expect(text).toMatch(/open.*DEMO-12/i)
+      expect(text).toMatch(/proof.*DEMO-13/i)
+    }
+  })
+
+  it.each([
+    ['unopened', 'gathering'], ['reported_fixed', 'gathering'], ['unclear', 'gathering'],
+    ['unfixed', 'gathering'], ['unfixed', 'return'],
+  ] as const)('includes an unmet %s follow-up alongside a repair for %s', async (status, action) => {
+    const { packet, draft } = twoCriteria()
+    draft.proposed_action = action
+    Object.assign(draft.findings[0]!, { state: 'fail', disclosed: 'defect', follow_up_card: 'DEMO-11', follow_up_status: 'unfixed' })
+    Object.assign(draft.findings[1]!, { follow_up_card: 'DEMO-12', follow_up_status: status === 'unopened' ? 'unclear' : status })
+    if (status !== 'unopened') {
+      packet.evidence.push({ ...packet.evidence[0]!, evidence_id: 'DEMO-12', source: { kind: 'jira_card_readback', id: 'DEMO-12', url: null } })
+    }
+    draft.short_reason = 'Check DEMO-11 and DEMO-120.'
+    draft.open_question = 'Check DEMO-11.'
+    const result = await reviewSinglePacket({ packet }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'gathering', eligible: false })
+    for (const text of [result.short_reason, result.open_question, result.exception_record.proposed_next_action]) {
+      expect(text).toMatch(/wait for DEMO-11/i)
+      if (status === 'unfixed') expect(text).toMatch(/wait for DEMO-11, DEMO-12/i)
+      else expect(text).toMatch(status === 'unopened' ? /open.*DEMO-12\b/i : /proof.*DEMO-12\b/i)
+    }
+  })
+
+  it.each([true, false])('excludes proven follow-ups from gathering when opened is %s', async opened => {
+    const { packet, draft } = twoCriteria()
+    draft.proposed_action = 'return'
+    Object.assign(draft.findings[0]!, { follow_up_card: 'DEMO-12', follow_up_status: 'reported_fixed' })
+    Object.assign(draft.findings[1]!, { state: 'fail', disclosed: 'defect', follow_up_card: 'DEMO-11', follow_up_status: 'unfixed' })
+    if (opened) packet.evidence.push({ ...packet.evidence[0]!, evidence_id: 'DEMO-12', source: { kind: 'jira_card_readback', id: 'DEMO-12', url: null } })
+    const result = await reviewSinglePacket({ packet }, { invokeModel: async () => draft })
+    expect(result.findings[0]?.state).toBe('pass')
+    expect(result.recommendation).toMatchObject({ action: 'gathering', eligible: false })
+    for (const text of [result.short_reason, result.open_question, result.exception_record.proposed_next_action]) {
+      expect(text).toContain('DEMO-11')
+      expect(text).not.toContain('DEMO-12')
+    }
+  })
+
+  it.each(['short_reason', 'open_question', 'proposed_next_action'] as const)('preserves complete gathering text independently of an incomplete %s', async field => {
+    const { packet, draft } = twoCriteria()
+    Object.assign(draft.findings[0]!, { state: 'fail', disclosed: 'defect', follow_up_card: 'DEMO-11', follow_up_status: 'unfixed' })
+    Object.assign(draft.findings[1]!, { follow_up_card: 'DEMO-12', follow_up_status: 'unclear', remaining_gap: 'Sample output' })
+    draft.proposed_action = 'gathering'
+    draft.short_reason = 'DEMO-11 and DEMO-12 still need sample output.'
+    draft.open_question = 'Can you provide sample output for DEMO-11 and DEMO-12?'
+    draft.proposed_next_action = 'Collect sample output for DEMO-11 and DEMO-12.'
+    draft[field] = 'Check DEMO-11.'
+    const result = await reviewSinglePacket({ packet }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'gathering', eligible: false })
+    const fields = { short_reason: result.short_reason, open_question: result.open_question, proposed_next_action: result.exception_record.proposed_next_action }
+    for (const key of ['short_reason', 'open_question', 'proposed_next_action'] as const) {
+      if (key === field) expect(fields[key]).toContain('DEMO-12')
+      else expect(fields[key]).toBe(draft[key])
+    }
+  })
+
+  it('requires direct title proof even with an omitted tracked defect', async () => {
+    const { packet, draft } = twoCriteria()
+    Object.assign(packet.plan[0]!, { source_kind: 'title' })
+    Object.assign(packet.plan[1]!, { source_kind: 'free_text' })
+    packet.plan[1]!.outcome = { ...packet.plan[1]!.outcome, expect: 'Background on the original exporter.' }
+    packet.evidence[0]!.source.kind = 'pr_readback'
+    draft.findings[1]!.state = 'context'
+    draft.findings.push({ ...draft.findings[0]!, criterion_id: 'OMITTED-01', state: 'fail', disclosed: 'defect', follow_up_card: 'DEMO-11', follow_up_status: 'unfixed' })
+    const result = await reviewSinglePacket({ packet }, { invokeModel: async () => draft })
+    expect(result.findings[1]?.state).toBe('context')
+    expect(result.findings[0]).toMatchObject({ state: 'unknown', basis: 'reported', note: expect.stringContaining('Only a merged pull request') })
+    expect(result.recommendation.eligible).toBe(false)
+  })
+
+  function omittedDraft(action: 'return' | 'needs_owner') {
+    const draft = makeDraft({
+      proposed_action: action, question_for: action === 'needs_owner' ? 'owner' : 'worker',
+      short_reason: 'A second copy was saved.', omitted_criteria_caught: ['OMITTED-02: Keep only one copy.'],
+    })
+    draft.findings.push({
+      ...draft.findings[0]!, criterion_id: 'OMITTED-02', state: 'fail', disclosed: 'defect',
+      note: 'Internal observation about the second file.', action_beyond_owner_words: 'Saved a second copy',
+    })
+    return draft
+  }
+
+  it.each(['open_question', 'key_question'] as const)('preserves the omitted departure choice from %s', async field => {
+    const draft = omittedDraft('needs_owner')
+    draft[field] = 'May the extra copy remain?'
+    const result = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'needs_owner', eligible: false, remaining_question: draft[field] })
+    expect(result.open_question).toBe(draft[field])
+    expect(result.exception_record.key_question).toBe(draft[field])
+    expect(result.short_reason).toBe(draft.short_reason)
+  })
+
+  it('keeps the omitted owner choice beside a tracked plan failure', async () => {
+    const { packet } = twoCriteria()
+    const draft = omittedDraft('needs_owner')
+    Object.assign(draft.findings[0]!, { state: 'fail', disclosed: 'defect', follow_up_card: 'DEMO-11', follow_up_status: 'unfixed' })
+    draft.findings[1]!.action_beyond_owner_words = null
+    draft.open_question = 'AC-01'
+    draft.key_question = 'May the extra copy remain?'
+    draft.proposed_next_action = 'Review the extra copy.'
+    const result = await reviewSinglePacket({ packet }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'needs_owner', eligible: false, remaining_question: draft.key_question })
+    expect(result.short_reason).toBe(draft.short_reason)
+    expect(result.exception_record.proposed_next_action).toBe(draft.proposed_next_action)
+  })
+
+  it('gathers mixed missing proof when the only omission is tracked', async () => {
+    const { packet, draft } = twoCriteria()
+    Object.assign(draft, { proposed_action: 'needs_owner', question_for: 'owner', open_question: 'Should the sample remain?' })
+    draft.findings[0]!.disclosed = 'untested'
+    draft.findings.push({
+      ...omittedDraft('needs_owner').findings[1]!, action_beyond_owner_words: null,
+      follow_up_card: 'DEMO-11', follow_up_status: 'unfixed',
+    })
+    const result = await reviewSinglePacket({ packet }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'gathering', eligible: false })
+    expect(result.open_question).toContain('DEMO-11')
+  })
+
+  it.each([null, 'AC-01'])('requires a usable owner question or exceeded approval for %s', async question => {
+    const draft = omittedDraft('needs_owner')
+    draft.open_question = question
+    draft.proposed_next_action = 'Ask about the extra copy.'
+    const held = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+    expect(held.recommendation).toMatchObject({ action: 'needs_owner', eligible: false })
+    expect(held.open_question).toContain('Saved a second copy')
+    draft.findings[1]!.action_beyond_owner_words = null
+    const returned = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+    expect(returned.recommendation).toMatchObject({ action: 'return', eligible: false })
+    expect(returned.open_question).toBe('Correct the reported violation: Keep only one copy.')
+    expect(returned.exception_record.proposed_next_action).toBe('Reject Review')
+  })
+
+  it.each([['omitted-02', 'OMITTED-02'], ['OMITTED-02', 'omitted-02']])('matches %s to the description for %s', async (id, label) => {
+    const draft = omittedDraft('return')
+    draft.findings[1]!.criterion_id = id
+    draft.omitted_criteria_caught = [label + ': Keep only one copy.']
+    draft.short_reason = ''
+    const result = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'return', eligible: false })
+    expect(result.omitted_criteria_caught).toEqual(draft.omitted_criteria_caught)
+    expect(result.short_reason).toBe('Keep only one copy.')
+    expect(result.open_question).toBe('Correct the reported violation: Keep only one copy.')
+  })
+
+  it.each(['open_question', 'key_question', 'fallback'] as const)('explains an omitted return using %s', async field => {
+    const draft = omittedDraft('return')
+    draft.proposed_next_action = 'Remove the extra copy and repeat the check.'
+    if (field !== 'fallback') draft[field] = 'AC-01: Can you remove the extra copy?'
+    const result = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'return', eligible: false })
+    expect(result.open_question).toBe(field === 'fallback' ? 'Correct the reported violation: Keep only one copy.' : 'Can you remove the extra copy?')
+    expect(result.short_reason).toBe(draft.short_reason)
+    expect(result.exception_record.proposed_next_action).toBe(draft.proposed_next_action)
+  })
+
+  it('returns an untracked plan failure alongside an omitted owner choice', async () => {
+    const draft = omittedDraft('needs_owner')
+    draft.open_question = 'May the extra copy remain?'
+    Object.assign(draft.findings[0]!, { state: 'fail', disclosed: 'defect', note: 'Duplicate job.' })
+    const result = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'return', eligible: false })
+    expect(result.open_question).not.toBe(draft.open_question)
+  })
+
+  it('keeps a mandatory injection hold ahead of an omitted return', async () => {
+    const draft = omittedDraft('return')
+    draft.prompt_injection_detected = true
+    const result = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'needs_owner', eligible: false })
+    expect(result.prompt_injection_detected).toBe(true)
+  })
+
+  it('keeps contradictory decisions ahead of the omitted choice', async () => {
+    const draft = omittedDraft('needs_owner')
+    draft.open_question = 'May the extra copy remain?'
+    draft.findings[0]!.owner_decision_ref = 'D1'
+    const recentComments = ['Keep the sample.', 'Remove the sample.'].map((words, i) => ({
+      id: String(i + 1), created_at: '2026-12-22T1' + (5 + i) + ':00:00Z', author_id: 'worker-' + i,
+      body: 'Answer Decision (D1) via Tin Star (worker-' + i + ')\nOwner words: ' + words,
+    }))
+    const result = await reviewSinglePacket({ packet: makeBasePacket(), recentComments }, { invokeModel: async () => draft })
+    expect(result.recommendation).toMatchObject({ action: 'needs_owner', eligible: false })
+    expect(result.open_question).toContain('Keep the sample')
+    expect(result.open_question).toContain('Remove the sample')
+  })
+
+  it('strips custom plan identifiers from omitted failure questions', async () => {
+    const { packet, draft } = twoCriteria()
+    packet.plan[1]!.criterion_id = draft.findings[1]!.criterion_id = 'custom-export'
+    draft.omitted_criteria_caught = ['OMITTED-01: custom-export: Duplicate output.']
+    draft.findings.push({ ...draft.findings[0]!, criterion_id: 'OMITTED-01', state: 'fail', disclosed: 'defect', note: 'Internal observation.' })
+    const result = await reviewSinglePacket({ packet }, { invokeModel: async () => draft })
+    expect(result.open_question).toBe('Correct the reported violation: Duplicate output.')
+  })
+
+  it.each([
+    ['failed omission', 'fail', 'defect', null, 'Reject Review'],
+    ['unproven omission', 'unknown', 'none', null, 'Gather Evidence'],
+    ['tracked omission', 'fail', 'defect', 'DEMO-12', 'Gather Evidence'],
+    ['unopened follow-up', 'fail', 'defect', 'DEMO-13', 'Gather Evidence'],
+    ['untracked second fault', 'fail', 'defect', null, 'Reject Review'],
+    ['two tracked faults', 'fail', 'defect', 'DEMO-12', 'Gather Evidence'],
+  ] as const)('%s cannot qualify for acceptance', async (name, state, disclosed, followUp, verb) => {
+    const packet = makeBasePacket()
+    const draft = makeDraft({ proposed_action: 'return', short_reason: 'Check the report.', proposed_next_action: 'Return for repair.' })
+    const fault = 'The exporter wrote a forbidden cache file.'
+    draft.omitted_criteria_caught = ['OMITTED-03: Avoid local copies.']
+    draft.findings.push({
+      ...draft.findings[0]!, criterion_id: 'OMITTED-03', state, disclosed, basis: 'reported',
+      note: state === 'fail' ? fault : 'No file trace.', evidence_ids: [], opened_proof: null,
+      follow_up_card: followUp, follow_up_status: followUp ? 'unfixed' : null,
+    })
+    if (name === 'untracked second fault' || name === 'two tracked faults') {
+      Object.assign(draft.findings[0]!, { state: 'fail', disclosed: 'defect', follow_up_card: 'DEMO-11', follow_up_status: 'unfixed' })
+    }
+    for (const id of ['DEMO-11', 'DEMO-12']) {
+      packet.evidence.push({ ...packet.evidence[0]!, evidence_id: id, source: { kind: 'jira_card_readback', id, url: null } })
+    }
+    const verdict = await reviewSinglePacket({ packet }, { invokeModel: async () => draft })
+    expect(verdict.recommendation.action).not.toBe('accept')
+    expect(verdict.recommendation.eligible).toBe(false)
+    expect(verdict.proposed_verb).toBe(verb)
+    if (verb === 'Reject Review') {
+      expect(verdict.short_reason).toBe(draft.short_reason)
+      expect(verdict.open_question).toBe('Correct the reported violation: Avoid local copies.')
+      expect(verdict.findings).toContainEqual(expect.objectContaining({ criterion_id: 'OMITTED-03', state: 'fail' }))
+    }
+    if (followUp) expect(verdict.exception_record.proposed_next_action).toContain(followUp)
+    if (name === 'two tracked faults') expect(verdict.exception_record.proposed_next_action).toContain('DEMO-11')
+  })
+
+  it.each([null, 'Discarded the archive'])('keeps an unquoted record open for the right reviewer (%s)', async action => {
+    const draft = makeDraft({ proposed_action: 'gathering', question_for: 'worker', open_question: 'Supply the approval quote.' })
+    Object.assign(draft.findings[0]!, {
+      state: 'unknown', basis: 'reported', remaining_gap: 'Missing quote', owner_decision_ref: 'D3',
+      action_beyond_owner_words: action,
+    })
+    const verdict = await reviewSinglePacket({
+      packet: makeBasePacket(),
+      recentComments: [
+        note('Answer Decision (D3) via Tin Star (worker)\nChosen option: B - Keep the archive'),
+        { ...note('Coordinator update: No outstanding owner choices.'), id: 'closed', created_at: '2026-12-22T16:00:00Z' },
+      ],
+    }, { invokeModel: async () => draft })
+    expect(verdict.proposed_verb).toBe(action ? 'Hold / Needs Owner' : 'Gather Evidence')
+    expect(verdict.recommendation.eligible).toBe(false)
+    if (!action) expect(verdict.open_question).toBe('Supply the approval quote.')
+  })
+
+  it.each([
+    ['missing attribution', /missing .*attribution.*disclosed="none"/i],
+    ['pending release', /test system.*named release.*needs_release=true/i],
+    ['later decision', /all recorded decisions and later notes.*action_beyond_owner_words/i],
+    ['closed owner question', /coordinator.*nothing left.*missing quote.*remaining_gap/i],
+  ] as const)('sends the %s rule and keeps the gap open', async (gap, instruction) => {
+    const draft = makeDraft({ proposed_action: 'gathering', question_for: 'worker', needs_release: gap === 'pending release' })
+    Object.assign(draft.findings[0]!, { state: 'unknown', basis: 'reported', remaining_gap: gap })
+    const verdict = await reviewSinglePacket({ packet: makeBasePacket() }, {
+      invokeModel: async ({ prompt }) => {
+        expect(prompt).toMatch(instruction)
+        return draft
+      },
+    })
+    expect(verdict.proposed_verb).toBe('Gather Evidence')
+    expect(verdict.recommendation.eligible).toBe(false)
+  })
+})
+
 describe('disclosure precedence', () => {
   it.each(['context', 'waived', 'substitute'] as const)('prevents %s from overriding disclosures', async state => {
     const packet = makeBasePacket()

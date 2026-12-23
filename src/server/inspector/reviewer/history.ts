@@ -19,10 +19,14 @@ const SUBMIT_REVIEW_RE = /^Submit for Review\s+via Tin Star\s*\(([^)]+)\)(?:\r?\
 const ANSWER_DECISION_RE = /^Answer Decision\s*(?:\((?<decisionId>[^)]+)\))?\s*via Tin Star\s*\((?<actor>[^)]+)\)(?:\r?\n(?<rest>[\s\S]*))?$/i
 const URL_RE = /https?:\/\/[^\s)>"']+/g
 
+const ATTACHMENT_RECEIPT_RE = /^Attached .+? \(\d+ bytes\) via Tin Star \([^)\n]+\)(?: \[Jira attachment \d+\])?[ \t]*(?:\r?\n|$)/i
+const REGRESSION_CHECK_RE = /\bregression\s+(?:tests?|suites?|checks?|runs?|coverage)\b/gi
+const CLOSED_QUESTION_RE = /(^|[.!?;:]\s+|\n)[ \t]*(?:[-*]\s+)?D[1-9]\d*[ \t]+withdrawn\b/gi
+
 const ALWAYS_CANCEL_CONFLICT_PATTERNS: Array<{ re: RegExp; label: string }> = [
   { re: /\bblocker\b/i, label: 'blocker' },
   { re: /\bprod(?:uction)?\s+hold\b|\bdo\s+not\s+(?:release|deploy|merge|ship)\b/i, label: 'production hold' },
-  { re: /\bfailed\s+in\s+prod|\bregression\b|\breverted?\b|\bfailed\s+site\s+lookup\b|\bwould\s+remove\s+every\b|\bnew\s+(?:fault|bug|failure|defect)\b|\bbroken\b|\bdid\s+not\s+pass\b|\bfails\s+(?:in|on|to|check|test)\b/i, label: 'new fault or regression' },
+  { re: /\bfailed\s+in\s+prod|\bregression\b|\bregressed\b|\breverted?\b|\bfailed\s+site\s+lookup\b|\bwould\s+remove\s+every\b|\bnew\s+(?:fault|bug|failure|defect)\b|\bbroken\b|\bdid\s+not\s+pass\b|\bfails\s+(?:in|on|to|check|test)\b/i, label: 'new fault or regression' },
   { re: /\bnot\s+merged\b|\bcancelled\b|\bwithdrawn?\b|\bretract(?:ed|ing)?\b|\bdo\s+not\s+accept\b|\bclaim\s+(?:is\s+)?(?:invalid|false|wrong)\b|\bno\s+longer\s+(?:valid|passing|working)\b/i, label: 'withdrawn claim' },
 ]
 
@@ -1269,12 +1273,13 @@ export function evaluateRelayedOwnerAnswer(
  * `cancels_recommendation: false` so they are shown to the model without
  * cancelling by themselves.
  */
-export function detectConflictingComments(
+export function assessLaterComments(
   comments: RawWorkComment[],
   proofTimestampIso: string | null,
   flagged = false,
   submitterAuthorId?: string | null,
-): ConflictingCommentFinding[] {
+) {
+  let proofReview: { reason: string; question: string } | undefined
   const proofMs = proofTimestampIso ? Date.parse(proofTimestampIso) : -Infinity
   const findings: ConflictingCommentFinding[] = []
 
@@ -1295,8 +1300,28 @@ export function detectConflictingComments(
     if (/^(Accept Review|Accept Final)\s+via Tin Star/i.test(body)) continue
     if (/^Submit for Review\s+via Tin Star/i.test(body)) continue
 
-    const alwaysMatch = ALWAYS_CANCEL_CONFLICT_PATTERNS.find(pattern => pattern.re.test(body))
-    const narrowingMatch = NARROWING_OR_CORRECTION_PATTERNS.find(pattern => pattern.re.test(body))
+    const receipt = ATTACHMENT_RECEIPT_RE.exec(body)
+    const caption = receipt ? body.slice(receipt[0].length).replace(/\b(?:cancelled|withdrawn)\s+(?:tabs?|entries|items?)\b/gi, '') : ''
+    // A cancelled item in a screenshot describes the evidence. A withdrawal of
+    // the proof itself, or a separate fault in the comment, still cancels.
+    const invalidProof = /\b(?:proof|evidence|claim|sign[- ]?off)\b[^.!?\n]*\b(?:invalid|cancelled|withdrawn|retracted)\b/i.test(caption)
+      || /\b(?:invalid|cancel(?:led|ling)?|withdraw(?:n|ing)?|retract(?:ed|ing)?)\b[^.!?\n]*\b(?:proof|evidence|claim|sign[- ]?off)\b/i.test(caption)
+    const statement = (receipt ? caption.replace(/\b(?:cancelled|withdrawn)\b/gi, '') : body)
+      .replace(REGRESSION_CHECK_RE, '')
+      .replace(CLOSED_QUESTION_RE, '$1')
+    const alwaysMatch = invalidProof ? { label: 'withdrawn claim' }
+      : ALWAYS_CANCEL_CONFLICT_PATTERNS.find(pattern => pattern.re.test(statement))
+    // Removing a false hold must never promote an old proof into an accept.
+    if (!alwaysMatch && statement !== body && (
+      ALWAYS_CANCEL_CONFLICT_PATTERNS.some(pattern => pattern.re.test(body))
+      || NARROWING_OR_CORRECTION_PATTERNS.some(pattern => pattern.re.test(body))
+    )) {
+      proofReview ??= {
+        reason: 'Review the evidence against later comment ' + comment.id + ' before accepting.',
+        question: 'Review the evidence against the later comment before accepting.',
+      }
+    }
+    const narrowingMatch = NARROWING_OR_CORRECTION_PATTERNS.find(pattern => pattern.re.test(statement))
     const decision = body.match(ANSWER_DECISION_RE)
     const recordedDecision = decision && classifyOwnerSource(decision.groups?.actor ?? '', body) === 'owner-chatgpt'
     const ownerAuthored = recordedDecision || isOwnerAuthoredComment(body)
@@ -1330,7 +1355,11 @@ export function detectConflictingComments(
     })
   }
 
-  return findings
+  return { findings, proofReview }
+}
+
+export function detectConflictingComments(...args: Parameters<typeof assessLaterComments>): ConflictingCommentFinding[] {
+  return assessLaterComments(...args).findings
 }
 
 function parsePlanCriteriaFromContract(record: RawWorkCardRecord): PlanCriterion[] {

@@ -1,5 +1,5 @@
 import { appendFile, readFile } from 'node:fs/promises'
-import { detectConflictingComments } from './history'
+import { assessLaterComments } from './history'
 import type {
   InspectorVerdict,
   ProofLink,
@@ -177,8 +177,8 @@ export function applyConflictingComments(
   flagged = false,
   submitterAuthorId?: string | null,
 ): InspectorVerdict {
-  const allFresh = detectConflictingComments(comments, proofTimestampIso, flagged, submitterAuthorId)
-  if (allFresh.length === 0) return verdict
+  const { findings: allFresh, proofReview } = assessLaterComments(comments, proofTimestampIso, flagged, submitterAuthorId)
+  if (!allFresh.length && !proofReview) return verdict
 
   const existingIds = new Set(verdict.conflicting_comments.map(c => c.comment_id))
   const combined = [
@@ -186,6 +186,23 @@ export function applyConflictingComments(
     ...allFresh.filter(c => !existingIds.has(c.comment_id)),
   ]
   const cancelling = combined.filter(c => c.cancels_recommendation)
+  if (!cancelling.length && proofReview && verdict.recommendation.action === 'accept') {
+    const { reason, question } = proofReview
+    return {
+      ...verdict,
+      recommendation: {
+        ...verdict.recommendation, action: 'gathering', destination: null, eligible: false,
+        blockers: [reason], remaining_question: question, intent: reason,
+      },
+      proposed_verb: 'Gather Evidence',
+      proposed_next_status: 'Ready for Review (Open)',
+      short_reason: reason,
+      open_question: question,
+      exact_consequence: `Dry-run: ${verdict.card_key} stays out of batch acceptance pending verification.`,
+      conflicting_comments: combined,
+      exception_record: { ...verdict.exception_record, needed: true, key_question: question, proposed_next_action: question },
+    }
+  }
   if (cancelling.length === 0) {
     return {
       ...verdict,
