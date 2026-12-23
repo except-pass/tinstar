@@ -75,6 +75,17 @@ Worker reports remain separate. The report reads text attachments up to
 64 KiB and uses metadata for larger or binary files. See
 [attachment downloads](jira-work.md#read-jira-attachments) to inspect those files.
 
+When one comment or log covers several criteria, give each result a heading
+like `## AC-01` or put the ID and result on one line like `AC-02: PASS`.
+Inspector reads these results separately while linking them to the same source.
+A general `PASS` outside the sections leaves description-only checks undecided.
+A shared failure outside the sections can affect every named criterion.
+
+For a regression check, keep both results on one line, for example
+``FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`)``. Inspector reads this
+as a pass for that check. A separate failure still counts, and the finding
+quotes the first failing line with recognized credentials masked.
+
 After a criterion changes, a fresh screenshot without a build ID can clear
 `stale` if there is no unresolved build mismatch. It cannot establish an
 independent pass. A late comment about an older build does not displace

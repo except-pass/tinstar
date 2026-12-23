@@ -580,6 +580,366 @@ describe('Inspector assembler', () => {
   const recent = '2026-12-22T13:00:00Z'
   const attachment = { id: '11', filename: 'proof.png', size: 12, mime_type: 'image/png', created_at: old, author: null, access: 'available' as const }
 
+  function logPacket(content: string, plan = basePlan) {
+    return assembleReviewPacket({
+      card, contract: { verification_plan: plan },
+      comments: { complete: true, items: [] },
+      attachments: { status: 'available', items: [{
+        ...attachment, filename: 'checks.log', mime_type: 'text/plain', build_revision: 'rev-2', content_text: content,
+      }] },
+    })
+  }
+
+  it('keeps a recovered regression local to its section and leaves descriptions undecided', () => {
+    const plan = { ...basePlan, criteria: ['load', 'edit', 'sort', 'undo', 'save'].map(criterion_id =>
+      ({ ...basePlan.criteria[0]!, criterion_id })) }
+    const packet = logPacket([
+      '## load', 'Opened the sample dataset.',
+      '## edit', 'Changed a label.',
+      '## sort', 'Order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.',
+      '## undo', 'Restored the label.',
+      '## save', 'Wrote the updated dataset.',
+    ].join('\n'), plan)
+    expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'unknown', 'pass', 'unknown', 'unknown'])
+    expect(packet.recommendation.action).toBe('gathering')
+    expect(packet.evidence).toHaveLength(1)
+  })
+
+  it('quotes the masked failing line only for the affected section', () => {
+    const packet = logPacket('## AC-01\nPASS\n## AC-02\nChecking rows\nFAIL row count token=sample-value\nFinished')
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'fail'])
+    expect(packet.findings[1]?.note).toContain('FAIL row count token=[credential omitted]')
+    expect(packet.findings[1]?.note).not.toContain('Finished')
+    expect(JSON.stringify(packet)).not.toContain('sample-value')
+  })
+
+  it.each([
+    ['FAILED on the original, PASSED after the fix', 'fail'],
+    ['FAILED on the original code, PASSED after the fix', 'pass'],
+    ['FAILED `unexpected order` before the change, PASSED', 'pass'],
+    ['Baseline: FAILED, now PASSED', 'fail'],
+    ['FAILED before fix, passed after fix', 'fail'],
+    ['FAILED before fix, did not PASS', 'fail'],
+    ['FAILED before fix, waiting for a first pass review', 'fail'],
+    ['FAILED before fix', 'fail'],
+    ['PASSED before fix, FAILED after fix', 'fail'],
+    ['PASSED before fix, failed after fix', 'fail'],
+    ['FAILED after fix, baseline PASSED', 'fail'],
+    ['FAILED, baseline PASSED', 'fail'],
+    ['FAILED before fix, PASSED after fix, then FAILED again', 'fail'],
+    ['FAILED before fix\nPASSED', 'fail'],
+    ['FAILED, before fix PASSED', 'fail'],
+    ['FAILED; before the change PASSED', 'fail'],
+    ['FAILED, on the original PASSED', 'fail'],
+    ['Baseline: FAILED (expected 1, got 2) after fix, PASSED', 'fail'],
+    ['FAILED (`[1, 2] !== [2, 1]`) before fix, PASSED', 'pass'],
+    ['PASSED before the change, failed after the change', 'fail'],
+    ['Baseline: FAILED after the patch, PASSED', 'fail'],
+    ['FAILED before the patch; PASSED after the patch', 'pass'],
+    ['FAILED before the change, PASSED', 'pass'],
+    ['Original code: FAILED, PASSED', 'fail'],
+    ['FAILED "before fix", PASSED', 'fail'],
+    ['FAILED `before fix`, PASSED', 'fail'],
+    ['FAILED (before fix), PASSED', 'fail'],
+    ['FAILED before fix, PASSED, PASSED', 'fail'],
+    ['FAILED "PASSED"', 'fail'],
+    ['"FAILED" (FAIL) `FAILED` PASS', 'fail'],
+    ['FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`)', 'pass'],
+    ['- New unit test (`failed purge waits 30s after each failure`): FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`) on PR #12; 3/3 live disposable-database scenarios passed in PR #12.', 'pass'],
+    ['- New unit test (`failed purge waits 30s after each failure`): FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`) on PR #12; 2 checks failed.', 'fail'],
+    ['FAILED before fix, PASSED; 0/0 live scenarios passed.', 'fail'],
+    ['FAILED before fix, PASSED; 0/3 live scenarios passed.', 'fail'],
+    ['FAILED before fix, PASSED; 2/3 live scenarios passed.', 'fail'],
+    ['FAILED before fix, PASSED; 2 failures.', 'fail'],
+    ['FAILED before fix, PASSED; still failing', 'fail'],
+    ['FAILED before fix, PASSED; still broken', 'fail'],
+    ['After the fix, FAILED before fix, PASSED', 'fail'],
+    ['Did not pass after fix, FAILED before fix, PASSED', 'fail'],
+    ['FAILED before fix, PASSED (2 tests failed)', 'fail'],
+    ['FAILED before fix, PASSED (did not pass)', 'fail'],
+    ['FAILED (after the fix) before fix, PASSED', 'fail'],
+    ['FAILED before fix, PASSED but still broken', 'fail'],
+    ['FAIL: invalid token passed to handler', 'fail'],
+    ['not ok 1 - null value passed', 'fail'],
+    ['FAIL: wrong order, tests passed', 'fail'],
+    ['not ok 3 - row order', 'fail'],
+  ])('reads the current result of %s without changing the other criterion', (line, state) => {
+    const packet = logPacket(`AC-01\n${line}\nAC-02: unchanged`)
+    expect(packet.findings.map(f => f.state)).toEqual([state, 'unknown'])
+    if (state === 'fail') expect(packet.findings[0]?.note).toContain(line.split('\n')[0])
+  })
+
+  it.each([
+    'FAIL setup\n## AC-01\nPASS\n## AC-02\nNo observations',
+    'AC-01: PASS\nAC-02: PASS\nFAIL setup',
+  ])('applies a failure outside criterion sections to all named criteria in %s', text => {
+    const packet = logPacket(text)
+    expect(packet.findings.map(f => f.state)).toEqual(['fail', 'fail'])
+    for (const finding of packet.findings) expect(finding.note).toContain('FAIL setup')
+  })
+
+  function commentPacket(body: string, plan = basePlan) {
+    return assembleReviewPacket({
+      card, contract: { verification_plan: plan },
+      comments: { complete: true, items: [{ id: 'check', created_at: recent, body, build_revision: 'rev-2' }] },
+      attachments: { status: 'available', items: [] },
+    })
+  }
+
+  it.each([
+    'PASS src/a.test.ts\nFAIL src/b.test.ts\nTests: 1 failed, 12 passed, 13 total',
+    'Chrome: PASS\nSafari: FAIL',
+    'FAIL: e2e\n12 unit tests passed.',
+    'FAIL: smoke\nStatus: passed, 1 failed',
+    'FAIL src/app.test.ts\nTests: 1 failed, 12 passed, 13 total',
+    '1 failed, 12 passed',
+    '1 failed, 12 tests passed',
+    'FAIL: step 2 passed invalid token',
+    'FAIL: 3 passed to handler',
+    'FAIL: test passed null to handler',
+    'FAIL: check passed to the handler',
+  ])('keeps a failed run despite counts or prose in %s', result => {
+    const text = `## AC-01\n${result}`
+    for (const packet of [commentPacket(text), logPacket(text)]) {
+      expect(packet.findings[0]?.state).toBe('fail')
+      expect(packet.recommendation.action).toBe('return')
+    }
+  })
+
+  it.each([
+    'Existing checks: PASS',
+    'Second check FAILED before the patch, PASSED',
+  ])('accepts independent recoveries alongside %s', other => {
+    const text = ['## AC-01', other, 'Order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.'].join('\n')
+    for (const packet of [commentPacket(text), logPacket(text)]) {
+      expect(packet.findings[0]?.state).toBe('pass')
+    }
+  })
+
+  it('quotes the remaining failure after a recovered check', () => {
+    const text = '## AC-01\nFAILED before fix, PASSED\nFAIL: setup crashed'
+    for (const packet of [commentPacket(text), logPacket(text)]) {
+      expect(packet.findings[0]).toMatchObject({ state: 'fail', note: 'FAIL: setup crashed' })
+    }
+  })
+
+  it.each([
+    ['FAIL: setup crashed', 'fail'],
+    ['Waiver: legacy Safari skipped', 'waived'],
+  ])('ends an inline failure before shared text %s', (shared, state) => {
+    const packet = commentPacket(`AC-01: PASS (2 tests failed)\n${shared}\n## AC-02\nPASS`)
+    expect(packet.findings.map(f => f.state)).toEqual(['fail', state])
+  })
+
+  it.each(['AC-01: Safari FAIL — waived', 'AC-01: Firefox PASS, Safari FAIL — waived'])(
+    'honors a structured waiver for %s', body => {
+      const packet = assembleReviewPacket({
+        card, contract: { verification_plan: basePlan },
+        comments: { complete: true, items: [{
+          id: 'check', created_at: recent, build_revision: 'rev-2', kind: 'waiver', body,
+          waiver: { source: 'owner', scope: 'Safari only' },
+        }] },
+        attachments: { status: 'available', items: [] },
+      })
+      expect(packet.findings[0]?.state).toBe('waived')
+    },
+  )
+
+  it.each([
+    ['AC-01: PASS (simulation only)', 'substitute'],
+    ['AC-01: PASS (substitute evidence)', 'substitute'],
+    ['AC-01 (simulation only)', 'substitute'],
+    ['AC-01: PASS (2 tests failed)', 'fail'],
+    ['AC-01: PASS (FAILED on Safari)', 'fail'],
+    ['AC-01 (FAIL)', 'fail'],
+    ['AC-01: `FAIL: timeout`', 'fail'],
+    ['AC-01: "FAIL: 500"', 'fail'],
+    ['## AC-01\nPassed an empty payload.\nFAIL: returned 200', 'fail'],
+    ['AC-01: PASS (0 tests failed)', 'pass'],
+  ])('distinguishes examples and qualifiers in %s', (text, state) => {
+    for (const packet of [logPacket(text), commentPacket(text)]) {
+      expect(packet.findings[0]?.state).toBe(state)
+    }
+  })
+
+  it.each([
+    ['## AC-01\nOK\n## AC-02\nObserved B (1 failed)', 'pass', 'fail'],
+    ['## AC-01\nOK\n## AC-02\nObserved B (not ok 1 - row order)', 'pass', 'fail'],
+    ['## AC-01\nOK\n## AC-02\nObserved B ("check failed")', 'pass', 'fail'],
+    ['## AC-01\nPASS\n## AC-02\nObserved B\n## Summary\nFAIL: AC-02 crashed', 'fail', 'fail'],
+    ['## Results for AC-01 and AC-02\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
+    ['## AC-01\nPASS\n## AC-02\nNo observations\n## Summary\nFAIL setup', 'fail', 'fail'],
+    ['AC-01\nPASS\nAC-02\nNo observations\n## Summary\nFAIL setup', 'fail', 'fail'],
+    ['## AC-01\nObserved A\n## AC-02\nObserved B\n# Summary\nOverall run: PASS', 'unknown', 'unknown'],
+    ['## AC-01\nAC-02 fixture was loaded first.\nFAIL: wrong order\n## AC-02\nPASS', 'fail', 'pass'],
+    ['## AC-01\nAC-01: ran regression test\nFAIL: wrong order\n## AC-02\nObserved B', 'fail', 'unknown'],
+    ['## AC-01\nAC-02 and\nPASS\n## AC-02\nObserved B', 'pass', 'unknown'],
+    ['Test AC-01: PASS\nTest AC-02: FAIL', 'fail', 'fail'],
+    ['AC-01\nVerified against AC-02\nPASS', 'pass', 'missing'],
+    ['AC-01\nVerified against AC-02\nFAIL: wrong order\nAC-02\nPASS', 'fail', 'pass'],
+    ['AC-01:\nFAIL: broke when AC-02 fixture was loaded\nAC-02\nPASS', 'fail', 'pass'],
+    ['AC-01\nNote: AC-02 fixture loaded; PASS\nAC-02\nObserved B', 'pass', 'unknown'],
+    ['Note: using AC-02 fixture.\n## AC-01\nPASS', 'pass', 'missing'],
+    ['## AC-01\nProof not generated: blocked on AC-02 fixture\n## AC-02\nPASS', 'not_generated', 'pass'],
+    ['## AC-01\nProof missing: blocked on AC-02 fixture\n## AC-02\nPASS', 'missing', 'pass'],
+    ['# AC-01: FAIL\n## AC-02\nPASS', 'fail', 'pass'],
+    ['# AC-01: FAIL\n- AC-02: PASS', 'fail', 'pass'],
+    ['# Check AC-01\nObserved A\n# Check AC-02\nPASS', 'unknown', 'pass'],
+    ['# AC-01: Regression check\n## AC-01\nPASS\n## AC-02\nFAIL', 'pass', 'fail'],
+    ['## Verification for AC-02\n### AC-01\nFAIL: crash\n### AC-02\nPASS', 'fail', 'pass'],
+    ['## Regression check for AC-01\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
+    ['- AC-01: PASS\n- AC-02: Observed B\nFAIL setup', 'fail', 'fail'],
+    ['# Verification for AC-02\n## AC-01\nFAIL: crash\n## AC-02\nPASS', 'fail', 'pass'],
+    ['# Regression check for AC-01\n- AC-01: PASS\n- AC-02: FAIL', 'pass', 'fail'],
+    ['# Regression check for AC-01\n## AC-01\nPASS\n## AC-02\nFAIL: wrong order', 'pass', 'fail'],
+    ['## Results for AC-01 and AC-02\n### AC-01\nPASS\n### AC-02\nFAIL: wrong order', 'pass', 'fail'],
+    ['## Check AC-01\nPASS\n## Check AC-02\nFAIL', 'pass', 'fail'],
+    ['## AC-01\nObserved A\n## Check AC-02\nPASS', 'unknown', 'pass'],
+    ['1. AC-01: PASS\n2. AC-02: FAIL', 'pass', 'fail'],
+    ['- [x] AC-01: PASS\n- [ ] AC-02: FAIL', 'pass', 'fail'],
+    ['## AC-01\nnot ok 1 - row order\n## AC-02\nOK', 'fail', 'pass'],
+  ])('reads titled sections and list results in %s', (text, first, second) => {
+    for (const packet of [logPacket(text), commentPacket(text)]) {
+      expect(packet.findings.map(f => f.state)).toEqual([first, second])
+    }
+  })
+
+  it('narrows a group heading to each named section', () => {
+    const plan = { ...basePlan, criteria: ['load', 'edit', 'sort', 'undo', 'save'].map(criterion_id =>
+      ({ ...basePlan.criteria[0]!, criterion_id })) }
+    const grouped = [
+      '# Verification log (load, edit, sort, undo, save)', '## load', 'Opened dataset.', '## edit', 'Changed label.',
+      '## sort', 'Order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.',
+      '## undo', 'Restored label.', '## save', 'Wrote dataset.',
+    ].join('\n')
+    for (const packet of [commentPacket, logPacket]) {
+      expect(packet(grouped, plan).findings.map(f => f.state)).toEqual(['unknown', 'unknown', 'pass', 'unknown', 'unknown'])
+    }
+  })
+
+  it('keeps a recovery local to its list item or titled section', () => {
+    const plan = { ...basePlan, criteria: ['load', 'sort'].map(criterion_id =>
+      ({ ...basePlan.criteria[0]!, criterion_id })) }
+    const result = 'Order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.'
+    for (const text of [
+      '# Verification (load, sort)\n1. load: Opened dataset.\n2. sort: ' + result,
+      '# Regression check after load fix\n## 1. load\nOpened dataset.\n## 2. sort\n' + result,
+      '# Regression check after load fix\n## load\nOpened dataset.\n## sort\n' + result,
+    ]) {
+      for (const packet of [commentPacket(text, plan), logPacket(text, plan)]) {
+        expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'pass'])
+      }
+    }
+  })
+
+  it('reads numbered headings without counting prose as a second pass', () => {
+    const plan = { ...basePlan, criteria: ['load', 'edit', 'sort', 'undo', 'save'].map(criterion_id =>
+      ({ ...basePlan.criteria[0]!, criterion_id })) }
+    const text = [
+      '## 1. load', 'Opened dataset.', '## 2. edit', 'Changed label.',
+      '## 3. sort', 'First pass over list.', 'Order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.',
+      '## 4. undo', 'Restored label.', '## 5. save', 'Wrote dataset.',
+    ].join('\n')
+    for (const packet of [logPacket(text, plan), commentPacket(text, plan)]) {
+      expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'unknown', 'pass', 'unknown', 'unknown'])
+    }
+  })
+
+  it.each([
+    ['AC-01\nObserved A\nWaiver: AC-02 — skipped on Safari\nFAIL: setup crashed', 'fail', 'missing'],
+    ['Waiver: AC-01 — skipped on Safari\nFAIL: setup crashed\n## AC-02\nPASS', 'fail', 'fail'],
+    ['Overall run: PASS\nWaiver: legacy Safari test failed — skipped\n## AC-01\nFAIL: crashed on Chrome\n## AC-02\nObserved B', 'fail', 'waived'],
+  ])('separates inline waivers from shared results in %s', (text, first, second) => {
+    const packet = commentPacket(text)
+    expect(packet.findings.map(f => f.state)).toEqual([first, second])
+    if (first === 'fail') expect(packet.findings[0]?.note).toContain('FAIL:')
+  })
+
+  it.each(['comment', 'attachment'])('keeps a prose reference out of fresh %s evidence', source => {
+    const text = '## AC-01\nVerified against AC-02 fixture.\nPASS'
+    const prior = { id: 'prior', created_at: old, body: 'Independent check AC-02 PASS build: rev-1' }
+    const plan = { ...basePlan, criteria: [basePlan.criteria[0]!, { ...basePlan.criteria[1]!, owner_reserved: 'Owner checks layout' }] }
+    function packetFor(stale: boolean, criterion_ids?: string[]) {
+      const current = { criterion_ids, created_at: recent, build_revision: 'rev-2' }
+      return assembleReviewPacket({
+        card, contract: { verification_plan: plan }, build: { kind: 'web', revision: 'rev-2', url: null },
+        comments: { complete: true, items: [
+          ...(stale ? [prior] : []),
+          ...(source === 'comment' ? [{ ...current, id: 'current', kind: 'independent_check' as const, body: text + '\nhttps://example.org/proof' }] : []),
+        ] },
+        attachments: { status: 'available', items: source === 'attachment'
+          ? [{ ...attachment, ...current, basis: 'independent', content_text: text }] : [] },
+      })
+    }
+    const fresh = packetFor(false)
+    expect(fresh.findings.map(f => f.state)).toEqual(['pass', 'missing'])
+    expect(fresh.evidence[0]?.criterion_ids).toEqual(['AC-01'])
+    expect(fresh.recommendation.action).toBe('gathering')
+    expect(packetFor(true).findings[1]).toMatchObject({ state: 'stale', evidence_ids: ['comment-prior'] })
+    const tagged = packetFor(false, ['AC-01', 'AC-02'])
+    expect(tagged.evidence[0]?.criterion_ids).toEqual(['AC-01', 'AC-02'])
+    expect(tagged.findings[1]?.state).toBe('unknown')
+  })
+
+  it.each(['## sort\nAfter load,', 'sort\nAfter load:'])('keeps recovery with the section in %s', prefix => {
+    const plan = { ...basePlan, criteria: ['load', 'sort'].map(criterion_id =>
+      ({ ...basePlan.criteria[0]!, criterion_id })) }
+    const text = prefix + ' order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.'
+    for (const packet of [commentPacket(text, plan), logPacket(text, plan)]) {
+      expect(packet.findings.map(f => f.state)).toEqual(['missing', 'pass'])
+      expect(packet.evidence[0]?.criterion_ids).toEqual(['sort'])
+    }
+  })
+
+  it('keeps a waiver mentioning a fixture with its section', () => {
+    const packet = commentPacket('## AC-01\nWaiver: blocked on AC-02 fixture\n## AC-02\nPASS')
+    expect(packet.findings.map(f => f.state)).toEqual(['waived', 'pass'])
+  })
+
+  it.each([
+    '## AC-01\nVerified against AC-02 fixture.\nFAIL: wrong order\n## AC-02\nPASS',
+    '## AC-01\nVerified against AC-02 fixture.\n### Verification\nFAIL: wrong order\n## AC-02\nPASS',
+    'AC-01\nVerified against AC-02 fixture.\nFAIL: wrong order\nAC-02\nPASS',
+    'Criterion: AC-01\nVerified against AC-02 fixture.\nFAIL: wrong order\nCriterion: AC-02\nPASS',
+  ])('keeps body references with the owning criterion in %s', text => {
+    for (const packet of [commentPacket(text), logPacket(text)]) {
+      expect(packet.findings.map(f => f.state)).toEqual(['fail', 'pass'])
+      expect(packet.findings[0]?.note).toContain('FAIL: wrong order')
+    }
+  })
+
+  it('retains an unscoped waiver when suppressing a general pass', () => {
+    const packet = commentPacket('Overall run: PASS\nWaiver: legacy Safari skipped\n## AC-01\nObserved A\n## AC-02\nObserved B')
+    expect(packet.findings.map(f => f.state)).toEqual(['waived', 'waived'])
+    for (const finding of packet.findings) expect(finding.waiver?.scope).toBe('legacy Safari skipped')
+  })
+
+  it('does not promote descriptions from a general pass or a recovery without a build', () => {
+    const text = 'PASS\n## AC-01\nRead the file.\n## AC-02\nRead the rows.'
+    expect(logPacket(text).findings.map(f => f.state)).toEqual(['unknown', 'unknown'])
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [] },
+      attachments: { status: 'available', items: [{
+        ...attachment, content_text: 'AC-01: FAILED before fix, PASSED after fix\nAC-02: observed',
+      }] },
+    })
+    expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'unknown'])
+  })
+
+  it('scopes inline results in both notes and logs, including a shared result', () => {
+    const text = 'AC-01, AC-02: PASS\nAC-02: not ok 4 - missing row'
+    const note = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [{ id: 'check', created_at: recent, body: text, build_revision: 'rev-2' }] },
+      attachments: { status: 'available', items: [] },
+    })
+    for (const packet of [note, logPacket(text)]) {
+      expect(packet.findings.map(f => f.state)).toEqual(['pass', 'fail'])
+      expect(packet.findings[1]?.note).toContain('not ok 4 - missing row')
+    }
+  })
+
   it.each([
     ['PASS', 'pass', 'accept'],
     ['FAIL', 'fail', 'return'],
