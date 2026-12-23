@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { cardAmendmentSchema, DESIGN_CONTEXT_SCHEMA, designContextSchema, hierarchyRefSchema, reviewUrlSchema } from './designContext'
+import { cardAmendmentSchema, DESIGN_CONTEXT_SCHEMA, storedDesignContextSchema, hierarchyRefSchema, reviewUrlSchema } from './designContext'
 import { verificationPlanSchema } from './workflow'
 
 export const REVIEW_PACKET_SCHEMA = 'tinstar.review-packet.v1' as const
@@ -311,7 +311,7 @@ function uniqueBy<K extends string>(key: K) {
 
 // Null denotes unknown text in a reconstructed revision. Parent assignment
 // has its own state so a missing parent never becomes an inferred relationship.
-export const designRevisionSchema = designContextSchema.omit({ amendment: true }).extend({
+export const designRevisionSchema = storedDesignContextSchema.omit({ amendment: true }).extend({
   initiative: hierarchyRefSchema,
   epic: hierarchyRefSchema,
   background: z.string().nullable(),
@@ -335,7 +335,7 @@ export const designHistorySchema = z.object({
   amendments: z.array(cardAmendmentSchema.extend({ revision: designRevisionSchema, inferred: z.boolean() })),
   effective_revision: nullableText,
   effective_design_intent: z.string().nullable(),
-})
+}).passthrough()
 export type DesignHistory = z.infer<typeof designHistorySchema>
 
 export const reviewPacketSchema = z.object({

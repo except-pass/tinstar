@@ -24,24 +24,26 @@ export const hierarchyStates = ['assigned', 'unassigned', 'unknown', 'inferred']
 export const hierarchyStateSchema = z.enum(hierarchyStates)
 export type HierarchyState = z.infer<typeof hierarchyStateSchema>
 
-export const hierarchyRefSchema = z
+const hierarchyRef = z
   .object({
     state: hierarchyStateSchema,
     key: nullableText,
     title: nullableText,
-    url: nullableText,
+    url: reviewUrlSchema.nullable(),
     note: nonEmptyText,
   })
-  .passthrough()
-  .superRefine((ref, ctx) => {
-    if (ref.state === 'assigned' && (!ref.key || !ref.title)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['key'],
-        message: 'Assigned initiative or epic must provide both key and title',
-      })
-    }
-  })
+
+function validateParent(ref: z.infer<typeof hierarchyRef>, ctx: z.RefinementCtx) {
+  if (ref.state === 'assigned' && (!ref.key || !ref.title)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['key'],
+      message: 'Assigned initiative or epic must provide both key and title',
+    })
+  }
+}
+export const hierarchyRefSchema = hierarchyRef.passthrough().superRefine(validateParent)
+const submittedParent = hierarchyRef.strict().superRefine(validateParent)
 export type HierarchyRef = z.infer<typeof hierarchyRefSchema>
 
 export const cardAmendmentSchema = z
@@ -61,7 +63,13 @@ export const DESIGN_CONTEXT_SCHEMA = 'tinstar.design-context.v1' as const
 
 // Keep approved wording verbatim, including line breaks and surrounding spaces.
 const wording = z.string().min(1)
-export const designContextSchema = z.object({
+const designReference = z.object({
+  label: shortLabel,
+  version: shortLabel,
+  url: reviewUrlSchema,
+})
+
+export const storedDesignContextSchema = z.object({
   schema: z.literal(DESIGN_CONTEXT_SCHEMA),
   initiative: hierarchyRefSchema.optional(),
   epic: hierarchyRefSchema.optional(),
@@ -72,11 +80,14 @@ export const designContextSchema = z.object({
   problem: wording,
   original_design_intent: wording,
   rationale: wording,
-  design_references: z.array(z.object({
-    label: shortLabel,
-    version: shortLabel,
-    url: reviewUrlSchema,
-  })),
+  design_references: z.array(designReference.passthrough()),
   amendment: cardAmendmentSchema.optional(),
-})
+}).passthrough()
+
+export const designContextSchema = storedDesignContextSchema.extend({
+  initiative: submittedParent.optional(),
+  epic: submittedParent.optional(),
+  design_references: z.array(designReference.strict()),
+  amendment: cardAmendmentSchema.strict().optional(),
+}).strict()
 export type DesignContext = z.infer<typeof designContextSchema>

@@ -179,8 +179,8 @@ export class ImplementationContracts {
       const previous = inventory.versions.slice(0, index).reverse().find(row => row.hash === current.previous_hash)
       // The legacy reader stopped at the first revision without a plan.
       // A gap beyond that point must not make a readable contract unavailable.
-      let priorText: string
-      let prior: VerificationPlan | null
+      let priorText: string | undefined
+      let prior: VerificationPlan | null = null
       try {
         if (!previous || inventory.sections.filter(block => block.text === completeText(previous)).length !== 1) {
           throw new ContractError('contract-incomplete', 'Previous contract revision unavailable')
@@ -189,10 +189,10 @@ export class ImplementationContracts {
         prior = extractVerificationPlan(priorText, previous)
       } catch (error) {
         if (checkingPlan) throw error
-        break
+        priorText = undefined
       }
       checkingPlan &&= !!prior
-      const changed = changedCriteriaBetweenPlans(prior, plan)
+      const changed = priorText === undefined ? new Set<string>() : changedCriteriaBetweenPlans(prior, plan)
       for (const id of design.amendment?.criteria_affected ?? []) changed.add(id)
       if (current === manifest) changedCriterionIds = [...changed]
       const completion = completeText(current)
@@ -200,6 +200,7 @@ export class ImplementationContracts {
       for (const id of changed) {
         if (!changedAt.has(id)) changedAt.set(id, timestamp ?? null)
       }
+      if (!previous || priorText === undefined) break
       amendments.push(contractAmendment(design, current, timestamp, changed))
       design = contractDesign(priorText, previous, prior)
       current = previous

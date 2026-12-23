@@ -1076,13 +1076,19 @@ export class JiraWork extends JiraClient {
       const raw = await this.readWorkIssue(this.id(cardId))
       const issue = this.projectWorkIssue(raw)
       const parent = raw.fields.parent
-      const kind = parent?.fields?.issuetype?.name
-      if (kind === 'Epic' || kind === 'Initiative') {
-        const known = nonempty(parent.key) && nonempty(parent.fields.summary)
-        issue[kind === 'Epic' ? 'epic' : 'initiative'] = {
-          state: known ? 'assigned' : 'unknown', key: parent.key || null, title: parent.fields.summary || null,
-          url: parent.key ? this.config.url + '/browse/' + encodeURIComponent(parent.key) : null,
+      const type = parent?.fields?.issuetype
+      const isEpic = type?.name === 'Epic' || (!!this.config.issueTypes.Epic && type?.id === this.config.issueTypes.Epic)
+      if (isEpic || type?.name === 'Initiative') {
+        const key = nonempty(parent.key) ? parent.key.trim() : null
+        const title = nonempty(parent.fields.summary) ? parent.fields.summary.trim() : null
+        issue[isEpic ? 'epic' : 'initiative'] = {
+          state: key && title ? 'assigned' : 'unknown', key, title,
+          url: key ? this.config.url + '/browse/' + encodeURIComponent(key) : null,
           note: 'Jira parent of ' + issue.key,
+        }
+      } else if (parent != null && !nonempty(type?.name) && !nonempty(type?.id)) {
+        issue.epic = issue.initiative = {
+          state: 'unknown', key: null, title: null, url: null, note: 'Unreadable Jira parent type for ' + issue.key,
         }
       }
       const prerequisite = await this.prerequisite(issue, undefined, issue.status === 'To Do' && !!issue.followOn)

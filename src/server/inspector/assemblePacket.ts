@@ -188,8 +188,8 @@ function hasFailure(text: string): boolean {
 
 function textVerdict(text: string) {
   // An explicit capture gap can quote a passing check in its explanation.
-  if (/^\s*Proof not generated:/im.test(text)) return 'not_generated'
-  if (/^\s*Proof missing:/im.test(text)) return 'missing'
+  if (/^\s*(?:>\s*)?Proof not generated:/im.test(text)) return 'not_generated'
+  if (/^\s*(?:>\s*)?Proof missing:/im.test(text)) return 'missing'
   if (hasFailure(text)) return 'fail'
   if (/\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(text)) return 'substitute'
   const results = text.replace(/\b(?:not|never|no|\w+n['’]t|0|zero)\s+(?:(?:a|yet|(?:all\s+)?\d+)\s+)?(?:(?:tests?|checks?)\s+)?(?:pass(?:ed)?|ok|verified correct)\b/gi, '')
@@ -442,6 +442,16 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
   input = { ...input, comments: { ...input.comments, items: input.comments.items
     .map(c => ({ ...c, created_at: normalizeIsoDateTime(c.created_at, fallbackTime) }))
     .sort((a, b) => a.created_at.localeCompare(b.created_at)) } }
+  const history = input.contract?.design_context
+  if (history?.original.inferred && !history.amendments.length && !history.history_incomplete) {
+    const { original } = history
+    input.contract = {
+      ...input.contract,
+      verification_plan: input.contract?.verification_plan ?? original.verification_plan,
+      version: input.contract?.version ?? original.contract_version,
+      revision_id: input.contract?.revision_id ?? original.revision_id,
+    }
+  }
   const importKind = input.contract?.verification_plan ? 'live' : 'inferred'
   const plan = inferPlanFromCard(input.card, input.contract)
   const validCriteria = new Set(plan.filter(c => importKind === 'live' || c.criterion_id !== 'no-criteria').map(c => c.criterion_id))
@@ -495,6 +505,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     const attachment = attachedMatch && input.attachments.status === 'available'
       ? input.attachments.items.find(a => a.id === attachedMatch[4])
       : undefined
+    const missingAttachment = attachedMatch && input.attachments.status === 'available' && !attachment
     if (attachment) {
       provenance.set(attachment.id, { ids: criterionIds, build: commentBuild, environment, role })
       if (!comment.body && !comment.outcome && !comment.kind && !comment.waiver && !comment.verifier && !comment.access_status) continue
@@ -564,7 +575,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     } else if (comment.outcome === 'substitute') {
       outcome = 'substitute'
     } else if (comment.outcome === 'pass') {
-      if (attachedMatch && input.attachments.status === 'available' && !attachment) {
+      if (missingAttachment) {
         outcome = 'missing'
       } else if (!attachedMatch || attachment?.access === 'available') {
         outcome = 'pass'
@@ -585,7 +596,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       waiver = { source: clampLabel(`${reportedBy} (comment ${comment.id})`), scope: scopes.join('\n').slice(0, 1000) }
     } else if (bodyVerdict === 'substitute') {
       outcome = 'substitute'
-    } else if (attachedMatch && input.attachments.status === 'available' && !attachment) {
+    } else if (missingAttachment) {
       outcome = 'missing'
     } else if ((!attachedMatch || attachment?.access === 'available') && bodyVerdict === 'pass') {
       outcome = 'pass'
@@ -600,7 +611,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       verifier: reportedBy,
       capturedAt,
       buildRevision: commentBuild,
-      note: (comment.body.trim() || original.body).slice(0, 1000),
+      note: outcome === 'missing' && missingAttachment
+        ? 'Referenced attachment missing from inventory.' : (comment.body.trim() || original.body).slice(0, 1000),
       waiver,
       accessReason,
     })
@@ -778,8 +790,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
         verifier: latest.verifier,
         checked_at: latest.capturedAt,
         evidence_ids: gaps.map(s => s.evidenceId),
-        note: latest.accessReason ?? (latest.outcome === 'missing' && ATTACHED_COMMENT_PATTERN.test(latest.note)
-          ? 'Referenced attachment missing from inventory.' : latest.note),
+        note: latest.accessReason ?? latest.note,
       }
     }
 

@@ -1,3 +1,4 @@
+import { JiraWork } from '../../reconciliation/jiraWork'
 import { expect, it } from 'vitest'
 import example from '../../../shared/fixtures/designContext.v1.json'
 import samplePacket from '../../../shared/fixtures/designPacket.v1.json'
@@ -5,7 +6,7 @@ import legacy from '../../../shared/fixtures/reviewPackets.v1.json'
 import { designHistorySchema, isCriterionProven, isPacketEligibleForBatch, reviewPacketSchema } from '../../../shared/reviewPacket'
 import { submitHandoffSchema, verificationPlanSchema } from '../../../shared/workflow'
 import { implementationContract, ImplementationContracts, extractVerificationPlan } from '../../reconciliation/implementationContract'
-import { contractDesign } from '../../reconciliation/designContext'
+import { contractDesign, designHistory } from '../../reconciliation/designContext'
 import { createBlockText, type WorkflowContent, type WorkflowCreateBlock } from '../../reconciliation/workflowContent'
 import { assembleReviewPacket, type InspectorComment, type InspectorContractInput } from '../assemblePacket'
 
@@ -38,7 +39,7 @@ it('AC1 assembles three cards with sourced context before results and keeps form
   }
 })
 
-it('AC2 reads the unchanged original and each approved revision and expires only affected proof', async () => {
+function contractStore() {
   const sections: { id: string; text: string; type: string; createdAt: string }[] = []
   const contracts = new ImplementationContracts({
     sections: async () => sections, recoverAppliedWrite: () => undefined,
@@ -56,6 +57,11 @@ it('AC2 reads the unchanged original and each approved revision and expires only
     if (!('chunks' in result)) throw new Error('Expected a completed contract')
     return result
   }
+  return { sections, save, readVersion }
+}
+
+it('AC2 reads the unchanged original and each approved revision and expires only affected proof', async () => {
+  const { save, readVersion } = contractStore()
   const first = await save(example.handoff)
   expect(extractVerificationPlan(first.text, first.manifest)).toEqual(first.plan)
   const { revision_id, ...changes } = example.revision
@@ -149,4 +155,98 @@ it('AC4 preserves legacy contracts and packets and labels reconstructed history 
     inferred: true, background: 'Original card wording.', background_inferred: true,
     background_source: expect.stringContaining(card.key), verification_plan: contract.plan, rationale: null,
   })
+})
+
+it('expires affected proof when the earlier contract is unavailable without a plan', async () => {
+  const { sections, save, readVersion } = contractStore()
+  const handoff = { ...example.handoff, verification_plan: undefined }
+  const first = await save(handoff)
+  const boundary = sections.length
+  const { revision_id, ...changes } = example.revision
+  await save({ ...handoff, revision_id, expected_contract_hash: first.manifest.hash,
+    design_context: { ...handoff.design_context, ...changes } })
+  sections.splice(0, boundary)
+  const contract = await readVersion()
+  expect(contract).toMatchObject({ changed_criterion_ids: ['AC-01'], criterion_changed_at: { 'AC-01': card.updated_at },
+    design_context: { history_incomplete: true } })
+  const packet = assembleReviewPacket({ ...input, contract, comments: { complete: true, items: [pass] } })
+  expect(packet.findings.map(f => f.state)).toEqual(['stale', 'pass'])
+})
+
+it('keeps quoted gaps and explains missing uploads with notes', () => {
+  const header = 'Attached demo.txt (3 bytes) via Tin Star (demo) [Jira attachment 7]\n'
+  const assemble = (body: string) => assembleReviewPacket({ ...input,
+    contract: { verification_plan: verificationPlanSchema.parse(example.handoff.verification_plan) },
+    comments: { complete: true, items: [pass, { id: '2', created_at: card.updated_at, body }] } })
+  for (const prefix of ['', header]) {
+    for (const [label, state] of [['not generated', 'not_generated'], ['missing', 'missing']]) {
+      const packet = assemble(prefix + '> Proof ' + label + ': AC-01 after PASS build: r1')
+      expect(packet.findings[0]?.state).toBe(state)
+      expect(isPacketEligibleForBatch(packet)).toBe(false)
+    }
+  }
+  expect(assemble(header + '> AC-01 PASS build: r1').findings[0]).toMatchObject({
+    state: 'missing', note: 'Referenced attachment missing from inventory.',
+  })
+})
+
+it('distinguishes absent, unreadable and configured Jira parents', async () => {
+  const fields = { owner: 'customfield_1', decisions: 'customfield_2', blockerType: 'customfield_3',
+    blockerTarget: 'customfield_4', blockerCondition: 'customfield_5' }
+  const read = async (parent: unknown) => {
+    const jira = new JiraWork({ mode: 'work', url: 'https://demo-fixture.atlassian.net', projectId: '1', cloudId: 'demo',
+      token: 'demo', issueTypes: { Task: '2', Epic: '3' }, blocksLinkTypeId: '4', fields }, '.', async () =>
+      Response.json({ id: '5', key: 'DEMO-5', fields: { ...Object.fromEntries(Object.values(fields).map(k => [k, null])),
+        project: { id: '1' }, issuetype: { id: '2' }, summary: 'Demo', status: { name: 'Backlog' },
+        updated: card.updated_at, duedate: null, assignee: null, issuelinks: [], parent } }))
+    const result = await jira.get('jira:demo-fixture.atlassian.net:1:5', false)
+    if (!result.card) throw new Error(result.message)
+    return assembleReviewPacket({ ...input, card: { ...card, epic: result.card.epic, initiative: result.card.initiative } }).design_context!.original
+  }
+  expect((await read(null)).epic.state).toBe('unassigned')
+  expect((await read({})).epic.state).toBe('unknown')
+  expect((await read({ key: ' DEMO-6 ', fields: { summary: ' Demo ', issuetype: { id: '3', name: 'Group' } } })).epic)
+    .toMatchObject({ state: 'assigned', key: 'DEMO-6', title: 'Demo', url: 'https://demo-fixture.atlassian.net/browse/DEMO-6' })
+  expect((await read({ key: ' ', fields: { summary: 12, issuetype: { name: 'Initiative' } } })).initiative)
+    .toMatchObject({ state: 'unknown', key: null, title: null, url: null })
+})
+
+it('rejects unsafe hierarchy links on submission and packet readback', () => {
+  for (const kind of ['initiative', 'epic'] as const) {
+    for (const url of ['javascript:void(0)', 'https://user:pass@demo-fixture.atlassian.net/']) {
+      const context = example.handoff.design_context
+      const parent = { ...context[kind], url }
+      expect(submitHandoffSchema.safeParse({ ...example.handoff, design_context: { ...context, [kind]: parent } }).success).toBe(false)
+      const packet = structuredClone(samplePacket)
+      Object.assign(packet.design_context.original[kind], parent)
+      expect(reviewPacketSchema.safeParse(packet).success).toBe(false)
+    }
+  }
+})
+
+it('rejects handoff typos and preserves extensions in stored designs and packets', () => {
+  const context = example.handoff.design_context
+  const ref = { ...context.design_references[0]!, extra: true }
+  for (const change of [{ amendments: [] }, { design_references: [ref] }, { epic: { ...context.epic, extra: true } },
+    { amendment: { ...example.revision.amendment, extra: true } }]) {
+    expect(submitHandoffSchema.safeParse({ ...example.handoff, design_context: { ...context, ...change } }).success).toBe(false)
+  }
+  const packet = reviewPacketSchema.parse(samplePacket)
+  const history = packet.design_context!
+  for (const item of [history, history.original, history.amendments[0]!, history.amendments[0]!.revision,
+    history.original.design_references[0]!]) Object.assign(item, { extra: true })
+  expect(reviewPacketSchema.parse(packet).design_context).toEqual(history)
+  const saved = implementationContract(submitHandoffSchema.parse(example.handoff), 'demo')
+  const text = saved.text.replace('Tin Star design context: {', 'Tin Star design context: {"extra":true,')
+  expect(contractDesign(text, saved.manifest, saved.plan!).revision).toMatchObject({ extra: true, background: context.background })
+})
+
+it('retains legacy plan and revision identity when only history is supplied', () => {
+  const saved = implementationContract(submitHandoffSchema.parse({ ...example.handoff, design_context: undefined }), 'demo')
+  const { revision } = contractDesign(saved.text, saved.manifest, saved.plan!)
+  const packet = assembleReviewPacket({ ...input, contract: { design_context: designHistory(revision) } })
+  expect(packet.contract_version).toBe(saved.manifest.hash)
+  expect(packet.design_context).toMatchObject({ effective_revision: saved.manifest.hash, original: {
+    verification_plan: saved.plan, contract_version: saved.manifest.hash, revision_id: saved.manifest.revision_id,
+  } })
 })

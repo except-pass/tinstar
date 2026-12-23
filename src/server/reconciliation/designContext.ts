@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { DESIGN_CONTEXT_SCHEMA, designContextSchema, hierarchyRefSchema, type HierarchyRef } from '../../shared/designContext'
+import { DESIGN_CONTEXT_SCHEMA, storedDesignContextSchema, hierarchyRefSchema, type HierarchyRef } from '../../shared/designContext'
 import type { DesignHistory, DesignRevision } from '../../shared/reviewPacket'
 import { submitHandoffSchema, type SubmitHandoffInput, type VerificationPlan } from '../../shared/workflow'
 import type { ContractManifest } from './implementationContract'
@@ -16,7 +16,7 @@ function classifiedParent(value: SubmitHandoffInput['initiative']): HierarchyRef
   }
 }
 
-const savedDesignSchema = designContextSchema.extend({
+const savedDesignSchema = storedDesignContextSchema.extend({
   initiative: hierarchyRefSchema, epic: hierarchyRefSchema, acceptance_criteria: z.array(z.string()),
 })
 const heading = '\n\n# Design context\n'
