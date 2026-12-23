@@ -641,8 +641,15 @@ describe('Inspector assembler', () => {
     ['FAILED (before fix), PASSED', 'unknown'],
     ['FAILED before fix, PASSED, PASSED', 'unknown'],
     ['FAILED "PASSED"', 'fail'],
-    ['"FAILED" (FAIL) `FAILED` PASS', 'pass'],
+    ['"FAILED" (FAIL) `FAILED` PASS', 'unknown'],
     ['FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`)', 'pass'],
+    ['After the fix, FAILED before fix, PASSED', 'unknown'],
+    ['Did not pass after fix, FAILED before fix, PASSED', 'unknown'],
+    ['FAILED before fix, PASSED\nDid not PASS on staging', 'unknown'],
+    ['FAILED before fix, PASSED (2 tests failed)', 'unknown'],
+    ['FAIL: invalid token passed to handler', 'fail'],
+    ['not ok 1 - null value passed', 'fail'],
+    ['FAIL: wrong order, tests passed', 'unknown'],
     ['not ok 3 - row order', 'fail'],
   ])('reads the current result of %s without changing the other criterion', (line, state) => {
     const packet = logPacket(`AC-01\n${line}\nAC-02: unchanged`)
@@ -669,12 +676,92 @@ describe('Inspector assembler', () => {
     })
   }
 
+  it.each([
+    ['AC-01: PASS (simulation only)', 'substitute'],
+    ['AC-01: PASS (substitute evidence)', 'substitute'],
+    ['AC-01 (simulation only)', 'substitute'],
+    ['AC-01: PASS (2 tests failed)', 'unknown'],
+    ['AC-01: PASS (FAILED on Safari)', 'unknown'],
+    ['AC-01 (FAIL)', 'unknown'],
+    ['AC-01: `FAIL: timeout`', 'unknown'],
+    ['AC-01: "FAIL: 500"', 'unknown'],
+    ['AC-01: "PASS"', 'unknown'],
+    ['## AC-01\nPassed an empty payload.\nFAIL: returned 200', 'fail'],
+    ['AC-01: PASS (0 tests failed)', 'pass'],
+  ])('distinguishes examples and qualifiers in %s', (text, state) => {
+    for (const packet of [logPacket(text), commentPacket(text)]) {
+      expect(packet.findings[0]?.state).toBe(state)
+    }
+  })
+
+  it.each([
+    ['## Check AC-01\nPASS\n## Check AC-02\nFAIL', 'pass', 'fail'],
+    ['## AC-01\nObserved A\n## Check AC-02\nPASS', 'unknown', 'pass'],
+    ['1. AC-01: PASS\n2. AC-02: FAIL', 'pass', 'fail'],
+    ['- [x] AC-01: PASS\n- [ ] AC-02: FAIL', 'pass', 'fail'],
+    ['## AC-01\nnot ok 1 - row order\n## AC-02\nOK', 'fail', 'pass'],
+  ])('reads titled sections and list results in %s', (text, first, second) => {
+    for (const packet of [logPacket(text), commentPacket(text)]) {
+      expect(packet.findings.map(f => f.state)).toEqual([first, second])
+    }
+  })
+
+  it('reads numbered headings without counting prose as a second pass', () => {
+    const plan = { ...basePlan, criteria: ['load', 'edit', 'sort', 'undo', 'save'].map(criterion_id =>
+      ({ ...basePlan.criteria[0]!, criterion_id })) }
+    const text = [
+      '## 1. load', 'Opened dataset.', '## 2. edit', 'Changed label.',
+      '## 3. sort', 'First pass over list.', 'Order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.',
+      '## 4. undo', 'Restored label.', '## 5. save', 'Wrote dataset.',
+    ].join('\n')
+    for (const packet of [logPacket(text, plan), commentPacket(text, plan)]) {
+      expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'unknown', 'pass', 'unknown', 'unknown'])
+    }
+  })
+
+  it.each([
+    ['Waiver: AC-01 — skipped on Safari\nFAIL: setup crashed\n## AC-02\nPASS', 'fail', 'unknown'],
+    ['Waiver: AC-01 — skipped on Safari\nWaiver: legacy mobile skipped\n## AC-02\nObserved B', 'waived', 'waived'],
+    ['Overall run: PASS\nWaiver: legacy Safari test failed — skipped\n## AC-01\nFAIL: crashed on Chrome\n## AC-02\nObserved B', 'fail', 'waived'],
+  ])('separates inline waivers from shared results in %s', (text, first, second) => {
+    const packet = commentPacket(text)
+    expect(packet.findings.map(f => f.state)).toEqual([first, second])
+    if (first === 'fail') expect(packet.findings[0]?.note).toContain('FAIL:')
+  })
+
+  it.each(['comment', 'attachment'])('keeps a prose reference out of fresh %s evidence', source => {
+    const text = '## AC-01\nVerified against AC-02 fixture.\nPASS'
+    const prior = { id: 'prior', created_at: old, body: 'Independent check AC-02 PASS build: rev-1' }
+    const plan = { ...basePlan, criteria: [basePlan.criteria[0]!, { ...basePlan.criteria[1]!, owner_reserved: 'Owner checks layout' }] }
+    function packetFor(stale: boolean, criterion_ids?: string[]) {
+      const current = { criterion_ids, created_at: recent, build_revision: 'rev-2' }
+      return assembleReviewPacket({
+        card, contract: { verification_plan: plan }, build: { kind: 'web', revision: 'rev-2', url: null },
+        comments: { complete: true, items: [
+          ...(stale ? [prior] : []),
+          ...(source === 'comment' ? [{ ...current, id: 'current', kind: 'independent_check' as const, body: text + '\nhttps://example.org/proof' }] : []),
+        ] },
+        attachments: { status: 'available', items: source === 'attachment'
+          ? [{ ...attachment, ...current, basis: 'independent', content_text: text }] : [] },
+      })
+    }
+    const fresh = packetFor(false)
+    expect(fresh.findings.map(f => f.state)).toEqual(['pass', 'missing'])
+    expect(fresh.evidence[0]?.criterion_ids).toEqual(['AC-01'])
+    expect(fresh.recommendation.action).toBe('gathering')
+    expect(packetFor(true).findings[1]).toMatchObject({ state: 'stale', evidence_ids: ['comment-prior'] })
+    const tagged = packetFor(false, ['AC-01', 'AC-02'])
+    expect(tagged.evidence[0]?.criterion_ids).toEqual(['AC-01', 'AC-02'])
+    expect(tagged.findings[1]?.state).toBe('unknown')
+  })
+
   it('keeps a recovery with its heading when the introduction names another criterion', () => {
     const plan = { ...basePlan, criteria: ['load', 'sort'].map(criterion_id =>
       ({ ...basePlan.criteria[0]!, criterion_id })) }
     const text = '## sort\nAfter load, order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.'
     for (const packet of [commentPacket(text, plan), logPacket(text, plan)]) {
-      expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'pass'])
+      expect(packet.findings.map(f => f.state)).toEqual(['missing', 'pass'])
+      expect(packet.evidence[0]?.criterion_ids).toEqual(['sort'])
     }
   })
 

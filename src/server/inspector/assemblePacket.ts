@@ -185,10 +185,14 @@ function withoutNegatedPasses(text: string): string {
   return text.replace(/\b(?:not|never|no|\w+n['’]t|0|zero)\s+(?:(?:a|yet|(?:all\s+)?\d+)\s+)?(?:(?:tests?|checks?)\s+)?(?:pass(?:ed)?|ok|verified correct)\b/gi, '')
 }
 
+function withoutZeroFailures(line: string) {
+  return line.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?fail(?:ed)?\b/gi, '')
+}
+
 function resultText(line: string) {
   let result = line.replace(/`[^`]*`|"[^"]*"|(?<!\w)'[^']*'|“[^”]*”|‘[^’]*’/g, ' ')
   while (/\([^()]*\)/.test(result)) result = result.replace(/\([^()]*\)/g, ' ')
-  return result.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?fail(?:ed)?\b/gi, '')
+  return withoutZeroFailures(result)
 }
 
 function hasFailure(line: string): boolean {
@@ -201,10 +205,9 @@ function hasFailure(line: string): boolean {
 function recovered(line: string) {
   const clauses = line.trim().replace(/\s+/g, ' ').split(/\s*[,;]\s*/)
   const pass = clauses.pop() ?? ''
-  const failure = clauses.pop() ?? ''
+  const failure = clauses.at(-1) ?? ''
   if (!/^(?:now )?PASS(?:ED)?(?: after (?:it|(?:the )?(?:fix|change|patch)))?[.!]?$/.test(pass)) return false
-  if ((line.match(/\b(?:fail(?:ed)?|not ok)\b/gi) ?? []).length !== 1) return false
-  if (/\b(?:not|after (?:the )?(?:fix|change|patch))\b/i.test(failure)) return false
+  if (/\b(?:not|never|\w+n['’]t|after (?:the )?(?:fix|change|patch))\b/i.test(clauses.join(' '))) return false
   return /\bFAIL(?:ED)? (?:before (?:the )?(?:fix|change|patch)|on (?:the )?original(?: code)?)$/i.test(failure)
     || /^(?:baseline|original code|before (?:the )?(?:fix|change|patch))[: ]+fail(?:ed)?$/i.test(failure)
 }
@@ -220,19 +223,31 @@ function textVerdict(text: string) {
   if (/^\s*(?:>\s*)?Proof missing:/im.test(text)) return 'missing'
   const lines = text.split(/\r?\n/).map(resultText)
   const failures = lines.filter(hasFailure)
-  const results = withoutNegatedPasses(lines.join('\n'))
+  const visible = lines.join('\n')
+  const results = withoutNegatedPasses(visible)
   const passes = results.match(/\bPASS(?:ED)?\b|^\s*OK\s*$/gm) ?? []
   const verified = /\b(?:verified correct|all [1-9]\d* (?:tests?|checks?) pass(?:ed)?)\b/i.test(results)
+  const raw = withoutZeroFailures(text)
   if (failures.length) {
-    if (!passes.length && !verified && !/\bpassed\b/i.test(results)) return 'fail'
-    if (failures.length !== 1 || passes.length !== 1 || verified
-      || (results.match(/\bpass(?:ed)?\b/gi) ?? []).length !== 1 || !recovered(failures[0]!)) return 'info'
+    const prose = results.replace(/\bPASS(?:ED)?\b/g, '')
+    const ambiguousPass = /\b(?:tests?|checks?|verification|result|status|outcome|[1-9]\d*)\s*[:=-]?\s+passed\b/i.test(prose)
+      || /\bpassed (?:before|after) (?:it|(?:the )?(?:fix|change|patch))\b|(?:^|[,;:])\s*(?:now )?passed\s*(?:[.,;!]|$)/im.test(prose)
+    if (!passes.length && !verified && !ambiguousPass) return 'fail'
+    if (failures.length !== 1 || passes.length !== 1 || verified || ambiguousPass || visible !== results
+      || raw.match(/\b(?:fail(?:ed)?|not ok)\b/gi)?.length !== 1 || !recovered(failures[0]!)) return 'info'
+  } else if ((passes.length || verified) && raw.split(/\r?\n/).some(hasFailure)) {
+    return 'info'
   }
-  if (/\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(results)) return 'substitute'
+  if (/\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(text)) return 'substitute'
   return passes.length || verified ? 'pass' : 'info'
 }
 
-function criterionParts(text: string, criterionIds: string[], matchIds: ReturnType<typeof criterionMatcher>) {
+function grantedWaiver(line: string) {
+  const scope = WAIVER_PATTERN.exec(line)?.[1]
+  return scope && !/\b(?:denied|rejected|revoked|not granted|not approved)\b/i.test(scope) ? scope.trim() : undefined
+}
+
+function criterionParts(text: string, criterionIds: string[], matchIds: ReturnType<typeof criterionMatcher>, explicit: boolean) {
   if (criterionIds.length < 2) return [{ criterionIds, text }]
 
   const sections = new Map(criterionIds.map(id => [id, [] as string[]]))
@@ -242,10 +257,10 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   const lines = text.split(/\r?\n/)
   for (const line of lines) {
     const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
-    const label = (WAIVER_PATTERN.exec(line)?.[1] ?? line)
-      .replace(/^\s*(?:#+\s+|[-*+]\s+)?(?:criterion\s*:?\s+)?[`*\[]*/i, '')
-    const ids: string[] = []
-    if (heading || !depth) {
+    const ids = heading ? matchIds(line) : []
+    if (!heading && !depth) {
+      const label = (WAIVER_PATTERN.exec(line)?.[1] ?? line)
+        .replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?[`*\[]*/i, '')
       let rest = label
       for (const id of matchIds(label)) {
         if (!rest.startsWith(id)) break
@@ -265,14 +280,16 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
     if (!active.length) outside.push(line)
     for (const id of active) sections.get(id)?.push(line)
     // An inline result applies to its own line. A heading owns its following lines.
-    if (ids.length && !heading && textVerdict(line) !== 'info') active = []
+    if (ids.length && !heading && (WAIVER_PATTERN.test(line) || textVerdict(line) !== 'info')) active = []
   }
 
   if (outside.length === lines.length) return [{ criterionIds, text }]
-  const shared = outside.join('\n')
-  // Unscoped failures still count everywhere. A general pass cannot prove a section.
-  const common = textVerdict(shared) === 'pass' ? outside.filter(line => WAIVER_PATTERN.test(line)).join('\n') : shared
-  return [...sections].map(([id, lines]) => ({ criterionIds: [id], text: [common, ...lines].join('\n') }))
+  const shared = outside.filter(line => !grantedWaiver(line)).join('\n')
+  const verdict = textVerdict(shared)
+  const common = verdict === 'pass' ? outside.filter(grantedWaiver) : outside
+  return [...sections]
+    .filter(([, lines]) => explicit || lines.length || verdict === 'fail')
+    .map(([id, lines]) => ({ criterionIds: [id], text: [...common, ...lines].join('\n') }))
 }
 
 function inferEnvironment(text: string): string {
@@ -476,6 +493,7 @@ function isProofBearingComment(comment: InspectorComment, verdict: ReturnType<ty
   if (comment.outcome || comment.access_status === 'inaccessible' || (comment.kind && comment.kind !== 'note')) return true
   if (isRoutineStatusComment(comment.body)) return false
   if (ATTACHED_COMMENT_PATTERN.test(comment.body) || WAIVER_PATTERN.test(comment.body) || verdict !== 'info') return true
+  if (comment.body.split(/\r?\n/).some(line => hasFailure(resultText(line)))) return true
   if (/\b(?:Submit for Review|Verification|Verified|Test(?:s)?\s+pass|Tests?\s+fail|FAIL(?:ED)?|PASS(?:ED)?|waive[dr]?|screenshot|evidence|proof)\b/i.test(comment.body)) {
     return true
   }
@@ -570,9 +588,11 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     const capturedAt = comment.created_at
     const noteCriteria = extractCriterionIds(comment.body)
     const textCriteria = attachedMatch && !noteCriteria.length ? extractCriterionIds(attachedMatch[1]!) : noteCriteria
-    const criterionIds = comment.criterion_ids?.filter(id => validCriteria.has(id))
+    const candidates = comment.criterion_ids?.filter(id => validCriteria.has(id))
       ?? (textCriteria.length || !singleCriterionId ? textCriteria : [singleCriterionId])
 
+    const parts = criterionParts(comment.body, candidates, extractCriterionIds, comment.criterion_ids != null)
+    const criterionIds = parts.flatMap(part => part.criterionIds)
     const independent = isIndependentComment(comment)
     const basis: FindingBasis = independent ? 'independent' : 'reported'
     const urls = extractUrls(comment.body)
@@ -632,15 +652,15 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       media,
     })
 
-    for (const part of criterionParts(comment.body, criterionIds, extractCriterionIds)) {
+    for (const part of parts) {
       let outcome: ParsedSignal['outcome'] = 'info'
       let waiver: FindingWaiver | undefined
       const scopes: string[] = []
-      const outsideWaiverBody = part.text.replace(new RegExp(WAIVER_PATTERN, 'gim'), (line, scope: string) => {
-        if (/\b(?:denied|rejected|revoked|not granted|not approved)\b/i.test(scope)) return line
-        scopes.push(scope.trim())
-        return ''
-      })
+      const outsideWaiverBody = part.text.split(/\r?\n/).filter(line => {
+        const scope = grantedWaiver(line)
+        if (scope) scopes.push(scope)
+        return !scope
+      }).join('\n')
       const bodyVerdict = outsideWaiverBody === comment.body ? verdict : textVerdict(outsideWaiverBody)
       if (accessInaccessible) {
         outcome = 'inaccessible'
@@ -700,10 +720,12 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       const fromName = extractCriterionIds(att.filename)
       const ref = provenance.get(att.id)
       const tags = [fromText, fromName, ref?.ids].find(ids => ids?.length)
-      const criterionIds = att.criterion_ids?.filter(id => validCriteria.has(id)) ?? tags ?? (singleCriterionId ? [singleCriterionId] : [])
+      const candidates = att.criterion_ids?.filter(id => validCriteria.has(id)) ?? tags ?? (singleCriterionId ? [singleCriterionId] : [])
       const attUrl = safeHttpOrRelativeUrl(att.url)
         ?? safeHttpOrRelativeUrl(`/api/reconciliation/attachments?card_id=${encodeURIComponent(input.card.id)}&attachment_id=${encodeURIComponent(att.id)}`)
       const text = att.content_text ?? ''
+      const parts = criterionParts(text, candidates, extractCriterionIds, att.criterion_ids != null)
+      const criterionIds = parts.flatMap(part => part.criterionIds)
       const attBuild = clampLabel(att.build_revision ?? inferBuildFromText(text).revision ?? ref?.build ?? 'unreported')
       const inferredEnv = inferEnvironment(text)
       const environment = clampLabel(att.environment ?? (inferredEnv === 'unspecified' ? ref?.environment ?? inferredEnv : inferredEnv))
@@ -740,7 +762,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
       const note = isAvailable
         ? `Attachment ${att.filename} (${att.size} bytes) available.`
         : `Attachment ${att.filename} inaccessible: ${att.access_reason ?? 'unavailable'}.`
-      for (const part of criterionParts(text, criterionIds, extractCriterionIds)) {
+      for (const part of parts) {
         const outcome = isAvailable ? att.outcome ?? textVerdict(part.text) : 'inaccessible'
         signals.push({
           hasProof: isAvailable,
